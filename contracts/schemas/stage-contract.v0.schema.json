@@ -123,6 +123,11 @@
       }
     },
     "idempotency_key": { "type": "string", "description": "Derived from request_id + stage name + attempt-independent payload hash; all external mutations carry it." },
+    "tool_allowlist": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Tools/MCP servers the stage adapter may mount; the global catalog is never injected (ADR-0008). Empty array = no tools. Absent = deterministic stage (no agent)."
+    },
     "execution_plane": { "type": "string", "enum": ["linux-container", "macos"], "description": "Resolved plane; set by the scheduler, not the requester." }
   }
 }

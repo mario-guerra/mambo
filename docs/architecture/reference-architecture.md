@@ -121,10 +121,17 @@ mutations, global pause flag, per-stage timeouts owned by the orchestrator.
 
 ## 9. Observability
 
-`tracing` structured logs with request/stage correlation ids; metrics (Phase 2):
-cost per accepted PR, acceptance rate, human-touch rate per tier, gateway p95,
-stuck-workflow count, budget utilization distribution. Evidence store is the
-system of record; logs are diagnostic only.
+Per ADR-0007, three separated data products joined on `request_id`/`stage_id`:
+**audit** = the evidence store (append-only system of record; any PR → full
+envelope in one query); **diagnostics** = OpenTelemetry traces (GenAI semantic
+conventions; spans carry artifact references, never payloads; 14-day
+retention); **economics** = metrics derived from gateway/stage attribution
+rows: cost per accepted PR, wasted-cost ratio, cache-hit rate (ADR-0008),
+per-stage input tokens by source, acceptance rate, human-touch rate per tier,
+gateway p95, stuck-workflow count, budget utilization. Backend: Tempo +
+Prometheus + Grafana in the compose stack. Token-efficiency invariants
+(ADR-0008): prefix-stable prompt assembly, per-stage tool allowlists,
+repo-map-based context, minimum named stage inputs.
 
 ## 10. Plan
 

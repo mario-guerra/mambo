@@ -32,9 +32,11 @@ service, not a proxy product:
   where it does not, the adapter ingests the agent's usage report post-hoc and
   reconciles it against the stage budget (documented as weaker enforcement in
   the gap ledger).
-- No caching in v1 (corpus flags cache-poisoning/ACL risks; at n=1 the win is
-  small). Routing table leaves room for provider fallback, but fallback across
-  a policy boundary is forbidden by construction.
+- No **response** caching in v1 (corpus flags cache-poisoning/ACL risks; at
+  n=1 the win is small). Provider-side **prefix/KV caching** is actively
+  exploited instead via prefix-stable prompt assembly — see ADR-0008. Routing
+  table leaves room for provider fallback, but fallback across a policy
+  boundary is forbidden by construction.
 
 ## Alternatives considered
 

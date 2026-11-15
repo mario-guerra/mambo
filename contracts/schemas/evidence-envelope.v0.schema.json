@@ -59,6 +59,7 @@
                 "provider": { "type": "string" },
                 "model": { "type": "string" },
                 "input_tokens": { "type": "integer", "minimum": 0 },
+                "cached_input_tokens": { "type": "integer", "minimum": 0, "description": "Provider-reported KV-cache-hit tokens; cache-hit rate = cached/input (ADR-0008)." },
                 "output_tokens": { "type": "integer", "minimum": 0 },
                 "cost_usd": { "type": "number", "minimum": 0 },
                 "accounting": { "type": "string", "enum": ["gateway-metered", "agent-reconciled"], "description": "Preventive vs post-hoc accounting (ADR-0006)." }
