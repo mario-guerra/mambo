@@ -1,0 +1,144 @@
+# SOLO Factory — Reference Architecture
+
+## 1. Executive Summary
+
+- **Purpose:** A governed, evidence-producing software factory that automates
+  the SOLO Protocol's planning and execution loops as durable workflows,
+  turning qualified intent into draft pull requests with policy-scaled autonomy.
+- **Scope (In):** Intake, planning loop, execution loop, policy/risk engine,
+  model gateway, agent runtime, two execution planes, evidence store, GitHub
+  delivery (draft PRs), metrics.
+- **Scope (Out, v1):** Auto-merge (until the ratchet earns it), knowledge
+  graph/context fabric, multi-user identity, dashboard (Phase 3), deployment
+  orchestration beyond PR creation.
+- **Ownership:** Mario Guerra (operator, approver, product owner).
+- **Status:** Draft v0.1 — Phase 0. Decided: ADR-0001..0006. Open: dashboard
+  surface, second-repo selection, eval-dataset format.
+
+## 2. Requirements
+
+Functional (F) and non-functional (N), all testable:
+
+1. **F1:** Every entry point normalizes to a `request-envelope.v0` instance
+   before any workflow starts; invalid envelopes are rejected with a schema error.
+2. **F2:** A `plan` request executes architect → critique → revise → happy-gate
+   → tickets with bounded remediation loops (`max_loops`), producing a
+   versioned planning package artifact + evidence envelope.
+3. **F3:** An `implement` request consumes one ticket and produces a draft PR
+   authored by the factory's GitHub App, with the evidence envelope rendered as
+   a PR comment.
+4. **F4:** The happy-gate and review stages run with evaluator independence
+   `fresh-context` or `different-model`; `none` is rejected by contract validation.
+5. **F5:** Policy decisions (auto-proceed / sampled / human approval) are
+   computed from risk tier × track record per `docs/policies/risk-tiers.md`
+   and recorded in evidence with rule id + version.
+6. **F6:** All GitHub mutations carry idempotency keys; replay after a
+   mid-workflow crash produces zero duplicate side effects (ADR-0001 acceptance test).
+7. **F7:** Budget exhaustion checkpoints and escalates; it never abandons a
+   mutation half-applied without a compensation record.
+8. **N1 (durability):** Control-plane restart loses no accepted request;
+   recovery resumes from last checkpoint in < 60 s.
+9. **N2 (attribution):** 100% of model invocations are attributed to
+   request + stage with cost; per-request `budget_utilization` is computable
+   from evidence alone.
+10. **N3 (latency):** Gateway overhead p95 < 150 ms per model call (excluding
+    provider time).
+11. **N4 (security):** No user credential ever present in an agent workspace;
+    scoped installation tokens TTL ≤ 1 h; secrets never in images, repos, or evidence.
+12. **N5 (auditability):** Any PR can be traced to its full evidence envelope
+    in one query by request id.
+
+## 3. Visual Overview (C4 Context)
+
+```
+            ┌──────────────────────────────────────────────────────┐
+            │                      Mario (human)                   │
+            │   intent · plan approval (T3) · PR review · sampling │
+            └───────┬──────────────────────────────▲───────────────┘
+                    │ CLI / ticket / chat          │ draft PR + evidence comment
+                    ▼                              │
+  ┌─────────────────────────────────────────────────────────────────┐
+  │                    SOLO FACTORY (control plane)                 │
+  │  intake → policy engine → Restate workflows → stage adapters    │
+  │  model gateway · evidence store · attribution (Postgres)        │
+  └──────┬──────────────────────┬──────────────────────┬────────────┘
+         │ scoped tokens        │ stage dispatch       │ model calls
+         ▼                      ▼                      ▼
+  ┌─────────────┐   ┌───────────────────────┐   ┌───────────────────┐
+  │ GitHub      │   │ Execution planes      │   │ LLM providers     │
+  │ (App ident.,│   │ A: Linux containers   │   │ (routed by tier:  │
+  │ repos, PRs, │   │ B: local macOS worker │   │ plan/review/      │
+  │ checks)     │   │ running CLI agents    │   │ codegen models)   │
+  └─────────────┘   └───────────────────────┘   └───────────────────┘
+```
+
+Component and sequence diagrams (per-loop, with failure/timeout paths) are
+produced with the Phase 1 planning package for the planning loop itself.
+
+## 4. Component Specs
+
+| Component (crate) | Responsibility | State |
+|---|---|---|
+| `contracts` | Envelope types, schema generation, conformance tests | Stateless |
+| `intake` | Entry-point adapters → request envelope; tier classifier | Stateless |
+| `policy` | Risk-tier rules, ratchet state, decisions-as-records | Postgres (track record) |
+| `orchestration` | Restate workflow handlers for plan/implement; port boundary | Restate journal |
+| `stage-runner` | Deterministic adapter: workspace, skill, agent subprocess, verdict parse | Ephemeral workspaces |
+| `model-gateway` | Routing table, budget enforcement, attribution | Postgres (attribution) |
+| `gh` | GitHub App auth, token minting, idempotent mutations | Stateless |
+| `evidence` | Envelope assembly, immutable store, PR rendering | Postgres + artifact dir |
+
+## 5. API Contracts
+
+v1 external surface is deliberately small: one authenticated HTTP API
+(`POST /requests` accepting a request envelope, `GET /requests/{id}` returning
+status + evidence) plus GitHub webhooks. Full OpenAPI emitted from code in
+Phase 1; versioning tracks the envelope schema versions.
+
+## 6. Data Model
+
+Entities: Request 1→N Stage 1→N ModelInvocation; Request 1→1 EvidenceEnvelope;
+WorkflowType×Tier 1→1 TrackRecord (ratchet state). Artifacts are
+content-addressed files referenced by id from evidence. Lifecycle: requests and
+evidence are append-only; artifacts garbage-collected only for `abandoned`
+requests after 90 days.
+
+## 7. Security
+
+Threat model summary (expanded in Phase 1): prompt-injected agent exfiltrating
+secrets (mitigation: no secrets in workspaces, egress allowlist, scoped
+tokens); agent escaping task scope (mitigation: tier raise on out-of-scope
+paths, branch protection, no self-approval); poisoned skill files (mitigation:
+skills are T3-gated, content-hashed in evidence); runaway spend (mitigation:
+gateway ceilings, kill switches). AuthN/AuthZ per ADR-0004.
+
+## 8. Resilience
+
+Per ADR-0001 and stage contract: transport-only retries with backoff+jitter
+(max 5), semantic failures route to `route_on_hold` or exception queue,
+budget-reserved recovery, compensation records for non-transactional
+mutations, global pause flag, per-stage timeouts owned by the orchestrator.
+
+## 9. Observability
+
+`tracing` structured logs with request/stage correlation ids; metrics (Phase 2):
+cost per accepted PR, acceptance rate, human-touch rate per tier, gateway p95,
+stuck-workflow count, budget utilization distribution. Evidence store is the
+system of record; logs are diagnostic only.
+
+## 10. Plan
+
+Phases per README. Milestone gates: **P1 exit** = factory plans one of its own
+Phase 2 features end-to-end with evidence; **P2 exit** = merged factory-authored
+PR in a real repo with rendered evidence; **P3 exit** = second contrasting repo
++ metrics baseline published. Top risks: Restate Rust SDK maturity (spike in
+P1 week 1), CLI-agent output-parsing stability (contract tests + adapter per
+agent), Luna/Terra Rust throughput (mitigate with tighter specs; measured, not
+assumed).
+
+## 11. Cross-Boundary Impact Analysis
+
+Contract changes (`contracts/schemas/*`) are T3 and propagate to: Rust
+`contracts` crate (conformance CI), PR evidence renderer, policy engine
+consumers, and any published blog collateral quoting schemas. ADR-0001's port
+boundary confines orchestrator substitution to `orchestration` adapters.

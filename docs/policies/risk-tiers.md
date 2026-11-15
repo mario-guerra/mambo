@@ -1,0 +1,66 @@
+# Risk tiers and the autonomy ratchet (v0)
+
+**Status:** Draft v0 · **Owner:** Mario Guerra
+**Corpus traceability:** SF-DEC-009 (autonomy scales with risk/reversibility), SF-Q-008/009/023, §A ("routine successful paths should not require synchronous human approval forever"), §3.19 anti-patterns ("human approval on every path forever"; "removing humans before independent signals and rollback are credible"), SF-CON-008 (preserve human feedback for evals).
+
+## Design stance
+
+There is **no hardcoded human-in-the-loop step** in any workflow. Approval
+requirements are computed by policy as a function of **risk tier × measured
+track record**, re-evaluated as evidence accumulates. Two gates exist, and they
+are different things:
+
+1. **Happy gate (machine):** a pre-flight confidence audit executed by a model
+   **independent of the planner** (different model or zero-shared-context
+   principal — the generator never grades itself as the only evaluator).
+   Verdict `GO | HOLD {named defects}`; `HOLD` routes back to critique/revise
+   automatically. Its verdict is **evidence**, not authority.
+2. **Approval (policy):** the policy engine consumes the evidence envelope and
+   decides: auto-proceed, sampled review, or required human approval.
+
+## Tier definitions
+
+| Tier | Change classes | Reversibility assumption | Plan approval | Merge approval (initial) |
+|---|---|---|---|---|
+| **T0** | Docs, comments, formatting, non-executed config | Reversible | Auto | Auto-merge eligible once tripwires + revert automation exist; human until then |
+| **T1** | Tests, dev tooling, CI config (non-secret), dependency patch bumps | Reversible | Auto | Green checks + human approval; ratchets to sampled review |
+| **T2** | Production source code | Reversible via revert | Auto | Human approval required |
+| **T3** | Auth/identity, secrets handling, release/infra config, workflow definitions, `.agent/` skills, `contracts/` schemas, this policy | Compensatable or irreversible | **Human approval of the plan** | Human approval + security-review stage evidence |
+
+Tier is proposed at intake (deterministic classifier over changed paths +
+request type) and recorded in the request envelope; any stage may **raise** a
+tier mid-flight (e.g., codegen touched an out-of-scope path); tiers are never
+lowered mid-flight.
+
+## The ratchet
+
+Autonomy loosens only on measured evidence, per (workflow type × tier):
+
+- **Promotion rule (v0):** ≥ 20 consecutive accepted outcomes AND acceptance
+  rate ≥ 95% over the trailing 30 outcomes AND zero policy violations →
+  mandatory review downgrades to sampled review (T1), or sampled review
+  downgrades to auto + tripwires (T0).
+- **Demotion rule:** any escaped defect, policy violation, or revert attributable
+  to the workflow type immediately restores the stricter gate and resets the
+  promotion counter. Demotion is automatic; promotion is a human-confirmed
+  policy change (T3, since it edits this policy).
+- **Reversibility precondition:** no auto-merge at any tier until automated
+  revert (and its test) exists for that repo class. Reversibility precedes
+  autonomy.
+
+## The sampling floor
+
+Human review sampling never reaches zero: **minimum 10%** of auto-approved
+outcomes per (workflow type × tier) are queued for human review after the fact.
+Sampled verdicts (accept/reject + reasons) are labeled data feeding evaluator
+calibration — the training-data supply chain that keeps independent evaluation
+honest as synchronous review disappears (SF-CON-008).
+
+## Kill switches (v0 bounds)
+
+- Per-request: wall-time, token, USD, and tool-call ceilings from the request
+  envelope; exceeded → checkpoint, halt, escalate with evidence.
+- Loop detection: identical-action repetition and no-progress trajectories
+  bound agent turns (enforced by stage adapter supervision).
+- Global: a single factory-wide pause flag halts intake and suspends running
+  workflows at their next checkpoint.

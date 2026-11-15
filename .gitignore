@@ -1,0 +1,20 @@
+# Private research corpus — must NEVER enter git history (contains interview
+# transcripts and career-search collateral; see research/README.md privacy note).
+# Keep on disk for local reference only.
+research/
+
+# Session/scratch
+.tmp/
+
+# Rust
+target/
+**/*.rs.bk
+
+# Secrets & local config — never committed
+.env
+.env.*
+*.pem
+*.key
+
+# OS noise
+.DS_Store

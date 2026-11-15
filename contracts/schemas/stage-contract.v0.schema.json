@@ -1,0 +1,128 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://solofactory.dev/schemas/stage-contract.v0.schema.json",
+  "title": "StageContract",
+  "description": "One bounded workflow step. Deterministic stages are code; probabilistic stages run a skilled CLI agent under a deterministic adapter. The contract is what the orchestrator schedules and what evidence records.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "stage_id",
+    "request_id",
+    "name",
+    "kind",
+    "inputs",
+    "expected_outputs",
+    "verdict_spec",
+    "budgets",
+    "retry",
+    "idempotency_key"
+  ],
+  "properties": {
+    "schema_version": { "const": "stage-contract.v0" },
+    "stage_id": { "type": "string", "format": "uuid" },
+    "request_id": { "type": "string", "format": "uuid" },
+    "name": {
+      "type": "string",
+      "enum": [
+        "intake-classify",
+        "context-snapshot",
+        "architect",
+        "critique",
+        "revise",
+        "happy-gate",
+        "tickets",
+        "scaffold",
+        "code",
+        "review",
+        "fix",
+        "test",
+        "security-review",
+        "package-pr",
+        "policy-decision"
+      ],
+      "description": "Stage vocabulary v0; mirrors the SOLO loops plus deterministic plumbing stages."
+    },
+    "kind": { "type": "string", "enum": ["deterministic", "probabilistic"] },
+    "skill_ref": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "content_hash"],
+      "properties": {
+        "path": { "type": "string", "description": "Repo-relative path, e.g. .agent/workflows/critique.md" },
+        "content_hash": { "type": "string", "description": "SHA-256 of the skill file actually loaded; cited in evidence." }
+      },
+      "description": "Required when kind=probabilistic; forbidden when deterministic."
+    },
+    "model_route": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tier": { "type": "string", "enum": ["cheap", "standard", "strong", "codegen"] },
+        "independence": {
+          "type": "string",
+          "enum": ["none", "fresh-context", "different-model"],
+          "default": "none",
+          "description": "Evaluator independence requirement. happy-gate and review stages MUST NOT be 'none' (the generator never grades itself as the only evaluator)."
+        }
+      }
+    },
+    "inputs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "artifact_ref"],
+        "properties": {
+          "name": { "type": "string" },
+          "artifact_ref": { "type": "string", "description": "Content-addressed artifact id or path@sha. Stages receive only named inputs — no ambient context." }
+        }
+      }
+    },
+    "expected_outputs": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "type": "string", "description": "Artifact names this stage must produce." }
+    },
+    "verdict_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["pass-fail", "go-hold", "report-only"],
+          "description": "go-hold verdicts carry named defects on HOLD; a verdict that fails to parse is a semantic failure, never coerced."
+        },
+        "route_on_hold": { "type": "string", "description": "Stage name to route to on HOLD/fail (e.g., happy-gate HOLD → critique)." },
+        "max_loops": { "type": "integer", "minimum": 1, "description": "Bound on remediation loops through route_on_hold before escalation to exception queue." }
+      }
+    },
+    "budgets": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["wall_time_seconds"],
+      "properties": {
+        "wall_time_seconds": { "type": "integer", "minimum": 1 },
+        "cost_usd": { "type": "number", "minimum": 0 },
+        "tokens": { "type": "integer", "minimum": 0 },
+        "max_agent_turns": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "retry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["class", "max_attempts"],
+      "properties": {
+        "class": {
+          "type": "string",
+          "enum": ["transport-only", "none"],
+          "description": "Only transport failures retry (backoff+jitter via orchestrator). Semantic failures and policy denials never retry blindly."
+        },
+        "max_attempts": { "type": "integer", "minimum": 1, "maximum": 5 }
+      }
+    },
+    "idempotency_key": { "type": "string", "description": "Derived from request_id + stage name + attempt-independent payload hash; all external mutations carry it." },
+    "execution_plane": { "type": "string", "enum": ["linux-container", "macos"], "description": "Resolved plane; set by the scheduler, not the requester." }
+  }
+}

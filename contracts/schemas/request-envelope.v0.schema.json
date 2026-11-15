@@ -1,0 +1,130 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://solofactory.dev/schemas/request-envelope.v0.schema.json",
+  "title": "RequestEnvelope",
+  "description": "Qualified intent entering the factory. Every entry point (CLI, ticket, chat, event) normalizes into this contract before any mutation is possible.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "id",
+    "created_at",
+    "type",
+    "requester",
+    "purpose",
+    "targets",
+    "outcome",
+    "risk",
+    "authority",
+    "budgets",
+    "execution_profile",
+    "rollout_profile"
+  ],
+  "properties": {
+    "schema_version": { "const": "request-envelope.v0" },
+    "id": { "type": "string", "format": "uuid", "description": "UUIDv7; also the idempotency root for all side effects of this request." },
+    "created_at": { "type": "string", "format": "date-time" },
+    "type": {
+      "type": "string",
+      "enum": ["plan", "implement", "review", "fix", "investigate", "maintenance"],
+      "description": "Workflow type. 'plan' runs the Planning Loop; 'implement' consumes a planning package ticket through the Execution Loop."
+    },
+    "requester": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["principal", "kind"],
+      "properties": {
+        "principal": { "type": "string", "description": "Human user id or upstream system id." },
+        "kind": { "type": "string", "enum": ["human", "system", "workflow"] },
+        "parent_request_id": { "type": "string", "format": "uuid", "description": "Set when kind=workflow: causal trace link for delegation." }
+      }
+    },
+    "purpose": { "type": "string", "minLength": 1, "description": "Versioned workflow purpose statement; shown in all audit surfaces." },
+    "targets": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["repo", "ref"],
+        "properties": {
+          "repo": { "type": "string", "description": "owner/name" },
+          "ref": { "type": "string", "description": "Branch, tag, or commit SHA pinned at intake." }
+        }
+      }
+    },
+    "outcome": { "type": "string", "minLength": 1, "description": "Measurable user/business result that defines acceptance." },
+    "spec_ref": { "type": "string", "description": "Immutable reference (path@sha or artifact id) to the governing spec, if one exists yet." },
+    "acceptance_refs": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Tests or evaluators whose pass defines done."
+    },
+    "risk": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tier", "reversibility"],
+      "properties": {
+        "tier": { "type": "string", "enum": ["T0", "T1", "T2", "T3"], "description": "Per docs/policies/risk-tiers.md. May be raised mid-flight, never lowered." },
+        "blast_radius": { "type": "string", "description": "Bounded description of worst plausible harm." },
+        "reversibility": { "type": "string", "enum": ["reversible", "compensatable", "irreversible"] }
+      }
+    },
+    "data": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "classifications": { "type": "array", "items": { "type": "string" }, "description": "Data classes the workflow may touch (v0 vocabulary: public, internal)." }
+      }
+    },
+    "authority": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["github_installation_id", "scopes", "max_credential_ttl_seconds"],
+      "properties": {
+        "github_installation_id": { "type": "integer" },
+        "scopes": { "type": "array", "items": { "type": "string" }, "description": "Requested GitHub App permission scopes; effective authority is their intersection with the installation grant." },
+        "max_credential_ttl_seconds": { "type": "integer", "maximum": 3600 }
+      }
+    },
+    "budgets": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["wall_time_seconds", "cost_usd"],
+      "properties": {
+        "wall_time_seconds": { "type": "integer", "minimum": 1 },
+        "cost_usd": { "type": "number", "minimum": 0, "description": "Total model + metered spend ceiling; gateway reserves a recovery fraction." },
+        "tokens": { "type": "integer", "minimum": 0 },
+        "tool_calls": { "type": "integer", "minimum": 0 },
+        "llm_calls": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "execution_profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["plane_requirements"],
+      "properties": {
+        "plane_requirements": {
+          "type": "array",
+          "items": { "type": "string", "enum": ["linux-container", "macos"] },
+          "minItems": 1,
+          "description": "Capabilities the execution plane must provide; no silent fallback across planes."
+        },
+        "image": { "type": "string", "description": "Pinned container image for linux-container stages." }
+      }
+    },
+    "evidence_profile": {
+      "type": "string",
+      "enum": ["standard", "security-extended"],
+      "default": "standard",
+      "description": "Evidence depth; T3 requests require security-extended."
+    },
+    "rollout_profile": {
+      "type": "string",
+      "enum": ["plan-only", "draft-pr", "auto-merge-eligible"],
+      "description": "Maximum mutation this request may reach; policy may restrict further, never expand."
+    },
+    "rollback_ref": { "type": "string", "description": "Tested revert procedure reference; required before any auto-merge-eligible request is accepted." },
+    "callback": { "type": "string", "format": "uri", "description": "Optional completion notification endpoint." }
+  }
+}
