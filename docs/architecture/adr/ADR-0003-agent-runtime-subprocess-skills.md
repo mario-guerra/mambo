@@ -43,6 +43,13 @@ conflating them is how retries become either useless or dangerous:
 | **Semantic** | Output parses but the verdict is HOLD/fail, or repairs are exhausted | Routed per the stage contract's `verdict_spec` (`route_on_hold`, bounded by `max_loops`), then to the exception queue. Never blind-retried — same inputs produce correlated failures. |
 | **Policy** | Budget exceeded, tool-allowlist violation, credential-scope denial | **Never retried.** Terminal for the attempt; surfaces as a policy decision in the envelope and, where applicable, the exception queue. Retrying a policy denial is an escalation-of-privilege attempt by loop. |
 
+A completion with `finish_reason: length` is **not** a format failure when the
+model gateway reduced `max_tokens` below the adapter's requested value to fit
+the remaining stage budget (ADR-0006). The gateway marks that condition as
+`budget_clamp_truncation`; the adapter routes it directly to checkpoint +
+escalate as a policy/budget event and never starts format repair. A repair
+against a smaller remainder is known-futile spend, not recovery.
+
 One explicit carve-out across all four classes: **security events are not
 failures.** A one-shot dispatch token rejected as already spent, or a worker
 submission failing with *token already used* (ADR-0005), is never classified

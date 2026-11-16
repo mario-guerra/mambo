@@ -38,8 +38,11 @@ practical necessity, not demo theater.
     artifacts, runs the inter-stage janitor. Its binary and config are
     owned by the operator and read-only to everything else.
   - `solo-worker` — the agent sandbox account: Xcode toolchain execution
-    only, with its own login Keychain (holding no factory secrets) and a
-    per-stage workspace.
+    only, with its own login Keychain (holding no standing factory secrets)
+    and a per-stage workspace. For probabilistic stages it receives only an
+    ephemeral model-gateway credential scoped to the current
+    `{request_id, stage_id, route, budget}` and expiry; it receives no
+    provider or dispatch credential.
     The operator's Keychain — GitHub App private key, provider keys,
     signing identities — is inaccessible from this context (ADR-0004).
   The worker spawns agents as `solo-worker` (and performs janitor actions)
@@ -51,17 +54,29 @@ practical necessity, not demo theater.
   outlive the stage. One-shot tokens alone don't give that: persistence in
   a writable user context is one line (`echo >> ~/.zshenv`, a
   `~/Library/LaunchAgents` plist), and a persistent same-UID process would
-  own every later stage's workspace and outputs. So, between every two
+  own every later stage's workspace and outputs. `solo-worker` has a low,
+  fixed `maxproc` limit so its process set is bounded. Between every two
   stages (and before the first), the worker, via the sudoers whitelist:
-  1. terminates every process owned by `solo-worker`;
+  1. repeatedly enumerates and sends `SIGSTOP` to every process owned by
+     `solo-worker` until a complete pass finds no process not already
+     stopped; only then sends `SIGKILL` to the stopped set. Stopped
+     processes cannot fork, so stop-before-kill closes the fork-loop race
+     that a plain PID kill sweep loses, and `maxproc` bounds the
+     enumeration the race is run against;
   2. `launchctl bootout user/<solo-worker uid>` — unloads the per-user
      launchd domain, killing planted LaunchAgents whether or not their
      plists still exist;
   3. clears `solo-worker`'s crontab;
-  4. recreates `solo-worker`'s home from an operator-owned, read-only
-     template — rc files, LaunchAgent plists, planted binaries, and
-     PATH-shadowing shims do not survive;
-  5. destroys and recreates the stage workspace.
+  4. recreates `solo-worker`'s home from an operator-owned, read-only,
+     content-hashed template — rc files, LaunchAgent plists, planted
+     binaries, and PATH-shadowing shims do not survive;
+  5. destroys and recreates the stage workspace;
+  6. **verifies the postcondition before dispatch:** zero processes owned by
+     `solo-worker`, no loaded user launchd domain, an empty crontab, a home
+     tree whose manifest and content hash exactly match the template, and a
+     fresh empty workspace. Any mismatch is a security event: hold the
+     request, pause the plane, and page the operator; warning-and-continue
+     is forbidden.
   Agents are spawned with `env -i` and an explicit `PATH` of
   operator-owned, read-only toolchain directories, by direct `exec` — no
   login shell, so dotfiles planted *mid-stage* never execute in any
@@ -78,25 +93,31 @@ practical necessity, not demo theater.
   **Known gap:** plane B has no general network egress enforcement in v1
   (macOS per-user egress filtering is a materially bigger build); recorded
   honestly in the gap ledger rather than papered over, and bounded by the
-  plane's allowlisted stage types and the controls above.
-- **Control-plane services are not reachable from plane B's agents.** The
-  control plane (Postgres, Restate, the forward proxy) shares the host with
-  plane B, so "no egress enforcement on plane B" must not mean "agents can
-  reach `localhost:5432`". The port matrix is the specification — every
-  service, its bind, and who may connect; a surface absent from this table
-  is a design change, not an oversight:
+  plane's allowlisted stage types and the controls above. Plane-B
+  probabilistic stages therefore run only adapters that support a base-URL
+  override and route through the factory model gateway. Subscription-auth
+  and other direct-provider CLI modes are forbidden on this plane: their
+  persistent OAuth state would either be erased by the janitor or become an
+  exfiltratable standing credential that bypasses gateway budgets.
+- **Only the model gateway is reachable from plane B's agents.** The control
+  plane (Postgres, Restate, the forward proxy) shares the host with plane B,
+  so "no egress enforcement on plane B" must not mean "agents can reach
+  `localhost:5432`". The port matrix is the specification — every service,
+  its bind, and who may connect; a surface absent from this table is a
+  design change, not an oversight:
 
   | Service | Binds to | Published to host? | May connect | Credential |
   |---|---|---|---|---|
   | Postgres (evidence/attribution) | compose-internal | **No** | control-plane services only | per-service role passwords (no `trust`, no peer auth) |
   | Restate (admin + internal ingress) | compose-internal | **No** | control-plane services; operator via `compose exec` | admin token |
   | Egress forward proxy (plane A) | plane-A internal network | **No** | plane-A stage containers | per-stage allowlist config |
-  | Intake API | loopback only | Yes (loopback) | operator CLI (operator user) | operator token |
-  | Worker API (dispatch + results) | loopback only | Yes (loopback) | plane-B worker (`solo-factory` user) | worker-identity credential (file owned `solo-factory`, mode 0600) + per-dispatch one-shot token |
+  | Model gateway | compose-internal + host loopback (TLS) | Yes (loopback) | plane-A stage containers **via the egress proxy** (its allowlist names the gateway); `solo-worker`, only for its active stage; control-plane services | per-stage model credential scoped to `{request_id, stage_id, route, budget, expiry}` |
+  | Intake API | loopback TLS only | Yes (loopback) | operator CLI (operator user) | operator token |
+  | Worker API (dispatch + results) | loopback TLS only | Yes (loopback) | plane-B worker (`solo-factory` user) | worker-identity credential (file owned `solo-factory`, mode 0600) + per-dispatch one-shot token |
 
   Mechanisms, by layer:
   1. **No unauthenticated surfaces.** Everything in the table authenticates
-     its callers; the two published endpoints are loopback-only.
+     its callers; the three published endpoints are loopback-only.
   2. **Credential placement.** Control-plane service credentials live in the
      operator user's context (mode 0600); neither `solo-factory` nor
      `solo-worker` can read them. The **evidence-writer role's credentials
@@ -104,33 +125,52 @@ practical necessity, not demo theater.
      plane, A or B, ever holds them, so a compromised agent cannot forge
      evidence rows with valid hash chains.
   3. **Per-user packet filter — made meaningful by the UID split.** A PF
-     anchor denies the `solo-worker` user outbound connections to the two
-     published loopback ports (PF matches on `user`). Under the earlier
+     anchor allows the `solo-worker` user to connect only to the published
+     model-gateway loopback port and denies that user connections to the
+     Intake and Worker API ports (PF matches on `user`). Under the earlier
      single-UID design this rule was vacuous: it would have either blocked
      the worker itself or blocked nothing, since every unpublished port is
      already unreachable and every published port was one the worker
      legitimately needed *as the same user*. With the agent on its own UID,
      the rule has a real subject: the worker (`solo-factory`) reaches the
-     Worker API; the agent (`solo-worker`) reaches no control-plane port at
-     all. This stays a bounded rule set for known local ports, not the
-     general plane-B egress build (gap ledger #17).
-  4. **Dispatch channel and one-shot tokens — the agent never holds a
-     token.** The worker **long-polls the Worker API over loopback TLS**,
-     authenticating with its worker-identity credential; a dispatch
-     response carries the stage contract plus a **single-use token** bound
-     to `{request_id, stage_id}`, authorizing exactly "upload
-     results/artifacts for this stage", invalidated on first successful
-     submission, and expiring at the stage's wall-time budget. The token
-     lives in worker memory and is never written to the workspace, passed
-     in the agent's environment, or readable from any `solo-worker`-owned
-     file — the worker itself uploads the artifacts after the agent exits.
+     Worker API; the agent (`solo-worker`) reaches only the model gateway.
+     This stays a bounded rule set for known local ports, not the general
+     plane-B egress build (gap ledger #17).
+  4. **Dispatch channel and independently scoped stage credentials.** The
+     worker **long-polls the Worker API over loopback TLS**, authenticating
+     with its worker-identity credential. A probabilistic-stage dispatch
+     carries two different capabilities. The **model credential** is passed
+     to the agent in its clean process environment with the gateway base
+     URL; it authorizes model calls only for the current
+     `{request_id, stage_id, route, budget}` and expires with the wall-time
+     budget. The **single-use submission token** authorizes exactly "upload
+     results/artifacts for this stage", is invalidated on first successful
+     submission, and never leaves worker memory: it is not written to the
+     workspace, passed in the agent's environment, or readable from any
+     `solo-worker`-owned file. The worker uploads after the agent is stopped.
      A per-worker standing token was considered and rejected: readable
      state that outlives a stage would let one compromise submit results
      for **every future stage dispatched to the worker — including
-     evaluator stages of other requests** — until rotation. One-shot
+     evaluator stages of other requests** — until rotation. Per-stage
      minting is cheap at v1 scale (the control plane already constructs
      each dispatch).
-  5. **Token reuse is a security event, not a transport error.** One-shot
+  5. **Artifact collection treats the workspace as hostile.** Collection
+     runs after the janitor's stop-and-kill sweep (steps 1–2 above) — so no
+     surviving `solo-worker` process can mutate files mid-collection — and
+     before the home/workspace reset destroys them. The worker accepts only
+     a bounded manifest of relative, traversal-free names. It opens the workspace root once and
+     each artifact beneath that descriptor with `openat` + `O_NOFOLLOW`,
+     then rejects anything whose canonical path escapes the root, whose
+     `fstat` is not a regular file owned by `solo-worker` with link count 1,
+     or whose per-file/aggregate size exceeds the stage contract's count
+     and byte caps. FIFOs, devices, sockets, symlinks, hardlinks, and sparse
+     files whose copied bytes exceed the cap are rejected. Accepted bytes
+     are copied through bounded reads into a new `solo-factory`-owned staging
+     file before upload; rendering uses an escaped generated label, never an
+     agent-controlled path as markup. Thus the privileged uploader never
+     follows an agent path to its own credential and never streams from a
+     file the agent can continue mutating.
+  6. **Token reuse is a security event, not a transport error.** One-shot
      semantics create a free compromise detector, and it is claimed
      explicitly: if the control plane sees a second submission on a spent
      token, or the worker's own submission fails with *token already
@@ -152,6 +192,29 @@ practical necessity, not demo theater.
   privilege-escalation vulnerability defeats all of them at once. The Tart
   VM path (gap ledger #4/#19) replaces this conditional isolation with a
   structural one.
+
+  **Plane-B enablement and recurring conformance gate:** the plane cannot
+  register until automated checks prove: (1) as `solo-worker`, the model
+  gateway port succeeds while Intake and Worker API ports fail; (2) the
+  `solo-factory` 0600 worker credential and operator credentials cannot be
+  read as `solo-worker`; (3) every attempted `sudo` command as
+  `solo-worker` fails and the worker's enumerated janitor commands alone
+  match sudoers; (4) a fork-loop fixture is stopped and killed and every
+  janitor postcondition above passes; and (5) symlink, FIFO, hardlink,
+  traversal, oversized, over-count, and concurrent-mutation artifact
+  fixtures are rejected without reading outside the workspace. Checks run
+  at worker startup, after host configuration deployment, and daily; any
+  failure pauses the plane and pages the operator.
+
+  The canonical janitor and sudoers sources are repository files at
+  `infra/plane-b/janitor` and
+  `infra/plane-b/sudoers.d/solo-factory`; both covering globs are normative
+  T3 entries in `.lockedfiles`. Deployment copies only from those reviewed
+  sources, records their hashes, and the worker startup/daily gate compares
+  host hashes and modes to the repository versions. Missing files or drift
+  fail closed, so host-only edits cannot silently evade review. These
+  files and their conformance harness are Phase 1 prerequisites: plane B
+  cannot be enabled until they exist and pass.
 - **Plane selection** is deterministic and, in v1, *simple*: a static mapping
   from the request envelope's `execution_profile` to one of two planes — an
   `if` statement, not a scheduler. There is no silent fallback across planes
@@ -173,9 +236,10 @@ practical necessity, not demo theater.
   "no silent fallback" are real, demonstrable behaviors from Phase 2 on —
   presented as exactly that, not as a scheduler.
 - Negative: two worker implementations to maintain, plus the plane-B janitor
-  and sudoers whitelist as security-critical configuration (T3 paths); macOS
-  plane isolation is honest-but-weaker (two-UID user-space separation with
-  inter-stage resets, no general egress enforcement, no hypervisor boundary)
-  and must be stated plainly in collateral.
+  and sudoers whitelist as security-critical host configuration whose
+  repository-canonical sources are T3 paths and whose deployed copies require
+  drift checks; macOS plane isolation is honest-but-weaker (two-UID user-space
+  separation with inter-stage resets, no general egress enforcement, no
+  hypervisor boundary) and must be stated plainly in collateral.
 - The gap ledger maps plane B → enterprise equivalents (dedicated macOS build
   fleet / MDM-managed runners) and plane A → Kubernetes/landing-zone workers.

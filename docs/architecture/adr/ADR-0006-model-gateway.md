@@ -93,7 +93,11 @@ service, not a proxy product:
      both refusals happen **before any spend on that call**. Enforcement
      is therefore exact on input (known), capped on output (clamped), and
      strands nothing: the only budget a stage cannot use is the tail
-     below one minimally useful completion.
+     below one minimally useful completion. If that reduced clamp causes
+     `finish_reason: length`, the gateway emits
+     `budget_clamp_truncation`; the adapter treats it as a budget event and
+     routes to checkpoint + escalate, never ADR-0003's paid format-repair
+     loop.
   2b. **Coherence of 1 and 2:** because admission requires
      `cost_usd ≥ expected_case_usd` and the per-call check reserves only
      actual input + one minimally useful output, an admitted stage can be
@@ -114,7 +118,14 @@ service, not a proxy product:
      expected-case admission + turn/wall caps + reconciliation, any
      overshoot (`budget_utilization > 1.0`) requires a recorded
      `budget-overshoot` policy exception in evidence, and that weaker
-     grade is stated, not hidden (gap ledger #7).
+     grade is stated, not hidden (gap ledger #7). Plane B admits only the
+     first class: its agents use the loopback-TLS gateway endpoint and an
+     ephemeral stage credential supplied by the worker (ADR-0005).
+     Subscription-auth and other non-proxy adapters are unsupported on that
+     plane: their OAuth state cannot survive the inter-stage janitor without
+     being baked into the home template — which would plant a standing,
+     gateway-bypassing credential in the agent sandbox (ADR-0005 forbids
+     exactly that).
 - **Cost honesty labels:** every recorded invocation carries an `accounting`
   class — `gateway-metered` (exact, preventive), `agent-reconciled` (exact,
   post-hoc), or `subscription-imputed` (flat-rate tooling such as a Copilot

@@ -46,6 +46,8 @@ docs/architecture/adr/*
 docs/architecture/reference-architecture.md
 .agent/workflows/*
 .github/workflows/*
+infra/plane-b/*
+infra/plane-b/sudoers.d/*
 .lockedfiles
 .gitignore
 ```
