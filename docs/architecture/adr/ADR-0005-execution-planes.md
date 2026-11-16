@@ -54,8 +54,11 @@ practical necessity, not demo theater.
   outlive the stage. One-shot tokens alone don't give that: persistence in
   a writable user context is one line (`echo >> ~/.zshenv`, a
   `~/Library/LaunchAgents` plist), and a persistent same-UID process would
-  own every later stage's workspace and outputs. `solo-worker` has a low,
-  fixed `maxproc` limit so its process set is bounded. Between every two
+  own every later stage's workspace and outputs. `solo-worker` has a fixed
+  `maxproc` limit — sized for Xcode's legitimate fan-out (hundreds of
+  concurrent compiler and simulator processes), not artificially low; the
+  sweep's convergence rests on stop-before-kill, which terminates for any
+  finite bound. Between every two
   stages (and before the first), the worker, via the sudoers whitelist:
   1. repeatedly enumerates and sends `SIGSTOP` to every process owned by
      `solo-worker` until a complete pass finds no process not already
@@ -66,7 +69,10 @@ practical necessity, not demo theater.
   2. `launchctl bootout user/<solo-worker uid>` — unloads the per-user
      launchd domain, killing planted LaunchAgents whether or not their
      plists still exist;
-  3. clears `solo-worker`'s crontab;
+  3. clears `solo-worker`'s crontab and `at` queue. A non-empty crontab or
+     `at` queue is itself recorded as a security event before clearing — no
+     factory workload writes one, so finding an entry means a persistence
+     attempt that would otherwise be silently destroyed by its own cleanup;
   4. recreates `solo-worker`'s home from an operator-owned, read-only,
      content-hashed template — rc files, LaunchAgent plists, planted
      binaries, and PATH-shadowing shims do not survive;
@@ -111,7 +117,7 @@ practical necessity, not demo theater.
   | Postgres (evidence/attribution) | compose-internal | **No** | control-plane services only | per-service role passwords (no `trust`, no peer auth) |
   | Restate (admin + internal ingress) | compose-internal | **No** | control-plane services; operator via `compose exec` | admin token |
   | Egress forward proxy (plane A) | plane-A internal network | **No** | plane-A stage containers | per-stage allowlist config |
-  | Model gateway | compose-internal + host loopback (TLS) | Yes (loopback) | plane-A stage containers **via the egress proxy** (its allowlist names the gateway); `solo-worker`, only for its active stage; control-plane services | per-stage model credential scoped to `{request_id, stage_id, route, budget, expiry}` |
+  | Model gateway | compose-internal + host loopback (TLS) | Yes (loopback) | plane-A stage containers **via the egress proxy** (network layer: proxy allowlist); `solo-worker` (network layer: the single PF allow — **stage scoping is enforced by the credential, not the network**: between stages the port stays reachable by the UID with nothing valid to present); control-plane services (compose network) | agents: per-stage model credential scoped to `{request_id, stage_id, route, budget, expiry}`; control-plane callers (orchestrator routing/eval calls): gateway service credential, held in the operator/compose context like other service credentials |
   | Intake API | loopback TLS only | Yes (loopback) | operator CLI (operator user) | operator token |
   | Worker API (dispatch + results) | loopback TLS only | Yes (loopback) | plane-B worker (`solo-factory` user) | worker-identity credential (file owned `solo-factory`, mode 0600) + per-dispatch one-shot token |
 
@@ -125,16 +131,24 @@ practical necessity, not demo theater.
      plane, A or B, ever holds them, so a compromised agent cannot forge
      evidence rows with valid hash chains.
   3. **Per-user packet filter — made meaningful by the UID split.** A PF
-     anchor allows the `solo-worker` user to connect only to the published
-     model-gateway loopback port and denies that user connections to the
-     Intake and Worker API ports (PF matches on `user`). Under the earlier
+     anchor **default-denies** the `solo-worker` user's connections to
+     loopback and to the host's own interface addresses, with exactly one
+     allow: the published model-gateway port (PF matches on `user`). This
+     is deliberately not a deny-list of factory ports: the host also runs
+     the operator's other development life — dev databases, admin
+     dashboards, Docker-published ports of unrelated projects — services
+     that are unauthenticated precisely because "it's only loopback", and a
+     richer target for a compromised agent than the internet. The rule
+     protects the host from the agent, not just the factory. Internet
+     egress for `solo-worker` stays open in v1 (Xcode stages legitimately
+     fetch packages — SPM, CocoaPods); that remains gap #17. Under the earlier
      single-UID design this rule was vacuous: it would have either blocked
      the worker itself or blocked nothing, since every unpublished port is
      already unreachable and every published port was one the worker
      legitimately needed *as the same user*. With the agent on its own UID,
      the rule has a real subject: the worker (`solo-factory`) reaches the
      Worker API; the agent (`solo-worker`) reaches only the model gateway.
-     This stays a bounded rule set for known local ports, not the general
+     This stays one anchor with a single allow — still not the general
      plane-B egress build (gap ledger #17).
   4. **Dispatch channel and independently scoped stage credentials.** The
      worker **long-polls the Worker API over loopback TLS**, authenticating
@@ -155,9 +169,13 @@ practical necessity, not demo theater.
      minting is cheap at v1 scale (the control plane already constructs
      each dispatch).
   5. **Artifact collection treats the workspace as hostile.** Collection
-     runs after the janitor's stop-and-kill sweep (steps 1–2 above) — so no
-     surviving `solo-worker` process can mutate files mid-collection — and
-     before the home/workspace reset destroys them. The worker accepts only
+     runs after janitor steps 1–3 — kill sweep, launchd bootout, *and*
+     cron/`at` clearing. The third is load-bearing: cron jobs are spawned by
+     the **system** cron daemon as `solo-worker` regardless of the user
+     launchd domain's state, so killing surviving processes without clearing
+     the crontab would leave a window where a planted entry fires a fresh
+     process mid-collection. Collection completes before the home/workspace
+     reset destroys the artifacts. The worker accepts only
      a bounded manifest of relative, traversal-free names. It opens the workspace root once and
      each artifact beneath that descriptor with `openat` + `O_NOFOLLOW`,
      then rejects anything whose canonical path escapes the root, whose
@@ -191,20 +209,31 @@ practical necessity, not demo theater.
   controls on a shared host, not a hypervisor boundary, and a local
   privilege-escalation vulnerability defeats all of them at once. The Tart
   VM path (gap ledger #4/#19) replaces this conditional isolation with a
-  structural one.
+  structural one; it is a scheduled replacement with explicit adoption
+  triggers (Alternatives, below).
 
   **Plane-B enablement and recurring conformance gate:** the plane cannot
   register until automated checks prove: (1) as `solo-worker`, the model
-  gateway port succeeds while Intake and Worker API ports fail; (2) the
-  `solo-factory` 0600 worker credential and operator credentials cannot be
-  read as `solo-worker`; (3) every attempted `sudo` command as
-  `solo-worker` fails and the worker's enumerated janitor commands alone
-  match sudoers; (4) a fork-loop fixture is stopped and killed and every
-  janitor postcondition above passes; and (5) symlink, FIFO, hardlink,
-  traversal, oversized, over-count, and concurrent-mutation artifact
-  fixtures are rejected without reading outside the workspace. Checks run
-  at worker startup, after host configuration deployment, and daily; any
-  failure pauses the plane and pages the operator.
+  gateway port succeeds while the Intake and Worker API ports **and a
+  representative non-factory loopback port** fail — proving deny-by-default,
+  not deny-by-list; (2) the `solo-factory` 0600 worker credential and
+  operator credentials cannot be read as `solo-worker`; (3) every attempted
+  `sudo` command as `solo-worker` fails and the whitelist's enumerated
+  commands — agent spawn, the janitor actions, and the conformance probe —
+  alone match sudoers; (4) a fork-loop fixture is stopped and killed, a
+  planted crontab fixture is detected as a security event before clearing,
+  and every janitor postcondition above passes; and (5) symlink, FIFO,
+  hardlink, traversal, oversized, over-count, and concurrent-mutation
+  artifact fixtures are rejected without reading outside the workspace.
+  Checks run at worker startup, after host configuration deployment, and
+  daily; any failure pauses the plane and pages the operator.
+
+  The harness itself runs as `solo-factory` and launches its as-`solo-worker`
+  probes through one dedicated, enumerated sudoers entry — an operator-owned,
+  read-only probe binary executed as `solo-worker`. That entry is part of
+  the whitelist check (3) asserts, not an exception to it, and the harness
+  and probe sources live in the same T3-locked `infra/plane-b/` tree as the
+  janitor and sudoers files below.
 
   The canonical janitor and sudoers sources are repository files at
   `infra/plane-b/janitor` and
@@ -227,8 +256,35 @@ practical necessity, not demo theater.
 | Option | Verdict | Reason |
 |---|---|---|
 | Single cloud plane (e.g., Fly.io / AWS) | Rejected | Cannot build iOS targets; adds cost and latency for a daily-dogfooding tool whose operator owns capable hardware. |
-| macOS VMs (Tart/UTM) for plane B isolation | Deferred | Better isolation (and an egress-control point) for Xcode stages; disproportionate setup cost for v1. Gap-ledger item with a concrete upgrade path. |
+| macOS VMs (Tart/UTM) for plane B isolation | Scheduled replacement (re-examined after critique round 6; triggers below) | See re-examination below — the original "disproportionate setup cost" verdict did not survive the mitigation stack built to avoid it. |
 | Everything local, no containers | Rejected | Loses workspace isolation and reproducibility (pinned images) that the evidence envelope depends on. |
+
+**Re-examination of the VM option (round 6).** The original verdict was
+written before this ADR accumulated its current plane-B stack: a two-UID
+model, sudoers whitelist, six-step verified janitor, PF anchor, hashed home
+template, two-capability dispatch, hostile-collection discipline, a recurring
+conformance gate, and repo-to-host drift detection — all explicitly
+conditional (defeated at once by any local privilege escalation). Re-run
+honestly: a per-stage `tart clone` **eliminates** the UID split, sudoers,
+janitor, PF anchor, template, fork-loop fixture, and drift detection, and
+supplies the egress-control point (gap #17) that the user-space stack never
+provides; prebuilt Xcode guest images exist publicly (Cirrus Labs maintains
+them for Tart), weakening the image-pipeline cost argument. What a VM does
+**not** remove: the worker daemon, the two-capability dispatch protocol,
+hostile artifact collection (a guest is still untrusted), and a reduced
+conformance gate. The one load-bearing reason the user-space design keeps v1
+is the **resource budget of the single shared host**: plane B runs on the
+operator's daily-driver Mac beside the Docker control plane, and a macOS
+guest with Xcode occupies tens of gigabytes of disk plus a reserved
+multi-gigabyte RAM slice and adds virtualization overhead to builds, where
+the user-space stack holds no comparable standing reservation. That advantage is real but
+circumstantial — it holds for exactly one host profile — so the verdict is
+no longer an open-ended deferral. **Adoption triggers**, first to occur: (a)
+a dedicated or second macOS host becomes available; (b) any plane-B
+conformance-gate failure in operation (evidence the user-space configuration
+is too fragile to carry the boundary); (c) plane B graduating beyond
+single-operator dogfooding — before any use where another party's requests or
+code run through it. Recorded in gap ledger #4/#19.
 
 ## Consequences
 

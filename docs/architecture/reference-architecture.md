@@ -135,8 +135,9 @@ movement — Postgres, Restate admin, proxy admin on the shared host**
 (mitigation: authenticated services only, admin surfaces unpublished on the
 compose-internal network, evidence-writer credentials never on execution
 planes, worker/agent UID split with verified inter-stage janitor resets,
-per-user PF allowing the agent user only to the scoped model-gateway port and
-denying the Intake/Worker API ports, plus recurring host-config conformance
+per-user PF default-denying the agent user every loopback and host-local
+destination except the scoped model-gateway port — protecting the operator's
+non-factory local services too — plus recurring host-config conformance
 checks; ADR-0005); agent escaping task scope (mitigation: tier raise on out-of-scope
 paths, branch protection, no self-approval); poisoned skill files (mitigation:
 skills are T3-gated, content-hashed in evidence); evidence forgery/deletion
