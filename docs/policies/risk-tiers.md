@@ -11,10 +11,17 @@ track record**, re-evaluated as evidence accumulates. Two gates exist, and they
 are different things:
 
 1. **Happy gate (machine):** a pre-flight confidence audit executed by a model
-   **independent of the planner** (different model or zero-shared-context
-   principal — the generator never grades itself as the only evaluator).
-   Verdict `GO | HOLD {named defects}`; `HOLD` routes back to critique/revise
-   automatically. Its verdict is **evidence**, not authority.
+   **independent of the planner** — the generator never grades itself as the
+   only evaluator. In v1 independence means the machine-checkable form:
+   **the `happy-gate` stage's model set is disjoint from the model sets of
+   the stages that authored the plan it grades (`architect`, `revise`)**
+   for the same request, as recorded in the evidence
+   envelope's per-stage `model_invocations`. ("Same model, zero-shared-context
+   principal" is a conceivable alternative but the envelope does not record
+   per-invocation principals, so it is not claimable in v1 — unverifiable
+   independence is not independence.) Verdict `GO | HOLD {named defects}`;
+   `HOLD` routes back to critique/revise automatically. Its verdict is
+   **evidence**, not authority.
 2. **Approval (policy):** the policy engine consumes the evidence envelope and
    decides: auto-proceed, sampled review, or required human approval.
 
@@ -67,6 +74,16 @@ Autonomy loosens only on measured evidence, per (workflow type × tier):
   head. Autonomy never loosens on evidence whose integrity has not been
   verified since the last promotion; a failed verification freezes the
   ratchet at its current tier until resolved.
+- **Independence precondition:** a ratchet evaluation runs only after the
+  **evaluator-independence check** (named in ADR-0007's verification-tooling
+  list) passes over every outcome in the trailing window: per request, the
+  `happy-gate` stage's `model_invocations` model set is disjoint from the
+  `architect` and `revise` stages'. The entire ratchet rests on the evaluator signal
+  being independent, and one routing-table edit could silently converge
+  evaluator and generator — so, exactly like chain verification, autonomy
+  never loosens on outcomes whose independence is asserted rather than
+  checked. A failing check freezes the ratchet and excludes the affected
+  outcomes from every future window.
 - **Promotion rule (v0):** over the trailing **30 outcomes** for the (workflow
   type × tier): acceptance rate **≥ 95%** AND **zero policy violations** AND
   **zero reverts** → mandatory review downgrades to sampled review (T1), or

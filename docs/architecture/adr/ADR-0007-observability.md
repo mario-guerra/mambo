@@ -98,9 +98,38 @@ Three deliberately separated data products sharing one correlation key
   `verdict_kind` match the contract (JSON Schema cannot check cross-document
   consistency — this named test is the enforcement, not the honor system);
   and the evidence↔span↔attribution-row consistency test named under
-  Consequences. The schema invariant suite (`contracts/tests/`) exists today
+  Consequences. Three more, added after critique round 7: an
+  **evaluator-independence test** that, for each request, asserts the
+  `happy-gate` stage's `model_invocations` model set is disjoint from the
+  plan-authoring `architect` and `revise` stages' — the independence ratchet precondition in
+  `docs/policies/risk-tiers.md` consumes this check; a
+  **credential-revocation check** that mints a GitHub installation token,
+  revokes it, asserts the platform rejects it afterward, and (stage-runner
+  side) asserts every mutating stage has a matching revocation audit row or a
+  recorded policy exception (ADR-0004); and **renderer hostile-string
+  fixtures** — forged check-passed blocks, `@`-mentions, HTML comments,
+  oversized envelopes — asserting the rendering discipline below. The schema
+  invariant suite (`contracts/tests/`) exists today
   and is run locally on every contracts change (CI wiring exists and
   activates when the repo gains a remote).
+
+  **Rendering discipline — the PR-comment surface.** The envelope renders
+  into a PR comment for implement requests, and that comment is where the
+  human makes T2/T3 approval decisions — while the envelope is full of
+  agent-influenced free text (failure summaries, `acceptance_basis`,
+  exception `detail`, verdict defects). The renderer therefore treats every
+  envelope string as hostile, the same stance artifact collection takes in
+  ADR-0005: strings render as escaped literals or code spans, never as raw
+  markdown; `@` is neutralized so agent text cannot mention arbitrary users;
+  no HTML passes through (hidden-comment smuggling); URLs render as plain
+  text, not links. Structure — headings, tables, status marks — comes only
+  from the renderer's own template, so agent text cannot forge a
+  `security-review: passed` block. GitHub caps comments at 65,536
+  characters: truncation is deterministic and lowest-priority-first —
+  per-stage detail drops before stage summaries, which drop before policy,
+  approvals, and outcome, which never drop — and every comment ends with a
+  link to the full stored envelope, so what falls off the comment is detail,
+  never the verdict.
 - Audit queries never depend on logs or traces. Acceptance test: any PR → full
   evidence envelope in one query (reference architecture N5).
 - Prompt/output payloads are stored as content-addressed artifacts with an

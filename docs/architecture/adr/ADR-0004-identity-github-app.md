@@ -21,9 +21,23 @@ The factory authenticates to GitHub as a **GitHub App** ("SOLO Factory"):
   changes are unambiguously attributable in the audit trail.
 - **Scoped authority:** the App is installed per repository with the minimum
   permission set (contents: RW, pull requests: RW, checks: RW, metadata: R).
-  Stage adapters request **installation access tokens** (≤1 h TTL) scoped to the
+  Stage adapters request **installation access tokens** scoped to the
   single target repository named in the request envelope, minted per stage, never
   persisted to disk inside agent workspaces beyond process environment lifetime.
+  **Platform fact, stated plainly: GitHub mints installation tokens with a
+  fixed ~1-hour TTL and accepts no shorter-TTL parameter.** The request
+  envelope's `max_credential_ttl_seconds` is therefore a *factory-enforced
+  authority bound*, not a mint parameter: the credential service **actively
+  revokes** the token (`DELETE /installation/token`) at stage completion or at
+  the bound's expiry, whichever comes first. Worst-case exposure on enforcement
+  failure is the platform's fixed TTL — and that failure is never silent: a
+  failed revocation call is a security event (page the operator) and a typed
+  policy exception in the request's evidence envelope, so the evidence cannot
+  claim a bound that was not enforced. Mint and revocation actuals are recorded
+  as audit rows in the attribution store (ADR-0007). Two Phase-1 conformance
+  checks make this real (named in ADR-0007's verification-tooling list): mint a
+  token, revoke it, assert the platform rejects it afterward; and assert every
+  mutating stage has a matching revocation row or a recorded exception.
 - **Separation of duties, enforced by GitHub:** the App cannot approve its own
   PRs; human approval (per risk-tier policy) happens with Mario's user identity
   through normal GitHub review. Branch protection on target repos requires
@@ -48,7 +62,7 @@ The factory authenticates to GitHub as a **GitHub App** ("SOLO Factory"):
 | Option | Verdict | Reason |
 |---|---|---|
 | Personal access token | Rejected | Inherits user-level authority — the exact anti-pattern the corpus names; no per-repo scoping; poor attribution. |
-| Full token-broker service (intersection engine) | Deferred | Correct enterprise design; disproportionate at n=1. The GitHub App *is* a degenerate broker (scoped, short-TTL minting). Documented in the gap ledger with the scaling path. |
+| Full token-broker service (intersection engine) | Deferred | Correct enterprise design; disproportionate at n=1. The GitHub App *is* a degenerate broker (scoped minting with revocation-enforced authority bounds — the platform's fixed ~1 h TTL cannot be shortened at mint). Documented in the gap ledger with the scaling path. |
 | Vault/secrets manager | Deferred | Keychain + env suffices for one operator; gap ledger notes the substitution. |
 
 ## Consequences
@@ -59,4 +73,6 @@ The factory authenticates to GitHub as a **GitHub App** ("SOLO Factory"):
   installation repo ∩ branch protection) rather than an explicit policy engine
   evaluation; acceptable for v1, noted in the gap ledger.
 - The request envelope's `authority` block records installation id, scopes, and
-  TTL so evidence shows exactly what authority each run held.
+  the revocation-enforced authority bound; what each run *actually* held is
+  shown by the mint/revocation audit rows plus any recorded
+  revocation-failure exception — never by the declared bound alone.

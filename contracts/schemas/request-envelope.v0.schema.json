@@ -90,7 +90,7 @@
       "additionalProperties": false,
       "required": ["max_credential_ttl_seconds"],
       "properties": {
-        "max_credential_ttl_seconds": { "type": "integer", "minimum": 60, "maximum": 3600 },
+        "max_credential_ttl_seconds": { "type": "integer", "minimum": 60, "maximum": 3600, "description": "Factory-enforced authority bound, NOT a platform mint parameter: GitHub installation tokens have a fixed ~1h platform TTL with no shorter-mint API. The credential service enforces this bound by actively revoking the token (DELETE /installation/token) at stage completion or bound expiry, whichever is first; mint/revocation actuals are recorded as audit rows and a failed revocation is a security event plus a typed policy exception in the evidence envelope (ADR-0004)." },
         "github": {
           "type": "object",
           "additionalProperties": false,

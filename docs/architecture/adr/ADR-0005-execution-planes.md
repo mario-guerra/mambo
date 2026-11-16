@@ -132,14 +132,24 @@ practical necessity, not demo theater.
      evidence rows with valid hash chains.
   3. **Per-user packet filter — made meaningful by the UID split.** A PF
      anchor **default-denies** the `solo-worker` user's connections to
-     loopback and to the host's own interface addresses, with exactly one
-     allow: the published model-gateway port (PF matches on `user`). This
+     loopback and to the host's own interface addresses, with exactly two
+     allows, each argued below: the published model-gateway port and a named
+     local-fixture port range (PF matches on `user`). This
      is deliberately not a deny-list of factory ports: the host also runs
      the operator's other development life — dev databases, admin
      dashboards, Docker-published ports of unrelated projects — services
      that are unauthenticated precisely because "it's only loopback", and a
      richer target for a compromised agent than the internet. The rule
-     protects the host from the agent, not just the factory. Internet
+     protects the host from the agent, not just the factory. The second
+     allow is priced deliberately: Xcode test suites routinely bind a local
+     mock server and connect to it (HTTP stubs, local WebSocket fixtures),
+     default-deny would fail those suites with a timeout that looks nothing
+     like a policy decision, and PF cannot express "allow if the listener is
+     owned by the same user". So the anchor also allows `solo-worker` →
+     `127.0.0.1` within a named **fixture port range** (v1: 30000–31999);
+     stage contracts document that local test fixtures must bind inside it,
+     factory service ports are assigned outside it, and the conformance gate
+     asserts that disjointness. Internet
      egress for `solo-worker` stays open in v1 (Xcode stages legitimately
      fetch packages — SPM, CocoaPods); that remains gap #17. Under the earlier
      single-UID design this rule was vacuous: it would have either blocked
@@ -147,9 +157,9 @@ practical necessity, not demo theater.
      already unreachable and every published port was one the worker
      legitimately needed *as the same user*. With the agent on its own UID,
      the rule has a real subject: the worker (`solo-factory`) reaches the
-     Worker API; the agent (`solo-worker`) reaches only the model gateway.
-     This stays one anchor with a single allow — still not the general
-     plane-B egress build (gap ledger #17).
+     Worker API; the agent (`solo-worker`) reaches only the model gateway
+     and its own test fixtures. This stays one anchor with two enumerated
+     allows — still not the general plane-B egress build (gap ledger #17).
   4. **Dispatch channel and independently scoped stage credentials.** The
      worker **long-polls the Worker API over loopback TLS**, authenticating
      with its worker-identity credential. A probabilistic-stage dispatch
@@ -214,9 +224,13 @@ practical necessity, not demo theater.
 
   **Plane-B enablement and recurring conformance gate:** the plane cannot
   register until automated checks prove: (1) as `solo-worker`, the model
-  gateway port succeeds while the Intake and Worker API ports **and a
-  representative non-factory loopback port** fail — proving deny-by-default,
-  not deny-by-list; (2) the `solo-factory` 0600 worker credential and
+  gateway port succeeds; connects to the live Intake and Worker API ports
+  fail; a connect to a representative non-factory loopback port **on which
+  the harness has first bound a `solo-factory` listener** fails as a filter
+  drop — the listener is load-bearing, because a vacant port's
+  connection-refused would pass the probe with PF entirely unloaded; a
+  bind-and-connect inside the fixture port range succeeds; and no factory
+  service port falls inside that range; (2) the `solo-factory` 0600 worker credential and
   operator credentials cannot be read as `solo-worker`; (3) every attempted
   `sudo` command as `solo-worker` fails and the whitelist's enumerated
   commands — agent spawn, the janitor actions, and the conformance probe —
