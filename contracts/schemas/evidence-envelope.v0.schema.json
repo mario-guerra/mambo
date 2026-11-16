@@ -46,10 +46,15 @@
   "properties": {
     "schema_version": { "const": "evidence-envelope.v0" },
     "request_id": { "$ref": "#/$defs/uuidv7" },
+    "seq": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Global, strictly monotonic sequence number assigned by the evidence store at insert (Postgres sequence). Present in every stored record; absent only in pre-insert renderings (e.g., PR comment preview). A gap in seq is cryptographically visible evidence of deletion (ADR-0007)."
+    },
     "prev_record_hash": {
       "type": "string",
       "pattern": "^sha256:[0-9a-f]{64}$",
-      "description": "Hash of the previous evidence record in this request's chain; tamper-evidence mechanism per ADR-0007. Absent only on the first record of a request."
+      "description": "Hash of the immediately preceding evidence record in the single factory-wide chain (ordered by seq), not a per-request chain — so deleting an entire request breaks the chain just as visibly as mutating one record (ADR-0007). Absent only on the first record ever written."
     },
     "provenance": {
       "type": "object",
@@ -79,11 +84,12 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["stage_id", "name", "kind", "verdict", "started_at", "ended_at", "attempts"],
+        "required": ["stage_id", "name", "kind", "verdict_kind", "verdict", "started_at", "ended_at", "attempts"],
         "properties": {
           "stage_id": { "$ref": "#/$defs/uuidv7" },
           "name": { "$ref": "#/$defs/stageName" },
           "kind": { "type": "string", "enum": ["deterministic", "probabilistic"] },
+          "verdict_kind": { "type": "string", "enum": ["pass-fail", "go-hold", "report-only"], "description": "Copied from the stage contract's verdict_spec.kind; constrains which verdict values are legal (conditionals below)." },
           "verdict": { "type": "string", "enum": ["pass", "fail", "go", "hold", "report"] },
           "defects": { "type": "array", "items": { "type": "string" } },
           "started_at": { "type": "string", "format": "date-time" },
@@ -117,6 +123,48 @@
               "else": { "required": ["provider", "model", "input_tokens", "output_tokens", "accounting", "cost_usd"] }
             }
           }
+        },
+        "allOf": [
+          {
+            "description": "Deterministic stages invoke no models and never consume format repairs — the evidence record is held to the same constraints as the contract.",
+            "if": { "properties": { "kind": { "const": "deterministic" } } },
+            "then": {
+              "properties": {
+                "model_invocations": false,
+                "format_repairs": { "const": 0 }
+              }
+            }
+          },
+          {
+            "description": "Verdict values must match the stage's verdict kind.",
+            "if": { "properties": { "verdict_kind": { "const": "pass-fail" } } },
+            "then": { "properties": { "verdict": { "enum": ["pass", "fail"] } } }
+          },
+          {
+            "if": { "properties": { "verdict_kind": { "const": "go-hold" } } },
+            "then": { "properties": { "verdict": { "enum": ["go", "hold"] } } }
+          },
+          {
+            "if": { "properties": { "verdict_kind": { "const": "report-only" } } },
+            "then": { "properties": { "verdict": { "const": "report" } } }
+          }
+        ]
+      }
+    },
+    "compensations": {
+      "type": "array",
+      "description": "Compensation records for mutations that could not be completed or had to be undone (ref-arch F7): what was half-applied, what compensating action ran, and its result. The schema home for the artifact F7 mandates.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["stage_id", "mutation_ref", "action", "result", "at"],
+        "properties": {
+          "stage_id": { "$ref": "#/$defs/uuidv7" },
+          "mutation_ref": { "type": "string", "description": "What was mutated: branch/PR/comment URL or marker (ADR-0001)." },
+          "action": { "type": "string", "description": "Compensating action taken (e.g., delete-branch, close-pr, revert-commit)." },
+          "result": { "type": "string", "enum": ["compensated", "failed", "manual-intervention-required"] },
+          "detail": { "type": "string" },
+          "at": { "type": "string", "format": "date-time" }
         }
       }
     },
@@ -161,7 +209,7 @@
         "imputed_cost_usd": { "type": "number", "minimum": 0 },
         "execution_seconds": { "type": "integer", "minimum": 0 },
         "human_review_seconds": { "type": "integer", "minimum": 0 },
-        "budget_utilization": { "type": "number", "minimum": 0 }
+        "budget_utilization": { "type": "number", "minimum": 0, "maximum": 2, "description": "Spend ÷ budget ceiling. ≤1.0 by construction under preventive enforcement; values >1.0 can arise only from post-hoc reconciliation overshoot, require a recorded policy exception (conditional below), and are an enforcement defect to investigate. Hard bound 2.0: anything beyond that is a broken meter, not a measurement." }
       }
     },
     "decisions": {
@@ -209,11 +257,38 @@
         "status": { "type": "string", "enum": ["pending", "accepted", "rejected", "abandoned"] },
         "acceptance_basis": {
           "type": "array",
+          "minItems": 1,
           "items": { "type": "string", "enum": ["human-verdict", "merged-unmodified", "no-revert-window", "ci-green", "acceptance-tests"] },
-          "description": "Objective components backing an accepted status; required for ratchet accounting at n=1 (risk-tiers policy)."
+          "description": "Components backing an accepted status; schema-required (non-empty) whenever status=accepted. Ratchet accounting additionally requires the objective trio (merged-unmodified, ci-green, no-revert-window) for implement requests — enforced by the ratchet calculator, since plan-only requests have no merge to be objective about (risk-tiers policy)."
         },
         "measures": { "type": "array", "items": { "type": "string" } }
+      },
+      "if": { "properties": { "status": { "const": "accepted" } } },
+      "then": { "required": ["status", "acceptance_basis"] }
+    }
+  },
+  "allOf": [
+    {
+      "description": "Budget overshoot (utilization > 1.0) is only representable alongside a recorded policy exception.",
+      "if": {
+        "properties": {
+          "economics": {
+            "type": "object",
+            "properties": { "budget_utilization": { "type": "number", "exclusiveMinimum": 1 } },
+            "required": ["budget_utilization"]
+          }
+        },
+        "required": ["economics"]
+      },
+      "then": {
+        "properties": {
+          "policy": {
+            "type": "object",
+            "properties": { "exceptions": { "type": "array", "minItems": 1 } },
+            "required": ["exceptions"]
+          }
+        }
       }
     }
-  }
+  ]
 }

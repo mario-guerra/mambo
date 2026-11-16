@@ -1,6 +1,6 @@
 # ADR-0008: Token efficiency — minimum viable context as a built-in discipline
 
-**Status:** Accepted · **Date:** 2026-11-15 · **Owner:** Mario Guerra
+**Status:** Accepted · **Date:** 2026-11-16 (Phase 0 freeze; drafted 2026-11-15, revised through two independent critique rounds — see [README.md](README.md)) · **Owner:** Mario Guerra
 **Corpus traceability:** §3.6 input-token optimization evidence ("optimize selection, not blind truncation"; "filter tools per workflow/step"; "staged retrieval"; "measure input tokens by stage and source"), §3.12 economics; anti-pattern "dumping all tools and all context into every prompt".
 **Source:** techniques validated with runnable benchmarks in the operator's *Minimum Viable Context* repository (prefix caching, reranking, local compression, distillation, AST repo maps, tool-schema routing), adopted selectively below. **All percentage figures in this ADR are measurements from that repo's reproducible benchmark scripts on its sample workloads — they are adopted as directional expectations, not guarantees, and will be re-measured on factory workloads with the per-stage token metrics this ADR mandates.**
 

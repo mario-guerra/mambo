@@ -1,6 +1,6 @@
 # ADR-0001: Durable orchestration via Restate
 
-**Status:** Accepted · **Date:** 2026-11-15 · **Owner:** Mario Guerra
+**Status:** Accepted · **Date:** 2026-11-16 (Phase 0 freeze; drafted 2026-11-15, revised through two independent critique rounds — see [README.md](README.md)) · **Owner:** Mario Guerra
 **Corpus traceability:** SF-DEC-003 (durable orchestration over chat context), SF-ORCH-001..006, §3.5 durability requirements, anti-pattern "keeping workflow state only in chat/model context".
 
 ## Context
@@ -71,7 +71,12 @@ Exactly-once side effects against GitHub are achieved with two mechanisms:
    (`<!-- solo-factory:<idempotency_key> -->`). On retry/replay, the activity
    first queries for the marker (does the branch exist? does a PR/comment with
    this anchor exist?) and creates only if absent — converging to the desired
-   state rather than blindly re-issuing creates.
+   state rather than blindly re-issuing creates. **Read-path rule:** marker
+   queries use only direct GET/list REST endpoints (get a branch ref, list PRs
+   by head ref, list comments on an issue), which are read-after-write
+   consistent for these resources — **never the Search API**, which GitHub
+   documents as eventually consistent and which would make the reconciliation
+   check (and the fault-injection test) pass only on Tuesdays.
 2. **Single-writer serialization.** All GitHub mutations for one request are
    routed through one Restate virtual object keyed by `request_id`, so
    check-then-act races cannot occur between concurrent attempts of the same

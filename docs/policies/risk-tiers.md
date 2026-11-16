@@ -25,7 +25,10 @@ are different things:
 | **T0** | Docs, comments, formatting, non-executed config | Reversible | Auto | Auto-merge eligible once tripwires + revert automation exist; human until then |
 | **T1** | Tests, dev tooling, CI config (non-secret), dependency patch bumps | Reversible | Auto | Green checks + human approval; ratchets to sampled review |
 | **T2** | Production source code | Reversible via revert | Auto | Human approval required |
-| **T3** | Auth/identity, secrets handling, release/infra config, workflow definitions, `.agent/` skills, `contracts/` schemas, this policy | Compensatable or irreversible | **Human approval of the plan** | Human approval + security-review stage evidence |
+| **T3** | Auth/identity, secrets handling, release/infra config, workflow definitions, `.agent/` skills, `contracts/` schemas + their invariant tests, ADRs and the reference architecture, CI workflow definitions, this policy | Compensatable or irreversible | **Human approval of the plan** | Human approval + security-review stage evidence |
+
+The machine-readable T3 path list is `.lockedfiles` (repo root); it and this
+table must agree — a divergence is itself a T3 defect.
 
 Tier is proposed at intake (deterministic classifier over changed paths +
 request type) and recorded in the request envelope; any stage may **raise** a

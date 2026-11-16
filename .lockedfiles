@@ -3,7 +3,11 @@
 # docs/policies/risk-tiers.md. One glob per line; # starts a comment.
 
 contracts/schemas/*
+contracts/tests/*
 docs/policies/*
+docs/architecture/adr/*
+docs/architecture/reference-architecture.md
 .agent/workflows/*
+.github/workflows/*
 .lockedfiles
 .gitignore

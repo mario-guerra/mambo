@@ -1,6 +1,6 @@
 # ADR-0007: Observability — evidence for audit, OpenTelemetry for diagnostics, attribution for economics
 
-**Status:** Accepted · **Date:** 2026-11-15 · **Owner:** Mario Guerra
+**Status:** Accepted · **Date:** 2026-11-16 (Phase 0 freeze; drafted 2026-11-15, revised through two independent critique rounds — see [README.md](README.md)) · **Owner:** Mario Guerra
 **Corpus traceability:** §3.11 observability, §3.12 economics, SF-Q-016/017/018, SF-DEC-008 (evidence travels with the change); anti-patterns "traces retaining secrets or sensitive context indefinitely" and "measuring tokens as value".
 
 ## Context
@@ -25,15 +25,28 @@ Three deliberately separated data products sharing one correlation key
 - **Tamper-evident, not "immutable"** — and by named mechanisms, not adjectives:
   1. The writer role's Postgres grants are `INSERT` and `SELECT` only — no
      `UPDATE`, no `DELETE`, no DDL. Only a separate migration role (never used
-     by the running system) can alter the schema. A conformance test asserts
-     the running service cannot update or delete an evidence row.
-  2. Each evidence record carries `prev_record_hash` — a SHA-256 hash chain
-     per request — so any after-the-fact modification breaks the chain
-     verifiably. A `verify-chain` command recomputes chains on demand.
+     by the running system) can alter the schema. The writer role's
+     credentials **exist only inside the control-plane compose network** —
+     never on an execution plane — so a compromised agent cannot acquire them
+     and forge records with valid chains (ADR-0005 lateral-movement controls).
+  2. Each evidence record carries a store-assigned, strictly monotonic global
+     `seq` (Postgres sequence) and `prev_record_hash` — a **single
+     factory-wide SHA-256 hash chain ordered by `seq`**, not a per-request
+     chain. Mutating any record breaks the chain; **deleting a record or an
+     entire request leaves a `seq` gap and a broken link** — whole-request
+     deletion (the acceptance-rate laundering primitive) is as visible as
+     single-row tampering.
   3. Optional external anchoring (periodic chain-head hash committed to a git
      ref or posted to an external timestamping service) is the documented
      upgrade path for adversarial settings; at n=1 the threat model is
      accidental mutation and honest-mistake coverup, which 1+2 defeat.
+
+  **Verification tooling (Phase 1 deliverables, tracked in the ref-arch
+  milestones, not yet built):** a `verify-chain` command that recomputes the
+  global chain and reports gaps/breaks; a conformance test asserting the
+  running service cannot `UPDATE`/`DELETE` an evidence row; and the
+  evidence↔span↔attribution-row consistency test named under Consequences.
+  The schema invariant suite (`contracts/tests/`) exists today and runs in CI.
 - Audit queries never depend on logs or traces. Acceptance test: any PR → full
   evidence envelope in one query (reference architecture N5).
 - Prompt/output payloads are stored as content-addressed artifacts with an
@@ -86,6 +99,6 @@ evidence + traces cover the audit and diagnostic needs).
   collateral; one correlation key spans all three products.
 - Negative: three sinks to keep consistent — mitigated by emitting evidence,
   span, and attribution row from the same code path in the stage runner;
-  a conformance test asserts every evidence stage record has a matching span id
+  a conformance test (Phase 1, with the stage runner) asserting every evidence stage record has a matching span id
   and attribution rows.
 - Compose stack grows by two containers (Tempo, Prometheus) + Grafana.

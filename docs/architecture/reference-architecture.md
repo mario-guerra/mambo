@@ -12,9 +12,9 @@
   graph/context fabric, multi-user identity, dashboard (Phase 3), deployment
   orchestration beyond PR creation.
 - **Ownership:** Mario Guerra (operator, approver, product owner).
-- **Status:** Draft v0.2 — Phase 0, revised after independent critique.
-  Decided: ADR-0001..0008. Open: dashboard surface, second-repo selection,
-  eval-dataset format.
+- **Status:** Draft v0.3 — Phase 0 freeze, revised through two independent
+  critique rounds. Decided: ADR-0001..0008. Open: dashboard surface,
+  second-repo selection, eval-dataset format.
 
 ## 2. Requirements
 
@@ -42,7 +42,9 @@ Functional (F) and non-functional (N), all testable:
    and its journal checkpoint recovers with exactly one marked
    branch/PR/comment (ADR-0001).
 7. **F7:** Budget exhaustion checkpoints and escalates; it never abandons a
-   mutation half-applied without a compensation record.
+   mutation half-applied without a compensation record (schema home:
+   `evidence-envelope.v0` `compensations[]` — stage, mutation ref, action,
+   result, timestamp).
 8. **N1 (durability):** Control-plane restart loses no accepted request;
    recovery resumes from the last checkpoint. Target: < 60 s for journals
    within the configured retention bound (journal growth is bounded by
@@ -116,7 +118,7 @@ Phase 1; versioning tracks the envelope schema versions.
 Entities: Request 1→N Stage 1→N ModelInvocation; Request 1→1 EvidenceEnvelope;
 WorkflowType×Tier 1→1 TrackRecord (ratchet state). Artifacts are
 content-addressed files referenced by id from evidence. Lifecycle: requests and
-evidence are insert-only (enforced by role grants + per-request hash chain,
+evidence are insert-only (enforced by role grants + global seq/hash chain,
 ADR-0007); artifacts garbage-collected only for `abandoned` requests after
 90 days.
 
@@ -124,10 +126,17 @@ ADR-0007); artifacts garbage-collected only for `abandoned` requests after
 
 Threat model summary (expanded in Phase 1): prompt-injected agent exfiltrating
 secrets (mitigation: no secrets in workspaces, egress allowlist, scoped
-tokens); agent escaping task scope (mitigation: tier raise on out-of-scope
+tokens); **agent reaching control-plane services via localhost lateral
+movement — Postgres, Restate admin, proxy admin on the shared host**
+(mitigation: authenticated services only, admin surfaces unpublished on the
+compose-internal network, evidence-writer credentials never on execution
+planes, per-user PF deny rules for `solo-worker` → control-plane ports;
+ADR-0005); agent escaping task scope (mitigation: tier raise on out-of-scope
 paths, branch protection, no self-approval); poisoned skill files (mitigation:
-skills are T3-gated, content-hashed in evidence); runaway spend (mitigation:
-gateway ceilings, kill switches). AuthN/AuthZ per ADR-0004.
+skills are T3-gated, content-hashed in evidence); evidence forgery/deletion
+(mitigation: insert-only grants, global seq + hash chain; ADR-0007); runaway
+spend (mitigation: pre-flight admission check, gateway ceilings, kill
+switches). AuthN/AuthZ per ADR-0004.
 
 ## 8. Resilience
 

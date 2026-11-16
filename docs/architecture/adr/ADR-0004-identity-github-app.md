@@ -1,6 +1,6 @@
 # ADR-0004: Factory identity — GitHub App with per-repo installation tokens
 
-**Status:** Accepted · **Date:** 2026-11-15 · **Owner:** Mario Guerra
+**Status:** Accepted · **Date:** 2026-11-16 (Phase 0 freeze; drafted 2026-11-15, revised through two independent critique rounds — see [README.md](README.md)) · **Owner:** Mario Guerra
 **Corpus traceability:** SF-DEC-005 (permission intersection + short-lived brokerage), SF-LIFE-007, §3.8 identity requirements, anti-pattern "copying user permissions into workloads".
 
 ## Context

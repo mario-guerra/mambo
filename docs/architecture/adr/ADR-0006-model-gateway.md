@@ -1,6 +1,6 @@
 # ADR-0006: Thin in-process model gateway (routing, budgets, attribution)
 
-**Status:** Accepted · **Date:** 2026-11-15 · **Owner:** Mario Guerra
+**Status:** Accepted · **Date:** 2026-11-16 (Phase 0 freeze; drafted 2026-11-15, revised through two independent critique rounds — see [README.md](README.md)) · **Owner:** Mario Guerra
 **Corpus traceability:** §3.6 (gateway/routing/cost controls), §3.12 economics, SF-Q-018 budgets, job-description evidence for model access management; anti-pattern "measuring tokens as value".
 
 ## Context
@@ -19,7 +19,11 @@ service, not a proxy product:
 
 - **Routing policy as data:** a versioned routing table maps stage class →
   model tier (e.g., critique triage → cheap tier; architect/review → strong
-  tier; codegen → Luna/Terra). Policy version is recorded in evidence.
+  tier; codegen → Luna/Terra). Each routing-table entry carries the model
+  properties the budget math needs: `context_window_tokens`,
+  `max_output_tokens`, `input_usd_per_mtok`, `cached_input_usd_per_mtok`, and
+  `output_usd_per_mtok`. The table is the single source for these numbers;
+  policy version is recorded in evidence.
 - **Budget enforcement:** per-request and per-stage ceilings (USD, tokens,
   calls) from the request envelope; the gateway refuses calls that would exceed
   ceilings and signals the orchestrator to checkpoint + escalate rather than
@@ -32,10 +36,19 @@ service, not a proxy product:
   budget system preventively controls only the cheap calls. Three mechanisms
   apply, in order of strength:
   1. **Pre-flight worst-case admission check:** before launching an agent, the
-     adapter computes the stage's worst case —
-     `max_agent_turns × max_context_tokens × provider rate` — and refuses to
-     launch unless it fits the request's remaining budget. Overdraft is bounded
-     *before* the first token is spent.
+     adapter computes the stage's worst case from fields that exist in the
+     contracts and the routing table —
+
+     `worst_case_usd = budgets.max_agent_turns × (context_window_tokens × input_usd_per_mtok + max_output_tokens × output_usd_per_mtok) ÷ 1e6`
+
+     where `max_agent_turns` comes from the stage contract and the per-model
+     properties from the routing-table entry the route resolves to. Output
+     tokens are priced, not ignored — at codegen ratios they are not a
+     rounding error. The stage launches only if `worst_case_usd` fits the
+     request's remaining budget (and the stage's `budgets.tokens` ceiling —
+     total input+output across the stage's invocations — is consistent with
+     it). Overdraft is bounded *before* the first token is spent. The bound is
+     deliberately pessimistic: a full context window on every turn.
   2. **In-flight supervision caps:** `max_agent_turns` and
      `budgets.wall_time_seconds` are enforced by the supervisor (turn counting
      + timeout/kill), bounding runaway loops regardless of billing visibility.

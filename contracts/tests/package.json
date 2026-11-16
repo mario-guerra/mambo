@@ -1,0 +1,13 @@
+{
+  "name": "solo-factory-contract-tests",
+  "private": true,
+  "type": "module",
+  "description": "Schema invariant suite: proves the contract schemas enforce the governance invariants with positive/negative instances. Run by CI (.github/workflows/contracts.yml) and locally via `npm test`.",
+  "scripts": {
+    "test": "node schema-invariants.test.mjs"
+  },
+  "devDependencies": {
+    "ajv": "^8.17.1",
+    "ajv-formats": "^3.0.1"
+  }
+}

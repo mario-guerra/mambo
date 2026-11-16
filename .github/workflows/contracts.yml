@@ -1,0 +1,30 @@
+name: contracts
+
+on:
+  push:
+    paths:
+      - "contracts/**"
+      - ".github/workflows/contracts.yml"
+  pull_request:
+    paths:
+      - "contracts/**"
+      - ".github/workflows/contracts.yml"
+
+jobs:
+  schema-invariants:
+    name: Schema invariant suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install test dependencies
+        working-directory: contracts/tests
+        run: npm install
+      - name: Run invariant suite (positive/negative instances + cross-schema enum sync)
+        working-directory: contracts/tests
+        run: npm test
+  # The schemars-generated-schema conformance check (Rust types vs published
+  # files, contracts/README.md rule 1) lands with crates/contracts in Phase 1
+  # and will be added as a second job here.

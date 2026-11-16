@@ -103,7 +103,7 @@
           "enum": ["pass-fail", "go-hold", "report-only"],
           "description": "go-hold verdicts carry named defects on HOLD. A verdict that fails to parse after bounded format repair is a semantic failure, never coerced."
         },
-        "route_on_hold": { "type": "string", "description": "Stage name to route to on HOLD/fail (e.g., happy-gate HOLD → critique)." },
+        "route_on_hold": { "$ref": "#/$defs/stageName", "description": "Stage to route to on HOLD/fail (e.g., happy-gate HOLD → critique); must be a member of the stage vocabulary." },
         "max_loops": { "type": "integer", "minimum": 1, "maximum": 10, "description": "Bound on remediation loops through route_on_hold before escalation to exception queue." }
       },
       "if": { "properties": { "kind": { "const": "go-hold" } } },
@@ -116,7 +116,7 @@
       "properties": {
         "wall_time_seconds": { "type": "integer", "minimum": 1 },
         "cost_usd": { "type": "number", "exclusiveMinimum": 0 },
-        "tokens": { "type": "integer", "minimum": 1 },
+        "tokens": { "type": "integer", "minimum": 1, "description": "Ceiling on total tokens (input + output, summed across all model invocations of this stage). Not a per-call context limit — per-call worst case comes from the routing table's model properties (ADR-0006)." },
         "max_agent_turns": { "type": "integer", "minimum": 1 }
       }
     },
@@ -171,11 +171,12 @@
       }
     },
     {
-      "description": "Evaluator stages never run with independence 'none' — the generator never grades itself as the only evaluator.",
+      "description": "Evaluator stages are probabilistic by definition (an evaluation is a model judgment) and never run with independence 'none' — the generator never grades itself as the only evaluator. The kind constraint is stated explicitly so the invariant is visible, not an emergent interaction of the other conditionals.",
       "if": { "properties": { "name": { "enum": ["happy-gate", "review", "security-review"] } } },
       "then": {
         "required": ["model_route"],
         "properties": {
+          "kind": { "const": "probabilistic" },
           "model_route": {
             "type": "object",
             "required": ["tier", "independence"],

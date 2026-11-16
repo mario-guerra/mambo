@@ -1,6 +1,6 @@
 # ADR-0003: Agent runtime — supervised headless CLI agents with versioned skills
 
-**Status:** Accepted · **Date:** 2026-11-15 · **Owner:** Mario Guerra
+**Status:** Accepted · **Date:** 2026-11-16 (Phase 0 freeze; drafted 2026-11-15, revised through two independent critique rounds — see [README.md](README.md)) · **Owner:** Mario Guerra
 **Corpus traceability:** §3.4 ("skill: versioned instructions/evaluation bundle"; agent delegation contract), §3.5 budget/loop caps, SF-LIFE-008 isolated execution, anti-patterns "one giant autonomous agent with broad credentials" and "dumping all tools and all context into every prompt".
 
 ## Context
@@ -39,7 +39,7 @@ conflating them is how retries become either useless or dangerous:
 | Class | Example | Response |
 |---|---|---|
 | **Transport** | Provider 5xx/timeout, agent process killed by OOM | Orchestrator re-executes the stage with backoff + jitter, up to `retry.max_attempts`. Safe because stage adapters are reconciling (ADR-0001). |
-| **Format** | Agent did the work but its output fails verdict parsing (malformed verdict block, missing required section) | **Bounded format-repair loop**: the adapter re-prompts the *same* agent session with the exact parse error, up to `retry.max_format_repairs` (default 2). Each repair is counted in the evidence envelope. This is the most common failure mode for CLI agents and must be the cheapest to recover. |
+| **Format** | Agent did the work but its output fails verdict parsing (malformed verdict block, missing required section) | **Bounded format-repair loop**, up to `retry.max_format_repairs` (default 2), each repair counted in the evidence envelope. The contract is defined by *inputs*, not session mechanics: the repair invocation receives the agent's prior output plus the exact parse error and the required format. Where a vendor offers reliable session continuation it may be used as an optimization; the baseline every adapter must support is a **fresh invocation carrying the prior output + parse error**, because headless CLI agents are processes that exit and resumption flags are vendor-specific and not uniformly trustworthy. This is the most common failure mode for CLI agents and must be the cheapest to recover. |
 | **Semantic** | Output parses but the verdict is HOLD/fail, or repairs are exhausted | Routed per the stage contract's `verdict_spec` (`route_on_hold`, bounded by `max_loops`), then to the exception queue. Never blind-retried — same inputs produce correlated failures. |
 | **Policy** | Budget exceeded, tool-allowlist violation, credential-scope denial | **Never retried.** Terminal for the attempt; surfaces as a policy decision in the envelope and, where applicable, the exception queue. Retrying a policy denial is an escalation-of-privilege attempt by loop. |
 
