@@ -12,9 +12,11 @@
   graph/context fabric, multi-user identity, dashboard (Phase 3), deployment
   orchestration beyond PR creation.
 - **Ownership:** Mario Guerra (operator, approver, product owner).
-- **Status:** Draft v0.3 — Phase 0 freeze, revised through two independent
-  critique rounds. Decided: ADR-0001..0008. Open: dashboard surface,
-  second-repo selection, eval-dataset format.
+- **Status:** Draft v0.4 — Phase 0, revised through three independent
+  critique rounds; freeze pending a zero-material-findings round (the
+  2026-11-16 freeze was rescinded as premature — see
+  `adr/README.md`). Decided: ADR-0001..0008 (Draft). Open: dashboard
+  surface, second-repo selection, eval-dataset format.
 
 ## 2. Requirements
 
@@ -118,8 +120,10 @@ Phase 1; versioning tracks the envelope schema versions.
 Entities: Request 1→N Stage 1→N ModelInvocation; Request 1→1 EvidenceEnvelope;
 WorkflowType×Tier 1→1 TrackRecord (ratchet state). Artifacts are
 content-addressed files referenced by id from evidence. Lifecycle: requests and
-evidence are insert-only (enforced by role grants + global seq/hash chain,
-ADR-0007); artifacts garbage-collected only for `abandoned` requests after
+evidence are insert-only (enforced by role grants + a factory-wide hash chain
+over a gapless serialized counter — chain metadata are store columns, not
+envelope fields; ADR-0007); artifacts garbage-collected only for `abandoned`
+requests after
 90 days.
 
 ## 7. Security
@@ -134,9 +138,10 @@ planes, per-user PF deny rules for `solo-worker` → control-plane ports;
 ADR-0005); agent escaping task scope (mitigation: tier raise on out-of-scope
 paths, branch protection, no self-approval); poisoned skill files (mitigation:
 skills are T3-gated, content-hashed in evidence); evidence forgery/deletion
-(mitigation: insert-only grants, global seq + hash chain; ADR-0007); runaway
-spend (mitigation: pre-flight admission check, gateway ceilings, kill
-switches). AuthN/AuthZ per ADR-0004.
+(mitigation: insert-only grants, factory-wide hash chain over a gapless
+serialized counter; ADR-0007); runaway spend (mitigation: expected-case
+admission, per-turn gateway budget cutoff, turn/wall caps, kill switches;
+ADR-0006). AuthN/AuthZ per ADR-0004.
 
 ## 8. Resilience
 

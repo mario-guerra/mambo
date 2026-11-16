@@ -1,6 +1,6 @@
 # ADR-0005: One control plane, two execution planes (Linux containers + local macOS)
 
-**Status:** Accepted · **Date:** 2026-11-16 (Phase 0 freeze; drafted 2026-11-15, revised through two independent critique rounds — see [README.md](README.md)) · **Owner:** Mario Guerra
+**Status:** Draft · **Date:** 2026-11-17 (drafted 2026-11-15; the 2026-11-16 freeze was rescinded as premature — acceptance awaits a zero-material-findings critique round, see [README.md](README.md)) · **Owner:** Mario Guerra
 **Corpus traceability:** SF-DEC-001 (one logical control plane, multiple execution planes), SF-LIFE-008, §3.14 execution architecture, SF-Q-013 (first execution plane).
 
 ## Context
@@ -60,14 +60,28 @@ practical necessity, not demo theater.
      local ports, not the general plane-B egress build (which remains gap
      ledger #17).
 
-  **Residual risk, stated:** the agent subprocess and the worker process share
-  the `solo-worker` UID, so the one credential the worker itself holds — a
-  worker-API token authorizing only "fetch assigned stage, upload stage
-  results/artifacts" — is readable by the agent. Its blast radius is bounded
-  to submitting results for the agent's *own* assigned stage, which is already
-  the trust model (agent output is untrusted input, parsed and validated by
-  the control plane). Recorded in the gap ledger; the Tart VM path closes it
-  properly.
+  4. **Per-stage one-shot tokens.** The worker holds **no long-lived API
+     credential.** Each dispatch from the control plane carries a
+     single-use token minted for that dispatch, bound to
+     `{request_id, stage_id}`, authorizing exactly "upload results/artifacts
+     for this stage", invalidated on first successful result submission,
+     and expiring at the stage's wall-time budget. A per-worker standing
+     token was considered and rejected: because the agent subprocess and
+     the worker share the `solo-worker` UID, a standing token readable by
+     one compromised agent would authorize submitting results for **every
+     future stage dispatched to that worker — including evaluator stages
+     of other requests — until rotation**, i.e., plane-wide verdict
+     forgery. One-shot minting is cheap at v1 scale (the control plane
+     already constructs each dispatch) and shrinks that blast radius to
+     the only thing the trust model already concedes:
+
+  **Residual risk, stated:** a compromised agent can forge the result of
+  *its own in-flight stage* — the one whose token it was handed. That is
+  already the trust model (agent output is untrusted input, parsed and
+  validated by the control plane; evaluator verdicts about that output come
+  from *independent* stages whose tokens this agent never sees). Same-UID
+  process separation remains imperfect until the Tart VM path (gap ledger
+  #19) closes it properly.
 - **Plane selection** is deterministic and, in v1, *simple*: a static mapping
   from the request envelope's `execution_profile` to one of two planes — an
   `if` statement, not a scheduler. There is no silent fallback across planes

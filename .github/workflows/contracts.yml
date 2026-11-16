@@ -19,9 +19,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Install test dependencies
+      - name: Install pinned test dependencies (lockfile is committed; a silent
+          ajv upgrade must never change what the T3-locked contracts mean)
         working-directory: contracts/tests
-        run: npm install
+        run: npm ci
       - name: Run invariant suite (positive/negative instances + cross-schema enum sync)
         working-directory: contracts/tests
         run: npm test

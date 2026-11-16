@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://solofactory.dev/schemas/evidence-envelope.v0.schema.json",
   "title": "EvidenceEnvelope",
-  "description": "What actually happened for one request: provenance, stage records, checks, policy decisions, economics, approvals, and outcome. Rendered as a PR comment for implement requests; stored tamper-evidently for all requests (ADR-0007).",
+  "description": "What actually happened for one request: provenance, stage records, checks, policy decisions, economics, approvals, and outcome. Rendered as a PR comment for implement requests; stored tamper-evidently for all requests. This document is the hashed payload of the evidence store's chain; chain metadata (seq, prev_record_hash, record_hash) are store columns with NOT NULL/UNIQUE constraints, deliberately NOT fields of this schema — the payload cannot be optional about the integrity data that authenticates it (ADR-0007).",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version", "request_id", "provenance", "stages", "policy", "economics", "outcome"],
@@ -46,16 +46,6 @@
   "properties": {
     "schema_version": { "const": "evidence-envelope.v0" },
     "request_id": { "$ref": "#/$defs/uuidv7" },
-    "seq": {
-      "type": "integer",
-      "minimum": 1,
-      "description": "Global, strictly monotonic sequence number assigned by the evidence store at insert (Postgres sequence). Present in every stored record; absent only in pre-insert renderings (e.g., PR comment preview). A gap in seq is cryptographically visible evidence of deletion (ADR-0007)."
-    },
-    "prev_record_hash": {
-      "type": "string",
-      "pattern": "^sha256:[0-9a-f]{64}$",
-      "description": "Hash of the immediately preceding evidence record in the single factory-wide chain (ordered by seq), not a per-request chain — so deleting an entire request breaks the chain just as visibly as mutating one record (ADR-0007). Absent only on the first record ever written."
-    },
     "provenance": {
       "type": "object",
       "additionalProperties": false,
@@ -89,7 +79,7 @@
           "stage_id": { "$ref": "#/$defs/uuidv7" },
           "name": { "$ref": "#/$defs/stageName" },
           "kind": { "type": "string", "enum": ["deterministic", "probabilistic"] },
-          "verdict_kind": { "type": "string", "enum": ["pass-fail", "go-hold", "report-only"], "description": "Copied from the stage contract's verdict_spec.kind; constrains which verdict values are legal (conditionals below)." },
+          "verdict_kind": { "type": "string", "enum": ["pass-fail", "go-hold", "report-only"], "description": "Copied from the stage contract's verdict_spec.kind; constrains which verdict values are legal (conditionals below). Cross-document consistency with the originating stage contract is NOT checkable by this schema — it is enforced by the stage-runner conformance test (Phase 1, named in ADR-0007's verification-tooling list) that joins on stage_id and asserts kind/verdict_kind match the contract." },
           "verdict": { "type": "string", "enum": ["pass", "fail", "go", "hold", "report"] },
           "defects": { "type": "array", "items": { "type": "string" } },
           "started_at": { "type": "string", "format": "date-time" },
@@ -197,19 +187,31 @@
             }
           }
         },
-        "exceptions": { "type": "array", "items": { "type": "string" } }
+        "exceptions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "detail", "at"],
+            "properties": {
+              "kind": { "type": "string", "enum": ["budget-overshoot", "policy-waiver", "manual-override", "tooling-defect", "other"], "description": "Typed so conditionals can bind consequences to the right exception class — a lint waiver cannot license a budget overshoot." },
+              "detail": { "type": "string", "minLength": 1 },
+              "at": { "type": "string", "format": "date-time" }
+            }
+          }
+        }
       }
     },
     "economics": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["model_cost_usd"],
+      "required": ["model_cost_usd", "budget_utilization"],
       "properties": {
         "model_cost_usd": { "type": "number", "minimum": 0, "description": "Sum of metered + reconciled costs; imputed costs are reported separately and never blended in." },
         "imputed_cost_usd": { "type": "number", "minimum": 0 },
         "execution_seconds": { "type": "integer", "minimum": 0 },
         "human_review_seconds": { "type": "integer", "minimum": 0 },
-        "budget_utilization": { "type": "number", "minimum": 0, "maximum": 2, "description": "Spend ÷ budget ceiling. ≤1.0 by construction under preventive enforcement; values >1.0 can arise only from post-hoc reconciliation overshoot, require a recorded policy exception (conditional below), and are an enforcement defect to investigate. Hard bound 2.0: anything beyond that is a broken meter, not a measurement." }
+        "budget_utilization": { "type": "number", "minimum": 0, "maximum": 2, "description": "Spend ÷ budget ceiling. Required — omitting it must not be a way to dodge the overshoot conditional. ≤1.0 by construction under preventive enforcement; values >1.0 can arise only from post-hoc reconciliation overshoot, require a recorded budget-overshoot exception (conditional below), and are an enforcement defect to investigate. Hard bound 2.0: anything beyond that is a broken meter, not a measurement." }
       }
     },
     "decisions": {
@@ -284,7 +286,17 @@
         "properties": {
           "policy": {
             "type": "object",
-            "properties": { "exceptions": { "type": "array", "minItems": 1 } },
+            "properties": {
+              "exceptions": {
+                "type": "array",
+                "minItems": 1,
+                "contains": {
+                  "type": "object",
+                  "properties": { "kind": { "const": "budget-overshoot" } },
+                  "required": ["kind"]
+                }
+              }
+            },
             "required": ["exceptions"]
           }
         }

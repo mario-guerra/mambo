@@ -110,9 +110,9 @@
       "properties": {
         "wall_time_seconds": { "type": "integer", "minimum": 1 },
         "cost_usd": { "type": "number", "exclusiveMinimum": 0, "description": "Total model + metered spend ceiling; gateway reserves a recovery fraction. Strictly positive — a $0 request would be admitted only to fail every stage's admission check." },
-        "tokens": { "type": "integer", "minimum": 0 },
-        "tool_calls": { "type": "integer", "minimum": 0 },
-        "llm_calls": { "type": "integer", "minimum": 0 }
+        "tokens": { "type": "integer", "minimum": 1, "description": "Optional secondary ceiling. Absent means no explicit token ceiling — cost_usd and wall_time_seconds remain the always-required ceilings. When present, strictly positive: 0 is the same admit-to-fail defect as a $0 cost_usd, not a way to express 'unlimited'." },
+        "tool_calls": { "type": "integer", "minimum": 1, "description": "Optional secondary ceiling; absent = no explicit ceiling. Strictly positive when present (0 would be admit-to-fail)." },
+        "llm_calls": { "type": "integer", "minimum": 1, "description": "Optional secondary ceiling; absent = no explicit ceiling. Strictly positive when present (0 would be admit-to-fail)." }
       }
     },
     "execution_profile": {

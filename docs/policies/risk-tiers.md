@@ -28,7 +28,25 @@ are different things:
 | **T3** | Auth/identity, secrets handling, release/infra config, workflow definitions, `.agent/` skills, `contracts/` schemas + their invariant tests, ADRs and the reference architecture, CI workflow definitions, this policy | Compensatable or irreversible | **Human approval of the plan** | Human approval + security-review stage evidence |
 
 The machine-readable T3 path list is `.lockedfiles` (repo root); it and this
-table must agree — a divergence is itself a T3 defect.
+policy must agree. The glob list below mirrors `.lockedfiles` verbatim, and
+**the agreement is machine-checked, not declared**: the committed test suite
+(`contracts/tests/policy-consistency.test.mjs`, run by `npm test` alongside
+the schema invariants) fails if this block and `.lockedfiles` diverge in
+either direction.
+
+<!-- lockedfiles-mirror:begin — keep in exact sync with .lockedfiles; the test suite enforces this -->
+```text
+contracts/schemas/*
+contracts/tests/*
+docs/policies/*
+docs/architecture/adr/*
+docs/architecture/reference-architecture.md
+.agent/workflows/*
+.github/workflows/*
+.lockedfiles
+.gitignore
+```
+<!-- lockedfiles-mirror:end -->
 
 Tier is proposed at intake (deterministic classifier over changed paths +
 request type) and recorded in the request envelope; any stage may **raise** a

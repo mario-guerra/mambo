@@ -75,6 +75,15 @@ expect("req R8: zero-dollar budget is INVALID (admitted-only-to-fail request)", 
   { ...baseReq, budgets: { wall_time_seconds: 600, cost_usd: 0 } }, false);
 expect("req R9: malformed repo string is INVALID", req,
   { ...baseReq, targets: [{ repo: "not a repo at all", ref: "main" }] }, false);
+expect("req R10: zero token ceiling is INVALID (same admit-only-to-fail defect as \$0 — absent means no explicit ceiling)", req,
+  { ...baseReq, budgets: { wall_time_seconds: 600, cost_usd: 2, tokens: 0 } }, false);
+expect("req R10b: absent token ceiling is valid (cost_usd + wall_time are the required ceilings)", req, baseReq, true);
+expect("req R10c: zero tool_calls ceiling is INVALID", req,
+  { ...baseReq, budgets: { wall_time_seconds: 600, cost_usd: 2, tool_calls: 0 } }, false);
+expect("req R10d: zero llm_calls ceiling is INVALID", req,
+  { ...baseReq, budgets: { wall_time_seconds: 600, cost_usd: 2, llm_calls: 0 } }, false);
+expect("req R10e: positive token ceiling is valid", req,
+  { ...baseReq, budgets: { wall_time_seconds: 600, cost_usd: 2, tokens: 200000 } }, true);
 
 // ---- Stage contract ---------------------------------------------------------
 const baseStage = {
@@ -130,7 +139,6 @@ const baseEvStage = {
 };
 const baseEv = {
   schema_version: "evidence-envelope.v0", request_id: uuid7,
-  seq: 17, prev_record_hash: "sha256:" + "b".repeat(64),
   provenance: { workflow_version: "plan.v0", policy_version: "risk-tiers.v0" },
   stages: [baseEvStage],
   policy: { risk_tier: "T1", decisions: [{ decision: "auto-proceed", rule: "rt.v0#t1-plan", at: "2026-11-15T20:00:00Z" }] },
@@ -141,7 +149,9 @@ const evWith = (over) => ({ ...baseEv, ...over });
 const stageWith = (over) => evWith({ stages: [{ ...baseEvStage, ...over }] });
 const invocWith = (inv) => stageWith({ model_invocations: [inv] });
 
-expect("evidence E1: valid envelope (with seq + prev_record_hash)", ev, baseEv, true);
+expect("evidence E1: valid envelope", ev, baseEv, true);
+expect("evidence E1b: chain metadata inside the payload is INVALID (seq/prev_record_hash are NOT NULL store columns per ADR-0007 — a payload field would be optional and hashable-before-assigned)", ev,
+  evWith({ seq: 17, prev_record_hash: "sha256:" + "b".repeat(64) }), false);
 expect("evidence E2: metered invocation without cost_usd is INVALID", ev,
   invocWith({ provider: "openai", model: "m", input_tokens: 1, output_tokens: 1, accounting: "gateway-metered" }), false);
 expect("evidence E3: subscription-imputed without imputation_method is INVALID", ev,
@@ -169,16 +179,29 @@ expect("evidence E10b: go-hold verdict_kind with verdict 'report' is INVALID", e
   stageWith({ verdict_kind: "go-hold", verdict: "report" }), false);
 expect("evidence E11: budget_utilization > 1.0 without a policy exception is INVALID", ev,
   evWith({ economics: { model_cost_usd: 5, budget_utilization: 1.2 } }), false);
-expect("evidence E11b: budget_utilization > 1.0 with a recorded exception is valid", ev,
+const overshootException = { kind: "budget-overshoot", detail: "copilot-cli usage report exceeded admission estimate", at: "2026-11-15T20:05:00Z" };
+expect("evidence E11b: budget_utilization > 1.0 with a budget-overshoot exception is valid", ev,
   evWith({
     economics: { model_cost_usd: 5, budget_utilization: 1.2 },
-    policy: { ...baseEv.policy, exceptions: ["reconciliation-overshoot: copilot-cli usage report exceeded admission estimate"] }
+    policy: { ...baseEv.policy, exceptions: [overshootException] }
   }), true);
 expect("evidence E11c: budget_utilization > 2.0 is INVALID regardless of exceptions", ev,
   evWith({
     economics: { model_cost_usd: 5, budget_utilization: 2.5 },
-    policy: { ...baseEv.policy, exceptions: ["broken meter"] }
+    policy: { ...baseEv.policy, exceptions: [overshootException] }
   }), false);
+expect("evidence E11d: overshoot with only an UNRELATED exception kind is INVALID (a lint waiver cannot license a budget overshoot)", ev,
+  evWith({
+    economics: { model_cost_usd: 5, budget_utilization: 1.2 },
+    policy: { ...baseEv.policy, exceptions: [{ kind: "policy-waiver", detail: "lint rule waived", at: "2026-11-15T20:05:00Z" }] }
+  }), false);
+expect("evidence E11e: free-string exception is INVALID (exceptions are typed)", ev,
+  evWith({
+    economics: { model_cost_usd: 5, budget_utilization: 1.2 },
+    policy: { ...baseEv.policy, exceptions: ["any unrelated string"] }
+  }), false);
+expect("evidence E11f: economics WITHOUT budget_utilization is INVALID (omission must not dodge the overshoot conditional)", ev,
+  evWith({ economics: { model_cost_usd: 5 } }), false);
 expect("evidence E12: compensation record is representable and typed", ev,
   evWith({
     compensations: [{ stage_id: uuid7, mutation_ref: "factory/01932c5a/code branch", action: "delete-branch", result: "compensated", at: "2026-11-15T20:10:00Z" }]

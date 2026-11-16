@@ -1,6 +1,6 @@
 # ADR-0006: Thin in-process model gateway (routing, budgets, attribution)
 
-**Status:** Accepted · **Date:** 2026-11-16 (Phase 0 freeze; drafted 2026-11-15, revised through two independent critique rounds — see [README.md](README.md)) · **Owner:** Mario Guerra
+**Status:** Draft · **Date:** 2026-11-17 (drafted 2026-11-15; the 2026-11-16 freeze was rescinded as premature — acceptance awaits a zero-material-findings critique round, see [README.md](README.md)) · **Owner:** Mario Guerra
 **Corpus traceability:** §3.6 (gateway/routing/cost controls), §3.12 economics, SF-Q-018 budgets, job-description evidence for model access management; anti-pattern "measuring tokens as value".
 
 ## Context
@@ -35,26 +35,46 @@ service, not a proxy product:
   is the *dominant* spend, so post-hoc reconciliation alone would mean the
   budget system preventively controls only the cheap calls. Three mechanisms
   apply, in order of strength:
-  1. **Pre-flight worst-case admission check:** before launching an agent, the
-     adapter computes the stage's worst case from fields that exist in the
-     contracts and the routing table —
+  1. **Launch admission is expected-case, so budgets stay honest.** An
+     earlier draft gated stage launch on the full worst case
+     (`max_agent_turns × full context window`, ≈ 10–20× typical spend).
+     That was budget theater: operators would have to set `cost_usd`
+     ceilings 10–20× expected spend just to get work admitted, the field
+     would stop encoding intent, and the *real* control would silently be
+     reactive metering. **Decision:** stage launch checks
+     `expected_case_usd × safety_factor ≤ remaining request budget`, where
+     `expected_case_usd` is a per-stage-class estimate from the routing
+     table (operator-seeded in v1; recalibrated from measured
+     stage-economics history as it accumulates — the evidence store
+     already records actuals) and `safety_factor` is 2.0, versioned with
+     the routing policy. A stage's `budgets.cost_usd` is therefore set to
+     what the operator genuinely intends to spend, and the ceiling is made
+     *real* by mechanism 2, not by admission-time pessimism.
+  2. **Per-turn preventive cutoff — the hard guarantee.** For
+     gateway-metered agents, before each agent turn the gateway checks
 
-     `worst_case_usd = budgets.max_agent_turns × (context_window_tokens × input_usd_per_mtok + max_output_tokens × output_usd_per_mtok) ÷ 1e6`
+     `spent_so_far_usd + (context_window_tokens × input_usd_per_mtok + max_output_tokens × output_usd_per_mtok) ÷ 1e6 ≤ budgets.cost_usd`
 
-     where `max_agent_turns` comes from the stage contract and the per-model
-     properties from the routing-table entry the route resolves to. Output
-     tokens are priced, not ignored — at codegen ratios they are not a
-     rounding error. The stage launches only if `worst_case_usd` fits the
-     request's remaining budget (and the stage's `budgets.tokens` ceiling —
-     total input+output across the stage's invocations — is consistent with
-     it). Overdraft is bounded *before* the first token is spent. The bound is
-     deliberately pessimistic: a full context window on every turn.
-  2. **In-flight supervision caps:** `max_agent_turns` and
+     — i.e., could the worst-case *next turn* overdraw the stage ceiling?
+     If so, the gateway refuses the call and signals the orchestrator to
+     checkpoint + escalate (never die mid-mutation; recovery reserve per
+     §3.6). The worst-case formula survives only in this one-turn form,
+     where its pessimism is bounded to a single turn's cost — a few
+     percent of a stage budget, not 10–20× of it. Overdraft is therefore
+     bounded by one worst-case turn, preventively, without inflating
+     launch-time ceilings.
+  3. **In-flight supervision caps:** `max_agent_turns` and
      `budgets.wall_time_seconds` are enforced by the supervisor (turn counting
      + timeout/kill), bounding runaway loops regardless of billing visibility.
-  3. **Accounting:** agents supporting a base-URL override route through the
-     gateway (metered); otherwise the adapter ingests the agent's usage report
-     post-hoc and reconciles it against the stage budget.
+  4. **Accounting and the non-metered residual:** agents supporting a
+     base-URL override route through the gateway (metered — mechanisms 1–3
+     all apply); otherwise the adapter ingests the agent's usage report
+     post-hoc and reconciles it against the stage budget. For those
+     agents mechanism 2 is unavailable — enforcement degrades to
+     expected-case admission + turn/wall caps + reconciliation, any
+     overshoot (`budget_utilization > 1.0`) requires a recorded
+     `budget-overshoot` policy exception in evidence, and that weaker
+     grade is stated, not hidden (gap ledger #7).
 - **Cost honesty labels:** every recorded invocation carries an `accounting`
   class — `gateway-metered` (exact, preventive), `agent-reconciled` (exact,
   post-hoc), or `subscription-imputed` (flat-rate tooling such as a Copilot
@@ -82,6 +102,8 @@ service, not a proxy product:
   model was chosen).
 - Negative: thin clients for each provider are our maintenance burden; for
   agents without base-URL override, *fine-grained* cost enforcement is
-  reconciliation-grade — the preventive guarantees come from the coarser
-  pre-flight admission check and supervision caps, and the worst-case bound is
-  deliberately pessimistic (it will refuse some affordable runs).
+  reconciliation-grade — preventive guarantees degrade to expected-case
+  admission plus turn/wall caps (gap ledger #7). Expected-case admission can
+  admit a stage that the per-turn cutoff later stops short of completion;
+  that surfaces as a checkpoint + escalate, which is the designed behavior,
+  not a failure mode to hide.

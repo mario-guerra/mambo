@@ -10,22 +10,31 @@ independent review:
   session with a fresh context (the factory's own critique discipline applied
   to its own design docs). Material findings force a revision before
   acceptance.
-- **Batch dates:** ADR-0001 through ADR-0008 share one acceptance date because
-  they were produced and revised as the Phase 0 package, not because eight
-  decisions were made in one sitting.
+- **Batch dates:** ADR-0001 through ADR-0008 share status dates because they
+  are produced, revised, and will be accepted as the Phase 0 package, not
+  because eight decisions were made in one sitting.
 
 ## Lifecycle
 
 - **Status values:** `Draft` → `Accepted` → (`Superseded by ADR-NNNN` |
   `Amended <date>`).
-- **Acceptance happens at a freeze, after critique.** An ADR is `Draft` while
-  its package is in the author→critique→revise loop, and may be rewritten in
-  place during that loop — in-place revision of drafts is the loop working,
-  not a lifecycle violation. `Accepted` is applied when the package freezes
-  (for Phase 0: after two independent critique rounds, 2026-11-16). Earlier
-  commits that labeled in-flight Phase 0 ADRs "Accepted" were mislabeled;
-  this convention is the correction, and the git history of those revisions
-  is retained deliberately as evidence of the critique loop.
+- **Acceptance happens at a freeze, after a clean critique.** An ADR is
+  `Draft` while its package is in the author→critique→revise loop, and may be
+  rewritten in place during that loop — in-place revision of drafts is the
+  loop working, not a lifecycle violation. **Freeze criterion:** the package
+  freezes (and ADRs become `Accepted`) only after an independent critique
+  round returns **zero material findings** — not merely after the previous
+  round's findings were addressed, because fixes themselves can introduce
+  defects and must survive a critique before being trusted.
+- **Process corrections, on the record:** earlier commits that labeled
+  in-flight Phase 0 ADRs "Accepted" were mislabeled. The 2026-11-16 freeze
+  (commit `2452ca0`) was **premature by the criterion above** — it was
+  stamped in the same commit as the round-2 fixes, and critique round 3
+  subsequently found material defects in that freeze-commit text. That
+  freeze is rescinded: ADR-0001 … ADR-0008 return to `Draft` and will be
+  accepted at the first critique round with zero material findings. The git
+  history of both corrections is retained deliberately as evidence of the
+  critique loop.
 - **After acceptance**, an ADR is never edited to say something different;
   material changes produce a superseding ADR or a dated **Amendment** section
   appended to the original. Typo/clarity fixes are allowed and noted in git

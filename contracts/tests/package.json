@@ -2,12 +2,12 @@
   "name": "solo-factory-contract-tests",
   "private": true,
   "type": "module",
-  "description": "Schema invariant suite: proves the contract schemas enforce the governance invariants with positive/negative instances. Run by CI (.github/workflows/contracts.yml) and locally via `npm test`.",
+  "description": "Contract verification suites: schema invariants (positive/negative instances proving the schemas enforce the governance invariants) and policy consistency (.lockedfiles ↔ risk-tiers.md). Deps are exact-pinned and locked (package-lock.json is committed; install with `npm ci`) so a validator upgrade can never silently change what the T3-locked contracts mean. Run locally via `npm test`; CI: .github/workflows/contracts.yml.",
   "scripts": {
-    "test": "node schema-invariants.test.mjs"
+    "test": "node schema-invariants.test.mjs && node policy-consistency.test.mjs"
   },
   "devDependencies": {
-    "ajv": "^8.17.1",
-    "ajv-formats": "^3.0.1"
+    "ajv": "8.20.0",
+    "ajv-formats": "3.0.1"
   }
 }

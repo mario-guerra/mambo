@@ -12,7 +12,6 @@ target/
 
 # Node (contract test harness)
 node_modules/
-package-lock.json
 
 # Secrets & local config — never committed
 .env

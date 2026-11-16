@@ -1,6 +1,6 @@
 # ADR-0003: Agent runtime — supervised headless CLI agents with versioned skills
 
-**Status:** Accepted · **Date:** 2026-11-16 (Phase 0 freeze; drafted 2026-11-15, revised through two independent critique rounds — see [README.md](README.md)) · **Owner:** Mario Guerra
+**Status:** Draft · **Date:** 2026-11-17 (drafted 2026-11-15; the 2026-11-16 freeze was rescinded as premature — acceptance awaits a zero-material-findings critique round, see [README.md](README.md)) · **Owner:** Mario Guerra
 **Corpus traceability:** §3.4 ("skill: versioned instructions/evaluation bundle"; agent delegation contract), §3.5 budget/loop caps, SF-LIFE-008 isolated execution, anti-patterns "one giant autonomous agent with broad credentials" and "dumping all tools and all context into every prompt".
 
 ## Context
