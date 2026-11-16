@@ -28,9 +28,20 @@ The factory authenticates to GitHub as a **GitHub App** ("SOLO Factory"):
   PRs; human approval (per risk-tier policy) happens with Mario's user identity
   through normal GitHub review. Branch protection on target repos requires
   review per tier policy.
-- **Secrets at rest:** the App private key and provider API keys live in the
-  macOS Keychain / local `.env` (gitignored); never in repo, container images,
-  or evidence artifacts.
+- **Secrets at rest, separated from agent reach:** the App private key and
+  provider API keys live in the **operator's** macOS Keychain / local `.env`
+  (gitignored); never in repo, container images, or evidence artifacts.
+  Critically, the macOS execution plane's worker runs as a **dedicated OS user
+  account with its own login Keychain** (ADR-0005): agents on plane B execute
+  in a user context that has *no access* to the Keychain holding the App
+  private key, code-signing identities, or provider keys. An agent one
+  `security find-generic-password` away from the factory's root identity is
+  not isolation; user-account separation is the v1 mechanism that makes the
+  claim true.
+- **Code-signing identities stay with the human:** default iOS stages build
+  **unsigned, simulator-only** targets and never touch signing identities.
+  Any stage requiring signing is risk-tier T3 and human-attended; signing
+  identities are never provisioned into the worker user's context.
 
 ## Alternatives considered
 

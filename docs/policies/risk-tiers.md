@@ -36,13 +36,29 @@ lowered mid-flight.
 
 Autonomy loosens only on measured evidence, per (workflow type × tier):
 
-- **Promotion rule (v0):** ≥ 20 consecutive accepted outcomes AND acceptance
-  rate ≥ 95% over the trailing 30 outcomes AND zero policy violations →
-  mandatory review downgrades to sampled review (T1), or sampled review
-  downgrades to auto + tripwires (T0).
+- **Promotion rule (v0):** over the trailing **30 outcomes** for the (workflow
+  type × tier): acceptance rate **≥ 95%** AND **zero policy violations** AND
+  **zero reverts** → mandatory review downgrades to sampled review (T1), or
+  sampled review downgrades to auto + tripwires (T0). (A prior draft also
+  required "20 consecutive acceptances"; that criterion is dropped — at ≥95%
+  over 30 it was nearly redundant, and dual thresholds invite gaming the
+  weaker one.)
+- **What counts as "accepted" — objective components required.** At n=1 the
+  operator is both requester and reviewer, so a purely subjective acceptance
+  signal is the operator grading their own homework. An outcome counts as
+  accepted for ratchet purposes only with objective components recorded in the
+  evidence envelope (`outcome.acceptance_basis`): **merged without manual
+  modification**, **CI green at merge**, and **no revert within 14 days**.
+  The human verdict is recorded alongside but cannot substitute for these.
+- **n=1 honesty bound:** while the factory has a single operator, promotions
+  beyond *sampled review* are **disabled for T2 and above**, regardless of
+  track record. The ratchet's upper range (auto-proceed on production code) is
+  designed-in but can only be exercised when acceptance signals include
+  principals other than the requester (second maintainer, external users, or
+  downstream consumers). This limitation is stated in collateral, not hidden.
 - **Demotion rule:** any escaped defect, policy violation, or revert attributable
   to the workflow type immediately restores the stricter gate and resets the
-  promotion counter. Demotion is automatic; promotion is a human-confirmed
+  trailing window. Demotion is automatic; promotion is a human-confirmed
   policy change (T3, since it edits this policy).
 - **Reversibility precondition:** no auto-merge at any tier until automated
   revert (and its test) exists for that repo class. Reversibility precedes

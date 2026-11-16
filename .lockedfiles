@@ -1,0 +1,9 @@
+# Files and paths that agents must never modify without explicit human (T3) approval.
+# Referenced by .agent/workflows/critique.md and enforced as risk-tier T3 in
+# docs/policies/risk-tiers.md. One glob per line; # starts a comment.
+
+contracts/schemas/*
+docs/policies/*
+.agent/workflows/*
+.lockedfiles
+.gitignore

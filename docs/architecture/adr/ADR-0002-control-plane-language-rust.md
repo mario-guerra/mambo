@@ -21,8 +21,8 @@ signal of the published artifact, and (c) implementation velocity.
 - `cargo clippy -- -D warnings` and `rustfmt` enforced in CI
 - `cargo-deny` for license/advisory gating
 - contracts expressed as `serde` types with `schemars`-generated JSON Schema,
-  CI-checked against the published schemas in `contracts/` (ADR-0007 territory;
-  see `contracts/README.md`)
+  CI-checked against the published schemas in `contracts/` (normative source of
+  truth and conformance process defined in `contracts/README.md`)
 
 Key crates: `axum` (HTTP/webhooks), `octocrab` (GitHub), `tokio` (async +
 subprocess supervision), `restate-sdk` (ADR-0001), `serde`/`schemars`
@@ -54,8 +54,11 @@ subprocess supervision), `restate-sdk` (ADR-0001), `serde`/`schemars`
 
 ## Consequences
 
-- Accepted cost: ~1.3–1.5× implementation time vs. TS; tighter specs required;
-  some integrations need thin hand-rolled clients where npm would have a package.
+- Accepted cost: slower implementation than TS — planning estimate ~1.3–1.5×,
+  which is an **operator guess, not a measured number**; actual Rust-vs-TS
+  velocity for Luna/Terra will be measured during Phase 1 and this ADR updated
+  with observed figures. Tighter specs required; some integrations need thin
+  hand-rolled clients where npm would have a package.
 - Dashboard (Phase 3) defaults to server-rendered Rust (`askama` + htmx) to keep
   the single-language story; a thin JS frontend is a permitted concession if UX
   demands it, confined to read-only presentation.

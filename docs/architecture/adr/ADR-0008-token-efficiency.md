@@ -2,7 +2,7 @@
 
 **Status:** Accepted · **Date:** 2026-11-15 · **Owner:** Mario Guerra
 **Corpus traceability:** §3.6 input-token optimization evidence ("optimize selection, not blind truncation"; "filter tools per workflow/step"; "staged retrieval"; "measure input tokens by stage and source"), §3.12 economics; anti-pattern "dumping all tools and all context into every prompt".
-**Source:** techniques validated with runnable benchmarks in the operator's *Minimum Viable Context* repository (prefix caching, reranking, local compression, distillation, AST repo maps, tool-schema routing), adopted selectively below.
+**Source:** techniques validated with runnable benchmarks in the operator's *Minimum Viable Context* repository (prefix caching, reranking, local compression, distillation, AST repo maps, tool-schema routing), adopted selectively below. **All percentage figures in this ADR are measurements from that repo's reproducible benchmark scripts on its sample workloads — they are adopted as directional expectations, not guarantees, and will be re-measured on factory workloads with the per-stage token metrics this ADR mandates.**
 
 ## Context
 
@@ -38,8 +38,8 @@ explicitly deferred with reserved slots.
    names the tools/MCP servers the adapter may mount (`tool_allowlist`); the
    global catalog is never injected. At factory scale, per-stage tool needs are
    known at design time, so a deterministic allowlist achieves the full
-   benchmark benefit (85–100% schema-token reduction, better tool-selection
-   accuracy) with zero inference cost. A learned router becomes relevant only
+   benchmark benefit (85–100% schema-token reduction and better tool-selection
+   accuracy, per the source repo's benchmarks) with zero inference cost. A learned router becomes relevant only
    if tool catalogs become dynamic (gap ledger).
 
 3. **Structural repo maps over file dumps (`context-snapshot` stage).** The
@@ -47,7 +47,7 @@ explicitly deferred with reserved slots.
    map artifact (files, symbols, signatures, line ranges) for each target repo.
    Direct gateway stages (critique, happy gate, review support) receive the
    **map plus targeted line-range fetches**, never whole files by default
-   (benchmarked ~93% input reduction on direct-call patterns). CLI coding
+   (~93% input reduction on the source repo's direct-call benchmark). CLI coding
    agents receive the map as an orientation artifact to reduce exploratory
    file reads. Known failure mode (module-level items missed by naive
    function-only indexing) is covered by indexing top-level items explicitly.

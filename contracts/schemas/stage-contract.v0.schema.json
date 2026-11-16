@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://solofactory.dev/schemas/stage-contract.v0.schema.json",
   "title": "StageContract",
-  "description": "One bounded workflow step. Deterministic stages are code; probabilistic stages run a skilled CLI agent under a deterministic adapter. The contract is what the orchestrator schedules and what evidence records.",
+  "description": "One bounded workflow step. Deterministic stages are code; probabilistic stages run a skilled CLI agent under a deterministic adapter. Governance invariants are enforced by the conditional blocks in allOf, not by prose.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -18,11 +18,8 @@
     "retry",
     "idempotency_key"
   ],
-  "properties": {
-    "schema_version": { "const": "stage-contract.v0" },
-    "stage_id": { "type": "string", "format": "uuid" },
-    "request_id": { "type": "string", "format": "uuid" },
-    "name": {
+  "$defs": {
+    "stageName": {
       "type": "string",
       "enum": [
         "intake-classify",
@@ -41,8 +38,21 @@
         "package-pr",
         "policy-decision"
       ],
-      "description": "Stage vocabulary v0; mirrors the SOLO loops plus deterministic plumbing stages."
+      "description": "Stage vocabulary v0. Mirrored in evidence-envelope.v0 $defs/stageName; a CI conformance test asserts the two enums are identical."
+    }
+  },
+  "properties": {
+    "schema_version": { "const": "stage-contract.v0" },
+    "stage_id": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-7[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$",
+      "description": "UUIDv7; version and variant nibbles enforced by pattern."
     },
+    "request_id": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-7[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"
+    },
+    "name": { "$ref": "#/$defs/stageName" },
     "kind": { "type": "string", "enum": ["deterministic", "probabilistic"] },
     "skill_ref": {
       "type": "object",
@@ -50,20 +60,19 @@
       "required": ["path", "content_hash"],
       "properties": {
         "path": { "type": "string", "description": "Repo-relative path, e.g. .agent/workflows/critique.md" },
-        "content_hash": { "type": "string", "description": "SHA-256 of the skill file actually loaded; cited in evidence." }
-      },
-      "description": "Required when kind=probabilistic; forbidden when deterministic."
+        "content_hash": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+      }
     },
     "model_route": {
       "type": "object",
       "additionalProperties": false,
+      "required": ["tier", "independence"],
       "properties": {
         "tier": { "type": "string", "enum": ["cheap", "standard", "strong", "codegen"] },
         "independence": {
           "type": "string",
           "enum": ["none", "fresh-context", "different-model"],
-          "default": "none",
-          "description": "Evaluator independence requirement. happy-gate and review stages MUST NOT be 'none' (the generator never grades itself as the only evaluator)."
+          "description": "Evaluator independence. Evaluator stages (happy-gate, review, security-review) are restricted to fresh-context/different-model by the conditional block below."
         }
       }
     },
@@ -82,7 +91,7 @@
     "expected_outputs": {
       "type": "array",
       "minItems": 1,
-      "items": { "type": "string", "description": "Artifact names this stage must produce." }
+      "items": { "type": "string" }
     },
     "verdict_spec": {
       "type": "object",
@@ -92,11 +101,13 @@
         "kind": {
           "type": "string",
           "enum": ["pass-fail", "go-hold", "report-only"],
-          "description": "go-hold verdicts carry named defects on HOLD; a verdict that fails to parse is a semantic failure, never coerced."
+          "description": "go-hold verdicts carry named defects on HOLD. A verdict that fails to parse after bounded format repair is a semantic failure, never coerced."
         },
         "route_on_hold": { "type": "string", "description": "Stage name to route to on HOLD/fail (e.g., happy-gate HOLD → critique)." },
-        "max_loops": { "type": "integer", "minimum": 1, "description": "Bound on remediation loops through route_on_hold before escalation to exception queue." }
-      }
+        "max_loops": { "type": "integer", "minimum": 1, "maximum": 10, "description": "Bound on remediation loops through route_on_hold before escalation to exception queue." }
+      },
+      "if": { "properties": { "kind": { "const": "go-hold" } } },
+      "then": { "required": ["kind", "route_on_hold", "max_loops"] }
     },
     "budgets": {
       "type": "object",
@@ -104,30 +115,74 @@
       "required": ["wall_time_seconds"],
       "properties": {
         "wall_time_seconds": { "type": "integer", "minimum": 1 },
-        "cost_usd": { "type": "number", "minimum": 0 },
-        "tokens": { "type": "integer", "minimum": 0 },
+        "cost_usd": { "type": "number", "exclusiveMinimum": 0 },
+        "tokens": { "type": "integer", "minimum": 1 },
         "max_agent_turns": { "type": "integer", "minimum": 1 }
       }
     },
     "retry": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["class", "max_attempts"],
+      "required": ["class", "max_attempts", "max_format_repairs"],
       "properties": {
         "class": {
           "type": "string",
           "enum": ["transport-only", "none"],
-          "description": "Only transport failures retry (backoff+jitter via orchestrator). Semantic failures and policy denials never retry blindly."
+          "description": "Stage re-execution applies only to transport failures (backoff+jitter via orchestrator). Semantic failures route per verdict_spec; policy denials never retry."
         },
-        "max_attempts": { "type": "integer", "minimum": 1, "maximum": 5 }
+        "max_attempts": { "type": "integer", "minimum": 1, "maximum": 5 },
+        "max_format_repairs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3,
+          "description": "Bounded corrective re-prompts when agent/model output fails verdict parsing: the adapter re-prompts with the parse error (failure taxonomy class 'format', distinct from transport and semantic). 0 for deterministic stages."
+        }
       }
     },
-    "idempotency_key": { "type": "string", "description": "Derived from request_id + stage name + attempt-independent payload hash; all external mutations carry it." },
+    "idempotency_key": { "type": "string", "minLength": 16, "description": "Derived from request_id + stage name + attempt-independent payload hash; embedded as a deterministic marker in all external mutations (see ADR-0001 reconciliation mechanism)." },
     "tool_allowlist": {
       "type": "array",
       "items": { "type": "string" },
-      "description": "Tools/MCP servers the stage adapter may mount; the global catalog is never injected (ADR-0008). Empty array = no tools. Absent = deterministic stage (no agent)."
+      "description": "Tools/MCP servers the stage adapter may mount; the global catalog is never injected (ADR-0008). Empty array = agent runs with no mounted tools."
     },
     "execution_plane": { "type": "string", "enum": ["linux-container", "macos"], "description": "Resolved plane; set by the scheduler, not the requester." }
-  }
+  },
+  "allOf": [
+    {
+      "description": "Probabilistic stages must carry a skill, an explicit model route, an explicit tool allowlist, and cost/turn budgets.",
+      "if": { "properties": { "kind": { "const": "probabilistic" } } },
+      "then": {
+        "required": ["skill_ref", "model_route", "tool_allowlist"],
+        "properties": {
+          "budgets": { "type": "object", "required": ["wall_time_seconds", "cost_usd", "max_agent_turns"] }
+        }
+      }
+    },
+    {
+      "description": "Deterministic stages must not carry agent-only fields; format repairs do not apply.",
+      "if": { "properties": { "kind": { "const": "deterministic" } } },
+      "then": {
+        "properties": {
+          "skill_ref": false,
+          "model_route": false,
+          "tool_allowlist": false,
+          "retry": { "type": "object", "properties": { "max_format_repairs": { "const": 0 } } }
+        }
+      }
+    },
+    {
+      "description": "Evaluator stages never run with independence 'none' — the generator never grades itself as the only evaluator.",
+      "if": { "properties": { "name": { "enum": ["happy-gate", "review", "security-review"] } } },
+      "then": {
+        "required": ["model_route"],
+        "properties": {
+          "model_route": {
+            "type": "object",
+            "required": ["tier", "independence"],
+            "properties": { "independence": { "enum": ["fresh-context", "different-model"] } }
+          }
+        }
+      }
+    }
+  ]
 }

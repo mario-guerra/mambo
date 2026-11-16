@@ -18,10 +18,22 @@ Three deliberately separated data products sharing one correlation key
 
 ### 1. Audit — the evidence store is the system of record
 
-- The evidence envelope (append-only Postgres + content-addressed artifacts) is
-  the **only** authoritative audit surface. Every stage execution, verdict,
+- The evidence envelope (Postgres + content-addressed artifacts) is the
+  **only** authoritative audit surface. Every stage execution, verdict,
   attempt, policy decision, approval, and model invocation is recorded there
   per `contracts/schemas/evidence-envelope.v0.schema.json`.
+- **Tamper-evident, not "immutable"** — and by named mechanisms, not adjectives:
+  1. The writer role's Postgres grants are `INSERT` and `SELECT` only — no
+     `UPDATE`, no `DELETE`, no DDL. Only a separate migration role (never used
+     by the running system) can alter the schema. A conformance test asserts
+     the running service cannot update or delete an evidence row.
+  2. Each evidence record carries `prev_record_hash` — a SHA-256 hash chain
+     per request — so any after-the-fact modification breaks the chain
+     verifiably. A `verify-chain` command recomputes chains on demand.
+  3. Optional external anchoring (periodic chain-head hash committed to a git
+     ref or posted to an external timestamping service) is the documented
+     upgrade path for adversarial settings; at n=1 the threat model is
+     accidental mutation and honest-mistake coverup, which 1+2 defeat.
 - Audit queries never depend on logs or traces. Acceptance test: any PR → full
   evidence envelope in one query (reference architecture N5).
 - Prompt/output payloads are stored as content-addressed artifacts with an

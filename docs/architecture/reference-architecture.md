@@ -12,8 +12,9 @@
   graph/context fabric, multi-user identity, dashboard (Phase 3), deployment
   orchestration beyond PR creation.
 - **Ownership:** Mario Guerra (operator, approver, product owner).
-- **Status:** Draft v0.1 — Phase 0. Decided: ADR-0001..0006. Open: dashboard
-  surface, second-repo selection, eval-dataset format.
+- **Status:** Draft v0.2 — Phase 0, revised after independent critique.
+  Decided: ADR-0001..0008. Open: dashboard surface, second-repo selection,
+  eval-dataset format.
 
 ## 2. Requirements
 
@@ -27,22 +28,37 @@ Functional (F) and non-functional (N), all testable:
 3. **F3:** An `implement` request consumes one ticket and produces a draft PR
    authored by the factory's GitHub App, with the evidence envelope rendered as
    a PR comment.
-4. **F4:** The happy-gate and review stages run with evaluator independence
-   `fresh-context` or `different-model`; `none` is rejected by contract validation.
+4. **F4:** The happy-gate, review, and security-review stages run with
+   evaluator independence `fresh-context` or `different-model`; `none` fails
+   JSON Schema validation of the stage contract (enforced by conditional in
+   `stage-contract.v0`, not by convention).
 5. **F5:** Policy decisions (auto-proceed / sampled / human approval) are
    computed from risk tier × track record per `docs/policies/risk-tiers.md`
    and recorded in evidence with rule id + version.
-6. **F6:** All GitHub mutations carry idempotency keys; replay after a
-   mid-workflow crash produces zero duplicate side effects (ADR-0001 acceptance test).
+6. **F6:** All GitHub mutations embed deterministic markers and are performed
+   via check-then-act reconciliation under single-writer-per-request
+   serialization (GitHub offers no idempotency-key API). Acceptance: a
+   fault-injection test that kills the control plane between a GitHub mutation
+   and its journal checkpoint recovers with exactly one marked
+   branch/PR/comment (ADR-0001).
 7. **F7:** Budget exhaustion checkpoints and escalates; it never abandons a
    mutation half-applied without a compensation record.
 8. **N1 (durability):** Control-plane restart loses no accepted request;
-   recovery resumes from last checkpoint in < 60 s.
-9. **N2 (attribution):** 100% of model invocations are attributed to
-   request + stage with cost; per-request `budget_utilization` is computable
-   from evidence alone.
-10. **N3 (latency):** Gateway overhead p95 < 150 ms per model call (excluding
-    provider time).
+   recovery resumes from the last checkpoint. Target: < 60 s for journals
+   within the configured retention bound (journal growth is bounded by
+   workflow retention settings; the target is validated, not assumed, by the
+   week-1 spike's fault-injection test).
+9. **N2 (attribution):** 100% of model invocations are recorded with
+   request id, stage id, token counts, and an **accounting class** —
+   `gateway-metered`, `agent-reconciled`, or `subscription-imputed` (with
+   method) per ADR-0006. USD cost is exact for the first two and clearly
+   labeled as imputed for the third; imputed cost is never blended into
+   metered totals. Per-request `budget_utilization` is computable from
+   evidence alone.
+10. **N3 (latency):** Gateway overhead p95 < 150 ms per model call, where
+    overhead = time from gateway ingress to provider-request egress plus
+    response-parse time (excludes provider/network time). This is a design
+    budget to be validated by measurement in Phase 1, not a benchmarked claim.
 11. **N4 (security):** No user credential ever present in an agent workspace;
     scoped installation tokens TTL ≤ 1 h; secrets never in images, repos, or evidence.
 12. **N5 (auditability):** Any PR can be traced to its full evidence envelope
@@ -82,11 +98,11 @@ produced with the Phase 1 planning package for the planning loop itself.
 | `contracts` | Envelope types, schema generation, conformance tests | Stateless |
 | `intake` | Entry-point adapters → request envelope; tier classifier | Stateless |
 | `policy` | Risk-tier rules, ratchet state, decisions-as-records | Postgres (track record) |
-| `orchestration` | Restate workflow handlers for plan/implement; port boundary | Restate journal |
+| `orchestration` | Restate workflow handlers for plan/implement; keeps engine idioms out of stage logic (convention, not portability layer — ADR-0001) | Restate journal |
 | `stage-runner` | Deterministic adapter: workspace, skill, agent subprocess, verdict parse | Ephemeral workspaces |
 | `model-gateway` | Routing table, budget enforcement, attribution | Postgres (attribution) |
-| `gh` | GitHub App auth, token minting, idempotent mutations | Stateless |
-| `evidence` | Envelope assembly, immutable store, PR rendering | Postgres + artifact dir |
+| `gh` | GitHub App auth, token minting, marker-based reconciling mutations | Stateless |
+| `evidence` | Envelope assembly, tamper-evident store (ADR-0007), PR rendering | Postgres + artifact dir |
 
 ## 5. API Contracts
 
@@ -100,8 +116,9 @@ Phase 1; versioning tracks the envelope schema versions.
 Entities: Request 1→N Stage 1→N ModelInvocation; Request 1→1 EvidenceEnvelope;
 WorkflowType×Tier 1→1 TrackRecord (ratchet state). Artifacts are
 content-addressed files referenced by id from evidence. Lifecycle: requests and
-evidence are append-only; artifacts garbage-collected only for `abandoned`
-requests after 90 days.
+evidence are insert-only (enforced by role grants + per-request hash chain,
+ADR-0007); artifacts garbage-collected only for `abandoned` requests after
+90 days.
 
 ## 7. Security
 
@@ -114,16 +131,19 @@ gateway ceilings, kill switches). AuthN/AuthZ per ADR-0004.
 
 ## 8. Resilience
 
-Per ADR-0001 and stage contract: transport-only retries with backoff+jitter
-(max 5), semantic failures route to `route_on_hold` or exception queue,
-budget-reserved recovery, compensation records for non-transactional
-mutations, global pause flag, per-stage timeouts owned by the orchestrator.
+Per ADR-0001/0003 and the stage contract's four-class failure taxonomy:
+transport failures retry with backoff+jitter (max 5); format failures get a
+bounded format-repair re-prompt loop (`max_format_repairs`, counted in
+evidence); semantic failures route to `route_on_hold` or the exception queue;
+policy denials never retry. Plus budget-reserved recovery, compensation
+records for non-transactional mutations, global pause flag, and per-stage
+timeouts owned by the orchestrator.
 
 ## 9. Observability
 
 Per ADR-0007, three separated data products joined on `request_id`/`stage_id`:
-**audit** = the evidence store (append-only system of record; any PR → full
-envelope in one query); **diagnostics** = OpenTelemetry traces (GenAI semantic
+**audit** = the evidence store (tamper-evident insert-only system of record;
+any PR → full envelope in one query); **diagnostics** = OpenTelemetry traces (GenAI semantic
 conventions; spans carry artifact references, never payloads; 14-day
 retention); **economics** = metrics derived from gateway/stage attribution
 rows: cost per accepted PR, wasted-cost ratio, cache-hit rate (ADR-0008),

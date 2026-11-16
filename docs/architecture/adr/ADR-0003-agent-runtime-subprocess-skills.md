@@ -26,10 +26,22 @@ invocation in a deterministic **stage adapter** that:
    time, token/cost ceiling, and max turns; enforces them by supervision
    (timeout + kill) and by gateway budget accounting (ADR-0006).
 3. Parses agent output into the stage contract's **typed verdict** (e.g., the
-   happy gate's `GO`/`HOLD` + named defects); a parse failure is a semantic
-   failure, never silently coerced.
-4. Emits the stage record (duration, attempts, cost, artifacts, verdict) into
-   the evidence envelope.
+   happy gate's `GO`/`HOLD` + named defects), applying the failure taxonomy
+   below; a verdict is never silently coerced.
+4. Emits the stage record (duration, attempts, format repairs, cost, artifacts,
+   verdict) into the evidence envelope.
+
+## Failure taxonomy
+
+Agent/stage failures fall into four classes with four distinct responses —
+conflating them is how retries become either useless or dangerous:
+
+| Class | Example | Response |
+|---|---|---|
+| **Transport** | Provider 5xx/timeout, agent process killed by OOM | Orchestrator re-executes the stage with backoff + jitter, up to `retry.max_attempts`. Safe because stage adapters are reconciling (ADR-0001). |
+| **Format** | Agent did the work but its output fails verdict parsing (malformed verdict block, missing required section) | **Bounded format-repair loop**: the adapter re-prompts the *same* agent session with the exact parse error, up to `retry.max_format_repairs` (default 2). Each repair is counted in the evidence envelope. This is the most common failure mode for CLI agents and must be the cheapest to recover. |
+| **Semantic** | Output parses but the verdict is HOLD/fail, or repairs are exhausted | Routed per the stage contract's `verdict_spec` (`route_on_hold`, bounded by `max_loops`), then to the exception queue. Never blind-retried — same inputs produce correlated failures. |
+| **Policy** | Budget exceeded, tool-allowlist violation, credential-scope denial | **Never retried.** Terminal for the attempt; surfaces as a policy decision in the envelope and, where applicable, the exception queue. Retrying a policy denial is an escalation-of-privilege attempt by loop. |
 
 The `.agent/` directory is thereby promoted from "prompt library" to the
 factory's **skills registry**: versioned, content-addressed, cited in evidence.

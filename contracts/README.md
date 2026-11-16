@@ -23,4 +23,17 @@ envelope.
 3. **Changing these files is a T3 action** (see `docs/policies/risk-tiers.md`):
    human plan approval + human merge approval, always.
 4. Monetary values are USD decimals; durations are integer seconds; timestamps
-   are RFC 3339 UTC; identifiers are UUIDv7 unless stated otherwise.
+   are RFC 3339 UTC; identifiers are UUIDv7 (version/variant enforced by regex
+   pattern) unless stated otherwise.
+5. **Conditional blocks are normative governance, not documentation.** The
+   `allOf`/`if`/`then` conditionals encode invariants the prose used to merely
+   describe: probabilistic stages must carry skill/route/allowlist/cost
+   budgets; deterministic stages must not; evaluator stages (happy-gate,
+   review, security-review) may never run with independence `none`; mutating
+   rollout profiles require credentials; auto-merge eligibility requires a
+   rollback reference. An instance that violates these **fails validation** —
+   there is no "valid but non-compliant" state.
+6. **Cross-schema enum sync is CI-checked.** The stage-name enum is defined in
+   both `stage-contract.v0` and `evidence-envelope.v0` (`$defs/stageName`); a
+   conformance test asserts the two lists are identical, so adding a stage is
+   a single reviewed change that cannot drift.

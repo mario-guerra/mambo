@@ -27,11 +27,28 @@ service, not a proxy product:
 - **Attribution:** every invocation records request id, stage id, principal,
   provider, model, token counts, and cost into the evidence/attribution store.
   Cost-per-accepted-outcome is computed from this, not estimated.
-- **CLI-agent accounting:** agents that call providers directly are configured
-  to route through the gateway where the agent supports a base-URL override;
-  where it does not, the adapter ingests the agent's usage report post-hoc and
-  reconciles it against the stage budget (documented as weaker enforcement in
-  the gap ledger).
+- **CLI-agent enforcement — preventive, not just forensic.** CLI-agent codegen
+  is the *dominant* spend, so post-hoc reconciliation alone would mean the
+  budget system preventively controls only the cheap calls. Three mechanisms
+  apply, in order of strength:
+  1. **Pre-flight worst-case admission check:** before launching an agent, the
+     adapter computes the stage's worst case —
+     `max_agent_turns × max_context_tokens × provider rate` — and refuses to
+     launch unless it fits the request's remaining budget. Overdraft is bounded
+     *before* the first token is spent.
+  2. **In-flight supervision caps:** `max_agent_turns` and
+     `budgets.wall_time_seconds` are enforced by the supervisor (turn counting
+     + timeout/kill), bounding runaway loops regardless of billing visibility.
+  3. **Accounting:** agents supporting a base-URL override route through the
+     gateway (metered); otherwise the adapter ingests the agent's usage report
+     post-hoc and reconciles it against the stage budget.
+- **Cost honesty labels:** every recorded invocation carries an `accounting`
+  class — `gateway-metered` (exact, preventive), `agent-reconciled` (exact,
+  post-hoc), or `subscription-imputed` (flat-rate tooling such as a Copilot
+  subscription, with the imputation method recorded). Imputed cost is reported
+  separately and never blended into metered spend; "100% attribution" means
+  every invocation has token counts and an honest accounting class, not that
+  every invocation has a provider invoice line.
 - No **response** caching in v1 (corpus flags cache-poisoning/ACL risks; at
   n=1 the win is small). Provider-side **prefix/KV caching** is actively
   exploited instead via prefix-stable prompt assembly — see ADR-0008. Routing
@@ -50,6 +67,8 @@ service, not a proxy product:
 - Positive: stage-level cost telemetry and model tiering are first-class demo
   artifacts (the evidence envelope shows what every stage cost and why that
   model was chosen).
-- Negative: thin clients for each provider are our maintenance burden;
-  CLI-agent cost enforcement is reconciliation-grade, not preventive, for
-  agents without base-URL override.
+- Negative: thin clients for each provider are our maintenance burden; for
+  agents without base-URL override, *fine-grained* cost enforcement is
+  reconciliation-grade — the preventive guarantees come from the coarser
+  pre-flight admission check and supervision caps, and the worst-case bound is
+  deliberately pessimistic (it will refuse some affordable runs).
