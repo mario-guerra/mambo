@@ -36,12 +36,30 @@ The factory authenticates to GitHub as a **GitHub App** ("SOLO Factory"):
   claim a bound that was not enforced. Mint and revocation actuals are recorded
   as audit rows in the attribution store (ADR-0007). Two Phase-1 conformance
   checks make this real (named in ADR-0007's verification-tooling list): mint a
-  token, revoke it, assert the platform rejects it afterward; and assert every
-  mutating stage has a matching revocation row or a recorded exception.
-- **Separation of duties, enforced by GitHub:** the App cannot approve its own
-  PRs; human approval (per risk-tier policy) happens with Mario's user identity
-  through normal GitHub review. Branch protection on target repos requires
-  review per tier policy.
+  token, revoke it, assert the platform rejects it afterward; and assert
+  **every mint audit row** has a matching revocation row or a recorded
+  exception — quantified over the mint rows themselves, so the check's
+  domain comes from the same store it audits instead of an honor-system
+  "mutating stage" classification no recorded data defines.
+- **Separation of duties — enforced by GitHub in v1, with the end-state
+  shift stated now.** The App cannot approve its own PRs; human approval
+  happens with Mario's user identity through normal GitHub review.
+  **Platform fact: branch protection and rulesets are configured per branch,
+  not per PR content.** GitHub cannot express "require review for T2/T3 but
+  not T0" — tier is a property of the factory's request, invisible to the
+  platform — and merge bypass is granted per *actor*, all-or-nothing. So:
+  in v1, required review is on **unconditionally** for every protected
+  target branch and the App holds no bypass; GitHub enforces human review
+  for every tier, including T0. The day T0 auto-merge activates
+  (risk-tiers), the merge actor must be granted ruleset bypass, and from
+  that moment GitHub no longer enforces review for *any* PR that actor
+  merges — the enforcer becomes the factory's own policy engine. That trust
+  shift is accepted only with its tripwire: **any bypass merge whose
+  evidence envelope records tier ≠ T0 or lacks a policy-decision record is
+  a security event** — bypass revoked, merge reverted, ratchet frozen.
+  Recorded in the gap ledger (#21); autonomy's first activation is exactly
+  when an enterprise reviewer looks hardest, so this is stated in
+  collateral, not discovered in an audit.
 - **Secrets at rest, separated from agent reach:** the App private key and
   provider API keys live in the **operator's** macOS Keychain / local `.env`
   (gitignored); never in repo, container images, or evidence artifacts.

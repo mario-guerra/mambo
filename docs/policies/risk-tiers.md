@@ -29,7 +29,7 @@ are different things:
 
 | Tier | Change classes | Reversibility assumption | Plan approval | Merge approval (initial) |
 |---|---|---|---|---|
-| **T0** | Docs, comments, formatting, non-executed config | Reversible | Auto | Auto-merge eligible once tripwires + revert automation exist; human until then |
+| **T0** | Docs, comments, formatting, non-executed config | Reversible | Auto | Auto-merge eligible once tripwires + revert automation exist **and the ADR-0004 bypass trust shift is accepted** (GitHub cannot enforce per-tier review; bypass moves enforcement to the policy engine, tripwired); human until then |
 | **T1** | Tests, dev tooling, CI config (non-secret), dependency patch bumps | Reversible | Auto | Green checks + human approval; ratchets to sampled review |
 | **T2** | Production source code | Reversible via revert | Auto | Human approval required |
 | **T3** | Auth/identity, secrets handling, release/infra config, workflow definitions, `.agent/` skills, `contracts/` schemas + their invariant tests, ADRs and the reference architecture, CI workflow definitions, this policy | Compensatable or irreversible | **Human approval of the plan** | Human approval + security-review stage evidence |
@@ -77,8 +77,14 @@ Autonomy loosens only on measured evidence, per (workflow type × tier):
 - **Independence precondition:** a ratchet evaluation runs only after the
   **evaluator-independence check** (named in ADR-0007's verification-tooling
   list) passes over every outcome in the trailing window: per request, the
-  `happy-gate` stage's `model_invocations` model set is disjoint from the
-  `architect` and `revise` stages'. The entire ratchet rests on the evaluator signal
+  `happy-gate` stage's `model_invocations` model set is **non-empty and**
+  disjoint from the
+  `architect` and `revise` stages'. Non-empty is load-bearing: the empty set
+  is disjoint from everything, and a gate that recorded zero invocations is
+  exactly what a broken or faked evaluator looks like. The evidence schema
+  also forbids it (probabilistic ⇒ `model_invocations` with `minItems: 1`),
+  but this check does not lean on the schema staying that way — defense in
+  depth, both named. The entire ratchet rests on the evaluator signal
   being independent, and one routing-table edit could silently converge
   evaluator and generator — so, exactly like chain verification, autonomy
   never loosens on outcomes whose independence is asserted rather than

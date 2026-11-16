@@ -126,6 +126,16 @@
             }
           },
           {
+            "description": "Probabilistic stages must record at least one model invocation. An empty or absent set is what a broken or faked evaluator looks like, and the evaluator-independence check (docs/policies/risk-tiers.md) must never pass vacuously because the empty set is disjoint from everything (critique round 8).",
+            "if": { "properties": { "kind": { "const": "probabilistic" } } },
+            "then": {
+              "required": ["model_invocations"],
+              "properties": {
+                "model_invocations": { "type": "array", "minItems": 1 }
+              }
+            }
+          },
+          {
             "description": "Verdict values must match the stage's verdict kind.",
             "if": { "properties": { "verdict_kind": { "const": "pass-fail" } } },
             "then": { "properties": { "verdict": { "enum": ["pass", "fail"] } } }

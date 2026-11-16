@@ -145,7 +145,7 @@
       "items": { "type": "string" },
       "description": "Tools/MCP servers the stage adapter may mount; the global catalog is never injected (ADR-0008). Empty array = agent runs with no mounted tools."
     },
-    "execution_plane": { "type": "string", "enum": ["linux-container", "macos"], "description": "Resolved plane; set by the scheduler, not the requester." }
+    "execution_plane": { "type": "string", "enum": ["linux-container", "macos"], "description": "Resolved plane; set by the scheduler, not the requester. On the macos plane the agent user is default-denied all loopback/host-local network destinations except the model gateway and the local-fixture port range 30000-31999: test fixtures (mock HTTP/WebSocket servers) must bind inside that range or their connects fail as packet-filter timeouts (ADR-0005)." }
   },
   "allOf": [
     {

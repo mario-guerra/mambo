@@ -180,7 +180,27 @@ PR in a real repo with rendered evidence; **P3 exit** = second contrasting repo
 + metrics baseline published. Top risks: Restate Rust SDK maturity (spike in
 P1 week 1), CLI-agent output-parsing stability (contract tests + adapter per
 agent), Luna/Terra Rust throughput (mitigate with tighter specs; measured, not
-assumed).
+assumed), and — **largest in build hours — the verification bill below.**
+
+**The verification bill — enumerated and sequenced.** Eight critique rounds
+added named verification and hardening deliverables one justified finding at
+a time; nobody summed the column until round 8. Summed: plausibly more
+engineering than the stage runner they guard. The ledger, with the gate each
+item actually blocks — **nothing here blocks building the features
+themselves; each item blocks only the *claim* its feature makes**, and this
+sequencing is the de-escalation:
+
+| Gates | Deliverables (sources) |
+|---|---|
+| **P1 exit** — "evidence-based planning" is claimable | `verify-chain` + daily timer; no-UPDATE/DELETE test; contract↔evidence consistency test; evidence↔span↔attribution + span-id tests (ADR-0007) |
+| **First mutating request** (P2 entry) | credential-revocation service + its two checks (ADR-0004) |
+| **First rendered PR comment** (P2) | evidence renderer + hostile-string fixtures (ADR-0007) |
+| **First ratchet promotion** (≥30 outcomes, so well after P2) | evaluator-independence test (risk-tiers precondition consumes it) |
+| **Plane-B registration** (not any phase; first Xcode stage) | the entire plane-B stack: UID split, janitor, PF anchor + listener-first probes, enablement gate, infra drift detection, hostile-collection fixtures (ADR-0005) |
+
+The schema invariant suite (57 tests) is the only verification machinery that
+exists today; everything above is unbuilt and stays visible here rather than
+scattered across ADR prose.
 
 ## 11. Cross-Boundary Impact Analysis
 

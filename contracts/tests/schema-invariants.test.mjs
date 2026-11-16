@@ -173,6 +173,10 @@ expect("evidence E9: deterministic stage with model_invocations is INVALID", ev,
   stageWith({ kind: "deterministic", name: "context-snapshot", verdict_kind: "pass-fail", verdict: "pass" }), false);
 expect("evidence E9b: deterministic stage without invocations and zero repairs is valid", ev,
   stageWith({ kind: "deterministic", name: "context-snapshot", verdict_kind: "pass-fail", verdict: "pass", model_invocations: undefined, format_repairs: 0 }), true);
+expect("evidence E9c: probabilistic stage WITHOUT model_invocations is INVALID — the independence check must never pass vacuously on an empty evaluator set", ev,
+  stageWith({ model_invocations: undefined }), false);
+expect("evidence E9d: probabilistic stage with EMPTY model_invocations is INVALID", ev,
+  stageWith({ model_invocations: [] }), false);
 expect("evidence E10: pass-fail verdict_kind with verdict 'go' is INVALID", ev,
   stageWith({ verdict_kind: "pass-fail", verdict: "go" }), false);
 expect("evidence E10b: go-hold verdict_kind with verdict 'report' is INVALID", ev,

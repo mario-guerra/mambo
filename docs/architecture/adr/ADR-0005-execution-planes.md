@@ -147,9 +147,16 @@ practical necessity, not demo theater.
      like a policy decision, and PF cannot express "allow if the listener is
      owned by the same user". So the anchor also allows `solo-worker` →
      `127.0.0.1` within a named **fixture port range** (v1: 30000–31999);
-     stage contracts document that local test fixtures must bind inside it,
+     the stage contract schema's `execution_plane` field carries the range
+     in its description (the one artifact stage authors actually read),
      factory service ports are assigned outside it, and the conformance gate
-     asserts that disjointness. Internet
+     asserts that disjointness. Two residuals, stated: the range is reserved
+     **by convention** on the operator's host — anything else the operator
+     binds in 30000–31999 is reachable by a compromised agent *by design*;
+     and a fixture binding outside the range fails as a PF timeout, the same
+     opaque failure this allow exists to avoid, so the stage runner's
+     failure summary for plane-B connect timeouts names the fixture range as
+     the first diagnostic. Internet
      egress for `solo-worker` stays open in v1 (Xcode stages legitimately
      fetch packages — SPM, CocoaPods); that remains gap #17. Under the earlier
      single-UID design this rule was vacuous: it would have either blocked
@@ -256,8 +263,11 @@ practical necessity, not demo theater.
   sources, records their hashes, and the worker startup/daily gate compares
   host hashes and modes to the repository versions. Missing files or drift
   fail closed, so host-only edits cannot silently evade review. These
-  files and their conformance harness are Phase 1 prerequisites: plane B
-  cannot be enabled until they exist and pass.
+  files and their conformance harness are **plane-B registration
+  prerequisites** — the plane cannot register until they exist and pass —
+  and registration is bound to no phase: the factory's early milestones run
+  entirely on plane A and need none of this stack (ref-arch §10
+  verification bill).
 - **Plane selection** is deterministic and, in v1, *simple*: a static mapping
   from the request envelope's `execution_profile` to one of two planes — an
   `if` statement, not a scheduler. There is no silent fallback across planes

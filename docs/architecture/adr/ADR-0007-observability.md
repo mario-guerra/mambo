@@ -88,8 +88,16 @@ Three deliberately separated data products sharing one correlation key
   operator; a break discovered by the timer is bounded to at most one
   day old, not "whenever someone happens to run the tool".
 
-  **Verification tooling (Phase 1 deliverables, tracked in the ref-arch
-  milestones, not yet built):** a `verify-chain` command that recomputes the
+  **Operational vocabulary, defined once for the whole package:** wherever
+  this package says "security event: … page the operator", the control is
+  the **fail-closed action** (ratchet frozen, plane refused registration,
+  export blocked, request held) and the "page" is a local notification to
+  the sole operator. v1 has no alerting infrastructure and claims none —
+  gap ledger #22.
+
+  **Verification tooling (not yet built; enumerated and sequenced in the
+  ref-arch §10 verification bill, where each check gates the claim it
+  protects rather than Phase 1 wholesale):** a `verify-chain` command that recomputes the
   global chain from the stored bytes per the hash definition above and
   reports any break or `seq` discontinuity; a conformance test asserting the
   running service cannot `UPDATE`/`DELETE` an evidence row; a
@@ -100,13 +108,16 @@ Three deliberately separated data products sharing one correlation key
   and the evidence↔span↔attribution-row consistency test named under
   Consequences. Three more, added after critique round 7: an
   **evaluator-independence test** that, for each request, asserts the
-  `happy-gate` stage's `model_invocations` model set is disjoint from the
-  plan-authoring `architect` and `revise` stages' — the independence ratchet precondition in
+  `happy-gate` stage's `model_invocations` model set is **non-empty** and
+  disjoint from the
+  plan-authoring `architect` and `revise` stages' (the empty set is disjoint
+  from everything; a vacuous pass must not loosen autonomy) — the independence ratchet precondition in
   `docs/policies/risk-tiers.md` consumes this check; a
   **credential-revocation check** that mints a GitHub installation token,
-  revokes it, asserts the platform rejects it afterward, and (stage-runner
-  side) asserts every mutating stage has a matching revocation audit row or a
-  recorded policy exception (ADR-0004); and **renderer hostile-string
+  revokes it, asserts the platform rejects it afterward, and asserts every
+  mint audit row has a matching revocation row or a
+  recorded policy exception — quantified over the mint rows, so the check
+  enumerates its own domain from the store it audits (ADR-0004); and **renderer hostile-string
   fixtures** — forged check-passed blocks, `@`-mentions, HTML comments,
   oversized envelopes — asserting the rendering discipline below. The schema
   invariant suite (`contracts/tests/`) exists today
@@ -127,9 +138,12 @@ Three deliberately separated data products sharing one correlation key
   `security-review: passed` block. GitHub caps comments at 65,536
   characters: truncation is deterministic and lowest-priority-first —
   per-stage detail drops before stage summaries, which drop before policy,
-  approvals, and outcome, which never drop — and every comment ends with a
-  link to the full stored envelope, so what falls off the comment is detail,
-  never the verdict.
+  approvals, and outcome, which never drop — and every comment ends with the
+  request id and envelope content hash as a **reference, not a hyperlink**:
+  the evidence store is compose-internal by design, no browser can reach it,
+  and it will not be exposed to make a link resolve. The operator retrieves
+  the full envelope with the factory CLI (`solo evidence <request_id>`).
+  What falls off the comment is detail, never the verdict.
 - Audit queries never depend on logs or traces. Acceptance test: any PR → full
   evidence envelope in one query (reference architecture N5).
 - Prompt/output payloads are stored as content-addressed artifacts with an
