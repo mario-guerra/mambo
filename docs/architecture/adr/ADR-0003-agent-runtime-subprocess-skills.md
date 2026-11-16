@@ -43,6 +43,13 @@ conflating them is how retries become either useless or dangerous:
 | **Semantic** | Output parses but the verdict is HOLD/fail, or repairs are exhausted | Routed per the stage contract's `verdict_spec` (`route_on_hold`, bounded by `max_loops`), then to the exception queue. Never blind-retried — same inputs produce correlated failures. |
 | **Policy** | Budget exceeded, tool-allowlist violation, credential-scope denial | **Never retried.** Terminal for the attempt; surfaces as a policy decision in the envelope and, where applicable, the exception queue. Retrying a policy denial is an escalation-of-privilege attempt by loop. |
 
+One explicit carve-out across all four classes: **security events are not
+failures.** A one-shot dispatch token rejected as already spent, or a worker
+submission failing with *token already used* (ADR-0005), is never classified
+as transport and never retried — it holds the request, pauses dispatch to
+the plane, and pages the operator. A retry loop around a security signal is
+how an implementer converts a compromise detector into log noise.
+
 The `.agent/` directory is thereby promoted from "prompt library" to the
 factory's **skills registry**: versioned, content-addressed, cited in evidence.
 

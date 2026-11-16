@@ -27,9 +27,12 @@ are different things:
 | **T2** | Production source code | Reversible via revert | Auto | Human approval required |
 | **T3** | Auth/identity, secrets handling, release/infra config, workflow definitions, `.agent/` skills, `contracts/` schemas + their invariant tests, ADRs and the reference architecture, CI workflow definitions, this policy | Compensatable or irreversible | **Human approval of the plan** | Human approval + security-review stage evidence |
 
-The machine-readable T3 path list is `.lockedfiles` (repo root); it and this
-policy must agree. The glob list below mirrors `.lockedfiles` verbatim, and
-**the agreement is machine-checked, not declared**: the committed test suite
+**The normative T3 path list is `.lockedfiles`** (repo root); the mirror
+block below and the table row above are derived views of it. The prose in
+the T3 table row is a human-readable *summary* and carries no authority of
+its own — any dispute between prose and globs resolves in favor of
+`.lockedfiles`. The mirror block repeats the globs verbatim so that the
+agreement is **machine-checked, not declared**: the committed test suite
 (`contracts/tests/policy-consistency.test.mjs`, run by `npm test` alongside
 the schema invariants) fails if this block and `.lockedfiles` diverge in
 either direction.
@@ -57,6 +60,11 @@ lowered mid-flight.
 
 Autonomy loosens only on measured evidence, per (workflow type × tier):
 
+- **Chain-verification precondition:** a ratchet evaluation runs only after
+  `verify-chain` (ADR-0007) has passed against the current evidence chain
+  head. Autonomy never loosens on evidence whose integrity has not been
+  verified since the last promotion; a failed verification freezes the
+  ratchet at its current tier until resolved.
 - **Promotion rule (v0):** over the trailing **30 outcomes** for the (workflow
   type × tier): acceptance rate **≥ 95%** AND **zero policy violations** AND
   **zero reverts** → mandatory review downgrades to sampled review (T1), or

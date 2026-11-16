@@ -26,6 +26,14 @@ independent review:
   round returns **zero material findings** — not merely after the previous
   round's findings were addressed, because fixes themselves can introduce
   defects and must survive a critique before being trusted.
+  **"Material" is defined mechanically, not judged by the operator on
+  freeze day:** any finding the critique itself ranks at its two highest
+  severity levels (🔴 critical / 🟠 high, or the reviewer's equivalent
+  scale) is material and blocks freeze. Lower-ranked (🟡/⚪) findings do
+  not block freeze but **each requires a recorded disposition before it**
+  — a fix in the freeze commit, or an accepted-with-reason entry in the
+  gap ledger or commit message. An undispositioned finding of any rank
+  blocks freeze.
 - **Process corrections, on the record:** earlier commits that labeled
   in-flight Phase 0 ADRs "Accepted" were mislabeled. The 2026-11-16 freeze
   (commit `2452ca0`) was **premature by the criterion above** — it was

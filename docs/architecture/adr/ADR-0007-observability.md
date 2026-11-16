@@ -78,6 +78,16 @@ Three deliberately separated data products sharing one correlation key
      upgrade path for adversarial settings; at n=1 the threat model is
      accidental mutation and honest-mistake coverup, which 1+2 defeat.
 
+  **Verification cadence — a chain nobody reads is a decoration.** The
+  chain is verified on schedule, not on suspicion: `verify-chain` runs
+  (a) **before every ratchet evaluation** — autonomy never loosens on
+  evidence whose chain has not been verified since the last promotion
+  (precondition recorded in `docs/policies/risk-tiers.md`); (b) on a
+  daily timer; (c) before any evidence export or publication. A failed
+  verification freezes the ratchet at its current tier and pages the
+  operator; a break discovered by the timer is bounded to at most one
+  day old, not "whenever someone happens to run the tool".
+
   **Verification tooling (Phase 1 deliverables, tracked in the ref-arch
   milestones, not yet built):** a `verify-chain` command that recomputes the
   global chain from the stored bytes per the hash definition above and

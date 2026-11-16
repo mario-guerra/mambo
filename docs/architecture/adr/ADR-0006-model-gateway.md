@@ -22,8 +22,18 @@ service, not a proxy product:
   tier; codegen → Luna/Terra). Each routing-table entry carries the model
   properties the budget math needs: `context_window_tokens`,
   `max_output_tokens`, `input_usd_per_mtok`, `cached_input_usd_per_mtok`, and
-  `output_usd_per_mtok`. The table is the single source for these numbers;
-  policy version is recorded in evidence.
+  `output_usd_per_mtok`; plus two per-stage-class properties:
+  `expected_case_usd` (admission estimate) and `min_useful_output_tokens`
+  (the smallest completion worth paying for — below it, refuse before
+  spending). The table is the single source for these numbers; policy
+  version is recorded in evidence.
+- **Recalibration has a trigger, not a vibe:** `expected_case_usd` is
+  operator-seeded, then recomputed per stage class once 20 completed stages
+  of that class exist (trailing-20 median of actual `model_cost_usd`), and
+  immediately whenever the trailing-10 median diverges from the current
+  estimate by more than 1.5× in either direction. Every recalibration is a
+  routing-policy **version bump recorded in evidence** — estimates change by
+  audit-visible policy updates, never by silent drift.
 - **Budget enforcement:** per-request and per-stage ceilings (USD, tokens,
   calls) from the request envelope; the gateway refuses calls that would exceed
   ceilings and signals the orchestrator to checkpoint + escalate rather than
@@ -33,7 +43,7 @@ service, not a proxy product:
   Cost-per-accepted-outcome is computed from this, not estimated.
 - **CLI-agent enforcement — preventive, not just forensic.** CLI-agent codegen
   is the *dominant* spend, so post-hoc reconciliation alone would mean the
-  budget system preventively controls only the cheap calls. Three mechanisms
+  budget system preventively controls only the cheap calls. Four mechanisms
   apply, in order of strength:
   1. **Launch admission is expected-case, so budgets stay honest.** An
      earlier draft gated stage launch on the full worst case
@@ -47,22 +57,52 @@ service, not a proxy product:
      table (operator-seeded in v1; recalibrated from measured
      stage-economics history as it accumulates — the evidence store
      already records actuals) and `safety_factor` is 2.0, versioned with
-     the routing policy. A stage's `budgets.cost_usd` is therefore set to
-     what the operator genuinely intends to spend, and the ceiling is made
-     *real* by mechanism 2, not by admission-time pessimism.
-  2. **Per-turn preventive cutoff — the hard guarantee.** For
-     gateway-metered agents, before each agent turn the gateway checks
+     the routing policy. Admission also checks **budget↔route coherence**:
+     `budgets.cost_usd ≥ expected_case_usd` for the resolved route — a
+     stage whose ceiling cannot cover its own expected cost is
+     misconfigured and is rejected *at admission, with that reason*, never
+     launched into a ceiling it must hit. A stage's `budgets.cost_usd` is
+     therefore set to what the operator genuinely intends to spend, and
+     the ceiling is made *real* by mechanism 2, not by admission-time
+     pessimism.
+  2. **Per-call preventive enforcement — exact where exactness is free.**
+     The gateway is an in-line proxy: at call time it **holds the actual
+     request** and knows the real input token count, so there is no reason
+     to price a hypothetical full context window. (An earlier draft
+     reserved a full worst-case turn — `context_window_tokens` of input
+     plus `max_output_tokens` — which strands
+     `(context_window_tokens × input_usd_per_mtok + max_output_tokens × output_usd_per_mtok) ÷ 1e6`
+     of every honest budget and, for large-context premium routes, exceeds
+     a typical stage ceiling outright: admit-to-fail rebuilt one mechanism
+     downstream.) Per call, the gateway computes from routing-table fields:
 
-     `spent_so_far_usd + (context_window_tokens × input_usd_per_mtok + max_output_tokens × output_usd_per_mtok) ÷ 1e6 ≤ budgets.cost_usd`
+     `remaining_usd = budgets.cost_usd − spent_so_far_usd`
+     `affordable_output_tokens = (remaining_usd − actual_input_tokens × input_usd_per_mtok ÷ 1e6) × 1e6 ÷ output_usd_per_mtok`
 
-     — i.e., could the worst-case *next turn* overdraw the stage ceiling?
-     If so, the gateway refuses the call and signals the orchestrator to
-     checkpoint + escalate (never die mid-mutation; recovery reserve per
-     §3.6). The worst-case formula survives only in this one-turn form,
-     where its pessimism is bounded to a single turn's cost — a few
-     percent of a stage budget, not 10–20× of it. Overdraft is therefore
-     bounded by one worst-case turn, preventively, without inflating
-     launch-time ceilings.
+     and **clamps the call's `max_tokens` to
+     `min(max_output_tokens, affordable_output_tokens)`** — a call the
+     gateway forwards *cannot* overdraw the ceiling, because the provider
+     cannot bill output beyond the clamp. (Input is priced at the full
+     uncached rate — cached-prefix discounts only make true spend lower,
+     so the check is a correct upper bound without needing cache
+     visibility.) The gateway refuses (and signals
+     checkpoint + escalate — never die mid-mutation; recovery reserve per
+     §3.6) only when the input cost alone exceeds `remaining_usd`, or when
+     `affordable_output_tokens < min_useful_output_tokens` (a
+     routing-table property per stage class, versioned with the policy) —
+     both refusals happen **before any spend on that call**. Enforcement
+     is therefore exact on input (known), capped on output (clamped), and
+     strands nothing: the only budget a stage cannot use is the tail
+     below one minimally useful completion.
+  2b. **Coherence of 1 and 2:** because admission requires
+     `cost_usd ≥ expected_case_usd` and the per-call check reserves only
+     actual input + one minimally useful output, an admitted stage can be
+     refused at its first call only when the assembled context plus one
+     minimally useful completion already costs more than the entire
+     ceiling — a real fault (context assembly blew past the expectation
+     the estimate was calibrated on), surfaced at zero marginal spend
+     with a named reason, not a mechanism contradicting its own
+     admission.
   3. **In-flight supervision caps:** `max_agent_turns` and
      `budgets.wall_time_seconds` are enforced by the supervisor (turn counting
      + timeout/kill), bounding runaway loops regardless of billing visibility.
@@ -104,6 +144,6 @@ service, not a proxy product:
   agents without base-URL override, *fine-grained* cost enforcement is
   reconciliation-grade — preventive guarantees degrade to expected-case
   admission plus turn/wall caps (gap ledger #7). Expected-case admission can
-  admit a stage that the per-turn cutoff later stops short of completion;
-  that surfaces as a checkpoint + escalate, which is the designed behavior,
-  not a failure mode to hide.
+  admit a stage that the per-call enforcement later stops short of
+  completion; that surfaces as a checkpoint + escalate, which is the
+  designed behavior, not a failure mode to hide.

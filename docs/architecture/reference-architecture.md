@@ -134,13 +134,15 @@ tokens); **agent reaching control-plane services via localhost lateral
 movement — Postgres, Restate admin, proxy admin on the shared host**
 (mitigation: authenticated services only, admin surfaces unpublished on the
 compose-internal network, evidence-writer credentials never on execution
-planes, per-user PF deny rules for `solo-worker` → control-plane ports;
+planes, worker/agent UID split with inter-stage janitor resets, per-user PF
+deny rules for the agent user → the two published loopback ports;
 ADR-0005); agent escaping task scope (mitigation: tier raise on out-of-scope
 paths, branch protection, no self-approval); poisoned skill files (mitigation:
 skills are T3-gated, content-hashed in evidence); evidence forgery/deletion
 (mitigation: insert-only grants, factory-wide hash chain over a gapless
 serialized counter; ADR-0007); runaway spend (mitigation: expected-case
-admission, per-turn gateway budget cutoff, turn/wall caps, kill switches;
+admission with budget↔route coherence, per-call input-exact enforcement with
+output clamping at the gateway, turn/wall caps, kill switches;
 ADR-0006). AuthN/AuthZ per ADR-0004.
 
 ## 8. Resilience
