@@ -1,0 +1,234 @@
+{
+  "schema_version": 1,
+  "diagram_type": "lifecycle",
+  "meta": {
+    "title": "SOLO Factory Request Lifecycle",
+    "locale": "en",
+    "quality_profile": "showcase",
+    "viewBox": [
+      1020,
+      700
+    ],
+    "views": [
+      {
+        "id": "happy-path",
+        "label": "Happy path",
+        "focus": [
+          "received",
+          "qualified",
+          "running",
+          "evaluating",
+          "completed"
+        ],
+        "note": "A qualified request runs under policy and completes with evidence."
+      },
+      {
+        "id": "approval-wait",
+        "label": "Approval wait",
+        "focus": [
+          "evaluating",
+          "approval",
+          "completed",
+          "rejected"
+        ],
+        "note": "Policy may require a human decision before completion."
+      },
+      {
+        "id": "recovery",
+        "label": "Recovery and escalation",
+        "focus": [
+          "running",
+          "checkpointed",
+          "failed"
+        ],
+        "note": "Failures and budget exhaustion checkpoint instead of abandoning work."
+      }
+    ]
+  },
+  "lanes": [
+    {
+      "id": "main",
+      "label": "Request state"
+    },
+    {
+      "id": "governance",
+      "label": "Policy and approval"
+    },
+    {
+      "id": "recovery",
+      "label": "Recovery"
+    },
+    {
+      "id": "terminal",
+      "label": "Terminal outcomes"
+    }
+  ],
+  "states": [
+    {
+      "id": "received",
+      "type": "start",
+      "label": "Received",
+      "sublabel": "intent submitted",
+      "lane": "main",
+      "col": 0,
+      "step": "01"
+    },
+    {
+      "id": "qualified",
+      "type": "active",
+      "label": "Qualified",
+      "sublabel": "envelope valid",
+      "lane": "main",
+      "col": 1,
+      "step": "02"
+    },
+    {
+      "id": "running",
+      "type": "active",
+      "label": "Running",
+      "sublabel": "durable workflow",
+      "lane": "main",
+      "col": 2,
+      "step": "03"
+    },
+    {
+      "id": "evaluating",
+      "type": "decision",
+      "label": "Evaluating",
+      "sublabel": "policy from evidence",
+      "lane": "main",
+      "col": 3,
+      "step": "04"
+    },
+    {
+      "id": "completed",
+      "type": "success",
+      "label": "Completed",
+      "sublabel": "evidence retained",
+      "lane": "main",
+      "col": 4,
+      "step": "05"
+    },
+    {
+      "id": "approval",
+      "type": "waiting",
+      "label": "Human Approval",
+      "sublabel": "T3 or sampled",
+      "lane": "governance",
+      "col": 1,
+      "tag": "wait state"
+    },
+    {
+      "id": "checkpointed",
+      "type": "failure",
+      "label": "Checkpointed",
+      "sublabel": "budget or fault",
+      "lane": "recovery",
+      "col": 0,
+      "tag": "recoverable"
+    },
+    {
+      "id": "rejected",
+      "type": "failure",
+      "label": "Rejected",
+      "sublabel": "policy denied",
+      "lane": "terminal",
+      "col": 0,
+      "tag": "terminal"
+    },
+    {
+      "id": "failed",
+      "type": "failure",
+      "label": "Failed",
+      "sublabel": "outcome recorded",
+      "lane": "terminal",
+      "col": 2,
+      "tag": "terminal"
+    }
+  ],
+  "transitions": [
+    {
+      "from": "received",
+      "to": "qualified",
+      "variant": "emphasis"
+    },
+    {
+      "from": "qualified",
+      "to": "running",
+      "variant": "emphasis"
+    },
+    {
+      "from": "running",
+      "to": "evaluating",
+      "variant": "security"
+    },
+    {
+      "from": "evaluating",
+      "to": "completed",
+      "variant": "emphasis",
+      "route": "straight"
+    },
+    {
+      "from": "evaluating",
+      "to": "approval",
+      "label": "approval required",
+      "variant": "security",
+      "route": "drop",
+      "fromSide": "bottom",
+      "toSide": "top"
+    },
+    {
+      "from": "approval",
+      "to": "completed",
+      "label": "approved",
+      "variant": "security"
+    },
+    {
+      "from": "approval",
+      "to": "rejected",
+      "label": "denied",
+      "variant": "security",
+      "route": "drop",
+      "fromSide": "bottom",
+      "toSide": "top"
+    },
+    {
+      "from": "running",
+      "to": "checkpointed",
+      "label": "budget exhausted",
+      "variant": "security",
+      "route": "drop",
+      "fromSide": "bottom",
+      "toSide": "top"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "Durable Progress",
+      "items": [
+        "Accepted requests resume from their last workflow checkpoint",
+        "Envelope validation occurs before workflow admission",
+        "Every terminal state retains its evidence"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "Governed Authority",
+      "items": [
+        "Policy decides auto-proceed, sampling, or required approval",
+        "Human approval is a policy outcome, not a hardcoded step",
+        "T3 requests require plan approval"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "Safe Failure",
+      "items": [
+        "Budget exhaustion checkpoints and escalates",
+        "Recoverable faults may resume from the checkpoint",
+        "Policy denials never retry"
+      ]
+    }
+  ]
+}

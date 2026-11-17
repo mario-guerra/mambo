@@ -1,0 +1,309 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "SOLO Factory System Architecture",
+    "locale": "en",
+    "quality_profile": "showcase",
+    "views": [
+      {
+        "id": "request-path",
+        "label": "Request path",
+        "focus": [
+          "operator",
+          "intake",
+          "policy",
+          "orchestrator",
+          "runner"
+        ],
+        "note": "Trace qualified intent through the governed control plane."
+      },
+      {
+        "id": "execution-boundary",
+        "label": "Execution boundary",
+        "focus": [
+          "orchestrator",
+          "runner",
+          "linux",
+          "macos",
+          "models"
+        ],
+        "note": "Stages dispatch to isolated execution planes and routed models."
+      },
+      {
+        "id": "evidence-delivery",
+        "label": "Evidence and delivery",
+        "focus": [
+          "orchestrator",
+          "evidence",
+          "github"
+        ],
+        "note": "Evidence is retained and rendered with the draft pull request."
+      }
+    ]
+  },
+  "components": [
+    {
+      "id": "operator",
+      "type": "external",
+      "label": "Operator",
+      "sublabel": "CLI, ticket, or chat",
+      "pos": [
+        36,
+        300
+      ],
+      "size": [
+        130,
+        62
+      ]
+    },
+    {
+      "id": "intake",
+      "type": "backend",
+      "label": "Intake",
+      "sublabel": "normalize requests",
+      "pos": [
+        220,
+        300
+      ],
+      "size": [
+        150,
+        62
+      ]
+    },
+    {
+      "id": "policy",
+      "type": "security",
+      "label": "Policy Engine",
+      "sublabel": "risk + approvals",
+      "pos": [
+        420,
+        190
+      ],
+      "size": [
+        150,
+        62
+      ]
+    },
+    {
+      "id": "orchestrator",
+      "type": "backend",
+      "label": "Restate Orchestration",
+      "sublabel": "durable workflows",
+      "pos": [
+        620,
+        300
+      ],
+      "size": [
+        168,
+        62
+      ]
+    },
+    {
+      "id": "runner",
+      "type": "backend",
+      "label": "Stage Runner",
+      "sublabel": "bounded agent adapter",
+      "pos": [
+        830,
+        520
+      ],
+      "size": [
+        145,
+        62
+      ]
+    },
+    {
+      "id": "linux",
+      "type": "cloud",
+      "label": "Linux Plane",
+      "sublabel": "isolated workspace",
+      "pos": [
+        1020,
+        140
+      ],
+      "size": [
+        142,
+        62
+      ]
+    },
+    {
+      "id": "macos",
+      "type": "cloud",
+      "label": "macOS Plane",
+      "sublabel": "Xcode workloads",
+      "pos": [
+        1020,
+        620
+      ],
+      "size": [
+        142,
+        62
+      ]
+    },
+    {
+      "id": "models",
+      "type": "external",
+      "label": "LLM Providers",
+      "sublabel": "tier-routed calls",
+      "pos": [
+        830,
+        700
+      ],
+      "size": [
+        145,
+        62
+      ]
+    },
+    {
+      "id": "evidence",
+      "type": "database",
+      "label": "Evidence Store",
+      "sublabel": "tamper-evident envelopes",
+      "pos": [
+        620,
+        620
+      ],
+      "size": [
+        168,
+        62
+      ]
+    },
+    {
+      "id": "github",
+      "type": "external",
+      "label": "GitHub",
+      "sublabel": "draft PR + evidence",
+      "pos": [
+        400,
+        720
+      ],
+      "size": [
+        142,
+        62
+      ]
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "SOLO Factory control plane",
+      "wraps": [
+        "intake",
+        "policy",
+        "orchestrator",
+        "runner",
+        "evidence"
+      ],
+      "pad": 24
+    },
+    {
+      "kind": "security-group",
+      "label": "Isolated execution planes",
+      "wraps": [
+        "linux",
+        "macos"
+      ],
+      "pad": 18
+    }
+  ],
+  "connections": [
+    {
+      "from": "operator",
+      "to": "intake",
+      "label": "qualified intent",
+      "variant": "emphasis",
+      "labelDy": 55
+    },
+    {
+      "from": "intake",
+      "to": "policy",
+      "label": "risk tier",
+      "variant": "security",
+      "route": "orthogonal-h"
+    },
+    {
+      "from": "policy",
+      "to": "orchestrator",
+      "label": "policy record",
+      "variant": "security",
+      "route": "orthogonal-h"
+    },
+    {
+      "from": "orchestrator",
+      "to": "runner",
+      "label": "stage contract",
+      "variant": "emphasis",
+      "labelDy": 55
+    },
+    {
+      "from": "runner",
+      "to": "linux",
+      "label": "dispatch"
+    },
+    {
+      "from": "runner",
+      "to": "macos",
+      "label": "dispatch"
+    },
+    {
+      "from": "runner",
+      "to": "models",
+      "label": "gateway-routed call",
+      "variant": "dashed",
+      "route": "orthogonal-v",
+      "labelAt": [
+        902,
+        625
+      ]
+    },
+    {
+      "from": "orchestrator",
+      "to": "evidence",
+      "label": "checkpoints and evidence",
+      "variant": "security",
+      "route": "orthogonal-v"
+    },
+    {
+      "from": "evidence",
+      "to": "github",
+      "label": "rendered evidence",
+      "variant": "dashed",
+      "route": "orthogonal-h",
+      "labelDy": 30,
+      "labelAt": [
+        581,
+        796
+      ]
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "Control Plane",
+      "items": [
+        "Every entry point becomes a request envelope before work starts",
+        "Policy evaluates risk tier and measured track record",
+        "Durable orchestration checkpoints each workflow stage"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "Guardrails",
+      "items": [
+        "Agents receive no user credentials in their workspaces",
+        "GitHub mutations are marker-based and reconciled",
+        "Budget exhaustion checkpoints and escalates"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "Evidence",
+      "items": [
+        "Evidence envelopes retain decisions, checks, costs, and approvals",
+        "Evidence is the system of record for every request",
+        "Implement requests render evidence in a draft PR comment"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,189 @@
+{
+  "schema_version": 1,
+  "diagram_type": "sequence",
+  "meta": {
+    "title": "Plan Request Sequence",
+    "locale": "en",
+    "quality_profile": "showcase",
+    "column_fit": "spread",
+    "viewBox": [
+      1120,
+      860
+    ],
+    "views": [
+      {
+        "id": "normalization",
+        "label": "Normalization",
+        "focus": [
+          "operator",
+          "intake",
+          "policy"
+        ],
+        "note": "Intent becomes a qualified request before any workflow starts."
+      },
+      {
+        "id": "planning",
+        "label": "Planning and gate",
+        "focus": [
+          "orchestrator",
+          "runner",
+          "models"
+        ],
+        "note": "The planner and independent happy gate execute through bounded stages."
+      },
+      {
+        "id": "evidence",
+        "label": "Evidence outcome",
+        "focus": [
+          "orchestrator",
+          "evidence",
+          "operator"
+        ],
+        "note": "The package and policy decision are retained as evidence."
+      }
+    ]
+  },
+  "participants": [
+    {
+      "id": "operator",
+      "type": "external",
+      "label": "Operator"
+    },
+    {
+      "id": "intake",
+      "type": "backend",
+      "label": "Intake"
+    },
+    {
+      "id": "policy",
+      "type": "security",
+      "label": "Policy"
+    },
+    {
+      "id": "orchestrator",
+      "type": "backend",
+      "label": "Orchestrator"
+    },
+    {
+      "id": "runner",
+      "type": "backend",
+      "label": "Stage Runner"
+    },
+    {
+      "id": "models",
+      "type": "external",
+      "label": "Models"
+    },
+    {
+      "id": "evidence",
+      "type": "database",
+      "label": "Evidence"
+    }
+  ],
+  "messages": [
+    {
+      "from": "operator",
+      "to": "intake",
+      "y": 180,
+      "label": "submit intent"
+    },
+    {
+      "from": "intake",
+      "to": "policy",
+      "y": 250,
+      "label": "classify risk and authority",
+      "variant": "security"
+    },
+    {
+      "from": "policy",
+      "to": "orchestrator",
+      "y": 320,
+      "label": "start with policy record",
+      "variant": "security"
+    },
+    {
+      "from": "orchestrator",
+      "to": "runner",
+      "y": 390,
+      "label": "run architect stage",
+      "variant": "emphasis"
+    },
+    {
+      "from": "runner",
+      "to": "models",
+      "y": 460,
+      "label": "bounded model invocation"
+    },
+    {
+      "from": "models",
+      "to": "runner",
+      "y": 530,
+      "label": "plan output",
+      "variant": "return"
+    },
+    {
+      "from": "orchestrator",
+      "to": "runner",
+      "y": 600,
+      "label": "run independent happy gate",
+      "variant": "security"
+    },
+    {
+      "from": "orchestrator",
+      "to": "evidence",
+      "y": 670,
+      "label": "checkpoint stages and decisions",
+      "variant": "security"
+    },
+    {
+      "from": "evidence",
+      "to": "operator",
+      "y": 740,
+      "label": "planning package and status",
+      "variant": "return"
+    }
+  ],
+  "activations": [
+    {
+      "participant": "orchestrator",
+      "from": 320,
+      "to": 700,
+      "type": "backend"
+    },
+    {
+      "participant": "runner",
+      "from": 390,
+      "to": 610,
+      "type": "backend"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "Deterministic Envelope",
+      "items": [
+        "Intake validates the request envelope",
+        "The orchestrator owns retries, timeouts, and checkpoints",
+        "The stage runner bounds the agent subprocess"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "Independent Gate",
+      "items": [
+        "The happy gate does not share the planner model set",
+        "A HOLD returns to bounded remediation",
+        "Policy denial never retries"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "Retained Result",
+      "items": [
+        "Evidence records model attribution and decisions",
+        "The planning package is versioned",
+        "The operator receives the governed outcome"
+      ]
+    }
+  ]
+}

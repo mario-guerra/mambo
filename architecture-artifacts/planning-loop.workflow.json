@@ -1,0 +1,290 @@
+{
+  "schema_version": 2,
+  "diagram_type": "workflow",
+  "meta": {
+    "title": "Planning Loop Workflow",
+    "locale": "en",
+    "quality_profile": "showcase",
+    "views": [
+      {
+        "id": "main-loop",
+        "label": "Planning loop",
+        "focus": [
+          "request",
+          "architect",
+          "critique",
+          "revise",
+          "happy_gate",
+          "tickets"
+        ],
+        "note": "Independent evaluation decides whether the plan may progress."
+      },
+      {
+        "id": "hold-path",
+        "label": "Hold and revise",
+        "focus": [
+          "critique",
+          "happy_gate",
+          "hold",
+          "revise"
+        ],
+        "note": "Named defects return to bounded remediation."
+      },
+      {
+        "id": "approval",
+        "label": "Policy approval",
+        "focus": [
+          "tickets",
+          "policy",
+          "approval",
+          "package"
+        ],
+        "note": "The policy decision governs delivery of the planning package."
+      }
+    ]
+  },
+  "lanes": [
+    {
+      "id": "requester",
+      "label": "Request intake"
+    },
+    {
+      "id": "agents",
+      "label": "Planning agents"
+    },
+    {
+      "id": "governance",
+      "label": "Policy and approval"
+    },
+    {
+      "id": "evidence",
+      "label": "Evidence and artifacts"
+    },
+    {
+      "id": "exceptions",
+      "label": "Exceptions",
+      "variant": "exception"
+    }
+  ],
+  "phases": [
+    {
+      "id": "prepare",
+      "label": "Normalize",
+      "fromCol": 0,
+      "toCol": 0
+    },
+    {
+      "id": "plan",
+      "label": "Plan and evaluate",
+      "fromCol": 1,
+      "toCol": 3,
+      "variant": "emphasis"
+    },
+    {
+      "id": "deliver",
+      "label": "Approve and retain",
+      "fromCol": 4,
+      "toCol": 5,
+      "variant": "security"
+    }
+  ],
+  "mainPath": [
+    "request",
+    "architect",
+    "critique",
+    "revise",
+    "happy_gate",
+    "tickets",
+    "policy",
+    "package"
+  ],
+  "nodes": [
+    {
+      "id": "request",
+      "lane": "requester",
+      "col": 0,
+      "type": "frontend",
+      "label": "Plan Request",
+      "sublabel": "qualified intent"
+    },
+    {
+      "id": "architect",
+      "lane": "agents",
+      "col": 1,
+      "type": "backend",
+      "label": "Architect",
+      "sublabel": "draft plan",
+      "tag": "probabilistic"
+    },
+    {
+      "id": "critique",
+      "lane": "agents",
+      "col": 2,
+      "type": "security",
+      "label": "Critique",
+      "sublabel": "named defects",
+      "tag": "independent review"
+    },
+    {
+      "id": "revise",
+      "lane": "agents",
+      "col": 3,
+      "type": "backend",
+      "label": "Revise",
+      "sublabel": "bounded remediation"
+    },
+    {
+      "id": "happy_gate",
+      "lane": "governance",
+      "col": 4,
+      "type": "security",
+      "label": "Happy Gate",
+      "sublabel": "GO or HOLD",
+      "tag": "disjoint model set"
+    },
+    {
+      "id": "tickets",
+      "lane": "agents",
+      "col": 5,
+      "type": "backend",
+      "label": "Tickets",
+      "sublabel": "versioned plan output"
+    },
+    {
+      "id": "policy",
+      "lane": "governance",
+      "col": 5,
+      "type": "security",
+      "label": "Policy",
+      "sublabel": "decision record"
+    },
+    {
+      "id": "approval",
+      "lane": "requester",
+      "col": 5,
+      "type": "external",
+      "label": "Human Approval",
+      "sublabel": "required for T3"
+    },
+    {
+      "id": "package",
+      "lane": "evidence",
+      "col": 5,
+      "type": "database",
+      "label": "Plan Package",
+      "sublabel": "artifact and evidence"
+    },
+    {
+      "id": "hold",
+      "lane": "exceptions",
+      "col": 3,
+      "type": "security",
+      "label": "Hold",
+      "sublabel": "defects or budget"
+    }
+  ],
+  "edges": [
+    {
+      "from": "request",
+      "to": "architect",
+      "label": "normalized envelope",
+      "role": "main"
+    },
+    {
+      "from": "architect",
+      "to": "critique",
+      "label": "draft",
+      "role": "main"
+    },
+    {
+      "from": "critique",
+      "to": "revise",
+      "label": "defects",
+      "role": "main"
+    },
+    {
+      "from": "revise",
+      "to": "happy_gate",
+      "label": "revised plan",
+      "role": "main"
+    },
+    {
+      "from": "happy_gate",
+      "to": "tickets",
+      "label": "GO",
+      "variant": "emphasis",
+      "role": "main"
+    },
+    {
+      "from": "happy_gate",
+      "to": "hold",
+      "label": "HOLD",
+      "variant": "security",
+      "role": "error"
+    },
+    {
+      "from": "hold",
+      "to": "revise",
+      "label": "within max loops",
+      "variant": "dashed",
+      "role": "return"
+    },
+    {
+      "from": "tickets",
+      "to": "policy",
+      "label": "evidence",
+      "variant": "security",
+      "role": "main"
+    },
+    {
+      "from": "policy",
+      "to": "approval",
+      "label": "T3 plan",
+      "variant": "security",
+      "role": "branch"
+    },
+    {
+      "from": "policy",
+      "to": "package",
+      "label": "record decision",
+      "variant": "emphasis",
+      "role": "main"
+    },
+    {
+      "from": "approval",
+      "to": "package",
+      "label": "approved",
+      "variant": "security",
+      "role": "main"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "Independent Evaluation",
+      "items": [
+        "Happy-gate model sets are disjoint from architect and revise",
+        "HOLD identifies defects and routes to bounded remediation",
+        "The evaluator verdict is evidence, not policy authority"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "Policy Authority",
+      "items": [
+        "Policy combines risk tier and track record",
+        "T3 plans require human approval",
+        "All approval outcomes are retained in evidence"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "Planning Output",
+      "items": [
+        "A successful request produces a versioned planning package",
+        "Tickets are part of the planning output",
+        "Artifacts and evidence remain linked to the request"
+      ]
+    }
+  ]
+}

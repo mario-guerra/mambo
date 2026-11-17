@@ -1,0 +1,246 @@
+{
+  "schema_version": 1,
+  "diagram_type": "dataflow",
+  "meta": {
+    "title": "Evidence and Decision Data Flow",
+    "locale": "en",
+    "quality_profile": "showcase",
+    "viewBox": [
+      1068,
+      720
+    ],
+    "views": [
+      {
+        "id": "request-to-evidence",
+        "label": "Request to evidence",
+        "focus": [
+          "request",
+          "stages",
+          "envelope"
+        ],
+        "note": "Request, stage, and policy records assemble into one evidence envelope."
+      },
+      {
+        "id": "integrity-path",
+        "label": "Integrity path",
+        "focus": [
+          "envelope",
+          "store",
+          "chain"
+        ],
+        "note": "The system of record is insert-only and hash chained."
+      },
+      {
+        "id": "consumers",
+        "label": "Evidence consumers",
+        "focus": [
+          "store",
+          "github",
+          "metrics"
+        ],
+        "note": "Draft PR rendering and economics consume governed evidence."
+      }
+    ]
+  },
+  "stages": [
+    {
+      "label": "Capture"
+    },
+    {
+      "label": "Execute"
+    },
+    {
+      "label": "Assemble"
+    },
+    {
+      "label": "Retain"
+    },
+    {
+      "label": "Consume"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "request",
+      "type": "frontend",
+      "label": "Request Envelope",
+      "sublabel": "intent + authority",
+      "stage": 0,
+      "row": 1,
+      "tag": "schema validated"
+    },
+    {
+      "id": "stages",
+      "type": "backend",
+      "label": "Stage Records",
+      "sublabel": "verdicts + checks",
+      "stage": 1,
+      "row": 0,
+      "tag": "checkpointed"
+    },
+    {
+      "id": "attribution",
+      "type": "database",
+      "label": "Model Attribution",
+      "sublabel": "tokens + class",
+      "stage": 1,
+      "row": 2,
+      "tag": "metered or imputed"
+    },
+    {
+      "id": "policy_record",
+      "type": "security",
+      "label": "Policy Record",
+      "sublabel": "tier + decision",
+      "stage": 2,
+      "row": 0,
+      "tag": "versioned rule"
+    },
+    {
+      "id": "envelope",
+      "type": "security",
+      "label": "Evidence Envelope",
+      "sublabel": "stages + outcome",
+      "stage": 2,
+      "row": 2,
+      "tag": "hashed payload"
+    },
+    {
+      "id": "store",
+      "type": "database",
+      "label": "Evidence Store",
+      "sublabel": "insert-only records",
+      "stage": 3,
+      "row": 1,
+      "tag": "system of record"
+    },
+    {
+      "id": "chain",
+      "type": "security",
+      "label": "Hash Chain",
+      "sublabel": "hash metadata",
+      "stage": 3,
+      "row": 3,
+      "tag": "tamper evident",
+      "width": 120
+    },
+    {
+      "id": "github",
+      "type": "external",
+      "label": "Draft PR Comment",
+      "sublabel": "PR evidence",
+      "stage": 4,
+      "row": 0,
+      "tag": "escaped output"
+    },
+    {
+      "id": "metrics",
+      "type": "backend",
+      "label": "Economics Metrics",
+      "sublabel": "cost + acceptance",
+      "stage": 4,
+      "row": 2,
+      "tag": "derived"
+    }
+  ],
+  "flows": [
+    {
+      "from": "request",
+      "to": "stages",
+      "label": "stage inputs",
+      "classification": "request context",
+      "variant": "emphasis"
+    },
+    {
+      "from": "stages",
+      "to": "envelope",
+      "label": "verdicts and checks",
+      "classification": "execution evidence",
+      "variant": "emphasis"
+    },
+    {
+      "from": "attribution",
+      "to": "envelope",
+      "label": "cost attribution",
+      "classification": "economics",
+      "variant": "default",
+      "route": "bottom-channel",
+      "labelAt": [
+        425,
+        470
+      ]
+    },
+    {
+      "from": "policy_record",
+      "to": "envelope",
+      "label": "decision record",
+      "classification": "governance",
+      "variant": "security",
+      "labelAt": [
+        530,
+        200
+      ]
+    },
+    {
+      "from": "envelope",
+      "to": "store",
+      "label": "evidence payload",
+      "classification": "insert-only",
+      "variant": "security"
+    },
+    {
+      "from": "store",
+      "to": "chain",
+      "label": "record hash",
+      "classification": "integrity metadata",
+      "variant": "security",
+      "labelAt": [
+        745,
+        314
+      ]
+    },
+    {
+      "from": "store",
+      "to": "github",
+      "label": "rendered envelope",
+      "classification": "PR evidence",
+      "variant": "dashed"
+    },
+    {
+      "from": "store",
+      "to": "metrics",
+      "label": "joined records",
+      "classification": "derived economics",
+      "variant": "dashed"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "Evidence Envelope",
+      "items": [
+        "One envelope records provenance, stages, checks, policy, economics, and outcome",
+        "Compensations retain non-transactional mutation recovery",
+        "Request ID links evidence to every delivery artifact"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "Integrity Boundary",
+      "items": [
+        "Envelope payloads are retained in an insert-only evidence store",
+        "Hash-chain metadata is stored separately from the schema payload",
+        "Evidence rendering neutralizes hostile strings for PR comments"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "Derived Consumers",
+      "items": [
+        "Draft PRs receive rendered evidence comments",
+        "Metrics derive economics and quality measures",
+        "Diagnostics retain references rather than payloads"
+      ]
+    }
+  ]
+}
