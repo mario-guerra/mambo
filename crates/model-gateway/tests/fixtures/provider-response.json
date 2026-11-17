@@ -1,1 +1,1 @@
-{"choices":[{"message":{"content":"fixture response"}}],"usage":{"prompt_tokens":100,"completion_tokens":25,"prompt_tokens_details":{"cached_tokens":40}}}
+{"choices":[{"message":{"content":"fixture response"},"finish_reason":"length"}],"usage":{"prompt_tokens":100,"completion_tokens":25,"prompt_tokens_details":{"cached_tokens":40}}}

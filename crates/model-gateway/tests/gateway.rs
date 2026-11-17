@@ -10,9 +10,9 @@ use std::{
 
 use model_gateway::{
     AttributionRow, AttributionStore, ContextArtifactUsage, ContextSegment, DynamicSegment,
-    Gateway, GatewayError, GatewayRequest, InputArtifactAttribution, InvocationSpan,
-    OpenAiCompatibleClient, PromptAssembly, RoutingTable, SchemaSegment, SpanFuture, SpanSink,
-    StaticSegment, StoreFuture,
+    Gateway, GatewayError, GatewayRequest, GatewaySpanEvent, InputArtifactAttribution,
+    InvocationSpan, OpenAiCompatibleClient, PromptAssembly, RoutingTable, SchemaSegment,
+    SpanFuture, SpanSink, StaticSegment, StoreFuture,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -69,12 +69,19 @@ fn request() -> GatewayRequest {
         request_id: "request-1".to_owned(),
         stage_id: "stage-1".to_owned(),
         route_class: "critique".to_owned(),
+        stage_budget: model_gateway::StageBudget {
+            cost_usd: 1.0,
+            wall_time_seconds: 60,
+            max_agent_turns: 2,
+        },
+        remaining_request_usd: 1.0,
         prompt: PromptAssembly::new(
             StaticSegment::new("skill"),
             SchemaSegment::new("schema"),
             ContextSegment::new("context"),
             DynamicSegment::new("request metadata"),
         ),
+        actual_input_tokens: 100,
         max_output_tokens: 100,
         input_artifacts: vec![ContextArtifactUsage {
             artifact_id: "artifact-1".to_owned(),
@@ -175,6 +182,40 @@ async fn full_call_records_consistent_attribution_and_span() {
     assert_eq!(span.model, recorded.invocation.model);
     assert_eq!(span.cached_input_tokens, Some(40));
     assert!((span.cache_hit_rate - 0.4).abs() < f64::EPSILON);
+}
+
+#[tokio::test]
+async fn clamp_truncation_records_a_span_event_and_returns_a_budget_stop() {
+    let (base_url, server) = mock_provider().await;
+    let server_task = tokio::spawn(server);
+    let spans = Arc::new(MemorySpans::default());
+    let gateway = Gateway::new(
+        routing(),
+        OpenAiCompatibleClient::new(base_url, "test-key", Duration::from_secs(2))
+            .expect("provider client"),
+        Arc::new(MemoryStore::default()),
+        spans.clone(),
+    );
+    let mut clamped = request();
+    clamped.max_output_tokens = 1_000_000;
+    clamped.stage_budget.cost_usd = 0.1;
+    let remaining_request_usd = clamped.stage_budget.cost_usd * routing().safety_factor();
+    let session = gateway
+        .start_session("critique", clamped.stage_budget, remaining_request_usd)
+        .expect("admitted session");
+    let error = session
+        .invoke(clamped)
+        .await
+        .expect_err("clamped length response must be a budget event");
+    server_task.await.expect("mock server");
+    assert!(matches!(
+        error,
+        GatewayError::Budget(model_gateway::BudgetStop::ClampTruncation)
+    ));
+    assert_eq!(
+        spans.0.lock().expect("spans")[0].event,
+        Some(GatewaySpanEvent::BudgetClampTruncation)
+    );
 }
 
 #[tokio::test]

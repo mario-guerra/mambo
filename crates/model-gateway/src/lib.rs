@@ -3,12 +3,19 @@
 //! deferred for Phase 1.
 
 mod attribution;
+mod budget;
 mod json;
 mod prompt;
 mod provider;
 mod routing;
 
-use std::{fmt, future::Future, pin::Pin, sync::Arc, time::SystemTime};
+use std::{
+    fmt,
+    future::Future,
+    pin::Pin,
+    sync::Arc,
+    time::{Instant, SystemTime},
+};
 
 use contracts::{Accounting, ModelInvocation};
 
@@ -16,6 +23,7 @@ pub use attribution::{
     AttributionRow, AttributionStore, InputArtifactAttribution, PostgresAttributionStore,
     StoreFuture,
 };
+pub use budget::{BudgetDecision, BudgetSession, BudgetStop, StageBudget};
 pub use prompt::{ContextSegment, DynamicSegment, PromptAssembly, SchemaSegment, StaticSegment};
 pub use provider::{OpenAiCompatibleClient, ProviderError, ProviderResponse, ProviderUsage};
 pub use routing::{PriceCard, Route, RoutingError, RoutingTable};
@@ -23,6 +31,11 @@ pub use routing::{PriceCard, Route, RoutingError, RoutingTable};
 use attribution::SharedStore;
 
 pub type SpanFuture<'a> = Pin<Box<dyn Future<Output = Result<(), GatewayError>> + Send + 'a>>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GatewaySpanEvent {
+    BudgetClampTruncation,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct InvocationSpan {
@@ -36,6 +49,7 @@ pub struct InvocationSpan {
     pub cached_input_tokens: Option<u64>,
     pub cache_hit_rate: f64,
     pub routing_table_version: String,
+    pub event: Option<GatewaySpanEvent>,
 }
 
 pub trait SpanSink: Send + Sync {
@@ -57,12 +71,15 @@ pub struct ContextArtifactUsage {
     pub input_tokens: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GatewayRequest {
     pub request_id: String,
     pub stage_id: String,
     pub route_class: String,
+    pub stage_budget: StageBudget,
+    pub remaining_request_usd: f64,
     pub prompt: PromptAssembly,
+    pub actual_input_tokens: u64,
     pub max_output_tokens: u64,
     pub input_artifacts: Vec<ContextArtifactUsage>,
 }
@@ -91,6 +108,7 @@ pub enum GatewayError {
     Provider(ProviderError),
     Attribution(String),
     Span(String),
+    Budget(BudgetStop),
     InvalidRequest(String),
 }
 
@@ -101,6 +119,7 @@ impl fmt::Display for GatewayError {
             Self::Provider(error) => error.fmt(f),
             Self::Attribution(reason) => write!(f, "attribution write failed: {reason}"),
             Self::Span(reason) => write!(f, "span recording failed: {reason}"),
+            Self::Budget(stop) => write!(f, "budget enforcement stopped invocation: {stop:?}"),
             Self::InvalidRequest(reason) => write!(f, "invalid gateway request: {reason}"),
         }
     }
@@ -143,21 +162,51 @@ impl Gateway {
         }
     }
 
+    pub fn start_session(
+        &self,
+        route_class: impl Into<String>,
+        budget: StageBudget,
+        remaining_request_usd: f64,
+    ) -> Result<GatewaySession, GatewayError> {
+        let route_class = route_class.into();
+        let route = self.routing.route(&route_class)?;
+        let budget = BudgetSession::admit(
+            route,
+            self.routing.safety_factor(),
+            budget,
+            remaining_request_usd,
+            Instant::now(),
+        )
+        .map_err(GatewayError::Budget)?;
+        Ok(GatewaySession {
+            gateway: self.clone(),
+            route_class,
+            budget: Arc::new(tokio::sync::Mutex::new(budget)),
+        })
+    }
+
     pub async fn invoke(
         &self,
         request: GatewayRequest,
     ) -> Result<AttributedResponse, GatewayError> {
-        validate_request(&request)?;
+        let session = self.start_session(
+            request.route_class.clone(),
+            request.stage_budget,
+            request.remaining_request_usd,
+        )?;
+        session.invoke(request).await
+    }
+
+    async fn invoke_permitted(
+        &self,
+        request: GatewayRequest,
+        max_output_tokens: u64,
+        was_clamped: bool,
+    ) -> Result<(AttributedResponse, bool), GatewayError> {
         let route = self.routing.route(&request.route_class)?;
-        if request.max_output_tokens < route.min_useful_output_tokens {
-            return Err(GatewayError::InvalidRequest(format!(
-                "max_output_tokens is below the route minimum of {}",
-                route.min_useful_output_tokens
-            )));
-        }
         let response = self
             .provider
-            .complete(&route.model, &request.prompt, request.max_output_tokens)
+            .complete(&route.model, &request.prompt, max_output_tokens)
             .await?;
         let cost_usd = calculate_cost(route.price, &response.usage)?;
         let attribution = AttributionRow {
@@ -192,6 +241,7 @@ impl Gateway {
         } else {
             cached as f64 / response.usage.input_tokens as f64
         };
+        let truncation = was_clamped && response.finish_reason.as_deref() == Some("length");
         self.spans
             .record(&InvocationSpan {
                 request_id: request.request_id,
@@ -204,13 +254,80 @@ impl Gateway {
                 cached_input_tokens: response.usage.cached_input_tokens,
                 cache_hit_rate,
                 routing_table_version: self.routing.version().to_owned(),
+                event: truncation.then_some(GatewaySpanEvent::BudgetClampTruncation),
             })
             .await?;
 
-        Ok(AttributedResponse {
-            response,
-            attribution,
-        })
+        Ok((
+            AttributedResponse {
+                response,
+                attribution,
+            },
+            truncation,
+        ))
+    }
+}
+
+#[derive(Clone)]
+pub struct GatewaySession {
+    gateway: Gateway,
+    route_class: String,
+    budget: Arc<tokio::sync::Mutex<BudgetSession>>,
+}
+
+impl GatewaySession {
+    pub async fn invoke(
+        &self,
+        request: GatewayRequest,
+    ) -> Result<AttributedResponse, GatewayError> {
+        validate_request(&request)?;
+        if request.route_class != self.route_class {
+            return Err(GatewayError::InvalidRequest(
+                "request route_class does not match the admitted session".to_owned(),
+            ));
+        }
+        let route = self.gateway.routing.route(&request.route_class)?;
+        let mut budget = self.budget.lock().await;
+        let decision = budget
+            .check_call(
+                route,
+                request.actual_input_tokens,
+                request.max_output_tokens,
+                Instant::now(),
+            )
+            .map_err(GatewayError::Budget)?;
+        let response = self
+            .gateway
+            .invoke_permitted(
+                request.clone(),
+                decision.max_output_tokens,
+                decision.max_output_tokens < request.max_output_tokens,
+            )
+            .await;
+        match response {
+            Ok((response, truncation)) => {
+                let cost = response
+                    .attribution()
+                    .invocation
+                    .cost_usd
+                    .expect("gateway-metered attribution has a cost");
+                budget.record_attributed_spend(cost);
+                if truncation {
+                    Err(GatewayError::Budget(BudgetStop::ClampTruncation))
+                } else {
+                    Ok(response)
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub async fn remaining_usd(&self) -> f64 {
+        self.budget.lock().await.remaining_usd()
+    }
+
+    pub async fn budget_utilization(&self) -> f64 {
+        self.budget.lock().await.utilization()
     }
 }
 

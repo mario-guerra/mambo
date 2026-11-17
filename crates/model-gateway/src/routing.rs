@@ -4,6 +4,7 @@ use std::{collections::BTreeMap, fmt, fs, path::Path, str::FromStr};
 #[derive(Debug, Clone, PartialEq)]
 pub struct RoutingTable {
     version: String,
+    safety_factor: f64,
     routes: BTreeMap<String, Route>,
 }
 
@@ -12,6 +13,7 @@ pub struct Route {
     pub provider: String,
     pub model: String,
     pub min_useful_output_tokens: u64,
+    pub expected_case_usd: f64,
     pub price: PriceCard,
 }
 
@@ -71,6 +73,10 @@ impl RoutingTable {
             .ok_or_else(|| RoutingError::UnknownRouteClass(class.to_owned()))
     }
 
+    pub fn safety_factor(&self) -> f64 {
+        self.safety_factor
+    }
+
     pub fn model_identifiers(&self) -> impl Iterator<Item = &str> {
         self.routes.values().map(|route| route.model.as_str())
     }
@@ -88,6 +94,12 @@ impl FromStr for RoutingTable {
         if version.trim().is_empty() {
             return Err(RoutingError::Invalid(
                 "version must not be empty".to_owned(),
+            ));
+        }
+        let safety_factor = required_float(table, "safety_factor")?;
+        if !safety_factor.is_finite() || safety_factor <= 0.0 {
+            return Err(RoutingError::Invalid(
+                "safety_factor must be finite and positive".to_owned(),
             ));
         }
         let route_values = table
@@ -114,6 +126,7 @@ impl FromStr for RoutingTable {
                         "route {class} min_useful_output_tokens must be non-negative"
                     ))
                 })?,
+                expected_case_usd: required_float(fields, "expected_case_usd")?,
                 price: PriceCard {
                     input_usd_per_token: required_float(fields, "input_usd_per_token")?,
                     cached_input_usd_per_token: required_float(
@@ -126,7 +139,11 @@ impl FromStr for RoutingTable {
             validate_route(class, &route)?;
             routes.insert(class.clone(), route);
         }
-        Ok(Self { version, routes })
+        Ok(Self {
+            version,
+            safety_factor,
+            routes,
+        })
     }
 }
 
@@ -166,6 +183,11 @@ fn validate_route(class: &str, route: &Route) -> Result<(), RoutingError> {
             "route {class} min_useful_output_tokens must be positive"
         )));
     }
+    if !route.expected_case_usd.is_finite() || route.expected_case_usd <= 0.0 {
+        return Err(RoutingError::Invalid(format!(
+            "route {class} expected_case_usd must be finite and positive"
+        )));
+    }
     for (name, price) in [
         ("input", route.price.input_usd_per_token),
         ("cached input", route.price.cached_input_usd_per_token),
@@ -176,6 +198,11 @@ fn validate_route(class: &str, route: &Route) -> Result<(), RoutingError> {
                 "route {class} {name} price must be finite and non-negative"
             )));
         }
+    }
+    if route.price.output_usd_per_token == 0.0 {
+        return Err(RoutingError::Invalid(format!(
+            "route {class} output price must be positive for budget enforcement"
+        )));
     }
     Ok(())
 }

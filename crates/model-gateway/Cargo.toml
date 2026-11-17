@@ -16,3 +16,6 @@ toml = "0.8"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+proptest = "1"
