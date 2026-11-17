@@ -1,0 +1,28 @@
+{
+  "schema_version": "stage-contract.v0",
+  "stage_id": "01900000-0000-7000-8000-000000000002",
+  "request_id": "01900000-0000-7000-8000-000000000000",
+  "name": "context-snapshot",
+  "kind": "deterministic",
+  "inputs": [
+    {
+      "name": "request",
+      "artifact_ref": "request-envelope.v0"
+    }
+  ],
+  "expected_outputs": [
+    "repomap.v1"
+  ],
+  "verdict_spec": {
+    "kind": "pass-fail"
+  },
+  "budgets": {
+    "wall_time_seconds": 120
+  },
+  "retry": {
+    "class": "none",
+    "max_attempts": 1,
+    "max_format_repairs": 0
+  },
+  "idempotency_key": "request:context-snapshot:v0"
+}

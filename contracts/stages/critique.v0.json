@@ -1,0 +1,45 @@
+{
+  "schema_version": "stage-contract.v0",
+  "stage_id": "01900000-0000-7000-8000-000000000004",
+  "request_id": "01900000-0000-7000-8000-000000000000",
+  "name": "critique",
+  "kind": "probabilistic",
+  "skill_ref": {
+    "path": ".agent/workflows/critique.md",
+    "content_hash": "sha256:f5b4703ca509cb6d776b056a99dbc3002c393eef6b22cccee8fb7a707187a10e"
+  },
+  "model_route": {
+    "tier": "strong",
+    "independence": "different-model"
+  },
+  "inputs": [
+    {
+      "name": "plan",
+      "artifact_ref": "plan.v1"
+    },
+    {
+      "name": "repository-map",
+      "artifact_ref": "repomap.v1"
+    }
+  ],
+  "expected_outputs": [
+    "critique.v1"
+  ],
+  "verdict_spec": {
+    "kind": "go-hold",
+    "route_on_hold": "revise",
+    "max_loops": 3
+  },
+  "budgets": {
+    "wall_time_seconds": 600,
+    "cost_usd": 1.5,
+    "max_agent_turns": 6
+  },
+  "retry": {
+    "class": "transport-only",
+    "max_attempts": 2,
+    "max_format_repairs": 1
+  },
+  "idempotency_key": "request:critique:findings:v1",
+  "tool_allowlist": []
+}
