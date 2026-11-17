@@ -17,6 +17,7 @@ pub struct ProviderUsage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderResponse {
     pub content: String,
+    pub finish_reason: Option<String>,
     pub usage: ProviderUsage,
 }
 
@@ -130,15 +131,28 @@ fn parse_response(body: &str) -> Result<ProviderResponse, ProviderError> {
         .get("choices")
         .and_then(json::Value::as_array)
         .ok_or_else(|| ProviderError::InvalidResponse("choices array is required".to_owned()))?;
-    let content = choices
+    let choice = choices
         .first()
-        .and_then(|choice| choice.get("message"))
+        .ok_or_else(|| ProviderError::InvalidResponse("first choice is required".to_owned()))?;
+    let content = choice
+        .get("message")
         .and_then(|message| message.get("content"))
         .and_then(json::Value::as_str)
         .ok_or_else(|| {
             ProviderError::InvalidResponse("first choice message content is required".to_owned())
         })?
         .to_owned();
+    let finish_reason = choice
+        .get("finish_reason")
+        .map(|value| {
+            value.as_str().ok_or_else(|| {
+                ProviderError::InvalidResponse(
+                    "finish_reason must be a string or absent".to_owned(),
+                )
+            })
+        })
+        .transpose()?
+        .map(str::to_owned);
     let usage = root
         .get("usage")
         .ok_or_else(|| ProviderError::InvalidResponse("usage is required".to_owned()))?;
@@ -160,6 +174,7 @@ fn parse_response(body: &str) -> Result<ProviderResponse, ProviderError> {
     }
     Ok(ProviderResponse {
         content,
+        finish_reason,
         usage: ProviderUsage {
             input_tokens,
             cached_input_tokens,
