@@ -13,7 +13,6 @@
           "request",
           "architect",
           "critique",
-          "revise",
           "happy_gate",
           "tickets"
         ],
@@ -28,7 +27,7 @@
           "hold",
           "revise"
         ],
-        "note": "Named defects return to bounded remediation."
+        "note": "Named defects return to bounded remediation; a revised plan is always re-critiqued before the gate."
       },
       {
         "id": "approval",
@@ -92,7 +91,6 @@
     "request",
     "architect",
     "critique",
-    "revise",
     "happy_gate",
     "tickets",
     "policy",
@@ -199,14 +197,23 @@
     {
       "from": "critique",
       "to": "revise",
-      "label": "defects",
+      "label": "HOLD · named defects",
+      "role": "error",
+      "variant": "security"
+    },
+    {
+      "from": "critique",
+      "to": "happy_gate",
+      "label": "GO",
+      "variant": "emphasis",
       "role": "main"
     },
     {
       "from": "revise",
-      "to": "happy_gate",
-      "label": "revised plan",
-      "role": "main"
+      "to": "critique",
+      "label": "revised plan · re-critiqued",
+      "role": "return",
+      "variant": "dashed"
     },
     {
       "from": "happy_gate",
@@ -225,7 +232,7 @@
     {
       "from": "hold",
       "to": "revise",
-      "label": "within max loops",
+      "label": "within max_loops, else escalate",
       "variant": "dashed",
       "role": "return"
     },
@@ -263,9 +270,10 @@
       "dot": "cyan",
       "title": "Independent Evaluation",
       "items": [
-        "Happy-gate model sets are disjoint from architect and revise",
-        "HOLD identifies defects and routes to bounded remediation",
-        "The evaluator verdict is evidence, not policy authority"
+        "Critique and happy-gate model sets are disjoint from architect and revise (ref-arch §12 A1)",
+        "HOLD routes defects to bounded remediation; revised plans always return to critique",
+        "The evaluator verdict is evidence, not policy authority",
+        "max_loops exhaustion escalates to human review with the final defects attached"
       ]
     },
     {
