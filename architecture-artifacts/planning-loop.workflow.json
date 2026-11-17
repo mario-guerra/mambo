@@ -23,11 +23,10 @@
         "label": "Hold and revise",
         "focus": [
           "critique",
-          "happy_gate",
-          "hold",
-          "revise"
+          "revise",
+          "happy_gate"
         ],
-        "note": "Named defects return to bounded remediation; a revised plan is always re-critiqued before the gate."
+        "note": "Named defects return to bounded remediation; revised plans are always re-critiqued before the gate."
       },
       {
         "id": "approval",
@@ -171,14 +170,6 @@
       "type": "database",
       "label": "Plan Package",
       "sublabel": "artifact and evidence"
-    },
-    {
-      "id": "hold",
-      "lane": "exceptions",
-      "col": 3,
-      "type": "security",
-      "label": "Hold",
-      "sublabel": "defects or budget"
     }
   ],
   "edges": [
@@ -197,7 +188,7 @@
     {
       "from": "critique",
       "to": "revise",
-      "label": "HOLD · named defects",
+      "label": "HOLD \u00b7 named defects",
       "role": "error",
       "variant": "security"
     },
@@ -211,7 +202,7 @@
     {
       "from": "revise",
       "to": "critique",
-      "label": "revised plan · re-critiqued",
+      "label": "revised plan \u00b7 re-critiqued",
       "role": "return",
       "variant": "dashed"
     },
@@ -221,20 +212,6 @@
       "label": "GO",
       "variant": "emphasis",
       "role": "main"
-    },
-    {
-      "from": "happy_gate",
-      "to": "hold",
-      "label": "HOLD",
-      "variant": "security",
-      "role": "error"
-    },
-    {
-      "from": "hold",
-      "to": "revise",
-      "label": "within max_loops, else escalate",
-      "variant": "dashed",
-      "role": "return"
     },
     {
       "from": "tickets",
@@ -263,6 +240,13 @@
       "label": "approved",
       "variant": "security",
       "role": "main"
+    },
+    {
+      "from": "happy_gate",
+      "to": "revise",
+      "label": "HOLD",
+      "variant": "security",
+      "role": "return"
     }
   ],
   "cards": [
@@ -270,7 +254,7 @@
       "dot": "cyan",
       "title": "Independent Evaluation",
       "items": [
-        "Critique and happy-gate model sets are disjoint from architect and revise (ref-arch §12 A1)",
+        "Critique and happy-gate model sets are disjoint from architect and revise (ref-arch \u00a712 A1)",
         "HOLD routes defects to bounded remediation; revised plans always return to critique",
         "The evaluator verdict is evidence, not policy authority",
         "max_loops exhaustion escalates to human review with the final defects attached"
