@@ -1,16 +1,662 @@
-//! Placeholder crate for FAB stage-runner component.
+//! Deterministic rails around one planning stage.
+use contracts::{StageContract, StageKind, StageVerdict, VerdictKind};
+use regex::Regex;
+use sha2::{Digest, Sha256};
+use std::{
+    error::Error,
+    fmt, fs,
+    path::{Path, PathBuf},
+    process::Stdio,
+};
+use tempfile::TempDir;
+use tokio::process::Command;
 
-/// Confirms the crate is linked into the workspace.
-pub fn smoke_check() -> bool {
-    true
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureTaxonomy {
+    Transport,
+    Format,
+    Substantive,
+    BudgetAdmissionRefused,
+    BudgetFirstCallRefused,
+    BudgetMidStageRefused,
+    BudgetClampTruncation,
+    BudgetTurnCap,
+    BudgetWallTimeCap,
+    Tooling,
+    SecurityEvent,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaxonomyAction {
+    RetryStage,
+    RepairFormat,
+    RouteVerdict,
+    FailBeforeInvocation,
+    CheckpointAndEscalate,
+    FailStage,
+    HoldAndPage,
+}
+#[must_use]
+pub const fn taxonomy_action(class: FailureTaxonomy) -> TaxonomyAction {
+    match class {
+        FailureTaxonomy::Transport => TaxonomyAction::RetryStage,
+        FailureTaxonomy::Format => TaxonomyAction::RepairFormat,
+        FailureTaxonomy::Substantive => TaxonomyAction::RouteVerdict,
+        FailureTaxonomy::BudgetAdmissionRefused => TaxonomyAction::FailBeforeInvocation,
+        FailureTaxonomy::BudgetFirstCallRefused
+        | FailureTaxonomy::BudgetMidStageRefused
+        | FailureTaxonomy::BudgetTurnCap
+        | FailureTaxonomy::BudgetWallTimeCap
+        | FailureTaxonomy::Tooling => TaxonomyAction::FailStage,
+        FailureTaxonomy::BudgetClampTruncation => TaxonomyAction::CheckpointAndEscalate,
+        FailureTaxonomy::SecurityEvent => TaxonomyAction::HoldAndPage,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatewayReply {
+    pub output: String,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub enum InvocationFailure {
+    Transport(String),
+    Tooling(String),
+    SecurityEvent(String),
+    Budget(model_gateway::BudgetStop),
+}
+pub trait GatewayInvoker {
+    fn invoke(&mut self, prompt: &str) -> Result<GatewayReply, InvocationFailure>;
+}
+#[derive(Debug, Clone)]
+pub struct RunnerConfig {
+    pub artifact_root: PathBuf,
+    pub repository_root: PathBuf,
+}
+pub struct AttemptWorkspace {
+    temp: TempDir,
+}
+impl AttemptWorkspace {
+    pub fn materialize(
+        config: &RunnerConfig,
+        contract: &StageContract,
+    ) -> Result<Self, RunnerError> {
+        let temp = tempfile::tempdir().map_err(RunnerError::Io)?;
+        let refs = contract
+            .inputs
+            .iter()
+            .map(|input| (input.name.as_str(), input.artifact_ref.as_str()))
+            .collect::<Vec<_>>();
+        copy_content_addressed_inputs(temp.path(), &config.artifact_root, &refs)?;
+        Ok(Self { temp })
+    }
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        self.temp.path()
+    }
+}
+
+fn copy_content_addressed_inputs(
+    workspace: &Path,
+    artifact_root: &Path,
+    inputs: &[(&str, &str)],
+) -> Result<(), RunnerError> {
+    let destination = workspace.join("inputs");
+    fs::create_dir(&destination).map_err(RunnerError::Io)?;
+    for (name, artifact_ref) in inputs {
+        let hash = artifact_ref.strip_prefix("sha256:").ok_or_else(|| {
+            RunnerError::Tooling(format!(
+                "artifact reference is not content addressed: {artifact_ref}"
+            ))
+        })?;
+        if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(RunnerError::Tooling(format!(
+                "invalid artifact digest: {artifact_ref}"
+            )));
+        }
+        let content = fs::read(artifact_root.join(hash)).map_err(RunnerError::Io)?;
+        if format!("sha256:{}", hex::encode(Sha256::digest(&content))) != *artifact_ref {
+            return Err(RunnerError::Tooling(format!(
+                "artifact digest mismatch: {name}"
+            )));
+        }
+        fs::write(destination.join(name), content).map_err(RunnerError::Io)?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunReport {
+    pub verdict: StageVerdict,
+    pub attempts: u64,
+    pub format_repairs: u64,
+    pub pre_invocation_budget_refusal: bool,
+    pub taxonomy: Option<FailureTaxonomy>,
+}
+/// The sole terminal writer boundary for the stage record, stage span, and attribution.
+pub trait StageEmitter {
+    fn emit_stage_end(&mut self, report: &RunReport);
+}
+#[derive(Debug)]
+pub enum RunnerError {
+    Io(std::io::Error),
+    Tooling(String),
+    Invocation(InvocationFailure),
+}
+impl fmt::Display for RunnerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => e.fmt(f),
+            Self::Tooling(d) => write!(f, "tooling defect: {d}"),
+            Self::Invocation(e) => write!(f, "invocation failure: {e:?}"),
+        }
+    }
+}
+impl Error for RunnerError {}
+
+/// Verifies the skill content hash immediately before a run.
+pub fn load_skill(config: &RunnerConfig, contract: &StageContract) -> Result<String, RunnerError> {
+    let skill = contract
+        .skill_ref
+        .as_ref()
+        .ok_or_else(|| RunnerError::Tooling("probabilistic stage has no skill".to_owned()))?;
+    if !skill.path.starts_with(".agent/") || Path::new(&skill.path).is_absolute() {
+        return Err(RunnerError::Tooling(
+            "skill path must be under .agent".to_owned(),
+        ));
+    }
+    load_skill_path(&config.repository_root, &skill.path, &skill.content_hash)
+}
+
+fn load_skill_path(
+    repository_root: &Path,
+    path: &str,
+    content_hash: &str,
+) -> Result<String, RunnerError> {
+    let bytes = fs::read(repository_root.join(path)).map_err(RunnerError::Io)?;
+    if format!("sha256:{}", hex::encode(Sha256::digest(&bytes))) != content_hash {
+        return Err(RunnerError::Tooling(
+            "skill content hash mismatch".to_owned(),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| RunnerError::Tooling("skill is not UTF-8".to_owned()))
+}
+
+/// Generic subprocess shell, intentionally exercised only by tests in Phase 1.
+pub async fn run_subprocess(
+    command: &str,
+    args: &[String],
+    workspace: &AttemptWorkspace,
+    credential: Option<(&str, &str)>,
+) -> Result<String, RunnerError> {
+    let mut child = Command::new(command);
+    child
+        .args(args)
+        .current_dir(workspace.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some((name, value)) = credential {
+        child.env(name, value);
+    }
+    let output = child.output().await.map_err(RunnerError::Io)?;
+    if output.status.success() {
+        String::from_utf8(output.stdout)
+            .map_err(|_| RunnerError::Tooling("subprocess output is not UTF-8".to_owned()))
+    } else {
+        Err(RunnerError::Tooling(format!(
+            "subprocess exited with {}",
+            output.status
+        )))
+    }
+}
+
+pub fn run_planning_stage<I: GatewayInvoker, E: StageEmitter>(
+    config: &RunnerConfig,
+    contract: &StageContract,
+    invoker: &mut I,
+    emitter: &mut E,
+) -> Result<RunReport, RunnerError> {
+    if contract.kind != StageKind::Probabilistic {
+        return Err(RunnerError::Tooling(
+            "direct gateway runner requires probabilistic stage".to_owned(),
+        ));
+    }
+    let workspace = AttemptWorkspace::materialize(config, contract)?;
+    let skill = load_skill(config, contract)?;
+    let inputs = assemble_inputs(&workspace, contract)?;
+    let report = run_verdict_loop(
+        contract.verdict_spec.kind,
+        contract.retry.max_format_repairs,
+        format!("{skill}\n\nINPUTS:\n{inputs}"),
+        invoker,
+    )?;
+    emit_stage_end(emitter, &report);
+    Ok(report)
+}
+fn run_verdict_loop<I: GatewayInvoker>(
+    kind: VerdictKind,
+    max_format_repairs: u8,
+    initial_prompt: String,
+    invoker: &mut I,
+) -> Result<RunReport, RunnerError> {
+    let required = required_format(kind);
+    let mut prompt = format!("{initial_prompt}\n\nREQUIRED FORMAT:\n{required}");
+    let mut repairs = 0;
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
+        match invoker.invoke(&prompt) {
+            Ok(reply) => match parse_verdict(kind, &reply.output) {
+                Ok(verdict) => {
+                    return Ok(RunReport {
+                        verdict,
+                        attempts,
+                        format_repairs: repairs,
+                        pre_invocation_budget_refusal: false,
+                        taxonomy: is_failing(verdict).then_some(FailureTaxonomy::Substantive),
+                    });
+                }
+                Err(parse_error) if repairs < u64::from(max_format_repairs) => {
+                    repairs += 1;
+                    prompt = format!(
+                        "FORMAT REPAIR\nPRIOR OUTPUT:\n{}\n\nEXACT PARSE ERROR:\n{}\n\nREQUIRED FORMAT:\n{}",
+                        reply.output, parse_error, required
+                    );
+                }
+                Err(_) => {
+                    return Ok(RunReport {
+                        verdict: failing_verdict(kind),
+                        attempts,
+                        format_repairs: repairs,
+                        pre_invocation_budget_refusal: false,
+                        taxonomy: Some(FailureTaxonomy::Format),
+                    });
+                }
+            },
+            Err(InvocationFailure::Budget(model_gateway::BudgetStop::AdmissionRefused)) => {
+                return Ok(RunReport {
+                    verdict: failing_verdict(kind),
+                    attempts,
+                    format_repairs: 0,
+                    pre_invocation_budget_refusal: true,
+                    taxonomy: Some(FailureTaxonomy::BudgetAdmissionRefused),
+                });
+            }
+            Err(InvocationFailure::Budget(stop)) => {
+                return Ok(RunReport {
+                    verdict: failing_verdict(kind),
+                    attempts,
+                    format_repairs: repairs,
+                    pre_invocation_budget_refusal: false,
+                    taxonomy: Some(budget_taxonomy(stop)),
+                });
+            }
+            Err(error) => return Err(RunnerError::Invocation(error)),
+        }
+    }
+}
+
+// The one writer call site for evidence record, span, and attribution.
+fn emit_stage_end(emitter: &mut impl StageEmitter, report: &RunReport) {
+    emitter.emit_stage_end(report);
+}
+fn assemble_inputs(
+    workspace: &AttemptWorkspace,
+    contract: &StageContract,
+) -> Result<String, RunnerError> {
+    contract
+        .inputs
+        .iter()
+        .map(|input| {
+            fs::read_to_string(workspace.path().join("inputs").join(&input.name))
+                .map(|value| format!("{}:\n{}", input.name, value))
+                .map_err(RunnerError::Io)
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(|parts| parts.join("\n\n"))
+}
+fn required_format(kind: VerdictKind) -> &'static str {
+    match kind {
+        VerdictKind::PassFail => "```verdict\nPASS|FAIL\n```",
+        VerdictKind::GoHold => "```verdict\nGO|HOLD\n```",
+        VerdictKind::ReportOnly => "```verdict\nREPORT\n```",
+    }
+}
+fn failing_verdict(kind: VerdictKind) -> StageVerdict {
+    match kind {
+        VerdictKind::PassFail => StageVerdict::Fail,
+        VerdictKind::GoHold => StageVerdict::Hold,
+        VerdictKind::ReportOnly => StageVerdict::Report,
+    }
+}
+fn is_failing(verdict: StageVerdict) -> bool {
+    matches!(verdict, StageVerdict::Fail | StageVerdict::Hold)
+}
+fn parse_verdict(kind: VerdictKind, output: &str) -> Result<StageVerdict, String> {
+    let re = Regex::new(r"(?s)```verdict\s*\n\s*([A-Za-z-]+)\s*\n```").expect("static regex");
+    let value = re
+        .captures(output)
+        .and_then(|found| found.get(1))
+        .map(|capture| capture.as_str())
+        .ok_or_else(|| "missing fenced verdict block".to_owned())?;
+    match (kind, value.to_ascii_uppercase().as_str()) {
+        (VerdictKind::PassFail, "PASS") => Ok(StageVerdict::Pass),
+        (VerdictKind::PassFail, "FAIL") => Ok(StageVerdict::Fail),
+        (VerdictKind::GoHold, "GO") => Ok(StageVerdict::Go),
+        (VerdictKind::GoHold, "HOLD") => Ok(StageVerdict::Hold),
+        (VerdictKind::ReportOnly, "REPORT") => Ok(StageVerdict::Report),
+        _ => Err(format!("invalid {:?} verdict: {value}", kind)),
+    }
+}
+const fn budget_taxonomy(stop: model_gateway::BudgetStop) -> FailureTaxonomy {
+    match stop {
+        model_gateway::BudgetStop::AdmissionRefused => FailureTaxonomy::BudgetAdmissionRefused,
+        model_gateway::BudgetStop::FirstCallInputCostExceedsRemaining
+        | model_gateway::BudgetStop::FirstCallBelowMinimumUsefulOutput => {
+            FailureTaxonomy::BudgetFirstCallRefused
+        }
+        model_gateway::BudgetStop::MidStageInputCostExceedsRemaining
+        | model_gateway::BudgetStop::MidStageBelowMinimumUsefulOutput => {
+            FailureTaxonomy::BudgetMidStageRefused
+        }
+        model_gateway::BudgetStop::ClampTruncation => FailureTaxonomy::BudgetClampTruncation,
+        model_gateway::BudgetStop::TurnCapExceeded => FailureTaxonomy::BudgetTurnCap,
+        model_gateway::BudgetStop::WallTimeCapExceeded => FailureTaxonomy::BudgetWallTimeCap,
+    }
+}
+
+#[cfg(feature = "testing")]
+pub mod testing {
+    use super::*;
+    use std::collections::VecDeque;
+    pub struct ScriptedGateway {
+        pub prompts: Vec<String>,
+        responses: VecDeque<Result<GatewayReply, InvocationFailure>>,
+    }
+    impl ScriptedGateway {
+        #[must_use]
+        pub fn new(responses: Vec<Result<GatewayReply, InvocationFailure>>) -> Self {
+            Self {
+                prompts: Vec::new(),
+                responses: responses.into(),
+            }
+        }
+    }
+    impl GatewayInvoker for ScriptedGateway {
+        fn invoke(&mut self, prompt: &str) -> Result<GatewayReply, InvocationFailure> {
+            self.prompts.push(prompt.to_owned());
+            self.responses.pop_front().expect("scripted response")
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::smoke_check;
+    use super::*;
+    use chrono::DateTime;
+    use contracts::{PreInvocationFailure, StageRecord};
+    use jsonschema::Validator;
+    use serde_json::{Value, json};
+    use std::collections::VecDeque;
+
+    const EVIDENCE_SCHEMA: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../contracts/schemas/evidence-envelope.v0.schema.json"
+    ));
+    const EVIDENCE_FIXTURE: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../contracts/tests/fixtures/evidence-envelope.valid.json"
+    ));
+    const FIXED_TIME: &str = "2026-11-17T00:00:00Z";
+
+    struct FakeGateway {
+        prompts: Vec<String>,
+        replies: VecDeque<Result<GatewayReply, InvocationFailure>>,
+    }
+
+    impl FakeGateway {
+        fn new(replies: Vec<Result<GatewayReply, InvocationFailure>>) -> Self {
+            Self {
+                prompts: Vec::new(),
+                replies: replies.into(),
+            }
+        }
+    }
+
+    impl GatewayInvoker for FakeGateway {
+        fn invoke(&mut self, prompt: &str) -> Result<GatewayReply, InvocationFailure> {
+            self.prompts.push(prompt.to_owned());
+            self.replies
+                .pop_front()
+                .expect("test supplies each response")
+        }
+    }
+    #[test]
+    fn taxonomy_table_is_exhaustive() {
+        let rows = [
+            (FailureTaxonomy::Transport, TaxonomyAction::RetryStage),
+            (FailureTaxonomy::Format, TaxonomyAction::RepairFormat),
+            (FailureTaxonomy::Substantive, TaxonomyAction::RouteVerdict),
+            (
+                FailureTaxonomy::BudgetAdmissionRefused,
+                TaxonomyAction::FailBeforeInvocation,
+            ),
+            (
+                FailureTaxonomy::BudgetFirstCallRefused,
+                TaxonomyAction::FailStage,
+            ),
+            (
+                FailureTaxonomy::BudgetMidStageRefused,
+                TaxonomyAction::FailStage,
+            ),
+            (
+                FailureTaxonomy::BudgetClampTruncation,
+                TaxonomyAction::CheckpointAndEscalate,
+            ),
+            (FailureTaxonomy::BudgetTurnCap, TaxonomyAction::FailStage),
+            (
+                FailureTaxonomy::BudgetWallTimeCap,
+                TaxonomyAction::FailStage,
+            ),
+            (FailureTaxonomy::Tooling, TaxonomyAction::FailStage),
+            (FailureTaxonomy::SecurityEvent, TaxonomyAction::HoldAndPage),
+        ];
+        for (class, action) in rows {
+            assert_eq!(taxonomy_action(class), action);
+        }
+    }
+    #[test]
+    fn parses_only_fenced_verdicts() {
+        assert_eq!(
+            parse_verdict(VerdictKind::PassFail, "```verdict\nPASS\n```"),
+            Ok(StageVerdict::Pass)
+        );
+        assert!(parse_verdict(VerdictKind::PassFail, "PASS").is_err());
+    }
 
     #[test]
-    fn smoke_check_passes() {
-        assert!(smoke_check());
+    fn repair_prompt_carries_prior_output_exact_error_and_required_format() {
+        let malformed = "work complete, verdict is pass";
+        let mut gateway = FakeGateway::new(vec![
+            Ok(GatewayReply {
+                output: malformed.to_owned(),
+            }),
+            Ok(GatewayReply {
+                output: "```verdict\nPASS\n```".to_owned(),
+            }),
+        ]);
+        let report = run_verdict_loop(VerdictKind::PassFail, 2, "persona".to_owned(), &mut gateway)
+            .expect("repair succeeds");
+        assert_eq!(report.format_repairs, 1);
+        assert_eq!(report.attempts, 2);
+        assert_eq!(report.verdict, StageVerdict::Pass);
+        assert!(gateway.prompts[1].contains(malformed));
+        assert!(gateway.prompts[1].contains("missing fenced verdict block"));
+        assert!(gateway.prompts[1].contains("```verdict\nPASS|FAIL\n```"));
+    }
+
+    #[test]
+    fn repair_exhaustion_is_a_format_failure() {
+        let mut gateway = FakeGateway::new(vec![
+            Ok(GatewayReply {
+                output: "bad one".to_owned(),
+            }),
+            Ok(GatewayReply {
+                output: "bad two".to_owned(),
+            }),
+            Ok(GatewayReply {
+                output: "bad three".to_owned(),
+            }),
+        ]);
+        let report = run_verdict_loop(VerdictKind::GoHold, 2, "persona".to_owned(), &mut gateway)
+            .expect("format exhaustion is a stage result");
+        assert_eq!(report.verdict, StageVerdict::Hold);
+        assert_eq!(report.format_repairs, 2);
+        assert_eq!(report.attempts, 3);
+        assert_eq!(report.taxonomy, Some(FailureTaxonomy::Format));
+    }
+
+    #[test]
+    fn skill_hash_mismatch_is_a_tooling_defect() {
+        let root = tempfile::tempdir().expect("temp repo");
+        fs::create_dir(root.path().join(".agent")).expect("agent dir");
+        fs::write(root.path().join(".agent/skill.md"), "trusted skill").expect("skill");
+        let error = load_skill_path(
+            root.path(),
+            ".agent/skill.md",
+            "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        )
+        .expect_err("mismatch must stop execution");
+        assert!(
+            matches!(error, RunnerError::Tooling(detail) if detail == "skill content hash mismatch")
+        );
+    }
+
+    #[test]
+    fn workspace_contains_only_named_content_addressed_inputs() {
+        let artifacts = tempfile::tempdir().expect("artifact root");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let content = b"approved input";
+        let digest = hex::encode(Sha256::digest(content));
+        fs::write(artifacts.path().join(&digest), content).expect("artifact");
+        fs::write(artifacts.path().join("poison"), "ambient secret").expect("poison");
+        let artifact_ref = format!("sha256:{digest}");
+        copy_content_addressed_inputs(
+            workspace.path(),
+            artifacts.path(),
+            &[("request", &artifact_ref)],
+        )
+        .expect("materialize named input");
+        assert_eq!(
+            fs::read_to_string(workspace.path().join("inputs/request")).expect("input"),
+            "approved input"
+        );
+        assert!(!workspace.path().join("poison").exists());
+        assert!(!workspace.path().join("inputs/poison").exists());
+    }
+
+    #[test]
+    fn admission_refusal_is_a_pre_invocation_failure_without_repairs() {
+        let mut gateway = FakeGateway::new(vec![Err(InvocationFailure::Budget(
+            model_gateway::BudgetStop::AdmissionRefused,
+        ))]);
+        let report = run_verdict_loop(VerdictKind::PassFail, 2, "persona".to_owned(), &mut gateway)
+            .expect("admission refusal is a terminal stage result");
+        assert_eq!(report.verdict, StageVerdict::Fail);
+        assert!(report.pre_invocation_budget_refusal);
+        assert_eq!(report.format_repairs, 0);
+        assert_eq!(
+            report.taxonomy,
+            Some(FailureTaxonomy::BudgetAdmissionRefused)
+        );
+    }
+
+    #[test]
+    fn remaining_budget_stops_have_terminal_taxonomy_without_pre_invocation_failure() {
+        let rows = [
+            (
+                model_gateway::BudgetStop::FirstCallInputCostExceedsRemaining,
+                FailureTaxonomy::BudgetFirstCallRefused,
+            ),
+            (
+                model_gateway::BudgetStop::FirstCallBelowMinimumUsefulOutput,
+                FailureTaxonomy::BudgetFirstCallRefused,
+            ),
+            (
+                model_gateway::BudgetStop::MidStageInputCostExceedsRemaining,
+                FailureTaxonomy::BudgetMidStageRefused,
+            ),
+            (
+                model_gateway::BudgetStop::MidStageBelowMinimumUsefulOutput,
+                FailureTaxonomy::BudgetMidStageRefused,
+            ),
+            (
+                model_gateway::BudgetStop::ClampTruncation,
+                FailureTaxonomy::BudgetClampTruncation,
+            ),
+            (
+                model_gateway::BudgetStop::TurnCapExceeded,
+                FailureTaxonomy::BudgetTurnCap,
+            ),
+            (
+                model_gateway::BudgetStop::WallTimeCapExceeded,
+                FailureTaxonomy::BudgetWallTimeCap,
+            ),
+        ];
+        for (stop, taxonomy) in rows {
+            let mut gateway = FakeGateway::new(vec![Err(InvocationFailure::Budget(stop))]);
+            let report =
+                run_verdict_loop(VerdictKind::PassFail, 2, "persona".to_owned(), &mut gateway)
+                    .expect("budget stop is a terminal stage result");
+            assert_eq!(report.verdict, StageVerdict::Fail);
+            assert!(!report.pre_invocation_budget_refusal);
+            assert_eq!(report.taxonomy, Some(taxonomy));
+        }
+    }
+
+    #[test]
+    fn non_budget_invocation_failures_are_returned_unchanged() {
+        let failures = [
+            InvocationFailure::Transport("provider timeout".to_owned()),
+            InvocationFailure::Tooling("adapter unavailable".to_owned()),
+            InvocationFailure::SecurityEvent("dispatch token reused".to_owned()),
+        ];
+        for failure in failures {
+            let expected = failure.clone();
+            let mut gateway = FakeGateway::new(vec![Err(failure)]);
+            let error =
+                run_verdict_loop(VerdictKind::PassFail, 2, "persona".to_owned(), &mut gateway)
+                    .expect_err("non-budget failure must surface");
+            assert!(matches!(error, RunnerError::Invocation(actual) if actual == expected));
+        }
+    }
+
+    #[test]
+    fn admission_refusal_stage_record_is_schema_valid() {
+        let fixed_time = DateTime::parse_from_rfc3339(FIXED_TIME).expect("fixed RFC 3339 time");
+        let record: StageRecord = serde_json::from_value(json!({
+            "stage_id": "01900000-0000-7000-8000-000000000003",
+            "name": "architect",
+            "kind": "probabilistic",
+            "verdict_kind": "pass-fail",
+            "verdict": "fail",
+            "started_at": FIXED_TIME,
+            "ended_at": FIXED_TIME,
+            "attempts": 1,
+            "format_repairs": 0,
+            "pre_invocation_failure": "budget-admission-refused"
+        }))
+        .expect("admission refusal record uses contracts type");
+        assert_eq!(
+            record.pre_invocation_failure,
+            Some(PreInvocationFailure::BudgetAdmissionRefused)
+        );
+        assert_eq!(record.started_at.to_rfc3339(), fixed_time.to_rfc3339());
+
+        let mut envelope: Value = serde_json::from_str(EVIDENCE_FIXTURE).expect("fixture is JSON");
+        envelope["stages"] = json!([record]);
+        let schema: Value = serde_json::from_str(EVIDENCE_SCHEMA).expect("schema is JSON");
+        let validator: Validator = jsonschema::validator_for(&schema).expect("schema compiles");
+        if let Err(error) = validator.validate(&envelope) {
+            panic!("admission refusal envelope failed schema validation: {error}\\n{envelope:#}");
+        }
     }
 }

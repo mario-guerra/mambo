@@ -66,3 +66,21 @@ fail-closed boundaries), `RequestTarget.paths: Option<Vec<String>>` in the
 `contracts` crate, ticket §2 classifier amendment naming the source and
 fail-closed rules, and the risk-tiers policy sentence updated from
 "changed paths" to "declared paths (floor) + actual-path raises".
+
+## SF-1-14 — Stage runner (2026-11-17) — RESOLVED
+
+**Blocker (builder):** the ticket requires an admission-refusal test that
+creates a schema-valid evidence stage record and validates it with the
+`contracts` crate against the frozen evidence schema. `stage-runner` is
+permitted to add only `tempfile`, `tokio`, `sha2`/`hex`, and `regex`.
+The schema validator (`jsonschema`) and JSON serializer (`serde_json`) are
+private dev-dependencies of `contracts`; no public validation API exists.
+Constructing a `contracts::StageRecord` also needs timestamps from `chrono`,
+which is not permitted for this crate. Adding any of those direct
+dependencies violates the ticket dependency allowlist, while changing
+`contracts` to expose validation is out of ticket scope. Please authorize
+an allowlist amendment or expose a public contracts validation helper.
+
+**Architect resolution (2026-11-17):** `chrono 0.4.45` authorized as
+stage-runner dev-dependency; `serde_json`/`jsonschema` dev-deps were
+already authorized in the remediation dispatch. No contracts changes.
