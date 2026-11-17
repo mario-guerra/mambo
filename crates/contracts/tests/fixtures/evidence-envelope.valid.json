@@ -1,0 +1,112 @@
+{
+  "schema_version": "evidence-envelope.v0",
+  "request_id": "018f2f0f-7b9a-7c31-8f63-123456789abc",
+  "provenance": {
+    "workflow_version": "planning.v1",
+    "policy_version": "policy.v1",
+    "skill_versions": [
+      {
+        "path": ".agent/skills/review.md",
+        "content_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    ],
+    "context_sources": ["artifact:context"],
+    "target_refs": ["example/software-factory@abc123"]
+  },
+  "stages": [
+    {
+      "stage_id": "018f2f0f-7b9a-7c31-8f63-123456789abe",
+      "name": "intake-classify",
+      "kind": "deterministic",
+      "verdict_kind": "pass-fail",
+      "verdict": "pass",
+      "started_at": "2026-11-17T16:00:00Z",
+      "ended_at": "2026-11-17T16:00:01Z",
+      "attempts": 1,
+      "format_repairs": 0
+    },
+    {
+      "stage_id": "018f2f0f-7b9a-7c31-8f63-123456789abf",
+      "name": "review",
+      "kind": "probabilistic",
+      "verdict_kind": "pass-fail",
+      "verdict": "pass",
+      "defects": [],
+      "started_at": "2026-11-17T16:00:01Z",
+      "ended_at": "2026-11-17T16:01:00Z",
+      "attempts": 1,
+      "format_repairs": 0,
+      "execution_plane": "linux-container",
+      "artifacts": ["artifact:review"],
+      "model_invocations": [
+        {
+          "provider": "example",
+          "model": "reviewer",
+          "input_tokens": 100,
+          "cached_input_tokens": 20,
+          "output_tokens": 30,
+          "cost_usd": 0.1,
+          "accounting": "gateway-metered"
+        }
+      ]
+    }
+  ],
+  "compensations": [
+    {
+      "stage_id": "018f2f0f-7b9a-7c31-8f63-123456789abf",
+      "mutation_ref": "branch:example",
+      "action": "delete-branch",
+      "result": "compensated",
+      "detail": "Cleanup completed",
+      "at": "2026-11-17T16:02:00Z"
+    }
+  ],
+  "checks": {
+    "deterministic": [{"name": "tests", "result": "pass"}],
+    "probabilistic": [{"name": "review", "result": "pass"}],
+    "independent": [{"name": "happy-gate", "result": "pass"}]
+  },
+  "policy": {
+    "risk_tier": "T1",
+    "tier_raised": false,
+    "decisions": [
+      {
+        "decision": "auto-proceed",
+        "rule": "risk.v1",
+        "at": "2026-11-17T16:00:00Z"
+      }
+    ],
+    "exceptions": []
+  },
+  "economics": {
+    "model_cost_usd": 0.1,
+    "imputed_cost_usd": 0.0,
+    "execution_seconds": 60,
+    "human_review_seconds": 0,
+    "budget_utilization": 0.1
+  },
+  "decisions": {
+    "approvals": [
+      {
+        "approver": "user:reviewer",
+        "surface": "github-review",
+        "at": "2026-11-17T16:03:00Z"
+      }
+    ],
+    "sampling": {
+      "sampled": true,
+      "verdict": "accept",
+      "reasons": ["routine sample"]
+    }
+  },
+  "release": {
+    "strategy": "draft-pr",
+    "pr_url": "https://example.test/pull/1",
+    "rollback_status": "not-needed"
+  },
+  "outcome": {
+    "status": "accepted",
+    "acceptance_basis": ["human-verdict", "ci-green"],
+    "measures": ["tests passed"]
+  }
+}

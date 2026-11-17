@@ -1,0 +1,50 @@
+{
+  "schema_version": "request-envelope.v0",
+  "id": "018f2f0f-7b9a-7c31-8f63-123456789abc",
+  "created_at": "2026-11-17T16:00:00Z",
+  "type": "implement",
+  "requester": {
+    "principal": "user:example",
+    "kind": "human"
+  },
+  "purpose": "Implement the approved change",
+  "targets": [
+    {
+      "repo": "example/software-factory",
+      "ref": "main"
+    }
+  ],
+  "outcome": "A validated implementation",
+  "spec_ref": "docs/spec.md",
+  "acceptance_refs": ["AC-1"],
+  "risk": {
+    "tier": "T1",
+    "blast_radius": "single repository",
+    "reversibility": "reversible"
+  },
+  "data": {
+    "classifications": ["internal"]
+  },
+  "authority": {
+    "max_credential_ttl_seconds": 900,
+    "github": {
+      "installation_id": 42,
+      "scopes": ["contents:write"]
+    }
+  },
+  "budgets": {
+    "wall_time_seconds": 1800,
+    "cost_usd": 10.0,
+    "tokens": 100000,
+    "tool_calls": 100,
+    "llm_calls": 20
+  },
+  "execution_profile": {
+    "plane_requirements": ["linux-container"],
+    "image": "factory@sha256:abc"
+  },
+  "evidence_profile": "standard",
+  "rollout_profile": "draft-pr",
+  "rollback_ref": "docs/rollback.md",
+  "callback": "https://example.test/callback"
+}
