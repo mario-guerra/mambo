@@ -1,0 +1,39 @@
+{
+  "schema_version": "stage-contract.v0",
+  "stage_id": "018f2f0f-7b9a-7c31-8f63-123456789abd",
+  "request_id": "018f2f0f-7b9a-7c31-8f63-123456789abc",
+  "name": "review",
+  "kind": "probabilistic",
+  "skill_ref": {
+    "path": ".agent/skills/review.md",
+    "content_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "model_route": {
+    "tier": "strong",
+    "independence": "different-model"
+  },
+  "inputs": [
+    {
+      "name": "patch",
+      "artifact_ref": "artifact:patch"
+    }
+  ],
+  "expected_outputs": ["review.json"],
+  "verdict_spec": {
+    "kind": "pass-fail"
+  },
+  "budgets": {
+    "wall_time_seconds": 600,
+    "cost_usd": 4.0,
+    "tokens": 30000,
+    "max_agent_turns": 12
+  },
+  "retry": {
+    "class": "transport-only",
+    "max_attempts": 2,
+    "max_format_repairs": 1
+  },
+  "idempotency_key": "request/stage/review/1",
+  "tool_allowlist": ["read", "test"],
+  "execution_plane": "linux-container"
+}
