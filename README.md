@@ -90,6 +90,61 @@ a critique GO; loop exhaustion escalates to a human.
 
 [![Request lifecycle](architecture-artifacts/png/request-lifecycle.lifecycle.png)](architecture-artifacts/request-lifecycle.lifecycle.json)
 
+## Where it runs and how it's governed
+
+**Deployment: local-first, cloud-ready.** The control plane is a
+docker-compose stack — Restate (self-hosted, single binary), the Rust
+control-plane services, and Postgres for evidence and attribution — runnable
+on a Mac or any Docker host. Nothing assumes a cloud provider; contracts are
+plane-neutral, so cloud-hosting later is a re-deployment, not a redesign
+([ADR-0001](docs/architecture/adr/ADR-0001-durable-orchestration-restate.md),
+[ADR-0005](docs/architecture/adr/ADR-0005-execution-planes.md)).
+
+**Execution: one control plane, two isolated planes.** Plane A (default)
+runs each stage in an ephemeral Linux container from a pinned image, on an
+internal network whose only egress is a forward proxy enforcing a per-stage
+domain allowlist — proxy denials are logged policy events. Plane B is a
+registered local macOS worker for workloads that genuinely require it
+(Xcode/iOS), with a two-UID split between the supervising worker and the
+sandboxed agent ([ADR-0005](docs/architecture/adr/ADR-0005-execution-planes.md)).
+
+**Repo and data access: machine principal, never user credentials.** The
+factory authenticates as a GitHub App installed per repository with minimum
+permissions (contents, PRs, checks). Stage adapters mint installation tokens
+scoped to the single repo named in the request envelope and actively revoke
+them at stage completion; a failed revocation is a paged security event and
+a typed exception in the evidence — the audit trail cannot claim a bound
+that wasn't enforced. Repos are pinned `repo@sha` per request; model access
+flows only through the metered gateway with per-stage ephemeral credentials
+([ADR-0004](docs/architecture/adr/ADR-0004-identity-github-app.md),
+[ADR-0006](docs/architecture/adr/ADR-0006-model-gateway.md)).
+
+**Authorization: policy as data, humans where it counts.** Every request
+carries declared risk, authority, and budgets; the policy engine classifies
+against versioned risk tiers and records its decision as evidence. The App
+cannot approve its own PRs — human review is enforced by GitHub branch
+protection for every tier in v1, and autonomy is earned per-tier through a
+track-record ratchet, never assumed
+([risk-tiers](docs/policies/risk-tiers.md),
+[ADR-0004](docs/architecture/adr/ADR-0004-identity-github-app.md)).
+
+**Evidence: tamper-evident by construction.** Every request produces one
+evidence envelope — stages, verdicts, model invocations, costs, policy
+decisions, outcome — appended to a SHA-256 hash-chained store where rows
+are *grant-level* immutable (the writer role cannot UPDATE or DELETE;
+conformance-tested). A `fab verify-chain` tool runs on a daily timer and
+before any autonomy decision
+([ADR-0007](docs/architecture/adr/ADR-0007-observability.md)).
+
+**Observability: traces, attribution, and audit are one fabric.** Every
+stage emits OpenTelemetry spans (GenAI semantic conventions; Jaeger in the
+dev stack); every model invocation writes an attribution row (tokens, cost,
+model, routing-table version); consistency tests join evidence ↔ spans ↔
+attribution so the three stories cannot diverge silently. Cost per accepted
+outcome is computed from attribution actuals, not estimated
+([ADR-0007](docs/architecture/adr/ADR-0007-observability.md),
+[ADR-0006](docs/architecture/adr/ADR-0006-model-gateway.md)).
+
 ## Repository layout
 
 | Path | Purpose |
