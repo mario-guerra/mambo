@@ -1,4 +1,4 @@
-//! Placeholder crate for the SOLO Factory model-gateway component.
+//! Placeholder crate for FAB model-gateway component.
 
 /// Confirms the crate is linked into the workspace.
 pub fn smoke_check() -> bool {

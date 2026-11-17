@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://solofactory.dev/schemas/request-envelope.v0.schema.json",
+  "$id": "https://software-fab.dev/schemas/request-envelope.v0.schema.json",
   "title": "RequestEnvelope",
   "description": "Qualified intent entering the factory. Every entry point (CLI, ticket, chat, event) normalizes into this contract before any mutation is possible.",
   "type": "object",

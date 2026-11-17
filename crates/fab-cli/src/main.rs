@@ -1,11 +1,11 @@
-//! Command-line entry point for the SOLO Factory.
+//! Command-line entry point for FAB.
 
 fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
 fn main() {
-    println!("solo {}", version());
+    println!("fab {}", version());
 }
 
 #[cfg(test)]

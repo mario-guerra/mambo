@@ -68,7 +68,7 @@ Exactly-once side effects against GitHub are achieved with two mechanisms:
    the factory makes carries a deterministic marker derived from the stage
    contract's `idempotency_key`: branch names
    (`factory/<request_id>/<stage>`), PR body footers, and comment anchors
-   (`<!-- solo-factory:<idempotency_key> -->`). On retry/replay, the activity
+   (`<!-- fab-factory:<idempotency_key> -->`). On retry/replay, the activity
    first queries for the marker (does the branch exist? does a PR/comment with
    this anchor exist?) and creates only if absent — converging to the desired
    state rather than blindly re-issuing creates. **Read-path rule:** marker

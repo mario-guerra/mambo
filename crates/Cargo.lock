@@ -11,6 +11,10 @@ name = "evidence"
 version = "0.1.0"
 
 [[package]]
+name = "fab"
+version = "0.1.0"
+
+[[package]]
 name = "gh"
 version = "0.1.0"
 
@@ -28,10 +32,6 @@ version = "0.1.0"
 
 [[package]]
 name = "policy"
-version = "0.1.0"
-
-[[package]]
-name = "solo"
 version = "0.1.0"
 
 [[package]]

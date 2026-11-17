@@ -1,4 +1,4 @@
-//! Placeholder crate for the SOLO Factory intake component.
+//! Placeholder crate for FAB intake component.
 
 /// Confirms the crate is linked into the workspace.
 pub fn smoke_check() -> bool {

@@ -8,7 +8,7 @@ members = [
     "model-gateway",
     "gh",
     "evidence",
-    "solo-cli",
+    "fab-cli",
 ]
 resolver = "3"
 

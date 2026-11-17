@@ -33,11 +33,11 @@ practical necessity, not demo theater.
   model, because every per-user control below (file modes, PF rules, process
   kills, home resets) is vacuous if the supervisor and the supervised share
   a UID:
-  - `solo-factory` — the worker daemon: polls for dispatches, holds the
+  - `fab-factory` — the worker daemon: polls for dispatches, holds the
     per-dispatch credential, spawns/kills the agent, collects and uploads
     artifacts, runs the inter-stage janitor. Its binary and config are
     owned by the operator and read-only to everything else.
-  - `solo-worker` — the agent sandbox account: Xcode toolchain execution
+  - `fab-worker` — the agent sandbox account: Xcode toolchain execution
     only, with its own login Keychain (holding no standing factory secrets)
     and a per-stage workspace. For probabilistic stages it receives only an
     ephemeral model-gateway credential scoped to the current
@@ -45,7 +45,7 @@ practical necessity, not demo theater.
     provider or dispatch credential.
     The operator's Keychain — GitHub App private key, provider keys,
     signing identities — is inaccessible from this context (ADR-0004).
-  The worker spawns agents as `solo-worker` (and performs janitor actions)
+  The worker spawns agents as `fab-worker` (and performs janitor actions)
   through an **enumerated sudoers whitelist** — specific commands, specific
   target user, no shell. Default iOS builds are **unsigned, simulator-only**;
   signing stages are T3 and human-attended.
@@ -54,31 +54,31 @@ practical necessity, not demo theater.
   outlive the stage. One-shot tokens alone don't give that: persistence in
   a writable user context is one line (`echo >> ~/.zshenv`, a
   `~/Library/LaunchAgents` plist), and a persistent same-UID process would
-  own every later stage's workspace and outputs. `solo-worker` has a fixed
+  own every later stage's workspace and outputs. `fab-worker` has a fixed
   `maxproc` limit — sized for Xcode's legitimate fan-out (hundreds of
   concurrent compiler and simulator processes), not artificially low; the
   sweep's convergence rests on stop-before-kill, which terminates for any
   finite bound. Between every two
   stages (and before the first), the worker, via the sudoers whitelist:
   1. repeatedly enumerates and sends `SIGSTOP` to every process owned by
-     `solo-worker` until a complete pass finds no process not already
+     `fab-worker` until a complete pass finds no process not already
      stopped; only then sends `SIGKILL` to the stopped set. Stopped
      processes cannot fork, so stop-before-kill closes the fork-loop race
      that a plain PID kill sweep loses, and `maxproc` bounds the
      enumeration the race is run against;
-  2. `launchctl bootout user/<solo-worker uid>` — unloads the per-user
+  2. `launchctl bootout user/<fab-worker uid>` — unloads the per-user
      launchd domain, killing planted LaunchAgents whether or not their
      plists still exist;
-  3. clears `solo-worker`'s crontab and `at` queue. A non-empty crontab or
+  3. clears `fab-worker`'s crontab and `at` queue. A non-empty crontab or
      `at` queue is itself recorded as a security event before clearing — no
      factory workload writes one, so finding an entry means a persistence
      attempt that would otherwise be silently destroyed by its own cleanup;
-  4. recreates `solo-worker`'s home from an operator-owned, read-only,
+  4. recreates `fab-worker`'s home from an operator-owned, read-only,
      content-hashed template — rc files, LaunchAgent plists, planted
      binaries, and PATH-shadowing shims do not survive;
   5. destroys and recreates the stage workspace;
   6. **verifies the postcondition before dispatch:** zero processes owned by
-     `solo-worker`, no loaded user launchd domain, an empty crontab, a home
+     `fab-worker`, no loaded user launchd domain, an empty crontab, a home
      tree whose manifest and content hash exactly match the template, and a
      fresh empty workspace. Any mismatch is a security event: hold the
      request, pause the plane, and page the operator; warning-and-continue
@@ -89,7 +89,7 @@ practical necessity, not demo theater.
   process the factory starts. **What the janitor does not cover, stated:**
   the reset list is enumerated-deny (processes, launchd user domain, cron,
   home, workspace). Within a stage, a compromised agent still owns
-  everything `solo-worker` can touch — including that stage's own outputs,
+  everything `fab-worker` can touch — including that stage's own outputs,
   which is the trust boundary (untrusted input, below). Files parked in
   world-writable paths (`/tmp`) survive resets but nothing in the clean-env
   direct-exec regime executes them. Kernel-level attack surface of a
@@ -117,21 +117,21 @@ practical necessity, not demo theater.
   | Postgres (evidence/attribution) | compose-internal | **No** | control-plane services only | per-service role passwords (no `trust`, no peer auth) |
   | Restate (admin + internal ingress) | compose-internal | **No** | control-plane services; operator via `compose exec` | admin token |
   | Egress forward proxy (plane A) | plane-A internal network | **No** | plane-A stage containers | per-stage allowlist config |
-  | Model gateway | compose-internal + host loopback (TLS) | Yes (loopback) | plane-A stage containers **via the egress proxy** (network layer: proxy allowlist); `solo-worker` (network layer: the single PF allow — **stage scoping is enforced by the credential, not the network**: between stages the port stays reachable by the UID with nothing valid to present); control-plane services (compose network) | agents: per-stage model credential scoped to `{request_id, stage_id, route, budget, expiry}`; control-plane callers (orchestrator routing/eval calls): gateway service credential, held in the operator/compose context like other service credentials |
+  | Model gateway | compose-internal + host loopback (TLS) | Yes (loopback) | plane-A stage containers **via the egress proxy** (network layer: proxy allowlist); `fab-worker` (network layer: the single PF allow — **stage scoping is enforced by the credential, not the network**: between stages the port stays reachable by the UID with nothing valid to present); control-plane services (compose network) | agents: per-stage model credential scoped to `{request_id, stage_id, route, budget, expiry}`; control-plane callers (orchestrator routing/eval calls): gateway service credential, held in the operator/compose context like other service credentials |
   | Intake API | loopback TLS only | Yes (loopback) | operator CLI (operator user) | operator token |
-  | Worker API (dispatch + results) | loopback TLS only | Yes (loopback) | plane-B worker (`solo-factory` user) | worker-identity credential (file owned `solo-factory`, mode 0600) + per-dispatch one-shot token |
+  | Worker API (dispatch + results) | loopback TLS only | Yes (loopback) | plane-B worker (`fab-factory` user) | worker-identity credential (file owned `fab-factory`, mode 0600) + per-dispatch one-shot token |
 
   Mechanisms, by layer:
   1. **No unauthenticated surfaces.** Everything in the table authenticates
      its callers; the three published endpoints are loopback-only.
   2. **Credential placement.** Control-plane service credentials live in the
-     operator user's context (mode 0600); neither `solo-factory` nor
-     `solo-worker` can read them. The **evidence-writer role's credentials
+     operator user's context (mode 0600); neither `fab-factory` nor
+     `fab-worker` can read them. The **evidence-writer role's credentials
      exist only inside the compose network** (ADR-0007) — no execution
      plane, A or B, ever holds them, so a compromised agent cannot forge
      evidence rows with valid hash chains.
   3. **Per-user packet filter — made meaningful by the UID split.** A PF
-     anchor **default-denies** the `solo-worker` user's connections to
+     anchor **default-denies** the `fab-worker` user's connections to
      loopback and to the host's own interface addresses, with exactly two
      allows, each argued below: the published model-gateway port and a named
      local-fixture port range (PF matches on `user`). This
@@ -145,7 +145,7 @@ practical necessity, not demo theater.
      mock server and connect to it (HTTP stubs, local WebSocket fixtures),
      default-deny would fail those suites with a timeout that looks nothing
      like a policy decision, and PF cannot express "allow if the listener is
-     owned by the same user". So the anchor also allows `solo-worker` →
+     owned by the same user". So the anchor also allows `fab-worker` →
      `127.0.0.1` within a named **fixture port range** (v1: 30000–31999);
      the stage contract schema's `execution_plane` field carries the range
      in its description (the one artifact stage authors actually read),
@@ -157,14 +157,14 @@ practical necessity, not demo theater.
      opaque failure this allow exists to avoid, so the stage runner's
      failure summary for plane-B connect timeouts names the fixture range as
      the first diagnostic. Internet
-     egress for `solo-worker` stays open in v1 (Xcode stages legitimately
+     egress for `fab-worker` stays open in v1 (Xcode stages legitimately
      fetch packages — SPM, CocoaPods); that remains gap #17. Under the earlier
      single-UID design this rule was vacuous: it would have either blocked
      the worker itself or blocked nothing, since every unpublished port is
      already unreachable and every published port was one the worker
      legitimately needed *as the same user*. With the agent on its own UID,
-     the rule has a real subject: the worker (`solo-factory`) reaches the
-     Worker API; the agent (`solo-worker`) reaches only the model gateway
+     the rule has a real subject: the worker (`fab-factory`) reaches the
+     Worker API; the agent (`fab-worker`) reaches only the model gateway
      and its own test fixtures. This stays one anchor with two enumerated
      allows — still not the general plane-B egress build (gap ledger #17).
   4. **Dispatch channel and independently scoped stage credentials.** The
@@ -178,7 +178,7 @@ practical necessity, not demo theater.
      results/artifacts for this stage", is invalidated on first successful
      submission, and never leaves worker memory: it is not written to the
      workspace, passed in the agent's environment, or readable from any
-     `solo-worker`-owned file. The worker uploads after the agent is stopped.
+     `fab-worker`-owned file. The worker uploads after the agent is stopped.
      A per-worker standing token was considered and rejected: readable
      state that outlives a stage would let one compromise submit results
      for **every future stage dispatched to the worker — including
@@ -188,7 +188,7 @@ practical necessity, not demo theater.
   5. **Artifact collection treats the workspace as hostile.** Collection
      runs after janitor steps 1–3 — kill sweep, launchd bootout, *and*
      cron/`at` clearing. The third is load-bearing: cron jobs are spawned by
-     the **system** cron daemon as `solo-worker` regardless of the user
+     the **system** cron daemon as `fab-worker` regardless of the user
      launchd domain's state, so killing surviving processes without clearing
      the crontab would leave a window where a planted entry fires a fresh
      process mid-collection. Collection completes before the home/workspace
@@ -196,11 +196,11 @@ practical necessity, not demo theater.
      a bounded manifest of relative, traversal-free names. It opens the workspace root once and
      each artifact beneath that descriptor with `openat` + `O_NOFOLLOW`,
      then rejects anything whose canonical path escapes the root, whose
-     `fstat` is not a regular file owned by `solo-worker` with link count 1,
+     `fstat` is not a regular file owned by `fab-worker` with link count 1,
      or whose per-file/aggregate size exceeds the stage contract's count
      and byte caps. FIFOs, devices, sockets, symlinks, hardlinks, and sparse
      files whose copied bytes exceed the cap are rejected. Accepted bytes
-     are copied through bounded reads into a new `solo-factory`-owned staging
+     are copied through bounded reads into a new `fab-factory`-owned staging
      file before upload; rendering uses an escaped generated label, never an
      agent-controlled path as markup. Thus the privileged uploader never
      follows an agent path to its own credential and never streams from a
@@ -216,7 +216,7 @@ practical necessity, not demo theater.
      implementer logs them as a retry and moves on.
 
   **Residual risk, stated adversarially:** *within* a stage, a compromised
-  agent owns everything `solo-worker` can do — including tampering with its
+  agent owns everything `fab-worker` can do — including tampering with its
   own workspace outputs before the worker uploads them. That is the trust
   boundary by design: agent output is untrusted input, parsed and validated
   by the control plane, and verdicts about it come from independent
@@ -230,16 +230,16 @@ practical necessity, not demo theater.
   triggers (Alternatives, below).
 
   **Plane-B enablement and recurring conformance gate:** the plane cannot
-  register until automated checks prove: (1) as `solo-worker`, the model
+  register until automated checks prove: (1) as `fab-worker`, the model
   gateway port succeeds; connects to the live Intake and Worker API ports
   fail; a connect to a representative non-factory loopback port **on which
-  the harness has first bound a `solo-factory` listener** fails as a filter
+  the harness has first bound a `fab-factory` listener** fails as a filter
   drop — the listener is load-bearing, because a vacant port's
   connection-refused would pass the probe with PF entirely unloaded; a
   bind-and-connect inside the fixture port range succeeds; and no factory
-  service port falls inside that range; (2) the `solo-factory` 0600 worker credential and
-  operator credentials cannot be read as `solo-worker`; (3) every attempted
-  `sudo` command as `solo-worker` fails and the whitelist's enumerated
+  service port falls inside that range; (2) the `fab-factory` 0600 worker credential and
+  operator credentials cannot be read as `fab-worker`; (3) every attempted
+  `sudo` command as `fab-worker` fails and the whitelist's enumerated
   commands — agent spawn, the janitor actions, and the conformance probe —
   alone match sudoers; (4) a fork-loop fixture is stopped and killed, a
   planted crontab fixture is detected as a security event before clearing,
@@ -249,16 +249,16 @@ practical necessity, not demo theater.
   Checks run at worker startup, after host configuration deployment, and
   daily; any failure pauses the plane and pages the operator.
 
-  The harness itself runs as `solo-factory` and launches its as-`solo-worker`
+  The harness itself runs as `fab-factory` and launches its as-`fab-worker`
   probes through one dedicated, enumerated sudoers entry — an operator-owned,
-  read-only probe binary executed as `solo-worker`. That entry is part of
+  read-only probe binary executed as `fab-worker`. That entry is part of
   the whitelist check (3) asserts, not an exception to it, and the harness
   and probe sources live in the same T3-locked `infra/plane-b/` tree as the
   janitor and sudoers files below.
 
   The canonical janitor and sudoers sources are repository files at
   `infra/plane-b/janitor` and
-  `infra/plane-b/sudoers.d/solo-factory`; both covering globs are normative
+  `infra/plane-b/sudoers.d/fab-factory`; both covering globs are normative
   T3 entries in `.lockedfiles`. Deployment copies only from those reviewed
   sources, records their hashes, and the worker startup/daily gate compares
   host hashes and modes to the repository versions. Missing files or drift

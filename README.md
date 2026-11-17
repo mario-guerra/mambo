@@ -1,9 +1,16 @@
-# SOLO Factory
+# FAB — Factory for Agentic Builds
 
-> Working title — an AI-native software factory that industrializes the
+> An AI-native software fab that industrializes the
 > [SOLO Protocol](https://marioguerra.xyz/solo-protocol/): a governed,
 > evidence-producing pipeline that turns qualified intent into draft pull
-> requests, with autonomy scaled by risk and track record.
+> requests, with autonomy scaled by risk and track record. Like a
+> semiconductor fab, it is built on lot traceability (hash-chained
+> evidence per request), yield economics (cost per accepted outcome), and
+> versioned process changes (audit-visible model routing) — not vibes.
+>
+> *Formerly SOLO Factory ("single-operator loop orchestration") — renamed
+> when the design outgrew its single-operator origins; see
+> reference-architecture §12 Amendment A2.*
 
 **Status:** Phase 0 — architecture, contracts, and decision records. No runtime yet.
 
@@ -12,7 +19,7 @@
 Code is being demoted to a managed output; engineering value is moving to the
 governance layer. The SOLO Protocol proved this works for a single operator
 running manual slash-command loops (plan → critique → revise → confidence gate
-→ tickets → code → review → fix → test). SOLO Factory automates those loops as
+→ tickets → code → review → fix → test). FAB automates those loops as
 durable, policy-governed workflows:
 
 - Every probabilistic step runs inside a **deterministic envelope**: typed

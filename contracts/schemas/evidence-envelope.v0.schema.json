@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://solofactory.dev/schemas/evidence-envelope.v0.schema.json",
+  "$id": "https://software-fab.dev/schemas/evidence-envelope.v0.schema.json",
   "title": "EvidenceEnvelope",
   "description": "What actually happened for one request: provenance, stage records, checks, policy decisions, economics, approvals, and outcome. Rendered as a PR comment for implement requests under ADR-0007's rendering discipline (every envelope string escaped as a literal, mentions neutralized, deterministic truncation that never drops outcome/policy/approvals); stored tamper-evidently for all requests. This document is the hashed payload of the evidence store's chain; chain metadata (seq, prev_record_hash, record_hash) are store columns with NOT NULL/UNIQUE constraints, deliberately NOT fields of this schema — the payload cannot be optional about the integrity data that authenticates it (ADR-0007).",
   "type": "object",

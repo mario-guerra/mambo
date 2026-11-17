@@ -142,7 +142,7 @@ Three deliberately separated data products sharing one correlation key
   request id and envelope content hash as a **reference, not a hyperlink**:
   the evidence store is compose-internal by design, no browser can reach it,
   and it will not be exposed to make a link resolve. The operator retrieves
-  the full envelope with the factory CLI (`solo evidence <request_id>`).
+  the full envelope with the factory CLI (`fab evidence <request_id>`).
   What falls off the comment is detail, never the verdict.
 - Audit queries never depend on logs or traces. Acceptance test: any PR → full
   evidence envelope in one query (reference architecture N5).

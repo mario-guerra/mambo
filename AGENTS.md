@@ -1,4 +1,4 @@
-# Agent instructions — SOLO Factory
+# Agent instructions — FAB
 
 You are executing **one sprint ticket** in this repository. You will be told
 which one. Do not start, continue, or prepare work for any other ticket.

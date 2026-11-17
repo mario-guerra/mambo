@@ -15,8 +15,8 @@ ADR-0002 (Rust control plane).
 
 - Workspace root `crates/Cargo.toml` with members: `contracts`, `intake`,
   `policy`, `orchestration`, `stage-runner`, `model-gateway`, `gh`,
-  `evidence`, `solo-cli`. Each is a library crate except `solo-cli` (binary,
-  name `solo`). Every crate compiles with a placeholder module and one
+  `evidence`, `fab-cli`. Each is a library crate except `fab-cli` (binary,
+  name `fab`). Every crate compiles with a placeholder module and one
   passing smoke test — no logic.
 - `rust-toolchain.toml` pinning current stable (channel + components
   `rustfmt`, `clippy`).
@@ -36,7 +36,7 @@ ADR-0002 (Rust control plane).
 
 ## 4. Acceptance criteria
 
-- [ ] Nine member crates build; `solo` binary runs and prints version.
+- [ ] Nine member crates build; `fab` binary runs and prints version.
 - [ ] Toolchain pinned via `rust-toolchain.toml`.
 - [ ] `unsafe_code = "forbid"` at workspace level.
 - [ ] Make/just targets for fmt, clippy, test exist and pass.
@@ -53,7 +53,7 @@ None — pure scaffold, no contracts consumed.
 ## 7. Permitted new dependencies
 
 None beyond the standard library (dev-dependencies for smoke tests also
-none). `clap` arrives with SF-1-09, not here — `solo` may hard-code its
+none). `clap` arrives with SF-1-09, not here — `fab` may hard-code its
 version string.
 
 ## 8. Out of scope

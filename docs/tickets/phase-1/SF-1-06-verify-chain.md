@@ -1,4 +1,4 @@
-# SF-1-06: `solo verify-chain` + daily timer  ⛔ gates P1 exit
+# SF-1-06: `fab verify-chain` + daily timer  ⛔ gates P1 exit
 
 **Sprint:** 2 · **Priority:** P0 · **Effort:** S · **Status:** DEFERRED UNTIL SF-1-05
 
@@ -14,7 +14,7 @@ tamper-evidence claim checkable, and P1 exit is blocked until it exists.
 Spec: ADR-0007 "Hash definition", "Verification cadence"; ref-arch §10
 verification bill row "P1 exit".
 
-- `solo verify-chain` subcommand (in `crates/solo-cli`, logic in
+- `fab verify-chain` subcommand (in `crates/fab-cli`, logic in
   `crates/evidence`): stream all `evidence_records` ordered by `seq`;
   assert seq starts at 1 and is gapless; recompute `record_hash` from
   stored bytes per the ADR-0007 formula; assert each `prev_record_hash`
@@ -25,7 +25,7 @@ verification bill row "P1 exit".
 - Read path uses a read-only connection; verification never writes.
 - **Daily timer:** a compose service (or host cron documented in
   `infra/compose/README.md` — prefer the compose service so the stack is
-  self-contained) running `solo verify-chain --json` daily, writing the
+  self-contained) running `fab verify-chain --json` daily, writing the
   result to a log file and exiting nonzero on failure. "Page the
   operator" = the fail-closed semantics defined in ADR-0007: a failed
   verification is surfaced by the timer's nonzero exit + log; no alerting
@@ -60,7 +60,7 @@ risk-tiers; the P1 exit checklist (SF-1-19) runs it.
 
 ## 7. Permitted new dependencies
 
-`clap` (for `solo-cli`), reuse SF-1-05's driver; nothing else.
+`clap` (for `fab-cli`), reuse SF-1-05's driver; nothing else.
 
 ## 8. Out of scope
 

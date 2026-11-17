@@ -1,4 +1,4 @@
-//! Placeholder crate for the SOLO Factory contracts component.
+//! Placeholder crate for FAB contracts component.
 
 /// Confirms the crate is linked into the workspace.
 pub fn smoke_check() -> bool {

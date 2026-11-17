@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://solofactory.dev/schemas/stage-contract.v0.schema.json",
+  "$id": "https://software-fab.dev/schemas/stage-contract.v0.schema.json",
   "title": "StageContract",
   "description": "One bounded workflow step. Deterministic stages are code; probabilistic stages run a skilled CLI agent under a deterministic adapter. Governance invariants are enforced by the conditional blocks in allOf, not by prose.",
   "type": "object",

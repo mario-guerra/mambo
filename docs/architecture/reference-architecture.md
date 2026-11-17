@@ -1,4 +1,4 @@
-# SOLO Factory — Reference Architecture
+# FAB — Reference Architecture
 
 ## 1. Executive Summary
 
@@ -78,7 +78,7 @@ Functional (F) and non-functional (N), all testable:
                     │ CLI / ticket / chat          │ draft PR + evidence comment
                     ▼                              │
   ┌─────────────────────────────────────────────────────────────────┐
-  │                    SOLO FACTORY (control plane)                 │
+  │                    FAB (control plane)                 │
   │  intake → policy engine → Restate workflows → stage adapters    │
   │  model gateway · evidence store · attribution (Postgres)        │
   └──────┬──────────────────────┬──────────────────────┬────────────┘
@@ -241,3 +241,29 @@ No schema changes: the loop was already representable (`stages` is an
 append-ordered array keyed by `stage_id`; `max_loops` is defined as the
 bound on remediation loops through `route_on_hold`; independence beyond
 the schema floor is a contract-level declaration).
+
+### A2 — 2026-11-17 — Rename: SOLO Factory → FAB (Factory for Agentic Builds)
+
+Operator-directed (T3). The system is renamed **FAB — Factory for Agentic
+Builds**. "SOLO" (single-operator loop orchestration) described the
+protocol's single-operator origins; the factory model it grew into no
+longer fits that name. The fab metaphor is load-bearing, not decorative:
+lot traceability ↔ hash-chained evidence envelopes, yield management ↔
+cost-per-accepted-outcome, versioned process nodes ↔ audit-visible
+routing-table bumps, cleanroom discipline ↔ locked files and frozen
+contracts.
+
+Editorial substitutions applied repo-wide in one commit under this
+amendment (no per-document amendments): document titles and prose;
+schema `$id` hosts (`solofactory.dev` → `software-fab.dev` — opaque
+identifiers, no semantic change, validated by the full suite); the CLI
+crate (`solo-cli` → `fab-cli`) and binary (`solo` → `fab`), including
+ticket references; plane-B unix principals (`solo-factory` →
+`fab-factory`, `solo-worker` → `fab-worker`; unbuilt, Phase 2+); the
+GitHub App name; the ADR-0001 idempotency-marker prefix; the contract
+test-suite package name; diagram titles.
+
+Exempt from substitution: `docs/critiques/*` (verbatim historical
+records — they critiqued a system then named SOLO Factory); references
+to the **SOLO Protocol** (the operator's prior manual protocol, which
+keeps its name as lineage).

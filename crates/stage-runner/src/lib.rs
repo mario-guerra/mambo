@@ -1,4 +1,4 @@
-//! Placeholder crate for the SOLO Factory stage-runner component.
+//! Placeholder crate for FAB stage-runner component.
 
 /// Confirms the crate is linked into the workspace.
 pub fn smoke_check() -> bool {

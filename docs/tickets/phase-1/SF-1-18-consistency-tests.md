@@ -33,7 +33,7 @@ stage-runner conformance test).
   orphans in either direction); economics `model_cost_usd` equals the
   sum of the stage records' metered costs.
 - Both run as integration tests against a real workflow run (the SF-1-17
-  fixtures run suffices) **and** are exposed as `solo check consistency
+  fixtures run suffices) **and** are exposed as `fab check consistency
   <request_id>` so SF-1-19's dogfood run can assert them against the
   live store.
 - Failures name the exact stage/invocation and field — these reports are
@@ -50,7 +50,7 @@ stage-runner conformance test).
 
 - [ ] Both named tests implemented, bidirectional (no orphans either way).
 - [ ] Each failure mode demonstrated caught (committed red-test fixtures).
-- [ ] `solo check consistency` works against the live store.
+- [ ] `fab check consistency` works against the live store.
 - [ ] Test headers cite ADR-0007's verification bill.
 
 ## 5. Dependencies

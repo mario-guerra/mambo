@@ -1,4 +1,4 @@
-# SOLO Factory Architecture Artifacts
+# FAB Architecture Artifacts
 
 Interactive Archify documents grounded in the current repository architecture and contracts.
 

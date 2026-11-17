@@ -2,7 +2,7 @@
   "schema_version": 1,
   "diagram_type": "architecture",
   "meta": {
-    "title": "SOLO Factory System Architecture",
+    "title": "FAB System Architecture",
     "locale": "en",
     "quality_profile": "showcase",
     "views": [
@@ -187,7 +187,7 @@
   "boundaries": [
     {
       "kind": "region",
-      "label": "SOLO Factory control plane",
+      "label": "FAB control plane",
       "wraps": [
         "intake",
         "policy",

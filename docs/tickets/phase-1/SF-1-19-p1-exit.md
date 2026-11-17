@@ -27,14 +27,14 @@ README (exit section).
   writable; ticket files are T3-locked) with command output
   for each line, run against the live store containing the dogfood
   evidence:
-  1. `solo verify-chain` clean (SF-1-06), and the daily timer has ≥1
+  1. `fab verify-chain` clean (SF-1-06), and the daily timer has ≥1
      logged successful scheduled run.
   2. No-UPDATE/DELETE conformance test green against the live database
      (SF-1-07).
-  3. `solo check consistency <request_id>` clean for the dogfood request
+  3. `fab check consistency <request_id>` clean for the dogfood request
      — contract↔evidence and evidence↔span↔attribution including
      span-ids (SF-1-18/08).
-  4. `solo evidence <request_id> --verify` returns the envelope, chain
+  4. `fab evidence <request_id> --verify` returns the envelope, chain
      verified (SF-1-09).
   5. Terminal envelope validates against `evidence-envelope.v0` (via the
      contracts crate validator).

@@ -14,7 +14,7 @@ scoped, short-lived, auditable) at n=1?
 
 ## Decision
 
-The factory authenticates to GitHub as a **GitHub App** ("SOLO Factory"):
+The factory authenticates to GitHub as a **GitHub App** ("FAB"):
 
 - **Machine principal:** all commits, branches, PRs, and comments are authored
   by the App's bot identity — never by Mario's user credentials. Factory-authored

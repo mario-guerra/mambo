@@ -1,4 +1,4 @@
-# SF-1-09: `solo evidence <request_id>` retrieval CLI
+# SF-1-09: `fab evidence <request_id>` retrieval CLI
 
 **Sprint:** 2 · **Priority:** P1 · **Effort:** S · **Status:** DEFERRED UNTIL SF-1-05
 
@@ -6,7 +6,7 @@
 
 The retrieval path the package promises: PR comments (Phase 2) end with
 "request id + envelope content hash" as a reference, resolved via
-`solo evidence <request_id>` — the store itself is never exposed. Build the
+`fab evidence <request_id>` — the store itself is never exposed. Build the
 CLI now so the reference is honest the day the first comment renders.
 
 ## 2. Technical
@@ -14,7 +14,7 @@ CLI now so the reference is honest the day the first comment renders.
 Spec: ADR-0007 (reference-not-hyperlink, "resolved via the factory CLI");
 ref-arch §5 (read surface).
 
-- `solo evidence <request_id>`: fetch all evidence records for the
+- `fab evidence <request_id>`: fetch all evidence records for the
   request (SF-1-05 read API), print the envelope JSON pretty-printed to
   stdout; `--raw` prints the stored bytes verbatim; `--hash` prints
   `seq`, `record_hash`, `prev_record_hash` per record and nothing else.
@@ -24,7 +24,7 @@ ref-arch §5 (read surface).
   verification prints the envelope anyway with a loud warning and exits
   nonzero (evidence access must not be deniable by breaking the chain).
 - Unknown request id: clear error, exit 2. Connection settings shared
-  with the other `solo` subcommands (one config path).
+  with the other `fab` subcommands (one config path).
 
 ## 3. Validation
 
