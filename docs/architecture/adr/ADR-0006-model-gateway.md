@@ -106,7 +106,13 @@ service, not a proxy product:
      ceiling — a real fault (context assembly blew past the expectation
      the estimate was calibrated on), surfaced at zero marginal spend
      with a named reason, not a mechanism contradicting its own
-     admission.
+     admission. The evidence envelope represents this outcome as the stage
+     record's typed `pre_invocation_failure` field
+     (`budget-admission-refused`; credential-mint failure and dispatch
+     timeout share the shape) with a failing verdict and zero model
+     invocations — the only form in which a probabilistic stage may record
+     an empty invocation set, so the designed refusal stays representable
+     without reopening the vacuous-independence hole (critique round 9).
   3. **In-flight supervision caps:** `max_agent_turns` and
      `budgets.wall_time_seconds` are enforced by the supervisor (turn counting
      + timeout/kill), bounding runaway loops regardless of billing visibility.

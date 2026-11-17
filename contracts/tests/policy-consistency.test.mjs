@@ -51,5 +51,25 @@ assert(
   JSON.stringify(lockedGlobs) === JSON.stringify(mirrorGlobs)
 );
 
+// Fixture port range: normative in ADR-0005 prose and in the stage-contract
+// schema's execution_plane description (the artifact stage authors actually
+// read). Same house rule as the mirror block above — one value, not two
+// values that happen to agree (critique round 9). Dash normalized: the ADR
+// uses an en-dash, the schema a hyphen.
+const rangeTokens = (text) => [
+  ...new Set([...text.matchAll(/\b(\d{5})\s*[–-]\s*(\d{5})\b/g)].map((m) => `${m[1]}-${m[2]}`)),
+];
+const adr5Ranges = rangeTokens(
+  readFileSync(join(repoRoot, "docs", "architecture", "adr", "ADR-0005-execution-planes.md"), "utf8")
+);
+const schemaRanges = rangeTokens(
+  readFileSync(join(repoRoot, "contracts", "schemas", "stage-contract.v0.schema.json"), "utf8")
+);
+assert(
+  "fixture port range is a single value, identical in ADR-0005 and the stage-contract execution_plane description",
+  adr5Ranges.length === 1 && schemaRanges.length === 1 && adr5Ranges[0] === schemaRanges[0],
+  `ADR-0005 ranges: [${adr5Ranges.join(", ")}]; schema ranges: [${schemaRanges.join(", ")}]`
+);
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

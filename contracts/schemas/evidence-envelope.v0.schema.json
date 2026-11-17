@@ -88,6 +88,11 @@
           "format_repairs": { "type": "integer", "minimum": 0, "description": "Corrective re-prompts consumed for output-parse failures (stage contract max_format_repairs)." },
           "execution_plane": { "type": "string" },
           "artifacts": { "type": "array", "items": { "type": "string" } },
+          "pre_invocation_failure": {
+            "type": "string",
+            "enum": ["budget-admission-refused", "credential-mint-failed", "dispatch-timeout"],
+            "description": "Typed record of a probabilistic stage that ended before its first model call. ADR-0006 designs this outcome: budget admission refusal happens before any spend on that call; credential-mint failure and dispatch timeout share the shape. Present ⇒ failing verdict and zero invocations (conditionals below); absent ⇒ a probabilistic stage must record ≥1 invocation. Closed enum: a new pre-invocation class is a schema change, not a free string."
+          },
           "model_invocations": {
             "type": "array",
             "items": {
@@ -121,17 +126,31 @@
             "then": {
               "properties": {
                 "model_invocations": false,
-                "format_repairs": { "const": 0 }
+                "format_repairs": { "const": 0 },
+                "pre_invocation_failure": false
               }
             }
           },
           {
-            "description": "Probabilistic stages must record at least one model invocation. An empty or absent set is what a broken or faked evaluator looks like, and the evaluator-independence check (docs/policies/risk-tiers.md) must never pass vacuously because the empty set is disjoint from everything (critique round 8).",
-            "if": { "properties": { "kind": { "const": "probabilistic" } } },
+            "description": "Probabilistic stages must record at least one model invocation unless the stage carries a typed pre_invocation_failure (next conditional). A bare empty or absent set is what a broken or faked evaluator looks like, and the evaluator-independence check (docs/policies/risk-tiers.md) must never pass vacuously because the empty set is disjoint from everything (critique round 8); but ADR-0006's budget admission refusal legitimately ends a probabilistic stage with zero invocations, so that designed outcome stays representable through the typed field only (critique round 9).",
+            "if": {
+              "properties": { "kind": { "const": "probabilistic" } },
+              "not": { "required": ["pre_invocation_failure"] }
+            },
             "then": {
               "required": ["model_invocations"],
               "properties": {
                 "model_invocations": { "type": "array", "minItems": 1 }
+              }
+            }
+          },
+          {
+            "description": "A pre-invocation failure cannot dress up as success or coexist with spend: the verdict must be the failing value of the stage's verdict kind (the verdict_kind conditionals below intersect this enum to exactly fail / hold; report-only stages record 'report' and the typed field itself carries the failure), and no invocations may be present — a stage that spent anything was not refused before its first call.",
+            "if": { "required": ["pre_invocation_failure"] },
+            "then": {
+              "properties": {
+                "model_invocations": false,
+                "verdict": { "enum": ["fail", "hold", "report"] }
               }
             }
           },

@@ -7,6 +7,7 @@ contracts/tests/*
 docs/policies/*
 docs/architecture/adr/*
 docs/architecture/reference-architecture.md
+docs/critiques/*
 .agent/workflows/*
 .github/workflows/*
 infra/plane-b/*

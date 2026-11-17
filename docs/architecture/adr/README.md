@@ -36,13 +36,36 @@ independent review:
   blocks freeze.
 - **Process corrections, on the record:** earlier commits that labeled
   in-flight Phase 0 ADRs "Accepted" were mislabeled. The 2026-11-16 freeze
-  (commit `2452ca0`) was **premature by the criterion above** — it was
-  stamped in the same commit as the round-2 fixes, and critique round 3
-  subsequently found material defects in that freeze-commit text. That
-  freeze is rescinded: ADR-0001 … ADR-0008 return to `Draft` and will be
-  accepted at the first critique round with zero material findings. The git
-  history of both corrections is retained deliberately as evidence of the
-  critique loop.
+  (the round-2 revision commit, subject "Revise Phase 0 per critique
+  round 2; freeze Phase 0", tree `5940235e`) was **premature by the
+  criterion above** — it was stamped in the same commit as the round-2
+  fixes, and critique round 3 subsequently found material defects in that
+  freeze-commit text. That freeze is rescinded: ADR-0001 … ADR-0008 return
+  to `Draft` and will be accepted at the first critique round with zero
+  material findings. The commit history of both corrections is retained as
+  evidence of the critique loop, cited per the anchoring rule below.
+- **History rewrite, on the record (round 9):** between critique rounds 8
+  and 9 the operator rewrote the repository's commit metadata — every
+  commit id changed; the file trees of all commits are unchanged. That is
+  the operator's prerogative on a local, pre-publication repository, but it
+  orphaned every commit-id citation made before the rewrite (an earlier
+  revision of this document cited the rescinded freeze as commit `2452ca0`,
+  now resolvable nowhere; the "against `<id>`" lines inside pre-rewrite
+  commit messages dangle the same way) — demonstrating on this package's
+  own history exactly the anchoring failure its evidence chain is designed
+  to survive. Standing corrections: **(1)** normative documents cite
+  commits by **subject line + tree hash** — subjects name the critique
+  round, tree hashes are computed from content and survive metadata-only
+  rewrites; commit ids are never load-bearing in document text. **(2)**
+  Orphaned ids inside pre-rewrite commit messages stay orphaned — rewriting
+  history again to repair them would repeat the offense; the subject-line
+  chain ("Revise Phase 0 per critique round *N*") is the durable record of
+  the loop's order. **(3)** The critique records the freeze criterion runs
+  on are committed verbatim under `docs/critiques/` (previously only in
+  gitignored scratch space), T3-locked like every other policy artifact, so
+  the loop's acceptance evidence is in-repo rather than anchored to ids
+  that can vanish; each future round's critique is committed with the
+  revision that dispositions it.
 - **After acceptance**, an ADR is never edited to say something different;
   material changes produce a superseding ADR or a dated **Amendment** section
   appended to the original. Typo/clarity fixes are allowed and noted in git

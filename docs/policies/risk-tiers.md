@@ -51,6 +51,7 @@ contracts/tests/*
 docs/policies/*
 docs/architecture/adr/*
 docs/architecture/reference-architecture.md
+docs/critiques/*
 .agent/workflows/*
 .github/workflows/*
 infra/plane-b/*
@@ -82,9 +83,11 @@ Autonomy loosens only on measured evidence, per (workflow type × tier):
   `architect` and `revise` stages'. Non-empty is load-bearing: the empty set
   is disjoint from everything, and a gate that recorded zero invocations is
   exactly what a broken or faked evaluator looks like. The evidence schema
-  also forbids it (probabilistic ⇒ `model_invocations` with `minItems: 1`),
-  but this check does not lean on the schema staying that way — defense in
-  depth, both named. The entire ratchet rests on the evaluator signal
+  also forbids it (probabilistic ⇒ `model_invocations` with `minItems: 1`,
+  representable at zero only through a typed `pre_invocation_failure` with a
+  failing verdict — and a gate refused before its first call still has an
+  empty model set and still fails this check), but this check does not lean
+  on the schema staying that way — defense in depth, both named. The entire ratchet rests on the evaluator signal
   being independent, and one routing-table edit could silently converge
   evaluator and generator — so, exactly like chain verification, autonomy
   never loosens on outcomes whose independence is asserted rather than

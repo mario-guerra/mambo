@@ -198,9 +198,10 @@ sequencing is the de-escalation:
 | **First ratchet promotion** (≥30 outcomes, so well after P2) | evaluator-independence test (risk-tiers precondition consumes it) |
 | **Plane-B registration** (not any phase; first Xcode stage) | the entire plane-B stack: UID split, janitor, PF anchor + listener-first probes, enablement gate, infra drift detection, hostile-collection fixtures (ADR-0005) |
 
-The schema invariant suite (57 tests) is the only verification machinery that
-exists today; everything above is unbuilt and stays visible here rather than
-scattered across ADR prose.
+The contracts test suite (`contracts/tests/`: schema invariants +
+cross-document policy consistency, 63 checks) is the only verification
+machinery that exists today; everything above is unbuilt and stays visible
+here rather than scattered across ADR prose.
 
 ## 11. Cross-Boundary Impact Analysis
 
