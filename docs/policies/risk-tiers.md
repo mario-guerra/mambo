@@ -52,6 +52,7 @@ docs/policies/*
 docs/architecture/adr/*
 docs/architecture/reference-architecture.md
 docs/critiques/*
+docs/tickets/phase-1/*
 .agent/workflows/*
 .github/workflows/*
 infra/plane-b/*
