@@ -1,6 +1,6 @@
 # ADR-0002: Control plane implemented in Rust
 
-**Status:** Draft · **Date:** 2026-11-17 (drafted 2026-11-15; the 2026-11-16 freeze was rescinded as premature — acceptance awaits a zero-material-findings critique round, see [README.md](README.md)) · **Owner:** Mario Guerra
+**Status:** Accepted · **Date:** 2026-11-16 (drafted 2026-11-15; the first 2026-11-16 freeze was rescinded as premature; accepted at critique round 10 — zero material findings, see [README.md](README.md) and docs/critiques/critique_10.md) · **Owner:** Mario Guerra
 **Corpus traceability:** Governing principle 4 ("deterministic where possible, probabilistic where valuable"); §3.19 anti-pattern "letting the generator grade itself"; SOLO pillar 04 "trust but verify".
 
 ## Context

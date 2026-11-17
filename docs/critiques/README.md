@@ -2,9 +2,15 @@
 
 Verbatim outputs of the independent critique rounds that the Phase 0 freeze
 criterion (see `docs/architecture/adr/README.md`) runs on. Each round was
-produced in a fresh session with no access to this session's context, against
-the then-current commit, and dispositioned by the next "Revise Phase 0 per
-critique round *N*" commit.
+produced by a **persistent reviewer context** — separate from, and with no
+access to, the authoring context, but continuous with its own prior rounds
+**by design**: every round from 2 on opens by verifying the previous round's
+findings against the fixes, which a fresh session could not do. The property
+that stands in for independent review is independence *from the author*,
+which held throughout; reviewer continuity is the mechanism that makes
+fix-verification possible, not a compromise of it. Each round ran against
+the then-current commit and was dispositioned by the next "Revise Phase 0
+per critique round *N*" commit.
 
 Provenance, stated honestly:
 

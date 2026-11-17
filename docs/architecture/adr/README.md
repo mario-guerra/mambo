@@ -6,10 +6,14 @@ These ADRs are authored, reviewed, and accepted by a single operator with an
 AI architect. There is no committee to simulate. What stands in for
 independent review:
 
-- **Independent critique:** each ADR batch is roasted by a separate model
-  session with a fresh context (the factory's own critique discipline applied
-  to its own design docs). Material findings force a revision before
-  acceptance.
+- **Independent critique:** each ADR batch is roasted by a persistent
+  reviewer context that is separate from, and has no access to, the authoring
+  context (the factory's own critique discipline applied to its own design
+  docs). The reviewer is continuous across rounds by design — each round
+  verifies the previous round's dispositions, which a fresh session could not
+  do; the independence that matters is from the author, not from the
+  reviewer's own prior findings (`docs/critiques/README.md`). Material
+  findings force a revision before acceptance.
 - **Batch dates:** ADR-0001 through ADR-0008 share status dates because they
   are produced, revised, and will be accepted as the Phase 0 package, not
   because eight decisions were made in one sitting.
@@ -66,6 +70,15 @@ independent review:
   the loop's acceptance evidence is in-repo rather than anchored to ids
   that can vanish; each future round's critique is committed with the
   revision that dispositions it.
+- **Acceptance, on the record (round 10):** critique round 10
+  (`docs/critiques/critique_10.md`, run against the round-9 revision, tree
+  `611c6d2d`) returned **zero material findings** — the first round to do so
+  in ten. Its two 🟡 findings (a missing `format_repairs` exclusion on the
+  pre-invocation-failure conditional; provenance wording that misstated how
+  the critique rounds were produced) are dispositioned as fixes in the freeze
+  commit itself, which the criterion explicitly allows. ADR-0001 … ADR-0008
+  move to `Accepted` in that commit; from here, material changes follow the
+  supersede/amendment discipline below.
 - **After acceptance**, an ADR is never edited to say something different;
   material changes produce a superseding ADR or a dated **Amendment** section
   appended to the original. Typo/clarity fixes are allowed and noted in git

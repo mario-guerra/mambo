@@ -12,10 +12,10 @@
   graph/context fabric, multi-user identity, dashboard (Phase 3), deployment
   orchestration beyond PR creation.
 - **Ownership:** Mario Guerra (operator, approver, product owner).
-- **Status:** Draft v0.4 — Phase 0, revised through three independent
-  critique rounds; freeze pending a zero-material-findings round (the
-  2026-11-16 freeze was rescinded as premature — see
-  `adr/README.md`). Decided: ADR-0001..0008 (Draft). Open: dashboard
+- **Status:** v1.0 — Phase 0 frozen at critique round 10, the first
+  zero-material-findings round of ten (the earlier 2026-11-16 freeze was
+  rescinded as premature — see `adr/README.md`; critique records in
+  `docs/critiques/`). Decided: ADR-0001..0008 (Accepted). Open: dashboard
   surface, second-repo selection, eval-dataset format.
 
 ## 2. Requirements
@@ -199,7 +199,7 @@ sequencing is the de-escalation:
 | **Plane-B registration** (not any phase; first Xcode stage) | the entire plane-B stack: UID split, janitor, PF anchor + listener-first probes, enablement gate, infra drift detection, hostile-collection fixtures (ADR-0005) |
 
 The contracts test suite (`contracts/tests/`: schema invariants +
-cross-document policy consistency, 63 checks) is the only verification
+cross-document policy consistency, 64 checks) is the only verification
 machinery that exists today; everything above is unbuilt and stays visible
 here rather than scattered across ADR prose.
 

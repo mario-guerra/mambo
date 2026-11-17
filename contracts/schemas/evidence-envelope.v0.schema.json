@@ -145,11 +145,12 @@
             }
           },
           {
-            "description": "A pre-invocation failure cannot dress up as success or coexist with spend: the verdict must be the failing value of the stage's verdict kind (the verdict_kind conditionals below intersect this enum to exactly fail / hold; report-only stages record 'report' and the typed field itself carries the failure), and no invocations may be present — a stage that spent anything was not refused before its first call.",
+            "description": "A pre-invocation failure cannot dress up as success or coexist with spend: the verdict must be the failing value of the stage's verdict kind (the verdict_kind conditionals below intersect this enum to exactly fail / hold; report-only stages record 'report' and the typed field itself carries the failure), and neither invocations nor format repairs may be present — repairs are paid corrective re-prompts (ADR-0003/ADR-0006), and a stage that spent anything was not refused before its first call.",
             "if": { "required": ["pre_invocation_failure"] },
             "then": {
               "properties": {
                 "model_invocations": false,
+                "format_repairs": { "const": 0 },
                 "verdict": { "enum": ["fail", "hold", "report"] }
               }
             }

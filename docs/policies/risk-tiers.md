@@ -1,6 +1,6 @@
 # Risk tiers and the autonomy ratchet (v0)
 
-**Status:** Draft v0 · **Owner:** Mario Guerra
+**Status:** Active v0 (frozen with the Phase 0 package at critique round 10; envelopes cite it as `risk-tiers.v0`) · **Owner:** Mario Guerra
 **Corpus traceability:** SF-DEC-009 (autonomy scales with risk/reversibility), SF-Q-008/009/023, §A ("routine successful paths should not require synchronous human approval forever"), §3.19 anti-patterns ("human approval on every path forever"; "removing humans before independent signals and rollback are credible"), SF-CON-008 (preserve human feedback for evals).
 
 ## Design stance

@@ -187,6 +187,8 @@ expect("evidence E9h: deterministic stage with pre_invocation_failure is INVALID
   stageWith({ kind: "deterministic", name: "context-snapshot", verdict_kind: "pass-fail", verdict: "fail", model_invocations: undefined, format_repairs: 0, pre_invocation_failure: "dispatch-timeout" }), false);
 expect("evidence E9i: free-string pre_invocation_failure class is INVALID — closed enum, a new class is a schema change", ev,
   stageWith({ verdict_kind: "pass-fail", verdict: "fail", model_invocations: undefined, pre_invocation_failure: "ran-out-of-vibes" }), false);
+expect("evidence E9j: pre_invocation_failure with nonzero format_repairs is INVALID — repairs are paid re-prompts, and a stage that spent anything was not refused before its first call", ev,
+  stageWith({ verdict_kind: "pass-fail", verdict: "fail", model_invocations: undefined, format_repairs: 2, pre_invocation_failure: "budget-admission-refused" }), false);
 expect("evidence E10: pass-fail verdict_kind with verdict 'go' is INVALID", ev,
   stageWith({ verdict_kind: "pass-fail", verdict: "go" }), false);
 expect("evidence E10b: go-hold verdict_kind with verdict 'report' is INVALID", ev,
