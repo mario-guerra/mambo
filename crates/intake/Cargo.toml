@@ -4,5 +4,24 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["workflow-stub"]
+workflow-stub = []
+
 [lints]
 workspace = true
+
+[dependencies]
+axum = "0.8.4"
+chrono = "0.4.45"
+contracts = { path = "../contracts" }
+jsonschema = { version = "0.61.2", default-features = false }
+policy = { path = "../policy" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+subtle = "2.6.1"
+tokio = { version = "1", features = ["net"] }
+utoipa = "5.4.0"
+
+[dev-dependencies]
+tower = { version = "0.5.2", features = ["util"] }
