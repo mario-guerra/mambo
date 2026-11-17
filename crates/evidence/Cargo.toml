@@ -10,6 +10,15 @@ workspace = true
 [dependencies]
 contracts = { path = "../contracts" }
 hex = "0.4.3"
+opentelemetry = { version = "0.33.1", features = ["trace"] }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "reqwest-blocking-client"] }
+opentelemetry_sdk = { version = "0.33.1", features = ["trace"] }
 sha2 = "0.10.9"
 sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "runtime-tokio"] }
 tokio = { version = "1.48.0", features = ["macros", "rt-multi-thread"] }
+tracing = "0.1.44"
+tracing-opentelemetry = { version = "0.34.0", default-features = false }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["registry"] }
+
+[dev-dependencies]
+opentelemetry_sdk = { version = "0.33.1", features = ["testing"] }
