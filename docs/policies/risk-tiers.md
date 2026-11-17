@@ -59,6 +59,7 @@ infra/plane-b/*
 infra/plane-b/sudoers.d/*
 .lockedfiles
 .gitignore
+AGENTS.md
 ```
 <!-- lockedfiles-mirror:end -->
 
