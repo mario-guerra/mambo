@@ -52,6 +52,36 @@ durable, policy-governed workflows:
  running headless CLI agents with versioned skills   evidence envelope
 ```
 
+## Architecture diagrams
+
+Snapshots of the interactive [Archify documents](architecture-artifacts/README.md);
+each links to its JSON source of truth. Open the `.html` files locally for
+the guided, explorable versions.
+
+### System architecture
+
+[![FAB system architecture](architecture-artifacts/png/factory-system.architecture.png)](architecture-artifacts/factory-system.architecture.json)
+
+### Planning loop
+
+The critique/revise loop per reference-architecture §12 Amendment A1: a
+revised plan always returns to critique; the happy gate is entered only on
+a critique GO; loop exhaustion escalates to a human.
+
+[![Planning loop workflow](architecture-artifacts/png/planning-loop.workflow.png)](architecture-artifacts/planning-loop.workflow.json)
+
+### Plan request sequence
+
+[![Plan request sequence](architecture-artifacts/png/plan-request.sequence.png)](architecture-artifacts/plan-request.sequence.json)
+
+### Evidence data flow
+
+[![Evidence data flow](architecture-artifacts/png/evidence-flow.dataflow.png)](architecture-artifacts/evidence-flow.dataflow.json)
+
+### Request lifecycle
+
+[![Request lifecycle](architecture-artifacts/png/request-lifecycle.lifecycle.png)](architecture-artifacts/request-lifecycle.lifecycle.json)
+
 ## Repository layout
 
 | Path | Purpose |
