@@ -30,6 +30,22 @@ durable, policy-governed workflows:
 
 ## Architecture at a glance
 
+Snapshots of the interactive [Archify documents](architecture-artifacts/README.md);
+each links to its JSON source of truth. Open the `.html` files locally for
+the guided, explorable versions.
+
+### System architecture
+
+Intent enters through intake, the policy engine classifies risk, durable
+workflows (Restate) drive stages against isolated execution planes, every
+model call flows through the metered gateway, and every step lands in the
+tamper-evident evidence store before a draft PR goes out.
+
+[![FAB system architecture](architecture-artifacts/png/factory-system.architecture.png)](architecture-artifacts/factory-system.architecture.json)
+
+<details>
+<summary>Text version (terminal-friendly)</summary>
+
 ```
  intent (ticket / CLI / chat)
         │
@@ -52,15 +68,7 @@ durable, policy-governed workflows:
  running headless CLI agents with versioned skills   evidence envelope
 ```
 
-## Architecture diagrams
-
-Snapshots of the interactive [Archify documents](architecture-artifacts/README.md);
-each links to its JSON source of truth. Open the `.html` files locally for
-the guided, explorable versions.
-
-### System architecture
-
-[![FAB system architecture](architecture-artifacts/png/factory-system.architecture.png)](architecture-artifacts/factory-system.architecture.json)
+</details>
 
 ### Planning loop
 
