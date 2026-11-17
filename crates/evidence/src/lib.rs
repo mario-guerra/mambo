@@ -127,19 +127,25 @@ impl EvidenceStore {
         Ok(result)
     }
 
+    /// Retrieves a request's records in a repeatable, read-only transaction.
     pub async fn get_by_request_id(
         &self,
         request_id: &str,
     ) -> Result<Vec<EvidenceRecord>, EvidenceError> {
+        let mut transaction = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *transaction)
+            .await?;
         let rows = sqlx::query(
             "SELECT seq, request_id::text, prev_record_hash, record_hash, envelope \
              FROM evidence_records WHERE request_id = $1::uuid ORDER BY seq",
         )
         .bind(request_id)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *transaction)
         .await?;
-
-        rows.into_iter().map(record_from_row).collect()
+        let records = rows.into_iter().map(record_from_row).collect();
+        transaction.commit().await?;
+        records
     }
 
     pub async fn get_by_seq(&self, seq: i64) -> Result<Option<EvidenceRecord>, EvidenceError> {
@@ -239,13 +245,41 @@ pub async fn verify_chain(pool: &PgPool) -> Result<ChainVerification, EvidenceEr
 
 /// Connects and verifies the chain for synchronous command-line callers.
 pub fn verify_chain_database_url(database_url: &str) -> Result<ChainVerification, EvidenceError> {
+    with_database_url(database_url, |pool| {
+        Box::pin(async move { verify_chain(pool).await })
+    })
+}
+
+/// Connects and retrieves a request for synchronous command-line callers.
+pub fn get_by_request_id_database_url(
+    database_url: &str,
+    request_id: &str,
+) -> Result<Vec<EvidenceRecord>, EvidenceError> {
+    let request_id = request_id.to_owned();
+    with_database_url(database_url, |pool| {
+        Box::pin(async move {
+            EvidenceStore::new(pool.clone())
+                .get_by_request_id(&request_id)
+                .await
+        })
+    })
+}
+
+fn with_database_url<T, F>(database_url: &str, operation: F) -> Result<T, EvidenceError>
+where
+    F: for<'pool> FnOnce(
+        &'pool PgPool,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<T, EvidenceError>> + 'pool>,
+    >,
+{
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|error| EvidenceError::Runtime(error.to_string()))?;
     runtime.block_on(async {
         let pool = PgPool::connect(database_url).await?;
-        let result = verify_chain(&pool).await;
+        let result = operation(&pool).await;
         pool.close().await;
         result
     })

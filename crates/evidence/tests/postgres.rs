@@ -1,3 +1,5 @@
+use std::process::{Command, Output};
+
 use evidence::{ChainBreakReason, ChainVerification, EvidenceStore, verify_chain};
 use sha2::{Digest, Sha256};
 use sqlx::{Connection, PgConnection, PgPool, Row};
@@ -164,6 +166,93 @@ async fn append_records(store: &EvidenceStore, count: usize) {
     for nonce in 0..count {
         store.append(&envelope_bytes(nonce)).await.unwrap();
     }
+}
+
+fn run_fab_evidence(arguments: &[&str]) -> Output {
+    let mut command = if let Ok(binary) = std::env::var("FAB_TEST_BIN") {
+        Command::new(binary)
+    } else {
+        let mut cargo = Command::new(env!("CARGO"));
+        cargo
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/.."))
+            .args(["run", "--quiet", "-p", "fab", "--"]);
+        cargo
+    };
+    command.arg("evidence").args(arguments).output().unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires the SF-1-04 PostgreSQL stack and FACTORY_*_DATABASE_URL"]
+async fn evidence_cli_retrieves_all_modes_and_serves_broken_chain() {
+    let migrate_url = std::env::var("FACTORY_MIGRATE_DATABASE_URL")
+        .expect("FACTORY_MIGRATE_DATABASE_URL must identify factory_migrate");
+    let writer_url = std::env::var("FACTORY_WRITER_DATABASE_URL")
+        .expect("FACTORY_WRITER_DATABASE_URL must identify factory_writer");
+    let mut test_lock = PgConnection::connect(&migrate_url).await.unwrap();
+    sqlx::query("SELECT pg_advisory_lock(106)")
+        .execute(&mut test_lock)
+        .await
+        .unwrap();
+    let migrate_pool = PgPool::connect(&migrate_url).await.unwrap();
+    let writer_pool = PgPool::connect(&writer_url).await.unwrap();
+    let store = EvidenceStore::new(writer_pool);
+
+    reset_evidence_store(&migrate_pool).await;
+    let first = envelope_bytes(700);
+    let second = envelope_bytes(701);
+    store.append(&first).await.unwrap();
+    store.append(&second).await.unwrap();
+
+    let default = run_fab_evidence(&[REQUEST_ID]);
+    assert!(default.status.success());
+    assert!(default.stdout.starts_with(b"{\n  \"schema_version\":"));
+    assert_eq!(
+        String::from_utf8(default.stdout)
+            .unwrap()
+            .matches("\"schema_version\"")
+            .count(),
+        2
+    );
+
+    let raw = run_fab_evidence(&[REQUEST_ID, "--raw"]);
+    assert!(raw.status.success());
+    assert_eq!(raw.stdout, [first.as_slice(), second.as_slice()].concat());
+
+    let hashes = run_fab_evidence(&[REQUEST_ID, "--hash"]);
+    assert!(hashes.status.success());
+    let hash_output = String::from_utf8(hashes.stdout).unwrap();
+    assert_eq!(hash_output.lines().count(), 2);
+    assert!(hash_output.lines().all(|line| {
+        line.contains("seq=")
+            && line.contains(" record_hash=")
+            && line.contains(" prev_record_hash=")
+    }));
+
+    let verified = run_fab_evidence(&[REQUEST_ID, "--verify"]);
+    assert!(verified.status.success());
+    assert!(
+        String::from_utf8(verified.stderr)
+            .unwrap()
+            .contains("evidence chain verification: clean")
+    );
+
+    let missing = run_fab_evidence(&["01900000-0000-7000-8000-000000000099"]);
+    assert_eq!(missing.status.code(), Some(2));
+
+    sqlx::query("UPDATE evidence_records SET record_hash = repeat('f', 64) WHERE seq = 1")
+        .execute(&migrate_pool)
+        .await
+        .unwrap();
+    let broken = run_fab_evidence(&[REQUEST_ID, "--verify"]);
+    assert_eq!(broken.status.code(), Some(1));
+    assert!(broken.stdout.starts_with(b"{\n  \"schema_version\":"));
+    assert!(
+        String::from_utf8(broken.stderr)
+            .unwrap()
+            .contains("WARNING: EVIDENCE CHAIN VERIFICATION FAILED")
+    );
+
+    reset_evidence_store(&migrate_pool).await;
 }
 
 #[tokio::test]
