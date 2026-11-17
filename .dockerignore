@@ -1,0 +1,3 @@
+.git
+crates/target
+infra/compose/.env

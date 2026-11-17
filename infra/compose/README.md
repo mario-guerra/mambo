@@ -45,6 +45,18 @@ The database is `factory`. `factory_migrate` is the future DDL role and
 `factory_writer` is the runtime role. This ticket creates both as login roles
 only; their precise object grants are applied with the evidence-store schema.
 
+## Evidence-chain verification
+
+The `verify-chain` service runs `fab verify-chain --json` when the stack starts
+and every 24 hours thereafter. Each result is retained in the
+`verification-logs` volume and emitted to the service log. The stable JSON
+fields are `status`, `records_checked`, `last_seq`, and `chain_head` for a
+clean chain; a broken chain instead reports `first_broken_seq` and `reason`.
+A nonzero service exit is the P1 fail-closed signal: freeze the ratchet
+manually (P1 has no automated ratchet control) and stop all evidence export
+until the break is investigated. Inspect it with `docker compose logs
+verify-chain`; do not attempt a repair with verification tooling.
+
 ## Tear down
 
 Stop the stack while retaining its data:

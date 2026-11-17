@@ -28,10 +28,49 @@ pub struct ChainHead {
     pub last_hash: String,
 }
 
+/// The outcome of a full evidence-chain verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChainVerification {
+    Clean {
+        records_checked: i64,
+        chain_head: ChainHead,
+    },
+    Broken(ChainBreak),
+}
+
+/// The first inconsistency found while verifying the evidence chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainBreak {
+    pub seq: i64,
+    pub reason: ChainBreakReason,
+}
+
+/// A stable machine-readable classification for a chain inconsistency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChainBreakReason {
+    SequenceGap,
+    PreviousHashMismatch,
+    RecordHashMismatch,
+    ChainHeadMismatch,
+}
+
+impl ChainBreakReason {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SequenceGap => "sequence_gap",
+            Self::PreviousHashMismatch => "previous_hash_mismatch",
+            Self::RecordHashMismatch => "record_hash_mismatch",
+            Self::ChainHeadMismatch => "chain_head_mismatch",
+        }
+    }
+}
+
 /// An evidence-store failure.
 #[derive(Debug)]
 pub enum EvidenceError {
     InvalidEnvelope(String),
+    Runtime(String),
     Database(sqlx::Error),
 }
 
@@ -41,6 +80,7 @@ impl fmt::Display for EvidenceError {
             Self::InvalidEnvelope(message) => {
                 write!(formatter, "invalid evidence envelope: {message}")
             }
+            Self::Runtime(message) => write!(formatter, "evidence runtime error: {message}"),
             Self::Database(error) => write!(formatter, "evidence database error: {error}"),
         }
     }
@@ -49,7 +89,7 @@ impl fmt::Display for EvidenceError {
 impl StdError for EvidenceError {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         match self {
-            Self::InvalidEnvelope(_) => None,
+            Self::InvalidEnvelope(_) | Self::Runtime(_) => None,
             Self::Database(error) => Some(error),
         }
     }
@@ -123,6 +163,92 @@ impl EvidenceStore {
             last_hash: row.try_get("last_hash")?,
         })
     }
+}
+
+/// Verifies every record and the cursor in a repeatable, read-only transaction.
+pub async fn verify_chain(pool: &PgPool) -> Result<ChainVerification, EvidenceError> {
+    let mut transaction = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *transaction)
+        .await?;
+
+    let mut expected_seq = 1_i64;
+    let mut expected_previous_hash = "0".repeat(64);
+    let mut records_checked = 0_i64;
+
+    loop {
+        let row = sqlx::query(
+            "SELECT seq, request_id::text, prev_record_hash, record_hash, envelope \
+             FROM evidence_records WHERE seq >= $1 ORDER BY seq LIMIT 1",
+        )
+        .bind(expected_seq)
+        .fetch_optional(&mut *transaction)
+        .await?;
+        let Some(row) = row else {
+            break;
+        };
+        let record = record_from_row(row)?;
+
+        if record.seq != expected_seq {
+            return Ok(ChainVerification::Broken(ChainBreak {
+                seq: expected_seq,
+                reason: ChainBreakReason::SequenceGap,
+            }));
+        }
+        if record.prev_record_hash != expected_previous_hash {
+            return Ok(ChainVerification::Broken(ChainBreak {
+                seq: record.seq,
+                reason: ChainBreakReason::PreviousHashMismatch,
+            }));
+        }
+        if record.record_hash != hash_record(record.seq, &record.prev_record_hash, &record.envelope)
+        {
+            return Ok(ChainVerification::Broken(ChainBreak {
+                seq: record.seq,
+                reason: ChainBreakReason::RecordHashMismatch,
+            }));
+        }
+
+        expected_previous_hash = record.record_hash;
+        records_checked += 1;
+        expected_seq = expected_seq.checked_add(1).ok_or_else(|| {
+            EvidenceError::InvalidEnvelope("chain sequence overflow during verification".to_owned())
+        })?;
+    }
+
+    let head = sqlx::query("SELECT last_seq, last_hash FROM chain_head WHERE singleton = TRUE")
+        .fetch_one(&mut *transaction)
+        .await?;
+    let chain_head = ChainHead {
+        last_seq: head.try_get("last_seq")?,
+        last_hash: head.try_get("last_hash")?,
+    };
+    if chain_head.last_seq != records_checked || chain_head.last_hash != expected_previous_hash {
+        return Ok(ChainVerification::Broken(ChainBreak {
+            seq: expected_seq,
+            reason: ChainBreakReason::ChainHeadMismatch,
+        }));
+    }
+
+    transaction.commit().await?;
+    Ok(ChainVerification::Clean {
+        records_checked,
+        chain_head,
+    })
+}
+
+/// Connects and verifies the chain for synchronous command-line callers.
+pub fn verify_chain_database_url(database_url: &str) -> Result<ChainVerification, EvidenceError> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| EvidenceError::Runtime(error.to_string()))?;
+    runtime.block_on(async {
+        let pool = PgPool::connect(database_url).await?;
+        let result = verify_chain(&pool).await;
+        pool.close().await;
+        result
+    })
 }
 
 fn validate_envelope(envelope_bytes: &[u8]) -> Result<EvidenceEnvelope, EvidenceError> {
