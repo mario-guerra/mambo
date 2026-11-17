@@ -1,5 +1,13 @@
 version = "routing.v1"
 
+# ADR-0006 mechanism 1: admission multiplies expected_case_usd by this
+# factor. Versioned with the routing policy; changes are policy bumps.
+safety_factor = 2.0
+
+# expected_case_usd values are operator-seeded starting estimates
+# (ADR-0006: recalibrated from trailing stage-economics medians once 20
+# completed stages per class exist; every recalibration is a version bump).
+
 [routes.critique]
 provider = "openai-compatible"
 model = "gpt-5.6-luna"
@@ -7,6 +15,7 @@ min_useful_output_tokens = 64
 input_usd_per_token = 0.000002
 cached_input_usd_per_token = 0.0000002
 output_usd_per_token = 0.000008
+expected_case_usd = 0.10
 
 [routes.architect]
 provider = "openai-compatible"
@@ -15,3 +24,4 @@ min_useful_output_tokens = 128
 input_usd_per_token = 0.000004
 cached_input_usd_per_token = 0.0000004
 output_usd_per_token = 0.000016
+expected_case_usd = 0.30

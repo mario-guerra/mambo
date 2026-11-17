@@ -74,6 +74,15 @@ decision.
 `axum`, `tower`, `utoipa` (OpenAPI), `subtle` (constant-time compare),
 plus existing workspace deps.
 
+**Amendment (2026-11-17, architect):** `jsonschema` is additionally
+permitted as a regular dependency of `intake`. The schema-backed 422
+validation this ticket requires has no other compliant path: `jsonschema`
+exists in the workspace only as a dev-dependency of `contracts`, and
+hand-rolled validation messages are explicitly forbidden above. Embed the
+canonical schema at compile time from `contracts/schemas/` (e.g.
+`include_str!`) — never a retyped copy. The `contracts` crate itself
+stays untouched.
+
 ## 8. Out of scope
 
 GitHub webhooks (Phase 2); any mutation of targets; TLS (loopback);
