@@ -33,5 +33,5 @@ These diagrams are versioned review collateral, not decoration. The rules:
 
 | Artifact | JSON | HTML |
 |---|---|---|
-| planning-loop.workflow | ✅ updated for ref-arch §12 Amendment A1 (revise always returns to critique; critique GO is the only entry to happy-gate; critique joins the independence requirement; exhaustion escalates) | ⚠️ STALE — predates A1, shows a revise → happy-gate edge; regenerate with Archify |
+| planning-loop.workflow | ✅ updated for ref-arch §12 Amendment A1 (revise always returns to critique; critique GO is the only entry to happy-gate; critique joins the independence requirement; exhaustion escalates) | ✅ regenerated from the A1 JSON (2026-11-17) |
 | all others | current | current |
