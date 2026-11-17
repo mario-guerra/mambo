@@ -7,10 +7,6 @@
 > semiconductor fab, it is built on lot traceability (hash-chained
 > evidence per request), yield economics (cost per accepted outcome), and
 > versioned process changes (audit-visible model routing) — not vibes.
->
-> *Formerly SOLO Factory ("single-operator loop orchestration") — renamed
-> when the design outgrew its single-operator origins; see
-> reference-architecture §12 Amendment A2.*
 
 **Status:** Phase 0 — architecture, contracts, and decision records. No runtime yet.
 
