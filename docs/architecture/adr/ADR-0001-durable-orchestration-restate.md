@@ -89,3 +89,37 @@ mutation and the journal checkpoint** (the worst-case window), restart, and the
 workflow resumes from the last checkpoint with **no duplicate side effects** —
 verified by asserting exactly one branch/PR/comment carrying the expected
 marker exists after recovery.
+
+## Amendments
+
+### Amendment A1 (2026-11-17): validation gate passed — Rust SDK confirmed, fallback not exercised
+
+The week-1 spike named in the Decision section as this ADR's validation gate
+was executed as ticket SF-1-02 and **passed 5/5 capabilities** against a real
+local Restate server (1.8.1) with `restate-sdk` **=0.13.0** (Rust): journaled
+steps replayed across process kill, a 60-second durable timer survived
+endpoint restart, a bounded loop replayed without duplicate effects,
+workflow-key idempotency returned HTTP 409 for duplicates, and typed
+generated clients worked handler-to-handler. Evidence and reproduction
+script: [docs/reports/phase-1/SF-1-02-report.md](../../reports/phase-1/SF-1-02-report.md).
+
+**Decision (operator, 2026-11-17): adopt the native Rust SDK (Option A).**
+The TypeScript handler-shim fallback recorded above is **not exercised**; its
+trigger condition (spike failure) did not occur. It remains documented as the
+contingency if the SDK pin becomes untenable mid-phase. Temporal remains the
+gap-ledger enterprise-substitution path, unchanged.
+
+Binding constraints carried into SF-1-17 from the spike's sharp edges:
+
+1. `restate-sdk` stays **exactly pinned** (`=0.13.0`); upgrades are explicit
+   ticketed compatibility work, never incidental.
+2. Duplicate workflow starts surface as **HTTP 409** — callers must treat
+   this as the expected idempotency outcome (or use invocation
+   lookup/attach), not as an error.
+3. `ctx.run` closures stay small, serializable, context-free, and
+   immediately awaited to avoid journal-order nondeterminism.
+4. Endpoint readiness is probed via the Restate admin API (discovery is
+   HTTP/2); direct HTTP/1 probing of the SDK endpoint is unreliable.
+5. Dev-loop note: the SF-1-04 compose stack exposes Restate ports
+   in-network only; a host-side worker dev loop needs either a loopback
+   port publish or an in-network worker container.
