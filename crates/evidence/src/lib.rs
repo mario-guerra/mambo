@@ -1,5 +1,7 @@
 //! Insert-only, hash-chained evidence persistence.
 
+pub mod telemetry;
+
 use std::{error::Error as StdError, fmt};
 
 use contracts::{
