@@ -21,6 +21,15 @@ by stage and input artifact); ref-arch §4.
   price card (input/cached-input/output USD per token). The file's version
   string is recorded in every attribution row. Loaded at startup; no hot
   reload.
+- **Model-agnosticism is structural (ADR-0006, routing policy as data):**
+  model identifiers exist in exactly two places — the routing table
+  (config) and attribution/evidence records (history). No crate, stage
+  contract, or prompt references a model by name; stage contracts pin
+  *route classes* only. Swapping a model is a routing-table version bump
+  (`routing.v1.toml` → `routing.v2.toml`), zero code change, and the bump
+  is audit-visible in every subsequent attribution row. Add a conformance
+  test that scans workspace source (not config, not test fixtures) for
+  any model-name string from the routing table and fails on a hit.
 - **Provider adapter:** one OpenAI-compatible chat-completions client
   (base URL + key from env). Capture provider-reported usage including
   `cached_tokens`. Map provider errors to typed gateway errors
@@ -57,6 +66,8 @@ by stage and input artifact); ref-arch §4.
 ## 4. Acceptance criteria
 
 - [ ] Routing table versioned; version lands in every attribution row.
+- [ ] Model-name leak test green: no model identifier from the routing
+      table appears in workspace source outside config and fixtures.
 - [ ] Prefix order structurally enforced + byte-stability test.
 - [ ] `cached_input_tokens` captured and stored when provider reports it.
 - [ ] Typed error taxonomy exported for SF-1-14.

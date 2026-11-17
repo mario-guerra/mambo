@@ -23,15 +23,24 @@ stage contracts from SF-1-16.
   idempotent). Each stage execution is a journaled step calling the
   stage-runner service with (stage contract ref, input artifact ids);
   the runner returns the stage's evidence fragment + output artifact ids.
-- **Loop semantics:** critique or happy-gate `HOLD` routes to `revise`
-  per the contract's `route_on_hold`; the loop counter is workflow state,
-  bounded by `max_loops` from the contract; exhaustion ⇒ workflow
-  completes with outcome `escalated` (operator decides — the workflow
-  never silently retries past the bound).
-- **Happy-gate** is a stage like any other (go-hold): GO proceeds to
-  `tickets`; its model-set disjointness is recorded in evidence (the
-  independence *test* is a later verification-bill item — do not
-  implement enforcement here, record the data).
+- **Loop semantics (ref-arch §12 Amendment A1):** critique or happy-gate
+  `HOLD` routes to `revise` per the contract's `route_on_hold`; a revised
+  plan **always returns to `critique`** for a fresh round — there is no
+  revise → happy-gate edge, and happy-gate is entered only on a critique
+  GO. Per-gate loop counters are workflow state, each bounded by that
+  contract's `max_loops` (configuration lives in the stage contract, not
+  code — changing the bound is a contract revision, no redeploy).
+  Exhaustion of either bound ⇒ workflow completes with outcome
+  `escalated` for human review, and the escalation record carries the
+  diagnosis material: which gate exhausted, iteration count, and the
+  final critique's named defects verbatim (the operator must be able to
+  distinguish an underspecified request from a model that can't
+  converge). The workflow never silently retries past a bound.
+- **Happy-gate** is a stage like any other (go-hold), entered only after
+  a critique GO: GO proceeds to `tickets`, HOLD re-enters the loop at
+  `revise`; its and critique's model-set disjointness is recorded in
+  evidence (the independence *test* is a later verification-bill item —
+  do not implement enforcement here, record the data).
 - **Envelope assembly:** the workflow accumulates stage records in
   journal state; at terminal state (accepted path ends after `tickets`;
   `escalated`/`abandoned` otherwise) it assembles the complete evidence
@@ -52,17 +61,28 @@ stage contracts from SF-1-16.
 ## 3. Validation
 
 - Integration test with the fake gateway (SF-1-14 testing feature):
-  scripted verdicts drive — happy path (GO first pass); revise loop
-  (HOLD, HOLD, GO — assert 2 loop iterations recorded, attempts
-  correct); loop exhaustion ⇒ `escalated`; kill the process mid-loop and
+  scripted verdicts drive — happy path (critique GO, happy-gate GO, zero
+  revise executions); critique loop (HOLD, HOLD, GO — assert evidence
+  stage sequence critique→revise→critique→revise→critique→happy-gate,
+  three critique records); happy-gate re-entry (critique GO, happy-gate
+  HOLD, critique GO, happy-gate GO — assert the revised plan passed
+  through critique before happy-gate's second look); loop exhaustion ⇒
+  `escalated` with exhausted-gate id, count, and final defects present
+  in the escalation record; kill the process mid-loop and
   resume (Restate journal) ⇒ no duplicated stage executions, envelope
   identical to uninterrupted run (minus timing); terminal envelope
   validates against the schema and lands in the store exactly once.
 
 ## 4. Acceptance criteria
 
-- [ ] Full loop executes end-to-end against fixtures; all four scripted
+- [ ] Full loop executes end-to-end against fixtures; all scripted
       scenarios green.
+- [ ] Topology invariants hold in every scenario's evidence: no
+      happy-gate record without an immediately preceding critique GO; no
+      tickets record without a happy-gate GO; every revise record is
+      followed by a critique record.
+- [ ] `max_loops` is read from the stage contracts at runtime — no loop
+      bound constant exists in workflow code.
 - [ ] Crash/resume test proves durability with no re-executed side
       effects and exactly one terminal envelope.
 - [ ] No Restate type appears in any crate except `orchestration`

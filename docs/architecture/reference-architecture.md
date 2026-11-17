@@ -209,3 +209,35 @@ Contract changes (`contracts/schemas/*`) are T3 and propagate to: Rust
 `contracts` crate (conformance CI), PR evidence renderer, policy engine
 consumers, and any published blog collateral quoting schemas. ADR-0001's port
 boundary confines orchestrator substitution to `orchestration` adapters.
+
+## 12. Amendments
+
+Frozen at v1.0; per the freeze discipline (`adr/README.md`), material
+changes land here as dated amendments — never as in-place edits to the
+sections above.
+
+### A1 — 2026-11-17 — Planning-loop topology and critique independence
+
+Operator-directed (T3). Two clarifications to F2/F4, prompted by an
+architecture-diagram review that read F2's "bounded remediation loops" as
+a single critique pass:
+
+1. **Revised plans always return to critique.** The remediation loop is
+   architect → critique → (revise → critique)×N → happy-gate → tickets.
+   There is no revise → happy-gate edge: happy-gate is entered only on a
+   critique GO, and a happy-gate HOLD re-enters at revise, whose output
+   returns to critique. Each gate's `max_loops` bounds its own
+   re-entries; exhaustion escalates. Phase 0's own history is the
+   rationale: the freeze took ten critique rounds, and a single-pass
+   critique guards against neither under-hardening nor gold-plating.
+2. **Critique joins the independence requirement.** F4's schema-enforced
+   evaluator-independence floor (happy-gate, review, security-review) is
+   unchanged; the critique stage *contract* must additionally declare
+   `independence: "different-model"` with a route class disjoint from
+   architect/revise, asserted by the stage-contract conformance test
+   (SF-1-16). The architect never critiques its own plan.
+
+No schema changes: the loop was already representable (`stages` is an
+append-ordered array keyed by `stage_id`; `max_loops` is defined as the
+bound on remediation loops through `route_on_hold`; independence beyond
+the schema floor is a contract-level declaration).

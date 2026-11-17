@@ -32,11 +32,22 @@ inputs only); `.agent/` skills library (skill_ref targets).
   `BUDGETS-PROVISIONAL` marker comment is **not** legal in JSON, so a
   sibling `contracts/stages/README.md` records provisional status and
   revision discipline); `execution_plane` omitted (scheduler-owned).
-- **Happy-gate model routing:** the contract's model/route class must
-  differ from `architect`/`revise`'s (risk-tiers independence: disjoint
-  model sets). The routing table (SF-1-10) carries the actual models;
-  the contract pins the *route class*; a comment in the stages README
-  names the independence requirement and points at risk-tiers.
+- **Loop topology (ref-arch §12 Amendment A1):** `route_on_hold:
+  "revise"` on both gates; a revised plan always returns to `critique`,
+  never directly to `happy-gate`, and happy-gate is entered only on a
+  critique GO. Sequencing is owned by the SF-1-17 workflow; the stages
+  README documents the topology so contracts and workflow cannot drift
+  silently.
+- **Evaluator model routing (critique AND happy-gate):** both contracts'
+  model/route classes must differ from `architect`/`revise`'s
+  (risk-tiers independence: disjoint model sets), and both declare
+  `independence: "different-model"`. The schema only *forces* non-none
+  independence for happy-gate (evaluator-stage conditional); critique's
+  is mandated by ref-arch §12 Amendment A1 and asserted by the
+  conformance test — the architect never critiques its own plan. The
+  routing table (SF-1-10) carries the actual models; the contracts pin
+  the *route class*; a comment in the stages README names the
+  independence requirement and points at risk-tiers.
 - Conformance test (new `crates/contracts` test, not the locked ajv
   suite): every file in `contracts/stages/` validates against the
   stage-contract schema; stage names are unique; referenced skill files
@@ -50,9 +61,13 @@ inputs only); `.agent/` skills library (skill_ref targets).
 ## 4. Acceptance criteria
 
 - [ ] Seven contracts, all schema-valid, hashes real.
-- [ ] Verdict routing matches the loop: critique HOLD → revise, bounded
-      by `max_loops: 3`; happy-gate HOLD → revise.
-- [ ] Happy-gate route class disjoint from architect/revise.
+- [ ] Verdict routing matches the loop: critique HOLD → revise and
+      happy-gate HOLD → revise, each bounded by `max_loops: 3`; stages
+      README states revised plans always return to critique first
+      (ref-arch §12 A1).
+- [ ] Critique and happy-gate route classes both disjoint from
+      architect/revise; both declare `independence: "different-model"`;
+      the conformance test asserts both.
 - [ ] Stages README records provisional budgets + revision discipline.
 - [ ] Zero edits in `contracts/schemas/` or `contracts/tests/`.
 
