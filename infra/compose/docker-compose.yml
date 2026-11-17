@@ -1,0 +1,73 @@
+name: fab-control-plane
+
+services:
+  postgres:
+    image: postgres:16.6-alpine
+    environment:
+      POSTGRES_DB: factory
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:?set POSTGRES_SUPERUSER_PASSWORD in .env}
+      FACTORY_MIGRATE_PASSWORD: ${FACTORY_MIGRATE_PASSWORD:?set FACTORY_MIGRATE_PASSWORD in .env}
+      FACTORY_WRITER_PASSWORD: ${FACTORY_WRITER_PASSWORD:?set FACTORY_WRITER_PASSWORD in .env}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./postgres-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d factory"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    networks:
+      - control-plane
+
+  postgres-dev:
+    image: alpine/socat:1.8.0.0
+    profiles: ["dev"]
+    command: ["tcp-listen:5432,fork,reuseaddr", "tcp-connect:postgres:5432"]
+    ports:
+      - "127.0.0.1:15432:5432"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - control-plane
+
+  restate:
+    image: restatedev/restate:1.8.1
+    volumes:
+      - restate-data:/restate-data
+    expose:
+      - "8080"
+      - "9070"
+    networks:
+      - control-plane
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.113.0
+    command: ["--config=/etc/otelcol-contrib/config.yml"]
+    volumes:
+      - ./otel-collector.yml:/etc/otelcol-contrib/config.yml:ro
+    ports:
+      - "127.0.0.1:4318:4318"
+    depends_on:
+      - jaeger
+    networks:
+      - control-plane
+
+  # Jaeger is lighter than the Tempo + Grafana combination for the Phase 1 trace UI.
+  jaeger:
+    image: jaegertracing/all-in-one:1.62.0
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "127.0.0.1:16686:16686"
+    networks:
+      - control-plane
+
+networks:
+  control-plane:
+    driver: bridge
+
+volumes:
+  postgres-data:
+  restate-data:
