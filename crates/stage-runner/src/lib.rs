@@ -94,6 +94,12 @@ impl AttemptWorkspace {
     }
 }
 
+/// Returns the content-addressed reference used by stage inputs and outputs.
+#[must_use]
+pub fn sha256_artifact_ref(content: &[u8]) -> String {
+    format!("sha256:{}", hex::encode(Sha256::digest(content)))
+}
+
 fn copy_content_addressed_inputs(
     workspace: &Path,
     artifact_root: &Path,
@@ -113,7 +119,7 @@ fn copy_content_addressed_inputs(
             )));
         }
         let content = fs::read(artifact_root.join(hash)).map_err(RunnerError::Io)?;
-        if format!("sha256:{}", hex::encode(Sha256::digest(&content))) != *artifact_ref {
+        if sha256_artifact_ref(&content) != *artifact_ref {
             return Err(RunnerError::Tooling(format!(
                 "artifact digest mismatch: {name}"
             )));
