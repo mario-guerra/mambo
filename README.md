@@ -8,7 +8,34 @@
 > evidence per request), yield economics (cost per accepted outcome), and
 > versioned process changes (audit-visible model routing) — not vibes.
 
-**Status:** Phase 0 — architecture, contracts, and decision records. No runtime yet.
+**Status:** Phase 0 (architecture) is **frozen** — eight ADRs accepted after
+ten rounds of independent adversarial critique, the last with zero material
+findings. Phase 1 (the planning loop as a durable workflow) is **in build**,
+decomposed into 19 bounded sprint tickets executed by code-writing models
+under locked contracts.
+
+## What exists today
+
+- **8 accepted ADRs** + a versioned reference architecture with a formal
+  amendment discipline — frozen, change-controlled, every decision traceable
+  to corpus evidence ([docs/architecture/](docs/architecture/))
+- **3 versioned JSON Schema contracts** (request envelope, stage contract,
+  evidence envelope) guarded by a **64-test invariant suite** — conditionals
+  enforce things like "evaluators never grade their own work" and "a budget
+  refusal cannot be recorded as success" at the schema level ([contracts/](contracts/))
+- **Risk-tier policy** with an autonomy ratchet: approval requirements are a
+  function of tier × measured track record, with a permanent human-sampling
+  floor ([docs/policies/](docs/policies/))
+- **10 verbatim critique records** — the adversarial review trail that froze
+  Phase 0, kept as evidence, not summarized ([docs/critiques/](docs/critiques/))
+- **19 sprint tickets** with dependency graph, per-ticket allowlists, and
+  binary acceptance criteria — scoped so code-writing models execute tickets,
+  not interpretations ([docs/tickets/phase-1/](docs/tickets/phase-1/))
+- **An enterprise gap ledger**: every deliberate n=1 scope cut against the
+  enterprise-scale design, each with its scaling path
+  ([docs/enterprise-gap-ledger.md](docs/enterprise-gap-ledger.md))
+- **Rust workspace** (9 crates, toolchain-pinned, `unsafe` forbidden) — first
+  tickets landing ([crates/](crates/))
 
 ## Thesis
 
@@ -78,6 +105,9 @@ a critique GO; loop exhaustion escalates to a human.
 
 [![Planning loop workflow](architecture-artifacts/png/planning-loop.workflow.png)](architecture-artifacts/planning-loop.workflow.json)
 
+<details>
+<summary><b>More views:</b> plan request sequence · evidence data flow · request lifecycle</summary>
+
 ### Plan request sequence
 
 [![Plan request sequence](architecture-artifacts/png/plan-request.sequence.png)](architecture-artifacts/plan-request.sequence.json)
@@ -89,6 +119,8 @@ a critique GO; loop exhaustion escalates to a human.
 ### Request lifecycle
 
 [![Request lifecycle](architecture-artifacts/png/request-lifecycle.lifecycle.png)](architecture-artifacts/request-lifecycle.lifecycle.json)
+
+</details>
 
 ## Where it runs and how it's governed
 
@@ -149,12 +181,18 @@ outcome is computed from attribution actuals, not estimated
 
 | Path | Purpose |
 |---|---|
-| `docs/architecture/` | Reference architecture and ADRs (the design of record) |
+| `docs/architecture/` | Reference architecture (+ amendments) and ADRs — the design of record |
 | `docs/policies/` | Risk tiers, autonomy ratchet, sampling policy |
+| `docs/critiques/` | Verbatim adversarial critique records (rounds 1–10) that froze Phase 0 |
+| `docs/tickets/` | Sprint ticket packages — the work orders code-writing models execute |
+| `docs/reports/` | Ticket deliverables: spike reports, exit reports, escalations |
 | `docs/enterprise-gap-ledger.md` | Every deliberate scope cut vs. the enterprise design, with the scaling path |
-| `contracts/` | Canonical envelope schemas (JSON Schema, versioned) — the primary integration boundary |
-| `.agent/` | Versioned skills library (SOLO workflow personas consumed by factory stages) |
-| `crates/` | Rust workspace (Phase 1+) |
+| `contracts/` | Versioned JSON Schema envelopes + the invariant test suite — the primary integration boundary |
+| `architecture-artifacts/` | Interactive Archify diagrams (JSON sources, HTML viewers, README snapshots) |
+| `.agent/` | Versioned skills library (workflow personas consumed by factory stages) |
+| `crates/` | Rust workspace: contracts, intake, policy, orchestration, stage-runner, model-gateway, gh, evidence, `fab` CLI |
+| `AGENTS.md` | Bootstrap contract for code-writing model sessions (locked) |
+| `.lockedfiles` | T3-locked paths no agent may modify — the machine-readable freeze |
 
 ## Design lineage
 
@@ -166,10 +204,13 @@ is intentionally untracked; ADRs cite its stable IDs (`SF-DEC-*`, `SF-Q-*`,
 
 ## Build phases
 
-1. **Phase 0 (this)** — contracts, ADRs, policies, reference architecture.
-2. **Phase 1** — the Planning Loop as the first durable workflow (read-only,
-   zero blast radius): architect → critique → revise → happy gate → tickets,
-   producing a versioned planning package + evidence.
+1. **Phase 0 — done, frozen** — contracts, ADRs, policies, reference
+   architecture; accepted at critique round 10 with zero material findings.
+2. **Phase 1 — in build** — the Planning Loop as the first durable workflow
+   (read-only, zero blast radius): architect → critique → revise → happy gate
+   → tickets, producing a versioned planning package + evidence. Exit: the
+   factory plans one of its own Phase 2 features end-to-end with verified
+   evidence.
 3. **Phase 2** — the Execution Loop: ticket → bounded coding agent → adversarial
    review → fix → test → **draft PR with evidence envelope rendered as a PR
    comment**. No auto-merge until the ratchet earns it.
