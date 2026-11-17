@@ -5,6 +5,7 @@ members = [
     "policy",
     "orchestration",
     "stage-runner",
+    "context-snapshot",
     "model-gateway",
     "gh",
     "evidence",

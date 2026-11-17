@@ -1,0 +1,492 @@
+//! Deterministic `repomap.v1` generation for pinned repository checkouts.
+//!
+//! `repomap.v1` is UTF-8 JSON with a `schema_version`, path-sorted `files`, and
+//! path-sorted `skipped_files`. Parsed files contain a language and line-sorted
+//! top-level items. Every item has `name`, `kind`, its trimmed `signature`, and
+//! one-based inclusive `start_line`/`end_line` values. Files without a grammar
+//! are represented by `path` and `size_bytes`. `total_size_bytes` is the exact
+//! serialized artifact length, and the artifact itself contains no timestamp.
+
+use contracts::{StageContract, StageKind, StageName, StageVerdict, VerdictKind};
+use ignore::WalkBuilder;
+use stage_runner::{
+    AttemptWorkspace, FailureTaxonomy, RunReport, RunnerConfig, RunnerError, StageEmitter,
+    sha256_artifact_ref,
+};
+use std::{error::Error, ffi::OsStr, fmt, fs, path::Path};
+use tree_sitter::{Language, Node, Parser, Tree};
+
+pub const SCHEMA_VERSION: &str = "repomap.v1";
+pub const MAP_EXCEEDS_CONTEXT_BUDGET: &str = "map-exceeds-context-budget";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapItem {
+    pub name: String,
+    pub kind: String,
+    pub signature: String,
+    pub start_line: usize,
+    pub end_line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MappedFile {
+    pub path: String,
+    pub language: String,
+    pub items: Vec<MapItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedFile {
+    pub path: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotArtifact {
+    pub bytes: Vec<u8>,
+    pub artifact_ref: String,
+    pub total_size_bytes: usize,
+}
+
+#[derive(Debug)]
+pub enum SnapshotError {
+    Io(std::io::Error),
+    Walk(ignore::Error),
+    Parse(String),
+    MapExceedsContextBudget {
+        size_bytes: usize,
+        budget_bytes: usize,
+    },
+    Runner(RunnerError),
+    InvalidStageContract,
+}
+
+impl SnapshotError {
+    #[must_use]
+    pub const fn defect(&self) -> Option<&'static str> {
+        match self {
+            Self::MapExceedsContextBudget { .. } => Some(MAP_EXCEEDS_CONTEXT_BUDGET),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for SnapshotError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => error.fmt(f),
+            Self::Walk(error) => error.fmt(f),
+            Self::Parse(detail) => write!(f, "tree-sitter parse failed: {detail}"),
+            Self::MapExceedsContextBudget {
+                size_bytes,
+                budget_bytes,
+            } => write!(
+                f,
+                "{MAP_EXCEEDS_CONTEXT_BUDGET}: map is {size_bytes} bytes, budget is {budget_bytes} bytes"
+            ),
+            Self::Runner(error) => error.fmt(f),
+            Self::InvalidStageContract => {
+                f.write_str("contract does not match the frozen context-snapshot contract")
+            }
+        }
+    }
+}
+
+impl Error for SnapshotError {}
+impl From<std::io::Error> for SnapshotError {
+    fn from(value: std::io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+impl From<RunnerError> for SnapshotError {
+    fn from(value: RunnerError) -> Self {
+        Self::Runner(value)
+    }
+}
+
+/// A tree-sitter extractor supplies its grammar through this interface.
+pub trait LanguageExtractor {
+    fn language_name(&self) -> &'static str;
+    fn extensions(&self) -> &'static [&'static str];
+    fn grammar(&self) -> Language;
+    fn items(&self, tree: &Tree, source: &str) -> Vec<MapItem>;
+
+    fn supports(&self, path: &Path) -> bool {
+        path.extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| self.extensions().contains(&extension))
+    }
+
+    fn extract(&self, source: &str) -> Result<Vec<MapItem>, SnapshotError> {
+        let mut parser = Parser::new();
+        parser
+            .set_language(&self.grammar())
+            .map_err(|error| SnapshotError::Parse(error.to_string()))?;
+        let tree = parser
+            .parse(source, None)
+            .ok_or_else(|| SnapshotError::Parse("parser returned no tree".to_owned()))?;
+        let mut items = self.items(&tree, source);
+        items.sort_by(|left, right| {
+            (left.start_line, left.end_line, &left.name, &left.kind).cmp(&(
+                right.start_line,
+                right.end_line,
+                &right.name,
+                &right.kind,
+            ))
+        });
+        Ok(items)
+    }
+}
+
+pub struct RustExtractor;
+impl LanguageExtractor for RustExtractor {
+    fn language_name(&self) -> &'static str {
+        "rust"
+    }
+    fn extensions(&self) -> &'static [&'static str] {
+        &["rs"]
+    }
+    fn grammar(&self) -> Language {
+        tree_sitter_rust::LANGUAGE.into()
+    }
+    fn items(&self, tree: &Tree, source: &str) -> Vec<MapItem> {
+        rust_items(tree.root_node(), source)
+    }
+}
+
+pub struct MarkdownExtractor;
+impl LanguageExtractor for MarkdownExtractor {
+    fn language_name(&self) -> &'static str {
+        "markdown"
+    }
+    fn extensions(&self) -> &'static [&'static str] {
+        &["md", "markdown"]
+    }
+    fn grammar(&self) -> Language {
+        tree_sitter_md::LANGUAGE.into()
+    }
+    fn items(&self, tree: &Tree, source: &str) -> Vec<MapItem> {
+        let mut items = Vec::new();
+        collect_markdown_headings(tree.root_node(), source, &mut items);
+        items
+    }
+}
+
+/// Generates a deterministic map and enforces the downstream context budget.
+pub fn generate_repomap(
+    checkout: &Path,
+    context_budget_bytes: usize,
+) -> Result<SnapshotArtifact, SnapshotError> {
+    let extractors: [&dyn LanguageExtractor; 2] = [&RustExtractor, &MarkdownExtractor];
+    let mut paths = WalkBuilder::new(checkout)
+        .hidden(false)
+        .filter_entry(|entry| entry.file_name() != OsStr::new(".git"))
+        .build()
+        .filter_map(|entry| match entry {
+            Ok(entry)
+                if entry.path() != checkout && !entry.file_type().is_some_and(|t| t.is_dir()) =>
+            {
+                Some(Ok(entry.into_path()))
+            }
+            Ok(_) => None,
+            Err(error) => Some(Err(SnapshotError::Walk(error))),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    paths.sort_by_key(|path| relative_path(checkout, path));
+
+    let mut files = Vec::new();
+    let mut skipped_files = Vec::new();
+    for path in paths {
+        let relative = relative_path(checkout, &path);
+        if let Some(extractor) = extractors
+            .iter()
+            .find(|extractor| extractor.supports(&path))
+        {
+            match fs::read_to_string(&path) {
+                Ok(source) => files.push(MappedFile {
+                    path: relative,
+                    language: extractor.language_name().to_owned(),
+                    items: extractor.extract(&source)?,
+                }),
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                    skipped_files.push(SkippedFile {
+                        path: relative,
+                        size_bytes: fs::metadata(&path)?.len(),
+                    });
+                }
+                Err(error) => return Err(SnapshotError::Io(error)),
+            }
+        } else {
+            skipped_files.push(SkippedFile {
+                path: relative,
+                size_bytes: fs::metadata(&path)?.len(),
+            });
+        }
+    }
+
+    let bytes = serialize_map(&files, &skipped_files);
+    let total_size_bytes = bytes.len();
+    if total_size_bytes > context_budget_bytes {
+        return Err(SnapshotError::MapExceedsContextBudget {
+            size_bytes: total_size_bytes,
+            budget_bytes: context_budget_bytes,
+        });
+    }
+    Ok(SnapshotArtifact {
+        artifact_ref: sha256_artifact_ref(&bytes),
+        bytes,
+        total_size_bytes,
+    })
+}
+
+/// Runs the deterministic stage using the runner's workspace and terminal emitter.
+pub fn run_context_snapshot_stage<E: StageEmitter>(
+    config: &RunnerConfig,
+    contract: &StageContract,
+    pinned_checkout: &Path,
+    context_budget_bytes: usize,
+    emitter: &mut E,
+) -> Result<SnapshotArtifact, SnapshotError> {
+    if contract.name != StageName::ContextSnapshot
+        || contract.kind != StageKind::Deterministic
+        || contract.verdict_spec.kind != VerdictKind::PassFail
+        || contract.retry.max_format_repairs != 0
+        || contract.expected_outputs.as_slice() != [SCHEMA_VERSION]
+    {
+        return Err(SnapshotError::InvalidStageContract);
+    }
+    let _workspace = AttemptWorkspace::materialize(config, contract)?;
+    match generate_repomap(pinned_checkout, context_budget_bytes) {
+        Ok(artifact) => {
+            let digest = artifact
+                .artifact_ref
+                .strip_prefix("sha256:")
+                .expect("generated references always use sha256");
+            fs::create_dir_all(&config.artifact_root)?;
+            fs::write(config.artifact_root.join(digest), &artifact.bytes)?;
+            emitter.emit_stage_end(&RunReport {
+                verdict: StageVerdict::Pass,
+                attempts: 1,
+                format_repairs: 0,
+                pre_invocation_budget_refusal: false,
+                taxonomy: None,
+            });
+            Ok(artifact)
+        }
+        Err(error) => {
+            emitter.emit_stage_end(&RunReport {
+                verdict: StageVerdict::Fail,
+                attempts: 1,
+                format_repairs: 0,
+                pre_invocation_budget_refusal: false,
+                taxonomy: Some(if error.defect().is_some() {
+                    FailureTaxonomy::Substantive
+                } else {
+                    FailureTaxonomy::Tooling
+                }),
+            });
+            Err(error)
+        }
+    }
+}
+
+fn relative_path(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn rust_items(root: Node<'_>, source: &str) -> Vec<MapItem> {
+    let mut items = Vec::new();
+    let mut cursor = root.walk();
+    for node in root.named_children(&mut cursor) {
+        match node.kind() {
+            "function_item" => push_named_item(&mut items, node, source, "function"),
+            "struct_item" => push_named_item(&mut items, node, source, "struct"),
+            "enum_item" => push_named_item(&mut items, node, source, "enum"),
+            "union_item" => push_named_item(&mut items, node, source, "union"),
+            "trait_item" => push_named_item(&mut items, node, source, "trait"),
+            "type_item" => push_named_item(&mut items, node, source, "type"),
+            "mod_item" => push_named_item(&mut items, node, source, "module"),
+            "const_item" => push_named_item(&mut items, node, source, "const"),
+            "static_item" => push_named_item(&mut items, node, source, "static"),
+            "impl_item" => collect_impl_items(node, source, &mut items),
+            "macro_invocation" => push_macro_item(&mut items, node, source),
+            "expression_statement"
+            | "let_declaration"
+            | "use_declaration"
+            | "extern_crate_declaration" => push_statement_item(&mut items, node, source),
+            _ => {}
+        }
+    }
+    items
+}
+
+fn collect_impl_items(node: Node<'_>, source: &str, items: &mut Vec<MapItem>) {
+    if let Some(body) = node.child_by_field_name("body") {
+        let mut cursor = body.walk();
+        for child in body.named_children(&mut cursor) {
+            match child.kind() {
+                "function_item" => push_named_item(items, child, source, "method"),
+                "const_item" => push_named_item(items, child, source, "const"),
+                "type_item" => push_named_item(items, child, source, "type"),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn push_named_item(items: &mut Vec<MapItem>, node: Node<'_>, source: &str, kind: &str) {
+    let name = node
+        .child_by_field_name("name")
+        .and_then(|name| name.utf8_text(source.as_bytes()).ok())
+        .unwrap_or("<anonymous>");
+    items.push(map_item(node, source, name, kind));
+}
+
+fn push_macro_item(items: &mut Vec<MapItem>, node: Node<'_>, source: &str) {
+    let name = node
+        .child_by_field_name("macro")
+        .and_then(|name| name.utf8_text(source.as_bytes()).ok())
+        .unwrap_or("<macro>");
+    items.push(map_item(node, source, name, "statement"));
+}
+
+fn push_statement_item(items: &mut Vec<MapItem>, node: Node<'_>, source: &str) {
+    let signature = source[node.start_byte()..node.end_byte()]
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim();
+    let name = signature
+        .split(|character: char| character.is_whitespace() || character == '(' || character == ';')
+        .find(|part| !part.is_empty())
+        .unwrap_or("<statement>");
+    items.push(map_item(node, source, name, "statement"));
+}
+
+fn map_item(node: Node<'_>, source: &str, name: &str, kind: &str) -> MapItem {
+    let signature = source[node.start_byte()..node.end_byte()]
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    MapItem {
+        name: name.to_owned(),
+        kind: kind.to_owned(),
+        signature,
+        start_line: node.start_position().row + 1,
+        end_line: inclusive_end_line(node),
+    }
+}
+
+fn inclusive_end_line(node: Node<'_>) -> usize {
+    let end = node.end_position();
+    if end.column == 0 && end.row > node.start_position().row {
+        end.row
+    } else {
+        end.row + 1
+    }
+}
+
+fn collect_markdown_headings(node: Node<'_>, source: &str, items: &mut Vec<MapItem>) {
+    if matches!(node.kind(), "atx_heading" | "setext_heading") {
+        let signature = source[node.start_byte()..node.end_byte()]
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let name = signature.trim_matches('#').trim();
+        items.push(MapItem {
+            name: name.to_owned(),
+            kind: "heading".to_owned(),
+            signature,
+            start_line: node.start_position().row + 1,
+            end_line: inclusive_end_line(node),
+        });
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        collect_markdown_headings(child, source, items);
+    }
+}
+
+fn serialize_map(files: &[MappedFile], skipped_files: &[SkippedFile]) -> Vec<u8> {
+    let mut total = 0;
+    loop {
+        let json = render_map(files, skipped_files, total);
+        let next = json.len();
+        if next == total {
+            return json.into_bytes();
+        }
+        total = next;
+    }
+}
+
+fn render_map(files: &[MappedFile], skipped_files: &[SkippedFile], total: usize) -> String {
+    let files = files.iter().map(render_file).collect::<Vec<_>>().join(",");
+    let skipped = skipped_files
+        .iter()
+        .map(|file| {
+            format!(
+                "{{\"path\":{},\"size_bytes\":{}}}",
+                json_string(&file.path),
+                file.size_bytes
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{{\"schema_version\":\"{SCHEMA_VERSION}\",\"files\":[{files}],\"skipped_files\":[{skipped}],\"total_size_bytes\":{total}}}\n"
+    )
+}
+
+fn render_file(file: &MappedFile) -> String {
+    let items = file
+        .items
+        .iter()
+        .map(render_item)
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{{\"path\":{},\"language\":{},\"items\":[{items}]}}",
+        json_string(&file.path),
+        json_string(&file.language)
+    )
+}
+
+fn render_item(item: &MapItem) -> String {
+    format!(
+        "{{\"name\":{},\"kind\":{},\"signature\":{},\"start_line\":{},\"end_line\":{}}}",
+        json_string(&item.name),
+        json_string(&item.kind),
+        json_string(&item.signature),
+        item.start_line,
+        item.end_line
+    )
+}
+
+fn json_string(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len() + 2);
+    escaped.push('"');
+    for character in value.chars() {
+        match character {
+            '"' => escaped.push_str("\\\""),
+            '\\' => escaped.push_str("\\\\"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            character if character <= '\u{1f}' => {
+                escaped.push_str(&format!("\\u{:04x}", character as u32));
+            }
+            character => escaped.push(character),
+        }
+    }
+    escaped.push('"');
+    escaped
+}
