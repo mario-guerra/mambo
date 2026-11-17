@@ -1,0 +1,35 @@
+# Planning-loop stage contracts
+
+These are the v0 data contracts for the seven Phase 1 planning stages. The
+schema remains authoritative for their shape; deterministic contracts omit
+agent-only fields, including `skill_ref`, while probabilistic contracts refer
+to the existing workflow files by their SHA-256 content hashes.
+
+## Provisional budgets
+
+The budgets are operator-provided starting points, not measured production
+limits. Measure elapsed time, cost, and turn use during workflow validation.
+Revise values from that evidence before rollout; update a contract in place
+only for budget tuning that does not change semantics. Any semantic change
+requires a new version-suffixed contract artifact and a corresponding schema
+conformance update. Keep prior versions for traceability.
+
+## Routing and loop topology
+
+The workflow owns sequencing. Intake classification and context snapshot
+precede the architect. Then the loop is
+`architect -> critique -> (revise -> critique)* -> happy-gate -> tickets`.
+A revised plan always returns to critique; there is no `revise -> happy-gate`
+edge. Happy-gate is entered only after critique returns GO. A critique HOLD
+routes to revise, and a happy-gate HOLD routes to revise; each gate bounds its
+own re-entries with `max_loops: 3`, after which the workflow escalates.
+
+Critique and happy-gate pin the `strong` model tier, distinct from the
+`standard` tier pinned by architect and revise, and both declare
+`independence: "different-model"`. The SF-1-10 routing table must keep the
+actual model sets disjoint; distinct tiers and declarations alone do not
+prove that property. This is required by reference architecture §12 Amendment
+A1 and the evaluator independence policy in `docs/policies/risk-tiers.md`.
+
+Contracts use an empty `tool_allowlist` for probabilistic direct gateway calls.
+The scheduler owns `execution_plane`, so it is intentionally omitted.

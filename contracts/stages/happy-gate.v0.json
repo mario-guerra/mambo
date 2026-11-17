@@ -1,0 +1,49 @@
+{
+  "schema_version": "stage-contract.v0",
+  "stage_id": "01900000-0000-7000-8000-000000000006",
+  "request_id": "01900000-0000-7000-8000-000000000000",
+  "name": "happy-gate",
+  "kind": "probabilistic",
+  "skill_ref": {
+    "path": ".agent/workflows/happy.md",
+    "content_hash": "sha256:56f399dadc8f8ef25361f7073fc5b38155bf16610eccc6bb22a05fb62f08ad37"
+  },
+  "model_route": {
+    "tier": "strong",
+    "independence": "different-model"
+  },
+  "inputs": [
+    {
+      "name": "critique-approved-plan",
+      "artifact_ref": "plan.v1"
+    },
+    {
+      "name": "critique-verdict",
+      "artifact_ref": "critique.v1"
+    },
+    {
+      "name": "repository-map",
+      "artifact_ref": "repomap.v1"
+    }
+  ],
+  "expected_outputs": [
+    "happy-gate.v1"
+  ],
+  "verdict_spec": {
+    "kind": "go-hold",
+    "route_on_hold": "revise",
+    "max_loops": 3
+  },
+  "budgets": {
+    "wall_time_seconds": 600,
+    "cost_usd": 1.5,
+    "max_agent_turns": 6
+  },
+  "retry": {
+    "class": "transport-only",
+    "max_attempts": 2,
+    "max_format_repairs": 1
+  },
+  "idempotency_key": "request:happy-gate:verdict:v1",
+  "tool_allowlist": []
+}

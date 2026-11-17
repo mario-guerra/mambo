@@ -1,0 +1,28 @@
+{
+  "schema_version": "stage-contract.v0",
+  "stage_id": "01900000-0000-7000-8000-000000000001",
+  "request_id": "01900000-0000-7000-8000-000000000000",
+  "name": "intake-classify",
+  "kind": "deterministic",
+  "inputs": [
+    {
+      "name": "request",
+      "artifact_ref": "request-envelope.v0"
+    }
+  ],
+  "expected_outputs": [
+    "risk-tier.v0"
+  ],
+  "verdict_spec": {
+    "kind": "pass-fail"
+  },
+  "budgets": {
+    "wall_time_seconds": 30
+  },
+  "retry": {
+    "class": "none",
+    "max_attempts": 1,
+    "max_format_repairs": 0
+  },
+  "idempotency_key": "request:intake-classify:v0"
+}
