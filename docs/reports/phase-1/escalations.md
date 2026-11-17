@@ -84,3 +84,37 @@ an allowlist amendment or expose a public contracts validation helper.
 **Architect resolution (2026-11-17):** `chrono 0.4.45` authorized as
 stage-runner dev-dependency; `serde_json`/`jsonschema` dev-deps were
 already authorized in the remediation dispatch. No contracts changes.
+
+## SF-1-17 — Planning workflow (2026-11-17) — RESOLVED
+
+**Blocker (builder):** SF-1-17 and the binding architect decisions require
+loop-bound exhaustion to produce terminal `outcome.status: "escalated"`
+and to carry an escalation record containing the exhausted gate id,
+iteration count, and final critique defects verbatim. The frozen
+`evidence-envelope.v0` schema permits only `pending`, `accepted`,
+`rejected`, and `abandoned` for `outcome.status`, and its `outcome` object
+has `additionalProperties: false` with no fields for an escalation record.
+Although `policy.decisions[].decision` permits `"escalated"`, moving the
+required terminal status or diagnosis there would contradict the ticket's
+outcome semantics and does not provide schema fields for the gate id and
+iteration count. Implementing the required envelope therefore needs a
+locked schema amendment or an explicit architect-approved schema-valid
+mapping. Per `AGENTS.md`, implementation stopped without interpreting or
+working around the conflict.
+
+**Architect resolution (2026-11-17, operator-approved):** The schema was
+frozen before ref-arch §12 Amendment A1 sharpened the loop semantics, and
+the amendment was never back-propagated — the builder's reading is
+correct and the gap is in the schema. Mapping escalation onto `rejected`
+or `abandoned` was rejected: it falsifies the record and `abandoned`
+triggers artifact garbage collection, the opposite of what a request
+awaiting human diagnosis needs. Additive amendment applied to
+`evidence-envelope.v0` on main: `"escalated"` added to the
+`outcome.status` enum, plus an `outcome.escalation` object (`gate`,
+`iterations` ≥ 1, `defects` non-empty — the ticket's diagnosis trio)
+required exactly when status is `escalated` and forbidden otherwise.
+`contracts` crate gains the `Escalated` variant and `EscalationRecord`
+type; ajv invariant cases E14–E14g prove the change additive and the
+conditional boundaries fail-closed. Process note for SF-1-19: add a
+spec-amendment back-propagation check so later ref-arch amendments are
+audited against already-frozen schemas before the next phase freeze.

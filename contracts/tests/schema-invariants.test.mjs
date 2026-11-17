@@ -179,6 +179,21 @@ expect("evidence E8b: status=accepted with empty acceptance_basis is INVALID", e
   evWith({ outcome: { status: "accepted", acceptance_basis: [] } }), false);
 expect("evidence E8c: status=accepted with objective basis is valid", ev,
   evWith({ outcome: { status: "accepted", acceptance_basis: ["merged-unmodified", "ci-green"] } }), true);
+const escalation = { gate: "critique", iterations: 3, defects: ["plan omits rollback for the schema migration"] };
+expect("evidence E14: status=escalated with full diagnosis is valid (2026-11-17 amendment, ref-arch A1)", ev,
+  evWith({ outcome: { status: "escalated", escalation } }), true);
+expect("evidence E14b: status=escalated WITHOUT escalation diagnosis is INVALID", ev,
+  evWith({ outcome: { status: "escalated" } }), false);
+expect("evidence E14c: escalation diagnosis on a non-escalated status is INVALID (diagnosis cannot float free of its outcome)", ev,
+  evWith({ outcome: { status: "pending", escalation } }), false);
+expect("evidence E14d: escalation with empty defects is INVALID (exhaustion ends on a HOLD, and HOLDs name defects)", ev,
+  evWith({ outcome: { status: "escalated", escalation: { ...escalation, defects: [] } } }), false);
+expect("evidence E14e: escalation missing iterations is INVALID", ev,
+  evWith({ outcome: { status: "escalated", escalation: { gate: "critique", defects: ["d"] } } }), false);
+expect("evidence E14f: escalation with zero iterations is INVALID (a bound cannot exhaust before one iteration)", ev,
+  evWith({ outcome: { status: "escalated", escalation: { ...escalation, iterations: 0 } } }), false);
+expect("evidence E14g: unknown escalation field is INVALID (closed object)", ev,
+  evWith({ outcome: { status: "escalated", escalation: { ...escalation, mood: "tense" } } }), false);
 expect("evidence E9: deterministic stage with model_invocations is INVALID", ev,
   stageWith({ kind: "deterministic", name: "context-snapshot", verdict_kind: "pass-fail", verdict: "pass" }), false);
 expect("evidence E9b: deterministic stage without invocations and zero repairs is valid", ev,

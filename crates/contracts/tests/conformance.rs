@@ -249,7 +249,14 @@ fn evidence_closed_enums_match_schema() {
         j["release"]["rollback_status"] = json!(x)
     });
     assert_enum_variants(&v, EVIDENCE_FIXTURE, OutcomeStatus::ALL, |j, x| {
-        j["outcome"]["status"] = json!(x)
+        j["outcome"]["status"] = json!(x);
+        if x == OutcomeStatus::Escalated {
+            j["outcome"]["escalation"] = json!({
+                "gate": "critique",
+                "iterations": 3,
+                "defects": ["plan omits rollback for the schema migration"]
+            });
+        }
     });
     assert_enum_variants(&v, EVIDENCE_FIXTURE, AcceptanceBasis::ALL, |j, x| {
         j["outcome"]["acceptance_basis"] = json!([x])

@@ -359,6 +359,7 @@ string_enum!(OutcomeStatus {
     Accepted => "accepted",
     Rejected => "rejected",
     Abandoned => "abandoned",
+    Escalated => "escalated",
 });
 string_enum!(AcceptanceBasis {
     HumanVerdict => "human-verdict",
@@ -553,6 +554,17 @@ pub struct Release {
     pub rollback_status: Option<RollbackStatus>,
 }
 
+/// Diagnosis material for a terminal escalated outcome (ref-arch §12
+/// Amendment A1): the gate whose loop bound exhausted, its iteration
+/// count, and the final critique's named defects verbatim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EscalationRecord {
+    pub gate: String,
+    pub iterations: u32,
+    pub defects: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EvidenceOutcome {
@@ -561,4 +573,6 @@ pub struct EvidenceOutcome {
     pub acceptance_basis: Option<Vec<AcceptanceBasis>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub measures: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub escalation: Option<EscalationRecord>,
 }

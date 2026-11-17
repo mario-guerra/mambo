@@ -286,17 +286,37 @@
       "additionalProperties": false,
       "required": ["status"],
       "properties": {
-        "status": { "type": "string", "enum": ["pending", "accepted", "rejected", "abandoned"] },
+        "status": { "type": "string", "enum": ["pending", "accepted", "rejected", "abandoned", "escalated"] },
         "acceptance_basis": {
           "type": "array",
           "minItems": 1,
           "items": { "type": "string", "enum": ["human-verdict", "merged-unmodified", "no-revert-window", "ci-green", "acceptance-tests"] },
           "description": "Components backing an accepted status; schema-required (non-empty) whenever status=accepted. Ratchet accounting additionally requires the objective trio (merged-unmodified, ci-green, no-revert-window) for implement requests — enforced by the ratchet calculator, since plan-only requests have no merge to be objective about (risk-tiers policy)."
         },
-        "measures": { "type": "array", "items": { "type": "string" } }
+        "measures": { "type": "array", "items": { "type": "string" } },
+        "escalation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["gate", "iterations", "defects"],
+          "properties": {
+            "gate": { "type": "string" },
+            "iterations": { "type": "integer", "minimum": 1 },
+            "defects": { "type": "array", "minItems": 1, "items": { "type": "string" } }
+          },
+          "description": "Diagnosis material for a terminal escalated outcome (ref-arch §12 Amendment A1): the gate whose loop bound exhausted, its iteration count, and the final critique's named defects verbatim. Required exactly when status=escalated; forbidden otherwise."
+        }
       },
-      "if": { "properties": { "status": { "const": "accepted" } } },
-      "then": { "required": ["status", "acceptance_basis"] }
+      "allOf": [
+        {
+          "if": { "properties": { "status": { "const": "accepted" } } },
+          "then": { "required": ["status", "acceptance_basis"] }
+        },
+        {
+          "if": { "properties": { "status": { "const": "escalated" } } },
+          "then": { "required": ["status", "escalation"] },
+          "else": { "not": { "required": ["escalation"] } }
+        }
+      ]
     }
   },
   "allOf": [
