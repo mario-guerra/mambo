@@ -64,6 +64,32 @@ services:
     networks:
       - control-plane
 
+  verify-chain:
+    build:
+      context: ../..
+      dockerfile: infra/compose/Dockerfile.verify-chain
+    environment:
+      FACTORY_WRITER_DATABASE_URL: postgresql://factory_writer:${FACTORY_WRITER_PASSWORD}@postgres:5432/factory
+    command:
+      - |
+        while true; do
+          printf '%s ' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" >> /var/log/fab/verify-chain.log
+          if fab verify-chain --json >> /var/log/fab/verify-chain.log 2>&1; then
+            tail -n 1 /var/log/fab/verify-chain.log
+          else
+            tail -n 1 /var/log/fab/verify-chain.log
+            exit 1
+          fi
+          sleep 86400
+        done
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - verification-logs:/var/log/fab
+    networks:
+      - control-plane
+
 networks:
   control-plane:
     driver: bridge
@@ -71,3 +97,4 @@ networks:
 volumes:
   postgres-data:
   restate-data:
+  verification-logs:

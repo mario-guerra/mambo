@@ -1,6 +1,6 @@
-use evidence::EvidenceStore;
+use evidence::{ChainBreakReason, ChainVerification, EvidenceStore, verify_chain};
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, Row};
+use sqlx::{Connection, PgConnection, PgPool, Row};
 
 const REQUEST_ID: &str = "01900000-0000-7000-8000-000000000001";
 const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -29,6 +29,11 @@ async fn postgres_conformance_smoke() {
         .expect("FACTORY_MIGRATE_DATABASE_URL must identify factory_migrate");
     let writer_url = std::env::var("FACTORY_WRITER_DATABASE_URL")
         .expect("FACTORY_WRITER_DATABASE_URL must identify factory_writer");
+    let mut test_lock = PgConnection::connect(&migrate_url).await.unwrap();
+    sqlx::query("SELECT pg_advisory_lock(106)")
+        .execute(&mut test_lock)
+        .await
+        .unwrap();
     let migrate_pool = PgPool::connect(&migrate_url).await.unwrap();
 
     sqlx::raw_sql(
@@ -140,4 +145,94 @@ async fn postgres_conformance_smoke() {
 
     let records = store.get_by_request_id(REQUEST_ID).await.unwrap();
     assert_eq!(records.len(), 65);
+}
+
+async fn reset_evidence_store(migrate_pool: &PgPool) {
+    sqlx::raw_sql(
+        "DROP TABLE IF EXISTS evidence_records, chain_head, mint_audit, attribution CASCADE",
+    )
+    .execute(migrate_pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(include_str!("../migrations/0001_evidence_store.sql"))
+        .execute(migrate_pool)
+        .await
+        .unwrap();
+}
+
+async fn append_records(store: &EvidenceStore, count: usize) {
+    for nonce in 0..count {
+        store.append(&envelope_bytes(nonce)).await.unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the SF-1-04 PostgreSQL stack and FACTORY_*_DATABASE_URL"]
+async fn verify_chain_detects_corruption_and_head_forks() {
+    let migrate_url = std::env::var("FACTORY_MIGRATE_DATABASE_URL")
+        .expect("FACTORY_MIGRATE_DATABASE_URL must identify factory_migrate");
+    let writer_url = std::env::var("FACTORY_WRITER_DATABASE_URL")
+        .expect("FACTORY_WRITER_DATABASE_URL must identify factory_writer");
+    let mut test_lock = PgConnection::connect(&migrate_url).await.unwrap();
+    sqlx::query("SELECT pg_advisory_lock(106)")
+        .execute(&mut test_lock)
+        .await
+        .unwrap();
+    let migrate_pool = PgPool::connect(&migrate_url).await.unwrap();
+    let writer_pool = PgPool::connect(&writer_url).await.unwrap();
+    let store = EvidenceStore::new(writer_pool.clone());
+
+    reset_evidence_store(&migrate_pool).await;
+    append_records(&store, 3).await;
+    assert_eq!(
+        verify_chain(&writer_pool).await.unwrap(),
+        ChainVerification::Clean {
+            records_checked: 3,
+            chain_head: store.head().await.unwrap(),
+        }
+    );
+
+    sqlx::query("UPDATE evidence_records SET envelope = set_byte(envelope, 0, get_byte(envelope, 0) # 1) WHERE seq = 2")
+        .execute(&migrate_pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        verify_chain(&writer_pool).await.unwrap(),
+        ChainVerification::Broken(evidence::ChainBreak {
+            seq: 2,
+            reason: ChainBreakReason::RecordHashMismatch,
+        })
+    );
+
+    reset_evidence_store(&migrate_pool).await;
+    append_records(&store, 3).await;
+    sqlx::query("DELETE FROM evidence_records WHERE seq = 2")
+        .execute(&migrate_pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        verify_chain(&writer_pool).await.unwrap(),
+        ChainVerification::Broken(evidence::ChainBreak {
+            seq: 2,
+            reason: ChainBreakReason::SequenceGap,
+        })
+    );
+
+    reset_evidence_store(&migrate_pool).await;
+    append_records(&store, 3).await;
+    sqlx::query(
+        "UPDATE chain_head SET last_seq = 1, last_hash = \
+         (SELECT record_hash FROM evidence_records WHERE seq = 1) WHERE singleton = TRUE",
+    )
+    .execute(&migrate_pool)
+    .await
+    .unwrap();
+    assert!(store.append(&envelope_bytes(99)).await.is_err());
+    assert_eq!(
+        verify_chain(&writer_pool).await.unwrap(),
+        ChainVerification::Broken(evidence::ChainBreak {
+            seq: 4,
+            reason: ChainBreakReason::ChainHeadMismatch,
+        })
+    );
 }

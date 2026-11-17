@@ -1,0 +1,13 @@
+FROM rust:1.85-alpine AS builder
+
+WORKDIR /workspace
+RUN apk add --no-cache build-base
+COPY crates /workspace/crates
+
+WORKDIR /workspace/crates
+RUN cargo build --release --package fab
+
+FROM alpine:3.20
+COPY --from=builder /workspace/crates/target/release/fab /usr/local/bin/fab
+
+ENTRYPOINT ["/bin/sh", "-c"]
