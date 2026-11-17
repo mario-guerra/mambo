@@ -84,6 +84,16 @@ expect("req R10d: zero llm_calls ceiling is INVALID", req,
   { ...baseReq, budgets: { wall_time_seconds: 600, cost_usd: 2, llm_calls: 0 } }, false);
 expect("req R10e: positive token ceiling is valid", req,
   { ...baseReq, budgets: { wall_time_seconds: 600, cost_usd: 2, tokens: 200000 } }, true);
+// Amendment 2026-11-17: additive optional declared paths per target.
+expect("req R11: target with declared paths is valid (2026-11-17 amendment)", req,
+  { ...baseReq, targets: [{ repo: "mario/app", ref: "main", paths: ["src/lib.rs", "docs/plan.md"] }] }, true);
+expect("req R11b: target without paths stays valid (fail-closed to T3 is classifier policy, not schema)", req, baseReq, true);
+expect("req R11c: empty paths array is INVALID (absent is the only way to say 'undeclared')", req,
+  { ...baseReq, targets: [{ repo: "mario/app", ref: "main", paths: [] }] }, false);
+expect("req R11d: absolute path is INVALID (paths are repo-relative)", req,
+  { ...baseReq, targets: [{ repo: "mario/app", ref: "main", paths: ["/etc/passwd"] }] }, false);
+expect("req R11e: empty-string path is INVALID", req,
+  { ...baseReq, targets: [{ repo: "mario/app", ref: "main", paths: [""] }] }, false);
 
 // ---- Stage contract ---------------------------------------------------------
 const baseStage = {

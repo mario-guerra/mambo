@@ -63,10 +63,13 @@ AGENTS.md
 ```
 <!-- lockedfiles-mirror:end -->
 
-Tier is proposed at intake (deterministic classifier over changed paths +
-request type) and recorded in the request envelope; any stage may **raise** a
-tier mid-flight (e.g., codegen touched an out-of-scope path); tiers are never
-lowered mid-flight.
+Tier is proposed at intake (deterministic classifier over **declared** target
+paths + request type — declared in `targets[].paths` of the request envelope
+per the 2026-11-17 schema amendment; a target that declares no paths fails
+closed to T3) and recorded in the request envelope. Declared paths are a
+requester assertion that sets the tier **floor**; any stage may **raise** a
+tier mid-flight based on *actual* changed paths (e.g., codegen touched an
+out-of-scope or undeclared path); tiers are never lowered mid-flight.
 
 ## The ratchet
 

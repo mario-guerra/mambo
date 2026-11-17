@@ -118,6 +118,11 @@ pub struct RequestTarget {
     pub repo: String,
     #[serde(rename = "ref")]
     pub git_ref: String,
+    /// Declared repo-relative paths (schema amendment 2026-11-17). Requester
+    /// assertion that sets the tier floor at intake; `None` classifies
+    /// fail-closed to T3. Actual changed paths may only raise the tier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paths: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -37,3 +37,32 @@ dev-only dep). Ticket amended: `jsonschema` is explicitly permitted as a
 regular dependency of `intake`; the canonical schema is embedded at
 compile time from `contracts/schemas/` (never retyped); the `contracts`
 crate stays untouched.
+
+## SF-1-12 — Intake API, second escalation (2026-11-17) — RESOLVED
+
+**Blocker (builder):** the ticket requires the tier classifier to use
+request type and declared target paths, and the risk-tier policy describes
+the classifier input as changed paths plus request type. The frozen
+`request-envelope.v0` schema defines each target with only `repo` and
+`ref`, and `additionalProperties: false` forbids adding a paths field.
+There is therefore no schema-valid source of declared/changed paths at
+intake. Supplying paths would require a change to the locked schema;
+deriving them from `repo`/`ref` would invent semantics not defined by the
+ticket or policy and would not reliably identify the requested change.
+Implementation stopped pending an architect decision on a schema-compliant
+source for classifier paths or an authorized contract/ticket amendment.
+
+**Resolution (architect):** correct escalation — the ticket, policy, and
+schema genuinely disagreed, and no zero-amendment option existed. Decision
+(operator-authorized): amend the schema additively rather than weaken the
+policy. `request-envelope.v0` gains an optional `targets[].paths` array
+(repo-relative literal paths, `minItems: 1`, no leading slash); absent
+paths classify **fail-closed to T3**, so under-declaring is never
+advantageous. Declared paths set the tier floor at intake; actual changed
+paths observed during execution may only raise the tier (SF-1-13 ratchet),
+never lower it. Changes landed by the architect: schema amendment, five
+new ajv invariant cases (R11–R11e proving the change additive and the
+fail-closed boundaries), `RequestTarget.paths: Option<Vec<String>>` in the
+`contracts` crate, ticket §2 classifier amendment naming the source and
+fail-closed rules, and the risk-tiers policy sentence updated from
+"changed paths" to "declared paths (floor) + actual-path raises".

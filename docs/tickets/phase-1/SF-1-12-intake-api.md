@@ -28,6 +28,18 @@ T3).
   itself at startup (single source; no mirrored glob list in code). The
   classifier result and its rule id are recorded as the first policy
   decision (`policy.decisions[0]`, via SF-1-13 types).
+
+  **Amendment (2026-11-17, architect) — declared-path source:** declared
+  target paths come from the request envelope's `targets[].paths`
+  (optional array added to `request-envelope.v0` by same-date schema
+  amendment; repo-relative literal paths, no globs). Fail-closed rules,
+  all recorded with their rule id: a target with **no** `paths` ⇒ T3; a
+  path that is not a clean repo-relative path (absolute, `.`/`..`
+  segments, or backslashes) ⇒ T3; otherwise match each declared path
+  against `.lockedfiles` globs ⇒ T3 on any hit; else per the risk-tiers
+  table. Declared paths set the tier **floor** only — mid-flight tier
+  raises from actual changed paths remain SF-1-13 ratchet behavior and
+  are out of scope here.
 - **Target pinning:** resolve each target repo ref to `repo@sha` at
   intake (`target_refs`); for P1 the target is a local checkout path +
   `git rev-parse` — no GitHub API, no network.
