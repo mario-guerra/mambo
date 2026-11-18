@@ -1,6 +1,7 @@
 use chrono::DateTime;
 use context_snapshot::{
-    MAP_EXCEEDS_CONTEXT_BUDGET, SnapshotError, generate_repomap, run_context_snapshot_stage,
+    MAP_EXCEEDS_CONTEXT_BUDGET, SOURCE_CONTEXT_LIMIT_BYTES, SOURCE_FILE_LIMIT_BYTES, SnapshotError,
+    generate_repomap, generate_source_context, run_context_snapshot_stage,
 };
 use contracts::{StageContract, StageRecord, StageVerdict};
 use jsonschema::Validator;
@@ -20,6 +21,100 @@ const EXPECTED_MAP: &[u8] = include_bytes!("fixtures/expected-repomap.json");
 
 fn fixture_repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/repo")
+}
+
+fn request_bytes(paths: &[&str]) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "schema_version":"request-envelope.v0", "id":"01900000-0000-7000-8000-000000000111",
+        "created_at":"2026-11-17T12:00:00Z", "type":"plan",
+        "requester":{"principal":"operator","kind":"human"}, "purpose":"Snapshot fixture",
+        "targets":[{"repo":"fixture/repo","ref":"HEAD","paths":paths}],
+        "outcome":"Context artifacts", "risk":{"tier":"T0","reversibility":"reversible"},
+        "authority":{"max_credential_ttl_seconds":300},
+        "budgets":{"wall_time_seconds":3600,"cost_usd":20.0},
+        "execution_profile":{"plane_requirements":["linux-container"]},
+        "rollout_profile":"plan-only"
+    }))
+    .expect("request serializes")
+}
+
+#[test]
+fn source_context_expands_directories_and_orders_repo_relative_files() {
+    let temporary = TestDirectory::new();
+    fs::create_dir(temporary.path().join("nested")).expect("nested directory");
+    fs::write(temporary.path().join("z.txt"), b"z\n").expect("z source");
+    fs::write(temporary.path().join("nested/b.txt"), b"b\n").expect("b source");
+    fs::write(temporary.path().join("nested/a.txt"), b"a\n").expect("a source");
+
+    let artifact = generate_source_context(temporary.path(), ["z.txt", "nested"], usize::MAX)
+        .expect("source context");
+    assert_eq!(
+        artifact.bytes,
+        b"===== nested/a.txt =====\na\n===== nested/b.txt =====\nb\n===== z.txt =====\nz\n"
+    );
+}
+
+#[test]
+fn source_context_marks_binary_files_without_including_their_body() {
+    let temporary = TestDirectory::new();
+    fs::write(temporary.path().join("binary.dat"), b"prefix\0secret-body").expect("binary fixture");
+
+    let artifact = generate_source_context(temporary.path(), ["binary.dat"], usize::MAX)
+        .expect("binary context");
+    assert_eq!(
+        artifact.bytes,
+        b"===== binary.dat =====\n[binary file skipped]\n"
+    );
+}
+
+#[test]
+fn source_context_marks_per_file_and_total_head_truncation() {
+    let temporary = TestDirectory::new();
+    for index in 0..5 {
+        fs::write(
+            temporary.path().join(format!("{index}.txt")),
+            vec![b'a' + index; SOURCE_FILE_LIMIT_BYTES + 1],
+        )
+        .expect("large source");
+    }
+
+    let one = generate_source_context(temporary.path(), ["0.txt"], usize::MAX)
+        .expect("per-file truncation");
+    assert!(one.bytes.ends_with(b"\n[file truncated at 65536 bytes]\n"));
+    let heading_len = b"===== 0.txt =====\n".len();
+    assert_eq!(
+        &one.bytes[heading_len..heading_len + SOURCE_FILE_LIMIT_BYTES],
+        vec![b'a'; SOURCE_FILE_LIMIT_BYTES]
+    );
+
+    let hard_capped = generate_source_context(temporary.path(), ["."], usize::MAX)
+        .expect("hard total truncation");
+    assert_eq!(hard_capped.bytes.len(), SOURCE_CONTEXT_LIMIT_BYTES);
+    assert!(
+        hard_capped
+            .bytes
+            .ends_with(b"\n[source context truncated]\n")
+    );
+
+    let request_budget = 100 * 1024;
+    let budget_capped = generate_source_context(temporary.path(), ["."], request_budget)
+        .expect("request-budget truncation");
+    assert_eq!(budget_capped.bytes.len(), request_budget);
+    assert!(
+        budget_capped
+            .bytes
+            .ends_with(b"\n[source context truncated]\n")
+    );
+}
+
+#[test]
+fn source_context_repeated_runs_are_byte_identical() {
+    let first = generate_source_context(&fixture_repo(), ["src", "docs/guide.md"], usize::MAX)
+        .expect("first source context");
+    let second = generate_source_context(&fixture_repo(), ["docs/guide.md", "src"], usize::MAX)
+        .expect("second source context");
+    assert_eq!(first.bytes, second.bytes);
+    assert_eq!(first.artifact_ref, second.artifact_ref);
 }
 
 #[test]
@@ -132,10 +227,11 @@ fn oversized_map_fails_with_named_substantive_defect() {
     let temporary = TestDirectory::new();
     let artifact_root = temporary.path().join("artifacts");
     fs::create_dir(&artifact_root).expect("artifact root");
-    let request_ref = sha256_artifact_ref(b"{}");
+    let request = request_bytes(&["src/lib.rs"]);
+    let request_ref = sha256_artifact_ref(&request);
     fs::write(
         artifact_root.join(request_ref.trim_start_matches("sha256:")),
-        b"{}",
+        request,
     )
     .expect("request artifact");
     let mut contract_json: Value = serde_json::from_str(CONTEXT_CONTRACT).expect("contract JSON");
@@ -162,11 +258,11 @@ fn repository_run_emits_schema_valid_deterministic_stage_record() {
     let temporary = TestDirectory::new();
     let artifact_root = temporary.path().join("artifacts");
     fs::create_dir(&artifact_root).expect("artifact root");
-    let request = b"{}";
-    let request_ref = sha256_artifact_ref(request);
+    let request = request_bytes(&["crates/context-snapshot/src/lib.rs"]);
+    let request_ref = sha256_artifact_ref(&request);
     fs::write(
         artifact_root.join(request_ref.trim_start_matches("sha256:")),
-        request,
+        &request,
     )
     .expect("request artifact");
 
@@ -174,6 +270,10 @@ fn repository_run_emits_schema_valid_deterministic_stage_record() {
     contract_json["inputs"][0]["artifact_ref"] = json!(request_ref);
     let contract: StageContract =
         serde_json::from_value(contract_json).expect("typed deterministic contract");
+    assert_eq!(
+        contract.expected_outputs,
+        ["repomap.v1", "source-context.v1"]
+    );
     let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
@@ -184,7 +284,7 @@ fn repository_run_emits_schema_valid_deterministic_stage_record() {
         repository_root: repository.clone(),
     };
     let mut emitter = RecordingEmitter::default();
-    let artifact = run_context_snapshot_stage(
+    let artifacts = run_context_snapshot_stage(
         &config,
         &contract,
         &repository,
@@ -198,12 +298,15 @@ fn repository_run_emits_schema_valid_deterministic_stage_record() {
     assert_eq!(report.attempts, 1);
     assert_eq!(report.format_repairs, 0);
     assert_eq!(report.taxonomy, None);
-    assert!(
-        artifact_root
-            .join(artifact.artifact_ref.trim_start_matches("sha256:"))
-            .is_file(),
-        "content-addressed output is stored"
-    );
+    for artifact in [&artifacts.repomap, &artifacts.source_context] {
+        assert!(
+            artifact_root
+                .join(artifact.artifact_ref.trim_start_matches("sha256:"))
+                .is_file(),
+            "content-addressed output is stored"
+        );
+    }
+    assert_eq!(artifacts.artifact_ref, artifacts.repomap.artifact_ref);
 
     let fixed_time = DateTime::parse_from_rfc3339(FIXED_TIME).expect("fixed timestamp");
     assert_eq!(fixed_time.to_rfc3339(), "2026-11-17T00:00:00+00:00");
@@ -217,7 +320,7 @@ fn repository_run_emits_schema_valid_deterministic_stage_record() {
         "ended_at": FIXED_TIME,
         "attempts": report.attempts,
         "format_repairs": report.format_repairs,
-        "artifacts": [artifact.artifact_ref]
+        "artifacts": [artifacts.repomap.artifact_ref, artifacts.source_context.artifact_ref]
     });
     assert!(stage_record.get("model_invocations").is_none());
     let stage_record: StageRecord =

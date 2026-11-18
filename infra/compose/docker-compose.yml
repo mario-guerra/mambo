@@ -34,11 +34,12 @@ services:
 
   restate:
     image: restatedev/restate:1.8.1
+    command: ["--node-name", "${RESTATE_NODE_NAME:-fab-control-plane}"]
     volumes:
       - restate-data:/restate-data
-    expose:
-      - "8080"
-      - "9070"
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:9070:9070"
     networks:
       - control-plane
 

@@ -1,23 +1,39 @@
-//! Deterministic `repomap.v1` generation for pinned repository checkouts.
+//! Deterministic `repomap.v1` and `source-context.v1` generation for pinned checkouts.
 //!
-//! `repomap.v1` is UTF-8 JSON with a `schema_version`, path-sorted `files`, and
+//! Source context contains path-sorted sections for request target files, with
+//! deterministic binary and head-truncation markers. `repomap.v1` is UTF-8 JSON
+//! with a `schema_version`, path-sorted `files`, and
 //! path-sorted `skipped_files`. Parsed files contain a language and line-sorted
 //! top-level items. Every item has `name`, `kind`, its trimmed `signature`, and
 //! one-based inclusive `start_line`/`end_line` values. Files without a grammar
 //! are represented by `path` and `size_bytes`. `total_size_bytes` is the exact
 //! serialized artifact length, and the artifact itself contains no timestamp.
 
-use contracts::{StageContract, StageKind, StageName, StageVerdict, VerdictKind};
+use contracts::{RequestEnvelope, StageContract, StageKind, StageName, StageVerdict, VerdictKind};
 use ignore::WalkBuilder;
 use stage_runner::{
     AttemptWorkspace, FailureTaxonomy, RunReport, RunnerConfig, RunnerError, StageEmitter,
     sha256_artifact_ref,
 };
-use std::{error::Error, ffi::OsStr, fmt, fs, path::Path};
+use std::{
+    collections::BTreeSet,
+    error::Error,
+    ffi::OsStr,
+    fmt, fs,
+    path::{Component, Path, PathBuf},
+};
 use tree_sitter::{Language, Node, Parser, Tree};
 
 pub const SCHEMA_VERSION: &str = "repomap.v1";
+pub const SOURCE_CONTEXT_SCHEMA_VERSION: &str = "source-context.v1";
 pub const MAP_EXCEEDS_CONTEXT_BUDGET: &str = "map-exceeds-context-budget";
+pub const SOURCE_FILE_LIMIT_BYTES: usize = 64 * 1024;
+pub const SOURCE_CONTEXT_LIMIT_BYTES: usize = 256 * 1024;
+
+const BINARY_PROBE_BYTES: usize = 8 * 1024;
+const BINARY_MARKER: &[u8] = b"[binary file skipped]\n";
+const FILE_TRUNCATION_MARKER: &[u8] = b"\n[file truncated at 65536 bytes]\n";
+const TOTAL_TRUNCATION_MARKER: &[u8] = b"\n[source context truncated]\n";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MapItem {
@@ -48,6 +64,15 @@ pub struct SnapshotArtifact {
     pub total_size_bytes: usize,
 }
 
+/// The two content-addressed outputs of the context-snapshot stage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextSnapshotArtifacts {
+    pub repomap: SnapshotArtifact,
+    pub source_context: SnapshotArtifact,
+    /// Backward-compatible alias for `repomap.artifact_ref`.
+    pub artifact_ref: String,
+}
+
 #[derive(Debug)]
 pub enum SnapshotError {
     Io(std::io::Error),
@@ -58,6 +83,8 @@ pub enum SnapshotError {
         budget_bytes: usize,
     },
     Runner(RunnerError),
+    InvalidRequest(serde_json::Error),
+    InvalidTargetPath(String),
     InvalidStageContract,
 }
 
@@ -85,6 +112,8 @@ impl fmt::Display for SnapshotError {
                 "{MAP_EXCEEDS_CONTEXT_BUDGET}: map is {size_bytes} bytes, budget is {budget_bytes} bytes"
             ),
             Self::Runner(error) => error.fmt(f),
+            Self::InvalidRequest(error) => write!(f, "invalid request envelope: {error}"),
+            Self::InvalidTargetPath(path) => write!(f, "invalid target path: {path}"),
             Self::InvalidStageContract => {
                 f.write_str("contract does not match the frozen context-snapshot contract")
             }
@@ -101,6 +130,11 @@ impl From<std::io::Error> for SnapshotError {
 impl From<RunnerError> for SnapshotError {
     fn from(value: RunnerError) -> Self {
         Self::Runner(value)
+    }
+}
+impl From<serde_json::Error> for SnapshotError {
+    fn from(value: serde_json::Error) -> Self {
+        Self::InvalidRequest(value)
     }
 }
 
@@ -239,6 +273,120 @@ pub fn generate_repomap(
     })
 }
 
+/// Generates deterministic source context for the request's declared target paths.
+pub fn generate_source_context<I, P>(
+    checkout: &Path,
+    target_paths: I,
+    context_budget_bytes: usize,
+) -> Result<SnapshotArtifact, SnapshotError>
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<Path>,
+{
+    let mut files = BTreeSet::new();
+    for target in target_paths {
+        let relative = clean_target_path(target.as_ref())?;
+        collect_target_files(checkout, &relative, &mut files)?;
+    }
+
+    let mut bytes = Vec::new();
+    for relative in files {
+        let content = fs::read(checkout.join(&relative))?;
+        bytes.extend_from_slice(b"===== ");
+        bytes.extend_from_slice(relative_path(Path::new(""), &relative).as_bytes());
+        bytes.extend_from_slice(b" =====\n");
+        if content[..content.len().min(BINARY_PROBE_BYTES)].contains(&0) {
+            bytes.extend_from_slice(BINARY_MARKER);
+            continue;
+        }
+
+        let body_len = content.len().min(SOURCE_FILE_LIMIT_BYTES);
+        bytes.extend_from_slice(&content[..body_len]);
+        if content.len() > SOURCE_FILE_LIMIT_BYTES {
+            bytes.extend_from_slice(FILE_TRUNCATION_MARKER);
+        } else if !content.ends_with(b"\n") {
+            bytes.push(b'\n');
+        }
+    }
+
+    let total_limit = context_budget_bytes.min(SOURCE_CONTEXT_LIMIT_BYTES);
+    if bytes.len() > total_limit {
+        bytes = truncate_with_marker(bytes, total_limit, TOTAL_TRUNCATION_MARKER);
+    }
+    Ok(source_artifact(bytes))
+}
+
+fn clean_target_path(path: &Path) -> Result<PathBuf, SnapshotError> {
+    if path.as_os_str().is_empty() || path.is_absolute() {
+        return Err(SnapshotError::InvalidTargetPath(
+            path.to_string_lossy().into_owned(),
+        ));
+    }
+    let mut clean = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(component) => clean.push(component),
+            Component::CurDir => {}
+            _ => {
+                return Err(SnapshotError::InvalidTargetPath(
+                    path.to_string_lossy().into_owned(),
+                ));
+            }
+        }
+    }
+    Ok(clean)
+}
+
+fn collect_target_files(
+    checkout: &Path,
+    relative: &Path,
+    files: &mut BTreeSet<PathBuf>,
+) -> Result<(), SnapshotError> {
+    let target = checkout.join(relative);
+    let metadata = fs::symlink_metadata(&target)?;
+    if metadata.file_type().is_symlink() {
+        return Ok(());
+    }
+    if metadata.is_file() {
+        files.insert(relative.to_path_buf());
+        return Ok(());
+    }
+    if !metadata.is_dir() {
+        return Ok(());
+    }
+
+    let mut children = fs::read_dir(target)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<Result<Vec<_>, _>>()?;
+    children.sort();
+    for child in children {
+        if child == OsStr::new(".git") {
+            continue;
+        }
+        collect_target_files(checkout, &relative.join(child), files)?;
+    }
+    Ok(())
+}
+
+fn truncate_with_marker(mut bytes: Vec<u8>, limit: usize, marker: &[u8]) -> Vec<u8> {
+    if limit >= marker.len() {
+        bytes.truncate(limit - marker.len());
+        bytes.extend_from_slice(marker);
+    } else {
+        bytes.clear();
+        bytes.extend_from_slice(&marker[..limit]);
+    }
+    bytes
+}
+
+fn source_artifact(bytes: Vec<u8>) -> SnapshotArtifact {
+    SnapshotArtifact {
+        artifact_ref: sha256_artifact_ref(&bytes),
+        total_size_bytes: bytes.len(),
+        bytes,
+    }
+}
+
 /// Runs the deterministic stage using the runner's workspace and terminal emitter.
 pub fn run_context_snapshot_stage<E: StageEmitter>(
     config: &RunnerConfig,
@@ -246,32 +394,51 @@ pub fn run_context_snapshot_stage<E: StageEmitter>(
     pinned_checkout: &Path,
     context_budget_bytes: usize,
     emitter: &mut E,
-) -> Result<SnapshotArtifact, SnapshotError> {
+) -> Result<ContextSnapshotArtifacts, SnapshotError> {
     if contract.name != StageName::ContextSnapshot
         || contract.kind != StageKind::Deterministic
         || contract.verdict_spec.kind != VerdictKind::PassFail
         || contract.retry.max_format_repairs != 0
-        || contract.expected_outputs.as_slice() != [SCHEMA_VERSION]
+        || contract.expected_outputs.as_slice() != [SCHEMA_VERSION, SOURCE_CONTEXT_SCHEMA_VERSION]
     {
         return Err(SnapshotError::InvalidStageContract);
     }
-    let _workspace = AttemptWorkspace::materialize(config, contract)?;
-    match generate_repomap(pinned_checkout, context_budget_bytes) {
-        Ok(artifact) => {
-            let digest = artifact
-                .artifact_ref
-                .strip_prefix("sha256:")
-                .expect("generated references always use sha256");
+    let workspace = AttemptWorkspace::materialize(config, contract)?;
+    let result = (|| {
+        let request: RequestEnvelope =
+            serde_json::from_slice(&fs::read(workspace.path().join("inputs/request"))?)?;
+        let paths = request
+            .targets
+            .iter()
+            .filter_map(|target| target.paths.as_ref())
+            .flatten();
+        let repomap = generate_repomap(pinned_checkout, context_budget_bytes)?;
+        let source_context = generate_source_context(pinned_checkout, paths, context_budget_bytes)?;
+        Ok::<_, SnapshotError>((repomap, source_context))
+    })();
+    match result {
+        Ok((repomap, source_context)) => {
             fs::create_dir_all(&config.artifact_root)?;
-            fs::write(config.artifact_root.join(digest), &artifact.bytes)?;
+            for artifact in [&repomap, &source_context] {
+                let digest = artifact
+                    .artifact_ref
+                    .strip_prefix("sha256:")
+                    .expect("generated references always use sha256");
+                fs::write(config.artifact_root.join(digest), &artifact.bytes)?;
+            }
             emitter.emit_stage_end(&RunReport {
                 verdict: StageVerdict::Pass,
                 attempts: 1,
                 format_repairs: 0,
                 pre_invocation_budget_refusal: false,
                 taxonomy: None,
+                output: None,
             });
-            Ok(artifact)
+            Ok(ContextSnapshotArtifacts {
+                artifact_ref: repomap.artifact_ref.clone(),
+                repomap,
+                source_context,
+            })
         }
         Err(error) => {
             emitter.emit_stage_end(&RunReport {
@@ -284,6 +451,7 @@ pub fn run_context_snapshot_stage<E: StageEmitter>(
                 } else {
                     FailureTaxonomy::Tooling
                 }),
+                output: None,
             });
             Err(error)
         }

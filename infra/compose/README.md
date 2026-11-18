@@ -39,7 +39,7 @@ docker compose --profile dev up -d
 | PostgreSQL (`dev` only) | `127.0.0.1:15432` | Loopback |
 | OTLP/HTTP | `127.0.0.1:4318` | Loopback |
 | Jaeger UI | `http://127.0.0.1:16686` | Loopback |
-| Restate ingress/admin | `restate:8080` / `restate:9070` | Compose network only |
+| Restate ingress/admin | `127.0.0.1:8080` / `127.0.0.1:9070` | Loopback |
 
 The database is `factory`. `factory_migrate` is the future DDL role and
 `factory_writer` is the runtime role. This ticket creates both as login roles

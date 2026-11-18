@@ -84,7 +84,7 @@ impl OpenAiCompatibleClient {
         max_tokens: u64,
     ) -> Result<ProviderResponse, ProviderError> {
         let request = format!(
-            "{{\"model\":{},\"messages\":{},\"max_tokens\":{max_tokens}}}",
+            "{{\"model\":{},\"messages\":{},\"max_completion_tokens\":{max_tokens},\"reasoning_effort\":\"low\",\"stream\":true,\"stream_options\":{{\"include_usage\":true}}}}",
             encode_json_string(model),
             prompt.messages_json(),
         );
@@ -122,7 +122,52 @@ fn classify_status(status: StatusCode, body: String) -> Result<ProviderResponse,
             status.as_u16()
         )));
     }
-    parse_response(&body)
+    if body.lines().any(|line| line.starts_with("data:")) {
+        parse_stream_response(&body)
+    } else {
+        parse_response(&body)
+    }
+}
+
+fn parse_stream_response(body: &str) -> Result<ProviderResponse, ProviderError> {
+    let mut content = String::new();
+    let mut finish_reason = None;
+    let mut usage = None;
+    for payload in body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data:").map(str::trim))
+        .filter(|payload| !payload.is_empty() && *payload != "[DONE]")
+    {
+        let event = json::parse(payload).map_err(ProviderError::InvalidResponse)?;
+        if let Some(choice) = event
+            .get("choices")
+            .and_then(json::Value::as_array)
+            .and_then(|choices| choices.first())
+        {
+            if let Some(fragment) = choice
+                .get("delta")
+                .and_then(|delta| delta.get("content"))
+                .and_then(json::Value::as_str)
+            {
+                content.push_str(fragment);
+            }
+            if let Some(reason) = choice.get("finish_reason").and_then(json::Value::as_str) {
+                finish_reason = Some(reason.to_owned());
+            }
+        }
+        if let Some(event_usage) = event.get("usage")
+            && event_usage.get("prompt_tokens").is_some()
+        {
+            usage = Some(parse_usage(event_usage)?);
+        }
+    }
+    let usage = usage
+        .ok_or_else(|| ProviderError::InvalidResponse("stream usage is required".to_owned()))?;
+    Ok(ProviderResponse {
+        content,
+        finish_reason,
+        usage,
+    })
 }
 
 fn parse_response(body: &str) -> Result<ProviderResponse, ProviderError> {
@@ -156,6 +201,14 @@ fn parse_response(body: &str) -> Result<ProviderResponse, ProviderError> {
     let usage = root
         .get("usage")
         .ok_or_else(|| ProviderError::InvalidResponse("usage is required".to_owned()))?;
+    Ok(ProviderResponse {
+        content,
+        finish_reason,
+        usage: parse_usage(usage)?,
+    })
+}
+
+fn parse_usage(usage: &json::Value) -> Result<ProviderUsage, ProviderError> {
     let input_tokens = required_u64(usage, "prompt_tokens")?;
     let output_tokens = required_u64(usage, "completion_tokens")?;
     let cached_input_tokens = usage
@@ -172,14 +225,10 @@ fn parse_response(body: &str) -> Result<ProviderResponse, ProviderError> {
             "cached_tokens exceeds prompt_tokens".to_owned(),
         ));
     }
-    Ok(ProviderResponse {
-        content,
-        finish_reason,
-        usage: ProviderUsage {
-            input_tokens,
-            cached_input_tokens,
-            output_tokens,
-        },
+    Ok(ProviderUsage {
+        input_tokens,
+        cached_input_tokens,
+        output_tokens,
     })
 }
 
@@ -245,6 +294,19 @@ mod tests {
             };
             assert_eq!(actual, expected, "HTTP {status}");
         }
+    }
+
+    #[test]
+    fn parses_streamed_content_finish_reason_and_usage() {
+        let response = parse_stream_response(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hello \"},\"finish_reason\":null}],\"usage\":null}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"world\"},\"finish_reason\":\"stop\"}],\"usage\":null}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":3,\"prompt_tokens_details\":{\"cached_tokens\":7}}}\n\ndata: [DONE]\n",
+        )
+        .expect("valid stream");
+        assert_eq!(response.content, "hello world");
+        assert_eq!(response.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(response.usage.input_tokens, 10);
+        assert_eq!(response.usage.cached_input_tokens, Some(7));
+        assert_eq!(response.usage.output_tokens, 3);
     }
 
     #[test]
