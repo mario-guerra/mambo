@@ -47,7 +47,7 @@ only; their precise object grants are applied with the evidence-store schema.
 
 ## Evidence-chain verification
 
-The `verify-chain` service runs `fab verify-chain --json` when the stack starts
+The `verify-chain` service runs `salsa verify-chain --json` when the stack starts
 and every 24 hours thereafter. Each result is retained in the
 `verification-logs` volume and emitted to the service log. The stable JSON
 fields are `status`, `records_checked`, `last_seq`, and `chain_head` for a
@@ -56,6 +56,53 @@ A nonzero service exit is the P1 fail-closed signal: freeze the ratchet
 manually (P1 has no automated ratchet control) and stop all evidence export
 until the break is investigated. Inspect it with `docker compose logs
 verify-chain`; do not attempt a repair with verification tooling.
+
+## Preserved pre-rename volumes
+
+The Compose project is now `salsa-control-plane`, but its three top-level
+volumes are pinned to the existing `fab-control-plane_*` names. Those volumes
+contain the Phase 1 evidence chain, Restate state, and verification logs; never
+recreate or reinitialize them during the rename.
+
+### Operator transition procedure
+
+Before restarting, discover and record the running project's effective Compose
+files, working directory, services, profiles, environment files, and overrides.
+Do not assume that only this repository's base file was used:
+
+```bash
+docker compose ls --all --format json
+export OLD_PROJECT='<running pre-rename project from the listing>'
+docker ps --filter "label=com.docker.compose.project=${OLD_PROJECT}" \
+  --format 'table {{.Names}}\t{{.Label "com.docker.compose.project.config_files"}}\t{{.Label "com.docker.compose.project.working_dir"}}\t{{.Label "com.docker.compose.project.environment_file"}}'
+```
+
+From that output and the operator's deployment configuration, construct
+`COMPOSE_ARGS` with every effective file in the same order and `PROFILE_ARGS`
+with every active profile. Compare `docker compose "${COMPOSE_ARGS[@]}"
+--project-name "$OLD_PROJECT" ps --services` with the `profiles:` declarations
+in those files to confirm the active set. The `dev` profile is mandatory during
+this transition because the post-rename database smoke uses
+`127.0.0.1:15432`.
+
+Carry the discovered files, overrides, environment, working directory, and
+profiles into both sides of the operator-controlled restart; this example must
+not be run until its placeholders match the discovery output:
+
+```bash
+COMPOSE_ARGS=(-f /effective/docker-compose.yml -f /effective/operator.override.yml)
+PROFILE_ARGS=(--profile dev) # append every other active profile discovered above
+
+cd /effective/working-directory
+docker compose "${COMPOSE_ARGS[@]}" --project-name "$OLD_PROJECT" \
+  "${PROFILE_ARGS[@]}" down --remove-orphans
+docker compose "${COMPOSE_ARGS[@]}" --project-name salsa-control-plane \
+  "${PROFILE_ARGS[@]}" up -d
+```
+
+After the restart, confirm all three pinned volumes are attached and run the
+chain and request-level evidence smokes before resuming writes. Never add `-v`
+to the transition commands.
 
 ## Tear down
 
@@ -67,11 +114,6 @@ docker compose --profile dev down --remove-orphans
 
 ## Reset
 
-Stop the stack and delete the PostgreSQL and Restate volumes:
-
-```bash
-docker compose --profile dev down -v --remove-orphans
-```
-
-The next `docker compose up -d` initializes a fresh database and recreates the
-two application roles from `.env`.
+Do not use `docker compose down -v` for this renamed stack. The pinned
+`fab-control-plane_*` volumes preserve the Phase 1 evidence chain and must not
+be deleted or reinitialized.

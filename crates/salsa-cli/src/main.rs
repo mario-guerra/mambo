@@ -1,4 +1,4 @@
-//! Command-line entry point for FAB.
+//! Command-line entry point for SALSA.
 
 use std::{
     io::{self, Write},
@@ -19,12 +19,12 @@ use evidence::{
 use serde_json::{Value, json};
 
 const DATABASE_URL_ENV: &str = "FACTORY_WRITER_DATABASE_URL";
-const JAEGER_QUERY_URL_ENV: &str = "FAB_JAEGER_QUERY_URL";
+const JAEGER_QUERY_URL_ENV: &str = "SALSA_JAEGER_QUERY_URL";
 const DEFAULT_JAEGER_QUERY_URL: &str = "http://127.0.0.1:16686";
 const NOT_FOUND_EXIT_CODE: u8 = 2;
 
 #[derive(Debug, Parser)]
-#[command(name = "fab", version, about = "FAB control-plane command line")]
+#[command(name = "salsa", version, about = "SALSA control-plane command line")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -113,7 +113,7 @@ fn main() -> ExitCode {
             command: CheckCommand::Consistency { request_id, json },
         }) => consistency_command(&request_id, json),
         None => {
-            println!("fab {}", env!("CARGO_PKG_VERSION"));
+            println!("salsa {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
     }
@@ -627,7 +627,10 @@ async fn query_jaeger_spans(base_url: &str, request_id: &str) -> Result<Vec<Span
     let tags = json!({ evidence::telemetry::REQUEST_ID_ATTRIBUTE: request_id }).to_string();
     let response = reqwest::Client::new()
         .get(format!("{}/api/traces", base_url.trim_end_matches('/')))
-        .query(&[("service", "software-fab"), ("tags", tags.as_str())])
+        .query(&[
+            ("service", evidence::telemetry::SERVICE_NAME),
+            ("tags", tags.as_str()),
+        ])
         .send()
         .await
         .map_err(|error| format!("Jaeger query failed: {error}"))?
@@ -664,7 +667,7 @@ async fn query_jaeger_spans(base_url: &str, request_id: &str) -> Result<Vec<Span
     }
     if spans.is_empty() {
         return Err(format!(
-            "no Jaeger spans found for request {request_id}; the endpoint may have run without FAB_OTLP_ENDPOINT, or the OpenTelemetry collector may be down"
+            "no Jaeger spans found for request {request_id}; the endpoint may have run without SALSA_OTLP_ENDPOINT, or the OpenTelemetry collector may be down"
         ));
     }
     Ok(spans)
@@ -708,7 +711,7 @@ mod tests {
     #[test]
     fn parses_all_evidence_modes() {
         for mode in [None, Some("--raw"), Some("--hash"), Some("--verify")] {
-            let mut arguments = vec!["fab", "evidence", "01900000-0000-7000-8000-000000000001"];
+            let mut arguments = vec!["salsa", "evidence", "01900000-0000-7000-8000-000000000001"];
             arguments.extend(mode);
             assert!(Cli::try_parse_from(arguments).is_ok());
         }
@@ -718,7 +721,7 @@ mod tests {
     fn raw_and_hash_modes_conflict() {
         assert!(
             Cli::try_parse_from([
-                "fab",
+                "salsa",
                 "evidence",
                 "01900000-0000-7000-8000-000000000001",
                 "--raw",
@@ -731,7 +734,7 @@ mod tests {
     #[test]
     fn evidence_arguments_are_preserved() {
         let cli = Cli::try_parse_from([
-            "fab",
+            "salsa",
             "evidence",
             "01900000-0000-7000-8000-000000000001",
             "--raw",
@@ -759,14 +762,14 @@ mod tests {
 
     #[test]
     fn parses_json_verification_mode() {
-        let cli = Cli::try_parse_from(["fab", "verify-chain", "--json"]);
+        let cli = Cli::try_parse_from(["salsa", "verify-chain", "--json"]);
         assert!(cli.is_ok());
     }
 
     #[test]
     fn parses_plan_approval() {
         let cli = Cli::try_parse_from([
-            "fab",
+            "salsa",
             "approve",
             "plan",
             "01900000-0000-7000-8000-000000000001",
@@ -856,7 +859,7 @@ mod tests {
     #[test]
     fn parses_consistency_check() {
         let cli = Cli::try_parse_from([
-            "fab",
+            "salsa",
             "check",
             "consistency",
             "01900000-0000-7000-8000-000000000001",

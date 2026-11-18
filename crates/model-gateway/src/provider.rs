@@ -4,8 +4,8 @@ use reqwest::{Client, StatusCode};
 
 use crate::{json, prompt::PromptAssembly};
 
-const BASE_URL_ENV: &str = "FAB_MODEL_GATEWAY_BASE_URL";
-const API_KEY_ENV: &str = "FAB_MODEL_GATEWAY_API_KEY";
+const BASE_URL_ENV: &str = "SALSA_MODEL_GATEWAY_BASE_URL";
+const API_KEY_ENV: &str = "SALSA_MODEL_GATEWAY_API_KEY";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderUsage {

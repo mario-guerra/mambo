@@ -1,4 +1,4 @@
-//! Typed views of FAB's canonical JSON envelopes.
+//! Typed views of SALSA's canonical JSON envelopes.
 //!
 //! The JSON Schemas in `contracts/schemas/` remain the source of truth. The
 //! types here deliberately preserve their optionality and closed enums, while

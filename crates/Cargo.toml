@@ -10,7 +10,7 @@ members = [
     "gh",
     "evidence",
     "consistency",
-    "fab-cli",
+    "salsa-cli",
 ]
 resolver = "3"
 

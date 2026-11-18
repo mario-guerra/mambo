@@ -1,4 +1,4 @@
-//! Authenticated HTTP intake for versioned FAB request envelopes.
+//! Authenticated HTTP intake for versioned SALSA request envelopes.
 
 use std::{
     collections::HashMap,
@@ -180,10 +180,10 @@ impl IntakeState {
         })))
     }
 
-    /// Reads the bearer token from `FAB_OPERATOR_TOKEN`.
+    /// Reads the bearer token from `SALSA_OPERATOR_TOKEN`.
     pub fn from_env(local_repositories: HashMap<String, PathBuf>) -> Result<Self, IntakeError> {
-        let token = env::var("FAB_OPERATOR_TOKEN")
-            .map_err(|_| IntakeError::Environment("FAB_OPERATOR_TOKEN must be set".to_owned()))?;
+        let token = env::var("SALSA_OPERATOR_TOKEN")
+            .map_err(|_| IntakeError::Environment("SALSA_OPERATOR_TOKEN must be set".to_owned()))?;
         Self::new(token, local_repositories)
     }
 
@@ -362,7 +362,7 @@ struct IntakeApi;
 /// Generates the OpenAPI document for the two intake endpoints.
 pub fn openapi_document() -> utoipa::openapi::OpenApi {
     let mut document = IntakeApi::openapi();
-    document.info.title = "FAB Intake API".to_owned();
+    document.info.title = "SALSA Intake API".to_owned();
     document.info.version = REQUEST_SCHEMA_VERSION.to_owned();
     document.info.description = Some("The Phase 1 request submission and status API.".to_owned());
     document
@@ -685,7 +685,7 @@ mod tests {
             .expect("clock after epoch")
             .as_nanos();
         let path =
-            std::env::temp_dir().join(format!("fab-intake-git-{}-{unique}", std::process::id()));
+            std::env::temp_dir().join(format!("salsa-intake-git-{}-{unique}", std::process::id()));
         std::fs::create_dir_all(&path).expect("create fixture repo");
         run_git(&path, ["init", "-q"]);
         run_git(&path, ["config", "user.name", "Intake Test"]);

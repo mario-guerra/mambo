@@ -1,4 +1,4 @@
-//! Versioned policy decisions and risk-tier state for FAB.
+//! Versioned policy decisions and risk-tier state for SALSA.
 
 use std::{error::Error, fmt};
 

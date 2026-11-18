@@ -6,9 +6,9 @@ COPY crates /workspace/crates
 COPY contracts/stages /workspace/contracts/stages
 
 WORKDIR /workspace/crates
-RUN cargo build --release --package fab
+RUN cargo build --release --package salsa-cli
 
 FROM alpine:3.20
-COPY --from=builder /workspace/crates/target/release/fab /usr/local/bin/fab
+COPY --from=builder /workspace/crates/target/release/salsa /usr/local/bin/salsa
 
 ENTRYPOINT ["/bin/sh", "-c"]

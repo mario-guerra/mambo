@@ -49,10 +49,10 @@ impl TrustedRuntimeConfig {
                 .map_err(|_| PlanningError::Configuration(format!("{name} is not set")))
         }
         Ok(Self {
-            checkout_root: required("FAB_CHECKOUT_ROOT")?,
-            artifact_root: required("FAB_ARTIFACT_ROOT")?,
-            repository_root: required("FAB_REPOSITORY_ROOT")?,
-            contract_root: required("FAB_STAGE_CONTRACT_ROOT")?,
+            checkout_root: required("SALSA_CHECKOUT_ROOT")?,
+            artifact_root: required("SALSA_ARTIFACT_ROOT")?,
+            repository_root: required("SALSA_REPOSITORY_ROOT")?,
+            contract_root: required("SALSA_STAGE_CONTRACT_ROOT")?,
         })
     }
 

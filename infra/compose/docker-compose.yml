@@ -1,4 +1,4 @@
-name: fab-control-plane
+name: salsa-control-plane
 
 services:
   postgres:
@@ -34,7 +34,7 @@ services:
 
   restate:
     image: restatedev/restate:1.8.1
-    command: ["--node-name", "${RESTATE_NODE_NAME:-fab-control-plane}"]
+    command: ["--node-name", "${RESTATE_NODE_NAME:-salsa-control-plane}"]
     volumes:
       - restate-data:/restate-data
     ports:
@@ -74,11 +74,11 @@ services:
     command:
       - |
         while true; do
-          printf '%s ' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" >> /var/log/fab/verify-chain.log
-          if fab verify-chain --json >> /var/log/fab/verify-chain.log 2>&1; then
-            tail -n 1 /var/log/fab/verify-chain.log
+          printf '%s ' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" >> /var/log/salsa/verify-chain.log
+          if salsa verify-chain --json >> /var/log/salsa/verify-chain.log 2>&1; then
+            tail -n 1 /var/log/salsa/verify-chain.log
           else
-            tail -n 1 /var/log/fab/verify-chain.log
+            tail -n 1 /var/log/salsa/verify-chain.log
             exit 1
           fi
           sleep 86400
@@ -87,7 +87,7 @@ services:
       postgres:
         condition: service_healthy
     volumes:
-      - verification-logs:/var/log/fab
+      - verification-logs:/var/log/salsa
     networks:
       - control-plane
 
@@ -95,7 +95,11 @@ networks:
   control-plane:
     driver: bridge
 
+# Keep the pre-rename volume names: they hold the Phase 1 evidence chain and state.
 volumes:
   postgres-data:
+    name: fab-control-plane_postgres-data  # pre-rename volume; holds the P1 evidence chain — never recreate
   restate-data:
+    name: fab-control-plane_restate-data
   verification-logs:
+    name: fab-control-plane_verification-logs
