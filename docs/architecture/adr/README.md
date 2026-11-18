@@ -1,5 +1,15 @@
 # ADR conventions
 
+## Naming amendment (2026-11-18, T3 operator-approved)
+
+The project was renamed from **FAB — Factory for Agentic Builds** to
+**SALSA — Software Assembly Line with Supervised Autonomy** (ticket
+SALSA-2-00). ADR bodies are dated records and keep the old name. Where an
+ADR names identifiers that were never built — the GitHub App "FAB"
+(ADR-0004) and the Unix accounts `fab-factory`/`fab-worker` (ADR-0005) —
+those are created under SALSA-era names when first provisioned; the ADR
+text is not rewritten.
+
 ## Process honesty at n=1
 
 These ADRs are authored, reviewed, and accepted by a single operator with an
