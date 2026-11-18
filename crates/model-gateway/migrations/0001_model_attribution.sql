@@ -19,3 +19,9 @@ CREATE TABLE model_gateway_input_artifact_attribution (
     input_tokens BIGINT NOT NULL CHECK (input_tokens >= 0),
     PRIMARY KEY (invocation_id, artifact_id)
 );
+
+REVOKE ALL ON model_gateway_attribution,
+    model_gateway_input_artifact_attribution FROM PUBLIC;
+GRANT SELECT, INSERT ON model_gateway_attribution,
+    model_gateway_input_artifact_attribution TO factory_writer;
+GRANT USAGE, SELECT ON SEQUENCE model_gateway_attribution_invocation_id_seq TO factory_writer;

@@ -6,12 +6,17 @@ use std::{
 };
 
 use clap::{Parser, Subcommand};
+use consistency::{AttributionRecord, SpanRecord, check_consistency};
+use contracts::{Accounting, EvidenceEnvelope, ModelInvocation, StageContract, StageName};
 use evidence::{
     ChainBreak, ChainVerification, EvidenceRecord, get_by_request_id_database_url,
     verify_chain_database_url,
 };
+use serde_json::{Value, json};
 
 const DATABASE_URL_ENV: &str = "FACTORY_WRITER_DATABASE_URL";
+const JAEGER_QUERY_URL_ENV: &str = "FAB_JAEGER_QUERY_URL";
+const DEFAULT_JAEGER_QUERY_URL: &str = "http://127.0.0.1:16686";
 const NOT_FOUND_EXIT_CODE: u8 = 2;
 
 #[derive(Debug, Parser)]
@@ -44,6 +49,23 @@ enum Command {
         #[arg(long)]
         verify: bool,
     },
+    /// Run cross-store consistency checks.
+    Check {
+        #[command(subcommand)]
+        command: CheckCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CheckCommand {
+    /// Check contract, evidence, span, and attribution consistency.
+    Consistency {
+        /// Evidence request UUID.
+        request_id: String,
+        /// Emit stable JSON status, counts, and issue fields.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -55,6 +77,9 @@ fn main() -> ExitCode {
             hash,
             verify,
         }) => evidence_command(&request_id, raw, hash, verify),
+        Some(Command::Check {
+            command: CheckCommand::Consistency { request_id, json },
+        }) => consistency_command(&request_id, json),
         None => {
             println!("fab {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -290,9 +315,273 @@ fn emit_broken(json: bool, chain_break: &ChainBreak) {
     }
 }
 
+fn consistency_command(request_id: &str, json_output: bool) -> ExitCode {
+    let database_url = match database_url() {
+        Ok(url) => url,
+        Err(_) => {
+            emit_consistency_error(
+                json_output,
+                "missing_database_url",
+                &format!("{DATABASE_URL_ENV} is not set"),
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let records = match get_by_request_id_database_url(&database_url, request_id) {
+        Ok(records) if records.is_empty() => {
+            emit_consistency_error(
+                json_output,
+                "request_not_found",
+                &format!("evidence request id not found: {request_id}"),
+            );
+            return ExitCode::from(NOT_FOUND_EXIT_CODE);
+        }
+        Ok(records) => records,
+        Err(error) => {
+            emit_consistency_error(json_output, "database_error", &error.to_string());
+            return ExitCode::FAILURE;
+        }
+    };
+    let envelope: EvidenceEnvelope = match serde_json::from_slice(&records[0].envelope) {
+        Ok(envelope) => envelope,
+        Err(error) => {
+            emit_consistency_error(json_output, "invalid_evidence", &error.to_string());
+            return ExitCode::FAILURE;
+        }
+    };
+    let contracts = match load_contracts(&envelope) {
+        Ok(contracts) => contracts,
+        Err(error) => {
+            emit_consistency_error(json_output, "contract_error", &error);
+            return ExitCode::FAILURE;
+        }
+    };
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            emit_consistency_error(json_output, "runtime_error", &error.to_string());
+            return ExitCode::FAILURE;
+        }
+    };
+    let jaeger_url =
+        std::env::var(JAEGER_QUERY_URL_ENV).unwrap_or_else(|_| DEFAULT_JAEGER_QUERY_URL.to_owned());
+    let (spans, attributions) = match runtime.block_on(async {
+        let spans = query_jaeger_spans(&jaeger_url, request_id).await?;
+        let attributions = query_attributions(&database_url, request_id).await?;
+        Ok::<_, String>((spans, attributions))
+    }) {
+        Ok(values) => values,
+        Err(error) => {
+            let reason = if error.starts_with("no Jaeger spans") {
+                "span_store_empty"
+            } else {
+                "live_store_error"
+            };
+            emit_consistency_error(json_output, reason, &error);
+            return ExitCode::FAILURE;
+        }
+    };
+    let report = check_consistency(&envelope, &contracts, &spans, &attributions);
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string(&report).expect("consistency report serializes")
+        );
+    } else if report.is_clean() {
+        println!(
+            "Consistency is clean for {}: {} stages and {} invocations checked",
+            report.request_id, report.stages_checked, report.invocations_checked
+        );
+    } else {
+        println!(
+            "Consistency check found {} issue(s) for {}:",
+            report.issues.len(),
+            report.request_id
+        );
+        for issue in &report.issues {
+            println!("- {}", issue.message());
+        }
+    }
+    if report.is_clean() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn load_contracts(envelope: &EvidenceEnvelope) -> Result<Vec<StageContract>, String> {
+    envelope
+        .stages
+        .iter()
+        .map(|stage| {
+            let bytes = embedded_contract(stage.name).ok_or_else(|| {
+                format!(
+                    "no frozen stage contract is available for {}",
+                    stage.name.as_str()
+                )
+            })?;
+            serde_json::from_slice(bytes).map_err(|error| {
+                format!(
+                    "contracts/stages/{}.v0.json is invalid: {error}",
+                    stage.name.as_str()
+                )
+            })
+        })
+        .collect()
+}
+
+fn embedded_contract(name: StageName) -> Option<&'static [u8]> {
+    match name {
+        StageName::IntakeClassify => Some(include_bytes!(
+            "../../../contracts/stages/intake-classify.v0.json"
+        )),
+        StageName::ContextSnapshot => Some(include_bytes!(
+            "../../../contracts/stages/context-snapshot.v0.json"
+        )),
+        StageName::Architect => Some(include_bytes!(
+            "../../../contracts/stages/architect.v0.json"
+        )),
+        StageName::Critique => Some(include_bytes!("../../../contracts/stages/critique.v0.json")),
+        StageName::Revise => Some(include_bytes!("../../../contracts/stages/revise.v0.json")),
+        StageName::HappyGate => Some(include_bytes!(
+            "../../../contracts/stages/happy-gate.v0.json"
+        )),
+        StageName::Tickets => Some(include_bytes!("../../../contracts/stages/tickets.v0.json")),
+        _ => None,
+    }
+}
+
+async fn query_attributions(
+    database_url: &str,
+    request_id: &str,
+) -> Result<Vec<AttributionRecord>, String> {
+    let (client, connection) = tokio_postgres::connect(database_url, tokio_postgres::NoTls)
+        .await
+        .map_err(|error| format!("attribution database connection failed: {error}"))?;
+    tokio::spawn(async move {
+        if let Err(error) = connection.await {
+            eprintln!("attribution database connection failed: {error}");
+        }
+    });
+    let rows = client
+        .query(
+            "SELECT invocation_id, request_id, stage_id, provider, model, input_tokens, \
+             cached_input_tokens, output_tokens, cost_usd, accounting_class, \
+             row_number() OVER (PARTITION BY stage_id ORDER BY invocation_id) - 1 AS invocation_index \
+             FROM model_gateway_attribution WHERE request_id = $1 ORDER BY invocation_id",
+            &[&request_id],
+        )
+        .await
+        .map_err(|error| format!("attribution query failed: {error}"))?;
+    rows.into_iter()
+        .map(|row| {
+            let accounting: String = row.get("accounting_class");
+            let accounting = match accounting.as_str() {
+                "gateway-metered" => Accounting::GatewayMetered,
+                "agent-reconciled" => Accounting::AgentReconciled,
+                "subscription-imputed" => Accounting::SubscriptionImputed,
+                value => return Err(format!("unknown attribution accounting class: {value}")),
+            };
+            Ok(AttributionRecord {
+                invocation_id: row.get("invocation_id"),
+                request_id: row.get("request_id"),
+                stage_id: row.get("stage_id"),
+                invocation_index: to_usize(row.get("invocation_index"), "invocation_index")?,
+                invocation: ModelInvocation {
+                    provider: row.get("provider"),
+                    model: row.get("model"),
+                    input_tokens: to_u64(row.get("input_tokens"), "input_tokens")?,
+                    cached_input_tokens: row
+                        .get::<_, Option<i64>>("cached_input_tokens")
+                        .map(|value| to_u64(value, "cached_input_tokens"))
+                        .transpose()?,
+                    output_tokens: to_u64(row.get("output_tokens"), "output_tokens")?,
+                    cost_usd: Some(row.get("cost_usd")),
+                    accounting,
+                    imputation_method: None,
+                },
+            })
+        })
+        .collect()
+}
+
+async fn query_jaeger_spans(base_url: &str, request_id: &str) -> Result<Vec<SpanRecord>, String> {
+    let tags = json!({ evidence::telemetry::REQUEST_ID_ATTRIBUTE: request_id }).to_string();
+    let response = reqwest::Client::new()
+        .get(format!("{}/api/traces", base_url.trim_end_matches('/')))
+        .query(&[("service", "software-fab"), ("tags", tags.as_str())])
+        .send()
+        .await
+        .map_err(|error| format!("Jaeger query failed: {error}"))?
+        .error_for_status()
+        .map_err(|error| format!("Jaeger query failed: {error}"))?
+        .text()
+        .await
+        .map_err(|error| format!("Jaeger response failed: {error}"))?;
+    let payload: Value = serde_json::from_str(&response)
+        .map_err(|error| format!("Jaeger returned invalid JSON: {error}"))?;
+    let mut spans = Vec::new();
+    for trace in payload
+        .get("data")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        for span in trace
+            .get("spans")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let tags = span.get("tags").and_then(Value::as_array);
+            let request = tag_value(tags, evidence::telemetry::REQUEST_ID_ATTRIBUTE);
+            let stage = tag_value(tags, evidence::telemetry::STAGE_ID_ATTRIBUTE);
+            if let (Some(request_id), Some(stage_id)) = (request, stage) {
+                spans.push(SpanRecord {
+                    request_id,
+                    stage_id,
+                });
+            }
+        }
+    }
+    if spans.is_empty() {
+        return Err(format!(
+            "no Jaeger spans found for request {request_id}; the endpoint may have run without FAB_OTLP_ENDPOINT, or the OpenTelemetry collector may be down"
+        ));
+    }
+    Ok(spans)
+}
+
+fn tag_value(tags: Option<&Vec<Value>>, key: &str) -> Option<String> {
+    tags?.iter().find_map(|tag| {
+        (tag.get("key").and_then(Value::as_str) == Some(key))
+            .then(|| tag.get("value").and_then(Value::as_str).map(str::to_owned))
+            .flatten()
+    })
+}
+
+fn to_u64(value: i64, field: &str) -> Result<u64, String> {
+    u64::try_from(value).map_err(|_| format!("negative attribution {field}: {value}"))
+}
+
+fn to_usize(value: i64, field: &str) -> Result<usize, String> {
+    usize::try_from(value).map_err(|_| format!("invalid attribution {field}: {value}"))
+}
+
+fn emit_consistency_error(json_output: bool, reason: &str, message: &str) {
+    if json_output {
+        println!(
+            "{}",
+            json!({"status": "error", "reason": reason, "message": message})
+        );
+    } else {
+        eprintln!("consistency check failed: {message}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Cli, Command, pretty_json};
+    use super::{CheckCommand, Cli, Command, pretty_json};
     use clap::Parser;
 
     #[test]
@@ -351,5 +640,23 @@ mod tests {
     fn parses_json_verification_mode() {
         let cli = Cli::try_parse_from(["fab", "verify-chain", "--json"]);
         assert!(cli.is_ok());
+    }
+
+    #[test]
+    fn parses_consistency_check() {
+        let cli = Cli::try_parse_from([
+            "fab",
+            "check",
+            "consistency",
+            "01900000-0000-7000-8000-000000000001",
+            "--json",
+        ])
+        .expect("consistency command parses");
+        assert!(matches!(
+            cli.command,
+            Some(Command::Check {
+                command: CheckCommand::Consistency { json: true, .. }
+            })
+        ));
     }
 }
