@@ -1,7 +1,7 @@
 //! OpenTelemetry span helpers for diagnostics.
 //!
 //! The exported attribute constants below are the single source of truth for
-//! FAB correlation, reference, and GenAI attribute names. Helpers accept
+//! SALSA correlation, reference, and GenAI attribute names. Helpers accept
 //! typed identifiers, hashes, and metadata; their inputs have no prompt or
 //! response body fields.
 //!
@@ -51,7 +51,8 @@ pub const GEN_AI_USAGE_OUTPUT_TOKENS_ATTRIBUTE: &str = "gen_ai.usage.output_toke
 /// GenAI semantic convention: cached input token count.
 pub const GEN_AI_USAGE_CACHED_INPUT_TOKENS_ATTRIBUTE: &str = "gen_ai.usage.cached_input_tokens";
 
-const INSTRUMENTATION_SCOPE: &str = "software-fab";
+/// OpenTelemetry service name and instrumentation scope for SALSA.
+pub const SERVICE_NAME: &str = "software-salsa";
 const WORKFLOW_SPAN_NAME: &str = "factory.workflow";
 const STAGE_SPAN_NAME: &str = "factory.stage";
 const AGENT_SPAN_NAME: &str = "factory.agent_subprocess";
@@ -284,7 +285,7 @@ impl fmt::Display for TokenCountOutOfRange {
 
 impl Error for TokenCountOutOfRange {}
 
-/// Configured OpenTelemetry provider used by FAB span helpers.
+/// Configured OpenTelemetry provider used by SALSA span helpers.
 #[derive(Clone)]
 pub struct Telemetry {
     provider: SdkTracerProvider,
@@ -302,14 +303,9 @@ impl Telemetry {
             .build()?;
         let provider = SdkTracerProvider::builder()
             .with_batch_exporter(exporter)
-            .with_resource(
-                Resource::builder()
-                    .with_service_name("software-fab")
-                    .build(),
-            )
+            .with_resource(Resource::builder().with_service_name(SERVICE_NAME).build())
             .build();
-        let layer =
-            tracing_opentelemetry::layer().with_tracer(provider.tracer(INSTRUMENTATION_SCOPE));
+        let layer = tracing_opentelemetry::layer().with_tracer(provider.tracer(SERVICE_NAME));
         tracing_subscriber::registry().with(layer).try_init()?;
         opentelemetry::global::set_tracer_provider(provider.clone());
         Ok(Self { provider })
@@ -444,7 +440,7 @@ impl Telemetry {
         parent: Context,
         attributes: Vec<KeyValue>,
     ) -> SpanScope {
-        let tracer = self.provider.tracer(INSTRUMENTATION_SCOPE);
+        let tracer = self.provider.tracer(SERVICE_NAME);
         let span = tracer
             .span_builder(name)
             .with_attributes(attributes)

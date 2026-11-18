@@ -13,8 +13,8 @@ usage() {
 }
 
 require_api_key() {
-  if [[ -z "${FAB_MODEL_GATEWAY_API_KEY:-}" ]]; then
-    echo "FAB_MODEL_GATEWAY_API_KEY must be exported by the operator" >&2
+  if [[ -z "${SALSA_MODEL_GATEWAY_API_KEY:-}" ]]; then
+    echo "SALSA_MODEL_GATEWAY_API_KEY must be exported by the operator" >&2
     exit 1
   fi
 }
@@ -24,7 +24,7 @@ preflight_model() {
   response=$(mktemp)
   status=$(curl -sS -o "$response" -w '%{http_code}' \
     -X POST "$BASE_URL/v1/chat/completions" \
-    -H "Authorization: Bearer $FAB_MODEL_GATEWAY_API_KEY" \
+    -H "Authorization: Bearer $SALSA_MODEL_GATEWAY_API_KEY" \
     -H 'Content-Type: application/json' \
     -d "{\"model\":\"$model\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with OK.\"}],\"max_completion_tokens\":16}")
   if [[ "$status" != 200 ]]; then
@@ -51,7 +51,7 @@ require_api_key
 WRITER_URL=${FACTORY_WRITER_DATABASE_URL:?FACTORY_WRITER_DATABASE_URL must identify factory_writer}
 
 mkdir -p "$WORK"
-CHECKOUT="$WORK/checkout-root/software-fab"
+CHECKOUT="$WORK/checkout-root/software-salsa"
 if [[ ! -d "$CHECKOUT/.git" ]]; then
   rm -rf "$CHECKOUT"
   git clone --no-local --quiet "$ROOT" "$CHECKOUT"
@@ -79,7 +79,7 @@ mkdir -p "$ATTEMPT" "$WORK/artifacts"
 printf '%s\n' "$REQUEST_ID" >"$WORK/latest-request-id"
 CREATED_AT=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
 cat >"$ATTEMPT/request.json" <<EOF
-{"schema_version":"request-envelope.v0","id":"$REQUEST_ID","created_at":"$CREATED_AT","type":"plan","requester":{"principal":"mario-guerra","kind":"human"},"purpose":"Produce an implementation plan for ticket SALSA-2-00: the mechanical rename of FAB to SALSA across live code, infra, and collateral, exactly as scoped by the ticket file included in the declared targets. The plan must decompose the ticket into ordered implementation steps for a single builder commit, honoring the ticket's explicitly-NOT-renamed list and data-preservation rules.","targets":[{"repo":"mario-guerra/software-fab","ref":"$PINNED_COMMIT","paths":["docs/tickets/phase-2/SALSA-2-00-rename-fab-to-salsa.md","infra/compose/docker-compose.yml","infra/compose/README.md","config/routing.v1.toml","crates/evidence/src/telemetry.rs","crates/fab-cli/src/main.rs","crates/fab-cli/Cargo.toml","crates/Cargo.toml"]}],"outcome":"A reviewed implementation plan for the bounded SALSA-2-00 rename ticket","risk":{"tier":"T0","reversibility":"reversible"},"authority":{"max_credential_ttl_seconds":300},"budgets":{"wall_time_seconds":3600,"cost_usd":20.0},"execution_profile":{"plane_requirements":["linux-container"]},"rollout_profile":"plan-only"}
+{"schema_version":"request-envelope.v0","id":"$REQUEST_ID","created_at":"$CREATED_AT","type":"plan","requester":{"principal":"mario-guerra","kind":"human"},"purpose":"Produce an implementation plan for ticket SALSA-2-00: the mechanical SALSA rename across live code, infra, and collateral, exactly as scoped by the ticket file included in the declared targets. The plan must decompose the ticket into ordered implementation steps for a single builder commit, honoring the ticket's explicitly-NOT-renamed list and data-preservation rules.","targets":[{"repo":"mario-guerra/software-salsa","ref":"$PINNED_COMMIT","paths":["docs/tickets/phase-2/SALSA-2-00-rename-fab-to-salsa.md","infra/compose/docker-compose.yml","infra/compose/README.md","config/routing.v1.toml","crates/evidence/src/telemetry.rs","crates/salsa-cli/src/main.rs","crates/salsa-cli/Cargo.toml","crates/Cargo.toml"]}],"outcome":"A reviewed implementation plan for the bounded SALSA-2-00 rename ticket","risk":{"tier":"T0","reversibility":"reversible"},"authority":{"max_credential_ttl_seconds":300},"budgets":{"wall_time_seconds":3600,"cost_usd":20.0},"execution_profile":{"plane_requirements":["linux-container"]},"rollout_profile":"plan-only"}
 EOF
 
 psql "$WRITER_URL" -v ON_ERROR_STOP=1 -Atc \
@@ -105,8 +105,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-FAB_OPERATOR_TOKEN="$TOKEN" FAB_REPOSITORY_SLUG=mario-guerra/software-fab \
-FAB_REPOSITORY_PATH="$CHECKOUT" FAB_INTAKE_PORT=3000 \
+SALSA_OPERATOR_TOKEN="$TOKEN" SALSA_REPOSITORY_SLUG=mario-guerra/software-salsa \
+SALSA_REPOSITORY_PATH="$CHECKOUT" SALSA_INTAKE_PORT=3000 \
   "$ROOT/crates/target/debug/examples/serve" >"$ATTEMPT/intake.log" 2>&1 &
 INTAKE_PID=$!
 for _ in $(seq 1 60); do
@@ -126,11 +126,11 @@ HTTP_STATUS=$(curl -sS -o "$ATTEMPT/intake-response.json" -w '%{http_code}' \
 echo "Intake HTTP 202 for request $REQUEST_ID"
 python3 -m json.tool "$ATTEMPT/intake-response.json"
 
-FAB_MODEL_GATEWAY_BASE_URL="$BASE_URL" \
-FAB_ATTRIBUTION_DATABASE_URL="$WRITER_URL" FACTORY_WRITER_DATABASE_URL="$WRITER_URL" \
-FAB_OTLP_ENDPOINT=http://127.0.0.1:4318/v1/traces \
-FAB_CHECKOUT_ROOT="$WORK/checkout-root" FAB_ARTIFACT_ROOT="$WORK/artifacts" \
-FAB_REPOSITORY_ROOT="$ROOT" FAB_STAGE_CONTRACT_ROOT="$ROOT/contracts/stages" \
+SALSA_MODEL_GATEWAY_BASE_URL="$BASE_URL" \
+SALSA_ATTRIBUTION_DATABASE_URL="$WRITER_URL" FACTORY_WRITER_DATABASE_URL="$WRITER_URL" \
+SALSA_OTLP_ENDPOINT=http://127.0.0.1:4318/v1/traces \
+SALSA_CHECKOUT_ROOT="$WORK/checkout-root" SALSA_ARTIFACT_ROOT="$WORK/artifacts" \
+SALSA_REPOSITORY_ROOT="$ROOT" SALSA_STAGE_CONTRACT_ROOT="$ROOT/contracts/stages" \
   "$ROOT/crates/target/debug/planning-endpoint" >"$ATTEMPT/planning-endpoint.log" 2>&1 &
 ENDPOINT_PID=$!
 for _ in $(seq 1 60); do
@@ -146,7 +146,7 @@ python3 - "$ATTEMPT/request.json" "$ATTEMPT/intake-response.json" "$ATTEMPT/work
 import json, pathlib, sys
 request = json.loads(pathlib.Path(sys.argv[1]).read_text())
 intake = json.loads(pathlib.Path(sys.argv[2]).read_text())
-body = {"request": {"request": request, "target_refs": intake["target_refs"], "checkout_ref": "software-fab", "context_budget_bytes": 262_144}}
+body = {"request": {"request": request, "target_refs": intake["target_refs"], "checkout_ref": "software-salsa", "context_budget_bytes": 262_144}}
 pathlib.Path(sys.argv[3]).write_text(json.dumps(body, separators=(",", ":")))
 PY
 

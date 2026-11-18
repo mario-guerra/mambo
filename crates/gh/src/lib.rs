@@ -1,4 +1,4 @@
-//! Placeholder crate for FAB gh component.
+//! Placeholder crate for SALSA gh component.
 
 /// Confirms the crate is linked into the workspace.
 pub fn smoke_check() -> bool {

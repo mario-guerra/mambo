@@ -81,7 +81,7 @@ impl EvidenceAppendService {
                 .map_err(|error| TerminalError::new(error.to_string()));
             pool.close().await;
             let (seq, hash) = result?;
-            if let Ok(path) = env::var("FAB_EVIDENCE_COMMIT_FAILPOINT") {
+            if let Ok(path) = env::var("SALSA_EVIDENCE_COMMIT_FAILPOINT") {
                 fs::write(path, b"committed")
                     .map_err(|error| TerminalError::new(error.to_string()))?;
                 tokio::time::sleep(Duration::from_secs(8)).await;
@@ -206,7 +206,7 @@ fn is_deterministic(request: &StageExecutionRequest) -> bool {
     .is_some_and(|contract| contract.kind == contracts::StageKind::Deterministic)
 }
 fn audit_stage(record: &contracts::StageRecord) -> Result<(), String> {
-    if let Ok(path) = env::var("FAB_PLANNING_EFFECT_LOG") {
+    if let Ok(path) = env::var("SALSA_PLANNING_EFFECT_LOG") {
         use std::io::Write as _;
         let mut file = fs::OpenOptions::new()
             .create(true)
@@ -228,7 +228,7 @@ async fn landed_gateway_invoker(
     let contract: StageContract =
         serde_json::from_slice(&fs::read(&contract_path).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
-    let routing_path = env::var("FAB_ROUTING_TABLE_PATH").map_or_else(
+    let routing_path = env::var("SALSA_ROUTING_TABLE_PATH").map_or_else(
         |_| {
             request
                 .invocation
@@ -243,8 +243,8 @@ async fn landed_gateway_invoker(
     let provider =
         OpenAiCompatibleClient::from_env(Duration::from_secs(contract.budgets.wall_time_seconds))
             .map_err(|e| e.to_string())?;
-    let database_url = env::var("FAB_ATTRIBUTION_DATABASE_URL")
-        .map_err(|_| "FAB_ATTRIBUTION_DATABASE_URL is not set".to_owned())?;
+    let database_url = env::var("SALSA_ATTRIBUTION_DATABASE_URL")
+        .map_err(|_| "SALSA_ATTRIBUTION_DATABASE_URL is not set".to_owned())?;
     let (client, connection) = tokio_postgres::connect(&database_url, tokio_postgres::NoTls)
         .await
         .map_err(|e| e.to_string())?;
@@ -361,7 +361,7 @@ fn execution_stage_id(template: uuid::Uuid, sequence: u32) -> uuid::Uuid {
     uuid::Uuid::from_bytes(bytes)
 }
 fn telemetry_from_env() -> Result<Option<Telemetry>, String> {
-    env::var("FAB_OTLP_ENDPOINT")
+    env::var("SALSA_OTLP_ENDPOINT")
         .ok()
         .map(Telemetry::init_otlp)
         .transpose()

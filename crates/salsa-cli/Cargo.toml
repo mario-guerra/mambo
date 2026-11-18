@@ -1,8 +1,12 @@
 [package]
-name = "fab"
+name = "salsa-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[[bin]]
+name = "salsa"
+path = "src/main.rs"
 
 [lints]
 workspace = true

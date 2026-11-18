@@ -1,4 +1,4 @@
-# FAB Architecture Artifacts
+# SALSA Architecture Artifacts
 
 Interactive Archify documents grounded in the current repository architecture and contracts.
 
@@ -18,8 +18,8 @@ These diagrams are versioned review collateral, not decoration. The rules:
 
 1. **JSON is the source of truth; HTML and `png/` are generated.** Never
    hand-edit the HTML or PNGs. If representations disagree, the JSON wins
-   and the others are stale. (Exception applied once: the 2026-11-17
-   FAB rename patched display labels in two HTML files in place rather
+   and the others are stale. (Exception applied once: the 2026-11-18
+   SALSA rename patched display labels in two HTML files in place rather
    than regenerating — equivalent output, recorded here.)
    Regenerate a snapshot after any HTML regeneration:
 

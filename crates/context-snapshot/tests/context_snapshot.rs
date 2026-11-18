@@ -332,7 +332,7 @@ fn repository_run_emits_schema_valid_deterministic_stage_record() {
         "provenance": {
             "workflow_version": "phase-1",
             "policy_version": "v0",
-            "target_refs": ["software-fab@pinned-test-sha"]
+            "target_refs": ["software-salsa@pinned-test-sha"]
         },
         "stages": [stage_record],
         "policy": { "risk_tier": "T0", "decisions": [] },

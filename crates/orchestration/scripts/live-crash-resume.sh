@@ -11,7 +11,7 @@ ARCH=$(uname -m)
 [[ "$ARCH" == arm64 ]] && ASSET_ARCH=aarch64 || ASSET_ARCH=x86_64
 ASSET="restate-server-${ASSET_ARCH}-apple-darwin.tar.xz"
 SERVER="$WORK/restate-server-${ASSET_ARCH}-apple-darwin/restate-server"
-DATA="$WORK/data"; EFFECTS="$WORK/effects.log"; POSTGRES_CONTAINER="fab-sf-1-17-postgres"
+DATA="$WORK/data"; EFFECTS="$WORK/effects.log"; POSTGRES_CONTAINER="salsa-sf-1-17-postgres"
 SERVER_PID=""; ENDPOINT_PID=""; PROVIDER_PID=""; INVOCATION_PID=""
 cleanup() {
   for pid in "$ENDPOINT_PID" "$PROVIDER_PID" "$SERVER_PID"; do
@@ -49,12 +49,12 @@ python3 "$ROOT/crates/orchestration/scripts/fake-openai.py" >"$WORK/provider.log
 for _ in $(seq 1 60); do curl --max-time 1 -fsS http://127.0.0.1:8080/restate/health >/dev/null 2>&1 && break; sleep 1; done
 start_endpoint() {
   local failpoint=${1:-}
-  if [[ -n "$failpoint" ]]; then export FAB_EVIDENCE_COMMIT_FAILPOINT="$failpoint"; else unset FAB_EVIDENCE_COMMIT_FAILPOINT || true; fi
-  FAB_MODEL_GATEWAY_BASE_URL=http://127.0.0.1:18080 FAB_MODEL_GATEWAY_API_KEY=fixture \
-  FAB_ATTRIBUTION_DATABASE_URL="$WRITER_URL" FACTORY_WRITER_DATABASE_URL="$WRITER_URL" \
-  FAB_PLANNING_EFFECT_LOG="$EFFECTS" FAB_CHECKOUT_ROOT="$WORK/checkout-root" \
-  FAB_ARTIFACT_ROOT="$WORK/artifacts" FAB_REPOSITORY_ROOT="$ROOT" \
-  FAB_STAGE_CONTRACT_ROOT="$ROOT/contracts/stages" \
+  if [[ -n "$failpoint" ]]; then export SALSA_EVIDENCE_COMMIT_FAILPOINT="$failpoint"; else unset SALSA_EVIDENCE_COMMIT_FAILPOINT || true; fi
+  SALSA_MODEL_GATEWAY_BASE_URL=http://127.0.0.1:18080 SALSA_MODEL_GATEWAY_API_KEY=fixture \
+  SALSA_ATTRIBUTION_DATABASE_URL="$WRITER_URL" FACTORY_WRITER_DATABASE_URL="$WRITER_URL" \
+  SALSA_PLANNING_EFFECT_LOG="$EFFECTS" SALSA_CHECKOUT_ROOT="$WORK/checkout-root" \
+  SALSA_ARTIFACT_ROOT="$WORK/artifacts" SALSA_REPOSITORY_ROOT="$ROOT" \
+  SALSA_STAGE_CONTRACT_ROOT="$ROOT/contracts/stages" \
   "$WORK/target/debug/planning-endpoint" >>"$WORK/endpoint.log" 2>&1 & ENDPOINT_PID=$!
 }
 stop_endpoint() { kill "$ENDPOINT_PID"; wait "$ENDPOINT_PID" 2>/dev/null || true; ENDPOINT_PID=""; }

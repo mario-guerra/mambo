@@ -1,12 +1,13 @@
-# FAB — Factory for Agentic Builds
+# SALSA — Software Assembly Line with Supervised Autonomy
 
-> An AI-native software fab that industrializes the
+> An AI-native software assembly line that industrializes the
 > [SOLO Protocol](https://marioguerra.xyz/solo-protocol/): a governed,
 > evidence-producing pipeline that turns qualified intent into draft pull
 > requests, with autonomy scaled by risk and track record. Like a
-> semiconductor fab, it is built on lot traceability (hash-chained
-> evidence per request), yield economics (cost per accepted outcome), and
-> versioned process changes (audit-visible model routing) — not vibes.
+> semiconductor fabrication plant, it is built on lot traceability
+> (hash-chained evidence per request), yield economics (cost per accepted
+> outcome), and versioned process changes (audit-visible model routing) — not
+> vibes.
 
 **Status:** Phase 0 (architecture) is **frozen** — eight ADRs accepted after
 ten rounds of independent adversarial critique, the last with zero material
@@ -42,7 +43,7 @@ under locked contracts.
 Code is being demoted to a managed output; engineering value is moving to the
 governance layer. The SOLO Protocol proved this works for a single operator
 running manual slash-command loops (plan → critique → revise → confidence gate
-→ tickets → code → review → fix → test). FAB automates those loops as
+→ tickets → code → review → fix → test). SALSA automates those loops as
 durable, policy-governed workflows:
 
 - Every probabilistic step runs inside a **deterministic envelope**: typed
@@ -68,7 +69,7 @@ workflows (Restate) drive stages against isolated execution planes, every
 model call flows through the metered gateway, and every step lands in the
 tamper-evident evidence store before a draft PR goes out.
 
-[![FAB system architecture](architecture-artifacts/png/factory-system.architecture.png)](architecture-artifacts/factory-system.architecture.json)
+[![SALSA system architecture](architecture-artifacts/png/factory-system.architecture.png)](architecture-artifacts/factory-system.architecture.json)
 
 <details>
 <summary>Text version (terminal-friendly)</summary>
@@ -164,7 +165,7 @@ track-record ratchet, never assumed
 evidence envelope — stages, verdicts, model invocations, costs, policy
 decisions, outcome — appended to a SHA-256 hash-chained store where rows
 are *grant-level* immutable (the writer role cannot UPDATE or DELETE;
-conformance-tested). A `fab verify-chain` tool runs on a daily timer and
+conformance-tested). A `salsa verify-chain` tool runs on a daily timer and
 before any autonomy decision
 ([ADR-0007](docs/architecture/adr/ADR-0007-observability.md)).
 
@@ -190,7 +191,7 @@ outcome is computed from attribution actuals, not estimated
 | `contracts/` | Versioned JSON Schema envelopes + the invariant test suite — the primary integration boundary |
 | `architecture-artifacts/` | Interactive Archify diagrams (JSON sources, HTML viewers, README snapshots) |
 | `.agent/` | Versioned skills library (workflow personas consumed by factory stages) |
-| `crates/` | Rust workspace: contracts, intake, policy, orchestration, stage-runner, model-gateway, gh, evidence, `fab` CLI |
+| `crates/` | Rust workspace: contracts, intake, policy, orchestration, stage-runner, model-gateway, gh, evidence, `salsa` CLI |
 | `AGENTS.md` | Bootstrap contract for code-writing model sessions (locked) |
 | `.lockedfiles` | T3-locked paths no agent may modify — the machine-readable freeze |
 
