@@ -8,6 +8,15 @@ safety_factor = 2.0
 # (ADR-0006: recalibrated from trailing stage-economics medians once 20
 # completed stages per class exist; every recalibration is a version bump).
 
+# Route keys are MODEL-TIER CLASSES, not stage names. Orchestration maps a
+# stage contract's model_route.tier to a route class:
+#   strong   -> routes.critique   (used by: critique, happy-gate)
+#   standard -> routes.architect  (used by: architect, revise, tickets)
+# Deterministic stages (intake-classify, context-snapshot) invoke no model
+# and need no route. Splitting into per-stage routes (for finer admission
+# estimates) requires a code change in orchestration::route_class plus a
+# routing version bump.
+
 [routes.critique]
 provider = "openai-compatible"
 model = "gpt-5.6-luna"
