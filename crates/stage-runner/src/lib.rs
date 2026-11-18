@@ -66,6 +66,26 @@ pub enum InvocationFailure {
 pub trait GatewayInvoker {
     fn invoke(&mut self, prompt: &str) -> Result<GatewayReply, InvocationFailure>;
 }
+
+/// Accounting captured by an invoker without changing the landed gateway reply.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct GatewayAccounting {
+    pub output: Option<String>,
+    pub model_invocations: Vec<contracts::ModelInvocation>,
+}
+
+/// Additive accounting surface for workflow consumers that assemble evidence.
+pub trait AccountedGatewayInvoker: GatewayInvoker {
+    fn take_accounting(&mut self) -> GatewayAccounting;
+}
+
+/// Versioned result that preserves the landed [`RunReport`] API.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AccountedRunReport {
+    pub report: RunReport,
+    pub output: Option<String>,
+    pub model_invocations: Vec<contracts::ModelInvocation>,
+}
 #[derive(Debug, Clone)]
 pub struct RunnerConfig {
     pub artifact_root: PathBuf,
@@ -237,6 +257,23 @@ pub fn run_planning_stage<I: GatewayInvoker, E: StageEmitter>(
     emit_stage_end(emitter, &report);
     Ok(report)
 }
+
+/// Runs the landed stage path and returns additive gateway accounting.
+pub fn run_accounted_planning_stage<I: AccountedGatewayInvoker, E: StageEmitter>(
+    config: &RunnerConfig,
+    contract: &StageContract,
+    invoker: &mut I,
+    emitter: &mut E,
+) -> Result<AccountedRunReport, RunnerError> {
+    let report = run_planning_stage(config, contract, invoker, emitter)?;
+    let accounting = invoker.take_accounting();
+    Ok(AccountedRunReport {
+        report,
+        output: accounting.output,
+        model_invocations: accounting.model_invocations,
+    })
+}
+
 fn run_verdict_loop<I: GatewayInvoker>(
     kind: VerdictKind,
     max_format_repairs: u8,
@@ -376,6 +413,8 @@ pub mod testing {
     pub struct ScriptedGateway {
         pub prompts: Vec<String>,
         responses: VecDeque<Result<GatewayReply, InvocationFailure>>,
+        scripted_invocations: VecDeque<contracts::ModelInvocation>,
+        observed: GatewayAccounting,
     }
     impl ScriptedGateway {
         #[must_use]
@@ -383,13 +422,33 @@ pub mod testing {
             Self {
                 prompts: Vec::new(),
                 responses: responses.into(),
+                scripted_invocations: VecDeque::new(),
+                observed: GatewayAccounting::default(),
             }
+        }
+
+        #[must_use]
+        pub fn with_accounting(mut self, invocations: Vec<contracts::ModelInvocation>) -> Self {
+            self.scripted_invocations = invocations.into();
+            self
         }
     }
     impl GatewayInvoker for ScriptedGateway {
         fn invoke(&mut self, prompt: &str) -> Result<GatewayReply, InvocationFailure> {
             self.prompts.push(prompt.to_owned());
-            self.responses.pop_front().expect("scripted response")
+            let response = self.responses.pop_front().expect("scripted response");
+            if let Ok(reply) = &response {
+                self.observed.output = Some(reply.output.clone());
+                if let Some(invocation) = self.scripted_invocations.pop_front() {
+                    self.observed.model_invocations.push(invocation);
+                }
+            }
+            response
+        }
+    }
+    impl AccountedGatewayInvoker for ScriptedGateway {
+        fn take_accounting(&mut self) -> GatewayAccounting {
+            std::mem::take(&mut self.observed)
         }
     }
 }
