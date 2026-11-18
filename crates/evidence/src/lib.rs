@@ -127,6 +127,42 @@ impl EvidenceStore {
         Ok(result)
     }
 
+    /// Idempotently appends one terminal envelope for a serialized request workflow.
+    ///
+    /// A replay after the database commit returns the existing row when its exact
+    /// envelope bytes match. A different terminal envelope for the same request is
+    /// rejected. The caller must serialize writers for one request (Restate's
+    /// request-keyed workflow provides that guarantee).
+    pub async fn append_idempotent(
+        &self,
+        envelope_bytes: &[u8],
+    ) -> Result<(i64, String), EvidenceError> {
+        let envelope = validate_envelope(envelope_bytes)?;
+        let request_id = envelope.request_id.to_string();
+        let mut transaction = self.pool.begin().await?;
+        if let Some(row) = sqlx::query(
+            "SELECT seq, record_hash, envelope FROM evidence_records \
+             WHERE request_id = $1::uuid ORDER BY seq LIMIT 1",
+        )
+        .bind(&request_id)
+        .fetch_optional(&mut *transaction)
+        .await?
+        {
+            let existing: Vec<u8> = row.try_get("envelope")?;
+            if existing != envelope_bytes {
+                return Err(EvidenceError::InvalidEnvelope(
+                    "request already has a different terminal envelope".to_owned(),
+                ));
+            }
+            let result = (row.try_get("seq")?, row.try_get("record_hash")?);
+            transaction.commit().await?;
+            return Ok(result);
+        }
+        let result = append_in_transaction(&mut transaction, &request_id, envelope_bytes).await?;
+        transaction.commit().await?;
+        Ok(result)
+    }
+
     /// Retrieves a request's records in a repeatable, read-only transaction.
     pub async fn get_by_request_id(
         &self,
@@ -285,7 +321,8 @@ where
     })
 }
 
-fn validate_envelope(envelope_bytes: &[u8]) -> Result<EvidenceEnvelope, EvidenceError> {
+/// Validates envelope bytes against the landed typed evidence contract without writing.
+pub fn validate_envelope(envelope_bytes: &[u8]) -> Result<EvidenceEnvelope, EvidenceError> {
     let envelope = Json::<EvidenceEnvelope>::decode_from_bytes(envelope_bytes)
         .map_err(|error| EvidenceError::InvalidEnvelope(error.to_string()))?
         .0;

@@ -1805,9 +1805,23 @@ dependencies = [
 name = "orchestration"
 version = "0.1.0"
 dependencies = [
+ "chrono",
+ "context-snapshot",
+ "contracts",
+ "evidence",
+ "intake",
+ "model-gateway",
+ "policy",
  "restate-sdk",
  "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "stage-runner",
+ "tempfile",
  "tokio",
+ "tokio-postgres",
+ "uuid",
 ]
 
 [[package]]

@@ -368,6 +368,26 @@ pub fn openapi_document() -> utoipa::openapi::OpenApi {
     document
 }
 
+/// Runs the authoritative landed classifier using the repository's normative `.lockedfiles`.
+pub fn classify_landed_request(
+    request_type: RequestType,
+    targets: &[RequestTarget],
+) -> Result<Classification, IntakeError> {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    classify_landed_request_with_root(request_type, targets, &repo_root)
+}
+
+/// Runs the landed classifier from a trusted runtime repository/config root.
+pub fn classify_landed_request_with_root(
+    request_type: RequestType,
+    targets: &[RequestTarget],
+    trusted_root: &Path,
+) -> Result<Classification, IntakeError> {
+    let locked_globs = load_locked_globs(trusted_root)
+        .map_err(|error| IntakeError::LockedFiles(error.to_string()))?;
+    Ok(classify_request(request_type, targets, &locked_globs))
+}
+
 /// Deterministically classifies declared paths using `.lockedfiles` and the risk-tier classes.
 pub fn classify_request(
     request_type: RequestType,

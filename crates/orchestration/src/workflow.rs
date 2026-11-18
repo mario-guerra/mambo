@@ -1,0 +1,812 @@
+use chrono::Utc;
+use context_snapshot::run_context_snapshot_stage;
+use contracts::{
+    EVIDENCE_SCHEMA_VERSION, Economics, EscalationRecord, EvidenceEnvelope, EvidenceOutcome,
+    OutcomeStatus, PolicyDecision, PolicyDecisionValue, PolicyRecord, Provenance, RequestEnvelope,
+    RiskTier, StageContract, StageKind, StageName, StageRecord, StageVerdict, VerdictKind,
+};
+use evidence::telemetry::{
+    RequestId, RequestReference, SpanScope, StageId, StageReference, Telemetry,
+};
+use policy::{POLICY_VERSION, WorkflowType, evaluate};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use stage_runner::{
+    AccountedGatewayInvoker, GatewayAccounting, RunReport, RunnerConfig, StageEmitter,
+    run_accounted_planning_stage,
+};
+use std::{
+    collections::BTreeMap,
+    fmt, fs,
+    path::{Component, Path, PathBuf},
+};
+use uuid::Uuid;
+
+pub const WORKFLOW_VERSION: &str = "plan.v1";
+
+/// Durable, caller-supplied planning data. It contains stable references only.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanningRequest {
+    pub request: RequestEnvelope,
+    pub target_refs: Vec<String>,
+    pub checkout_ref: String,
+    pub context_budget_bytes: usize,
+}
+
+/// Trusted endpoint configuration, never deserialized from the workflow request.
+#[derive(Debug, Clone)]
+pub struct TrustedRuntimeConfig {
+    pub checkout_root: PathBuf,
+    pub artifact_root: PathBuf,
+    pub repository_root: PathBuf,
+    pub contract_root: PathBuf,
+}
+impl TrustedRuntimeConfig {
+    pub fn from_env() -> Result<Self, PlanningError> {
+        fn required(name: &str) -> Result<PathBuf, PlanningError> {
+            std::env::var(name)
+                .map(PathBuf::from)
+                .map_err(|_| PlanningError::Configuration(format!("{name} is not set")))
+        }
+        Ok(Self {
+            checkout_root: required("FAB_CHECKOUT_ROOT")?,
+            artifact_root: required("FAB_ARTIFACT_ROOT")?,
+            repository_root: required("FAB_REPOSITORY_ROOT")?,
+            contract_root: required("FAB_STAGE_CONTRACT_ROOT")?,
+        })
+    }
+
+    fn resolve(
+        &self,
+        request: &PlanningRequest,
+    ) -> Result<ResolvedPlanningInvocation, PlanningError> {
+        let checkout_ref = Path::new(&request.checkout_ref);
+        if request.checkout_ref.is_empty()
+            || checkout_ref.is_absolute()
+            || checkout_ref
+                .components()
+                .any(|part| !matches!(part, Component::Normal(_)))
+        {
+            return Err(PlanningError::Configuration(
+                "checkout_ref must be a clean relative reference".to_owned(),
+            ));
+        }
+        Ok(ResolvedPlanningInvocation {
+            request: request.clone(),
+            pinned_checkout: self.checkout_root.join(checkout_ref),
+            artifact_root: self.artifact_root.join(request.request.id.to_string()),
+            repository_root: self.repository_root.clone(),
+            contract_root: self.contract_root.clone(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolvedPlanningInvocation {
+    pub request: PlanningRequest,
+    pub pinned_checkout: PathBuf,
+    pub artifact_root: PathBuf,
+    pub repository_root: PathBuf,
+    pub contract_root: PathBuf,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StageExecutionRequest {
+    pub invocation: ResolvedPlanningInvocation,
+    pub name: StageName,
+    pub sequence: u32,
+    pub artifacts: BTreeMap<String, String>,
+    pub risk_tier: Option<RiskTier>,
+    pub prior_model_spend_usd: f64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StageExecutionResult {
+    pub record: StageRecord,
+    pub artifacts: BTreeMap<String, String>,
+    pub policy_decision: Option<PolicyDecision>,
+    pub classified_risk: Option<RiskTier>,
+    pub route_on_hold: Option<StageName>,
+    pub max_loops: Option<u8>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FailedStage {
+    pub record: StageRecord,
+    pub detail: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum StageExecutionResponse {
+    Completed(StageExecutionResult),
+    Failed(FailedStage),
+}
+
+#[derive(Debug)]
+pub enum PlanningError {
+    Configuration(String),
+    Contract(String),
+    Io(std::io::Error),
+    Snapshot(context_snapshot::SnapshotError),
+    Runner(stage_runner::RunnerError),
+    Intake(intake::IntakeError),
+    Validation(String),
+}
+impl fmt::Display for PlanningError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Configuration(e) | Self::Contract(e) | Self::Validation(e) => f.write_str(e),
+            Self::Io(e) => e.fmt(f),
+            Self::Snapshot(e) => e.fmt(f),
+            Self::Runner(e) => e.fmt(f),
+            Self::Intake(e) => e.fmt(f),
+        }
+    }
+}
+impl std::error::Error for PlanningError {}
+impl From<std::io::Error> for PlanningError {
+    fn from(value: std::io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+impl From<context_snapshot::SnapshotError> for PlanningError {
+    fn from(value: context_snapshot::SnapshotError) -> Self {
+        Self::Snapshot(value)
+    }
+}
+impl From<stage_runner::RunnerError> for PlanningError {
+    fn from(value: stage_runner::RunnerError) -> Self {
+        Self::Runner(value)
+    }
+}
+impl From<intake::IntakeError> for PlanningError {
+    fn from(value: intake::IntakeError) -> Self {
+        Self::Intake(value)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Intake,
+    Snapshot,
+    Architect,
+    Critique,
+    Revise,
+    HappyGate,
+    Tickets,
+    Terminal,
+}
+pub struct PlanningMachine {
+    invocation: ResolvedPlanningInvocation,
+    phase: Phase,
+    sequence: u32,
+    risk: Option<RiskTier>,
+    artifacts: BTreeMap<String, String>,
+    stages: Vec<StageRecord>,
+    decisions: Vec<PolicyDecision>,
+    critique_holds: u32,
+    happy_holds: u32,
+    final_critique_defects: Vec<String>,
+    model_spend_usd: f64,
+    outcome: Option<EvidenceOutcome>,
+}
+impl PlanningMachine {
+    pub fn new(
+        request: PlanningRequest,
+        runtime: &TrustedRuntimeConfig,
+    ) -> Result<Self, PlanningError> {
+        Ok(Self {
+            invocation: runtime.resolve(&request)?,
+            phase: Phase::Intake,
+            sequence: 0,
+            risk: None,
+            artifacts: BTreeMap::new(),
+            stages: Vec::new(),
+            decisions: Vec::new(),
+            critique_holds: 0,
+            happy_holds: 0,
+            final_critique_defects: Vec::new(),
+            model_spend_usd: 0.0,
+            outcome: None,
+        })
+    }
+    #[must_use]
+    pub const fn next_stage(&self) -> Option<StageName> {
+        match self.phase {
+            Phase::Intake => Some(StageName::IntakeClassify),
+            Phase::Snapshot => Some(StageName::ContextSnapshot),
+            Phase::Architect => Some(StageName::Architect),
+            Phase::Critique => Some(StageName::Critique),
+            Phase::Revise => Some(StageName::Revise),
+            Phase::HappyGate => Some(StageName::HappyGate),
+            Phase::Tickets => Some(StageName::Tickets),
+            Phase::Terminal => None,
+        }
+    }
+    pub fn stage_request(&mut self) -> Option<StageExecutionRequest> {
+        let name = self.next_stage()?;
+        self.sequence += 1;
+        Some(StageExecutionRequest {
+            invocation: self.invocation.clone(),
+            name,
+            sequence: self.sequence,
+            artifacts: self.artifacts.clone(),
+            risk_tier: self.risk,
+            prior_model_spend_usd: self.model_spend_usd,
+        })
+    }
+    pub fn apply_response(
+        &mut self,
+        response: StageExecutionResponse,
+    ) -> Result<(), PlanningError> {
+        match response {
+            StageExecutionResponse::Completed(result) => self.apply(result),
+            StageExecutionResponse::Failed(failure) => {
+                let expected = self.next_stage().ok_or_else(|| {
+                    PlanningError::Validation("terminal workflow received a failure".to_owned())
+                })?;
+                if failure.record.name != expected {
+                    return Err(PlanningError::Validation(
+                        "failed stage did not match requested stage".to_owned(),
+                    ));
+                }
+                self.add_record_spend(&failure.record);
+                if self.risk.is_none() {
+                    self.risk = Some(RiskTier::T3);
+                }
+                self.stages.push(failure.record);
+                self.outcome = Some(EvidenceOutcome {
+                    status: OutcomeStatus::Abandoned,
+                    acceptance_basis: None,
+                    measures: Some(vec![failure.detail]),
+                    escalation: None,
+                });
+                self.phase = Phase::Terminal;
+                Ok(())
+            }
+        }
+    }
+    fn apply(&mut self, result: StageExecutionResult) -> Result<(), PlanningError> {
+        let expected = self.next_stage().ok_or_else(|| {
+            PlanningError::Validation("terminal workflow received a stage".to_owned())
+        })?;
+        if result.record.name != expected {
+            return Err(PlanningError::Validation(format!(
+                "expected {}, got {}",
+                expected.as_str(),
+                result.record.name.as_str()
+            )));
+        }
+        let route_on_hold = result.route_on_hold;
+        let max_loops = result.max_loops;
+        if expected == StageName::IntakeClassify {
+            self.risk = Some(result.classified_risk.ok_or_else(|| {
+                PlanningError::Validation("intake omitted classification".to_owned())
+            })?);
+        }
+        self.artifacts.extend(result.artifacts);
+        if let Some(decision) = result.policy_decision {
+            self.decisions.push(decision);
+        }
+        let verdict = result.record.verdict;
+        let defects = result.record.defects.clone().unwrap_or_default();
+        self.add_record_spend(&result.record);
+        self.stages.push(result.record);
+        self.phase = match expected {
+            StageName::IntakeClassify => Phase::Snapshot,
+            StageName::ContextSnapshot => Phase::Architect,
+            StageName::Architect => Phase::Critique,
+            StageName::Revise => Phase::Critique,
+            StageName::Tickets => {
+                self.outcome = Some(pending());
+                Phase::Terminal
+            }
+            StageName::Critique => {
+                self.final_critique_defects = defects;
+                if verdict == StageVerdict::Go {
+                    Phase::HappyGate
+                } else {
+                    self.critique_holds += 1;
+                    if exhausted(expected, route_on_hold, max_loops, self.critique_holds)? {
+                        self.outcome = Some(escalated(
+                            "critique",
+                            self.critique_holds,
+                            self.final_critique_defects.clone(),
+                        )?);
+                        Phase::Terminal
+                    } else {
+                        Phase::Revise
+                    }
+                }
+            }
+            StageName::HappyGate => {
+                if verdict == StageVerdict::Go {
+                    Phase::Tickets
+                } else {
+                    self.happy_holds += 1;
+                    if exhausted(expected, route_on_hold, max_loops, self.happy_holds)? {
+                        self.outcome = Some(escalated(
+                            "happy-gate",
+                            self.happy_holds,
+                            self.final_critique_defects.clone(),
+                        )?);
+                        Phase::Terminal
+                    } else {
+                        Phase::Revise
+                    }
+                }
+            }
+            _ => {
+                return Err(PlanningError::Validation(
+                    "non-planning stage returned".to_owned(),
+                ));
+            }
+        };
+        Ok(())
+    }
+    fn add_record_spend(&mut self, record: &StageRecord) {
+        self.model_spend_usd += record
+            .model_invocations
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|item| item.cost_usd)
+            .sum::<f64>();
+    }
+    pub fn finish(self) -> Result<EvidenceEnvelope, PlanningError> {
+        if self.phase != Phase::Terminal {
+            return Err(PlanningError::Validation(
+                "workflow is not terminal".to_owned(),
+            ));
+        }
+        let risk = self.risk.ok_or_else(|| {
+            PlanningError::Validation("workflow has no classified risk".to_owned())
+        })?;
+        let budget = self.invocation.request.request.budgets.cost_usd;
+        let envelope = EvidenceEnvelope {
+            schema_version: EVIDENCE_SCHEMA_VERSION.to_owned(),
+            request_id: self.invocation.request.request.id,
+            provenance: Provenance {
+                workflow_version: WORKFLOW_VERSION.to_owned(),
+                policy_version: POLICY_VERSION.to_owned(),
+                skill_versions: None,
+                context_sources: self.artifacts.get("repomap.v1").cloned().map(|r| vec![r]),
+                target_refs: Some(self.invocation.request.target_refs),
+            },
+            stages: self.stages,
+            compensations: None,
+            checks: None,
+            policy: PolicyRecord {
+                risk_tier: risk,
+                tier_raised: None,
+                decisions: self.decisions,
+                exceptions: None,
+            },
+            economics: Economics {
+                model_cost_usd: self.model_spend_usd,
+                imputed_cost_usd: None,
+                execution_seconds: None,
+                human_review_seconds: None,
+                budget_utilization: if budget == 0.0 {
+                    0.0
+                } else {
+                    self.model_spend_usd / budget
+                },
+            },
+            decisions: None,
+            release: None,
+            outcome: self.outcome.expect("terminal phase has outcome"),
+        };
+        validate_terminal_envelope(&envelope)?;
+        Ok(envelope)
+    }
+}
+
+pub fn run_local<G: AccountedGatewayInvoker>(
+    request: PlanningRequest,
+    runtime: &TrustedRuntimeConfig,
+    gateway: &mut G,
+    telemetry: Option<&Telemetry>,
+) -> Result<EvidenceEnvelope, PlanningError> {
+    let request_id = RequestId::from_bytes(*request.request.id.as_bytes())
+        .ok_or_else(|| PlanningError::Validation("request id is not UUIDv7".to_owned()))?;
+    let request_ref = RequestReference::new(request_id, None);
+    let workflow_span = telemetry.map(|value| value.workflow_span(&request_ref));
+    let mut machine = PlanningMachine::new(request, runtime)?;
+    while let Some(stage_request) = machine.stage_request() {
+        let response = match execute_stage(
+            stage_request.clone(),
+            gateway,
+            telemetry,
+            workflow_span.as_ref(),
+            &request_ref,
+        ) {
+            Ok(result) => StageExecutionResponse::Completed(result),
+            Err(error) => StageExecutionResponse::Failed(failed_stage(
+                &stage_request,
+                error.to_string(),
+                gateway.take_accounting(),
+            )?),
+        };
+        machine.apply_response(response)?;
+    }
+    machine.finish()
+}
+
+pub fn execute_stage<G: AccountedGatewayInvoker>(
+    request: StageExecutionRequest,
+    gateway: &mut G,
+    telemetry: Option<&Telemetry>,
+    workflow_span: Option<&SpanScope>,
+    request_ref: &RequestReference,
+) -> Result<StageExecutionResult, PlanningError> {
+    let mut contract = load_contract(&request.invocation.contract_root, request.name)?;
+    contract.request_id = request.invocation.request.request.id;
+    contract.stage_id = execution_stage_id(contract.stage_id, request.sequence);
+    fs::create_dir_all(&request.invocation.artifact_root)?;
+    let config = RunnerConfig {
+        artifact_root: request.invocation.artifact_root.clone(),
+        repository_root: request.invocation.repository_root.clone(),
+    };
+    let mut artifacts = request.artifacts;
+    let mut classified_risk = None;
+    let mut decision = None;
+    let mut emitter = CaptureEmitter::default();
+    let (report, stage_artifacts, output, invocations) = match request.name {
+        StageName::IntakeClassify => {
+            let classification = intake::classify_landed_request_with_root(
+                request.invocation.request.request.request_type,
+                &request.invocation.request.request.targets,
+                &request.invocation.repository_root,
+            )?;
+            classified_risk = Some(classification.tier);
+            artifacts.insert(
+                "request-envelope.v0".to_owned(),
+                put_json(&config.artifact_root, &request.invocation.request.request)?,
+            );
+            let risk_ref = put_json(&config.artifact_root, &classification.tier.as_str())?;
+            artifacts.insert("risk-tier.v0".to_owned(), risk_ref.clone());
+            decision = Some(PolicyDecision {
+                decision: if classification.tier == RiskTier::T3 {
+                    PolicyDecisionValue::HumanApprovalRequired
+                } else {
+                    PolicyDecisionValue::AutoProceed
+                },
+                rule: format!("{}@{}", classification.rule, POLICY_VERSION),
+                at: Utc::now(),
+            });
+            (
+                deterministic_report(StageVerdict::Pass),
+                vec![risk_ref],
+                None,
+                Vec::new(),
+            )
+        }
+        StageName::ContextSnapshot => {
+            substitute_inputs(&mut contract, &artifacts)?;
+            let map = run_context_snapshot_stage(
+                &config,
+                &contract,
+                &request.invocation.pinned_checkout,
+                request.invocation.request.context_budget_bytes,
+                &mut emitter,
+            )?;
+            artifacts.insert("repomap.v1".to_owned(), map.artifact_ref.clone());
+            (emitter.take()?, vec![map.artifact_ref], None, Vec::new())
+        }
+        _ => {
+            substitute_inputs(&mut contract, &artifacts)?;
+            let risk = request.risk_tier.ok_or_else(|| {
+                PlanningError::Validation("probabilistic stage has no classified risk".to_owned())
+            })?;
+            decision = Some(
+                evaluate(WorkflowType::PlanningLoop, risk, request.name, Utc::now())
+                    .map_err(|e| PlanningError::Contract(e.to_string()))?,
+            );
+            let accounted =
+                run_accounted_planning_stage(&config, &contract, gateway, &mut emitter)?;
+            let output = accounted.output.ok_or_else(|| {
+                PlanningError::Validation("probabilistic stage has no output".to_owned())
+            })?;
+            let output_ref = put_bytes(&config.artifact_root, output.as_bytes())?;
+            for logical in &contract.expected_outputs {
+                artifacts.insert(logical.clone(), output_ref.clone());
+            }
+            (
+                accounted.report,
+                vec![output_ref],
+                Some(output),
+                accounted.model_invocations,
+            )
+        }
+    };
+    let now = Utc::now();
+    let _span = telemetry.zip(workflow_span).and_then(|(t, parent)| {
+        StageId::from_bytes(*contract.stage_id.as_bytes())
+            .map(|id| t.stage_span(parent, request_ref, &StageReference::new(id, contract.name)))
+    });
+    let defects = output.as_deref().map(named_defects).unwrap_or_default();
+    let record = record(
+        &contract,
+        report,
+        stage_artifacts,
+        defects,
+        invocations,
+        now,
+        None,
+    );
+    Ok(StageExecutionResult {
+        record,
+        artifacts,
+        policy_decision: decision,
+        classified_risk,
+        route_on_hold: contract.verdict_spec.route_on_hold,
+        max_loops: contract.verdict_spec.max_loops,
+    })
+}
+
+pub fn fallback_failed_stage(request: &StageExecutionRequest, detail: String) -> FailedStage {
+    let deterministic = matches!(
+        request.name,
+        StageName::IntakeClassify | StageName::ContextSnapshot
+    );
+    let verdict_kind = match request.name {
+        StageName::IntakeClassify | StageName::ContextSnapshot => VerdictKind::PassFail,
+        StageName::Critique | StageName::HappyGate => VerdictKind::GoHold,
+        _ => VerdictKind::ReportOnly,
+    };
+    let now = Utc::now();
+    FailedStage {
+        record: StageRecord {
+            stage_id: Uuid::now_v7(),
+            name: request.name,
+            kind: if deterministic {
+                StageKind::Deterministic
+            } else {
+                StageKind::Probabilistic
+            },
+            verdict_kind,
+            verdict: failing_verdict(verdict_kind),
+            defects: Some(vec![detail.clone()]),
+            started_at: now,
+            ended_at: now,
+            attempts: 1,
+            format_repairs: (!deterministic).then_some(0),
+            execution_plane: None,
+            artifacts: Some(Vec::new()),
+            pre_invocation_failure: (!deterministic)
+                .then_some(contracts::PreInvocationFailure::DispatchTimeout),
+            model_invocations: None,
+        },
+        detail,
+    }
+}
+
+pub fn failed_stage(
+    request: &StageExecutionRequest,
+    detail: String,
+    accounting: GatewayAccounting,
+) -> Result<FailedStage, PlanningError> {
+    let mut contract = load_contract(&request.invocation.contract_root, request.name)?;
+    contract.request_id = request.invocation.request.request.id;
+    contract.stage_id = execution_stage_id(contract.stage_id, request.sequence);
+    let verdict = failing_verdict(contract.verdict_spec.kind);
+    let now = Utc::now();
+    let pre_failure = (contract.kind == StageKind::Probabilistic
+        && accounting.model_invocations.is_empty())
+    .then_some(contracts::PreInvocationFailure::DispatchTimeout);
+    let report = RunReport {
+        verdict,
+        attempts: 1,
+        format_repairs: 0,
+        pre_invocation_budget_refusal: false,
+        taxonomy: None,
+    };
+    let record = record(
+        &contract,
+        report,
+        Vec::new(),
+        vec![detail.clone()],
+        accounting.model_invocations,
+        now,
+        pre_failure,
+    );
+    Ok(FailedStage { record, detail })
+}
+
+fn record(
+    contract: &StageContract,
+    report: RunReport,
+    artifacts: Vec<String>,
+    defects: Vec<String>,
+    invocations: Vec<contracts::ModelInvocation>,
+    now: chrono::DateTime<Utc>,
+    pre_failure: Option<contracts::PreInvocationFailure>,
+) -> StageRecord {
+    StageRecord {
+        stage_id: contract.stage_id,
+        name: contract.name,
+        kind: contract.kind,
+        verdict_kind: contract.verdict_spec.kind,
+        verdict: report.verdict,
+        defects: (!defects.is_empty()).then_some(defects),
+        started_at: now,
+        ended_at: now,
+        attempts: report.attempts,
+        format_repairs: (contract.kind == StageKind::Probabilistic)
+            .then_some(report.format_repairs),
+        execution_plane: contract.execution_plane.map(|p| p.as_str().to_owned()),
+        artifacts: Some(artifacts),
+        pre_invocation_failure: pre_failure.or_else(|| {
+            report
+                .pre_invocation_budget_refusal
+                .then_some(contracts::PreInvocationFailure::BudgetAdmissionRefused)
+        }),
+        model_invocations: (!invocations.is_empty()).then_some(invocations),
+    }
+}
+fn deterministic_report(verdict: StageVerdict) -> RunReport {
+    RunReport {
+        verdict,
+        attempts: 1,
+        format_repairs: 0,
+        pre_invocation_budget_refusal: false,
+        taxonomy: None,
+    }
+}
+#[derive(Default)]
+struct CaptureEmitter {
+    report: Option<RunReport>,
+}
+impl CaptureEmitter {
+    fn take(self) -> Result<RunReport, PlanningError> {
+        self.report
+            .ok_or_else(|| PlanningError::Validation("stage emitted no terminal report".to_owned()))
+    }
+}
+impl StageEmitter for CaptureEmitter {
+    fn emit_stage_end(&mut self, report: &RunReport) {
+        self.report = Some(report.clone());
+    }
+}
+
+fn load_contract(root: &Path, name: StageName) -> Result<StageContract, PlanningError> {
+    let path = root.join(format!("{}.v0.json", name.as_str()));
+    let bytes = fs::read(&path)
+        .map_err(|e| PlanningError::Contract(format!("failed to load {}: {e}", path.display())))?;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| PlanningError::Contract(format!("invalid {}: {e}", path.display())))
+}
+fn substitute_inputs(
+    contract: &mut StageContract,
+    artifacts: &BTreeMap<String, String>,
+) -> Result<(), PlanningError> {
+    for input in &mut contract.inputs {
+        input.artifact_ref = artifacts.get(&input.artifact_ref).cloned().ok_or_else(|| {
+            PlanningError::Contract(format!(
+                "{} input {} has no concrete artifact",
+                contract.name.as_str(),
+                input.name
+            ))
+        })?;
+    }
+    Ok(())
+}
+fn exhausted(
+    name: StageName,
+    route_on_hold: Option<StageName>,
+    max_loops: Option<u8>,
+    count: u32,
+) -> Result<bool, PlanningError> {
+    if route_on_hold != Some(StageName::Revise) {
+        return Err(PlanningError::Contract(format!(
+            "{} HOLD does not route to revise",
+            name.as_str()
+        )));
+    }
+    let limit = max_loops.filter(|v| *v > 0).ok_or_else(|| {
+        PlanningError::Contract(format!("{} has no positive max_loops", name.as_str()))
+    })?;
+    Ok(count >= u32::from(limit))
+}
+fn execution_stage_id(template: Uuid, sequence: u32) -> Uuid {
+    let mut bytes = *template.as_bytes();
+    bytes[12..16].copy_from_slice(&sequence.to_be_bytes());
+    Uuid::from_bytes(bytes)
+}
+fn named_defects(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .filter_map(|line| line.strip_prefix("DEFECT: ").map(str::to_owned))
+        .collect()
+}
+fn failing_verdict(kind: VerdictKind) -> StageVerdict {
+    match kind {
+        VerdictKind::PassFail => StageVerdict::Fail,
+        VerdictKind::GoHold => StageVerdict::Hold,
+        VerdictKind::ReportOnly => StageVerdict::Report,
+    }
+}
+fn pending() -> EvidenceOutcome {
+    EvidenceOutcome {
+        status: OutcomeStatus::Pending,
+        acceptance_basis: None,
+        measures: None,
+        escalation: None,
+    }
+}
+fn escalated(
+    gate: &str,
+    iterations: u32,
+    defects: Vec<String>,
+) -> Result<EvidenceOutcome, PlanningError> {
+    if defects.is_empty() {
+        return Err(PlanningError::Validation(format!(
+            "{gate} exhaustion has no final critique named defects"
+        )));
+    }
+    Ok(EvidenceOutcome {
+        status: OutcomeStatus::Escalated,
+        acceptance_basis: None,
+        measures: None,
+        escalation: Some(EscalationRecord {
+            gate: gate.to_owned(),
+            iterations,
+            defects,
+        }),
+    })
+}
+fn put_json(root: &Path, value: &impl Serialize) -> Result<String, PlanningError> {
+    let bytes = serde_json::to_vec(value).map_err(|e| PlanningError::Validation(e.to_string()))?;
+    put_bytes(root, &bytes)
+}
+fn put_bytes(root: &Path, bytes: &[u8]) -> Result<String, PlanningError> {
+    let hash = format!("{:x}", Sha256::digest(bytes));
+    fs::write(root.join(&hash), bytes)?;
+    Ok(format!("sha256:{hash}"))
+}
+
+pub fn validate_terminal_envelope(envelope: &EvidenceEnvelope) -> Result<Vec<u8>, PlanningError> {
+    if envelope.provenance.workflow_version != WORKFLOW_VERSION
+        || envelope.provenance.policy_version != POLICY_VERSION
+    {
+        return Err(PlanningError::Validation(
+            "incorrect workflow or policy version".to_owned(),
+        ));
+    }
+    for (index, stage) in envelope.stages.iter().enumerate() {
+        if stage.name == StageName::HappyGate
+            && !index
+                .checked_sub(1)
+                .and_then(|i| envelope.stages.get(i))
+                .is_some_and(|p| p.name == StageName::Critique && p.verdict == StageVerdict::Go)
+        {
+            return Err(PlanningError::Validation(
+                "happy-gate must immediately follow critique GO".to_owned(),
+            ));
+        }
+        if stage.name == StageName::Tickets
+            && !index
+                .checked_sub(1)
+                .and_then(|i| envelope.stages.get(i))
+                .is_some_and(|p| p.name == StageName::HappyGate && p.verdict == StageVerdict::Go)
+        {
+            return Err(PlanningError::Validation(
+                "tickets must immediately follow happy-gate GO".to_owned(),
+            ));
+        }
+        if stage.name == StageName::Revise
+            && !envelope
+                .stages
+                .get(index + 1)
+                .is_some_and(|s| s.name == StageName::Critique)
+            && !(envelope.outcome.status == OutcomeStatus::Abandoned
+                && index + 1 == envelope.stages.len())
+        {
+            return Err(PlanningError::Validation(
+                "revise must be followed by critique".to_owned(),
+            ));
+        }
+    }
+    let bytes =
+        serde_json::to_vec(envelope).map_err(|e| PlanningError::Validation(e.to_string()))?;
+    evidence::validate_envelope(&bytes).map_err(|e| PlanningError::Validation(e.to_string()))?;
+    Ok(bytes)
+}
