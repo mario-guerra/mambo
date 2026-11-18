@@ -33,3 +33,37 @@ A1 and the evaluator independence policy in `docs/policies/risk-tiers.md`.
 
 Contracts use an empty `tool_allowlist` for probabilistic direct gateway calls.
 The scheduler owns `execution_plane`, so it is intentionally omitted.
+
+## Amendment A2: source-context.v1 (SF-1-19 escalation resolution)
+
+The pinned critique and architect skills mandate source-level verification
+("read the relevant source file", "verify with a grep"), but the v0 contracts
+supplied only `plan.v1` and `repomap.v1` (symbols and signatures, no source
+bodies) with an empty `tool_allowlist`. A strong model honoring the skill must
+HOLD, so live planning runs exhausted the critique gate by construction. The
+first live dogfood runs surfaced this; the resolution was architect-designed
+and operator-approved (T3) as an additive in-place amendment, following the
+evidence-envelope.v0 amendment precedent. Traceability is preserved by git
+history, this note, and the Phase 1 escalation log.
+
+Changes:
+
+- `context-snapshot.v0` additionally emits `source-context.v1`.
+- `architect.v0`, `critique.v0`, `revise.v0`, and `happy-gate.v0` gain a
+  `source-context` input referencing `source-context.v1`.
+- Skill files and their pinned hashes are unchanged.
+
+`source-context.v1` is a deterministic artifact: the verbatim bodies of the
+files named by the request's `targets[].paths` (directories expanded
+recursively), so the context a stage sees is exactly the scope the request
+declared — the same paths that set the risk-tier floor. Determinism rules:
+
+- Files ordered lexicographically by path; each section headed by its
+  repo-relative path.
+- Binary files (NUL byte in the first 8 KiB) are skipped with an explicit
+  marker line.
+- Per-file cap 64 KiB and total cap 256 KiB, head-truncated at the cap with
+  an explicit truncation marker; the total is further bounded by the
+  request's `context_budget_bytes` when smaller.
+- Identical tree + identical request targets must yield byte-identical
+  artifacts.
