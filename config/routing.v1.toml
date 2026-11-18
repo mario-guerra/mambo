@@ -17,9 +17,13 @@ safety_factor = 2.0
 # estimates) requires a code change in orchestration::route_class plus a
 # routing version bump.
 
+# 2026-11-17: strong tier routed to gpt-5.6-sol — the operator's Azure
+# Foundry resource deploys only gpt-5.6-sol and gpt-5.6-terra today. Revisit
+# when a gpt-5.6-luna deployment exists. Per-token prices remain the original
+# operator-seeded estimates pending ADR-0006 recalibration.
 [routes.critique]
 provider = "openai-compatible"
-model = "gpt-5.6-luna"
+model = "gpt-5.6-sol"
 min_useful_output_tokens = 64
 input_usd_per_token = 0.000002
 cached_input_usd_per_token = 0.0000002
