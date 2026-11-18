@@ -45,11 +45,14 @@ fn collect_source_files(directory: &Path, config: &Path, files: &mut Vec<PathBuf
     for entry in fs::read_dir(directory).expect("read source directory") {
         let path = entry.expect("directory entry").path();
         if path.is_dir() {
+            // `reports` holds dated historical records that quote live
+            // attribution evidence verbatim; like the evidence chain itself,
+            // they legitimately name the models that served past runs.
             if path == config
                 || path.file_name().is_some_and(|name| {
                     matches!(
                         name.to_str(),
-                        Some(".git" | ".tmp" | "fixtures" | "research" | "target")
+                        Some(".git" | ".tmp" | "fixtures" | "reports" | "research" | "target")
                     )
                 })
             {

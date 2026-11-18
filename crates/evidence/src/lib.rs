@@ -301,6 +301,21 @@ pub fn get_by_request_id_database_url(
     })
 }
 
+/// Connects and appends exact envelope bytes for synchronous command-line callers.
+pub fn append_database_url(
+    database_url: &str,
+    envelope_bytes: &[u8],
+) -> Result<(i64, String), EvidenceError> {
+    let envelope_bytes = envelope_bytes.to_vec();
+    with_database_url(database_url, |pool| {
+        Box::pin(async move {
+            EvidenceStore::new(pool.clone())
+                .append(&envelope_bytes)
+                .await
+        })
+    })
+}
+
 fn with_database_url<T, F>(database_url: &str, operation: F) -> Result<T, EvidenceError>
 where
     F: for<'pool> FnOnce(

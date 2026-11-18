@@ -11,7 +11,8 @@
     }
   ],
   "expected_outputs": [
-    "repomap.v1"
+    "repomap.v1",
+    "source-context.v1"
   ],
   "verdict_spec": {
     "kind": "pass-fail"

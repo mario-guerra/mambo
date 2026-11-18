@@ -140,6 +140,19 @@ fn happy_path_classifies_accounts_and_finishes_pending() {
     assert!(!sequence(&envelope).contains(&StageName::Revise));
     assert!((envelope.economics.model_cost_usd - 0.4).abs() < f64::EPSILON);
     assert!((envelope.economics.budget_utilization - 0.02).abs() < f64::EPSILON);
+    let context_sources = envelope
+        .provenance
+        .context_sources
+        .as_ref()
+        .expect("context sources recorded");
+    assert_eq!(context_sources.len(), 2);
+    let snapshot_artifacts = envelope
+        .stages
+        .iter()
+        .find(|stage| stage.name == StageName::ContextSnapshot)
+        .and_then(|stage| stage.artifacts.as_ref())
+        .expect("snapshot artifacts recorded");
+    assert_eq!(context_sources, snapshot_artifacts);
     assert_topology(&envelope);
 }
 #[test]
@@ -269,7 +282,7 @@ fn nonretryable_stage_failure_creates_valid_abandoned_shape() {
     let envelope = Fixture::new()
         .run(&[
             ok("```verdict\nREPORT\n```"),
-            Err(InvocationFailure::Transport(
+            Err(InvocationFailure::Tooling(
                 "provider unavailable".to_owned(),
             )),
         ])
@@ -290,7 +303,7 @@ fn nonretryable_stage_failure_creates_valid_abandoned_shape() {
         .run(&[
             ok("```verdict\nREPORT\n```"),
             ok("```verdict\nHOLD\n```\nDEFECT: revise"),
-            Err(InvocationFailure::Transport("revision failed".to_owned())),
+            Err(InvocationFailure::Tooling("revision failed".to_owned())),
         ])
         .expect("failed revise still validates");
     assert_eq!(revise_failure.outcome.status, OutcomeStatus::Abandoned);

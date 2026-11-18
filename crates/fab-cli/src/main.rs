@@ -5,12 +5,16 @@ use std::{
     process::ExitCode,
 };
 
+use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
 use consistency::{AttributionRecord, SpanRecord, check_consistency};
-use contracts::{Accounting, EvidenceEnvelope, ModelInvocation, StageContract, StageName};
+use contracts::{
+    AcceptanceBasis, Accounting, Approval, ApprovalSurface, Decisions, EvidenceEnvelope,
+    ModelInvocation, OutcomeStatus, StageContract, StageName,
+};
 use evidence::{
-    ChainBreak, ChainVerification, EvidenceRecord, get_by_request_id_database_url,
-    verify_chain_database_url,
+    ChainBreak, ChainVerification, EvidenceRecord, append_database_url,
+    get_by_request_id_database_url, verify_chain_database_url,
 };
 use serde_json::{Value, json};
 
@@ -49,10 +53,30 @@ enum Command {
         #[arg(long)]
         verify: bool,
     },
+    /// Approve a pending artifact.
+    Approve {
+        #[command(subcommand)]
+        command: ApproveCommand,
+    },
     /// Run cross-store consistency checks.
     Check {
         #[command(subcommand)]
         command: CheckCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ApproveCommand {
+    /// Record human approval of the latest pending plan envelope.
+    Plan {
+        /// Evidence request UUID.
+        request_id: String,
+        /// Human principal granting approval.
+        #[arg(long)]
+        approver: String,
+        /// Accept an escalated predecessor after accountable human disposition.
+        #[arg(long)]
+        resolve_escalation: bool,
     },
 }
 
@@ -77,6 +101,14 @@ fn main() -> ExitCode {
             hash,
             verify,
         }) => evidence_command(&request_id, raw, hash, verify),
+        Some(Command::Approve {
+            command:
+                ApproveCommand::Plan {
+                    request_id,
+                    approver,
+                    resolve_escalation,
+                },
+        }) => approve_plan_command(&request_id, &approver, resolve_escalation),
         Some(Command::Check {
             command: CheckCommand::Consistency { request_id, json },
         }) => consistency_command(&request_id, json),
@@ -176,6 +208,92 @@ fn evidence_command(request_id: &str, raw: bool, hash: bool, verify: bool) -> Ex
     } else {
         ExitCode::SUCCESS
     }
+}
+
+fn approve_plan_command(request_id: &str, approver: &str, resolve_escalation: bool) -> ExitCode {
+    let database_url = match database_url() {
+        Ok(url) => url,
+        Err(_) => {
+            eprintln!("plan approval failed: {DATABASE_URL_ENV} is not set");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let records = match get_by_request_id_database_url(&database_url, request_id) {
+        Ok(records) if records.is_empty() => {
+            eprintln!("evidence request id not found: {request_id}");
+            return ExitCode::from(NOT_FOUND_EXIT_CODE);
+        }
+        Ok(records) => records,
+        Err(error) => {
+            eprintln!("plan approval failed for {request_id}: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let latest = records
+        .last()
+        .expect("nonempty evidence records checked above");
+    let envelope =
+        match approved_plan_envelope(&latest.envelope, approver, Utc::now(), resolve_escalation) {
+            Ok(envelope) => envelope,
+            Err(error) => {
+                eprintln!("plan approval failed for {request_id}: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+
+    match append_database_url(&database_url, &envelope) {
+        Ok((seq, _)) => {
+            println!("approved plan for {request_id}; evidence seq {seq}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("plan approval failed for {request_id}: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn approved_plan_envelope(
+    envelope_bytes: &[u8],
+    approver: &str,
+    at: DateTime<Utc>,
+    resolve_escalation: bool,
+) -> Result<Vec<u8>, String> {
+    let mut envelope: EvidenceEnvelope = serde_json::from_slice(envelope_bytes)
+        .map_err(|error| format!("latest evidence envelope is invalid: {error}"))?;
+    let approvable = envelope.outcome.status == OutcomeStatus::Pending
+        || (resolve_escalation && envelope.outcome.status == OutcomeStatus::Escalated);
+    if !approvable {
+        let expected = if resolve_escalation {
+            "pending or escalated"
+        } else {
+            "pending"
+        };
+        return Err(format!(
+            "latest evidence outcome is {}, expected {expected}",
+            envelope.outcome.status.as_str()
+        ));
+    }
+
+    envelope.outcome.status = OutcomeStatus::Accepted;
+    envelope.outcome.acceptance_basis = Some(vec![AcceptanceBasis::HumanVerdict]);
+    envelope.outcome.escalation = None;
+    let decisions = envelope.decisions.get_or_insert(Decisions {
+        approvals: None,
+        sampling: None,
+    });
+    decisions
+        .approvals
+        .get_or_insert_with(Vec::new)
+        .push(Approval {
+            approver: approver.to_owned(),
+            surface: ApprovalSurface::PlanApproval,
+            at,
+        });
+
+    serde_json::to_vec(&envelope)
+        .map_err(|error| format!("approved evidence envelope could not be encoded: {error}"))
 }
 
 fn verify_before_retrieval(database_url: &str) -> bool {
@@ -581,8 +699,11 @@ fn emit_consistency_error(json_output: bool, reason: &str, message: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{CheckCommand, Cli, Command, pretty_json};
+    use super::{ApproveCommand, CheckCommand, Cli, Command, approved_plan_envelope, pretty_json};
+    use chrono::{DateTime, Utc};
     use clap::Parser;
+    use contracts::{AcceptanceBasis, ApprovalSurface, EvidenceEnvelope, OutcomeStatus};
+    use evidence::validate_envelope;
 
     #[test]
     fn parses_all_evidence_modes() {
@@ -640,6 +761,96 @@ mod tests {
     fn parses_json_verification_mode() {
         let cli = Cli::try_parse_from(["fab", "verify-chain", "--json"]);
         assert!(cli.is_ok());
+    }
+
+    #[test]
+    fn parses_plan_approval() {
+        let cli = Cli::try_parse_from([
+            "fab",
+            "approve",
+            "plan",
+            "01900000-0000-7000-8000-000000000001",
+            "--approver",
+            "user@example.com",
+        ])
+        .expect("plan approval command parses");
+        assert!(matches!(
+            cli.command,
+            Some(Command::Approve {
+                command: ApproveCommand::Plan { approver, .. }
+            }) if approver == "user@example.com"
+        ));
+    }
+
+    #[test]
+    fn approves_pending_plan_and_preserves_existing_decisions() {
+        let pending = br#"{"schema_version":"evidence-envelope.v0","request_id":"01900000-0000-7000-8000-000000000001","provenance":{"workflow_version":"test","policy_version":"test"},"stages":[],"policy":{"risk_tier":"T0","decisions":[]},"economics":{"model_cost_usd":0.0,"budget_utilization":0.0},"decisions":{"sampling":{"sampled":true,"verdict":"accept"}},"outcome":{"status":"pending"}}"#;
+        let at = DateTime::parse_from_rfc3339("2026-11-18T01:31:01Z")
+            .expect("valid timestamp")
+            .with_timezone(&Utc);
+
+        let encoded = approved_plan_envelope(pending, "user@example.com", at, false)
+            .expect("pending plan can be approved");
+        let envelope: EvidenceEnvelope =
+            serde_json::from_slice(&encoded).expect("approved envelope decodes");
+        validate_envelope(&encoded).expect("approved envelope satisfies evidence contract");
+
+        assert_eq!(envelope.outcome.status, OutcomeStatus::Accepted);
+        assert_eq!(
+            envelope.outcome.acceptance_basis,
+            Some(vec![AcceptanceBasis::HumanVerdict])
+        );
+        let decisions = envelope.decisions.expect("decisions recorded");
+        assert!(decisions.sampling.is_some());
+        let approvals = decisions.approvals.expect("approval recorded");
+        assert_eq!(approvals.len(), 1);
+        assert_eq!(approvals[0].approver, "user@example.com");
+        assert_eq!(approvals[0].surface, ApprovalSurface::PlanApproval);
+        assert_eq!(approvals[0].at, at);
+    }
+
+    #[test]
+    fn resolves_escalated_plan_only_with_explicit_flag() {
+        let escalated = br#"{"schema_version":"evidence-envelope.v0","request_id":"01900000-0000-7000-8000-000000000001","provenance":{"workflow_version":"test","policy_version":"test"},"stages":[],"policy":{"risk_tier":"T0","decisions":[]},"economics":{"model_cost_usd":0.0,"budget_utilization":0.0},"outcome":{"status":"escalated","escalation":{"gate":"critique","iterations":3,"defects":["operator decision required"]}}}"#;
+        let without_flag = approved_plan_envelope(escalated, "user@example.com", Utc::now(), false)
+            .expect_err("escalation resolution must be explicit");
+        assert!(without_flag.contains("expected pending"));
+
+        let encoded = approved_plan_envelope(escalated, "user@example.com", Utc::now(), true)
+            .expect("explicit escalation resolution succeeds");
+        validate_envelope(&encoded).expect("resolved envelope satisfies evidence contract");
+        let envelope: EvidenceEnvelope = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(envelope.outcome.status, OutcomeStatus::Accepted);
+        assert!(envelope.outcome.escalation.is_none());
+    }
+
+    #[test]
+    fn refuses_rejected_and_abandoned_even_with_resolution_flag() {
+        for status in ["rejected", "abandoned"] {
+            let bytes = format!(
+                "{{\"schema_version\":\"evidence-envelope.v0\",\"request_id\":\"01900000-0000-7000-8000-000000000001\",\"provenance\":{{\"workflow_version\":\"test\",\"policy_version\":\"test\"}},\"stages\":[],\"policy\":{{\"risk_tier\":\"T0\",\"decisions\":[]}},\"economics\":{{\"model_cost_usd\":0.0,\"budget_utilization\":0.0}},\"outcome\":{{\"status\":\"{status}\"}}}}"
+            );
+            let error =
+                approved_plan_envelope(bytes.as_bytes(), "user@example.com", Utc::now(), true)
+                    .expect_err("terminal non-escalated outcome must remain unapprovable");
+            assert!(error.contains("expected pending or escalated"));
+        }
+    }
+
+    #[test]
+    fn pending_approval_also_works_with_resolution_flag() {
+        let pending = br#"{"schema_version":"evidence-envelope.v0","request_id":"01900000-0000-7000-8000-000000000001","provenance":{"workflow_version":"test","policy_version":"test"},"stages":[],"policy":{"risk_tier":"T0","decisions":[]},"economics":{"model_cost_usd":0.0,"budget_utilization":0.0},"outcome":{"status":"pending"}}"#;
+        let encoded = approved_plan_envelope(pending, "user@example.com", Utc::now(), true)
+            .expect("pending remains approvable with flag");
+        validate_envelope(&encoded).unwrap();
+    }
+
+    #[test]
+    fn refuses_to_approve_nonpending_latest_envelope() {
+        let accepted = br#"{"schema_version":"evidence-envelope.v0","request_id":"01900000-0000-7000-8000-000000000001","provenance":{"workflow_version":"test","policy_version":"test"},"stages":[],"policy":{"risk_tier":"T0","decisions":[]},"economics":{"model_cost_usd":0.0,"budget_utilization":0.0},"outcome":{"status":"accepted","acceptance_basis":["human-verdict"]}}"#;
+        let error = approved_plan_envelope(accepted, "user@example.com", Utc::now(), false)
+            .expect_err("accepted envelope must not be approved again");
+        assert!(error.contains("expected pending"));
     }
 
     #[test]

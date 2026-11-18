@@ -367,7 +367,12 @@ impl PlanningMachine {
                 workflow_version: WORKFLOW_VERSION.to_owned(),
                 policy_version: POLICY_VERSION.to_owned(),
                 skill_versions: None,
-                context_sources: self.artifacts.get("repomap.v1").cloned().map(|r| vec![r]),
+                context_sources: Some(
+                    ["repomap.v1", "source-context.v1"]
+                        .iter()
+                        .filter_map(|name| self.artifacts.get(*name).cloned())
+                        .collect(),
+                ),
                 target_refs: Some(self.invocation.request.target_refs),
             },
             stages: self.stages,
@@ -481,15 +486,30 @@ pub fn execute_stage<G: AccountedGatewayInvoker>(
         }
         StageName::ContextSnapshot => {
             substitute_inputs(&mut contract, &artifacts)?;
-            let map = run_context_snapshot_stage(
+            let snapshot = run_context_snapshot_stage(
                 &config,
                 &contract,
                 &request.invocation.pinned_checkout,
                 request.invocation.request.context_budget_bytes,
                 &mut emitter,
             )?;
-            artifacts.insert("repomap.v1".to_owned(), map.artifact_ref.clone());
-            (emitter.take()?, vec![map.artifact_ref], None, Vec::new())
+            artifacts.insert(
+                "repomap.v1".to_owned(),
+                snapshot.repomap.artifact_ref.clone(),
+            );
+            artifacts.insert(
+                "source-context.v1".to_owned(),
+                snapshot.source_context.artifact_ref.clone(),
+            );
+            (
+                emitter.take()?,
+                vec![
+                    snapshot.repomap.artifact_ref,
+                    snapshot.source_context.artifact_ref,
+                ],
+                None,
+                Vec::new(),
+            )
         }
         _ => {
             substitute_inputs(&mut contract, &artifacts)?;
@@ -598,6 +618,7 @@ pub fn failed_stage(
         format_repairs: 0,
         pre_invocation_budget_refusal: false,
         taxonomy: None,
+        output: None,
     };
     let record = record(
         &contract,
@@ -649,6 +670,7 @@ fn deterministic_report(verdict: StageVerdict) -> RunReport {
         format_repairs: 0,
         pre_invocation_budget_refusal: false,
         taxonomy: None,
+        output: None,
     }
 }
 #[derive(Default)]

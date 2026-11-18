@@ -20,6 +20,10 @@
     {
       "name": "repository-map",
       "artifact_ref": "repomap.v1"
+    },
+    {
+      "name": "source-context",
+      "artifact_ref": "source-context.v1"
     }
   ],
   "expected_outputs": [

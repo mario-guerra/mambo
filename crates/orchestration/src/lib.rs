@@ -96,6 +96,7 @@ impl EvidenceAppendService {
 
 struct PlanWorkflow {
     runtime: Arc<TrustedRuntimeConfig>,
+    telemetry: Arc<Option<Telemetry>>,
 }
 #[workflow(name = "PlanWorkflow")]
 impl PlanWorkflow {
@@ -108,10 +109,8 @@ impl PlanWorkflow {
         let request_id = RequestId::from_bytes(*request.request.request.id.as_bytes())
             .ok_or_else(|| TerminalError::new("request id is not UUIDv7"))?;
         let request_ref = RequestReference::new(request_id, None);
-        let telemetry = telemetry_from_env().map_err(TerminalError::new)?;
-        let workflow_span = telemetry
-            .as_ref()
-            .map(|value| value.workflow_span(&request_ref));
+        let telemetry = self.telemetry.as_ref().as_ref();
+        let workflow_span = telemetry.map(|value| value.workflow_span(&request_ref));
         let mut machine = PlanningMachine::new(request.request, &self.runtime)
             .map_err(|error| TerminalError::new(error.to_string()))?;
         while let Some(stage_request) = machine.stage_request() {
@@ -323,7 +322,7 @@ impl GatewayInvoker for LandedGatewayInvoker {
                 DynamicSegment::new(prompt),
             ),
             actual_input_tokens: u64::try_from(prompt.len().div_ceil(4)).unwrap_or(u64::MAX),
-            max_output_tokens: 4096,
+            max_output_tokens: 16_384,
             input_artifacts: self.input_artifacts.clone(),
         };
         match self.handle.block_on(self.gateway.invoke(request)) {
@@ -370,10 +369,15 @@ fn telemetry_from_env() -> Result<Option<Telemetry>, String> {
 }
 
 pub async fn serve(address: std::net::SocketAddr, runtime: TrustedRuntimeConfig) {
+    let telemetry = Arc::new(
+        telemetry_from_env()
+            .unwrap_or_else(|error| panic!("telemetry initialization failed: {error}")),
+    );
     HttpServer::new(
         Endpoint::builder()
             .bind(PlanWorkflow {
                 runtime: Arc::new(runtime),
+                telemetry,
             })
             .bind(PlanningStageService)
             .bind(EvidenceAppendService)

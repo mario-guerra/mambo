@@ -156,6 +156,7 @@ pub struct RunReport {
     pub format_repairs: u64,
     pub pre_invocation_budget_refusal: bool,
     pub taxonomy: Option<FailureTaxonomy>,
+    pub output: Option<String>,
 }
 /// The sole terminal writer boundary for the stage record, stage span, and attribution.
 pub trait StageEmitter {
@@ -251,6 +252,7 @@ pub fn run_planning_stage<I: GatewayInvoker, E: StageEmitter>(
     let report = run_verdict_loop(
         contract.verdict_spec.kind,
         contract.retry.max_format_repairs,
+        contract.retry.max_attempts,
         format!("{skill}\n\nINPUTS:\n{inputs}"),
         invoker,
     )?;
@@ -267,9 +269,10 @@ pub fn run_accounted_planning_stage<I: AccountedGatewayInvoker, E: StageEmitter>
 ) -> Result<AccountedRunReport, RunnerError> {
     let report = run_planning_stage(config, contract, invoker, emitter)?;
     let accounting = invoker.take_accounting();
+    let output = report.output.clone().or(accounting.output);
     Ok(AccountedRunReport {
         report,
-        output: accounting.output,
+        output,
         model_invocations: accounting.model_invocations,
     })
 }
@@ -277,43 +280,67 @@ pub fn run_accounted_planning_stage<I: AccountedGatewayInvoker, E: StageEmitter>
 fn run_verdict_loop<I: GatewayInvoker>(
     kind: VerdictKind,
     max_format_repairs: u8,
+    max_attempts: u8,
     initial_prompt: String,
     invoker: &mut I,
 ) -> Result<RunReport, RunnerError> {
     let required = required_format(kind);
-    let mut prompt = format!("{initial_prompt}\n\nREQUIRED FORMAT:\n{required}");
+    let substantive = match kind {
+        VerdictKind::GoHold => {
+            "Provide the substantive stage output requested above. For a HOLD verdict, include at least one separate line in the exact form `DEFECT: <specific defect>`."
+        }
+        _ => "Provide the substantive stage output requested above.",
+    };
+    let mut prompt = format!(
+        "{initial_prompt}\n\n{substantive}\nEnd the response with this REQUIRED FORMAT:\n{required}"
+    );
     let mut repairs = 0;
     let mut attempts = 0;
+    let mut substantive_output = None;
     loop {
         attempts += 1;
         match invoker.invoke(&prompt) {
-            Ok(reply) => match parse_verdict(kind, &reply.output) {
-                Ok(verdict) => {
-                    return Ok(RunReport {
-                        verdict,
-                        attempts,
-                        format_repairs: repairs,
-                        pre_invocation_budget_refusal: false,
-                        taxonomy: is_failing(verdict).then_some(FailureTaxonomy::Substantive),
-                    });
+            Ok(reply) => {
+                substantive_output.get_or_insert_with(|| reply.output.clone());
+                match parse_verdict(kind, &reply.output) {
+                    Ok(verdict) => {
+                        let output = if repairs == 0 {
+                            reply.output
+                        } else {
+                            format!(
+                                "{}\n\n{}",
+                                substantive_output.as_deref().unwrap_or_default(),
+                                rendered_verdict(verdict)
+                            )
+                        };
+                        return Ok(RunReport {
+                            verdict,
+                            attempts,
+                            format_repairs: repairs,
+                            pre_invocation_budget_refusal: false,
+                            taxonomy: is_failing(verdict).then_some(FailureTaxonomy::Substantive),
+                            output: Some(output),
+                        });
+                    }
+                    Err(parse_error) if repairs < u64::from(max_format_repairs) => {
+                        repairs += 1;
+                        prompt = format!(
+                            "FORMAT REPAIR\nPRIOR OUTPUT:\n{}\n\nEXACT PARSE ERROR:\n{}\n\nRepeat the prior substantive output, correcting only its verdict formatting. End with this REQUIRED FORMAT:\n{}",
+                            reply.output, parse_error, required
+                        );
+                    }
+                    Err(_) => {
+                        return Ok(RunReport {
+                            verdict: failing_verdict(kind),
+                            attempts,
+                            format_repairs: repairs,
+                            pre_invocation_budget_refusal: false,
+                            taxonomy: Some(FailureTaxonomy::Format),
+                            output: substantive_output,
+                        });
+                    }
                 }
-                Err(parse_error) if repairs < u64::from(max_format_repairs) => {
-                    repairs += 1;
-                    prompt = format!(
-                        "FORMAT REPAIR\nPRIOR OUTPUT:\n{}\n\nEXACT PARSE ERROR:\n{}\n\nREQUIRED FORMAT:\n{}",
-                        reply.output, parse_error, required
-                    );
-                }
-                Err(_) => {
-                    return Ok(RunReport {
-                        verdict: failing_verdict(kind),
-                        attempts,
-                        format_repairs: repairs,
-                        pre_invocation_budget_refusal: false,
-                        taxonomy: Some(FailureTaxonomy::Format),
-                    });
-                }
-            },
+            }
             Err(InvocationFailure::Budget(model_gateway::BudgetStop::AdmissionRefused)) => {
                 return Ok(RunReport {
                     verdict: failing_verdict(kind),
@@ -321,6 +348,7 @@ fn run_verdict_loop<I: GatewayInvoker>(
                     format_repairs: 0,
                     pre_invocation_budget_refusal: true,
                     taxonomy: Some(FailureTaxonomy::BudgetAdmissionRefused),
+                    output: None,
                 });
             }
             Err(InvocationFailure::Budget(stop)) => {
@@ -330,8 +358,10 @@ fn run_verdict_loop<I: GatewayInvoker>(
                     format_repairs: repairs,
                     pre_invocation_budget_refusal: false,
                     taxonomy: Some(budget_taxonomy(stop)),
+                    output: substantive_output,
                 });
             }
+            Err(InvocationFailure::Transport(_)) if attempts < u64::from(max_attempts) => {}
             Err(error) => return Err(RunnerError::Invocation(error)),
         }
     }
@@ -362,6 +392,9 @@ fn required_format(kind: VerdictKind) -> &'static str {
         VerdictKind::GoHold => "```verdict\nGO|HOLD\n```",
         VerdictKind::ReportOnly => "```verdict\nREPORT\n```",
     }
+}
+fn rendered_verdict(verdict: StageVerdict) -> String {
+    format!("```verdict\n{}\n```", verdict.as_str().to_ascii_uppercase())
 }
 fn failing_verdict(kind: VerdictKind) -> StageVerdict {
     match kind {
@@ -548,14 +581,43 @@ mod tests {
                 output: "```verdict\nPASS\n```".to_owned(),
             }),
         ]);
-        let report = run_verdict_loop(VerdictKind::PassFail, 2, "persona".to_owned(), &mut gateway)
-            .expect("repair succeeds");
+        let report = run_verdict_loop(
+            VerdictKind::PassFail,
+            2,
+            1,
+            "persona".to_owned(),
+            &mut gateway,
+        )
+        .expect("repair succeeds");
         assert_eq!(report.format_repairs, 1);
         assert_eq!(report.attempts, 2);
         assert_eq!(report.verdict, StageVerdict::Pass);
+        assert_eq!(
+            report.output.as_deref(),
+            Some("work complete, verdict is pass\n\n```verdict\nPASS\n```")
+        );
         assert!(gateway.prompts[1].contains(malformed));
         assert!(gateway.prompts[1].contains("missing fenced verdict block"));
+        assert!(gateway.prompts[1].contains("Repeat the prior substantive output"));
         assert!(gateway.prompts[1].contains("```verdict\nPASS|FAIL\n```"));
+    }
+
+    #[test]
+    fn go_hold_prompt_requires_named_defects_on_hold() {
+        let mut gateway = FakeGateway::new(vec![Ok(GatewayReply {
+            output: "DEFECT: missing rollback plan\n```verdict\nHOLD\n```".to_owned(),
+        })]);
+        let report = run_verdict_loop(
+            VerdictKind::GoHold,
+            0,
+            1,
+            "persona".to_owned(),
+            &mut gateway,
+        )
+        .expect("hold succeeds");
+        assert_eq!(report.verdict, StageVerdict::Hold);
+        assert!(gateway.prompts[0].contains("DEFECT: <specific defect>"));
+        assert!(gateway.prompts[0].contains("substantive stage output"));
     }
 
     #[test]
@@ -571,8 +633,14 @@ mod tests {
                 output: "bad three".to_owned(),
             }),
         ]);
-        let report = run_verdict_loop(VerdictKind::GoHold, 2, "persona".to_owned(), &mut gateway)
-            .expect("format exhaustion is a stage result");
+        let report = run_verdict_loop(
+            VerdictKind::GoHold,
+            2,
+            1,
+            "persona".to_owned(),
+            &mut gateway,
+        )
+        .expect("format exhaustion is a stage result");
         assert_eq!(report.verdict, StageVerdict::Hold);
         assert_eq!(report.format_repairs, 2);
         assert_eq!(report.attempts, 3);
@@ -623,8 +691,14 @@ mod tests {
         let mut gateway = FakeGateway::new(vec![Err(InvocationFailure::Budget(
             model_gateway::BudgetStop::AdmissionRefused,
         ))]);
-        let report = run_verdict_loop(VerdictKind::PassFail, 2, "persona".to_owned(), &mut gateway)
-            .expect("admission refusal is a terminal stage result");
+        let report = run_verdict_loop(
+            VerdictKind::PassFail,
+            2,
+            1,
+            "persona".to_owned(),
+            &mut gateway,
+        )
+        .expect("admission refusal is a terminal stage result");
         assert_eq!(report.verdict, StageVerdict::Fail);
         assert!(report.pre_invocation_budget_refusal);
         assert_eq!(report.format_repairs, 0);
@@ -668,13 +742,38 @@ mod tests {
         ];
         for (stop, taxonomy) in rows {
             let mut gateway = FakeGateway::new(vec![Err(InvocationFailure::Budget(stop))]);
-            let report =
-                run_verdict_loop(VerdictKind::PassFail, 2, "persona".to_owned(), &mut gateway)
-                    .expect("budget stop is a terminal stage result");
+            let report = run_verdict_loop(
+                VerdictKind::PassFail,
+                2,
+                1,
+                "persona".to_owned(),
+                &mut gateway,
+            )
+            .expect("budget stop is a terminal stage result");
             assert_eq!(report.verdict, StageVerdict::Fail);
             assert!(!report.pre_invocation_budget_refusal);
             assert_eq!(report.taxonomy, Some(taxonomy));
         }
+    }
+
+    #[test]
+    fn transport_failure_retries_up_to_contract_attempt_limit() {
+        let mut gateway = FakeGateway::new(vec![
+            Err(InvocationFailure::Transport("temporary outage".to_owned())),
+            Ok(GatewayReply {
+                output: "plan\n```verdict\nREPORT\n```".to_owned(),
+            }),
+        ]);
+        let report = run_verdict_loop(
+            VerdictKind::ReportOnly,
+            0,
+            2,
+            "persona".to_owned(),
+            &mut gateway,
+        )
+        .expect("second transport attempt succeeds");
+        assert_eq!(report.attempts, 2);
+        assert_eq!(report.verdict, StageVerdict::Report);
     }
 
     #[test]
@@ -687,9 +786,14 @@ mod tests {
         for failure in failures {
             let expected = failure.clone();
             let mut gateway = FakeGateway::new(vec![Err(failure)]);
-            let error =
-                run_verdict_loop(VerdictKind::PassFail, 2, "persona".to_owned(), &mut gateway)
-                    .expect_err("non-budget failure must surface");
+            let error = run_verdict_loop(
+                VerdictKind::PassFail,
+                2,
+                1,
+                "persona".to_owned(),
+                &mut gateway,
+            )
+            .expect_err("non-budget failure must surface");
             assert!(matches!(error, RunnerError::Invocation(actual) if actual == expected));
         }
     }
