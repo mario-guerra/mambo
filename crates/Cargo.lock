@@ -433,6 +433,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
 
 [[package]]
+name = "consistency"
+version = "0.1.0"
+dependencies = [
+ "contracts",
+ "evidence",
+ "model-gateway",
+ "opentelemetry",
+ "opentelemetry_sdk",
+ "orchestration",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "stage-runner",
+ "tempfile",
+ "tokio",
+ "tokio-postgres",
+ "uuid",
+]
+
+[[package]]
 name = "const-oid"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -700,7 +720,13 @@ name = "fab"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "consistency",
+ "contracts",
  "evidence",
+ "reqwest 0.12.28",
+ "serde_json",
+ "tokio",
+ "tokio-postgres",
 ]
 
 [[package]]

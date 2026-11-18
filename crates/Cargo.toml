@@ -9,6 +9,7 @@ members = [
     "model-gateway",
     "gh",
     "evidence",
+    "consistency",
     "fab-cli",
 ]
 resolver = "3"
