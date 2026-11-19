@@ -1,6 +1,9 @@
 # Phase 2 tickets — rules of engagement
 
-**Status: DRAFT — ticket decomposition pending operator review.**
+**Status: RATIFIED (operator, 2026-11-19).** Ticket files are authored in
+dependency-graph waves; a ticket is dispatchable once its file exists, its
+dependencies are merged, and (unless marked *direct*) its live planning
+run is ratified.
 Binding inputs: `SCOPE.md` (ratified 2026-11-19) and
 `docs/architecture/execution-loop-defect-resolutions.md` (ratified in
 full 2026-11-19).
