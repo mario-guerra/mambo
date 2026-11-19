@@ -1,6 +1,8 @@
 # Execution-loop defect resolutions
 
-**Status: DRAFT — pending operator ratification (T3).**
+**Status: Defects 2–8 RATIFIED (operator, 2026-11-19). Defect 1 amended
+per operator query (retroactive import made mandatory-where-possible);
+awaiting ratification of the amended text.**
 
 The eight defects below are the verbatim critique output of escalated run
 `01a1f09e-e043-78bd-9cb3-3a7c19fac032` (seq 14), upheld by T3 ruling as
@@ -25,18 +27,25 @@ Several resolutions share one design move, stated once:
 
 **Resolution.** The CAS starts at Phase 2; the planning workflow is
 amended to write its plan artifacts to the CAS at creation time (one new
-durable step). Phase 1 history is **not migrated**: its evidence records
-remain valid (they contain the content the factory acted on), and the
-chain is untouched. Surviving `.tmp` attempt trees may be imported
-best-effort with provenance `imported-post-hoc`; absent ones are recorded
-as `pre-cas` in a one-time ledger note. No evidence record is rewritten.
+durable step). Retroactive import of Phase 1 artifacts is **mandatory
+where bytes survive**: once the CAS lands, a one-time sweep imports every
+surviving file whose SHA-256 matches a digest referenced in Phase 1
+evidence, with provenance `imported-post-hoc`. Content-addressing makes
+this safe by construction — a file can only enter the CAS under a digest
+its bytes actually hash to, so every import is self-authenticating against
+the chain and forgery is impossible. Digests whose bytes no longer exist
+(the Phase 1 run artifacts lived in `.tmp/` attempt trees inside since-
+deleted worktrees) are recorded as `pre-cas` in a one-time ledger note.
+No evidence record is rewritten; the chain is untouched either way.
 
-**Plain language.** We are deciding to draw a line: from Phase 2 onward
-every artifact is durably stored and fetchable by its fingerprint; Phase 1
-artifacts stay as they are — provable but possibly not fetchable. Risk if
-wrong: someone later wants to re-run or audit a Phase 1 plan from its
-artifact and it is gone. Mitigation: the evidence envelope already embeds
-what was decided and why; only the raw intermediate files may be missing.
+**Plain language.** We are deciding that the artifact store back-fills
+history wherever the original bytes can still be found — the fingerprints
+in the Phase 1 evidence make every recovered file provably authentic — and
+honestly records the gaps where files were already cleaned up. Risk if
+wrong: none structural; the only loss is pre-existing (some Phase 1 raw
+files are already gone, while the envelopes retain every decision and
+verdict). From Phase 2 onward, artifacts are written to the CAS at
+creation, so unavailability can never recur.
 
 ## Defect 2 — No cross-service commit and replay protocol
 
