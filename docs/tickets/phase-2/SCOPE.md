@@ -1,7 +1,10 @@
 # Phase 2 scope — the Execution Loop
 
-**Status: DRAFT — pending operator ratification (T3).**
-Ratified scope is frozen; changes thereafter follow the amendment discipline.
+**Status: PARTIALLY RATIFIED (operator, 2026-11-19).** D2 and D3 approved
+as-is. D1 ratified as amended below. **Ticket design is paused** until the
+eight seed defects have ratified architecture resolutions (see
+`docs/architecture/execution-loop-defect-resolutions.md`). Ratified scope is
+frozen; changes thereafter follow the amendment discipline.
 
 ## Mission
 
@@ -81,7 +84,11 @@ mechanism 2) remains the only hard constraint. Specifically:
   (code generation is output-heavy). Operator may override per request.
 - **`reasoning_effort`** is promoted from a hardcoded `"low"` in the
   provider to a per-route field in `routing.v1.toml` (requires
-  routing-version bump — pairs with Seed 2 item 4).
+  routing-version bump — pairs with Seed 2 item 4). **Operator ruling
+  (2026-11-19): the default stays `low`; the operator reserves the right to
+  raise effort per route if low-effort output quality proves insufficient.**
+  Making it config (not code) is what makes that reservation cheap to
+  exercise.
 - **Source-context caps** (64 KiB/file, 256 KiB total) are raised only
   **evidence-driven**: when a run's truncation markers show material loss,
   the cap is amended (T3), not preemptively. Rationale: the 1.1 M window is
