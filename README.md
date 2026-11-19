@@ -11,9 +11,12 @@
 
 **Status:** Phase 0 (architecture) is **frozen** — eight ADRs accepted after
 ten rounds of independent adversarial critique, the last with zero material
-findings. Phase 1 (the planning loop as a durable workflow) is **in build**,
-decomposed into 19 bounded sprint tickets executed by code-writing models
-under locked contracts.
+findings. Phase 1 (the planning loop as a durable workflow) is **complete** —
+19 bounded sprint tickets executed by code-writing models under locked
+contracts, exited by a live dogfood run: the factory planned its own next
+ticket end-to-end, producing a verified hash-chained evidence trail including
+a critique escalation resolved by a recorded human disposition. Phase 2 (the
+execution loop) is **in design**.
 
 ## What exists today
 
@@ -29,14 +32,18 @@ under locked contracts.
   floor ([docs/policies/](docs/policies/))
 - **10 verbatim critique records** — the adversarial review trail that froze
   Phase 0, kept as evidence, not summarized ([docs/critiques/](docs/critiques/))
-- **19 sprint tickets** with dependency graph, per-ticket allowlists, and
-  binary acceptance criteria — scoped so code-writing models execute tickets,
-  not interpretations ([docs/tickets/phase-1/](docs/tickets/phase-1/))
+- **19 executed sprint tickets** with dependency graph, per-ticket allowlists,
+  and binary acceptance criteria — scoped so code-writing models execute
+  tickets, not interpretations; every escalation and its resolution is on the
+  record ([docs/tickets/phase-1/](docs/tickets/phase-1/),
+  [docs/reports/phase-1/](docs/reports/phase-1/))
 - **An enterprise gap ledger**: every deliberate n=1 scope cut against the
   enterprise-scale design, each with its scaling path
   ([docs/enterprise-gap-ledger.md](docs/enterprise-gap-ledger.md))
-- **Rust workspace** (9 crates, toolchain-pinned, `unsafe` forbidden) — first
-  tickets landing ([crates/](crates/))
+- **Rust workspace** (11 crates, toolchain-pinned, `unsafe` forbidden) — the
+  working planning loop: durable Restate workflow, metered model gateway with
+  streaming transport, hash-chained Postgres evidence store, policy engine,
+  and the `salsa` operator CLI ([crates/](crates/))
 
 ## Thesis
 
@@ -207,12 +214,14 @@ is intentionally untracked; ADRs cite its stable IDs (`SF-DEC-*`, `SF-Q-*`,
 
 1. **Phase 0 — done, frozen** — contracts, ADRs, policies, reference
    architecture; accepted at critique round 10 with zero material findings.
-2. **Phase 1 — in build** — the Planning Loop as the first durable workflow
+2. **Phase 1 — done** — the Planning Loop as the first durable workflow
    (read-only, zero blast radius): architect → critique → revise → happy gate
-   → tickets, producing a versioned planning package + evidence. Exit: the
-   factory plans one of its own Phase 2 features end-to-end with verified
-   evidence.
-3. **Phase 2** — the Execution Loop: ticket → bounded coding agent → adversarial
+   → tickets, producing a versioned planning package + evidence. Exit
+   criterion met: the factory planned one of its own Phase 2 tickets
+   end-to-end with a verified evidence chain, including an escalation
+   resolved by explicit human disposition
+   ([exit report](docs/reports/phase-1/SF-1-19-exit-report.md)).
+3. **Phase 2 — in design** — the Execution Loop: ticket → bounded coding agent → adversarial
    review → fix → test → **draft PR with evidence envelope rendered as a PR
    comment**. No auto-merge until the ratchet earns it.
 4. **Phase 3** — second contrasting repo, dashboard, kill switches, metrics
