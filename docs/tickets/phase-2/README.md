@@ -3,8 +3,9 @@
 **Status: RATIFIED (operator, 2026-11-19).** Ticket files are authored in
 dependency-graph waves; a ticket is dispatchable once its file exists, its
 dependencies are merged, and (unless marked *direct*) its live planning
-run is ratified.
-Binding inputs: `SCOPE.md` (ratified 2026-11-19) and
+run has passed the plan gate per D4: critique GO auto-advances T0/T1,
+human ratification required for T2+.
+Binding inputs: `SCOPE.md` (ratified 2026-11-19; D4 2026-11-20) and
 `docs/architecture/execution-loop-defect-resolutions.md` (ratified in
 full 2026-11-19).
 
@@ -28,19 +29,22 @@ Phase 1 discipline carries over unchanged:
 - Deliverable reports go in `docs/reports/phase-2/` — the only docs path
   a builder may write to.
 
-**New in Phase 2 — factory-first dispatch.** Every substantial ticket is
-planned by the factory before dispatch: the architect submits the ticket
-as a planning request, the live pipeline produces a plan with chained
-evidence, the architect ratifies or rejects it, and the builder receives
-the ticket plus the ratified plan (referenced by digest once the CAS
-exists; verbatim before then). Tickets marked *(direct)* below are
-mechanical enough to be architect-planned.
+**New in Phase 2 — factory-first dispatch under D4.** Every substantial
+ticket is planned by the factory before dispatch: the ticket is submitted
+as a planning request and the live pipeline produces a plan with chained
+evidence. Per D4 (exception-based supervision), a critique GO auto-advances
+the plan for T0/T1 requests — no per-plan human ratification; T2+ plans
+require operator ratification; NO-GO or exhaustion escalates to the
+operator. The builder receives the ticket plus the gated plan (referenced
+by digest once the CAS exists; verbatim before then). Tickets marked
+*(direct)* below are mechanical enough to be architect-planned.
 
-**New in Phase 2 — escalation disposition.** Every escalation resolution
-requires a plain-language disposition from the architect before the
+**New in Phase 2 — escalation disposition.** Every escalation routes to
+the operator — no architect triage shortcut (D4 amendment). The architect
+prepares a plain-language disposition and recommendation before the
 operator rules; unjudgeable residual risk defaults to reject.
 
-## Ticket set (draft)
+## Ticket set (ratified 2026-11-19; 2-12 amended per D4 2026-11-20)
 
 Order respects the dependency graph; contracts land before the code that
 conforms to them.
@@ -58,7 +62,7 @@ conforms to them.
 | SALSA-2-09 | Plane A sandbox: pinned image, egress proxy, workspace lifecycle | D2 | — |
 | SALSA-2-10 | Stage runner execution mode: agent-in-workspace, git-bundle export | defect 5 | 02, 03, 09 |
 | SALSA-2-11 | Execution workflow: code → review → fix → test, digest-after-verify | defect 4, mission | 02, 08, 10 |
-| SALSA-2-12 | Intake initiates Restate + happy-gate exhaustion envelope *(direct)* | seed 2.1, 2.3 | 01 |
+| SALSA-2-12 | Operator dispatch: intake initiates Restate, happy-gate exhaustion envelope, intake + planning-endpoint as persistent compose services, `salsa plan <ticket-file>` verb *(direct)* | seed 2.1, 2.3, D4 | 01 |
 | SALSA-2-13 | GitHub App identity, draft PR, evidence envelope as PR comment | mission, ADR-0004 | 06, 11 |
 | SALSA-2-14 | Escalation disposition as first-class artifact (`salsa` CLI + evidence) | seed 3 | 01, 05 |
 | SALSA-2-15 | Phase 2 exit dogfood: the factory builds one of its own tickets | exit criterion | all |

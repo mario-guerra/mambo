@@ -1,7 +1,8 @@
 # Phase 2 scope — the Execution Loop
 
 **Status: RATIFIED (operator, 2026-11-19).** D1 as amended below; D2 and
-D3 as-is. The eight seed defects have ratified architecture resolutions
+D3 as-is; D4 ratified with amendment (operator, 2026-11-20). The eight
+seed defects have ratified architecture resolutions
 (`docs/architecture/execution-loop-defect-resolutions.md`, ratified in
 full 2026-11-19); the ticket-design pause is lifted. Ratified scope is
 frozen; changes thereafter follow the amendment discipline.
@@ -14,15 +15,23 @@ envelope**. Phase 1 proved the factory can plan under supervision; Phase 2
 proves it can build under supervision. No auto-merge: merge authority stays
 human until the ratchet earns otherwise (risk-tier policy).
 
-## Operating mode: factory-first
+## Operating mode: factory-first, exception-based supervision
 
 Per operator decision (2026-11-19): **every substantial Phase 2 ticket is
 planned by the factory itself** through the live planning pipeline before
-dispatch. The architect reviews the planning evidence and ratifies or
-rejects the plan; builders execute ratified plans. Trivial tickets
-(mechanical renames, config bumps) may be architect-planned directly, noted
-as such in the ticket. Every planning run's evidence stays in the chain —
-the Phase 2 build trail is itself collateral.
+dispatch. Trivial tickets (mechanical renames, config bumps) may be
+architect-planned directly, noted as such in the ticket. Every planning
+run's evidence stays in the chain — the Phase 2 build trail is itself
+collateral.
+
+Per D4 (operator, 2026-11-20), supervision is **exception-based**, not
+ritual-based: the operator defines the goal, acceptance criteria, and
+budget; machine gates decide advancement; humans are interrupted only by
+escalations and at policy-required gates. Per-plan human ratification is
+dropped for T0/T1 requests — the critique gate's GO advances the plan.
+T2+ plans still require human ratification. The draft PR with its rendered
+evidence envelope is the operator's single routine touchpoint. Auto-merge
+remains off (see D4).
 
 ## Normative design seeds
 
@@ -124,6 +133,29 @@ and any ratchet beyond recording track record, Plane B activation,
 model-call spans (Seed 2 item 2 — deferred unless an in-scope ticket
 touches the sink), dashboard/metrics UI (Phase 3), second contrasting repo
 (Phase 3), Luna routing (operator-dependent).
+
+### D4 — Exception-based supervision (ratified with amendment, 2026-11-20)
+
+**What you're deciding:** how much of the pipeline runs without a human in
+the loop. The operator's stated intent: *"define a goal, define the success
+criteria, and get out of the way."*
+
+The gate matrix:
+
+| Gate | Decider |
+|---|---|
+| Goal definition | **Operator** — ticket with goal, acceptance criteria, budget. The only mandatory human input. |
+| Plan gate | Machine critique. GO auto-advances for T0/T1; NO-GO or exhaustion escalates. T2+ requires human ratification. |
+| Build/verify | Machine — tests, clippy, digest binding, checker. |
+| Merge gate | Draft PR + rendered evidence envelope = the operator's single routine touchpoint. **Auto-merge stays off** until an explicit Phase 3 graduation backed by measured gate accuracy. |
+| Escalations | **Always routed to the operator** (D4 amendment). The architect prepares analysis and a recommendation; every disposition is the operator's. No architect triage shortcut. |
+
+**What can go wrong:** a plausible-but-wrong plan auto-advances at T0/T1 —
+cost is bounded by budget caps and downstream verify/review gates; vague
+acceptance criteria let machine gates pass work that misses intent — the
+mitigation is ticket discipline, which remains binding; tests that do not
+cover a defect let it reach the PR — the PR review touchpoint is the
+backstop, which is why auto-merge stays off.
 
 ## Exit criterion
 
