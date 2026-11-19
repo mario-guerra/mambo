@@ -110,3 +110,119 @@ still under-specified; over-specification making the plan transcriptive
 
 **Operator ruling (2026-11-19):** approved — amend ticket, rerun
 planning once with corrected targets.
+
+## E2-03 — SALSA-2-01 planning rerun escalated again (2026-11-19)
+
+**Request:** `01a1f61b-b61a-7bf5-b935-6697f0177440`, evidence seq 19,
+hash `8e03f2f2…`. T3 (locked paths). Critique held 3 times; $1.94 of
+$5.00. Cumulative 2-01 planning spend: $3.91.
+
+**Final defects (verbatim):**
+
+1. The plan requires `stages[].artifacts` to be digest-only even though
+   the normative delta calls that inherited field "unchanged" and the
+   verified v0 schema permits arbitrary strings.
+2. The implementation gate is incomplete because it can open without
+   resolving the artifact type required by both schema validation and
+   producer-self-approval data flow.
+3. The duplicate-key design does not specify how duplicate detection
+   remains structurally distinguishable from ordinary Serde syntax
+   errors without parsing diagnostic prose.
+4. A required non-panicking initialization-failure contract is accepted
+   without requiring a deterministic test of that failure path.
+5. The parity manifest assigns AJV outcomes to cases for which no AJV
+   schema can be selected or no JSON instance exists.
+6. The plan can create two different v0 acceptance languages —
+   schema-valid store input and typed legacy API input — without
+   requiring parity or authorizing the divergence.
+
+**Architect analysis:** the escalation class shifted from design
+invention (E2-01) to implementation feasibility, and the root cause is a
+**factual error in the amended ticket**: it claimed `crates/contracts`
+"already embeds and validates schemas" and directed the validation entry
+point there. Verified reality: v0 runtime validation is typed serde
+decode plus coded invariants in `crates/evidence::validate_envelope`;
+`jsonschema` is a dev-dependency used only by conformance tests. The
+planner was forced to invent a runtime JSON-Schema facility that the
+no-new-dependencies rule forbids, and every remaining defect cascades
+from that contradiction (parity manifest, error taxonomy, acceptance-
+language divergence). My E2-01 amendment also contradicted itself on
+`stages[].artifacts` ("digest-only" vs "unchanged" — v0 allows arbitrary
+strings, so constraining them in v1 is a delta change, not inheritance).
+
+**Disposition — what you're deciding:** whether the architect corrects
+the ticket to mirror the verified v0 architecture — v1 as typed structs
+in `crates/contracts` with dev-test schema conformance (the existing
+pattern), version dispatch and coded v1 invariants in the evidence
+crate's `validate_envelope` path with the v0 public API untouched,
+`stages[].artifacts` digest constraint stated as an explicit delta
+change, the Rust-stricter-than-schema divergence explicitly authorized
+(it is today's v0 reality), and the parity corpus scoped to
+schema-expressible rules only — then reruns planning once with
+`crates/contracts` source and Cargo.toml added to the declared targets.
+
+**What can go wrong:** ~$2 more (cumulative ~$6 for this ticket's
+planning); a third hold if critique finds new depth — at which point the
+honest options are marking 2-01 *(direct)* or accepting that
+frozen-contract tickets at T3 may need architect-authored plans.
+
+**Recommendation:** correct and rerun once more; if it holds again,
+mark 2-01 *(direct)* rather than iterate further.
+
+**Operator ruling (2026-11-19):** approved — correct the ticket to the
+verified v0 architecture, rerun planning once; if critique holds again,
+mark SALSA-2-01 *(direct)*.
+
+## E2-04 — critique gate cannot pass any plan (systemic, 2026-11-19)
+
+**Trigger:** the approved SALSA-2-03 rerun (request
+`01a1f622-afba-78a6-a09e-8b7bafc2b4a6`, evidence seq 20, hash
+`7f3d5c38…`, T2, $1.91) escalated after 3 critique holds — with defect
+counts **rising** across iterations (2 → 5 → 14) and the final round
+dominated by test-structure minutiae (subprocess stdout/stderr ordering,
+fixture lifecycle aesthetics, "procedural placeholder" gate steps).
+
+**Systemic finding:** the factory has now run four planning attempts
+(2-01 ×2, 2-03 ×2, ~$7.7 total) and produced zero GO verdicts. The
+pinned critique skill (`.agent/workflows/critique.md`) instructs the
+model to report "gaps, unstated assumptions, brittle design elements,
+code smells — and anything else you don't like," with **no materiality
+threshold and no stated conditions under which GO is the correct
+verdict**. A strong model told to find anything it dislikes will always
+find something; three iterations will always exhaust. A gate that can
+never pass provides no signal and blocks the factory unconditionally.
+The SF-1-19 dogfood exhaustion in Phase 1 is consistent with this.
+
+**Proposed remediation:** amend the critique skill to add a materiality
+rubric while keeping all of its verification rigor:
+
+- A `DEFECT:` line is reserved for **material** findings — ones that
+  would cause acceptance-criteria failure, violate a stated
+  invariant/policy/locked file, produce incorrect runtime behavior, or
+  force rework if discovered after implementation.
+- Style preferences, test-structure taste, and speculative concerns are
+  reported as advisories in the critique body, not as DEFECTs.
+- GO is the **required** verdict when no material defects remain, even
+  if advisories exist.
+
+Mechanics: `.agent/workflows/*` is a locked glob, so the skill edit
+itself requires this explicit operator (T3) approval; the pinned
+`content_hash` in `contracts/stages/critique.v0.json` is not locked and
+is updated to match. No code changes.
+
+**What you're deciding:** whether to recalibrate the quality gate. The
+honest risk: loosening a gate to get a pass is exactly the failure mode
+SALSA exists to prevent. The counter-argument: the current gate fails
+everything, including plans whose remaining findings are stylistic;
+calibration ≠ weakening when the bar being added is "defects must be
+material." Real defects (e.g. this run's unit-struct/PgPool
+incoherence) still hold a plan.
+
+**Recommendation:** approve the rubric amendment, then rerun 2-01
+(already corrected per E2-03) and 2-03 once each under the recalibrated
+gate. If either still exhausts on material defects, those defects are
+real and the per-ticket rulings (amend or mark *(direct)*) apply.
+
+**Operator ruling (2026-11-19):** approved — amend the critique skill
+with the materiality rubric (explicit T3 grant for the locked-glob
+edit), re-pin the stage-contract hash, rerun 2-01 and 2-03 once each.

@@ -63,8 +63,11 @@ equivalent stable identifier exists anywhere in v1.
    pattern. Membership against `config/identity.v1.toml` is enforced by
    SALSA-2-06, not this schema.
 7. **New `stages[].inputs`** (optional array of digests): the artifact
-   inputs a stage consumed, completing the type contract (outputs remain
-   `stages[].artifacts`, digest-only, unchanged).
+   inputs a stage consumed, completing the type contract. **Delta
+   change to `stages[].artifacts`:** v0 permits arbitrary strings; v1
+   constrains every element to the digest pattern (`sha256:` + 64
+   lowercase hex). This is an intentional v1 tightening, not an
+   inherited rule.
 8. **New optional `stages[].digest_lineage`**: array of
    `{ "current_digest": digest, "previous_digest": digest,
       "reason": string }` per the defect-4 resolution — any post-digest
@@ -76,9 +79,13 @@ equivalent stable identifier exists anywhere in v1.
    three-way binding); there is no separate "planning approval" variant.
    **Invariant (producers never approve their own output):** for every
    approval, `approver` ≠ the `actor.accountable` of any stage whose
-   `artifacts` contain `approved_digest`. Cross-reference checking is
-   enforced in `crates/contracts` validation with Rust tests; the ajv
-   suite covers the shape and pattern rules.
+   `artifacts` contain `approved_digest`. The check is plain string
+   membership over `stages[].artifacts` (digest strings) — no artifact
+   type or registry lookup exists or is needed. A stage without `actor`
+   (deterministic) has no `accountable`, so it can never match; that is
+   the intended semantics. Cross-reference checking is coded in the
+   evidence-crate validator (see ownership below) with Rust tests; the
+   ajv suite covers the shape and pattern rules.
 10. **New optional top-level `pull_request`**:
     `{ "repo": string, "number": integer, "url": uri }` — permitted only
     when `request_type` is `"execute"` (schema conditional).
@@ -90,22 +97,56 @@ equivalent stable identifier exists anywhere in v1.
     their own work; a budget refusal cannot be recorded as success;
     terminal-outcome completeness).
 
-### Validation ownership and persistence (normative — E2-01 amendment)
+### Validation ownership and persistence (normative — E2-03 amendment)
 
-- `crates/contracts` exposes one envelope-validation entry point that
-  dispatches on the declared `schema_version` (never guesses): v0
-  records validate against v0, v1 against v1. Schema-expressible rules
-  live in the JSON Schema files; the two non-expressible v1 invariants
-  (`stage_id` uniqueness, approver≠producer cross-reference) live in
-  that same entry point as code.
-- The evidence store routes **both** `append` and `append_idempotent`
-  through this entry point before any write. No insert path bypasses
-  validation.
+This section mirrors the **verified existing architecture**; follow it
+exactly.
+
+- **How v0 actually validates today (binding precedent):** runtime
+  validation is typed serde decode into the `crates/contracts`
+  `EvidenceEnvelope` structs plus coded invariant checks in
+  `crates/evidence::validate_envelope`. There is **no runtime JSON
+  Schema evaluation anywhere**; the `jsonschema` crate is a
+  dev-dependency of `crates/contracts` used only by conformance tests
+  that compare the Rust types against the schema files. v1 replicates
+  this pattern — it does not introduce runtime schema evaluation.
+- **`crates/contracts`:** add v1 typed structs (alongside, never
+  replacing, the v0 types) that preserve the v1 schema's optionality
+  and closed enums, with dev-test conformance against
+  `evidence-envelope.v1.schema.json` in the same style as the existing
+  v0 conformance tests.
+- **`crates/evidence`:** the existing public `validate_envelope` (v0)
+  keeps its exact signature and behavior. Add a version-dispatching
+  validation step used by **both** `append` and `append_idempotent`
+  before any write: peek the declared `schema_version` string, route to
+  v0 or v1 typed validation accordingly, and reject any other value as
+  `InvalidEnvelope`. Dispatch is by declared version only — never by
+  guessing. The non-schema-expressible v1 invariants (`stage_id`
+  uniqueness, approver≠producer cross-reference) are coded checks that
+  run after a successful typed decode, so they are categorically
+  distinct from serde syntax errors by construction; **all** validation
+  failures surface through the existing
+  `EvidenceError::InvalidEnvelope(String)` — no new error taxonomy, no
+  requirement to machine-classify failure causes. Nothing is compiled
+  or loaded at initialization time, so no initialization-failure path
+  exists or needs a contract.
+- **Acceptance language (authorized divergence):** the Rust typed
+  validator is the single normative acceptance language for the store,
+  for v0 and v1 alike. The JSON Schema files are the cross-language
+  contract artifact; typed decode being stricter than the schema (e.g.
+  rejecting unknown enum spellings earlier) is today's v0 reality and
+  is explicitly authorized. Do not build a second, schema-driven
+  acceptance path into the store.
+- **Parity scope:** the ajv suite (`contracts/tests`) covers
+  schema-expressible rules only, positively and negatively, against
+  JSON fixtures. The two code-only invariants are Rust-test-only and
+  are explicitly **excluded** from ajv coverage; no parity manifest may
+  assign ajv outcomes to cases without a selectable schema and a JSON
+  instance.
 - Persistence is unchanged: the store continues to persist the exact
   serialized envelope text whose bytes the chain hash covers. v1 makes
   **no** change to the evidence table, its column types, or the hash
   definition.
-
 - New test file `contracts/tests/schema-invariants-v1.test.mjs` covering
   every schema-expressible v1 rule positively and negatively, wired into
   the npm test chain.
@@ -147,8 +188,9 @@ need to do so: STOP and escalate.
       approve their own output" enforced on `accountable` with positive
       and negative tests; `stage_id` uniqueness rejected with a test.
 - [ ] Both `append` and `append_idempotent` validate via the single
-      version-dispatching entry point; mixed-version chain verifies
-      clean; no change to the evidence table or hash definition.
+      version-dispatching step in `crates/evidence` (v0 public API
+      unchanged); mixed-version chain verifies clean; no change to the
+      evidence table or hash definition.
 
 ## 5. Dependencies
 
