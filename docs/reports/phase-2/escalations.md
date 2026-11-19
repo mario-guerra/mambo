@@ -55,3 +55,58 @@ under-specifies.
 
 **Operator ruling (2026-11-19):** approved — amend ticket, rerun
 planning once.
+
+## E2-02 — SALSA-2-03 planning run escalated at critique (2026-11-19)
+
+**Request:** `01a1f5ec-7209-7c9b-a3b5-670ef92cb836`, evidence seq 18,
+hash `097bd458…`. Risk tier T2 (`intake.plan.declared-paths.t2`).
+Critique held 3 times; budget used $1.82 of $5.00.
+
+**Final defects (verbatim):**
+
+1. The plan presents a concrete implementation and completion gate while
+   leaving migration discovery, lock legality, runtime construction, role
+   topology, and test-fixture feasibility unverified.
+2. The proposed PostgreSQL `btrim` constraint does not enforce the same
+   whitespace rule likely implied by Rust `str::trim`, contradicting the
+   claimed shared media-type invariant.
+3. `ExistingSizeMismatch` models an effectively unreachable state under
+   the proposed API and validation order, adding dead public surface and
+   contrived tests.
+4. The plan defines validity in terms of verified persisted bytes but
+   allows successful `put` to return without verifying those persisted
+   bytes.
+5. The deterministic concurrency suite exercises only conflict against an
+   admin-preinserted row and never tests the real empty-key writer race.
+6. The plan unnecessarily performs deliberate corruption in the
+   production-schema test table despite already defining an isolated
+   corruption fixture.
+7. The proposed async-only store API has no verified integration path
+   into the existing synchronous CLI.
+
+**Architect analysis:** same failure class as E2-01 — ticket
+under-specification plus one architect error: the planning request's
+declared targets omitted the `salsa-cli` source, so the planner could
+not verify the CLI's runtime model (defect 7) and critique correctly
+refused to take it on faith. Defects 2, 4, 5, 6 are design decisions the
+ticket should pin down; 1 and 3 are plan-rigor findings the amended
+ticket forecloses by specifying the store API surface exactly.
+
+**Disposition — what you're deciding:** whether the architect amends
+SALSA-2-03 to specify (a) media-type validation in Rust only, DB
+constraint limited to a simple pattern (no duplicated whitespace
+semantics), (b) `put` verifies persisted bytes by read-back digest
+comparison before returning, (c) the exact error enum (no unreachable
+variants), (d) the dual-writer empty-key race test, (e) corruption tests
+only against an isolated fixture table, (f) CLI integration via the
+existing tokio runtime already used by `verify-chain` — and reruns
+planning once with the CLI source included in the declared targets.
+
+**What can go wrong:** ~$2 more planning spend; a third escalation if
+still under-specified; over-specification making the plan transcriptive
+(acceptable for storage-layer infrastructure).
+
+**Recommendation:** amend and rerun once with corrected targets.
+
+**Operator ruling (2026-11-19):** approved — amend ticket, rerun
+planning once with corrected targets.
