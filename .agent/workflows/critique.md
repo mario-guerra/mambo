@@ -19,6 +19,19 @@ Only after completing these checks, proceed to critique.
 
 now turn around and critique this plan. What are the gaps? unstated assumptions? brittle design elements? code smells? And anything else you don't like?
 
+### ⚖️ Verdict Rubric (binding)
+
+A `DEFECT:` line is reserved for **material** findings. A finding is material only if it would:
+
+- cause the implementation to fail the ticket's acceptance criteria or Validation section,
+- violate a stated invariant, policy, schema, or `.lockedfiles` protection,
+- produce incorrect runtime behavior or data loss, or
+- force rework if discovered after implementation (not merely "could be tidier").
+
+Everything else — style preferences, test-structure taste, speculative robustness concerns, alternative designs you'd prefer — goes in the critique body as an **advisory**, never as a `DEFECT:` line.
+
+**GO is the required verdict when no material defects remain, even if advisories exist.** Do not hold a plan to re-litigate advisories, and do not escalate the pedantry level on later iterations: if a revision resolves every defect you previously named and introduces no new material defect, the verdict is GO.
+
 ### 🚫 Anti-Patterns to Flag
 
 1. **Gold-Plating:** Building features or abstractions "just in case" they are needed in the future (YAGNI).

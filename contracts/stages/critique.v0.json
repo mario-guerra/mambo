@@ -6,7 +6,7 @@
   "kind": "probabilistic",
   "skill_ref": {
     "path": ".agent/workflows/critique.md",
-    "content_hash": "sha256:f5b4703ca509cb6d776b056a99dbc3002c393eef6b22cccee8fb7a707187a10e"
+    "content_hash": "sha256:7d0b3d3d465cb8fadfdb53541bfda946f46f9cd4c4f8fd5ddcff9ff38bc6561f"
   },
   "model_route": {
     "tier": "strong",
