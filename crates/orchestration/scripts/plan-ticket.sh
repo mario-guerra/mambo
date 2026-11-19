@@ -83,7 +83,7 @@ PURPOSE=${PLAN_PURPOSE:-"Produce an implementation plan for ticket $TICKET_TITLE
 
 WORK="$ROOT/.tmp/plan-$(echo "$TICKET_ID" | tr '[:upper:]' '[:lower:]')"
 mkdir -p "$WORK"
-CHECKOUT="$WORK/checkout-root/software-salsa"
+CHECKOUT="$WORK/checkout-root/salsa"
 if [[ ! -d "$CHECKOUT/.git" ]]; then
   rm -rf "$CHECKOUT"
   git clone --no-local --quiet "$ROOT" "$CHECKOUT"
@@ -152,7 +152,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-SALSA_OPERATOR_TOKEN="$TOKEN" SALSA_REPOSITORY_SLUG=mario-guerra/software-salsa \
+SALSA_OPERATOR_TOKEN="$TOKEN" SALSA_REPOSITORY_SLUG=mario-guerra/salsa \
 SALSA_REPOSITORY_PATH="$CHECKOUT" SALSA_INTAKE_PORT=3000 \
   "$ROOT/crates/target/debug/examples/serve" >"$ATTEMPT/intake.log" 2>&1 &
 INTAKE_PID=$!
@@ -193,7 +193,7 @@ python3 - "$ATTEMPT/request.json" "$ATTEMPT/intake-response.json" "$ATTEMPT/work
 import json, pathlib, sys
 request = json.loads(pathlib.Path(sys.argv[1]).read_text())
 intake = json.loads(pathlib.Path(sys.argv[2]).read_text())
-body = {"request": {"request": request, "target_refs": intake["target_refs"], "checkout_ref": "software-salsa", "context_budget_bytes": 262_144}}
+body = {"request": {"request": request, "target_refs": intake["target_refs"], "checkout_ref": "salsa", "context_budget_bytes": 262_144}}
 pathlib.Path(sys.argv[3]).write_text(json.dumps(body, separators=(",", ":")))
 PY
 
