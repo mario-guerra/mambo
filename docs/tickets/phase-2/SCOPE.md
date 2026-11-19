@@ -1,9 +1,9 @@
 # Phase 2 scope — the Execution Loop
 
-**Status: PARTIALLY RATIFIED (operator, 2026-11-19).** D2 and D3 approved
-as-is. D1 ratified as amended below. **Ticket design is paused** until the
-eight seed defects have ratified architecture resolutions (see
-`docs/architecture/execution-loop-defect-resolutions.md`). Ratified scope is
+**Status: RATIFIED (operator, 2026-11-19).** D1 as amended below; D2 and
+D3 as-is. The eight seed defects have ratified architecture resolutions
+(`docs/architecture/execution-loop-defect-resolutions.md`, ratified in
+full 2026-11-19); the ticket-design pause is lifted. Ratified scope is
 frozen; changes thereafter follow the amendment discipline.
 
 ## Mission

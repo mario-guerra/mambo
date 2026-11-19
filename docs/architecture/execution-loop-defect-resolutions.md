@@ -1,8 +1,9 @@
 # Execution-loop defect resolutions
 
-**Status: Defects 2–8 RATIFIED (operator, 2026-11-19). Defect 1 amended
-per operator query (retroactive import made mandatory-where-possible);
-awaiting ratification of the amended text.**
+**Status: RATIFIED in full (operator, 2026-11-19).** Defects 2–8 as
+drafted; defect 1 as amended (retroactive import mandatory where bytes
+survive). These resolutions are frozen design inputs for the SALSA-2
+ticket set; changes follow the amendment discipline.
 
 The eight defects below are the verbatim critique output of escalated run
 `01a1f09e-e043-78bd-9cb3-3a7c19fac032` (seq 14), upheld by T3 ruling as
