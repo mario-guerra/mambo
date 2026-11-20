@@ -173,7 +173,7 @@ None (parallel-safe with every other wave-1 ticket; touches only
   tier, selects the model.
 - SALSA-2-12 consumes `planning_usd` for the `salsa plan` verb; the
   execution dispatch path (2-11) consumes `execution_usd`.
-- Any future stage (e.g. SALSA-2-02's `code`/`review`/`fix`/`verify`)
+- Any future stage (e.g. SALSA-2-02's `code`/`review`/`fix`/`test`)
   requires a same-named route added to the table before first dispatch —
   fail-closed at route lookup until then.
 
