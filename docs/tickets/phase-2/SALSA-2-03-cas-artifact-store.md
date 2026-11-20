@@ -5,6 +5,13 @@
 `01a1f5ec-7209-7c9b-a3b5-670ef92cb836` held at critique): the design
 points below are now normative — the plan and implementation transcribe
 them, they do not design them.
+**Amended 2026-11-20 per escalation E2-09** (ratified plan
+`01a1f681-96ac-7e2f-a31f-739e5414f91e` rejected at operator
+ratification): this ticket previously asserted an "existing migration
+flow" that does not exist, forcing the plan to invent one. The migration
+application mechanism is now decided by **ADR-0009** (`salsa migrate`),
+and this ticket delivers its first implementation. Edits are integrated
+inline per the amendment protocol (no third layer).
 
 ## 1. Overview
 
@@ -19,10 +26,11 @@ the CAS makes the digests dereferenceable.
 
 Spec: defect-resolutions preamble + defect 1 (normative), ADR-0007 grant
 discipline (mirrored), SF-1-05 store conventions (migration layout, role
-split, no ORM).
+split, no ORM), ADR-0009 migration mechanism (normative).
 
 - New crate `crates/artifact-store` with migration
-  `migrations/0001_artifact_store.sql`, applied by `factory_migrate`:
+  `migrations/0001_artifact_store.sql`, applied by `factory_migrate` via
+  `salsa migrate` (ADR-0009):
 
   ```sql
   CREATE TABLE artifacts (
@@ -86,13 +94,35 @@ split, no ORM).
   DATABASE` runs from an administrative connection attached to a
   different maintenance database. No configurable table names, no
   search-path tricks, no test seams inside production code.
-- **CLI integration:** the `salsa` CLI already drives async `sqlx` work
-  (e.g. `verify-chain`) through its existing tokio runtime; `salsa
-  artifact` subcommands use the same pattern. No new runtime machinery,
+- **CLI integration:** the `salsa` CLI drives async database work through
+  its existing tokio runtime, but it does **not** currently depend on
+  `sqlx` (it uses `tokio-postgres`; `verify-chain` reaches `sqlx` only
+  inside the evidence crate). The `salsa artifact` and `salsa migrate`
+  subcommands construct a `sqlx::PgPool` directly — the permitted
+  `sqlx` dependency addition below covers this. Every CLI-created pool is
+  explicitly closed before its command returns. No new runtime machinery,
   no blocking-bridge crate.
+- **Migration runner (normative — ADR-0009, E2-09 amendment).** This
+  ticket delivers the `salsa migrate` subcommand exactly as ADR-0009
+  specifies: an embedded ordered registry (identity `<crate>/<filename>`
+  + `include_str!` content) covering the two existing migrations
+  (`evidence/0001_evidence_store.sql`,
+  `model-gateway/0001_model_attribution.sql`) and the new
+  `artifact-store/0001_artifact_store.sql`; a
+  `factory_schema_migrations` state table created by the runner
+  (`identity` PK, `sha256`, `applied_at`, `applied_by`); a
+  transaction-scoped advisory lock; one transaction per migration
+  (migration + registry row together); fail-closed on sha256 drift of an
+  applied identity; `--baseline` records all registered migrations as
+  applied without executing them (one-time adoption for the
+  hand-migrated dev database). Connects via
+  `FACTORY_MIGRATE_DATABASE_URL`. A workspace test asserts every
+  `crates/*/migrations/*.sql` file is registered. The plan transcribes
+  this mechanism; it does not redesign it, and it does not introduce
+  Compose services or shell entrypoints for migration.
 - **Store conventions** (mirrors the evidence crate exactly): migrations
   in `crates/artifact-store/migrations/`, applied by `factory_migrate`
-  via the existing migration flow; role topology unchanged
+  via `salsa migrate` (ADR-0009); role topology unchanged
   (`factory_migrate` DDL-only, `factory_writer` INSERT/SELECT);
   integration tests use the same dev-stack feature-gating pattern as
   `crates/evidence`.
@@ -123,8 +153,18 @@ split, no ORM).
   and DELETE as `factory_writer` are permission-denied; corrupted-read
   fails closed (isolated fixture table only); invalid media types
   rejected on write and on read.
-- Live smoke: `salsa artifact put` a small file, `salsa artifact get` it
-  back, `diff` clean, against the running `salsa-control-plane` stack.
+- Migration-runner tests (disposable database, same isolation mechanics
+  as the corruption fixture): `salsa migrate`'s library path applies all
+  registered migrations to a fresh database and a second run is a no-op;
+  sha256 drift of an applied identity fails closed applying nothing;
+  `--baseline` records every registered identity without executing DDL.
+  Registry-completeness test: every `crates/*/migrations/*.sql` is
+  registered.
+- Live smoke: `salsa migrate --baseline` once against the existing dev
+  database (records the two hand-applied migrations), then
+  `salsa migrate` (applies `artifact-store/0001`), then `salsa artifact
+  put` a small file, `salsa artifact get` it back, `diff` clean, against
+  the running `salsa-control-plane` stack.
 
 ## 4. Acceptance criteria
 
@@ -141,7 +181,10 @@ split, no ORM).
 - [ ] Dual-writer empty-key race test present and deterministic.
 - [ ] CLI round-trip works against the live dev stack; `-o` never
       clobbers an existing file.
-- [ ] No ORM; migration applied by `factory_migrate` only.
+- [ ] No ORM; migration applied by `factory_migrate` only, via
+      `salsa migrate` per ADR-0009 (registry, advisory lock, per-migration
+      transaction, sha256 drift fail-closed, idempotent re-run,
+      `--baseline`).
 
 ## 5. Dependencies
 
@@ -162,9 +205,16 @@ For `crates/artifact-store`: `sqlx` (postgres, runtime-tokio), `sha2`,
 `hex`, `tokio` — the same families the evidence crate already uses, same
 versions as the workspace.
 
+For `crates/salsa-cli`: `sqlx` and `sha2` at the same workspace versions
+(the CLI currently uses `tokio-postgres` and cannot construct a
+`sqlx::PgPool`; the artifact subcommands and the migration runner both
+require one). No other additions.
+
 ## 8. Out of scope
 
 The retroactive import sweep and planning-workflow integration (2-04);
 any HTTP service surface (in-process crate is the n=1 design; service
 exposure is a gap-ledger concern); retention/GC; compression;
-external/object storage backends (documented upgrade path only).
+external/object storage backends (documented upgrade path only); any
+Compose wrapper service for `salsa migrate` (ADR-0009 permits one later;
+this ticket must not add it).

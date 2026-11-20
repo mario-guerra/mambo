@@ -52,6 +52,19 @@ planning pass. A ticket may carry at most one amendment layer: if a second
 amendment would contradict or qualify an earlier one, the ticket is
 rewritten clean instead, so planning always consumes one coherent document.
 
+**New in Phase 2 — plan authority boundary (E2-09).** A plan resolves
+ambiguity only *within* its ticket's scope. If satisfying the ticket
+requires designing cross-cutting infrastructure — any mechanism, service,
+table, convention, or protocol that other tickets would reuse or be bound
+by — the plan does not design it: the run escalates the gap to the
+architect, who decides it at the architecture level (ADR or ticket
+amendment) before planning resumes. A ratification brief must list every
+judgment call a plan made; a cross-cutting invention appearing there is
+grounds for rejection regardless of design quality. (Origin: the first
+ratified SALSA-2-03 plan invented the factory's migration mechanism to
+repair a false ticket premise; rejected at ratification, decided properly
+as ADR-0009.)
+
 ## Ticket set (ratified 2026-11-19; 2-12 amended per D4 2026-11-20)
 
 Order respects the dependency graph; contracts land before the code that

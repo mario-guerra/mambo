@@ -411,3 +411,55 @@ The plan awaits T2 operator ratification per D4.
 
 **Operator ruling:** fix architected and implemented per the operator's
 directive ("architect the proper fix and implement it", 2026-11-20).
+
+## E2-09 — Plan-level invention of cross-cutting infrastructure (SALSA-2-03 plan rejected at ratification)
+
+**Date:** 2026-11-20 · **Status:** RESOLVED (operator ruling 2026-11-20)
+
+**Context.** The first convergent SALSA-2-03 planning run (request
+`01a1f681-96ac-7e2f-a31f-739e5414f91e`, evidence seq 26, $2.62) reached
+T2 operator ratification. The ratification brief surfaced three judgment
+calls; judgment call 1 was that the plan **designed the factory's schema
+migration mechanism** (a one-shot Compose service `artifact-migrate`, a
+shell entrypoint, and a hand-rolled `factory_schema_migrations` registry).
+
+**Root cause (architect defect).** The ticket asserted its migration
+would be applied "via the existing migration flow." No such flow exists:
+`infra/compose/README.md` names `factory_migrate` as "the future DDL
+role," and the phase-1 migrations were applied by hand. The critique gate
+correctly held pass 1 on "no executable migration path"; the revise
+stage, forced to make the plan executable within frozen inputs, filled
+the architecture gap at plan level. Competent design, wrong decision
+level: a per-ticket plan binds nothing, weighs no alternatives, and is
+undiscoverable as architecture.
+
+**Operator ruling.** Reject the plan (grounds: judgment call 1 exceeds
+plan authority). Directives, all operator-authorized 2026-11-20
+("yep, do it"), including the T3 authorization required to create a file
+under the locked `docs/architecture/adr/*` path:
+
+1. **ADR-0009** (`salsa migrate`) decides the migration mechanism at the
+   architecture level: CLI subcommand, embedded ordered registry,
+   `factory_schema_migrations` state table, advisory lock, sha256 drift
+   fail-closed, `--baseline` adoption path. The plan-invented
+   Compose/shell design and `sqlx::migrate!` were weighed and rejected
+   (see the ADR's alternatives table).
+2. **SALSA-2-03 amended inline** (second amendment integrated, not
+   layered, per the E2-08 protocol): false "existing migration flow" and
+   "CLI already drives sqlx" premises corrected; the ticket now delivers
+   the first `salsa migrate` implementation per ADR-0009; permitted
+   dependencies extended for `crates/salsa-cli` (`sqlx`, `sha2`).
+3. **Plan authority boundary** added to the phase-2 README: plans resolve
+   ambiguity only within ticket scope; cross-cutting gaps escalate
+   instead of being improvised; ratification briefs must list every
+   judgment call.
+4. Rerun SALSA-2-03 planning against the amended ticket + ADR-0009.
+
+**Gaps noted.** (a) The CLI has `salsa approve plan` but no reject verb;
+this rejection is recorded here and envelope seq 26 remains `pending`,
+superseded by the rerun — a `reject` verb with an evidence-recorded
+human verdict belongs in a future ticket. (b) The ratification-brief
+practice (one-page decision memo for every T2+ ratification: decision
+requested, what the gates verified, judgment calls, blast radius,
+spend, recommendation) is adopted as architect protocol as of this
+escalation; pipeline codification as a stage remains future work.
