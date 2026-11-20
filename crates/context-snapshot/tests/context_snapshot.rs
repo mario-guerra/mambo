@@ -119,13 +119,15 @@ fn source_context_repeated_runs_are_byte_identical() {
 
 #[test]
 fn fixture_matches_golden_map_and_covers_module_items() {
-    let artifact = generate_repomap(&fixture_repo(), usize::MAX).expect("fixture maps");
+    let artifact =
+        generate_repomap(&fixture_repo(), ["docs", "src"], usize::MAX).expect("fixture maps");
     assert_eq!(artifact.bytes, EXPECTED_MAP);
     assert_eq!(artifact.total_size_bytes, artifact.bytes.len());
     assert_eq!(artifact.artifact_ref, sha256_artifact_ref(&artifact.bytes));
 
     let map: Value = serde_json::from_slice(&artifact.bytes).expect("map is JSON");
-    let items = map["files"]
+    assert_eq!(map["schema_version"], "repomap.v2");
+    let items = map["detail"]
         .as_array()
         .expect("files")
         .iter()
@@ -152,20 +154,127 @@ fn fixture_matches_golden_map_and_covers_module_items() {
 
 #[test]
 fn repeated_runs_are_byte_identical() {
-    let first = generate_repomap(&fixture_repo(), usize::MAX).expect("first run");
-    let second = generate_repomap(&fixture_repo(), usize::MAX).expect("second run");
+    let first =
+        generate_repomap(&fixture_repo(), ["src", "docs/guide.md"], usize::MAX).expect("first run");
+    let second = generate_repomap(&fixture_repo(), ["docs/guide.md", "src"], usize::MAX)
+        .expect("second run");
     assert_eq!(first.bytes, second.bytes);
     assert_eq!(first.artifact_ref, second.artifact_ref);
 }
 
 #[test]
-fn unknown_language_is_accounted_for() {
-    let artifact = generate_repomap(&fixture_repo(), usize::MAX).expect("fixture maps");
+fn detail_tier_covers_only_declared_scope_and_skeleton_covers_every_file() {
+    let artifact = generate_repomap(&fixture_repo(), ["src"], usize::MAX).expect("scoped map");
     let map: Value = serde_json::from_slice(&artifact.bytes).expect("map is JSON");
-    assert_eq!(map["files"].as_array().expect("files").len(), 2);
+    assert_eq!(map["schema_version"], "repomap.v2");
+
+    let detail = map["detail"].as_array().expect("detail");
+    assert_eq!(detail.len(), 1, "detail covers only the declared scope");
+    assert_eq!(detail[0]["path"], "src/lib.rs");
+    assert!(
+        !detail[0]["items"].as_array().expect("items").is_empty(),
+        "in-scope files carry symbol items"
+    );
+
+    let skeleton = map["skeleton"].as_array().expect("skeleton");
+    let paths = skeleton
+        .iter()
+        .map(|file| file["path"].as_str().expect("path"))
+        .collect::<Vec<_>>();
+    assert_eq!(paths, ["data.unknown", "docs/guide.md", "src/lib.rs"]);
+    let guide = &skeleton[1];
+    assert_eq!(guide["language"], "markdown");
+    assert_eq!(
+        guide["size_bytes"].as_u64().expect("size"),
+        fs::metadata(fixture_repo().join("docs/guide.md"))
+            .expect("guide metadata")
+            .len()
+    );
+    assert!(
+        guide.get("items").is_none(),
+        "out-of-scope files are skeleton-only"
+    );
+    assert_eq!(skeleton[0]["size_bytes"], 3);
+    assert!(
+        skeleton[0].get("language").is_none(),
+        "unsupported files carry no language"
+    );
+}
+
+#[test]
+fn empty_declared_paths_produce_a_skeleton_only_map() {
+    let artifact = generate_repomap(&fixture_repo(), Vec::<&str>::new(), usize::MAX)
+        .expect("skeleton-only map");
+    let map: Value = serde_json::from_slice(&artifact.bytes).expect("map is JSON");
+    assert_eq!(map["detail"].as_array().expect("detail").len(), 0);
+    assert_eq!(map["skeleton"].as_array().expect("skeleton").len(), 3);
+}
+
+#[test]
+fn binary_supported_files_stay_in_skipped_files() {
+    let temporary = TestDirectory::new();
+    fs::write(
+        temporary.path().join("binary.rs"),
+        b"\xff\xfepub fn broken()",
+    )
+    .expect("binary fixture");
+    fs::write(temporary.path().join("ok.rs"), "pub fn ok() {}\n").expect("text fixture");
+
+    let artifact = generate_repomap(temporary.path(), ["."], usize::MAX).expect("map");
+    let map: Value = serde_json::from_slice(&artifact.bytes).expect("map is JSON");
     assert_eq!(map["skipped_files"].as_array().expect("skips").len(), 1);
-    assert_eq!(map["skipped_files"][0]["path"], "data.unknown");
-    assert_eq!(map["skipped_files"][0]["size_bytes"], 3);
+    assert_eq!(map["skipped_files"][0]["path"], "binary.rs");
+    assert_eq!(map["skipped_files"][0]["size_bytes"], 17);
+    let skeleton = map["skeleton"].as_array().expect("skeleton");
+    assert_eq!(skeleton.len(), 1, "skipped files do not reach the skeleton");
+    assert_eq!(skeleton[0]["path"], "ok.rs");
+}
+
+#[test]
+fn ticket_scoped_map_meets_the_budget_that_unscoped_extraction_exceeds() {
+    // v1 could no longer meet the original 256 KiB operator budget (evidence
+    // seqs 34-35: 283,139 bytes unscoped). Reproduce the failure mode against
+    // a fixture: full-repo symbol detail blows the budget, a ticket-sized
+    // declared scope lands far under it.
+    const V1_OPERATOR_BUDGET_BYTES: usize = 256 * 1024;
+    let temporary = TestDirectory::new();
+    fs::create_dir(temporary.path().join("wide")).expect("wide tree");
+    fs::create_dir(temporary.path().join("scoped")).expect("scoped tree");
+    for file in 0..128 {
+        let mut source = String::new();
+        for item in 0..24 {
+            source.push_str(&format!(
+                "pub fn generated_symbol_with_a_long_descriptive_name_{file:03}_{item:02}(argument: usize) -> usize {{\n    argument\n}}\n"
+            ));
+        }
+        fs::write(
+            temporary.path().join(format!("wide/module_{file:03}.rs")),
+            source,
+        )
+        .expect("wide module");
+    }
+    fs::write(
+        temporary.path().join("scoped/lib.rs"),
+        "pub fn ticket_scope() {}\n",
+    )
+    .expect("scoped source");
+
+    let unscoped =
+        generate_repomap(temporary.path(), ["."], usize::MAX).expect("unscoped map still renders");
+    assert!(
+        unscoped.total_size_bytes > V1_OPERATOR_BUDGET_BYTES,
+        "fixture must reproduce the v1 overflow ({} bytes)",
+        unscoped.total_size_bytes
+    );
+
+    let scoped = generate_repomap(temporary.path(), ["scoped"], V1_OPERATOR_BUDGET_BYTES)
+        .expect("scoped map passes the budget v1 could not meet");
+    assert!(scoped.total_size_bytes < V1_OPERATOR_BUDGET_BYTES);
+    let map: Value = serde_json::from_slice(&scoped.bytes).expect("map is JSON");
+    let detail = map["detail"].as_array().expect("detail");
+    assert_eq!(detail.len(), 1);
+    assert_eq!(detail[0]["path"], "scoped/lib.rs");
+    assert_eq!(map["skeleton"].as_array().expect("skeleton").len(), 129);
 }
 
 #[test]
@@ -226,12 +335,13 @@ fn git_metadata_directory_and_pointer_do_not_affect_artifact() {
     let checkout = temporary.path().join("checkout");
     fs::create_dir(&checkout).expect("checkout directory");
     fs::write(checkout.join("main.rs"), "pub fn stable() {}\n").expect("source file");
-    let baseline = generate_repomap(&checkout, usize::MAX).expect("baseline map");
+    let baseline = generate_repomap(&checkout, ["main.rs"], usize::MAX).expect("baseline map");
 
     fs::create_dir_all(checkout.join(".git/objects")).expect("git metadata directory");
     fs::write(checkout.join(".git/objects/dummy"), "changing git state")
         .expect("git metadata file");
-    let with_directory = generate_repomap(&checkout, usize::MAX).expect("directory map");
+    let with_directory =
+        generate_repomap(&checkout, ["main.rs"], usize::MAX).expect("directory map");
     assert_eq!(with_directory.bytes, baseline.bytes);
     assert_no_git_entries(&with_directory.bytes);
 
@@ -241,14 +351,14 @@ fn git_metadata_directory_and_pointer_do_not_affect_artifact() {
         "gitdir: ../external-worktree-metadata\n",
     )
     .expect("git pointer file");
-    let with_pointer = generate_repomap(&checkout, usize::MAX).expect("pointer map");
+    let with_pointer = generate_repomap(&checkout, ["main.rs"], usize::MAX).expect("pointer map");
     assert_eq!(with_pointer.bytes, baseline.bytes);
     assert_no_git_entries(&with_pointer.bytes);
 }
 
 fn assert_no_git_entries(bytes: &[u8]) {
     let map: Value = serde_json::from_slice(bytes).expect("map is JSON");
-    for section in ["files", "skipped_files"] {
+    for section in ["skeleton", "detail", "skipped_files"] {
         assert!(
             map[section]
                 .as_array()
@@ -266,7 +376,7 @@ fn assert_no_git_entries(bytes: &[u8]) {
 
 #[test]
 fn oversized_map_fails_with_named_substantive_defect() {
-    let error = generate_repomap(&fixture_repo(), 1).expect_err("one byte cannot fit map");
+    let error = generate_repomap(&fixture_repo(), ["src"], 1).expect_err("one byte cannot fit map");
     assert_eq!(error.defect(), Some(MAP_EXCEEDS_CONTEXT_BUDGET));
     assert!(matches!(
         error,
@@ -324,7 +434,7 @@ fn repository_run_emits_schema_valid_deterministic_stage_record() {
         serde_json::from_value(contract_json).expect("typed deterministic contract");
     assert_eq!(
         contract.expected_outputs,
-        ["repomap.v1", "source-context.v1"]
+        ["repomap.v2", "source-context.v1"]
     );
     let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()

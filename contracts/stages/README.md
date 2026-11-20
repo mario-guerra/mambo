@@ -38,7 +38,7 @@ The scheduler owns `execution_plane`, so it is intentionally omitted.
 
 The pinned critique and architect skills mandate source-level verification
 ("read the relevant source file", "verify with a grep"), but the v0 contracts
-supplied only `plan.v1` and `repomap.v1` (symbols and signatures, no source
+supplied only `plan.v1` and the v1 repo map (symbols and signatures, no source
 bodies) with an empty `tool_allowlist`. A strong model honoring the skill must
 HOLD, so live planning runs exhausted the critique gate by construction. The
 first live dogfood runs surfaced this; the resolution was architect-designed
@@ -67,3 +67,25 @@ declared — the same paths that set the risk-tier floor. Determinism rules:
   request's `context_budget_bytes` when smaller.
 - Identical tree + identical request targets must yield byte-identical
   artifacts.
+
+## Amendment A3: repomap.v2 (SALSA-2-16)
+
+The v1 repo map extracted every symbol of every supported file, so it grew
+O(repo symbols) and fail-closed against the operator context budget as the
+factory built itself (evidence seqs 34–35). `repomap.v2` is a two-tier map:
+a repo-wide skeleton tier (every walked file with `path`, `size_bytes`, and
+`language` when an extractor supports it — no symbol items) plus a detail
+tier with full symbol extraction only for files under the request's declared
+target paths (the same path semantics as `source-context.v1`). Empty declared
+paths yield an empty detail tier, never repo-wide detail. Determinism,
+`skipped_files`, `total_size_bytes`, and the fail-closed budget check are
+unchanged from v1.
+
+Changes:
+
+- `context-snapshot.v0` emits `repomap.v2` in place of the v1 map.
+- `architect.v0`, `critique.v0`, `revise.v0`, and `happy-gate.v0` take their
+  `repository-map` input as `repomap.v2`.
+- No dual-version support: v0 planning evidence already on the chain refers
+  to v1 maps by digest and remains resolvable from the CAS; new runs emit
+  v2 only.
