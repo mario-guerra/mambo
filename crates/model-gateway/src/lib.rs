@@ -206,7 +206,12 @@ impl Gateway {
         let route = self.routing.route(&request.route_class)?;
         let response = self
             .provider
-            .complete(&route.model, &request.prompt, max_output_tokens)
+            .complete(
+                &route.model,
+                &request.prompt,
+                max_output_tokens,
+                &route.reasoning_effort,
+            )
             .await?;
         let cost_usd = calculate_cost(route.price, &response.usage)?;
         let attribution = AttributionRow {
