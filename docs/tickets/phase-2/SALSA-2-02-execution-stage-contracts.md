@@ -124,9 +124,13 @@ interactive-agent skill, not a factory runner spec).
 - `retry`: `none`, `max_attempts` 1, `max_format_repairs` 0.
 - `idempotency_key`: `request:test:report:v0`.
 
-**N6 — Conformance coverage.**
+**N6 — Conformance coverage.** *(Amended per E2-13 ruling, 2026-11-20.)*
 The existing `all_stage_contracts_validate_and_reference_hashed_skills`
-test covers schema validity and skill hashes automatically. Add one
+test covers schema validity and skill hashes automatically, but it also
+pins the expected stage-name set to the seven planning names — extend
+exactly that pinned set (`expected_names` and its count assertion) to
+the eleven names of the frozen v1 stage vocabulary; no other change to
+the pre-existing tests is permitted. Add one
 focused test to `crates/contracts/tests/stage_contracts.rs` (file is not
 locked) asserting the execution-loop wiring: `review` routes HOLD to
 `fix` and publishes/consumes `review-findings.v1` (E2-08); `test` routes
@@ -153,7 +157,9 @@ two existing tests.
 2. Field values match N2–N5 exactly (kinds, tiers, independence,
    inputs/outputs, verdicts, budgets, retries, idempotency keys).
 3. The N6 wiring test exists and passes; the two pre-existing tests in
-   `stage_contracts.rs` are unmodified and green.
+   `stage_contracts.rs` are green, modified only by the E2-13-ruled
+   extension of the pinned stage-name set to the frozen 11-name
+   vocabulary.
 4. No locked file touched; no change under `contracts/schemas/` or
    `.agent/workflows/`; no model-name literal outside `config/`.
 5. DoD green from `crates/`: `cargo fmt --check`, `cargo clippy
