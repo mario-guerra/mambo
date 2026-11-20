@@ -262,3 +262,57 @@ already embeds and validates schemas.)
 Any v0 modification; migrating or re-validating existing records;
 approval/identity *enforcement* code (2-05, 2-06); the disposition CLI
 (2-14); consistency-checker extension (2-08).
+
+## Amendment 1 — stage-name vocabulary ruling (2026-11-20)
+
+**Trigger:** The converged plan (request
+`01a1f94e-8ff0-71c6-aa1c-0dea7c6fb04e`, evidence seq 30) correctly
+refused to resolve a contradiction between the body's "v1 is a superset
+of v0's expressive power" sentence and delta item 3's closed ten-name
+stage enum, and demanded a ticket-owner ruling. This amendment is that
+ruling. Per the plan-authority boundary (E2-09), the ruling lands here,
+not in the plan.
+
+**Verified facts (sources read 2026-11-20):**
+- v0's `stageName` enum (`contracts/schemas/evidence-envelope.v0.schema.json`
+  `$defs.stageName`; mirrored by `string_enum!(StageName …)` at
+  `crates/contracts/src/lib.rs:180`) has 15 names: the 7 planning names
+  `intake-classify`, `context-snapshot`, `architect`, `critique`,
+  `revise`, `happy-gate`, `tickets` plus `scaffold`, `code`, `review`,
+  `fix`, `test`, `security-review`, `package-pr`, `policy-decision`.
+- Every live evidence record ever written uses only the 7 planning
+  names (verified by `SELECT DISTINCT` over `evidence_records`).
+- The ratified Phase 2 ticket set defines the execution-loop stage
+  contracts as exactly `code`, `review`, `fix`, `verify`
+  (`docs/tickets/phase-2/README.md`, SALSA-2-02 row).
+
+**Ruling (normative; overrides conflicting body prose):**
+
+1. v1 **intentionally narrows** the stage-name vocabulary. The v1
+   `stages[].name` closed enum is exactly these 11 names:
+   - planning: `intake-classify`, `context-snapshot`, `architect`,
+     `critique`, `revise`, `happy-gate`, `tickets`;
+   - execution: `code`, `review`, `fix`, `verify`.
+   Delta item 3 is amended to include `tickets` among the planning
+   names; its conditional is unchanged (execution names valid only when
+   `request_type` is `"execute"`).
+2. The five dropped v0 names (`scaffold`, `test`, `security-review`,
+   `package-pr`, `policy-decision`) are Phase 0 speculative vocabulary
+   superseded by the ratified Phase 2 execution loop. No evidence record
+   has ever used them, and no Phase 2 ticket defines a stage contract
+   for them. A future phase that needs a new stage name bumps the
+   envelope version; names are never added to a frozen schema.
+3. **Precedence rule:** the "superset of v0's expressive power"
+   sentence in the body refers to v1 carrying forward every v0
+   *invariant* (evaluator independence, budget-refusal, terminal-outcome
+   completeness), not to accepting every v0-valid document. Where the
+   numbered field-level delta conflicts with general carry-forward
+   prose, **the numbered delta governs**. v0 records remain valid under
+   v0 forever; v1 claims no backward document-acceptance obligation.
+
+**Plan interaction:** the converged plan's Phase 0 step 1 names this
+amendment as its external prerequisite; the authorized decision-maker is
+the ticket owner (architect, ratified by the operator with the plan).
+The exact vocabulary and compatibility rule to transcribe into the
+schema, AJV fixtures, V1 Rust enum, and coded `request_type` validation
+is ruling item 1 above.
