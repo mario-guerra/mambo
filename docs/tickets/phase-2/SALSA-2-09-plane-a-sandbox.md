@@ -1,6 +1,6 @@
 # SALSA-2-09: Plane A sandbox — pinned image, egress proxy, workspace lifecycle
 
-**Sprint:** 1 · **Priority:** P0 · **Effort:** M · **Status:** READY
+**Sprint:** 1 · **Priority:** P0 · **Effort:** M · **Status:** MERGED (97e06d7, 2026-11-20; smoke independently verified)
 **Dispatch mode:** factory planning run (not direct).
 
 ## 1. Overview
