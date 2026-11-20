@@ -1,0 +1,49 @@
+# Plane A sandbox image (SALSA-2-09, ADR-0003/ADR-0005).
+#
+# Every input is pinned to the extent the ecosystem allows:
+#   - Base: docker.io/library/rust:1.95-bookworm by immutable manifest-list
+#     digest (multi-arch index; the daemon selects the native platform).
+#     The full (non-slim) image is built on buildpack-deps:bookworm and
+#     already carries git, curl, and ca-certificates, so no floating
+#     apt-get install is needed at all. The toolchain inside (rustc 1.95.0,
+#     stable) matches crates/rust-toolchain.toml (channel = "stable" at the
+#     time of pinning).
+#   - Agent runtime (ADR-0003 headless CLI agent): Codex CLI, pinned by
+#     exact release tag AND per-architecture SHA-256 of the release
+#     tarball. The download is checksum-verified before install; a
+#     mismatch fails the build.
+#
+# No `latest` tags, no unpinned installers, no package-manager network
+# fetches.
+FROM docker.io/library/rust@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1
+
+ARG TARGETARCH
+ARG CODEX_RELEASE=rust-v0.171.0
+ARG CODEX_SHA256_ARM64=bcf50b836385e51bd2976ab2bbe92b1b08a1cbe37712eb8dbe378aa78d24871c
+ARG CODEX_SHA256_AMD64=01baa2e47809f8597be5b2f8abd4e4dfe3fb5bcb6e504c2fbaaad97056c15e8d
+
+RUN set -eux; \
+    case "${TARGETARCH}" in \
+      arm64) codex_arch="aarch64"; codex_sha="${CODEX_SHA256_ARM64}" ;; \
+      amd64) codex_arch="x86_64"; codex_sha="${CODEX_SHA256_AMD64}" ;; \
+      *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSLo /tmp/codex.tar.gz \
+      "https://github.com/openai/codex/releases/download/${CODEX_RELEASE}/codex-${codex_arch}-unknown-linux-musl.tar.gz"; \
+    echo "${codex_sha}  /tmp/codex.tar.gz" | sha256sum -c -; \
+    tar -xzf /tmp/codex.tar.gz -C /usr/local/bin; \
+    mv "/usr/local/bin/codex-${codex_arch}-unknown-linux-musl" /usr/local/bin/codex; \
+    chmod 0755 /usr/local/bin/codex; \
+    rm -f /tmp/codex.tar.gz; \
+    /usr/local/bin/codex --version
+
+# Non-root stage user (N1). Runtime code additionally verifies the image
+# user is non-root before launching a stage container.
+RUN useradd --create-home --uid 10001 --shell /bin/bash sandbox
+USER sandbox
+WORKDIR /workspace
+
+# The stage container idles until the stage adapter (SALSA-2-10) drives it;
+# the sandbox crate bounds its lifetime with a wall-time timeout and kills
+# it on expiry. Nothing persistent runs here.
+CMD ["sleep", "infinity"]

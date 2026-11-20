@@ -1,0 +1,631 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::error::SandboxError;
+
+/// The exact config version this crate supports; anything else rejects.
+pub const SUPPORTED_CONFIG_VERSION: &str = "plane-a.v1";
+
+/// Recognized execution-stage vocabulary (SALSA-2-02: the Plane A
+/// execution loop is `code → review → fix → test`). Planning stages run
+/// in-process and never reach Plane A. `config/plane-a.toml` must carry an
+/// explicit allowlist for every one of these names and for nothing else.
+pub const EXECUTION_STAGE_NAMES: [&str; 4] = ["code", "fix", "review", "test"];
+
+/// Validated, immutable Plane A configuration (`config/plane-a.toml`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxConfig {
+    version: String,
+    sandbox_image: String,
+    compose_file: PathBuf,
+    proxy: ProxyConfig,
+    stage_allowlists: BTreeMap<String, DomainAllowlist>,
+}
+
+/// Stage-proxy settings from `[proxy]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyConfig {
+    /// Digest-pinned proxy image reference.
+    pub image: String,
+    /// Prefix for per-stage `internal: true` Docker network names.
+    pub internal_network_prefix: String,
+    /// Name of the shared egress-capable network (compose-owned); only
+    /// stage proxies are ever attached to it.
+    pub egress_network: String,
+    /// DNS alias of the stage proxy on the stage's internal network.
+    pub host: String,
+    /// Proxy listen port.
+    pub port: u16,
+    /// Root for per-stage generated proxy state (rendered policy + logs).
+    pub denial_log_root: PathBuf,
+    /// The proxy's native policy template.
+    pub policy_template: PathBuf,
+}
+
+/// Immutable per-stage egress allowlist: exact DNS hostnames only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DomainAllowlist {
+    hosts: Vec<String>,
+}
+
+impl DomainAllowlist {
+    pub fn hosts(&self) -> &[String] {
+        &self.hosts
+    }
+}
+
+impl SandboxConfig {
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    /// Digest-pinned sandbox image reference (`name@sha256:<64 hex>`).
+    pub fn sandbox_image(&self) -> &str {
+        &self.sandbox_image
+    }
+
+    /// Repository part of the sandbox image reference (before `@`).
+    pub fn sandbox_repository(&self) -> &str {
+        self.sandbox_image
+            .split_once('@')
+            .map(|(repo, _)| repo)
+            .unwrap_or(&self.sandbox_image)
+    }
+
+    pub fn compose_file(&self) -> &Path {
+        &self.compose_file
+    }
+
+    pub fn proxy(&self) -> &ProxyConfig {
+        &self.proxy
+    }
+}
+
+/// Load and validate `config/plane-a.toml`. Fail-closed: missing or
+/// malformed fields, an unknown version, an unpinned image reference,
+/// unknown stage names, or an unknown key all reject. Relative paths are
+/// resolved against the parent of the directory containing the config
+/// file (the repository root for the committed layout).
+pub fn load_config(path: &Path) -> Result<SandboxConfig, SandboxError> {
+    let canonical = fs::canonicalize(path).map_err(|error| {
+        SandboxError::InvalidConfig(format!("cannot locate {}: {error}", path.display()))
+    })?;
+    let source = fs::read_to_string(&canonical).map_err(|error| {
+        SandboxError::InvalidConfig(format!("cannot read {}: {error}", canonical.display()))
+    })?;
+    let base = canonical
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| {
+            SandboxError::InvalidConfig("config file has no resolvable repository root".to_owned())
+        })?
+        .to_path_buf();
+    parse_config(&source, &base)
+}
+
+pub(crate) fn parse_config(source: &str, base: &Path) -> Result<SandboxConfig, SandboxError> {
+    let document: toml::Value = toml::from_str(source)
+        .map_err(|error| SandboxError::InvalidConfig(format!("cannot parse TOML: {error}")))?;
+    let table = document
+        .as_table()
+        .ok_or_else(|| SandboxError::InvalidConfig("root must be a table".to_owned()))?;
+
+    reject_unknown_keys(
+        table,
+        &[
+            "version",
+            "compose_file",
+            "sandbox_image",
+            "proxy",
+            "stage_allowlists",
+        ],
+        "top level",
+    )?;
+
+    let version = required_string(table, "version", "top level")?.to_owned();
+    if version != SUPPORTED_CONFIG_VERSION {
+        return Err(SandboxError::UnsupportedConfigVersion(version));
+    }
+
+    let compose_file = resolve_path(base, required_string(table, "compose_file", "top level")?)?;
+
+    let sandbox_table = required_table(table, "sandbox_image")?;
+    reject_unknown_keys(sandbox_table, &["reference"], "sandbox_image")?;
+    let sandbox_image = required_string(sandbox_table, "reference", "sandbox_image")?.to_owned();
+    validate_pinned_reference(&sandbox_image)?;
+
+    let proxy_table = required_table(table, "proxy")?;
+    reject_unknown_keys(
+        proxy_table,
+        &[
+            "image",
+            "internal_network_prefix",
+            "egress_network",
+            "host",
+            "port",
+            "denial_log_root",
+            "policy_template",
+        ],
+        "proxy",
+    )?;
+    let proxy_image = required_string(proxy_table, "image", "proxy")?.to_owned();
+    validate_pinned_reference(&proxy_image)?;
+    let internal_network_prefix =
+        required_string(proxy_table, "internal_network_prefix", "proxy")?.to_owned();
+    validate_resource_token("proxy.internal_network_prefix", &internal_network_prefix)?;
+    let egress_network = required_string(proxy_table, "egress_network", "proxy")?.to_owned();
+    validate_resource_token("proxy.egress_network", &egress_network)?;
+    let proxy_host = required_string(proxy_table, "host", "proxy")?.to_owned();
+    validate_hostname(&proxy_host)
+        .map_err(|reason| SandboxError::InvalidConfig(format!("proxy.host: {reason}")))?;
+    let port = proxy_table
+        .get("port")
+        .and_then(toml::Value::as_integer)
+        .ok_or_else(|| SandboxError::InvalidConfig("proxy.port must be an integer".to_owned()))?;
+    let port = u16::try_from(port)
+        .ok()
+        .filter(|value| *value != 0)
+        .ok_or_else(|| SandboxError::InvalidConfig("proxy.port must be in 1..=65535".to_owned()))?;
+    let denial_log_root = resolve_path(
+        base,
+        required_string(proxy_table, "denial_log_root", "proxy")?,
+    )?;
+    let policy_template = resolve_path(
+        base,
+        required_string(proxy_table, "policy_template", "proxy")?,
+    )?;
+
+    let allowlist_table = required_table(table, "stage_allowlists")?;
+    let mut stage_allowlists = BTreeMap::new();
+    for (stage, value) in allowlist_table {
+        if !EXECUTION_STAGE_NAMES.contains(&stage.as_str()) {
+            return Err(SandboxError::InvalidConfig(format!(
+                "stage_allowlists contains unrecognized stage name: {stage}"
+            )));
+        }
+        let hosts = value.as_array().ok_or_else(|| {
+            SandboxError::InvalidConfig(format!("stage_allowlists.{stage} must be an array"))
+        })?;
+        if hosts.is_empty() {
+            return Err(SandboxError::InvalidConfig(format!(
+                "stage_allowlists.{stage} must not be empty (there is no default-allow list; \
+                 an egress-free stage still names its policy explicitly)"
+            )));
+        }
+        let mut parsed = Vec::with_capacity(hosts.len());
+        for host in hosts {
+            let host = host.as_str().ok_or_else(|| {
+                SandboxError::InvalidConfig(format!(
+                    "stage_allowlists.{stage} entries must be strings"
+                ))
+            })?;
+            validate_hostname(host).map_err(|reason| {
+                SandboxError::InvalidConfig(format!("stage_allowlists.{stage}: {reason}"))
+            })?;
+            if parsed.contains(&host.to_owned()) {
+                return Err(SandboxError::InvalidConfig(format!(
+                    "stage_allowlists.{stage} lists {host} twice"
+                )));
+            }
+            parsed.push(host.to_owned());
+        }
+        stage_allowlists.insert(stage.clone(), DomainAllowlist { hosts: parsed });
+    }
+    for stage in EXECUTION_STAGE_NAMES {
+        if !stage_allowlists.contains_key(stage) {
+            return Err(SandboxError::InvalidConfig(format!(
+                "stage_allowlists is missing required execution stage: {stage}"
+            )));
+        }
+    }
+
+    Ok(SandboxConfig {
+        version,
+        sandbox_image,
+        compose_file,
+        proxy: ProxyConfig {
+            image: proxy_image,
+            internal_network_prefix,
+            egress_network,
+            host: proxy_host,
+            port,
+            denial_log_root,
+            policy_template,
+        },
+        stage_allowlists,
+    })
+}
+
+/// Resolve the egress allowlist for a stage name. Fail-closed: a stage
+/// name without an explicit configured allowlist is an error, never a
+/// default-allow.
+pub fn allowlist_for<'a>(
+    config: &'a SandboxConfig,
+    stage_name: &str,
+) -> Result<&'a DomainAllowlist, SandboxError> {
+    config
+        .stage_allowlists
+        .get(stage_name)
+        .ok_or_else(|| SandboxError::UnknownStageName(stage_name.to_owned()))
+}
+
+fn resolve_path(base: &Path, value: &str) -> Result<PathBuf, SandboxError> {
+    if value.trim().is_empty() {
+        return Err(SandboxError::InvalidConfig(
+            "path values must not be empty".to_owned(),
+        ));
+    }
+    let path = Path::new(value);
+    Ok(if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    })
+}
+
+fn required_table<'a>(table: &'a toml::Table, name: &str) -> Result<&'a toml::Table, SandboxError> {
+    table
+        .get(name)
+        .and_then(toml::Value::as_table)
+        .ok_or_else(|| SandboxError::InvalidConfig(format!("{name} table is required")))
+}
+
+fn required_string<'a>(
+    table: &'a toml::Table,
+    name: &str,
+    context: &str,
+) -> Result<&'a str, SandboxError> {
+    let value = table
+        .get(name)
+        .and_then(toml::Value::as_str)
+        .ok_or_else(|| {
+            SandboxError::InvalidConfig(format!("{context}: {name} string is required"))
+        })?;
+    if value.trim().is_empty() {
+        return Err(SandboxError::InvalidConfig(format!(
+            "{context}: {name} must not be empty"
+        )));
+    }
+    Ok(value)
+}
+
+fn reject_unknown_keys(
+    table: &toml::Table,
+    allowed: &[&str],
+    context: &str,
+) -> Result<(), SandboxError> {
+    for key in table.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(SandboxError::InvalidConfig(format!(
+                "{context}: unknown key {key}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Accept only `name@sha256:<64 lowercase hex>`; reject tags (including
+/// `latest`), bare digests, and bare image IDs.
+pub(crate) fn validate_pinned_reference(reference: &str) -> Result<(), SandboxError> {
+    let reject = || SandboxError::UnpinnedImageReference(reference.to_owned());
+    let (repository, digest) = reference.split_once('@').ok_or_else(reject)?;
+    let hex = digest.strip_prefix("sha256:").ok_or_else(reject)?;
+    if hex.len() != 64
+        || !hex
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    {
+        return Err(reject());
+    }
+    if repository.is_empty()
+        || repository.contains('@')
+        || !repository
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "./:-_".contains(c))
+    {
+        return Err(reject());
+    }
+    // A colon in the final path segment is a tag; a colon before the first
+    // slash is a registry port, which is fine.
+    let last_segment = repository.rsplit('/').next().unwrap_or(repository);
+    if last_segment.contains(':') {
+        return Err(reject());
+    }
+    if !repository.contains('/') && repository.contains(':') {
+        return Err(reject());
+    }
+    Ok(())
+}
+
+/// Exact DNS hostnames only: no scheme, path, port, wildcard, underscore,
+/// or IP literal.
+pub(crate) fn validate_hostname(host: &str) -> Result<(), String> {
+    if host.is_empty() || host.len() > 253 {
+        return Err(format!("invalid hostname length: {host:?}"));
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    for label in &labels {
+        if label.is_empty() || label.len() > 63 {
+            return Err(format!("invalid hostname label in {host:?}"));
+        }
+        if !label
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        {
+            return Err(format!(
+                "hostname {host:?} must be lowercase DNS (no scheme/path/port/wildcard)"
+            ));
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return Err(format!(
+                "hostname label starts/ends with hyphen in {host:?}"
+            ));
+        }
+    }
+    if labels
+        .iter()
+        .all(|label| label.chars().all(|c| c.is_ascii_digit()))
+    {
+        return Err(format!("IP literals are not allowed: {host:?}"));
+    }
+    Ok(())
+}
+
+/// Docker resource name tokens from config (network names/prefixes).
+fn validate_resource_token(field: &str, value: &str) -> Result<(), SandboxError> {
+    let valid = !value.is_empty()
+        && value.len() <= 64
+        && value
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && !value.starts_with('-')
+        && !value.ends_with('-');
+    if valid {
+        Ok(())
+    } else {
+        Err(SandboxError::InvalidConfig(format!(
+            "{field} must be lowercase alphanumeric/hyphen: {value:?}"
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn valid_source() -> String {
+        format!(
+            r#"
+version = "plane-a.v1"
+compose_file = "infra/plane-a/docker-compose.yml"
+
+[sandbox_image]
+reference = "127.0.0.1:5010/salsa/plane-a-sandbox@sha256:{DIGEST}"
+
+[proxy]
+image = "docker.io/ubuntu/squid@sha256:{DIGEST}"
+internal_network_prefix = "salsa-plane-a-net"
+egress_network = "salsa-plane-a-egress"
+host = "proxy"
+port = 3128
+denial_log_root = ".tmp/plane-a"
+policy_template = "infra/plane-a/squid-policy.conf.tmpl"
+
+[stage_allowlists]
+code = ["host.docker.internal", "github.com"]
+review = ["host.docker.internal"]
+fix = ["github.com"]
+test = ["crates.io"]
+"#
+        )
+    }
+
+    fn parse(source: &str) -> Result<SandboxConfig, SandboxError> {
+        parse_config(source, Path::new("/repo"))
+    }
+
+    #[test]
+    fn valid_config_parses_and_resolves_paths() {
+        let config = parse(&valid_source()).expect("valid config");
+        assert_eq!(config.version(), SUPPORTED_CONFIG_VERSION);
+        assert_eq!(
+            config.sandbox_repository(),
+            "127.0.0.1:5010/salsa/plane-a-sandbox"
+        );
+        assert_eq!(
+            config.compose_file(),
+            Path::new("/repo/infra/plane-a/docker-compose.yml")
+        );
+        assert_eq!(
+            config.proxy().denial_log_root,
+            PathBuf::from("/repo/.tmp/plane-a")
+        );
+        assert_eq!(config.proxy().port, 3128);
+    }
+
+    #[test]
+    fn committed_config_is_structurally_valid() {
+        // The committed file's digest value changes with each pinned build;
+        // structural validity (version, pinning, stage coverage) must hold.
+        let source = include_str!("../../../config/plane-a.toml");
+        let config = parse(source).expect("committed config/plane-a.toml must validate");
+        for stage in EXECUTION_STAGE_NAMES {
+            assert!(
+                !allowlist_for(&config, stage)
+                    .expect("stage")
+                    .hosts()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_version_rejects() {
+        let source = valid_source().replace("plane-a.v1", "plane-a.v9");
+        assert_eq!(
+            parse(&source),
+            Err(SandboxError::UnsupportedConfigVersion(
+                "plane-a.v9".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn missing_version_rejects() {
+        let source = valid_source().replace("version = \"plane-a.v1\"", "");
+        assert!(matches!(
+            parse(&source),
+            Err(SandboxError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn floating_tag_rejects() {
+        let source = valid_source().replace(
+            &format!("127.0.0.1:5010/salsa/plane-a-sandbox@sha256:{DIGEST}"),
+            "127.0.0.1:5010/salsa/plane-a-sandbox:latest",
+        );
+        assert!(matches!(
+            parse(&source),
+            Err(SandboxError::UnpinnedImageReference(_))
+        ));
+    }
+
+    #[test]
+    fn tag_plus_digest_rejects() {
+        let source =
+            valid_source().replace("plane-a-sandbox@sha256:", "plane-a-sandbox:v1@sha256:");
+        assert!(matches!(
+            parse(&source),
+            Err(SandboxError::UnpinnedImageReference(_))
+        ));
+    }
+
+    #[test]
+    fn bare_image_id_rejects() {
+        let source = valid_source().replace(
+            &format!("127.0.0.1:5010/salsa/plane-a-sandbox@sha256:{DIGEST}"),
+            &format!("sha256:{DIGEST}"),
+        );
+        assert!(matches!(
+            parse(&source),
+            Err(SandboxError::UnpinnedImageReference(_))
+        ));
+    }
+
+    #[test]
+    fn short_digest_rejects() {
+        let source = valid_source().replace(DIGEST, &DIGEST[..63]);
+        assert!(matches!(
+            parse(&source),
+            Err(SandboxError::UnpinnedImageReference(_))
+        ));
+    }
+
+    #[test]
+    fn unknown_stage_name_in_config_rejects() {
+        let source = format!("{}\nplanning = [\"github.com\"]\n", valid_source());
+        assert!(matches!(
+            parse(&source),
+            Err(SandboxError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn missing_stage_rejects() {
+        let source = valid_source().replace("test = [\"crates.io\"]", "");
+        assert!(matches!(
+            parse(&source),
+            Err(SandboxError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn empty_allowlist_rejects() {
+        let source = valid_source().replace("test = [\"crates.io\"]", "test = []");
+        assert!(matches!(
+            parse(&source),
+            Err(SandboxError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn hostname_with_scheme_rejects() {
+        let source = valid_source().replace("\"crates.io\"", "\"https://crates.io\"");
+        assert!(matches!(
+            parse(&source),
+            Err(SandboxError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn wildcard_hostname_rejects() {
+        let source = valid_source().replace("\"crates.io\"", "\"*.crates.io\"");
+        assert!(matches!(
+            parse(&source),
+            Err(SandboxError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn ip_literal_rejects() {
+        let source = valid_source().replace("\"crates.io\"", "\"10.0.0.1\"");
+        assert!(matches!(
+            parse(&source),
+            Err(SandboxError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn hostname_with_port_rejects() {
+        let source = valid_source().replace("\"crates.io\"", "\"crates.io:443\"");
+        assert!(matches!(
+            parse(&source),
+            Err(SandboxError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn duplicate_host_rejects() {
+        let source = valid_source().replace(
+            "test = [\"crates.io\"]",
+            "test = [\"crates.io\", \"crates.io\"]",
+        );
+        assert!(matches!(
+            parse(&source),
+            Err(SandboxError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn unknown_top_level_key_rejects() {
+        let source = format!("{}\nextra = 1\n", valid_source());
+        assert!(matches!(
+            parse(&source),
+            Err(SandboxError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn zero_port_rejects() {
+        let source = valid_source().replace("port = 3128", "port = 0");
+        assert!(matches!(
+            parse(&source),
+            Err(SandboxError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn allowlist_lookup_is_fail_closed() {
+        let config = parse(&valid_source()).expect("valid config");
+        assert_eq!(
+            allowlist_for(&config, "deploy"),
+            Err(SandboxError::UnknownStageName("deploy".to_owned()))
+        );
+        let hosts = allowlist_for(&config, "code").expect("configured stage");
+        assert_eq!(hosts.hosts(), ["host.docker.internal", "github.com"]);
+    }
+}

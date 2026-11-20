@@ -1,0 +1,1276 @@
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use crate::compose::{check_agreement, parse_compose_topology};
+use crate::config::{SandboxConfig, allowlist_for};
+use crate::error::SandboxError;
+use crate::names::{ResourceNames, StageIdentity};
+use crate::policy::render_policy;
+use crate::runner::{CommandRunner, SystemRunner};
+use crate::workspace::WorkspaceHandle;
+
+/// Proxy environment is crate-owned; callers may not override it.
+const RESERVED_ENV_KEYS: [&str; 6] = [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+];
+
+const PROXY_READY_ATTEMPTS: u32 = 50;
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Terminal {
+    Completed,
+    TimedOut,
+    Destroyed,
+}
+
+/// Stable, non-consuming descriptor of every stage lifecycle resource plus
+/// the handle-local cleanup owner. `destroy(&SandboxHandle)` is repeatable;
+/// the internal mutex serializes timeout cleanup against explicit destroy
+/// so exactly one path deletes resources.
+#[derive(Debug, Clone)]
+pub struct SandboxHandle {
+    sandbox_container: String,
+    proxy_container: String,
+    network: String,
+    workspace: PathBuf,
+    proxy_state_dir: PathBuf,
+    deadline: Instant,
+    terminal: Arc<Mutex<Option<Terminal>>>,
+}
+
+impl SandboxHandle {
+    pub fn container_name(&self) -> &str {
+        &self.sandbox_container
+    }
+
+    pub fn proxy_container_name(&self) -> &str {
+        &self.proxy_container
+    }
+
+    pub fn network_name(&self) -> &str {
+        &self.network
+    }
+
+    pub fn workspace_path(&self) -> &Path {
+        &self.workspace
+    }
+
+    /// Per-stage generated proxy state (rendered policy + structured logs).
+    pub fn proxy_state_dir(&self) -> &Path {
+        &self.proxy_state_dir
+    }
+
+    fn lock_terminal(&self) -> std::sync::MutexGuard<'_, Option<Terminal>> {
+        self.terminal.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Launch the stage sandbox: resolve the stage allowlist (fail-closed),
+/// verify config/compose/image agreement, render + natively validate the
+/// stage proxy policy, create the dedicated `internal: true` network and
+/// dual-homed proxy, then start the stage container attached ONLY to the
+/// internal network with proxy environment set and `{request_id, stage_id,
+/// stage_name}` labels. No privileged mode, no docker socket, no named
+/// volumes, no implicit credentials — only `explicit_environment` is added.
+pub fn launch(
+    config: &SandboxConfig,
+    workspace: WorkspaceHandle,
+    request_id: &str,
+    stage_id: &str,
+    stage_name: &str,
+    timeout: Duration,
+    explicit_environment: &BTreeMap<OsString, OsString>,
+) -> Result<SandboxHandle, SandboxError> {
+    let identity = StageIdentity::new(request_id, stage_id, stage_name)?;
+    launch_with(
+        &SystemRunner,
+        config,
+        workspace,
+        &identity,
+        timeout,
+        explicit_environment,
+    )
+}
+
+/// Observe the workload: returns `Ok(())` when the stage container exits on
+/// its own (or the handle was already destroyed), `Err(Timeout)` after the
+/// wall-time bound expires AND complete stage-resource cleanup succeeded.
+/// A failed timeout cleanup is a loud cleanup-bearing error.
+pub fn wait(handle: &SandboxHandle) -> Result<(), SandboxError> {
+    wait_with(&SystemRunner, handle)
+}
+
+/// Remove the stage container, stage proxy, stage network, generated proxy
+/// state, and workspace, then verify each is absent. Idempotent and
+/// non-consuming: repeated calls (including after a timeout) succeed once
+/// the resources are gone. A residual resource is a loud `DestroyFailed`.
+pub fn destroy(handle: &SandboxHandle) -> Result<(), SandboxError> {
+    destroy_with(&SystemRunner, handle)
+}
+
+pub(crate) fn launch_with(
+    runner: &dyn CommandRunner,
+    config: &SandboxConfig,
+    workspace: WorkspaceHandle,
+    identity: &StageIdentity,
+    timeout: Duration,
+    explicit_environment: &BTreeMap<OsString, OsString>,
+) -> Result<SandboxHandle, SandboxError> {
+    if workspace.request_id() != identity.request_id || workspace.stage_id() != identity.stage_id {
+        return Err(SandboxError::InvalidIdentifier {
+            field: "workspace_binding",
+            value: format!(
+                "workspace {}-{} does not match launch identity {}",
+                workspace.request_id(),
+                workspace.stage_id(),
+                identity.suffix()
+            ),
+        });
+    }
+    if timeout.is_zero() {
+        return Err(SandboxError::InvalidConfig(
+            "launch timeout must be positive".to_owned(),
+        ));
+    }
+    validate_environment(explicit_environment)?;
+
+    // Policy resolution precedes every Docker resource creation.
+    let allowlist = allowlist_for(config, &identity.stage_name)?.clone();
+
+    // Docker preflight.
+    let version = run_docker(runner, &["version", "--format", "{{.Server.Version}}"]);
+    match version {
+        Ok(output) if output.success => {}
+        _ => return Err(SandboxError::DockerUnavailable),
+    }
+
+    // Single-source topology conformance: config vs compose.
+    let compose_source = fs::read_to_string(config.compose_file()).map_err(|error| {
+        SandboxError::InvalidConfig(format!(
+            "cannot read compose file {}: {error}",
+            config.compose_file().display()
+        ))
+    })?;
+    let topology = parse_compose_topology(&compose_source)?;
+    check_agreement(config, &topology)?;
+
+    // The pinned sandbox image must be present under its digest reference
+    // (the local registry workflow guarantees that) and must run non-root.
+    let user = docker_step(
+        runner,
+        "image inspect",
+        &[
+            "image",
+            "inspect",
+            "--format",
+            "{{.Config.User}}",
+            config.sandbox_image(),
+        ],
+        "pinned sandbox image not present locally; run infra/plane-a/build.sh",
+    )?;
+    let user = user.stdout.trim().to_owned();
+    if user.is_empty() || user == "root" || user == "0" {
+        return Err(SandboxError::InvalidConfig(format!(
+            "sandbox image must declare a non-root user, found {user:?}"
+        )));
+    }
+
+    // Proxy image: pull by digest if not already present.
+    let proxy_image = config.proxy().image.clone();
+    let present = run_docker(
+        runner,
+        &["image", "inspect", "--format", "{{.Id}}", &proxy_image],
+    );
+    if !matches!(present, Ok(output) if output.success) {
+        docker_step(
+            runner,
+            "pull proxy image",
+            &["pull", &proxy_image],
+            "cannot pull the pinned proxy image",
+        )?;
+    }
+
+    if !workspace.path().is_dir() {
+        return Err(SandboxError::InvalidConfig(format!(
+            "workspace directory {} does not exist",
+            workspace.path().display()
+        )));
+    }
+
+    let names = ResourceNames::derive(
+        identity,
+        &config.proxy().internal_network_prefix,
+        &config.proxy().denial_log_root,
+    );
+    let workspace_path = workspace.path().to_path_buf();
+
+    // Stage-scoped proxy state: reject reuse, then render + validate the
+    // native policy BEFORE creating any Docker resource.
+    if names.proxy_state_dir.exists() {
+        return Err(SandboxError::ProxyProvisionFailed(format!(
+            "stage proxy state {} already exists",
+            names.proxy_state_dir.display()
+        )));
+    }
+    let log_dir = names.proxy_state_dir.join("log");
+    fs::create_dir_all(&log_dir).map_err(|error| {
+        SandboxError::ProxyProvisionFailed(format!("cannot create proxy state dir: {error}"))
+    })?;
+    make_world_writable(&log_dir);
+
+    let policy_file = names.proxy_state_dir.join("squid.conf");
+    let provision = provision_policy(runner, config, identity, &allowlist, &policy_file);
+    if let Err(error) = provision {
+        let _ = fs::remove_dir_all(&names.proxy_state_dir);
+        return Err(error);
+    }
+
+    // Dedicated internal network → dual-homed proxy → stage container.
+    let result = start_stage_resources(
+        runner,
+        config,
+        identity,
+        &names,
+        &workspace_path,
+        &policy_file,
+        &log_dir,
+        explicit_environment,
+    );
+    if let Err(error) = result {
+        let cleanup = cleanup_resources(runner, &names, &workspace_path);
+        return Err(append_cleanup_detail(error, cleanup.err()));
+    }
+
+    Ok(SandboxHandle {
+        sandbox_container: names.sandbox_container,
+        proxy_container: names.proxy_container,
+        network: names.network,
+        workspace: workspace_path,
+        proxy_state_dir: names.proxy_state_dir,
+        deadline: Instant::now() + timeout,
+        terminal: Arc::new(Mutex::new(None)),
+    })
+}
+
+fn provision_policy(
+    runner: &dyn CommandRunner,
+    config: &SandboxConfig,
+    identity: &StageIdentity,
+    allowlist: &crate::config::DomainAllowlist,
+    policy_file: &Path,
+) -> Result<(), SandboxError> {
+    let template = fs::read_to_string(&config.proxy().policy_template).map_err(|error| {
+        SandboxError::ProxyProvisionFailed(format!(
+            "cannot read policy template {}: {error}",
+            config.proxy().policy_template.display()
+        ))
+    })?;
+    let rendered = render_policy(&template, identity, allowlist, config.proxy().port)?;
+    fs::write(policy_file, rendered).map_err(|error| {
+        SandboxError::ProxyProvisionFailed(format!("cannot write rendered policy: {error}"))
+    })?;
+
+    // Native validation with the pinned proxy image: `squid -k parse`.
+    let mount = format!("{}:/etc/squid/squid.conf:ro", policy_file.display());
+    let output = run_docker(
+        runner,
+        &[
+            "run",
+            "--rm",
+            "--entrypoint",
+            "squid",
+            "-v",
+            &mount,
+            &config.proxy().image,
+            "-k",
+            "parse",
+            "-f",
+            "/etc/squid/squid.conf",
+        ],
+    )
+    .map_err(|error| {
+        SandboxError::ProxyProvisionFailed(format!(
+            "native policy validation could not run: {error}"
+        ))
+    })?;
+    if !output.success {
+        return Err(SandboxError::ProxyProvisionFailed(format!(
+            "rendered policy failed native validation: {}",
+            tail(&output.stderr)
+        )));
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal launch step over already-validated launch state"
+)]
+fn start_stage_resources(
+    runner: &dyn CommandRunner,
+    config: &SandboxConfig,
+    identity: &StageIdentity,
+    names: &ResourceNames,
+    workspace_path: &Path,
+    policy_file: &Path,
+    log_dir: &Path,
+    explicit_environment: &BTreeMap<OsString, OsString>,
+) -> Result<(), SandboxError> {
+    let labels = identity.labels();
+    let label_args = |mut command: Vec<OsString>| -> Vec<OsString> {
+        for label in &labels {
+            command.push(OsString::from("--label"));
+            command.push(OsString::from(label));
+        }
+        command
+    };
+
+    // 1. Dedicated internal network: no route out, ever.
+    let mut network_create = label_args(to_os(&["network", "create", "--internal"]));
+    network_create.push(OsString::from(&names.network));
+    docker_os_step(runner, "network create", &network_create)?;
+
+    // 2. Stage proxy, dual-homed: created on the internal network, then
+    //    connected to the egress network, then started.
+    let mut proxy_create = to_os(&["create", "--name"]);
+    proxy_create.push(OsString::from(&names.proxy_container));
+    proxy_create.extend(to_os(&["--network"]));
+    proxy_create.push(OsString::from(&names.network));
+    proxy_create.extend(to_os(&["--network-alias"]));
+    proxy_create.push(OsString::from(&config.proxy().host));
+    proxy_create.extend(to_os(&["-v"]));
+    proxy_create.push(OsString::from(format!(
+        "{}:/etc/squid/squid.conf:ro",
+        policy_file.display()
+    )));
+    proxy_create.extend(to_os(&["-v"]));
+    proxy_create.push(OsString::from(format!(
+        "{}:/var/log/squid",
+        log_dir.display()
+    )));
+    let mut proxy_create = label_args(proxy_create);
+    proxy_create.push(OsString::from(&config.proxy().image));
+    docker_os_step(runner, "create proxy", &proxy_create)?;
+
+    let mut connect = to_os(&["network", "connect"]);
+    connect.push(OsString::from(&config.proxy().egress_network));
+    connect.push(OsString::from(&names.proxy_container));
+    docker_os_step(runner, "network connect", &connect)?;
+
+    let mut start = to_os(&["start"]);
+    start.push(OsString::from(&names.proxy_container));
+    docker_os_step(runner, "start proxy", &start)?;
+
+    let mut ready = false;
+    for attempt in 0..PROXY_READY_ATTEMPTS {
+        let output = run_docker(
+            runner,
+            &[
+                "container",
+                "inspect",
+                "--format",
+                "{{.State.Running}}",
+                &names.proxy_container,
+            ],
+        );
+        if matches!(&output, Ok(o) if o.success && o.stdout.trim() == "true") {
+            ready = true;
+            break;
+        }
+        if attempt + 1 < PROXY_READY_ATTEMPTS {
+            std::thread::sleep(POLL_INTERVAL);
+        }
+    }
+    if !ready {
+        return Err(SandboxError::ProxyProvisionFailed(format!(
+            "stage proxy {} did not reach running state",
+            names.proxy_container
+        )));
+    }
+
+    // 3. Stage container: internal network ONLY, workspace bind mount
+    //    ONLY, proxy env plus explicit caller env ONLY.
+    let mut run = to_os(&["run", "-d", "--name"]);
+    run.push(OsString::from(&names.sandbox_container));
+    run.extend(to_os(&["--network"]));
+    run.push(OsString::from(&names.network));
+    run.extend(to_os(&["-v"]));
+    run.push(OsString::from(format!(
+        "{}:/workspace",
+        workspace_path.display()
+    )));
+    run.extend(to_os(&["-w", "/workspace"]));
+    let proxy_endpoint = format!("http://{}:{}", config.proxy().host, config.proxy().port);
+    for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+        run.push(OsString::from("-e"));
+        run.push(OsString::from(format!("{key}={proxy_endpoint}")));
+    }
+    for key in ["NO_PROXY", "no_proxy"] {
+        run.push(OsString::from("-e"));
+        run.push(OsString::from(format!("{key}=localhost,127.0.0.1")));
+    }
+    for (key, value) in explicit_environment {
+        let mut pair = key.clone();
+        pair.push("=");
+        pair.push(value);
+        run.push(OsString::from("-e"));
+        run.push(pair);
+    }
+    let mut run = label_args(run);
+    run.push(OsString::from(config.sandbox_image()));
+    docker_os_step(runner, "run sandbox", &run)?;
+
+    Ok(())
+}
+
+pub(crate) fn wait_with(
+    runner: &dyn CommandRunner,
+    handle: &SandboxHandle,
+) -> Result<(), SandboxError> {
+    loop {
+        match *handle.lock_terminal() {
+            Some(Terminal::Completed) | Some(Terminal::Destroyed) => return Ok(()),
+            Some(Terminal::TimedOut) => {
+                return Err(SandboxError::Timeout {
+                    container_name: handle.sandbox_container.clone(),
+                });
+            }
+            None => {}
+        }
+
+        if Instant::now() >= handle.deadline {
+            let mut terminal = handle.lock_terminal();
+            // Someone else may have reached a terminal state while we
+            // waited for the cleanup owner lock.
+            match *terminal {
+                Some(Terminal::Completed) | Some(Terminal::Destroyed) => return Ok(()),
+                Some(Terminal::TimedOut) => {
+                    return Err(SandboxError::Timeout {
+                        container_name: handle.sandbox_container.clone(),
+                    });
+                }
+                None => {}
+            }
+            // Kill, then run the same complete cleanup path destroy uses.
+            let _ = run_docker(runner, &["kill", &handle.sandbox_container]);
+            let names = handle_names(handle);
+            match cleanup_resources(runner, &names, &handle.workspace) {
+                Ok(()) => {
+                    *terminal = Some(Terminal::TimedOut);
+                    return Err(SandboxError::Timeout {
+                        container_name: handle.sandbox_container.clone(),
+                    });
+                }
+                Err(detail) => {
+                    // Terminal state stays unset: destroy may retry.
+                    return Err(SandboxError::DestroyFailed {
+                        container_name: handle.sandbox_container.clone(),
+                        workspace: handle.workspace.clone(),
+                        detail: format!("timeout cleanup incomplete: {detail}"),
+                    });
+                }
+            }
+        }
+
+        let status = run_docker(
+            runner,
+            &[
+                "container",
+                "inspect",
+                "--format",
+                "{{.State.Status}}",
+                &handle.sandbox_container,
+            ],
+        )
+        .map_err(|error| SandboxError::DockerCommandFailed {
+            operation: "container inspect",
+            detail: error.to_string(),
+        })?;
+
+        if status.success {
+            match status.stdout.trim() {
+                "exited" | "dead" => {
+                    let mut terminal = handle.lock_terminal();
+                    match *terminal {
+                        Some(Terminal::Destroyed) | Some(Terminal::Completed) => return Ok(()),
+                        Some(Terminal::TimedOut) => {
+                            return Err(SandboxError::Timeout {
+                                container_name: handle.sandbox_container.clone(),
+                            });
+                        }
+                        None => {
+                            *terminal = Some(Terminal::Completed);
+                            return Ok(());
+                        }
+                    }
+                }
+                _ => std::thread::sleep(POLL_INTERVAL),
+            }
+        } else {
+            // Container is gone without this handle observing completion.
+            return match *handle.lock_terminal() {
+                Some(Terminal::Destroyed) | Some(Terminal::Completed) => Ok(()),
+                Some(Terminal::TimedOut) => Err(SandboxError::Timeout {
+                    container_name: handle.sandbox_container.clone(),
+                }),
+                None => Err(SandboxError::DockerCommandFailed {
+                    operation: "container inspect",
+                    detail: tail(&status.stderr),
+                }),
+            };
+        }
+    }
+}
+
+pub(crate) fn destroy_with(
+    runner: &dyn CommandRunner,
+    handle: &SandboxHandle,
+) -> Result<(), SandboxError> {
+    // The handle-local cleanup owner: serializes against timeout cleanup.
+    let mut terminal = handle.lock_terminal();
+    let names = handle_names(handle);
+    cleanup_resources(runner, &names, &handle.workspace).map_err(|detail| {
+        SandboxError::DestroyFailed {
+            container_name: handle.sandbox_container.clone(),
+            workspace: handle.workspace.clone(),
+            detail,
+        }
+    })?;
+    if terminal.is_none() {
+        *terminal = Some(Terminal::Destroyed);
+    }
+    Ok(())
+}
+
+fn handle_names(handle: &SandboxHandle) -> ResourceNames {
+    ResourceNames {
+        sandbox_container: handle.sandbox_container.clone(),
+        proxy_container: handle.proxy_container.clone(),
+        network: handle.network.clone(),
+        proxy_state_dir: handle.proxy_state_dir.clone(),
+    }
+}
+
+/// Complete stage-resource cleanup with absence verification. Absent
+/// resources are success; anything that cannot be removed is reported.
+fn cleanup_resources(
+    runner: &dyn CommandRunner,
+    names: &ResourceNames,
+    workspace: &Path,
+) -> Result<(), String> {
+    let mut failures = Vec::new();
+
+    for container in [&names.sandbox_container, &names.proxy_container] {
+        if let Err(detail) = remove_tolerant(runner, &["rm", "-f", container], "no such container")
+        {
+            failures.push(format!("remove container {container}: {detail}"));
+        }
+    }
+    if let Err(detail) = remove_tolerant(runner, &["network", "rm", &names.network], "not found") {
+        failures.push(format!("remove network {}: {detail}", names.network));
+    }
+    for path in [names.proxy_state_dir.as_path(), workspace] {
+        if let Err(error) = fs::remove_dir_all(path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            failures.push(format!("remove {}: {error}", path.display()));
+        }
+    }
+
+    // Verify absence of every resource; never infer from a prior call.
+    for container in [&names.sandbox_container, &names.proxy_container] {
+        match run_docker(runner, &["container", "inspect", container]) {
+            Ok(output) if output.success => {
+                failures.push(format!("container {container} still present"));
+            }
+            Ok(_) => {}
+            Err(error) => failures.push(format!("cannot verify container {container}: {error}")),
+        }
+    }
+    match run_docker(runner, &["network", "inspect", &names.network]) {
+        Ok(output) if output.success => {
+            failures.push(format!("network {} still present", names.network));
+        }
+        Ok(_) => {}
+        Err(error) => failures.push(format!("cannot verify network: {error}")),
+    }
+    for path in [names.proxy_state_dir.as_path(), workspace] {
+        if path.exists() {
+            failures.push(format!("{} still present", path.display()));
+        }
+    }
+
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
+}
+
+fn remove_tolerant(
+    runner: &dyn CommandRunner,
+    docker_args: &[&str],
+    absent_marker: &str,
+) -> Result<(), String> {
+    match run_docker(runner, docker_args) {
+        Ok(output) if output.success => Ok(()),
+        Ok(output) => {
+            let stderr = output.stderr.to_lowercase();
+            if stderr.contains(absent_marker) || stderr.contains("no such") {
+                Ok(())
+            } else {
+                Err(tail(&output.stderr))
+            }
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn validate_environment(
+    explicit_environment: &BTreeMap<OsString, OsString>,
+) -> Result<(), SandboxError> {
+    for key in explicit_environment.keys() {
+        let text = key.to_str().unwrap_or("");
+        let mut chars = text.chars();
+        let valid_first = chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+        let valid_rest = chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !valid_first || !valid_rest {
+            return Err(SandboxError::InvalidIdentifier {
+                field: "environment",
+                value: key.to_string_lossy().into_owned(),
+            });
+        }
+        if RESERVED_ENV_KEYS.contains(&text) {
+            return Err(SandboxError::InvalidIdentifier {
+                field: "environment",
+                value: format!("{text} is crate-owned proxy environment"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn run_docker(
+    runner: &dyn CommandRunner,
+    parts: &[&str],
+) -> std::io::Result<crate::runner::ExecOutput> {
+    runner.run("docker", &to_os(parts))
+}
+
+fn docker_step(
+    runner: &dyn CommandRunner,
+    operation: &'static str,
+    parts: &[&str],
+    hint: &str,
+) -> Result<crate::runner::ExecOutput, SandboxError> {
+    match run_docker(runner, parts) {
+        Ok(output) if output.success => Ok(output),
+        Ok(output) => Err(SandboxError::DockerCommandFailed {
+            operation,
+            detail: format!("{hint}: {}", tail(&output.stderr)),
+        }),
+        Err(error) => Err(SandboxError::DockerCommandFailed {
+            operation,
+            detail: error.to_string(),
+        }),
+    }
+}
+
+fn docker_os_step(
+    runner: &dyn CommandRunner,
+    operation: &'static str,
+    args: &[OsString],
+) -> Result<(), SandboxError> {
+    match runner.run("docker", args) {
+        Ok(output) if output.success => Ok(()),
+        Ok(output) => Err(SandboxError::DockerCommandFailed {
+            operation,
+            detail: tail(&output.stderr),
+        }),
+        Err(error) => Err(SandboxError::DockerCommandFailed {
+            operation,
+            detail: error.to_string(),
+        }),
+    }
+}
+
+fn append_cleanup_detail(error: SandboxError, cleanup_failure: Option<String>) -> SandboxError {
+    let Some(detail) = cleanup_failure else {
+        return error;
+    };
+    match error {
+        SandboxError::DockerCommandFailed {
+            operation,
+            detail: original,
+        } => SandboxError::DockerCommandFailed {
+            operation,
+            detail: format!("{original}; launch cleanup also failed: {detail}"),
+        },
+        SandboxError::ProxyProvisionFailed(original) => SandboxError::ProxyProvisionFailed(
+            format!("{original}; launch cleanup also failed: {detail}"),
+        ),
+        other => other,
+    }
+}
+
+fn to_os(parts: &[&str]) -> Vec<OsString> {
+    parts.iter().map(OsString::from).collect()
+}
+
+fn tail(text: &str) -> String {
+    let trimmed = text.trim();
+    let mut start = trimmed.len().saturating_sub(400);
+    while start > 0 && !trimmed.is_char_boundary(start) {
+        start -= 1;
+    }
+    trimmed[start..].to_owned()
+}
+
+#[cfg(unix)]
+fn make_world_writable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o777));
+}
+
+#[cfg(not(unix))]
+fn make_world_writable(_path: &Path) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::parse_config;
+    use crate::runner::ExecOutput;
+    use crate::runner::fake::FakeRunner;
+    use crate::workspace::provision_workspace_with;
+
+    const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const TEMPLATE: &str = include_str!("../../../infra/plane-a/squid-policy.conf.tmpl");
+
+    struct Fixture {
+        root: PathBuf,
+        config: SandboxConfig,
+        workspace: WorkspaceHandle,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn fixture(tag: &str) -> Fixture {
+        let root = std::env::temp_dir().join(format!(
+            "salsa-sandbox-lc-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("infra/plane-a")).expect("infra dir");
+        fs::write(root.join("infra/plane-a/squid-policy.conf.tmpl"), TEMPLATE).expect("template");
+        fs::write(
+            root.join("infra/plane-a/docker-compose.yml"),
+            format!(
+                "x-plane-a:\n  registry_endpoint: \"127.0.0.1:5010\"\n  sandbox_repository: \"127.0.0.1:5010/salsa/plane-a-sandbox\"\n  egress_network: \"salsa-plane-a-egress\"\n  proxy_image: \"docker.io/ubuntu/squid@sha256:{DIGEST}\"\n"
+            ),
+        )
+        .expect("compose");
+        let source = format!(
+            r#"
+version = "plane-a.v1"
+compose_file = "infra/plane-a/docker-compose.yml"
+[sandbox_image]
+reference = "127.0.0.1:5010/salsa/plane-a-sandbox@sha256:{DIGEST}"
+[proxy]
+image = "docker.io/ubuntu/squid@sha256:{DIGEST}"
+internal_network_prefix = "salsa-plane-a-net"
+egress_network = "salsa-plane-a-egress"
+host = "proxy"
+port = 3128
+denial_log_root = "state"
+policy_template = "infra/plane-a/squid-policy.conf.tmpl"
+[stage_allowlists]
+code = ["host.docker.internal", "github.com"]
+review = ["host.docker.internal"]
+fix = ["github.com"]
+test = ["crates.io"]
+"#
+        );
+        let config = parse_config(&source, &root).expect("config");
+        let git = FakeRunner::new(|line, args| {
+            if line.starts_with("git clone") {
+                fs::create_dir_all(args.last().expect("clone target")).expect("workspace dir");
+            }
+            ExecOutput::ok("")
+        });
+        let workspace =
+            provision_workspace_with(&git, &root.join("ws"), Path::new("/src"), "abc", "r1", "s1")
+                .expect("workspace");
+        Fixture {
+            root,
+            config,
+            workspace,
+        }
+    }
+
+    /// Scripted happy-path Docker daemon.
+    fn happy_responder(line: &str, _args: &[String]) -> ExecOutput {
+        if line.starts_with("docker version") {
+            ExecOutput::ok("29.0.0\n")
+        } else if line.contains("{{.Config.User}}") {
+            ExecOutput::ok("sandbox\n")
+        } else if line.contains("{{.Id}}") {
+            ExecOutput::ok("sha256:abc\n")
+        } else if line.contains("--entrypoint squid") {
+            ExecOutput::ok("")
+        } else if line.contains("{{.State.Running}}") {
+            ExecOutput::ok("true\n")
+        } else if line.contains("{{.State.Status}}") {
+            ExecOutput::ok("exited\n")
+        } else if line.starts_with("docker network create")
+            || line.starts_with("docker create")
+            || line.starts_with("docker network connect")
+            || line.starts_with("docker start")
+            || line.starts_with("docker run -d")
+            || line.starts_with("docker rm -f")
+            || line.starts_with("docker network rm")
+            || line.starts_with("docker kill")
+        {
+            ExecOutput::ok("id\n")
+        } else if line.starts_with("docker container inspect")
+            || line.starts_with("docker network inspect")
+        {
+            // Absence verification: resource gone.
+            ExecOutput::err("Error: No such object")
+        } else {
+            panic!("unexpected docker invocation: {line}")
+        }
+    }
+
+    fn identity() -> StageIdentity {
+        StageIdentity::new("r1", "s1", "code").expect("identity")
+    }
+
+    fn launch_happy(fixture: &Fixture, runner: &FakeRunner) -> SandboxHandle {
+        launch_with(
+            runner,
+            &fixture.config,
+            fixture.workspace.clone(),
+            &identity(),
+            Duration::from_secs(300),
+            &BTreeMap::new(),
+        )
+        .expect("launch succeeds")
+    }
+
+    #[test]
+    fn launch_constructs_the_isolated_per_stage_topology() {
+        let fixture = fixture("happy");
+        let runner = FakeRunner::new(happy_responder);
+        let handle = launch_happy(&fixture, &runner);
+
+        assert_eq!(handle.container_name(), "salsa-plane-a-r1-s1");
+        assert_eq!(handle.proxy_container_name(), "salsa-plane-a-proxy-r1-s1");
+        assert_eq!(handle.network_name(), "salsa-plane-a-net-r1-s1");
+
+        let calls = runner.calls();
+        let find = |needle: &str| {
+            calls
+                .iter()
+                .position(|call| call.contains(needle))
+                .unwrap_or_else(|| panic!("missing call containing {needle:?}"))
+        };
+
+        // Ordering: policy validation before any Docker resource exists;
+        // internal network before proxy; proxy dual-homing before start;
+        // the stage container last.
+        let validate = find("--entrypoint squid");
+        let network = find("network create --internal");
+        let proxy_create = find("docker create --name salsa-plane-a-proxy-r1-s1");
+        let connect = find("network connect salsa-plane-a-egress salsa-plane-a-proxy-r1-s1");
+        let start = find("docker start salsa-plane-a-proxy-r1-s1");
+        let sandbox = find("docker run -d --name salsa-plane-a-r1-s1");
+        assert!(validate < network && network < proxy_create);
+        assert!(proxy_create < connect && connect < start && start < sandbox);
+
+        // The rendered policy exists and carries exactly the stage policy.
+        let rendered =
+            fs::read_to_string(handle.proxy_state_dir().join("squid.conf")).expect("policy");
+        assert!(rendered.contains("acl salsa_allowed_dst dstdomain github.com"));
+        assert!(rendered.contains("request_id=r1 stage_id=s1 stage_name=code"));
+
+        // The stage container joins ONLY the internal network with proxy
+        // env, workspace mount, labels, and no privilege escape hatches.
+        let run_line = &calls[sandbox];
+        assert!(run_line.contains("--network salsa-plane-a-net-r1-s1"));
+        assert!(!run_line.contains("salsa-plane-a-egress"));
+        assert!(run_line.contains("-e HTTP_PROXY=http://proxy:3128"));
+        assert!(run_line.contains("-e NO_PROXY=localhost,127.0.0.1"));
+        assert!(run_line.contains(":/workspace"));
+        assert!(run_line.contains("--label salsa.request_id=r1"));
+        assert!(run_line.contains("--label salsa.stage_name=code"));
+        assert!(run_line.contains("--label salsa.plane=linux-container"));
+        assert!(run_line.contains(&format!("@sha256:{DIGEST}")));
+        assert!(!run_line.contains("--privileged"));
+        assert!(!run_line.contains("docker.sock"));
+        // Proxy is the only dual-homed resource.
+        assert!(calls[proxy_create].contains("--network salsa-plane-a-net-r1-s1"));
+        assert!(calls[connect].contains("salsa-plane-a-egress"));
+    }
+
+    #[test]
+    fn launch_resolves_the_allowlist_before_any_docker_resource() {
+        let fixture = fixture("unknown-stage");
+        let runner = FakeRunner::new(happy_responder);
+        let result = launch_with(
+            &runner,
+            &fixture.config,
+            fixture.workspace.clone(),
+            &StageIdentity::new("r1", "s1", "deploy").expect("identity"),
+            Duration::from_secs(300),
+            &BTreeMap::new(),
+        );
+        assert_eq!(
+            result.unwrap_err(),
+            SandboxError::UnknownStageName("deploy".to_owned())
+        );
+        assert!(
+            runner.calls().is_empty(),
+            "no Docker call may precede policy resolution"
+        );
+    }
+
+    #[test]
+    fn launch_fails_closed_when_docker_is_unavailable() {
+        let fixture = fixture("no-docker");
+        let runner = FakeRunner::new(|line, _| {
+            if line.starts_with("docker version") {
+                ExecOutput::err("Cannot connect to the Docker daemon")
+            } else {
+                panic!("nothing beyond preflight may run: {line}")
+            }
+        });
+        let result = launch_with(
+            &runner,
+            &fixture.config,
+            fixture.workspace.clone(),
+            &identity(),
+            Duration::from_secs(300),
+            &BTreeMap::new(),
+        );
+        assert_eq!(result.unwrap_err(), SandboxError::DockerUnavailable);
+    }
+
+    #[test]
+    fn launch_rejects_a_root_sandbox_image() {
+        let fixture = fixture("root-image");
+        let runner = FakeRunner::new(|line, args| {
+            if line.contains("{{.Config.User}}") {
+                ExecOutput::ok("root\n")
+            } else {
+                happy_responder(line, args)
+            }
+        });
+        let result = launch_with(
+            &runner,
+            &fixture.config,
+            fixture.workspace.clone(),
+            &identity(),
+            Duration::from_secs(300),
+            &BTreeMap::new(),
+        );
+        assert!(matches!(result, Err(SandboxError::InvalidConfig(_))));
+        assert!(
+            !runner
+                .calls()
+                .iter()
+                .any(|call| call.contains("network create")),
+            "no stage resource may be created for a root image"
+        );
+    }
+
+    #[test]
+    fn launch_rejects_compose_disagreement_before_creating_resources() {
+        let fixture = fixture("compose-mismatch");
+        fs::write(
+            fixture.root.join("infra/plane-a/docker-compose.yml"),
+            format!(
+                "x-plane-a:\n  registry_endpoint: \"127.0.0.1:5010\"\n  sandbox_repository: \"127.0.0.1:5010/salsa/plane-a-sandbox\"\n  egress_network: \"other-egress\"\n  proxy_image: \"docker.io/ubuntu/squid@sha256:{DIGEST}\"\n"
+            ),
+        )
+        .expect("compose");
+        let runner = FakeRunner::new(happy_responder);
+        let result = launch_with(
+            &runner,
+            &fixture.config,
+            fixture.workspace.clone(),
+            &identity(),
+            Duration::from_secs(300),
+            &BTreeMap::new(),
+        );
+        assert!(matches!(result, Err(SandboxError::InvalidConfig(_))));
+        assert!(
+            !runner
+                .calls()
+                .iter()
+                .any(|call| call.contains("network create"))
+        );
+    }
+
+    #[test]
+    fn launch_cleans_up_everything_when_the_stage_container_fails_to_start() {
+        let fixture = fixture("run-fails");
+        let runner = FakeRunner::new(|line, args| {
+            if line.starts_with("docker run -d") {
+                ExecOutput::err("boom")
+            } else {
+                happy_responder(line, args)
+            }
+        });
+        let workspace_path = fixture.workspace.path().to_path_buf();
+        let result = launch_with(
+            &runner,
+            &fixture.config,
+            fixture.workspace.clone(),
+            &identity(),
+            Duration::from_secs(300),
+            &BTreeMap::new(),
+        );
+        assert!(matches!(
+            result,
+            Err(SandboxError::DockerCommandFailed {
+                operation: "run sandbox",
+                ..
+            })
+        ));
+        let calls = runner.calls();
+        assert!(
+            calls
+                .iter()
+                .any(|c| c == "docker rm -f salsa-plane-a-proxy-r1-s1")
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|c| c == "docker network rm salsa-plane-a-net-r1-s1")
+        );
+        assert!(!fixture.root.join("state/r1-s1").exists());
+        assert!(!workspace_path.exists());
+    }
+
+    #[test]
+    fn launch_rejects_reserved_and_malformed_environment_keys() {
+        let fixture = fixture("env");
+        let runner = FakeRunner::new(happy_responder);
+        for bad in ["HTTP_PROXY", "no_proxy", "BAD KEY", "1LEADING"] {
+            let mut env = BTreeMap::new();
+            env.insert(OsString::from(bad), OsString::from("x"));
+            let result = launch_with(
+                &runner,
+                &fixture.config,
+                fixture.workspace.clone(),
+                &identity(),
+                Duration::from_secs(300),
+                &env,
+            );
+            assert!(
+                matches!(
+                    result,
+                    Err(SandboxError::InvalidIdentifier {
+                        field: "environment",
+                        ..
+                    })
+                ),
+                "expected rejection for {bad:?}"
+            );
+        }
+        assert!(runner.calls().is_empty());
+    }
+
+    #[test]
+    fn launch_passes_only_explicit_caller_environment() {
+        let fixture = fixture("env-ok");
+        let runner = FakeRunner::new(happy_responder);
+        let mut env = BTreeMap::new();
+        env.insert(OsString::from("STAGE_TOKEN"), OsString::from("abc123"));
+        let handle = launch_with(
+            &runner,
+            &fixture.config,
+            fixture.workspace.clone(),
+            &identity(),
+            Duration::from_secs(300),
+            &env,
+        )
+        .expect("launch");
+        let calls = runner.calls();
+        let run_line = calls
+            .iter()
+            .find(|c| c.starts_with("docker run -d"))
+            .expect("sandbox run");
+        assert!(run_line.contains("-e STAGE_TOKEN=abc123"));
+        drop(handle);
+    }
+
+    #[test]
+    fn wait_observes_completion_and_is_stable() {
+        let fixture = fixture("wait-done");
+        let runner = FakeRunner::new(happy_responder);
+        let handle = launch_happy(&fixture, &runner);
+        assert_eq!(wait_with(&runner, &handle), Ok(()));
+        let calls_after_first = runner.calls().len();
+        // Terminal state short-circuits: no further Docker traffic.
+        assert_eq!(wait_with(&runner, &handle), Ok(()));
+        assert_eq!(runner.calls().len(), calls_after_first);
+    }
+
+    #[test]
+    fn wait_timeout_kills_cleans_up_and_destroy_stays_idempotent() {
+        let fixture = fixture("timeout");
+        let runner = FakeRunner::new(happy_responder);
+        let handle = launch_with(
+            &runner,
+            &fixture.config,
+            fixture.workspace.clone(),
+            &identity(),
+            Duration::from_nanos(1),
+            &BTreeMap::new(),
+        )
+        .expect("launch");
+        std::thread::sleep(Duration::from_millis(2));
+        let result = wait_with(&runner, &handle);
+        assert_eq!(
+            result,
+            Err(SandboxError::Timeout {
+                container_name: "salsa-plane-a-r1-s1".to_owned()
+            })
+        );
+        let calls = runner.calls();
+        assert!(calls.iter().any(|c| c == "docker kill salsa-plane-a-r1-s1"));
+        assert!(
+            calls
+                .iter()
+                .any(|c| c == "docker rm -f salsa-plane-a-r1-s1")
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|c| c == "docker rm -f salsa-plane-a-proxy-r1-s1")
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|c| c == "docker network rm salsa-plane-a-net-r1-s1")
+        );
+        assert!(!handle.workspace_path().exists());
+        assert!(!handle.proxy_state_dir().exists());
+        // Timeout is sticky; destroy after timeout is clean-success.
+        assert_eq!(
+            wait_with(&runner, &handle),
+            Err(SandboxError::Timeout {
+                container_name: "salsa-plane-a-r1-s1".to_owned()
+            })
+        );
+        assert_eq!(destroy_with(&runner, &handle), Ok(()));
+        assert_eq!(destroy_with(&runner, &handle), Ok(()));
+    }
+
+    #[test]
+    fn destroy_is_repeatable_and_non_consuming() {
+        let fixture = fixture("destroy");
+        let runner = FakeRunner::new(happy_responder);
+        let handle = launch_happy(&fixture, &runner);
+        assert_eq!(destroy_with(&runner, &handle), Ok(()));
+        assert!(!handle.workspace_path().exists());
+        assert!(!handle.proxy_state_dir().exists());
+        // Second destroy verifies absence again and still succeeds.
+        assert_eq!(destroy_with(&runner, &handle), Ok(()));
+        // destroy-then-wait resolves to the terminal destroyed state.
+        assert_eq!(wait_with(&runner, &handle), Ok(()));
+    }
+
+    #[test]
+    fn destroy_failure_is_loud() {
+        let fixture = fixture("destroy-fail");
+        let runner = FakeRunner::new(happy_responder);
+        let handle = launch_happy(&fixture, &runner);
+        let failing = FakeRunner::new(|line, args| {
+            if line == "docker rm -f salsa-plane-a-r1-s1"
+                || line == "docker container inspect salsa-plane-a-r1-s1"
+            {
+                // Removal fails and the container is verifiably still there.
+                if line.starts_with("docker rm") {
+                    ExecOutput::err("daemon on fire")
+                } else {
+                    ExecOutput::ok("[{}]")
+                }
+            } else {
+                happy_responder(line, args)
+            }
+        });
+        let result = destroy_with(&failing, &handle);
+        match result {
+            Err(SandboxError::DestroyFailed { detail, .. }) => {
+                assert!(detail.contains("daemon on fire"));
+                assert!(detail.contains("still present"));
+            }
+            other => panic!("expected DestroyFailed, got {other:?}"),
+        }
+        // After the failure, a successful environment destroys cleanly.
+        assert_eq!(destroy_with(&runner, &handle), Ok(()));
+    }
+
+    #[test]
+    fn launch_rejects_workspace_identity_mismatch() {
+        let fixture = fixture("ws-mismatch");
+        let runner = FakeRunner::new(happy_responder);
+        let result = launch_with(
+            &runner,
+            &fixture.config,
+            fixture.workspace.clone(),
+            &StageIdentity::new("other", "s1", "code").expect("identity"),
+            Duration::from_secs(300),
+            &BTreeMap::new(),
+        );
+        assert!(matches!(
+            result,
+            Err(SandboxError::InvalidIdentifier {
+                field: "workspace_binding",
+                ..
+            })
+        ));
+        assert!(runner.calls().is_empty());
+    }
+
+    #[test]
+    fn launch_rejects_stale_proxy_state() {
+        let fixture = fixture("stale-state");
+        fs::create_dir_all(fixture.root.join("state/r1-s1")).expect("stale dir");
+        let runner = FakeRunner::new(happy_responder);
+        let result = launch_with(
+            &runner,
+            &fixture.config,
+            fixture.workspace.clone(),
+            &identity(),
+            Duration::from_secs(300),
+            &BTreeMap::new(),
+        );
+        assert!(matches!(result, Err(SandboxError::ProxyProvisionFailed(_))));
+        assert!(
+            !runner
+                .calls()
+                .iter()
+                .any(|call| call.contains("network create"))
+        );
+    }
+}

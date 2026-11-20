@@ -1,0 +1,41 @@
+# Plane A per-stage egress proxy policy TEMPLATE (SALSA-2-09, ADR-0005).
+#
+# This template is the SOLE translation point from config/plane-a.toml to
+# the proxy's native configuration. It deliberately encodes NO domains, NO
+# stage names, NO image references, NO network names, and NO defaults: the
+# sandbox crate renders a fresh stage-specific policy from the validated
+# per-stage allowlist and the immutable {request_id, stage_id, stage_name}
+# launch identity, then validates the result with `squid -k parse` before
+# the stage proxy starts. Placeholders are double-brace tokens and every
+# one must be substituted; a leftover token fails the launch closed.
+#
+# rendered for: request_id={{request_id}} stage_id={{stage_id}} stage_name={{stage_name}}
+http_port {{proxy_port}}
+
+# Exact-hostname destination allowlist (no leading-dot wildcards): one acl
+# line per allowlisted host, generated from config/plane-a.toml.
+{{allowlist_lines}}
+
+acl salsa_ssl_ports port 443
+acl salsa_safe_ports port 80
+acl salsa_safe_ports port 443
+acl salsa_connect method CONNECT
+
+# Default-deny policy: plain HTTP and HTTPS CONNECT are allowed only to
+# allowlisted hosts on safe ports; everything else is denied and logged.
+http_access deny !salsa_safe_ports
+http_access deny salsa_connect !salsa_ssl_ports
+http_access allow salsa_allowed_dst
+http_access deny all
+
+# Structured per-request policy log with immutable stage attribution
+# (N5). The request/stage identity is rendered in as static fields before
+# proxy startup — the stage container cannot alter it. verdict=TCP_DENIED
+# marks a denial.
+logformat salsa_policy ts=%ts.%03tu request_id={{request_id}} stage_id={{stage_id}} stage_name={{stage_name}} dst=%>rd verdict=%Ss status=%>Hs
+access_log stdio:/var/log/squid/salsa-access.log salsa_policy
+
+# No caching, no pid file, logs to the stage-scoped mounted directory only.
+cache deny all
+cache_log stdio:/var/log/squid/cache.log
+pid_filename none

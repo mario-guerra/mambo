@@ -1,0 +1,14 @@
+[package]
+name = "sandbox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Zero new dependencies (SALSA-2-09): container/git interaction is
+# std::process::Command; config parsing reuses the workspace-locked toml
+# package already required by model-gateway.
+[dependencies]
+toml = "0.8"
+
+[lints]
+workspace = true
