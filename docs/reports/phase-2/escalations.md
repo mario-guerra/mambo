@@ -680,3 +680,34 @@ terminal path.
 Follow-ups owed: gap-ledger row (Linux facade portability); SALSA-2-11
 authoring must carry the idempotency claim + the `test-command.v1`
 dispatch-time production.
+
+## E2-15 — SALSA-2-10 plan converged (seq 38, GO/GO); two in-plan items ratified with one override (2026-11-20)
+
+Planning run `01a1fae2-7db3-7079-8589-9bb8515580d5` converged: critique GO
+and happy-gate GO after 3 revisions, $4.51, evidence seq 38. The tickets
+stage produced a 7-sub-ticket decomposition (serial critical path:
+compatibility gate → facade → deadline-aware lifecycle → runner →
+adapters → wiring → live conformance).
+
+**Ratified: E-SALSA-2-10-Timeout-Export.** The plan's additive
+`launch_until` + `wait_and_quiesce_until` deadline-authoritative APIs are
+accepted as the intended interpretation of the ticket's additive-helpers
+clause. One absolute deadline established before launch governs launch,
+workload supervision, and quiescence; timeout retains the workspace for
+best-effort export; existing `launch`/`wait`/`destroy` semantics
+untouched for current consumers.
+
+**Overridden: "authoritative tokenizer — do not estimate."** The plan
+(sub-tickets 01/02) requires exact pre-call tokenization. This conflicts
+with the ticket's frozen permitted-deps clause: no tokenizer crate exists
+in `crates/Cargo.lock`, and the existing in-process gateway callers
+themselves compute `actual_input_tokens` as `len().div_ceil(4)`
+(`crates/orchestration/src/lib.rs`). Ruling: the facade computes
+`actual_input_tokens` with the **same deterministic estimation rule as
+existing in-process callers**, applied to the exact provider-bound
+serialized request bytes; pre-call admission remains an estimate-based
+gate by design, while authoritative spend remains post-call
+gateway-metered accounting (plus the 2-17 overshoot exception).
+Exact tokenization is a gap-ledger row, not a 2-10 requirement. The
+compatibility gate's other obligations (wire profile, identity transport,
+streaming mode) stand unchanged.
