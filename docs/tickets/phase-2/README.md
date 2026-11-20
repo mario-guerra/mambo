@@ -87,6 +87,7 @@ conforms to them.
 | SALSA-2-13 | GitHub App identity, draft PR, evidence envelope as PR comment | mission, ADR-0004 | 06, 11 |
 | SALSA-2-14 | Escalation disposition as first-class artifact (`salsa` CLI + evidence) | seed 3 | 01, 05 |
 | SALSA-2-15 | Phase 2 exit dogfood: the factory builds one of its own tickets | exit criterion | all |
+| SALSA-2-16 | Scoped context snapshot: two-tier repo map (`repomap.v2`) *(direct)* | context governance; seqs 34–35 fail-closed | — |
 
 Parallelizable fronts after 01/03 land: {04, 05, 07, 09, 12} are mutually
 independent. The critical path is 01 → 02 → 10 → 11 → 13 → 15.
