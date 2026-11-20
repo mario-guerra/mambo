@@ -88,6 +88,7 @@ conforms to them.
 | SALSA-2-14 | Escalation disposition as first-class artifact (`salsa` CLI + evidence) | seed 3 | 01, 05 |
 | SALSA-2-15 | Phase 2 exit dogfood: the factory builds one of its own tickets | exit criterion | all |
 | SALSA-2-16 | Scoped context snapshot: two-tier repo map (`repomap.v2`) *(direct)* | context governance; seqs 34–35 fail-closed | — |
+| SALSA-2-17 | Planning envelope: emit budget-overshoot exception *(direct)* | evidence-loss defect, 2026-11-20 run | — |
 
 Parallelizable fronts after 01/03 land: {04, 05, 07, 09, 12} are mutually
 independent. The critical path is 01 → 02 → 10 → 11 → 13 → 15.
