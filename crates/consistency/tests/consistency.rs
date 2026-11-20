@@ -2,6 +2,7 @@
 
 use std::{fs, path::PathBuf, time::SystemTime};
 
+use artifact_store::ArtifactStore;
 use consistency::{AttributionRecord, SpanRecord, check_consistency};
 use contracts::{
     Accounting, EvidenceEnvelope, ModelInvocation, RequestEnvelope, StageContract, VerdictKind,
@@ -17,13 +18,11 @@ use stage_runner::{GatewayReply, InvocationFailure, testing::ScriptedGateway};
 use tempfile::TempDir;
 
 struct Fixture {
-    artifacts: TempDir,
     checkouts: TempDir,
 }
 
 impl Fixture {
     fn new() -> Self {
-        let artifacts = tempfile::tempdir().expect("artifact root");
         let checkouts = tempfile::tempdir().expect("checkout root");
         fs::create_dir_all(checkouts.path().join("fixture/src")).expect("source directory");
         fs::write(
@@ -31,10 +30,7 @@ impl Fixture {
             "pub fn fixture() {}\n",
         )
         .expect("source");
-        Self {
-            artifacts,
-            checkouts,
-        }
+        Self { checkouts }
     }
 
     fn request(&self) -> PlanningRequest {
@@ -55,13 +51,13 @@ impl Fixture {
         }
     }
 
-    fn runtime(&self) -> TrustedRuntimeConfig {
+    fn runtime(&self, artifact_database_url: String) -> TrustedRuntimeConfig {
         let root = workspace_root();
         TrustedRuntimeConfig {
             checkout_root: self.checkouts.path().to_path_buf(),
-            artifact_root: self.artifacts.path().to_path_buf(),
             repository_root: root.clone(),
             contract_root: root.join("contracts/stages"),
+            artifact_database_url,
         }
     }
 }
@@ -161,6 +157,23 @@ async fn real_workflow_store_spans_and_attribution_are_consistent_and_corruption
     .execute(&migrate_pool)
     .await
     .expect("attribution migration");
+    // The artifact store is additive-only on the dev stack: create the table
+    // when absent, never drop or truncate existing artifacts.
+    let artifacts_table_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables \
+         WHERE table_schema = 'public' AND table_name = 'artifacts')",
+    )
+    .fetch_one(&migrate_pool)
+    .await
+    .expect("artifact table lookup");
+    if !artifacts_table_exists {
+        sqlx::raw_sql(include_str!(
+            "../../artifact-store/migrations/0001_artifact_store.sql"
+        ))
+        .execute(&migrate_pool)
+        .await
+        .expect("artifact migration");
+    }
 
     let exporter = InMemorySpanExporter::default();
     let provider = SdkTracerProvider::builder()
@@ -168,12 +181,16 @@ async fn real_workflow_store_spans_and_attribution_are_consistent_and_corruption
         .build();
     let telemetry = Telemetry::from_provider(provider.clone());
     let fixture = Fixture::new();
+    let artifact_store =
+        ArtifactStore::new(PgPool::connect(&writer_url).await.expect("artifact pool"));
     let envelope = run_local(
         fixture.request(),
-        &fixture.runtime(),
+        &fixture.runtime(writer_url.clone()),
         &mut gateway(),
         Some(&telemetry),
+        &artifact_store,
     )
+    .await
     .expect("real planning workflow");
     provider.force_flush().expect("span export");
 

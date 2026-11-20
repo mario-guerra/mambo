@@ -2,6 +2,7 @@
 
 pub mod workflow;
 
+use artifact_store::ArtifactStore;
 use contracts::{EvidenceEnvelope, StageContract};
 use evidence::{
     EvidenceStore,
@@ -43,7 +44,11 @@ struct EvidenceAppendResponse {
     hash: String,
 }
 
-struct PlanningStageService;
+/// Owns the process-wide artifact store handle (one pool, created in
+/// [`serve`]); stage requests stay pure serialized data.
+struct PlanningStageService {
+    store: ArtifactStore,
+}
 #[service(name = "PlanningStageService")]
 impl PlanningStageService {
     #[handler(name = "execute")]
@@ -53,7 +58,8 @@ impl PlanningStageService {
         Json(request): Json<StageExecutionRequest>,
     ) -> HandlerResult<Json<StageExecutionResponse>> {
         let name = request.name.as_str().to_owned();
-        ctx.run(move || async move { Ok(Json(execute_landed_stage(request).await)) })
+        let store = self.store.clone();
+        ctx.run(move || async move { Ok(Json(execute_landed_stage(request, store).await)) })
             .name(format!("stage:{name}"))
             .await
             .map_err(Into::into)
@@ -156,14 +162,19 @@ impl PlanWorkflow {
     }
 }
 
-async fn execute_landed_stage(request: StageExecutionRequest) -> StageExecutionResponse {
+async fn execute_landed_stage(
+    request: StageExecutionRequest,
+    store: ArtifactStore,
+) -> StageExecutionResponse {
     let result = if is_deterministic(&request) {
         let mut gateway = NoCallGateway;
-        execute_with_gateway(request.clone(), &mut gateway)
+        execute_with_gateway(request.clone(), &mut gateway, &store)
+            .await
             .map_err(|error| (error.to_string(), gateway.take_accounting()))
     } else {
         match landed_gateway_invoker(&request).await {
-            Ok(mut gateway) => execute_with_gateway(request.clone(), &mut gateway)
+            Ok(mut gateway) => execute_with_gateway(request.clone(), &mut gateway, &store)
+                .await
                 .map_err(|error| (error.to_string(), gateway.take_accounting())),
             Err(error) => Err((error, GatewayAccounting::default())),
         }
@@ -181,18 +192,17 @@ async fn execute_landed_stage(request: StageExecutionRequest) -> StageExecutionR
         }
     }
 }
-fn execute_with_gateway<G: AccountedGatewayInvoker>(
+async fn execute_with_gateway<G: AccountedGatewayInvoker>(
     request: StageExecutionRequest,
     gateway: &mut G,
+    store: &ArtifactStore,
 ) -> Result<workflow::StageExecutionResult, workflow::PlanningError> {
     let request_id = RequestId::from_bytes(*request.invocation.request.request.id.as_bytes())
         .ok_or_else(|| {
             workflow::PlanningError::Validation("request id is not UUIDv7".to_owned())
         })?;
     let request_ref = RequestReference::new(request_id, request.risk_tier);
-    tokio::task::block_in_place(|| {
-        workflow::execute_stage(request, gateway, None, None, &request_ref)
-    })
+    workflow::execute_stage(request, gateway, None, None, &request_ref, store).await
 }
 fn is_deterministic(request: &StageExecutionRequest) -> bool {
     fs::read(
@@ -328,7 +338,13 @@ impl GatewayInvoker for LandedGatewayInvoker {
             max_output_tokens: 16_384,
             input_artifacts: self.input_artifacts.clone(),
         };
-        match self.handle.block_on(self.gateway.invoke(request)) {
+        // The runner's invoker trait is synchronous while the gateway is
+        // async; this landed bridge parks the worker (block_in_place) before
+        // re-entering the runtime so the multi-thread Restate executor never
+        // deadlocks. It exists only here, at the gateway boundary.
+        let reply =
+            tokio::task::block_in_place(|| self.handle.block_on(self.gateway.invoke(request)));
+        match reply {
             Ok(response) => {
                 let output = response.response().content.clone();
                 self.accounting.output = Some(output.clone());
@@ -376,13 +392,19 @@ pub async fn serve(address: std::net::SocketAddr, runtime: TrustedRuntimeConfig)
         telemetry_from_env()
             .unwrap_or_else(|error| panic!("telemetry initialization failed: {error}")),
     );
+    // One artifact pool per process; the cloneable store is shared by every
+    // stage execution. The URL itself is never logged.
+    let pool = sqlx::PgPool::connect(&runtime.artifact_database_url)
+        .await
+        .unwrap_or_else(|error| panic!("artifact database connect failed: {error}"));
+    let store = ArtifactStore::new(pool);
     HttpServer::new(
         Endpoint::builder()
             .bind(PlanWorkflow {
                 runtime: Arc::new(runtime),
                 telemetry,
             })
-            .bind(PlanningStageService)
+            .bind(PlanningStageService { store })
             .bind(EvidenceAppendService)
             .build(),
     )
@@ -421,5 +443,129 @@ mod tests {
                 Err(format!("{name} has no planning gateway route"))
             );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
+    async fn landed_deterministic_stage_executes_against_a_disposable_store() {
+        use sqlx::postgres::PgConnectOptions;
+        use std::str::FromStr as _;
+        use workflow::{PlanningRequest, ResolvedPlanningInvocation};
+
+        fn isolated_options(environment: &str, database: &str) -> PgConnectOptions {
+            let url = env::var(environment).expect("explicit disposable test database URL");
+            PgConnectOptions::from_str(&url).unwrap().database(database)
+        }
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let database = format!("salsa_landed_test_{}_{}", std::process::id(), suffix);
+        let maintenance = sqlx::PgPool::connect_with(isolated_options(
+            "SALSA_TEST_ADMIN_DATABASE_URL",
+            "postgres",
+        ))
+        .await
+        .unwrap();
+        sqlx::raw_sql(&format!("CREATE DATABASE {database} OWNER factory_migrate"))
+            .execute(&maintenance)
+            .await
+            .unwrap();
+        let migrator = sqlx::PgPool::connect_with(isolated_options(
+            "SALSA_TEST_MIGRATE_DATABASE_URL",
+            &database,
+        ))
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../artifact-store/migrations/0001_artifact_store.sql"
+        ))
+        .execute(&migrator)
+        .await
+        .unwrap();
+        migrator.close().await;
+        let writer = sqlx::PgPool::connect_with(isolated_options(
+            "SALSA_TEST_WRITER_DATABASE_URL",
+            &database,
+        ))
+        .await
+        .unwrap();
+        let store = ArtifactStore::new(writer.clone());
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        let request_envelope: contracts::RequestEnvelope = serde_json::from_value(serde_json::json!({
+            "schema_version":"request-envelope.v0", "id":"01900000-0000-7000-8000-000000000222",
+            "created_at":"2026-11-17T12:00:00Z", "type":"plan", "requester":{"principal":"operator","kind":"human"},
+            "purpose":"Landed stage fixture", "targets":[{"repo":"fixture/repo","ref":"HEAD","paths":["src/lib.rs"]}],
+            "outcome":"Planning package", "risk":{"tier":"T0","reversibility":"reversible"},
+            "authority":{"max_credential_ttl_seconds":300}, "budgets":{"wall_time_seconds":3600,"cost_usd":20.0},
+            "execution_profile":{"plane_requirements":["linux-container"]}, "rollout_profile":"plan-only"
+        }))
+        .unwrap();
+        let request = StageExecutionRequest {
+            invocation: ResolvedPlanningInvocation {
+                request: PlanningRequest {
+                    request: request_envelope,
+                    target_refs: vec!["fixture/repo@0123456789abcdef".to_owned()],
+                    checkout_ref: "fixture".to_owned(),
+                    context_budget_bytes: 1_000_000,
+                },
+                pinned_checkout: root.join("fixture"),
+                repository_root: root.clone(),
+                contract_root: root.join("contracts/stages"),
+            },
+            name: contracts::StageName::IntakeClassify,
+            sequence: 0,
+            artifacts: std::collections::BTreeMap::new(),
+            risk_tier: None,
+            prior_model_spend_usd: 0.0,
+        };
+        // The stage call payload must stay pure serialized data: exactly the
+        // request content and trusted paths, never a pool, store, or URL.
+        let serialized = serde_json::to_value(&request).unwrap();
+        let mut invocation_keys: Vec<&str> = serialized["invocation"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        invocation_keys.sort_unstable();
+        assert_eq!(
+            invocation_keys,
+            [
+                "contract_root",
+                "pinned_checkout",
+                "repository_root",
+                "request"
+            ]
+        );
+        let request: StageExecutionRequest = serde_json::from_value(serialized).unwrap();
+
+        let response = execute_landed_stage(request, store.clone()).await;
+        let StageExecutionResponse::Completed(result) = response else {
+            panic!("deterministic landed stage must complete");
+        };
+        assert_eq!(result.record.verdict, contracts::StageVerdict::Pass);
+        let risk_ref = result
+            .artifacts
+            .get("risk-tier.v0")
+            .expect("risk tier recorded");
+        let artifact = store
+            .get(risk_ref)
+            .await
+            .expect("store read")
+            .expect("risk tier persisted");
+        assert_eq!(artifact.content, b"\"T2\"");
+
+        drop(store);
+        writer.close().await;
+        sqlx::raw_sql(&format!("DROP DATABASE {database} WITH (FORCE)"))
+            .execute(&maintenance)
+            .await
+            .unwrap();
+        maintenance.close().await;
     }
 }

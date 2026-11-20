@@ -18,7 +18,7 @@ use contracts::{
     ModelInvocation, OutcomeStatus, StageContract, StageName,
 };
 use evidence::{
-    ChainBreak, ChainVerification, EvidenceRecord, append_database_url,
+    ChainBreak, ChainVerification, EvidenceRecord, EvidenceStore, append_database_url,
     get_by_request_id_database_url, verify_chain_database_url,
 };
 use serde_json::{Value, json};
@@ -123,6 +123,13 @@ enum ArtifactCommand {
         #[arg(short, long)]
         output: Option<String>,
     },
+    /// Import historical digest-named artifact files from a directory.
+    Import {
+        /// Directory whose direct entries are candidate artifact files.
+        dir: String,
+    },
+    /// Report evidence artifact references that the store cannot resolve.
+    Coverage,
 }
 
 fn main() -> ExitCode {
@@ -152,6 +159,12 @@ fn main() -> ExitCode {
         Some(Command::Artifact {
             command: ArtifactCommand::Get { digest, output },
         }) => artifact_get_command(&digest, output.as_deref()),
+        Some(Command::Artifact {
+            command: ArtifactCommand::Import { dir },
+        }) => artifact_import_command(&dir),
+        Some(Command::Artifact {
+            command: ArtifactCommand::Coverage,
+        }) => artifact_coverage_command(),
         None => {
             println!("salsa {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -274,6 +287,238 @@ fn artifact_get_command(digest: &str, output: Option<&str>) -> ExitCode {
         artifact.media_type, artifact.provenance
     );
     ExitCode::SUCCESS
+}
+
+/// True when the entry name is exactly one lowercase-hex sha256 digest.
+fn is_artifact_hex_name(name: &str) -> bool {
+    name.len() == 64
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ImportOutcome {
+    imported: u64,
+    skipped_present: u64,
+    skipped_nonhex: u64,
+    /// Per-file diagnostics for content whose stored digest disagreed with
+    /// its filename; the file's bytes are preserved under their true digest.
+    mismatched: Vec<String>,
+}
+impl ImportOutcome {
+    fn summary(&self) -> String {
+        format!(
+            "imported={} skipped_present={} skipped_nonhex={} mismatched={}",
+            self.imported,
+            self.skipped_present,
+            self.skipped_nonhex,
+            self.mismatched.len()
+        )
+    }
+}
+
+/// Imports direct entries of `dir` (no recursion) whose names are sha256
+/// digests, tagging them `imported-post-hoc`. Already-present digests are
+/// skipped so reruns are idempotent.
+async fn import_directory(
+    store: &ArtifactStore,
+    dir: &std::path::Path,
+) -> Result<ImportOutcome, String> {
+    let mut outcome = ImportOutcome::default();
+    let mut entries = fs::read_dir(dir)
+        .map_err(|error| format!("cannot read directory {}: {error}", dir.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("cannot list directory {}: {error}", dir.display()))?;
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    for entry in entries {
+        let file_name = entry.file_name();
+        let file_type = entry
+            .file_type()
+            .map_err(|error| format!("cannot inspect {}: {error}", entry.path().display()))?;
+        let Some(name) = file_name.to_str().filter(|name| {
+            // Only regular files named by a digest are candidates; symlinks,
+            // directories, and other names are counted and left alone.
+            file_type.is_file() && is_artifact_hex_name(name)
+        }) else {
+            outcome.skipped_nonhex += 1;
+            continue;
+        };
+        let expected = format!("sha256:{name}");
+        if store
+            .exists(&expected)
+            .await
+            .map_err(|error| format!("existence check for {expected} failed: {error}"))?
+        {
+            outcome.skipped_present += 1;
+            continue;
+        }
+        let content = fs::read(entry.path())
+            .map_err(|error| format!("cannot read {}: {error}", entry.path().display()))?;
+        let stored = store
+            .put(
+                &content,
+                "application/octet-stream",
+                Provenance::ImportedPostHoc,
+            )
+            .await
+            .map_err(|error| format!("store write for {expected} failed: {error}"))?;
+        if stored == expected {
+            outcome.imported += 1;
+        } else {
+            outcome.mismatched.push(format!(
+                "mismatch: {} named {expected} but its content stored as {stored}",
+                entry.path().display()
+            ));
+        }
+    }
+    Ok(outcome)
+}
+
+fn artifact_import_command(dir: &str) -> ExitCode {
+    let database_url = match database_url() {
+        Ok(url) => url,
+        Err(_) => {
+            eprintln!("artifact import failed: {DATABASE_URL_ENV} is not set");
+            return ExitCode::FAILURE;
+        }
+    };
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("artifact import failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let outcome = runtime.block_on(async {
+        let pool = sqlx::PgPool::connect(&database_url)
+            .await
+            .map_err(|error| format!("database connect failed: {error}"))?;
+        let result = import_directory(&ArtifactStore::new(pool.clone()), dir.as_ref()).await;
+        pool.close().await;
+        result
+    });
+    match outcome {
+        Ok(outcome) => {
+            for diagnostic in &outcome.mismatched {
+                eprintln!("{diagnostic}");
+            }
+            println!("{}", outcome.summary());
+            if outcome.mismatched.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(error) => {
+            eprintln!("artifact import failed: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CoverageOutcome {
+    referenced: usize,
+    resolvable: usize,
+    /// Unresolvable references with the first evidence seq citing them,
+    /// ordered by seq then digest.
+    missing: Vec<(String, i64)>,
+}
+
+/// Walks the full evidence chain through the canonical contract and checks
+/// that every referenced stage artifact resolves in the store.
+async fn coverage_report(
+    evidence: &EvidenceStore,
+    store: &ArtifactStore,
+) -> Result<CoverageOutcome, String> {
+    let head = evidence
+        .head()
+        .await
+        .map_err(|error| format!("evidence chain head read failed: {error}"))?;
+    let mut first_seen = std::collections::BTreeMap::new();
+    for seq in 1..=head.last_seq {
+        let record = evidence
+            .get_by_seq(seq)
+            .await
+            .map_err(|error| format!("evidence seq {seq} read failed: {error}"))?
+            .ok_or_else(|| format!("evidence seq {seq} is missing from the chain"))?;
+        let envelope = evidence::validate_envelope(&record.envelope).map_err(|error| {
+            format!("evidence seq {seq} is not readable through the canonical contract: {error}")
+        })?;
+        for stage in &envelope.stages {
+            for reference in stage.artifacts.iter().flatten() {
+                first_seen.entry(reference.clone()).or_insert(seq);
+            }
+        }
+    }
+    let mut outcome = CoverageOutcome {
+        referenced: first_seen.len(),
+        ..CoverageOutcome::default()
+    };
+    for (reference, seq) in first_seen {
+        if store
+            .exists(&reference)
+            .await
+            .map_err(|error| format!("existence check for {reference} failed: {error}"))?
+        {
+            outcome.resolvable += 1;
+        } else {
+            outcome.missing.push((reference, seq));
+        }
+    }
+    outcome
+        .missing
+        .sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    Ok(outcome)
+}
+
+fn artifact_coverage_command() -> ExitCode {
+    let database_url = match database_url() {
+        Ok(url) => url,
+        Err(_) => {
+            eprintln!("artifact coverage failed: {DATABASE_URL_ENV} is not set");
+            return ExitCode::FAILURE;
+        }
+    };
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("artifact coverage failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let outcome = runtime.block_on(async {
+        let pool = sqlx::PgPool::connect(&database_url)
+            .await
+            .map_err(|error| format!("database connect failed: {error}"))?;
+        let result = coverage_report(
+            &EvidenceStore::new(pool.clone()),
+            &ArtifactStore::new(pool.clone()),
+        )
+        .await;
+        pool.close().await;
+        result
+    });
+    match outcome {
+        Ok(outcome) => {
+            for (reference, seq) in &outcome.missing {
+                println!("{reference} first-referenced-seq={seq}");
+            }
+            println!(
+                "referenced={} resolvable={} missing={}",
+                outcome.referenced,
+                outcome.resolvable,
+                outcome.missing.len()
+            );
+            // Missing references are a report, not an operational failure.
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("artifact coverage failed: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn verify_chain_command(json: bool) -> ExitCode {
@@ -856,13 +1101,264 @@ fn emit_consistency_error(json_output: bool, reason: &str, message: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        ApproveCommand, ArtifactCommand, CheckCommand, Cli, Command, approved_plan_envelope,
-        pretty_json,
+        ApproveCommand, ArtifactCommand, CheckCommand, Cli, Command, CoverageOutcome,
+        ImportOutcome, approved_plan_envelope, coverage_report, import_directory,
+        is_artifact_hex_name, pretty_json,
     };
+    use artifact_store::{ArtifactStore, Provenance, digest};
     use chrono::{DateTime, Utc};
     use clap::Parser;
     use contracts::{AcceptanceBasis, ApprovalSurface, EvidenceEnvelope, OutcomeStatus};
-    use evidence::validate_envelope;
+    use evidence::{EvidenceStore, validate_envelope};
+    use sqlx::{PgPool, postgres::PgConnectOptions};
+    use std::{path::PathBuf, str::FromStr};
+
+    #[test]
+    fn parses_artifact_import_and_coverage_commands() {
+        let import = Cli::try_parse_from(["salsa", "artifact", "import", "/tmp/legacy"]).unwrap();
+        assert!(matches!(
+            import.command,
+            Some(Command::Artifact {
+                command: ArtifactCommand::Import { dir }
+            }) if dir == "/tmp/legacy"
+        ));
+        let coverage = Cli::try_parse_from(["salsa", "artifact", "coverage"]).unwrap();
+        assert!(matches!(
+            coverage.command,
+            Some(Command::Artifact {
+                command: ArtifactCommand::Coverage
+            })
+        ));
+        assert!(Cli::try_parse_from(["salsa", "artifact", "import"]).is_err());
+    }
+
+    #[test]
+    fn hex_name_filter_accepts_only_full_lowercase_sha256_names() {
+        let valid = "a".repeat(64);
+        assert!(is_artifact_hex_name(&valid));
+        assert!(is_artifact_hex_name(&format!("{}1234abcd", "0".repeat(56))));
+        assert!(!is_artifact_hex_name(&"a".repeat(63)));
+        assert!(!is_artifact_hex_name(&"a".repeat(65)));
+        assert!(!is_artifact_hex_name(&"A".repeat(64)));
+        assert!(!is_artifact_hex_name(&"g".repeat(64)));
+        assert!(!is_artifact_hex_name("README.md"));
+        assert!(!is_artifact_hex_name(""));
+    }
+
+    #[test]
+    fn import_summary_has_the_stable_operator_format() {
+        let outcome = ImportOutcome {
+            imported: 3,
+            skipped_present: 2,
+            skipped_nonhex: 1,
+            mismatched: vec!["mismatch: x".to_owned()],
+        };
+        assert_eq!(
+            outcome.summary(),
+            "imported=3 skipped_present=2 skipped_nonhex=1 mismatched=1"
+        );
+    }
+
+    fn isolated_options(environment: &str, database: &str) -> PgConnectOptions {
+        let url = std::env::var(environment).expect("explicit disposable test database URL");
+        PgConnectOptions::from_str(&url).unwrap().database(database)
+    }
+
+    /// Creates a disposable database (never the live factory database) with
+    /// the artifact and evidence schemas, runs `body`, then drops it.
+    async fn with_disposable_database<F, Fut>(label: &str, body: F)
+    where
+        F: FnOnce(PgPool) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let database = format!("salsa_cli_{label}_test_{}_{}", std::process::id(), suffix);
+        let maintenance = PgPool::connect_with(isolated_options(
+            "SALSA_TEST_ADMIN_DATABASE_URL",
+            "postgres",
+        ))
+        .await
+        .unwrap();
+        sqlx::raw_sql(&format!("CREATE DATABASE {database} OWNER factory_migrate"))
+            .execute(&maintenance)
+            .await
+            .unwrap();
+        let migrator = PgPool::connect_with(isolated_options(
+            "SALSA_TEST_MIGRATE_DATABASE_URL",
+            &database,
+        ))
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../artifact-store/migrations/0001_artifact_store.sql"
+        ))
+        .execute(&migrator)
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../evidence/migrations/0001_evidence_store.sql"
+        ))
+        .execute(&migrator)
+        .await
+        .unwrap();
+        migrator.close().await;
+        let writer = PgPool::connect_with(isolated_options(
+            "SALSA_TEST_WRITER_DATABASE_URL",
+            &database,
+        ))
+        .await
+        .unwrap();
+        body(writer.clone()).await;
+        writer.close().await;
+        sqlx::raw_sql(&format!("DROP DATABASE {database} WITH (FORCE)"))
+            .execute(&maintenance)
+            .await
+            .unwrap();
+        maintenance.close().await;
+    }
+
+    fn scratch_directory(label: &str) -> PathBuf {
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "salsa-cli-{label}-{}-{}",
+            std::process::id(),
+            suffix
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    #[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
+    fn import_filters_names_is_idempotent_and_detects_corruption() {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            with_disposable_database("import", |writer| async move {
+                let store = ArtifactStore::new(writer);
+                let dir = scratch_directory("import");
+                let content: &[u8] = b"historical artifact payload";
+                let hex_name = digest(content).strip_prefix("sha256:").unwrap().to_owned();
+                std::fs::write(dir.join(&hex_name), content).unwrap();
+                std::fs::write(dir.join("README.txt"), b"not an artifact").unwrap();
+                std::fs::write(dir.join("A".repeat(64)), b"uppercase name").unwrap();
+                std::fs::create_dir(dir.join("b".repeat(64))).unwrap();
+
+                let first = import_directory(&store, &dir).await.unwrap();
+                assert_eq!(
+                    first.summary(),
+                    "imported=1 skipped_present=0 skipped_nonhex=3 mismatched=0"
+                );
+                let stored = store.get(&digest(content)).await.unwrap().unwrap();
+                assert_eq!(stored.content, content);
+                assert_eq!(stored.media_type, "application/octet-stream");
+                assert_eq!(stored.provenance, Provenance::ImportedPostHoc);
+
+                // Re-running the sweep is a no-op: the digest already exists.
+                let second = import_directory(&store, &dir).await.unwrap();
+                assert_eq!(
+                    second.summary(),
+                    "imported=0 skipped_present=1 skipped_nonhex=3 mismatched=0"
+                );
+
+                // A digest-named file whose bytes do not hash to its name is
+                // reported per file and counted, and the sweep still finishes.
+                let liar = digest(b"some other content")
+                    .strip_prefix("sha256:")
+                    .unwrap()
+                    .to_owned();
+                std::fs::write(dir.join(&liar), b"corrupted bytes").unwrap();
+                let third = import_directory(&store, &dir).await.unwrap();
+                assert_eq!(
+                    third.summary(),
+                    "imported=0 skipped_present=1 skipped_nonhex=3 mismatched=1"
+                );
+                assert!(third.mismatched[0].contains(&format!("sha256:{liar}")));
+                assert!(third.mismatched[0].contains(&digest(b"corrupted bytes")));
+
+                std::fs::remove_dir_all(&dir).unwrap();
+            })
+            .await;
+        });
+    }
+
+    #[test]
+    #[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
+    fn coverage_walks_the_chain_and_names_unresolvable_references() {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            with_disposable_database("coverage", |writer| async move {
+                let store = ArtifactStore::new(writer.clone());
+                let evidence = EvidenceStore::new(writer);
+                let resolvable = store
+                    .put(b"stored artifact", "text/plain", Provenance::Factory)
+                    .await
+                    .unwrap();
+                let missing = digest(b"never persisted");
+                let envelope = serde_json::json!({
+                    "schema_version": "evidence-envelope.v0",
+                    "request_id": "01900000-0000-7000-8000-000000000333",
+                    "provenance": {"workflow_version": "test", "policy_version": "test"},
+                    "stages": [{
+                        "stage_id": "01900000-0000-7000-8000-000000000334",
+                        "name": "context-snapshot",
+                        "kind": "deterministic",
+                        "verdict_kind": "pass-fail",
+                        "verdict": "pass",
+                        "started_at": "2026-11-17T12:00:00Z",
+                        "ended_at": "2026-11-17T12:00:00Z",
+                        "attempts": 1,
+                        "format_repairs": 0,
+                        "artifacts": [resolvable, missing]
+                    }],
+                    "policy": {"risk_tier": "T0", "decisions": []},
+                    "economics": {"model_cost_usd": 0.0, "budget_utilization": 0.0},
+                    "outcome": {"status": "pending"}
+                });
+                evidence
+                    .append(&serde_json::to_vec(&envelope).unwrap())
+                    .await
+                    .unwrap();
+
+                let outcome = coverage_report(&evidence, &store).await.unwrap();
+                assert_eq!(
+                    outcome,
+                    CoverageOutcome {
+                        referenced: 2,
+                        resolvable: 1,
+                        missing: vec![(missing.clone(), 1)],
+                    }
+                );
+
+                // Importing the missing bytes closes the gap.
+                let dir = scratch_directory("coverage");
+                std::fs::write(
+                    dir.join(missing.strip_prefix("sha256:").unwrap()),
+                    b"never persisted",
+                )
+                .unwrap();
+                let imported = import_directory(&store, &dir).await.unwrap();
+                assert_eq!(
+                    imported.summary(),
+                    "imported=1 skipped_present=0 skipped_nonhex=0 mismatched=0"
+                );
+                let closed = coverage_report(&evidence, &store).await.unwrap();
+                assert_eq!(
+                    closed,
+                    CoverageOutcome {
+                        referenced: 2,
+                        resolvable: 2,
+                        missing: Vec::new(),
+                    }
+                );
+                std::fs::remove_dir_all(&dir).unwrap();
+            })
+            .await;
+        });
+    }
 
     #[test]
     fn parses_artifact_commands_with_safe_defaults() {

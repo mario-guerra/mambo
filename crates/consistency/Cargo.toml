@@ -13,6 +13,7 @@ serde = { version = "1", features = ["derive"] }
 uuid = "1.29.3"
 
 [dev-dependencies]
+artifact-store = { path = "../artifact-store" }
 evidence = { path = "../evidence" }
 model-gateway = { path = "../model-gateway" }
 opentelemetry = { version = "0.33.1", features = ["trace"] }

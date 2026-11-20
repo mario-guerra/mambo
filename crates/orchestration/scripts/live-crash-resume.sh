@@ -20,7 +20,7 @@ cleanup() {
   docker rm -f "$POSTGRES_CONTAINER" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
-mkdir -p "$WORK/checkout-root/fixture/src" "$WORK/artifacts"
+mkdir -p "$WORK/checkout-root/fixture/src"
 rm -rf "$DATA" "$WORK/target"; rm -f "$EFFECTS" "$WORK"/*.log "$WORK"/*.json
 printf 'pub fn live_fixture() {}\n' >"$WORK/checkout-root/fixture/src/lib.rs"
 if [[ ! -x "$SERVER" ]]; then
@@ -40,6 +40,7 @@ WRITER_URL='postgresql://factory_writer:writer@127.0.0.1:25432/factory'
 for _ in $(seq 1 60); do PGPASSWORD=migrate psql "$MIGRATE_URL" -c 'SELECT 1' >/dev/null 2>&1 && break; sleep 1; done
 PGPASSWORD=migrate psql "$MIGRATE_URL" -v ON_ERROR_STOP=1 -f "$ROOT/crates/evidence/migrations/0001_evidence_store.sql" >/dev/null
 PGPASSWORD=migrate psql "$MIGRATE_URL" -v ON_ERROR_STOP=1 -f "$ROOT/crates/model-gateway/migrations/0001_model_attribution.sql" >/dev/null
+PGPASSWORD=migrate psql "$MIGRATE_URL" -v ON_ERROR_STOP=1 -f "$ROOT/crates/artifact-store/migrations/0001_artifact_store.sql" >/dev/null
 PGPASSWORD=migrate psql "$MIGRATE_URL" -v ON_ERROR_STOP=1 -c \
   'GRANT INSERT, SELECT ON model_gateway_attribution, model_gateway_input_artifact_attribution TO factory_writer; GRANT USAGE, SELECT ON SEQUENCE model_gateway_attribution_invocation_id_seq TO factory_writer;' >/dev/null
 (cd "$ROOT/crates" && CARGO_TARGET_DIR="$WORK/target" cargo build -p orchestration --bin planning-endpoint)
@@ -53,7 +54,7 @@ start_endpoint() {
   SALSA_MODEL_GATEWAY_BASE_URL=http://127.0.0.1:18080 SALSA_MODEL_GATEWAY_API_KEY=fixture \
   SALSA_ATTRIBUTION_DATABASE_URL="$WRITER_URL" FACTORY_WRITER_DATABASE_URL="$WRITER_URL" \
   SALSA_PLANNING_EFFECT_LOG="$EFFECTS" SALSA_CHECKOUT_ROOT="$WORK/checkout-root" \
-  SALSA_ARTIFACT_ROOT="$WORK/artifacts" SALSA_REPOSITORY_ROOT="$ROOT" \
+  SALSA_ARTIFACT_DATABASE_URL="$WRITER_URL" SALSA_REPOSITORY_ROOT="$ROOT" \
   SALSA_STAGE_CONTRACT_ROOT="$ROOT/contracts/stages" \
   "$WORK/target/debug/planning-endpoint" >>"$WORK/endpoint.log" 2>&1 & ENDPOINT_PID=$!
 }
