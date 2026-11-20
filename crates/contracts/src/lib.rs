@@ -13,6 +13,7 @@ use uuid::Uuid;
 pub const REQUEST_SCHEMA_VERSION: &str = "request-envelope.v0";
 pub const STAGE_SCHEMA_VERSION: &str = "stage-contract.v0";
 pub const EVIDENCE_SCHEMA_VERSION: &str = "evidence-envelope.v0";
+pub const EVIDENCE_SCHEMA_VERSION_V1: &str = "evidence-envelope.v1";
 
 macro_rules! string_enum {
     ($name:ident { $($variant:ident => $wire:literal),+ $(,)? }) => {
@@ -575,4 +576,210 @@ pub struct EvidenceOutcome {
     pub measures: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub escalation: Option<EscalationRecord>,
+}
+
+// ---------------------------------------------------------------------------
+// evidence-envelope.v1 (SALSA-2-01): additive parallel version. The v0 types
+// above stay frozen; the chain is version-agnostic and v0/v1 records coexist
+// (defect-7 resolution). Shapes unchanged from v0 reuse the v0 structs.
+// ---------------------------------------------------------------------------
+
+/// Deserialize-only probe for declared-version dispatch: reads
+/// `schema_version` and deliberately ignores every other field (no
+/// `deny_unknown_fields`), so a complete envelope of any version can be
+/// probed before typed validation routes it. Dispatch is by declared version
+/// only — never by guessing.
+#[derive(Debug, Clone, Deserialize)]
+pub struct EvidenceSchemaVersionProbe {
+    pub schema_version: String,
+}
+
+string_enum!(StageNameV1 {
+    IntakeClassify => "intake-classify",
+    ContextSnapshot => "context-snapshot",
+    Architect => "architect",
+    Critique => "critique",
+    Revise => "revise",
+    HappyGate => "happy-gate",
+    Tickets => "tickets",
+    Code => "code",
+    Review => "review",
+    Fix => "fix",
+    Test => "test",
+});
+
+impl StageNameV1 {
+    /// Execution-loop names (D3 scope: code → review → fix → test), valid
+    /// only when the envelope's `request_type` is `execute`.
+    #[must_use]
+    pub const fn is_execution(self) -> bool {
+        matches!(self, Self::Code | Self::Review | Self::Fix | Self::Test)
+    }
+}
+
+string_enum!(EvidenceRequestTypeV1 {
+    Plan => "plan",
+    Execute => "execute",
+});
+string_enum!(PerformerKindV1 {
+    Model => "model",
+    Human => "human",
+    Service => "service",
+});
+string_enum!(DispositionRulingV1 {
+    Approve => "approve",
+    Reject => "reject",
+});
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceEnvelopeV1 {
+    pub schema_version: String,
+    pub request_id: Uuid,
+    pub request_type: EvidenceRequestTypeV1,
+    pub provenance: Provenance,
+    pub stages: Vec<StageRecordV1>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compensations: Option<Vec<CompensationRecord>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checks: Option<Checks>,
+    pub policy: PolicyRecord,
+    pub economics: Economics,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decisions: Option<DecisionsV1>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approvals: Option<Vec<EvidenceApprovalV1>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<PullRequestV1>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release: Option<Release>,
+    pub outcome: EvidenceOutcomeV1,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StageRecordV1 {
+    /// Unique within an envelope — a v1 invariant JSON Schema cannot
+    /// express; enforced by the coded validator in `crates/evidence`.
+    pub stage_id: Uuid,
+    pub name: StageNameV1,
+    pub kind: StageKind,
+    /// Required on every probabilistic stage; optional on deterministic.
+    /// All identity rules bind on `actor.accountable`, never on `performer`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor: Option<EvidenceActorV1>,
+    pub verdict_kind: VerdictKind,
+    pub verdict: StageVerdict,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub defects: Option<Vec<String>>,
+    pub started_at: DateTime<Utc>,
+    pub ended_at: DateTime<Utc>,
+    pub attempts: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format_repairs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_plane: Option<String>,
+    /// Artifact inputs the stage consumed; every element is a digest.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<Vec<String>>,
+    /// Intentional v1 tightening: every element is a digest
+    /// (`sha256:` + 64 lowercase hex), never an arbitrary string.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifacts: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub digest_lineage: Option<Vec<DigestLineageV1>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pre_invocation_failure: Option<PreInvocationFailure>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_invocations: Option<Vec<ModelInvocation>>,
+}
+
+/// Who did the work vs who answers for it: `performer` is what executed
+/// (e.g. a model); `accountable` is the principal answerable for the output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceActorV1 {
+    pub performer: PerformerV1,
+    pub accountable: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PerformerV1 {
+    pub kind: PerformerKindV1,
+    pub id: String,
+}
+
+/// Defect-4 resolution: any post-digest mutation re-digests with lineage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DigestLineageV1 {
+    pub current_digest: String,
+    pub previous_digest: String,
+    pub reason: String,
+}
+
+/// v1 `decisions` defines only `sampling`: v0's `decisions.approvals` is
+/// removed — the top-level digest-bound `approvals[]` is its sole successor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionsV1 {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sampling: Option<SamplingDecision>,
+}
+
+/// One approval shape for all approvals, always digest-bound (defect-8
+/// three-way binding). The producers-never-approve-their-own-output
+/// invariant binds `approver` against stage `actor.accountable` values and
+/// is enforced by the coded validator in `crates/evidence`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceApprovalV1 {
+    pub gate: String,
+    pub approver: String,
+    pub approved_digest: String,
+    pub granted_at: DateTime<Utc>,
+}
+
+/// Permitted only when `request_type` is `execute`. `url` is a plain
+/// non-empty string on both the schema and Rust sides — no URI parsing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PullRequestV1 {
+    pub repo: String,
+    pub number: u64,
+    pub url: String,
+}
+
+/// The Seed 3 escalation-disposition protocol as a schema shape
+/// (consumed by SALSA-2-14).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EscalationDispositionV1 {
+    pub text: String,
+    pub author: String,
+    pub ruling: DispositionRulingV1,
+    pub defect_digests: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EscalationRecordV1 {
+    pub gate: String,
+    pub iterations: u32,
+    pub defects: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disposition: Option<EscalationDispositionV1>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceOutcomeV1 {
+    pub status: OutcomeStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acceptance_basis: Option<Vec<AcceptanceBasis>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub measures: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub escalation: Option<EscalationRecordV1>,
 }
