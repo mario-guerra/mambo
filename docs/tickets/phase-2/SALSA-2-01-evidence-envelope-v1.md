@@ -47,7 +47,7 @@ equivalent stable identifier exists anywhere in v1.
    prose conventions.
 3. `stages[].name`: closed enum — planning names `intake-classify`,
    `context-snapshot`, `architect`, `critique`, `revise`, `happy-gate`
-   plus execution names `code`, `review`, `fix`, `verify`. Execution
+   plus execution names `code`, `review`, `fix`, `test`. Execution
    names are valid **only when `request_type` is `"execute"`**
    (schema conditional).
 4. **`stages[].stage_id` uniqueness** within an envelope is a v1
@@ -282,9 +282,13 @@ not in the plan.
   `fix`, `test`, `security-review`, `package-pr`, `policy-decision`.
 - Every live evidence record ever written uses only the 7 planning
   names (verified by `SELECT DISTINCT` over `evidence_records`).
-- The ratified Phase 2 ticket set defines the execution-loop stage
-  contracts as exactly `code`, `review`, `fix`, `verify`
-  (`docs/tickets/phase-2/README.md`, SALSA-2-02 row).
+- The ratified Phase 2 scope cut (D3, `docs/tickets/phase-2/SCOPE.md`,
+  operator-ratified 2026-11-19) defines the execution workflow as
+  exactly `code → review → fix → test`; the SALSA-2-11 row in
+  `docs/tickets/phase-2/README.md` matches. The frozen
+  `stage-contract.v0` schema's `stageName` enum contains `test` (not
+  `verify`), and a CI conformance test asserts the stage-contract and
+  evidence-envelope stage vocabularies stay consistent.
 
 **Ruling (normative; overrides conflicting body prose):**
 
@@ -292,11 +296,16 @@ not in the plan.
    `stages[].name` closed enum is exactly these 11 names:
    - planning: `intake-classify`, `context-snapshot`, `architect`,
      `critique`, `revise`, `happy-gate`, `tickets`;
-   - execution: `code`, `review`, `fix`, `verify`.
+   - execution: `code`, `review`, `fix`, `test`.
+   (Correction 2026-11-20, same day, pre-consumption: this ruling
+   originally read `verify`, transcribed from a defective SALSA-2-02 row
+   title in the phase-2 README. The operator-ratified D3 scope and the
+   frozen stage-contract.v0 vocabulary both say `test`; ratified senior
+   documents govern. `verify` appears nowhere in any frozen contract.)
    Delta item 3 is amended to include `tickets` among the planning
    names; its conditional is unchanged (execution names valid only when
    `request_type` is `"execute"`).
-2. The five dropped v0 names (`scaffold`, `test`, `security-review`,
+2. The four dropped v0 names (`scaffold`, `security-review`,
    `package-pr`, `policy-decision`) are Phase 0 speculative vocabulary
    superseded by the ratified Phase 2 execution loop. No evidence record
    has ever used them, and no Phase 2 ticket defines a stage contract

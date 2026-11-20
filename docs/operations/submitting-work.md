@@ -14,7 +14,7 @@ reserved vocabulary with no workflow behind them yet.
 | Type | What it means | Status |
 |---|---|---|
 | `plan` | "Design this work": run the planning loop (architect → critique → revise → happy-gate → tickets) and produce a reviewed implementation plan. | **Live** |
-| `implement` | "Build this ticket": run the execution loop (code → review → fix → verify) and produce a draft PR with evidence attached. | Phase 2 (SALSA-2-11/2-12) |
+| `implement` | "Build this ticket": run the execution loop (code → review → fix → test) and produce a draft PR with evidence attached. | Phase 2 (SALSA-2-11/2-12) |
 | `review` | Evaluate existing work without mutating it. | Reserved |
 | `fix` | Targeted remediation of a known defect. | Reserved |
 | `investigate` | Produce findings, not code. | Reserved |

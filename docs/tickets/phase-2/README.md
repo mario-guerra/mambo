@@ -73,7 +73,7 @@ conforms to them.
 | # | Title | Resolves | Depends on |
 |---|---|---|---|
 | SALSA-2-01 | Evidence envelope v1 schema + invariant tests | defect 7 | — |
-| SALSA-2-02 | Execution stage contracts (code, review, fix, verify) | D3 scope | 01 |
+| SALSA-2-02 | Execution stage contracts (code, review, fix, test) | D3 scope | 01 |
 | SALSA-2-03 | CAS schema + artifact service | defects 1, 5, 8 (infra) | — |
 | SALSA-2-04 | Planning workflow writes to CAS + retroactive import sweep | defect 1 | 03 |
 | SALSA-2-05 | Approval state machine (reserve/consume/revoke, atomic CAS-row) | defects 2, 3 | 01 |

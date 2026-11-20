@@ -539,3 +539,35 @@ ratified semantics preserved verbatim. Two precision changes:
 
 A new acceptance criterion makes the formats rule testable. Planning
 rerun to follow under the E2-08 convergent loop.
+
+## E2-12 — Vocabulary defect in Amendment 1 corrected pre-consumption: `verify` → `test` (2026-11-20)
+
+**What happened.** While gathering facts to author SALSA-2-02 (execution
+stage contracts), the architect found that the frozen
+`stage-contract.v0` schema's `stageName` enum contains `test` and has
+no `verify` — and a CI conformance test (`stage_contracts.rs` /
+`conformance.rs`) keeps stage vocabularies consistent across contracts.
+Amendment 1 on SALSA-2-01, ratified earlier the same day, ruled the v1
+execution names as `code, review, fix, verify`.
+
+**Root cause.** The word `verify` was transcribed into Amendment 1 from
+the SALSA-2-02 row title in the phase-2 README — a row title the
+architect drafted. The operator-ratified source documents say `test`:
+the D3 scope cut defines the execution workflow as
+`code → review → fix → test`, and the SALSA-2-11 row matches. The
+README 2-02 row was the lone inconsistent occurrence.
+
+**Resolution (defect correction under existing ratification, not a new
+decision).** Ratified senior documents govern over a transcription in a
+junior one. Corrected in place, same day, before any consumer merged:
+Amendment 1 ruling point 1 now reads `test` with an inline correction
+note; dropped-name list shrinks to four (`scaffold`, `security-review`,
+`package-pr`, `policy-decision`); README 2-02 row and the operator
+guide corrected. The in-flight SALSA-2-01 builder was steered with the
+correction before committing. No frozen file touched; the alternative
+(keeping `verify`) would have forced a stage-contract schema version
+bump and edits to locked conformance tests for zero semantic gain.
+
+**Operator note.** This correction applies your prior D3 ratification;
+it does not change any decision you made. Flagging it here for the
+record because Amendment 1 as ratified contained the defective word.
