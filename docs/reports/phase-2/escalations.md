@@ -507,3 +507,35 @@ and surfaced one precise blocker instead of inventing a workaround.
 
 SALSA-2-03's runner block and live-smoke sequence synced to the amended
 semantics. Planning rerun authorized.
+
+## E2-11 — SALSA-2-01 rewritten clean; E2-07 contradiction dissolved (2026-11-20)
+
+**What happened.** SALSA-2-01 carried three amendment layers (E2-01
+field-level delta, E2-03 validation ownership, E2-05 corrections). The
+E2-08 investigation identified layered amendments as a root cause of
+planning non-convergence, and the amendment protocol now caps tickets at
+one amendment layer. The E2-07 residual — the ticket declared
+`format: "uri"` "annotation-only" while the pinned ajv suite activates
+`ajv-formats`, which enforces every `format` keyword — was a live
+contradiction awaiting resolution (its original disposition, marking the
+ticket *(direct)*, was superseded by E2-08).
+
+**Architect action (within ticket-authoring authority; no locked files
+touched).** Rewrote the ticket as a single integrated layer. All
+ratified semantics preserved verbatim. Two precision changes:
+
+1. **Formats rule (dissolves E2-07):** verified that `ajv-formats` is
+   active in the pinned suite, so no "annotation-only" format exists in
+   this repository. v1 uses `format` only where the Rust typed side
+   enforces the same lexical rule (`date-time` via chrono typed decode —
+   existing v0 parity). `pull_request.url` is a plain non-empty string
+   on both sides; no new v1 field carries any other format keyword. The
+   inherited v0 `release.pr_url` divergence (`format: "uri"`
+   schema-side, plain `Option<String>` Rust-side) is documented as
+   carried-forward v0 reality, excluded from v1 parity assertions.
+2. **`pull_request.number`:** pinned to `integer, minimum 1` so plans
+   need not invent a bound (the fourth run's plan invented one — a
+   defect under the old text).
+
+A new acceptance criterion makes the formats rule testable. Planning
+rerun to follow under the E2-08 convergent loop.

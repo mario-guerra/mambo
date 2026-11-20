@@ -1,10 +1,14 @@
 # SALSA-2-01: Evidence envelope v1 schema + invariant tests
 
 **Sprint:** 1 · **Priority:** P0 · **Effort:** M · **Status:** READY
-**Amended 2026-11-19 per escalation E2-01** (planning run
-`01a1f5e5-0553-7aba-a020-ddf24b75ab07` held at critique): the v1 design
-below is now normative — the plan and implementation transcribe it, they
-do not design it.
+**Rewritten clean 2026-11-20** per the phase-2 amendment protocol. This
+ticket previously carried three amendment layers (E2-01 field-level
+delta, E2-03 validation ownership, E2-05 corrections); interaction
+effects between layers produced the E2-07 contradiction (a field declared
+"annotation-only" while the pinned ajv suite enforces `format` keywords).
+This rewrite integrates every ratified amendment into a single layer and
+dissolves that contradiction (see **Formats** below). No ratified
+semantics are redesigned.
 
 ## 1. Overview
 
@@ -27,7 +31,8 @@ lineage), Seed 3 / governance finding (disposition shape), ADR-0007
   v0's expressive power: every v0 invariant is carried forward (evaluators
   never grade their own work; a budget refusal cannot be recorded as
   success; terminal-outcome completeness).
-### Field-level v0→v1 delta (normative — E2-01 amendment)
+
+### Field-level v0→v1 delta (normative)
 
 v1 is v0 plus exactly the following. Anything not listed here is
 unchanged from v0. **There is no artifact identity other than the
@@ -46,9 +51,8 @@ equivalent stable identifier exists anywhere in v1.
    names are valid **only when `request_type` is `"execute"`**
    (schema conditional).
 4. **`stages[].stage_id` uniqueness** within an envelope is a v1
-   invariant. JSON Schema cannot express it; it is enforced in
-   `crates/contracts` envelope validation (see ownership below) and
-   covered by a Rust rejecting test.
+   invariant. JSON Schema cannot express it; it is enforced in the coded
+   validator (see ownership below) and covered by a Rust rejecting test.
 5. **New `stages[].actor`** (required on every `probabilistic` stage;
    optional on deterministic): object
    `{ "performer": { "kind": "model" | "human" | "service", "id": string },
@@ -84,17 +88,20 @@ equivalent stable identifier exists anywhere in v1.
    type or registry lookup exists or is needed. A stage without `actor`
    (deterministic) has no `accountable`, so it can never match; that is
    the intended semantics. Cross-reference checking is coded in the
-   evidence-crate validator (see ownership below) with Rust tests; the
-   ajv suite covers the shape and pattern rules.
-   **Fate of v0 `decisions.approvals` (E2-05):** v1 removes it — the
-   top-level digest-bound `approvals[]` is its sole successor, and the
-   v1 `decisions` object defines only `sampling` (unchanged). The
+   version-dispatched validator (see ownership below) with Rust tests;
+   the ajv suite covers the shape and pattern rules.
+   **Fate of v0 `decisions.approvals`:** v1 removes it — the top-level
+   digest-bound `approvals[]` is its sole successor, and the v1
+   `decisions` object defines only `sampling` (unchanged). The
    producer/approver invariant is scoped to the top-level array only.
    A v1 envelope carrying `decisions.approvals` is invalid
-   (additionalProperties stays false). v0 records are untouched.
+   (`additionalProperties` stays false). v0 records are untouched.
 10. **New optional top-level `pull_request`**:
-    `{ "repo": string, "number": integer, "url": uri }` — permitted only
-    when `request_type` is `"execute"` (schema conditional).
+    `{ "repo": string (non-empty), "number": integer (minimum 1),
+       "url": string (non-empty) }` — permitted only when `request_type`
+    is `"execute"` (schema conditional). `url` carries **no `format`
+    keyword** (see **Formats** below); `number` carries no bound other
+    than `minimum: 1`.
 11. **New optional `outcome.escalation.disposition`**:
     `{ "text": string, "author": <principal>,
        "ruling": "approve" | "reject", "defect_digests": [digest] }` —
@@ -103,7 +110,26 @@ equivalent stable identifier exists anywhere in v1.
     their own work; a budget refusal cannot be recorded as success;
     terminal-outcome completeness).
 
-### Validation ownership and persistence (normative — E2-03 amendment)
+### Formats (verified; dissolves E2-07)
+
+The pinned ajv suite (`contracts/tests/schema-invariants.test.mjs`)
+activates `ajv-formats`, so **every `format` keyword in a schema is
+schema-enforced** — there is no such thing as an "annotation-only"
+format in this repository. v1 therefore uses `format` only where the
+Rust typed side enforces the same lexical rule:
+
+- `format: "date-time"` is permitted and used on v1 timestamp fields
+  (e.g. `approvals[].granted_at`): the contracts crate decodes these
+  through chrono RFC 3339 typed fields, so schema and store agree. This
+  is existing v0 behavior carried forward.
+- No new v1 field carries `format: "uri"` or any other format keyword.
+  `pull_request.url` is a plain non-empty string on both sides.
+- The one inherited divergence is v0's `release.pr_url`
+  (`format: "uri"` schema-side; plain `Option<String>` on the Rust
+  side). It is carried forward byte-for-byte as v0 reality; the v1 test
+  file must not place parity assertions on it.
+
+### Validation ownership and persistence (normative)
 
 This section mirrors the **verified existing architecture**; follow it
 exactly.
@@ -127,15 +153,15 @@ exactly.
   before any write: peek the declared `schema_version` string, route to
   v0 or v1 typed validation accordingly, and reject any other value as
   `InvalidEnvelope`. Dispatch is by declared version only — never by
-  guessing. **Version-probe placement (E2-05):** `crates/evidence` has
-  no direct serde dependency and gains none — the deserialize-only
-  probe type (`schema_version` field only) is defined in
-  `crates/contracts` (serde is available there) and imported by the
-  evidence crate, decoded through the same sqlx JSON decode path
-  `validate_envelope` already uses. Zero manifest changes anywhere.
-  **Completeness (E2-05):** v1 validation is typed decode **plus** a
-  complete `validate_v1_contract` that enforces every schema-expressible
-  rule serde cannot (UUIDv7 versions, principal/digest patterns, numeric
+  guessing. **Version-probe placement:** `crates/evidence` has no
+  direct serde dependency and gains none — the deserialize-only probe
+  type (`schema_version` field only) is defined in `crates/contracts`
+  (serde is available there) and imported by the evidence crate,
+  decoded through the same sqlx JSON decode path `validate_envelope`
+  already uses. Zero manifest changes anywhere.
+  **Completeness:** v1 validation is typed decode **plus** a complete
+  `validate_v1_contract` that enforces every schema-expressible rule
+  serde cannot (UUIDv7 versions, principal/digest patterns, numeric
   bounds, non-empty constraints, `request_type` conditionals,
   actor-required-on-probabilistic) — mirroring the existing v0
   `validate_contract` pattern — as well as the two schema-inexpressible
@@ -154,17 +180,16 @@ exactly.
   rejecting unknown enum spellings earlier) is today's v0 reality and
   is explicitly authorized. Do not build a second, schema-driven
   acceptance path into the store.
-- **Parity scope:** the ajv suite (`contracts/tests`) covers
-  schema-expressible rules only, positively and negatively, against
-  JSON fixtures. The two code-only invariants are Rust-test-only and
-  are explicitly **excluded** from ajv coverage; no parity manifest may
-  assign ajv outcomes to cases without a selectable schema and a JSON
-  instance. **Parity direction (E2-05):** every schema-invalid fixture
-  must also be store-invalid; every schema-valid fixture must be
-  store-valid *except* for documented Rust-stricter divergences listed
-  in the plan. **Lexical rules (E2-05):** `date-time` means what chrono
-  RFC 3339 parsing accepts (the existing v0 behavior); `format: "uri"`
-  is annotation-only — no Rust-side URI validation beyond "string".
+- **Parity scope and direction:** the ajv suite (`contracts/tests`)
+  covers schema-expressible rules only, positively and negatively,
+  against JSON fixtures. The two code-only invariants are
+  Rust-test-only and are explicitly **excluded** from ajv coverage; no
+  parity manifest may assign ajv outcomes to cases without a selectable
+  schema and a JSON instance. For v1 fixtures: every schema-invalid
+  fixture must also be store-invalid; every schema-valid fixture must
+  be store-valid *except* for documented Rust-stricter divergences
+  listed in the plan. The **Formats** rules above guarantee no
+  ajv-stricter divergence exists on any new v1 field.
 - Persistence is unchanged: the store continues to persist the exact
   serialized envelope text whose bytes the chain hash covers. v1 makes
   **no** change to the evidence table, its column types, or the hash
@@ -209,6 +234,9 @@ need to do so: STOP and escalate.
 - [ ] Actor split present; principal pattern enforced; "producers never
       approve their own output" enforced on `accountable` with positive
       and negative tests; `stage_id` uniqueness rejected with a test.
+- [ ] No new v1 field carries a `format` keyword other than
+      `date-time`; `pull_request.url` accepts any non-empty string in
+      both the ajv suite and the store.
 - [ ] Both `append` and `append_idempotent` validate via the single
       version-dispatching step in `crates/evidence` (v0 public API
       unchanged); mixed-version chain verifies clean; no change to the
