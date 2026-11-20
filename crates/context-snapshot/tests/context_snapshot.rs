@@ -351,11 +351,16 @@ fn repository_run_emits_schema_valid_deterministic_stage_record() {
     assert_eq!(report.format_repairs, 0);
     assert_eq!(report.taxonomy, None);
     for artifact in [&artifacts.repomap, &artifacts.source_context] {
+        assert_eq!(
+            sha256_artifact_ref(&artifact.bytes),
+            artifact.artifact_ref,
+            "returned bytes carry their content address for the caller to persist"
+        );
         assert!(
-            artifact_root
+            !artifact_root
                 .join(artifact.artifact_ref.trim_start_matches("sha256:"))
-                .is_file(),
-            "content-addressed output is stored"
+                .exists(),
+            "the stage must not persist outputs to the filesystem"
         );
     }
     assert_eq!(artifacts.artifact_ref, artifacts.repomap.artifact_ref);

@@ -1,3 +1,4 @@
+use artifact_store::ArtifactStore;
 use chrono::Utc;
 use context_snapshot::run_context_snapshot_stage;
 use contracts::{
@@ -10,10 +11,9 @@ use evidence::telemetry::{
 };
 use policy::{POLICY_VERSION, WorkflowType, evaluate};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use stage_runner::{
-    AccountedGatewayInvoker, GatewayAccounting, RunReport, RunnerConfig, StageEmitter,
-    run_accounted_planning_stage,
+    AccountedGatewayInvoker, AccountedRunReport, GatewayAccounting, RunReport, RunnerConfig,
+    StageEmitter, run_accounted_planning_stage,
 };
 use std::{
     collections::BTreeMap,
@@ -32,6 +32,10 @@ const FIRST_REVIEW_FINDINGS: &str =
     "FIRST REVIEW: no prior gate findings exist for this plan. Perform a full review.";
 const FIRST_REVIEW_DIFF: &str = "FIRST REVIEW: no revision has occurred; the entire plan is new.";
 
+const MEDIA_TYPE_JSON: &str = "application/json";
+const MEDIA_TYPE_MARKDOWN: &str = "text/markdown";
+const MEDIA_TYPE_PLAIN: &str = "text/plain";
+
 /// Durable, caller-supplied planning data. It contains stable references only.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlanningRequest {
@@ -45,22 +49,22 @@ pub struct PlanningRequest {
 #[derive(Debug, Clone)]
 pub struct TrustedRuntimeConfig {
     pub checkout_root: PathBuf,
-    pub artifact_root: PathBuf,
     pub repository_root: PathBuf,
     pub contract_root: PathBuf,
+    /// Writer-role connection string for the content-addressed artifact store.
+    pub artifact_database_url: String,
 }
 impl TrustedRuntimeConfig {
     pub fn from_env() -> Result<Self, PlanningError> {
-        fn required(name: &str) -> Result<PathBuf, PlanningError> {
+        fn required(name: &str) -> Result<String, PlanningError> {
             std::env::var(name)
-                .map(PathBuf::from)
                 .map_err(|_| PlanningError::Configuration(format!("{name} is not set")))
         }
         Ok(Self {
-            checkout_root: required("SALSA_CHECKOUT_ROOT")?,
-            artifact_root: required("SALSA_ARTIFACT_ROOT")?,
-            repository_root: required("SALSA_REPOSITORY_ROOT")?,
-            contract_root: required("SALSA_STAGE_CONTRACT_ROOT")?,
+            checkout_root: required("SALSA_CHECKOUT_ROOT")?.into(),
+            repository_root: required("SALSA_REPOSITORY_ROOT")?.into(),
+            contract_root: required("SALSA_STAGE_CONTRACT_ROOT")?.into(),
+            artifact_database_url: required("SALSA_ARTIFACT_DATABASE_URL")?,
         })
     }
 
@@ -82,18 +86,18 @@ impl TrustedRuntimeConfig {
         Ok(ResolvedPlanningInvocation {
             request: request.clone(),
             pinned_checkout: self.checkout_root.join(checkout_ref),
-            artifact_root: self.artifact_root.join(request.request.id.to_string()),
             repository_root: self.repository_root.clone(),
             contract_root: self.contract_root.clone(),
         })
     }
 }
 
+/// Serialized stage-call data: paths and request content only. Connection
+/// handles (pools, stores) are endpoint-trusted state and never travel here.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolvedPlanningInvocation {
     pub request: PlanningRequest,
     pub pinned_checkout: PathBuf,
-    pub artifact_root: PathBuf,
     pub repository_root: PathBuf,
     pub contract_root: PathBuf,
 }
@@ -136,6 +140,9 @@ pub enum PlanningError {
     Runner(stage_runner::RunnerError),
     Intake(intake::IntakeError),
     Validation(String),
+    ArtifactStore(artifact_store::ArtifactStoreError),
+    DigestMismatch { expected: String, actual: String },
+    MissingArtifact(String),
 }
 impl fmt::Display for PlanningError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -145,6 +152,17 @@ impl fmt::Display for PlanningError {
             Self::Snapshot(e) => e.fmt(f),
             Self::Runner(e) => e.fmt(f),
             Self::Intake(e) => e.fmt(f),
+            Self::ArtifactStore(e) => e.fmt(f),
+            Self::DigestMismatch { expected, actual } => write!(
+                f,
+                "artifact store digest {actual} does not match the precomputed digest {expected}"
+            ),
+            Self::MissingArtifact(reference) => {
+                write!(
+                    f,
+                    "artifact {reference} is not present in the artifact store"
+                )
+            }
         }
     }
 }
@@ -167,6 +185,11 @@ impl From<stage_runner::RunnerError> for PlanningError {
 impl From<intake::IntakeError> for PlanningError {
     fn from(value: intake::IntakeError) -> Self {
         Self::Intake(value)
+    }
+}
+impl From<artifact_store::ArtifactStoreError> for PlanningError {
+    fn from(value: artifact_store::ArtifactStoreError) -> Self {
+        Self::ArtifactStore(value)
     }
 }
 
@@ -412,11 +435,12 @@ impl PlanningMachine {
     }
 }
 
-pub fn run_local<G: AccountedGatewayInvoker>(
+pub async fn run_local<G: AccountedGatewayInvoker>(
     request: PlanningRequest,
     runtime: &TrustedRuntimeConfig,
     gateway: &mut G,
     telemetry: Option<&Telemetry>,
+    store: &ArtifactStore,
 ) -> Result<EvidenceEnvelope, PlanningError> {
     let request_id = RequestId::from_bytes(*request.request.id.as_bytes())
         .ok_or_else(|| PlanningError::Validation("request id is not UUIDv7".to_owned()))?;
@@ -430,7 +454,10 @@ pub fn run_local<G: AccountedGatewayInvoker>(
             telemetry,
             workflow_span.as_ref(),
             &request_ref,
-        ) {
+            store,
+        )
+        .await
+        {
             Ok(result) => StageExecutionResponse::Completed(result),
             Err(error) => StageExecutionResponse::Failed(failed_stage(
                 &stage_request,
@@ -443,21 +470,103 @@ pub fn run_local<G: AccountedGatewayInvoker>(
     machine.finish()
 }
 
-pub fn execute_stage<G: AccountedGatewayInvoker>(
+/// Transient runner-workspace staging: stage contracts resolve their inputs by
+/// content address from a directory, so the awaited CAS reads land in a
+/// scratch directory that is deleted on drop. Durability lives exclusively in
+/// the artifact store; nothing here survives the stage call.
+struct StagedInputs {
+    root: PathBuf,
+}
+impl StagedInputs {
+    async fn materialize(
+        store: &ArtifactStore,
+        contract: &StageContract,
+    ) -> Result<Self, PlanningError> {
+        let root = std::env::temp_dir().join(format!("salsa-stage-inputs-{}", Uuid::now_v7()));
+        fs::create_dir_all(&root)?;
+        let staged = Self { root };
+        for input in &contract.inputs {
+            let digest = input.artifact_ref.strip_prefix("sha256:").ok_or_else(|| {
+                PlanningError::Contract(format!(
+                    "stage input {} is not content addressed",
+                    input.name
+                ))
+            })?;
+            let artifact = store
+                .get(&input.artifact_ref)
+                .await?
+                .ok_or_else(|| PlanningError::MissingArtifact(input.artifact_ref.clone()))?;
+            fs::write(staged.root.join(digest), &artifact.content)?;
+        }
+        Ok(staged)
+    }
+
+    fn runner_config(&self, repository_root: &Path) -> RunnerConfig {
+        RunnerConfig {
+            artifact_root: self.root.clone(),
+            repository_root: repository_root.to_path_buf(),
+        }
+    }
+}
+impl Drop for StagedInputs {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Synchronous computation-only probabilistic stage execution. The gateway
+/// invoker owns any bridging to asynchronous model calls; all artifact
+/// persistence stays in the asynchronous [`execute_stage`] caller.
+fn compute_probabilistic_stage<G: AccountedGatewayInvoker>(
+    config: &RunnerConfig,
+    contract: &StageContract,
+    gateway: &mut G,
+    emitter: &mut CaptureEmitter,
+) -> Result<AccountedRunReport, PlanningError> {
+    Ok(run_accounted_planning_stage(
+        config, contract, gateway, emitter,
+    )?)
+}
+
+/// Maps each stage's primary output to its stored media type. Exhaustive on
+/// purpose: a new stage must declare its media type rather than inherit one.
+fn stage_output_media_type(name: StageName) -> Result<&'static str, PlanningError> {
+    match name {
+        StageName::Architect | StageName::Revise | StageName::Tickets => Ok(MEDIA_TYPE_MARKDOWN),
+        StageName::Critique | StageName::HappyGate => Ok(MEDIA_TYPE_PLAIN),
+        // No silent default: stages outside the planning loop (and the
+        // deterministic stages, which have no gateway output) must declare a
+        // media type before they can persist one.
+        other => Err(PlanningError::Contract(format!(
+            "{} has no declared output media type",
+            other.as_str()
+        ))),
+    }
+}
+
+/// Confirms the store-computed digest matches a digest computed upstream.
+fn ensure_expected_digest(expected: &str, actual: &str) -> Result<(), PlanningError> {
+    if expected == actual {
+        Ok(())
+    } else {
+        Err(PlanningError::DigestMismatch {
+            expected: expected.to_owned(),
+            actual: actual.to_owned(),
+        })
+    }
+}
+
+pub async fn execute_stage<G: AccountedGatewayInvoker>(
     request: StageExecutionRequest,
     gateway: &mut G,
     telemetry: Option<&Telemetry>,
     workflow_span: Option<&SpanScope>,
     request_ref: &RequestReference,
+    store: &ArtifactStore,
 ) -> Result<StageExecutionResult, PlanningError> {
     let mut contract = load_contract(&request.invocation.contract_root, request.name)?;
     contract.request_id = request.invocation.request.request.id;
     contract.stage_id = execution_stage_id(contract.stage_id, request.sequence);
-    fs::create_dir_all(&request.invocation.artifact_root)?;
-    let config = RunnerConfig {
-        artifact_root: request.invocation.artifact_root.clone(),
-        repository_root: request.invocation.repository_root.clone(),
-    };
     let mut artifacts = request.artifacts;
     let mut classified_risk = None;
     let mut decision = None;
@@ -472,9 +581,9 @@ pub fn execute_stage<G: AccountedGatewayInvoker>(
             classified_risk = Some(classification.tier);
             artifacts.insert(
                 "request-envelope.v0".to_owned(),
-                put_json(&config.artifact_root, &request.invocation.request.request)?,
+                put_json(store, &request.invocation.request.request).await?,
             );
-            let risk_ref = put_json(&config.artifact_root, &classification.tier.as_str())?;
+            let risk_ref = put_json(store, &classification.tier.as_str()).await?;
             artifacts.insert("risk-tier.v0".to_owned(), risk_ref.clone());
             decision = Some(PolicyDecision {
                 decision: if classification.tier == RiskTier::T3 {
@@ -494,6 +603,8 @@ pub fn execute_stage<G: AccountedGatewayInvoker>(
         }
         StageName::ContextSnapshot => {
             substitute_inputs(&mut contract, &artifacts)?;
+            let staged = StagedInputs::materialize(store, &contract).await?;
+            let config = staged.runner_config(&request.invocation.repository_root);
             let snapshot = run_context_snapshot_stage(
                 &config,
                 &contract,
@@ -501,30 +612,29 @@ pub fn execute_stage<G: AccountedGatewayInvoker>(
                 request.invocation.request.context_budget_bytes,
                 &mut emitter,
             )?;
-            artifacts.insert(
-                "repomap.v1".to_owned(),
-                snapshot.repomap.artifact_ref.clone(),
-            );
-            artifacts.insert(
-                "source-context.v1".to_owned(),
-                snapshot.source_context.artifact_ref.clone(),
-            );
+            drop(staged);
+            // The snapshot generators precompute content addresses; the store
+            // is the durability authority, so its digest must agree (N4).
+            let repomap_ref = put_bytes(store, &snapshot.repomap.bytes, MEDIA_TYPE_PLAIN).await?;
+            ensure_expected_digest(&snapshot.repomap.artifact_ref, &repomap_ref)?;
+            let source_ref =
+                put_bytes(store, &snapshot.source_context.bytes, MEDIA_TYPE_PLAIN).await?;
+            ensure_expected_digest(&snapshot.source_context.artifact_ref, &source_ref)?;
+            artifacts.insert("repomap.v1".to_owned(), repomap_ref.clone());
+            artifacts.insert("source-context.v1".to_owned(), source_ref.clone());
             // Seed first-review sentinels so the first critique pass resolves
             // its scoped re-review inputs to an explicit "full review" signal.
             artifacts.insert(
                 GATE_FINDINGS_ARTIFACT.to_owned(),
-                put_bytes(&config.artifact_root, FIRST_REVIEW_FINDINGS.as_bytes())?,
+                put_bytes(store, FIRST_REVIEW_FINDINGS.as_bytes(), MEDIA_TYPE_PLAIN).await?,
             );
             artifacts.insert(
                 PLAN_DIFF_ARTIFACT.to_owned(),
-                put_bytes(&config.artifact_root, FIRST_REVIEW_DIFF.as_bytes())?,
+                put_bytes(store, FIRST_REVIEW_DIFF.as_bytes(), MEDIA_TYPE_PLAIN).await?,
             );
             (
                 emitter.take()?,
-                vec![
-                    snapshot.repomap.artifact_ref,
-                    snapshot.source_context.artifact_ref,
-                ],
+                vec![repomap_ref, source_ref],
                 None,
                 Vec::new(),
             )
@@ -538,23 +648,31 @@ pub fn execute_stage<G: AccountedGatewayInvoker>(
                 evaluate(WorkflowType::PlanningLoop, risk, request.name, Utc::now())
                     .map_err(|e| PlanningError::Contract(e.to_string()))?,
             );
-            let accounted =
-                run_accounted_planning_stage(&config, &contract, gateway, &mut emitter)?;
+            let staged = StagedInputs::materialize(store, &contract).await?;
+            let config = staged.runner_config(&request.invocation.repository_root);
+            let accounted = compute_probabilistic_stage(&config, &contract, gateway, &mut emitter)?;
+            drop(staged);
             let output = accounted.output.ok_or_else(|| {
                 PlanningError::Validation("probabilistic stage has no output".to_owned())
             })?;
             if request.name == StageName::Revise {
                 let diff = plan_revision_diff(
-                    &config.artifact_root,
+                    store,
                     artifacts.get("plan.v1").map(String::as_str),
                     &output,
-                )?;
+                )
+                .await?;
                 artifacts.insert(
                     PLAN_DIFF_ARTIFACT.to_owned(),
-                    put_bytes(&config.artifact_root, diff.as_bytes())?,
+                    put_bytes(store, diff.as_bytes(), MEDIA_TYPE_PLAIN).await?,
                 );
             }
-            let output_ref = put_bytes(&config.artifact_root, output.as_bytes())?;
+            let output_ref = put_bytes(
+                store,
+                output.as_bytes(),
+                stage_output_media_type(request.name)?,
+            )
+            .await?;
             for logical in &contract.expected_outputs {
                 artifacts.insert(logical.clone(), output_ref.clone());
             }
@@ -569,7 +687,7 @@ pub fn execute_stage<G: AccountedGatewayInvoker>(
                 );
                 artifacts.insert(
                     GATE_FINDINGS_ARTIFACT.to_owned(),
-                    put_bytes(&config.artifact_root, findings.as_bytes())?,
+                    put_bytes(store, findings.as_bytes(), MEDIA_TYPE_PLAIN).await?,
                 );
             }
             (
@@ -819,18 +937,25 @@ fn escalated(
     })
 }
 /// Reads the previous plan from the artifact store and diffs it against the revision.
-fn plan_revision_diff(
-    artifact_root: &Path,
+async fn plan_revision_diff(
+    store: &ArtifactStore,
     previous_ref: Option<&str>,
     revised: &str,
 ) -> Result<String, PlanningError> {
     let Some(reference) = previous_ref else {
         return Ok(FIRST_REVIEW_DIFF.to_owned());
     };
-    let digest = reference.strip_prefix("sha256:").ok_or_else(|| {
-        PlanningError::Contract("plan artifact is not content addressed".to_owned())
-    })?;
-    let previous = fs::read_to_string(artifact_root.join(digest))?;
+    if !reference.starts_with("sha256:") {
+        return Err(PlanningError::Contract(
+            "plan artifact is not content addressed".to_owned(),
+        ));
+    }
+    let artifact = store
+        .get(reference)
+        .await?
+        .ok_or_else(|| PlanningError::MissingArtifact(reference.to_owned()))?;
+    let previous = String::from_utf8(artifact.content)
+        .map_err(|_| PlanningError::Validation("previous plan is not valid UTF-8".to_owned()))?;
     Ok(line_diff(&previous, revised))
 }
 
@@ -886,14 +1011,18 @@ fn line_diff(previous: &str, revised: &str) -> String {
     }
 }
 
-fn put_json(root: &Path, value: &impl Serialize) -> Result<String, PlanningError> {
+async fn put_json(store: &ArtifactStore, value: &impl Serialize) -> Result<String, PlanningError> {
     let bytes = serde_json::to_vec(value).map_err(|e| PlanningError::Validation(e.to_string()))?;
-    put_bytes(root, &bytes)
+    put_bytes(store, &bytes, MEDIA_TYPE_JSON).await
 }
-fn put_bytes(root: &Path, bytes: &[u8]) -> Result<String, PlanningError> {
-    let hash = format!("{:x}", Sha256::digest(bytes));
-    fs::write(root.join(&hash), bytes)?;
-    Ok(format!("sha256:{hash}"))
+async fn put_bytes(
+    store: &ArtifactStore,
+    bytes: &[u8],
+    media_type: &str,
+) -> Result<String, PlanningError> {
+    Ok(store
+        .put(bytes, media_type, artifact_store::Provenance::Factory)
+        .await?)
 }
 
 pub fn validate_terminal_envelope(envelope: &EvidenceEnvelope) -> Result<Vec<u8>, PlanningError> {
@@ -946,7 +1075,35 @@ pub fn validate_terminal_envelope(envelope: &EvidenceEnvelope) -> Result<Vec<u8>
 
 #[cfg(test)]
 mod tests {
-    use super::line_diff;
+    use super::{PlanningError, ensure_expected_digest, line_diff, stage_output_media_type};
+    use contracts::StageName;
+
+    #[test]
+    fn ensure_expected_digest_accepts_matching_digests() {
+        assert!(ensure_expected_digest("sha256:ab", "sha256:ab").is_ok());
+    }
+
+    #[test]
+    fn ensure_expected_digest_reports_both_digests_on_mismatch() {
+        let error = ensure_expected_digest("sha256:aa", "sha256:bb")
+            .expect_err("mismatch must be an error");
+        assert!(matches!(error, PlanningError::DigestMismatch { .. }));
+        let message = error.to_string();
+        assert!(message.contains("sha256:aa") && message.contains("sha256:bb"));
+    }
+
+    #[test]
+    fn stage_output_media_types_are_explicit_per_stage() {
+        for stage in [StageName::Architect, StageName::Revise, StageName::Tickets] {
+            assert_eq!(stage_output_media_type(stage).unwrap(), "text/markdown");
+        }
+        for stage in [StageName::Critique, StageName::HappyGate] {
+            assert_eq!(stage_output_media_type(stage).unwrap(), "text/plain");
+        }
+        for stage in [StageName::IntakeClassify, StageName::ContextSnapshot] {
+            assert!(stage_output_media_type(stage).is_err());
+        }
+    }
 
     #[test]
     fn line_diff_reports_removed_added_and_positions() {

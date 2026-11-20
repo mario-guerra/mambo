@@ -75,7 +75,7 @@ print(uuid.UUID(bytes=bytes(value)))
 PY
 )
 ATTEMPT="$WORK/attempt-$REQUEST_ID"
-mkdir -p "$ATTEMPT" "$WORK/artifacts"
+mkdir -p "$ATTEMPT"
 printf '%s\n' "$REQUEST_ID" >"$WORK/latest-request-id"
 CREATED_AT=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
 cat >"$ATTEMPT/request.json" <<EOF
@@ -128,8 +128,9 @@ python3 -m json.tool "$ATTEMPT/intake-response.json"
 
 SALSA_MODEL_GATEWAY_BASE_URL="$BASE_URL" \
 SALSA_ATTRIBUTION_DATABASE_URL="$WRITER_URL" FACTORY_WRITER_DATABASE_URL="$WRITER_URL" \
+SALSA_ARTIFACT_DATABASE_URL="$WRITER_URL" \
 SALSA_OTLP_ENDPOINT=http://127.0.0.1:4318/v1/traces \
-SALSA_CHECKOUT_ROOT="$WORK/checkout-root" SALSA_ARTIFACT_ROOT="$WORK/artifacts" \
+SALSA_CHECKOUT_ROOT="$WORK/checkout-root" \
 SALSA_REPOSITORY_ROOT="$ROOT" SALSA_STAGE_CONTRACT_ROOT="$ROOT/contracts/stages" \
   "$ROOT/crates/target/debug/planning-endpoint" >"$ATTEMPT/planning-endpoint.log" 2>&1 &
 ENDPOINT_PID=$!

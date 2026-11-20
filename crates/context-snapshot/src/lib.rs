@@ -421,14 +421,9 @@ pub fn run_context_snapshot_stage<E: StageEmitter>(
     })();
     match result {
         Ok((repomap, source_context)) => {
-            fs::create_dir_all(&config.artifact_root)?;
-            for artifact in [&repomap, &source_context] {
-                let digest = artifact
-                    .artifact_ref
-                    .strip_prefix("sha256:")
-                    .expect("generated references always use sha256");
-                fs::write(config.artifact_root.join(digest), &artifact.bytes)?;
-            }
+            // Persistence is the caller's responsibility: the returned
+            // artifacts carry their bytes and content addresses, and the
+            // orchestration layer writes them to the durable artifact store.
             emitter.emit_stage_end(&RunReport {
                 verdict: StageVerdict::Pass,
                 attempts: 1,
