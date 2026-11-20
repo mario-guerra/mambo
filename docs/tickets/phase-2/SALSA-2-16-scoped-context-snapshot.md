@@ -1,6 +1,6 @@
 # SALSA-2-16 — Scoped context snapshot: two-tier repo map (repomap.v2)
 
-**Sprint:** 2 · **Priority:** P1 · **Effort:** M · **Status:** READY (direct dispatch)
+**Sprint:** 2 · **Priority:** P1 · **Effort:** M · **Status:** MERGED
 
 **Depends on:** nothing unmerged (touches `crates/context-snapshot`,
 `contracts/stages/*` planning contracts, orchestration constants, harness).
