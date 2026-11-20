@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Plane A sandbox image build via the loopback-only local OCI registry
+# (SALSA-2-09). Produces/verifies the immutable, Docker-runnable
+# `name@sha256:<manifest digest>` reference required by config/plane-a.toml.
+#
+# Workflow:
+#   1. start the local registry (infra/plane-a/docker-compose.yml);
+#   2. build Dockerfile.sandbox;
+#   3. push to the local registry and capture the registry-reported
+#      manifest digest (never a floating tag, never a bare image ID);
+#   4. delete the transient build tag, then pull the image back BY DIGEST
+#      so the daemon retains ONLY the `repo@sha256:...` reference (the
+#      rmi must happen first: with the containerd image store, removing
+#      the last tag also drops a coexisting digest reference);
+#   5. stop the registry;
+#   6. verify the digest against config/plane-a.toml (fail on mismatch).
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+COMPOSE="${SCRIPT_DIR}/docker-compose.yml"
+CONFIG="${ROOT}/config/plane-a.toml"
+
+extract_compose_value() {
+    sed -n "s/^[[:space:]]*$1:[[:space:]]*\"\(.*\)\"[[:space:]]*$/\1/p" "${COMPOSE}" | head -n 1
+}
+
+REGISTRY_ENDPOINT="$(extract_compose_value registry_endpoint)"
+SANDBOX_REPOSITORY="$(extract_compose_value sandbox_repository)"
+[[ -n "${REGISTRY_ENDPOINT}" && -n "${SANDBOX_REPOSITORY}" ]] || {
+    echo "FATAL: cannot read x-plane-a values from ${COMPOSE}" >&2
+    exit 1
+}
+
+BUILD_TAG="${SANDBOX_REPOSITORY}:local-build"
+
+echo "==> starting loopback-only local OCI registry (${REGISTRY_ENDPOINT})"
+docker compose -f "${COMPOSE}" up -d registry
+
+cleanup() { docker compose -f "${COMPOSE}" stop registry >/dev/null 2>&1 || true; }
+trap cleanup EXIT
+
+for _ in $(seq 1 30); do
+    curl -fsS "http://${REGISTRY_ENDPOINT}/v2/" >/dev/null 2>&1 && break
+    sleep 1
+done
+curl -fsS "http://${REGISTRY_ENDPOINT}/v2/" >/dev/null || {
+    echo "FATAL: local registry did not become ready" >&2
+    exit 1
+}
+
+echo "==> building ${BUILD_TAG} from Dockerfile.sandbox"
+docker build --file "${SCRIPT_DIR}/Dockerfile.sandbox" --tag "${BUILD_TAG}" "${SCRIPT_DIR}"
+
+echo "==> pushing to the local registry to obtain the manifest digest"
+PUSH_OUTPUT="$(docker push "${BUILD_TAG}")"
+echo "${PUSH_OUTPUT}"
+DIGEST="$(printf '%s\n' "${PUSH_OUTPUT}" | grep -o 'sha256:[0-9a-f]\{64\}' | tail -n 1)"
+[[ -n "${DIGEST}" ]] || {
+    echo "FATAL: could not parse manifest digest from docker push output" >&2
+    exit 1
+}
+PINNED_REFERENCE="${SANDBOX_REPOSITORY}@${DIGEST}"
+
+echo "==> removing the transient build tag (no floating tags are kept)"
+docker rmi "${BUILD_TAG}" >/dev/null
+
+echo "==> pulling back by digest so the daemon retains ${PINNED_REFERENCE}"
+docker pull "${PINNED_REFERENCE}"
+docker image inspect "${PINNED_REFERENCE}" >/dev/null || {
+    echo "FATAL: daemon did not retain the digest reference after pull" >&2
+    exit 1
+}
+
+echo "==> pinned sandbox image reference:"
+echo "    ${PINNED_REFERENCE}"
+
+CONFIG_REFERENCE="$(sed -n 's/^reference = "\(.*\)"$/\1/p' "${CONFIG}" | head -n 1)"
+if [[ "${CONFIG_REFERENCE}" == "${PINNED_REFERENCE}" ]]; then
+    echo "==> digest agreement OK: config/plane-a.toml matches the local build"
+else
+    echo "==> DIGEST MISMATCH against config/plane-a.toml" >&2
+    echo "    config:     ${CONFIG_REFERENCE}" >&2
+    echo "    this build: ${PINNED_REFERENCE}" >&2
+    echo "    Update [sandbox_image].reference in config/plane-a.toml to the" >&2
+    echo "    line above if this build is intended to become the pinned image." >&2
+    exit 1
+fi

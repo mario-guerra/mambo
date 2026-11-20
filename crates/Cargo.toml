@@ -12,6 +12,7 @@ members = [
     "consistency",
     "artifact-store",
     "salsa-cli",
+    "sandbox",
 ]
 resolver = "3"
 

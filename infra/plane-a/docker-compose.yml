@@ -1,0 +1,48 @@
+# Plane A build/topology wiring (SALSA-2-09, ADR-0005).
+#
+# This compose file owns exactly two things:
+#   1. the loopback-only local OCI registry used by build.sh to assign and
+#      serve the immutable manifest digest of the locally built sandbox
+#      image (never a remote publication target; torn down after the
+#      digest is resolved and the image is pulled back by digest);
+#   2. the shared egress-capable bridge network that per-stage proxy
+#      containers are dual-homed onto.
+#
+# Per-stage resources (one `internal: true` network per stage, one
+# dual-homed squid proxy per stage, the stage container itself) are
+# created at runtime by crates/sandbox — each proxy's rendered policy
+# carries only its own stage's allowlist and immutable
+# {request_id, stage_id, stage_name} attribution. The runtime shape per
+# stage is exactly:
+#
+#   stage container ──(internal: true net, no route out)── stage proxy ──(salsa-plane-a-egress)── allowlisted hosts
+#
+# The x-plane-a block below is the compose side of the single-source
+# conformance check: crates/sandbox parses these values and refuses to
+# start Docker resources if they disagree with config/plane-a.toml.
+x-plane-a:
+  registry_endpoint: "127.0.0.1:5010"
+  sandbox_repository: "127.0.0.1:5010/salsa/plane-a-sandbox"
+  egress_network: "salsa-plane-a-egress"
+  proxy_image: "docker.io/ubuntu/squid@sha256:6a097f68bae708cedbabd6188d68c7e2e7a38cedd05a176e1cc0ba29e3bbe029"
+
+name: salsa-plane-a
+
+services:
+  # Local, loopback-only OCI registry (docker.io/library/registry:3.0.0,
+  # pinned by immutable manifest-list digest). Exists solely so the local
+  # build acquires a Docker-runnable `name@sha256:<manifest digest>`
+  # reference; a Docker image ID is not an acceptable substitute.
+  registry:
+    image: docker.io/library/registry@sha256:6c5666b861f3505b116bb9aa9b25175e71210414bd010d92035ff64018f9457e
+    ports:
+      - "127.0.0.1:5010:5000"
+    networks:
+      - egress
+
+networks:
+  # Egress-capable side of every per-stage dual-homed proxy. Stage
+  # containers are NEVER attached here.
+  egress:
+    name: salsa-plane-a-egress
+    driver: bridge

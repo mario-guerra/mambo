@@ -1,0 +1,77 @@
+# Plane A sandbox policy/configuration (SALSA-2-09, ADR-0005). Versioned,
+# fail-closed: crates/sandbox rejects unknown versions, missing fields,
+# unpinned image references, and unknown stage names at lookup. There is
+# no default-allow list.
+#
+# WHY THE EGRESS ALLOWLIST LIVES HERE AND NOT IN THE STAGE CONTRACT:
+# contracts/schemas/stage-contract.v0.schema.json is frozen and carries no
+# egress/domain-allowlist field (`tool_allowlist` is MCP tool mounting per
+# ADR-0008, not network policy). Until a future stage-contract version can
+# carry a contract-level egress declaration, the per-stage allowlist is
+# versioned Plane A configuration keyed by stage name. Recorded in
+# docs/enterprise-gap-ledger.md (SALSA-2-09 N7).
+#
+# No routing model identifiers appear in this file — image digests and
+# DNS hostnames are not model names.
+version = "plane-a.v1"
+
+# Compose counterpart of the single-source conformance check: the loader
+# consumer (launch) parses the x-plane-a block of this file and refuses to
+# start Docker resources on any disagreement.
+compose_file = "infra/plane-a/docker-compose.yml"
+
+[sandbox_image]
+# Locally built Plane A stage image (infra/plane-a/Dockerfile.sandbox),
+# referenced by the manifest digest assigned/served by the loopback-only
+# local OCI registry defined in infra/plane-a/docker-compose.yml
+# (infra/plane-a/build.sh is the only supported producer of this value).
+# Never a floating tag, never a bare Docker image ID, never a remote
+# registry.
+reference = "127.0.0.1:5010/salsa/plane-a-sandbox@sha256:268b1094c82cf204fcb27b51a208a3c21f06b38b8cd462dc175e17d662e367c0"
+
+[proxy]
+# ubuntu/squid 6.6-24.04 (mature, widely deployed forward proxy), pinned
+# by immutable multi-arch manifest-list digest. Enforces per-stage exact
+# hostname allowlists for plain HTTP and HTTPS CONNECT, validates rendered
+# policy natively (`squid -k parse`), and emits structured denial records
+# carrying immutable {request_id, stage_id, stage_name} attribution.
+image = "docker.io/ubuntu/squid@sha256:6a097f68bae708cedbabd6188d68c7e2e7a38cedd05a176e1cc0ba29e3bbe029"
+internal_network_prefix = "salsa-plane-a-net"
+egress_network = "salsa-plane-a-egress"
+# DNS alias of the per-stage proxy on that stage's internal network; the
+# only endpoint a stage container is given.
+host = "proxy"
+port = 3128
+# Root of per-stage generated proxy state (rendered policy + structured
+# logs), one subdirectory per {request_id}-{stage_id}; operator-local
+# mutable state, gitignored, removed by destroy.
+denial_log_root = ".tmp/plane-a"
+# Sole translation point from this file to squid's native configuration.
+policy_template = "infra/plane-a/squid-policy.conf.tmpl"
+
+# Per-stage-name domain allowlists. Keys are the execution-stage names
+# from the frozen stage-contract vocabulary (SALSA-2-02: code, review,
+# fix, test). Entries are exact DNS hostnames — no schemes, paths,
+# wildcards, ports, or IP literals. Minimal by default; rationale per
+# host:
+#   host.docker.internal  — the model gateway runs in-process in the
+#                           control plane on the Docker host; stage agents
+#                           reach it only through the proxy via Docker
+#                           Desktop's host alias (probabilistic stages
+#                           only).
+#   github.com            — pinned-ref source fetches (ADR-0004/0005).
+#   crates.io, index.crates.io, static.crates.io
+#                         — Rust dependency resolution (API, sparse
+#                           index, and crate downloads are three distinct
+#                           hosts).
+# (single-line arrays: infra/plane-a/smoke.sh extracts them with sed)
+[stage_allowlists]
+# code: generator; needs the model gateway plus toolchain dependency hosts.
+code = ["host.docker.internal", "github.com", "crates.io", "index.crates.io", "static.crates.io"]
+# review: evaluator; judges the patch already present in the workspace —
+# model gateway only.
+review = ["host.docker.internal"]
+# fix: remediator; same needs as code.
+fix = ["host.docker.internal", "github.com", "crates.io", "index.crates.io", "static.crates.io"]
+# test: deterministic arbiter; no model traffic, dependency hosts only.
+test = ["crates.io", "index.crates.io", "static.crates.io"]
