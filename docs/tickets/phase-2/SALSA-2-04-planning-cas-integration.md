@@ -1,6 +1,6 @@
 # SALSA-2-04: Planning workflow writes to CAS + retroactive import sweep
 
-**Sprint:** 1 · **Priority:** P0 · **Effort:** M · **Status:** READY
+**Sprint:** 1 · **Priority:** P0 · **Effort:** M · **Status:** MERGED (9e3fbf1, 2026-11-20; import sweep executed, coverage 137/207)
 (SALSA-2-03 merged 2026-11-20)
 
 ## 1. Overview

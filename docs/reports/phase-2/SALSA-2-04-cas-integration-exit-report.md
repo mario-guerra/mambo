@@ -96,7 +96,20 @@ way. The following is the operator procedure.
 
 ### Operator import results
 
-_Pending. To be filled in by the operator after executing the runbook._
+Executed 2026-11-20 against the live stack, after the SALSA-2-04 merge
+(`9e3fbf1`), with the `factory_writer` URL derived per the runbook.
+
+- 15 surviving request directories imported across
+  `.tmp/plan-salsa-2-01|2-03|2-04|2-09/artifacts/`:
+  **imported=192, skipped_present=30, skipped_nonhex=0, mismatched=0**
+  (per-directory summaries all zero-mismatch; re-runs idempotent by
+  design).
+- `salsa artifact coverage` after the sweep:
+  **referenced=207, resolvable=137, missing=70.** Every missing digest
+  is first-referenced at evidence seq ≤ 15 — early Phase 1/2 runs whose
+  `.tmp` trees were deleted before the CAS existed. Per the
+  permanent-loss statement above, these remain visible and bounded;
+  nothing was fabricated.
 
 ## Permanent-loss statement
 

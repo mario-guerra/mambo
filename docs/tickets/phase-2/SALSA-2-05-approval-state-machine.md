@@ -1,6 +1,6 @@
 # SALSA-2-05: Approval state machine (reserve/consume/revoke, atomic CAS-row)
 
-**Sprint:** 1 · **Priority:** P0 · **Effort:** M · **Status:** READY (SALSA-2-01 merged; hold dispatch until SALSA-2-04 merges — both edit `crates/salsa-cli`)
+**Sprint:** 1 · **Priority:** P0 · **Effort:** M · **Status:** READY (SALSA-2-01 and SALSA-2-04 merged; salsa-cli conflict cleared)
 (depends on SALSA-2-01 merge)
 
 ## 1. Overview
