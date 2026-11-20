@@ -194,7 +194,11 @@ python3 - "$ATTEMPT/request.json" "$ATTEMPT/intake-response.json" "$ATTEMPT/work
 import json, pathlib, sys
 request = json.loads(pathlib.Path(sys.argv[1]).read_text())
 intake = json.loads(pathlib.Path(sys.argv[2]).read_text())
-body = {"request": {"request": request, "target_refs": intake["target_refs"], "checkout_ref": "salsa", "context_budget_bytes": 262_144}}
+# Map budget (operator knob): the repo-wide map grew past 256 KiB after the
+# sprint-2 merges (283 KiB at 6b8e539); the map fail-closes rather than
+# truncates, so this must track repo growth. Source context stays capped at
+# SOURCE_CONTEXT_LIMIT_BYTES (256 KiB) independently of this value.
+body = {"request": {"request": request, "target_refs": intake["target_refs"], "checkout_ref": "salsa", "context_budget_bytes": 524_288}}
 pathlib.Path(sys.argv[3]).write_text(json.dumps(body, separators=(",", ":")))
 PY
 
