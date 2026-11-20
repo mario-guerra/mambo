@@ -1,9 +1,14 @@
 //! Command-line entry point for SALSA.
 
+mod migrate;
+
 use std::{
+    fs::{self, File},
     io::{self, Write},
     process::ExitCode,
 };
+
+use artifact_store::{ArtifactStore, Provenance};
 
 use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
@@ -19,6 +24,7 @@ use evidence::{
 use serde_json::{Value, json};
 
 const DATABASE_URL_ENV: &str = "FACTORY_WRITER_DATABASE_URL";
+const MIGRATE_DATABASE_URL_ENV: &str = "FACTORY_MIGRATE_DATABASE_URL";
 const JAEGER_QUERY_URL_ENV: &str = "SALSA_JAEGER_QUERY_URL";
 const DEFAULT_JAEGER_QUERY_URL: &str = "http://127.0.0.1:16686";
 const NOT_FOUND_EXIT_CODE: u8 = 2;
@@ -63,6 +69,17 @@ enum Command {
         #[command(subcommand)]
         command: CheckCommand,
     },
+    /// Apply registered database migrations.
+    Migrate {
+        /// Record named migrations as applied without executing their SQL.
+        #[arg(long, num_args = 1.., value_name = "IDENTITY")]
+        baseline: Vec<String>,
+    },
+    /// Store or retrieve verified artifacts.
+    Artifact {
+        #[command(subcommand)]
+        command: ArtifactCommand,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -92,6 +109,22 @@ enum CheckCommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum ArtifactCommand {
+    /// Store a file as a content-addressed artifact.
+    Put {
+        file: String,
+        #[arg(long, default_value = "application/octet-stream")]
+        media_type: String,
+    },
+    /// Retrieve a verified artifact.
+    Get {
+        digest: String,
+        #[arg(short, long)]
+        output: Option<String>,
+    },
+}
+
 fn main() -> ExitCode {
     match Cli::parse().command {
         Some(Command::VerifyChain { json }) => verify_chain_command(json),
@@ -112,6 +145,13 @@ fn main() -> ExitCode {
         Some(Command::Check {
             command: CheckCommand::Consistency { request_id, json },
         }) => consistency_command(&request_id, json),
+        Some(Command::Migrate { baseline }) => migrate_command(&baseline),
+        Some(Command::Artifact {
+            command: ArtifactCommand::Put { file, media_type },
+        }) => artifact_put_command(&file, &media_type),
+        Some(Command::Artifact {
+            command: ArtifactCommand::Get { digest, output },
+        }) => artifact_get_command(&digest, output.as_deref()),
         None => {
             println!("salsa {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -121,6 +161,119 @@ fn main() -> ExitCode {
 
 fn database_url() -> Result<String, std::env::VarError> {
     std::env::var(DATABASE_URL_ENV)
+}
+
+fn migrate_command(baseline: &[String]) -> ExitCode {
+    let database_url = match std::env::var(MIGRATE_DATABASE_URL_ENV) {
+        Ok(url) => url,
+        Err(_) => {
+            eprintln!("migration failed: {MIGRATE_DATABASE_URL_ENV} is not set");
+            return ExitCode::FAILURE;
+        }
+    };
+    let applied_by = std::env::var("SALSA_MIGRATION_APPLIED_BY")
+        .unwrap_or_else(|_| "operator:unknown".to_owned());
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("migration failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(migrate::migrate(&database_url, baseline, &applied_by)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("migration failed: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn artifact_put_command(path: &str, media_type: &str) -> ExitCode {
+    let content = match fs::read(path) {
+        Ok(content) => content,
+        Err(error) => {
+            eprintln!("artifact put failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let database_url = match database_url() {
+        Ok(url) => url,
+        Err(_) => {
+            eprintln!("artifact put failed: {DATABASE_URL_ENV} is not set");
+            return ExitCode::FAILURE;
+        }
+    };
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("artifact put failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(async {
+        let pool = sqlx::PgPool::connect(&database_url).await?;
+        let result = ArtifactStore::new(pool.clone())
+            .put(&content, media_type, Provenance::Factory)
+            .await;
+        pool.close().await;
+        result
+    }) {
+        Ok(digest) => {
+            println!("{digest}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("artifact put failed: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn artifact_get_command(digest: &str, output: Option<&str>) -> ExitCode {
+    let database_url = match database_url() {
+        Ok(url) => url,
+        Err(_) => {
+            eprintln!("artifact get failed: {DATABASE_URL_ENV} is not set");
+            return ExitCode::FAILURE;
+        }
+    };
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("artifact get failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let artifact = match runtime.block_on(async {
+        let pool = sqlx::PgPool::connect(&database_url).await?;
+        let result = ArtifactStore::new(pool.clone()).get(digest).await;
+        pool.close().await;
+        result
+    }) {
+        Ok(Some(artifact)) => artifact,
+        Ok(None) => {
+            eprintln!("artifact get failed: artifact not found: {digest}");
+            return ExitCode::from(NOT_FOUND_EXIT_CODE);
+        }
+        Err(error) => {
+            eprintln!("artifact get failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let write_result = match output {
+        Some(path) => File::create_new(path).and_then(|mut file| file.write_all(&artifact.content)),
+        None => io::stdout().lock().write_all(&artifact.content),
+    };
+    if let Err(error) = write_result {
+        eprintln!("artifact get failed: {error}");
+        return ExitCode::FAILURE;
+    }
+    eprintln!(
+        "media-type: {}; provenance: {:?}",
+        artifact.media_type, artifact.provenance
+    );
+    ExitCode::SUCCESS
 }
 
 fn verify_chain_command(json: bool) -> ExitCode {
@@ -702,11 +855,47 @@ fn emit_consistency_error(json_output: bool, reason: &str, message: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{ApproveCommand, CheckCommand, Cli, Command, approved_plan_envelope, pretty_json};
+    use super::{
+        ApproveCommand, ArtifactCommand, CheckCommand, Cli, Command, approved_plan_envelope,
+        pretty_json,
+    };
     use chrono::{DateTime, Utc};
     use clap::Parser;
     use contracts::{AcceptanceBasis, ApprovalSurface, EvidenceEnvelope, OutcomeStatus};
     use evidence::validate_envelope;
+
+    #[test]
+    fn parses_artifact_commands_with_safe_defaults() {
+        let put = Cli::try_parse_from(["salsa", "artifact", "put", "input.bin"]).unwrap();
+        assert!(matches!(
+            put.command,
+            Some(Command::Artifact {
+                command: ArtifactCommand::Put { media_type, .. }
+            }) if media_type == "application/octet-stream"
+        ));
+        assert!(
+            Cli::try_parse_from(["salsa", "artifact", "get", "sha256:abc", "-o", "output.bin"])
+                .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "salsa",
+                "migrate",
+                "--baseline",
+                "evidence/0001_evidence_store.sql",
+                "model-gateway/0001_model_attribution.sql"
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn create_new_refuses_to_clobber_an_existing_artifact_file() {
+        let path = std::env::temp_dir().join(format!("salsa-cli-test-{}", std::process::id()));
+        std::fs::write(&path, b"original").unwrap();
+        assert!(std::fs::File::create_new(&path).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn parses_all_evidence_modes() {

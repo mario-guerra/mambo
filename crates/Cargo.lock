@@ -97,6 +97,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
+name = "artifact-store"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "sha2 0.10.9",
+ "sqlx",
+ "tokio",
+]
+
+[[package]]
 name = "async-trait"
 version = "0.1.92"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2565,6 +2575,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 name = "salsa-cli"
 version = "0.1.0"
 dependencies = [
+ "artifact-store",
  "chrono",
  "clap",
  "consistency",
@@ -2572,6 +2583,8 @@ dependencies = [
  "evidence",
  "reqwest 0.12.28",
  "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
  "tokio",
  "tokio-postgres",
 ]

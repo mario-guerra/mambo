@@ -1,0 +1,14 @@
+[package]
+name = "artifact-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hex = "0.4.3"
+sha2 = "0.10.9"
+sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "runtime-tokio"] }
+tokio = { version = "1.48.0", features = ["macros", "rt-multi-thread"] }
