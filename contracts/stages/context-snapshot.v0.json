@@ -11,7 +11,7 @@
     }
   ],
   "expected_outputs": [
-    "repomap.v1",
+    "repomap.v2",
     "source-context.v1"
   ],
   "verdict_spec": {

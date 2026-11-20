@@ -19,7 +19,7 @@
     },
     {
       "name": "repository-map",
-      "artifact_ref": "repomap.v1"
+      "artifact_ref": "repomap.v2"
     },
     {
       "name": "source-context",

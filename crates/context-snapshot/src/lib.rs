@@ -1,13 +1,20 @@
-//! Deterministic `repomap.v1` and `source-context.v1` generation for pinned checkouts.
+//! Deterministic `repomap.v2` and `source-context.v1` generation for pinned checkouts.
 //!
 //! Source context contains path-sorted sections for request target files, with
-//! deterministic binary and head-truncation markers. `repomap.v1` is UTF-8 JSON
-//! with a `schema_version`, path-sorted `files`, and
-//! path-sorted `skipped_files`. Parsed files contain a language and line-sorted
-//! top-level items. Every item has `name`, `kind`, its trimmed `signature`, and
-//! one-based inclusive `start_line`/`end_line` values. Files without a grammar
-//! are represented by `path` and `size_bytes`. `total_size_bytes` is the exact
-//! serialized artifact length, and the artifact itself contains no timestamp.
+//! deterministic binary and head-truncation markers. `repomap.v2` is UTF-8 JSON
+//! with a `schema_version` and two path-sorted tiers. The repo-wide `skeleton`
+//! tier lists every walked file with `path`, `size_bytes`, and `language` (when
+//! an extractor supports it) — no symbol items — so the map stays O(file count)
+//! for the whole repository. The scope-only `detail` tier carries full symbol
+//! extraction, but only for files whose repo-relative path equals, or is under
+//! a directory named by, one of the request's declared target paths (the same
+//! path semantics `generate_source_context` applies). Empty declared paths mean
+//! an empty detail tier, never repo-wide detail. Detail files contain a
+//! language and line-sorted top-level items; every item has `name`, `kind`,
+//! its trimmed `signature`, and one-based inclusive `start_line`/`end_line`
+//! values. Binary/unreadable files land in path-sorted `skipped_files` with
+//! `path` and `size_bytes`. `total_size_bytes` is the exact serialized
+//! artifact length, and the artifact itself contains no timestamp.
 
 use contracts::{RequestEnvelope, StageContract, StageKind, StageName, StageVerdict, VerdictKind};
 use ignore::WalkBuilder;
@@ -24,7 +31,7 @@ use std::{
 };
 use tree_sitter::{Language, Node, Parser, Tree};
 
-pub const SCHEMA_VERSION: &str = "repomap.v1";
+pub const SCHEMA_VERSION: &str = "repomap.v2";
 pub const SOURCE_CONTEXT_SCHEMA_VERSION: &str = "source-context.v1";
 pub const MAP_EXCEEDS_CONTEXT_BUDGET: &str = "map-exceeds-context-budget";
 pub const SOURCE_FILE_LIMIT_BYTES: usize = 64 * 1024;
@@ -55,6 +62,15 @@ pub struct MappedFile {
 pub struct SkippedFile {
     pub path: String,
     pub size_bytes: u64,
+}
+
+/// One repo-wide skeleton-tier entry: path and size for every walked file,
+/// plus the language when an extractor supports it. Never carries items.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkeletonFile {
+    pub path: String,
+    pub size_bytes: u64,
+    pub language: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,11 +222,25 @@ impl LanguageExtractor for MarkdownExtractor {
     }
 }
 
-/// Generates a deterministic map and enforces the downstream context budget.
-pub fn generate_repomap(
+/// Generates a deterministic two-tier map and enforces the downstream context
+/// budget. The skeleton tier covers every walked file; the detail tier carries
+/// symbol items only for files under the request's declared `target_paths`.
+/// Empty declared paths produce an empty detail tier (skeleton only).
+pub fn generate_repomap<I, P>(
     checkout: &Path,
+    target_paths: I,
     context_budget_bytes: usize,
-) -> Result<SnapshotArtifact, SnapshotError> {
+) -> Result<SnapshotArtifact, SnapshotError>
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<Path>,
+{
+    let scope = target_paths
+        .into_iter()
+        .map(|target| {
+            clean_target_path(target.as_ref()).map(|clean| relative_path(Path::new(""), &clean))
+        })
+        .collect::<Result<BTreeSet<_>, _>>()?;
     let extractors: [&dyn LanguageExtractor; 2] = [&RustExtractor, &MarkdownExtractor];
     let mut paths = WalkBuilder::new(checkout)
         .hidden(false)
@@ -228,7 +258,8 @@ pub fn generate_repomap(
         .collect::<Result<Vec<_>, _>>()?;
     paths.sort_by_key(|path| relative_path(checkout, path));
 
-    let mut files = Vec::new();
+    let mut skeleton = Vec::new();
+    let mut detail = Vec::new();
     let mut skipped_files = Vec::new();
     for path in paths {
         let relative = relative_path(checkout, &path);
@@ -237,11 +268,20 @@ pub fn generate_repomap(
             .find(|extractor| extractor.supports(&path))
         {
             match fs::read_to_string(&path) {
-                Ok(source) => files.push(MappedFile {
-                    path: relative,
-                    language: extractor.language_name().to_owned(),
-                    items: extractor.extract(&source)?,
-                }),
+                Ok(source) => {
+                    skeleton.push(SkeletonFile {
+                        path: relative.clone(),
+                        size_bytes: source.len() as u64,
+                        language: Some(extractor.language_name().to_owned()),
+                    });
+                    if in_scope(&relative, &scope) {
+                        detail.push(MappedFile {
+                            path: relative,
+                            language: extractor.language_name().to_owned(),
+                            items: extractor.extract(&source)?,
+                        });
+                    }
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
                     skipped_files.push(SkippedFile {
                         path: relative,
@@ -251,14 +291,15 @@ pub fn generate_repomap(
                 Err(error) => return Err(SnapshotError::Io(error)),
             }
         } else {
-            skipped_files.push(SkippedFile {
+            skeleton.push(SkeletonFile {
                 path: relative,
                 size_bytes: fs::metadata(&path)?.len(),
+                language: None,
             });
         }
     }
 
-    let bytes = serialize_map(&files, &skipped_files);
+    let bytes = serialize_map(&skeleton, &detail, &skipped_files);
     let total_size_bytes = bytes.len();
     if total_size_bytes > context_budget_bytes {
         return Err(SnapshotError::MapExceedsContextBudget {
@@ -314,6 +355,19 @@ where
         bytes = truncate_with_marker(bytes, total_limit, TOTAL_TRUNCATION_MARKER);
     }
     Ok(source_artifact(bytes))
+}
+
+/// A file is in scope iff its repo-relative path equals, or is under a
+/// directory named by, one of the declared target paths. The empty cleaned
+/// target (a declared `.`) names the checkout root, so everything is in scope.
+fn in_scope(relative: &str, scope: &BTreeSet<String>) -> bool {
+    scope.iter().any(|target| {
+        target.is_empty()
+            || relative == target
+            || relative
+                .strip_prefix(target.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
 }
 
 fn clean_target_path(path: &Path) -> Result<PathBuf, SnapshotError> {
@@ -415,7 +469,7 @@ pub fn run_context_snapshot_stage<E: StageEmitter>(
             .cloned()
             .collect::<Vec<_>>();
         paths.extend(baseline_context_paths(pinned_checkout)?);
-        let repomap = generate_repomap(pinned_checkout, context_budget_bytes)?;
+        let repomap = generate_repomap(pinned_checkout, &paths, context_budget_bytes)?;
         let source_context = generate_source_context(pinned_checkout, paths, context_budget_bytes)?;
         Ok::<_, SnapshotError>((repomap, source_context))
     })();
@@ -615,10 +669,14 @@ fn collect_markdown_headings(node: Node<'_>, source: &str, items: &mut Vec<MapIt
     }
 }
 
-fn serialize_map(files: &[MappedFile], skipped_files: &[SkippedFile]) -> Vec<u8> {
+fn serialize_map(
+    skeleton: &[SkeletonFile],
+    detail: &[MappedFile],
+    skipped_files: &[SkippedFile],
+) -> Vec<u8> {
     let mut total = 0;
     loop {
-        let json = render_map(files, skipped_files, total);
+        let json = render_map(skeleton, detail, skipped_files, total);
         let next = json.len();
         if next == total {
             return json.into_bytes();
@@ -627,8 +685,18 @@ fn serialize_map(files: &[MappedFile], skipped_files: &[SkippedFile]) -> Vec<u8>
     }
 }
 
-fn render_map(files: &[MappedFile], skipped_files: &[SkippedFile], total: usize) -> String {
-    let files = files.iter().map(render_file).collect::<Vec<_>>().join(",");
+fn render_map(
+    skeleton: &[SkeletonFile],
+    detail: &[MappedFile],
+    skipped_files: &[SkippedFile],
+    total: usize,
+) -> String {
+    let skeleton = skeleton
+        .iter()
+        .map(render_skeleton_file)
+        .collect::<Vec<_>>()
+        .join(",");
+    let detail = detail.iter().map(render_file).collect::<Vec<_>>().join(",");
     let skipped = skipped_files
         .iter()
         .map(|file| {
@@ -641,8 +709,24 @@ fn render_map(files: &[MappedFile], skipped_files: &[SkippedFile], total: usize)
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "{{\"schema_version\":\"{SCHEMA_VERSION}\",\"files\":[{files}],\"skipped_files\":[{skipped}],\"total_size_bytes\":{total}}}\n"
+        "{{\"schema_version\":\"{SCHEMA_VERSION}\",\"skeleton\":[{skeleton}],\"detail\":[{detail}],\"skipped_files\":[{skipped}],\"total_size_bytes\":{total}}}\n"
     )
+}
+
+fn render_skeleton_file(file: &SkeletonFile) -> String {
+    match &file.language {
+        Some(language) => format!(
+            "{{\"path\":{},\"size_bytes\":{},\"language\":{}}}",
+            json_string(&file.path),
+            file.size_bytes,
+            json_string(language)
+        ),
+        None => format!(
+            "{{\"path\":{},\"size_bytes\":{}}}",
+            json_string(&file.path),
+            file.size_bytes
+        ),
+    }
 }
 
 fn render_file(file: &MappedFile) -> String {

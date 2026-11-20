@@ -406,7 +406,7 @@ impl PlanningMachine {
                 policy_version: POLICY_VERSION.to_owned(),
                 skill_versions: None,
                 context_sources: Some(
-                    ["repomap.v1", "source-context.v1"]
+                    ["repomap.v2", "source-context.v1"]
                         .iter()
                         .filter_map(|name| self.artifacts.get(*name).cloned())
                         .collect(),
@@ -628,7 +628,7 @@ pub async fn execute_stage<G: AccountedGatewayInvoker>(
             let source_ref =
                 put_bytes(store, &snapshot.source_context.bytes, MEDIA_TYPE_PLAIN).await?;
             ensure_expected_digest(&snapshot.source_context.artifact_ref, &source_ref)?;
-            artifacts.insert("repomap.v1".to_owned(), repomap_ref.clone());
+            artifacts.insert("repomap.v2".to_owned(), repomap_ref.clone());
             artifacts.insert("source-context.v1".to_owned(), source_ref.clone());
             // Seed first-review sentinels so the first critique pass resolves
             // its scoped re-review inputs to an explicit "full review" signal.
