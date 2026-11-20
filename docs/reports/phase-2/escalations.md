@@ -226,3 +226,73 @@ real and the per-ticket rulings (amend or mark *(direct)*) apply.
 **Operator ruling (2026-11-19):** approved — amend the critique skill
 with the materiality rubric (explicit T3 grant for the locked-glob
 edit), re-pin the stage-contract hash, rerun 2-01 and 2-03 once each.
+
+## E2-05 — SALSA-2-01 third run: first GO, held on two verified gaps (2026-11-19)
+
+**Request:** `01a1f62d-1adf-7d3c-a7d5-c06d60b541fe`, evidence seq 21,
+hash `683570b3…`, T3, $2.77. Cumulative 2-01 planning: $6.68.
+
+**Gate behavior under the E2-04 rubric — working as designed:** critique
+iteration 1 held on one material, correct defect (typed decode alone
+does not enforce schema-expressible rules; a complete
+`validate_v1_contract` mirroring v0's pattern is required). Iteration 2
+issued the factory's **first GO**. The happy-gate then held on
+ticket-level ambiguities, and the remaining critique holds narrowed to
+two claims — **both verified true by the architect**:
+
+1. **`decisions.approvals` contradiction:** the v0 schema already
+   defines `decisions.approvals[]` ({approver, surface, at}, not
+   digest-bound). The E2-01 delta added a new top-level digest-bound
+   `approvals[]` without specifying the fate of the old field.
+2. **Serde availability:** `crates/evidence` has no direct serde
+   dependency, so the proposed local version-probe type cannot be
+   defined there without a manifest change the ticket forbids.
+
+**Disposition:** surgical ticket amendment resolving both — (a) v1
+removes `decisions.approvals` (superseded by the top-level digest-bound
+`approvals[]`; `decisions.sampling` unchanged; producer/approver
+invariant scoped to the top-level array); (b) the version-probe type is
+defined in `crates/contracts` with serde derive and imported by
+`crates/evidence`, decoded through the existing sqlx JSON decode path —
+zero manifest changes; (c) durably record the complete-
+`validate_v1_contract` requirement and the parity direction rule
+(schema-invalid fixtures must be store-invalid; schema-valid fixtures
+store-valid except documented Rust-stricter divergences; date-time =
+chrono RFC 3339, URI = annotation-only). Then one final rerun.
+
+**Operator ruling (2026-11-19):** approved — amend and rerun once.
+
+## E2-06 — SALSA-2-03 third run: converging, exhausted iterations (2026-11-19)
+
+**Request:** `01a1f632-fd85-7a00-87e6-986a3d456453`, evidence seq 22,
+hash `cce84b23…`, T2, $1.77. Cumulative 2-03 planning: $5.50.
+
+**Gate behavior:** monotonic convergence — exactly one material,
+technically correct defect per round, each newly introduced by the prior
+revision's fix: (1) the isolated corruption fixture had no data path to
+the production `ArtifactStore::get`; (2) the fixture schema grant lacked
+`GRANT USAGE ON SCHEMA`, so the writer role could never reach the read
+path; (3) disposable-database teardown never closed the sqlx pools
+before `DROP DATABASE`. The design was otherwise accepted; the loop ran
+out at `max_loops: 3`.
+
+**Analysis:** the ticket's corruption-isolation requirement (E2-02)
+forces a disposable-database fixture whose Postgres operational details
+eat iterations one at a time. All three defects are now known and have
+standard resolutions. Two levers: (a) encode the fixture-ops specifics
+in the ticket so the architect doesn't have to rediscover them; (b)
+raise `verdict_spec.max_loops` from 3 to 4 in
+`contracts/stages/critique.v0.json` (not a locked path) — evidence from
+both tickets' third runs shows convergent loops that die at the
+iteration cap rather than diverge (~$0.60/iteration of insurance).
+
+**Disposition:** amend SALSA-2-03 with normative fixture-ops points —
+disposable database created by the migrator role from the production
+migration; corruption seeded there; store pool pointed at it;
+`GRANT USAGE ON SCHEMA` + table grants for the writer role, `CREATE`
+absent; teardown = `close().await` every attached pool, then `DROP
+DATABASE` from an admin connection on a maintenance database — plus
+raise critique `max_loops` to 4, then rerun once.
+
+**Operator ruling (2026-11-19):** approved — amend ticket, raise cap
+to 4, rerun once.

@@ -86,6 +86,12 @@ equivalent stable identifier exists anywhere in v1.
    the intended semantics. Cross-reference checking is coded in the
    evidence-crate validator (see ownership below) with Rust tests; the
    ajv suite covers the shape and pattern rules.
+   **Fate of v0 `decisions.approvals` (E2-05):** v1 removes it — the
+   top-level digest-bound `approvals[]` is its sole successor, and the
+   v1 `decisions` object defines only `sampling` (unchanged). The
+   producer/approver invariant is scoped to the top-level array only.
+   A v1 envelope carrying `decisions.approvals` is invalid
+   (additionalProperties stays false). v0 records are untouched.
 10. **New optional top-level `pull_request`**:
     `{ "repo": string, "number": integer, "url": uri }` — permitted only
     when `request_type` is `"execute"` (schema conditional).
@@ -121,8 +127,19 @@ exactly.
   before any write: peek the declared `schema_version` string, route to
   v0 or v1 typed validation accordingly, and reject any other value as
   `InvalidEnvelope`. Dispatch is by declared version only — never by
-  guessing. The non-schema-expressible v1 invariants (`stage_id`
-  uniqueness, approver≠producer cross-reference) are coded checks that
+  guessing. **Version-probe placement (E2-05):** `crates/evidence` has
+  no direct serde dependency and gains none — the deserialize-only
+  probe type (`schema_version` field only) is defined in
+  `crates/contracts` (serde is available there) and imported by the
+  evidence crate, decoded through the same sqlx JSON decode path
+  `validate_envelope` already uses. Zero manifest changes anywhere.
+  **Completeness (E2-05):** v1 validation is typed decode **plus** a
+  complete `validate_v1_contract` that enforces every schema-expressible
+  rule serde cannot (UUIDv7 versions, principal/digest patterns, numeric
+  bounds, non-empty constraints, `request_type` conditionals,
+  actor-required-on-probabilistic) — mirroring the existing v0
+  `validate_contract` pattern — as well as the two schema-inexpressible
+  invariants (`stage_id` uniqueness, approver≠producer). Coded checks
   run after a successful typed decode, so they are categorically
   distinct from serde syntax errors by construction; **all** validation
   failures surface through the existing
@@ -142,7 +159,12 @@ exactly.
   JSON fixtures. The two code-only invariants are Rust-test-only and
   are explicitly **excluded** from ajv coverage; no parity manifest may
   assign ajv outcomes to cases without a selectable schema and a JSON
-  instance.
+  instance. **Parity direction (E2-05):** every schema-invalid fixture
+  must also be store-invalid; every schema-valid fixture must be
+  store-valid *except* for documented Rust-stricter divergences listed
+  in the plan. **Lexical rules (E2-05):** `date-time` means what chrono
+  RFC 3339 parsing accepts (the existing v0 behavior); `format: "uri"`
+  is annotation-only — no Rust-side URI validation beyond "string".
 - Persistence is unchanged: the store continues to persist the exact
   serialized envelope text whose bytes the chain hash covers. v1 makes
   **no** change to the evidence table, its column types, or the hash

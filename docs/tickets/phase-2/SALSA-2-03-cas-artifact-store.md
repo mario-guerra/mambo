@@ -72,6 +72,20 @@ split, no ORM).
   corrupted-read test uses a dedicated fixture table (same shape,
   created and mutated via `factory_migrate` in the test), never the
   production `artifacts` table.
+- **Fixture mechanics (normative — E2-06 amendment).** The corruption
+  test must exercise the real production read/validation code while the
+  production `artifacts` table is never mutated. The mechanism is a
+  **disposable database**: the test creates a uniquely named database,
+  the migrator role applies the production migration there, corruption
+  is seeded via the migrator connection, and a writer-role
+  `ArtifactStore` pool pointed at that database performs the reads.
+  Grants in the disposable database: `GRANT USAGE ON SCHEMA` plus
+  table-level SELECT/INSERT to the writer role; schema `CREATE` must be
+  absent (asserted in the test). Teardown: every pool attached to the
+  disposable database is explicitly `close().await`ed, then `DROP
+  DATABASE` runs from an administrative connection attached to a
+  different maintenance database. No configurable table names, no
+  search-path tricks, no test seams inside production code.
 - **CLI integration:** the `salsa` CLI already drives async `sqlx` work
   (e.g. `verify-chain`) through its existing tokio runtime; `salsa
   artifact` subcommands use the same pattern. No new runtime machinery,

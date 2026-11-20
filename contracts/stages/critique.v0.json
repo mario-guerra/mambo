@@ -32,7 +32,7 @@
   "verdict_spec": {
     "kind": "go-hold",
     "route_on_hold": "revise",
-    "max_loops": 3
+    "max_loops": 4
   },
   "budgets": {
     "wall_time_seconds": 600,

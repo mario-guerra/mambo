@@ -138,7 +138,9 @@ fn planning_loop_gates_route_to_revise_with_independent_model_tiers() {
             "{evaluator} must declare evaluator independence"
         );
         assert_eq!(contract["verdict_spec"]["route_on_hold"], "revise");
-        assert_eq!(contract["verdict_spec"]["max_loops"], 3);
+        // E2-06: critique gets one extra loop; happy-gate keeps the original cap.
+        let expected_loops = if evaluator == "critique" { 4 } else { 3 };
+        assert_eq!(contract["verdict_spec"]["max_loops"], expected_loops);
 
         let evaluator_tier = contract["model_route"]["tier"]
             .as_str()
