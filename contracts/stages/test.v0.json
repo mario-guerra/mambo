@@ -12,6 +12,10 @@
     {
       "name": "patch",
       "artifact_ref": "patch.v1"
+    },
+    {
+      "name": "test-command",
+      "artifact_ref": "test-command.v1"
     }
   ],
   "expected_outputs": [

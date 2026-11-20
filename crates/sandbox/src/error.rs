@@ -31,6 +31,12 @@ pub enum SandboxError {
     },
     /// The stage exceeded its wall-time bound; resources were cleaned up.
     Timeout { container_name: String },
+    /// Quiescence could not remove the stage runtime (containers/network)
+    /// while retaining the workspace. Loud; callers must destroy.
+    QuiesceFailed {
+        container_name: String,
+        detail: String,
+    },
     /// Cleanup could not remove every stage resource. Loud, never silent.
     DestroyFailed {
         container_name: String,
@@ -70,6 +76,12 @@ impl fmt::Display for SandboxError {
             }
             Self::Timeout { container_name } => {
                 write!(f, "sandbox {container_name} exceeded its wall-time bound")
+            }
+            Self::QuiesceFailed {
+                container_name,
+                detail,
+            } => {
+                write!(f, "quiesce of {container_name} incomplete: {detail}")
             }
             Self::DestroyFailed {
                 container_name,

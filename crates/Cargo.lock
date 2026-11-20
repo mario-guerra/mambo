@@ -1645,12 +1645,16 @@ dependencies = [
 name = "model-gateway"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "contracts",
  "proptest",
  "reqwest 0.12.28",
+ "sha2 0.10.9",
+ "subtle",
  "tokio",
  "tokio-postgres",
  "toml",
+ "uuid",
 ]
 
 [[package]]
@@ -2971,14 +2975,17 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 name = "stage-runner"
 version = "0.1.0"
 dependencies = [
+ "artifact-store",
  "chrono",
  "contracts",
  "hex",
  "jsonschema",
  "model-gateway",
  "regex",
+ "sandbox",
  "serde_json",
  "sha2 0.10.9",
+ "sqlx",
  "tempfile",
  "tokio",
 ]

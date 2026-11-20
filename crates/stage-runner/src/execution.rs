@@ -1,0 +1,1234 @@
+//! Execution-stage runner (SALSA-2-10): agent-in-workspace, git-bundle
+//! export.
+//!
+//! Owns the full lifecycle of one execution stage (`code`, `review`, `fix`,
+//! `test`): contract validation, skill verification, workspace provisioning,
+//! patch materialization, facade registration (probabilistic stages only),
+//! sandbox launch, shell-free `docker exec` workload supervision,
+//! quiescence, output protocols, CAS persistence, and explicit finalization
+//! (revoke, then destroy — both always attempted, never via `Drop`).
+//!
+//! One absolute deadline is established exactly once, immediately before
+//! sandbox launch, and governs launch, workload supervision, and quiescence
+//! (E2-15 ratified). Timeout retains the workspace for best-effort export;
+//! launch timeout exports nothing.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use contracts::{RetryClass, StageContract, StageKind, StageName, StageVerdict, VerdictKind};
+use model_gateway::{BudgetStop, FacadeHandle, FacadeIdentity, GatewayError, StageBudget};
+use sandbox::{
+    SandboxConfig, SandboxError, SandboxHandle, StageCompletion, WorkspaceHandle,
+    provision_workspace,
+};
+
+use crate::adapters::{self, INPUT_DIR, StageIdentityValues, TestCommand, facade_environment};
+use crate::gitops;
+use crate::{FailureTaxonomy, RunnerConfig, budget_taxonomy, load_skill};
+
+/// Media types for execution-stage artifacts.
+pub const BUNDLE_MEDIA_TYPE: &str = "application/x-git-bundle";
+pub const DIFF_MEDIA_TYPE: &str = "text/x-diff";
+pub const REVIEW_MEDIA_TYPE: &str = "text/markdown";
+pub const JSON_MEDIA_TYPE: &str = "application/json";
+
+/// Artifact names (stage contract `expected_outputs`).
+pub const PATCH_ARTIFACT: &str = "patch.v1";
+pub const PATCH_DIFF_ARTIFACT: &str = "patch-diff.v1";
+pub const REVIEW_ARTIFACT: &str = "review.v1";
+pub const REVIEW_FINDINGS_ARTIFACT: &str = "review-findings.v1";
+pub const TEST_REPORT_ARTIFACT: &str = "test-report.v1";
+
+/// Content-addressed store access as the runner needs it. Implementations
+/// must return the SHA-256 reference computed by the store itself
+/// (`ArtifactStore::put`).
+pub trait ExecutionCas {
+    fn get(&mut self, digest: &str) -> Result<Vec<u8>, String>;
+    fn put(&mut self, content: &[u8], media_type: &str) -> Result<String, String>;
+}
+
+/// A live facade registration: the minted bearer token (environment-only;
+/// never logged, never argv) and the container-visible base URL.
+#[derive(Debug, Clone)]
+pub struct FacadeLease {
+    pub registration_id: String,
+    pub token: String,
+    pub base_url: String,
+}
+
+/// Terminal registration accounting surfaced at revocation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FacadeStop {
+    pub requests_served: u64,
+    pub budget_stop: Option<BudgetStop>,
+}
+
+/// Registration failure: budget admission refusals keep their typed stop.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FacadeRegisterError {
+    Budget(BudgetStop),
+    Other(String),
+}
+
+/// Facade registration lifecycle owned by the runner.
+pub trait FacadeAccess {
+    fn register(
+        &mut self,
+        identity: &StageIdentityValues,
+        budget: StageBudget,
+        remaining_request_usd: f64,
+        transport_retry_max_attempts: u32,
+    ) -> Result<FacadeLease, FacadeRegisterError>;
+    fn revoke(&mut self, registration_id: &str) -> Result<FacadeStop, String>;
+}
+
+/// Sandbox lifecycle as the runner drives it. The real implementation
+/// ([`PlaneAStageSandbox`]) delegates to the `sandbox` crate's
+/// deadline-authoritative APIs; tests substitute Docker-free fakes.
+pub trait StageSandbox {
+    /// Provision the clean pinned-base workspace; returns its host path.
+    fn provision(&mut self) -> Result<PathBuf, SandboxError>;
+    /// Launch the stage runtime against the shared absolute deadline.
+    fn launch_until(
+        &mut self,
+        environment: &BTreeMap<OsString, OsString>,
+        deadline: Instant,
+    ) -> Result<(), SandboxError>;
+    /// Quiesce against the same deadline: stage runtime removed, workspace
+    /// retained for export.
+    fn wait_and_quiesce_until(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<StageCompletion, SandboxError>;
+    /// Remove every stage resource including the retained workspace.
+    fn destroy(&mut self) -> Result<(), SandboxError>;
+    /// Stage container name for `docker exec` argv construction.
+    fn container_name(&self) -> String;
+}
+
+/// Completed workload observation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkloadWait {
+    Exited {
+        success: bool,
+        exit_code: Option<i32>,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    },
+    DeadlineExpired,
+}
+
+/// A started, supervised workload child (`docker exec` on the real path).
+pub trait WorkloadChild {
+    /// Observe completion against the shared absolute deadline without
+    /// blocking past it.
+    fn wait_until(&mut self, deadline: Instant) -> Result<WorkloadWait, String>;
+    /// Bounded termination and reaping of the host client process.
+    fn terminate(&mut self) -> Result<(), String>;
+}
+
+/// Starts shell-free asynchronous workloads: the child handle is returned
+/// to the lifecycle supervisor, never synchronously awaited at start.
+pub trait WorkloadSupervisor {
+    fn start(&mut self, argv: &[String]) -> Result<Box<dyn WorkloadChild>, String>;
+}
+
+/// Non-sensitive lifecycle events, in emission order. No tokens, no
+/// environment values, no prompt or artifact content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecutionEvent {
+    WorkspaceProvisioned,
+    PatchMaterialized { head: String },
+    FacadeRegistered,
+    SandboxLaunchStarted,
+    SandboxLaunched,
+    SandboxLaunchTimeout,
+    SandboxLaunchCleanupCompleted,
+    WorkloadExecStarted,
+    AgentCompleted { success: bool },
+    TestCompleted { success: bool },
+    WorkloadExecTimeout,
+    WorkloadExecTerminated,
+    SandboxQuiesced { timed_out: bool },
+    ArtifactExported { name: String },
+    CasPersisted { name: String, digest: String },
+    FacadeRevoked { requests_served: u64 },
+    SandboxDestroyed,
+}
+
+impl ExecutionEvent {
+    /// Stable snake_case event name for observability pipelines.
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::WorkspaceProvisioned => "workspace_provisioned",
+            Self::PatchMaterialized { .. } => "patch_materialized",
+            Self::FacadeRegistered => "facade_registered",
+            Self::SandboxLaunchStarted => "sandbox_launch_started",
+            Self::SandboxLaunched => "sandbox_launched",
+            Self::SandboxLaunchTimeout => "sandbox_launch_timeout",
+            Self::SandboxLaunchCleanupCompleted => "sandbox_launch_cleanup_completed",
+            Self::WorkloadExecStarted => "workload_exec_started",
+            Self::AgentCompleted { .. } => "agent_completed",
+            Self::TestCompleted { .. } => "test_completed",
+            Self::WorkloadExecTimeout => "workload_exec_timeout",
+            Self::WorkloadExecTerminated => "workload_exec_terminated",
+            Self::SandboxQuiesced { .. } => "sandbox_quiesced",
+            Self::ArtifactExported { .. } => "artifact_exported",
+            Self::CasPersisted { .. } => "cas_persisted",
+            Self::FacadeRevoked { .. } => "facade_revoked",
+            Self::SandboxDestroyed => "sandbox_destroyed",
+        }
+    }
+}
+
+/// Event sink owned by the caller.
+pub trait EventSink {
+    fn record(&mut self, event: ExecutionEvent);
+}
+
+/// One execution-stage request. `inputs` maps contract input names to CAS
+/// digests (`sha256:<64 hex>`); the `workspace` input is satisfied by the
+/// provisioned pinned-base checkout and needs no digest.
+#[derive(Debug, Clone)]
+pub struct ExecutionRequest<'a> {
+    pub contract: &'a StageContract,
+    pub pinned_base: String,
+    pub inputs: BTreeMap<String, String>,
+    pub remaining_request_usd: f64,
+}
+
+/// Collaborators the runner drives. All interaction goes through these
+/// seams so the full lifecycle is testable without Docker.
+pub struct ExecutionDeps<'a> {
+    pub repository_root: &'a Path,
+    pub cas: &'a mut dyn ExecutionCas,
+    pub facade: &'a mut dyn FacadeAccess,
+    pub sandbox: &'a mut dyn StageSandbox,
+    pub supervisor: &'a mut dyn WorkloadSupervisor,
+    pub events: &'a mut dyn EventSink,
+}
+
+/// A persisted stage output: contract output name and the SHA-256 reference
+/// returned by the store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StageArtifact {
+    pub name: String,
+    pub digest: String,
+}
+
+/// Successful stage outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionReport {
+    pub verdict: StageVerdict,
+    pub artifacts: Vec<StageArtifact>,
+    /// Workspace `HEAD` after the workload, for `code`/`fix`.
+    pub head: Option<String>,
+    pub requests_served: u64,
+}
+
+/// Primary stage failure with taxonomy, any best-effort timeout exports,
+/// and cleanup diagnostics attached (the primary failure stays primary).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionFailure {
+    pub taxonomy: FailureTaxonomy,
+    pub detail: String,
+    pub exported: Vec<StageArtifact>,
+    pub cleanup_errors: Vec<String>,
+}
+
+impl ExecutionFailure {
+    fn new(taxonomy: FailureTaxonomy, detail: impl Into<String>) -> Self {
+        Self {
+            taxonomy,
+            detail: detail.into(),
+            exported: Vec::new(),
+            cleanup_errors: Vec::new(),
+        }
+    }
+}
+
+/// Terminal error: either a primary stage failure, or valid primary work
+/// whose cleanup failed (stored bytes remain valid; the failure is typed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecutionError {
+    Failure(ExecutionFailure),
+    CleanupFailed {
+        report: ExecutionReport,
+        cleanup_errors: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExecStage {
+    Code,
+    Review,
+    Fix,
+    Test,
+}
+
+impl ExecStage {
+    const fn is_probabilistic(self) -> bool {
+        !matches!(self, Self::Test)
+    }
+}
+
+struct Prepared {
+    stage: ExecStage,
+    skill: Option<String>,
+    bundle: Option<Vec<u8>>,
+    test_command: Option<TestCommand>,
+    aux_inputs: BTreeMap<String, Vec<u8>>,
+}
+
+#[derive(Default)]
+struct LifecycleState {
+    provisioned: bool,
+    lease: Option<FacadeLease>,
+    revocation: Option<FacadeStop>,
+    cleanup_errors: Vec<String>,
+}
+
+fn is_sha256_ref(value: &str) -> bool {
+    value
+        .strip_prefix("sha256:")
+        .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+fn is_full_commit_id(value: &str) -> bool {
+    value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn validate(request: &ExecutionRequest<'_>) -> Result<ExecStage, ExecutionFailure> {
+    let contract = request.contract;
+    let tooling = |detail: String| ExecutionFailure::new(FailureTaxonomy::Tooling, detail);
+    let stage = match contract.name {
+        StageName::Code => ExecStage::Code,
+        StageName::Review => ExecStage::Review,
+        StageName::Fix => ExecStage::Fix,
+        StageName::Test => ExecStage::Test,
+        other => {
+            return Err(tooling(format!(
+                "{} is not an execution stage",
+                other.as_str()
+            )));
+        }
+    };
+    let expected_kind = if stage.is_probabilistic() {
+        StageKind::Probabilistic
+    } else {
+        StageKind::Deterministic
+    };
+    if contract.kind != expected_kind {
+        return Err(tooling(format!(
+            "stage {} must be {}",
+            contract.name.as_str(),
+            expected_kind.as_str()
+        )));
+    }
+    if contract.budgets.wall_time_seconds == 0 {
+        return Err(tooling("wall_time_seconds must be positive".to_owned()));
+    }
+    if !is_full_commit_id(&request.pinned_base) {
+        return Err(tooling(format!(
+            "pinned base is not a full commit id: {}",
+            request.pinned_base
+        )));
+    }
+    if stage.is_probabilistic() {
+        if contract.skill_ref.is_none() {
+            return Err(tooling("probabilistic stage requires skill_ref".to_owned()));
+        }
+        if !contract
+            .budgets
+            .cost_usd
+            .is_some_and(|cost| cost.is_finite() && cost > 0.0)
+        {
+            return Err(tooling(
+                "probabilistic stage requires a positive cost_usd budget".to_owned(),
+            ));
+        }
+        if contract
+            .budgets
+            .max_agent_turns
+            .is_none_or(|turns| turns == 0)
+        {
+            return Err(tooling(
+                "probabilistic stage requires a positive max_agent_turns budget".to_owned(),
+            ));
+        }
+        if contract.retry.class != RetryClass::TransportOnly {
+            return Err(tooling(
+                "probabilistic execution stages are transport-only retry".to_owned(),
+            ));
+        }
+    } else {
+        if contract.skill_ref.is_some() || contract.model_route.is_some() {
+            return Err(tooling(
+                "deterministic test stage must not carry skill or model route".to_owned(),
+            ));
+        }
+        if contract.retry.class != RetryClass::None {
+            return Err(tooling("test stage retry class must be none".to_owned()));
+        }
+    }
+    let declared: Vec<&str> = contract
+        .inputs
+        .iter()
+        .map(|input| input.name.as_str())
+        .collect();
+    for (name, digest) in &request.inputs {
+        if !declared.contains(&name.as_str()) {
+            return Err(tooling(format!("input {name:?} is not in the contract")));
+        }
+        if !is_sha256_ref(digest) {
+            return Err(tooling(format!(
+                "input {name:?} is not content addressed: {digest}"
+            )));
+        }
+    }
+    let mut required: Vec<&str> = Vec::new();
+    match stage {
+        ExecStage::Code => required.push("ticket"),
+        ExecStage::Review | ExecStage::Fix => {
+            required.push("ticket");
+            required.push("patch");
+        }
+        ExecStage::Test => {
+            required.push("patch");
+            required.push("test-command");
+        }
+    }
+    for name in required {
+        if !request.inputs.contains_key(name) {
+            return Err(tooling(format!(
+                "stage {} requires input {name:?}",
+                contract.name.as_str()
+            )));
+        }
+    }
+    Ok(stage)
+}
+
+fn prepare(
+    request: &ExecutionRequest<'_>,
+    stage: ExecStage,
+    repository_root: &Path,
+    cas: &mut dyn ExecutionCas,
+) -> Result<Prepared, ExecutionFailure> {
+    let tooling = |detail: String| ExecutionFailure::new(FailureTaxonomy::Tooling, detail);
+    let skill = if stage.is_probabilistic() {
+        let config = RunnerConfig {
+            artifact_root: repository_root.to_path_buf(),
+            repository_root: repository_root.to_path_buf(),
+        };
+        Some(
+            load_skill(&config, request.contract)
+                .map_err(|error| tooling(format!("skill verification failed: {error}")))?,
+        )
+    } else {
+        None
+    };
+    let mut bundle = None;
+    let mut test_command = None;
+    let mut aux_inputs = BTreeMap::new();
+    for (name, digest) in &request.inputs {
+        if name == "workspace" {
+            continue; // satisfied by the provisioned pinned-base checkout
+        }
+        let content = cas
+            .get(digest)
+            .map_err(|error| tooling(format!("cannot fetch input {name:?}: {error}")))?;
+        match name.as_str() {
+            "patch" => bundle = Some(content),
+            "test-command" => {
+                test_command = Some(
+                    adapters::parse_test_command(&content)
+                        .map_err(|error| ExecutionFailure::new(FailureTaxonomy::Format, error))?,
+                );
+            }
+            _ => {
+                aux_inputs.insert(name.clone(), content);
+            }
+        }
+    }
+    Ok(Prepared {
+        stage,
+        skill,
+        bundle,
+        test_command,
+        aux_inputs,
+    })
+}
+
+/// Run one execution stage end to end. The returned report's artifact
+/// references are exactly the store-returned SHA-256 digests; on failure the
+/// taxonomy follows the established stage-runner classification and all
+/// cleanup diagnostics are attached without displacing the primary outcome.
+pub fn run_execution_stage(
+    request: &ExecutionRequest<'_>,
+    deps: &mut ExecutionDeps<'_>,
+) -> Result<ExecutionReport, ExecutionError> {
+    let mut lifecycle = LifecycleState::default();
+    let primary = match validate(request) {
+        Ok(stage) => match prepare(request, stage, deps.repository_root, deps.cas) {
+            Ok(prepared) => execute(request, &prepared, deps, &mut lifecycle),
+            Err(failure) => Err(failure),
+        },
+        Err(failure) => Err(failure),
+    };
+    finalize(deps, &mut lifecycle, primary)
+}
+
+fn revoke_now(deps: &mut ExecutionDeps<'_>, lifecycle: &mut LifecycleState) {
+    if lifecycle.revocation.is_some() {
+        return;
+    }
+    let Some(lease) = lifecycle.lease.as_ref() else {
+        return;
+    };
+    match deps.facade.revoke(&lease.registration_id) {
+        Ok(stop) => {
+            deps.events.record(ExecutionEvent::FacadeRevoked {
+                requests_served: stop.requests_served,
+            });
+            lifecycle.revocation = Some(stop);
+        }
+        Err(error) => {
+            lifecycle
+                .cleanup_errors
+                .push(format!("facade revocation failed: {error}"));
+            lifecycle.revocation = Some(FacadeStop {
+                requests_served: 0,
+                budget_stop: None,
+            });
+        }
+    }
+}
+
+fn finalize(
+    deps: &mut ExecutionDeps<'_>,
+    lifecycle: &mut LifecycleState,
+    primary: Result<ExecutionReport, ExecutionFailure>,
+) -> Result<ExecutionReport, ExecutionError> {
+    revoke_now(deps, lifecycle);
+    if lifecycle.provisioned {
+        match deps.sandbox.destroy() {
+            Ok(()) => deps.events.record(ExecutionEvent::SandboxDestroyed),
+            Err(error) => lifecycle
+                .cleanup_errors
+                .push(format!("sandbox destroy failed: {error}")),
+        }
+    }
+    match primary {
+        Ok(report) => {
+            if lifecycle.cleanup_errors.is_empty() {
+                Ok(report)
+            } else {
+                Err(ExecutionError::CleanupFailed {
+                    report,
+                    cleanup_errors: std::mem::take(&mut lifecycle.cleanup_errors),
+                })
+            }
+        }
+        Err(mut failure) => {
+            failure.cleanup_errors.append(&mut lifecycle.cleanup_errors);
+            Err(ExecutionError::Failure(failure))
+        }
+    }
+}
+
+fn stderr_tail(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    text.lines()
+        .rev()
+        .take(3)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single auditable lifecycle sequence; splitting would scatter the ordered protocol"
+)]
+fn execute(
+    request: &ExecutionRequest<'_>,
+    prepared: &Prepared,
+    deps: &mut ExecutionDeps<'_>,
+    lifecycle: &mut LifecycleState,
+) -> Result<ExecutionReport, ExecutionFailure> {
+    let contract = request.contract;
+    let stage = prepared.stage;
+    let tooling = |detail: String| ExecutionFailure::new(FailureTaxonomy::Tooling, detail);
+
+    // Workspace: clean checkout at the pinned base.
+    let workspace = deps.sandbox.provision().map_err(|error| {
+        ExecutionFailure::new(
+            FailureTaxonomy::Tooling,
+            format!("provision failed: {error}"),
+        )
+    })?;
+    lifecycle.provisioned = true;
+    deps.events.record(ExecutionEvent::WorkspaceProvisioned);
+
+    // Patch materialization happens BEFORE workload launch.
+    if let Some(bundle) = prepared.bundle.as_deref() {
+        let head = gitops::materialize_patch(&workspace, &request.pinned_base, bundle)
+            .map_err(|error| tooling(format!("patch materialization failed: {error}")))?;
+        deps.events
+            .record(ExecutionEvent::PatchMaterialized { head });
+    }
+
+    // Materialize auxiliary inputs for the agent.
+    if !prepared.aux_inputs.is_empty() {
+        let input_dir = workspace.join(INPUT_DIR);
+        fs::create_dir_all(&input_dir)
+            .map_err(|error| tooling(format!("cannot create input dir: {error}")))?;
+        for (name, content) in &prepared.aux_inputs {
+            fs::write(input_dir.join(name), content)
+                .map_err(|error| tooling(format!("cannot write input {name:?}: {error}")))?;
+        }
+    }
+
+    let identity = StageIdentityValues {
+        request_id: contract.request_id.to_string(),
+        stage_id: contract.stage_id.to_string(),
+        stage_name: contract.name.as_str().to_owned(),
+    };
+
+    // Facade registration: probabilistic stages only. The deterministic
+    // test path constructs no facade, no token, no model configuration.
+    if stage.is_probabilistic() {
+        let budget = StageBudget {
+            cost_usd: contract.budgets.cost_usd.unwrap_or_default(),
+            wall_time_seconds: contract.budgets.wall_time_seconds,
+            max_agent_turns: contract.budgets.max_agent_turns.unwrap_or_default(),
+        };
+        let lease = deps
+            .facade
+            .register(
+                &identity,
+                budget,
+                request.remaining_request_usd,
+                u32::from(contract.retry.max_attempts),
+            )
+            .map_err(|error| match error {
+                FacadeRegisterError::Budget(stop) => ExecutionFailure::new(
+                    budget_taxonomy(stop),
+                    "facade registration refused by budget admission".to_owned(),
+                ),
+                FacadeRegisterError::Other(detail) => {
+                    tooling(format!("facade registration failed: {detail}"))
+                }
+            })?;
+        lifecycle.lease = Some(lease);
+        deps.events.record(ExecutionEvent::FacadeRegistered);
+    }
+
+    let environment = lifecycle
+        .lease
+        .as_ref()
+        .map_or_else(BTreeMap::new, |lease| {
+            facade_environment(&lease.token, &identity)
+        });
+
+    // THE deadline: established exactly once, immediately before launch.
+    let deadline = Instant::now() + Duration::from_secs(contract.budgets.wall_time_seconds);
+
+    deps.events.record(ExecutionEvent::SandboxLaunchStarted);
+    match deps.sandbox.launch_until(&environment, deadline) {
+        Ok(()) => deps.events.record(ExecutionEvent::SandboxLaunched),
+        Err(SandboxError::Timeout { .. }) => {
+            // No workload started; sandbox cleaned its partial resources.
+            deps.events.record(ExecutionEvent::SandboxLaunchTimeout);
+            deps.events
+                .record(ExecutionEvent::SandboxLaunchCleanupCompleted);
+            return Err(ExecutionFailure::new(
+                FailureTaxonomy::BudgetWallTimeCap,
+                "sandbox launch timed out at the stage deadline",
+            ));
+        }
+        Err(error) => {
+            return Err(tooling(format!("sandbox launch failed: {error}")));
+        }
+    }
+
+    // Workload: shell-free asynchronous docker exec, supervised against the
+    // same deadline (never synchronously awaited at start).
+    let container = deps.sandbox.container_name();
+    let argv = match stage {
+        ExecStage::Test => adapters::test_exec_argv(
+            &container,
+            prepared
+                .test_command
+                .as_ref()
+                .expect("validated test stage carries a test command"),
+        ),
+        _ => {
+            let lease = lifecycle
+                .lease
+                .as_ref()
+                .expect("probabilistic stage holds a facade lease");
+            let input_names: Vec<String> = prepared.aux_inputs.keys().cloned().collect();
+            let instructions = adapters::build_instructions(
+                contract.name.as_str(),
+                prepared.skill.as_deref().unwrap_or_default(),
+                &input_names,
+            );
+            adapters::codex_exec_argv(&container, &lease.base_url, &instructions)
+        }
+    };
+    let mut child = deps
+        .supervisor
+        .start(&argv)
+        .map_err(|error| tooling(format!("workload start failed: {error}")))?;
+    deps.events.record(ExecutionEvent::WorkloadExecStarted);
+
+    let wait = match child.wait_until(deadline) {
+        Ok(wait) => wait,
+        Err(error) => {
+            let _ = child.terminate();
+            return Err(tooling(format!("workload supervision failed: {error}")));
+        }
+    };
+
+    let exited = match wait {
+        WorkloadWait::DeadlineExpired => {
+            deps.events.record(ExecutionEvent::WorkloadExecTimeout);
+            if let Err(error) = child.terminate() {
+                lifecycle
+                    .cleanup_errors
+                    .push(format!("workload termination failed: {error}"));
+            }
+            deps.events.record(ExecutionEvent::WorkloadExecTerminated);
+            None
+        }
+        WorkloadWait::Exited {
+            success,
+            exit_code,
+            stdout,
+            stderr,
+        } => {
+            let event = if stage == ExecStage::Test {
+                ExecutionEvent::TestCompleted { success }
+            } else {
+                ExecutionEvent::AgentCompleted { success }
+            };
+            deps.events.record(event);
+            Some((success, exit_code, stdout, stderr))
+        }
+    };
+
+    // Quiescence against the same deadline: runtime removed, workspace
+    // retained. No artifact is read or written before this succeeds.
+    let completion = deps
+        .sandbox
+        .wait_and_quiesce_until(deadline)
+        .map_err(|error| tooling(format!("quiescence failed: {error}")))?;
+    deps.events.record(ExecutionEvent::SandboxQuiesced {
+        timed_out: completion == StageCompletion::TimedOut,
+    });
+
+    // The registration window ends before any export leaves the workspace.
+    revoke_now(deps, lifecycle);
+
+    let timed_out = exited.is_none() || completion == StageCompletion::TimedOut;
+    if timed_out {
+        let mut failure = ExecutionFailure::new(
+            FailureTaxonomy::BudgetWallTimeCap,
+            "stage deadline expired during workload execution",
+        );
+        // Authorized best-effort export from the retained workspace.
+        if matches!(stage, ExecStage::Code | ExecStage::Fix) {
+            failure.exported = best_effort_export(&workspace, &request.pinned_base, deps);
+        }
+        return Err(failure);
+    }
+    let (success, exit_code, stdout, stderr) =
+        exited.expect("non-timeout path carries an exit observation");
+
+    // Deterministic test verdict comes from the exit status.
+    if stage == ExecStage::Test {
+        return persist_test_report(prepared, deps, success, exit_code, &stdout, &stderr);
+    }
+
+    // Probabilistic agent failure: budget-stop taxonomy when the facade
+    // recorded one, substantive otherwise.
+    if !success {
+        let budget_stop = lifecycle
+            .revocation
+            .as_ref()
+            .and_then(|stop| stop.budget_stop.clone());
+        let taxonomy = budget_stop.map_or(FailureTaxonomy::Substantive, budget_taxonomy);
+        return Err(ExecutionFailure::new(
+            taxonomy,
+            format!(
+                "agent exited with {}: {}",
+                exit_code.map_or_else(|| "signal".to_owned(), |code| code.to_string()),
+                stderr_tail(&stderr)
+            ),
+        ));
+    }
+
+    let requests_served = lifecycle
+        .revocation
+        .as_ref()
+        .map_or(0, |stop| stop.requests_served);
+    match stage {
+        ExecStage::Code => {
+            let (artifacts, head) =
+                export_patch_outputs(&workspace, &request.pinned_base, deps, false)?;
+            Ok(ExecutionReport {
+                verdict: StageVerdict::Report,
+                artifacts,
+                head: Some(head),
+                requests_served,
+            })
+        }
+        ExecStage::Fix => {
+            let (artifacts, head) =
+                export_patch_outputs(&workspace, &request.pinned_base, deps, true)?;
+            Ok(ExecutionReport {
+                verdict: StageVerdict::Report,
+                artifacts,
+                head: Some(head),
+                requests_served,
+            })
+        }
+        ExecStage::Review => persist_review_outputs(contract, &workspace, deps, requests_served),
+        ExecStage::Test => unreachable!("handled above"),
+    }
+}
+
+fn put_artifact(
+    deps: &mut ExecutionDeps<'_>,
+    name: &str,
+    content: &[u8],
+    media_type: &str,
+) -> Result<StageArtifact, ExecutionFailure> {
+    deps.events.record(ExecutionEvent::ArtifactExported {
+        name: name.to_owned(),
+    });
+    let digest = deps.cas.put(content, media_type).map_err(|error| {
+        ExecutionFailure::new(
+            FailureTaxonomy::Tooling,
+            format!("cannot persist {name}: {error}"),
+        )
+    })?;
+    deps.events.record(ExecutionEvent::CasPersisted {
+        name: name.to_owned(),
+        digest: digest.clone(),
+    });
+    Ok(StageArtifact {
+        name: name.to_owned(),
+        digest,
+    })
+}
+
+fn export_patch_outputs(
+    workspace: &Path,
+    pinned_base: &str,
+    deps: &mut ExecutionDeps<'_>,
+    with_diff: bool,
+) -> Result<(Vec<StageArtifact>, String), ExecutionFailure> {
+    let head = gitops::rev_parse_head(workspace).map_err(|error| {
+        ExecutionFailure::new(
+            FailureTaxonomy::Tooling,
+            format!("cannot read HEAD: {error}"),
+        )
+    })?;
+    if head == pinned_base {
+        return Err(ExecutionFailure::new(
+            FailureTaxonomy::Substantive,
+            "workload produced no commit beyond the pinned base",
+        ));
+    }
+    let exported = gitops::export_bundle(workspace, pinned_base).map_err(|error| {
+        ExecutionFailure::new(
+            FailureTaxonomy::Tooling,
+            format!("bundle export failed: {error}"),
+        )
+    })?;
+    let mut artifacts = vec![put_artifact(
+        deps,
+        PATCH_ARTIFACT,
+        &exported.bundle,
+        BUNDLE_MEDIA_TYPE,
+    )?];
+    if with_diff {
+        let diff = gitops::export_diff(workspace, pinned_base).map_err(|error| {
+            ExecutionFailure::new(
+                FailureTaxonomy::Tooling,
+                format!("diff export failed: {error}"),
+            )
+        })?;
+        artifacts.push(put_artifact(
+            deps,
+            PATCH_DIFF_ARTIFACT,
+            &diff,
+            DIFF_MEDIA_TYPE,
+        )?);
+    }
+    Ok((artifacts, exported.head))
+}
+
+fn best_effort_export(
+    workspace: &Path,
+    pinned_base: &str,
+    deps: &mut ExecutionDeps<'_>,
+) -> Vec<StageArtifact> {
+    let Ok(head) = gitops::rev_parse_head(workspace) else {
+        return Vec::new();
+    };
+    if head == pinned_base {
+        return Vec::new();
+    }
+    let Ok(exported) = gitops::export_bundle(workspace, pinned_base) else {
+        return Vec::new();
+    };
+    match put_artifact(deps, PATCH_ARTIFACT, &exported.bundle, BUNDLE_MEDIA_TYPE) {
+        Ok(artifact) => vec![artifact],
+        Err(_) => Vec::new(),
+    }
+}
+
+fn persist_review_outputs(
+    contract: &StageContract,
+    workspace: &Path,
+    deps: &mut ExecutionDeps<'_>,
+    requests_served: u64,
+) -> Result<ExecutionReport, ExecutionFailure> {
+    if contract.verdict_spec.kind != VerdictKind::GoHold {
+        return Err(ExecutionFailure::new(
+            FailureTaxonomy::Tooling,
+            "review contract must carry a go-hold verdict spec",
+        ));
+    }
+    let outputs = adapters::read_review_outputs(workspace)
+        .map_err(|error| ExecutionFailure::new(FailureTaxonomy::Format, error))?;
+    let review = put_artifact(deps, REVIEW_ARTIFACT, &outputs.review_md, REVIEW_MEDIA_TYPE)?;
+    let findings = put_artifact(
+        deps,
+        REVIEW_FINDINGS_ARTIFACT,
+        &outputs.findings_json,
+        JSON_MEDIA_TYPE,
+    )?;
+    let verdict = match outputs.verdict {
+        adapters::ReviewVerdict::Go => StageVerdict::Go,
+        adapters::ReviewVerdict::Hold => StageVerdict::Hold,
+    };
+    Ok(ExecutionReport {
+        verdict,
+        artifacts: vec![review, findings],
+        head: None,
+        requests_served,
+    })
+}
+
+fn persist_test_report(
+    prepared: &Prepared,
+    deps: &mut ExecutionDeps<'_>,
+    success: bool,
+    exit_code: Option<i32>,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Result<ExecutionReport, ExecutionFailure> {
+    let command = prepared
+        .test_command
+        .as_ref()
+        .expect("validated test stage carries a test command");
+    let verdict = if success {
+        StageVerdict::Pass
+    } else {
+        StageVerdict::Fail
+    };
+    let report_json = serde_json::json!({
+        "schema_version": "test-report.v1",
+        "argv": command.argv,
+        "cwd": command.cwd,
+        "exit_code": exit_code,
+        "verdict": if success { "pass" } else { "fail" },
+        "stdout": String::from_utf8_lossy(stdout),
+        "stderr": String::from_utf8_lossy(stderr),
+    });
+    let content = serde_json::to_vec(&report_json)
+        .map_err(|error| ExecutionFailure::new(FailureTaxonomy::Tooling, error.to_string()))?;
+    let artifact = put_artifact(deps, TEST_REPORT_ARTIFACT, &content, JSON_MEDIA_TYPE)?;
+    Ok(ExecutionReport {
+        verdict,
+        artifacts: vec![artifact],
+        head: None,
+        requests_served: 0,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Production implementations
+// ---------------------------------------------------------------------------
+
+/// Real Plane A sandbox driver over the `sandbox` crate's
+/// deadline-authoritative lifecycle.
+pub struct PlaneAStageSandbox {
+    config: SandboxConfig,
+    workspace_root: PathBuf,
+    repository: PathBuf,
+    pinned_base: String,
+    request_id: String,
+    stage_id: String,
+    stage_name: String,
+    workspace: Option<WorkspaceHandle>,
+    handle: Option<SandboxHandle>,
+}
+
+impl PlaneAStageSandbox {
+    #[must_use]
+    pub fn new(
+        config: SandboxConfig,
+        workspace_root: PathBuf,
+        repository: PathBuf,
+        pinned_base: String,
+        request_id: String,
+        stage_id: String,
+        stage_name: String,
+    ) -> Self {
+        Self {
+            config,
+            workspace_root,
+            repository,
+            pinned_base,
+            request_id,
+            stage_id,
+            stage_name,
+            workspace: None,
+            handle: None,
+        }
+    }
+}
+
+impl StageSandbox for PlaneAStageSandbox {
+    fn provision(&mut self) -> Result<PathBuf, SandboxError> {
+        let workspace = provision_workspace(
+            &self.workspace_root,
+            &self.repository,
+            &self.pinned_base,
+            &self.request_id,
+            &self.stage_id,
+        )?;
+        let path = workspace.path().to_path_buf();
+        self.workspace = Some(workspace);
+        Ok(path)
+    }
+
+    fn launch_until(
+        &mut self,
+        environment: &BTreeMap<OsString, OsString>,
+        deadline: Instant,
+    ) -> Result<(), SandboxError> {
+        let workspace = self.workspace.take().ok_or_else(|| {
+            SandboxError::InvalidConfig("launch requires a provisioned workspace".to_owned())
+        })?;
+        let handle = sandbox::launch_until(
+            &self.config,
+            workspace,
+            &self.request_id,
+            &self.stage_id,
+            &self.stage_name,
+            deadline,
+            environment,
+        )?;
+        self.handle = Some(handle);
+        Ok(())
+    }
+
+    fn wait_and_quiesce_until(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<StageCompletion, SandboxError> {
+        let handle = self.handle.as_ref().ok_or_else(|| {
+            SandboxError::InvalidConfig("quiesce requires a launched sandbox".to_owned())
+        })?;
+        // The Plane A stage container idles (`sleep infinity`); the workload
+        // runs via `docker exec`. Once the exec client has been observed,
+        // signal the container so the deadline-authoritative wait sees it
+        // exit instead of idling to the deadline. Best-effort: the expired-
+        // deadline path inside `wait_and_quiesce_until` kills it anyway.
+        let _ = Command::new("docker")
+            .args(["kill", handle.container_name()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        sandbox::wait_and_quiesce_until(handle, deadline)
+    }
+
+    fn destroy(&mut self) -> Result<(), SandboxError> {
+        if let Some(handle) = self.handle.as_ref() {
+            return sandbox::destroy(handle);
+        }
+        if let Some(workspace) = self.workspace.take() {
+            fs::remove_dir_all(workspace.path()).map_err(|error| SandboxError::DestroyFailed {
+                container_name: String::new(),
+                workspace: workspace.path().to_path_buf(),
+                detail: format!("cannot remove unlaunched workspace: {error}"),
+            })?;
+        }
+        Ok(())
+    }
+
+    fn container_name(&self) -> String {
+        self.handle.as_ref().map_or_else(
+            || format!("salsa-plane-a-{}-{}", self.request_id, self.stage_id),
+            |handle| handle.container_name().to_owned(),
+        )
+    }
+}
+
+/// Real shell-free `docker exec` supervisor over `std::process`.
+pub struct DockerExecSupervisor;
+
+struct DockerExecChild {
+    child: Child,
+    stdout: Option<std::thread::JoinHandle<Vec<u8>>>,
+    stderr: Option<std::thread::JoinHandle<Vec<u8>>>,
+}
+
+fn drain(mut source: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        let _ = source.read_to_end(&mut buffer);
+        buffer
+    })
+}
+
+impl DockerExecChild {
+    fn collect_output(&mut self) -> (Vec<u8>, Vec<u8>) {
+        let stdout = self
+            .stdout
+            .take()
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default();
+        let stderr = self
+            .stderr
+            .take()
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default();
+        (stdout, stderr)
+    }
+}
+
+impl WorkloadChild for DockerExecChild {
+    fn wait_until(&mut self, deadline: Instant) -> Result<WorkloadWait, String> {
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => {
+                    let (stdout, stderr) = self.collect_output();
+                    return Ok(WorkloadWait::Exited {
+                        success: status.success(),
+                        exit_code: status.code(),
+                        stdout,
+                        stderr,
+                    });
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        return Ok(WorkloadWait::DeadlineExpired);
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(error) => return Err(format!("cannot observe workload: {error}")),
+            }
+        }
+    }
+
+    fn terminate(&mut self) -> Result<(), String> {
+        let _ = self.child.kill();
+        self.child
+            .wait()
+            .map(|_| ())
+            .map_err(|error| format!("cannot reap workload: {error}"))
+    }
+}
+
+impl WorkloadSupervisor for DockerExecSupervisor {
+    fn start(&mut self, argv: &[String]) -> Result<Box<dyn WorkloadChild>, String> {
+        let (program, arguments) = argv
+            .split_first()
+            .ok_or_else(|| "workload argv must not be empty".to_owned())?;
+        let mut child = Command::new(program)
+            .args(arguments)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| format!("cannot start workload: {error}"))?;
+        let stdout = child.stdout.take().map(drain);
+        let stderr = child.stderr.take().map(drain);
+        Ok(Box::new(DockerExecChild {
+            child,
+            stdout,
+            stderr,
+        }))
+    }
+}
+
+/// Real facade access over a bound [`FacadeHandle`].
+pub struct GatewayFacadeAccess<'a> {
+    handle: &'a FacadeHandle,
+}
+
+impl<'a> GatewayFacadeAccess<'a> {
+    #[must_use]
+    pub const fn new(handle: &'a FacadeHandle) -> Self {
+        Self { handle }
+    }
+}
+
+impl FacadeAccess for GatewayFacadeAccess<'_> {
+    fn register(
+        &mut self,
+        identity: &StageIdentityValues,
+        budget: StageBudget,
+        remaining_request_usd: f64,
+        transport_retry_max_attempts: u32,
+    ) -> Result<FacadeLease, FacadeRegisterError> {
+        let registration = self
+            .handle
+            .register(
+                FacadeIdentity {
+                    request_id: identity.request_id.clone(),
+                    stage_id: identity.stage_id.clone(),
+                    stage_name: identity.stage_name.clone(),
+                },
+                budget,
+                remaining_request_usd,
+                transport_retry_max_attempts,
+            )
+            .map_err(|error| match error {
+                GatewayError::Budget(stop) => FacadeRegisterError::Budget(stop),
+                other => FacadeRegisterError::Other(other.to_string()),
+            })?;
+        Ok(FacadeLease {
+            registration_id: registration.registration_id,
+            token: registration.token,
+            base_url: registration.base_url,
+        })
+    }
+
+    fn revoke(&mut self, registration_id: &str) -> Result<FacadeStop, String> {
+        self.handle
+            .revoke(registration_id)
+            .map(|report| FacadeStop {
+                requests_served: report.requests_served,
+                budget_stop: report.budget_stop,
+            })
+            .ok_or_else(|| "unknown facade registration".to_owned())
+    }
+}

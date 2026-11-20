@@ -1,4 +1,9 @@
-//! Deterministic rails around one planning stage.
+//! Deterministic rails around one planning stage, plus the execution-stage
+//! runner (SALSA-2-10): agent-in-workspace, git-bundle export.
+pub mod adapters;
+pub mod execution;
+pub mod gitops;
+
 use contracts::{StageContract, StageKind, StageVerdict, VerdictKind};
 use regex::Regex;
 use sha2::{Digest, Sha256};

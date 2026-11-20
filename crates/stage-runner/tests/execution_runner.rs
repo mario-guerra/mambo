@@ -1,0 +1,962 @@
+//! Docker-free lifecycle conformance for the execution-stage runner
+//! (SALSA-2-10): exact event order, one shared deadline across launch,
+//! workload supervision, and quiescence, explicit finalization on every
+//! terminal path, and the per-stage output protocols.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::rc::Rc;
+use std::time::Instant;
+
+use contracts::{StageContract, StageVerdict};
+use model_gateway::{BudgetStop, StageBudget};
+use sandbox::{SandboxError, StageCompletion};
+use stage_runner::FailureTaxonomy;
+use stage_runner::execution::{
+    EventSink, ExecutionCas, ExecutionDeps, ExecutionError, ExecutionEvent, ExecutionRequest,
+    FacadeAccess, FacadeLease, FacadeRegisterError, FacadeStop, StageSandbox, WorkloadChild,
+    WorkloadSupervisor, WorkloadWait, run_execution_stage,
+};
+use stage_runner::sha256_artifact_ref;
+
+// ---------------------------------------------------------------------------
+// Git fixtures
+// ---------------------------------------------------------------------------
+
+fn git_in(dir: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .expect("spawn git");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn commit_file(dir: &Path, name: &str, content: &str, message: &str) {
+    fs::write(dir.join(name), content).unwrap();
+    git_in(dir, &["add", "."]);
+    git_in(
+        dir,
+        &[
+            "-c",
+            "user.name=salsa-test",
+            "-c",
+            "user.email=salsa-test@example.invalid",
+            "commit",
+            "--quiet",
+            "-m",
+            message,
+        ],
+    );
+}
+
+fn head_of(dir: &Path) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+/// Source repository with a single base commit.
+struct Fixture {
+    _temp: tempfile::TempDir,
+    root: PathBuf,
+    repo: PathBuf,
+    base: String,
+}
+
+fn fixture() -> Fixture {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    let repo = root.join("source");
+    fs::create_dir(&repo).unwrap();
+    git_in(&repo, &["init", "--quiet", "--initial-branch=main"]);
+    commit_file(&repo, "base.txt", "base\n", "base commit");
+    let base = head_of(&repo);
+    Fixture {
+        _temp: temp,
+        root,
+        repo,
+        base,
+    }
+}
+
+/// Build a `patch.v1` bundle: one commit on top of the fixture base.
+fn patch_bundle(fixture: &Fixture) -> Vec<u8> {
+    let work = fixture.root.join("patch-author");
+    let output = Command::new("git")
+        .args([
+            "clone",
+            "--quiet",
+            fixture.repo.to_str().unwrap(),
+            work.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    commit_file(&work, "patch.txt", "patched\n", "stage patch");
+    let bundle = fixture.root.join("patch.bundle");
+    git_in(
+        &work,
+        &[
+            "bundle",
+            "create",
+            bundle.to_str().unwrap(),
+            &format!("{}..HEAD", fixture.base),
+        ],
+    );
+    let bytes = fs::read(&bundle).unwrap();
+    fs::remove_dir_all(&work).unwrap();
+    bytes
+}
+
+// ---------------------------------------------------------------------------
+// Fakes
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct MemoryCas {
+    objects: HashMap<String, Vec<u8>>,
+    media_types: Vec<String>,
+}
+
+impl MemoryCas {
+    fn seed(&mut self, content: &[u8]) -> String {
+        let digest = sha256_artifact_ref(content);
+        self.objects.insert(digest.clone(), content.to_vec());
+        digest
+    }
+}
+
+impl ExecutionCas for MemoryCas {
+    fn get(&mut self, digest: &str) -> Result<Vec<u8>, String> {
+        self.objects
+            .get(digest)
+            .cloned()
+            .ok_or_else(|| format!("unknown digest {digest}"))
+    }
+
+    fn put(&mut self, content: &[u8], media_type: &str) -> Result<String, String> {
+        self.media_types.push(media_type.to_owned());
+        Ok(self.seed(content))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum FacadeCall {
+    Register {
+        stage_name: String,
+        budget: StageBudget,
+        remaining_request_usd: f64,
+        transport_retry_max_attempts: u32,
+    },
+    Revoke(String),
+}
+
+struct FakeFacade {
+    refuse: Option<BudgetStop>,
+    stop: FacadeStop,
+    fail_revoke: bool,
+    calls: Vec<FacadeCall>,
+}
+
+impl FakeFacade {
+    fn new() -> Self {
+        Self {
+            refuse: None,
+            stop: FacadeStop {
+                requests_served: 3,
+                budget_stop: None,
+            },
+            fail_revoke: false,
+            calls: Vec::new(),
+        }
+    }
+
+    fn revoked(&self) -> usize {
+        self.calls
+            .iter()
+            .filter(|call| matches!(call, FacadeCall::Revoke(_)))
+            .count()
+    }
+}
+
+impl FacadeAccess for FakeFacade {
+    fn register(
+        &mut self,
+        identity: &stage_runner::adapters::StageIdentityValues,
+        budget: StageBudget,
+        remaining_request_usd: f64,
+        transport_retry_max_attempts: u32,
+    ) -> Result<FacadeLease, FacadeRegisterError> {
+        self.calls.push(FacadeCall::Register {
+            stage_name: identity.stage_name.clone(),
+            budget,
+            remaining_request_usd,
+            transport_retry_max_attempts,
+        });
+        if let Some(stop) = self.refuse.clone() {
+            return Err(FacadeRegisterError::Budget(stop));
+        }
+        Ok(FacadeLease {
+            registration_id: "registration-1".to_owned(),
+            token: "fake-bearer-token-value".to_owned(),
+            base_url: "http://host.docker.internal:43117/v1".to_owned(),
+        })
+    }
+
+    fn revoke(&mut self, registration_id: &str) -> Result<FacadeStop, String> {
+        self.calls
+            .push(FacadeCall::Revoke(registration_id.to_owned()));
+        if self.fail_revoke {
+            return Err("revocation refused".to_owned());
+        }
+        Ok(self.stop.clone())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum LaunchBehavior {
+    Succeed,
+    Timeout,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum QuiesceBehavior {
+    Complete,
+    TimedOut,
+    Fail,
+}
+
+struct FakeSandbox {
+    repo: PathBuf,
+    base: String,
+    workspace_root: PathBuf,
+    workspace: Rc<RefCell<Option<PathBuf>>>,
+    launch_behavior: LaunchBehavior,
+    quiesce_behavior: QuiesceBehavior,
+    fail_destroy: bool,
+    launch_deadline: Option<Instant>,
+    quiesce_deadline: Option<Instant>,
+    launch_environment: Option<BTreeMap<OsString, OsString>>,
+    launched: bool,
+    destroyed: bool,
+}
+
+impl FakeSandbox {
+    fn new(fixture: &Fixture, workspace: Rc<RefCell<Option<PathBuf>>>) -> Self {
+        Self {
+            repo: fixture.repo.clone(),
+            base: fixture.base.clone(),
+            workspace_root: fixture.root.join("workspaces"),
+            workspace,
+            launch_behavior: LaunchBehavior::Succeed,
+            quiesce_behavior: QuiesceBehavior::Complete,
+            fail_destroy: false,
+            launch_deadline: None,
+            quiesce_deadline: None,
+            launch_environment: None,
+            launched: false,
+            destroyed: false,
+        }
+    }
+}
+
+impl StageSandbox for FakeSandbox {
+    fn provision(&mut self) -> Result<PathBuf, SandboxError> {
+        let path = self.workspace_root.join("ws");
+        fs::create_dir_all(&self.workspace_root).unwrap();
+        let output = Command::new("git")
+            .args([
+                "clone",
+                "--quiet",
+                self.repo.to_str().unwrap(),
+                path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        git_in(&path, &["checkout", "--quiet", "--detach", &self.base]);
+        *self.workspace.borrow_mut() = Some(path.clone());
+        Ok(path)
+    }
+
+    fn launch_until(
+        &mut self,
+        environment: &BTreeMap<OsString, OsString>,
+        deadline: Instant,
+    ) -> Result<(), SandboxError> {
+        self.launch_deadline = Some(deadline);
+        self.launch_environment = Some(environment.clone());
+        match self.launch_behavior {
+            LaunchBehavior::Succeed => {
+                self.launched = true;
+                Ok(())
+            }
+            LaunchBehavior::Timeout => Err(SandboxError::Timeout {
+                container_name: "salsa-plane-a-fake".to_owned(),
+            }),
+        }
+    }
+
+    fn wait_and_quiesce_until(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<StageCompletion, SandboxError> {
+        assert!(self.launched, "quiesce before launch");
+        self.quiesce_deadline = Some(deadline);
+        match self.quiesce_behavior {
+            QuiesceBehavior::Complete => Ok(StageCompletion::Completed),
+            QuiesceBehavior::TimedOut => Ok(StageCompletion::TimedOut),
+            QuiesceBehavior::Fail => Err(SandboxError::QuiesceFailed {
+                container_name: "salsa-plane-a-fake".to_owned(),
+                detail: "proxy refused to die".to_owned(),
+            }),
+        }
+    }
+
+    fn destroy(&mut self) -> Result<(), SandboxError> {
+        if self.fail_destroy {
+            return Err(SandboxError::DestroyFailed {
+                container_name: "salsa-plane-a-fake".to_owned(),
+                workspace: self.workspace.borrow().clone().unwrap_or_default(),
+                detail: "residual network".to_owned(),
+            });
+        }
+        if let Some(path) = self.workspace.borrow_mut().take() {
+            let _ = fs::remove_dir_all(path);
+        }
+        self.destroyed = true;
+        Ok(())
+    }
+
+    fn container_name(&self) -> String {
+        "salsa-plane-a-fake".to_owned()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum WorkloadScript {
+    /// Make a real git commit in the workspace, then exit successfully.
+    CommitAndSucceed,
+    /// Write valid review outputs, then exit successfully.
+    ReviewAndSucceed,
+    /// Write malformed review findings, then exit successfully.
+    BadReviewAndSucceed,
+    /// Exit with the given status without touching the workspace.
+    Exit(i32),
+    /// Never finish: supervision observes the deadline.
+    Hang,
+    /// Commit real work, then hang (timeout with exportable work).
+    CommitAndHang,
+}
+
+struct SharedWorkloadState {
+    started_argv: Vec<Vec<String>>,
+    wait_deadline: Option<Instant>,
+    terminated: bool,
+}
+
+struct FakeSupervisor {
+    script: WorkloadScript,
+    workspace: Rc<RefCell<Option<PathBuf>>>,
+    state: Rc<RefCell<SharedWorkloadState>>,
+}
+
+impl FakeSupervisor {
+    fn new(script: WorkloadScript, workspace: Rc<RefCell<Option<PathBuf>>>) -> Self {
+        Self {
+            script,
+            workspace,
+            state: Rc::new(RefCell::new(SharedWorkloadState {
+                started_argv: Vec::new(),
+                wait_deadline: None,
+                terminated: false,
+            })),
+        }
+    }
+}
+
+struct FakeChild {
+    script: WorkloadScript,
+    state: Rc<RefCell<SharedWorkloadState>>,
+}
+
+impl WorkloadChild for FakeChild {
+    fn wait_until(&mut self, deadline: Instant) -> Result<WorkloadWait, String> {
+        self.state.borrow_mut().wait_deadline = Some(deadline);
+        match self.script {
+            WorkloadScript::Hang | WorkloadScript::CommitAndHang => {
+                Ok(WorkloadWait::DeadlineExpired)
+            }
+            WorkloadScript::Exit(code) => Ok(WorkloadWait::Exited {
+                success: code == 0,
+                exit_code: Some(code),
+                stdout: b"workload stdout".to_vec(),
+                stderr: if code == 0 {
+                    Vec::new()
+                } else {
+                    b"workload failed loudly".to_vec()
+                },
+            }),
+            _ => Ok(WorkloadWait::Exited {
+                success: true,
+                exit_code: Some(0),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            }),
+        }
+    }
+
+    fn terminate(&mut self) -> Result<(), String> {
+        self.state.borrow_mut().terminated = true;
+        Ok(())
+    }
+}
+
+impl WorkloadSupervisor for FakeSupervisor {
+    fn start(&mut self, argv: &[String]) -> Result<Box<dyn WorkloadChild>, String> {
+        self.state.borrow_mut().started_argv.push(argv.to_vec());
+        let workspace = self.workspace.borrow().clone().expect("workspace exists");
+        match self.script {
+            WorkloadScript::CommitAndSucceed | WorkloadScript::CommitAndHang => {
+                commit_file(&workspace, "agent.txt", "agent work\n", "agent commit");
+            }
+            WorkloadScript::ReviewAndSucceed => {
+                let out = workspace.join(".salsa-stage-output");
+                fs::create_dir_all(&out).unwrap();
+                fs::write(out.join("review.md"), "## Review\nSolid.\n").unwrap();
+                fs::write(
+                    out.join("review-findings.json"),
+                    br#"{"verdict": "HOLD", "findings": [{"id": 1}]}"#,
+                )
+                .unwrap();
+            }
+            WorkloadScript::BadReviewAndSucceed => {
+                let out = workspace.join(".salsa-stage-output");
+                fs::create_dir_all(&out).unwrap();
+                fs::write(out.join("review.md"), "## Review\n").unwrap();
+                fs::write(
+                    out.join("review-findings.json"),
+                    b"{\"verdict\": \"MAYBE\"}",
+                )
+                .unwrap();
+            }
+            _ => {}
+        }
+        Ok(Box::new(FakeChild {
+            script: self.script,
+            state: Rc::clone(&self.state),
+        }))
+    }
+}
+
+#[derive(Default)]
+struct Events(Vec<ExecutionEvent>);
+
+impl EventSink for Events {
+    fn record(&mut self, event: ExecutionEvent) {
+        self.0.push(event);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Harness
+// ---------------------------------------------------------------------------
+
+fn load_contract(name: &str) -> StageContract {
+    let text = fs::read_to_string(format!("../../contracts/stages/{name}.v0.json")).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+struct Harness {
+    fixture: Fixture,
+    contract: StageContract,
+    cas: MemoryCas,
+    facade: FakeFacade,
+    sandbox: FakeSandbox,
+    supervisor: FakeSupervisor,
+    events: Events,
+    inputs: BTreeMap<String, String>,
+    skill_root: tempfile::TempDir,
+}
+
+impl Harness {
+    fn new(stage: &str, script: WorkloadScript) -> Self {
+        let fixture = fixture();
+        let mut contract = load_contract(stage);
+        let mut cas = MemoryCas::default();
+        let mut inputs = BTreeMap::new();
+
+        // Verified skill fixture for probabilistic stages.
+        let skill_root = tempfile::tempdir().unwrap();
+        if let Some(skill) = contract.skill_ref.as_mut() {
+            let body = format!("# Skill for {stage}\nDo the stage work.\n");
+            let path = skill_root.path().join(".agent/workflows");
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join(format!("{stage}.md")), &body).unwrap();
+            skill.path = format!(".agent/workflows/{stage}.md");
+            skill.content_hash = sha256_artifact_ref(body.as_bytes());
+        }
+
+        if stage != "test" {
+            inputs.insert("ticket".to_owned(), cas.seed(b"ticket: do the work"));
+        }
+        if stage != "code" {
+            inputs.insert("patch".to_owned(), cas.seed(&patch_bundle(&fixture)));
+        }
+        if stage == "test" {
+            inputs.insert(
+                "test-command".to_owned(),
+                cas.seed(br#"{"argv": ["cargo", "test"], "cwd": "."}"#),
+            );
+        }
+
+        let workspace = Rc::new(RefCell::new(None));
+        let sandbox = FakeSandbox::new(&fixture, Rc::clone(&workspace));
+        let supervisor = FakeSupervisor::new(script, workspace);
+        Self {
+            fixture,
+            contract,
+            cas,
+            facade: FakeFacade::new(),
+            sandbox,
+            supervisor,
+            events: Events::default(),
+            inputs,
+            skill_root,
+        }
+    }
+
+    fn run(&mut self) -> Result<stage_runner::execution::ExecutionReport, ExecutionError> {
+        let request = ExecutionRequest {
+            contract: &self.contract,
+            pinned_base: self.fixture.base.clone(),
+            inputs: self.inputs.clone(),
+            remaining_request_usd: 10.0,
+        };
+        let mut deps = ExecutionDeps {
+            repository_root: self.skill_root.path(),
+            cas: &mut self.cas,
+            facade: &mut self.facade,
+            sandbox: &mut self.sandbox,
+            supervisor: &mut self.supervisor,
+            events: &mut self.events,
+        };
+        run_execution_stage(&request, &mut deps)
+    }
+
+    fn event_names(&self) -> Vec<&'static str> {
+        self.events.0.iter().map(ExecutionEvent::name).collect()
+    }
+}
+
+fn failure(error: ExecutionError) -> stage_runner::execution::ExecutionFailure {
+    match error {
+        ExecutionError::Failure(failure) => failure,
+        ExecutionError::CleanupFailed { .. } => panic!("expected a primary failure"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn code_happy_path_shares_one_deadline_and_orders_the_lifecycle() {
+    let mut harness = Harness::new("code", WorkloadScript::CommitAndSucceed);
+    let report = harness.run().unwrap();
+
+    assert_eq!(report.verdict, StageVerdict::Report);
+    assert_eq!(report.artifacts.len(), 1);
+    assert_eq!(report.artifacts[0].name, "patch.v1");
+    assert_eq!(report.requests_served, 3);
+    let head = report.head.clone().unwrap();
+    assert_ne!(head, harness.fixture.base);
+
+    // The persisted bundle is exactly the CAS bytes under the returned digest.
+    let bundle = harness.cas.objects[&report.artifacts[0].digest].clone();
+    assert!(bundle.starts_with(b"# v2 git bundle\n"));
+    assert!(String::from_utf8_lossy(&bundle).contains(&harness.fixture.base));
+    assert_eq!(harness.cas.media_types, vec!["application/x-git-bundle"]);
+
+    // Exact lifecycle order.
+    assert_eq!(
+        harness.event_names(),
+        vec![
+            "workspace_provisioned",
+            "facade_registered",
+            "sandbox_launch_started",
+            "sandbox_launched",
+            "workload_exec_started",
+            "agent_completed",
+            "sandbox_quiesced",
+            "facade_revoked",
+            "artifact_exported",
+            "cas_persisted",
+            "sandbox_destroyed",
+        ]
+    );
+
+    // One deadline, shared by launch, workload supervision, and quiescence.
+    let launch = harness.sandbox.launch_deadline.unwrap();
+    let quiesce = harness.sandbox.quiesce_deadline.unwrap();
+    let wait = harness.supervisor.state.borrow().wait_deadline.unwrap();
+    assert_eq!(launch, quiesce);
+    assert_eq!(launch, wait);
+
+    // The token travels only in the explicit environment, never in argv.
+    let environment = harness.sandbox.launch_environment.clone().unwrap();
+    assert_eq!(
+        environment.get(&OsString::from("SALSA_STAGE_TOKEN")),
+        Some(&OsString::from("fake-bearer-token-value"))
+    );
+    {
+        let state = harness.supervisor.state.borrow();
+        assert_eq!(state.started_argv.len(), 1, "no runner-level retry");
+        let argv = &state.started_argv[0];
+        assert!(
+            argv.iter()
+                .all(|arg| !arg.contains("fake-bearer-token-value"))
+        );
+        assert_eq!(argv[0], "docker");
+        assert_eq!(argv[1], "exec");
+        assert!(argv.contains(&"codex".to_owned()));
+    }
+
+    // Registration carried the contract budget and transport retry bound.
+    assert!(matches!(
+        &harness.facade.calls[0],
+        FacadeCall::Register { stage_name, budget, remaining_request_usd, transport_retry_max_attempts }
+            if stage_name == "code"
+                && budget.max_agent_turns == 50
+                && (budget.cost_usd - 5.0).abs() < f64::EPSILON
+                && (*remaining_request_usd - 10.0).abs() < f64::EPSILON
+                && *transport_retry_max_attempts == 2
+    ));
+    assert!(harness.sandbox.destroyed);
+}
+
+#[test]
+fn fix_materializes_patch_first_and_exports_bundle_plus_diff() {
+    let mut harness = Harness::new("fix", WorkloadScript::CommitAndSucceed);
+    let report = harness.run().unwrap();
+
+    assert_eq!(report.verdict, StageVerdict::Report);
+    let names: Vec<&str> = report
+        .artifacts
+        .iter()
+        .map(|artifact| artifact.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["patch.v1", "patch-diff.v1"]);
+
+    let events = harness.event_names();
+    assert_eq!(events[1], "patch_materialized");
+    let diff = harness.cas.objects[&report.artifacts[1].digest].clone();
+    let diff_text = String::from_utf8(diff).unwrap();
+    assert!(diff_text.contains("+agent work"));
+    // The exported range spans pinned_base..HEAD: both the materialized
+    // patch commit and the agent's fix commit are beyond the base.
+    assert!(diff_text.contains("+patched"));
+}
+
+#[test]
+fn review_persists_two_exact_artifacts_and_routes_the_verdict() {
+    let mut harness = Harness::new("review", WorkloadScript::ReviewAndSucceed);
+    let report = harness.run().unwrap();
+
+    assert_eq!(report.verdict, StageVerdict::Hold);
+    assert_eq!(report.artifacts.len(), 2);
+    assert_eq!(report.artifacts[0].name, "review.v1");
+    assert_eq!(report.artifacts[1].name, "review-findings.v1");
+    assert_eq!(
+        harness.cas.objects[&report.artifacts[0].digest],
+        b"## Review\nSolid.\n".to_vec()
+    );
+    assert_eq!(
+        harness.cas.objects[&report.artifacts[1].digest],
+        br#"{"verdict": "HOLD", "findings": [{"id": 1}]}"#.to_vec()
+    );
+    assert_eq!(
+        harness.cas.media_types,
+        vec!["text/markdown", "application/json"]
+    );
+}
+
+#[test]
+fn malformed_review_outputs_fail_closed_before_cas_persistence() {
+    let mut harness = Harness::new("review", WorkloadScript::BadReviewAndSucceed);
+    let error = failure(harness.run().unwrap_err());
+    assert_eq!(error.taxonomy, FailureTaxonomy::Format);
+    assert!(harness.cas.media_types.is_empty(), "nothing persisted");
+    assert_eq!(harness.facade.revoked(), 1);
+    assert!(harness.sandbox.destroyed);
+}
+
+#[test]
+fn test_stage_is_deterministic_with_exit_derived_verdicts() {
+    for (code, verdict) in [(0, StageVerdict::Pass), (7, StageVerdict::Fail)] {
+        let mut harness = Harness::new("test", WorkloadScript::Exit(code));
+        let report = harness.run().unwrap();
+        assert_eq!(report.verdict, verdict);
+        assert_eq!(report.artifacts.len(), 1);
+        assert_eq!(report.artifacts[0].name, "test-report.v1");
+
+        // Zero facade/model interactions on the deterministic path.
+        assert!(harness.facade.calls.is_empty());
+        let environment = harness.sandbox.launch_environment.clone().unwrap();
+        assert!(environment.is_empty(), "no token, no identity env");
+
+        {
+            let state = harness.supervisor.state.borrow();
+            let argv = &state.started_argv[0];
+            assert_eq!(
+                argv[..5],
+                [
+                    "docker".to_owned(),
+                    "exec".to_owned(),
+                    "-w".to_owned(),
+                    "/workspace".to_owned(),
+                    "salsa-plane-a-fake".to_owned()
+                ]
+            );
+            assert!(argv.iter().all(|arg| !arg.contains("codex")));
+        }
+
+        let report_bytes = harness.cas.objects[&report.artifacts[0].digest].clone();
+        let parsed: serde_json::Value = serde_json::from_slice(&report_bytes).unwrap();
+        assert_eq!(parsed["schema_version"], "test-report.v1");
+        assert_eq!(parsed["exit_code"], code);
+
+        // The report lands only after quiescence.
+        let events = harness.event_names();
+        let quiesced = events.iter().position(|name| *name == "sandbox_quiesced");
+        let persisted = events.iter().position(|name| *name == "cas_persisted");
+        assert!(quiesced.unwrap() < persisted.unwrap());
+    }
+}
+
+#[test]
+fn launch_timeout_starts_no_workload_and_still_finalizes() {
+    let mut harness = Harness::new("code", WorkloadScript::CommitAndSucceed);
+    harness.sandbox.launch_behavior = LaunchBehavior::Timeout;
+    let error = failure(harness.run().unwrap_err());
+
+    assert_eq!(error.taxonomy, FailureTaxonomy::BudgetWallTimeCap);
+    assert!(error.exported.is_empty(), "launch timeout exports nothing");
+    assert!(harness.supervisor.state.borrow().started_argv.is_empty());
+    assert!(harness.cas.media_types.is_empty());
+    assert_eq!(harness.facade.revoked(), 1, "registration revoked");
+    assert!(harness.sandbox.destroyed);
+    assert_eq!(
+        harness.event_names(),
+        vec![
+            "workspace_provisioned",
+            "facade_registered",
+            "sandbox_launch_started",
+            "sandbox_launch_timeout",
+            "sandbox_launch_cleanup_completed",
+            "facade_revoked",
+            "sandbox_destroyed",
+        ]
+    );
+}
+
+#[test]
+fn hung_agent_times_out_with_best_effort_export_and_timeout_primacy() {
+    let mut harness = Harness::new("code", WorkloadScript::CommitAndHang);
+    harness.sandbox.quiesce_behavior = QuiesceBehavior::TimedOut;
+    harness.sandbox.fail_destroy = true; // cleanup also fails: timeout stays primary
+    let error = failure(harness.run().unwrap_err());
+
+    assert_eq!(error.taxonomy, FailureTaxonomy::BudgetWallTimeCap);
+    assert_eq!(error.exported.len(), 1, "best-effort bundle export");
+    assert_eq!(error.exported[0].name, "patch.v1");
+    assert!(
+        error
+            .cleanup_errors
+            .iter()
+            .any(|detail| detail.contains("destroy failed")),
+        "cleanup failure attached without displacing the timeout: {:?}",
+        error.cleanup_errors
+    );
+    assert!(
+        harness.supervisor.state.borrow().terminated,
+        "host exec client terminated and reaped"
+    );
+    assert_eq!(harness.facade.revoked(), 1);
+
+    let events = harness.event_names();
+    assert!(events.contains(&"workload_exec_timeout"));
+    assert!(events.contains(&"workload_exec_terminated"));
+    assert!(events.contains(&"sandbox_quiesced"));
+
+    // Same deadline charged across launch, workload wait, and quiescence.
+    let launch = harness.sandbox.launch_deadline.unwrap();
+    assert_eq!(launch, harness.sandbox.quiesce_deadline.unwrap());
+    assert_eq!(
+        launch,
+        harness.supervisor.state.borrow().wait_deadline.unwrap()
+    );
+}
+
+#[test]
+fn hung_test_stage_times_out_with_zero_facade_interactions() {
+    let mut harness = Harness::new("test", WorkloadScript::Hang);
+    harness.sandbox.quiesce_behavior = QuiesceBehavior::TimedOut;
+    let error = failure(harness.run().unwrap_err());
+
+    assert_eq!(error.taxonomy, FailureTaxonomy::BudgetWallTimeCap);
+    assert!(
+        error.exported.is_empty(),
+        "test stages export nothing on timeout"
+    );
+    assert!(harness.facade.calls.is_empty());
+    assert!(harness.supervisor.state.borrow().terminated);
+    assert!(harness.sandbox.destroyed);
+    assert!(harness.cas.media_types.is_empty());
+}
+
+#[test]
+fn quiesce_failure_produces_no_artifacts_and_triggers_destruction() {
+    let mut harness = Harness::new("code", WorkloadScript::CommitAndSucceed);
+    harness.sandbox.quiesce_behavior = QuiesceBehavior::Fail;
+    let error = failure(harness.run().unwrap_err());
+
+    assert_eq!(error.taxonomy, FailureTaxonomy::Tooling);
+    assert!(harness.cas.media_types.is_empty(), "no artifact escaped");
+    assert_eq!(harness.facade.revoked(), 1);
+    assert!(harness.sandbox.destroyed);
+}
+
+#[test]
+fn export_failure_still_revokes_and_destroys() {
+    // Agent exits successfully without committing: export must fail before
+    // CAS persistence, and finalization still runs both cleanup steps.
+    let mut harness = Harness::new("code", WorkloadScript::Exit(0));
+    let error = failure(harness.run().unwrap_err());
+
+    assert_eq!(error.taxonomy, FailureTaxonomy::Substantive);
+    assert!(error.detail.contains("no commit beyond the pinned base"));
+    assert!(harness.cas.media_types.is_empty());
+    assert_eq!(harness.facade.revoked(), 1);
+    assert!(harness.sandbox.destroyed);
+}
+
+#[test]
+fn cleanup_failure_after_cas_success_is_typed_without_invalidating_bytes() {
+    let mut harness = Harness::new("code", WorkloadScript::CommitAndSucceed);
+    harness.sandbox.fail_destroy = true;
+    let error = harness.run().unwrap_err();
+
+    let ExecutionError::CleanupFailed {
+        report,
+        cleanup_errors,
+    } = error
+    else {
+        panic!("expected typed cleanup failure, got {error:?}");
+    };
+    assert_eq!(report.verdict, StageVerdict::Report);
+    assert_eq!(report.artifacts.len(), 1);
+    // The stored bytes remain valid and addressable.
+    assert!(
+        harness
+            .cas
+            .objects
+            .contains_key(&report.artifacts[0].digest)
+    );
+    assert!(
+        cleanup_errors
+            .iter()
+            .any(|detail| detail.contains("destroy"))
+    );
+}
+
+#[test]
+fn budget_refusals_map_to_the_established_taxonomy() {
+    // Admission refusal at registration: fail before invocation.
+    let mut harness = Harness::new("code", WorkloadScript::CommitAndSucceed);
+    harness.facade.refuse = Some(BudgetStop::AdmissionRefused);
+    let error = failure(harness.run().unwrap_err());
+    assert_eq!(error.taxonomy, FailureTaxonomy::BudgetAdmissionRefused);
+    assert!(harness.supervisor.state.borrow().started_argv.is_empty());
+    assert!(harness.sandbox.destroyed, "workspace cleaned up");
+    assert_eq!(harness.facade.revoked(), 0, "nothing to revoke");
+
+    // Agent stopped by the turn cap: the revocation's budget stop drives
+    // the taxonomy when the agent exits non-zero.
+    let mut harness = Harness::new("code", WorkloadScript::Exit(1));
+    harness.facade.stop = FacadeStop {
+        requests_served: 12,
+        budget_stop: Some(BudgetStop::TurnCapExceeded),
+    };
+    let error = failure(harness.run().unwrap_err());
+    assert_eq!(error.taxonomy, FailureTaxonomy::BudgetTurnCap);
+
+    // Same exit without a budget stop is substantive.
+    let mut harness = Harness::new("code", WorkloadScript::Exit(1));
+    let error = failure(harness.run().unwrap_err());
+    assert_eq!(error.taxonomy, FailureTaxonomy::Substantive);
+}
+
+#[test]
+fn revocation_failure_is_cleanup_bearing_but_not_primary() {
+    let mut harness = Harness::new("code", WorkloadScript::CommitAndSucceed);
+    harness.facade.fail_revoke = true;
+    let error = harness.run().unwrap_err();
+    let ExecutionError::CleanupFailed {
+        report,
+        cleanup_errors,
+    } = error
+    else {
+        panic!("expected typed cleanup failure, got {error:?}");
+    };
+    assert_eq!(report.verdict, StageVerdict::Report);
+    assert!(
+        cleanup_errors
+            .iter()
+            .any(|detail| detail.contains("revocation failed"))
+    );
+    assert!(harness.sandbox.destroyed, "destroy still attempted");
+}
+
+#[test]
+fn validation_failures_happen_before_any_lifecycle_work() {
+    // Wrong digest shape.
+    let mut harness = Harness::new("code", WorkloadScript::CommitAndSucceed);
+    harness
+        .inputs
+        .insert("ticket".to_owned(), "ticket.v1".to_owned());
+    let error = failure(harness.run().unwrap_err());
+    assert_eq!(error.taxonomy, FailureTaxonomy::Tooling);
+    assert!(harness.event_names().is_empty(), "no lifecycle started");
+    assert!(harness.facade.calls.is_empty());
+
+    // Missing required input.
+    let mut harness = Harness::new("test", WorkloadScript::Exit(0));
+    harness.inputs.remove("test-command");
+    let error = failure(harness.run().unwrap_err());
+    assert_eq!(error.taxonomy, FailureTaxonomy::Tooling);
+
+    // Malformed test command fails closed before provisioning.
+    let mut harness = Harness::new("test", WorkloadScript::Exit(0));
+    let digest = harness
+        .cas
+        .seed(br#"{"argv": ["sh", "-c", "evil"], "cwd": "../.."}"#);
+    harness.inputs.insert("test-command".to_owned(), digest);
+    let error = failure(harness.run().unwrap_err());
+    assert_eq!(error.taxonomy, FailureTaxonomy::Format);
+    assert!(harness.event_names().is_empty());
+}

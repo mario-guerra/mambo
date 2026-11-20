@@ -8,11 +8,15 @@ license.workspace = true
 mock-integration = []
 
 [dependencies]
+axum = "0.8"
 contracts = { path = "../contracts" }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+sha2 = "0.10.9"
+subtle = "2.6.1"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-postgres = "0.7"
 toml = "0.8"
+uuid = { version = "1.29.3", features = ["v4"] }
 
 [lints]
 workspace = true

@@ -10,7 +10,7 @@ use crate::config::{SandboxConfig, allowlist_for};
 use crate::error::SandboxError;
 use crate::names::{ResourceNames, StageIdentity};
 use crate::policy::render_policy;
-use crate::runner::{CommandRunner, SystemRunner};
+use crate::runner::{CommandRunner, ExecOutput, SystemRunner};
 use crate::workspace::WorkspaceHandle;
 
 /// Proxy environment is crate-owned; callers may not override it.
@@ -31,6 +31,76 @@ enum Terminal {
     Completed,
     TimedOut,
     Destroyed,
+    /// Stage runtime (containers/network) removed, workspace retained
+    /// (SALSA-2-10 quiescence). `destroy` remains the workspace remover.
+    Quiesced,
+}
+
+/// Typed completion of `wait_and_quiesce_until` (SALSA-2-10): in both cases
+/// the stage runtime is gone and the workspace is retained for export —
+/// `TimedOut` marks the deadline-expiry path (best-effort export only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageCompletion {
+    Completed,
+    TimedOut,
+}
+
+/// Grace granted to each post-expiry cleanup command so launch-timeout
+/// cleanup can still remove partial resources under supervision.
+const CLEANUP_COMMAND_GRACE: Duration = Duration::from_secs(15);
+
+/// Deadline-authoritative command supervision (SALSA-2-10): before the
+/// absolute deadline every command is supervised against it; the first
+/// command to observe expiry marks the runner expired and fails with a
+/// typed timeout. Subsequent commands are cleanup and run under a bounded
+/// per-command grace instead, so partial resources can still be removed.
+struct DeadlineRunner<'a> {
+    inner: &'a dyn CommandRunner,
+    deadline: Instant,
+    expired: std::sync::atomic::AtomicBool,
+}
+
+impl<'a> DeadlineRunner<'a> {
+    fn new(inner: &'a dyn CommandRunner, deadline: Instant) -> Self {
+        Self {
+            inner,
+            deadline,
+            expired: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn expired(&self) -> bool {
+        self.expired.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn mark_expired(&self) {
+        self.expired
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl CommandRunner for DeadlineRunner<'_> {
+    fn run(&self, program: &str, args: &[OsString]) -> std::io::Result<ExecOutput> {
+        if self.expired() {
+            return self
+                .inner
+                .run_until(program, args, Instant::now() + CLEANUP_COMMAND_GRACE);
+        }
+        if Instant::now() >= self.deadline {
+            self.mark_expired();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "stage deadline expired before the command could start",
+            ));
+        }
+        match self.inner.run_until(program, args, self.deadline) {
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                self.mark_expired();
+                Err(error)
+            }
+            other => other,
+        }
+    }
 }
 
 /// Stable, non-consuming descriptor of every stage lifecycle resource plus
@@ -118,6 +188,118 @@ pub fn destroy(handle: &SandboxHandle) -> Result<(), SandboxError> {
     destroy_with(&SystemRunner, handle)
 }
 
+/// Quiesce the stage (SALSA-2-10, E-SALSA-2-10-02): stop and remove the
+/// workload container, proxy container, and stage network, verify their
+/// absence, and RETAIN the workspace directory (and proxy state) so the
+/// runner can export artifacts from a tree no workload process can mutate.
+/// Idempotent; `destroy` afterwards removes the retained workspace/state.
+pub fn quiesce(handle: &SandboxHandle) -> Result<(), SandboxError> {
+    quiesce_with(&SystemRunner, handle)
+}
+
+/// Observe the workload against a caller-owned absolute deadline, then
+/// quiesce (SALSA-2-10). Normal exit quiesces and returns
+/// `StageCompletion::Completed`. A reached — or already expired — deadline
+/// kills the workload and quiesces immediately (no fresh polling interval),
+/// returning `StageCompletion::TimedOut`; the workspace is retained in both
+/// cases for (best-effort, on timeout) export. Quiesce failure is a typed
+/// `QuiesceFailed`; callers must destroy.
+pub fn wait_and_quiesce_until(
+    handle: &SandboxHandle,
+    deadline: Instant,
+) -> Result<StageCompletion, SandboxError> {
+    wait_and_quiesce_until_with(&SystemRunner, handle, deadline)
+}
+
+/// Launch at a caller-established absolute deadline (SALSA-2-10, E2-15
+/// ratified): every launch-side Docker command — preflight, image
+/// inspection/pull, native policy validation, network/proxy/container
+/// creation, and readiness polling — is supervised against the one supplied
+/// deadline. A pre-expired deadline is a typed timeout with no Docker work.
+/// A deadline reached mid-launch terminates the in-flight Docker client,
+/// removes the partial stage resources (bounded per-command grace), verifies
+/// absence, and surfaces the typed timeout as the primary error. The
+/// returned handle's wall-time bound is the same absolute deadline.
+pub fn launch_until(
+    config: &SandboxConfig,
+    workspace: WorkspaceHandle,
+    request_id: &str,
+    stage_id: &str,
+    stage_name: &str,
+    deadline: Instant,
+    explicit_environment: &BTreeMap<OsString, OsString>,
+) -> Result<SandboxHandle, SandboxError> {
+    let identity = StageIdentity::new(request_id, stage_id, stage_name)?;
+    launch_until_with(
+        &SystemRunner,
+        config,
+        workspace,
+        &identity,
+        deadline,
+        explicit_environment,
+    )
+}
+
+pub(crate) fn launch_until_with(
+    inner: &dyn CommandRunner,
+    config: &SandboxConfig,
+    workspace: WorkspaceHandle,
+    identity: &StageIdentity,
+    deadline: Instant,
+    explicit_environment: &BTreeMap<OsString, OsString>,
+) -> Result<SandboxHandle, SandboxError> {
+    // Deterministic names derive before any external work; a pre-expired
+    // deadline must start no Docker command.
+    let names = ResourceNames::derive(
+        identity,
+        &config.proxy().internal_network_prefix,
+        &config.proxy().denial_log_root,
+    );
+    if Instant::now() >= deadline {
+        return Err(SandboxError::Timeout {
+            container_name: names.sandbox_container,
+        });
+    }
+    let workspace_path = workspace.path().to_path_buf();
+    let runner = DeadlineRunner::new(inner, deadline);
+    match launch_attempt(
+        &runner,
+        config,
+        workspace,
+        identity,
+        LaunchDeadline::Absolute(deadline),
+        explicit_environment,
+    ) {
+        Ok(handle) => Ok(handle),
+        Err((error, cleanup_failure)) => {
+            if runner.expired() {
+                // Expiry is causal: the typed timeout is primary; a failed
+                // partial-resource cleanup is a loud cleanup-bearing error.
+                match cleanup_failure {
+                    None => Err(SandboxError::Timeout {
+                        container_name: names.sandbox_container,
+                    }),
+                    Some(detail) => Err(SandboxError::DestroyFailed {
+                        container_name: names.sandbox_container,
+                        workspace: workspace_path,
+                        detail: format!("launch timeout cleanup incomplete: {detail}"),
+                    }),
+                }
+            } else {
+                Err(append_cleanup_detail(error, cleanup_failure))
+            }
+        }
+    }
+}
+
+/// How the handle's wall-time bound is established: the legacy relative
+/// timeout (measured from successful launch) or a caller-owned absolute
+/// deadline shared across the whole stage lifecycle (SALSA-2-10).
+enum LaunchDeadline {
+    Relative(Duration),
+    Absolute(Instant),
+}
+
 pub(crate) fn launch_with(
     runner: &dyn CommandRunner,
     config: &SandboxConfig,
@@ -126,6 +308,85 @@ pub(crate) fn launch_with(
     timeout: Duration,
     explicit_environment: &BTreeMap<OsString, OsString>,
 ) -> Result<SandboxHandle, SandboxError> {
+    if timeout.is_zero() {
+        return Err(SandboxError::InvalidConfig(
+            "launch timeout must be positive".to_owned(),
+        ));
+    }
+    match launch_attempt(
+        runner,
+        config,
+        workspace,
+        identity,
+        LaunchDeadline::Relative(timeout),
+        explicit_environment,
+    ) {
+        Ok(handle) => Ok(handle),
+        Err((error, cleanup_failure)) => Err(append_cleanup_detail(error, cleanup_failure)),
+    }
+}
+
+/// Shared launch body. On failure returns the primary error plus the detail
+/// of a failed partial-resource cleanup (if cleanup itself failed), so each
+/// entry point can shape its own typed error without losing either part.
+fn launch_attempt(
+    runner: &dyn CommandRunner,
+    config: &SandboxConfig,
+    workspace: WorkspaceHandle,
+    identity: &StageIdentity,
+    deadline: LaunchDeadline,
+    explicit_environment: &BTreeMap<OsString, OsString>,
+) -> Result<SandboxHandle, (SandboxError, Option<String>)> {
+    let prepared = prepare_launch(runner, config, &workspace, identity, explicit_environment)
+        .map_err(|error| (error, None))?;
+
+    // Dedicated internal network → dual-homed proxy → stage container.
+    let result = start_stage_resources(
+        runner,
+        config,
+        identity,
+        &prepared.names,
+        &prepared.workspace_path,
+        &prepared.policy_file,
+        &prepared.log_dir,
+        explicit_environment,
+    );
+    if let Err(error) = result {
+        let cleanup = cleanup_resources(runner, &prepared.names, &prepared.workspace_path);
+        return Err((error, cleanup.err()));
+    }
+
+    Ok(SandboxHandle {
+        sandbox_container: prepared.names.sandbox_container,
+        proxy_container: prepared.names.proxy_container,
+        network: prepared.names.network,
+        workspace: prepared.workspace_path,
+        proxy_state_dir: prepared.names.proxy_state_dir,
+        deadline: match deadline {
+            LaunchDeadline::Relative(timeout) => Instant::now() + timeout,
+            LaunchDeadline::Absolute(instant) => instant,
+        },
+        terminal: Arc::new(Mutex::new(None)),
+    })
+}
+
+struct PreparedLaunch {
+    names: ResourceNames,
+    workspace_path: PathBuf,
+    policy_file: PathBuf,
+    log_dir: PathBuf,
+}
+
+/// Everything before the first stage Docker resource exists: identity/env
+/// validation, Docker preflight, topology conformance, image checks, and
+/// native policy rendering/validation.
+fn prepare_launch(
+    runner: &dyn CommandRunner,
+    config: &SandboxConfig,
+    workspace: &WorkspaceHandle,
+    identity: &StageIdentity,
+    explicit_environment: &BTreeMap<OsString, OsString>,
+) -> Result<PreparedLaunch, SandboxError> {
     if workspace.request_id() != identity.request_id || workspace.stage_id() != identity.stage_id {
         return Err(SandboxError::InvalidIdentifier {
             field: "workspace_binding",
@@ -136,11 +397,6 @@ pub(crate) fn launch_with(
                 identity.suffix()
             ),
         });
-    }
-    if timeout.is_zero() {
-        return Err(SandboxError::InvalidConfig(
-            "launch timeout must be positive".to_owned(),
-        ));
     }
     validate_environment(explicit_environment)?;
 
@@ -235,30 +491,11 @@ pub(crate) fn launch_with(
         return Err(error);
     }
 
-    // Dedicated internal network → dual-homed proxy → stage container.
-    let result = start_stage_resources(
-        runner,
-        config,
-        identity,
-        &names,
-        &workspace_path,
-        &policy_file,
-        &log_dir,
-        explicit_environment,
-    );
-    if let Err(error) = result {
-        let cleanup = cleanup_resources(runner, &names, &workspace_path);
-        return Err(append_cleanup_detail(error, cleanup.err()));
-    }
-
-    Ok(SandboxHandle {
-        sandbox_container: names.sandbox_container,
-        proxy_container: names.proxy_container,
-        network: names.network,
-        workspace: workspace_path,
-        proxy_state_dir: names.proxy_state_dir,
-        deadline: Instant::now() + timeout,
-        terminal: Arc::new(Mutex::new(None)),
+    Ok(PreparedLaunch {
+        names,
+        workspace_path,
+        policy_file,
+        log_dir,
     })
 }
 
@@ -387,6 +624,14 @@ fn start_stage_resources(
             ready = true;
             break;
         }
+        // Deadline-supervised launches (SALSA-2-10): readiness polling
+        // consumes the shared stage deadline; expiry ends polling at once
+        // instead of granting the fixed attempt window. The legacy
+        // SystemRunner never reports TimedOut, so legacy launch behavior
+        // is unchanged.
+        if matches!(&output, Err(error) if error.kind() == std::io::ErrorKind::TimedOut) {
+            break;
+        }
         if attempt + 1 < PROXY_READY_ATTEMPTS {
             std::thread::sleep(POLL_INTERVAL);
         }
@@ -439,7 +684,9 @@ pub(crate) fn wait_with(
 ) -> Result<(), SandboxError> {
     loop {
         match *handle.lock_terminal() {
-            Some(Terminal::Completed) | Some(Terminal::Destroyed) => return Ok(()),
+            Some(Terminal::Completed) | Some(Terminal::Destroyed) | Some(Terminal::Quiesced) => {
+                return Ok(());
+            }
             Some(Terminal::TimedOut) => {
                 return Err(SandboxError::Timeout {
                     container_name: handle.sandbox_container.clone(),
@@ -453,7 +700,11 @@ pub(crate) fn wait_with(
             // Someone else may have reached a terminal state while we
             // waited for the cleanup owner lock.
             match *terminal {
-                Some(Terminal::Completed) | Some(Terminal::Destroyed) => return Ok(()),
+                Some(Terminal::Completed)
+                | Some(Terminal::Destroyed)
+                | Some(Terminal::Quiesced) => {
+                    return Ok(());
+                }
                 Some(Terminal::TimedOut) => {
                     return Err(SandboxError::Timeout {
                         container_name: handle.sandbox_container.clone(),
@@ -502,7 +753,11 @@ pub(crate) fn wait_with(
                 "exited" | "dead" => {
                     let mut terminal = handle.lock_terminal();
                     match *terminal {
-                        Some(Terminal::Destroyed) | Some(Terminal::Completed) => return Ok(()),
+                        Some(Terminal::Destroyed)
+                        | Some(Terminal::Completed)
+                        | Some(Terminal::Quiesced) => {
+                            return Ok(());
+                        }
                         Some(Terminal::TimedOut) => {
                             return Err(SandboxError::Timeout {
                                 container_name: handle.sandbox_container.clone(),
@@ -519,7 +774,9 @@ pub(crate) fn wait_with(
         } else {
             // Container is gone without this handle observing completion.
             return match *handle.lock_terminal() {
-                Some(Terminal::Destroyed) | Some(Terminal::Completed) => Ok(()),
+                Some(Terminal::Destroyed)
+                | Some(Terminal::Completed)
+                | Some(Terminal::Quiesced) => Ok(()),
                 Some(Terminal::TimedOut) => Err(SandboxError::Timeout {
                     container_name: handle.sandbox_container.clone(),
                 }),
@@ -552,6 +809,110 @@ pub(crate) fn destroy_with(
     Ok(())
 }
 
+pub(crate) fn quiesce_with(
+    runner: &dyn CommandRunner,
+    handle: &SandboxHandle,
+) -> Result<(), SandboxError> {
+    let mut terminal = handle.lock_terminal();
+    quiesce_locked(runner, handle, &mut terminal)
+}
+
+/// Quiescence body; the caller holds the terminal lock (the handle-local
+/// cleanup owner), serializing against timeout cleanup and destroy.
+fn quiesce_locked(
+    runner: &dyn CommandRunner,
+    handle: &SandboxHandle,
+    terminal: &mut Option<Terminal>,
+) -> Result<(), SandboxError> {
+    let names = handle_names(handle);
+    let failures = remove_runtime_resources(runner, &names);
+    if !failures.is_empty() {
+        // Terminal state stays as-is: destroy may retry full cleanup.
+        return Err(SandboxError::QuiesceFailed {
+            container_name: handle.sandbox_container.clone(),
+            detail: failures.join("; "),
+        });
+    }
+    // Completed upgrades to Quiesced; TimedOut/Destroyed keep their stronger
+    // meaning (their cleanup already removed the workspace).
+    if matches!(*terminal, None | Some(Terminal::Completed)) {
+        *terminal = Some(Terminal::Quiesced);
+    }
+    Ok(())
+}
+
+pub(crate) fn wait_and_quiesce_until_with(
+    runner: &dyn CommandRunner,
+    handle: &SandboxHandle,
+    deadline: Instant,
+) -> Result<StageCompletion, SandboxError> {
+    loop {
+        {
+            let mut terminal = handle.lock_terminal();
+            match *terminal {
+                Some(Terminal::Quiesced) | Some(Terminal::Destroyed) => {
+                    return Ok(StageCompletion::Completed);
+                }
+                Some(Terminal::Completed) => {
+                    quiesce_locked(runner, handle, &mut terminal)?;
+                    return Ok(StageCompletion::Completed);
+                }
+                Some(Terminal::TimedOut) => {
+                    // Legacy wait() timeout already removed everything,
+                    // including the workspace: nothing is exportable.
+                    return Err(SandboxError::Timeout {
+                        container_name: handle.sandbox_container.clone(),
+                    });
+                }
+                None => {}
+            }
+            // Deadline authority: an expired deadline (including one that
+            // expired before this call) kills the workload and quiesces
+            // immediately — no new polling interval is granted.
+            if Instant::now() >= deadline {
+                let _ = run_docker(runner, &["kill", &handle.sandbox_container]);
+                quiesce_locked(runner, handle, &mut terminal)?;
+                return Ok(StageCompletion::TimedOut);
+            }
+        }
+
+        let status = run_docker(
+            runner,
+            &[
+                "container",
+                "inspect",
+                "--format",
+                "{{.State.Status}}",
+                &handle.sandbox_container,
+            ],
+        )
+        .map_err(|error| SandboxError::DockerCommandFailed {
+            operation: "container inspect",
+            detail: error.to_string(),
+        })?;
+
+        if status.success {
+            match status.stdout.trim() {
+                "exited" | "dead" => {
+                    let mut terminal = handle.lock_terminal();
+                    quiesce_locked(runner, handle, &mut terminal)?;
+                    return Ok(StageCompletion::Completed);
+                }
+                _ => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    std::thread::sleep(POLL_INTERVAL.min(remaining));
+                }
+            }
+        } else {
+            // Container is gone without this handle observing completion.
+            return Err(SandboxError::DockerCommandFailed {
+                operation: "container inspect",
+                detail: tail(&status.stderr),
+            });
+        }
+    }
+}
+
 fn handle_names(handle: &SandboxHandle) -> ResourceNames {
     ResourceNames {
         sandbox_container: handle.sandbox_container.clone(),
@@ -568,6 +929,33 @@ fn cleanup_resources(
     names: &ResourceNames,
     workspace: &Path,
 ) -> Result<(), String> {
+    let mut failures = remove_runtime_resources(runner, names);
+
+    for path in [names.proxy_state_dir.as_path(), workspace] {
+        if let Err(error) = fs::remove_dir_all(path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            failures.push(format!("remove {}: {error}", path.display()));
+        }
+    }
+    for path in [names.proxy_state_dir.as_path(), workspace] {
+        if path.exists() {
+            failures.push(format!("{} still present", path.display()));
+        }
+    }
+
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
+}
+
+/// Remove the Docker runtime resources (both containers and the stage
+/// network) and verify their absence. Shared by full cleanup/destroy and by
+/// quiescence, which retains the workspace and proxy state on disk. Absent
+/// resources are success; every failure is reported.
+fn remove_runtime_resources(runner: &dyn CommandRunner, names: &ResourceNames) -> Vec<String> {
     let mut failures = Vec::new();
 
     for container in [&names.sandbox_container, &names.proxy_container] {
@@ -578,13 +966,6 @@ fn cleanup_resources(
     }
     if let Err(detail) = remove_tolerant(runner, &["network", "rm", &names.network], "not found") {
         failures.push(format!("remove network {}: {detail}", names.network));
-    }
-    for path in [names.proxy_state_dir.as_path(), workspace] {
-        if let Err(error) = fs::remove_dir_all(path)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            failures.push(format!("remove {}: {error}", path.display()));
-        }
     }
 
     // Verify absence of every resource; never infer from a prior call.
@@ -604,17 +985,8 @@ fn cleanup_resources(
         Ok(_) => {}
         Err(error) => failures.push(format!("cannot verify network: {error}")),
     }
-    for path in [names.proxy_state_dir.as_path(), workspace] {
-        if path.exists() {
-            failures.push(format!("{} still present", path.display()));
-        }
-    }
 
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        Err(failures.join("; "))
-    }
+    failures
 }
 
 fn remove_tolerant(
@@ -1272,5 +1644,269 @@ test = ["crates.io"]
                 .iter()
                 .any(|call| call.contains("network create"))
         );
+    }
+
+    // --- SALSA-2-10: quiescence + deadline-authoritative lifecycle ---
+
+    #[test]
+    fn quiesce_removes_runtime_resources_and_retains_the_workspace() {
+        let fixture = fixture("quiesce");
+        let runner = FakeRunner::new(happy_responder);
+        let handle = launch_happy(&fixture, &runner);
+
+        assert_eq!(quiesce_with(&runner, &handle), Ok(()));
+
+        let calls = runner.calls();
+        assert!(
+            calls
+                .iter()
+                .any(|c| c == "docker rm -f salsa-plane-a-r1-s1")
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|c| c == "docker rm -f salsa-plane-a-proxy-r1-s1")
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|c| c == "docker network rm salsa-plane-a-net-r1-s1")
+        );
+        // Absence of every runtime resource is verified, never inferred.
+        assert!(
+            calls
+                .iter()
+                .any(|c| c == "docker container inspect salsa-plane-a-r1-s1")
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|c| c == "docker network inspect salsa-plane-a-net-r1-s1")
+        );
+        // The workspace (and stage proxy state) survive quiescence.
+        assert!(handle.workspace_path().exists());
+        assert!(handle.proxy_state_dir().exists());
+        // Quiesced is a clean terminal for the legacy observer.
+        assert_eq!(wait_with(&runner, &handle), Ok(()));
+        // Quiesce is idempotent.
+        assert_eq!(quiesce_with(&runner, &handle), Ok(()));
+        assert!(handle.workspace_path().exists());
+    }
+
+    #[test]
+    fn destroy_after_quiesce_removes_the_retained_workspace() {
+        let fixture = fixture("quiesce-destroy");
+        let runner = FakeRunner::new(happy_responder);
+        let handle = launch_happy(&fixture, &runner);
+
+        assert_eq!(quiesce_with(&runner, &handle), Ok(()));
+        assert!(handle.workspace_path().exists());
+        assert_eq!(destroy_with(&runner, &handle), Ok(()));
+        assert!(!handle.workspace_path().exists());
+        assert!(!handle.proxy_state_dir().exists());
+        // Destroy stays idempotent after quiesce.
+        assert_eq!(destroy_with(&runner, &handle), Ok(()));
+    }
+
+    #[test]
+    fn quiesce_failure_is_typed_and_destroy_can_still_run() {
+        let fixture = fixture("quiesce-fail");
+        // The stage container survives `rm -f`: absence verification sees it.
+        let runner = FakeRunner::new(|line, args| {
+            if line == "docker container inspect salsa-plane-a-r1-s1" {
+                ExecOutput::ok("[{}]\n")
+            } else {
+                happy_responder(line, args)
+            }
+        });
+        let handle = launch_happy(&fixture, &runner);
+
+        let result = quiesce_with(&runner, &handle);
+        assert_eq!(
+            result,
+            Err(SandboxError::QuiesceFailed {
+                container_name: "salsa-plane-a-r1-s1".to_owned(),
+                detail: "container salsa-plane-a-r1-s1 still present".to_owned(),
+            })
+        );
+        // No terminal state was recorded; the workspace is untouched.
+        assert!(handle.workspace_path().exists());
+    }
+
+    #[test]
+    fn wait_and_quiesce_observes_exit_quiesces_and_retains_the_workspace() {
+        let fixture = fixture("wq-exit");
+        let runner = FakeRunner::new(happy_responder);
+        let handle = launch_happy(&fixture, &runner);
+
+        let deadline = Instant::now() + Duration::from_secs(300);
+        let result = wait_and_quiesce_until_with(&runner, &handle, deadline);
+        assert_eq!(result, Ok(StageCompletion::Completed));
+        assert!(handle.workspace_path().exists());
+        assert!(
+            !runner.calls().iter().any(|c| c.starts_with("docker kill")),
+            "normal completion must not kill the workload"
+        );
+        // Stable: repeated observation is terminal-driven, Docker-free.
+        let before = runner.calls().len();
+        assert_eq!(
+            wait_and_quiesce_until_with(&runner, &handle, deadline),
+            Ok(StageCompletion::Completed)
+        );
+        assert_eq!(runner.calls().len(), before);
+        // Destroy still removes the retained workspace.
+        assert_eq!(destroy_with(&runner, &handle), Ok(()));
+        assert!(!handle.workspace_path().exists());
+    }
+
+    #[test]
+    fn wait_and_quiesce_expired_deadline_kills_quiesces_and_retains_workspace() {
+        let fixture = fixture("wq-timeout");
+        let runner = FakeRunner::new(happy_responder);
+        let handle = launch_happy(&fixture, &runner);
+
+        // The deadline has already passed: no fresh polling interval.
+        let result = wait_and_quiesce_until_with(&runner, &handle, Instant::now());
+        assert_eq!(result, Ok(StageCompletion::TimedOut));
+        let calls = runner.calls();
+        assert!(calls.iter().any(|c| c == "docker kill salsa-plane-a-r1-s1"));
+        assert!(
+            calls
+                .iter()
+                .any(|c| c == "docker rm -f salsa-plane-a-r1-s1")
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|c| c == "docker network rm salsa-plane-a-net-r1-s1")
+        );
+        // Timeout retains the workspace for best-effort export (E2-15).
+        assert!(handle.workspace_path().exists());
+        assert_eq!(destroy_with(&runner, &handle), Ok(()));
+        assert!(!handle.workspace_path().exists());
+    }
+
+    #[test]
+    fn launch_until_with_a_pre_expired_deadline_runs_no_docker_command() {
+        let fixture = fixture("lu-pre-expired");
+        let runner = FakeRunner::new(happy_responder);
+
+        let result = launch_until_with(
+            &runner,
+            &fixture.config,
+            fixture.workspace.clone(),
+            &identity(),
+            Instant::now() - Duration::from_millis(1),
+            &BTreeMap::new(),
+        );
+        assert_eq!(
+            result.expect_err("pre-expired deadline must fail"),
+            SandboxError::Timeout {
+                container_name: "salsa-plane-a-r1-s1".to_owned()
+            }
+        );
+        assert!(runner.calls().is_empty(), "no Docker work may start");
+    }
+
+    #[test]
+    fn launch_until_terminates_a_hung_launch_and_cleans_up_partial_resources() {
+        let fixture = fixture("lu-hang");
+        // The Docker client hangs while starting the proxy container.
+        let runner = FakeRunner::new(happy_responder).with_hang_marker("docker start");
+
+        let result = launch_until_with(
+            &runner,
+            &fixture.config,
+            fixture.workspace.clone(),
+            &identity(),
+            Instant::now() + Duration::from_secs(300),
+            &BTreeMap::new(),
+        );
+        assert_eq!(
+            result.expect_err("hung launch must time out"),
+            SandboxError::Timeout {
+                container_name: "salsa-plane-a-r1-s1".to_owned()
+            }
+        );
+        // Partial resources were removed under the post-expiry grace and
+        // absence was verified.
+        let calls = runner.calls();
+        assert!(
+            calls
+                .iter()
+                .any(|c| c == "docker rm -f salsa-plane-a-proxy-r1-s1")
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|c| c == "docker network rm salsa-plane-a-net-r1-s1")
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|c| c == "docker container inspect salsa-plane-a-proxy-r1-s1")
+        );
+    }
+
+    #[test]
+    fn launch_until_readiness_polling_stops_at_the_deadline() {
+        let fixture = fixture("lu-ready");
+        // The proxy never reports ready; without deadline authority the
+        // readiness loop would poll for its full fixed window.
+        let runner = FakeRunner::new(|line, args| {
+            if line.contains("{{.State.Running}}") {
+                ExecOutput::ok("false\n")
+            } else {
+                happy_responder(line, args)
+            }
+        });
+
+        let started = Instant::now();
+        let result = launch_until_with(
+            &runner,
+            &fixture.config,
+            fixture.workspace.clone(),
+            &identity(),
+            started + Duration::from_millis(250),
+            &BTreeMap::new(),
+        );
+        let elapsed = started.elapsed();
+        assert_eq!(
+            result.expect_err("unready proxy must time out at the deadline"),
+            SandboxError::Timeout {
+                container_name: "salsa-plane-a-r1-s1".to_owned()
+            }
+        );
+        // Far below the fixed 50 × 100ms readiness window: the deadline,
+        // not the attempt budget, ended polling.
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "readiness polling ignored the deadline: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn launch_until_success_binds_the_handle_to_the_caller_deadline() {
+        let fixture = fixture("lu-happy");
+        let runner = FakeRunner::new(happy_responder);
+
+        let deadline = Instant::now() + Duration::from_secs(300);
+        let handle = launch_until_with(
+            &runner,
+            &fixture.config,
+            fixture.workspace.clone(),
+            &identity(),
+            deadline,
+            &BTreeMap::new(),
+        )
+        .expect("launch succeeds");
+        assert_eq!(handle.deadline, deadline);
+        assert_eq!(handle.container_name(), "salsa-plane-a-r1-s1");
+        assert_eq!(
+            wait_and_quiesce_until_with(&runner, &handle, deadline),
+            Ok(StageCompletion::Completed)
+        );
+        assert!(handle.workspace_path().exists());
+        assert_eq!(destroy_with(&runner, &handle), Ok(()));
     }
 }

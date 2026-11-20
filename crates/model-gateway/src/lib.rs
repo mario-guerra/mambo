@@ -4,10 +4,12 @@
 
 mod attribution;
 mod budget;
+mod facade;
 mod json;
 mod prompt;
 mod provider;
 mod routing;
+pub mod wire_profile;
 
 use std::{
     fmt,
@@ -24,6 +26,10 @@ pub use attribution::{
     StoreFuture,
 };
 pub use budget::{BudgetDecision, BudgetSession, BudgetStop, StageBudget};
+pub use facade::{
+    DEFAULT_FACADE_PORT, FacadeError, FacadeEvent, FacadeHandle, FacadeIdentity,
+    FacadeRegistration, RevocationReport,
+};
 pub use prompt::{ContextSegment, DynamicSegment, PromptAssembly, SchemaSegment, StaticSegment};
 pub use provider::{OpenAiCompatibleClient, ProviderError, ProviderResponse, ProviderUsage};
 pub use routing::{PriceCard, Route, RoutingError, RoutingTable};
@@ -324,6 +330,75 @@ impl GatewaySession {
                 }
             }
             Err(error) => Err(error),
+        }
+    }
+
+    /// SALSA-2-10 (facade, contract `retry.class: transport-only`): one
+    /// approved budget decision (ONE turn), with provider invocation retried
+    /// only for `Transport`/`Timeout` failures up to `max_attempts` total
+    /// attempts. The retry reuses the single admitted decision — it never
+    /// consumes another turn or budget check — and spend is recorded once,
+    /// from the attempt that succeeded. All other failures surface
+    /// unchanged on the first occurrence.
+    pub async fn invoke_with_transport_retry(
+        &self,
+        request: GatewayRequest,
+        max_attempts: u32,
+        mut on_transport_retry: impl FnMut(u32) + Send,
+    ) -> Result<AttributedResponse, GatewayError> {
+        validate_request(&request)?;
+        if request.route_class != self.route_class {
+            return Err(GatewayError::InvalidRequest(
+                "request route_class does not match the admitted session".to_owned(),
+            ));
+        }
+        let route = self.gateway.routing.route(&request.route_class)?;
+        let mut budget = self.budget.lock().await;
+        let decision = budget
+            .check_call(
+                route,
+                request.actual_input_tokens,
+                request.max_output_tokens,
+                Instant::now(),
+            )
+            .map_err(GatewayError::Budget)?;
+        let max_attempts = max_attempts.max(1);
+        let mut attempt: u32 = 1;
+        loop {
+            let response = self
+                .gateway
+                .invoke_permitted(
+                    request.clone(),
+                    decision.max_output_tokens,
+                    decision.max_output_tokens < request.max_output_tokens,
+                )
+                .await;
+            match response {
+                Ok((response, truncation)) => {
+                    let cost = response
+                        .attribution()
+                        .invocation
+                        .cost_usd
+                        .expect("gateway-metered attribution has a cost");
+                    budget.record_attributed_spend(cost);
+                    return if truncation {
+                        Err(GatewayError::Budget(BudgetStop::ClampTruncation))
+                    } else {
+                        Ok(response)
+                    };
+                }
+                Err(GatewayError::Provider(error))
+                    if attempt < max_attempts
+                        && matches!(
+                            error,
+                            ProviderError::Transport(_) | ProviderError::Timeout
+                        ) =>
+                {
+                    attempt += 1;
+                    on_transport_retry(attempt);
+                }
+                Err(error) => return Err(error),
+            }
         }
     }
 
