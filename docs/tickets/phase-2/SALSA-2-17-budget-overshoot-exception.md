@@ -1,6 +1,6 @@
 # SALSA-2-17 — Planning envelope: emit the budget-overshoot exception
 
-**Sprint:** 2 · **Priority:** P0 · **Effort:** S · **Status:** READY (direct dispatch)
+**Sprint:** 2 · **Priority:** P0 · **Effort:** S · **Status:** MERGED (2026-11-20; reviewed, DoD green)
 
 **Depends on:** nothing unmerged.
 
