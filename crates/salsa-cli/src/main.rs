@@ -14,12 +14,14 @@ use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
 use consistency::{AttributionRecord, SpanRecord, check_consistency};
 use contracts::{
-    AcceptanceBasis, Accounting, Approval, ApprovalSurface, Decisions, EvidenceEnvelope,
-    ModelInvocation, OutcomeStatus, StageContract, StageName,
+    AcceptanceBasis, Accounting, EVIDENCE_SCHEMA_VERSION, EVIDENCE_SCHEMA_VERSION_V1,
+    EscalationRecordV1, EvidenceApprovalV1, EvidenceEnvelope, EvidenceEnvelopeV1,
+    EvidenceOutcomeV1, EvidenceRequestTypeV1, EvidenceSchemaVersionProbe, ModelInvocation,
+    OutcomeStatus, StageContract, StageName, StageNameV1,
 };
 use evidence::{
-    ChainBreak, ChainVerification, EvidenceRecord, EvidenceStore, append_database_url,
-    get_by_request_id_database_url, verify_chain_database_url,
+    ChainBreak, ChainVerification, EvidenceRecord, EvidenceStore, get_by_request_id_database_url,
+    verify_chain_database_url,
 };
 use serde_json::{Value, json};
 
@@ -84,16 +86,27 @@ enum Command {
 
 #[derive(Debug, Subcommand)]
 enum ApproveCommand {
-    /// Record human approval of the latest pending plan envelope.
+    /// Grant a digest-bound approval of the latest pending plan envelope.
     Plan {
         /// Evidence request UUID.
         request_id: String,
-        /// Human principal granting approval.
+        /// Human principal granting approval (v1 canonical form).
         #[arg(long)]
         approver: String,
         /// Accept an escalated predecessor after accountable human disposition.
         #[arg(long)]
         resolve_escalation: bool,
+        /// Assert the located plan digest matches (for scripted use).
+        #[arg(long)]
+        digest: Option<String>,
+    },
+    /// Revoke a reserved approval before the factory consumes it.
+    Revoke {
+        /// Approval UUID printed by `salsa approve plan`.
+        approval_id: String,
+        /// Human principal revoking the approval (v1 canonical form).
+        #[arg(long)]
+        by: String,
     },
 }
 
@@ -147,8 +160,17 @@ fn main() -> ExitCode {
                     request_id,
                     approver,
                     resolve_escalation,
+                    digest,
                 },
-        }) => approve_plan_command(&request_id, &approver, resolve_escalation),
+        }) => approve_plan_command(
+            &request_id,
+            &approver,
+            resolve_escalation,
+            digest.as_deref(),
+        ),
+        Some(Command::Approve {
+            command: ApproveCommand::Revoke { approval_id, by },
+        }) => approve_revoke_command(&approval_id, &by),
         Some(Command::Check {
             command: CheckCommand::Consistency { request_id, json },
         }) => consistency_command(&request_id, json),
@@ -608,7 +630,243 @@ fn evidence_command(request_id: &str, raw: bool, hash: bool, verify: bool) -> Ex
     }
 }
 
-fn approve_plan_command(request_id: &str, approver: &str, resolve_escalation: bool) -> ExitCode {
+/// The one wired approval gate: the happy gate's plan approval (SALSA-2-05).
+const PLAN_APPROVAL_GATE: &str = "happy-gate";
+
+/// A command failure with its message and process exit code.
+#[derive(Debug)]
+struct CommandFailure {
+    message: String,
+    code: ExitCode,
+}
+
+impl CommandFailure {
+    fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            code: ExitCode::FAILURE,
+        }
+    }
+
+    fn not_found(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            code: ExitCode::from(NOT_FOUND_EXIT_CODE),
+        }
+    }
+}
+
+/// The latest evidence envelope for a request, dispatched by its declared
+/// schema version only — never by guessing.
+enum LatestEnvelope {
+    V0(Box<EvidenceEnvelope>),
+    V1(Box<EvidenceEnvelopeV1>),
+}
+
+impl LatestEnvelope {
+    fn parse(envelope_bytes: &[u8]) -> Result<Self, String> {
+        let probe: EvidenceSchemaVersionProbe = serde_json::from_slice(envelope_bytes)
+            .map_err(|error| format!("latest evidence envelope is invalid: {error}"))?;
+        if probe.schema_version == EVIDENCE_SCHEMA_VERSION {
+            let envelope: EvidenceEnvelope = serde_json::from_slice(envelope_bytes)
+                .map_err(|error| format!("latest evidence envelope is invalid: {error}"))?;
+            Ok(Self::V0(Box::new(envelope)))
+        } else if probe.schema_version == EVIDENCE_SCHEMA_VERSION_V1 {
+            let envelope: EvidenceEnvelopeV1 = serde_json::from_slice(envelope_bytes)
+                .map_err(|error| format!("latest evidence envelope is invalid: {error}"))?;
+            Ok(Self::V1(Box::new(envelope)))
+        } else {
+            Err(format!(
+                "latest evidence envelope declares unsupported schema_version {:?}",
+                probe.schema_version
+            ))
+        }
+    }
+
+    fn outcome_status(&self) -> OutcomeStatus {
+        match self {
+            Self::V0(envelope) => envelope.outcome.status,
+            Self::V1(envelope) => envelope.outcome.status,
+        }
+    }
+
+    /// Locates the gated plan digest: the single `artifacts` entry of the
+    /// last plan-producing stage (`architect` or `revise`). The happy-gate
+    /// record carries the gate's own verdict output, not the plan, so it is
+    /// never used. Fails closed when no plan-producing stage exists or its
+    /// artifacts are not exactly one digest.
+    fn plan_digest(&self) -> Result<String, String> {
+        let (name, artifacts) = match self {
+            Self::V0(envelope) => envelope
+                .stages
+                .iter()
+                .rfind(|stage| matches!(stage.name, StageName::Architect | StageName::Revise))
+                .map(|stage| (stage.name.as_str(), stage.artifacts.as_deref()))
+                .ok_or_else(|| {
+                    "latest evidence envelope has no plan-producing stage (architect or revise)"
+                        .to_owned()
+                })?,
+            Self::V1(envelope) => envelope
+                .stages
+                .iter()
+                .rfind(|stage| matches!(stage.name, StageNameV1::Architect | StageNameV1::Revise))
+                .map(|stage| (stage.name.as_str(), stage.artifacts.as_deref()))
+                .ok_or_else(|| {
+                    "latest evidence envelope has no plan-producing stage (architect or revise)"
+                        .to_owned()
+                })?,
+        };
+        let artifacts = artifacts.unwrap_or_default();
+        let [digest] = artifacts else {
+            return Err(format!(
+                "plan-producing stage {name} must carry exactly one artifacts entry, found {}",
+                artifacts.len()
+            ));
+        };
+        if !approvals::is_digest(digest) {
+            return Err(format!(
+                "plan-producing stage {name} artifact is not a sha256 digest reference: {digest}"
+            ));
+        }
+        Ok(digest.clone())
+    }
+
+    /// Builds a v1 evidence envelope for the same request carrying forward
+    /// provenance, policy, and economics. v0 stage records cannot be
+    /// re-asserted in v1 (no recorded actor), so `stages` is empty: the
+    /// record narrates the approval event; the state-machine row stays
+    /// authoritative for consumption (N4/N5).
+    fn derived_v1(&self, outcome: EvidenceOutcomeV1) -> EvidenceEnvelopeV1 {
+        let (request_id, provenance, policy, economics) = match self {
+            Self::V0(envelope) => (
+                envelope.request_id,
+                envelope.provenance.clone(),
+                envelope.policy.clone(),
+                envelope.economics.clone(),
+            ),
+            Self::V1(envelope) => (
+                envelope.request_id,
+                envelope.provenance.clone(),
+                envelope.policy.clone(),
+                envelope.economics.clone(),
+            ),
+        };
+        EvidenceEnvelopeV1 {
+            schema_version: EVIDENCE_SCHEMA_VERSION_V1.to_owned(),
+            request_id,
+            request_type: EvidenceRequestTypeV1::Plan,
+            provenance,
+            stages: Vec::new(),
+            compensations: None,
+            checks: None,
+            policy,
+            economics,
+            decisions: None,
+            approvals: None,
+            pull_request: None,
+            release: None,
+            outcome,
+        }
+    }
+}
+
+/// N3's `--digest` assertion for scripted use: the located digest must match
+/// the asserted one exactly; a mismatch fails closed.
+fn assert_located_digest(located: &str, asserted: Option<&str>) -> Result<(), String> {
+    match asserted {
+        Some(asserted) if asserted != located => Err(format!(
+            "located plan digest {located} does not match asserted --digest {asserted}"
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The pending/escalated precondition preserved from the pre-2-05 command.
+fn approvable_status(status: OutcomeStatus, resolve_escalation: bool) -> Result<(), String> {
+    let approvable = status == OutcomeStatus::Pending
+        || (resolve_escalation && status == OutcomeStatus::Escalated);
+    if approvable {
+        Ok(())
+    } else {
+        let expected = if resolve_escalation {
+            "pending or escalated"
+        } else {
+            "pending"
+        };
+        Err(format!(
+            "latest evidence outcome is {}, expected {expected}",
+            status.as_str()
+        ))
+    }
+}
+
+/// The v1 grant evidence record: top-level digest-bound `approvals[]` entry
+/// plus the accepted outcome on a human verdict.
+fn plan_grant_envelope(
+    latest: &LatestEnvelope,
+    approver: &str,
+    approved_digest: &str,
+    granted_at: DateTime<Utc>,
+) -> Result<Vec<u8>, String> {
+    let mut envelope = latest.derived_v1(EvidenceOutcomeV1 {
+        status: OutcomeStatus::Accepted,
+        acceptance_basis: Some(vec![AcceptanceBasis::HumanVerdict]),
+        measures: None,
+        escalation: None,
+    });
+    envelope.approvals = Some(vec![EvidenceApprovalV1 {
+        gate: PLAN_APPROVAL_GATE.to_owned(),
+        approver: approver.to_owned(),
+        approved_digest: approved_digest.to_owned(),
+        granted_at,
+    }]);
+    serde_json::to_vec(&envelope)
+        .map_err(|error| format!("grant evidence envelope could not be encoded: {error}"))
+}
+
+/// The deterministic defect line a revocation evidence record carries; the
+/// consistency check matches it verbatim.
+fn revocation_defect(approval_id: &str, approved_digest: &str, approver: &str, by: &str) -> String {
+    format!(
+        "approval {approval_id} binding digest {approved_digest} granted to {approver} \
+         revoked by {by}"
+    )
+}
+
+/// The N4 revocation evidence record: outcome `escalated` with the
+/// escalation identifying the revoked approval, digest, and principal — a
+/// revoked approval returns the request to needs-human-attention.
+fn revocation_envelope(
+    latest: &LatestEnvelope,
+    row: &approvals::ApprovalRow,
+    by: &str,
+) -> Result<Vec<u8>, String> {
+    let envelope = latest.derived_v1(EvidenceOutcomeV1 {
+        status: OutcomeStatus::Escalated,
+        acceptance_basis: None,
+        measures: None,
+        escalation: Some(EscalationRecordV1 {
+            gate: row.gate.clone(),
+            iterations: 1,
+            defects: vec![revocation_defect(
+                &row.approval_id,
+                &row.approved_digest,
+                &row.approver,
+                by,
+            )],
+            disposition: None,
+        }),
+    });
+    serde_json::to_vec(&envelope)
+        .map_err(|error| format!("revocation evidence envelope could not be encoded: {error}"))
+}
+
+fn approve_plan_command(
+    request_id: &str,
+    approver: &str,
+    resolve_escalation: bool,
+    asserted_digest: Option<&str>,
+) -> ExitCode {
     let database_url = match database_url() {
         Ok(url) => url,
         Err(_) => {
@@ -616,82 +874,241 @@ fn approve_plan_command(request_id: &str, approver: &str, resolve_escalation: bo
             return ExitCode::FAILURE;
         }
     };
-
-    let records = match get_by_request_id_database_url(&database_url, request_id) {
-        Ok(records) if records.is_empty() => {
-            eprintln!("evidence request id not found: {request_id}");
-            return ExitCode::from(NOT_FOUND_EXIT_CODE);
-        }
-        Ok(records) => records,
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("plan approval failed for {request_id}: {error}");
+            eprintln!("plan approval failed: {error}");
             return ExitCode::FAILURE;
         }
     };
-    let latest = records
-        .last()
-        .expect("nonempty evidence records checked above");
-    let envelope =
-        match approved_plan_envelope(&latest.envelope, approver, Utc::now(), resolve_escalation) {
-            Ok(envelope) => envelope,
-            Err(error) => {
-                eprintln!("plan approval failed for {request_id}: {error}");
-                return ExitCode::FAILURE;
-            }
-        };
-
-    match append_database_url(&database_url, &envelope) {
-        Ok((seq, _)) => {
+    let result = runtime.block_on(async {
+        let pool = sqlx::PgPool::connect(&database_url)
+            .await
+            .map_err(|error| CommandFailure::new(format!("database connection failed: {error}")))?;
+        let result = approve_plan_inner(
+            &pool,
+            request_id,
+            approver,
+            resolve_escalation,
+            asserted_digest,
+        )
+        .await;
+        pool.close().await;
+        result
+    });
+    match result {
+        Ok(seq) => {
             println!("approved plan for {request_id}; evidence seq {seq}");
             ExitCode::SUCCESS
         }
-        Err(error) => {
-            eprintln!("plan approval failed for {request_id}: {error}");
-            ExitCode::FAILURE
+        Err(failure) => {
+            eprintln!("plan approval failed for {request_id}: {}", failure.message);
+            failure.code
         }
     }
 }
 
-fn approved_plan_envelope(
-    envelope_bytes: &[u8],
+/// Grant flow (N3/N5): locate and display the gated plan digest, reserve the
+/// state-machine row first, then append the grant evidence record. If the
+/// process dies between the two writes, `salsa check consistency` reports
+/// the row-without-evidence gap — detection, not prevention.
+async fn approve_plan_inner(
+    pool: &sqlx::PgPool,
+    request_id: &str,
     approver: &str,
-    at: DateTime<Utc>,
     resolve_escalation: bool,
-) -> Result<Vec<u8>, String> {
-    let mut envelope: EvidenceEnvelope = serde_json::from_slice(envelope_bytes)
-        .map_err(|error| format!("latest evidence envelope is invalid: {error}"))?;
-    let approvable = envelope.outcome.status == OutcomeStatus::Pending
-        || (resolve_escalation && envelope.outcome.status == OutcomeStatus::Escalated);
-    if !approvable {
-        let expected = if resolve_escalation {
-            "pending or escalated"
-        } else {
-            "pending"
-        };
-        return Err(format!(
-            "latest evidence outcome is {}, expected {expected}",
-            envelope.outcome.status.as_str()
-        ));
+    asserted_digest: Option<&str>,
+) -> Result<i64, CommandFailure> {
+    if !approvals::is_principal(approver) {
+        return Err(CommandFailure::new(format!(
+            "approver must be a canonical principal (v1 form): {approver}"
+        )));
     }
+    let evidence = EvidenceStore::new(pool.clone());
+    let records = evidence
+        .get_by_request_id(request_id)
+        .await
+        .map_err(|error| CommandFailure::new(error.to_string()))?;
+    let Some(latest_record) = records.last() else {
+        return Err(CommandFailure::not_found(format!(
+            "evidence request id not found: {request_id}"
+        )));
+    };
+    let latest = LatestEnvelope::parse(&latest_record.envelope).map_err(CommandFailure::new)?;
+    approvable_status(latest.outcome_status(), resolve_escalation).map_err(CommandFailure::new)?;
+    let digest = latest.plan_digest().map_err(CommandFailure::new)?;
+    assert_located_digest(&digest, asserted_digest).map_err(CommandFailure::new)?;
+    println!("plan digest: {digest}");
 
-    envelope.outcome.status = OutcomeStatus::Accepted;
-    envelope.outcome.acceptance_basis = Some(vec![AcceptanceBasis::HumanVerdict]);
-    envelope.outcome.escalation = None;
-    let decisions = envelope.decisions.get_or_insert(Decisions {
-        approvals: None,
-        sampling: None,
+    let store = approvals::Approvals::new(pool.clone());
+    let approval_id = store
+        .reserve(request_id, PLAN_APPROVAL_GATE, &digest, approver)
+        .await
+        .map_err(|error| CommandFailure::new(error.to_string()))?;
+    println!("approval id: {approval_id}");
+
+    let envelope =
+        plan_grant_envelope(&latest, approver, &digest, Utc::now()).map_err(CommandFailure::new)?;
+    let (seq, _) = evidence.append(&envelope).await.map_err(|error| {
+        CommandFailure::new(format!(
+            "approval {approval_id} is reserved but its grant evidence append failed \
+             (salsa check consistency will report the gap): {error}"
+        ))
+    })?;
+    Ok(seq)
+}
+
+fn approve_revoke_command(approval_id: &str, by: &str) -> ExitCode {
+    let database_url = match database_url() {
+        Ok(url) => url,
+        Err(_) => {
+            eprintln!("approval revocation failed: {DATABASE_URL_ENV} is not set");
+            return ExitCode::FAILURE;
+        }
+    };
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("approval revocation failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = runtime.block_on(async {
+        let pool = sqlx::PgPool::connect(&database_url)
+            .await
+            .map_err(|error| CommandFailure::new(format!("database connection failed: {error}")))?;
+        let result = approve_revoke_inner(&pool, approval_id, by).await;
+        pool.close().await;
+        result
     });
-    decisions
-        .approvals
-        .get_or_insert_with(Vec::new)
-        .push(Approval {
-            approver: approver.to_owned(),
-            surface: ApprovalSurface::PlanApproval,
-            at,
-        });
+    match result {
+        Ok((digest, seq)) => {
+            println!("revoked approval {approval_id} for digest {digest}; evidence seq {seq}");
+            ExitCode::SUCCESS
+        }
+        Err(failure) => {
+            eprintln!(
+                "approval revocation failed for {approval_id}: {}",
+                failure.message
+            );
+            failure.code
+        }
+    }
+}
 
-    serde_json::to_vec(&envelope)
-        .map_err(|error| format!("approved evidence envelope could not be encoded: {error}"))
+/// Revoke flow (N2/N4/N5): the single-row CAS commits first; a lost race
+/// fails closed naming the exact recorded state. The escalated evidence
+/// record is appended after the state-machine write.
+async fn approve_revoke_inner(
+    pool: &sqlx::PgPool,
+    approval_id: &str,
+    by: &str,
+) -> Result<(String, i64), CommandFailure> {
+    let store = approvals::Approvals::new(pool.clone());
+    store.revoke(approval_id, by).await.map_err(|error| {
+        if matches!(error, approvals::ApprovalsError::NotFound(_)) {
+            CommandFailure::not_found(error.to_string())
+        } else {
+            CommandFailure::new(error.to_string())
+        }
+    })?;
+    let row = store
+        .get(approval_id)
+        .await
+        .map_err(|error| CommandFailure::new(error.to_string()))?
+        .ok_or_else(|| {
+            CommandFailure::new("revoked approval row could not be read back".to_owned())
+        })?;
+
+    let evidence = EvidenceStore::new(pool.clone());
+    let records = evidence
+        .get_by_request_id(&row.request_id)
+        .await
+        .map_err(|error| CommandFailure::new(error.to_string()))?;
+    let evidence_failure = |error: String| {
+        CommandFailure::new(format!(
+            "approval {approval_id} is revoked but its revocation evidence append failed \
+             (salsa check consistency will report the gap): {error}"
+        ))
+    };
+    let latest = records
+        .last()
+        .ok_or_else(|| {
+            evidence_failure(format!(
+                "request {} has no evidence records",
+                row.request_id
+            ))
+        })
+        .and_then(|record| LatestEnvelope::parse(&record.envelope).map_err(evidence_failure))?;
+    let envelope = revocation_envelope(&latest, &row, by).map_err(evidence_failure)?;
+    let (seq, _) = evidence
+        .append(&envelope)
+        .await
+        .map_err(|error| evidence_failure(error.to_string()))?;
+    Ok((row.approved_digest, seq))
+}
+
+/// N6: every approvals row must have matching grant (and revocation, when
+/// revoked) evidence, and every v1 envelope `approvals[]` entry must have a
+/// matching row. Matching is equality on gate, approver, and digest.
+fn approval_consistency_issues(
+    rows: &[approvals::ApprovalRow],
+    envelopes: &[EvidenceEnvelopeV1],
+) -> Vec<String> {
+    let entries: Vec<&EvidenceApprovalV1> = envelopes
+        .iter()
+        .flat_map(|envelope| envelope.approvals.iter().flatten())
+        .collect();
+    let mut issues = Vec::new();
+    for row in rows {
+        let granted = entries.iter().any(|entry| {
+            entry.gate == row.gate
+                && entry.approver == row.approver
+                && entry.approved_digest == row.approved_digest
+        });
+        if !granted {
+            issues.push(format!(
+                "approval {} ({}) has no grant evidence entry with gate {}, approver {}, digest {}",
+                row.approval_id,
+                row.state.as_str(),
+                row.gate,
+                row.approver,
+                row.approved_digest
+            ));
+        }
+        if row.state == approvals::ApprovalState::Revoked {
+            let by = row.state_changed_by.as_deref().unwrap_or("unknown");
+            let expected_defect =
+                revocation_defect(&row.approval_id, &row.approved_digest, &row.approver, by);
+            let revocation_evidenced = envelopes.iter().any(|envelope| {
+                envelope.outcome.status == OutcomeStatus::Escalated
+                    && envelope.outcome.escalation.as_ref().is_some_and(|record| {
+                        record.gate == row.gate && record.defects.contains(&expected_defect)
+                    })
+            });
+            if !revocation_evidenced {
+                issues.push(format!(
+                    "approval {} is revoked by {by} but has no revocation evidence record \
+                     naming it",
+                    row.approval_id
+                ));
+            }
+        }
+    }
+    for entry in entries {
+        let matched = rows.iter().any(|row| {
+            row.gate == entry.gate
+                && row.approver == entry.approver
+                && row.approved_digest == entry.approved_digest
+        });
+        if !matched {
+            issues.push(format!(
+                "evidence approval entry (gate {}, approver {}, digest {}) has no approvals row",
+                entry.gate, entry.approver, entry.approved_digest
+            ));
+        }
+    }
+    issues
 }
 
 fn verify_before_retrieval(database_url: &str) -> bool {
@@ -879,12 +1296,29 @@ fn consistency_command(request_id: &str, json_output: bool) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // The approval checks (N6) read every v1 record for the request: grant
+    // and revocation evidence is appended after the planning envelope.
+    let v1_envelopes = match v1_envelopes(&records) {
+        Ok(envelopes) => envelopes,
+        Err(error) => {
+            emit_consistency_error(json_output, "invalid_evidence", &error);
+            return ExitCode::FAILURE;
+        }
+    };
     let jaeger_url =
         std::env::var(JAEGER_QUERY_URL_ENV).unwrap_or_else(|_| DEFAULT_JAEGER_QUERY_URL.to_owned());
-    let (spans, attributions) = match runtime.block_on(async {
+    let (spans, attributions, approval_rows) = match runtime.block_on(async {
         let spans = query_jaeger_spans(&jaeger_url, request_id).await?;
         let attributions = query_attributions(&database_url, request_id).await?;
-        Ok::<_, String>((spans, attributions))
+        let pool = sqlx::PgPool::connect(&database_url)
+            .await
+            .map_err(|error| format!("approvals database connection failed: {error}"))?;
+        let approval_rows = approvals::Approvals::new(pool.clone())
+            .for_request(request_id)
+            .await
+            .map_err(|error| format!("approvals query failed: {error}"));
+        pool.close().await;
+        Ok::<_, String>((spans, attributions, approval_rows?))
     }) {
         Ok(values) => values,
         Err(error) => {
@@ -898,31 +1332,61 @@ fn consistency_command(request_id: &str, json_output: bool) -> ExitCode {
         }
     };
     let report = check_consistency(&envelope, &contracts, &spans, &attributions);
+    let approval_issues = approval_consistency_issues(&approval_rows, &v1_envelopes);
+    let clean = report.is_clean() && approval_issues.is_empty();
     if json_output {
+        let mut value = serde_json::to_value(&report).expect("consistency report serializes");
+        value["approval_issues"] =
+            serde_json::to_value(&approval_issues).expect("approval issues serialize");
+        if !clean {
+            value["status"] = Value::String("inconsistent".to_owned());
+        }
         println!(
             "{}",
-            serde_json::to_string(&report).expect("consistency report serializes")
+            serde_json::to_string(&value).expect("consistency report serializes")
         );
-    } else if report.is_clean() {
+    } else if clean {
         println!(
-            "Consistency is clean for {}: {} stages and {} invocations checked",
-            report.request_id, report.stages_checked, report.invocations_checked
+            "Consistency is clean for {}: {} stages, {} invocations, and {} approval(s) checked",
+            report.request_id,
+            report.stages_checked,
+            report.invocations_checked,
+            approval_rows.len()
         );
     } else {
         println!(
             "Consistency check found {} issue(s) for {}:",
-            report.issues.len(),
+            report.issues.len() + approval_issues.len(),
             report.request_id
         );
         for issue in &report.issues {
             println!("- {}", issue.message());
         }
+        for issue in &approval_issues {
+            println!("- {issue}");
+        }
     }
-    if report.is_clean() {
+    if clean {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     }
+}
+
+/// Decodes every record of a request that declares `evidence-envelope.v1`,
+/// skipping v0 records; an undecodable declared-v1 record is an error.
+fn v1_envelopes(records: &[EvidenceRecord]) -> Result<Vec<EvidenceEnvelopeV1>, String> {
+    let mut envelopes = Vec::new();
+    for record in records {
+        let probe: EvidenceSchemaVersionProbe = serde_json::from_slice(&record.envelope)
+            .map_err(|error| format!("evidence seq {} is invalid: {error}", record.seq))?;
+        if probe.schema_version == EVIDENCE_SCHEMA_VERSION_V1 {
+            let envelope: EvidenceEnvelopeV1 = serde_json::from_slice(&record.envelope)
+                .map_err(|error| format!("evidence seq {} is invalid: {error}", record.seq))?;
+            envelopes.push(envelope);
+        }
+    }
+    Ok(envelopes)
 }
 
 fn load_contracts(envelope: &EvidenceEnvelope) -> Result<Vec<StageContract>, String> {
@@ -1102,14 +1566,17 @@ fn emit_consistency_error(json_output: bool, reason: &str, message: &str) {
 mod tests {
     use super::{
         ApproveCommand, ArtifactCommand, CheckCommand, Cli, Command, CoverageOutcome,
-        ImportOutcome, approved_plan_envelope, coverage_report, import_directory,
-        is_artifact_hex_name, pretty_json,
+        ImportOutcome, LatestEnvelope, PLAN_APPROVAL_GATE, approvable_status,
+        approval_consistency_issues, approve_plan_inner, approve_revoke_inner,
+        assert_located_digest, coverage_report, import_directory, is_artifact_hex_name,
+        plan_grant_envelope, pretty_json, revocation_defect, revocation_envelope, v1_envelopes,
     };
+    use approvals::{ApprovalRow, ApprovalState};
     use artifact_store::{ArtifactStore, Provenance, digest};
     use chrono::{DateTime, Utc};
     use clap::Parser;
-    use contracts::{AcceptanceBasis, ApprovalSurface, EvidenceEnvelope, OutcomeStatus};
-    use evidence::{EvidenceStore, validate_envelope};
+    use contracts::{AcceptanceBasis, EvidenceEnvelopeV1, OutcomeStatus};
+    use evidence::EvidenceStore;
     use sqlx::{PgPool, postgres::PgConnectOptions};
     use std::{path::PathBuf, str::FromStr};
 
@@ -1200,6 +1667,12 @@ mod tests {
         .unwrap();
         sqlx::raw_sql(include_str!(
             "../../evidence/migrations/0001_evidence_store.sql"
+        ))
+        .execute(&migrator)
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../approvals/migrations/0001_approvals.sql"
         ))
         .execute(&migrator)
         .await
@@ -1452,93 +1925,380 @@ mod tests {
     }
 
     #[test]
-    fn parses_plan_approval() {
+    fn parses_plan_approval_and_revocation() {
         let cli = Cli::try_parse_from([
             "salsa",
             "approve",
             "plan",
             "01900000-0000-7000-8000-000000000001",
             "--approver",
-            "user@example.com",
+            "operator/mario",
         ])
         .expect("plan approval command parses");
         assert!(matches!(
             cli.command,
             Some(Command::Approve {
-                command: ApproveCommand::Plan { approver, .. }
-            }) if approver == "user@example.com"
+                command: ApproveCommand::Plan { approver, digest: None, .. }
+            }) if approver == "operator/mario"
         ));
+        let with_digest = Cli::try_parse_from([
+            "salsa",
+            "approve",
+            "plan",
+            "01900000-0000-7000-8000-000000000001",
+            "--approver",
+            "operator/mario",
+            "--resolve-escalation",
+            "--digest",
+            "sha256:aa",
+        ])
+        .unwrap();
+        assert!(matches!(
+            with_digest.command,
+            Some(Command::Approve {
+                command: ApproveCommand::Plan { resolve_escalation: true, digest: Some(digest), .. }
+            }) if digest == "sha256:aa"
+        ));
+        let revoke = Cli::try_parse_from([
+            "salsa",
+            "approve",
+            "revoke",
+            "01900000-0000-7000-8000-0000000000aa",
+            "--by",
+            "operator/mario",
+        ])
+        .unwrap();
+        assert!(matches!(
+            revoke.command,
+            Some(Command::Approve {
+                command: ApproveCommand::Revoke { approval_id, by }
+            }) if approval_id == "01900000-0000-7000-8000-0000000000aa" && by == "operator/mario"
+        ));
+        assert!(
+            Cli::try_parse_from(["salsa", "approve", "revoke", "x"]).is_err(),
+            "--by is required"
+        );
     }
 
     #[test]
-    fn approves_pending_plan_and_preserves_existing_decisions() {
-        let pending = br#"{"schema_version":"evidence-envelope.v0","request_id":"01900000-0000-7000-8000-000000000001","provenance":{"workflow_version":"test","policy_version":"test"},"stages":[],"policy":{"risk_tier":"T0","decisions":[]},"economics":{"model_cost_usd":0.0,"budget_utilization":0.0},"decisions":{"sampling":{"sampled":true,"verdict":"accept"}},"outcome":{"status":"pending"}}"#;
-        let at = DateTime::parse_from_rfc3339("2026-11-18T01:31:01Z")
-            .expect("valid timestamp")
+    fn approvable_status_preserves_the_pending_and_escalated_preconditions() {
+        assert!(approvable_status(OutcomeStatus::Pending, false).is_ok());
+        assert!(approvable_status(OutcomeStatus::Pending, true).is_ok());
+        let unresolved = approvable_status(OutcomeStatus::Escalated, false)
+            .expect_err("escalation resolution must be explicit");
+        assert!(unresolved.contains("expected pending"));
+        assert!(approvable_status(OutcomeStatus::Escalated, true).is_ok());
+        for status in [
+            OutcomeStatus::Accepted,
+            OutcomeStatus::Rejected,
+            OutcomeStatus::Abandoned,
+        ] {
+            let error = approvable_status(status, true)
+                .expect_err("terminal non-escalated outcome must remain unapprovable");
+            assert!(error.contains("expected pending or escalated"));
+        }
+    }
+
+    fn plan_digest_fixture(index: u8) -> String {
+        format!("sha256:{}", format!("{index:x}").repeat(64))
+    }
+
+    fn v0_stage(stage_id: u8, name: &str, artifacts: &str) -> String {
+        format!(
+            r#"{{"stage_id":"01900000-0000-7000-8000-0000000000{stage_id:02x}","name":"{name}","kind":"probabilistic","verdict_kind":"report-only","verdict":"report","started_at":"2026-11-20T12:00:00Z","ended_at":"2026-11-20T12:00:01Z","attempts":1,"artifacts":{artifacts}}}"#
+        )
+    }
+
+    fn v0_latest(stages: &str, outcome: &str) -> LatestEnvelope {
+        let bytes = format!(
+            r#"{{"schema_version":"evidence-envelope.v0","request_id":"01900000-0000-7000-8000-000000000001","provenance":{{"workflow_version":"test","policy_version":"test"}},"stages":[{stages}],"policy":{{"risk_tier":"T0","decisions":[]}},"economics":{{"model_cost_usd":0.0,"budget_utilization":0.0}},"outcome":{outcome}}}"#
+        );
+        LatestEnvelope::parse(bytes.as_bytes()).expect("fixture envelope parses")
+    }
+
+    #[test]
+    fn locates_the_last_plan_producing_stage_digest_never_the_gate() {
+        let architect = plan_digest_fixture(0xa);
+        let revised = plan_digest_fixture(0xb);
+        let verdict = plan_digest_fixture(0xc);
+        let stages = [
+            v0_stage(1, "architect", &format!(r#"["{architect}"]"#)),
+            v0_stage(2, "revise", &format!(r#"["{revised}"]"#)),
+            v0_stage(3, "happy-gate", &format!(r#"["{verdict}"]"#)),
+        ]
+        .join(",");
+        let latest = v0_latest(&stages, r#"{"status":"pending"}"#);
+        assert_eq!(latest.plan_digest().unwrap(), revised);
+
+        let v1 = format!(
+            r#"{{"schema_version":"evidence-envelope.v1","request_id":"01900000-0000-7000-8000-000000000001","request_type":"plan","provenance":{{"workflow_version":"test","policy_version":"test"}},"stages":[{{"stage_id":"01900000-0000-7000-8000-000000000002","name":"architect","kind":"probabilistic","actor":{{"performer":{{"kind":"model","id":"planner"}},"accountable":"operator/mario"}},"verdict_kind":"report-only","verdict":"report","started_at":"2026-11-20T12:00:00Z","ended_at":"2026-11-20T12:00:01Z","attempts":1,"artifacts":["{architect}"]}}],"policy":{{"risk_tier":"T0","decisions":[]}},"economics":{{"model_cost_usd":0.0,"budget_utilization":0.0}},"outcome":{{"status":"pending"}}}}"#
+        );
+        let latest = LatestEnvelope::parse(v1.as_bytes()).unwrap();
+        assert_eq!(latest.plan_digest().unwrap(), architect);
+    }
+
+    #[test]
+    fn plan_digest_locating_fails_closed() {
+        let verdict = plan_digest_fixture(0xc);
+        let gate_only = v0_latest(
+            &v0_stage(3, "happy-gate", &format!(r#"["{verdict}"]"#)),
+            r#"{"status":"pending"}"#,
+        );
+        assert!(
+            gate_only
+                .plan_digest()
+                .unwrap_err()
+                .contains("no plan-producing stage")
+        );
+
+        let two = v0_latest(
+            &v0_stage(
+                1,
+                "architect",
+                &format!(r#"["{}","{}"]"#, plan_digest_fixture(0xa), verdict),
+            ),
+            r#"{"status":"pending"}"#,
+        );
+        assert!(
+            two.plan_digest()
+                .unwrap_err()
+                .contains("exactly one artifacts entry, found 2")
+        );
+
+        let not_a_digest = v0_latest(
+            &v0_stage(1, "architect", r#"["plan.v1"]"#),
+            r#"{"status":"pending"}"#,
+        );
+        assert!(
+            not_a_digest
+                .plan_digest()
+                .unwrap_err()
+                .contains("not a sha256 digest reference")
+        );
+    }
+
+    #[test]
+    fn digest_assertion_fails_closed_on_mismatch() {
+        let located = plan_digest_fixture(0xa);
+        assert!(assert_located_digest(&located, None).is_ok());
+        assert!(assert_located_digest(&located, Some(&located)).is_ok());
+        let error = assert_located_digest(&located, Some(&plan_digest_fixture(0xb)))
+            .expect_err("asserted digest mismatch must fail closed");
+        assert!(error.contains(&located));
+        assert!(error.contains(&plan_digest_fixture(0xb)));
+    }
+
+    #[test]
+    fn grant_envelope_is_v1_and_carries_the_reserved_digest() {
+        let approved = plan_digest_fixture(0xa);
+        let latest = v0_latest(
+            &v0_stage(1, "architect", &format!(r#"["{approved}"]"#)),
+            r#"{"status":"pending"}"#,
+        );
+        let at = DateTime::parse_from_rfc3339("2026-11-20T16:05:00Z")
+            .unwrap()
             .with_timezone(&Utc);
-
-        let encoded = approved_plan_envelope(pending, "user@example.com", at, false)
-            .expect("pending plan can be approved");
-        let envelope: EvidenceEnvelope =
-            serde_json::from_slice(&encoded).expect("approved envelope decodes");
-        validate_envelope(&encoded).expect("approved envelope satisfies evidence contract");
-
+        let encoded = plan_grant_envelope(&latest, "operator/mario", &approved, at).unwrap();
+        let envelope: EvidenceEnvelopeV1 =
+            serde_json::from_slice(&encoded).expect("grant envelope decodes as v1");
+        assert_eq!(envelope.schema_version, "evidence-envelope.v1");
+        assert_eq!(
+            envelope.request_id.to_string(),
+            "01900000-0000-7000-8000-000000000001"
+        );
         assert_eq!(envelope.outcome.status, OutcomeStatus::Accepted);
         assert_eq!(
             envelope.outcome.acceptance_basis,
             Some(vec![AcceptanceBasis::HumanVerdict])
         );
-        let decisions = envelope.decisions.expect("decisions recorded");
-        assert!(decisions.sampling.is_some());
-        let approvals = decisions.approvals.expect("approval recorded");
+        let approvals = envelope.approvals.expect("approval recorded");
         assert_eq!(approvals.len(), 1);
-        assert_eq!(approvals[0].approver, "user@example.com");
-        assert_eq!(approvals[0].surface, ApprovalSurface::PlanApproval);
-        assert_eq!(approvals[0].at, at);
+        assert_eq!(approvals[0].gate, PLAN_APPROVAL_GATE);
+        assert_eq!(approvals[0].approver, "operator/mario");
+        assert_eq!(approvals[0].approved_digest, approved);
+        assert_eq!(approvals[0].granted_at, at);
     }
 
-    #[test]
-    fn resolves_escalated_plan_only_with_explicit_flag() {
-        let escalated = br#"{"schema_version":"evidence-envelope.v0","request_id":"01900000-0000-7000-8000-000000000001","provenance":{"workflow_version":"test","policy_version":"test"},"stages":[],"policy":{"risk_tier":"T0","decisions":[]},"economics":{"model_cost_usd":0.0,"budget_utilization":0.0},"outcome":{"status":"escalated","escalation":{"gate":"critique","iterations":3,"defects":["operator decision required"]}}}"#;
-        let without_flag = approved_plan_envelope(escalated, "user@example.com", Utc::now(), false)
-            .expect_err("escalation resolution must be explicit");
-        assert!(without_flag.contains("expected pending"));
-
-        let encoded = approved_plan_envelope(escalated, "user@example.com", Utc::now(), true)
-            .expect("explicit escalation resolution succeeds");
-        validate_envelope(&encoded).expect("resolved envelope satisfies evidence contract");
-        let envelope: EvidenceEnvelope = serde_json::from_slice(&encoded).unwrap();
-        assert_eq!(envelope.outcome.status, OutcomeStatus::Accepted);
-        assert!(envelope.outcome.escalation.is_none());
-    }
-
-    #[test]
-    fn refuses_rejected_and_abandoned_even_with_resolution_flag() {
-        for status in ["rejected", "abandoned"] {
-            let bytes = format!(
-                "{{\"schema_version\":\"evidence-envelope.v0\",\"request_id\":\"01900000-0000-7000-8000-000000000001\",\"provenance\":{{\"workflow_version\":\"test\",\"policy_version\":\"test\"}},\"stages\":[],\"policy\":{{\"risk_tier\":\"T0\",\"decisions\":[]}},\"economics\":{{\"model_cost_usd\":0.0,\"budget_utilization\":0.0}},\"outcome\":{{\"status\":\"{status}\"}}}}"
-            );
-            let error =
-                approved_plan_envelope(bytes.as_bytes(), "user@example.com", Utc::now(), true)
-                    .expect_err("terminal non-escalated outcome must remain unapprovable");
-            assert!(error.contains("expected pending or escalated"));
+    fn approval_row(state: ApprovalState) -> ApprovalRow {
+        let revoked = state == ApprovalState::Revoked;
+        ApprovalRow {
+            approval_id: "01900000-0000-7000-8000-0000000000aa".to_owned(),
+            request_id: "01900000-0000-7000-8000-000000000001".to_owned(),
+            gate: PLAN_APPROVAL_GATE.to_owned(),
+            approved_digest: plan_digest_fixture(0xa),
+            approver: "operator/mario".to_owned(),
+            state,
+            consumer_key: revoked.then(|| "revoked".to_owned()),
+            state_changed_by: revoked.then(|| "operator/sam".to_owned()),
         }
     }
 
     #[test]
-    fn pending_approval_also_works_with_resolution_flag() {
-        let pending = br#"{"schema_version":"evidence-envelope.v0","request_id":"01900000-0000-7000-8000-000000000001","provenance":{"workflow_version":"test","policy_version":"test"},"stages":[],"policy":{"risk_tier":"T0","decisions":[]},"economics":{"model_cost_usd":0.0,"budget_utilization":0.0},"outcome":{"status":"pending"}}"#;
-        let encoded = approved_plan_envelope(pending, "user@example.com", Utc::now(), true)
-            .expect("pending remains approvable with flag");
-        validate_envelope(&encoded).unwrap();
+    fn revocation_envelope_is_escalated_and_names_the_approval() {
+        let latest = v0_latest(
+            &v0_stage(
+                1,
+                "architect",
+                &format!(r#"["{}"]"#, plan_digest_fixture(0xa)),
+            ),
+            r#"{"status":"accepted","acceptance_basis":["human-verdict"]}"#,
+        );
+        let row = approval_row(ApprovalState::Revoked);
+        let encoded = revocation_envelope(&latest, &row, "operator/sam").unwrap();
+        let envelope: EvidenceEnvelopeV1 =
+            serde_json::from_slice(&encoded).expect("revocation envelope decodes as v1");
+        assert_eq!(envelope.outcome.status, OutcomeStatus::Escalated);
+        assert!(envelope.approvals.is_none());
+        let escalation = envelope.outcome.escalation.expect("escalation recorded");
+        assert_eq!(escalation.gate, PLAN_APPROVAL_GATE);
+        assert_eq!(escalation.iterations, 1);
+        assert_eq!(
+            escalation.defects,
+            vec![revocation_defect(
+                &row.approval_id,
+                &row.approved_digest,
+                &row.approver,
+                "operator/sam"
+            )]
+        );
+    }
+
+    fn v1_record(extra: &str, outcome: &str) -> EvidenceEnvelopeV1 {
+        let bytes = format!(
+            r#"{{"schema_version":"evidence-envelope.v1","request_id":"01900000-0000-7000-8000-000000000001","request_type":"plan","provenance":{{"workflow_version":"test","policy_version":"test"}},"stages":[],"policy":{{"risk_tier":"T0","decisions":[]}},"economics":{{"model_cost_usd":0.0,"budget_utilization":0.0}},{extra}"outcome":{outcome}}}"#
+        );
+        serde_json::from_slice(bytes.as_bytes()).expect("v1 fixture decodes")
+    }
+
+    fn grant_record(row: &ApprovalRow) -> EvidenceEnvelopeV1 {
+        v1_record(
+            &format!(
+                r#""approvals":[{{"gate":"{}","approver":"{}","approved_digest":"{}","granted_at":"2026-11-20T16:05:00Z"}}],"#,
+                row.gate, row.approver, row.approved_digest
+            ),
+            r#"{"status":"accepted","acceptance_basis":["human-verdict"]}"#,
+        )
     }
 
     #[test]
-    fn refuses_to_approve_nonpending_latest_envelope() {
-        let accepted = br#"{"schema_version":"evidence-envelope.v0","request_id":"01900000-0000-7000-8000-000000000001","provenance":{"workflow_version":"test","policy_version":"test"},"stages":[],"policy":{"risk_tier":"T0","decisions":[]},"economics":{"model_cost_usd":0.0,"budget_utilization":0.0},"outcome":{"status":"accepted","acceptance_basis":["human-verdict"]}}"#;
-        let error = approved_plan_envelope(accepted, "user@example.com", Utc::now(), false)
-            .expect_err("accepted envelope must not be approved again");
-        assert!(error.contains("expected pending"));
+    fn approval_consistency_reports_rows_without_evidence_and_entries_without_rows() {
+        let reserved = approval_row(ApprovalState::Reserved);
+
+        // A row whose grant evidence record is missing is reported (N5 gap).
+        let issues = approval_consistency_issues(std::slice::from_ref(&reserved), &[]);
+        assert_eq!(issues.len(), 1);
+        assert!(issues[0].contains(&reserved.approval_id));
+        assert!(issues[0].contains("no grant evidence entry"));
+
+        // A matching grant record closes the gap.
+        let grant = grant_record(&reserved);
+        assert!(
+            approval_consistency_issues(
+                std::slice::from_ref(&reserved),
+                std::slice::from_ref(&grant)
+            )
+            .is_empty()
+        );
+
+        // An envelope approvals[] entry without a row is reported.
+        let issues = approval_consistency_issues(&[], std::slice::from_ref(&grant));
+        assert_eq!(issues.len(), 1);
+        assert!(issues[0].contains("no approvals row"));
+
+        // A revoked row needs the revocation evidence record too.
+        let revoked = approval_row(ApprovalState::Revoked);
+        let issues = approval_consistency_issues(
+            std::slice::from_ref(&revoked),
+            std::slice::from_ref(&grant),
+        );
+        assert_eq!(issues.len(), 1);
+        assert!(issues[0].contains("no revocation evidence record"));
+        let revocation = v1_record(
+            "",
+            &format!(
+                r#"{{"status":"escalated","escalation":{{"gate":"{}","iterations":1,"defects":["{}"]}}}}"#,
+                revoked.gate,
+                revocation_defect(
+                    &revoked.approval_id,
+                    &revoked.approved_digest,
+                    &revoked.approver,
+                    "operator/sam"
+                )
+            ),
+        );
+        assert!(
+            approval_consistency_issues(std::slice::from_ref(&revoked), &[grant, revocation])
+                .is_empty()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
+    fn grants_and_revokes_a_digest_bound_plan_approval_end_to_end() {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            with_disposable_database("approve", |writer| async move {
+                let request_id = "01900000-0000-7000-8000-000000000601";
+                let approved = plan_digest_fixture(0xd);
+                let seed = format!(
+                    r#"{{"schema_version":"evidence-envelope.v0","request_id":"{request_id}","provenance":{{"workflow_version":"test","policy_version":"test"}},"stages":[{{"stage_id":"01900000-0000-7000-8000-000000000602","name":"architect","kind":"deterministic","verdict_kind":"report-only","verdict":"report","started_at":"2026-11-20T12:00:00Z","ended_at":"2026-11-20T12:00:01Z","attempts":1,"artifacts":["{approved}"]}}],"policy":{{"risk_tier":"T0","decisions":[]}},"economics":{{"model_cost_usd":0.0,"budget_utilization":0.0}},"outcome":{{"status":"pending"}}}}"#
+                );
+                let evidence = EvidenceStore::new(writer.clone());
+                evidence.append(seed.as_bytes()).await.unwrap();
+
+                // An asserted digest that does not match the located one
+                // fails closed before any row is written.
+                let mismatch = approve_plan_inner(
+                    &writer,
+                    request_id,
+                    "operator/mario",
+                    false,
+                    Some(&plan_digest_fixture(0xe)),
+                )
+                .await
+                .expect_err("digest mismatch fails closed");
+                assert!(mismatch.message.contains("does not match asserted"));
+
+                let seq = approve_plan_inner(
+                    &writer,
+                    request_id,
+                    "operator/mario",
+                    false,
+                    Some(&approved),
+                )
+                .await
+                .expect("grant succeeds");
+                let store = approvals::Approvals::new(writer.clone());
+                let rows = store.for_request(request_id).await.unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].state, ApprovalState::Reserved);
+                assert_eq!(rows[0].approved_digest, approved);
+                assert_eq!(rows[0].approver, "operator/mario");
+
+                let records = evidence.get_by_request_id(request_id).await.unwrap();
+                let envelopes = v1_envelopes(&records).unwrap();
+                assert!(approval_consistency_issues(&rows, &envelopes).is_empty());
+
+                let (digest, revoke_seq) =
+                    approve_revoke_inner(&writer, &rows[0].approval_id, "operator/sam")
+                        .await
+                        .expect("revocation succeeds");
+                assert_eq!(digest, approved);
+                assert!(revoke_seq > seq);
+                let rows = store.for_request(request_id).await.unwrap();
+                assert_eq!(rows[0].state, ApprovalState::Revoked);
+                assert_eq!(rows[0].state_changed_by.as_deref(), Some("operator/sam"));
+
+                let second = approve_revoke_inner(&writer, &rows[0].approval_id, "operator/sam")
+                    .await
+                    .expect_err("an already-revoked approval cannot be revoked again");
+                assert!(second.message.contains("revoked"));
+
+                let records = evidence.get_by_request_id(request_id).await.unwrap();
+                let envelopes = v1_envelopes(&records).unwrap();
+                assert!(approval_consistency_issues(&rows, &envelopes).is_empty());
+            })
+            .await;
+        });
     }
 
     #[test]
