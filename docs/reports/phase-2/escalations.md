@@ -625,3 +625,58 @@ contradict the existing "unmodified" wording.
 **Resolution.** Ruled 2026-11-20 (architect): pinned-set assertion
 extended to the frozen 11-name vocabulary as mechanical consequence of
 AC1; ticket amended on main (b647626). Candidate resolution 1 adopted.
+
+## E2-14 — SALSA-2-10 planning run escalated five mandatory conflicts; all five ruled (2026-11-20)
+
+Planning run `01a1fad7-5973-7bf9-a507-010d294c30b1` (evidence seq 37,
+$4.87, outcome `escalated` at the critique gate after 4 iterations)
+surfaced five mandatory escalations, E-SALSA-2-10-01 through -05. Each is
+a genuine spec conflict, not planner noise. Architect rulings, all
+recorded as amendments to the SALSA-2-10 ticket (phase-2 tickets and
+`crates/**`/`contracts/stages/**` are not locked):
+
+**E-SALSA-2-10-01 — test contract declares no command.** Ruled: the test
+command arrives as a digest-addressed `test-command.v1` input artifact
+(`{"argv": […], "cwd": "…"}`, argv executed without shell interpolation).
+The ticket is authorized to add `test-command.v1` to
+`contracts/stages/test.v0.json` `inputs` — the file is not locked, the
+version-bump precedent is SALSA-2-16, and test.v0 has no downstream
+consumer until 2-11 exists. Runner fail-closes when the artifact is
+absent/malformed.
+
+**E-SALSA-2-10-02 — destroy removes the workspace before export.** Ruled:
+additive sandbox lifecycle operation `quiesce` (stop+remove workload and
+proxy containers and network, retain workspace; postcondition =
+inspect-absence of both containers). Order: wait → quiesce →
+export/digest → destroy. Destroy semantics unchanged. Failure ladder
+defined (quiesce-fail ⇒ destroy w/ typed failure; export-fail ⇒ destroy;
+destroy-fail-after-export ⇒ artifacts stand).
+
+**E-SALSA-2-10-03 — loopback listener vs host.docker.internal.** Ruled:
+supported mechanism is Docker Desktop host-loopback forwarding (macOS —
+the factory's actual Plane A host, exercised live by 2-09's smoke test).
+Proof obligations: bound-local-addr-is-loopback assertion (constructive)
+plus the live conformance test. Linux portability = gap-ledger row.
+Adjunct ruling: one registered token owns exactly one admitted
+`GatewaySession` for the whole stage; facade never uses
+fresh-session-per-call `Gateway::invoke`.
+
+**E-SALSA-2-10-04 — no durable idempotency binding exists.** Ruled:
+2-10 provides content-addressed write idempotency only. Durable
+`{idempotency_key → digest}` claims and differing-bytes mismatch
+detection are workflow-composition state — deferred to SALSA-2-11, whose
+ticket MUST include an atomic claim operation (related: 2-08 three-way
+digest binding).
+
+**E-SALSA-2-10-05 — 300 s credential lifetime vs 3600 s stages.** Ruled:
+the planner generalized `authority.max_credential_ttl_seconds: 300` from
+the harness request fixture. The frozen schema's own field description
+scopes that bound to provider platform credentials (GitHub installation
+tokens, ADR-0004). The facade bearer token is an internal session-binding
+secret, not a minted platform credential — the bound does not apply. No
+rotation protocol; lifetime = registration window; revoked on every
+terminal path.
+
+Follow-ups owed: gap-ledger row (Linux facade portability); SALSA-2-11
+authoring must carry the idempotency claim + the `test-command.v1`
+dispatch-time production.

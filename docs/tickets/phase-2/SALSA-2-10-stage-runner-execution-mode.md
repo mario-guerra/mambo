@@ -60,6 +60,38 @@ a stage sandbox, with these properties:
   token that is not currently registered (never minted, or already
   revoked) fails closed. No per-request nonce or signing protocol at n=1;
   per-request credentials are an enterprise gap-ledger candidate.
+- **Credential-lifetime scope ruling (E-SALSA-2-10-05, resolved).** The
+  request envelope's `authority.max_credential_ttl_seconds` bound is
+  scoped by the frozen schema's own field description to **provider
+  platform credentials** (GitHub installation tokens, revoked via
+  `DELETE /installation/token`, per ADR-0004). The facade bearer token is
+  an internal session-binding secret for a loopback service — it is not a
+  minted platform credential and that bound **does not apply to it**.
+  There is NO token rotation protocol: the token lives exactly the
+  registration window (which may span the contract's full wall-time
+  budget) and is revoked on every terminal path (normal completion,
+  timeout, failure, crash cleanup). Plans must not derive a 300-second
+  facade-token limit from the request fixture.
+- **Session ownership ruling (E-SALSA-2-10-03 adjunct, resolved).**
+  Registering a token creates and owns **exactly one** admitted
+  `GatewaySession` for that stage; every facade request bearing the token
+  is routed through that session (serialized), preserving cumulative
+  spend and turn accounting across the multi-turn stage. `Gateway::invoke`
+  (fresh-session-per-call) must not be used by the facade.
+- **Reachability ruling (E-SALSA-2-10-03, resolved).** The supported
+  mechanism is **Docker Desktop host-loopback forwarding**: on Docker
+  Desktop (macOS — the factory's Plane A host platform, as exercised live
+  by SALSA-2-09's smoke test), container connections to
+  `host.docker.internal` are forwarded by the Desktop VM's host relay and
+  are accepted by listeners bound to `127.0.0.1`. Proof obligations:
+  (a) a unit/integration assertion that the facade listener's bound
+  `local_addr` is a loopback address (constructive proof that no routable
+  interface accepts connections), and (b) the live conformance test (N7)
+  proving the container → proxy → `host.docker.internal` → facade path
+  end-to-end. On a platform without this forwarding the facade is simply
+  unreachable — fail-closed, attributed in proxy logs; Linux-host
+  portability (gateway-IP binding + compensating controls) is a
+  **gap-ledger row**, not in scope.
 - The facade **delegates** to `model_gateway::Gateway` — routing (by
   frozen stage name against `config/routing.v2.toml`, fail-closed, no
   tier fallback), budgets, price cards, attribution rows, and span events
@@ -109,10 +141,24 @@ For contracts with `kind: probabilistic` (`code`, `review`, `fix`):
   `fix` additionally emits `patch-diff.v1` (textual diff of the same
   range); `review` emits `review.v1` and `review-findings.v1` with a
   structured go/hold verdict conforming to its `verdict_spec`.
-- **Digest-after-verify ordering:** output digests are computed only after
-  the sandbox is destroyed (nothing can still mutate the workspace), and
-  the digest recorded is the digest of the bytes actually stored in the
-  CAS. Re-digest-with-lineage on later mutation is 2-11's concern; this
+- **Quiescence-then-export ordering (E-SALSA-2-10-02, resolved).** The
+  lifecycle is `… → wait → quiesce → export/digest → destroy`. Add an
+  **additive** sandbox lifecycle operation `quiesce` that stops and
+  removes the stage's workload container, proxy container, and network
+  while **retaining the workspace directory**; its postcondition is that
+  no container of this stage exists (verified by inspect-absence), so no
+  workload process can mutate the workspace. The runner then exports
+  bundles/diffs/reports from the host-side workspace path, computes
+  digests, and persists to CAS; the digest recorded is the digest of the
+  bytes actually stored. Only then does the existing `destroy` run
+  (removing the workspace; its semantics are unchanged — cleanup must
+  tolerate already-removed containers). Failure behavior: quiesce failure
+  ⇒ immediate destroy, typed tooling failure, no artifacts; export
+  failure ⇒ destroy still runs; destroy failure after export ⇒ artifacts
+  stand, failure surfaced. Timeout cleanup follows the same order with
+  best-effort export. Reports are captured from runner-owned files and
+  captured stdout/stderr read only after quiescence.
+  Re-digest-with-lineage on later mutation is 2-11's concern; this
   ticket must simply never digest before quiescence.
 - A bundle must round-trip: `git bundle verify` + clone-from-bundle
   reproduces exactly the exported range (tested).
@@ -124,15 +170,32 @@ N2 materialization rule (tests run against the patched tree, never the
 base), executes the declared test command in the sandbox, captures
 stdout/stderr/exit status into a `test-report.v1` artifact in the CAS, and
 derives the contract's pass-fail verdict from the exit status.
+- **Test-command source ruling (E-SALSA-2-10-01, resolved).** The command
+  is supplied as a digest-addressed **`test-command.v1` input artifact**:
+  a UTF-8 JSON document `{"argv": ["…", …], "cwd": "relative/path"}`.
+  `argv` is executed directly (no shell interpolation — deterministic and
+  injection-safe); `cwd` is relative to the workspace root. This ticket is
+  **authorized to amend `contracts/stages/test.v0.json`** to add
+  `test-command.v1` to its `inputs` (contracts/stages is not locked;
+  version-bump precedent SALSA-2-16; test.v0 has no downstream consumer
+  yet — the execution workflow is unbuilt until 2-11). The runner
+  fail-closes if the artifact is absent or malformed. Producing the
+  artifact at dispatch time is 2-11/2-12's concern; N7's tests produce it
+  as a fixture.
 
 **N5 — Contract enforcement in the runner.** Budgets: wall time via the
 sandbox timeout; `cost_usd` and `max_agent_turns` enforced by gateway
 accounting surfaced through the facade (mid-stage refusal taxonomy classes
 already exist in `crates/stage-runner`). Retry: honor each contract's
 `retry.class` (`transport-only` for probabilistic stages; `none` for
-test). Idempotency: CAS writes keyed so a re-run of the same
-`idempotency_key` with identical bytes is a no-op and with differing bytes
-is a loud mismatch (the CAS already provides this). `tool_allowlist` is
+test). **Idempotency scope ruling (E-SALSA-2-10-04, resolved):** this
+ticket provides **content-addressed write idempotency only** — a re-run
+producing identical bytes is a digest-level no-op (the CAS provides
+this). Durable `{idempotency_key → digest}` claim-binding and
+differing-bytes mismatch detection are **workflow-composition state,
+deferred to SALSA-2-11** (whose authoring must include an atomic claim
+operation; related check: SALSA-2-08 three-way digest binding). The
+runner makes no cross-run idempotency claims. `tool_allowlist` is
 empty in all four contracts — no additional tools are granted.
 
 **N6 — Routing config for execution stages.** Add `code`, `review`, and
@@ -147,8 +210,10 @@ correct behavior).
 - Unit tests with a fake command runner / fake gateway covering: facade
   identity+token fail-closed paths (unregistered/revoked token rejected;
   registered token reusable across multiple requests) and attribution
-  delegation; runner sequencing (provision → materialize → launch → exec
-  → destroy → digest); the materialization chain with a fixture bundle
+  delegation; single-session-per-registration accounting continuity;
+  runner sequencing (provision → materialize → launch → exec → wait →
+  quiesce → export/digest → destroy); the materialization chain with a
+  fixture bundle
   (verify → fetch → checkout; wrong-base bundle and head mismatch both
   fail before invocation); HEAD-advance verification; bundle export range
   correctness; test-stage verdict from exit status; budget-refusal
@@ -175,11 +240,16 @@ correct behavior).
    bundles).
 3. A `code` stage run produces a CAS-stored `patch.v1` git bundle that
    verifies and clones to exactly the commits the agent made (live test);
-   digests are computed only post-destroy (unit-tested ordering).
+   digests are computed only post-quiescence and pre-destroy per the N3
+   ordering (unit-tested ordering, including quiesce-failure and
+   export-failure paths).
 4. The `test` stage produces `test-report.v1` and a pass-fail verdict from
-   exit status with zero model traffic (unit-tested with fake runner).
-5. Budgets, retry classes, and idempotency behave per contract
-   (unit-tested, including at least one mid-stage budget refusal).
+   exit status with zero model traffic, with the command taken from a
+   `test-command.v1` fixture artifact and a missing/malformed command
+   artifact failing closed (unit-tested with fake runner).
+5. Budgets, retry classes, and content-addressed write idempotency behave
+   per contract as scoped by N5 (unit-tested, including at least one
+   mid-stage budget refusal).
 6. `config/routing.v2.toml` routes code/review/fix per N6 and the review
    route differs from the code/fix route (asserted by a config test).
 7. Standard DoD green from `crates/`: `cargo fmt --check`,
@@ -193,9 +263,11 @@ correct behavior).
 - Approval reservation/consumption — SALSA-2-05 / SALSA-2-08.
 - Operator dispatch CLI — SALSA-2-12.
 - PR opening / Plane B — later.
-- Any change to `contracts/schemas/*`, `contracts/stages/*`, or the
-  sandbox crate's public lifecycle semantics (additive helpers are fine;
-  behavioral changes to launch/wait/destroy are not).
+- Any change to `contracts/schemas/*`; any change to `contracts/stages/*`
+  **except** the single E-SALSA-2-10-01-authorized addition of
+  `test-command.v1` to `test.v0.json` `inputs`; any behavioral change to
+  the sandbox crate's existing launch/wait/destroy semantics (additive
+  helpers — including the N3 `quiesce` operation — are fine).
 - Exposing the facade on a non-loopback interface, adding authn schemes
   beyond the per-launch token, or any provider call path that bypasses
   `model_gateway::Gateway`.
