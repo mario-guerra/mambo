@@ -571,3 +571,57 @@ bump and edits to locked conformance tests for zero semantic gain.
 **Operator note.** This correction applies your prior D3 ratification;
 it does not change any decision you made. Flagging it here for the
 record because Amendment 1 as ratified contained the defective word.
+
+## E2-13 — SALSA-2-02 builder STOP: AC1 and AC3 are jointly unsatisfiable (2026-11-20)
+
+**What happened.** The SALSA-2-02 builder (direct dispatch, branch
+`build/salsa-2-02`) authored the four execution stage contracts exactly
+per N1–N5 and ran the pre-existing conformance suite before committing.
+The first pre-existing test failed — not on the new contracts, but on
+its own pinned stage-name set.
+
+**The exact conflict.**
+- AC1/N1 require four new files under `contracts/stages/`
+  (`code.v0.json`, `review.v0.json`, `fix.v0.json`, `test.v0.json`).
+- AC3/N6 require that "the two pre-existing tests in
+  `stage_contracts.rs` are unmodified and green."
+- `crates/contracts/tests/stage_contracts.rs` lines 97–110
+  (`all_stage_contracts_validate_and_reference_hashed_skills`) end with
+  `assert_eq!(contracts.keys()…, expected_names)` where
+  `expected_names` is pinned to the seven planning stages, followed by
+  `assert_eq!(files.len(), expected_names.len())`. Any new `*.json`
+  file in `contracts/stages/` fails the test. AC1 and AC3 cannot both
+  hold.
+
+**False premise in the ticket's Verified facts.** The claim "New
+contract files are picked up automatically" is true for schema
+validation and skill-hash verification but omits the pinned-set
+assertion — an E2-08-class unverified claim.
+
+**Empirical evidence (run 2026-11-20, worktree `build/salsa-2-02`).**
+With the four N1 files present, `cargo test --test stage_contracts`
+yields: `planning_loop_gates_route_to_revise_with_independent_model_tiers
+… ok`; `all_stage_contracts_validate_and_reference_hashed_skills …
+FAILED` at line 106 with
+`left: ["architect", "code", "context-snapshot", "critique", "fix",
+"happy-gate", "intake-classify", "review", "revise", "test", "tickets"]`
+vs `right:` the seven planning names. The failure point proves all 11
+contracts passed per-file schema validation and skill-hash checks
+(lines 57–95 run before the assertion) — the four new contracts are
+themselves conformant.
+
+**State left behind.** The four schema-valid contract files and this
+entry are present, uncommitted, on `build/salsa-2-02`. No commit was
+made; no locked file touched; the N6 wiring test was not yet added.
+
+**Candidate resolutions (for architect disposition; builder does not
+rule).** (a) Amend the ticket to permit extending the pinned
+`expected_names`/count assertion in the first pre-existing test with
+the four new names — a mechanical consequence of AC1 that preserves
+the test's intent (closed vocabulary, no stray files); or (b) rewrite
+AC3/N6 clean per the one-amendment-layer rule if an amendment would
+contradict the existing "unmodified" wording.
+
+**Resolution.** Ruled 2026-11-20 (architect): pinned-set assertion
+extended to the frozen 11-name vocabulary as mechanical consequence of
+AC1; ticket amended on main (b647626). Candidate resolution 1 adopted.
