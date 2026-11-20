@@ -1,10 +1,11 @@
 use artifact_store::ArtifactStore;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use context_snapshot::run_context_snapshot_stage;
 use contracts::{
     EVIDENCE_SCHEMA_VERSION, Economics, EscalationRecord, EvidenceEnvelope, EvidenceOutcome,
-    OutcomeStatus, PolicyDecision, PolicyDecisionValue, PolicyRecord, Provenance, RequestEnvelope,
-    RiskTier, StageContract, StageKind, StageName, StageRecord, StageVerdict, VerdictKind,
+    ExceptionKind, OutcomeStatus, PolicyDecision, PolicyDecisionValue, PolicyException,
+    PolicyRecord, Provenance, RequestEnvelope, RiskTier, StageContract, StageKind, StageName,
+    StageRecord, StageVerdict, VerdictKind,
 };
 use evidence::telemetry::{
     RequestId, RequestReference, SpanScope, StageId, StageReference, Telemetry,
@@ -391,6 +392,12 @@ impl PlanningMachine {
             PlanningError::Validation("workflow has no classified risk".to_owned())
         })?;
         let budget = self.invocation.request.request.budgets.cost_usd;
+        let budget_utilization = if budget == 0.0 {
+            0.0
+        } else {
+            self.model_spend_usd / budget
+        };
+        let assembled_at = Utc::now();
         let envelope = EvidenceEnvelope {
             schema_version: EVIDENCE_SCHEMA_VERSION.to_owned(),
             request_id: self.invocation.request.request.id,
@@ -413,18 +420,19 @@ impl PlanningMachine {
                 risk_tier: risk,
                 tier_raised: None,
                 decisions: self.decisions,
-                exceptions: None,
+                exceptions: budget_overshoot_exceptions(
+                    self.model_spend_usd,
+                    budget,
+                    budget_utilization,
+                    assembled_at,
+                ),
             },
             economics: Economics {
                 model_cost_usd: self.model_spend_usd,
                 imputed_cost_usd: None,
                 execution_seconds: None,
                 human_review_seconds: None,
-                budget_utilization: if budget == 0.0 {
-                    0.0
-                } else {
-                    self.model_spend_usd / budget
-                },
+                budget_utilization,
             },
             decisions: None,
             release: None,
@@ -1025,6 +1033,33 @@ async fn put_bytes(
         .await?)
 }
 
+/// SALSA-2-17 N1: when the terminal envelope's computed `budget_utilization`
+/// exceeds 1.0 — the final gateway call's metered cost landed past the budget
+/// line, since admission is checked before a call and cost is known only
+/// after — record the single budget-overshoot policy exception the frozen
+/// schema models, so the evidence stays recordable. Utilization at or below
+/// 1.0 returns `None`, keeping non-overshoot envelopes byte-identical to the
+/// pre-exception assembly. Nothing is clamped or capped here: utilization
+/// above the 2.0 schema ceiling still fails closed in validation (N2).
+fn budget_overshoot_exceptions(
+    model_spend_usd: f64,
+    budget_usd: f64,
+    budget_utilization: f64,
+    at: DateTime<Utc>,
+) -> Option<Vec<PolicyException>> {
+    (budget_utilization > 1.0).then(|| {
+        vec![PolicyException {
+            kind: ExceptionKind::BudgetOvershoot,
+            detail: format!(
+                "model spend ${model_spend_usd:.2} exceeded budget ${budget_usd:.2} \
+                 (utilization {budget_utilization:.4}); final call completed past \
+                 the admission check"
+            ),
+            at,
+        }]
+    })
+}
+
 pub fn validate_terminal_envelope(envelope: &EvidenceEnvelope) -> Result<Vec<u8>, PlanningError> {
     if envelope.provenance.workflow_version != WORKFLOW_VERSION
         || envelope.provenance.policy_version != POLICY_VERSION
@@ -1075,8 +1110,160 @@ pub fn validate_terminal_envelope(envelope: &EvidenceEnvelope) -> Result<Vec<u8>
 
 #[cfg(test)]
 mod tests {
-    use super::{PlanningError, ensure_expected_digest, line_diff, stage_output_media_type};
+    use super::{
+        EVIDENCE_SCHEMA_VERSION, Economics, EvidenceEnvelope, EvidenceOutcome, ExceptionKind,
+        OutcomeStatus, POLICY_VERSION, PlanningError, PolicyRecord, Provenance, RiskTier,
+        StageKind, StageRecord, StageVerdict, VerdictKind, WORKFLOW_VERSION,
+        budget_overshoot_exceptions, ensure_expected_digest, line_diff, stage_output_media_type,
+        validate_terminal_envelope,
+    };
+    use chrono::{DateTime, Utc};
     use contracts::StageName;
+    use uuid::Uuid;
+
+    /// A fixed assembly timestamp so fixture bytes are deterministic.
+    fn assembled_at() -> DateTime<Utc> {
+        "2026-11-20T12:00:00Z".parse().expect("fixed timestamp")
+    }
+
+    /// A minimal terminal envelope assembled exactly the way `finish` does:
+    /// utilization computed from spend over budget, exceptions populated by
+    /// `budget_overshoot_exceptions`, outcome untouched.
+    fn terminal_envelope(model_spend_usd: f64, budget_usd: f64) -> EvidenceEnvelope {
+        let budget_utilization = if budget_usd == 0.0 {
+            0.0
+        } else {
+            model_spend_usd / budget_usd
+        };
+        let at = assembled_at();
+        EvidenceEnvelope {
+            schema_version: EVIDENCE_SCHEMA_VERSION.to_owned(),
+            request_id: Uuid::parse_str("01900000-0000-7000-8000-000000000111").unwrap(),
+            provenance: Provenance {
+                workflow_version: WORKFLOW_VERSION.to_owned(),
+                policy_version: POLICY_VERSION.to_owned(),
+                skill_versions: None,
+                context_sources: None,
+                target_refs: None,
+            },
+            stages: vec![StageRecord {
+                stage_id: Uuid::parse_str("01900000-0000-7000-8000-000000000222").unwrap(),
+                name: StageName::IntakeClassify,
+                kind: StageKind::Deterministic,
+                verdict_kind: VerdictKind::ReportOnly,
+                verdict: StageVerdict::Report,
+                defects: None,
+                started_at: at,
+                ended_at: at,
+                attempts: 1,
+                format_repairs: None,
+                execution_plane: None,
+                artifacts: None,
+                pre_invocation_failure: None,
+                model_invocations: None,
+            }],
+            compensations: None,
+            checks: None,
+            policy: PolicyRecord {
+                risk_tier: RiskTier::T0,
+                tier_raised: None,
+                decisions: Vec::new(),
+                exceptions: budget_overshoot_exceptions(
+                    model_spend_usd,
+                    budget_usd,
+                    budget_utilization,
+                    at,
+                ),
+            },
+            economics: Economics {
+                model_cost_usd: model_spend_usd,
+                imputed_cost_usd: None,
+                execution_seconds: None,
+                human_review_seconds: None,
+                budget_utilization,
+            },
+            decisions: None,
+            release: None,
+            outcome: EvidenceOutcome {
+                status: OutcomeStatus::Abandoned,
+                acceptance_basis: None,
+                measures: None,
+                escalation: None,
+            },
+        }
+    }
+
+    #[test]
+    fn overshoot_within_window_emits_one_exception_and_validates() {
+        let envelope = terminal_envelope(5.21, 5.00);
+        let exceptions = envelope
+            .policy
+            .exceptions
+            .as_ref()
+            .expect("overshoot emits exceptions");
+        assert_eq!(exceptions.len(), 1);
+        assert_eq!(exceptions[0].kind, ExceptionKind::BudgetOvershoot);
+        assert_eq!(
+            exceptions[0].detail,
+            "model spend $5.21 exceeded budget $5.00 (utilization 1.0420); \
+             final call completed past the admission check"
+        );
+        assert_eq!(exceptions[0].at, assembled_at());
+        // N3: the exception legalizes the envelope without masking outcome.
+        assert_eq!(envelope.outcome.status, OutcomeStatus::Abandoned);
+        validate_terminal_envelope(&envelope).expect("overshoot envelope validates");
+    }
+
+    #[test]
+    fn overshoot_window_top_boundary_validates() {
+        let envelope = terminal_envelope(10.0, 5.0);
+        assert!((envelope.economics.budget_utilization - 2.0).abs() < f64::EPSILON);
+        assert!(envelope.policy.exceptions.is_some());
+        validate_terminal_envelope(&envelope).expect("utilization 2.0 is within the window");
+    }
+
+    #[test]
+    fn non_overshoot_assembly_keeps_exceptions_absent_and_bytes_identical() {
+        for (spend, budget) in [(0.0, 0.0), (5.0, 5.0), (0.4, 20.0)] {
+            let envelope = terminal_envelope(spend, budget);
+            assert!(envelope.policy.exceptions.is_none());
+            validate_terminal_envelope(&envelope).expect("non-overshoot envelope validates");
+            let bytes = serde_json::to_vec(&envelope).unwrap();
+            assert!(!String::from_utf8(bytes).unwrap().contains("exceptions"));
+        }
+        // Fixture bytes of the policy record match pre-change output exactly:
+        // the absent `exceptions` field is never serialized.
+        let policy = terminal_envelope(0.4, 20.0).policy;
+        assert_eq!(
+            serde_json::to_string(&policy).unwrap(),
+            r#"{"risk_tier":"T0","decisions":[]}"#
+        );
+    }
+
+    #[test]
+    fn utilization_above_schema_ceiling_still_fails_closed() {
+        let envelope = terminal_envelope(12.0, 5.0);
+        // The exception is emitted, not clamped away — and the frozen schema
+        // ceiling still rejects the envelope.
+        assert!(envelope.policy.exceptions.is_some());
+        assert!(envelope.economics.budget_utilization > 2.0);
+        let error = validate_terminal_envelope(&envelope).expect_err("must fail closed");
+        assert!(
+            error
+                .to_string()
+                .contains("economics values are outside schema bounds")
+        );
+    }
+
+    #[test]
+    fn budget_overshoot_exceptions_absent_at_or_below_the_line() {
+        for (spend, budget) in [(0.0, 5.0), (4.99, 5.0), (5.0, 5.0)] {
+            let utilization = spend / budget;
+            assert!(
+                budget_overshoot_exceptions(spend, budget, utilization, assembled_at()).is_none()
+            );
+        }
+    }
 
     #[test]
     fn ensure_expected_digest_accepts_matching_digests() {
