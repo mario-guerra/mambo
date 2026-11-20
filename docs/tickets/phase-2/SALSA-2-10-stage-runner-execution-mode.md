@@ -52,6 +52,14 @@ a stage sandbox, with these properties:
   the runner and injected via the sandbox's `explicit_environment` (the
   only sanctioned env channel, per SALSA-2-09). Requests missing or
   mismatching identity or token are rejected — fail closed.
+- **Token lifetime = the stage-registration window.** The token is
+  registered with the facade before `sandbox::launch` and revoked at
+  `destroy` (including timeout cleanup). A multi-turn agent **reuses the
+  same token across all its requests** — that is normal operation, not
+  replay. The replay boundary is registration: any request presenting a
+  token that is not currently registered (never minted, or already
+  revoked) fails closed. No per-request nonce or signing protocol at n=1;
+  per-request credentials are an enterprise gap-ledger candidate.
 - The facade **delegates** to `model_gateway::Gateway` — routing (by
   frozen stage name against `config/routing.v2.toml`, fail-closed, no
   tier fallback), budgets, price cards, attribution rows, and span events
@@ -69,6 +77,19 @@ For contracts with `kind: probabilistic` (`code`, `review`, `fix`):
   `sandbox::provision_workspace`, launch via `sandbox::launch` with the
   stage identity and a wall-time timeout taken from the contract's
   `budgets.wall_time_seconds`.
+- **Workspace materialization rule.** `provision_workspace` yields a clean
+  checkout of the pinned **base** ref; that is the correct starting tree
+  only for `code`. For every stage that takes a `patch.v1` input
+  (`review`, `fix`, `test`), the runner **must materialize the patch
+  before the stage starts**: fetch the bundle bytes from the CAS by
+  digest, `git bundle verify` against the provisioned checkout, fetch the
+  bundle into it, and check out the bundle's head commit. The runner then
+  asserts (a) the bundle's prerequisite (base) commit equals the pinned
+  base ref and (b) post-checkout `HEAD` equals the bundle head — any
+  mismatch is a fail-before-invocation tooling failure; the stage agent
+  never starts against a wrong tree. `fix` produces its new commits on
+  top of the materialized patch head, and its exported bundle range is
+  pinned-base → new `HEAD` (superseding patch, not a delta-of-delta).
 - Drive the agent runtime (Codex CLI, headless/non-interactive mode)
   inside the stage container via `docker exec`, supplied with: the skill
   content named by the contract's `skill_ref` (hash-verified against the
@@ -98,7 +119,9 @@ For contracts with `kind: probabilistic` (`code`, `review`, `fix`):
 
 **N4 — Deterministic test stage.** For `kind: deterministic` (`test`): no
 model traffic (its allowlist already excludes the gateway host), no agent;
-the runner executes the declared test command in the sandbox, captures
+the runner materializes the input `patch.v1` into the workspace per the
+N2 materialization rule (tests run against the patched tree, never the
+base), executes the declared test command in the sandbox, captures
 stdout/stderr/exit status into a `test-report.v1` artifact in the CAS, and
 derives the contract's pass-fail verdict from the exit status.
 
@@ -122,10 +145,14 @@ correct behavior).
 
 **N7 — Tests.**
 - Unit tests with a fake command runner / fake gateway covering: facade
-  identity+token fail-closed paths and attribution delegation; runner
-  sequencing (provision → launch → exec → destroy → digest); HEAD-advance
-  verification; bundle export range correctness; test-stage verdict from
-  exit status; budget-refusal taxonomy mapping.
+  identity+token fail-closed paths (unregistered/revoked token rejected;
+  registered token reusable across multiple requests) and attribution
+  delegation; runner sequencing (provision → materialize → launch → exec
+  → destroy → digest); the materialization chain with a fixture bundle
+  (verify → fetch → checkout; wrong-base bundle and head mismatch both
+  fail before invocation); HEAD-advance verification; bundle export range
+  correctness; test-stage verdict from exit status; budget-refusal
+  taxonomy mapping.
 - One live `#[ignore]` conformance test (Docker + network required) that
   runs a minimal real `code` stage end-to-end in the sandbox against the
   live facade and asserts a verified bundle lands in the CAS. Must clean
@@ -136,9 +163,16 @@ correct behavior).
 1. A sandboxed agent can complete a governed model call through the stage
    proxy → `host.docker.internal` → facade → gateway, with the resulting
    attribution row carrying the correct stage identity (live test).
-2. Requests to the facade without the minted token, or with a stage
-   identity that does not match the token's registration, are rejected
-   (unit-tested fail-closed).
+2. Requests to the facade without the minted token, with a stage identity
+   that does not match the token's registration, or with a token outside
+   its registration window (never registered / already revoked) are
+   rejected; a registered token is reusable across a multi-turn stage
+   (unit-tested fail-closed + reuse).
+2a. For `review`, `fix`, and `test`, the stage starts only after the input
+   `patch.v1` is verified and checked out: workspace `HEAD` equals the
+   bundle head and the bundle base equals the pinned ref; wrong-base or
+   head-mismatch bundles fail before invocation (unit-tested with fixture
+   bundles).
 3. A `code` stage run produces a CAS-stored `patch.v1` git bundle that
    verifies and clones to exactly the commits the agent made (live test);
    digests are computed only post-destroy (unit-tested ordering).
