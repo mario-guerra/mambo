@@ -1,0 +1,156 @@
+{
+  "schema_version": "evidence-envelope.v1",
+  "request_id": "018f2f0f-7b9a-7c31-8f63-123456789abc",
+  "request_type": "execute",
+  "provenance": {
+    "workflow_version": "execution.v1",
+    "policy_version": "policy.v1",
+    "skill_versions": [
+      {
+        "path": ".agent/skills/review.md",
+        "content_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    ],
+    "context_sources": ["artifact:context"],
+    "target_refs": ["example/software-factory@abc123"]
+  },
+  "stages": [
+    {
+      "stage_id": "018f2f0f-7b9a-7c31-8f63-123456789abe",
+      "name": "intake-classify",
+      "kind": "deterministic",
+      "verdict_kind": "pass-fail",
+      "verdict": "pass",
+      "started_at": "2026-11-20T16:00:00Z",
+      "ended_at": "2026-11-20T16:00:01Z",
+      "attempts": 1,
+      "format_repairs": 0
+    },
+    {
+      "stage_id": "018f2f0f-7b9a-7c31-8f63-123456789abf",
+      "name": "code",
+      "kind": "probabilistic",
+      "actor": {
+        "performer": { "kind": "model", "id": "route:codegen" },
+        "accountable": "factory/coder"
+      },
+      "verdict_kind": "pass-fail",
+      "verdict": "pass",
+      "defects": [],
+      "started_at": "2026-11-20T16:00:01Z",
+      "ended_at": "2026-11-20T16:10:00Z",
+      "attempts": 1,
+      "format_repairs": 0,
+      "execution_plane": "linux-container",
+      "inputs": ["sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+      "artifacts": ["sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"],
+      "digest_lineage": [
+        {
+          "current_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "previous_digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "reason": "re-digested after test stage normalized the patch"
+        }
+      ],
+      "model_invocations": [
+        {
+          "provider": "example",
+          "model": "coder",
+          "input_tokens": 100,
+          "cached_input_tokens": 20,
+          "output_tokens": 30,
+          "cost_usd": 0.1,
+          "accounting": "gateway-metered"
+        }
+      ]
+    },
+    {
+      "stage_id": "018f2f0f-7b9a-7c31-8f63-123456789ac0",
+      "name": "review",
+      "kind": "probabilistic",
+      "actor": {
+        "performer": { "kind": "model", "id": "route:standard" },
+        "accountable": "factory/reviewer"
+      },
+      "verdict_kind": "pass-fail",
+      "verdict": "fail",
+      "defects": ["missing rejecting test for duplicate stage ids"],
+      "started_at": "2026-11-20T16:10:00Z",
+      "ended_at": "2026-11-20T16:12:00Z",
+      "attempts": 1,
+      "inputs": ["sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"],
+      "artifacts": ["sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"],
+      "model_invocations": [
+        {
+          "provider": "example",
+          "model": "reviewer",
+          "input_tokens": 200,
+          "output_tokens": 40,
+          "cost_usd": 0.2,
+          "accounting": "gateway-metered"
+        }
+      ]
+    }
+  ],
+  "compensations": [
+    {
+      "stage_id": "018f2f0f-7b9a-7c31-8f63-123456789abf",
+      "mutation_ref": "factory/018f2f0f/code branch",
+      "action": "delete-branch",
+      "result": "compensated",
+      "at": "2026-11-20T16:20:00Z"
+    }
+  ],
+  "checks": {
+    "deterministic": [{ "name": "cargo-test", "result": "pass" }],
+    "probabilistic": [{ "name": "adversarial-review", "result": "fail", "detail": "one defect named" }],
+    "independent": [{ "name": "happy-gate", "result": "pass" }]
+  },
+  "policy": {
+    "risk_tier": "T2",
+    "tier_raised": false,
+    "decisions": [
+      { "decision": "human-approval-required", "rule": "rt.v0#t2-execute", "at": "2026-11-20T16:00:00Z" }
+    ]
+  },
+  "economics": {
+    "model_cost_usd": 0.3,
+    "execution_seconds": 720,
+    "budget_utilization": 0.6
+  },
+  "decisions": {
+    "sampling": { "sampled": true, "verdict": "accept", "reasons": ["spot check"] }
+  },
+  "approvals": [
+    {
+      "gate": "happy-gate",
+      "approver": "mario",
+      "approved_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "granted_at": "2026-11-20T16:15:00Z"
+    }
+  ],
+  "pull_request": {
+    "repo": "example/software-factory",
+    "number": 12,
+    "url": "draft PR link recorded as plain text, deliberately not a URI"
+  },
+  "release": {
+    "strategy": "draft-pr",
+    "pr_url": "https://example.invalid/pr/12",
+    "rollback_status": "not-needed"
+  },
+  "outcome": {
+    "status": "escalated",
+    "measures": ["one fix cycle recorded"],
+    "escalation": {
+      "gate": "review",
+      "iterations": 3,
+      "defects": ["missing rejecting test for duplicate stage ids"],
+      "disposition": {
+        "text": "residual risk is unjudgeable from the envelope alone; default reject",
+        "author": "mario",
+        "ruling": "reject",
+        "defect_digests": ["sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"]
+      }
+    }
+  }
+}

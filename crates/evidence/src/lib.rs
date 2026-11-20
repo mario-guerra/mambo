@@ -2,11 +2,12 @@
 
 pub mod telemetry;
 
-use std::{error::Error as StdError, fmt};
+use std::{collections::HashSet, error::Error as StdError, fmt};
 
 use contracts::{
-    Accounting, EVIDENCE_SCHEMA_VERSION, EvidenceEnvelope, ExceptionKind, OutcomeStatus, StageKind,
-    StageVerdict, VerdictKind,
+    Accounting, EVIDENCE_SCHEMA_VERSION, EVIDENCE_SCHEMA_VERSION_V1, EvidenceEnvelope,
+    EvidenceEnvelopeV1, EvidenceRequestTypeV1, EvidenceSchemaVersionProbe, ExceptionKind,
+    OutcomeStatus, StageKind, StageVerdict, VerdictKind,
 };
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Row, Transaction, types::Json};
@@ -115,14 +116,9 @@ impl EvidenceStore {
 
     /// Validates and appends the exact bytes supplied by the caller.
     pub async fn append(&self, envelope_bytes: &[u8]) -> Result<(i64, String), EvidenceError> {
-        let envelope = validate_envelope(envelope_bytes)?;
+        let request_id = validate_declared_envelope(envelope_bytes)?;
         let mut transaction = self.pool.begin().await?;
-        let result = append_in_transaction(
-            &mut transaction,
-            &envelope.request_id.to_string(),
-            envelope_bytes,
-        )
-        .await?;
+        let result = append_in_transaction(&mut transaction, &request_id, envelope_bytes).await?;
         transaction.commit().await?;
         Ok(result)
     }
@@ -137,8 +133,7 @@ impl EvidenceStore {
         &self,
         envelope_bytes: &[u8],
     ) -> Result<(i64, String), EvidenceError> {
-        let envelope = validate_envelope(envelope_bytes)?;
-        let request_id = envelope.request_id.to_string();
+        let request_id = validate_declared_envelope(envelope_bytes)?;
         let mut transaction = self.pool.begin().await?;
         if let Some(row) = sqlx::query(
             "SELECT seq, record_hash, envelope FROM evidence_records \
@@ -343,6 +338,311 @@ pub fn validate_envelope(envelope_bytes: &[u8]) -> Result<EvidenceEnvelope, Evid
         .0;
     validate_contract(&envelope)?;
     Ok(envelope)
+}
+
+/// The single version-dispatching validation step used by both `append` and
+/// `append_idempotent` before any write (SALSA-2-01): peek the declared
+/// `schema_version`, route to v0 or v1 typed validation accordingly, and
+/// reject any other value. Dispatch is by declared version only — never by
+/// guessing. Returns the request id the append paths need.
+fn validate_declared_envelope(envelope_bytes: &[u8]) -> Result<String, EvidenceError> {
+    let probe = Json::<EvidenceSchemaVersionProbe>::decode_from_bytes(envelope_bytes)
+        .map_err(|error| EvidenceError::InvalidEnvelope(error.to_string()))?
+        .0;
+    if probe.schema_version == EVIDENCE_SCHEMA_VERSION {
+        Ok(validate_envelope(envelope_bytes)?.request_id.to_string())
+    } else if probe.schema_version == EVIDENCE_SCHEMA_VERSION_V1 {
+        let envelope = Json::<EvidenceEnvelopeV1>::decode_from_bytes(envelope_bytes)
+            .map_err(|error| EvidenceError::InvalidEnvelope(error.to_string()))?
+            .0;
+        validate_v1_contract(&envelope)?;
+        Ok(envelope.request_id.to_string())
+    } else {
+        invalid(format!(
+            "unsupported declared schema_version {:?}",
+            probe.schema_version
+        ))
+    }
+}
+
+/// Complete coded validation for `evidence-envelope.v1`: every
+/// schema-expressible rule typed serde decoding cannot guarantee, plus the
+/// two schema-inexpressible invariants (`stage_id` uniqueness and
+/// producers-never-approve-their-own-output). Runs after a successful typed
+/// decode; all failures surface as [`EvidenceError::InvalidEnvelope`].
+#[allow(clippy::too_many_lines)]
+fn validate_v1_contract(envelope: &EvidenceEnvelopeV1) -> Result<(), EvidenceError> {
+    if envelope.schema_version != EVIDENCE_SCHEMA_VERSION_V1 {
+        return invalid(format!(
+            "schema_version must be {EVIDENCE_SCHEMA_VERSION_V1}"
+        ));
+    }
+    if envelope.request_id.get_version_num() != 7 {
+        return invalid("request_id must be UUIDv7");
+    }
+    if let Some(skills) = &envelope.provenance.skill_versions {
+        for skill in skills {
+            if !is_digest(&skill.content_hash) {
+                return invalid("skill content_hash must be lowercase sha256 hex");
+            }
+        }
+    }
+
+    let mut stage_ids = HashSet::new();
+    for stage in &envelope.stages {
+        if stage.stage_id.get_version_num() != 7 {
+            return invalid("stage_id must be UUIDv7");
+        }
+        if !stage_ids.insert(stage.stage_id) {
+            return invalid("stage_id must be unique within an envelope");
+        }
+        if stage.name.is_execution() && envelope.request_type != EvidenceRequestTypeV1::Execute {
+            return invalid("execution stage names are valid only when request_type is execute");
+        }
+        if stage.attempts == 0 {
+            return invalid("stage attempts must be at least one");
+        }
+        let verdict_matches = matches!(
+            (stage.verdict_kind, stage.verdict),
+            (
+                VerdictKind::PassFail,
+                StageVerdict::Pass | StageVerdict::Fail
+            ) | (VerdictKind::GoHold, StageVerdict::Go | StageVerdict::Hold)
+                | (VerdictKind::ReportOnly, StageVerdict::Report)
+        );
+        if !verdict_matches {
+            return invalid("stage verdict does not match verdict_kind");
+        }
+
+        match stage.kind {
+            StageKind::Deterministic => {
+                if stage.model_invocations.is_some()
+                    || stage.pre_invocation_failure.is_some()
+                    || stage.format_repairs.is_some_and(|repairs| repairs != 0)
+                {
+                    return invalid("deterministic stage contains probabilistic fields");
+                }
+            }
+            StageKind::Probabilistic if stage.pre_invocation_failure.is_some() => {
+                if stage.model_invocations.is_some()
+                    || stage.format_repairs.is_some_and(|repairs| repairs != 0)
+                    || !matches!(
+                        stage.verdict,
+                        StageVerdict::Fail | StageVerdict::Hold | StageVerdict::Report
+                    )
+                {
+                    return invalid("invalid pre-invocation failure stage");
+                }
+            }
+            StageKind::Probabilistic => {
+                if stage.model_invocations.as_ref().is_none_or(Vec::is_empty) {
+                    return invalid("probabilistic stage must record a model invocation");
+                }
+            }
+        }
+
+        // Actor is required on every probabilistic stage; optional on
+        // deterministic. All identity rules bind on `accountable`.
+        match &stage.actor {
+            None if stage.kind == StageKind::Probabilistic => {
+                return invalid("probabilistic stage must name its actor");
+            }
+            Some(actor) if !is_principal(&actor.accountable) => {
+                return invalid("actor accountable must be a canonical principal");
+            }
+            _ => {}
+        }
+
+        for input in stage.inputs.iter().flatten() {
+            if !is_digest(input) {
+                return invalid("stage input must be a sha256 digest reference");
+            }
+        }
+        for artifact in stage.artifacts.iter().flatten() {
+            if !is_digest(artifact) {
+                return invalid("stage artifact must be a sha256 digest reference");
+            }
+        }
+        for lineage in stage.digest_lineage.iter().flatten() {
+            if !is_digest(&lineage.current_digest) || !is_digest(&lineage.previous_digest) {
+                return invalid("digest_lineage entries must reference sha256 digests");
+            }
+        }
+
+        if let Some(invocations) = &stage.model_invocations {
+            for invocation in invocations {
+                if invocation.cost_usd.is_some_and(|cost| cost < 0.0) {
+                    return invalid("model invocation cost_usd must be nonnegative");
+                }
+                let has_cost = invocation.cost_usd.is_some();
+                match invocation.accounting {
+                    Accounting::SubscriptionImputed => {
+                        if invocation.imputation_method.is_none() {
+                            return invalid("imputed invocation lacks imputation_method");
+                        }
+                    }
+                    Accounting::GatewayMetered | Accounting::AgentReconciled => {
+                        if !has_cost {
+                            return invalid("metered invocation lacks cost_usd");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if envelope.compensations.as_ref().is_some_and(|items| {
+        items
+            .iter()
+            .any(|item| item.stage_id.get_version_num() != 7)
+    }) {
+        return invalid("compensation stage_id must be UUIDv7");
+    }
+    if envelope
+        .policy
+        .exceptions
+        .as_ref()
+        .is_some_and(|items| items.iter().any(|exception| exception.detail.is_empty()))
+    {
+        return invalid("policy exception detail must not be empty");
+    }
+
+    let economics = &envelope.economics;
+    if economics.model_cost_usd < 0.0
+        || economics.imputed_cost_usd.is_some_and(|cost| cost < 0.0)
+        || !(0.0..=2.0).contains(&economics.budget_utilization)
+    {
+        return invalid("economics values are outside schema bounds");
+    }
+    if economics.budget_utilization > 1.0
+        && !envelope.policy.exceptions.as_ref().is_some_and(|items| {
+            items
+                .iter()
+                .any(|exception| exception.kind == ExceptionKind::BudgetOvershoot)
+        })
+    {
+        return invalid("budget overshoot lacks budget-overshoot exception");
+    }
+
+    // Producers never approve their own output: for every approval,
+    // `approver` ≠ the `actor.accountable` of any stage whose `artifacts`
+    // contain `approved_digest`. Plain string membership over the digest
+    // strings; a stage without `actor` (deterministic) has no accountable,
+    // so it can never match — that is the intended semantics.
+    for approval in envelope.approvals.iter().flatten() {
+        if !is_principal(&approval.approver) {
+            return invalid("approval approver must be a canonical principal");
+        }
+        if !is_digest(&approval.approved_digest) {
+            return invalid("approval approved_digest must be a sha256 digest reference");
+        }
+        for stage in &envelope.stages {
+            let produced_digest = stage
+                .artifacts
+                .iter()
+                .flatten()
+                .any(|artifact| *artifact == approval.approved_digest);
+            if produced_digest
+                && stage
+                    .actor
+                    .as_ref()
+                    .is_some_and(|actor| actor.accountable == approval.approver)
+            {
+                return invalid("producers never approve their own output");
+            }
+        }
+    }
+
+    if let Some(pull_request) = &envelope.pull_request {
+        if envelope.request_type != EvidenceRequestTypeV1::Execute {
+            return invalid("pull_request is permitted only when request_type is execute");
+        }
+        if pull_request.repo.is_empty() {
+            return invalid("pull_request repo must not be empty");
+        }
+        if pull_request.number == 0 {
+            return invalid("pull_request number must be at least one");
+        }
+        if pull_request.url.is_empty() {
+            return invalid("pull_request url must not be empty");
+        }
+    }
+
+    if envelope
+        .outcome
+        .acceptance_basis
+        .as_ref()
+        .is_some_and(Vec::is_empty)
+        || (envelope.outcome.status == OutcomeStatus::Accepted
+            && envelope.outcome.acceptance_basis.is_none())
+    {
+        return invalid("outcome acceptance_basis must be nonempty and present when accepted");
+    }
+    match &envelope.outcome.escalation {
+        Some(escalation) => {
+            if envelope.outcome.status != OutcomeStatus::Escalated {
+                return invalid("escalation diagnosis is permitted only on an escalated outcome");
+            }
+            if escalation.iterations == 0 || escalation.defects.is_empty() {
+                return invalid("escalation diagnosis must record iterations and named defects");
+            }
+            if let Some(disposition) = &escalation.disposition {
+                if !is_principal(&disposition.author) {
+                    return invalid("disposition author must be a canonical principal");
+                }
+                for digest in &disposition.defect_digests {
+                    if !is_digest(digest) {
+                        return invalid(
+                            "disposition defect_digests must be sha256 digest references",
+                        );
+                    }
+                }
+            }
+        }
+        None => {
+            if envelope.outcome.status == OutcomeStatus::Escalated {
+                return invalid("escalated outcome requires an escalation diagnosis");
+            }
+        }
+    }
+    if let Some(release) = &envelope.release
+        && release.pr_url.as_ref().is_some_and(|uri| !is_uri(uri))
+    {
+        return invalid("release pr_url must be a URI");
+    }
+
+    Ok(())
+}
+
+/// The only artifact identity in v1: `sha256:` + 64 lowercase hex.
+fn is_digest(value: &str) -> bool {
+    value.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
+}
+
+/// Canonical principal form `^[a-z0-9][a-z0-9-]*(/[a-z0-9][a-z0-9-]*)?$`,
+/// compared by byte equality only — no aliasing or normalization.
+fn is_principal(value: &str) -> bool {
+    let mut segments = value.split('/');
+    let Some(first) = segments.next() else {
+        return false;
+    };
+    let second = segments.next();
+    segments.next().is_none()
+        && is_principal_segment(first)
+        && second.is_none_or(is_principal_segment)
+}
+
+fn is_principal_segment(segment: &str) -> bool {
+    let mut bytes = segment.bytes();
+    bytes
+        .next()
+        .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        && bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
 fn validate_contract(envelope: &EvidenceEnvelope) -> Result<(), EvidenceError> {
@@ -570,7 +870,32 @@ fn record_from_row(row: sqlx::postgres::PgRow) -> Result<EvidenceRecord, Evidenc
 
 #[cfg(test)]
 mod tests {
-    use super::{hash_record, validate_envelope};
+    use super::{hash_record, validate_declared_envelope, validate_envelope};
+
+    const DIGEST_A: &str =
+        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const DIGEST_B: &str =
+        "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    /// A minimal valid v1 envelope builder for the coded-invariant tests.
+    fn v1_envelope(request_type: &str, stages: &str, extra: &str) -> Vec<u8> {
+        format!(
+            r#"{{"schema_version":"evidence-envelope.v1","request_id":"01900000-0000-7000-8000-000000000002","request_type":"{request_type}","provenance":{{"workflow_version":"test","policy_version":"test"}},"stages":[{stages}],"policy":{{"risk_tier":"T0","decisions":[]}},"economics":{{"model_cost_usd":0.0,"budget_utilization":0.0}},{extra}"outcome":{{"status":"pending"}}}}"#
+        )
+        .into_bytes()
+    }
+
+    fn v1_stage(name: &str, stage_suffix: &str, accountable: &str, artifact: &str) -> String {
+        format!(
+            r#"{{"stage_id":"01900000-0000-7000-8000-000000{stage_suffix}","name":"{name}","kind":"probabilistic","actor":{{"performer":{{"kind":"model","id":"route:standard"}},"accountable":"{accountable}"}},"verdict_kind":"pass-fail","verdict":"pass","started_at":"2026-11-20T16:00:00Z","ended_at":"2026-11-20T16:01:00Z","attempts":1,"artifacts":["{artifact}"],"model_invocations":[{{"provider":"example","model":"m","input_tokens":1,"output_tokens":1,"cost_usd":0.0,"accounting":"gateway-metered"}}]}}"#
+        )
+    }
+
+    fn approval(approver: &str, approved_digest: &str) -> String {
+        format!(
+            r#""approvals":[{{"gate":"happy-gate","approver":"{approver}","approved_digest":"{approved_digest}","granted_at":"2026-11-20T16:05:00Z"}}],"#
+        )
+    }
 
     #[test]
     fn hash_matches_shared_test_vector() {
@@ -595,5 +920,199 @@ mod tests {
 
         let non_v7 = br#"{"schema_version":"evidence-envelope.v0","request_id":"550e8400-e29b-41d4-a716-446655440000","provenance":{"workflow_version":"test","policy_version":"test"},"stages":[],"policy":{"risk_tier":"T0","decisions":[]},"economics":{"model_cost_usd":0.0,"budget_utilization":0.0},"outcome":{"status":"pending"}}"#;
         assert!(validate_envelope(non_v7).is_err());
+    }
+
+    #[test]
+    fn dispatch_routes_by_declared_version_never_by_guessing() {
+        // A valid v0 envelope validates as v0 through the dispatcher — even
+        // one that would violate v1 (decisions.approvals, dropped stage
+        // vocabulary are v0-legal), because dispatch follows the declared
+        // version rather than structural inference.
+        let v0_with_v1_violations = br#"{"schema_version":"evidence-envelope.v0","request_id":"01900000-0000-7000-8000-000000000001","provenance":{"workflow_version":"test","policy_version":"test"},"stages":[],"policy":{"risk_tier":"T0","decisions":[]},"economics":{"model_cost_usd":0.0,"budget_utilization":0.0},"decisions":{"approvals":[{"approver":"mario","surface":"plan-approval","at":"2026-11-20T16:05:00Z"}]},"outcome":{"status":"pending"}}"#;
+        assert_eq!(
+            validate_declared_envelope(v0_with_v1_violations).unwrap(),
+            "01900000-0000-7000-8000-000000000001"
+        );
+
+        // A valid v1 envelope exercising the new fields validates as v1.
+        let v1 = v1_envelope(
+            "execute",
+            &v1_stage("code", "000001", "factory/coder", DIGEST_A),
+            &format!(
+                r#"{}"pull_request":{{"repo":"example/app","number":1,"url":"recorded as plain text"}},"#,
+                approval("mario", DIGEST_A)
+            ),
+        );
+        assert_eq!(
+            validate_declared_envelope(&v1).unwrap(),
+            "01900000-0000-7000-8000-000000000002"
+        );
+    }
+
+    #[test]
+    fn dispatch_rejects_missing_malformed_and_unsupported_versions() {
+        assert!(validate_declared_envelope(b"not json").is_err());
+        assert!(validate_declared_envelope(br#"{}"#).is_err());
+        assert!(validate_declared_envelope(br#"{"schema_version":42}"#).is_err());
+        assert!(
+            validate_declared_envelope(br#"{"schema_version":"evidence-envelope.v2"}"#).is_err()
+        );
+        // Declared v1 whose body is not a v1 document is rejected, not
+        // re-guessed as v0.
+        assert!(
+            validate_declared_envelope(br#"{"schema_version":"evidence-envelope.v1"}"#).is_err()
+        );
+    }
+
+    #[test]
+    fn v1_duplicate_stage_id_is_rejected() {
+        let stages = format!(
+            "{},{}",
+            v1_stage("code", "000001", "factory/coder", DIGEST_A),
+            v1_stage("review", "000001", "factory/reviewer", DIGEST_B)
+        );
+        assert!(validate_declared_envelope(&v1_envelope("execute", &stages, "")).is_err());
+
+        let distinct = format!(
+            "{},{}",
+            v1_stage("code", "000001", "factory/coder", DIGEST_A),
+            v1_stage("review", "000002", "factory/reviewer", DIGEST_B)
+        );
+        assert!(validate_declared_envelope(&v1_envelope("execute", &distinct, "")).is_ok());
+    }
+
+    #[test]
+    fn v1_producers_never_approve_their_own_output() {
+        let stage = v1_stage("code", "000001", "factory/coder", DIGEST_A);
+
+        // The accountable producer of the approved digest approves it: rejected.
+        let self_approved = v1_envelope("execute", &stage, &approval("factory/coder", DIGEST_A));
+        assert!(validate_declared_envelope(&self_approved).is_err());
+
+        // An independent approver of the same digest: accepted.
+        let independent = v1_envelope("execute", &stage, &approval("mario", DIGEST_A));
+        assert!(validate_declared_envelope(&independent).is_ok());
+
+        // The producer approving a digest its stage did NOT produce: accepted.
+        let other_digest = v1_envelope("execute", &stage, &approval("factory/coder", DIGEST_B));
+        assert!(validate_declared_envelope(&other_digest).is_ok());
+
+        // A deterministic stage has no actor, so it can never match — a
+        // deterministic artifact's digest is approvable by anyone (intended).
+        let deterministic_stage = format!(
+            r#"{{"stage_id":"01900000-0000-7000-8000-000000000001","name":"context-snapshot","kind":"deterministic","verdict_kind":"pass-fail","verdict":"pass","started_at":"2026-11-20T16:00:00Z","ended_at":"2026-11-20T16:01:00Z","attempts":1,"artifacts":["{DIGEST_A}"]}}"#
+        );
+        let deterministic = v1_envelope(
+            "execute",
+            &deterministic_stage,
+            &approval("mario", DIGEST_A),
+        );
+        assert!(validate_declared_envelope(&deterministic).is_ok());
+    }
+
+    #[test]
+    fn v1_execution_scope_is_rejected_on_plan_envelopes() {
+        // Execution stage name on a plan envelope: rejected.
+        let code_stage = v1_stage("code", "000001", "factory/coder", DIGEST_A);
+        assert!(validate_declared_envelope(&v1_envelope("plan", &code_stage, "")).is_err());
+
+        // Planning stage name on a plan envelope: accepted ('tickets' included).
+        let tickets_stage = v1_stage("tickets", "000001", "factory/planner", DIGEST_A);
+        assert!(validate_declared_envelope(&v1_envelope("plan", &tickets_stage, "")).is_ok());
+
+        // pull_request on a plan envelope: rejected; on execute: accepted.
+        let pull_request =
+            r#""pull_request":{"repo":"example/app","number":1,"url":"recorded as plain text"},"#;
+        assert!(
+            validate_declared_envelope(&v1_envelope("plan", &tickets_stage, pull_request)).is_err()
+        );
+        let critique_stage = v1_stage("critique", "000001", "factory/critic", DIGEST_A);
+        assert!(
+            validate_declared_envelope(&v1_envelope("execute", &critique_stage, pull_request))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn v1_rejects_malformed_principals_and_digests() {
+        // Non-canonical accountable principal (uppercase).
+        let bad_principal = v1_stage("code", "000001", "Factory/Coder", DIGEST_A);
+        assert!(validate_declared_envelope(&v1_envelope("execute", &bad_principal, "")).is_err());
+
+        // Arbitrary-string artifact reference (v0-legal, v1-rejected).
+        let bad_artifact = v1_stage("code", "000001", "factory/coder", "artifact:review");
+        assert!(validate_declared_envelope(&v1_envelope("execute", &bad_artifact, "")).is_err());
+
+        let good_stage = v1_stage("code", "000001", "factory/coder", DIGEST_A);
+        // Non-canonical approver principal.
+        assert!(
+            validate_declared_envelope(&v1_envelope(
+                "execute",
+                &good_stage,
+                &approval("Mario!", DIGEST_A)
+            ))
+            .is_err()
+        );
+        // Non-digest approved_digest.
+        assert!(
+            validate_declared_envelope(&v1_envelope(
+                "execute",
+                &good_stage,
+                &approval("mario", "plan-v2")
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn v1_probabilistic_stage_requires_actor() {
+        let no_actor = format!(
+            r#"{{"stage_id":"01900000-0000-7000-8000-000000000001","name":"code","kind":"probabilistic","verdict_kind":"pass-fail","verdict":"pass","started_at":"2026-11-20T16:00:00Z","ended_at":"2026-11-20T16:01:00Z","attempts":1,"artifacts":["{DIGEST_A}"],"model_invocations":[{{"provider":"example","model":"m","input_tokens":1,"output_tokens":1,"cost_usd":0.0,"accounting":"gateway-metered"}}]}}"#
+        );
+        assert!(validate_declared_envelope(&v1_envelope("execute", &no_actor, "")).is_err());
+    }
+
+    #[test]
+    fn v1_pull_request_bounds_are_enforced() {
+        let stage = v1_stage("code", "000001", "factory/coder", DIGEST_A);
+        for pull_request in [
+            r#""pull_request":{"repo":"example/app","number":0,"url":"x"},"#,
+            r#""pull_request":{"repo":"example/app","number":1,"url":""},"#,
+            r#""pull_request":{"repo":"","number":1,"url":"x"},"#,
+        ] {
+            assert!(
+                validate_declared_envelope(&v1_envelope("execute", &stage, pull_request)).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn v1_escalation_and_disposition_are_enforced() {
+        let stage = v1_stage("critique", "000001", "factory/critic", DIGEST_A);
+        let escalated = |escalation: &str| -> Vec<u8> {
+            format!(
+                r#"{{"schema_version":"evidence-envelope.v1","request_id":"01900000-0000-7000-8000-000000000002","request_type":"plan","provenance":{{"workflow_version":"test","policy_version":"test"}},"stages":[{stage}],"policy":{{"risk_tier":"T0","decisions":[]}},"economics":{{"model_cost_usd":0.0,"budget_utilization":0.0}},"outcome":{{"status":"escalated"{escalation}}}}}"#
+            )
+            .into_bytes()
+        };
+
+        // Escalated without a diagnosis: rejected.
+        assert!(validate_declared_envelope(&escalated("")).is_err());
+
+        // Full diagnosis with a well-formed disposition: accepted.
+        let disposition = format!(
+            r#","escalation":{{"gate":"critique","iterations":3,"defects":["d"],"disposition":{{"text":"reject by default","author":"mario","ruling":"reject","defect_digests":["{DIGEST_A}"]}}}}"#
+        );
+        assert!(validate_declared_envelope(&escalated(&disposition)).is_ok());
+
+        // Disposition with a non-canonical author: rejected.
+        let bad_author = format!(
+            r#","escalation":{{"gate":"critique","iterations":3,"defects":["d"],"disposition":{{"text":"t","author":"The Architect","ruling":"reject","defect_digests":["{DIGEST_A}"]}}}}"#
+        );
+        assert!(validate_declared_envelope(&escalated(&bad_author)).is_err());
+
+        // Disposition with a non-digest defect reference: rejected.
+        let bad_digest = r#","escalation":{"gate":"critique","iterations":3,"defects":["d"],"disposition":{"text":"t","author":"mario","ruling":"reject","defect_digests":["defect-1"]}}"#;
+        assert!(validate_declared_envelope(&escalated(bad_digest)).is_err());
     }
 }
