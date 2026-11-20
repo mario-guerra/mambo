@@ -110,12 +110,15 @@ split, no ORM), ADR-0009 migration mechanism (normative).
   `model-gateway/0001_model_attribution.sql`) and the new
   `artifact-store/0001_artifact_store.sql`; a
   `factory_schema_migrations` state table created by the runner
-  (`identity` PK, `sha256`, `applied_at`, `applied_by`); a
-  transaction-scoped advisory lock; one transaction per migration
-  (migration + registry row together); fail-closed on sha256 drift of an
-  applied identity; `--baseline` records all registered migrations as
-  applied without executing them (one-time adoption for the
-  hand-migrated dev database). Connects via
+  (`identity` PK, `sha256`, `applied_at`, `applied_by`); one dedicated
+  connection holding a session-scoped advisory lock
+  (`pg_advisory_lock`) for the entire invocation, all work on that
+  connection; one transaction per migration (migration + registry row
+  together); fail-closed on sha256 drift of an applied identity;
+  `--baseline <identity>...` records only the explicitly named
+  registered identities as applied without executing them (operator
+  assertion, refusing unknown or already-recorded identities; no
+  baseline-all mode exists — E2-10). Connects via
   `FACTORY_MIGRATE_DATABASE_URL`. A workspace test asserts every
   `crates/*/migrations/*.sql` file is registered. The plan transcribes
   this mechanism; it does not redesign it, and it does not introduce
@@ -157,12 +160,16 @@ split, no ORM), ADR-0009 migration mechanism (normative).
   as the corruption fixture): `salsa migrate`'s library path applies all
   registered migrations to a fresh database and a second run is a no-op;
   sha256 drift of an applied identity fails closed applying nothing;
-  `--baseline` records every registered identity without executing DDL.
+  `--baseline` with named identities records exactly those without
+  executing DDL, and refuses unknown or already-recorded identities.
   Registry-completeness test: every `crates/*/migrations/*.sql` is
   registered.
-- Live smoke: `salsa migrate --baseline` once against the existing dev
-  database (records the two hand-applied migrations), then
-  `salsa migrate` (applies `artifact-store/0001`), then `salsa artifact
+- Live smoke: `salsa migrate --baseline
+  evidence/0001_evidence_store.sql
+  model-gateway/0001_model_attribution.sql` once against the existing
+  dev database (records the two hand-applied migrations), then
+  `salsa migrate` (applies `artifact-store/0001_artifact_store.sql`),
+  then `salsa artifact
   put` a small file, `salsa artifact get` it back, `diff` clean, against
   the running `salsa-control-plane` stack.
 
@@ -182,8 +189,9 @@ split, no ORM), ADR-0009 migration mechanism (normative).
 - [ ] CLI round-trip works against the live dev stack; `-o` never
       clobbers an existing file.
 - [ ] No ORM; migration applied by `factory_migrate` only, via
-      `salsa migrate` per ADR-0009 (registry, advisory lock, per-migration
-      transaction, sha256 drift fail-closed, idempotent re-run,
+      `salsa migrate` per ADR-0009 (registry, session-scoped advisory
+      lock on one dedicated connection, per-migration transaction,
+      sha256 drift fail-closed, idempotent re-run, selected-identity
       `--baseline`).
 
 ## 5. Dependencies

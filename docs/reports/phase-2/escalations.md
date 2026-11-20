@@ -463,3 +463,47 @@ practice (one-page decision memo for every T2+ ratification: decision
 requested, what the gates verified, judgment calls, blast radius,
 spend, recommendation) is adopted as architect protocol as of this
 escalation; pipeline codification as a stage remains future work.
+
+## E2-10 — Critique gate caught two defects in ADR-0009; planning escalated at a locked-contract boundary
+
+**Date:** 2026-11-20 · **Status:** RESOLVED (operator ruling 2026-11-20,
+"ok proceed with the fix")
+
+**Context.** The post-E2-09 SALSA-2-03 planning rerun (request
+`01a1f914-df6f-7b29-8a13-5a2b6d957c1f`, evidence seq 27, $3.88) held on
+pass 1 with two verified defects — both in the freshly created ADR-0009,
+i.e. architect defects caught by the factory's own gate:
+
+1. **Baseline-all contradiction.** ADR-0009 defined `--baseline` as
+   recording *all registered* migrations, but the first registry already
+   contains the never-applied `artifact-store/0001`. The ticket's smoke
+   sequence (baseline → migrate → artifact put) would therefore mark the
+   artifact migration applied without creating its table, no-op the
+   migrate, and crash the put.
+2. **Advisory-lock lifetime error.** ADR-0009 prescribed a
+   transaction-scoped advisory lock held across multiple per-migration
+   transactions — impossible in PostgreSQL; the lock dies with its
+   acquiring transaction and serializes nothing.
+
+**Governance behavior (correct).** Revise patched the plan and critique
+GO'd it, but happy-gate held because the patched semantics (selected
+baselining, session lock) contradicted the still-locked ADR-0009 text —
+a T3 document no stage may amend. Revise then declined to iterate
+further (its third revision was byte-identical), critique held on the
+single blocking defect three times, and the run escalated to the
+operator after 4 iterations. The plan-authority boundary (E2-09)
+operated as designed: the machine stopped at the edge of its authority
+and surfaced one precise blocker instead of inventing a workaround.
+
+**Operator ruling.** Amend ADR-0009 (T3 approval granted):
+
+1. **Selected-identity baseline:** `salsa migrate --baseline
+   <identity>...` records only the explicitly named identities
+   (operator assertion, recorded via `applied_by`; unknown or
+   already-recorded identities refused; no baseline-all mode exists).
+2. **Session-scoped locking:** one dedicated connection acquires
+   `pg_advisory_lock` for the entire invocation and performs all work;
+   release on completion, automatic release on crash/disconnect.
+
+SALSA-2-03's runner block and live-smoke sequence synced to the amended
+semantics. Planning rerun authorized.

@@ -2,7 +2,11 @@
 
 **Status:** Accepted · **Date:** 2026-11-20 (operator-directed per escalation
 E2-09; file created under explicit operator T3 authorization —
-`docs/architecture/adr/*` is locked) · **Owner:** Mario Guerra
+`docs/architecture/adr/*` is locked) · **Amended:** 2026-11-20 per
+escalation E2-10 (operator T3 approval): selected-identity baseline and
+session-scoped locking replace the original baseline-all and
+transaction-scoped-lock wording, both of which the critique gate proved
+defective · **Owner:** Mario Guerra
 **Corpus traceability:** SF-1-05 store conventions (per-crate migration
 layout, role split), ADR-0007 grant discipline, E2-09 (plan-authority
 escalation).
@@ -44,17 +48,30 @@ existing operator CLI — Rust, connecting as `factory_migrate`.
   applied_by TEXT NOT NULL)` — created by the runner itself
   (`CREATE TABLE IF NOT EXISTS`), owned by `factory_migrate`; runtime roles
   receive no grants on it.
-- **Execution.** The runner takes a transaction-scoped Postgres advisory
-  lock on a fixed key, then applies each unapplied migration and its
-  registry row **in one transaction**, in registry order. Re-running is a
-  no-op.
+- **Execution.** The runner opens **one dedicated connection**, acquires a
+  **session-scoped** advisory lock (`pg_advisory_lock`) on a fixed key, and
+  performs *all* work — drift checks, baseline inserts, and per-migration
+  transactions — through that connection, in registry order. Each unapplied
+  migration and its registry row commit **in one transaction**. The lock is
+  released on completion; a crashed runner releases it automatically when
+  the connection drops. (A transaction-scoped lock is wrong here: it ends
+  with its acquiring transaction and would protect none of the subsequent
+  per-migration transactions — E2-10.) Re-running is a no-op.
 - **Immutability, fail-closed.** If an applied identity's recorded `sha256`
   differs from the registry content, the runner errors and applies nothing.
   Applied migrations are immutable; corrections are new files.
-- **Baseline.** `salsa migrate --baseline` records all registered
-  migrations as applied **without executing them** — the one-time
-  adoption path for the hand-migrated dev database (Flyway's baseline
-  pattern). `applied_by` records the operator principal.
+- **Baseline (selected identities only).** `salsa migrate --baseline
+  <identity>...` records the **explicitly named** registered identities as
+  applied **without executing them** — the one-time adoption path for the
+  hand-migrated dev database (Flyway's `baselineVersion` pattern: baseline
+  up to a point, never everything). Already-present schema state is
+  established by **operator assertion**, not schema probing: the operator
+  names exactly the migrations already applied by hand, and `applied_by`
+  records that principal. The runner refuses unknown identities and
+  identities already recorded. A baseline-all mode does not exist: the
+  registry may already contain migrations that have never run (E2-10), so
+  blanket baselining would mark them applied while their objects are
+  absent.
 - **Connection.** `FACTORY_MIGRATE_DATABASE_URL`, never the writer role.
   The writer role lacks DDL, so misuse fails closed at the grant layer.
 - **Invocation surface.** Operator host CLI in dev. A Compose one-shot
