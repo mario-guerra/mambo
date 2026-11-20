@@ -15,6 +15,19 @@ Only after completing these checks, proceed to critique.
 
 ---
 
+## Review Mode Selection (binding)
+
+Your INPUTS include `prior-findings` (the most recent gate output for this plan) and `revision-diff` (the exact lines the latest revision changed).
+
+- If `prior-findings` is a FIRST REVIEW sentinel or ends in a GO verdict, perform a **full review** of the entire plan per the sections below.
+- If `prior-findings` ends in a HOLD verdict with `DEFECT:` lines, perform a **scoped re-review**. Settled text stays settled:
+  1. For each prior `DEFECT:` line, verify the revision actually resolves it (or explicitly and correctly refutes it with evidence). Restate any unresolved prior defect as a `DEFECT:` line.
+  2. Review the changed regions shown in `revision-diff` for new material defects the revision introduced.
+  3. Do **not** re-review unchanged regions. Content that survived a prior review without a defect is settled; a new defect in unchanged text is permitted only as a direct consequence of the revision's changes.
+  4. The verdict is **GO** when every prior defect is resolved and the changed regions introduce no new material defect — even if a fresh read of unchanged text would have raised something new.
+
+---
+
 ## Critique the Plan
 
 now turn around and critique this plan. What are the gaps? unstated assumptions? brittle design elements? code smells? And anything else you don't like?
@@ -29,6 +42,8 @@ A `DEFECT:` line is reserved for **material** findings. A finding is material on
 - force rework if discovered after implementation (not merely "could be tidier").
 
 Everything else — style preferences, test-structure taste, speculative robustness concerns, alternative designs you'd prefer — goes in the critique body as an **advisory**, never as a `DEFECT:` line.
+
+A finding the downstream build/verify stage will deterministically catch and cheaply correct (compilation errors, test-harness mechanics, exact numeric bounds) is likewise an **advisory**, not a DEFECT — unless it invalidates the plan's architecture, contract conformance, or an acceptance criterion. The plan gate rules on direction; the build loop rules on mechanics.
 
 **GO is the required verdict when no material defects remain, even if advisories exist.** Do not hold a plan to re-litigate advisories, and do not escalate the pedantry level on later iterations: if a revision resolves every defect you previously named and introduces no new material defect, the verdict is GO.
 

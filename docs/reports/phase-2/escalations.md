@@ -296,3 +296,118 @@ raise critique `max_loops` to 4, then rerun once.
 
 **Operator ruling (2026-11-19):** approved — amend ticket, raise cap
 to 4, rerun once.
+
+## E2-07 — SALSA-2-01 fourth run: held at iteration 4 on two residuals (2026-11-19)
+
+**Request:** `01a1f647-50a2-778b-88b2-ad1fdf760aa3`, evidence seq 23,
+hash `6ad55534…`, T3, $2.65. Cumulative 2-01 planning: **$9.33** across
+four runs.
+
+**Final defects (both verified):**
+
+1. The plan invented a nonnegative lower bound on `pull_request.number`
+   that the ticket never states — a plan error, not a ticket defect.
+2. A real contradiction introduced by the E2-05 amendment: the ticket
+   declares `format: "uri"` annotation-only with no Rust-side URI
+   validation, but the pinned ajv suite calls `addFormats`, which does
+   enforce URI format — so a malformed-URI fixture is schema-invalid yet
+   store-valid, violating the amendment's own parity-direction rule.
+
+**Analysis:** the gate is functioning (every hold since E2-04 has been
+verified true), but the ticket now carries three amendment layers and
+each run surfaces a new interaction effect between them at ~$2.5/run.
+The remaining fix is tiny (drop `format: "uri"` from delta item 10 so
+`url` is a plain string — the contradiction dissolves; defect 1 needs no
+ticket change), but this "one last fix" bet has now lost three times.
+
+**Options:** (a) one-line amendment + fifth run (~$2.5), or (b) mark
+SALSA-2-01 *(direct)*: the architect authors the plan by hand, drawing
+on the four critique-validated near-plans in the CAS, and presents it
+for T3 ratification — no further planning spend.
+
+**Recommendation:** (b) mark *(direct)*. Diminishing returns; the
+factory has already demonstrated the planning loop end-to-end (first GO
+at seq 21), and 2-01 is the foundational schema ticket where
+architect-authored precision is defensible.
+
+**Operator ruling:** neither option. The operator rejected both the fifth
+amendment and the *(direct)* fallback and ordered a Sherlock-protocol
+root-cause investigation into why planning runs keep failing to ratify.
+Superseded by E2-08.
+
+## E2-08 — Sherlock investigation: planning loop is non-convergent by construction (2026-11-20)
+
+**Trigger:** six planning runs across SALSA-2-01 and SALSA-2-03
+(~$17 total) produced 1 GO in 20 evaluator passes. The operator rejected
+the E2-07 options and ordered a root-cause investigation under
+`.agent/workflows/sherlock.md`.
+
+**Findings (evidence: envelopes seq 17–23 and their content-addressed
+artifacts under `.tmp/`):**
+
+1. **The critique gate is a stochastic sampler, not an exhaustive
+   checker.** Each pass surfaces a different subset of real defects
+   (post-rubric defect counts flatline at 1–2 per pass; they do not
+   decay). Smoking gun: in seq 21 critique iteration 2 GO'd a plan whose
+   artifact explicitly contains the `serde_json::Value` router design;
+   iteration 3 held on that exact design. Same gate, same input class:
+   GO then HOLD.
+2. **The loop was architected as if critique were exhaustive.** Revise
+   performed full-document rewrites, and the next critique re-reviewed
+   the whole document from scratch with no memory of prior findings
+   (critique's contract inputs were plan + repomap + source-context
+   only). Full rewrite × memoryless re-review = each iteration is an
+   independent ~5%-GO Bernoulli trial. Non-convergence is structural,
+   not a model failure — every post-rubric hold was verified true.
+3. **Happy-gate HOLD routing bug.** On a happy-gate HOLD, revise
+   received `critique.v1` — the stale GO critique — while happy-gate's
+   actual defects were written to `happy-gate.v1`, which no stage
+   consumed. Revise literally could not see why it was revising.
+4. **Architect-induced defects.** Several verified holds trace to
+   contradictions between layered, unverified ticket amendments
+   (e.g. the E2-05 `addFormats`/`format:"uri"` parity contradiction was
+   present in frozen inputs from iteration 1 and mined one facet at a
+   time), and to facts missing from hand-picked context targets
+   (`Cargo.lock` contents, locked-file register).
+
+**Fix (implemented in this commit, operator-authorized including T3
+locked-workflow edits):**
+
+1. **Convergent scoped re-review.** Critique and happy-gate now publish
+   `gate-findings.v1` and consume `prior-findings` + `revision-diff`.
+   `.agent/workflows/critique.md` gains a binding Review Mode Selection:
+   full review only on first review or after a GO; otherwise verify each
+   prior defect resolved/refuted, review only changed regions for new
+   defects, and treat unchanged regions as settled.
+2. **Minimal targeted revisions.** `.agent/workflows/revise.md` now
+   requires changing only what findings require, preserving untouched
+   text verbatim. The orchestrator computes a deterministic line diff of
+   each revision (`plan-diff.v1`) and seeds first-review sentinels so
+   iteration 1 resolves cleanly.
+3. **Routing fix.** Revise consumes `gate-findings.v1` — whichever gate
+   held last — instead of the stale `critique.v1`.
+4. **Context floor.** The snapshot stage now always includes workspace
+   dependency manifests and `.lockedfiles` in source-context, regardless
+   of declared targets.
+5. **Tier scoping.** Critique's rubric now treats findings the
+   build/verify stage deterministically catches as advisories unless
+   they invalidate architecture, contract conformance, or acceptance
+   criteria.
+
+Stage-contract hashes re-pinned; wiring pinned by
+`crates/contracts/tests/stage_contracts.rs`. An amendment-protocol note
+was added to the phase-2 ticket README: normative amendment claims
+require source verification, and layered contradictions trigger a clean
+ticket rewrite rather than another layer.
+
+**Validation:** full DoD green. Empirical: the SALSA-2-03 planning rerun
+(request `01a1f681-96ac-7e2f-a31f-739e5414f91e`, seq 26) converged
+monotonically — critique held with 3 verified defects, the scoped
+re-review confirmed 2 resolved and held on exactly the 1 remaining, the
+next pass GO'd, and happy-gate GO'd first try. 3→1→0 across three
+critique passes, no re-litigation, no new facet-mining; $2.62 of a $5
+budget. Compare 20 evaluator passes and ~$17 for 1 GO before the fix.
+The plan awaits T2 operator ratification per D4.
+
+**Operator ruling:** fix architected and implemented per the operator's
+directive ("architect the proper fix and implement it", 2026-11-20).

@@ -44,6 +44,14 @@ the operator — no architect triage shortcut (D4 amendment). The architect
 prepares a plain-language disposition and recommendation before the
 operator rules; unjudgeable residual risk defaults to reject.
 
+**New in Phase 2 — ticket amendment protocol (E2-08).** Every normative
+claim in a ticket amendment must be verified against its source (run the
+cited tool, read the cited file) before the amendment lands — an unverified
+claim in frozen inputs becomes a defect generator for every subsequent
+planning pass. A ticket may carry at most one amendment layer: if a second
+amendment would contradict or qualify an earlier one, the ticket is
+rewritten clean instead, so planning always consumes one coherent document.
+
 ## Ticket set (ratified 2026-11-19; 2-12 amended per D4 2026-11-20)
 
 Order respects the dependency graph; contracts land before the code that

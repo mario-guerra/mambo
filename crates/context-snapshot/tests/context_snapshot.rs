@@ -169,6 +169,58 @@ fn unknown_language_is_accounted_for() {
 }
 
 #[test]
+fn snapshot_stage_always_includes_manifests_and_locked_file_register() {
+    let temporary = TestDirectory::new();
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir_all(checkout.join("crates/demo/src")).expect("checkout tree");
+    fs::create_dir_all(checkout.join("target/package")).expect("build tree");
+    fs::write(checkout.join("crates/demo/src/main.rs"), "fn main() {}\n").expect("target source");
+    fs::write(checkout.join("Cargo.toml"), "[workspace]\n").expect("workspace manifest");
+    fs::write(
+        checkout.join("crates/demo/Cargo.toml"),
+        "[package]\nname = \"demo\"\n",
+    )
+    .expect("crate manifest");
+    fs::write(checkout.join("target/package/Cargo.toml"), "excluded\n").expect("build artifact");
+    fs::write(checkout.join(".lockedfiles"), "contracts/schemas/*\n").expect("register");
+
+    let artifact_root = temporary.path().join("artifacts");
+    fs::create_dir(&artifact_root).expect("artifact root");
+    let request = request_bytes(&["crates/demo/src/main.rs"]);
+    let request_ref = sha256_artifact_ref(&request);
+    fs::write(
+        artifact_root.join(request_ref.trim_start_matches("sha256:")),
+        &request,
+    )
+    .expect("request artifact");
+    let mut contract_json: Value = serde_json::from_str(CONTEXT_CONTRACT).expect("contract JSON");
+    contract_json["inputs"][0]["artifact_ref"] = json!(request_ref);
+    let contract: StageContract = serde_json::from_value(contract_json).expect("typed contract");
+    let config = RunnerConfig {
+        artifact_root,
+        repository_root: checkout.clone(),
+    };
+    let mut emitter = RecordingEmitter::default();
+    let artifacts =
+        run_context_snapshot_stage(&config, &contract, &checkout, 1024 * 1024, &mut emitter)
+            .expect("snapshot succeeds");
+
+    let text = String::from_utf8(artifacts.source_context.bytes).expect("UTF-8 context");
+    for expected in [
+        "===== .lockedfiles =====",
+        "===== Cargo.toml =====",
+        "===== crates/demo/Cargo.toml =====",
+        "===== crates/demo/src/main.rs =====",
+    ] {
+        assert!(text.contains(expected), "missing {expected} in:\n{text}");
+    }
+    assert!(
+        !text.contains("target/package/Cargo.toml"),
+        "build-tree manifests must stay excluded"
+    );
+}
+
+#[test]
 fn git_metadata_directory_and_pointer_do_not_affect_artifact() {
     let temporary = TestDirectory::new();
     let checkout = temporary.path().join("checkout");

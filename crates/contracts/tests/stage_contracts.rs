@@ -142,6 +142,32 @@ fn planning_loop_gates_route_to_revise_with_independent_model_tiers() {
         let expected_loops = if evaluator == "critique" { 4 } else { 3 };
         assert_eq!(contract["verdict_spec"]["max_loops"], expected_loops);
 
+        // E2-08 convergence wiring: evaluators publish their findings for the
+        // next pass and consume the prior findings plus the revision diff, so
+        // re-reviews are scoped instead of memoryless full rescans.
+        let outputs = contract["expected_outputs"]
+            .as_array()
+            .expect("evaluator declares outputs")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>();
+        assert!(
+            outputs.contains(&"gate-findings.v1"),
+            "{evaluator} must publish gate-findings.v1"
+        );
+        let inputs = contract["inputs"]
+            .as_array()
+            .expect("evaluator declares inputs")
+            .iter()
+            .filter_map(|input| input["artifact_ref"].as_str())
+            .collect::<Vec<_>>();
+        for required in ["gate-findings.v1", "plan-diff.v1"] {
+            assert!(
+                inputs.contains(&required),
+                "{evaluator} must consume {required}"
+            );
+        }
+
         let evaluator_tier = contract["model_route"]["tier"]
             .as_str()
             .expect("evaluator has a model route tier");
@@ -155,4 +181,20 @@ fn planning_loop_gates_route_to_revise_with_independent_model_tiers() {
             );
         }
     }
+
+    // Revise acts on whichever gate held, not on a stale critique artifact.
+    let revise_inputs = contracts["revise"]["inputs"]
+        .as_array()
+        .expect("revise declares inputs")
+        .iter()
+        .filter_map(|input| input["artifact_ref"].as_str())
+        .collect::<Vec<_>>();
+    assert!(
+        revise_inputs.contains(&"gate-findings.v1"),
+        "revise must consume gate-findings.v1"
+    );
+    assert!(
+        !revise_inputs.contains(&"critique.v1"),
+        "revise must not read the stale critique artifact directly"
+    );
 }

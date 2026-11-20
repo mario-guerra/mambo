@@ -24,6 +24,14 @@ use uuid::Uuid;
 
 pub const WORKFLOW_VERSION: &str = "plan.v1";
 
+/// Logical artifact carrying the most recent evaluator output (critique or happy-gate).
+pub const GATE_FINDINGS_ARTIFACT: &str = "gate-findings.v1";
+/// Logical artifact carrying the line diff produced by the latest revision.
+pub const PLAN_DIFF_ARTIFACT: &str = "plan-diff.v1";
+const FIRST_REVIEW_FINDINGS: &str =
+    "FIRST REVIEW: no prior gate findings exist for this plan. Perform a full review.";
+const FIRST_REVIEW_DIFF: &str = "FIRST REVIEW: no revision has occurred; the entire plan is new.";
+
 /// Durable, caller-supplied planning data. It contains stable references only.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlanningRequest {
@@ -501,6 +509,16 @@ pub fn execute_stage<G: AccountedGatewayInvoker>(
                 "source-context.v1".to_owned(),
                 snapshot.source_context.artifact_ref.clone(),
             );
+            // Seed first-review sentinels so the first critique pass resolves
+            // its scoped re-review inputs to an explicit "full review" signal.
+            artifacts.insert(
+                GATE_FINDINGS_ARTIFACT.to_owned(),
+                put_bytes(&config.artifact_root, FIRST_REVIEW_FINDINGS.as_bytes())?,
+            );
+            artifacts.insert(
+                PLAN_DIFF_ARTIFACT.to_owned(),
+                put_bytes(&config.artifact_root, FIRST_REVIEW_DIFF.as_bytes())?,
+            );
             (
                 emitter.take()?,
                 vec![
@@ -525,9 +543,34 @@ pub fn execute_stage<G: AccountedGatewayInvoker>(
             let output = accounted.output.ok_or_else(|| {
                 PlanningError::Validation("probabilistic stage has no output".to_owned())
             })?;
+            if request.name == StageName::Revise {
+                let diff = plan_revision_diff(
+                    &config.artifact_root,
+                    artifacts.get("plan.v1").map(String::as_str),
+                    &output,
+                )?;
+                artifacts.insert(
+                    PLAN_DIFF_ARTIFACT.to_owned(),
+                    put_bytes(&config.artifact_root, diff.as_bytes())?,
+                );
+            }
             let output_ref = put_bytes(&config.artifact_root, output.as_bytes())?;
             for logical in &contract.expected_outputs {
                 artifacts.insert(logical.clone(), output_ref.clone());
+            }
+            // Gate findings are stored as a header-wrapped copy: downstream
+            // stages learn which gate produced them, and the bytes stay
+            // distinct from the verbatim evaluator artifact (the gateway
+            // rejects duplicate artifact ids within one invocation).
+            if matches!(request.name, StageName::Critique | StageName::HappyGate) {
+                let findings = format!(
+                    "GATE FINDINGS from the {} stage (verbatim evaluator output follows):\n\n{output}",
+                    request.name.as_str()
+                );
+                artifacts.insert(
+                    GATE_FINDINGS_ARTIFACT.to_owned(),
+                    put_bytes(&config.artifact_root, findings.as_bytes())?,
+                );
             }
             (
                 accounted.report,
@@ -775,6 +818,74 @@ fn escalated(
         }),
     })
 }
+/// Reads the previous plan from the artifact store and diffs it against the revision.
+fn plan_revision_diff(
+    artifact_root: &Path,
+    previous_ref: Option<&str>,
+    revised: &str,
+) -> Result<String, PlanningError> {
+    let Some(reference) = previous_ref else {
+        return Ok(FIRST_REVIEW_DIFF.to_owned());
+    };
+    let digest = reference.strip_prefix("sha256:").ok_or_else(|| {
+        PlanningError::Contract("plan artifact is not content addressed".to_owned())
+    })?;
+    let previous = fs::read_to_string(artifact_root.join(digest))?;
+    Ok(line_diff(&previous, revised))
+}
+
+/// Deterministic LCS line diff: `- ` removed, `+ ` added, hunks separated by
+/// `@@` headers carrying one-based old/new line positions. Falls back to a
+/// whole-document marker when the inputs are too large to diff.
+fn line_diff(previous: &str, revised: &str) -> String {
+    const MAX_CELLS: usize = 4_000_000;
+    let old: Vec<&str> = previous.lines().collect();
+    let new: Vec<&str> = revised.lines().collect();
+    if old.len().saturating_mul(new.len()) > MAX_CELLS {
+        return "REVISION TOO LARGE TO DIFF: treat the entire revised plan as changed.".to_owned();
+    }
+    let mut table = vec![vec![0_u32; new.len() + 1]; old.len() + 1];
+    for i in (0..old.len()).rev() {
+        for j in (0..new.len()).rev() {
+            table[i][j] = if old[i] == new[j] {
+                table[i + 1][j + 1] + 1
+            } else {
+                table[i + 1][j].max(table[i][j + 1])
+            };
+        }
+    }
+    let mut lines = Vec::new();
+    let (mut i, mut j) = (0_usize, 0_usize);
+    let mut in_hunk = false;
+    while i < old.len() || j < new.len() {
+        let take_old = i < old.len()
+            && (j >= new.len() || (old[i] != new[j] && table[i + 1][j] >= table[i][j + 1]));
+        let take_new = !take_old && j < new.len() && (i >= old.len() || old[i] != new[j]);
+        if take_old || take_new {
+            if !in_hunk {
+                lines.push(format!("@@ old line {} / new line {} @@", i + 1, j + 1));
+                in_hunk = true;
+            }
+            if take_old {
+                lines.push(format!("- {}", old[i]));
+                i += 1;
+            } else {
+                lines.push(format!("+ {}", new[j]));
+                j += 1;
+            }
+        } else {
+            in_hunk = false;
+            i += 1;
+            j += 1;
+        }
+    }
+    if lines.is_empty() {
+        "REVISION PRODUCED NO TEXTUAL CHANGES.".to_owned()
+    } else {
+        lines.join("\n")
+    }
+}
+
 fn put_json(root: &Path, value: &impl Serialize) -> Result<String, PlanningError> {
     let bytes = serde_json::to_vec(value).map_err(|e| PlanningError::Validation(e.to_string()))?;
     put_bytes(root, &bytes)
@@ -831,4 +942,33 @@ pub fn validate_terminal_envelope(envelope: &EvidenceEnvelope) -> Result<Vec<u8>
         serde_json::to_vec(envelope).map_err(|e| PlanningError::Validation(e.to_string()))?;
     evidence::validate_envelope(&bytes).map_err(|e| PlanningError::Validation(e.to_string()))?;
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::line_diff;
+
+    #[test]
+    fn line_diff_reports_removed_added_and_positions() {
+        let diff = line_diff("alpha\nbeta\ngamma\n", "alpha\nBETA\ngamma\ndelta\n");
+        assert_eq!(
+            diff,
+            "@@ old line 2 / new line 2 @@\n- beta\n+ BETA\n\
+             @@ old line 4 / new line 4 @@\n+ delta"
+        );
+    }
+
+    #[test]
+    fn line_diff_marks_identical_revisions() {
+        assert_eq!(
+            line_diff("same\n", "same\n"),
+            "REVISION PRODUCED NO TEXTUAL CHANGES."
+        );
+    }
+
+    #[test]
+    fn line_diff_falls_back_when_documents_are_too_large() {
+        let huge = "x\n".repeat(3000);
+        assert!(line_diff(&huge, &huge).starts_with("REVISION TOO LARGE TO DIFF"));
+    }
 }

@@ -220,6 +220,65 @@ fn happy_hold_reenters_through_revise_and_critique() {
     assert_topology(&envelope);
 }
 #[test]
+fn snapshot_seeds_first_review_sentinels_and_revise_stores_plan_diff() {
+    let fixture = Fixture::new();
+    fixture
+        .run(&[
+            ok("```verdict\nREPORT\n```"),
+            ok("```verdict\nHOLD\n```\nDEFECT: first"),
+            ok("```verdict\nREPORT\n```"),
+            ok("```verdict\nGO\n```"),
+            ok("```verdict\nGO\n```"),
+            ok("```verdict\nREPORT\n```"),
+        ])
+        .expect("workflow");
+    let request_artifacts = fixture
+        .artifacts
+        .path()
+        .join("01900000-0000-7000-8000-000000000111");
+    let stored: Vec<String> = fs::read_dir(request_artifacts)
+        .expect("artifact root")
+        .filter_map(|entry| {
+            let path = entry.expect("entry").path();
+            path.is_file()
+                .then(|| String::from_utf8_lossy(&fs::read(&path).expect("artifact")).into_owned())
+        })
+        .collect();
+    assert!(
+        stored
+            .iter()
+            .any(|c| c.starts_with("FIRST REVIEW: no prior gate findings")),
+        "first-review findings sentinel must be stored"
+    );
+    assert!(
+        stored
+            .iter()
+            .any(|c| c.starts_with("FIRST REVIEW: no revision has occurred")),
+        "first-review diff sentinel must be stored"
+    );
+    assert!(
+        stored
+            .iter()
+            .any(|c| c == "REVISION PRODUCED NO TEXTUAL CHANGES."),
+        "revise must store a plan diff artifact"
+    );
+    // Findings are header-wrapped so their bytes never collide with the
+    // verbatim evaluator artifact inside a single gateway invocation.
+    assert!(
+        stored
+            .iter()
+            .any(|c| c.starts_with("GATE FINDINGS from the critique stage")),
+        "critique findings must be stored under a distinct wrapped artifact"
+    );
+    assert!(
+        stored
+            .iter()
+            .any(|c| c.starts_with("GATE FINDINGS from the happy-gate stage")),
+        "happy-gate findings must be stored under a distinct wrapped artifact"
+    );
+}
+
+#[test]
 fn both_gate_exhaustions_preserve_final_critique_defects() {
     let critique = Fixture::new()
         .run(&[
@@ -227,6 +286,8 @@ fn both_gate_exhaustions_preserve_final_critique_defects() {
             ok("```verdict\nHOLD\n```\nDEFECT: first"),
             ok("```verdict\nREPORT\n```"),
             ok("```verdict\nHOLD\n```\nDEFECT: second"),
+            ok("```verdict\nREPORT\n```"),
+            ok("```verdict\nHOLD\n```\nDEFECT: third"),
             ok("```verdict\nREPORT\n```"),
             ok("```verdict\nHOLD\n```\nDEFECT: final critique"),
         ])

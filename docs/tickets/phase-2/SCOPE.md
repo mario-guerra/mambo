@@ -72,7 +72,8 @@ gap ledger:
 3. Defect-less happy-gate exhaustion returns `PlanningError` without an
    envelope.
 4. Per-stage routing requires a routing-version bump.
-5. Strong tier on `gpt-5.6-sol` pending a Luna deployment.
+5. Strong tier temporarily routed to the same model as the weak tier (see
+   `config/routing.v1.toml`) pending a Luna deployment.
 6. Escalation resolution requires an accountable plain-language disposition;
    unjudgeable residual risk defaults to rejection.
 

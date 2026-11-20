@@ -6,7 +6,7 @@
   "kind": "probabilistic",
   "skill_ref": {
     "path": ".agent/workflows/critique.md",
-    "content_hash": "sha256:7d0b3d3d465cb8fadfdb53541bfda946f46f9cd4c4f8fd5ddcff9ff38bc6561f"
+    "content_hash": "sha256:b550513e3453a585a40a6733a9978f8fc0cbfca1430c75d0aa5389a8a6d11b64"
   },
   "model_route": {
     "tier": "strong",
@@ -24,10 +24,19 @@
     {
       "name": "source-context",
       "artifact_ref": "source-context.v1"
+    },
+    {
+      "name": "prior-findings",
+      "artifact_ref": "gate-findings.v1"
+    },
+    {
+      "name": "revision-diff",
+      "artifact_ref": "plan-diff.v1"
     }
   ],
   "expected_outputs": [
-    "critique.v1"
+    "critique.v1",
+    "gate-findings.v1"
   ],
   "verdict_spec": {
     "kind": "go-hold",

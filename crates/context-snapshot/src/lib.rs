@@ -407,11 +407,14 @@ pub fn run_context_snapshot_stage<E: StageEmitter>(
     let result = (|| {
         let request: RequestEnvelope =
             serde_json::from_slice(&fs::read(workspace.path().join("inputs/request"))?)?;
-        let paths = request
+        let mut paths = request
             .targets
             .iter()
             .filter_map(|target| target.paths.as_ref())
-            .flatten();
+            .flatten()
+            .cloned()
+            .collect::<Vec<_>>();
+        paths.extend(baseline_context_paths(pinned_checkout)?);
         let repomap = generate_repomap(pinned_checkout, context_budget_bytes)?;
         let source_context = generate_source_context(pinned_checkout, paths, context_budget_bytes)?;
         Ok::<_, SnapshotError>((repomap, source_context))
@@ -456,6 +459,39 @@ pub fn run_context_snapshot_stage<E: StageEmitter>(
             Err(error)
         }
     }
+}
+
+/// Paths every planning snapshot includes regardless of declared targets:
+/// dependency manifests and the locked-file register. Target starvation on
+/// these facts caused verified planning-gate defects (E2-08).
+fn baseline_context_paths(checkout: &Path) -> Result<Vec<String>, SnapshotError> {
+    let mut paths = Vec::new();
+    if checkout.join(".lockedfiles").is_file() {
+        paths.push(".lockedfiles".to_owned());
+    }
+    collect_manifest_paths(checkout, checkout, &mut paths)?;
+    paths.sort();
+    Ok(paths)
+}
+
+fn collect_manifest_paths(
+    root: &Path,
+    dir: &Path,
+    paths: &mut Vec<String>,
+) -> Result<(), SnapshotError> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if path.is_dir() {
+            if !matches!(name.as_str(), ".git" | "target" | "node_modules" | ".tmp") {
+                collect_manifest_paths(root, &path, paths)?;
+            }
+        } else if name == "Cargo.toml" {
+            paths.push(relative_path(root, &path));
+        }
+    }
+    Ok(())
 }
 
 fn relative_path(root: &Path, path: &Path) -> String {

@@ -6,7 +6,7 @@
   "kind": "probabilistic",
   "skill_ref": {
     "path": ".agent/workflows/happy.md",
-    "content_hash": "sha256:56f399dadc8f8ef25361f7073fc5b38155bf16610eccc6bb22a05fb62f08ad37"
+    "content_hash": "sha256:7080d48c7d4c34dca2ff44b89b6c448856b9d96d9befcd7f74a438fa83f4146e"
   },
   "model_route": {
     "tier": "strong",
@@ -28,10 +28,19 @@
     {
       "name": "source-context",
       "artifact_ref": "source-context.v1"
+    },
+    {
+      "name": "prior-findings",
+      "artifact_ref": "gate-findings.v1"
+    },
+    {
+      "name": "revision-diff",
+      "artifact_ref": "plan-diff.v1"
     }
   ],
   "expected_outputs": [
-    "happy-gate.v1"
+    "happy-gate.v1",
+    "gate-findings.v1"
   ],
   "verdict_spec": {
     "kind": "go-hold",

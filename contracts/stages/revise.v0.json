@@ -6,7 +6,7 @@
   "kind": "probabilistic",
   "skill_ref": {
     "path": ".agent/workflows/revise.md",
-    "content_hash": "sha256:78da59bac6292b725aa318e696cee0bbcc1dbc5bc6eb585ae97d55e1a1437831"
+    "content_hash": "sha256:535347c1526808aadc8a7f32b6f8e4450a02cdc1fb5028ff6a15f193c26d3004"
   },
   "model_route": {
     "tier": "standard",
@@ -18,8 +18,8 @@
       "artifact_ref": "plan.v1"
     },
     {
-      "name": "critique",
-      "artifact_ref": "critique.v1"
+      "name": "gate-findings",
+      "artifact_ref": "gate-findings.v1"
     },
     {
       "name": "repository-map",
