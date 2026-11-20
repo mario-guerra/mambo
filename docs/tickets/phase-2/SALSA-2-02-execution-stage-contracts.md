@@ -1,6 +1,6 @@
 # SALSA-2-02: Execution stage contracts — code, review, fix, test
 
-**Sprint:** 1 · **Priority:** P0 · **Effort:** S · **Status:** BLOCKED (on SALSA-2-01 merge)
+**Sprint:** 1 · **Priority:** P0 · **Effort:** S · **Status:** READY (SALSA-2-01 merged)
 **Dispatch mode:** *(direct)* — architect-planned per the ratified ticket
 set; no factory planning run. This ticket is the plan.
 
