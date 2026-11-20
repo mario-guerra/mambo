@@ -1,7 +1,7 @@
 use artifact_store::{Artifact, ArtifactStore, digest};
 use contracts::{
-    Accounting, EvidenceEnvelope, ModelInvocation, OutcomeStatus, RequestEnvelope, RiskTier,
-    StageName, StageVerdict,
+    Accounting, EvidenceEnvelope, ExceptionKind, ModelInvocation, OutcomeStatus, RequestEnvelope,
+    RiskTier, StageName, StageVerdict,
 };
 use orchestration::workflow::{PlanningRequest, TrustedRuntimeConfig, run_local};
 use serde_json::json;
@@ -127,12 +127,15 @@ impl Fixture {
         Self { checkouts }
     }
     fn request(&self) -> PlanningRequest {
+        self.request_with_budget(20.0)
+    }
+    fn request_with_budget(&self, cost_usd: f64) -> PlanningRequest {
         let request: RequestEnvelope = serde_json::from_value(json!({
             "schema_version":"request-envelope.v0", "id":"01900000-0000-7000-8000-000000000111",
             "created_at":"2026-11-17T12:00:00Z", "type":"plan", "requester":{"principal":"operator","kind":"human"},
             "purpose":"Plan fixture", "targets":[{"repo":"fixture/repo","ref":"HEAD","paths":["src/lib.rs"]}],
             "outcome":"Planning package", "risk":{"tier":"T0","reversibility":"reversible"},
-            "authority":{"max_credential_ttl_seconds":300}, "budgets":{"wall_time_seconds":3600,"cost_usd":20.0},
+            "authority":{"max_credential_ttl_seconds":300}, "budgets":{"wall_time_seconds":3600,"cost_usd":cost_usd},
             "execution_profile":{"plane_requirements":["linux-container"]}, "rollout_profile":"plan-only"
         })).expect("typed request");
         PlanningRequest {
@@ -178,6 +181,21 @@ impl Fixture {
     ) -> Result<EvidenceEnvelope, orchestration::workflow::PlanningError> {
         run_local(
             self.request(),
+            &self.runtime(),
+            &mut Self::gateway(outputs),
+            None,
+            store,
+        )
+        .await
+    }
+    async fn run_with_budget(
+        &self,
+        store: &ArtifactStore,
+        outputs: &[Result<&str, InvocationFailure>],
+        cost_usd: f64,
+    ) -> Result<EvidenceEnvelope, orchestration::workflow::PlanningError> {
+        run_local(
+            self.request_with_budget(cost_usd),
             &self.runtime(),
             &mut Self::gateway(outputs),
             None,
@@ -290,6 +308,47 @@ async fn happy_path_classifies_accounts_and_persists_every_artifact() {
         .and_then(|artifacts| artifacts.first())
         .expect("architect artifact recorded");
     assert_eq!(db.get(architect_ref).await.media_type, "text/markdown");
+    db.teardown().await;
+}
+
+#[tokio::test]
+#[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
+async fn overshooting_spend_records_budget_overshoot_exception() {
+    let db = DisposableStore::create().await;
+    // Four metered invocations at $0.10 against a $0.30 budget: the final
+    // call lands past the admission line, so utilization exceeds 1.0 and the
+    // terminal envelope must carry the budget-overshoot exception — and still
+    // validate instead of losing the evidence record.
+    let envelope = Fixture::new()
+        .run_with_budget(
+            &db.store,
+            &[
+                ok("```verdict\nREPORT\n```"),
+                ok("```verdict\nGO\n```"),
+                ok("```verdict\nGO\n```"),
+                ok("```verdict\nREPORT\n```"),
+            ],
+            0.30,
+        )
+        .await
+        .expect("overshooting workflow still produces a valid envelope");
+    assert!((envelope.economics.model_cost_usd - 0.4).abs() < f64::EPSILON);
+    assert!(envelope.economics.budget_utilization > 1.0);
+    assert!(envelope.economics.budget_utilization <= 2.0);
+    let exceptions = envelope
+        .policy
+        .exceptions
+        .as_ref()
+        .expect("overshoot exception recorded");
+    assert_eq!(exceptions.len(), 1);
+    assert_eq!(exceptions[0].kind, ExceptionKind::BudgetOvershoot);
+    assert_eq!(
+        exceptions[0].detail,
+        "model spend $0.40 exceeded budget $0.30 (utilization 1.3333); \
+         final call completed past the admission check"
+    );
+    // The exception legalizes the envelope without masking the outcome.
+    assert_eq!(envelope.outcome.status, OutcomeStatus::Pending);
     db.teardown().await;
 }
 
