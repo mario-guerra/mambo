@@ -1,6 +1,6 @@
 # SALSA-2-12: Operator dispatch — intake initiates Restate, exhaustion envelope, persistent services, `salsa plan`
 
-**Sprint:** 1 · **Priority:** P1 · **Effort:** M · **Status:** READY (SALSA-2-01 and SALSA-2-04 merged; hold dispatch until SALSA-2-05 merges — both edit `crates/salsa-cli`)
+**Sprint:** 1 · **Priority:** P1 · **Effort:** M · **Status:** READY (SALSA-2-05 merged; dispatchable now)
 **Dispatch mode:** direct (no planning run). This ticket is prescriptive; N1–N6 are normative.
 
 ## 1. Overview
