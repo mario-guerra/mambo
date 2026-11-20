@@ -544,9 +544,12 @@ async fn both_gate_exhaustions_preserve_final_critique_defects() {
 
 #[tokio::test]
 #[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
-async fn happy_exhaustion_without_critique_defects_reports_frozen_contract_conflict() {
+async fn happy_exhaustion_without_critique_defects_persists_synthesized_escalation() {
+    // SALSA-2-12 N5: defect-less gate exhaustion is the case that most needs
+    // evidence; it must yield a schema-valid escalated envelope carrying the
+    // canonical synthesized defect entry instead of a bare PlanningError.
     let db = DisposableStore::create().await;
-    let error = Fixture::new()
+    let envelope = Fixture::new()
         .run(
             &db.store,
             &[
@@ -562,11 +565,16 @@ async fn happy_exhaustion_without_critique_defects_reports_frozen_contract_confl
             ],
         )
         .await
-        .expect_err("empty final critique defects cannot satisfy frozen escalation schema");
-    assert!(
-        error
-            .to_string()
-            .contains("no final critique named defects")
+        .expect("defect-less exhaustion still produces a valid escalated envelope");
+    assert_eq!(envelope.outcome.status, OutcomeStatus::Escalated);
+    let escalation = envelope.outcome.escalation.as_ref().unwrap();
+    assert_eq!(
+        (escalation.gate.as_str(), escalation.iterations),
+        ("happy-gate", 3)
+    );
+    assert_eq!(
+        escalation.defects,
+        ["exhaustion-without-named-defects: happy-gate exhausted after 3 iterations"]
     );
     db.teardown().await;
 }

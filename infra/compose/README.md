@@ -40,10 +40,25 @@ docker compose --profile dev up -d
 | OTLP/HTTP | `127.0.0.1:4318` | Loopback |
 | Jaeger UI | `http://127.0.0.1:16686` | Loopback |
 | Restate ingress/admin | `127.0.0.1:8080` / `127.0.0.1:9070` | Loopback |
+| Intake (`POST /requests`) | `127.0.0.1:3000` | Loopback |
 
 The database is `factory`. `factory_migrate` is the future DDL role and
 `factory_writer` is the runtime role. This ticket creates both as login roles
 only; their precise object grants are applied with the evidence-store schema.
+
+## Planning dispatch services
+
+`intake` and `planning-endpoint` (SALSA-2-12) make operator dispatch
+persistent. Intake admits request envelopes on `127.0.0.1:3000` (bearer
+`SALSA_OPERATOR_TOKEN` from `.env`) and initiates the plan workflow on
+Restate in the same atomic step; the planning-endpoint serves the workflow
+and registers its deployment with the Restate admin API automatically and
+idempotently on every start. Both mount the repository read-only at
+`/srv/repo`. The planning-endpoint pins its working checkout (in the
+`planning-checkouts` volume) to the repository `HEAD` at container start;
+restart the service (`docker compose restart planning-endpoint`) to plan
+commits made after it came up. Dispatch runs with
+`salsa plan <ticket-file>`.
 
 ## Evidence-chain verification
 

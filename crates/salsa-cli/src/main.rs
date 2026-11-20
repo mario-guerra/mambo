@@ -1,6 +1,7 @@
 //! Command-line entry point for SALSA.
 
 mod migrate;
+mod plan;
 
 use std::{
     fs::{self, File},
@@ -81,6 +82,20 @@ enum Command {
     Artifact {
         #[command(subcommand)]
         command: ArtifactCommand,
+    },
+    /// Submit a ticket for planning through intake and watch the run.
+    Plan {
+        /// Ticket markdown file inside the target repository checkout.
+        ticket_file: String,
+        /// Additional repo-relative context paths to pin in the envelope.
+        #[arg(long = "path", value_name = "REPO_PATH")]
+        paths: Vec<String>,
+        /// Cost budget in USD (defaults to the routing table's planning default).
+        #[arg(long)]
+        budget_usd: Option<f64>,
+        /// Exit immediately after admission instead of watching the run.
+        #[arg(long)]
+        no_watch: bool,
     },
 }
 
@@ -187,6 +202,12 @@ fn main() -> ExitCode {
         Some(Command::Artifact {
             command: ArtifactCommand::Coverage,
         }) => artifact_coverage_command(),
+        Some(Command::Plan {
+            ticket_file,
+            paths,
+            budget_usd,
+            no_watch,
+        }) => plan::plan_command(&ticket_file, &paths, budget_usd, no_watch),
         None => {
             println!("salsa {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS

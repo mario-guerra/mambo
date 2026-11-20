@@ -341,7 +341,7 @@ impl PlanningMachine {
                             "critique",
                             self.critique_holds,
                             self.final_critique_defects.clone(),
-                        )?);
+                        ));
                         Phase::Terminal
                     } else {
                         Phase::Revise
@@ -358,7 +358,7 @@ impl PlanningMachine {
                             "happy-gate",
                             self.happy_holds,
                             self.final_critique_defects.clone(),
-                        )?);
+                        ));
                         Phase::Terminal
                     } else {
                         Phase::Revise
@@ -923,17 +923,20 @@ fn pending() -> EvidenceOutcome {
         escalation: None,
     }
 }
-fn escalated(
-    gate: &str,
-    iterations: u32,
-    defects: Vec<String>,
-) -> Result<EvidenceOutcome, PlanningError> {
-    if defects.is_empty() {
-        return Err(PlanningError::Validation(format!(
-            "{gate} exhaustion has no final critique named defects"
-        )));
-    }
-    Ok(EvidenceOutcome {
+/// SALSA-2-12 N5: gate exhaustion always yields an escalated outcome the
+/// frozen schema can represent. When the final critique named no `DEFECT:`
+/// lines, the single canonical entry below is synthesized (deterministic,
+/// greppable prefix) — the schema's `minItems: 1` is satisfied by evidence
+/// of the defect-less exhaustion itself, never by relaxing the schema.
+fn escalated(gate: &str, iterations: u32, defects: Vec<String>) -> EvidenceOutcome {
+    let defects = if defects.is_empty() {
+        vec![format!(
+            "exhaustion-without-named-defects: {gate} exhausted after {iterations} iterations"
+        )]
+    } else {
+        defects
+    };
+    EvidenceOutcome {
         status: OutcomeStatus::Escalated,
         acceptance_basis: None,
         measures: None,
@@ -942,7 +945,7 @@ fn escalated(
             iterations,
             defects,
         }),
-    })
+    }
 }
 /// Reads the previous plan from the artifact store and diffs it against the revision.
 async fn plan_revision_diff(
@@ -1114,8 +1117,8 @@ mod tests {
         EVIDENCE_SCHEMA_VERSION, Economics, EvidenceEnvelope, EvidenceOutcome, ExceptionKind,
         OutcomeStatus, POLICY_VERSION, PlanningError, PolicyRecord, Provenance, RiskTier,
         StageKind, StageRecord, StageVerdict, VerdictKind, WORKFLOW_VERSION,
-        budget_overshoot_exceptions, ensure_expected_digest, line_diff, stage_output_media_type,
-        validate_terminal_envelope,
+        budget_overshoot_exceptions, ensure_expected_digest, escalated, line_diff,
+        stage_output_media_type, validate_terminal_envelope,
     };
     use chrono::{DateTime, Utc};
     use contracts::StageName;
@@ -1253,6 +1256,43 @@ mod tests {
                 .to_string()
                 .contains("economics values are outside schema bounds")
         );
+    }
+
+    #[test]
+    fn defectless_exhaustion_synthesizes_canonical_defect_and_validates() {
+        // N5: a gate that exhausts max_loops with no named DEFECT: lines must
+        // still persist an escalated envelope; the canonical synthesized entry
+        // satisfies the frozen schema's minItems: 1 escalation shape.
+        let outcome = escalated("happy-gate", 3, Vec::new());
+        assert_eq!(outcome.status, OutcomeStatus::Escalated);
+        let escalation = outcome.escalation.as_ref().expect("escalation recorded");
+        assert_eq!(
+            (escalation.gate.as_str(), escalation.iterations),
+            ("happy-gate", 3)
+        );
+        assert_eq!(
+            escalation.defects,
+            ["exhaustion-without-named-defects: happy-gate exhausted after 3 iterations"]
+        );
+        let mut envelope = terminal_envelope(0.4, 20.0);
+        envelope.outcome = outcome;
+        validate_terminal_envelope(&envelope)
+            .expect("defect-less escalated envelope is schema-valid");
+    }
+
+    #[test]
+    fn defectful_exhaustion_preserves_named_defects_unchanged() {
+        let outcome = escalated(
+            "critique",
+            3,
+            vec!["final critique".to_owned(), "second defect".to_owned()],
+        );
+        assert_eq!(outcome.status, OutcomeStatus::Escalated);
+        let escalation = outcome.escalation.as_ref().expect("escalation recorded");
+        assert_eq!(escalation.defects, ["final critique", "second defect"]);
+        let mut envelope = terminal_envelope(0.4, 20.0);
+        envelope.outcome = outcome;
+        validate_terminal_envelope(&envelope).expect("defect-ful escalated envelope validates");
     }
 
     #[test]

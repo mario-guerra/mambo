@@ -1,0 +1,60 @@
+#!/bin/sh
+# Composed planning-endpoint entrypoint (SALSA-2-12 N3): prepare the pinned
+# checkout, start the endpoint, then register the deployment with the Restate
+# admin API — automatically and idempotently (2xx and 409 both mean the
+# deployment is registered; an unchanged re-registration never fails the
+# service across restarts).
+set -eu
+
+: "${SALSA_CHECKOUT_ROOT:?SALSA_CHECKOUT_ROOT must be set}"
+: "${SALSA_REPOSITORY_ROOT:?SALSA_REPOSITORY_ROOT must be set}"
+RESTATE_ADMIN_URL=${SALSA_RESTATE_ADMIN_URL:-http://restate:9070}
+DEPLOYMENT_URI=${SALSA_DEPLOYMENT_URI:-http://planning-endpoint:9081}
+
+# Sync the named checkout to the repository HEAD. The workflow reads the
+# pinned checkout as-is (it never fetches), so restart this service to pick
+# up commits made after startup.
+checkout="$SALSA_CHECKOUT_ROOT/${SALSA_CHECKOUT_REF:-salsa}"
+if [ ! -d "$checkout/.git" ]; then
+  rm -rf "$checkout"
+  git clone --no-local --quiet "$SALSA_REPOSITORY_ROOT" "$checkout"
+fi
+head=$(git -C "$SALSA_REPOSITORY_ROOT" rev-parse HEAD)
+git -C "$checkout" fetch --quiet "$SALSA_REPOSITORY_ROOT" "$head"
+git -C "$checkout" checkout --detach --quiet "$head"
+echo "checkout $checkout pinned to $head"
+
+/usr/local/bin/planning-endpoint &
+endpoint_pid=$!
+
+registered=""
+attempt=0
+while [ "$attempt" -lt 60 ]; do
+  attempt=$((attempt + 1))
+  if ! kill -0 "$endpoint_pid" 2>/dev/null; then
+    echo "planning-endpoint exited before deployment registration" >&2
+    exit 1
+  fi
+  status=$(curl -s -o /tmp/registration.json -w '%{http_code}' \
+    -X POST "$RESTATE_ADMIN_URL/deployments" \
+    -H 'Content-Type: application/json' \
+    -d "{\"uri\":\"$DEPLOYMENT_URI\"}" || true)
+  case "$status" in
+    2??|409)
+      echo "deployment $DEPLOYMENT_URI registered (HTTP $status)"
+      # Healthcheck marker: the service is healthy only once registered.
+      touch /tmp/deployment-registered
+      registered=yes
+      break
+      ;;
+  esac
+  sleep 1
+done
+if [ -z "$registered" ]; then
+  echo "deployment registration failed; last response:" >&2
+  cat /tmp/registration.json >&2 || true
+  kill "$endpoint_pid"
+  exit 1
+fi
+
+wait "$endpoint_pid"

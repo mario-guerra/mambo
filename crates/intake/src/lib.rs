@@ -32,6 +32,30 @@ use utoipa::{OpenApi, ToSchema};
 const REQUEST_SCHEMA: &str =
     include_str!("../../../contracts/schemas/request-envelope.v0.schema.json");
 
+/// Harness-derived default for the pinned checkout reference (N1).
+pub const DEFAULT_CHECKOUT_REF: &str = "salsa";
+/// Harness-derived default for the planning context map budget (N1).
+pub const DEFAULT_CONTEXT_BUDGET_BYTES: usize = 524_288;
+
+/// How an admitted request's plan workflow is initiated (SALSA-2-12 N1).
+#[derive(Clone)]
+pub enum WorkflowInitiator {
+    /// Test-only: admits without contacting Restate and reports a fixed
+    /// invocation id. Production configuration never constructs this.
+    Stub,
+    /// Durable async send to the Restate ingress; admission fails closed
+    /// when the send is not accepted.
+    Restate(RestateInitiator),
+}
+
+/// Configuration for the durable async send to the Restate ingress.
+#[derive(Clone)]
+pub struct RestateInitiator {
+    pub ingress_url: String,
+    pub checkout_ref: String,
+    pub context_budget_bytes: usize,
+}
+
 #[derive(Clone)]
 pub struct IntakeState(Arc<IntakeInner>);
 
@@ -40,6 +64,8 @@ struct IntakeInner {
     validator: Validator,
     locked_globs: Vec<String>,
     local_repositories: HashMap<String, PathBuf>,
+    initiator: WorkflowInitiator,
+    http: reqwest::Client,
     requests: Mutex<HashMap<String, StoredRequest>>,
 }
 
@@ -49,13 +75,13 @@ struct StoredRequest {
     status: WorkflowStatus,
     target_refs: Vec<String>,
     decisions: Vec<PolicyDecision>,
+    invocation_id: String,
     evidence_ref: Option<String>,
 }
 
 #[derive(Clone, Copy, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 enum WorkflowStatus {
-    #[cfg_attr(not(feature = "workflow-stub"), allow(dead_code))]
     Pending,
 }
 
@@ -91,8 +117,9 @@ enum ApiError {
     InvalidSchema(Vec<String>),
     InvalidEnvelope(String),
     UnresolvableTarget(String),
-    #[cfg(not(feature = "workflow-stub"))]
-    WorkflowUnavailable,
+    /// The Restate send was not accepted: the request is NOT admitted (N1,
+    /// fail-closed) and the body names the initiation failure.
+    Initiation(String),
     Internal(String),
 }
 
@@ -114,10 +141,9 @@ impl IntoResponse for ApiError {
                 Json(json!({ "error": error })),
             )
                 .into_response(),
-            #[cfg(not(feature = "workflow-stub"))]
-            Self::WorkflowUnavailable => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": "workflow invocation is unavailable" })),
+            Self::Initiation(error) => (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": format!("workflow initiation failed: {error}") })),
             )
                 .into_response(),
             Self::Internal(error) => (
@@ -135,6 +161,8 @@ pub struct SubmissionResponse {
     pub status: String,
     pub risk_tier: String,
     pub target_refs: Vec<String>,
+    /// Restate invocation id of the plan workflow started at admission (N1).
+    pub invocation_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -157,6 +185,20 @@ impl IntakeState {
     pub fn new(
         operator_token: impl Into<String>,
         local_repositories: HashMap<String, PathBuf>,
+        initiator: WorkflowInitiator,
+    ) -> Result<Self, IntakeError> {
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        Self::with_trusted_root(operator_token, local_repositories, initiator, &repo_root)
+    }
+
+    /// Loads `.lockedfiles` from an explicit trusted repository/config root
+    /// (required where the compile-time workspace path does not exist, such
+    /// as inside the composed container).
+    pub fn with_trusted_root(
+        operator_token: impl Into<String>,
+        local_repositories: HashMap<String, PathBuf>,
+        initiator: WorkflowInitiator,
+        trusted_root: &Path,
     ) -> Result<Self, IntakeError> {
         let operator_token = operator_token.into();
         if operator_token.is_empty() {
@@ -167,27 +209,58 @@ impl IntakeState {
             .map_err(|error| IntakeError::Schema(error.to_string()))?;
         let validator = jsonschema::validator_for(&schema)
             .map_err(|error| IntakeError::Schema(error.to_string()))?;
-        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let locked_globs = load_locked_globs(&repo_root)
+        let locked_globs = load_locked_globs(trusted_root)
             .map_err(|error| IntakeError::LockedFiles(error.to_string()))?;
+        let http = reqwest::Client::builder()
+            .build()
+            .map_err(|error| IntakeError::Environment(error.to_string()))?;
 
         Ok(Self(Arc::new(IntakeInner {
             operator_token,
             validator,
             locked_globs,
             local_repositories,
+            initiator,
+            http,
             requests: Mutex::new(HashMap::new()),
         })))
     }
 
-    /// Reads the bearer token from `SALSA_OPERATOR_TOKEN`.
+    /// Builds the production state from the environment: bearer token from
+    /// `SALSA_OPERATOR_TOKEN`, Restate ingress from `SALSA_RESTATE_INGRESS_URL`
+    /// (required, fail-closed), workflow inputs from `SALSA_CHECKOUT_REF` and
+    /// `SALSA_CONTEXT_BUDGET_BYTES` (harness-value defaults), and the trusted
+    /// `.lockedfiles` root from `SALSA_CONFIG_ROOT` when set.
     pub fn from_env(local_repositories: HashMap<String, PathBuf>) -> Result<Self, IntakeError> {
         let token = env::var("SALSA_OPERATOR_TOKEN")
             .map_err(|_| IntakeError::Environment("SALSA_OPERATOR_TOKEN must be set".to_owned()))?;
-        Self::new(token, local_repositories)
+        let ingress_url = env::var("SALSA_RESTATE_INGRESS_URL").map_err(|_| {
+            IntakeError::Environment("SALSA_RESTATE_INGRESS_URL must be set".to_owned())
+        })?;
+        let checkout_ref =
+            env::var("SALSA_CHECKOUT_REF").unwrap_or_else(|_| DEFAULT_CHECKOUT_REF.to_owned());
+        let context_budget_bytes = match env::var("SALSA_CONTEXT_BUDGET_BYTES") {
+            Ok(value) => value.parse().map_err(|_| {
+                IntakeError::Environment(
+                    "SALSA_CONTEXT_BUDGET_BYTES must be a positive integer".to_owned(),
+                )
+            })?,
+            Err(_) => DEFAULT_CONTEXT_BUDGET_BYTES,
+        };
+        let initiator = WorkflowInitiator::Restate(RestateInitiator {
+            ingress_url,
+            checkout_ref,
+            context_budget_bytes,
+        });
+        match env::var("SALSA_CONFIG_ROOT") {
+            Ok(root) => {
+                Self::with_trusted_root(token, local_repositories, initiator, Path::new(&root))
+            }
+            Err(_) => Self::new(token, local_repositories, initiator),
+        }
     }
 
-    fn submit(&self, value: Value) -> Result<SubmissionResponse, ApiError> {
+    async fn submit(&self, value: Value) -> Result<SubmissionResponse, ApiError> {
         let errors: Vec<String> = self
             .0
             .validator
@@ -201,14 +274,19 @@ impl IntakeState {
         let mut request: RequestEnvelope = serde_json::from_value(value)
             .map_err(|error| ApiError::InvalidEnvelope(error.to_string()))?;
         let id = request.id.to_string();
-        let mut requests = self
-            .0
-            .requests
-            .lock()
-            .map_err(|_| ApiError::Internal("request store is unavailable".to_owned()))?;
-
-        if let Some(existing) = requests.get(&id) {
-            return Ok(submission_response(existing));
+        // Idempotency for the common case: an already-admitted request id
+        // returns the stored response. The workflow itself is keyed by the
+        // request id inside Restate, so a lost store (process restart) simply
+        // surfaces Restate's own idempotent response below.
+        {
+            let requests = self
+                .0
+                .requests
+                .lock()
+                .map_err(|_| ApiError::Internal("request store is unavailable".to_owned()))?;
+            if let Some(existing) = requests.get(&id) {
+                return Ok(submission_response(existing));
+            }
         }
 
         let classification =
@@ -230,17 +308,102 @@ impl IntakeState {
             at: Utc::now(),
         }];
         let target_refs = pin_targets(&request.targets, &self.0.local_repositories)?;
-        let status = start_workflow(&id)?;
+        // N1 atomicity, fail-closed: the durable async send must be accepted
+        // by Restate before the request is admitted; otherwise nothing is
+        // stored and the caller receives the named initiation failure.
+        let invocation_id = self.initiate_workflow(&id, &request, &target_refs).await?;
         let stored = StoredRequest {
             envelope: request,
-            status,
+            status: WorkflowStatus::Pending,
             target_refs,
             decisions,
+            invocation_id,
             evidence_ref: None,
         };
         let response = submission_response(&stored);
+        let mut requests = self
+            .0
+            .requests
+            .lock()
+            .map_err(|_| ApiError::Internal("request store is unavailable".to_owned()))?;
+        // A concurrent duplicate may have admitted first; Restate keyed both
+        // sends to one workflow, so surfacing the earlier record is identical.
+        if let Some(existing) = requests.get(&id) {
+            return Ok(submission_response(existing));
+        }
         requests.insert(id, stored);
         Ok(response)
+    }
+
+    /// Submits the plan workflow invocation with the durable async send form
+    /// (`POST {ingress}/PlanWorkflow/{request_id}/plan/send`). Restate keys
+    /// the workflow by the request id: a repeated send does not start a
+    /// second workflow and its idempotent response is surfaced verbatim.
+    async fn initiate_workflow(
+        &self,
+        request_id: &str,
+        envelope: &RequestEnvelope,
+        target_refs: &[String],
+    ) -> Result<String, ApiError> {
+        let initiator = match &self.0.initiator {
+            WorkflowInitiator::Stub => return Ok("stub-invocation".to_owned()),
+            WorkflowInitiator::Restate(initiator) => initiator,
+        };
+        let body = json!({
+            "request": {
+                "request": envelope,
+                "target_refs": target_refs,
+                "checkout_ref": initiator.checkout_ref,
+                "context_budget_bytes": initiator.context_budget_bytes,
+            }
+        });
+        let url = format!(
+            "{}/PlanWorkflow/{request_id}/plan/send",
+            initiator.ingress_url.trim_end_matches('/')
+        );
+        let response = self
+            .0
+            .http
+            .post(url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|error| {
+                ApiError::Initiation(format!("restate ingress send was not accepted: {error}"))
+            })?;
+        let status = response.status();
+        // A re-submitted workflow key is reported by Restate as previously
+        // accepted (HTTP 409) with the invocation id in the x-restate-id
+        // header; surface it instead of inventing deduplication.
+        let header_invocation_id = response
+            .headers()
+            .get("x-restate-id")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let text = response.text().await.unwrap_or_default();
+        if status.is_success() || status == StatusCode::CONFLICT {
+            serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("invocationId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .or(header_invocation_id)
+                .ok_or_else(|| {
+                    ApiError::Initiation(
+                        "restate ingress accepted the send but returned no invocation id"
+                            .to_owned(),
+                    )
+                })
+        } else {
+            let mut detail = text;
+            detail.truncate(500);
+            Err(ApiError::Initiation(format!(
+                "restate ingress rejected the send with HTTP {status}: {detail}"
+            )))
+        }
     }
 
     fn get(&self, id: &str) -> Result<Option<RequestStatusResponse>, ApiError> {
@@ -283,11 +446,20 @@ pub fn router(state: IntakeState) -> Router {
         .with_state(state)
 }
 
-/// Binds only to IPv4 loopback and serves the intake routes.
-pub async fn serve_loopback(state: IntakeState, port: u16) -> io::Result<()> {
-    let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+/// Serves the intake routes on an explicit bind address. The safe default for
+/// callers without container networking remains the IPv4 loopback.
+pub async fn serve(state: IntakeState, address: SocketAddr) -> io::Result<()> {
     let listener = tokio_listener(address).await?;
     axum::serve(listener, router(state)).await
+}
+
+/// Binds only to IPv4 loopback and serves the intake routes.
+pub async fn serve_loopback(state: IntakeState, port: u16) -> io::Result<()> {
+    serve(
+        state,
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+    )
+    .await
 }
 
 async fn tokio_listener(address: SocketAddr) -> io::Result<tokio::net::TcpListener> {
@@ -310,9 +482,10 @@ async fn authenticate(
     path = "/requests",
     request_body(content = Value, content_type = "application/json"),
     responses(
-        (status = 202, description = "Request accepted", body = SubmissionResponse),
+        (status = 202, description = "Request accepted and plan workflow initiated", body = SubmissionResponse),
         (status = 401, description = "Bearer authentication required"),
-        (status = 422, description = "Request schema validation failed", body = SchemaErrors)
+        (status = 422, description = "Request schema validation failed", body = SchemaErrors),
+        (status = 502, description = "Workflow initiation was not accepted; request not admitted")
     )
 )]
 async fn submit_request(
@@ -321,6 +494,7 @@ async fn submit_request(
 ) -> Result<(StatusCode, Json<SubmissionResponse>), ApiError> {
     state
         .submit(value)
+        .await
         .map(|response| (StatusCode::ACCEPTED, Json(response)))
 }
 
@@ -616,17 +790,8 @@ fn submission_response(request: &StoredRequest) -> SubmissionResponse {
         status: status_text(request.status).to_owned(),
         risk_tier: request.envelope.risk.tier.as_str().to_owned(),
         target_refs: request.target_refs.clone(),
+        invocation_id: request.invocation_id.clone(),
     }
-}
-
-#[cfg(feature = "workflow-stub")]
-fn start_workflow(_request_id: &str) -> Result<WorkflowStatus, ApiError> {
-    Ok(WorkflowStatus::Pending)
-}
-
-#[cfg(not(feature = "workflow-stub"))]
-fn start_workflow(_request_id: &str) -> Result<WorkflowStatus, ApiError> {
-    Err(ApiError::WorkflowUnavailable)
 }
 
 #[cfg(test)]
@@ -652,7 +817,10 @@ mod tests {
     use serde_json::{Value, json};
     use tower::ServiceExt;
 
-    use super::{IntakeState, classify_request, load_locked_globs, openapi_document, router};
+    use super::{
+        IntakeState, RestateInitiator, WorkflowInitiator, classify_request, load_locked_globs,
+        openapi_document, router,
+    };
 
     const REQUEST_ID: &str = "018f47a1-7b6c-7abc-8def-0123456789ab";
     const TARGET_REPO: &str = "example/service";
@@ -726,9 +894,14 @@ mod tests {
     }
 
     fn state(repository: PathBuf) -> IntakeState {
+        state_with_initiator(repository, WorkflowInitiator::Stub)
+    }
+
+    fn state_with_initiator(repository: PathBuf, initiator: WorkflowInitiator) -> IntakeState {
         IntakeState::new(
             "secret",
             HashMap::from([(TARGET_REPO.to_owned(), repository)]),
+            initiator,
         )
         .expect("valid intake state")
     }
@@ -846,6 +1019,7 @@ mod tests {
         assert_eq!(accepted.status, StatusCode::ACCEPTED);
         assert_eq!(accepted.body["id"], REQUEST_ID);
         assert_eq!(accepted.body["risk_tier"], "T2");
+        assert_eq!(accepted.body["invocation_id"], "stub-invocation");
         assert_eq!(
             accepted.body["target_refs"],
             json!([format!("{TARGET_REPO}@{expected_sha}")])
@@ -875,6 +1049,137 @@ mod tests {
         assert_eq!(status.body["risk_tier"], "T2");
         assert!(status.body["evidence_ref"].is_null());
 
+        std::fs::remove_dir_all(repository).expect("remove fixture repo");
+    }
+
+    /// N1: admission submits the durable async send itself and the 202 body
+    /// carries the Restate invocation id; the send body is exactly the
+    /// workflow request the planning endpoint consumes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn admission_initiates_the_workflow_and_surfaces_the_invocation_id() {
+        use axum::{Router as MockRouter, extract::Path as MockPath, routing::post as mock_post};
+
+        let received: Arc<std::sync::Mutex<Option<(String, Value)>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let sink = received.clone();
+        let mock = MockRouter::new().route(
+            "/PlanWorkflow/{id}/plan/send",
+            mock_post(
+                move |MockPath(id): MockPath<String>,
+                      axum::Json(body): axum::Json<Value>| async move {
+                    *sink.lock().expect("mock sink") = Some((id, body));
+                    axum::Json(
+                        json!({ "invocationId": "inv_mock123", "status": "Accepted" }),
+                    )
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mock ingress listener");
+        let ingress_url = format!("http://{}", listener.local_addr().expect("mock address"));
+        tokio::spawn(async move {
+            axum::serve(listener, mock).await.expect("mock ingress");
+        });
+
+        let (repository, expected_sha) = fixture_repository();
+        let app = router(state_with_initiator(
+            repository.clone(),
+            WorkflowInitiator::Restate(RestateInitiator {
+                ingress_url,
+                checkout_ref: "salsa".to_owned(),
+                context_budget_bytes: 524_288,
+            }),
+        ));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/requests")
+                    .header(AUTHORIZATION, "Bearer secret")
+                    .header("content-type", "application/json")
+                    .body(Body::from(valid_request().to_string()))
+                    .expect("build HTTP request"),
+            )
+            .await
+            .expect("router response");
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let bytes = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read response");
+        let body: Value = serde_json::from_slice(&bytes).expect("JSON body");
+        assert_eq!(body["invocation_id"], "inv_mock123");
+
+        let (key, workflow_body) = received
+            .lock()
+            .expect("mock sink")
+            .clone()
+            .expect("the send reached the ingress before admission completed");
+        assert_eq!(key, REQUEST_ID);
+        let request = &workflow_body["request"];
+        assert_eq!(request["request"]["id"], REQUEST_ID);
+        assert_eq!(request["checkout_ref"], "salsa");
+        assert_eq!(request["context_budget_bytes"], 524_288);
+        assert_eq!(
+            request["target_refs"],
+            json!([format!("{TARGET_REPO}@{expected_sha}")])
+        );
+        std::fs::remove_dir_all(repository).expect("remove fixture repo");
+    }
+
+    /// N1 fail-closed: when the ingress is unreachable the send is not
+    /// accepted, the response is an upstream failure naming the initiation
+    /// failure, and the request is NOT admitted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unreachable_ingress_fails_closed_without_admitting() {
+        // Bind-and-drop reserves a loopback port with nothing listening.
+        let unreachable = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("probe listener");
+            format!("http://{}", listener.local_addr().expect("probe port"))
+        };
+        let (repository, _) = fixture_repository();
+        let app = router(state_with_initiator(
+            repository.clone(),
+            WorkflowInitiator::Restate(RestateInitiator {
+                ingress_url: unreachable,
+                checkout_ref: "salsa".to_owned(),
+                context_budget_bytes: 524_288,
+            }),
+        ));
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/requests")
+                    .header(AUTHORIZATION, "Bearer secret")
+                    .header("content-type", "application/json")
+                    .body(Body::from(valid_request().to_string()))
+                    .expect("build HTTP request"),
+            )
+            .await
+            .expect("router response");
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let bytes = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read response");
+        let body: Value = serde_json::from_slice(&bytes).expect("JSON body");
+        let error = body["error"].as_str().expect("named initiation error");
+        assert!(error.starts_with("workflow initiation failed:"), "{error}");
+
+        // Fail-closed: nothing was half-admitted.
+        let status = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/requests/{REQUEST_ID}"))
+                    .header(AUTHORIZATION, "Bearer secret")
+                    .body(Body::empty())
+                    .expect("build HTTP request"),
+            )
+            .await
+            .expect("router response");
+        assert_eq!(status.status(), StatusCode::NOT_FOUND);
         std::fs::remove_dir_all(repository).expect("remove fixture repo");
     }
 

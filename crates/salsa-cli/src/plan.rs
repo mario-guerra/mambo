@@ -1,0 +1,347 @@
+//! `salsa plan <ticket-file>` — the operator dispatch verb (SALSA-2-12 N4).
+//!
+//! Constructs a `request-envelope.v0` exactly as the planning harness does,
+//! submits it to intake (which initiates the Restate workflow at admission),
+//! and watches attribution progress until the terminal evidence record for
+//! the request appears in the evidence store.
+
+use std::{
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+    process::{Command, ExitCode},
+    str::FromStr,
+    time::Duration,
+};
+
+use chrono::Utc;
+use evidence::EvidenceStore;
+use model_gateway::RoutingTable;
+use serde_json::{Value, json};
+use sqlx::Row;
+
+const INTAKE_URL_ENV: &str = "SALSA_INTAKE_URL";
+const OPERATOR_TOKEN_ENV: &str = "SALSA_OPERATOR_TOKEN";
+const OPERATOR_PRINCIPAL_ENV: &str = "SALSA_OPERATOR_PRINCIPAL";
+const REPOSITORY_SLUG_ENV: &str = "SALSA_REPOSITORY_SLUG";
+const DEFAULT_INTAKE_URL: &str = "http://127.0.0.1:3000";
+/// The harness's repository slug; overridable for renamed deployments.
+const DEFAULT_REPOSITORY_SLUG: &str = "mario-guerra/salsa";
+const WALL_TIME_SECONDS: u64 = 3600;
+const POLL_INTERVAL: Duration = Duration::from_secs(30);
+/// Watch cap: the request wall-time budget plus a grace margin, after which
+/// the watch reports a timeout instead of polling forever.
+const WATCH_LIMIT: Duration = Duration::from_secs(WALL_TIME_SECONDS + 660);
+
+pub fn plan_command(
+    ticket_file: &str,
+    extra_paths: &[String],
+    budget_usd: Option<f64>,
+    no_watch: bool,
+) -> ExitCode {
+    match run(ticket_file, extra_paths, budget_usd, no_watch) {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("plan failed: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(
+    ticket_file: &str,
+    extra_paths: &[String],
+    budget_usd: Option<f64>,
+    no_watch: bool,
+) -> Result<ExitCode, String> {
+    let ticket_path = Path::new(ticket_file);
+    if !ticket_path.is_file() {
+        return Err(format!("ticket file '{ticket_file}' does not exist"));
+    }
+    let (repo_root, relative_ticket) = locate_in_repository(ticket_path)?;
+    let principal = std::env::var(OPERATOR_PRINCIPAL_ENV)
+        .map_err(|_| format!("{OPERATOR_PRINCIPAL_ENV} must be set"))?;
+    let token = std::env::var(OPERATOR_TOKEN_ENV)
+        .map_err(|_| format!("{OPERATOR_TOKEN_ENV} must be set"))?;
+    let intake_url =
+        std::env::var(INTAKE_URL_ENV).unwrap_or_else(|_| DEFAULT_INTAKE_URL.to_owned());
+    let repository_slug =
+        std::env::var(REPOSITORY_SLUG_ENV).unwrap_or_else(|_| DEFAULT_REPOSITORY_SLUG.to_owned());
+    let budget = match budget_usd {
+        Some(value) => value,
+        None => planning_budget_default(&repo_root)?,
+    };
+    let pinned_commit = git_output(&repo_root, &["rev-parse", "HEAD"])?;
+    let request_id = uuid_v7()?;
+    let title = ticket_title(ticket_path)?;
+    let ticket_id = ticket_identifier(ticket_path);
+
+    let mut paths = vec![relative_ticket.clone()];
+    paths.extend(extra_paths.iter().cloned());
+    let envelope = json!({
+        "schema_version": "request-envelope.v0",
+        "id": request_id,
+        "created_at": Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        "type": "plan",
+        "requester": {"principal": principal, "kind": "human"},
+        "purpose": format!(
+            "Produce an implementation plan for ticket {title}, exactly as scoped by the \
+             ticket file included in the declared targets. The plan must decompose the \
+             ticket into ordered implementation steps for a single builder commit, \
+             honoring the ticket's acceptance criteria, Out-of-scope section, and \
+             permitted-dependency list. Flag any conflict with frozen contracts as an \
+             escalation rather than planning around it."
+        ),
+        "targets": [{"repo": repository_slug, "ref": pinned_commit, "paths": paths}],
+        "outcome": format!("A reviewed implementation plan for ticket {ticket_id}"),
+        "risk": {"tier": "T0", "reversibility": "reversible"},
+        "authority": {"max_credential_ttl_seconds": 300},
+        "budgets": {"wall_time_seconds": WALL_TIME_SECONDS, "cost_usd": budget},
+        "execution_profile": {"plane_requirements": ["linux-container"]},
+        "rollout_profile": "plan-only",
+    });
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    let admission = runtime.block_on(submit(&intake_url, &token, &envelope))?;
+    let invocation_id = admission["invocation_id"].as_str().unwrap_or("(unknown)");
+    println!("request id:    {request_id}");
+    println!("invocation id: {invocation_id}");
+    println!(
+        "risk tier:     {}",
+        admission["risk_tier"].as_str().unwrap_or("(unknown)")
+    );
+    if no_watch {
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let database_url = std::env::var(crate::DATABASE_URL_ENV)
+        .map_err(|_| format!("{} must be set to watch the run", crate::DATABASE_URL_ENV))?;
+    runtime.block_on(watch(&database_url, &request_id))
+}
+
+/// Resolves the repository root containing the ticket and the ticket's
+/// repo-relative path; fails when the file lies outside a git repository.
+fn locate_in_repository(ticket_path: &Path) -> Result<(PathBuf, String), String> {
+    let ticket = ticket_path
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve ticket path: {error}"))?;
+    let parent = ticket
+        .parent()
+        .ok_or_else(|| "ticket file has no parent directory".to_owned())?;
+    let root = git_output(parent, &["rev-parse", "--show-toplevel"])?;
+    let root = PathBuf::from(root)
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve repository root: {error}"))?;
+    let relative = ticket
+        .strip_prefix(&root)
+        .map_err(|_| "ticket file is not inside the repository".to_owned())?;
+    let relative = relative
+        .to_str()
+        .ok_or_else(|| "ticket path is not valid UTF-8".to_owned())?
+        .to_owned();
+    Ok((root, relative))
+}
+
+fn planning_budget_default(repo_root: &Path) -> Result<f64, String> {
+    let path = repo_root.join("config/routing.v2.toml");
+    let table = fs::read_to_string(&path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let table = RoutingTable::from_str(&table)
+        .map_err(|error| format!("invalid routing table: {error}"))?;
+    Ok(table.planning_budget_default_usd())
+}
+
+fn git_output(directory: &Path, args: &[&str]) -> Result<String, String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(directory)
+        .args(args)
+        .output()
+        .map_err(|error| format!("git {}: {error}", args.join(" ")))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+fn ticket_title(ticket_path: &Path) -> Result<String, String> {
+    let contents = fs::read_to_string(ticket_path)
+        .map_err(|error| format!("cannot read ticket file: {error}"))?;
+    Ok(contents
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim_start_matches("# ")
+        .to_owned())
+}
+
+/// Derives the harness's `SALSA-N-NN` identifier from the file stem, falling
+/// back to the full stem for tickets outside that naming convention.
+fn ticket_identifier(ticket_path: &Path) -> String {
+    let stem = ticket_path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or_default();
+    let mut segments = stem.split('-');
+    if let (Some(prefix), Some(phase), Some(number)) =
+        (segments.next(), segments.next(), segments.next())
+        && prefix.chars().all(|c| c.is_ascii_uppercase())
+        && phase.chars().all(|c| c.is_ascii_digit())
+        && number.chars().all(|c| c.is_ascii_digit())
+        && !phase.is_empty()
+        && !number.is_empty()
+    {
+        return format!("{prefix}-{phase}-{number}");
+    }
+    stem.to_owned()
+}
+
+/// RFC 9562 UUIDv7 from the system clock and `/dev/urandom`; no new
+/// dependencies (mirrors the harness's inline generator).
+fn uuid_v7() -> Result<String, String> {
+    let now = Utc::now().timestamp_millis();
+    let ms = u64::try_from(now).map_err(|_| "system clock before epoch".to_owned())?;
+    let mut random = [0_u8; 10];
+    fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut random))
+        .map_err(|error| format!("cannot read /dev/urandom: {error}"))?;
+    let mut bytes = [0_u8; 16];
+    bytes[..6].copy_from_slice(&ms.to_be_bytes()[2..8]);
+    bytes[6] = 0x70 | (random[0] & 0x0f);
+    bytes[7] = random[1];
+    bytes[8] = 0x80 | (random[2] & 0x3f);
+    bytes[9..].copy_from_slice(&random[3..]);
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    ))
+}
+
+async fn submit(intake_url: &str, token: &str, envelope: &Value) -> Result<Value, String> {
+    let response = reqwest::Client::new()
+        .post(format!("{}/requests", intake_url.trim_end_matches('/')))
+        .bearer_auth(token)
+        .json(envelope)
+        .send()
+        .await
+        .map_err(|error| format!("intake submission failed: {error}"))?;
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    if status.as_u16() != 202 {
+        return Err(format!("intake returned HTTP {status}: {body}"));
+    }
+    serde_json::from_str(&body).map_err(|error| format!("intake returned invalid JSON: {error}"))
+}
+
+/// Polls attribution progress and the evidence store until the terminal
+/// evidence record for the request appears, then reports the outcome.
+/// Exit code 0 is a converged plan; escalated/failed outcomes are nonzero.
+async fn watch(database_url: &str, request_id: &str) -> Result<ExitCode, String> {
+    let pool = sqlx::PgPool::connect(database_url)
+        .await
+        .map_err(|error| format!("database connect failed: {error}"))?;
+    let evidence_store = EvidenceStore::new(pool.clone());
+    let started = std::time::Instant::now();
+    loop {
+        let records = evidence_store
+            .get_by_request_id(request_id)
+            .await
+            .map_err(|error| format!("evidence read failed: {error}"))?;
+        if let Some(record) = records.last() {
+            let envelope: Value = serde_json::from_slice(&record.envelope)
+                .map_err(|error| format!("stored envelope is not valid JSON: {error}"))?;
+            let status = envelope["outcome"]["status"]
+                .as_str()
+                .unwrap_or("(unknown)");
+            let gate = envelope["outcome"]["escalation"]["gate"]
+                .as_str()
+                .unwrap_or("-");
+            println!(
+                "terminal outcome: status={status} gate={gate} evidence_seq={}",
+                record.seq
+            );
+            pool.close().await;
+            // A converged plan terminates pending its approval gate; any
+            // escalated, rejected, or abandoned outcome is a failure exit.
+            return Ok(if matches!(status, "pending" | "accepted") {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            });
+        }
+        let row = sqlx::query(
+            "SELECT count(*) AS calls, coalesce(sum(cost_usd), 0) AS spend_usd, \
+             coalesce(max(recorded_at)::text, 'not yet') AS last_recorded \
+             FROM model_gateway_attribution WHERE request_id = $1",
+        )
+        .bind(request_id)
+        .fetch_one(&pool)
+        .await
+        .map_err(|error| format!("attribution query failed: {error}"))?;
+        let calls: i64 = row.get("calls");
+        let spend: f64 = row.get("spend_usd");
+        let last: String = row.get("last_recorded");
+        println!(
+            "{} request {request_id}: {calls} completed model calls; ${spend:.2} spent; \
+             last recorded at {last}",
+            Utc::now().format("%Y-%m-%dT%H:%M:%SZ")
+        );
+        if started.elapsed() > WATCH_LIMIT {
+            pool.close().await;
+            return Err(format!(
+                "no terminal evidence record after {} seconds; the run may still be \
+                 in flight — re-check with `salsa evidence {request_id}`",
+                WATCH_LIMIT.as_secs()
+            ));
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ticket_identifier, uuid_v7};
+    use std::path::Path;
+
+    #[test]
+    fn uuid_v7_has_version_and_variant_bits() {
+        let id = uuid_v7().expect("uuid generated");
+        assert_eq!(id.len(), 36);
+        let fields: Vec<&str> = id.split('-').collect();
+        assert_eq!(
+            fields.iter().map(|f| f.len()).collect::<Vec<_>>(),
+            [8, 4, 4, 4, 12]
+        );
+        assert!(fields[2].starts_with('7'), "version nibble: {id}");
+        assert!(
+            matches!(fields[3].as_bytes()[0], b'8' | b'9' | b'a' | b'b'),
+            "variant bits: {id}"
+        );
+    }
+
+    #[test]
+    fn ticket_identifier_matches_harness_derivation() {
+        assert_eq!(
+            ticket_identifier(Path::new(
+                "docs/tickets/phase-2/SALSA-2-12-operator-dispatch.md"
+            )),
+            "SALSA-2-12"
+        );
+        assert_eq!(
+            ticket_identifier(Path::new("notes/some-ticket.md")),
+            "some-ticket"
+        );
+    }
+}
