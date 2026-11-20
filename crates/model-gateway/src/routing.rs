@@ -1,11 +1,21 @@
 use std::{collections::BTreeMap, fmt, fs, path::Path, str::FromStr};
 
+const REASONING_EFFORTS: [&str; 3] = ["low", "medium", "high"];
+const DEFAULT_REASONING_EFFORT: &str = "low";
+
 /// Immutable startup routing policy. Construct a new gateway to load another version.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RoutingTable {
     version: String,
     safety_factor: f64,
+    request_budget_defaults: RequestBudgetDefaults,
     routes: BTreeMap<String, Route>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RequestBudgetDefaults {
+    planning_usd: f64,
+    execution_usd: f64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -14,6 +24,7 @@ pub struct Route {
     pub model: String,
     pub min_useful_output_tokens: u64,
     pub expected_case_usd: f64,
+    pub reasoning_effort: String,
     pub price: PriceCard,
 }
 
@@ -77,6 +88,14 @@ impl RoutingTable {
         self.safety_factor
     }
 
+    pub fn planning_budget_default_usd(&self) -> f64 {
+        self.request_budget_defaults.planning_usd
+    }
+
+    pub fn execution_budget_default_usd(&self) -> f64 {
+        self.request_budget_defaults.execution_usd
+    }
+
     pub fn model_identifiers(&self) -> impl Iterator<Item = &str> {
         self.routes.values().map(|route| route.model.as_str())
     }
@@ -102,6 +121,7 @@ impl FromStr for RoutingTable {
                 "safety_factor must be finite and positive".to_owned(),
             ));
         }
+        let request_budget_defaults = parse_request_budget_defaults(table)?;
         let route_values = table
             .get("routes")
             .and_then(toml::Value::as_table)
@@ -127,6 +147,7 @@ impl FromStr for RoutingTable {
                     ))
                 })?,
                 expected_case_usd: required_float(fields, "expected_case_usd")?,
+                reasoning_effort: parse_reasoning_effort(fields, class)?,
                 price: PriceCard {
                     input_usd_per_token: required_float(fields, "input_usd_per_token")?,
                     cached_input_usd_per_token: required_float(
@@ -142,8 +163,54 @@ impl FromStr for RoutingTable {
         Ok(Self {
             version,
             safety_factor,
+            request_budget_defaults,
             routes,
         })
+    }
+}
+
+fn parse_request_budget_defaults(
+    table: &toml::Table,
+) -> Result<RequestBudgetDefaults, RoutingError> {
+    let defaults = table
+        .get("request_budget_defaults")
+        .and_then(toml::Value::as_table)
+        .ok_or_else(|| {
+            RoutingError::Invalid("request_budget_defaults table is required".to_owned())
+        })?;
+    let planning_usd = required_float(defaults, "planning_usd")?;
+    let execution_usd = required_float(defaults, "execution_usd")?;
+    for (name, value) in [
+        ("planning_usd", planning_usd),
+        ("execution_usd", execution_usd),
+    ] {
+        if !value.is_finite() || value <= 0.0 {
+            return Err(RoutingError::Invalid(format!(
+                "request_budget_defaults {name} must be finite and positive"
+            )));
+        }
+    }
+    Ok(RequestBudgetDefaults {
+        planning_usd,
+        execution_usd,
+    })
+}
+
+fn parse_reasoning_effort(fields: &toml::Table, class: &str) -> Result<String, RoutingError> {
+    match fields.get("reasoning_effort") {
+        None => Ok(DEFAULT_REASONING_EFFORT.to_owned()),
+        Some(value) => {
+            let effort = value.as_str().ok_or_else(|| {
+                RoutingError::Invalid(format!("route {class} reasoning_effort must be a string"))
+            })?;
+            if REASONING_EFFORTS.contains(&effort) {
+                Ok(effort.to_owned())
+            } else {
+                Err(RoutingError::Invalid(format!(
+                    "route {class} reasoning_effort must be one of low, medium, high"
+                )))
+            }
+        }
     }
 }
 
@@ -205,4 +272,106 @@ fn validate_route(class: &str, route: &Route) -> Result<(), RoutingError> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SHIPPED_TABLE: &str = include_str!("../../../config/routing.v2.toml");
+
+    fn table_source(route_fields: &str, defaults: &str) -> String {
+        format!(
+            "version = \"routing.test\"\n\
+             safety_factor = 2.0\n\
+             {defaults}\n\
+             [routes.architect]\n\
+             provider = \"openai-compatible\"\n\
+             model = \"test-model\"\n\
+             min_useful_output_tokens = 64\n\
+             input_usd_per_token = 0.000002\n\
+             cached_input_usd_per_token = 0.0000002\n\
+             output_usd_per_token = 0.000008\n\
+             expected_case_usd = 0.10\n\
+             {route_fields}\n"
+        )
+    }
+
+    const VALID_DEFAULTS: &str =
+        "[request_budget_defaults]\nplanning_usd = 5.0\nexecution_usd = 15.0\n";
+
+    #[test]
+    fn reasoning_effort_defaults_to_low_when_absent() {
+        let table: RoutingTable = table_source("", VALID_DEFAULTS).parse().expect("parses");
+        assert_eq!(
+            table.route("architect").expect("route").reasoning_effort,
+            "low"
+        );
+    }
+
+    #[test]
+    fn reasoning_effort_accepts_each_whitelisted_value() {
+        for effort in ["low", "medium", "high"] {
+            let table: RoutingTable =
+                table_source(&format!("reasoning_effort = \"{effort}\""), VALID_DEFAULTS)
+                    .parse()
+                    .expect("parses");
+            assert_eq!(
+                table.route("architect").expect("route").reasoning_effort,
+                effort
+            );
+        }
+    }
+
+    #[test]
+    fn reasoning_effort_rejects_unknown_values() {
+        for fields in ["reasoning_effort = \"minimal\"", "reasoning_effort = 3"] {
+            let result = table_source(fields, VALID_DEFAULTS).parse::<RoutingTable>();
+            assert!(
+                matches!(result, Err(RoutingError::Invalid(_))),
+                "{fields} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn request_budget_defaults_are_required_and_validated() {
+        let cases = [
+            "",
+            "[request_budget_defaults]\nplanning_usd = 5.0\n",
+            "[request_budget_defaults]\nexecution_usd = 15.0\n",
+            "[request_budget_defaults]\nplanning_usd = 0.0\nexecution_usd = 15.0\n",
+            "[request_budget_defaults]\nplanning_usd = 5.0\nexecution_usd = -1.0\n",
+            "[request_budget_defaults]\nplanning_usd = inf\nexecution_usd = 15.0\n",
+            "request_budget_defaults = 5.0\n",
+        ];
+        for defaults in cases {
+            let result = table_source("", defaults).parse::<RoutingTable>();
+            assert!(
+                matches!(result, Err(RoutingError::Invalid(_))),
+                "defaults {defaults:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn shipped_table_carries_the_ratified_budget_defaults() {
+        let table: RoutingTable = SHIPPED_TABLE.parse().expect("shipped table parses");
+        assert_eq!(table.version(), "routing.v2");
+        assert!((table.planning_budget_default_usd() - 5.0).abs() < f64::EPSILON);
+        assert!((table.execution_budget_default_usd() - 15.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn shipped_table_has_one_route_per_probabilistic_stage_all_low_effort() {
+        let table: RoutingTable = SHIPPED_TABLE.parse().expect("shipped table parses");
+        for class in ["architect", "critique", "happy-gate", "revise", "tickets"] {
+            let route = table.route(class).expect("per-stage route");
+            assert_eq!(route.reasoning_effort, "low", "{class} stays at low");
+        }
+        assert!(matches!(
+            table.route("intake-classify"),
+            Err(RoutingError::UnknownRouteClass(_))
+        ));
+    }
 }

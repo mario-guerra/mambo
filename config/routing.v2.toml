@@ -1,0 +1,78 @@
+version = "routing.v2"
+
+# ADR-0006 mechanism 1: admission multiplies expected_case_usd by this
+# factor. Versioned with the routing policy; changes are policy bumps.
+safety_factor = 2.0
+
+# Ratified per-request budget defaults (Phase 2 D1). SALSA-2-12's
+# `salsa plan` verb consumes planning_usd; the execution dispatch path
+# consumes execution_usd. Versioned with the routing policy.
+[request_budget_defaults]
+planning_usd = 5.0
+execution_usd = 15.0
+
+# expected_case_usd values are operator-seeded starting estimates
+# (ADR-0006: recalibrated from trailing stage-economics medians once 20
+# completed stages per class exist; every recalibration is a version bump).
+
+# Route keys are STAGE NAMES: one route per probabilistic stage contract in
+# contracts/stages/. Orchestration routes by contract.name; a stage whose
+# name has no route here fails closed at lookup (no tier fallback).
+# Deterministic stages (intake-classify, context-snapshot) invoke no model
+# and need no route. Execution-stage routes land with the ticket that first
+# dispatches them.
+
+# Each route MAY set reasoning_effort = "low" | "medium" | "high"; absent
+# means "low". Operator ruling (2026-11-19): the default stays low; the
+# operator reserves the right to raise effort per route if low-effort
+# output quality proves insufficient. Example:
+#   reasoning_effort = "medium"
+
+# 2026-11-17: strong tier routed to gpt-5.6-sol — the operator's Azure
+# Foundry resource deploys only gpt-5.6-sol and gpt-5.6-terra today. Revisit
+# when a gpt-5.6-luna deployment exists. Per-token prices remain the original
+# operator-seeded estimates pending ADR-0006 recalibration.
+[routes.critique]
+provider = "openai-compatible"
+model = "gpt-5.6-sol"
+min_useful_output_tokens = 64
+input_usd_per_token = 0.000002
+cached_input_usd_per_token = 0.0000002
+output_usd_per_token = 0.000008
+expected_case_usd = 0.10
+
+[routes.happy-gate]
+provider = "openai-compatible"
+model = "gpt-5.6-sol"
+min_useful_output_tokens = 64
+input_usd_per_token = 0.000002
+cached_input_usd_per_token = 0.0000002
+output_usd_per_token = 0.000008
+expected_case_usd = 0.10
+
+[routes.architect]
+provider = "openai-compatible"
+model = "gpt-5.6-terra"
+min_useful_output_tokens = 128
+input_usd_per_token = 0.000004
+cached_input_usd_per_token = 0.0000004
+output_usd_per_token = 0.000016
+expected_case_usd = 0.30
+
+[routes.revise]
+provider = "openai-compatible"
+model = "gpt-5.6-terra"
+min_useful_output_tokens = 128
+input_usd_per_token = 0.000004
+cached_input_usd_per_token = 0.0000004
+output_usd_per_token = 0.000016
+expected_case_usd = 0.30
+
+[routes.tickets]
+provider = "openai-compatible"
+model = "gpt-5.6-terra"
+min_useful_output_tokens = 128
+input_usd_per_token = 0.000004
+cached_input_usd_per_token = 0.0000004
+output_usd_per_token = 0.000016
+expected_case_usd = 0.30

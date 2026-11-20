@@ -150,7 +150,7 @@ mod tests {
     use crate::RoutingTable;
 
     fn route() -> crate::Route {
-        RoutingTable::from_str(include_str!("../../../config/routing.v1.toml"))
+        RoutingTable::from_str(include_str!("../../../config/routing.v2.toml"))
             .expect("routing table")
             .route("critique")
             .expect("critique route")

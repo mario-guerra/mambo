@@ -233,7 +233,7 @@ async fn landed_gateway_invoker(
             request
                 .invocation
                 .repository_root
-                .join("config/routing.v1.toml")
+                .join("config/routing.v2.toml")
         },
         Into::into,
     );
@@ -283,14 +283,17 @@ async fn landed_gateway_invoker(
         accounting: GatewayAccounting::default(),
     })
 }
+// Routing v2: probabilistic stages route by contract name, one table route
+// per stage. A stage name missing from the table fails closed at route
+// lookup (RoutingError::UnknownRouteClass) — no tier fallback.
 fn route_class(contract: &StageContract) -> Result<String, String> {
-    match contract.model_route.as_ref().map(|route| route.tier) {
-        Some(contracts::ModelTier::Strong) => Ok("critique".to_owned()),
-        Some(contracts::ModelTier::Standard) => Ok("architect".to_owned()),
-        Some(contracts::ModelTier::Cheap | contracts::ModelTier::Codegen) | None => Err(format!(
+    if contract.model_route.is_some() {
+        Ok(contract.name.as_str().to_owned())
+    } else {
+        Err(format!(
             "{} has no planning gateway route",
             contract.name.as_str()
-        )),
+        ))
     }
 }
 struct LandedGatewayInvoker {
@@ -385,4 +388,38 @@ pub async fn serve(address: std::net::SocketAddr, runtime: TrustedRuntimeConfig)
     )
     .listen_and_serve(address)
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stage_contract(name: &str) -> StageContract {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("workspace root")
+            .join(format!("contracts/stages/{name}.v0.json"));
+        serde_json::from_slice(&fs::read(path).expect("read stage contract"))
+            .expect("parse stage contract")
+    }
+
+    #[test]
+    fn route_class_is_the_contract_name_for_probabilistic_stages() {
+        for name in ["architect", "critique", "happy-gate", "revise", "tickets"] {
+            let contract = stage_contract(name);
+            assert_eq!(route_class(&contract).expect("routed stage"), name);
+        }
+    }
+
+    #[test]
+    fn route_class_errors_for_contracts_without_a_model_route() {
+        for name in ["intake-classify", "context-snapshot"] {
+            let contract = stage_contract(name);
+            assert_eq!(
+                route_class(&contract),
+                Err(format!("{name} has no planning gateway route"))
+            );
+        }
+    }
 }

@@ -60,7 +60,7 @@ fn workspace_root() -> PathBuf {
 }
 
 fn routing() -> RoutingTable {
-    RoutingTable::load(workspace_root().join("config/routing.v1.toml"))
+    RoutingTable::load(workspace_root().join("config/routing.v2.toml"))
         .expect("routing table loads")
 }
 
@@ -165,7 +165,7 @@ async fn full_call_records_consistent_attribution_and_span() {
     assert_eq!(recorded, result.attribution());
     assert_eq!(recorded.request_id, "request-1");
     assert_eq!(recorded.stage_id, "stage-1");
-    assert_eq!(recorded.routing_table_version, "routing.v1");
+    assert_eq!(recorded.routing_table_version, "routing.v2");
     assert_eq!(
         recorded.input_artifacts,
         vec![InputArtifactAttribution {

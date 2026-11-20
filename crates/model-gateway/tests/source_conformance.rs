@@ -15,7 +15,7 @@ fn workspace_root() -> PathBuf {
 
 #[test]
 fn routing_models_do_not_leak_into_workspace_source() {
-    let table = RoutingTable::load(workspace_root().join("config/routing.v1.toml"))
+    let table = RoutingTable::load(workspace_root().join("config/routing.v2.toml"))
         .expect("routing table loads");
     let model_names: Vec<String> = table.model_identifiers().map(str::to_owned).collect();
     let root = workspace_root();

@@ -82,12 +82,9 @@ impl OpenAiCompatibleClient {
         model: &str,
         prompt: &PromptAssembly,
         max_tokens: u64,
+        reasoning_effort: &str,
     ) -> Result<ProviderResponse, ProviderError> {
-        let request = format!(
-            "{{\"model\":{},\"messages\":{},\"max_completion_tokens\":{max_tokens},\"reasoning_effort\":\"low\",\"stream\":true,\"stream_options\":{{\"include_usage\":true}}}}",
-            encode_json_string(model),
-            prompt.messages_json(),
-        );
+        let request = build_request_body(model, prompt, max_tokens, reasoning_effort);
         let response = self
             .client
             .post(&self.endpoint)
@@ -101,6 +98,20 @@ impl OpenAiCompatibleClient {
         let body = response.text().await.map_err(map_reqwest_error)?;
         classify_status(status, body)
     }
+}
+
+fn build_request_body(
+    model: &str,
+    prompt: &PromptAssembly,
+    max_tokens: u64,
+    reasoning_effort: &str,
+) -> String {
+    format!(
+        "{{\"model\":{},\"messages\":{},\"max_completion_tokens\":{max_tokens},\"reasoning_effort\":{},\"stream\":true,\"stream_options\":{{\"include_usage\":true}}}}",
+        encode_json_string(model),
+        prompt.messages_json(),
+        encode_json_string(reasoning_effort),
+    )
 }
 
 fn classify_status(status: StatusCode, body: String) -> Result<ProviderResponse, ProviderError> {
@@ -269,7 +280,28 @@ fn encode_json_string(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use crate::prompt::{ContextSegment, DynamicSegment, SchemaSegment, StaticSegment};
+
     use super::*;
+
+    #[test]
+    fn request_body_carries_the_route_reasoning_effort() {
+        let prompt = PromptAssembly::new(
+            StaticSegment::new("skill"),
+            SchemaSegment::new("schema"),
+            ContextSegment::new("context"),
+            DynamicSegment::new("request"),
+        );
+        for effort in ["low", "medium", "high"] {
+            let body = build_request_body("test-model", &prompt, 42, effort);
+            assert!(
+                body.contains(&format!("\"reasoning_effort\":\"{effort}\"")),
+                "body must carry the route's effort: {body}"
+            );
+            assert!(body.contains("\"max_completion_tokens\":42"));
+            assert!(body.contains("\"model\":\"test-model\""));
+        }
+    }
 
     #[test]
     fn status_mapping_is_table_driven() {
