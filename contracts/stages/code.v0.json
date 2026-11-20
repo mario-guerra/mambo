@@ -1,0 +1,43 @@
+{
+  "schema_version": "stage-contract.v0",
+  "stage_id": "01900000-0000-7000-8000-000000000008",
+  "request_id": "01900000-0000-7000-8000-000000000000",
+  "name": "code",
+  "kind": "probabilistic",
+  "skill_ref": {
+    "path": ".agent/workflows/code.md",
+    "content_hash": "sha256:3648a7d338dd8c0aaec18edf112a97cf43147853b943eb4b9a68ea268f601ea2"
+  },
+  "model_route": {
+    "tier": "codegen",
+    "independence": "none"
+  },
+  "inputs": [
+    {
+      "name": "ticket",
+      "artifact_ref": "ticket.v1"
+    },
+    {
+      "name": "workspace",
+      "artifact_ref": "workspace.v1"
+    }
+  ],
+  "expected_outputs": [
+    "patch.v1"
+  ],
+  "verdict_spec": {
+    "kind": "report-only"
+  },
+  "budgets": {
+    "wall_time_seconds": 3600,
+    "cost_usd": 5.0,
+    "max_agent_turns": 50
+  },
+  "retry": {
+    "class": "transport-only",
+    "max_attempts": 2,
+    "max_format_repairs": 1
+  },
+  "idempotency_key": "request:code:patch:v1",
+  "tool_allowlist": []
+}

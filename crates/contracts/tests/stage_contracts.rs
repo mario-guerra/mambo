@@ -96,11 +96,15 @@ fn all_stage_contracts_validate_and_reference_hashed_skills() {
 
     let expected_names = [
         "architect",
+        "code",
         "context-snapshot",
         "critique",
+        "fix",
         "happy-gate",
         "intake-classify",
+        "review",
         "revise",
+        "test",
         "tickets",
     ];
     assert_eq!(
@@ -197,4 +201,68 @@ fn planning_loop_gates_route_to_revise_with_independent_model_tiers() {
         !revise_inputs.contains(&"critique.v1"),
         "revise must not read the stale critique artifact directly"
     );
+}
+
+#[test]
+fn execution_loop_routes_holds_to_fix_with_findings_memory() {
+    let root = repository_root();
+    let stages_dir = root.join("contracts/stages");
+    let mut contracts = BTreeMap::new();
+    for entry in fs::read_dir(stages_dir).expect("stage contracts directory exists") {
+        let path = entry.expect("stage directory entry is readable").path();
+        if path.extension().is_some_and(|ext| ext == "json") {
+            let contract: Value =
+                serde_json::from_slice(&fs::read(&path).expect("stage contract is readable"))
+                    .unwrap_or_else(|error| panic!("{} is invalid JSON: {error}", path.display()));
+            contracts.insert(
+                contract["name"]
+                    .as_str()
+                    .expect("stage has a name")
+                    .to_owned(),
+                contract,
+            );
+        }
+    }
+
+    // E2-08 convergence wiring: review routes HOLD to fix, publishes its
+    // findings for the next pass, and consumes the prior findings plus the
+    // fix diff, so re-reviews are scoped instead of memoryless full rescans.
+    let review = &contracts["review"];
+    assert_eq!(review["verdict_spec"]["kind"], "go-hold");
+    assert_eq!(review["verdict_spec"]["route_on_hold"], "fix");
+    let review_outputs = review["expected_outputs"]
+        .as_array()
+        .expect("review declares outputs")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    assert!(
+        review_outputs.contains(&"review-findings.v1"),
+        "review must publish review-findings.v1"
+    );
+    let review_inputs = review["inputs"]
+        .as_array()
+        .expect("review declares inputs")
+        .iter()
+        .filter_map(|input| input["artifact_ref"].as_str())
+        .collect::<Vec<_>>();
+    for required in ["review-findings.v1", "patch-diff.v1"] {
+        assert!(
+            review_inputs.contains(&required),
+            "review must consume {required}"
+        );
+    }
+
+    // Test-failure routing is contract data, not a workflow-code constant.
+    let test_stage = &contracts["test"];
+    assert_eq!(test_stage["verdict_spec"]["kind"], "pass-fail");
+    assert_eq!(test_stage["verdict_spec"]["route_on_hold"], "fix");
+
+    // The generator and remediator never grade themselves; review judges.
+    for author in ["code", "fix"] {
+        assert_eq!(
+            contracts[author]["verdict_spec"]["kind"], "report-only",
+            "{author} must be report-only"
+        );
+    }
 }

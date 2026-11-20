@@ -1,0 +1,52 @@
+{
+  "schema_version": "stage-contract.v0",
+  "stage_id": "01900000-0000-7000-8000-00000000000a",
+  "request_id": "01900000-0000-7000-8000-000000000000",
+  "name": "fix",
+  "kind": "probabilistic",
+  "skill_ref": {
+    "path": ".agent/workflows/fix.md",
+    "content_hash": "sha256:a500a57ac7a1a819d03155b9dca466be83279d9563d4c59aac300347f5a5aaef"
+  },
+  "model_route": {
+    "tier": "codegen",
+    "independence": "none"
+  },
+  "inputs": [
+    {
+      "name": "ticket",
+      "artifact_ref": "ticket.v1"
+    },
+    {
+      "name": "workspace",
+      "artifact_ref": "workspace.v1"
+    },
+    {
+      "name": "patch",
+      "artifact_ref": "patch.v1"
+    },
+    {
+      "name": "findings",
+      "artifact_ref": "review-findings.v1"
+    }
+  ],
+  "expected_outputs": [
+    "patch.v1",
+    "patch-diff.v1"
+  ],
+  "verdict_spec": {
+    "kind": "report-only"
+  },
+  "budgets": {
+    "wall_time_seconds": 2700,
+    "cost_usd": 4.0,
+    "max_agent_turns": 40
+  },
+  "retry": {
+    "class": "transport-only",
+    "max_attempts": 2,
+    "max_format_repairs": 1
+  },
+  "idempotency_key": "request:fix:patch:v1",
+  "tool_allowlist": []
+}

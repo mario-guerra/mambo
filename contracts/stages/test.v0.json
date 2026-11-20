@@ -1,0 +1,34 @@
+{
+  "schema_version": "stage-contract.v0",
+  "stage_id": "01900000-0000-7000-8000-00000000000b",
+  "request_id": "01900000-0000-7000-8000-000000000000",
+  "name": "test",
+  "kind": "deterministic",
+  "inputs": [
+    {
+      "name": "workspace",
+      "artifact_ref": "workspace.v1"
+    },
+    {
+      "name": "patch",
+      "artifact_ref": "patch.v1"
+    }
+  ],
+  "expected_outputs": [
+    "test-report.v1"
+  ],
+  "verdict_spec": {
+    "kind": "pass-fail",
+    "route_on_hold": "fix",
+    "max_loops": 2
+  },
+  "budgets": {
+    "wall_time_seconds": 1800
+  },
+  "retry": {
+    "class": "none",
+    "max_attempts": 1,
+    "max_format_repairs": 0
+  },
+  "idempotency_key": "request:test:report:v0"
+}
