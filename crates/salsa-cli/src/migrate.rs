@@ -23,6 +23,10 @@ const REGISTRY: &[EmbeddedMigration] = &[
         sql: include_str!("../../artifact-store/migrations/0001_artifact_store.sql"),
     },
     EmbeddedMigration {
+        identity: "artifact-store/0002_operator_provenance.sql",
+        sql: include_str!("../../artifact-store/migrations/0002_operator_provenance.sql"),
+    },
+    EmbeddedMigration {
         identity: "approvals/0001_approvals.sql",
         sql: include_str!("../../approvals/migrations/0001_approvals.sql"),
     },
@@ -230,7 +234,9 @@ mod tests {
 
     async fn drop_database(database: &str) {
         let maintenance = PgPool::connect_with(maintenance_options()).await.unwrap();
-        sqlx::raw_sql(&format!("DROP DATABASE {database}"))
+        // FORCE: pool shutdown through the local proxy can leave the
+        // server-side session lingering briefly after close() returns.
+        sqlx::raw_sql(&format!("DROP DATABASE {database} WITH (FORCE)"))
             .execute(&maintenance)
             .await
             .unwrap();
@@ -356,5 +362,73 @@ mod tests {
         assert_eq!(count, 0);
         pool.close().await;
         drop_database(&database).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
+    async fn migration_path_widens_artifact_provenance_after_applied_0001() {
+        // SALSA-2-19 AC2/AC3: with 0001 already applied, running the
+        // migrator applies 0002 incrementally and the resulting schema
+        // accepts all three provenance labels while rejecting unknown ones.
+        let database = unique_database("provenance");
+        create_database(&database).await;
+        let url = disposable_options(&database).to_url_lossy().to_string();
+
+        // Simulate the live factory state: 0001 applied out-of-band and
+        // recorded as a baseline, 0002 not yet present.
+        let pool = PgPool::connect(&url).await.unwrap();
+        let v0001 = REGISTRY
+            .iter()
+            .find(|migration| migration.identity == "artifact-store/0001_artifact_store.sql")
+            .unwrap();
+        sqlx::raw_sql(v0001.sql).execute(&pool).await.unwrap();
+        migrate(&url, &[v0001.identity.to_owned()], "test:provenance")
+            .await
+            .unwrap();
+        // The original constraint rejects operator-authored provenance.
+        assert!(
+            insert_artifact(&pool, "00", "operator-authored")
+                .await
+                .is_err()
+        );
+
+        // Incremental run applies everything not yet recorded, incl. 0002.
+        migrate(&url, &[], "test:provenance").await.unwrap();
+        let applied: i64 = sqlx::query_scalar("SELECT count(*) FROM factory_schema_migrations")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(applied, REGISTRY.len() as i64);
+
+        insert_artifact(&pool, "01", "factory").await.unwrap();
+        insert_artifact(&pool, "02", "imported-post-hoc")
+            .await
+            .unwrap();
+        insert_artifact(&pool, "03", "operator-authored")
+            .await
+            .unwrap();
+        assert!(insert_artifact(&pool, "04", "unknown-label").await.is_err());
+
+        pool.close().await;
+        drop_database(&database).await;
+    }
+
+    async fn insert_artifact(
+        pool: &PgPool,
+        suffix: &str,
+        provenance: &str,
+    ) -> Result<(), sqlx::Error> {
+        let digest = format!("sha256:{}{suffix}", "ab".repeat(31));
+        sqlx::query(
+            "INSERT INTO artifacts (digest, content, size_bytes, media_type, provenance) \
+             VALUES ($1, $2, $3, 'text/plain', $4)",
+        )
+        .bind(digest)
+        .bind(b"bytes".as_slice())
+        .bind(5_i64)
+        .bind(provenance)
+        .execute(pool)
+        .await
+        .map(|_| ())
     }
 }
