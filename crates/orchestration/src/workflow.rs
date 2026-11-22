@@ -354,11 +354,12 @@ impl PlanningMachine {
                 } else {
                     self.happy_holds += 1;
                     if exhausted(expected, route_on_hold, max_loops, self.happy_holds)? {
-                        self.outcome = Some(escalated(
-                            "happy-gate",
-                            self.happy_holds,
-                            self.final_critique_defects.clone(),
-                        ));
+                        // SALSA-2-18: the escalation must carry the exhausting
+                        // gate's own defects. The happy gate is only reached
+                        // after critique GO, so `final_critique_defects` is
+                        // empty here; the gate's named defects live in the
+                        // just-completed stage record.
+                        self.outcome = Some(escalated("happy-gate", self.happy_holds, defects));
                         Phase::Terminal
                     } else {
                         Phase::Revise
@@ -1115,13 +1116,16 @@ pub fn validate_terminal_envelope(envelope: &EvidenceEnvelope) -> Result<Vec<u8>
 mod tests {
     use super::{
         EVIDENCE_SCHEMA_VERSION, Economics, EvidenceEnvelope, EvidenceOutcome, ExceptionKind,
-        OutcomeStatus, POLICY_VERSION, PlanningError, PolicyRecord, Provenance, RiskTier,
-        StageKind, StageRecord, StageVerdict, VerdictKind, WORKFLOW_VERSION,
+        OutcomeStatus, POLICY_VERSION, Phase, PlanningError, PlanningMachine, PlanningRequest,
+        PolicyRecord, Provenance, RequestEnvelope, ResolvedPlanningInvocation, RiskTier,
+        StageExecutionResult, StageKind, StageRecord, StageVerdict, VerdictKind, WORKFLOW_VERSION,
         budget_overshoot_exceptions, ensure_expected_digest, escalated, line_diff,
         stage_output_media_type, validate_terminal_envelope,
     };
     use chrono::{DateTime, Utc};
     use contracts::StageName;
+    use serde_json::json;
+    use std::{collections::BTreeMap, path::PathBuf};
     use uuid::Uuid;
 
     /// A fixed assembly timestamp so fixture bytes are deterministic.
@@ -1293,6 +1297,121 @@ mod tests {
         let mut envelope = terminal_envelope(0.4, 20.0);
         envelope.outcome = outcome;
         validate_terminal_envelope(&envelope).expect("defect-ful escalated envelope validates");
+    }
+
+    /// A machine paused exactly where the live defect occurred: critique has
+    /// gone GO (so `final_critique_defects` is empty) and two happy-gate
+    /// holds have already been spent — the next hold exhausts the gate.
+    fn machine_at_final_happy_hold() -> PlanningMachine {
+        let request: RequestEnvelope = serde_json::from_value(json!({
+            "schema_version": "request-envelope.v0",
+            "id": "01900000-0000-7000-8000-000000000333",
+            "created_at": "2026-11-20T12:00:00Z",
+            "type": "plan",
+            "requester": {"principal": "operator", "kind": "human"},
+            "purpose": "Plan fixture",
+            "targets": [{"repo": "fixture/repo", "ref": "HEAD", "paths": ["src/lib.rs"]}],
+            "outcome": "Planning package",
+            "risk": {"tier": "T0", "reversibility": "reversible"},
+            "authority": {"max_credential_ttl_seconds": 300},
+            "budgets": {"wall_time_seconds": 3600, "cost_usd": 20.0},
+            "execution_profile": {"plane_requirements": ["linux-container"]},
+            "rollout_profile": "plan-only"
+        }))
+        .expect("typed request");
+        PlanningMachine {
+            invocation: ResolvedPlanningInvocation {
+                request: PlanningRequest {
+                    request,
+                    target_refs: vec!["fixture/repo@0123456789abcdef".to_owned()],
+                    checkout_ref: "fixture".to_owned(),
+                    context_budget_bytes: 1_000_000,
+                },
+                pinned_checkout: PathBuf::new(),
+                repository_root: PathBuf::new(),
+                contract_root: PathBuf::new(),
+            },
+            phase: Phase::HappyGate,
+            sequence: 8,
+            risk: Some(RiskTier::T0),
+            artifacts: BTreeMap::new(),
+            stages: Vec::new(),
+            decisions: Vec::new(),
+            critique_holds: 0,
+            happy_holds: 2,
+            final_critique_defects: Vec::new(),
+            model_spend_usd: 0.0,
+            outcome: None,
+        }
+    }
+
+    /// The exhausting happy-gate HOLD stage record, carrying the gate's own
+    /// named defects (or none).
+    fn exhausting_happy_hold(defects: Option<Vec<String>>) -> StageExecutionResult {
+        let at = assembled_at();
+        StageExecutionResult {
+            record: StageRecord {
+                stage_id: Uuid::parse_str("01900000-0000-7000-8000-000000000444").unwrap(),
+                name: StageName::HappyGate,
+                kind: StageKind::Probabilistic,
+                verdict_kind: VerdictKind::GoHold,
+                verdict: StageVerdict::Hold,
+                defects,
+                started_at: at,
+                ended_at: at,
+                attempts: 1,
+                format_repairs: None,
+                execution_plane: None,
+                artifacts: None,
+                pre_invocation_failure: None,
+                model_invocations: None,
+            },
+            artifacts: BTreeMap::new(),
+            policy_decision: None,
+            classified_risk: None,
+            route_on_hold: Some(StageName::Revise),
+            max_loops: Some(3),
+        }
+    }
+
+    #[test]
+    fn happy_gate_exhaustion_escalates_with_the_gates_own_named_defects() {
+        // SALSA-2-18 AC1: when the final happy-gate hold names defects, the
+        // escalated outcome carries them verbatim — not the (empty) final
+        // critique defects masked by the synthesized N5 entry.
+        let named = vec![
+            "missing rollback plan".to_owned(),
+            "unpinned digest".to_owned(),
+        ];
+        let mut machine = machine_at_final_happy_hold();
+        machine
+            .apply(exhausting_happy_hold(Some(named.clone())))
+            .expect("exhausting hold applies");
+        assert!(machine.next_stage().is_none(), "workflow is terminal");
+        let outcome = machine.outcome.expect("terminal outcome recorded");
+        assert_eq!(outcome.status, OutcomeStatus::Escalated);
+        let escalation = outcome.escalation.expect("escalation recorded");
+        assert_eq!(
+            (escalation.gate.as_str(), escalation.iterations),
+            ("happy-gate", 3)
+        );
+        assert_eq!(escalation.defects, named);
+    }
+
+    #[test]
+    fn happy_gate_exhaustion_with_defectless_final_hold_still_synthesizes() {
+        // SALSA-2-18 AC2: the N5 synthesis rule is unchanged — it applies
+        // only when the exhausting gate's final hold truly named no defects.
+        let mut machine = machine_at_final_happy_hold();
+        machine
+            .apply(exhausting_happy_hold(None))
+            .expect("exhausting hold applies");
+        let outcome = machine.outcome.expect("terminal outcome recorded");
+        let escalation = outcome.escalation.expect("escalation recorded");
+        assert_eq!(
+            escalation.defects,
+            ["exhaustion-without-named-defects: happy-gate exhausted after 3 iterations"]
+        );
     }
 
     #[test]
