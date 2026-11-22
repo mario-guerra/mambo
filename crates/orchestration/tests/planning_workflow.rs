@@ -494,7 +494,7 @@ async fn snapshot_seeds_first_review_sentinels_and_revise_stores_plan_diff() {
 
 #[tokio::test]
 #[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
-async fn both_gate_exhaustions_preserve_final_critique_defects() {
+async fn both_gate_exhaustions_preserve_the_exhausting_gates_own_defects() {
     let db = DisposableStore::create().await;
     let critique = Fixture::new()
         .run(
@@ -516,19 +516,21 @@ async fn both_gate_exhaustions_preserve_final_critique_defects() {
         critique.outcome.escalation.as_ref().unwrap().defects,
         ["final critique"]
     );
+    // SALSA-2-18: the happy-gate escalation carries the gate's own named
+    // defects from its final hold — never the (residual) critique GO defects.
     let happy = Fixture::new()
         .run(
             &db.store,
             &[
                 ok("```verdict\nREPORT\n```"),
                 ok("```verdict\nGO\n```\nDEFECT: one"),
-                ok("```verdict\nHOLD\n```"),
+                ok("```verdict\nHOLD\n```\nDEFECT: gate first"),
                 ok("```verdict\nREPORT\n```"),
                 ok("```verdict\nGO\n```\nDEFECT: two"),
-                ok("```verdict\nHOLD\n```"),
+                ok("```verdict\nHOLD\n```\nDEFECT: gate second"),
                 ok("```verdict\nREPORT\n```"),
                 ok("```verdict\nGO\n```\nDEFECT: final verbatim"),
-                ok("```verdict\nHOLD\n```"),
+                ok("```verdict\nHOLD\n```\nDEFECT: final gate defect"),
             ],
         )
         .await
@@ -538,7 +540,7 @@ async fn both_gate_exhaustions_preserve_final_critique_defects() {
         (escalation.gate.as_str(), escalation.iterations),
         ("happy-gate", 3)
     );
-    assert_eq!(escalation.defects, ["final verbatim"]);
+    assert_eq!(escalation.defects, ["final gate defect"]);
     db.teardown().await;
 }
 
