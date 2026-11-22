@@ -1,6 +1,6 @@
 # SALSA-2-08: Three-way digest binding (gate = approval = consumption)
 
-**Sprint:** 2 · **Priority:** P0 · **Effort:** S–M · **Status:** READY (SALSA-2-05 merged)
+**Sprint:** 2 · **Priority:** P0 · **Effort:** S–M · **Status:** PLANNED — plan converged (req 01a2056f, seq 45); E2-18 resolved; build blocked on SALSA-2-14 merge (v2 schema must exist)
 **Dispatch mode:** factory planning run (not direct).
 
 ## 1. Overview
@@ -90,11 +90,18 @@ gains the binding section. For each approval row of the request:
 Any divergence is a reported failure with both sides printed. Stable
 `--json` output extends the existing consistency format.
 
-**N4 — Evidence narration.** The consume transition appends an evidence
-record (same evidence-as-commit ordering as 2-05 N5: row CAS commits
-first, then evidence) carrying the consumed digest, `consumer_key`, and
-gate, using existing envelope vocabulary only. The consistency check
-detects a consumed row lacking its evidence record.
+**N4 — Evidence narration (AMENDED per E2-18 ruling).** The consume
+transition appends an evidence record (same evidence-as-commit ordering
+as 2-05 N5: row CAS commits first, then evidence) as a typed
+`consumptions[]` entry under the T3-authorized `evidence-envelope.v2`
+amendment (see `docs/reports/phase-2/escalations.md` E2-18): entry =
+`{approval_id, gate, approved_digest, consumer_key, consumed_at}`.
+Exactly one semantic narration per `approval_id` (append-or-return;
+conflicting identity reuse is an integrity failure; durable uniqueness
+or event-scoped serialization required — `append_idempotent` must not be
+reused). The consistency check detects a consumed row lacking its
+narration and verifies gate/digest/consumer-key equality by
+`approval_id`.
 
 **N5 — Tests stand in for consumers.** Unit/integration tests cover:
 mismatch rejection (asserted ≠ reserved), replay-same-digest success,
