@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Value {
     Null,
-    Bool,
+    Bool(bool),
     Number(f64),
     String(String),
     Array(Vec<Value>),
@@ -14,6 +14,20 @@ impl Value {
     pub(crate) fn get(&self, key: &str) -> Option<&Self> {
         match self {
             Self::Object(values) => values.get(key),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_object(&self) -> Option<&BTreeMap<String, Value>> {
+        match self {
+            Self::Object(values) => Some(values),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(value) => Some(*value),
             _ => None,
         }
     }
@@ -70,8 +84,8 @@ impl Parser<'_> {
         self.whitespace();
         match self.peek() {
             Some(b'n') => self.keyword(b"null", Value::Null),
-            Some(b't') => self.keyword(b"true", Value::Bool),
-            Some(b'f') => self.keyword(b"false", Value::Bool),
+            Some(b't') => self.keyword(b"true", Value::Bool(true)),
+            Some(b'f') => self.keyword(b"false", Value::Bool(false)),
             Some(b'"') => self.string().map(Value::String),
             Some(b'[') => self.array(),
             Some(b'{') => self.object(),

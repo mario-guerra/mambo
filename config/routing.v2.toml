@@ -76,3 +76,38 @@ input_usd_per_token = 0.000004
 cached_input_usd_per_token = 0.0000004
 output_usd_per_token = 0.000016
 expected_case_usd = 0.30
+
+# Execution-stage routes (SALSA-2-10 N6). The contracts' model_route tiers:
+# codegen for code/fix, strong with different-model independence for review —
+# so the review model MUST differ from the code/fix model. With only
+# gpt-5.6-sol and gpt-5.6-terra deployed today, code/fix take gpt-5.6-terra
+# (the codegen-capable deployment already carrying author stages) and review
+# takes gpt-5.6-sol (the strong evaluator deployment used by critique and
+# happy-gate). `test` is deterministic and deliberately has no route:
+# fail-closed lookup is the correct behavior.
+[routes.code]
+provider = "openai-compatible"
+model = "gpt-5.6-terra"
+min_useful_output_tokens = 256
+input_usd_per_token = 0.000004
+cached_input_usd_per_token = 0.0000004
+output_usd_per_token = 0.000016
+expected_case_usd = 1.00
+
+[routes.fix]
+provider = "openai-compatible"
+model = "gpt-5.6-terra"
+min_useful_output_tokens = 256
+input_usd_per_token = 0.000004
+cached_input_usd_per_token = 0.0000004
+output_usd_per_token = 0.000016
+expected_case_usd = 0.80
+
+[routes.review]
+provider = "openai-compatible"
+model = "gpt-5.6-sol"
+min_useful_output_tokens = 128
+input_usd_per_token = 0.000002
+cached_input_usd_per_token = 0.0000002
+output_usd_per_token = 0.000008
+expected_case_usd = 0.30

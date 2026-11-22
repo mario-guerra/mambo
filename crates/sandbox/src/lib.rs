@@ -29,5 +29,8 @@ pub use config::{
     allowlist_for, load_config,
 };
 pub use error::SandboxError;
-pub use lifecycle::{SandboxHandle, destroy, launch, wait};
+pub use lifecycle::{
+    SandboxHandle, StageCompletion, destroy, launch, launch_until, quiesce, wait,
+    wait_and_quiesce_until,
+};
 pub use workspace::{WorkspaceHandle, provision_workspace};

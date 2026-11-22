@@ -374,4 +374,28 @@ mod tests {
             Err(RoutingError::UnknownRouteClass(_))
         ));
     }
+
+    // SALSA-2-10 N6 / AC6: execution stages route by frozen stage name; the
+    // review evaluator must resolve to a model identifier different from the
+    // code/fix author model (different-model independence). `test` is
+    // deterministic and must keep failing closed at lookup.
+    #[test]
+    fn shipped_table_routes_execution_stages_with_independent_review_model() {
+        let table: RoutingTable = SHIPPED_TABLE.parse().expect("shipped table parses");
+        let code = table.route("code").expect("code route");
+        let fix = table.route("fix").expect("fix route");
+        let review = table.route("review").expect("review route");
+        assert_ne!(
+            review.model, code.model,
+            "review must use a different model than code"
+        );
+        assert_ne!(
+            review.model, fix.model,
+            "review must use a different model than fix"
+        );
+        assert!(matches!(
+            table.route("test"),
+            Err(RoutingError::UnknownRouteClass(_))
+        ));
+    }
 }

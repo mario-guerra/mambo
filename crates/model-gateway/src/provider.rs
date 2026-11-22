@@ -100,7 +100,7 @@ impl OpenAiCompatibleClient {
     }
 }
 
-fn build_request_body(
+pub(crate) fn build_request_body(
     model: &str,
     prompt: &PromptAssembly,
     max_tokens: u64,
@@ -258,7 +258,7 @@ fn map_reqwest_error(error: reqwest::Error) -> ProviderError {
     }
 }
 
-fn encode_json_string(value: &str) -> String {
+pub(crate) fn encode_json_string(value: &str) -> String {
     let mut result = String::with_capacity(value.len() + 2);
     result.push('"');
     for character in value.chars() {

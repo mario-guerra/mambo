@@ -1,0 +1,523 @@
+//! Hermetic facade conformance tests (SALSA-2-10-02, N7).
+//!
+//! Everything here runs on loopback sockets owned by the test process: the
+//! facade listener and a scripted mock provider. No Docker, no network, no
+//! credentials — these tests are deliberately ungated so the fail-closed
+//! facade paths are exercised on every `cargo test` run.
+
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use model_gateway::{
+    AttributionRow, AttributionStore, FacadeError, FacadeEvent, FacadeHandle, FacadeIdentity,
+    Gateway, NoopSpanSink, OpenAiCompatibleClient, RoutingTable, StageBudget, StoreFuture,
+    wire_profile,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
+
+#[derive(Default)]
+struct MemoryStore(Mutex<Vec<AttributionRow>>);
+
+impl AttributionStore for MemoryStore {
+    fn write<'a>(&'a self, row: &'a AttributionRow) -> StoreFuture<'a> {
+        Box::pin(async move {
+            self.0.lock().expect("memory store mutex").push(row.clone());
+            Ok(())
+        })
+    }
+}
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root")
+        .to_path_buf()
+}
+
+fn routing() -> RoutingTable {
+    RoutingTable::load(workspace_root().join("config/routing.v2.toml"))
+        .expect("routing table loads")
+}
+
+/// Scripted per-connection provider behavior.
+#[derive(Clone, Copy)]
+enum Behavior {
+    /// Serve a well-formed completion.
+    Respond,
+    /// Accept, then close without writing — a transport-class failure.
+    DropConnection,
+    /// Serve HTTP 500 — a non-retryable server failure.
+    ServerError,
+}
+
+const PROVIDER_BODY: &str = "{\"choices\":[{\"message\":{\"content\":\"agent reply\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":30,\"prompt_tokens_details\":{\"cached_tokens\":20}}}";
+
+struct MockProvider {
+    base_url: String,
+    hits: Arc<AtomicUsize>,
+    bodies: Arc<Mutex<Vec<String>>>,
+}
+
+/// A loopback mock provider serving one scripted behavior per connection,
+/// recording every received request body. When the script is exhausted the
+/// listener closes (subsequent connections are refused).
+async fn mock_provider(behaviors: Vec<Behavior>) -> MockProvider {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock provider");
+    let address = listener.local_addr().expect("mock address");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let (task_hits, task_bodies) = (Arc::clone(&hits), Arc::clone(&bodies));
+    tokio::spawn(async move {
+        for behavior in behaviors {
+            let (mut stream, _) = match listener.accept().await {
+                Ok(accepted) => accepted,
+                Err(_) => return,
+            };
+            task_hits.fetch_add(1, Ordering::SeqCst);
+            if matches!(behavior, Behavior::DropConnection) {
+                drop(stream);
+                continue;
+            }
+            let mut request_bytes = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            let body_start = loop {
+                let read = stream.read(&mut buffer).await.expect("read request");
+                if read == 0 {
+                    break None;
+                }
+                request_bytes.extend_from_slice(&buffer[..read]);
+                if let Some(headers_end) = request_bytes
+                    .windows(4)
+                    .position(|part| part == b"\r\n\r\n")
+                {
+                    let headers = String::from_utf8_lossy(&request_bytes[..headers_end]);
+                    let content_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().expect("content length"))
+                        })
+                        .expect("content-length header");
+                    if request_bytes.len() >= headers_end + 4 + content_length {
+                        break Some(headers_end + 4);
+                    }
+                }
+            };
+            if let Some(body_start) = body_start {
+                task_bodies.lock().expect("bodies mutex").push(
+                    String::from_utf8(request_bytes[body_start..].to_vec())
+                        .expect("UTF-8 provider request body"),
+                );
+            }
+            let response = match behavior {
+                Behavior::Respond => format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{PROVIDER_BODY}",
+                    PROVIDER_BODY.len()
+                ),
+                Behavior::ServerError => {
+                    "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                        .to_owned()
+                }
+                Behavior::DropConnection => unreachable!(),
+            };
+            stream
+                .write_all(response.as_bytes())
+                .await
+                .expect("write provider response");
+        }
+    });
+    MockProvider {
+        base_url: format!("http://{address}"),
+        hits,
+        bodies,
+    }
+}
+
+struct Harness {
+    facade: FacadeHandle,
+    store: Arc<MemoryStore>,
+    provider: MockProvider,
+    client: reqwest::Client,
+}
+
+async fn harness(behaviors: Vec<Behavior>) -> Harness {
+    let provider = mock_provider(behaviors).await;
+    let store = Arc::new(MemoryStore::default());
+    let gateway = Gateway::new(
+        routing(),
+        OpenAiCompatibleClient::new(provider.base_url.clone(), "internal-key", TIMEOUT)
+            .expect("provider client"),
+        store.clone(),
+        Arc::new(NoopSpanSink),
+    );
+    let facade = FacadeHandle::bind(gateway, "127.0.0.1:0".parse().expect("loopback addr"))
+        .await
+        .expect("facade binds loopback");
+    Harness {
+        facade,
+        store,
+        provider,
+        client: reqwest::Client::new(),
+    }
+}
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+fn identity() -> FacadeIdentity {
+    FacadeIdentity {
+        request_id: "req-1".to_owned(),
+        stage_id: "stage-1".to_owned(),
+        stage_name: "code".to_owned(),
+    }
+}
+
+fn budget(max_agent_turns: u64) -> StageBudget {
+    StageBudget {
+        cost_usd: 2.0,
+        wall_time_seconds: 60,
+        max_agent_turns,
+    }
+}
+
+fn chat_body() -> String {
+    "{\"model\":\"salsa\",\"stream\":true,\"messages\":[{\"role\":\"system\",\"content\":\"You are the code stage.\"},{\"role\":\"user\",\"content\":\"implement the ticket\"}],\"max_completion_tokens\":512}"
+        .to_owned()
+}
+
+fn completions_url(facade: &FacadeHandle) -> String {
+    format!("http://{}/v1/chat/completions", facade.local_addr())
+}
+
+/// A fully conforming request for the given registration.
+fn conforming(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+    identity: &FacadeIdentity,
+) -> reqwest::RequestBuilder {
+    client
+        .post(url)
+        .bearer_auth(token)
+        .header("x-salsa-request-id", &identity.request_id)
+        .header("x-salsa-stage-id", &identity.stage_id)
+        .header("x-salsa-stage-name", &identity.stage_name)
+        .body(chat_body())
+}
+
+#[tokio::test]
+async fn facade_refuses_non_loopback_binding_and_proves_loopback_local_addr() {
+    let gateway = Gateway::new(
+        routing(),
+        OpenAiCompatibleClient::new("http://127.0.0.1:1", "internal-key", TIMEOUT)
+            .expect("provider client"),
+        Arc::new(MemoryStore::default()),
+        Arc::new(NoopSpanSink),
+    );
+    let refused =
+        FacadeHandle::bind(gateway.clone(), "0.0.0.0:0".parse().expect("routable addr")).await;
+    assert!(matches!(refused, Err(FacadeError::NotLoopback(_))));
+
+    let facade = FacadeHandle::bind(gateway, "127.0.0.1:0".parse().expect("loopback addr"))
+        .await
+        .expect("loopback bind");
+    // E-SALSA-2-10-03 proof obligation (a): the actually-bound address is
+    // loopback — no routable interface accepts connections.
+    assert!(facade.local_addr().ip().is_loopback());
+    facade.shutdown().await;
+}
+
+#[tokio::test]
+async fn fail_closed_paths_reject_before_any_provider_or_session_invocation() {
+    let harness = harness(Vec::new()).await;
+    let registration = harness
+        .facade
+        .register(identity(), budget(8), 15.0, 1)
+        .expect("registration admits");
+    let url = completions_url(&harness.facade);
+    let identity = identity();
+
+    // Missing bearer token.
+    let response = harness
+        .client
+        .post(&url)
+        .body(chat_body())
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(response.status(), 401);
+
+    // A token that was never minted.
+    let response = conforming(&harness.client, &url, &"0".repeat(64), &identity)
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(response.status(), 401);
+
+    // Identity header mismatch, duplication, and absence.
+    let response = harness
+        .client
+        .post(&url)
+        .bearer_auth(&registration.token)
+        .header("x-salsa-request-id", &identity.request_id)
+        .header("x-salsa-stage-id", "someone-else")
+        .header("x-salsa-stage-name", &identity.stage_name)
+        .body(chat_body())
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(response.status(), 403);
+    // A duplicated identity header is ambiguous and fails closed.
+    let response = conforming(&harness.client, &url, &registration.token, &identity)
+        .header("x-salsa-stage-id", "someone-else")
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(response.status(), 403);
+    let response = harness
+        .client
+        .post(&url)
+        .bearer_auth(&registration.token)
+        .body(chat_body())
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(response.status(), 403);
+
+    // Frozen-profile violations: non-streaming and tool shapes.
+    let response = conforming(&harness.client, &url, &registration.token, &identity)
+        .body(chat_body().replace("\"stream\":true", "\"stream\":false"))
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(response.status(), 400);
+    let response = conforming(&harness.client, &url, &registration.token, &identity)
+        .body(chat_body().replace(
+            "\"stream\":true",
+            "\"stream\":true,\"tools\":[{\"type\":\"function\"}]",
+        ))
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(response.status(), 400);
+
+    // Revocation ends the registration window: the token is dead.
+    let report = harness
+        .facade
+        .revoke(&registration.registration_id)
+        .expect("active registration revokes");
+    assert_eq!(report.requests_served, 0);
+    assert_eq!(report.budget_stop, None);
+    let response = conforming(&harness.client, &url, &registration.token, &identity)
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(response.status(), 401);
+    // Revocation is not repeatable-successful: the window is gone.
+    assert!(
+        harness
+            .facade
+            .revoke(&registration.registration_id)
+            .is_none()
+    );
+
+    // The provider was never contacted and no attribution row exists.
+    assert_eq!(harness.provider.hits.load(Ordering::SeqCst), 0);
+    assert!(harness.store.0.lock().expect("rows").is_empty());
+    harness.facade.shutdown().await;
+}
+
+#[tokio::test]
+async fn happy_path_streams_sse_reuses_the_token_and_attributes_the_stage_identity() {
+    let harness = harness(vec![Behavior::Respond, Behavior::Respond]).await;
+    let registration = harness
+        .facade
+        .register(identity(), budget(8), 15.0, 1)
+        .expect("registration admits");
+    let url = completions_url(&harness.facade);
+    let identity = identity();
+
+    let response = conforming(&harness.client, &url, &registration.token, &identity)
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("text/event-stream")
+    );
+    let body = response.text().await.expect("sse body");
+    assert!(body.contains("\"content\":\"agent reply\""));
+    assert!(body.contains("\"finish_reason\":\"stop\""));
+    assert!(body.contains("\"prompt_tokens\":120"));
+    assert!(body.contains("\"completion_tokens\":30"));
+    assert!(body.contains("\"cached_tokens\":20"));
+    assert!(body.trim_end().ends_with("data: [DONE]"));
+
+    // Same token again: multi-turn reuse is normal operation, not replay.
+    let second = conforming(&harness.client, &url, &registration.token, &identity)
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(second.status(), 200);
+
+    // Attribution rows carry the frozen stage identity and gateway-metered
+    // accounting — the facade delegated through the admitted session.
+    let rows = harness.store.0.lock().expect("rows").clone();
+    assert_eq!(rows.len(), 2);
+    for row in &rows {
+        assert_eq!(row.request_id, "req-1");
+        assert_eq!(row.stage_id, "stage-1");
+        assert_eq!(row.invocation.input_tokens, 120);
+        assert_eq!(
+            row.invocation.accounting,
+            contracts::Accounting::GatewayMetered
+        );
+    }
+
+    // E2-15: tokenizer events report len().div_ceil(4) over the EXACT
+    // provider-bound serialized request bytes the provider received.
+    let bodies = harness.provider.bodies.lock().expect("bodies").clone();
+    assert_eq!(bodies.len(), 2);
+    let expected = u64::try_from(bodies[0].len().div_ceil(4)).expect("token fit");
+    let events = harness.facade.events();
+    let counted: Vec<u64> = events
+        .iter()
+        .filter_map(|event| match event {
+            FacadeEvent::TokenizerCounted {
+                actual_input_tokens,
+                ..
+            } => Some(*actual_input_tokens),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(counted, vec![expected, expected]);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        FacadeEvent::WireProfileSelected { profile, .. } if *profile == wire_profile::PROFILE_ID
+    )));
+
+    let report = harness
+        .facade
+        .revoke(&registration.registration_id)
+        .expect("revocation report");
+    assert_eq!(report.requests_served, 2);
+    assert_eq!(report.budget_stop, None);
+    harness.facade.shutdown().await;
+}
+
+#[tokio::test]
+async fn mid_stage_turn_cap_refusal_is_429_and_surfaces_in_the_revocation_report() {
+    let harness = harness(vec![Behavior::Respond]).await;
+    let registration = harness
+        .facade
+        .register(identity(), budget(1), 15.0, 1)
+        .expect("registration admits");
+    let url = completions_url(&harness.facade);
+    let identity = identity();
+
+    let first = conforming(&harness.client, &url, &registration.token, &identity)
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(first.status(), 200);
+
+    // The one admitted session preserved turn accounting across requests:
+    // the second call is a mid-stage budget refusal, not a fresh session.
+    let second = conforming(&harness.client, &url, &registration.token, &identity)
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(second.status(), 429);
+    assert!(
+        second
+            .text()
+            .await
+            .expect("refusal body")
+            .contains("TurnCapExceeded")
+    );
+    assert_eq!(harness.provider.hits.load(Ordering::SeqCst), 1);
+
+    let report = harness
+        .facade
+        .revoke(&registration.registration_id)
+        .expect("revocation report");
+    assert_eq!(report.requests_served, 1);
+    assert_eq!(
+        report.budget_stop,
+        Some(model_gateway::BudgetStop::TurnCapExceeded)
+    );
+    harness.facade.shutdown().await;
+}
+
+#[tokio::test]
+async fn transport_failures_retry_within_one_turn_and_server_errors_do_not() {
+    // First connection drops (transport failure), the retry succeeds.
+    let harness = harness(vec![Behavior::DropConnection, Behavior::Respond]).await;
+    let registration = harness
+        .facade
+        .register(identity(), budget(1), 15.0, 2)
+        .expect("registration admits");
+    let url = completions_url(&harness.facade);
+    let identity = identity();
+
+    let response = conforming(&harness.client, &url, &registration.token, &identity)
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(response.status(), 200);
+    assert_eq!(harness.provider.hits.load(Ordering::SeqCst), 2);
+    assert!(
+        harness
+            .facade
+            .events()
+            .iter()
+            .any(|event| matches!(event, FacadeEvent::TransportRetry { attempt: 2, .. }))
+    );
+
+    // Exactly ONE turn was consumed for the retried call: with
+    // max_agent_turns = 1 the next request is the turn-cap refusal.
+    let next = conforming(&harness.client, &url, &registration.token, &identity)
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(next.status(), 429);
+    harness.facade.shutdown().await;
+
+    // A provider 5xx is not transport-class: no retry, surfaced as 502.
+    let harness = self::harness(vec![Behavior::ServerError, Behavior::Respond]).await;
+    let registration = harness
+        .facade
+        .register(self::identity(), budget(2), 15.0, 3)
+        .expect("registration admits");
+    let url = completions_url(&harness.facade);
+    let response = conforming(&harness.client, &url, &registration.token, &identity)
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(response.status(), 502);
+    assert_eq!(harness.provider.hits.load(Ordering::SeqCst), 1);
+    assert!(
+        !harness
+            .facade
+            .events()
+            .iter()
+            .any(|event| matches!(event, FacadeEvent::TransportRetry { .. }))
+    );
+    harness.facade.shutdown().await;
+}
