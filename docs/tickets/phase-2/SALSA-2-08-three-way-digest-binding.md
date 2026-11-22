@@ -1,6 +1,6 @@
 # SALSA-2-08: Three-way digest binding (gate = approval = consumption)
 
-**Sprint:** 2 · **Priority:** P0 · **Effort:** S–M · **Status:** BLOCKED (on SALSA-2-05 merge; SALSA-2-03 and SALSA-2-04 merged premises)
+**Sprint:** 2 · **Priority:** P0 · **Effort:** S–M · **Status:** READY (SALSA-2-05 merged)
 **Dispatch mode:** factory planning run (not direct).
 
 ## 1. Overview
