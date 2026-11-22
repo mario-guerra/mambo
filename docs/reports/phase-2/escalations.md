@@ -753,3 +753,44 @@ belonging to a different request, never satisfies approval. No qualifying
 stage → fail closed. This is the plan's own converged definition
 (plan rev4 lines 88/416-417/819); ratified unchanged — no new semantics
 invented.
+
+## E2-18 — 2-08 consumption narration: frozen vocabulary insufficient (AWAITING T3 RULING)
+
+The SALSA-2-08 planning run (request `01a2056f-3468-74b1-bc87-cbf4f54410e0`,
+evidence seq 45, converged after one revise iteration) escalated rather
+than plan around a contract gap, exactly as ticket N6 instructs.
+
+**Finding.** Ticket N4 requires consumption narration "using existing
+envelope vocabulary only." The only typed approval evidence structure is
+`EvidenceApprovalV1` (`gate`, `approver`, `approved_digest`,
+`granted_at`). It has no `approval_id` or `consumer_key`, so a consumed
+approval cannot be durably and unambiguously narrated: duplicate equal
+`(gate, approver, digest)` approvals cannot be told apart, and
+request-level `append_idempotent` cannot provide per-consumption-event
+idempotency. Encoding the tuple into prose/defect strings would be an
+undocumented pseudo-contract — rejected.
+
+**Options presented by the plan:**
+(a) T3-authorize a versioned frozen-contract extension carrying
+    `(approval_id, gate, approved_digest, consumer_key)` with
+    per-`approval_id` idempotent narration semantics. Note: collides in
+    time with the in-flight 2-14 build, whose E2-16 authorization scopes
+    evidence-envelope.v2 to the disposition-resolution object ONLY; this
+    would need a second authorization (v2 amendment post-merge, or v3).
+(b) Amend SALSA-2-08: the durable consumption record is NOT envelope
+    evidence but a dedicated `approval_consumptions` table (PK
+    `approval_id`; columns gate, approved_digest, consumer_key,
+    narrated_at) under ADR-0009 migration governance. The DB uniqueness
+    constraint supplies exactly the event-scoped serialization and
+    idempotency the plan demands; `salsa check consistency` reads the
+    table for the consumption leg. Zero locked-path changes.
+
+**Architect-delegate recommendation: (b).** Approval lifecycle state
+(reserved → consumed) already lives in DB rows, not the envelope; the
+grant is evidence, the consumption is state. A unique-keyed table is the
+boring, reliable mechanism; it avoids churning the frozen contract twice
+in one sprint and leaves the envelope as a record of stage execution.
+When the execution workflow (2-11) later consumes approvals, its own
+envelope already narrates the run that did the consuming.
+
+**Status: awaiting Mario's ruling.**
