@@ -793,4 +793,37 @@ in one sprint and leaves the envelope as a record of stage execution.
 When the execution workflow (2-11) later consumes approvals, its own
 envelope already narrates the run that did the consuming.
 
-**Status: awaiting Mario's ruling.**
+**RESOLVED — Mario ruled Option (a), 2026-11-22: extend the frozen
+evidence contract.** Architect-delegate pins the exact scope (precedent:
+E2-16):
+
+**Vehicle: additive amendment to `evidence-envelope.v2`** (not a v3).
+v2 is being introduced this same sprint by SALSA-2-14, has no external
+consumers, and an additive optional structure keeps every existing v2
+record valid.
+
+Locked-path authorization covers precisely:
+- `contracts/schemas/evidence-envelope.v2.schema.json` — add an
+  **optional** top-level `consumptions` array (sibling of `approvals`),
+  each entry exactly:
+  `{approval_id (uuid), gate, approved_digest (sha256 ref),
+  consumer_key, consumed_at (RFC3339)}`
+- `contracts/tests/` — v2 consumption conformance additions
+
+No other locked file. v0/v1 semantics untouched; v2 records without
+`consumptions` remain valid.
+
+**Binding semantics (ratified from the plan's own Phase-0 requirements —
+no new invention):**
+1. `approval_id` is the immutable consumption-event identity.
+2. Exactly one semantic narration exists per consumed `approval_id`.
+3. Append-or-return: no record → append; matching record → return the
+   existing record; a record with the same `approval_id` but differing
+   gate, digest, or consumer key → integrity failure, fail closed.
+4. Persistence must provide event-scoped serialization or a durable
+   uniqueness mechanism keyed by `approval_id`;
+   `EvidenceStore::append_idempotent` must not be reused for this.
+
+**Sequencing:** the 2-08 build dispatches only after SALSA-2-14 merges
+(the v2 schema file must exist first; the builds also overlap in
+`crates/approvals` and `crates/salsa-cli`).
