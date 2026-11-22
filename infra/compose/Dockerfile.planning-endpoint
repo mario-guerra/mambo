@@ -1,0 +1,21 @@
+FROM rust:1.85-alpine AS builder
+
+WORKDIR /workspace
+RUN apk add --no-cache build-base
+COPY crates /workspace/crates
+COPY contracts/schemas /workspace/contracts/schemas
+COPY contracts/stages /workspace/contracts/stages
+
+WORKDIR /workspace/crates
+RUN cargo build --release --package orchestration --bin planning-endpoint
+
+FROM alpine:3.20
+# git: the entrypoint prepares the pinned checkout from the read-only repo
+# mount, whose files keep the host owner. curl: deployment registration.
+RUN apk add --no-cache curl git \
+    && git config --system --add safe.directory '*'
+COPY --from=builder /workspace/crates/target/release/planning-endpoint /usr/local/bin/planning-endpoint
+COPY infra/compose/planning-endpoint-entrypoint.sh /usr/local/bin/planning-endpoint-entrypoint
+RUN chmod +x /usr/local/bin/planning-endpoint-entrypoint
+
+ENTRYPOINT ["/usr/local/bin/planning-endpoint-entrypoint"]

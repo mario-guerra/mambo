@@ -137,13 +137,12 @@ psql "$WRITER_URL" -v ON_ERROR_STOP=1 -Atc \
   "SELECT current_user, to_regclass('public.evidence_records'), to_regclass('public.model_gateway_attribution')" \
   | tee "$ATTEMPT/database-preflight.txt"
 
-(cd "$ROOT/crates" && cargo build -p intake --example serve -p orchestration --bin planning-endpoint)
+(cd "$ROOT/crates" && cargo build -p intake --bin intake-server -p orchestration --bin planning-endpoint)
 TOKEN=$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')
 INTAKE_PID=""
 ENDPOINT_PID=""
-INVOCATION_PID=""
 cleanup() {
-  for pid in "$INVOCATION_PID" "$INTAKE_PID" "$ENDPOINT_PID"; do
+  for pid in "$INTAKE_PID" "$ENDPOINT_PID"; do
     if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
       kill "$pid"
       wait "$pid" 2>/dev/null || true
@@ -152,27 +151,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-SALSA_OPERATOR_TOKEN="$TOKEN" SALSA_REPOSITORY_SLUG=mario-guerra/salsa \
-SALSA_REPOSITORY_PATH="$CHECKOUT" SALSA_INTAKE_PORT=3000 \
-  "$ROOT/crates/target/debug/examples/serve" >"$ATTEMPT/intake.log" 2>&1 &
-INTAKE_PID=$!
-for _ in $(seq 1 60); do
-  [[ "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/requests/not-ready || true)" == 401 ]] && break
-  sleep 1
-done
-
-HTTP_STATUS=$(curl -sS -o "$ATTEMPT/intake-response.json" -w '%{http_code}' \
-  -X POST http://127.0.0.1:3000/requests \
-  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  --data-binary @"$ATTEMPT/request.json")
-[[ "$HTTP_STATUS" == 202 ]] || {
-  echo "intake returned HTTP $HTTP_STATUS" >&2
-  cat "$ATTEMPT/intake-response.json" >&2
-  exit 1
-}
-echo "Intake HTTP 202 for request $REQUEST_ID"
-python3 -m json.tool "$ATTEMPT/intake-response.json"
-
+# SALSA-2-12 N1/N6: intake initiates the workflow at admission, so the
+# planning-endpoint deployment must be registered before the intake POST.
 SALSA_MODEL_GATEWAY_BASE_URL="$BASE_URL" \
 SALSA_ATTRIBUTION_DATABASE_URL="$WRITER_URL" FACTORY_WRITER_DATABASE_URL="$WRITER_URL" \
 SALSA_ARTIFACT_DATABASE_URL="$WRITER_URL" \
@@ -190,31 +170,58 @@ for _ in $(seq 1 60); do
 done
 grep -q 'restate-sdk-rust/0.13.0' "$ATTEMPT/deployment.json"
 
-python3 - "$ATTEMPT/request.json" "$ATTEMPT/intake-response.json" "$ATTEMPT/workflow-body.json" <<'PY'
-import json, pathlib, sys
-request = json.loads(pathlib.Path(sys.argv[1]).read_text())
-intake = json.loads(pathlib.Path(sys.argv[2]).read_text())
-# Map budget (operator knob): the repo-wide map grew past 256 KiB after the
-# sprint-2 merges (283 KiB at 6b8e539); the map fail-closes rather than
+# Context budget (operator knob): the repo-wide map grew past 256 KiB after
+# the sprint-2 merges (283 KiB at 6b8e539); the map fail-closes rather than
 # truncates, so this must track repo growth. Source context stays capped at
 # SOURCE_CONTEXT_LIMIT_BYTES (256 KiB) independently of this value.
-body = {"request": {"request": request, "target_refs": intake["target_refs"], "checkout_ref": "salsa", "context_budget_bytes": 524_288}}
-pathlib.Path(sys.argv[3]).write_text(json.dumps(body, separators=(",", ":")))
-PY
+SALSA_OPERATOR_TOKEN="$TOKEN" SALSA_REPOSITORY_SLUG=mario-guerra/salsa \
+SALSA_REPOSITORY_PATH="$CHECKOUT" SALSA_INTAKE_PORT=3000 \
+SALSA_RESTATE_INGRESS_URL=http://127.0.0.1:8080 \
+SALSA_CHECKOUT_REF=salsa SALSA_CONTEXT_BUDGET_BYTES=524288 \
+  "$ROOT/crates/target/debug/intake-server" >"$ATTEMPT/intake.log" 2>&1 &
+INTAKE_PID=$!
+for _ in $(seq 1 60); do
+  [[ "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/requests/not-ready || true)" == 401 ]] && break
+  sleep 1
+done
 
-curl --fail-with-body -sS --connect-timeout 10 --max-time 3660 \
-  -X POST "http://127.0.0.1:8080/PlanWorkflow/$REQUEST_ID/plan" \
-  -H 'Content-Type: application/json' --data-binary @"$ATTEMPT/workflow-body.json" \
-  >"$ATTEMPT/workflow-result.json" &
-INVOCATION_PID=$!
-while kill -0 "$INVOCATION_PID" 2>/dev/null; do
+HTTP_STATUS=$(curl -sS -o "$ATTEMPT/intake-response.json" -w '%{http_code}' \
+  -X POST http://127.0.0.1:3000/requests \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  --data-binary @"$ATTEMPT/request.json")
+[[ "$HTTP_STATUS" == 202 ]] || {
+  echo "intake returned HTTP $HTTP_STATUS" >&2
+  cat "$ATTEMPT/intake-response.json" >&2
+  exit 1
+}
+echo "Intake HTTP 202 for request $REQUEST_ID (workflow initiated by intake)"
+python3 -m json.tool "$ATTEMPT/intake-response.json"
+
+# Monitor only (SALSA-2-12 N6): the same observation path as `salsa plan` —
+# attribution progress until the terminal evidence record lands.
+DEADLINE=$(( $(date +%s) + 3660 ))
+TERMINAL=""
+while [[ $(date +%s) -lt $DEADLINE ]]; do
+  TERMINAL=$(psql "$WRITER_URL" -Atc \
+    "SELECT seq || ' ' || (convert_from(envelope, 'UTF8')::json->'outcome'->>'status') || ' ' || coalesce(convert_from(envelope, 'UTF8')::json->'outcome'->'escalation'->>'gate', '-') FROM evidence_records WHERE request_id = '$REQUEST_ID' ORDER BY seq DESC LIMIT 1")
+  [[ -n "$TERMINAL" ]] && break
   PROGRESS=$(psql "$WRITER_URL" -Atc \
     "SELECT count(*) || ' completed model calls; last recorded at ' || coalesce(max(recorded_at)::text, 'not yet') FROM model_gateway_attribution WHERE request_id = '$REQUEST_ID'")
   echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') request $REQUEST_ID: $PROGRESS"
   sleep 30
 done
-wait "$INVOCATION_PID"
-cat "$ATTEMPT/workflow-result.json"
-echo
+[[ -n "$TERMINAL" ]] || {
+  echo "no terminal evidence record within the wall-time budget" >&2
+  exit 1
+}
+read -r EVIDENCE_SEQ OUTCOME_STATUS OUTCOME_GATE <<<"$TERMINAL"
+echo "terminal outcome: status=$OUTCOME_STATUS gate=$OUTCOME_GATE evidence_seq=$EVIDENCE_SEQ"
+case "$OUTCOME_STATUS" in
+  pending|accepted) ;;
+  *)
+    echo "planning run did not converge (status=$OUTCOME_STATUS)" >&2
+    exit 1
+    ;;
+esac
 echo "Planning run complete: ticket $TICKET_ID, request $REQUEST_ID"
 echo "Artifacts: $ATTEMPT"

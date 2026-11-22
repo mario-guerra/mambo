@@ -1,0 +1,19 @@
+FROM rust:1.85-alpine AS builder
+
+WORKDIR /workspace
+RUN apk add --no-cache build-base
+COPY crates /workspace/crates
+COPY contracts/schemas /workspace/contracts/schemas
+COPY contracts/stages /workspace/contracts/stages
+
+WORKDIR /workspace/crates
+RUN cargo build --release --package intake --bin intake-server
+
+FROM alpine:3.20
+# git: target pinning shells out to `git rev-parse` against the read-only
+# repo mount, whose files keep the host owner.
+RUN apk add --no-cache curl git \
+    && git config --system --add safe.directory '*'
+COPY --from=builder /workspace/crates/target/release/intake-server /usr/local/bin/intake-server
+
+ENTRYPOINT ["/usr/local/bin/intake-server"]

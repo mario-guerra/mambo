@@ -40,6 +40,79 @@ services:
     ports:
       - "127.0.0.1:8080:8080"
       - "127.0.0.1:9070:9070"
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:9070/health"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    networks:
+      - control-plane
+
+  # Persistent admission service (SALSA-2-12 N2): admits envelopes and
+  # initiates the plan workflow on Restate in the same atomic step.
+  intake:
+    build:
+      context: ../..
+      dockerfile: infra/compose/Dockerfile.intake
+    environment:
+      SALSA_OPERATOR_TOKEN: ${SALSA_OPERATOR_TOKEN:?set SALSA_OPERATOR_TOKEN in .env}
+      SALSA_REPOSITORY_SLUG: ${SALSA_REPOSITORY_SLUG:-mario-guerra/salsa}
+      SALSA_REPOSITORY_PATH: /srv/repo
+      SALSA_CONFIG_ROOT: /srv/repo
+      SALSA_RESTATE_INGRESS_URL: http://restate:8080
+      SALSA_INTAKE_BIND_ADDR: 0.0.0.0
+      SALSA_INTAKE_PORT: "3000"
+    volumes:
+      - ../..:/srv/repo:ro
+    ports:
+      - "127.0.0.1:3000:3000"
+    healthcheck:
+      # An unauthenticated probe answers 401 once the server is up.
+      test:
+        - CMD-SHELL
+        - test "$$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/requests/health-probe)" = 401
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    depends_on:
+      restate:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    networks:
+      - control-plane
+
+  # Persistent planning deployment (SALSA-2-12 N3): serves the PlanWorkflow
+  # and self-registers with the Restate admin API on startup (idempotent).
+  planning-endpoint:
+    build:
+      context: ../..
+      dockerfile: infra/compose/Dockerfile.planning-endpoint
+    environment:
+      SALSA_MODEL_GATEWAY_BASE_URL: ${SALSA_MODEL_GATEWAY_BASE_URL:?set SALSA_MODEL_GATEWAY_BASE_URL in .env}
+      SALSA_MODEL_GATEWAY_API_KEY: ${SALSA_MODEL_GATEWAY_API_KEY:?set SALSA_MODEL_GATEWAY_API_KEY in .env}
+      SALSA_ATTRIBUTION_DATABASE_URL: postgresql://factory_writer:${FACTORY_WRITER_PASSWORD}@postgres:5432/factory
+      FACTORY_WRITER_DATABASE_URL: postgresql://factory_writer:${FACTORY_WRITER_PASSWORD}@postgres:5432/factory
+      SALSA_ARTIFACT_DATABASE_URL: postgresql://factory_writer:${FACTORY_WRITER_PASSWORD}@postgres:5432/factory
+      SALSA_OTLP_ENDPOINT: http://otel-collector:4318/v1/traces
+      SALSA_CHECKOUT_ROOT: /var/lib/salsa/checkouts
+      SALSA_REPOSITORY_ROOT: /srv/repo
+      SALSA_STAGE_CONTRACT_ROOT: /srv/repo/contracts/stages
+      SALSA_PLANNING_ENDPOINT_BIND: 0.0.0.0:9081
+    volumes:
+      - ../..:/srv/repo:ro
+      - planning-checkouts:/var/lib/salsa/checkouts
+    healthcheck:
+      # Healthy only after the entrypoint registered the deployment.
+      test: ["CMD", "test", "-f", "/tmp/deployment-registered"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+    depends_on:
+      restate:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
     networks:
       - control-plane
 
@@ -103,3 +176,5 @@ volumes:
     name: fab-control-plane_restate-data
   verification-logs:
     name: fab-control-plane_verification-logs
+  # Post-rename volume (new in SALSA-2-12); holds disposable pinned checkouts.
+  planning-checkouts:
