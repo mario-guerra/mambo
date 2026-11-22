@@ -1,0 +1,170 @@
+# SALSA-2-11: Execution workflow: code → review → fix → test, digest-after-verify
+
+**Sprint:** 2 · **Priority:** P0 · **Effort:** L · **Status:** BLOCKED (on SALSA-2-08 merge; SALSA-2-02 and SALSA-2-10 merged premises)
+**Dispatch mode:** factory planning run (not direct).
+
+## 1. Overview
+
+Phase 2's mission sentence — ticket → bounded coding agent → adversarial
+review → fix → test — has, as of SALSA-2-10, every *stage* mechanism
+merged but no *composition*: the stage runner executes exactly one stage
+and returns typed outputs; nothing sequences stages, carries review
+defects into fix, bounds the fix loop, appends execution evidence, or
+decides when the result tree's digest is final. This ticket builds that
+composition: a durable execution workflow that drives
+`code → review → fix → test` over the merged runner, enforcing
+**digest-after-verify** (defect 4) and the durable idempotency claim
+deferred by E-SALSA-2-10-04.
+
+The workflow ends at a verified, digest-final, CAS-resident result tree
+with a complete evidence trail. Opening the draft PR from that result is
+SALSA-2-13; running the whole loop on a real factory ticket is
+SALSA-2-15.
+
+## 2. Technical
+
+### Verified facts (sources read 2026-11-22, main @ 213a384 + 2-10/2-12 merges)
+
+- `crates/stage-runner/src/execution.rs` (SALSA-2-10, merged): runs one
+  execution stage agent-in-workspace — launch sandbox, register facade
+  session, run agent, wait/quiesce under a single absolute deadline,
+  export `git bundle` + diff to CAS, destroy, revoke. Typed per-stage
+  adapters in `adapters.rs` (code/review/fix/test); bundle verify +
+  materialize in `gitops.rs`. The runner makes **no cross-run idempotency
+  claims** (explicit 2-10 non-goal).
+- `contracts/stages/{code,review,fix,test}.v0.json` (SALSA-2-02, merged;
+  not locked): typed stage contracts. `test.v0.json` `inputs` includes
+  `test-command.v1` (`{"argv": […], "cwd": "…"}`, argv executed without
+  shell interpolation) — added by 2-10 per E-SALSA-2-10-01; the runner
+  fail-closes when it is absent or malformed; **no producer exists yet**.
+- `config/routing.v2.toml` carries `routes.code`, `routes.fix`,
+  `routes.review` (review model structurally distinct from code/fix per
+  the review contract's different-model independence); `test` has no
+  route by design — deterministic command, fail-closed lookup.
+- `crates/approvals` (SALSA-2-05, merged): reserve/consume/revoke state
+  machine over an atomic CAS row; `consume(approval_id, consumer_key)`
+  today records the consumer but not the digest it acts on. SALSA-2-08
+  (planned, pre-requisite) makes consumption **digest-asserting**:
+  consumption fails closed unless the presented digest equals the
+  reserved `approved_digest` and resolves in the CAS.
+- `crates/orchestration` hosts the planning workflow on Restate
+  (`PlanWorkflow`, journaled steps, `planning-endpoint` binary; intake
+  initiates at admission per SALSA-2-12). The execution workflow is a
+  sibling durable workflow, same platform and evidence discipline.
+- Evidence: envelope v1 (SALSA-2-01), hash-chained store
+  (`crates/evidence`), per-stage `StageRecord`s with digested artifacts;
+  `salsa check consistency` is the cross-store checker.
+
+### Binding architect rulings carried into this ticket
+
+- **E-SALSA-2-10-04 (idempotency).** This ticket MUST deliver the durable
+  idempotency binding: an **atomic claim operation** mapping
+  `{idempotency_key → artifact digest}` such that a replayed step
+  observes its prior claim and returns the already-claimed digest, and a
+  claim attempt with the same key but differing bytes is a **typed
+  mismatch failure, fail-closed** — never a silent overwrite. Claims are
+  workflow-composition state (durable, not in-memory).
+- **E-SALSA-2-10-01 (test command).** This ticket MUST produce the
+  `test-command.v1` input artifact at **dispatch time**: the command is
+  derived from the ticket/request (not invented by any model mid-loop),
+  stored in CAS, and referenced by digest in the test stage's inputs.
+- **Defect 4 (digest-after-verify, ratified resolution).** The result
+  tree is digested **only after verification (test) completes**; the
+  digest recorded in evidence is the digest of the tree the reviewer and
+  the PR will see. Any later stage that touches the tree must re-digest
+  and append the new digest **with lineage** to the old one; silent
+  mutation after digest is a consistency-check failure.
+
+### Normative requirements
+
+**N1 — Durable execution workflow.** A Restate-hosted workflow composes
+`code → review → fix → test` over the merged stage runner. Review
+verdicts gate advancement: review GO → test; review defects → fix, then
+re-review. The fix loop is bounded (policy-configured iteration cap,
+same discipline as the planning gates); exhaustion appends an
+**escalated** terminal envelope naming the gate, iterations, and defects
+— never a silent stop. Every stage boundary is journaled; a replayed
+workflow must not re-execute completed stages (N3 claims are the
+mechanism for artifact-producing steps).
+
+**N2 — Digest-after-verify with lineage.** Per defect 4's ratified
+resolution (above). The workflow computes the final result-tree digest
+only after the test stage passes; that digest is what evidence carries
+and what 2-13 will expose to the PR. Re-digest-with-lineage is the only
+legal mutation path after that point, and `salsa check consistency`
+must detect silent mutation.
+
+**N3 — Durable idempotency claims.** Per E-SALSA-2-10-04 (above). The
+claim table/op lives with the workflow state; scope covers at minimum
+bundle-export artifacts and the final result-tree digest.
+
+**N4 — `test-command.v1` produced at dispatch.** Per E-SALSA-2-10-01
+(above). Absent/malformed command remains the runner's fail-closed
+error; this ticket makes the well-formed artifact exist for real runs.
+
+**N5 — Digest-asserting approval consumption.** Before the first
+execution stage runs, the workflow consumes its approval by presenting
+the exact plan digest it is about to execute (SALSA-2-08 mechanism);
+consumption failure is terminal and fail-closed. The three-way binding
+gate = approval = consumption must hold for every execution run.
+
+**N6 — Execution evidence.** Each stage appends its `StageRecord` with
+digest-addressed inputs/outputs (bundle, diff, review verdict, test
+transcript); the terminal envelope is `accepted` (basis including
+machine verdicts) or `escalated`. The full trail must verify with
+`salsa verify-chain` and `salsa check consistency`.
+
+### Out of scope
+
+- GitHub App identity, draft PR creation, PR-comment rendering
+  (SALSA-2-13).
+- Identity-config enforcement wiring (SALSA-2-06).
+- Phase 2 exit dogfood run (SALSA-2-15).
+- Auto-merge of any kind (D4: merge authority stays human).
+- Changes to locked paths (`contracts/schemas/*`, `contracts/tests/*`,
+  policies, ADRs). Stage contract files (`contracts/stages/*`) are not
+  locked, but this ticket expects **no** stage-contract change — the
+  consumer conforms to the merged contracts; any apparent need to the
+  contrary is an escalation.
+- New external crates (`crates/Cargo.lock` package set frozen).
+
+## 3. Acceptance criteria
+
+- [ ] AC1: A durable workflow executes code → review → fix → test over
+  the merged stage runner; review defects drive bounded fix cycles;
+  exhaustion yields an escalated terminal envelope (N1).
+- [ ] AC2: The result-tree digest recorded in evidence is computed only
+  after the test stage passes; post-digest mutation requires
+  re-digest-with-lineage and silent mutation is flagged by
+  `salsa check consistency` (N2, defect 4).
+- [ ] AC3: Durable atomic idempotency claims exist; a replayed step
+  returns the claimed digest; same-key/different-bytes is a typed
+  fail-closed mismatch, with tests for both (N3, E-SALSA-2-10-04).
+- [ ] AC4: `test-command.v1` is produced at dispatch, CAS-stored,
+  digest-referenced in the test stage's inputs; a real workflow run's
+  test stage consumes it (N4, E-SALSA-2-10-01).
+- [ ] AC5: The workflow consumes its approval digest-assertingly before
+  stage one; mismatch or consumption failure is terminal fail-closed
+  (N5, requires merged SALSA-2-08).
+- [ ] AC6: Per-stage evidence records and a terminal envelope append for
+  a complete run; `salsa verify-chain` and `salsa check consistency`
+  pass over the result (N6).
+- [ ] AC7: DoD green: `cargo fmt --check`, `cargo clippy --workspace
+  --all-targets -- -D warnings`, `cargo test --workspace` from
+  `crates/`; `npm test` in `contracts/tests`; no locked file touched; no
+  model-name literals outside `config/`.
+
+## 4. Validation
+
+Factory planning run first (this ticket's plan is T2: multi-crate,
+workflow-composition semantics). Builder validation: unit + conformance
+tests against the stage-runner's existing test fixtures (mock gateway,
+scripted stage outputs) for the loop/claims/digest logic; live
+end-to-end execution (real sandbox + facade + models) is SALSA-2-15's
+exit evidence, not this ticket's DoD — mirror 2-10's pattern of
+`#[ignore]`d live conformance tests where live infrastructure is
+required.
+
+## 5. Permitted new dependencies
+
+None. Workspace crates and already-locked packages only.
