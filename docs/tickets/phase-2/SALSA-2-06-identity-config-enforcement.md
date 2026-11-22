@@ -93,6 +93,22 @@ Violations are reported failures (stable `--json` extension). v0
 envelopes predate the identity model: the checker reports their actors
 informationally, never as failures.
 
+**N4a — Grant-action reconstruction (binding answers from the
+2026-11-22 planning escalation, evidence seq 47).** The checker must not
+assume every recorded approval exercised the `approve` action. It
+reconstructs the exercised action from evidence chronology: an approval
+granted while the request's latest terminal outcome was an escalation
+(i.e. via `salsa approve plan --resolve-escalation`, SALSA-2-14)
+exercised `resolve-escalation`; an ordinary plan approval exercised
+`approve`; a revocation exercised `revoke`. Grant verification is
+against the reconstructed action. Additionally:
+- An envelope that cannot be decoded remains a **generic pre-report
+  error** (the checker's existing fail-closed behavior); it is never
+  reported as an identity finding.
+- The builder's exit report under `docs/reports/phase-2/` is a
+  mandatory deliverable of this ticket, not optional collateral; plans
+  must carry it as an explicit work item.
+
 **N5 — Gap-ledger entry.** One row in
 `docs/enterprise-gap-ledger.md`: n=1 verifies role membership from a
 static file with no authentication; enterprise path is real authn
@@ -120,9 +136,13 @@ containers (2-09/2-10 own sandbox identity via labels); PR identity
    the refusal-writes-nothing property).
 3. `salsa check consistency` identity section catches: undeclared
    principal, out-of-grant approval, producer-approved-own-output
-   (manufactured fixtures, tested); v0 actors informational only.
-4. Gap-ledger row added; no locked file touched; no model-name literal
-   outside `config/`.
+   (manufactured fixtures, tested); v0 actors informational only;
+   grant actions reconstructed per N4a (resolve-escalation grants
+   verified against the `resolve-escalation` action, tested);
+   undecodable evidence stays a generic pre-report error (tested).
+4. Gap-ledger row added; exit report committed under
+   `docs/reports/phase-2/` (N4a); no locked file touched; no
+   model-name literal outside `config/`.
 5. DoD green from `crates/` (`fmt`, `clippy -D warnings`,
    `test --workspace`); `contracts/tests` `npm test` unchanged and
    green; zero new external dependencies.
