@@ -46,6 +46,10 @@ async fn artifact_store_conformance_uses_a_disposable_database() {
         .execute(&migrator)
         .await
         .unwrap();
+    sqlx::raw_sql(include_str!("../migrations/0002_operator_provenance.sql"))
+        .execute(&migrator)
+        .await
+        .unwrap();
     let store = ArtifactStore::new(writer.clone());
     let content = b"verified artifact bytes";
     let expected = "sha256:55fb3957861b92899befc14f648c8b337c759c05fc3a2b72ff6f9cccc6cff651";
@@ -167,7 +171,9 @@ async fn artifact_store_conformance_uses_a_disposable_database() {
     ))
     .await
     .unwrap();
-    sqlx::raw_sql(&format!("DROP DATABASE {database}"))
+    // FORCE: pool shutdown through the local proxy can leave the server-side
+    // session lingering briefly after close() returns.
+    sqlx::raw_sql(&format!("DROP DATABASE {database} WITH (FORCE)"))
         .execute(&maintenance)
         .await
         .unwrap();
