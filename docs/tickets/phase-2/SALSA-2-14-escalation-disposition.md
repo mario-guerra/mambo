@@ -1,6 +1,6 @@
 # SALSA-2-14: Escalation disposition as a first-class artifact
 
-**Sprint:** 2 · **Priority:** P1 · **Effort:** S–M · **Status:** BLOCKED (on SALSA-2-01 and SALSA-2-05 merges)
+**Sprint:** 2 · **Priority:** P1 · **Effort:** S–M · **Status:** READY — plan converged (request 01a1faf0-d8a7-750e-aa8b-bd5abfd91bf3, seq 43); evidence-envelope.v2 T3-AUTHORIZED per E2-16 (new contracts/schemas/evidence-envelope.v2.schema.json + contracts/tests v2 conformance additions are the ONLY locked-path changes permitted, scoped to plan §4.3)
 **Dispatch mode:** factory planning run (not direct).
 
 ## 1. Overview

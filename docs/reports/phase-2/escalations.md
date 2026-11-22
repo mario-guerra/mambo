@@ -735,3 +735,21 @@ Locked-path authorization covers precisely:
 
 No other locked file is authorized. Precedent: SALSA-2-01's v1
 ratification.
+
+## E2-17 — 2-14 plan-digest historical boundary ratified (architect ruling, 2026-11-22)
+
+The 2-14 decomposition's closing section demanded a T3 definition of
+"locate the plan-producing artifact digest from planning history at or
+before the resolved escalation." The converged plan already defines it
+(§ approval semantics, restated here as the binding rule):
+
+For `approve plan --resolve-escalation` on request R whose accepted
+disposition resolves the escalated record at seq E: select the **last
+valid `architect` or `revise` plan-producing stage in R's own record
+history at or before seq E**; that stage must carry **exactly one**
+artifact digest, which binds both the approval row and the grant
+evidence. A plan digest appearing only after seq E, or only in a record
+belonging to a different request, never satisfies approval. No qualifying
+stage → fail closed. This is the plan's own converged definition
+(plan rev4 lines 88/416-417/819); ratified unchanged — no new semantics
+invented.

@@ -1,6 +1,6 @@
 # SALSA-2-10 — Stage runner execution mode: agent-in-workspace, git-bundle export
 
-**Sprint:** 2 · **Priority:** P0 · **Effort:** L · **Status:** READY (planning run required)
+**Sprint:** 2 · **Priority:** P0 · **Effort:** L · **Status:** MERGED (9b08da9; reviewed, DoD green)
 
 **Depends on:** SALSA-2-02 (execution stage contracts, merged), SALSA-2-03
 (CAS artifact store, merged), SALSA-2-09 (Plane A sandbox, merged).
