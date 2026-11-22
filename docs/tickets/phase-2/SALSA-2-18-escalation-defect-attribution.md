@@ -1,6 +1,6 @@
 # SALSA-2-18: Escalation outcome must carry the exhausting gate's own defects
 
-**Sprint:** 2 · **Priority:** P1 · **Effort:** XS · **Status:** READY
+**Sprint:** 2 · **Priority:** P1 · **Effort:** XS · **Status:** MERGED (907aabb)
 **Dispatch mode:** direct build (defect fix — found in live operator validation 2026-11-22).
 
 ## 1. Defect

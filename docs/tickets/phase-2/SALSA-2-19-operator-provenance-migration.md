@@ -1,6 +1,6 @@
 # SALSA-2-19: Admit operator-authored provenance in the artifacts store
 
-**Sprint:** 2 · **Priority:** P0 · **Effort:** XS · **Status:** READY
+**Sprint:** 2 · **Priority:** P0 · **Effort:** XS · **Status:** MERGED (23059b4)
 **Dispatch mode:** direct build (defect fix — found in live operator validation 2026-11-22; blocks all escalation disposition).
 
 ## 1. Defect
