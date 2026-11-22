@@ -1,6 +1,6 @@
 # SALSA-2-06: Identity config + enforcement + checker grants
 
-**Sprint:** 2 · **Priority:** P1 · **Effort:** S–M · **Status:** BLOCKED (on SALSA-2-05 merge)
+**Sprint:** 2 · **Priority:** P1 · **Effort:** S–M · **Status:** READY (SALSA-2-05 merged)
 **Dispatch mode:** factory planning run (not direct).
 
 ## 1. Overview
