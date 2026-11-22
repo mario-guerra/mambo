@@ -73,6 +73,31 @@ async fn artifact_store_conformance_uses_a_disposable_database() {
         Err(ArtifactStoreError::InvalidMediaType)
     ));
 
+    // SALSA-2-14: operator-authored content (escalation dispositions) round
+    // trips with its own provenance label, and a pre-existing row keeps its
+    // original provenance — identical bytes under another provenance stay
+    // observable so callers can fail closed on the metadata mismatch.
+    let disposition = b"# Disposition\n\nAccept: residual risk is bounded.\n";
+    let disposition_digest = store
+        .put(disposition, "text/markdown", Provenance::OperatorAuthored)
+        .await
+        .unwrap();
+    let stored = store.get(&disposition_digest).await.unwrap().unwrap();
+    assert_eq!(stored.provenance, Provenance::OperatorAuthored);
+    assert_eq!(stored.media_type, "text/markdown");
+    assert_eq!(stored.content, disposition);
+    assert_eq!(
+        store
+            .put(content, "text/plain", Provenance::OperatorAuthored)
+            .await
+            .unwrap(),
+        expected
+    );
+    assert_eq!(
+        store.get(expected).await.unwrap().unwrap().provenance,
+        Provenance::Factory
+    );
+
     let stores = [store.clone(), store.clone()];
     let mut tasks = Vec::new();
     for store in stores {

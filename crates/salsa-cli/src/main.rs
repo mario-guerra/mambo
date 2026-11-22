@@ -15,15 +15,17 @@ use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
 use consistency::{AttributionRecord, SpanRecord, check_consistency};
 use contracts::{
-    AcceptanceBasis, Accounting, EVIDENCE_SCHEMA_VERSION, EVIDENCE_SCHEMA_VERSION_V1,
-    EscalationRecordV1, EvidenceApprovalV1, EvidenceEnvelope, EvidenceEnvelopeV1,
-    EvidenceOutcomeV1, EvidenceRequestTypeV1, EvidenceSchemaVersionProbe, ModelInvocation,
-    OutcomeStatus, StageContract, StageName, StageNameV1,
+    AcceptanceBasis, Accounting, DispositionResolutionV2, EVIDENCE_SCHEMA_VERSION,
+    EVIDENCE_SCHEMA_VERSION_V1, EVIDENCE_SCHEMA_VERSION_V2, EscalationRecordV1, EvidenceApprovalV1,
+    EvidenceEnvelope, EvidenceEnvelopeV1, EvidenceEnvelopeV2, EvidenceOutcomeV1, EvidenceOutcomeV2,
+    EvidenceRequestTypeV1, EvidenceSchemaVersionProbe, ModelInvocation, OutcomeStatus,
+    StageContract, StageName, StageNameV1, StageRecordV1,
 };
 use evidence::{
-    ChainBreak, ChainVerification, EvidenceRecord, EvidenceStore, get_by_request_id_database_url,
-    verify_chain_database_url,
+    ChainBreak, ChainVerification, EvidenceError, EvidenceRecord, EvidenceStore,
+    get_by_request_id_database_url, verify_chain_database_url,
 };
+use serde::Serialize;
 use serde_json::{Value, json};
 
 const DATABASE_URL_ENV: &str = "FACTORY_WRITER_DATABASE_URL";
@@ -71,6 +73,11 @@ enum Command {
     Check {
         #[command(subcommand)]
         command: CheckCommand,
+    },
+    /// List or resolve escalated plans awaiting human disposition.
+    Escalation {
+        #[command(subcommand)]
+        command: EscalationCommand,
     },
     /// Apply registered database migrations.
     Migrate {
@@ -123,6 +130,47 @@ enum ApproveCommand {
         #[arg(long)]
         by: String,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum EscalationCommand {
+    /// List requests whose latest evidence record is an unresolved escalation.
+    List {
+        /// Emit stable JSON: {"pending_escalations": [...]}.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Record an accountable human disposition for a request's latest escalation.
+    Resolve {
+        /// Evidence request UUID.
+        request_id: String,
+        /// The accountable verdict: accept or reject the escalated plan.
+        #[arg(long, value_enum)]
+        decision: EscalationDecision,
+        /// Human principal authoring the disposition (v1 canonical form).
+        #[arg(long)]
+        approver: String,
+        /// Plain-language Markdown disposition document (UTF-8, non-empty).
+        #[arg(long)]
+        disposition_file: String,
+    },
+}
+
+/// The operator's accountable verdict on an escalated plan. No default:
+/// the decision must always be explicit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum EscalationDecision {
+    Accept,
+    Reject,
+}
+
+impl EscalationDecision {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Accept => "accept",
+            Self::Reject => "reject",
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -189,6 +237,18 @@ fn main() -> ExitCode {
         Some(Command::Check {
             command: CheckCommand::Consistency { request_id, json },
         }) => consistency_command(&request_id, json),
+        Some(Command::Escalation {
+            command: EscalationCommand::List { json },
+        }) => escalation_list_command(json),
+        Some(Command::Escalation {
+            command:
+                EscalationCommand::Resolve {
+                    request_id,
+                    decision,
+                    approver,
+                    disposition_file,
+                },
+        }) => escalation_resolve_command(&request_id, decision, &approver, &disposition_file),
         Some(Command::Migrate { baseline }) => migrate_command(&baseline),
         Some(Command::Artifact {
             command: ArtifactCommand::Put { file, media_type },
@@ -682,6 +742,7 @@ impl CommandFailure {
 enum LatestEnvelope {
     V0(Box<EvidenceEnvelope>),
     V1(Box<EvidenceEnvelopeV1>),
+    V2(Box<EvidenceEnvelopeV2>),
 }
 
 impl LatestEnvelope {
@@ -696,6 +757,10 @@ impl LatestEnvelope {
             let envelope: EvidenceEnvelopeV1 = serde_json::from_slice(envelope_bytes)
                 .map_err(|error| format!("latest evidence envelope is invalid: {error}"))?;
             Ok(Self::V1(Box::new(envelope)))
+        } else if probe.schema_version == EVIDENCE_SCHEMA_VERSION_V2 {
+            let envelope: EvidenceEnvelopeV2 = serde_json::from_slice(envelope_bytes)
+                .map_err(|error| format!("latest evidence envelope is invalid: {error}"))?;
+            Ok(Self::V2(Box::new(envelope)))
         } else {
             Err(format!(
                 "latest evidence envelope declares unsupported schema_version {:?}",
@@ -708,6 +773,62 @@ impl LatestEnvelope {
         match self {
             Self::V0(envelope) => envelope.outcome.status,
             Self::V1(envelope) => envelope.outcome.status,
+            Self::V2(envelope) => envelope.outcome.status,
+        }
+    }
+
+    /// The v2 disposition-resolution linkage, present only on a declared-v2
+    /// accepted/rejected resolution record. v0/v1 records never carry one.
+    fn disposition(&self) -> Option<&DispositionResolutionV2> {
+        match self {
+            Self::V0(_) | Self::V1(_) => None,
+            Self::V2(envelope) => envelope.outcome.disposition.as_ref(),
+        }
+    }
+
+    /// The escalation diagnosis (gate, iterations, defects) carried by an
+    /// escalated outcome, when present.
+    fn escalation_diagnosis(&self) -> Option<(&str, u32, &[String])> {
+        match self {
+            Self::V0(envelope) => envelope
+                .outcome
+                .escalation
+                .as_ref()
+                .map(|record| (record.gate.as_str(), record.iterations, &record.defects[..])),
+            Self::V1(envelope) => envelope
+                .outcome
+                .escalation
+                .as_ref()
+                .map(|record| (record.gate.as_str(), record.iterations, &record.defects[..])),
+            Self::V2(envelope) => envelope
+                .outcome
+                .escalation
+                .as_ref()
+                .map(|record| (record.gate.as_str(), record.iterations, &record.defects[..])),
+        }
+    }
+
+    /// The top-level digest-bound approval entries (v0 has none).
+    fn approvals(&self) -> &[EvidenceApprovalV1] {
+        match self {
+            Self::V0(_) => &[],
+            Self::V1(envelope) => envelope.approvals.as_deref().unwrap_or_default(),
+            Self::V2(envelope) => envelope.approvals.as_deref().unwrap_or_default(),
+        }
+    }
+
+    /// Whether any stage of this record is plan-producing (architect or
+    /// revise) — the E2-17 boundary scan distinguishes "this record carries
+    /// no plan" (keep scanning) from "this record's plan stage is malformed"
+    /// (fail closed in `plan_digest`).
+    fn has_plan_producing_stage(&self) -> bool {
+        match self {
+            Self::V0(envelope) => envelope
+                .stages
+                .iter()
+                .any(|stage| matches!(stage.name, StageName::Architect | StageName::Revise)),
+            Self::V1(envelope) => has_plan_producing_stage_v1(&envelope.stages),
+            Self::V2(envelope) => has_plan_producing_stage_v1(&envelope.stages),
         }
     }
 
@@ -727,15 +848,8 @@ impl LatestEnvelope {
                     "latest evidence envelope has no plan-producing stage (architect or revise)"
                         .to_owned()
                 })?,
-            Self::V1(envelope) => envelope
-                .stages
-                .iter()
-                .rfind(|stage| matches!(stage.name, StageNameV1::Architect | StageNameV1::Revise))
-                .map(|stage| (stage.name.as_str(), stage.artifacts.as_deref()))
-                .ok_or_else(|| {
-                    "latest evidence envelope has no plan-producing stage (architect or revise)"
-                        .to_owned()
-                })?,
+            Self::V1(envelope) => last_plan_producing_stage_v1(&envelope.stages)?,
+            Self::V2(envelope) => last_plan_producing_stage_v1(&envelope.stages)?,
         };
         let artifacts = artifacts.unwrap_or_default();
         let [digest] = artifacts else {
@@ -771,6 +885,12 @@ impl LatestEnvelope {
                 envelope.policy.clone(),
                 envelope.economics.clone(),
             ),
+            Self::V2(envelope) => (
+                envelope.request_id,
+                envelope.provenance.clone(),
+                envelope.policy.clone(),
+                envelope.economics.clone(),
+            ),
         };
         EvidenceEnvelopeV1 {
             schema_version: EVIDENCE_SCHEMA_VERSION_V1.to_owned(),
@@ -789,6 +909,57 @@ impl LatestEnvelope {
             outcome,
         }
     }
+
+    /// Builds the v2 disposition-resolution envelope for the same request,
+    /// mirroring `derived_v1`: provenance, policy, and economics carry
+    /// forward; `stages` is empty (the record narrates the human disposition,
+    /// never re-asserts planning stages); the resolved escalation is
+    /// identified only by the explicit v2 linkage fields in `outcome`.
+    fn derived_v2(&self, outcome: EvidenceOutcomeV2) -> EvidenceEnvelopeV2 {
+        let base = self.derived_v1(EvidenceOutcomeV1 {
+            status: outcome.status,
+            acceptance_basis: None,
+            measures: None,
+            escalation: None,
+        });
+        EvidenceEnvelopeV2 {
+            schema_version: EVIDENCE_SCHEMA_VERSION_V2.to_owned(),
+            request_id: base.request_id,
+            request_type: base.request_type,
+            provenance: base.provenance,
+            stages: Vec::new(),
+            compensations: None,
+            checks: None,
+            policy: base.policy,
+            economics: base.economics,
+            decisions: None,
+            approvals: None,
+            pull_request: None,
+            release: None,
+            outcome,
+        }
+    }
+}
+
+/// Whether a v1/v2 stage list contains a plan-producing stage.
+fn has_plan_producing_stage_v1(stages: &[StageRecordV1]) -> bool {
+    stages
+        .iter()
+        .any(|stage| matches!(stage.name, StageNameV1::Architect | StageNameV1::Revise))
+}
+
+/// The last plan-producing stage of a v1/v2 stage list: its name and
+/// artifacts, or an error when none exists.
+fn last_plan_producing_stage_v1(
+    stages: &[StageRecordV1],
+) -> Result<(&str, Option<&[String]>), String> {
+    stages
+        .iter()
+        .rfind(|stage| matches!(stage.name, StageNameV1::Architect | StageNameV1::Revise))
+        .map(|stage| (stage.name.as_str(), stage.artifacts.as_deref()))
+        .ok_or_else(|| {
+            "latest evidence envelope has no plan-producing stage (architect or revise)".to_owned()
+        })
 }
 
 /// N3's `--digest` assertion for scripted use: the located digest must match
@@ -802,23 +973,226 @@ fn assert_located_digest(located: &str, asserted: Option<&str>) -> Result<(), St
     }
 }
 
-/// The pending/escalated precondition preserved from the pre-2-05 command.
-fn approvable_status(status: OutcomeStatus, resolve_escalation: bool) -> Result<(), String> {
-    let approvable = status == OutcomeStatus::Pending
-        || (resolve_escalation && status == OutcomeStatus::Escalated);
-    if approvable {
-        Ok(())
-    } else {
-        let expected = if resolve_escalation {
-            "pending or escalated"
-        } else {
-            "pending"
-        };
-        Err(format!(
-            "latest evidence outcome is {}, expected {expected}",
-            status.as_str()
-        ))
+/// One evidence record of a single request with its envelope parsed by
+/// declared version — the unit of history-aware approval, escalation, and
+/// consistency reasoning (SALSA-2-14).
+struct RequestRecord {
+    seq: i64,
+    record_hash: String,
+    envelope: LatestEnvelope,
+}
+
+/// Parses every record of one request's ordered history by declared schema
+/// version only; any malformed or unsupported record fails the whole read.
+fn parse_request_records(records: &[EvidenceRecord]) -> Result<Vec<RequestRecord>, String> {
+    records
+        .iter()
+        .map(|record| {
+            let envelope = LatestEnvelope::parse(&record.envelope)
+                .map_err(|error| format!("evidence seq {}: {error}", record.seq))?;
+            Ok(RequestRecord {
+                seq: record.seq,
+                record_hash: record.record_hash.clone(),
+                envelope,
+            })
+        })
+        .collect()
+}
+
+/// Whether a value has the evidence-chain record-hash form: exactly 64
+/// lowercase hexadecimal characters, unprefixed.
+fn is_chain_record_hash(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The §4.3 fail-closed linkage algorithm for the disposition-resolution
+/// record at `resolution_index` of one request's seq-ordered history,
+/// returning the index of the escalated record it resolves. The history is
+/// already scoped to a single request, which discharges the same-request
+/// step; every other mismatch — missing record, hash mismatch,
+/// non-escalated source, intervening record, malformed verdict shape — is
+/// invalid or ambiguous linkage and fails closed.
+fn validate_disposition_linkage(
+    history: &[RequestRecord],
+    resolution_index: usize,
+) -> Result<usize, String> {
+    let resolution = &history[resolution_index];
+    let Some(disposition) = resolution.envelope.disposition() else {
+        return Err(format!(
+            "evidence seq {} is not a disposition-resolution record",
+            resolution.seq
+        ));
+    };
+    // The resolution itself must be a well-formed human verdict: accepted on
+    // a human-verdict basis, or rejected without claiming one.
+    let status = resolution.envelope.outcome_status();
+    let claims_human_verdict = match &resolution.envelope {
+        LatestEnvelope::V2(envelope) => envelope
+            .outcome
+            .acceptance_basis
+            .as_ref()
+            .is_some_and(|basis| basis.contains(&AcceptanceBasis::HumanVerdict)),
+        LatestEnvelope::V0(_) | LatestEnvelope::V1(_) => false,
+    };
+    match status {
+        OutcomeStatus::Accepted if !claims_human_verdict => {
+            return Err(format!(
+                "accepted disposition resolution at seq {} does not rest on a human verdict",
+                resolution.seq
+            ));
+        }
+        OutcomeStatus::Rejected if claims_human_verdict => {
+            return Err(format!(
+                "rejected disposition resolution at seq {} claims a human-verdict acceptance",
+                resolution.seq
+            ));
+        }
+        OutcomeStatus::Accepted | OutcomeStatus::Rejected => {}
+        other => {
+            return Err(format!(
+                "disposition resolution at seq {} has outcome {}, expected accepted or rejected",
+                resolution.seq,
+                other.as_str()
+            ));
+        }
     }
+    // (1) The resolved record must exist in this request's history.
+    let Ok(resolves_seq) = i64::try_from(disposition.resolves_evidence_seq) else {
+        return Err(format!(
+            "disposition resolution at seq {} names an out-of-range resolves_evidence_seq",
+            resolution.seq
+        ));
+    };
+    let Some(resolved_index) = history.iter().position(|record| record.seq == resolves_seq) else {
+        return Err(format!(
+            "disposition resolution at seq {} resolves seq {resolves_seq}, which is not a \
+             record of this request",
+            resolution.seq
+        ));
+    };
+    // (2) Its record hash must match the linkage exactly.
+    if history[resolved_index].record_hash != disposition.resolves_record_hash {
+        return Err(format!(
+            "disposition resolution at seq {} names record hash {} but seq {resolves_seq} has \
+             record hash {}",
+            resolution.seq, disposition.resolves_record_hash, history[resolved_index].record_hash
+        ));
+    }
+    // (4) The resolved record must be an escalation.
+    if history[resolved_index].envelope.outcome_status() != OutcomeStatus::Escalated {
+        return Err(format!(
+            "disposition resolution at seq {} resolves seq {resolves_seq}, whose outcome is {} \
+             rather than escalated",
+            resolution.seq,
+            history[resolved_index].envelope.outcome_status().as_str()
+        ));
+    }
+    // (5)+(6) It must immediately precede the resolution: any intervening
+    // record makes the disposition stale or ambiguous.
+    if resolved_index + 1 != resolution_index {
+        return Err(format!(
+            "disposition resolution at seq {} does not immediately follow the escalation at \
+             seq {resolves_seq}; the linkage is stale or ambiguous",
+            resolution.seq
+        ));
+    }
+    Ok(resolved_index)
+}
+
+/// E2-17 historical boundary: the digest that satisfies an
+/// escalation-resolving approval comes from the last plan-producing
+/// (`architect` or `revise`) record of this request's own history at or
+/// before the resolved escalation. That record's last plan-producing stage
+/// must carry exactly one canonical digest. A digest appearing only after
+/// the escalation, or only in another request, never qualifies; no
+/// qualifying stage fails closed.
+fn plan_digest_at_or_before(
+    history: &[RequestRecord],
+    boundary_index: usize,
+) -> Result<String, String> {
+    history[..=boundary_index]
+        .iter()
+        .rfind(|record| record.envelope.has_plan_producing_stage())
+        .ok_or_else(|| {
+            "no plan-producing stage (architect or revise) exists in the request history at or \
+             before the resolved escalation"
+                .to_owned()
+        })?
+        .envelope
+        .plan_digest()
+}
+
+/// Where an approval's plan digest must be located.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApprovalPath {
+    /// The latest record is the pending plan itself.
+    Pending,
+    /// The latest record is an accepted disposition resolution; the digest
+    /// comes from the planning history at or before the resolved escalation.
+    ResolvedEscalation { escalation_index: usize },
+}
+
+/// History-aware replacement for the pre-2-14 status-only precondition: a
+/// pending plan approves as before; an escalated plan approves only through
+/// an accepted, validly linked disposition resolution plus
+/// `--resolve-escalation`; a rejected disposition stays unapprovable; every
+/// other terminal, malformed, or ambiguous state fails closed.
+fn approval_eligibility(
+    request_id: &str,
+    history: &[RequestRecord],
+    resolve_escalation: bool,
+) -> Result<ApprovalPath, String> {
+    let latest = history
+        .last()
+        .ok_or_else(|| "request has no evidence records".to_owned())?;
+    let status = latest.envelope.outcome_status();
+    if status == OutcomeStatus::Pending {
+        return Ok(ApprovalPath::Pending);
+    }
+    if status == OutcomeStatus::Escalated {
+        return Err(if resolve_escalation {
+            format!(
+                "escalated plan has no accepted disposition resolution; run: salsa escalation \
+                 resolve {request_id} --decision accept --approver <principal> \
+                 --disposition-file <path>"
+            )
+        } else {
+            format!(
+                "latest evidence outcome is {}, expected pending",
+                status.as_str()
+            )
+        });
+    }
+    if latest.envelope.disposition().is_some() {
+        let escalation_index = validate_disposition_linkage(history, history.len() - 1)?;
+        if status == OutcomeStatus::Rejected {
+            return Err(
+                "latest disposition resolution is rejected; the request is not approvable \
+                 through --resolve-escalation"
+                    .to_owned(),
+            );
+        }
+        if !resolve_escalation {
+            return Err(
+                "latest evidence record is an accepted disposition resolution; pass \
+                 --resolve-escalation to approve the resolved plan"
+                    .to_owned(),
+            );
+        }
+        return Ok(ApprovalPath::ResolvedEscalation { escalation_index });
+    }
+    let expected = if resolve_escalation {
+        "pending or an accepted disposition resolution"
+    } else {
+        "pending"
+    };
+    Err(format!(
+        "latest evidence outcome is {}, expected {expected}",
+        status.as_str()
+    ))
 }
 
 /// The v1 grant evidence record: top-level digest-bound `approvals[]` entry
@@ -950,14 +1324,28 @@ async fn approve_plan_inner(
         .get_by_request_id(request_id)
         .await
         .map_err(|error| CommandFailure::new(error.to_string()))?;
-    let Some(latest_record) = records.last() else {
+    if records.is_empty() {
         return Err(CommandFailure::not_found(format!(
             "evidence request id not found: {request_id}"
         )));
-    };
-    let latest = LatestEnvelope::parse(&latest_record.envelope).map_err(CommandFailure::new)?;
-    approvable_status(latest.outcome_status(), resolve_escalation).map_err(CommandFailure::new)?;
-    let digest = latest.plan_digest().map_err(CommandFailure::new)?;
+    }
+    let history = parse_request_records(&records).map_err(CommandFailure::new)?;
+    let path = approval_eligibility(request_id, &history, resolve_escalation)
+        .map_err(CommandFailure::new)?;
+    let latest = &history
+        .last()
+        .expect("eligibility requires a non-empty history")
+        .envelope;
+    // E2-17: a resolved escalation binds the plan digest from the request's
+    // own history at or before the escalation — never from the disposition
+    // record's empty stage list, and never from a later or foreign record.
+    let digest = match path {
+        ApprovalPath::Pending => latest.plan_digest(),
+        ApprovalPath::ResolvedEscalation { escalation_index } => {
+            plan_digest_at_or_before(&history, escalation_index)
+        }
+    }
+    .map_err(CommandFailure::new)?;
     assert_located_digest(&digest, asserted_digest).map_err(CommandFailure::new)?;
     println!("plan digest: {digest}");
 
@@ -969,7 +1357,7 @@ async fn approve_plan_inner(
     println!("approval id: {approval_id}");
 
     let envelope =
-        plan_grant_envelope(&latest, approver, &digest, Utc::now()).map_err(CommandFailure::new)?;
+        plan_grant_envelope(latest, approver, &digest, Utc::now()).map_err(CommandFailure::new)?;
     let (seq, _) = evidence.append(&envelope).await.map_err(|error| {
         CommandFailure::new(format!(
             "approval {approval_id} is reserved but its grant evidence append failed \
@@ -1067,6 +1455,343 @@ async fn approve_revoke_inner(
         .await
         .map_err(|error| evidence_failure(error.to_string()))?;
     Ok((row.approved_digest, seq))
+}
+
+// ---------------------------------------------------------------------------
+// salsa escalation — human disposition of escalated plans (SALSA-2-14)
+// ---------------------------------------------------------------------------
+
+/// The immutable CAS metadata a disposition document must carry.
+const DISPOSITION_MEDIA_TYPE: &str = "text/markdown";
+
+/// The stable label for a CAS provenance in operator-facing messages.
+fn provenance_label(provenance: Provenance) -> &'static str {
+    match provenance {
+        Provenance::Factory => "factory",
+        Provenance::ImportedPostHoc => "imported-post-hoc",
+        Provenance::OperatorAuthored => "operator-authored",
+    }
+}
+
+/// One unresolved escalation: a request whose latest evidence record is
+/// escalated. Serde field order is the stable JSON key order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct PendingEscalation {
+    request_id: String,
+    gate: String,
+    iterations: u32,
+    defects: Vec<String>,
+    evidence_seq: i64,
+}
+
+/// The stable top-level shape of `salsa escalation list --json`.
+#[derive(Serialize)]
+struct PendingEscalationsOutput<'a> {
+    pending_escalations: &'a [PendingEscalation],
+}
+
+/// Whether a document is valid UTF-8 with at least one non-whitespace
+/// character. Decoding is validation only: the caller stores the exact
+/// original bytes. The content is never included in any error.
+fn is_nonempty_document(bytes: &[u8]) -> Result<bool, CommandFailure> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| CommandFailure::new("disposition document is not valid UTF-8"))?;
+    Ok(!text.trim().is_empty())
+}
+
+/// Reads and validates the disposition document, returning its exact bytes.
+fn disposition_document(path: &str) -> Result<Vec<u8>, CommandFailure> {
+    let bytes = fs::read(path).map_err(|error| {
+        CommandFailure::new(format!(
+            "disposition file {path} could not be read: {error}"
+        ))
+    })?;
+    if !is_nonempty_document(&bytes)? {
+        return Err(CommandFailure::new(format!(
+            "disposition file {path} is empty after trimming Unicode whitespace"
+        )));
+    }
+    Ok(bytes)
+}
+
+/// Scans the whole evidence chain read-only — `head()` then `get_by_seq()`
+/// for every sequence, because the store deliberately has no bulk global
+/// API — and derives the requests whose latest record is an unresolved
+/// escalation. A missing sequence or malformed record fails the command;
+/// nothing is silently omitted.
+async fn pending_escalations(
+    evidence: &EvidenceStore,
+) -> Result<Vec<PendingEscalation>, CommandFailure> {
+    let head = evidence
+        .head()
+        .await
+        .map_err(|error| CommandFailure::new(error.to_string()))?;
+    let mut latest_by_request: std::collections::BTreeMap<String, (i64, LatestEnvelope)> =
+        std::collections::BTreeMap::new();
+    for seq in 1..=head.last_seq {
+        let record = evidence
+            .get_by_seq(seq)
+            .await
+            .map_err(|error| CommandFailure::new(error.to_string()))?
+            .ok_or_else(|| {
+                CommandFailure::new(format!("evidence seq {seq} is missing from the chain"))
+            })?;
+        evidence::validate_declared(&record.envelope).map_err(|error| {
+            CommandFailure::new(format!("evidence seq {seq} is invalid: {error}"))
+        })?;
+        let envelope = LatestEnvelope::parse(&record.envelope).map_err(|error| {
+            CommandFailure::new(format!("evidence seq {seq} is invalid: {error}"))
+        })?;
+        latest_by_request.insert(record.request_id, (seq, envelope));
+    }
+    let mut pending = Vec::new();
+    for (request_id, (seq, envelope)) in latest_by_request {
+        if envelope.outcome_status() != OutcomeStatus::Escalated {
+            continue;
+        }
+        let Some((gate, iterations, defects)) = envelope.escalation_diagnosis() else {
+            return Err(CommandFailure::new(format!(
+                "evidence seq {seq} is escalated but carries no escalation diagnosis"
+            )));
+        };
+        pending.push(PendingEscalation {
+            request_id,
+            gate: gate.to_owned(),
+            iterations,
+            defects: defects.to_vec(),
+            evidence_seq: seq,
+        });
+    }
+    pending.sort_by(|a, b| {
+        a.evidence_seq
+            .cmp(&b.evidence_seq)
+            .then_with(|| a.request_id.cmp(&b.request_id))
+    });
+    Ok(pending)
+}
+
+fn escalation_list_command(json_output: bool) -> ExitCode {
+    let database_url = match database_url() {
+        Ok(url) => url,
+        Err(_) => {
+            eprintln!("escalation list failed: {DATABASE_URL_ENV} is not set");
+            return ExitCode::FAILURE;
+        }
+    };
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("escalation list failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = runtime.block_on(async {
+        let pool = sqlx::PgPool::connect(&database_url)
+            .await
+            .map_err(|error| CommandFailure::new(format!("database connection failed: {error}")))?;
+        let result = pending_escalations(&EvidenceStore::new(pool.clone())).await;
+        pool.close().await;
+        result
+    });
+    match result {
+        Ok(pending) => {
+            if json_output {
+                println!(
+                    "{}",
+                    serde_json::to_string(&PendingEscalationsOutput {
+                        pending_escalations: &pending,
+                    })
+                    .expect("pending escalations serialize")
+                );
+            } else {
+                for entry in &pending {
+                    println!(
+                        "request_id={} gate={} iterations={} evidence_seq={} defects={}",
+                        entry.request_id,
+                        entry.gate,
+                        entry.iterations,
+                        entry.evidence_seq,
+                        serde_json::to_string(&entry.defects).expect("defects serialize")
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(failure) => {
+            eprintln!("escalation list failed: {}", failure.message);
+            failure.code
+        }
+    }
+}
+
+fn escalation_resolve_command(
+    request_id: &str,
+    decision: EscalationDecision,
+    approver: &str,
+    disposition_file: &str,
+) -> ExitCode {
+    let fail = |failure: CommandFailure| {
+        eprintln!(
+            "escalation resolution failed for {request_id}: {}",
+            failure.message
+        );
+        failure.code
+    };
+    // Validate the principal and the document before touching the database.
+    if !approvals::is_principal(approver) {
+        return fail(CommandFailure::new(format!(
+            "approver must be a canonical principal (v1 form): {approver}"
+        )));
+    }
+    let disposition_bytes = match disposition_document(disposition_file) {
+        Ok(bytes) => bytes,
+        Err(failure) => return fail(failure),
+    };
+    let database_url = match database_url() {
+        Ok(url) => url,
+        Err(_) => {
+            return fail(CommandFailure::new(format!(
+                "{DATABASE_URL_ENV} is not set"
+            )));
+        }
+    };
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => return fail(CommandFailure::new(error.to_string())),
+    };
+    let result = runtime.block_on(async {
+        let pool = sqlx::PgPool::connect(&database_url)
+            .await
+            .map_err(|error| CommandFailure::new(format!("database connection failed: {error}")))?;
+        let result =
+            resolve_escalation_inner(&pool, request_id, decision, approver, &disposition_bytes)
+                .await;
+        pool.close().await;
+        result
+    });
+    match result {
+        Ok((digest, seq)) => {
+            println!(
+                "resolved escalation for {request_id}; decision={} disposition digest {digest}; \
+                 evidence seq {seq}",
+                decision.as_str()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(failure) => fail(failure),
+    }
+}
+
+/// Resolve flow (SALSA-2-14): observe the latest escalated record, persist
+/// the document CAS-first with operator-authored provenance, verify the
+/// stored row's immutable metadata exactly, then conditionally append the v2
+/// resolution record. The append re-verifies — under the global chain-head
+/// lock — that the same escalation is still the request's latest record, so
+/// a concurrent resolve or ordinary append makes this command fail closed
+/// without a second disposition; the CAS write is at worst detectable
+/// garbage. No retry is promised after commit: a replay finds the request
+/// no longer escalated and fails with the same stable message.
+async fn resolve_escalation_inner(
+    pool: &sqlx::PgPool,
+    request_id: &str,
+    decision: EscalationDecision,
+    approver: &str,
+    disposition_bytes: &[u8],
+) -> Result<(String, i64), CommandFailure> {
+    let evidence = EvidenceStore::new(pool.clone());
+    let records = evidence
+        .get_by_request_id(request_id)
+        .await
+        .map_err(|error| CommandFailure::new(error.to_string()))?;
+    let Some(latest_record) = records.last() else {
+        return Err(CommandFailure::not_found(format!(
+            "evidence request id not found: {request_id}"
+        )));
+    };
+    let latest = LatestEnvelope::parse(&latest_record.envelope).map_err(CommandFailure::new)?;
+    let status = latest.outcome_status();
+    if status != OutcomeStatus::Escalated {
+        return Err(CommandFailure::new(format!(
+            "latest evidence outcome is {}, expected escalated; nothing to resolve",
+            status.as_str()
+        )));
+    }
+
+    // CAS first. The store is insert-only: identical bytes already stored
+    // under a different provenance or media type keep their original row, so
+    // the read-back must verify exact content, text/markdown, and
+    // operator-authored provenance before any evidence cites the digest.
+    let store = ArtifactStore::new(pool.clone());
+    let digest = store
+        .put(
+            disposition_bytes,
+            DISPOSITION_MEDIA_TYPE,
+            Provenance::OperatorAuthored,
+        )
+        .await
+        .map_err(|error| CommandFailure::new(error.to_string()))?;
+    let stored = store
+        .get(&digest)
+        .await
+        .map_err(|error| CommandFailure::new(error.to_string()))?
+        .ok_or_else(|| {
+            CommandFailure::new(format!(
+                "stored disposition artifact {digest} could not be read back"
+            ))
+        })?;
+    if stored.content != disposition_bytes
+        || stored.media_type != DISPOSITION_MEDIA_TYPE
+        || stored.provenance != Provenance::OperatorAuthored
+    {
+        return Err(CommandFailure::new(format!(
+            "artifact {digest} already exists with media type {} and provenance {}; a \
+             disposition must cite an {} {DISPOSITION_MEDIA_TYPE} artifact",
+            stored.media_type,
+            provenance_label(stored.provenance),
+            provenance_label(Provenance::OperatorAuthored)
+        )));
+    }
+
+    let resolves_evidence_seq = u64::try_from(latest_record.seq).map_err(|_| {
+        CommandFailure::new("latest evidence seq is outside the valid linkage range")
+    })?;
+    let outcome = EvidenceOutcomeV2 {
+        status: match decision {
+            EscalationDecision::Accept => OutcomeStatus::Accepted,
+            EscalationDecision::Reject => OutcomeStatus::Rejected,
+        },
+        acceptance_basis: (decision == EscalationDecision::Accept)
+            .then(|| vec![AcceptanceBasis::HumanVerdict]),
+        measures: None,
+        escalation: None,
+        disposition: Some(DispositionResolutionV2 {
+            artifact_digest: digest.clone(),
+            author: approver.to_owned(),
+            resolves_evidence_seq,
+            resolves_record_hash: latest_record.record_hash.clone(),
+        }),
+    };
+    let envelope = serde_json::to_vec(&latest.derived_v2(outcome)).map_err(|error| {
+        CommandFailure::new(format!(
+            "disposition resolution envelope could not be encoded: {error}"
+        ))
+    })?;
+    let (seq, _) = evidence
+        .append_disposition_resolution(
+            request_id,
+            latest_record.seq,
+            &latest_record.record_hash,
+            &envelope,
+        )
+        .await
+        .map_err(|error| match error {
+            EvidenceError::StaleResolution(_) => CommandFailure::new(
+                "the escalation changed or was resolved concurrently; rerun \
+                 salsa escalation list",
+            ),
+            other => CommandFailure::new(other.to_string()),
+        })?;
+    Ok((digest, seq))
 }
 
 /// N6: every approvals row must have matching grant (and revocation, when
@@ -1326,11 +2051,17 @@ fn consistency_command(request_id: &str, json_output: bool) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let jaeger_url =
-        std::env::var(JAEGER_QUERY_URL_ENV).unwrap_or_else(|_| DEFAULT_JAEGER_QUERY_URL.to_owned());
-    let (spans, attributions, approval_rows) = match runtime.block_on(async {
-        let spans = query_jaeger_spans(&jaeger_url, request_id).await?;
-        let attributions = query_attributions(&database_url, request_id).await?;
+    let history = match parse_request_records(&records) {
+        Ok(history) => history,
+        Err(error) => {
+            emit_consistency_error(json_output, "invalid_evidence", &error);
+            return ExitCode::FAILURE;
+        }
+    };
+    // Database-backed approval and disposition findings are computed before
+    // any telemetry query so they are reported even when Jaeger or the
+    // attribution store is unavailable (SALSA-2-14).
+    let (approval_rows, cas_issues) = match runtime.block_on(async {
         let pool = sqlx::PgPool::connect(&database_url)
             .await
             .map_err(|error| format!("approvals database connection failed: {error}"))?;
@@ -1338,8 +2069,25 @@ fn consistency_command(request_id: &str, json_output: bool) -> ExitCode {
             .for_request(request_id)
             .await
             .map_err(|error| format!("approvals query failed: {error}"));
+        let cas_issues = disposition_cas_issues(&history, &ArtifactStore::new(pool.clone())).await;
         pool.close().await;
-        Ok::<_, String>((spans, attributions, approval_rows?))
+        Ok::<_, String>((approval_rows?, cas_issues?))
+    }) {
+        Ok(values) => values,
+        Err(error) => {
+            emit_consistency_error(json_output, "live_store_error", &error);
+            return ExitCode::FAILURE;
+        }
+    };
+    let approval_issues = approval_consistency_issues(&approval_rows, &v1_envelopes);
+    let mut disposition_issues = disposition_history_issues(&history);
+    disposition_issues.extend(cas_issues);
+    let jaeger_url =
+        std::env::var(JAEGER_QUERY_URL_ENV).unwrap_or_else(|_| DEFAULT_JAEGER_QUERY_URL.to_owned());
+    let (spans, attributions) = match runtime.block_on(async {
+        let spans = query_jaeger_spans(&jaeger_url, request_id).await?;
+        let attributions = query_attributions(&database_url, request_id).await?;
+        Ok::<_, String>((spans, attributions))
     }) {
         Ok(values) => values,
         Err(error) => {
@@ -1348,17 +2096,24 @@ fn consistency_command(request_id: &str, json_output: bool) -> ExitCode {
             } else {
                 "live_store_error"
             };
-            emit_consistency_error(json_output, reason, &error);
+            emit_consistency_degraded(
+                json_output,
+                reason,
+                &error,
+                &approval_issues,
+                &disposition_issues,
+            );
             return ExitCode::FAILURE;
         }
     };
     let report = check_consistency(&envelope, &contracts, &spans, &attributions);
-    let approval_issues = approval_consistency_issues(&approval_rows, &v1_envelopes);
-    let clean = report.is_clean() && approval_issues.is_empty();
+    let clean = report.is_clean() && approval_issues.is_empty() && disposition_issues.is_empty();
     if json_output {
         let mut value = serde_json::to_value(&report).expect("consistency report serializes");
         value["approval_issues"] =
             serde_json::to_value(&approval_issues).expect("approval issues serialize");
+        value["disposition_issues"] =
+            serde_json::to_value(&disposition_issues).expect("disposition issues serialize");
         if !clean {
             value["status"] = Value::String("inconsistent".to_owned());
         }
@@ -1377,7 +2132,7 @@ fn consistency_command(request_id: &str, json_output: bool) -> ExitCode {
     } else {
         println!(
             "Consistency check found {} issue(s) for {}:",
-            report.issues.len() + approval_issues.len(),
+            report.issues.len() + approval_issues.len() + disposition_issues.len(),
             report.request_id
         );
         for issue in &report.issues {
@@ -1386,12 +2141,195 @@ fn consistency_command(request_id: &str, json_output: bool) -> ExitCode {
         for issue in &approval_issues {
             println!("- {issue}");
         }
+        for issue in &disposition_issues {
+            println!("- {issue}");
+        }
     }
     if clean {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     }
+}
+
+/// Telemetry stores were unreachable: the database-backed approval and
+/// disposition findings are still reported alongside the live-store failure
+/// classification. The command stays non-zero because complete cross-store
+/// consistency could not be established.
+fn emit_consistency_degraded(
+    json_output: bool,
+    reason: &str,
+    message: &str,
+    approval_issues: &[String],
+    disposition_issues: &[String],
+) {
+    if json_output {
+        println!(
+            "{}",
+            json!({
+                "status": "error",
+                "reason": reason,
+                "message": message,
+                "approval_issues": approval_issues,
+                "disposition_issues": disposition_issues,
+            })
+        );
+    } else {
+        eprintln!("consistency check failed: {message}");
+        for issue in approval_issues {
+            eprintln!("- {issue}");
+        }
+        for issue in disposition_issues {
+            eprintln!("- {issue}");
+        }
+    }
+}
+
+/// Evidence-only disposition findings over one request's parsed history
+/// (SALSA-2-14 N6): malformed linkage identity fields, a broken §4.3
+/// seven-step linkage, and escalation-resolving approvals that lack a
+/// preceding accepted disposition or bind a digest other than the E2-17
+/// planning-history boundary digest.
+fn disposition_history_issues(history: &[RequestRecord]) -> Vec<String> {
+    let mut issues = Vec::new();
+    for (index, record) in history.iter().enumerate() {
+        let Some(disposition) = record.envelope.disposition() else {
+            continue;
+        };
+        if !approvals::is_digest(&disposition.artifact_digest) {
+            issues.push(format!(
+                "disposition resolution at seq {} has a non-canonical artifact digest: {}",
+                record.seq, disposition.artifact_digest
+            ));
+        }
+        if !approvals::is_principal(&disposition.author) {
+            issues.push(format!(
+                "disposition resolution at seq {} has a non-canonical author: {}",
+                record.seq, disposition.author
+            ));
+        }
+        if disposition.resolves_evidence_seq == 0 {
+            issues.push(format!(
+                "disposition resolution at seq {} names a non-positive resolves_evidence_seq",
+                record.seq
+            ));
+        }
+        if !is_chain_record_hash(&disposition.resolves_record_hash) {
+            issues.push(format!(
+                "disposition resolution at seq {} names a malformed resolves_record_hash",
+                record.seq
+            ));
+        }
+        if let Err(error) = validate_disposition_linkage(history, index) {
+            issues.push(error);
+        }
+    }
+    // Escalation-resolving approvals: grant evidence whose predecessor in
+    // this request's history is an escalation or a disposition resolution.
+    for (index, record) in history.iter().enumerate() {
+        let entries = record.envelope.approvals();
+        if entries.is_empty() || index == 0 {
+            continue;
+        }
+        let previous_index = index - 1;
+        let previous = &history[previous_index];
+        match previous.envelope.outcome_status() {
+            OutcomeStatus::Escalated => {
+                issues.push(format!(
+                    "approval evidence at seq {} resolves the escalation at seq {} without any \
+                     disposition resolution record",
+                    record.seq, previous.seq
+                ));
+            }
+            OutcomeStatus::Accepted | OutcomeStatus::Rejected
+                if previous.envelope.disposition().is_some() =>
+            {
+                match validate_disposition_linkage(history, previous_index) {
+                    Err(_) => issues.push(format!(
+                        "approval evidence at seq {} follows the disposition resolution at seq \
+                         {} whose linkage is invalid",
+                        record.seq, previous.seq
+                    )),
+                    Ok(_) if previous.envelope.outcome_status() == OutcomeStatus::Rejected => {
+                        issues.push(format!(
+                            "approval evidence at seq {} follows the rejected disposition at seq \
+                             {}; a rejected plan is unapprovable through escalation resolution",
+                            record.seq, previous.seq
+                        ));
+                    }
+                    Ok(escalation_index) => {
+                        match plan_digest_at_or_before(history, escalation_index) {
+                            Err(error) => {
+                                issues.push(format!(
+                                    "approval evidence at seq {}: {error}",
+                                    record.seq
+                                ));
+                            }
+                            Ok(expected) => {
+                                for entry in entries {
+                                    if entry.approved_digest != expected {
+                                        issues.push(format!(
+                                        "approval evidence at seq {} binds digest {} but the plan \
+                                         digest at the resolved escalation boundary (E2-17) is \
+                                         {expected}",
+                                        record.seq, entry.approved_digest
+                                    ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    issues
+}
+
+/// CAS-side disposition findings: every disposition artifact must resolve in
+/// the store and carry exactly `text/markdown` and operator-authored
+/// metadata. A store access failure is a hard error, not an issue.
+async fn disposition_cas_issues(
+    history: &[RequestRecord],
+    store: &ArtifactStore,
+) -> Result<Vec<String>, String> {
+    let mut issues = Vec::new();
+    for record in history {
+        let Some(disposition) = record.envelope.disposition() else {
+            continue;
+        };
+        // A non-canonical digest is already reported by the history checks.
+        if !approvals::is_digest(&disposition.artifact_digest) {
+            continue;
+        }
+        match store
+            .get(&disposition.artifact_digest)
+            .await
+            .map_err(|error| format!("artifact store query failed: {error}"))?
+        {
+            None => issues.push(format!(
+                "disposition resolution at seq {} cites artifact {} which is not stored",
+                record.seq, disposition.artifact_digest
+            )),
+            Some(artifact) => {
+                if artifact.media_type != DISPOSITION_MEDIA_TYPE
+                    || artifact.provenance != Provenance::OperatorAuthored
+                {
+                    issues.push(format!(
+                        "disposition artifact {} at seq {} has media type {} and provenance {}, \
+                         expected {DISPOSITION_MEDIA_TYPE} and {}",
+                        disposition.artifact_digest,
+                        record.seq,
+                        artifact.media_type,
+                        provenance_label(artifact.provenance),
+                        provenance_label(Provenance::OperatorAuthored)
+                    ));
+                }
+            }
+        }
+    }
+    Ok(issues)
 }
 
 /// Decodes every record of a request that declares `evidence-envelope.v1`,
@@ -1586,11 +2524,15 @@ fn emit_consistency_error(json_output: bool, reason: &str, message: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        ApproveCommand, ArtifactCommand, CheckCommand, Cli, Command, CoverageOutcome,
-        ImportOutcome, LatestEnvelope, PLAN_APPROVAL_GATE, approvable_status,
-        approval_consistency_issues, approve_plan_inner, approve_revoke_inner,
-        assert_located_digest, coverage_report, import_directory, is_artifact_hex_name,
-        plan_grant_envelope, pretty_json, revocation_defect, revocation_envelope, v1_envelopes,
+        ApprovalPath, ApproveCommand, ArtifactCommand, CheckCommand, Cli, Command, CoverageOutcome,
+        DISPOSITION_MEDIA_TYPE, EscalationCommand, EscalationDecision, ImportOutcome,
+        LatestEnvelope, PLAN_APPROVAL_GATE, PendingEscalation, PendingEscalationsOutput,
+        RequestRecord, approval_consistency_issues, approval_eligibility, approve_plan_inner,
+        approve_revoke_inner, assert_located_digest, coverage_report, disposition_document,
+        disposition_history_issues, import_directory, is_artifact_hex_name, parse_request_records,
+        pending_escalations, plan_digest_at_or_before, plan_grant_envelope, pretty_json,
+        resolve_escalation_inner, revocation_defect, revocation_envelope, v1_envelopes,
+        validate_disposition_linkage,
     };
     use approvals::{ApprovalRow, ApprovalState};
     use artifact_store::{ArtifactStore, Provenance, digest};
@@ -2001,23 +2943,296 @@ mod tests {
         );
     }
 
+    const REQUEST_ID: &str = "01900000-0000-7000-8000-000000000001";
+
+    fn record_hash_fixture(index: u8) -> String {
+        format!("{index:x}").repeat(64)
+    }
+
+    fn history_record(seq: i64, envelope: LatestEnvelope) -> RequestRecord {
+        RequestRecord {
+            seq,
+            record_hash: record_hash_fixture(u8::try_from(seq).unwrap()),
+            envelope,
+        }
+    }
+
+    fn escalated_outcome() -> String {
+        r#"{"status":"escalated","escalation":{"gate":"happy-gate","iterations":3,"defects":["DEFECT: missing retry policy"]}}"#
+            .to_owned()
+    }
+
+    /// A declared-v2 disposition-resolution envelope parsed as the CLI sees it.
+    fn v2_resolution(
+        status: &str,
+        basis: &str,
+        resolves_seq: u64,
+        resolves_hash: &str,
+    ) -> LatestEnvelope {
+        let digest = plan_digest_fixture(0xf);
+        let bytes = format!(
+            r#"{{"schema_version":"evidence-envelope.v2","request_id":"{REQUEST_ID}","request_type":"plan","provenance":{{"workflow_version":"test","policy_version":"test"}},"stages":[],"policy":{{"risk_tier":"T0","decisions":[]}},"economics":{{"model_cost_usd":0.0,"budget_utilization":0.0}},"outcome":{{"status":"{status}",{basis}"disposition":{{"artifact_digest":"{digest}","author":"operator/mario","resolves_evidence_seq":{resolves_seq},"resolves_record_hash":"{resolves_hash}"}}}}}}"#
+        );
+        LatestEnvelope::parse(bytes.as_bytes()).expect("v2 fixture parses")
+    }
+
+    fn accepted_resolution(resolves_seq: u64, resolves_hash: &str) -> LatestEnvelope {
+        v2_resolution(
+            "accepted",
+            r#""acceptance_basis":["human-verdict"],"#,
+            resolves_seq,
+            resolves_hash,
+        )
+    }
+
+    fn rejected_resolution(resolves_seq: u64, resolves_hash: &str) -> LatestEnvelope {
+        v2_resolution("rejected", "", resolves_seq, resolves_hash)
+    }
+
+    /// Planning record (architect digest A) at seq 1 then its escalation at
+    /// seq 2 — the canonical pre-resolution history.
+    fn escalated_history() -> Vec<RequestRecord> {
+        vec![
+            history_record(
+                1,
+                v0_latest(
+                    &v0_stage(
+                        1,
+                        "architect",
+                        &format!(r#"["{}"]"#, plan_digest_fixture(0xa)),
+                    ),
+                    r#"{"status":"pending"}"#,
+                ),
+            ),
+            history_record(2, v0_latest("", &escalated_outcome())),
+        ]
+    }
+
     #[test]
-    fn approvable_status_preserves_the_pending_and_escalated_preconditions() {
-        assert!(approvable_status(OutcomeStatus::Pending, false).is_ok());
-        assert!(approvable_status(OutcomeStatus::Pending, true).is_ok());
-        let unresolved = approvable_status(OutcomeStatus::Escalated, false)
+    fn approval_eligibility_preserves_pending_and_gates_escalations_on_dispositions() {
+        let pending = vec![history_record(1, v0_latest("", r#"{"status":"pending"}"#))];
+        assert!(matches!(
+            approval_eligibility(REQUEST_ID, &pending, false),
+            Ok(ApprovalPath::Pending)
+        ));
+        assert!(matches!(
+            approval_eligibility(REQUEST_ID, &pending, true),
+            Ok(ApprovalPath::Pending)
+        ));
+
+        // A bare escalation is never approvable: without the flag the old
+        // message is kept; with the flag the operator is pointed at the
+        // resolve command.
+        let escalated = escalated_history();
+        let unresolved = approval_eligibility(REQUEST_ID, &escalated, false)
             .expect_err("escalation resolution must be explicit");
         assert!(unresolved.contains("expected pending"));
-        assert!(approvable_status(OutcomeStatus::Escalated, true).is_ok());
-        for status in [
-            OutcomeStatus::Accepted,
-            OutcomeStatus::Rejected,
-            OutcomeStatus::Abandoned,
+        let no_disposition = approval_eligibility(REQUEST_ID, &escalated, true)
+            .expect_err("a bare --resolve-escalation no longer suffices");
+        assert!(no_disposition.contains(&format!("salsa escalation resolve {REQUEST_ID}")));
+
+        // An accepted, validly linked disposition resolution approves only
+        // with the flag.
+        let mut resolved = escalated_history();
+        resolved.push(history_record(
+            3,
+            accepted_resolution(2, &record_hash_fixture(2)),
+        ));
+        assert!(matches!(
+            approval_eligibility(REQUEST_ID, &resolved, true),
+            Ok(ApprovalPath::ResolvedEscalation {
+                escalation_index: 1
+            })
+        ));
+        let implicit = approval_eligibility(REQUEST_ID, &resolved, false)
+            .expect_err("resolved escalations still require the explicit flag");
+        assert!(implicit.contains("--resolve-escalation"));
+
+        // A rejected disposition stays unapprovable through this path.
+        let mut rejected = escalated_history();
+        rejected.push(history_record(
+            3,
+            rejected_resolution(2, &record_hash_fixture(2)),
+        ));
+        let error = approval_eligibility(REQUEST_ID, &rejected, true)
+            .expect_err("rejected disposition is unapprovable");
+        assert!(error.contains("rejected"));
+
+        // A broken linkage fails closed even with the flag.
+        let mut tampered = escalated_history();
+        tampered.push(history_record(
+            3,
+            accepted_resolution(2, &record_hash_fixture(9)),
+        ));
+        let error = approval_eligibility(REQUEST_ID, &tampered, true)
+            .expect_err("hash mismatch fails closed");
+        assert!(error.contains("record hash"));
+
+        // Terminal outcomes without a disposition stay unapprovable.
+        for outcome in [
+            r#"{"status":"accepted","acceptance_basis":["human-verdict"]}"#,
+            r#"{"status":"rejected"}"#,
+            r#"{"status":"abandoned"}"#,
         ] {
-            let error = approvable_status(status, true)
+            let history = vec![history_record(1, v0_latest("", outcome))];
+            let error = approval_eligibility(REQUEST_ID, &history, true)
                 .expect_err("terminal non-escalated outcome must remain unapprovable");
-            assert!(error.contains("expected pending or escalated"));
+            assert!(error.contains("expected pending or an accepted disposition resolution"));
         }
+    }
+
+    #[test]
+    fn disposition_linkage_follows_the_seven_fail_closed_steps() {
+        // Valid: accepted resolution immediately after its escalation.
+        let mut history = escalated_history();
+        history.push(history_record(
+            3,
+            accepted_resolution(2, &record_hash_fixture(2)),
+        ));
+        assert_eq!(validate_disposition_linkage(&history, 2), Ok(1));
+
+        // (1) Missing resolved record.
+        let mut missing = escalated_history();
+        missing.push(history_record(
+            3,
+            accepted_resolution(9, &record_hash_fixture(2)),
+        ));
+        assert!(
+            validate_disposition_linkage(&missing, 2)
+                .unwrap_err()
+                .contains("not a record of this request")
+        );
+
+        // (2) Hash mismatch.
+        let mut mismatch = escalated_history();
+        mismatch.push(history_record(
+            3,
+            accepted_resolution(2, &record_hash_fixture(7)),
+        ));
+        assert!(
+            validate_disposition_linkage(&mismatch, 2)
+                .unwrap_err()
+                .contains("record hash")
+        );
+
+        // (4) Non-escalated source record.
+        let mut nonescalated = vec![history_record(1, v0_latest("", r#"{"status":"pending"}"#))];
+        nonescalated.push(history_record(
+            2,
+            accepted_resolution(1, &record_hash_fixture(1)),
+        ));
+        assert!(
+            validate_disposition_linkage(&nonescalated, 1)
+                .unwrap_err()
+                .contains("rather than escalated")
+        );
+
+        // (5)+(6) Intervening record makes the disposition stale/ambiguous.
+        let mut intervening = escalated_history();
+        intervening.push(history_record(3, v0_latest("", r#"{"status":"pending"}"#)));
+        intervening.push(history_record(
+            4,
+            accepted_resolution(2, &record_hash_fixture(2)),
+        ));
+        assert!(
+            validate_disposition_linkage(&intervening, 3)
+                .unwrap_err()
+                .contains("immediately follow")
+        );
+
+        // (7) Verdict-shape rules: accepted must rest on a human verdict and
+        // rejected must not claim one.
+        let mut unbased = escalated_history();
+        unbased.push(history_record(
+            3,
+            v2_resolution("accepted", "", 2, &record_hash_fixture(2)),
+        ));
+        assert!(
+            validate_disposition_linkage(&unbased, 2)
+                .unwrap_err()
+                .contains("human verdict")
+        );
+        let mut contradictory = escalated_history();
+        contradictory.push(history_record(
+            3,
+            v2_resolution(
+                "rejected",
+                r#""acceptance_basis":["human-verdict"],"#,
+                2,
+                &record_hash_fixture(2),
+            ),
+        ));
+        assert!(
+            validate_disposition_linkage(&contradictory, 2)
+                .unwrap_err()
+                .contains("human-verdict")
+        );
+
+        // A non-disposition record is not linkable at all.
+        assert!(
+            validate_disposition_linkage(&history, 1)
+                .unwrap_err()
+                .contains("not a disposition-resolution record")
+        );
+    }
+
+    #[test]
+    fn plan_digest_boundary_honors_e2_17() {
+        // The last plan-producing record at or before the escalation wins.
+        let architect = plan_digest_fixture(0xa);
+        let revised = plan_digest_fixture(0xb);
+        let history = vec![
+            history_record(
+                1,
+                v0_latest(
+                    &v0_stage(1, "architect", &format!(r#"["{architect}"]"#)),
+                    r#"{"status":"pending"}"#,
+                ),
+            ),
+            history_record(
+                2,
+                v0_latest(
+                    &v0_stage(2, "revise", &format!(r#"["{revised}"]"#)),
+                    r#"{"status":"pending"}"#,
+                ),
+            ),
+            history_record(3, v0_latest("", &escalated_outcome())),
+        ];
+        assert_eq!(plan_digest_at_or_before(&history, 2).unwrap(), revised);
+
+        // A digest appearing only after the boundary never qualifies.
+        let late = vec![
+            history_record(1, v0_latest("", &escalated_outcome())),
+            history_record(
+                2,
+                v0_latest(
+                    &v0_stage(1, "architect", &format!(r#"["{architect}"]"#)),
+                    r#"{"status":"pending"}"#,
+                ),
+            ),
+        ];
+        assert!(
+            plan_digest_at_or_before(&late, 0)
+                .unwrap_err()
+                .contains("no plan-producing stage")
+        );
+
+        // The qualifying stage must carry exactly one canonical digest.
+        let ambiguous = vec![
+            history_record(
+                1,
+                v0_latest(
+                    &v0_stage(1, "architect", &format!(r#"["{architect}","{revised}"]"#)),
+                    r#"{"status":"pending"}"#,
+                ),
+            ),
+            history_record(2, v0_latest("", &escalated_outcome())),
+        ];
+        assert!(
+            plan_digest_at_or_before(&ambiguous, 1)
+                .unwrap_err()
+                .contains("exactly one artifacts entry")
+        );
     }
 
     fn plan_digest_fixture(index: u8) -> String {
@@ -2317,6 +3532,569 @@ mod tests {
                 let records = evidence.get_by_request_id(request_id).await.unwrap();
                 let envelopes = v1_envelopes(&records).unwrap();
                 assert!(approval_consistency_issues(&rows, &envelopes).is_empty());
+            })
+            .await;
+        });
+    }
+
+    #[test]
+    fn parses_escalation_commands_with_no_defaults() {
+        let list = Cli::try_parse_from(["salsa", "escalation", "list"]).unwrap();
+        assert!(matches!(
+            list.command,
+            Some(Command::Escalation {
+                command: EscalationCommand::List { json: false }
+            })
+        ));
+        let json = Cli::try_parse_from(["salsa", "escalation", "list", "--json"]).unwrap();
+        assert!(matches!(
+            json.command,
+            Some(Command::Escalation {
+                command: EscalationCommand::List { json: true }
+            })
+        ));
+        let resolve = Cli::try_parse_from([
+            "salsa",
+            "escalation",
+            "resolve",
+            REQUEST_ID,
+            "--decision",
+            "accept",
+            "--approver",
+            "operator/mario",
+            "--disposition-file",
+            "disposition.md",
+        ])
+        .unwrap();
+        assert!(matches!(
+            resolve.command,
+            Some(Command::Escalation {
+                command: EscalationCommand::Resolve {
+                    request_id,
+                    decision: EscalationDecision::Accept,
+                    approver,
+                    disposition_file,
+                }
+            }) if request_id == REQUEST_ID
+                && approver == "operator/mario"
+                && disposition_file == "disposition.md"
+        ));
+        let reject = Cli::try_parse_from([
+            "salsa",
+            "escalation",
+            "resolve",
+            REQUEST_ID,
+            "--decision",
+            "reject",
+            "--approver",
+            "operator/mario",
+            "--disposition-file",
+            "disposition.md",
+        ])
+        .unwrap();
+        assert!(matches!(
+            reject.command,
+            Some(Command::Escalation {
+                command: EscalationCommand::Resolve {
+                    decision: EscalationDecision::Reject,
+                    ..
+                }
+            })
+        ));
+        // Every resolution parameter is required and the decision set is
+        // closed: no default decision, approver, or disposition path.
+        for missing in [
+            vec!["salsa", "escalation", "resolve", REQUEST_ID],
+            vec![
+                "salsa",
+                "escalation",
+                "resolve",
+                REQUEST_ID,
+                "--approver",
+                "operator/mario",
+                "--disposition-file",
+                "d.md",
+            ],
+            vec![
+                "salsa",
+                "escalation",
+                "resolve",
+                REQUEST_ID,
+                "--decision",
+                "accept",
+                "--disposition-file",
+                "d.md",
+            ],
+            vec![
+                "salsa",
+                "escalation",
+                "resolve",
+                REQUEST_ID,
+                "--decision",
+                "accept",
+                "--approver",
+                "operator/mario",
+            ],
+            vec![
+                "salsa",
+                "escalation",
+                "resolve",
+                REQUEST_ID,
+                "--decision",
+                "maybe",
+                "--approver",
+                "operator/mario",
+                "--disposition-file",
+                "d.md",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(missing).is_err());
+        }
+    }
+
+    #[test]
+    fn disposition_document_requires_utf8_substance_and_preserves_bytes() {
+        let dir = scratch_directory("disposition");
+        let valid = dir.join("valid.md");
+        let content = "# Disposition\n\nAccepted: the defect list is addressed.\n";
+        std::fs::write(&valid, content).unwrap();
+        assert_eq!(
+            disposition_document(valid.to_str().unwrap()).unwrap(),
+            content.as_bytes()
+        );
+
+        let invalid_utf8 = dir.join("invalid.md");
+        std::fs::write(&invalid_utf8, [0xff, 0xfe, 0x00]).unwrap();
+        let error = disposition_document(invalid_utf8.to_str().unwrap())
+            .expect_err("invalid UTF-8 fails closed");
+        assert!(error.message.contains("not valid UTF-8"));
+
+        let whitespace = dir.join("whitespace.md");
+        std::fs::write(&whitespace, " \n\t\u{2003}\n").unwrap();
+        let error = disposition_document(whitespace.to_str().unwrap())
+            .expect_err("whitespace-only document fails closed");
+        assert!(error.message.contains("empty after trimming"));
+
+        let missing = dir.join("missing.md");
+        let error = disposition_document(missing.to_str().unwrap())
+            .expect_err("unreadable file fails closed");
+        assert!(error.message.contains("could not be read"));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pending_escalation_json_is_stable_and_ordered() {
+        let pending = vec![
+            PendingEscalation {
+                request_id: "01900000-0000-7000-8000-000000000001".to_owned(),
+                gate: "critique".to_owned(),
+                iterations: 3,
+                defects: vec!["DEFECT: missing retry policy".to_owned()],
+                evidence_seq: 42,
+            },
+            PendingEscalation {
+                request_id: "01900000-0000-7000-8000-000000000002".to_owned(),
+                gate: "happy-gate".to_owned(),
+                iterations: 1,
+                defects: Vec::new(),
+                evidence_seq: 43,
+            },
+        ];
+        let encoded = serde_json::to_string(&PendingEscalationsOutput {
+            pending_escalations: &pending,
+        })
+        .unwrap();
+        assert_eq!(
+            encoded,
+            r#"{"pending_escalations":[{"request_id":"01900000-0000-7000-8000-000000000001","gate":"critique","iterations":3,"defects":["DEFECT: missing retry policy"],"evidence_seq":42},{"request_id":"01900000-0000-7000-8000-000000000002","gate":"happy-gate","iterations":1,"defects":[],"evidence_seq":43}]}"#
+        );
+    }
+
+    /// The v2 resolution envelope the resolve command constructs is
+    /// schema-valid under the evidence store's declared-version validation.
+    #[test]
+    fn derived_v2_resolution_envelope_passes_declared_validation() {
+        let escalated = v0_latest("", &escalated_outcome());
+        for (decision, status, basis) in [
+            (
+                EscalationDecision::Accept,
+                OutcomeStatus::Accepted,
+                Some(vec![AcceptanceBasis::HumanVerdict]),
+            ),
+            (EscalationDecision::Reject, OutcomeStatus::Rejected, None),
+        ] {
+            assert!(!decision.as_str().is_empty());
+            let outcome = super::EvidenceOutcomeV2 {
+                status,
+                acceptance_basis: basis,
+                measures: None,
+                escalation: None,
+                disposition: Some(super::DispositionResolutionV2 {
+                    artifact_digest: plan_digest_fixture(0xe),
+                    author: "operator/mario".to_owned(),
+                    resolves_evidence_seq: 7,
+                    resolves_record_hash: record_hash_fixture(7),
+                }),
+            };
+            let envelope = escalated.derived_v2(outcome);
+            assert_eq!(envelope.schema_version, "evidence-envelope.v2");
+            assert!(envelope.stages.is_empty());
+            assert!(envelope.outcome.escalation.is_none());
+            let bytes = serde_json::to_vec(&envelope).unwrap();
+            let request_id = evidence::validate_declared(&bytes)
+                .expect("constructed resolution envelope is schema-valid");
+            assert_eq!(request_id, REQUEST_ID);
+        }
+    }
+
+    #[test]
+    fn disposition_history_issues_cover_linkage_and_resolving_approvals() {
+        let architect = plan_digest_fixture(0xa);
+
+        // A valid accepted disposition plus a boundary-bound approval yields
+        // no disposition issues.
+        let mut clean = escalated_history();
+        clean.push(history_record(
+            3,
+            accepted_resolution(2, &record_hash_fixture(2)),
+        ));
+        clean.push(history_record(
+            4,
+            LatestEnvelope::parse(
+                serde_json::to_vec(&plan_grant_envelope_fixture(&clean[2].envelope, &architect))
+                    .unwrap()
+                    .as_slice(),
+            )
+            .unwrap(),
+        ));
+        assert_eq!(disposition_history_issues(&clean), Vec::<String>::new());
+
+        // A linkage hash mismatch is reported.
+        let mut tampered = escalated_history();
+        tampered.push(history_record(
+            3,
+            accepted_resolution(2, &record_hash_fixture(9)),
+        ));
+        let issues = disposition_history_issues(&tampered);
+        assert!(issues.iter().any(|issue| issue.contains("record hash")));
+
+        // An approval directly after an escalation lacks any disposition.
+        let mut skipped = escalated_history();
+        skipped.push(history_record(
+            3,
+            LatestEnvelope::parse(
+                serde_json::to_vec(&plan_grant_envelope_fixture(
+                    &skipped[1].envelope,
+                    &architect,
+                ))
+                .unwrap()
+                .as_slice(),
+            )
+            .unwrap(),
+        ));
+        let issues = disposition_history_issues(&skipped);
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.contains("without any disposition resolution record"))
+        );
+
+        // An approval after a rejected disposition is reported.
+        let mut rejected = escalated_history();
+        rejected.push(history_record(
+            3,
+            rejected_resolution(2, &record_hash_fixture(2)),
+        ));
+        rejected.push(history_record(
+            4,
+            LatestEnvelope::parse(
+                serde_json::to_vec(&plan_grant_envelope_fixture(
+                    &rejected[2].envelope,
+                    &architect,
+                ))
+                .unwrap()
+                .as_slice(),
+            )
+            .unwrap(),
+        ));
+        let issues = disposition_history_issues(&rejected);
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.contains("rejected disposition"))
+        );
+
+        // An approval binding a digest other than the E2-17 boundary digest
+        // is reported.
+        let mut wrong_digest = escalated_history();
+        wrong_digest.push(history_record(
+            3,
+            accepted_resolution(2, &record_hash_fixture(2)),
+        ));
+        wrong_digest.push(history_record(
+            4,
+            LatestEnvelope::parse(
+                serde_json::to_vec(&plan_grant_envelope_fixture(
+                    &wrong_digest[2].envelope,
+                    &plan_digest_fixture(0xe),
+                ))
+                .unwrap()
+                .as_slice(),
+            )
+            .unwrap(),
+        ));
+        let issues = disposition_history_issues(&wrong_digest);
+        assert!(issues.iter().any(|issue| issue.contains("E2-17")));
+    }
+
+    /// A v1 grant record derived from `source`, binding `digest`.
+    fn plan_grant_envelope_fixture(
+        source: &LatestEnvelope,
+        digest: &str,
+    ) -> contracts::EvidenceEnvelopeV1 {
+        let at = DateTime::parse_from_rfc3339("2026-11-20T16:05:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let bytes = plan_grant_envelope(source, "operator/mario", digest, at).unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
+    fn escalation_disposition_accept_path_end_to_end() {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            with_disposable_database("disposition", |writer| async move {
+                let request_id = "01900000-0000-7000-8000-000000000701";
+                let approved = plan_digest_fixture(0xd);
+                let seed = format!(
+                    r#"{{"schema_version":"evidence-envelope.v0","request_id":"{request_id}","provenance":{{"workflow_version":"test","policy_version":"test"}},"stages":[{{"stage_id":"01900000-0000-7000-8000-000000000702","name":"architect","kind":"deterministic","verdict_kind":"report-only","verdict":"report","started_at":"2026-11-20T12:00:00Z","ended_at":"2026-11-20T12:00:01Z","attempts":1,"artifacts":["{approved}"]}}],"policy":{{"risk_tier":"T0","decisions":[]}},"economics":{{"model_cost_usd":0.0,"budget_utilization":0.0}},"outcome":{{"status":"escalated","escalation":{{"gate":"happy-gate","iterations":3,"defects":["DEFECT: missing retry policy"]}}}}}}"#
+                );
+                let evidence = EvidenceStore::new(writer.clone());
+                evidence.append(seed.as_bytes()).await.unwrap();
+
+                // The escalation is listed as pending.
+                let pending = pending_escalations(&evidence).await.unwrap();
+                assert_eq!(pending.len(), 1);
+                assert_eq!(pending[0].request_id, request_id);
+                assert_eq!(pending[0].gate, "happy-gate");
+                assert_eq!(pending[0].iterations, 3);
+                assert_eq!(pending[0].evidence_seq, 1);
+
+                // Approval is blocked before a disposition exists.
+                let blocked =
+                    approve_plan_inner(&writer, request_id, "operator/mario", true, None)
+                        .await
+                        .expect_err("escalation without disposition is unapprovable");
+                assert!(blocked.message.contains("salsa escalation resolve"));
+
+                // Resolve accept: CAS artifact + conditional v2 append.
+                let document = b"# Disposition\n\nAccepted: defects addressed by revision.\n";
+                let (digest, seq) = resolve_escalation_inner(
+                    &writer,
+                    request_id,
+                    EscalationDecision::Accept,
+                    "operator/mario",
+                    document,
+                )
+                .await
+                .expect("resolution succeeds");
+                assert_eq!(seq, 2);
+                let stored = ArtifactStore::new(writer.clone())
+                    .get(&digest)
+                    .await
+                    .unwrap()
+                    .expect("disposition artifact stored");
+                assert_eq!(stored.content, document);
+                assert_eq!(stored.media_type, DISPOSITION_MEDIA_TYPE);
+                assert_eq!(stored.provenance, Provenance::OperatorAuthored);
+
+                // The request is no longer pending.
+                assert!(pending_escalations(&evidence).await.unwrap().is_empty());
+
+                // A replay after commit fails closed with the stable stale
+                // message: the latest record is no longer escalated.
+                let replay = resolve_escalation_inner(
+                    &writer,
+                    request_id,
+                    EscalationDecision::Accept,
+                    "operator/mario",
+                    document,
+                )
+                .await
+                .expect_err("replay after commit fails closed");
+                assert!(replay.message.contains("expected escalated"));
+
+                // Approval still requires the explicit flag, then binds the
+                // E2-17 boundary digest from the planning history.
+                let implicit =
+                    approve_plan_inner(&writer, request_id, "operator/mario", false, None)
+                        .await
+                        .expect_err("resolved escalation still requires the flag");
+                assert!(implicit.message.contains("--resolve-escalation"));
+                let grant_seq = approve_plan_inner(
+                    &writer,
+                    request_id,
+                    "operator/mario",
+                    true,
+                    Some(&approved),
+                )
+                .await
+                .expect("accepted disposition permits approval");
+                assert_eq!(grant_seq, 3);
+                let rows = approvals::Approvals::new(writer.clone())
+                    .for_request(request_id)
+                    .await
+                    .unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].approved_digest, approved);
+
+                // The full history is consistency-clean.
+                let records = evidence.get_by_request_id(request_id).await.unwrap();
+                let history = parse_request_records(&records).unwrap();
+                assert_eq!(disposition_history_issues(&history), Vec::<String>::new());
+                let envelopes = v1_envelopes(&records).unwrap();
+                assert!(approval_consistency_issues(&rows, &envelopes).is_empty());
+                let cas_issues = super::disposition_cas_issues(
+                    &history,
+                    &ArtifactStore::new(writer.clone()),
+                )
+                .await
+                .unwrap();
+                assert_eq!(cas_issues, Vec::<String>::new());
+            })
+            .await;
+        });
+    }
+
+    #[test]
+    #[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
+    fn escalation_disposition_reject_and_preexisting_artifact_fail_closed() {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            with_disposable_database("disposition_reject", |writer| async move {
+                let evidence = EvidenceStore::new(writer.clone());
+                let seed = |request_id: &str, stage_id: &str| {
+                    format!(
+                        r#"{{"schema_version":"evidence-envelope.v0","request_id":"{request_id}","provenance":{{"workflow_version":"test","policy_version":"test"}},"stages":[{{"stage_id":"{stage_id}","name":"architect","kind":"deterministic","verdict_kind":"report-only","verdict":"report","started_at":"2026-11-20T12:00:00Z","ended_at":"2026-11-20T12:00:01Z","attempts":1,"artifacts":["{}"]}}],"policy":{{"risk_tier":"T0","decisions":[]}},"economics":{{"model_cost_usd":0.0,"budget_utilization":0.0}},"outcome":{{"status":"escalated","escalation":{{"gate":"happy-gate","iterations":2,"defects":["DEFECT: unbounded loop"]}}}}}}"#,
+                        plan_digest_fixture(0xd)
+                    )
+                };
+
+                // Rejected disposition: removed from the pending list but
+                // permanently unapprovable through --resolve-escalation.
+                let rejected_request = "01900000-0000-7000-8000-000000000801";
+                evidence
+                    .append(
+                        seed(rejected_request, "01900000-0000-7000-8000-000000000802").as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                resolve_escalation_inner(
+                    &writer,
+                    rejected_request,
+                    EscalationDecision::Reject,
+                    "operator/mario",
+                    b"# Disposition\n\nRejected: requires a new planning run.\n",
+                )
+                .await
+                .expect("rejection succeeds");
+                assert!(pending_escalations(&evidence).await.unwrap().is_empty());
+                let blocked =
+                    approve_plan_inner(&writer, rejected_request, "operator/mario", true, None)
+                        .await
+                        .expect_err("rejected disposition stays unapprovable");
+                assert!(blocked.message.contains("rejected"));
+
+                // Identical bytes already stored under factory provenance:
+                // the resolve fails closed before any evidence append.
+                let provenance_request = "01900000-0000-7000-8000-000000000803";
+                evidence
+                    .append(
+                        seed(provenance_request, "01900000-0000-7000-8000-000000000804")
+                            .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                let document = b"# Disposition\n\nAccepted despite reuse.\n";
+                let store = ArtifactStore::new(writer.clone());
+                store
+                    .put(document, DISPOSITION_MEDIA_TYPE, Provenance::Factory)
+                    .await
+                    .unwrap();
+                let records_before = evidence
+                    .get_by_request_id(provenance_request)
+                    .await
+                    .unwrap()
+                    .len();
+                let failure = resolve_escalation_inner(
+                    &writer,
+                    provenance_request,
+                    EscalationDecision::Accept,
+                    "operator/mario",
+                    document,
+                )
+                .await
+                .expect_err("pre-existing non-operator provenance fails closed");
+                assert!(failure.message.contains("provenance factory"));
+                let records_after = evidence
+                    .get_by_request_id(provenance_request)
+                    .await
+                    .unwrap()
+                    .len();
+                assert_eq!(records_before, records_after, "no evidence was appended");
+
+                // A concurrent ordinary append between observation and
+                // conditional append makes the resolver fail stale.
+                let raced_request = "01900000-0000-7000-8000-000000000805";
+                evidence
+                    .append(seed(raced_request, "01900000-0000-7000-8000-000000000806").as_bytes())
+                    .await
+                    .unwrap();
+                // Observe, then advance the request before resolving: the
+                // conditional append names the old seq/hash and must fail.
+                let observed = evidence
+                    .get_by_request_id(raced_request)
+                    .await
+                    .unwrap()
+                    .pop()
+                    .unwrap();
+                evidence
+                    .append(seed(raced_request, "01900000-0000-7000-8000-000000000807").as_bytes())
+                    .await
+                    .unwrap();
+                let latest = LatestEnvelope::parse(&observed.envelope).unwrap();
+                let digest = store
+                    .put(
+                        b"# Disposition\n\nAccept the raced escalation.\n",
+                        DISPOSITION_MEDIA_TYPE,
+                        Provenance::OperatorAuthored,
+                    )
+                    .await
+                    .unwrap();
+                let stale_envelope =
+                    serde_json::to_vec(&latest.derived_v2(super::EvidenceOutcomeV2 {
+                        status: OutcomeStatus::Accepted,
+                        acceptance_basis: Some(vec![AcceptanceBasis::HumanVerdict]),
+                        measures: None,
+                        escalation: None,
+                        disposition: Some(super::DispositionResolutionV2 {
+                            artifact_digest: digest,
+                            author: "operator/mario".to_owned(),
+                            resolves_evidence_seq: u64::try_from(observed.seq).unwrap(),
+                            resolves_record_hash: observed.record_hash.clone(),
+                        }),
+                    }))
+                    .unwrap();
+                let stale = evidence
+                    .append_disposition_resolution(
+                        raced_request,
+                        observed.seq,
+                        &observed.record_hash,
+                        &stale_envelope,
+                    )
+                    .await
+                    .expect_err("advanced request fails stale");
+                assert!(matches!(stale, evidence::EvidenceError::StaleResolution(_)));
             })
             .await;
         });

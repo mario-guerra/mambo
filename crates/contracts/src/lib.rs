@@ -14,6 +14,7 @@ pub const REQUEST_SCHEMA_VERSION: &str = "request-envelope.v0";
 pub const STAGE_SCHEMA_VERSION: &str = "stage-contract.v0";
 pub const EVIDENCE_SCHEMA_VERSION: &str = "evidence-envelope.v0";
 pub const EVIDENCE_SCHEMA_VERSION_V1: &str = "evidence-envelope.v1";
+pub const EVIDENCE_SCHEMA_VERSION_V2: &str = "evidence-envelope.v2";
 
 macro_rules! string_enum {
     ($name:ident { $($variant:ident => $wire:literal),+ $(,)? }) => {
@@ -782,4 +783,74 @@ pub struct EvidenceOutcomeV1 {
     pub measures: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub escalation: Option<EscalationRecordV1>,
+}
+
+// ---------------------------------------------------------------------------
+// evidence-envelope.v2 (SALSA-2-14, T3 authorization E2-16)
+//
+// v2 is v1 plus exactly one addition: `outcome.disposition`, the typed
+// linkage that records an operator's escalation-disposition resolution as a
+// first-class, digest-identified artifact. Every other v1 shape carries
+// forward unchanged (the v1 types are reused directly). A record is treated
+// as v2 only when it explicitly declares `schema_version` =
+// `evidence-envelope.v2` — never by shape inference; v0 and v1 stay frozen.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceEnvelopeV2 {
+    pub schema_version: String,
+    pub request_id: Uuid,
+    pub request_type: EvidenceRequestTypeV1,
+    pub provenance: Provenance,
+    pub stages: Vec<StageRecordV1>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compensations: Option<Vec<CompensationRecord>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checks: Option<Checks>,
+    pub policy: PolicyRecord,
+    pub economics: Economics,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decisions: Option<DecisionsV1>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approvals: Option<Vec<EvidenceApprovalV1>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<PullRequestV1>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release: Option<Release>,
+    pub outcome: EvidenceOutcomeV2,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceOutcomeV2 {
+    pub status: OutcomeStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acceptance_basis: Option<Vec<AcceptanceBasis>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub measures: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub escalation: Option<EscalationRecordV1>,
+    /// Present exactly on disposition-resolution records (accepted or
+    /// rejected); forbidden on every other outcome status. Enforced by the
+    /// v2 schema conditionals and the coded validator in `crates/evidence`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disposition: Option<DispositionResolutionV2>,
+}
+
+/// The §4.3 disposition-resolution linkage: the disposition document itself
+/// lives in the CAS under `artifact_digest` (operator-authored provenance);
+/// the envelope carries only the digest, the authoring principal, and the
+/// exact escalated evidence record this disposition resolves — global chain
+/// sequence number plus record hash (64 lowercase hex, unprefixed, matching
+/// the store's chain columns). Resolution semantics (same request, escalated
+/// outcome, immediately preceding record, fail closed on any mismatch) are
+/// enforced by the coded validator and the store's conditional append.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DispositionResolutionV2 {
+    pub artifact_digest: String,
+    pub author: String,
+    pub resolves_evidence_seq: u64,
+    pub resolves_record_hash: String,
 }

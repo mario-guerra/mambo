@@ -5,8 +5,9 @@ pub mod telemetry;
 use std::{collections::HashSet, error::Error as StdError, fmt};
 
 use contracts::{
-    Accounting, EVIDENCE_SCHEMA_VERSION, EVIDENCE_SCHEMA_VERSION_V1, EvidenceEnvelope,
-    EvidenceEnvelopeV1, EvidenceRequestTypeV1, EvidenceSchemaVersionProbe, ExceptionKind,
+    AcceptanceBasis, Accounting, EVIDENCE_SCHEMA_VERSION, EVIDENCE_SCHEMA_VERSION_V1,
+    EVIDENCE_SCHEMA_VERSION_V2, EvidenceEnvelope, EvidenceEnvelopeV1, EvidenceEnvelopeV2,
+    EvidenceOutcomeV1, EvidenceRequestTypeV1, EvidenceSchemaVersionProbe, ExceptionKind,
     OutcomeStatus, StageKind, StageVerdict, VerdictKind,
 };
 use sha2::{Digest, Sha256};
@@ -73,6 +74,11 @@ pub enum EvidenceError {
     InvalidEnvelope(String),
     Runtime(String),
     Database(sqlx::Error),
+    /// SALSA-2-14: the conditional disposition-resolution append re-verified
+    /// the request's latest record under the chain-head lock and found it no
+    /// longer matches the escalation the caller observed. Nothing was
+    /// written; the failure is stable (no retry is promised or implied).
+    StaleResolution(String),
 }
 
 impl fmt::Display for EvidenceError {
@@ -83,6 +89,9 @@ impl fmt::Display for EvidenceError {
             }
             Self::Runtime(message) => write!(formatter, "evidence runtime error: {message}"),
             Self::Database(error) => write!(formatter, "evidence database error: {error}"),
+            Self::StaleResolution(message) => {
+                write!(formatter, "stale escalation resolution: {message}")
+            }
         }
     }
 }
@@ -90,7 +99,7 @@ impl fmt::Display for EvidenceError {
 impl StdError for EvidenceError {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         match self {
-            Self::InvalidEnvelope(_) | Self::Runtime(_) => None,
+            Self::InvalidEnvelope(_) | Self::Runtime(_) | Self::StaleResolution(_) => None,
             Self::Database(error) => Some(error),
         }
     }
@@ -154,6 +163,111 @@ impl EvidenceStore {
             return Ok(result);
         }
         let result = append_in_transaction(&mut transaction, &request_id, envelope_bytes).await?;
+        transaction.commit().await?;
+        Ok(result)
+    }
+
+    /// Appends a prevalidated v2 disposition-resolution envelope if and only
+    /// if the named escalation is still the request's latest record
+    /// (SALSA-2-14 §4.4, the observe-then-append TOCTOU fix).
+    ///
+    /// In one transaction: (1) take the same global `chain_head` row lock
+    /// every append path uses; (2) take a transaction-scoped advisory lock
+    /// derived deterministically from the request UUID; (3) re-read the
+    /// request's latest record while both locks are held; (4) require it to
+    /// match the expected escalation (sequence, record hash, escalated
+    /// outcome); (5) append using the already-held chain-head cursor without
+    /// releasing or reacquiring the lock; (6) commit. Lock order is always
+    /// global chain head first, then the request advisory lock.
+    ///
+    /// On mismatch the transaction aborts with
+    /// [`EvidenceError::StaleResolution`] and nothing is written. The
+    /// failure is stable: no retry is promised or implied.
+    pub async fn append_disposition_resolution(
+        &self,
+        request_id: &str,
+        expected_escalation_seq: i64,
+        expected_escalation_record_hash: &str,
+        envelope_bytes: &[u8],
+    ) -> Result<(i64, String), EvidenceError> {
+        // Full declared-version validation first: only an explicit v2
+        // disposition-resolution envelope for this exact escalation is
+        // eligible; anything else fails closed before any lock is taken.
+        let probe = Json::<EvidenceSchemaVersionProbe>::decode_from_bytes(envelope_bytes)
+            .map_err(|error| EvidenceError::InvalidEnvelope(error.to_string()))?
+            .0;
+        if probe.schema_version != EVIDENCE_SCHEMA_VERSION_V2 {
+            return invalid("disposition resolution must declare evidence-envelope.v2");
+        }
+        let envelope = Json::<EvidenceEnvelopeV2>::decode_from_bytes(envelope_bytes)
+            .map_err(|error| EvidenceError::InvalidEnvelope(error.to_string()))?
+            .0;
+        validate_v2_contract(&envelope)?;
+        let Some(disposition) = &envelope.outcome.disposition else {
+            return invalid("disposition resolution must carry outcome.disposition");
+        };
+        if envelope.request_id.to_string() != request_id {
+            return invalid("disposition resolution request_id does not match the target request");
+        }
+        if i64::try_from(disposition.resolves_evidence_seq) != Ok(expected_escalation_seq)
+            || disposition.resolves_record_hash != expected_escalation_record_hash
+        {
+            return invalid("disposition linkage does not name the expected escalation record");
+        }
+
+        let mut transaction = self.pool.begin().await?;
+        // (1) Global chain-head lock — the same serialization point as every
+        // other append — then (2) the request-scoped advisory lock, always
+        // in that order so concurrent resolvers cannot deadlock.
+        let (last_seq, previous_hash) = lock_chain_head(&mut transaction).await?;
+        let advisory_key = request_advisory_key(envelope.request_id.as_bytes());
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(advisory_key)
+            .execute(&mut *transaction)
+            .await?;
+
+        // (3) Re-read the request's latest record while both locks are held.
+        let latest = sqlx::query(
+            "SELECT seq, request_id::text, prev_record_hash, record_hash, envelope \
+             FROM evidence_records WHERE request_id = $1::uuid ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(request_id)
+        .fetch_optional(&mut *transaction)
+        .await?
+        .map(record_from_row)
+        .transpose()?;
+
+        // (4) The expected escalation must still be the latest record.
+        let Some(latest) = latest else {
+            return Err(EvidenceError::StaleResolution(
+                "request has no evidence records".to_owned(),
+            ));
+        };
+        if latest.seq != expected_escalation_seq
+            || latest.record_hash != expected_escalation_record_hash
+        {
+            return Err(EvidenceError::StaleResolution(format!(
+                "latest record for the request is seq {} (hash {}), not the expected \
+                 escalation at seq {expected_escalation_seq}",
+                latest.seq, latest.record_hash
+            )));
+        }
+        if declared_outcome_status(&latest.envelope)? != OutcomeStatus::Escalated {
+            return Err(EvidenceError::StaleResolution(
+                "latest record for the request is not an escalation".to_owned(),
+            ));
+        }
+
+        // (5) Append with the cursor values read under the still-held lock.
+        let result = insert_chained_record(
+            &mut transaction,
+            last_seq,
+            &previous_hash,
+            request_id,
+            envelope_bytes,
+        )
+        .await?;
+        // (6) Commit releases both locks together.
         transaction.commit().await?;
         Ok(result)
     }
@@ -340,11 +454,12 @@ pub fn validate_envelope(envelope_bytes: &[u8]) -> Result<EvidenceEnvelope, Evid
     Ok(envelope)
 }
 
-/// The single version-dispatching validation step used by both `append` and
-/// `append_idempotent` before any write (SALSA-2-01): peek the declared
-/// `schema_version`, route to v0 or v1 typed validation accordingly, and
-/// reject any other value. Dispatch is by declared version only — never by
-/// guessing. Returns the request id the append paths need.
+/// The single version-dispatching validation step used by every append path
+/// before any write (SALSA-2-01, extended by SALSA-2-14): peek the declared
+/// `schema_version`, route to v0, v1, or v2 typed validation accordingly,
+/// and reject any other value. Dispatch is by declared version only — never
+/// by guessing; a v1 record is never reinterpreted as v2 and vice versa.
+/// Returns the request id the append paths need.
 fn validate_declared_envelope(envelope_bytes: &[u8]) -> Result<String, EvidenceError> {
     let probe = Json::<EvidenceSchemaVersionProbe>::decode_from_bytes(envelope_bytes)
         .map_err(|error| EvidenceError::InvalidEnvelope(error.to_string()))?
@@ -357,12 +472,26 @@ fn validate_declared_envelope(envelope_bytes: &[u8]) -> Result<String, EvidenceE
             .0;
         validate_v1_contract(&envelope)?;
         Ok(envelope.request_id.to_string())
+    } else if probe.schema_version == EVIDENCE_SCHEMA_VERSION_V2 {
+        let envelope = Json::<EvidenceEnvelopeV2>::decode_from_bytes(envelope_bytes)
+            .map_err(|error| EvidenceError::InvalidEnvelope(error.to_string()))?
+            .0;
+        validate_v2_contract(&envelope)?;
+        Ok(envelope.request_id.to_string())
     } else {
         invalid(format!(
             "unsupported declared schema_version {:?}",
             probe.schema_version
         ))
     }
+}
+
+/// Validates exact envelope bytes by their declared schema version (v0, v1,
+/// or v2) without writing, returning the request id. Read-side consumers
+/// (e.g. `salsa escalation list`) use this to fail closed on any malformed
+/// record instead of silently skipping it.
+pub fn validate_declared(envelope_bytes: &[u8]) -> Result<String, EvidenceError> {
+    validate_declared_envelope(envelope_bytes)
 }
 
 /// Complete coded validation for `evidence-envelope.v1`: every
@@ -614,6 +743,103 @@ fn validate_v1_contract(envelope: &EvidenceEnvelopeV1) -> Result<(), EvidenceErr
     Ok(())
 }
 
+/// Complete coded validation for `evidence-envelope.v2` (SALSA-2-14, E2-16).
+///
+/// v2 is v1 plus exactly one addition — `outcome.disposition` — so every
+/// shared rule is checked by delegating to the frozen v1 validator over a
+/// v1 view of the envelope (identical fields, outcome minus disposition).
+/// The v1 code path itself is untouched. The v2-only rules follow: the
+/// disposition object is valid only on accepted/rejected
+/// disposition-resolution outcomes, its fields are shape-checked, an
+/// accepted resolution claims the human verdict, and a rejected one never
+/// does. Linkage against the chain (same request, escalated record at the
+/// named seq/hash, immediately preceding) requires history and is enforced
+/// by the conditional append and the read-side interpreters.
+fn validate_v2_contract(envelope: &EvidenceEnvelopeV2) -> Result<(), EvidenceError> {
+    if envelope.schema_version != EVIDENCE_SCHEMA_VERSION_V2 {
+        return invalid(format!(
+            "schema_version must be {EVIDENCE_SCHEMA_VERSION_V2}"
+        ));
+    }
+    let v1_view = EvidenceEnvelopeV1 {
+        schema_version: EVIDENCE_SCHEMA_VERSION_V1.to_owned(),
+        request_id: envelope.request_id,
+        request_type: envelope.request_type,
+        provenance: envelope.provenance.clone(),
+        stages: envelope.stages.clone(),
+        compensations: envelope.compensations.clone(),
+        checks: envelope.checks.clone(),
+        policy: envelope.policy.clone(),
+        economics: envelope.economics.clone(),
+        decisions: envelope.decisions.clone(),
+        approvals: envelope.approvals.clone(),
+        pull_request: envelope.pull_request.clone(),
+        release: envelope.release.clone(),
+        outcome: EvidenceOutcomeV1 {
+            status: envelope.outcome.status,
+            acceptance_basis: envelope.outcome.acceptance_basis.clone(),
+            measures: envelope.outcome.measures.clone(),
+            escalation: envelope.outcome.escalation.clone(),
+        },
+    };
+    validate_v1_contract(&v1_view)?;
+
+    if let Some(disposition) = &envelope.outcome.disposition {
+        if !matches!(
+            envelope.outcome.status,
+            OutcomeStatus::Accepted | OutcomeStatus::Rejected
+        ) {
+            return invalid(
+                "outcome disposition is valid only on accepted or rejected \
+                 disposition-resolution outcomes",
+            );
+        }
+        if envelope.outcome.escalation.is_some() {
+            return invalid("a disposition-resolution record never carries outcome escalation");
+        }
+        if !is_digest(&disposition.artifact_digest) {
+            return invalid("disposition artifact_digest must be a sha256 digest reference");
+        }
+        if !is_principal(&disposition.author) {
+            return invalid("disposition author must be a canonical principal");
+        }
+        if disposition.resolves_evidence_seq == 0 {
+            return invalid("disposition resolves_evidence_seq must be at least one");
+        }
+        if !is_record_hash(&disposition.resolves_record_hash) {
+            return invalid("disposition resolves_record_hash must be 64 lowercase hex characters");
+        }
+        let claims_human_verdict = envelope
+            .outcome
+            .acceptance_basis
+            .as_ref()
+            .is_some_and(|basis| basis.contains(&AcceptanceBasis::HumanVerdict));
+        match envelope.outcome.status {
+            OutcomeStatus::Accepted if !claims_human_verdict => {
+                return invalid(
+                    "an accepted disposition resolution must claim human-verdict acceptance",
+                );
+            }
+            OutcomeStatus::Rejected if claims_human_verdict => {
+                return invalid(
+                    "a rejected disposition resolution never claims human-verdict acceptance",
+                );
+            }
+            _ => {}
+        }
+    }
+
+    Ok(())
+}
+
+/// A chain record hash as stored: 64 lowercase hex characters, unprefixed.
+fn is_record_hash(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 /// The only artifact identity in v1: `sha256:` + 64 lowercase hex.
 fn is_digest(value: &str) -> bool {
     value.strip_prefix("sha256:").is_some_and(|hex| {
@@ -811,18 +1037,44 @@ async fn append_in_transaction(
     request_id: &str,
     envelope_bytes: &[u8],
 ) -> Result<(i64, String), EvidenceError> {
-    // ADR-0007 Counter assignment and Concurrency: this row lock serializes
-    // writers; increment, record insert, and head update share one transaction.
+    let (last_seq, previous_hash) = lock_chain_head(transaction).await?;
+    insert_chained_record(
+        transaction,
+        last_seq,
+        &previous_hash,
+        request_id,
+        envelope_bytes,
+    )
+    .await
+}
+
+/// ADR-0007 Counter assignment and Concurrency: this row lock serializes
+/// writers for the remainder of the transaction; increment, record insert,
+/// and head update share that transaction.
+async fn lock_chain_head(
+    transaction: &mut Transaction<'_, Postgres>,
+) -> Result<(i64, String), EvidenceError> {
     let head =
         sqlx::query("SELECT last_seq, last_hash FROM chain_head WHERE singleton = TRUE FOR UPDATE")
             .fetch_one(&mut **transaction)
             .await?;
-    let last_seq: i64 = head.try_get("last_seq")?;
-    let previous_hash: String = head.try_get("last_hash")?;
+    Ok((head.try_get("last_seq")?, head.try_get("last_hash")?))
+}
+
+/// Inserts the next chained record and advances the head, using the cursor
+/// values read while the chain-head row lock was taken — the lock is held
+/// until commit, never released or reacquired.
+async fn insert_chained_record(
+    transaction: &mut Transaction<'_, Postgres>,
+    last_seq: i64,
+    previous_hash: &str,
+    request_id: &str,
+    envelope_bytes: &[u8],
+) -> Result<(i64, String), EvidenceError> {
     let seq = last_seq
         .checked_add(1)
         .ok_or_else(|| EvidenceError::InvalidEnvelope("chain sequence overflow".to_owned()))?;
-    let record_hash = hash_record(seq, &previous_hash, envelope_bytes);
+    let record_hash = hash_record(seq, previous_hash, envelope_bytes);
 
     sqlx::query(
         "INSERT INTO evidence_records \
@@ -831,7 +1083,7 @@ async fn append_in_transaction(
     )
     .bind(seq)
     .bind(request_id)
-    .bind(&previous_hash)
+    .bind(previous_hash)
     .bind(&record_hash)
     .bind(envelope_bytes)
     .execute(&mut **transaction)
@@ -858,6 +1110,45 @@ fn hash_record(seq: i64, previous_hash: &str, envelope_bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// Deterministic advisory-lock key for one request: the first eight bytes
+/// of the request UUID, big-endian. Transaction-scoped
+/// (`pg_advisory_xact_lock`), so it always releases with the transaction.
+fn request_advisory_key(request_uuid_bytes: &[u8; 16]) -> i64 {
+    let mut key = [0_u8; 8];
+    key.copy_from_slice(&request_uuid_bytes[..8]);
+    i64::from_be_bytes(key)
+}
+
+/// Decodes stored envelope bytes by their declared schema version only and
+/// returns the recorded outcome status. Any undeclared or malformed record
+/// is an error — never a guess.
+fn declared_outcome_status(envelope_bytes: &[u8]) -> Result<OutcomeStatus, EvidenceError> {
+    let probe = Json::<EvidenceSchemaVersionProbe>::decode_from_bytes(envelope_bytes)
+        .map_err(|error| EvidenceError::InvalidEnvelope(error.to_string()))?
+        .0;
+    if probe.schema_version == EVIDENCE_SCHEMA_VERSION {
+        let envelope = Json::<EvidenceEnvelope>::decode_from_bytes(envelope_bytes)
+            .map_err(|error| EvidenceError::InvalidEnvelope(error.to_string()))?
+            .0;
+        Ok(envelope.outcome.status)
+    } else if probe.schema_version == EVIDENCE_SCHEMA_VERSION_V1 {
+        let envelope = Json::<EvidenceEnvelopeV1>::decode_from_bytes(envelope_bytes)
+            .map_err(|error| EvidenceError::InvalidEnvelope(error.to_string()))?
+            .0;
+        Ok(envelope.outcome.status)
+    } else if probe.schema_version == EVIDENCE_SCHEMA_VERSION_V2 {
+        let envelope = Json::<EvidenceEnvelopeV2>::decode_from_bytes(envelope_bytes)
+            .map_err(|error| EvidenceError::InvalidEnvelope(error.to_string()))?
+            .0;
+        Ok(envelope.outcome.status)
+    } else {
+        invalid(format!(
+            "unsupported declared schema_version {:?}",
+            probe.schema_version
+        ))
+    }
+}
+
 fn record_from_row(row: sqlx::postgres::PgRow) -> Result<EvidenceRecord, EvidenceError> {
     Ok(EvidenceRecord {
         seq: row.try_get("seq")?,
@@ -870,7 +1161,10 @@ fn record_from_row(row: sqlx::postgres::PgRow) -> Result<EvidenceRecord, Evidenc
 
 #[cfg(test)]
 mod tests {
-    use super::{hash_record, validate_declared_envelope, validate_envelope};
+    use super::{
+        declared_outcome_status, hash_record, request_advisory_key, validate_declared_envelope,
+        validate_envelope,
+    };
 
     const DIGEST_A: &str =
         "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -955,12 +1249,15 @@ mod tests {
         assert!(validate_declared_envelope(br#"{}"#).is_err());
         assert!(validate_declared_envelope(br#"{"schema_version":42}"#).is_err());
         assert!(
-            validate_declared_envelope(br#"{"schema_version":"evidence-envelope.v2"}"#).is_err()
+            validate_declared_envelope(br#"{"schema_version":"evidence-envelope.v3"}"#).is_err()
         );
-        // Declared v1 whose body is not a v1 document is rejected, not
-        // re-guessed as v0.
+        // Declared v1 or v2 whose body is not a document of that version is
+        // rejected, not re-guessed as another version.
         assert!(
             validate_declared_envelope(br#"{"schema_version":"evidence-envelope.v1"}"#).is_err()
+        );
+        assert!(
+            validate_declared_envelope(br#"{"schema_version":"evidence-envelope.v2"}"#).is_err()
         );
     }
 
@@ -1114,5 +1411,174 @@ mod tests {
         // Disposition with a non-digest defect reference: rejected.
         let bad_digest = r#","escalation":{"gate":"critique","iterations":3,"defects":["d"],"disposition":{"text":"t","author":"mario","ruling":"reject","defect_digests":["defect-1"]}}"#;
         assert!(validate_declared_envelope(&escalated(bad_digest)).is_err());
+    }
+
+    /// A minimal v2 disposition-resolution envelope builder: `outcome` is
+    /// supplied whole so every disposition conditional can be exercised.
+    fn v2_envelope(outcome: &str) -> Vec<u8> {
+        format!(
+            r#"{{"schema_version":"evidence-envelope.v2","request_id":"01900000-0000-7000-8000-000000000002","request_type":"plan","provenance":{{"workflow_version":"test","policy_version":"test"}},"stages":[],"policy":{{"risk_tier":"T0","decisions":[]}},"economics":{{"model_cost_usd":0.0,"budget_utilization":0.0}},"outcome":{outcome}}}"#
+        )
+        .into_bytes()
+    }
+
+    fn v2_disposition(seq: u64, record_hash: &str) -> String {
+        format!(
+            r#"{{"artifact_digest":"{DIGEST_A}","author":"mario","resolves_evidence_seq":{seq},"resolves_record_hash":"{record_hash}"}}"#
+        )
+    }
+
+    const RECORD_HASH: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+    #[test]
+    fn v2_accepts_both_disposition_resolution_shapes() {
+        let accepted = v2_envelope(&format!(
+            r#"{{"status":"accepted","acceptance_basis":["human-verdict"],"disposition":{}}}"#,
+            v2_disposition(7, RECORD_HASH)
+        ));
+        assert_eq!(
+            validate_declared_envelope(&accepted).unwrap(),
+            "01900000-0000-7000-8000-000000000002"
+        );
+
+        let rejected = v2_envelope(&format!(
+            r#"{{"status":"rejected","disposition":{}}}"#,
+            v2_disposition(7, RECORD_HASH)
+        ));
+        assert!(validate_declared_envelope(&rejected).is_ok());
+    }
+
+    #[test]
+    fn v2_disposition_is_valid_only_on_accepted_or_rejected_outcomes() {
+        for status in ["pending", "abandoned"] {
+            let envelope = v2_envelope(&format!(
+                r#"{{"status":"{status}","disposition":{}}}"#,
+                v2_disposition(7, RECORD_HASH)
+            ));
+            assert!(validate_declared_envelope(&envelope).is_err(), "{status}");
+        }
+        // Escalated with disposition: rejected (and a resolution record can
+        // never carry outcome.escalation — the v1 exactly-when-escalated
+        // rule plus the explicit v2 check both fail it closed).
+        let escalated = v2_envelope(&format!(
+            r#"{{"status":"escalated","escalation":{{"gate":"critique","iterations":3,"defects":["d"]}},"disposition":{}}}"#,
+            v2_disposition(7, RECORD_HASH)
+        ));
+        assert!(validate_declared_envelope(&escalated).is_err());
+    }
+
+    #[test]
+    fn v2_human_verdict_claims_are_enforced() {
+        // Accepted without any basis.
+        let no_basis = v2_envelope(&format!(
+            r#"{{"status":"accepted","disposition":{}}}"#,
+            v2_disposition(7, RECORD_HASH)
+        ));
+        assert!(validate_declared_envelope(&no_basis).is_err());
+        // Accepted with a basis that omits the human verdict.
+        let wrong_basis = v2_envelope(&format!(
+            r#"{{"status":"accepted","acceptance_basis":["ci-green"],"disposition":{}}}"#,
+            v2_disposition(7, RECORD_HASH)
+        ));
+        assert!(validate_declared_envelope(&wrong_basis).is_err());
+        // Rejected claiming the human verdict.
+        let rejected_claiming = v2_envelope(&format!(
+            r#"{{"status":"rejected","acceptance_basis":["human-verdict"],"disposition":{}}}"#,
+            v2_disposition(7, RECORD_HASH)
+        ));
+        assert!(validate_declared_envelope(&rejected_claiming).is_err());
+    }
+
+    #[test]
+    fn v2_disposition_field_shapes_are_enforced() {
+        let with_disposition = |disposition: &str| -> Vec<u8> {
+            v2_envelope(&format!(
+                r#"{{"status":"accepted","acceptance_basis":["human-verdict"],"disposition":{disposition}}}"#
+            ))
+        };
+        // Non-digest artifact reference.
+        let bad_digest = format!(
+            r#"{{"artifact_digest":"plan-v2","author":"mario","resolves_evidence_seq":7,"resolves_record_hash":"{RECORD_HASH}"}}"#
+        );
+        assert!(validate_declared_envelope(&with_disposition(&bad_digest)).is_err());
+        // Non-canonical author.
+        let bad_author = format!(
+            r#"{{"artifact_digest":"{DIGEST_A}","author":"The Architect","resolves_evidence_seq":7,"resolves_record_hash":"{RECORD_HASH}"}}"#
+        );
+        assert!(validate_declared_envelope(&with_disposition(&bad_author)).is_err());
+        // Sequence zero.
+        assert!(
+            validate_declared_envelope(&with_disposition(&v2_disposition(0, RECORD_HASH))).is_err()
+        );
+        // Record hash: wrong length, uppercase, and sha256:-prefixed.
+        for bad_hash in [
+            &"c".repeat(63),
+            &"C".repeat(64),
+            &format!("sha256:{}", "c".repeat(64)),
+        ] {
+            assert!(
+                validate_declared_envelope(&with_disposition(&v2_disposition(7, bad_hash)))
+                    .is_err(),
+                "{bad_hash}"
+            );
+        }
+        // Unknown field (typed decode is closed).
+        let unknown_field = format!(
+            r#"{{"artifact_digest":"{DIGEST_A}","author":"mario","resolves_evidence_seq":7,"resolves_record_hash":"{RECORD_HASH}","ruling":"approve"}}"#
+        );
+        assert!(validate_declared_envelope(&with_disposition(&unknown_field)).is_err());
+    }
+
+    #[test]
+    fn v2_without_disposition_behaves_like_v1_and_v1_never_carries_disposition() {
+        // v2 is additive: a pending v2 record with no disposition is valid.
+        assert!(validate_declared_envelope(&v2_envelope(r#"{"status":"pending"}"#)).is_ok());
+        // v1 stays frozen: the closed v1 typed model rejects a disposition.
+        let v1_with_disposition = String::from_utf8(v2_envelope(&format!(
+            r#"{{"status":"accepted","acceptance_basis":["human-verdict"],"disposition":{}}}"#,
+            v2_disposition(7, RECORD_HASH)
+        )))
+        .unwrap()
+        .replace("evidence-envelope.v2", "evidence-envelope.v1")
+        .into_bytes();
+        assert!(validate_declared_envelope(&v1_with_disposition).is_err());
+    }
+
+    #[test]
+    fn declared_outcome_status_reads_all_three_versions_and_never_guesses() {
+        let v0 = br#"{"schema_version":"evidence-envelope.v0","request_id":"01900000-0000-7000-8000-000000000001","provenance":{"workflow_version":"test","policy_version":"test"},"stages":[],"policy":{"risk_tier":"T0","decisions":[]},"economics":{"model_cost_usd":0.0,"budget_utilization":0.0},"outcome":{"status":"pending"}}"#;
+        assert_eq!(
+            declared_outcome_status(v0).unwrap(),
+            contracts::OutcomeStatus::Pending
+        );
+        assert_eq!(
+            declared_outcome_status(&v1_envelope("plan", "", "")).unwrap(),
+            contracts::OutcomeStatus::Pending
+        );
+        let v2 = v2_envelope(&format!(
+            r#"{{"status":"accepted","acceptance_basis":["human-verdict"],"disposition":{}}}"#,
+            v2_disposition(7, RECORD_HASH)
+        ));
+        assert_eq!(
+            declared_outcome_status(&v2).unwrap(),
+            contracts::OutcomeStatus::Accepted
+        );
+        assert!(declared_outcome_status(br#"{"schema_version":"evidence-envelope.v3"}"#).is_err());
+    }
+
+    #[test]
+    fn request_advisory_key_is_deterministic_over_the_uuid_prefix() {
+        let uuid_bytes: [u8; 16] = [
+            0x01, 0x90, 0x00, 0x00, 0x00, 0x00, 0x70, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x02,
+        ];
+        assert_eq!(
+            request_advisory_key(&uuid_bytes),
+            i64::from_be_bytes([0x01, 0x90, 0x00, 0x00, 0x00, 0x00, 0x70, 0x00])
+        );
+        assert_eq!(
+            request_advisory_key(&uuid_bytes),
+            request_advisory_key(&uuid_bytes)
+        );
     }
 }

@@ -10,6 +10,11 @@ use sqlx::{PgPool, Row};
 pub enum Provenance {
     Factory,
     ImportedPostHoc,
+    /// Content authored by a human operator and ingested verbatim
+    /// (SALSA-2-14: escalation-disposition documents). Distinct from both
+    /// factory-produced and post-hoc-imported content so consumers can
+    /// fail closed when identical bytes exist under another provenance.
+    OperatorAuthored,
 }
 
 impl Provenance {
@@ -17,6 +22,7 @@ impl Provenance {
         match self {
             Self::Factory => "factory",
             Self::ImportedPostHoc => "imported-post-hoc",
+            Self::OperatorAuthored => "operator-authored",
         }
     }
 
@@ -24,6 +30,7 @@ impl Provenance {
         match value {
             "factory" => Ok(Self::Factory),
             "imported-post-hoc" => Ok(Self::ImportedPostHoc),
+            "operator-authored" => Ok(Self::OperatorAuthored),
             _ => Err(sqlx::Error::Decode(Box::new(InvalidProvenance))),
         }
     }
@@ -193,7 +200,25 @@ fn valid_media_type(media_type: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{digest, valid_media_type};
+    use super::{Provenance, digest, valid_media_type};
+
+    #[test]
+    fn provenance_round_trips_every_variant_and_rejects_unknown_labels() {
+        for provenance in [
+            Provenance::Factory,
+            Provenance::ImportedPostHoc,
+            Provenance::OperatorAuthored,
+        ] {
+            assert_eq!(
+                Provenance::parse(provenance.as_str()).expect("round-trip"),
+                provenance
+            );
+        }
+        assert_eq!(Provenance::OperatorAuthored.as_str(), "operator-authored");
+        for unknown in ["", "operator", "Operator-Authored", "human"] {
+            assert!(Provenance::parse(unknown).is_err(), "{unknown:?}");
+        }
+    }
 
     #[test]
     fn digest_uses_canonical_sha256_prefix_and_lowercase_hex() {
