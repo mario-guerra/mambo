@@ -711,3 +711,27 @@ gateway-metered accounting (plus the 2-17 overshoot exception).
 Exact tokenization is a gap-ledger row, not a 2-10 requirement. The
 compatibility gate's other obligations (wire profile, identity transport,
 streaming mode) stand unchanged.
+
+## E2-16 — evidence-envelope.v2 authorized (T3, human ruling, 2026-11-22)
+
+SALSA-2-14's converged plan (request
+`01a1faf0-d8a7-750e-aa8b-bd5abfd91bf3`, evidence seq 43) established that
+the frozen envelope cannot legally represent an accepted/rejected
+escalation-resolution record: v1 validation forbids `outcome.escalation`
+on `accepted`/`rejected` outcomes, and no frozen field carries the
+disposition's CAS digest plus exact source-escalation binding.
+
+**Mario authorized option (a)**: a new `evidence-envelope.v2` schema and
+v2 conformance tests, scoped exactly to the plan's §4.3 representation —
+an `outcome.disposition` object `{artifact_digest, author,
+resolves_evidence_seq, resolves_record_hash}` valid only on
+accepted/rejected disposition-resolution records, with the fail-closed
+7-step linkage algorithm; v0/v1 validation semantics untouched; v2
+validates only when explicitly declared.
+
+Locked-path authorization covers precisely:
+- `contracts/schemas/evidence-envelope.v2.schema.json` (new file)
+- `contracts/tests/` v2 conformance additions
+
+No other locked file is authorized. Precedent: SALSA-2-01's v1
+ratification.
