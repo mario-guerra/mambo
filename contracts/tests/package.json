@@ -4,7 +4,7 @@
   "type": "module",
   "description": "Contract verification suites: schema invariants (positive/negative instances proving the schemas enforce the governance invariants) and policy consistency (.lockedfiles ↔ risk-tiers.md). Deps are exact-pinned and locked (package-lock.json is committed; install with `npm ci`) so a validator upgrade can never silently change what the T3-locked contracts mean. Run locally via `npm test`; CI: .github/workflows/contracts.yml.",
   "scripts": {
-    "test": "node schema-invariants.test.mjs && node schema-invariants-v1.test.mjs && node policy-consistency.test.mjs"
+    "test": "node schema-invariants.test.mjs && node schema-invariants-v1.test.mjs && node schema-invariants-v2.test.mjs && node policy-consistency.test.mjs"
   },
   "devDependencies": {
     "ajv": "8.20.0",

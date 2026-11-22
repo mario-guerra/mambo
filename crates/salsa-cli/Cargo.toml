@@ -21,6 +21,7 @@ contracts = { path = "../contracts" }
 evidence = { path = "../evidence" }
 model-gateway = { path = "../model-gateway" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.10.9"
 sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "runtime-tokio"] }
