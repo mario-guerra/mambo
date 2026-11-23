@@ -22,6 +22,10 @@ use consistency::{
         check_digest_binding,
     },
     check_consistency,
+    execution::{
+        ExecutionObservation, RESULT_TREE_CLAIM_KEY, ResultTreeMutation, check_execution,
+        terminal_result_tree,
+    },
 };
 use contracts::{
     AcceptanceBasis, Accounting, DispositionResolutionV2, EVIDENCE_SCHEMA_VERSION,
@@ -2185,6 +2189,20 @@ fn consistency_command(request_id: &str, json_output: bool) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Execution requests (SALSA-2-11) append declared-v2 `execute`
+    // envelopes; they take the execution consistency leg. Dispatch is by
+    // declared schema version and request type only — never shape guessing.
+    if let Ok(LatestEnvelope::V2(envelope)) = LatestEnvelope::parse(&records[0].envelope)
+        && envelope.request_type == EvidenceRequestTypeV1::Execute
+    {
+        return execution_consistency_command(
+            request_id,
+            json_output,
+            &database_url,
+            &records,
+            &envelope,
+        );
+    }
     let envelope: EvidenceEnvelope = match serde_json::from_slice(&records[0].envelope) {
         Ok(envelope) => envelope,
         Err(error) => {
@@ -2380,6 +2398,136 @@ fn consistency_command(request_id: &str, json_output: bool) -> ExitCode {
         }
     }
     if clean {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// The execution consistency leg (SALSA-2-11 FR12): for one completed
+/// execution request, the claimed final result-tree digest must equal the
+/// terminal-evidence digest and resolve through a verifying CAS read; a
+/// differing successive tree digest requires a valid CAS lineage document.
+/// All IO happens here; the checks are the plain-data
+/// `consistency::execution` functions.
+fn execution_consistency_command(
+    request_id: &str,
+    json_output: bool,
+    database_url: &str,
+    records: &[EvidenceRecord],
+    envelope: &EvidenceEnvelopeV2,
+) -> ExitCode {
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            emit_consistency_error(json_output, "runtime_error", &error.to_string());
+            return ExitCode::FAILURE;
+        }
+    };
+    let observed = runtime.block_on(async {
+        let pool = sqlx::PgPool::connect(database_url)
+            .await
+            .map_err(|error| format!("factory database connection failed: {error}"))?;
+        let store = ArtifactStore::new(pool.clone());
+        // The request-scoped final-tree claim, if the execution recorded one.
+        let claimed: Option<String> = sqlx::query_scalar(
+            "SELECT digest FROM execution_claims \
+             WHERE request_id = $1::uuid AND idempotency_key = $2",
+        )
+        .bind(request_id)
+        .bind(RESULT_TREE_CLAIM_KEY)
+        .fetch_optional(&pool)
+        .await
+        .map_err(|error| format!("execution claim query failed: {error}"))?;
+        // Verifying CAS read: corruption and absence are both unresolvable.
+        let resolves = match &claimed {
+            None => None,
+            Some(digest) => Some(matches!(store.get(digest).await, Ok(Some(_)))),
+        };
+        // Post-finalization mutations: later records whose terminal
+        // result-tree measure differs from the running predecessor. The
+        // lineage candidate is a stage artifact of the mutating record
+        // that parses as the three-field lineage JSON shape.
+        let mut mutations = Vec::new();
+        let mut predecessor = claimed.clone().or_else(|| terminal_result_tree(envelope));
+        for record in records.iter().skip(1) {
+            let Ok(LatestEnvelope::V2(later)) = LatestEnvelope::parse(&record.envelope) else {
+                continue;
+            };
+            if later.request_type != EvidenceRequestTypeV1::Execute {
+                continue;
+            }
+            let Some(tree) = terminal_result_tree(&later) else {
+                continue;
+            };
+            if Some(&tree) == predecessor.as_ref() {
+                continue;
+            }
+            let mut lineage: Option<Vec<u8>> = None;
+            for stage in &later.stages {
+                for digest in stage.artifacts.as_deref().unwrap_or_default() {
+                    let Ok(Some(artifact)) = store.get(digest).await else {
+                        continue;
+                    };
+                    let Ok(value) = serde_json::from_slice::<Value>(&artifact.content) else {
+                        continue;
+                    };
+                    if value.get("predecessor_digest").is_some()
+                        && value.get("successor_digest").is_some()
+                    {
+                        let matches_successor =
+                            value.get("successor_digest").and_then(Value::as_str)
+                                == Some(tree.as_str());
+                        if lineage.is_none() || matches_successor {
+                            lineage = Some(artifact.content.clone());
+                        }
+                    }
+                }
+            }
+            mutations.push(ResultTreeMutation {
+                digest: tree.clone(),
+                lineage,
+            });
+            predecessor = Some(tree);
+        }
+        pool.close().await;
+        Ok::<_, String>((claimed, resolves, mutations))
+    });
+    let (claimed, resolves, mutations) = match observed {
+        Ok(values) => values,
+        Err(error) => {
+            emit_consistency_error(json_output, "live_store_error", &error);
+            return ExitCode::FAILURE;
+        }
+    };
+    let report = check_execution(&ExecutionObservation {
+        envelope,
+        claimed_result_tree: claimed,
+        claimed_tree_resolves: resolves,
+        mutations: &mutations,
+    });
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string(&report).expect("execution consistency report serializes")
+        );
+    } else if report.is_clean() {
+        println!(
+            "Execution consistency is clean for {}: result-tree claim, terminal evidence, \
+             and CAS artifact agree",
+            report.request_id
+        );
+    } else {
+        println!(
+            "Execution consistency check found {} issue(s) for {}:",
+            report.issues.len(),
+            report.request_id
+        );
+        for issue in &report.issues {
+            println!("- {}", issue.message());
+        }
+    }
+    if report.is_clean() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -2795,14 +2943,22 @@ mod tests {
         plan_digest_at_or_before, plan_grant_envelope, pretty_json, resolve_escalation_inner,
         revocation_defect, revocation_envelope, v1_envelopes, validate_disposition_linkage,
     };
+    use super::{
+        ChainVerification, execution_consistency_command, get_by_request_id_database_url,
+        verify_chain_database_url,
+    };
     use approvals::{ApprovalRow, ApprovalState};
     use artifact_store::{ArtifactStore, Provenance, digest};
     use chrono::{DateTime, Utc};
     use clap::Parser;
     use consistency::binding::BindingApprovalState;
-    use contracts::{AcceptanceBasis, EvidenceEnvelopeV1, OutcomeStatus};
+    use consistency::execution::{RESULT_TREE_CLAIM_KEY, terminal_result_tree};
+    use contracts::{
+        AcceptanceBasis, Accounting, EvidenceEnvelopeV1, ModelInvocation, OutcomeStatus,
+    };
     use evidence::EvidenceStore;
     use sqlx::{PgPool, postgres::PgConnectOptions};
+    use std::process::ExitCode;
     use std::{path::PathBuf, str::FromStr};
 
     #[test]
@@ -2922,6 +3078,249 @@ mod tests {
             .await
             .unwrap();
         maintenance.close().await;
+    }
+
+    /// The execution consistency leg through the CLI path (SALSA-2-11
+    /// AC6/M6): seeds a real evidence chain, claims table, and CAS in a
+    /// disposable database, then drives `execution_consistency_command`
+    /// end to end — clean when claim, terminal measure, test-stage
+    /// artifact, and CAS bytes agree; non-zero when the claim is missing.
+    #[test]
+    #[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
+    fn execution_consistency_cli_validates_result_tree_bindings_end_to_end() {
+        use orchestration::execution::machine::{
+            CompletedStageRecord, EnvelopeIdentity, ExecStage, NamedDigest, TerminalOutcome,
+            build_terminal_envelope,
+        };
+
+        fn execution_stage(
+            stage: ExecStage,
+            verdict: contracts::StageVerdict,
+            artifacts: Vec<NamedDigest>,
+            input: &str,
+        ) -> CompletedStageRecord {
+            let probabilistic = stage != ExecStage::Test;
+            CompletedStageRecord {
+                stage,
+                stage_id: uuid::Uuid::now_v7(),
+                attempt: 1,
+                verdict,
+                started_at: DateTime::parse_from_rfc3339("2026-11-21T10:00:00Z")
+                    .unwrap()
+                    .with_timezone(&Utc),
+                ended_at: DateTime::parse_from_rfc3339("2026-11-21T10:01:00Z")
+                    .unwrap()
+                    .with_timezone(&Utc),
+                inputs: vec![NamedDigest::new("ticket.v1", input)],
+                artifacts,
+                invocations: if probabilistic {
+                    vec![ModelInvocation {
+                        provider: "fake-provider".to_owned(),
+                        model: "fake-model".to_owned(),
+                        input_tokens: 10,
+                        cached_input_tokens: None,
+                        output_tokens: 5,
+                        cost_usd: Some(0.01),
+                        accounting: Accounting::GatewayMetered,
+                        imputation_method: None,
+                    }]
+                } else {
+                    Vec::new()
+                },
+                performer: probabilistic.then(|| "fake-model".to_owned()),
+            }
+        }
+
+        let writer_url_env =
+            std::env::var("SALSA_TEST_WRITER_DATABASE_URL").expect("explicit writer URL");
+        let database = format!(
+            "salsa_cli_execution_test_{}_{}",
+            std::process::id(),
+            uuid::Uuid::now_v7().simple()
+        );
+        let (base, _) = writer_url_env
+            .rsplit_once('/')
+            .expect("writer URL has a database path");
+        let writer_url = format!("{base}/{database}");
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let clean_request = uuid::Uuid::now_v7();
+        let broken_request = uuid::Uuid::now_v7();
+        let seeded_digest = runtime.block_on(async {
+            let maintenance = PgPool::connect_with(isolated_options(
+                "SALSA_TEST_ADMIN_DATABASE_URL",
+                "postgres",
+            ))
+            .await
+            .unwrap();
+            sqlx::raw_sql(&format!("CREATE DATABASE {database} OWNER factory_migrate"))
+                .execute(&maintenance)
+                .await
+                .unwrap();
+            maintenance.close().await;
+            let migrator = PgPool::connect_with(isolated_options(
+                "SALSA_TEST_MIGRATE_DATABASE_URL",
+                &database,
+            ))
+            .await
+            .unwrap();
+            for migration in [
+                include_str!("../../artifact-store/migrations/0001_artifact_store.sql"),
+                include_str!("../../evidence/migrations/0001_evidence_store.sql"),
+                include_str!("../../orchestration/migrations/0001_execution_state.sql"),
+            ] {
+                sqlx::raw_sql(migration).execute(&migrator).await.unwrap();
+            }
+            migrator.close().await;
+
+            let writer = PgPool::connect_with(isolated_options(
+                "SALSA_TEST_WRITER_DATABASE_URL",
+                &database,
+            ))
+            .await
+            .unwrap();
+            let store = ArtifactStore::new(writer.clone());
+            let tree_digest = store
+                .put(
+                    b"canonical result tree tar bytes",
+                    "application/x-tar",
+                    Provenance::Factory,
+                )
+                .await
+                .unwrap();
+            let report_digest = store
+                .put(
+                    br#"{"schema_version":"test-report.v1"}"#,
+                    "application/json",
+                    Provenance::Factory,
+                )
+                .await
+                .unwrap();
+            let patch_digest = store
+                .put(
+                    b"patch bundle bytes",
+                    "application/octet-stream",
+                    Provenance::Factory,
+                )
+                .await
+                .unwrap();
+            let ticket_digest = store
+                .put(b"## Ticket 0", "text/markdown", Provenance::Factory)
+                .await
+                .unwrap();
+
+            let evidence = EvidenceStore::new(writer.clone());
+            for (request_id, with_claim) in [(clean_request, true), (broken_request, false)] {
+                let identity = EnvelopeIdentity {
+                    request_id,
+                    planning_request_id: uuid::Uuid::now_v7(),
+                    workflow_version: "execution-workflow.v1".to_owned(),
+                    policy_version: "policy.v1".to_owned(),
+                    target_refs: vec![format!("mario-guerra/salsa@{}", "a".repeat(40))],
+                    risk_tier: contracts::RiskTier::T2,
+                    budget_usd: 15.0,
+                    binding_measures: vec![
+                        format!("admission.decomposition_digest={ticket_digest}"),
+                        "admission.ticket_index=0".to_owned(),
+                        format!("admission.ticket_digest={ticket_digest}"),
+                    ],
+                    consumption: None,
+                };
+                let stages = [
+                    execution_stage(
+                        ExecStage::Code,
+                        contracts::StageVerdict::Report,
+                        vec![NamedDigest::new("patch.v1", &patch_digest)],
+                        &ticket_digest,
+                    ),
+                    execution_stage(
+                        ExecStage::Test,
+                        contracts::StageVerdict::Pass,
+                        vec![
+                            NamedDigest::new("test-report.v1", &report_digest),
+                            NamedDigest::new("result-tree.v1", &tree_digest),
+                        ],
+                        &ticket_digest,
+                    ),
+                ];
+                let envelope = build_terminal_envelope(
+                    &identity,
+                    &stages,
+                    &TerminalOutcome::Converged {
+                        result_tree_digest: tree_digest.clone(),
+                    },
+                );
+                // The built envelope must survive the evidence store's
+                // declared-v2 coded validation — the production append path.
+                evidence
+                    .append(&serde_json::to_vec(&envelope).unwrap())
+                    .await
+                    .unwrap();
+                if with_claim {
+                    sqlx::query(
+                        "INSERT INTO execution_claims (request_id, idempotency_key, digest) \
+                         VALUES ($1::uuid, $2, $3)",
+                    )
+                    .bind(request_id.to_string())
+                    .bind(RESULT_TREE_CLAIM_KEY)
+                    .bind(&tree_digest)
+                    .execute(&writer)
+                    .await
+                    .unwrap();
+                }
+            }
+            writer.close().await;
+            tree_digest
+        });
+
+        // The appended execute records keep the evidence hash chain valid
+        // (AC6's `salsa verify-chain` leg).
+        match verify_chain_database_url(&writer_url).unwrap() {
+            ChainVerification::Clean {
+                records_checked, ..
+            } => assert_eq!(records_checked, 2),
+            ChainVerification::Broken(broken) => {
+                panic!("chain must verify over execute records: {broken:?}")
+            }
+        }
+
+        // Clean request: claim, terminal measure, test-stage artifact, and
+        // CAS bytes all agree — exit success.
+        let clean_id = clean_request.to_string();
+        let records = get_by_request_id_database_url(&writer_url, &clean_id).unwrap();
+        let LatestEnvelope::V2(envelope) = LatestEnvelope::parse(&records[0].envelope).unwrap()
+        else {
+            panic!("seeded record is declared v2");
+        };
+        assert_eq!(terminal_result_tree(&envelope), Some(seeded_digest));
+        let code = execution_consistency_command(&clean_id, true, &writer_url, &records, &envelope);
+        assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::SUCCESS));
+
+        // Broken request: accepted outcome without the request-scoped
+        // result-tree claim — the CLI exits non-zero.
+        let broken_id = broken_request.to_string();
+        let records = get_by_request_id_database_url(&writer_url, &broken_id).unwrap();
+        let LatestEnvelope::V2(envelope) = LatestEnvelope::parse(&records[0].envelope).unwrap()
+        else {
+            panic!("seeded record is declared v2");
+        };
+        let code =
+            execution_consistency_command(&broken_id, true, &writer_url, &records, &envelope);
+        assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::FAILURE));
+
+        runtime.block_on(async {
+            let maintenance = PgPool::connect_with(isolated_options(
+                "SALSA_TEST_ADMIN_DATABASE_URL",
+                "postgres",
+            ))
+            .await
+            .unwrap();
+            sqlx::raw_sql(&format!("DROP DATABASE {database} WITH (FORCE)"))
+                .execute(&maintenance)
+                .await
+                .unwrap();
+            maintenance.close().await;
+        });
     }
 
     fn scratch_directory(label: &str) -> PathBuf {

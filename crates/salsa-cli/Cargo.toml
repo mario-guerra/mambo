@@ -28,3 +28,7 @@ sha2 = "0.10.9"
 sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "runtime-tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread"] }
 tokio-postgres = "0.7"
+
+[dev-dependencies]
+orchestration = { path = "../orchestration" }
+uuid = { version = "1.29.3", features = ["v7"] }

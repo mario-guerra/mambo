@@ -1,0 +1,1059 @@
+//! The pure execution routing machine (SALSA-2-11, FR3/FR5/FR6).
+//!
+//! `ExecutionMachine` is deterministic plain data: it owns ONLY the
+//! `code → review → fix → test` routing, the separated loop budgets
+//! (review-HOLD vs test-FAIL, each bounded by its stage contract's
+//! `max_loops`), and the digest bookkeeping that tells each dispatch which
+//! named inputs to consume. It performs no I/O: the engine feeds it
+//! completions and it answers with the next directive. Terminal assembly
+//! (the v2 evidence envelope) lives beside it so the whole decision surface
+//! is unit-testable without a database, a runner, or Restate.
+
+use chrono::{DateTime, Utc};
+use contracts::{
+    AcceptanceBasis, Economics, EscalationRecordV1, EvidenceActorV1, EvidenceConsumptionV2,
+    EvidenceEnvelopeV2, EvidenceOutcomeV2, EvidenceRequestTypeV1, ExceptionKind, ModelInvocation,
+    OutcomeStatus, PerformerKindV1, PerformerV1, PolicyException, PolicyRecord, Provenance,
+    RiskTier, StageKind, StageNameV1, StageRecordV1, StageVerdict, VerdictKind,
+};
+use stage_runner::execution::{
+    PATCH_ARTIFACT, RESULT_TREE_ARTIFACT, REVIEW_FINDINGS_ARTIFACT, TEST_REPORT_ARTIFACT,
+};
+use uuid::Uuid;
+
+/// The accountable principal for every execution stage (`config/identity.v1.toml`).
+pub const ORCHESTRATION_PRINCIPAL: &str = "service/orchestration";
+/// The literal final-result claim key (ticket N3).
+pub const RESULT_TREE_CLAIM_KEY: &str = "request:result-tree:v1";
+/// v2 envelope schema version literal.
+pub const EVIDENCE_SCHEMA_VERSION_V2: &str = "evidence-envelope.v2";
+
+/// Execution stages in the composition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecStage {
+    Code,
+    Review,
+    Fix,
+    Test,
+}
+
+impl ExecStage {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Code => "code",
+            Self::Review => "review",
+            Self::Fix => "fix",
+            Self::Test => "test",
+        }
+    }
+
+    #[must_use]
+    pub const fn name_v1(self) -> StageNameV1 {
+        match self {
+            Self::Code => StageNameV1::Code,
+            Self::Review => StageNameV1::Review,
+            Self::Fix => StageNameV1::Fix,
+            Self::Test => StageNameV1::Test,
+        }
+    }
+
+    #[must_use]
+    pub const fn kind(self) -> StageKind {
+        match self {
+            Self::Test => StageKind::Deterministic,
+            _ => StageKind::Probabilistic,
+        }
+    }
+
+    #[must_use]
+    pub const fn verdict_kind(self) -> VerdictKind {
+        match self {
+            Self::Code | Self::Fix => VerdictKind::ReportOnly,
+            Self::Review => VerdictKind::GoHold,
+            Self::Test => VerdictKind::PassFail,
+        }
+    }
+}
+
+/// A named artifact digest (stage input or output).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedDigest {
+    pub name: String,
+    pub digest: String,
+}
+
+impl NamedDigest {
+    #[must_use]
+    pub fn new(name: &str, digest: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            digest: digest.to_owned(),
+        }
+    }
+}
+
+/// Loop budgets from the frozen stage contracts (`max_loops`): review-HOLD
+/// and test-FAIL budgets are SEPARATE counters (FR5/FR6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoopLimits {
+    pub review_max_loops: u32,
+    pub test_max_loops: u32,
+}
+
+/// One stage dispatch order: durable identity `(stage, attempt)` plus the
+/// exact named input digests the stage consumes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StageDispatch {
+    pub stage: ExecStage,
+    /// 1-based per-stage-name attempt counter — the durable operation key.
+    pub attempt: u32,
+    pub inputs: Vec<NamedDigest>,
+}
+
+/// What the machine wants next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Directive {
+    /// Dispatch a stage through the durable operation boundary.
+    Dispatch(StageDispatch),
+    /// Run the deterministic test-FAIL transformer (E-06) over the exact
+    /// persisted failed report, then answer with `FindingsReady`.
+    TransformFailure {
+        test_report_digest: String,
+        patch_digest: String,
+    },
+    /// Terminal: the composition converged; the result tree is final.
+    Converged { result_tree_digest: String },
+    /// Terminal: a gate was exhausted or a durable invariant tripped.
+    Escalated {
+        gate: String,
+        iterations: u32,
+        defects: Vec<String>,
+    },
+}
+
+/// What the engine reports back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MachineEvent {
+    /// The dispatched stage completed with a durable verdict and outputs.
+    StageCompleted {
+        stage: ExecStage,
+        verdict: StageVerdict,
+        artifacts: Vec<NamedDigest>,
+    },
+    /// The transformer produced CAS-persisted findings (E-06).
+    FindingsReady { digest: String },
+}
+
+/// Protocol violations: the engine fed an event the routing cannot accept.
+/// Always a bug surface, never silently absorbed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum MachineError {
+    UnexpectedEvent(String),
+    MissingArtifact { stage: &'static str, name: String },
+}
+
+impl std::fmt::Display for MachineError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnexpectedEvent(detail) => {
+                write!(formatter, "unexpected machine event: {detail}")
+            }
+            Self::MissingArtifact { stage, name } => write!(
+                formatter,
+                "{stage} completed without required artifact {name}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for MachineError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    AwaitCode,
+    AwaitReview,
+    AwaitFix,
+    AwaitTest,
+    AwaitFindings,
+    Terminal,
+}
+
+/// The deterministic routing core. See the module docs for scope.
+#[derive(Debug)]
+pub struct ExecutionMachine {
+    limits: LoopLimits,
+    ticket_digest: String,
+    test_command_digest: String,
+    phase: Phase,
+    patch_digest: Option<String>,
+    findings_digest: Option<String>,
+    review_holds: u32,
+    test_fails: u32,
+    attempts: [u32; 4],
+}
+
+impl ExecutionMachine {
+    /// Creates the machine and the first directive: dispatch `code` with
+    /// the admitted ticket as its sole input.
+    #[must_use]
+    pub fn new(
+        limits: LoopLimits,
+        ticket_digest: &str,
+        test_command_digest: &str,
+    ) -> (Self, Directive) {
+        let mut machine = Self {
+            limits,
+            ticket_digest: ticket_digest.to_owned(),
+            test_command_digest: test_command_digest.to_owned(),
+            phase: Phase::AwaitCode,
+            patch_digest: None,
+            findings_digest: None,
+            review_holds: 0,
+            test_fails: 0,
+            attempts: [0; 4],
+        };
+        let directive = machine.dispatch(ExecStage::Code);
+        (machine, directive)
+    }
+
+    fn attempt(&mut self, stage: ExecStage) -> u32 {
+        let slot = &mut self.attempts[stage as usize];
+        *slot += 1;
+        *slot
+    }
+
+    fn dispatch(&mut self, stage: ExecStage) -> Directive {
+        let attempt = self.attempt(stage);
+        let inputs = match stage {
+            ExecStage::Code => vec![NamedDigest::new("ticket", &self.ticket_digest)],
+            ExecStage::Review => vec![
+                NamedDigest::new("ticket", &self.ticket_digest),
+                NamedDigest::new("patch", self.patch()),
+            ],
+            ExecStage::Fix => vec![
+                NamedDigest::new("ticket", &self.ticket_digest),
+                NamedDigest::new("patch", self.patch()),
+                NamedDigest::new(
+                    "findings",
+                    self.findings_digest
+                        .as_deref()
+                        .expect("fix dispatch requires findings"),
+                ),
+            ],
+            ExecStage::Test => vec![
+                NamedDigest::new("patch", self.patch()),
+                NamedDigest::new("test-command", &self.test_command_digest),
+            ],
+        };
+        self.phase = match stage {
+            ExecStage::Code => Phase::AwaitCode,
+            ExecStage::Review => Phase::AwaitReview,
+            ExecStage::Fix => Phase::AwaitFix,
+            ExecStage::Test => Phase::AwaitTest,
+        };
+        Directive::Dispatch(StageDispatch {
+            stage,
+            attempt,
+            inputs,
+        })
+    }
+
+    fn patch(&self) -> &str {
+        self.patch_digest
+            .as_deref()
+            .expect("patch digest set before dependent dispatch")
+    }
+
+    fn terminal_escalation(
+        &mut self,
+        gate: &str,
+        iterations: u32,
+        defects: Vec<String>,
+    ) -> Directive {
+        self.phase = Phase::Terminal;
+        Directive::Escalated {
+            gate: gate.to_owned(),
+            iterations,
+            defects,
+        }
+    }
+
+    /// Feeds one event and returns the next directive.
+    pub fn advance(&mut self, event: MachineEvent) -> Result<Directive, MachineError> {
+        match (self.phase, event) {
+            (
+                Phase::AwaitCode,
+                MachineEvent::StageCompleted {
+                    stage: ExecStage::Code,
+                    verdict: StageVerdict::Report,
+                    artifacts,
+                },
+            ) => {
+                self.patch_digest = Some(require(&artifacts, "code", PATCH_ARTIFACT)?);
+                Ok(self.dispatch(ExecStage::Review))
+            }
+            (
+                Phase::AwaitReview,
+                MachineEvent::StageCompleted {
+                    stage: ExecStage::Review,
+                    verdict,
+                    artifacts,
+                },
+            ) => match verdict {
+                StageVerdict::Go => Ok(self.dispatch(ExecStage::Test)),
+                StageVerdict::Hold => {
+                    self.review_holds += 1;
+                    let findings = require(&artifacts, "review", REVIEW_FINDINGS_ARTIFACT)?;
+                    if self.review_holds >= self.limits.review_max_loops {
+                        return Ok(self.terminal_escalation(
+                            "review",
+                            self.review_holds,
+                            vec![format!(
+                                "review-hold-exhaustion: review held {} times; \
+                                 latest findings {findings}",
+                                self.review_holds
+                            )],
+                        ));
+                    }
+                    self.findings_digest = Some(findings);
+                    Ok(self.dispatch(ExecStage::Fix))
+                }
+                other => Err(MachineError::UnexpectedEvent(format!(
+                    "review completed with verdict {}",
+                    other.as_str()
+                ))),
+            },
+            (
+                Phase::AwaitFix,
+                MachineEvent::StageCompleted {
+                    stage: ExecStage::Fix,
+                    verdict: StageVerdict::Report,
+                    artifacts,
+                },
+            ) => {
+                self.patch_digest = Some(require(&artifacts, "fix", PATCH_ARTIFACT)?);
+                self.findings_digest = None;
+                Ok(self.dispatch(ExecStage::Review))
+            }
+            (
+                Phase::AwaitTest,
+                MachineEvent::StageCompleted {
+                    stage: ExecStage::Test,
+                    verdict,
+                    artifacts,
+                },
+            ) => match verdict {
+                StageVerdict::Pass => {
+                    let result_tree = require(&artifacts, "test", RESULT_TREE_ARTIFACT)?;
+                    self.phase = Phase::Terminal;
+                    Ok(Directive::Converged {
+                        result_tree_digest: result_tree,
+                    })
+                }
+                StageVerdict::Fail => {
+                    self.test_fails += 1;
+                    let report = require(&artifacts, "test", TEST_REPORT_ARTIFACT)?;
+                    if self.test_fails >= self.limits.test_max_loops {
+                        return Ok(self.terminal_escalation(
+                            "test",
+                            self.test_fails,
+                            vec![format!(
+                                "test-fail-exhaustion: test failed {} times; \
+                                 latest report {report}",
+                                self.test_fails
+                            )],
+                        ));
+                    }
+                    self.phase = Phase::AwaitFindings;
+                    Ok(Directive::TransformFailure {
+                        test_report_digest: report,
+                        patch_digest: self.patch().to_owned(),
+                    })
+                }
+                other => Err(MachineError::UnexpectedEvent(format!(
+                    "test completed with verdict {}",
+                    other.as_str()
+                ))),
+            },
+            (Phase::AwaitFindings, MachineEvent::FindingsReady { digest }) => {
+                self.findings_digest = Some(digest);
+                Ok(self.dispatch(ExecStage::Fix))
+            }
+            (phase, event) => Err(MachineError::UnexpectedEvent(format!(
+                "{event:?} in phase {phase:?}"
+            ))),
+        }
+    }
+
+    /// Review-HOLD iterations so far (for evidence diagnostics).
+    #[must_use]
+    pub const fn review_holds(&self) -> u32 {
+        self.review_holds
+    }
+
+    /// Test-FAIL iterations so far (for evidence diagnostics).
+    #[must_use]
+    pub const fn test_fails(&self) -> u32 {
+        self.test_fails
+    }
+}
+
+fn require(
+    artifacts: &[NamedDigest],
+    stage: &'static str,
+    name: &str,
+) -> Result<String, MachineError> {
+    artifacts
+        .iter()
+        .find(|artifact| artifact.name == name)
+        .map(|artifact| artifact.digest.clone())
+        .ok_or_else(|| MachineError::MissingArtifact {
+            stage,
+            name: name.to_owned(),
+        })
+}
+
+// ---------------------------------------------------------------------------
+// Terminal evidence assembly (FR9).
+// ---------------------------------------------------------------------------
+
+/// One completed stage, fully durable: everything here must come from
+/// replay-stable sources (operation rows, attribution rows, CAS digests) so
+/// the terminal envelope is byte-identical across replays.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompletedStageRecord {
+    pub stage: ExecStage,
+    pub stage_id: Uuid,
+    pub attempt: u32,
+    pub verdict: StageVerdict,
+    pub started_at: DateTime<Utc>,
+    pub ended_at: DateTime<Utc>,
+    /// Named input digests (recorded as plain digests in evidence).
+    pub inputs: Vec<NamedDigest>,
+    /// Named output digests.
+    pub artifacts: Vec<NamedDigest>,
+    /// Model invocations derived from attribution rows; empty for the
+    /// deterministic test stage.
+    pub invocations: Vec<ModelInvocation>,
+    /// Performer id for probabilistic stages (the invoked model).
+    pub performer: Option<String>,
+}
+
+/// Terminal outcome handed to the envelope builder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalOutcome {
+    /// Accepted under `acceptance-tests`; the result-tree digest is bound
+    /// in `outcome.measures` (the frozen `AcceptanceBasis` enum carries no
+    /// free-form slot).
+    Converged { result_tree_digest: String },
+    Escalated {
+        gate: String,
+        iterations: u32,
+        defects: Vec<String>,
+    },
+}
+
+/// Durable identity facts recorded in every terminal envelope.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnvelopeIdentity {
+    pub request_id: Uuid,
+    pub planning_request_id: Uuid,
+    pub workflow_version: String,
+    pub policy_version: String,
+    pub target_refs: Vec<String>,
+    pub risk_tier: RiskTier,
+    pub budget_usd: f64,
+    /// Admission binding triple measures (E-03) plus any extra bindings.
+    pub binding_measures: Vec<String>,
+    /// The blessed plan consumption, carried on the execution envelope's
+    /// consumption leg (E2-18 shape).
+    pub consumption: Option<EvidenceConsumptionV2>,
+}
+
+/// Builds the single terminal `evidence-envelope.v2` for the execution
+/// request. Pure function of durable inputs: serializing twice yields
+/// identical bytes, which `append_idempotent` requires.
+pub fn build_terminal_envelope(
+    identity: &EnvelopeIdentity,
+    stages: &[CompletedStageRecord],
+    outcome: &TerminalOutcome,
+) -> EvidenceEnvelopeV2 {
+    let stage_records: Vec<StageRecordV1> = stages.iter().map(stage_record).collect();
+    let model_cost_usd: f64 = stages
+        .iter()
+        .flat_map(|stage| stage.invocations.iter())
+        .filter_map(|invocation| invocation.cost_usd)
+        .sum();
+    let budget_utilization = if identity.budget_usd > 0.0 {
+        model_cost_usd / identity.budget_usd
+    } else {
+        0.0
+    };
+    // SALSA-2-17 N1 semantics, carried over: a final metered call can land
+    // past the budget line. Record the single modeled overshoot exception
+    // so the evidence stays appendable; utilization above the 2.0 schema
+    // ceiling still fails closed at validation. The timestamp is the last
+    // durable stage completion — replay-stable by construction.
+    let exceptions = (budget_utilization > 1.0).then(|| {
+        let at = stages
+            .iter()
+            .map(|stage| stage.ended_at)
+            .max()
+            .unwrap_or_default();
+        vec![PolicyException {
+            kind: ExceptionKind::BudgetOvershoot,
+            detail: format!(
+                "model spend ${model_cost_usd:.2} exceeded budget ${:.2} \
+                 (utilization {budget_utilization:.4}); final call completed past \
+                 the admission check",
+                identity.budget_usd
+            ),
+            at,
+        }]
+    });
+
+    let mut measures = identity.binding_measures.clone();
+    measures.push(format!(
+        "execution.planning_request_id={}",
+        identity.planning_request_id
+    ));
+    let outcome = match outcome {
+        TerminalOutcome::Converged { result_tree_digest } => {
+            measures.push(format!("result-tree.v1={result_tree_digest}"));
+            EvidenceOutcomeV2 {
+                status: OutcomeStatus::Accepted,
+                acceptance_basis: Some(vec![AcceptanceBasis::AcceptanceTests]),
+                measures: Some(measures),
+                escalation: None,
+                disposition: None,
+            }
+        }
+        TerminalOutcome::Escalated {
+            gate,
+            iterations,
+            defects,
+        } => EvidenceOutcomeV2 {
+            status: OutcomeStatus::Escalated,
+            acceptance_basis: None,
+            measures: Some(measures),
+            escalation: Some(EscalationRecordV1 {
+                gate: gate.clone(),
+                iterations: (*iterations).max(1),
+                defects: if defects.is_empty() {
+                    vec![format!("escalation-without-named-defects: {gate}")]
+                } else {
+                    defects.clone()
+                },
+                disposition: None,
+            }),
+            disposition: None,
+        },
+    };
+
+    EvidenceEnvelopeV2 {
+        schema_version: EVIDENCE_SCHEMA_VERSION_V2.to_owned(),
+        request_id: identity.request_id,
+        request_type: EvidenceRequestTypeV1::Execute,
+        provenance: Provenance {
+            workflow_version: identity.workflow_version.clone(),
+            policy_version: identity.policy_version.clone(),
+            skill_versions: None,
+            context_sources: None,
+            target_refs: Some(identity.target_refs.clone()),
+        },
+        stages: stage_records,
+        compensations: None,
+        checks: None,
+        policy: PolicyRecord {
+            risk_tier: identity.risk_tier,
+            tier_raised: None,
+            decisions: vec![],
+            exceptions,
+        },
+        economics: Economics {
+            model_cost_usd,
+            imputed_cost_usd: None,
+            execution_seconds: None,
+            human_review_seconds: None,
+            budget_utilization,
+        },
+        decisions: None,
+        approvals: None,
+        consumptions: identity.consumption.clone().map(|entry| vec![entry]),
+        pull_request: None,
+        release: None,
+        outcome,
+    }
+}
+
+fn stage_record(stage: &CompletedStageRecord) -> StageRecordV1 {
+    let kind = stage.stage.kind();
+    let actor = Some(EvidenceActorV1 {
+        performer: match (&stage.performer, kind) {
+            (Some(model), _) => PerformerV1 {
+                kind: PerformerKindV1::Model,
+                id: model.clone(),
+            },
+            (None, _) => PerformerV1 {
+                kind: PerformerKindV1::Service,
+                id: ORCHESTRATION_PRINCIPAL.to_owned(),
+            },
+        },
+        accountable: ORCHESTRATION_PRINCIPAL.to_owned(),
+    });
+    StageRecordV1 {
+        stage_id: stage.stage_id,
+        name: stage.stage.name_v1(),
+        kind,
+        actor,
+        verdict_kind: stage.stage.verdict_kind(),
+        verdict: stage.verdict,
+        defects: None,
+        started_at: stage.started_at,
+        ended_at: stage.ended_at,
+        attempts: u64::from(stage.attempt),
+        format_repairs: None,
+        execution_plane: Some("plane-a".to_owned()),
+        inputs: Some(
+            stage
+                .inputs
+                .iter()
+                .map(|input| input.digest.clone())
+                .collect(),
+        ),
+        artifacts: Some(
+            stage
+                .artifacts
+                .iter()
+                .map(|artifact| artifact.digest.clone())
+                .collect(),
+        ),
+        digest_lineage: None,
+        pre_invocation_failure: None,
+        model_invocations: if stage.invocations.is_empty() {
+            None
+        } else {
+            Some(stage.invocations.clone())
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIMITS: LoopLimits = LoopLimits {
+        review_max_loops: 3,
+        test_max_loops: 2,
+    };
+
+    fn digest(byte: u8) -> String {
+        format!("sha256:{}", hex_repeat(byte))
+    }
+
+    fn hex_repeat(byte: u8) -> String {
+        format!("{byte:02x}").repeat(32)
+    }
+
+    fn completed(
+        stage: ExecStage,
+        verdict: StageVerdict,
+        artifacts: &[(&str, u8)],
+    ) -> MachineEvent {
+        MachineEvent::StageCompleted {
+            stage,
+            verdict,
+            artifacts: artifacts
+                .iter()
+                .map(|(name, byte)| NamedDigest::new(name, &digest(*byte)))
+                .collect(),
+        }
+    }
+
+    fn expect_dispatch(directive: Directive) -> StageDispatch {
+        match directive {
+            Directive::Dispatch(dispatch) => dispatch,
+            other => panic!("expected dispatch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn happy_path_routes_code_review_test_and_converges() {
+        let ticket = digest(0x01);
+        let test_command = digest(0x02);
+        let (mut machine, first) = ExecutionMachine::new(LIMITS, &ticket, &test_command);
+
+        let code = expect_dispatch(first);
+        assert_eq!(code.stage, ExecStage::Code);
+        assert_eq!(code.attempt, 1);
+        assert_eq!(code.inputs, vec![NamedDigest::new("ticket", &ticket)]);
+
+        let review = expect_dispatch(
+            machine
+                .advance(completed(
+                    ExecStage::Code,
+                    StageVerdict::Report,
+                    &[(PATCH_ARTIFACT, 0x10)],
+                ))
+                .unwrap(),
+        );
+        assert_eq!(review.stage, ExecStage::Review);
+        assert_eq!(
+            review.inputs,
+            vec![
+                NamedDigest::new("ticket", &ticket),
+                NamedDigest::new("patch", &digest(0x10)),
+            ]
+        );
+
+        let test = expect_dispatch(
+            machine
+                .advance(completed(
+                    ExecStage::Review,
+                    StageVerdict::Go,
+                    &[(REVIEW_FINDINGS_ARTIFACT, 0x11)],
+                ))
+                .unwrap(),
+        );
+        assert_eq!(test.stage, ExecStage::Test);
+        assert_eq!(
+            test.inputs,
+            vec![
+                NamedDigest::new("patch", &digest(0x10)),
+                NamedDigest::new("test-command", &test_command),
+            ]
+        );
+
+        let terminal = machine
+            .advance(completed(
+                ExecStage::Test,
+                StageVerdict::Pass,
+                &[(TEST_REPORT_ARTIFACT, 0x12), (RESULT_TREE_ARTIFACT, 0x13)],
+            ))
+            .unwrap();
+        assert_eq!(
+            terminal,
+            Directive::Converged {
+                result_tree_digest: digest(0x13)
+            }
+        );
+    }
+
+    #[test]
+    fn review_hold_routes_fix_with_findings_then_rereview() {
+        let (mut machine, _) = ExecutionMachine::new(LIMITS, &digest(1), &digest(2));
+        machine
+            .advance(completed(
+                ExecStage::Code,
+                StageVerdict::Report,
+                &[(PATCH_ARTIFACT, 0x10)],
+            ))
+            .unwrap();
+        let fix = expect_dispatch(
+            machine
+                .advance(completed(
+                    ExecStage::Review,
+                    StageVerdict::Hold,
+                    &[(REVIEW_FINDINGS_ARTIFACT, 0x20)],
+                ))
+                .unwrap(),
+        );
+        assert_eq!(fix.stage, ExecStage::Fix);
+        assert_eq!(
+            fix.inputs,
+            vec![
+                NamedDigest::new("ticket", &digest(1)),
+                NamedDigest::new("patch", &digest(0x10)),
+                NamedDigest::new("findings", &digest(0x20)),
+            ]
+        );
+
+        // Fix produces a NEW patch; review attempt 2 consumes it.
+        let review = expect_dispatch(
+            machine
+                .advance(completed(
+                    ExecStage::Fix,
+                    StageVerdict::Report,
+                    &[(PATCH_ARTIFACT, 0x30)],
+                ))
+                .unwrap(),
+        );
+        assert_eq!(review.stage, ExecStage::Review);
+        assert_eq!(review.attempt, 2);
+        assert_eq!(
+            review.inputs,
+            vec![
+                NamedDigest::new("ticket", &digest(1)),
+                NamedDigest::new("patch", &digest(0x30)),
+            ]
+        );
+        assert_eq!(machine.review_holds(), 1);
+    }
+
+    #[test]
+    fn review_hold_exhaustion_escalates_with_gate_and_iterations() {
+        let (mut machine, _) = ExecutionMachine::new(LIMITS, &digest(1), &digest(2));
+        machine
+            .advance(completed(
+                ExecStage::Code,
+                StageVerdict::Report,
+                &[(PATCH_ARTIFACT, 0x10)],
+            ))
+            .unwrap();
+        for round in 0..2 {
+            machine
+                .advance(completed(
+                    ExecStage::Review,
+                    StageVerdict::Hold,
+                    &[(REVIEW_FINDINGS_ARTIFACT, 0x20 + round)],
+                ))
+                .unwrap();
+            machine
+                .advance(completed(
+                    ExecStage::Fix,
+                    StageVerdict::Report,
+                    &[(PATCH_ARTIFACT, 0x30 + round)],
+                ))
+                .unwrap();
+        }
+        let terminal = machine
+            .advance(completed(
+                ExecStage::Review,
+                StageVerdict::Hold,
+                &[(REVIEW_FINDINGS_ARTIFACT, 0x2f)],
+            ))
+            .unwrap();
+        match terminal {
+            Directive::Escalated {
+                gate,
+                iterations,
+                defects,
+            } => {
+                assert_eq!(gate, "review");
+                assert_eq!(iterations, 3);
+                assert!(defects[0].contains("review-hold-exhaustion"));
+            }
+            other => panic!("expected escalation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_fail_transforms_then_fixes_then_rereviews() {
+        let (mut machine, _) = ExecutionMachine::new(LIMITS, &digest(1), &digest(2));
+        machine
+            .advance(completed(
+                ExecStage::Code,
+                StageVerdict::Report,
+                &[(PATCH_ARTIFACT, 0x10)],
+            ))
+            .unwrap();
+        machine
+            .advance(completed(
+                ExecStage::Review,
+                StageVerdict::Go,
+                &[(REVIEW_FINDINGS_ARTIFACT, 0x11)],
+            ))
+            .unwrap();
+        let transform = machine
+            .advance(completed(
+                ExecStage::Test,
+                StageVerdict::Fail,
+                &[(TEST_REPORT_ARTIFACT, 0x40)],
+            ))
+            .unwrap();
+        assert_eq!(
+            transform,
+            Directive::TransformFailure {
+                test_report_digest: digest(0x40),
+                patch_digest: digest(0x10),
+            }
+        );
+        let fix = expect_dispatch(
+            machine
+                .advance(MachineEvent::FindingsReady {
+                    digest: digest(0x41),
+                })
+                .unwrap(),
+        );
+        assert_eq!(fix.stage, ExecStage::Fix);
+        assert_eq!(
+            fix.inputs,
+            vec![
+                NamedDigest::new("ticket", &digest(1)),
+                NamedDigest::new("patch", &digest(0x10)),
+                NamedDigest::new("findings", &digest(0x41)),
+            ]
+        );
+        // After the fix, routing returns to review — never straight to test.
+        let review = expect_dispatch(
+            machine
+                .advance(completed(
+                    ExecStage::Fix,
+                    StageVerdict::Report,
+                    &[(PATCH_ARTIFACT, 0x50)],
+                ))
+                .unwrap(),
+        );
+        assert_eq!(review.stage, ExecStage::Review);
+        assert_eq!(machine.test_fails(), 1);
+    }
+
+    #[test]
+    fn test_fail_exhaustion_escalates_separately_from_review_budget() {
+        let (mut machine, _) = ExecutionMachine::new(LIMITS, &digest(1), &digest(2));
+        machine
+            .advance(completed(
+                ExecStage::Code,
+                StageVerdict::Report,
+                &[(PATCH_ARTIFACT, 0x10)],
+            ))
+            .unwrap();
+        machine
+            .advance(completed(
+                ExecStage::Review,
+                StageVerdict::Go,
+                &[(REVIEW_FINDINGS_ARTIFACT, 0x11)],
+            ))
+            .unwrap();
+        machine
+            .advance(completed(
+                ExecStage::Test,
+                StageVerdict::Fail,
+                &[(TEST_REPORT_ARTIFACT, 0x40)],
+            ))
+            .unwrap();
+        machine
+            .advance(MachineEvent::FindingsReady {
+                digest: digest(0x41),
+            })
+            .unwrap();
+        machine
+            .advance(completed(
+                ExecStage::Fix,
+                StageVerdict::Report,
+                &[(PATCH_ARTIFACT, 0x50)],
+            ))
+            .unwrap();
+        // One review HOLD here must NOT consume the test budget.
+        machine
+            .advance(completed(
+                ExecStage::Review,
+                StageVerdict::Hold,
+                &[(REVIEW_FINDINGS_ARTIFACT, 0x51)],
+            ))
+            .unwrap();
+        machine
+            .advance(completed(
+                ExecStage::Fix,
+                StageVerdict::Report,
+                &[(PATCH_ARTIFACT, 0x52)],
+            ))
+            .unwrap();
+        machine
+            .advance(completed(
+                ExecStage::Review,
+                StageVerdict::Go,
+                &[(REVIEW_FINDINGS_ARTIFACT, 0x53)],
+            ))
+            .unwrap();
+        let terminal = machine
+            .advance(completed(
+                ExecStage::Test,
+                StageVerdict::Fail,
+                &[(TEST_REPORT_ARTIFACT, 0x60)],
+            ))
+            .unwrap();
+        match terminal {
+            Directive::Escalated {
+                gate,
+                iterations,
+                defects,
+            } => {
+                assert_eq!(gate, "test");
+                assert_eq!(iterations, 2);
+                assert!(defects[0].contains("test-fail-exhaustion"));
+            }
+            other => panic!("expected escalation, got {other:?}"),
+        }
+        assert_eq!(machine.review_holds(), 1);
+    }
+
+    #[test]
+    fn missing_required_artifacts_are_protocol_errors() {
+        let (mut machine, _) = ExecutionMachine::new(LIMITS, &digest(1), &digest(2));
+        let error = machine
+            .advance(completed(ExecStage::Code, StageVerdict::Report, &[]))
+            .unwrap_err();
+        assert_eq!(
+            error,
+            MachineError::MissingArtifact {
+                stage: "code",
+                name: PATCH_ARTIFACT.to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn terminal_envelope_is_deterministic_and_binds_the_result_tree() {
+        let now = DateTime::parse_from_rfc3339("2026-02-07T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let identity = EnvelopeIdentity {
+            request_id: Uuid::parse_str("01890a5d-ac96-774b-bcce-b302099a8057").unwrap(),
+            planning_request_id: Uuid::parse_str("01890a5d-ac96-774b-bcce-b302099a8058").unwrap(),
+            workflow_version: "execution-workflow.v1".to_owned(),
+            policy_version: "policy.v1".to_owned(),
+            target_refs: vec![format!("repo@{}", "a".repeat(40))],
+            risk_tier: RiskTier::T2,
+            budget_usd: 15.0,
+            binding_measures: vec![
+                format!("admission.decomposition_digest={}", digest(3)),
+                "admission.ticket_index=0".to_owned(),
+                format!("admission.ticket_digest={}", digest(4)),
+            ],
+            consumption: None,
+        };
+        let stages = vec![CompletedStageRecord {
+            stage: ExecStage::Test,
+            stage_id: Uuid::parse_str("01890a5d-ac96-774b-bcce-b302099a8059").unwrap(),
+            attempt: 1,
+            verdict: StageVerdict::Pass,
+            started_at: now,
+            ended_at: now,
+            inputs: vec![NamedDigest::new("patch", &digest(0x10))],
+            artifacts: vec![
+                NamedDigest::new(TEST_REPORT_ARTIFACT, &digest(0x12)),
+                NamedDigest::new(RESULT_TREE_ARTIFACT, &digest(0x13)),
+            ],
+            invocations: vec![],
+            performer: None,
+        }];
+        let outcome = TerminalOutcome::Converged {
+            result_tree_digest: digest(0x13),
+        };
+        let first =
+            serde_json::to_vec(&build_terminal_envelope(&identity, &stages, &outcome)).unwrap();
+        let second =
+            serde_json::to_vec(&build_terminal_envelope(&identity, &stages, &outcome)).unwrap();
+        assert_eq!(first, second);
+        let value: serde_json::Value = serde_json::from_slice(&first).unwrap();
+        assert_eq!(value["schema_version"], "evidence-envelope.v2");
+        assert_eq!(value["request_type"], "execute");
+        assert_eq!(value["outcome"]["status"], "accepted");
+        assert_eq!(value["outcome"]["acceptance_basis"][0], "acceptance-tests");
+        let measures = value["outcome"]["measures"].as_array().unwrap();
+        assert!(
+            measures
+                .iter()
+                .any(|measure| measure.as_str().unwrap()
+                    == format!("result-tree.v1={}", digest(0x13)))
+        );
+        assert!(measures.iter().any(|measure| {
+            measure
+                .as_str()
+                .unwrap()
+                .starts_with("admission.ticket_digest=")
+        }));
+    }
+}

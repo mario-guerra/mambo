@@ -16,6 +16,7 @@ uuid = "1.29.3"
 [dev-dependencies]
 approvals = { path = "../approvals" }
 artifact-store = { path = "../artifact-store" }
+chrono = "0.4"
 evidence = { path = "../evidence" }
 identity = { path = "../identity" }
 model-gateway = { path = "../model-gateway" }

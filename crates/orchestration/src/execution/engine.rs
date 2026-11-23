@@ -1,0 +1,1338 @@
+//! The durable execution engine (SALSA-2-11, FR2–FR9): drives the pure
+//! [`ExecutionMachine`] through ports so every effect crosses an explicit,
+//! testable boundary.
+//!
+//! Crash-safety protocol (E-SALSA-2-11-05), per artifact-producing stage:
+//! 1. `insert_dispatched` commits `(request_id, stage_name, attempt)` BEFORE
+//!    the runner is invoked.
+//! 2. The runner executes exactly once per dispatched row. On replay, an
+//!    `AlreadyCompleted` row replays the stored outcome without
+//!    redispatching; a `dispatched`-without-completion row is IN-DOUBT and
+//!    escalates — the runner is never re-invoked for it.
+//! 3. Completion (outputs, verdict, disposition) and every idempotency
+//!    claim commit in ONE transaction. `CleanupFailed` is a COMPLETED
+//!    disposition that escalates — never in-doubt.
+//! 4. The terminal envelope is rebuilt from durable rows only (operation
+//!    timestamps, attribution-derived invocations, CAS digests), so a
+//!    replayed `append_idempotent` sees byte-identical bytes.
+//!
+//! Claim contract (ticket N3): each completed stage claims every output
+//! under `request:{stage}:{artifact}:attempt:{n}` (attempt-qualified —
+//! review/fix/test legitimately rerun with different bytes, and claims are
+//! immutable), the transformed findings claim
+//! `request:test:findings:attempt:{n}`, and the final result tree claims
+//! the literal `request:result-tree:v1` atomically with the passing test
+//! completion.
+
+use contracts::{EvidenceConsumptionV2, RiskTier, StageVerdict};
+use stage_runner::execution::RESULT_TREE_ARTIFACT;
+use uuid::Uuid;
+
+use super::{
+    ExecutionRequest,
+    admission::Admission,
+    machine::{
+        CompletedStageRecord, Directive, EnvelopeIdentity, ExecStage, ExecutionMachine, LoopLimits,
+        MachineError, MachineEvent, NamedDigest, RESULT_TREE_CLAIM_KEY, StageDispatch,
+        TerminalOutcome, build_terminal_envelope,
+    },
+    persistence::{
+        CompletedOperation, CompletionDisposition, DispatchState, ExecutionStateError,
+        OperationOutput, PendingClaim,
+    },
+    transformer::transform_failed_test_report,
+};
+
+/// A successful stage run as the driver reports it. Everything evidential
+/// (timestamps, invocations) is re-derived from durable sources instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriverStageOutcome {
+    pub verdict: StageVerdict,
+    pub artifacts: Vec<NamedDigest>,
+    /// True when primary work completed and persisted but cleanup failed
+    /// (`ExecutionError::CleanupFailed`): completed + escalate, never
+    /// in-doubt.
+    pub cleanup_failed: bool,
+}
+
+/// Replay-stable accounting for a stage: the model invocations attributed
+/// to `(request_id, stage_id)` and the performing model id. Deterministic
+/// stages return an empty set.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct StageAccounting {
+    pub performer: Option<String>,
+    pub invocations: Vec<contracts::ModelInvocation>,
+}
+
+/// A stage-run failure (validation, tooling, budget, …): terminal for the
+/// request. The operation row stays `dispatched`, which a replay reports
+/// as in-doubt — the same escalated terminal, never a second run.
+#[derive(Debug)]
+pub struct DriverFailure {
+    pub taxonomy: String,
+    pub detail: String,
+}
+
+/// Runs one execution stage through the merged runner (or a scripted fake).
+#[allow(async_fn_in_trait)]
+pub trait StageDriver {
+    /// Executes the dispatched stage exactly once under `stage_id`.
+    async fn run_stage(
+        &mut self,
+        dispatch: &StageDispatch,
+        stage_id: Uuid,
+    ) -> Result<DriverStageOutcome, DriverFailure>;
+
+    /// Replay-stable accounting for a completed stage (attribution rows
+    /// keyed by `stage_id` in production).
+    async fn stage_accounting(
+        &mut self,
+        stage: ExecStage,
+        stage_id: Uuid,
+    ) -> Result<StageAccounting, DriverFailure>;
+}
+
+/// Durable operation state and claims (production: `ExecutionStateRepo`).
+#[allow(async_fn_in_trait)]
+pub trait StatePort {
+    async fn insert_dispatched(
+        &self,
+        request_id: Uuid,
+        stage_name: &str,
+        attempt: i32,
+        stage_id: Uuid,
+        input_digests: &[String],
+    ) -> Result<DispatchState, ExecutionStateError>;
+
+    #[allow(clippy::too_many_arguments)]
+    async fn complete_operation(
+        &self,
+        request_id: Uuid,
+        stage_name: &str,
+        attempt: i32,
+        verdict: &str,
+        disposition: CompletionDisposition,
+        outputs: &[OperationOutput],
+        claims: &[PendingClaim],
+    ) -> Result<(), ExecutionStateError>;
+
+    async fn completed_operation(
+        &self,
+        request_id: Uuid,
+        stage_name: &str,
+        attempt: i32,
+    ) -> Result<Option<CompletedOperation>, ExecutionStateError>;
+
+    async fn claim(
+        &self,
+        request_id: Uuid,
+        key: &str,
+        digest: &str,
+    ) -> Result<(), ExecutionStateError>;
+}
+
+/// Content-addressed bytes (production: `ArtifactStore`).
+#[allow(async_fn_in_trait)]
+pub trait BlobPort {
+    async fn get(&self, digest: &str) -> Result<Option<Vec<u8>>, String>;
+    async fn put(&self, bytes: &[u8], media_type: &str) -> Result<String, String>;
+}
+
+/// Terminal evidence append (production: `EvidenceStore::append_idempotent`
+/// after `evidence::validate_declared`).
+#[allow(async_fn_in_trait)]
+pub trait EvidencePort {
+    async fn append_idempotent(
+        &self,
+        request_id: Uuid,
+        envelope: &[u8],
+    ) -> Result<(i64, String), String>;
+}
+
+/// Engine configuration resolved by the workflow wiring from trusted
+/// runtime configuration (never from request payloads).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EngineConfig {
+    pub limits: LoopLimits,
+    pub workflow_version: String,
+    pub policy_version: String,
+    pub budget_usd: f64,
+}
+
+/// The appended terminal evidence.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExecutionTerminal {
+    pub outcome: TerminalOutcome,
+    pub envelope: Vec<u8>,
+    pub evidence_seq: i64,
+    pub evidence_hash: String,
+}
+
+/// Engine failures that cannot produce a terminal envelope (infrastructure
+/// refusals and protocol bugs). Gate failures (exhaustion, in-doubt,
+/// cleanup-failed, stage failure) are NOT errors — they terminate with an
+/// escalated envelope.
+#[derive(Debug)]
+pub enum EngineError {
+    State(ExecutionStateError),
+    Machine(MachineError),
+    Blob(String),
+    Evidence(String),
+    Protocol(String),
+}
+
+impl std::fmt::Display for EngineError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::State(error) => write!(formatter, "execution state failure: {error}"),
+            Self::Machine(error) => write!(formatter, "routing protocol violation: {error}"),
+            Self::Blob(detail) => write!(formatter, "artifact access failure: {detail}"),
+            Self::Evidence(detail) => write!(formatter, "evidence append failure: {detail}"),
+            Self::Protocol(detail) => write!(formatter, "engine protocol violation: {detail}"),
+        }
+    }
+}
+
+impl std::error::Error for EngineError {}
+
+impl From<ExecutionStateError> for EngineError {
+    fn from(error: ExecutionStateError) -> Self {
+        Self::State(error)
+    }
+}
+
+impl From<MachineError> for EngineError {
+    fn from(error: MachineError) -> Self {
+        Self::Machine(error)
+    }
+}
+
+fn parse_verdict(value: &str) -> Result<StageVerdict, EngineError> {
+    match value {
+        "pass" => Ok(StageVerdict::Pass),
+        "fail" => Ok(StageVerdict::Fail),
+        "go" => Ok(StageVerdict::Go),
+        "hold" => Ok(StageVerdict::Hold),
+        "report" => Ok(StageVerdict::Report),
+        other => Err(EngineError::Protocol(format!(
+            "stored verdict {other:?} is not a stage verdict"
+        ))),
+    }
+}
+
+fn completion_claims(dispatch: &StageDispatch, outcome: &DriverStageOutcome) -> Vec<PendingClaim> {
+    let mut claims: Vec<PendingClaim> = outcome
+        .artifacts
+        .iter()
+        .map(|artifact| PendingClaim {
+            key: format!(
+                "request:{}:{}:attempt:{}",
+                dispatch.stage.as_str(),
+                artifact.name,
+                dispatch.attempt
+            ),
+            digest: artifact.digest.clone(),
+        })
+        .collect();
+    if dispatch.stage == ExecStage::Test
+        && outcome.verdict == StageVerdict::Pass
+        && let Some(tree) = outcome
+            .artifacts
+            .iter()
+            .find(|artifact| artifact.name == RESULT_TREE_ARTIFACT)
+    {
+        claims.push(PendingClaim {
+            key: RESULT_TREE_CLAIM_KEY.to_owned(),
+            digest: tree.digest.clone(),
+        });
+    }
+    claims
+}
+
+/// Drives one admitted execution request to its single terminal envelope.
+/// Deterministic given durable state: replays converge on identical bytes.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_execution<D, S, B, E>(
+    request: &ExecutionRequest,
+    admission: &Admission,
+    consumption: Option<EvidenceConsumptionV2>,
+    config: &EngineConfig,
+    driver: &mut D,
+    state: &S,
+    blobs: &B,
+    evidence: &E,
+) -> Result<ExecutionTerminal, EngineError>
+where
+    D: StageDriver,
+    S: StatePort,
+    B: BlobPort,
+    E: EvidencePort,
+{
+    let (mut machine, mut directive) = ExecutionMachine::new(
+        config.limits,
+        &admission.ticket_digest,
+        &admission.test_command_digest,
+    );
+    let mut records: Vec<CompletedStageRecord> = Vec::new();
+
+    let terminal_outcome = loop {
+        match directive {
+            Directive::Dispatch(ref dispatch) => {
+                let dispatch = dispatch.clone();
+                let input_digests: Vec<String> = dispatch
+                    .inputs
+                    .iter()
+                    .map(|input| input.digest.clone())
+                    .collect();
+                let minted = Uuid::now_v7();
+                let dispatched = state
+                    .insert_dispatched(
+                        request.request_id,
+                        dispatch.stage.as_str(),
+                        dispatch.attempt as i32,
+                        minted,
+                        &input_digests,
+                    )
+                    .await?;
+                let operation = match dispatched {
+                    DispatchState::Dispatched { stage_id } => {
+                        match driver.run_stage(&dispatch, stage_id).await {
+                            Ok(outcome) => {
+                                let disposition = if outcome.cleanup_failed {
+                                    CompletionDisposition::CleanupFailed
+                                } else {
+                                    CompletionDisposition::Completed
+                                };
+                                let outputs: Vec<OperationOutput> = outcome
+                                    .artifacts
+                                    .iter()
+                                    .map(|artifact| OperationOutput {
+                                        name: artifact.name.clone(),
+                                        digest: artifact.digest.clone(),
+                                    })
+                                    .collect();
+                                let claims = completion_claims(&dispatch, &outcome);
+                                state
+                                    .complete_operation(
+                                        request.request_id,
+                                        dispatch.stage.as_str(),
+                                        dispatch.attempt as i32,
+                                        outcome.verdict.as_str(),
+                                        disposition,
+                                        &outputs,
+                                        &claims,
+                                    )
+                                    .await?;
+                                state
+                                    .completed_operation(
+                                        request.request_id,
+                                        dispatch.stage.as_str(),
+                                        dispatch.attempt as i32,
+                                    )
+                                    .await?
+                                    .ok_or_else(|| {
+                                        EngineError::Protocol(
+                                            "completed operation not readable after completion"
+                                                .to_owned(),
+                                        )
+                                    })?
+                            }
+                            Err(failure) => {
+                                // The row stays dispatched: a replay sees
+                                // in-doubt and escalates identically.
+                                break TerminalOutcome::Escalated {
+                                    gate: dispatch.stage.as_str().to_owned(),
+                                    iterations: dispatch.attempt,
+                                    defects: vec![format!(
+                                        "stage-failure ({}): {}",
+                                        failure.taxonomy, failure.detail
+                                    )],
+                                };
+                            }
+                        }
+                    }
+                    DispatchState::AlreadyCompleted(operation) => operation,
+                    DispatchState::InDoubt { stage_id } => {
+                        break TerminalOutcome::Escalated {
+                            gate: dispatch.stage.as_str().to_owned(),
+                            iterations: dispatch.attempt,
+                            defects: vec![format!(
+                                "in-doubt-operation: {} attempt {} (stage_id {stage_id}) was \
+                                 dispatched but never completed; refusing to redispatch",
+                                dispatch.stage.as_str(),
+                                dispatch.attempt
+                            )],
+                        };
+                    }
+                };
+
+                let accounting = driver
+                    .stage_accounting(dispatch.stage, operation.stage_id)
+                    .await
+                    .map_err(|failure| {
+                        EngineError::Protocol(format!(
+                            "stage accounting failed: {}: {}",
+                            failure.taxonomy, failure.detail
+                        ))
+                    })?;
+                let verdict = parse_verdict(&operation.verdict)?;
+                let artifacts: Vec<NamedDigest> = operation
+                    .outputs
+                    .iter()
+                    .map(|output| NamedDigest::new(&output.name, &output.digest))
+                    .collect();
+                records.push(CompletedStageRecord {
+                    stage: dispatch.stage,
+                    stage_id: operation.stage_id,
+                    attempt: dispatch.attempt,
+                    verdict,
+                    started_at: operation.dispatched_at,
+                    ended_at: operation.completed_at,
+                    inputs: dispatch.inputs.clone(),
+                    artifacts: artifacts.clone(),
+                    invocations: accounting.invocations,
+                    performer: accounting.performer,
+                });
+
+                if operation.disposition == CompletionDisposition::CleanupFailed {
+                    // Primary work is persisted and claimed; the request
+                    // still terminates escalated (E-05).
+                    break TerminalOutcome::Escalated {
+                        gate: dispatch.stage.as_str().to_owned(),
+                        iterations: dispatch.attempt,
+                        defects: vec![format!(
+                            "cleanup-failed: {} attempt {} completed its primary work but \
+                             workspace cleanup failed; artifacts are persisted and claimed",
+                            dispatch.stage.as_str(),
+                            dispatch.attempt
+                        )],
+                    };
+                }
+
+                directive = machine.advance(MachineEvent::StageCompleted {
+                    stage: dispatch.stage,
+                    verdict,
+                    artifacts,
+                })?;
+            }
+            Directive::TransformFailure {
+                ref test_report_digest,
+                ref patch_digest,
+            } => {
+                let report_bytes = blobs
+                    .get(test_report_digest)
+                    .await
+                    .map_err(EngineError::Blob)?
+                    .ok_or_else(|| {
+                        EngineError::Blob(format!(
+                            "failed test report {test_report_digest} is not in the CAS"
+                        ))
+                    })?;
+                let findings =
+                    transform_failed_test_report(&report_bytes, test_report_digest, patch_digest)
+                        .map_err(|error| {
+                        EngineError::Protocol(format!(
+                            "deterministic transformer refused the persisted report: {error}"
+                        ))
+                    })?;
+                let digest = blobs
+                    .put(&findings, "application/json")
+                    .await
+                    .map_err(EngineError::Blob)?;
+                state
+                    .claim(
+                        request.request_id,
+                        &format!("request:test:findings:attempt:{}", machine.test_fails()),
+                        &digest,
+                    )
+                    .await?;
+                directive = machine.advance(MachineEvent::FindingsReady { digest })?;
+            }
+            Directive::Converged { result_tree_digest } => {
+                break TerminalOutcome::Converged { result_tree_digest };
+            }
+            Directive::Escalated {
+                gate,
+                iterations,
+                defects,
+            } => {
+                break TerminalOutcome::Escalated {
+                    gate,
+                    iterations,
+                    defects,
+                };
+            }
+        }
+    };
+
+    let identity = EnvelopeIdentity {
+        request_id: request.request_id,
+        planning_request_id: request.planning_request_id,
+        workflow_version: config.workflow_version.clone(),
+        policy_version: config.policy_version.clone(),
+        target_refs: request.target_refs.clone(),
+        risk_tier: admission.risk_tier,
+        budget_usd: config.budget_usd,
+        binding_measures: admission.binding_measures(request.ticket_index),
+        consumption,
+    };
+    let envelope = build_terminal_envelope(&identity, &records, &terminal_outcome);
+    let bytes = serde_json::to_vec(&envelope)
+        .map_err(|error| EngineError::Protocol(format!("envelope serialization: {error}")))?;
+    let (evidence_seq, evidence_hash) = evidence
+        .append_idempotent(request.request_id, &bytes)
+        .await
+        .map_err(EngineError::Evidence)?;
+    Ok(ExecutionTerminal {
+        outcome: terminal_outcome,
+        envelope: bytes,
+        evidence_seq,
+        evidence_hash,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Production port implementations.
+// ---------------------------------------------------------------------------
+
+impl StatePort for super::persistence::ExecutionStateRepo {
+    async fn insert_dispatched(
+        &self,
+        request_id: Uuid,
+        stage_name: &str,
+        attempt: i32,
+        stage_id: Uuid,
+        input_digests: &[String],
+    ) -> Result<DispatchState, ExecutionStateError> {
+        Self::insert_dispatched(
+            self,
+            request_id,
+            stage_name,
+            attempt,
+            stage_id,
+            input_digests,
+        )
+        .await
+    }
+
+    async fn complete_operation(
+        &self,
+        request_id: Uuid,
+        stage_name: &str,
+        attempt: i32,
+        verdict: &str,
+        disposition: CompletionDisposition,
+        outputs: &[OperationOutput],
+        claims: &[PendingClaim],
+    ) -> Result<(), ExecutionStateError> {
+        Self::complete_operation(
+            self,
+            request_id,
+            stage_name,
+            attempt,
+            verdict,
+            disposition,
+            outputs,
+            claims,
+        )
+        .await
+    }
+
+    async fn completed_operation(
+        &self,
+        request_id: Uuid,
+        stage_name: &str,
+        attempt: i32,
+    ) -> Result<Option<CompletedOperation>, ExecutionStateError> {
+        Self::completed_operation(self, request_id, stage_name, attempt).await
+    }
+
+    async fn claim(
+        &self,
+        request_id: Uuid,
+        key: &str,
+        digest: &str,
+    ) -> Result<(), ExecutionStateError> {
+        Self::claim(self, request_id, key, digest)
+            .await
+            .map(|_| ())
+            .map_err(ExecutionStateError::Claim)
+    }
+}
+
+impl BlobPort for artifact_store::ArtifactStore {
+    async fn get(&self, digest: &str) -> Result<Option<Vec<u8>>, String> {
+        Self::get(self, digest)
+            .await
+            .map(|artifact| artifact.map(|artifact| artifact.content))
+            .map_err(|error| error.to_string())
+    }
+
+    async fn put(&self, bytes: &[u8], media_type: &str) -> Result<String, String> {
+        Self::put(self, bytes, media_type, artifact_store::Provenance::Factory)
+            .await
+            .map_err(|error| error.to_string())
+    }
+}
+
+impl EvidencePort for evidence::EvidenceStore {
+    async fn append_idempotent(
+        &self,
+        _request_id: Uuid,
+        envelope: &[u8],
+    ) -> Result<(i64, String), String> {
+        // `append_idempotent` validates the declared envelope (including
+        // the full v2 coded contract) before touching the chain.
+        Self::append_idempotent(self, envelope)
+            .await
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// Builds the escalated terminal envelope for an admission refusal (FR1):
+/// no stages ran, the gate is `admission`, and the defect names the exact
+/// failed check. Risk tier fails closed to T3 — classification cannot be
+/// read when admission itself refused.
+#[must_use]
+pub fn admission_failure_envelope(
+    request: &ExecutionRequest,
+    config: &EngineConfig,
+    reason: &str,
+) -> Vec<u8> {
+    let identity = EnvelopeIdentity {
+        request_id: request.request_id,
+        planning_request_id: request.planning_request_id,
+        workflow_version: config.workflow_version.clone(),
+        policy_version: config.policy_version.clone(),
+        target_refs: request.target_refs.clone(),
+        risk_tier: RiskTier::T3,
+        budget_usd: config.budget_usd,
+        binding_measures: vec![
+            format!(
+                "admission.decomposition_digest={}",
+                request.decomposition_digest
+            ),
+            format!("admission.ticket_index={}", request.ticket_index),
+        ],
+        consumption: None,
+    };
+    let outcome = TerminalOutcome::Escalated {
+        gate: "admission".to_owned(),
+        iterations: 1,
+        defects: vec![format!("admission-refused: {reason}")],
+    };
+    serde_json::to_vec(&build_terminal_envelope(&identity, &[], &outcome))
+        .expect("terminal envelope serializes")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::execution::tickets::TicketMember;
+    use contracts::{Accounting, ModelInvocation};
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    fn digest_of(byte: u8) -> String {
+        format!("sha256:{}", format!("{byte:02x}").repeat(32))
+    }
+
+    fn request() -> ExecutionRequest {
+        ExecutionRequest {
+            request_id: Uuid::now_v7(),
+            planning_request_id: Uuid::now_v7(),
+            approval_id: "approval-1".to_owned(),
+            asserted_plan_digest: digest_of(0xa0),
+            decomposition_digest: digest_of(0xa1),
+            ticket_index: 0,
+            parent_ticket_id: "SALSA-2".to_owned(),
+            target_refs: vec![format!("mario-guerra/salsa@{}", "a".repeat(40))],
+        }
+    }
+
+    fn admission() -> Admission {
+        Admission {
+            target: crate::execution::admission::TargetBinding {
+                repository: "mario-guerra/salsa".to_owned(),
+                pinned_ref: "a".repeat(40),
+            },
+            ticket: TicketMember {
+                id: "SALSA-2-11-A".to_owned(),
+                index: 0,
+                bytes: b"# SALSA-2-11-A: member\n".to_vec(),
+                digest: digest_of(0xb0),
+            },
+            ticket_digest: digest_of(0xb0),
+            test_command_digest: digest_of(0xb1),
+            decomposition_digest: digest_of(0xa1),
+            risk_tier: RiskTier::T2,
+        }
+    }
+
+    fn config() -> EngineConfig {
+        EngineConfig {
+            limits: LoopLimits {
+                review_max_loops: 3,
+                test_max_loops: 2,
+            },
+            workflow_version: "execution-workflow.v1".to_owned(),
+            policy_version: "policy.v1".to_owned(),
+            budget_usd: 15.0,
+        }
+    }
+
+    fn invocation() -> ModelInvocation {
+        ModelInvocation {
+            provider: "fake-provider".to_owned(),
+            model: "fake-model".to_owned(),
+            input_tokens: 10,
+            cached_input_tokens: None,
+            output_tokens: 5,
+            cost_usd: Some(0.01),
+            accounting: Accounting::GatewayMetered,
+            imputation_method: None,
+        }
+    }
+
+    // ---------------- fakes ----------------
+
+    #[derive(Default)]
+    struct FakeState {
+        operations: Mutex<HashMap<(String, i32), FakeOperation>>,
+        claims: Mutex<HashMap<String, String>>,
+    }
+
+    #[derive(Clone)]
+    struct FakeOperation {
+        stage_id: Uuid,
+        completed: Option<CompletedOperation>,
+    }
+
+    fn fixed_time(offset: i64) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::from_timestamp_micros(1_770_000_000_000_000 + offset).unwrap()
+    }
+
+    impl FakeState {
+        fn claim_inner(
+            claims: &mut HashMap<String, String>,
+            key: &str,
+            digest: &str,
+        ) -> Result<(), ExecutionStateError> {
+            if let Some(existing) = claims.get(key) {
+                if existing == digest {
+                    return Ok(());
+                }
+                return Err(ExecutionStateError::Claim(
+                    crate::execution::persistence::ClaimError::DigestMismatch {
+                        key: key.to_owned(),
+                        existing_digest: existing.clone(),
+                        attempted_digest: digest.to_owned(),
+                    },
+                ));
+            }
+            claims.insert(key.to_owned(), digest.to_owned());
+            Ok(())
+        }
+
+        fn seed_dispatched(&self, stage: &str, attempt: i32) {
+            self.operations.lock().unwrap().insert(
+                (stage.to_owned(), attempt),
+                FakeOperation {
+                    stage_id: Uuid::now_v7(),
+                    completed: None,
+                },
+            );
+        }
+    }
+
+    impl StatePort for FakeState {
+        async fn insert_dispatched(
+            &self,
+            _request_id: Uuid,
+            stage_name: &str,
+            attempt: i32,
+            stage_id: Uuid,
+            _input_digests: &[String],
+        ) -> Result<DispatchState, ExecutionStateError> {
+            let mut operations = self.operations.lock().unwrap();
+            if let Some(existing) = operations.get(&(stage_name.to_owned(), attempt)) {
+                return Ok(match &existing.completed {
+                    Some(op) => DispatchState::AlreadyCompleted(op.clone()),
+                    None => DispatchState::InDoubt {
+                        stage_id: existing.stage_id,
+                    },
+                });
+            }
+            operations.insert(
+                (stage_name.to_owned(), attempt),
+                FakeOperation {
+                    stage_id,
+                    completed: None,
+                },
+            );
+            Ok(DispatchState::Dispatched { stage_id })
+        }
+
+        async fn complete_operation(
+            &self,
+            _request_id: Uuid,
+            stage_name: &str,
+            attempt: i32,
+            verdict: &str,
+            disposition: CompletionDisposition,
+            outputs: &[OperationOutput],
+            claims: &[PendingClaim],
+        ) -> Result<(), ExecutionStateError> {
+            let mut claim_map = self.claims.lock().unwrap();
+            let staged: HashMap<String, String> = claim_map.clone();
+            let mut scratch = staged;
+            for claim in claims {
+                Self::claim_inner(&mut scratch, &claim.key, &claim.digest)?;
+            }
+            *claim_map = scratch;
+            drop(claim_map);
+            let mut operations = self.operations.lock().unwrap();
+            let entry = operations
+                .get_mut(&(stage_name.to_owned(), attempt))
+                .expect("completion of a dispatched operation");
+            let sequence = i64::from(attempt);
+            entry.completed = Some(CompletedOperation {
+                stage_id: entry.stage_id,
+                verdict: verdict.to_owned(),
+                disposition,
+                outputs: outputs.to_vec(),
+                dispatched_at: fixed_time(sequence * 2),
+                completed_at: fixed_time(sequence * 2 + 1),
+            });
+            Ok(())
+        }
+
+        async fn completed_operation(
+            &self,
+            _request_id: Uuid,
+            stage_name: &str,
+            attempt: i32,
+        ) -> Result<Option<CompletedOperation>, ExecutionStateError> {
+            Ok(self
+                .operations
+                .lock()
+                .unwrap()
+                .get(&(stage_name.to_owned(), attempt))
+                .and_then(|operation| operation.completed.clone()))
+        }
+
+        async fn claim(
+            &self,
+            _request_id: Uuid,
+            key: &str,
+            digest: &str,
+        ) -> Result<(), ExecutionStateError> {
+            Self::claim_inner(&mut self.claims.lock().unwrap(), key, digest)
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeBlobs {
+        content: Mutex<HashMap<String, Vec<u8>>>,
+    }
+
+    impl FakeBlobs {
+        fn seed(&self, bytes: &[u8]) -> String {
+            let digest = artifact_store::digest(bytes);
+            self.content
+                .lock()
+                .unwrap()
+                .insert(digest.clone(), bytes.to_vec());
+            digest
+        }
+    }
+
+    impl BlobPort for FakeBlobs {
+        async fn get(&self, digest: &str) -> Result<Option<Vec<u8>>, String> {
+            Ok(self.content.lock().unwrap().get(digest).cloned())
+        }
+
+        async fn put(&self, bytes: &[u8], _media_type: &str) -> Result<String, String> {
+            Ok(self.seed(bytes))
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeEvidence {
+        appended: Mutex<Option<Vec<u8>>>,
+    }
+
+    impl EvidencePort for FakeEvidence {
+        async fn append_idempotent(
+            &self,
+            _request_id: Uuid,
+            envelope: &[u8],
+        ) -> Result<(i64, String), String> {
+            // Mirror production: the declared envelope must pass the real
+            // coded validator before it can enter the chain.
+            evidence::validate_declared(envelope).map_err(|error| error.to_string())?;
+            let mut slot = self.appended.lock().unwrap();
+            if let Some(existing) = slot.as_ref() {
+                if existing != envelope {
+                    return Err("request already has a different terminal envelope".to_owned());
+                }
+            } else {
+                *slot = Some(envelope.to_vec());
+            }
+            Ok((1, "hash".to_owned()))
+        }
+    }
+
+    /// Scripted driver: pops one scripted result per `run_stage` call and
+    /// records the dispatch log.
+    struct ScriptedDriver {
+        script: Vec<Result<DriverStageOutcome, DriverFailure>>,
+        log: Vec<(ExecStage, u32)>,
+    }
+
+    impl ScriptedDriver {
+        fn new(script: Vec<Result<DriverStageOutcome, DriverFailure>>) -> Self {
+            Self {
+                script,
+                log: Vec::new(),
+            }
+        }
+    }
+
+    fn ok_outcome(
+        verdict: StageVerdict,
+        artifacts: &[(&str, u8)],
+    ) -> Result<DriverStageOutcome, DriverFailure> {
+        Ok(DriverStageOutcome {
+            verdict,
+            artifacts: artifacts
+                .iter()
+                .map(|(name, byte)| NamedDigest::new(name, &digest_of(*byte)))
+                .collect(),
+            cleanup_failed: false,
+        })
+    }
+
+    impl StageDriver for ScriptedDriver {
+        async fn run_stage(
+            &mut self,
+            dispatch: &StageDispatch,
+            _stage_id: Uuid,
+        ) -> Result<DriverStageOutcome, DriverFailure> {
+            self.log.push((dispatch.stage, dispatch.attempt));
+            if self.script.is_empty() {
+                panic!("driver invoked beyond its script: {:?}", dispatch.stage);
+            }
+            self.script.remove(0)
+        }
+
+        async fn stage_accounting(
+            &mut self,
+            stage: ExecStage,
+            _stage_id: Uuid,
+        ) -> Result<StageAccounting, DriverFailure> {
+            Ok(match stage {
+                ExecStage::Test => StageAccounting::default(),
+                _ => StageAccounting {
+                    performer: Some("fake-model".to_owned()),
+                    invocations: vec![invocation()],
+                },
+            })
+        }
+    }
+
+    use stage_runner::execution::{
+        PATCH_ARTIFACT, REVIEW_ARTIFACT, REVIEW_FINDINGS_ARTIFACT, TEST_REPORT_ARTIFACT,
+    };
+
+    #[tokio::test]
+    async fn happy_path_converges_claims_and_appends_valid_evidence() {
+        let request = request();
+        let state = FakeState::default();
+        let blobs = FakeBlobs::default();
+        let evidence_port = FakeEvidence::default();
+        let mut driver = ScriptedDriver::new(vec![
+            ok_outcome(StageVerdict::Report, &[(PATCH_ARTIFACT, 0x10)]),
+            ok_outcome(
+                StageVerdict::Go,
+                &[(REVIEW_ARTIFACT, 0x11), (REVIEW_FINDINGS_ARTIFACT, 0x12)],
+            ),
+            ok_outcome(
+                StageVerdict::Pass,
+                &[(TEST_REPORT_ARTIFACT, 0x13), (RESULT_TREE_ARTIFACT, 0x14)],
+            ),
+        ]);
+        let terminal = run_execution(
+            &request,
+            &admission(),
+            None,
+            &config(),
+            &mut driver,
+            &state,
+            &blobs,
+            &evidence_port,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            terminal.outcome,
+            TerminalOutcome::Converged {
+                result_tree_digest: digest_of(0x14)
+            }
+        );
+        assert_eq!(
+            driver.log,
+            vec![
+                (ExecStage::Code, 1),
+                (ExecStage::Review, 1),
+                (ExecStage::Test, 1)
+            ]
+        );
+        let claims = state.claims.lock().unwrap();
+        assert_eq!(
+            claims.get("request:code:patch.v1:attempt:1"),
+            Some(&digest_of(0x10))
+        );
+        assert_eq!(
+            claims.get("request:test:result-tree.v1:attempt:1"),
+            Some(&digest_of(0x14))
+        );
+        assert_eq!(claims.get(RESULT_TREE_CLAIM_KEY), Some(&digest_of(0x14)));
+        drop(claims);
+
+        let value: serde_json::Value = serde_json::from_slice(&terminal.envelope).unwrap();
+        assert_eq!(value["schema_version"], "evidence-envelope.v2");
+        assert_eq!(value["request_type"], "execute");
+        assert_eq!(value["outcome"]["status"], "accepted");
+        assert_eq!(value["outcome"]["acceptance_basis"][0], "acceptance-tests");
+        let measures: Vec<String> = value["outcome"]["measures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry.as_str().unwrap().to_owned())
+            .collect();
+        assert!(measures.contains(&format!("result-tree.v1={}", digest_of(0x14))));
+        assert!(measures.contains(&format!("admission.ticket_digest={}", digest_of(0xb0))));
+        assert!(measures.contains(&"admission.ticket_index=0".to_owned()));
+        assert!(measures.contains(&format!(
+            "execution.planning_request_id={}",
+            request.planning_request_id
+        )));
+    }
+
+    #[tokio::test]
+    async fn test_fail_transforms_fixes_and_converges_second_time() {
+        let request = request();
+        let state = FakeState::default();
+        let blobs = FakeBlobs::default();
+        let evidence_port = FakeEvidence::default();
+
+        // Seed the failed test report the transformer must consume.
+        let failed_report = serde_json::to_vec(&serde_json::json!({
+            "schema_version": "test-report.v1",
+            "argv": ["cargo", "test"],
+            "cwd": "crates",
+            "exit_code": 101,
+            "verdict": "fail",
+            "stdout": "",
+            "stderr": "error: assertion failed",
+        }))
+        .unwrap();
+        let report_digest = blobs.seed(&failed_report);
+        let report_byte_digest = report_digest.clone();
+
+        let mut driver = ScriptedDriver::new(vec![
+            ok_outcome(StageVerdict::Report, &[(PATCH_ARTIFACT, 0x10)]),
+            ok_outcome(StageVerdict::Go, &[(REVIEW_FINDINGS_ARTIFACT, 0x12)]),
+            // First test run fails with the seeded report digest.
+            Ok(DriverStageOutcome {
+                verdict: StageVerdict::Fail,
+                artifacts: vec![NamedDigest::new(TEST_REPORT_ARTIFACT, &report_byte_digest)],
+                cleanup_failed: false,
+            }),
+            ok_outcome(StageVerdict::Report, &[(PATCH_ARTIFACT, 0x20)]),
+            ok_outcome(StageVerdict::Go, &[(REVIEW_FINDINGS_ARTIFACT, 0x21)]),
+            ok_outcome(
+                StageVerdict::Pass,
+                &[(TEST_REPORT_ARTIFACT, 0x22), (RESULT_TREE_ARTIFACT, 0x23)],
+            ),
+        ]);
+        let terminal = run_execution(
+            &request,
+            &admission(),
+            None,
+            &config(),
+            &mut driver,
+            &state,
+            &blobs,
+            &evidence_port,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            terminal.outcome,
+            TerminalOutcome::Converged {
+                result_tree_digest: digest_of(0x23)
+            }
+        );
+        assert_eq!(
+            driver.log,
+            vec![
+                (ExecStage::Code, 1),
+                (ExecStage::Review, 1),
+                (ExecStage::Test, 1),
+                (ExecStage::Fix, 1),
+                (ExecStage::Review, 2),
+                (ExecStage::Test, 2),
+            ]
+        );
+        // The transformed findings were CAS-persisted and claimed.
+        let claims = state.claims.lock().unwrap();
+        let findings_digest = claims
+            .get("request:test:findings:attempt:1")
+            .expect("transformed findings claim")
+            .clone();
+        drop(claims);
+        let findings = blobs
+            .content
+            .lock()
+            .unwrap()
+            .get(&findings_digest)
+            .cloned()
+            .expect("findings bytes in CAS");
+        let value: serde_json::Value = serde_json::from_slice(&findings).unwrap();
+        assert_eq!(value["verdict"], "HOLD");
+        assert_eq!(
+            value["findings"][0]["source"],
+            "deterministic-test-transformer"
+        );
+        assert_eq!(value["findings"][0]["test_report"], report_digest);
+        assert_eq!(value["findings"][0]["patch"], digest_of(0x10));
+    }
+
+    #[tokio::test]
+    async fn in_doubt_operation_escalates_without_redispatch() {
+        let request = request();
+        let state = FakeState::default();
+        state.seed_dispatched("code", 1);
+        let blobs = FakeBlobs::default();
+        let evidence_port = FakeEvidence::default();
+        let mut driver = ScriptedDriver::new(vec![]);
+        let terminal = run_execution(
+            &request,
+            &admission(),
+            None,
+            &config(),
+            &mut driver,
+            &state,
+            &blobs,
+            &evidence_port,
+        )
+        .await
+        .unwrap();
+        match terminal.outcome {
+            TerminalOutcome::Escalated { gate, defects, .. } => {
+                assert_eq!(gate, "code");
+                assert!(defects[0].contains("in-doubt-operation"));
+            }
+            other => panic!("expected escalation, got {other:?}"),
+        }
+        assert!(driver.log.is_empty(), "runner must never be re-invoked");
+        let value: serde_json::Value = serde_json::from_slice(&terminal.envelope).unwrap();
+        assert_eq!(value["outcome"]["status"], "escalated");
+        assert_eq!(value["stages"].as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn cleanup_failed_completes_claims_then_escalates() {
+        let request = request();
+        let state = FakeState::default();
+        let blobs = FakeBlobs::default();
+        let evidence_port = FakeEvidence::default();
+        let mut driver = ScriptedDriver::new(vec![Ok(DriverStageOutcome {
+            verdict: StageVerdict::Report,
+            artifacts: vec![NamedDigest::new(PATCH_ARTIFACT, &digest_of(0x10))],
+            cleanup_failed: true,
+        })]);
+        let terminal = run_execution(
+            &request,
+            &admission(),
+            None,
+            &config(),
+            &mut driver,
+            &state,
+            &blobs,
+            &evidence_port,
+        )
+        .await
+        .unwrap();
+        match &terminal.outcome {
+            TerminalOutcome::Escalated { gate, defects, .. } => {
+                assert_eq!(gate, "code");
+                assert!(defects[0].contains("cleanup-failed"));
+            }
+            other => panic!("expected escalation, got {other:?}"),
+        }
+        // Primary work is persisted, claimed, and recorded in evidence.
+        assert_eq!(
+            state
+                .claims
+                .lock()
+                .unwrap()
+                .get("request:code:patch.v1:attempt:1"),
+            Some(&digest_of(0x10))
+        );
+        let value: serde_json::Value = serde_json::from_slice(&terminal.envelope).unwrap();
+        assert_eq!(value["stages"].as_array().unwrap().len(), 1);
+        assert_eq!(value["stages"][0]["verdict"], "report");
+    }
+
+    #[tokio::test]
+    async fn stage_failure_escalates_and_leaves_operation_dispatched() {
+        let request = request();
+        let state = FakeState::default();
+        let blobs = FakeBlobs::default();
+        let evidence_port = FakeEvidence::default();
+        let mut driver = ScriptedDriver::new(vec![Err(DriverFailure {
+            taxonomy: "tooling".to_owned(),
+            detail: "sandbox provisioning failed".to_owned(),
+        })]);
+        let terminal = run_execution(
+            &request,
+            &admission(),
+            None,
+            &config(),
+            &mut driver,
+            &state,
+            &blobs,
+            &evidence_port,
+        )
+        .await
+        .unwrap();
+        match &terminal.outcome {
+            TerminalOutcome::Escalated { gate, defects, .. } => {
+                assert_eq!(gate, "code");
+                assert!(defects[0].contains("stage-failure"));
+            }
+            other => panic!("expected escalation, got {other:?}"),
+        }
+        // The operation row stays dispatched: a replay reports in-doubt.
+        let operations = state.operations.lock().unwrap();
+        assert!(
+            operations
+                .get(&("code".to_owned(), 1))
+                .unwrap()
+                .completed
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn replay_after_completion_reuses_durable_outcomes_and_identical_bytes() {
+        let request = request();
+        let state = FakeState::default();
+        let blobs = FakeBlobs::default();
+        let evidence_port = FakeEvidence::default();
+        let script = vec![
+            ok_outcome(StageVerdict::Report, &[(PATCH_ARTIFACT, 0x10)]),
+            ok_outcome(StageVerdict::Go, &[(REVIEW_FINDINGS_ARTIFACT, 0x12)]),
+            ok_outcome(
+                StageVerdict::Pass,
+                &[(TEST_REPORT_ARTIFACT, 0x13), (RESULT_TREE_ARTIFACT, 0x14)],
+            ),
+        ];
+        let mut driver = ScriptedDriver::new(script);
+        let first = run_execution(
+            &request,
+            &admission(),
+            None,
+            &config(),
+            &mut driver,
+            &state,
+            &blobs,
+            &evidence_port,
+        )
+        .await
+        .unwrap();
+
+        // Replay with an EMPTY script: any runner invocation would panic.
+        let mut replay_driver = ScriptedDriver::new(vec![]);
+        let second = run_execution(
+            &request,
+            &admission(),
+            None,
+            &config(),
+            &mut replay_driver,
+            &state,
+            &blobs,
+            &evidence_port,
+        )
+        .await
+        .unwrap();
+        assert!(replay_driver.log.is_empty());
+        assert_eq!(
+            first.envelope, second.envelope,
+            "terminal bytes must be identical"
+        );
+        assert_eq!(first.outcome, second.outcome);
+    }
+
+    #[tokio::test]
+    async fn review_exhaustion_escalates_with_review_gate() {
+        let request = request();
+        let state = FakeState::default();
+        let blobs = FakeBlobs::default();
+        let evidence_port = FakeEvidence::default();
+        let mut driver = ScriptedDriver::new(vec![
+            ok_outcome(StageVerdict::Report, &[(PATCH_ARTIFACT, 0x10)]),
+            ok_outcome(StageVerdict::Hold, &[(REVIEW_FINDINGS_ARTIFACT, 0x11)]),
+            ok_outcome(StageVerdict::Report, &[(PATCH_ARTIFACT, 0x12)]),
+            ok_outcome(StageVerdict::Hold, &[(REVIEW_FINDINGS_ARTIFACT, 0x13)]),
+            ok_outcome(StageVerdict::Report, &[(PATCH_ARTIFACT, 0x14)]),
+            ok_outcome(StageVerdict::Hold, &[(REVIEW_FINDINGS_ARTIFACT, 0x15)]),
+        ]);
+        let terminal = run_execution(
+            &request,
+            &admission(),
+            None,
+            &config(),
+            &mut driver,
+            &state,
+            &blobs,
+            &evidence_port,
+        )
+        .await
+        .unwrap();
+        match &terminal.outcome {
+            TerminalOutcome::Escalated {
+                gate, iterations, ..
+            } => {
+                assert_eq!(gate, "review");
+                assert_eq!(*iterations, 3);
+            }
+            other => panic!("expected escalation, got {other:?}"),
+        }
+        let value: serde_json::Value = serde_json::from_slice(&terminal.envelope).unwrap();
+        assert_eq!(value["outcome"]["escalation"]["gate"], "review");
+        assert_eq!(value["outcome"]["escalation"]["iterations"], 3);
+    }
+
+    #[test]
+    fn admission_failure_envelope_is_escalated_valid_and_stageless() {
+        let request = request();
+        let bytes = admission_failure_envelope(&request, &config(), "planning did not converge");
+        evidence::validate_declared(&bytes).expect("admission-failure envelope must validate");
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["outcome"]["status"], "escalated");
+        assert_eq!(value["outcome"]["escalation"]["gate"], "admission");
+        assert_eq!(value["stages"].as_array().unwrap().len(), 0);
+        assert_eq!(value["policy"]["risk_tier"], "T3");
+        assert!(
+            value["outcome"]["escalation"]["defects"][0]
+                .as_str()
+                .unwrap()
+                .contains("planning did not converge")
+        );
+    }
+}
