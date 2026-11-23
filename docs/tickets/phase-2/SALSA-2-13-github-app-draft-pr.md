@@ -1,6 +1,6 @@
 # SALSA-2-13: GitHub App identity, draft PR, evidence envelope as PR comment
 
-**Sprint:** 2 · **Priority:** P0 · **Effort:** M–L · **Status:** PLANNED — plan approved on-chain (request 01a20639-922f-75c1-84c1-421aa0c543e7, digest sha256:d8e041cf9c40117f84e3616e86d4591891aef6882272d2fab27df1bc0d9f11ad, approval seq 60)
+**Sprint:** 2 · **Priority:** P0 · **Effort:** M–L · **Status:** MERGED — commit d05e0ea (plan approved seq 60, request 01a20639-922f-75c1-84c1-421aa0c543e7); live GitHub smoke deferred to operator (App registration pending); exit report `docs/reports/phase-2/SALSA-2-13-exit-report.md`
 **Dispatch mode:** factory planning run (not direct).
 
 ## 1. Overview
