@@ -1,0 +1,422 @@
+//! Local git plumbing for publication (SALSA-2-13 N8.6): assemble the
+//! result-tree commit in a throwaway repository, fetch the pinned base,
+//! push the publication branch, and enumerate a fetched remote tree for
+//! canonical-digest comparison.
+//!
+//! Credential delivery is exactly the ticket-verified channel: the token
+//! travels in a process-private environment variable consumed by a
+//! per-invocation `credential.helper` — never in URLs, argv, or any file.
+
+use std::path::Path;
+use std::process::Command;
+
+use crate::api::SecretToken;
+use crate::archive::{FileMode, TreeFile};
+
+/// The process-private environment variable the per-invocation credential
+/// helper reads. Set only on child `git` processes that talk to the
+/// authenticated remote.
+pub const TOKEN_ENV: &str = "SALSA_GITHUB_INSTALLATION_TOKEN";
+
+/// The per-invocation credential helper: username is the fixed
+/// `x-access-token`, password comes from the child's own environment —
+/// the token never appears in argv-visible form or any file.
+const CREDENTIAL_HELPER_CONFIG: &str = concat!(
+    "credential.helper=!f() { echo username=x-access-token; ",
+    "echo \"password=$SALSA_GITHUB_INSTALLATION_TOKEN\"; }; f"
+);
+
+/// A failed git invocation (argv + stderr, token-redacted).
+#[derive(Debug)]
+pub struct GitError(pub String);
+
+impl std::fmt::Display for GitError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "git failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for GitError {}
+
+/// Runs one git command in `dir`. `token` both feeds the credential
+/// helper (via [`TOKEN_ENV`]) and is scrubbed from any error text.
+fn run_git_raw(
+    dir: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    token: Option<&SecretToken>,
+) -> Result<Vec<u8>, GitError> {
+    let mut command = Command::new("git");
+    command.arg("-C").arg(dir).args(args);
+    // A hermetic environment: no inherited credential or identity config.
+    command
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("HOME", dir)
+        .env("XDG_CONFIG_HOME", dir);
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    if let Some(token) = token {
+        command.env(TOKEN_ENV, token.reveal());
+    }
+    let output = command
+        .output()
+        .map_err(|error| GitError(format!("spawning git {args:?}: {error}")))?;
+    if !output.status.success() {
+        let mut stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        if let Some(token) = token
+            && !token.reveal().is_empty()
+        {
+            stderr = stderr.replace(token.reveal(), "[REDACTED-TOKEN]");
+        }
+        return Err(GitError(format!(
+            "git {} exited with {}: {}",
+            args.join(" "),
+            output.status,
+            stderr.trim()
+        )));
+    }
+    Ok(output.stdout)
+}
+
+fn run_git(
+    dir: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    token: Option<&SecretToken>,
+) -> Result<String, GitError> {
+    let stdout = run_git_raw(dir, args, envs, token)?;
+    String::from_utf8(stdout)
+        .map_err(|_| GitError(format!("git {args:?} produced non-UTF-8 output")))
+}
+
+/// The credential-helper arguments for authenticated remote operations.
+/// The leading empty helper clears any inherited helpers.
+fn credential_args() -> [&'static str; 4] {
+    ["-c", "credential.helper=", "-c", CREDENTIAL_HELPER_CONFIG]
+}
+
+/// Initializes an empty throwaway repository in `dir`.
+pub fn init_repo(dir: &Path) -> Result<(), GitError> {
+    run_git(
+        dir,
+        &["init", "-q", "--initial-branch=salsa-work", "."],
+        &[],
+        None,
+    )
+    .map(|_| ())
+}
+
+/// Fetches one refspec (branch ref or pinned 40-hex commit) from the
+/// remote through the credential helper.
+pub fn fetch(
+    dir: &Path,
+    remote_url: &str,
+    refspec: &str,
+    token: Option<&SecretToken>,
+) -> Result<(), GitError> {
+    let credential = credential_args();
+    let mut args: Vec<&str> = credential.to_vec();
+    args.extend(["fetch", "-q", remote_url, refspec]);
+    run_git(dir, &args, &[], token).map(|_| ())
+}
+
+/// The remote head of `refs/heads/<branch>`, if the branch exists.
+pub fn ls_remote_head(
+    dir: &Path,
+    remote_url: &str,
+    branch: &str,
+    token: Option<&SecretToken>,
+) -> Result<Option<String>, GitError> {
+    let reference = format!("refs/heads/{branch}");
+    let credential = credential_args();
+    let mut args: Vec<&str> = credential.to_vec();
+    args.extend(["ls-remote", remote_url, reference.as_str()]);
+    let stdout = run_git(dir, &args, &[], token)?;
+    Ok(stdout
+        .lines()
+        .find_map(|line| line.split_whitespace().next())
+        .map(str::to_owned)
+        .filter(|sha| sha.len() == 40))
+}
+
+/// Pushes `commit` to `refs/heads/<branch>` (never force) through the
+/// credential helper.
+pub fn push_commit(
+    dir: &Path,
+    remote_url: &str,
+    commit: &str,
+    branch: &str,
+    token: Option<&SecretToken>,
+) -> Result<(), GitError> {
+    let refspec = format!("{commit}:refs/heads/{branch}");
+    let credential = credential_args();
+    let mut args: Vec<&str> = credential.to_vec();
+    args.extend(["push", "-q", remote_url, refspec.as_str()]);
+    run_git(dir, &args, &[], token).map(|_| ())
+}
+
+/// Stages everything in the work tree and creates a commit whose tree is
+/// exactly that content, authored and committed by the config-pinned bot
+/// identity (N9.3). Returns the commit sha.
+pub fn commit_worktree(
+    dir: &Path,
+    parent: &str,
+    bot_name: &str,
+    bot_email: &str,
+    message: &str,
+) -> Result<String, GitError> {
+    run_git(dir, &["add", "-A"], &[], None)?;
+    let tree = run_git(dir, &["write-tree"], &[], None)?.trim().to_owned();
+    let identity = [
+        ("GIT_AUTHOR_NAME", bot_name),
+        ("GIT_AUTHOR_EMAIL", bot_email),
+        ("GIT_COMMITTER_NAME", bot_name),
+        ("GIT_COMMITTER_EMAIL", bot_email),
+    ];
+    let commit = run_git(
+        dir,
+        &["commit-tree", &tree, "-p", parent, "-m", message],
+        &identity,
+        None,
+    )?
+    .trim()
+    .to_owned();
+    if commit.len() != 40 {
+        return Err(GitError(format!("commit-tree produced {commit:?}")));
+    }
+    Ok(commit)
+}
+
+/// The author/committer identity recorded on a commit, for pinned-identity
+/// verification: `(author name, author email, committer name, committer email)`.
+pub fn commit_identity(
+    dir: &Path,
+    commit: &str,
+) -> Result<(String, String, String, String), GitError> {
+    let format = "--format=%an%n%ae%n%cn%n%ce";
+    let stdout = run_git(dir, &["show", "-s", format, commit], &[], None)?;
+    let mut lines = stdout.lines().map(str::to_owned);
+    Ok((
+        lines.next().unwrap_or_default(),
+        lines.next().unwrap_or_default(),
+        lines.next().unwrap_or_default(),
+        lines.next().unwrap_or_default(),
+    ))
+}
+
+/// Enumerates the complete tree of a fetched commit as validated
+/// [`TreeFile`]s. Non-blob entries and non-canonical modes refuse the
+/// enumeration: such a tree can never equal a validated archive.
+pub fn remote_tree_files(dir: &Path, commit: &str) -> Result<Vec<TreeFile>, GitError> {
+    let listing = run_git(dir, &["ls-tree", "-r", "-z", commit], &[], None)?;
+    let mut files = Vec::new();
+    for entry in listing.split('\0').filter(|entry| !entry.is_empty()) {
+        // "<mode> <type> <oid>\t<path>"
+        let (meta, path) = entry
+            .split_once('\t')
+            .ok_or_else(|| GitError(format!("malformed ls-tree entry {entry:?}")))?;
+        let mut fields = meta.split(' ');
+        let mode_text = fields.next().unwrap_or_default();
+        let kind = fields.next().unwrap_or_default();
+        let oid = fields.next().unwrap_or_default();
+        if kind != "blob" {
+            return Err(GitError(format!(
+                "remote tree contains non-blob entry {path:?} ({kind})"
+            )));
+        }
+        let mode = FileMode::from_git_mode(mode_text).ok_or_else(|| {
+            GitError(format!(
+                "remote tree entry {path:?} has non-canonical mode {mode_text}"
+            ))
+        })?;
+        let content = run_git_raw(dir, &["cat-file", "blob", oid], &[], None)?;
+        files.push(TreeFile {
+            path: path.to_owned(),
+            mode,
+            content,
+        });
+    }
+    Ok(files)
+}
+
+/// `git rev-parse <rev>` in `dir`.
+pub fn rev_parse(dir: &Path, rev: &str) -> Result<String, GitError> {
+    Ok(run_git(dir, &["rev-parse", rev], &[], None)?
+        .trim()
+        .to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::archive::{ValidatedTree, canonical_tree_digest, materialize};
+
+    /// A bare "remote" seeded with one base commit; returns
+    /// (bare repo dir, base commit sha).
+    fn bare_remote_with_base() -> (tempfile::TempDir, String) {
+        let root = tempfile::tempdir().unwrap();
+        let seed = root.path().join("seed");
+        std::fs::create_dir(&seed).unwrap();
+        init_repo(&seed).unwrap();
+        std::fs::write(seed.join("README.md"), "# base\n").unwrap();
+        let base = commit_in(&seed, "base commit");
+        let bare = root.path().join("remote.git");
+        run_git(
+            root.path(),
+            &["init", "-q", "--bare", bare.to_str().unwrap()],
+            &[],
+            None,
+        )
+        .unwrap();
+        // Allow fetching pinned, unadvertised commits by sha, as GitHub
+        // does. `--git-dir` keeps this working even where
+        // `safe.bareRepository=explicit` is injected.
+        run_git(
+            root.path(),
+            &[
+                "--git-dir",
+                bare.to_str().unwrap(),
+                "config",
+                "uploadpack.allowAnySHA1InWant",
+                "true",
+            ],
+            &[],
+            None,
+        )
+        .unwrap();
+        push_commit(&seed, bare.to_str().unwrap(), &base, "main", None).unwrap();
+        (root, base)
+    }
+
+    fn commit_in(dir: &Path, message: &str) -> String {
+        run_git(dir, &["add", "-A"], &[], None).unwrap();
+        let tree = run_git(dir, &["write-tree"], &[], None)
+            .unwrap()
+            .trim()
+            .to_owned();
+        let identity = [
+            ("GIT_AUTHOR_NAME", "seed"),
+            ("GIT_AUTHOR_EMAIL", "seed@example.invalid"),
+            ("GIT_COMMITTER_NAME", "seed"),
+            ("GIT_COMMITTER_EMAIL", "seed@example.invalid"),
+        ];
+        run_git(dir, &["commit-tree", &tree, "-m", message], &identity, None)
+            .unwrap()
+            .trim()
+            .to_owned()
+    }
+
+    fn sample_tree() -> ValidatedTree {
+        ValidatedTree {
+            files: vec![
+                TreeFile {
+                    path: "src/lib.rs".to_owned(),
+                    mode: FileMode::Regular,
+                    content: b"pub fn publication() {}\n".to_vec(),
+                },
+                TreeFile {
+                    path: "tools/run.sh".to_owned(),
+                    mode: FileMode::Executable,
+                    content: b"#!/bin/sh\nexit 0\n".to_vec(),
+                },
+            ],
+        }
+    }
+
+    /// The full local round trip: materialize the validated tree, commit
+    /// it on the pinned base with the bot identity, push the branch,
+    /// re-fetch the remote head, enumerate its tree, and confirm the
+    /// canonical tree digest matches content-for-content.
+    #[test]
+    fn assemble_push_fetch_and_reenumerate_round_trip() {
+        let (root, base) = bare_remote_with_base();
+        let remote = root.path().join("remote.git");
+        let remote_url = remote.to_str().unwrap();
+
+        let work = root.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        init_repo(&work).unwrap();
+        fetch(&work, remote_url, &base, None).unwrap();
+        let tree = sample_tree();
+        materialize(&tree, &work).unwrap();
+        let commit = commit_worktree(
+            &work,
+            &base,
+            "fab-salsa[bot]",
+            "1+fab-salsa[bot]@users.noreply.github.com",
+            "SALSA publication test",
+        )
+        .unwrap();
+        push_commit(&work, remote_url, &commit, "salsa/test-request", None).unwrap();
+
+        // The pinned identity is on the commit, author and committer alike.
+        let (author, author_email, committer, committer_email) =
+            commit_identity(&work, &commit).unwrap();
+        assert_eq!(author, "fab-salsa[bot]");
+        assert_eq!(committer, "fab-salsa[bot]");
+        assert_eq!(author_email, "1+fab-salsa[bot]@users.noreply.github.com");
+        assert_eq!(committer_email, "1+fab-salsa[bot]@users.noreply.github.com");
+
+        // Remote head agrees and the re-enumerated tree digest matches.
+        let head = ls_remote_head(&work, remote_url, "salsa/test-request", None)
+            .unwrap()
+            .expect("branch exists");
+        assert_eq!(head, commit);
+
+        let verify = root.path().join("verify");
+        std::fs::create_dir(&verify).unwrap();
+        init_repo(&verify).unwrap();
+        fetch(&verify, remote_url, "refs/heads/salsa/test-request", None).unwrap();
+        let fetched = remote_tree_files(&verify, &head).unwrap();
+        // The commit tree includes the base README (we committed on top of
+        // the materialized files only — the work tree had exactly the
+        // archive content, so the tree is exactly the archive content).
+        assert_eq!(
+            canonical_tree_digest(&fetched),
+            canonical_tree_digest(&tree.files),
+            "fetched remote tree must equal the validated archive content"
+        );
+        assert!(
+            ls_remote_head(&verify, remote_url, "salsa/absent", None)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// A non-canonical entry (symlink) in a remote tree refuses
+    /// enumeration instead of silently comparing.
+    #[cfg(unix)]
+    #[test]
+    fn remote_tree_with_symlink_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        init_repo(&repo).unwrap();
+        std::fs::write(repo.join("real.txt"), "x").unwrap();
+        std::os::unix::fs::symlink("real.txt", repo.join("link.txt")).unwrap();
+        let commit = commit_in(&repo, "with symlink");
+        let error = remote_tree_files(&repo, &commit).unwrap_err();
+        assert!(error.0.contains("non-canonical mode"), "{error}");
+    }
+
+    #[test]
+    fn git_errors_redact_the_token() {
+        let root = tempfile::tempdir().unwrap();
+        let token = SecretToken::new("ghs_redactme123".to_owned());
+        // Fetching a nonexistent remote fails; the error must not carry
+        // the token even though the child env did.
+        let work = root.path().join("w");
+        std::fs::create_dir(&work).unwrap();
+        init_repo(&work).unwrap();
+        let error = fetch(
+            &work,
+            root.path().join("missing.git").to_str().unwrap(),
+            "refs/heads/main",
+            Some(&token),
+        )
+        .unwrap_err();
+        assert!(!error.0.contains("ghs_redactme123"));
+    }
+}

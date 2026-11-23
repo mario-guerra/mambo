@@ -126,6 +126,17 @@ pub struct CompletedOperation {
     pub completed_at: chrono::DateTime<chrono::Utc>,
 }
 
+/// The digest-anchored final operation of a request (SALSA-2-13 N9.4):
+/// a completed operation plus the identifying and input-set columns the
+/// publication admission consumes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinalOperation {
+    pub stage_name: String,
+    pub attempt: i32,
+    pub input_digest_set: Vec<String>,
+    pub operation: CompletedOperation,
+}
+
 /// Outcome of the pre-dispatch insert.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DispatchState {
@@ -353,6 +364,63 @@ impl ExecutionStateRepo {
             .await
             .map_err(|error| ClaimError::Database(error.to_string()))?;
         Ok(result)
+    }
+
+    /// Digest-anchored final-operation lookup (SALSA-2-13, ticket N9.4):
+    /// returns the unique completed operation of `request_id` whose
+    /// recorded outputs contain `result_tree_digest`. Zero matches,
+    /// multiple matches, and malformed output sets all fail closed —
+    /// publication never selects "the latest operation" by recency.
+    pub async fn completed_operation_for_output_digest(
+        &self,
+        request_id: Uuid,
+        result_tree_digest: &str,
+    ) -> Result<FinalOperation, ExecutionStateError> {
+        let rows = sqlx::query(
+            "SELECT stage_id::text AS stage_id_text, stage_name, attempt, state, \
+             stage_verdict, completion_disposition, output_digest_set, input_digest_set, \
+             (extract(epoch FROM created_at) * 1000000)::bigint AS dispatched_us, \
+             (extract(epoch FROM completed_at) * 1000000)::bigint AS completed_us \
+             FROM execution_operations \
+             WHERE request_id = $1::uuid AND state = 'completed'",
+        )
+        .bind(request_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut matches = Vec::new();
+        for row in &rows {
+            let operation = completed_from_row(row)?;
+            if !operation
+                .outputs
+                .iter()
+                .any(|output| output.digest == result_tree_digest)
+            {
+                continue;
+            }
+            let inputs: Option<serde_json::Value> = row.try_get("input_digest_set")?;
+            let input_digest_set: Vec<String> = match inputs {
+                Some(value) => serde_json::from_value(value)
+                    .map_err(|error| ExecutionStateError::Corrupt(error.to_string()))?,
+                None => Vec::new(),
+            };
+            matches.push(FinalOperation {
+                stage_name: row.try_get("stage_name")?,
+                attempt: row.try_get("attempt")?,
+                input_digest_set,
+                operation,
+            });
+        }
+        match matches.len() {
+            1 => Ok(matches.remove(0)),
+            0 => Err(ExecutionStateError::Corrupt(format!(
+                "no completed operation of request {request_id} recorded output \
+                 {result_tree_digest}"
+            ))),
+            many => Err(ExecutionStateError::Corrupt(format!(
+                "{many} completed operations of request {request_id} recorded output \
+                 {result_tree_digest}; the final operation must be unique"
+            ))),
+        }
     }
 
     /// Reads the digest bound to a request-scoped key, when claimed.

@@ -38,9 +38,18 @@ use evidence::{
     ChainBreak, ChainVerification, EvidenceError, EvidenceRecord, EvidenceStore,
     get_by_request_id_database_url, verify_chain_database_url,
 };
+use gh::{
+    api::HttpGitHubApi,
+    check::{CredentialsReport, PublicationObservation, credentials_report},
+    config::{GITHUB_APP_CONFIG_RELATIVE_PATH, GitHubAppConfig, read_private_key_pem},
+    credentials::TOKEN_EXPIRY_GRACE_SECONDS,
+    persistence::{CredentialLedger, PublicationLedger},
+    publish::{PublicationFacts, PublishContext, PublishError, publish},
+};
 use identity::{Action, IdentityPolicy};
 use serde::Serialize;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 const DATABASE_URL_ENV: &str = "FACTORY_WRITER_DATABASE_URL";
 const MIGRATE_DATABASE_URL_ENV: &str = "FACTORY_MIGRATE_DATABASE_URL";
@@ -104,6 +113,20 @@ enum Command {
         #[command(subcommand)]
         command: ArtifactCommand,
     },
+    /// Publish an accepted execution result as a draft PR with its
+    /// evidence-envelope comment (SALSA-2-13).
+    Publish {
+        /// Evidence request UUID of the completed execution.
+        request_id: String,
+        /// Emit stable JSON publication facts.
+        #[arg(long)]
+        json: bool,
+    },
+    /// GitHub App credential-audit operations.
+    Gh {
+        #[command(subcommand)]
+        command: GhCommand,
+    },
     /// Submit a ticket for planning through intake and watch the run.
     Plan {
         /// Ticket markdown file inside the target repository checkout.
@@ -143,6 +166,22 @@ enum ApproveCommand {
         /// Human principal revoking the approval (v1 canonical form).
         #[arg(long)]
         by: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum GhCommand {
+    /// Record an accountable operator disposition of one active credential
+    /// defect (revocation failure or expired-unrevoked token).
+    ResolveCredential {
+        /// Mint row UUID from the credentials consistency section.
+        mint_row_id: String,
+        /// Human principal authoring the disposition (v1 canonical form).
+        #[arg(long)]
+        resolver: String,
+        /// Non-empty plain-language account of the containment action.
+        #[arg(long)]
+        note: String,
     },
 }
 
@@ -276,6 +315,15 @@ fn main() -> ExitCode {
         Some(Command::Artifact {
             command: ArtifactCommand::Coverage,
         }) => artifact_coverage_command(),
+        Some(Command::Publish { request_id, json }) => publish_command(&request_id, json),
+        Some(Command::Gh {
+            command:
+                GhCommand::ResolveCredential {
+                    mint_row_id,
+                    resolver,
+                    note,
+                },
+        }) => gh_resolve_credential_command(&mint_row_id, &resolver, &note),
         Some(Command::Plan {
             ticket_file,
             paths,
@@ -2162,6 +2210,367 @@ fn emit_broken(json: bool, chain_break: &ChainBreak) {
     }
 }
 
+/// `salsa publish <request-id>` (SALSA-2-13): verifies the evidence chain
+/// at this CLI boundary, loads the repository-pinned identity policy and
+/// GitHub App configuration fail-closed, and hands the verified envelope
+/// bytes to the publication pipeline. The remote is always the configured
+/// repository on github.com — publication has no target override.
+fn publish_command(request_id: &str, json_output: bool) -> ExitCode {
+    let request_uuid = match Uuid::parse_str(request_id) {
+        Ok(id) => id,
+        Err(error) => {
+            eprintln!("publish failed: invalid request id {request_id}: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let database_url = match database_url() {
+        Ok(url) => url,
+        Err(_) => {
+            eprintln!("publish failed: {DATABASE_URL_ENV} is not set");
+            return ExitCode::FAILURE;
+        }
+    };
+    // The whole-chain verification happens here, before any publication
+    // step: the pipeline receives envelope bytes that are already trusted.
+    match verify_chain_database_url(&database_url) {
+        Ok(ChainVerification::Clean { .. }) => {}
+        Ok(ChainVerification::Broken(chain_break)) => {
+            eprintln!(
+                "publish refused: evidence chain is broken at seq {}: {}",
+                chain_break.seq,
+                chain_break.reason.as_str()
+            );
+            return ExitCode::FAILURE;
+        }
+        Err(error) => {
+            eprintln!("publish failed: evidence chain verification failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    }
+    let records = match get_by_request_id_database_url(&database_url, request_id) {
+        Ok(records) if records.is_empty() => {
+            eprintln!("publish refused: no evidence recorded for request {request_id}");
+            return ExitCode::from(NOT_FOUND_EXIT_CODE);
+        }
+        Ok(records) => records,
+        Err(error) => {
+            eprintln!("publish failed: evidence query failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let policy = match identity_check::load_repository_policy() {
+        Ok(policy) => policy,
+        Err(error) => {
+            eprintln!("publish refused: identity policy is not loadable: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let root = match std::env::current_dir()
+        .map_err(|error| format!("cannot resolve current directory: {error}"))
+        .and_then(|cwd| identity_check::repository_root(&cwd))
+    {
+        Ok(root) => root,
+        Err(error) => {
+            eprintln!("publish refused: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let config = match GitHubAppConfig::load(&root.join(GITHUB_APP_CONFIG_RELATIVE_PATH)) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("publish refused: github-app config is not loadable: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let private_key = match read_private_key_pem(&root) {
+        Ok(pem) => pem,
+        Err(error) => {
+            eprintln!("publish refused: app private key is not loadable: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let api = match HttpGitHubApi::new(&config, &private_key) {
+        Ok(api) => api,
+        Err(error) => {
+            eprintln!("publish failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let remote_url = format!("https://github.com/{}.git", config.repository);
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("publish failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let evidence: Vec<Vec<u8>> = records
+        .iter()
+        .map(|record| record.envelope.clone())
+        .collect();
+    let outcome = runtime.block_on(async {
+        let pool = sqlx::PgPool::connect(&database_url)
+            .await
+            .map_err(|error| format!("factory database connection failed: {error}"))?;
+        let result = publish(PublishContext {
+            request_id: request_uuid,
+            config: &config,
+            policy: &policy,
+            api: &api,
+            remote_url: &remote_url,
+            pool: pool.clone(),
+            evidence: &evidence,
+        })
+        .await;
+        pool.close().await;
+        Ok::<_, String>(result)
+    });
+    match outcome {
+        Ok(Ok(facts)) => {
+            emit_publication_facts(json_output, &facts);
+            ExitCode::SUCCESS
+        }
+        Ok(Err(error)) => {
+            // A revocation failure after a completed publication still
+            // surfaces the durable facts — and still exits non-success
+            // (ticket N10): the credential defect is the operator's next
+            // action, not a footnote.
+            if let PublishError::RevocationFailure {
+                facts: Some(facts), ..
+            } = &error
+            {
+                emit_publication_facts(json_output, facts);
+            }
+            eprintln!("publish failed: {error}");
+            ExitCode::FAILURE
+        }
+        Err(error) => {
+            eprintln!("publish failed: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Prints the durable publication facts, stable-JSON or human-readable.
+fn emit_publication_facts(json_output: bool, facts: &PublicationFacts) {
+    let record = &facts.record;
+    if json_output {
+        println!(
+            "{}",
+            json!({
+                "status": if facts.reused { "adopted" } else { "published" },
+                "request_id": record.request_id.to_string(),
+                "result_tree_digest": record.result_tree_digest,
+                "branch": record.branch,
+                "head_sha": record.head_sha,
+                "pr_number": record.pr_number,
+                "pr_url": record.pr_url,
+                "comment_id": record.comment_id,
+            })
+        );
+    } else {
+        println!(
+            "{} request {} as draft PR #{} ({}): branch {} at {}, evidence comment {}",
+            if facts.reused {
+                "Adopted the existing publication of"
+            } else {
+                "Published"
+            },
+            record.request_id,
+            record.pr_number,
+            record.pr_url,
+            record.branch,
+            record.head_sha,
+            record.comment_id
+        );
+    }
+}
+
+/// `salsa gh resolve-credential` (SALSA-2-13 N10/N10a): records one
+/// immutable accountable disposition for an active credential defect —
+/// a revocation-failure exception or an expired-unrevoked token. It never
+/// rewrites audit data and never claims the revocation succeeded.
+fn gh_resolve_credential_command(mint_row_id: &str, resolver: &str, note: &str) -> ExitCode {
+    let mint_id = match Uuid::parse_str(mint_row_id) {
+        Ok(id) => id,
+        Err(error) => {
+            eprintln!("resolve-credential failed: invalid mint row id {mint_row_id}: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if note.trim().is_empty() {
+        eprintln!("resolve-credential refused: --note must carry a non-empty account");
+        return ExitCode::FAILURE;
+    }
+    let policy = match identity_check::load_repository_policy() {
+        Ok(policy) => policy,
+        Err(error) => {
+            eprintln!("resolve-credential refused: identity policy is not loadable: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(error) = policy.require(resolver, Action::ResolveEscalation) {
+        eprintln!("resolve-credential refused: {error}");
+        return ExitCode::FAILURE;
+    }
+    let database_url = match database_url() {
+        Ok(url) => url,
+        Err(_) => {
+            eprintln!("resolve-credential failed: {DATABASE_URL_ENV} is not set");
+            return ExitCode::FAILURE;
+        }
+    };
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("resolve-credential failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let outcome = runtime.block_on(async {
+        let pool = sqlx::PgPool::connect(&database_url)
+            .await
+            .map_err(|error| format!("factory database connection failed: {error}"))?;
+        let ledger = CredentialLedger::new(pool.clone());
+        let row = ledger
+            .audit_row(mint_id)
+            .await
+            .map_err(|error| format!("credential audit query failed: {error}"))?
+            .ok_or_else(|| format!("no credential mint row exists for {mint_id}"))?;
+        if ledger
+            .disposition_for(mint_id)
+            .await
+            .map_err(|error| format!("disposition query failed: {error}"))?
+            .is_some()
+        {
+            return Err(format!("mint {mint_id} already carries a disposition"));
+        }
+        // Defect-state membership (N10a): only a revocation-failure
+        // exception or an expired-unrevoked token accepts a disposition.
+        let active_defect = match (&row.revoked_at, &row.revocation_exception) {
+            (Some(_), Some(_)) => {
+                return Err(format!(
+                    "mint {mint_id} records both a revocation and an exception; this integrity \
+                     violation needs direct investigation, not a disposition"
+                ));
+            }
+            (Some(_), None) => false,
+            (None, Some(_)) => true,
+            (None, None) => {
+                Utc::now() > row.expires_at + chrono::Duration::seconds(TOKEN_EXPIRY_GRACE_SECONDS)
+            }
+        };
+        if !active_defect {
+            return Err(format!(
+                "mint {mint_id} is not an active credential defect (it is cleanly revoked or \
+                 still in flight)"
+            ));
+        }
+        ledger
+            .insert_disposition(mint_id, resolver, note)
+            .await
+            .map_err(|error| format!("disposition insert failed: {error}"))?;
+        pool.close().await;
+        Ok(())
+    });
+    match outcome {
+        Ok(()) => {
+            println!("Recorded credential disposition for mint {mint_id} by {resolver}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("resolve-credential failed: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Gathers the `credentials` consistency section (SALSA-2-13): the whole
+/// credential audit ledger, operator dispositions, and every publication
+/// record joined with its request's result-tree claim and terminal-evidence
+/// presence. An unloadable github-app config is an input to the pure
+/// classifier, not a hard failure — it is clean only while no credential
+/// was ever minted.
+fn gather_credentials_report(
+    runtime: &tokio::runtime::Runtime,
+    database_url: &str,
+) -> Result<CredentialsReport, String> {
+    let config_error = std::env::current_dir()
+        .map_err(|error| format!("cannot resolve current directory: {error}"))
+        .and_then(|cwd| identity_check::repository_root(&cwd))
+        .and_then(|root| {
+            GitHubAppConfig::load(&root.join(GITHUB_APP_CONFIG_RELATIVE_PATH))
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        })
+        .err();
+    let (audits, dispositions, records, claims) = runtime.block_on(async {
+        let pool = sqlx::PgPool::connect(database_url)
+            .await
+            .map_err(|error| format!("factory database connection failed: {error}"))?;
+        let ledger = CredentialLedger::new(pool.clone());
+        let audits = ledger
+            .audit_rows()
+            .await
+            .map_err(|error| format!("credential audit query failed: {error}"))?;
+        let dispositions = ledger
+            .dispositions()
+            .await
+            .map_err(|error| format!("credential disposition query failed: {error}"))?;
+        let records = PublicationLedger::new(pool.clone())
+            .all()
+            .await
+            .map_err(|error| format!("publication record query failed: {error}"))?;
+        let mut claims = Vec::with_capacity(records.len());
+        for record in &records {
+            let claimed: Option<String> = sqlx::query_scalar(
+                "SELECT digest FROM execution_claims \
+                 WHERE request_id = $1::uuid AND idempotency_key = $2",
+            )
+            .bind(record.request_id.to_string())
+            .bind(RESULT_TREE_CLAIM_KEY)
+            .fetch_optional(&pool)
+            .await
+            .map_err(|error| format!("execution claim query failed: {error}"))?;
+            claims.push(claimed);
+        }
+        pool.close().await;
+        Ok::<_, String>((audits, dispositions, records, claims))
+    })?;
+    let mut observations = Vec::with_capacity(records.len());
+    for (record, claimed_digest) in records.into_iter().zip(claims) {
+        let evidence_records =
+            get_by_request_id_database_url(database_url, &record.request_id.to_string()).map_err(
+                |error| {
+                    format!(
+                        "evidence query failed for publication {}: {error}",
+                        record.request_id
+                    )
+                },
+            )?;
+        let terminal_envelope_present = evidence_records.iter().any(|evidence_record| {
+            matches!(
+                LatestEnvelope::parse(&evidence_record.envelope),
+                Ok(LatestEnvelope::V2(envelope))
+                    if envelope.request_type == EvidenceRequestTypeV1::Execute
+                        && terminal_result_tree(&envelope).is_some()
+            )
+        });
+        observations.push(PublicationObservation {
+            record,
+            claimed_digest,
+            terminal_envelope_present,
+        });
+    }
+    Ok(credentials_report(
+        Utc::now(),
+        config_error.as_deref(),
+        &audits,
+        &dispositions,
+        &observations,
+    ))
+}
+
 fn consistency_command(request_id: &str, json_output: bool) -> ExitCode {
     let database_url = match database_url() {
         Ok(url) => url,
@@ -2306,6 +2715,16 @@ fn consistency_command(request_id: &str, json_output: bool) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // The credentials section (SALSA-2-13) is global ledger state, not
+    // request state; like the approval findings it is computed before any
+    // telemetry query so it survives Jaeger unavailability.
+    let credentials = match gather_credentials_report(&runtime, &database_url) {
+        Ok(report) => report,
+        Err(error) => {
+            emit_consistency_error(json_output, "live_store_error", &error);
+            return ExitCode::FAILURE;
+        }
+    };
     let jaeger_url =
         std::env::var(JAEGER_QUERY_URL_ENV).unwrap_or_else(|_| DEFAULT_JAEGER_QUERY_URL.to_owned());
     let (spans, attributions) = match runtime.block_on(async {
@@ -2328,6 +2747,7 @@ fn consistency_command(request_id: &str, json_output: bool) -> ExitCode {
                 &disposition_issues,
                 &digest_binding,
                 &identity_findings,
+                &credentials,
             );
             return ExitCode::FAILURE;
         }
@@ -2337,7 +2757,8 @@ fn consistency_command(request_id: &str, json_output: bool) -> ExitCode {
         && approval_issues.is_empty()
         && disposition_issues.is_empty()
         && digest_binding.is_clean()
-        && identity_findings.is_clean();
+        && identity_findings.is_clean()
+        && credentials.is_clean();
     if json_output {
         let mut value = serde_json::to_value(&report).expect("consistency report serializes");
         value["approval_issues"] =
@@ -2348,6 +2769,8 @@ fn consistency_command(request_id: &str, json_output: bool) -> ExitCode {
             serde_json::to_value(&digest_binding).expect("digest binding report serializes");
         value["identity"] =
             serde_json::to_value(&identity_findings).expect("identity report serializes");
+        value["credentials"] =
+            serde_json::to_value(&credentials).expect("credentials report serializes");
         if !clean {
             value["status"] = Value::String("inconsistent".to_owned());
         }
@@ -2370,6 +2793,9 @@ fn consistency_command(request_id: &str, json_output: bool) -> ExitCode {
         for note in &identity_findings.v0_actor_observations {
             println!("note: {note}");
         }
+        for note in &credentials.informational {
+            println!("note: {note}");
+        }
     } else {
         println!(
             "Consistency check found {} issue(s) for {}:",
@@ -2377,7 +2803,8 @@ fn consistency_command(request_id: &str, json_output: bool) -> ExitCode {
                 + approval_issues.len()
                 + disposition_issues.len()
                 + binding_issue_count(&digest_binding)
-                + identity_findings.issues.len(),
+                + identity_findings.issues.len()
+                + credentials.issues.len(),
             report.request_id
         );
         for issue in &report.issues {
@@ -2393,7 +2820,13 @@ fn consistency_command(request_id: &str, json_output: bool) -> ExitCode {
         for issue in &identity_findings.issues {
             println!("- {issue}");
         }
+        for issue in &credentials.issues {
+            println!("- {issue}");
+        }
         for note in &identity_findings.v0_actor_observations {
+            println!("note: {note}");
+        }
+        for note in &credentials.informational {
             println!("note: {note}");
         }
     }
@@ -2506,28 +2939,55 @@ fn execution_consistency_command(
         claimed_tree_resolves: resolves,
         mutations: &mutations,
     });
+    // The credentials section (SALSA-2-13) rides on both consistency legs:
+    // publication state is bound to execution requests, and credential
+    // defects must surface wherever an operator checks consistency.
+    let credentials = match gather_credentials_report(&runtime, database_url) {
+        Ok(credentials) => credentials,
+        Err(error) => {
+            emit_consistency_error(json_output, "live_store_error", &error);
+            return ExitCode::FAILURE;
+        }
+    };
+    let clean = report.is_clean() && credentials.is_clean();
     if json_output {
+        let mut value =
+            serde_json::to_value(&report).expect("execution consistency report serializes");
+        value["credentials"] =
+            serde_json::to_value(&credentials).expect("credentials report serializes");
+        if !clean {
+            value["status"] = Value::String("fail".to_owned());
+        }
         println!(
             "{}",
-            serde_json::to_string(&report).expect("execution consistency report serializes")
+            serde_json::to_string(&value).expect("execution consistency report serializes")
         );
-    } else if report.is_clean() {
+    } else if clean {
         println!(
             "Execution consistency is clean for {}: result-tree claim, terminal evidence, \
              and CAS artifact agree",
             report.request_id
         );
+        for note in &credentials.informational {
+            println!("note: {note}");
+        }
     } else {
         println!(
             "Execution consistency check found {} issue(s) for {}:",
-            report.issues.len(),
+            report.issues.len() + credentials.issues.len(),
             report.request_id
         );
         for issue in &report.issues {
             println!("- {}", issue.message());
         }
+        for issue in &credentials.issues {
+            println!("- {issue}");
+        }
+        for note in &credentials.informational {
+            println!("note: {note}");
+        }
     }
-    if report.is_clean() {
+    if clean {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -2547,6 +3007,7 @@ fn emit_consistency_degraded(
     disposition_issues: &[String],
     digest_binding: &DigestBindingReport,
     identity_findings: &identity_check::IdentityReport,
+    credentials: &CredentialsReport,
 ) {
     if json_output {
         println!(
@@ -2559,6 +3020,7 @@ fn emit_consistency_degraded(
                 "disposition_issues": disposition_issues,
                 "digest_binding": digest_binding,
                 "identity": identity_findings,
+                "credentials": credentials,
             })
         );
     } else {
@@ -2571,6 +3033,9 @@ fn emit_consistency_degraded(
         }
         print_binding_issues(digest_binding, |line| eprintln!("{line}"));
         for issue in &identity_findings.issues {
+            eprintln!("- {issue}");
+        }
+        for issue in &credentials.issues {
             eprintln!("- {issue}");
         }
     }
@@ -3168,6 +3633,11 @@ mod tests {
                 include_str!("../../artifact-store/migrations/0001_artifact_store.sql"),
                 include_str!("../../evidence/migrations/0001_evidence_store.sql"),
                 include_str!("../../orchestration/migrations/0001_execution_state.sql"),
+                // SALSA-2-13: the execution consistency leg now carries a
+                // credentials section, which reads the credential audit
+                // and publication tables (the real CLI migrates them via
+                // the same registry).
+                include_str!("../../gh/migrations/0001_credential_audit.sql"),
             ] {
                 sqlx::raw_sql(migration).execute(&migrator).await.unwrap();
             }

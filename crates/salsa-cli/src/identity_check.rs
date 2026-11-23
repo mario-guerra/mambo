@@ -25,11 +25,10 @@ use crate::{LatestEnvelope, RequestRecord, validate_disposition_linkage};
 /// The single, non-negotiable repository location of the identity config.
 const IDENTITY_CONFIG_RELATIVE_PATH: &str = "config/identity.v1.toml";
 
-/// Resolves the identity config path for the repository containing `cwd`:
-/// the canonicalized `git rev-parse --show-toplevel` root joined with
-/// `config/identity.v1.toml`. Fails when `cwd` is not inside a git
-/// worktree.
-fn repository_policy_path(cwd: &Path) -> Result<PathBuf, String> {
+/// Resolves the canonicalized repository root containing `cwd` via
+/// `git rev-parse --show-toplevel`. Fails when `cwd` is not inside a git
+/// worktree — repository-pinned configuration has no fallback location.
+pub(crate) fn repository_root(cwd: &Path) -> Result<PathBuf, String> {
     let output = std::process::Command::new("git")
         .arg("-C")
         .arg(cwd)
@@ -38,14 +37,19 @@ fn repository_policy_path(cwd: &Path) -> Result<PathBuf, String> {
         .map_err(|error| format!("git rev-parse --show-toplevel: {error}"))?;
     if !output.status.success() {
         return Err(format!(
-            "identity config requires a git worktree (git rev-parse --show-toplevel failed: {})",
+            "repository config requires a git worktree (git rev-parse --show-toplevel failed: {})",
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    let root = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim())
+    PathBuf::from(String::from_utf8_lossy(&output.stdout).trim())
         .canonicalize()
-        .map_err(|error| format!("cannot resolve repository root: {error}"))?;
-    Ok(root.join(IDENTITY_CONFIG_RELATIVE_PATH))
+        .map_err(|error| format!("cannot resolve repository root: {error}"))
+}
+
+/// Resolves the identity config path for the repository containing `cwd`:
+/// the repository root joined with `config/identity.v1.toml`.
+fn repository_policy_path(cwd: &Path) -> Result<PathBuf, String> {
+    Ok(repository_root(cwd)?.join(IDENTITY_CONFIG_RELATIVE_PATH))
 }
 
 /// Loads the repository identity policy fail-closed: any missing file,

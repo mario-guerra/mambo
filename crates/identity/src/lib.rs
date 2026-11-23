@@ -711,23 +711,40 @@ actions = ["append-evidence"]
             ),
             (
                 "service/orchestration",
-                vec![Action::Dispatch, Action::AppendEvidence],
+                // `open-pr` lands here with SALSA-2-13: publication runs
+                // under the orchestration service's `publisher` role.
+                vec![Action::Dispatch, Action::AppendEvidence, Action::OpenPr],
                 vec![Action::Approve, Action::Revoke, Action::ResolveEscalation],
             ),
             (
                 "agent/architect",
                 vec![Action::AppendEvidence],
-                vec![Action::Approve, Action::Revoke, Action::ResolveEscalation],
+                vec![
+                    Action::Approve,
+                    Action::Revoke,
+                    Action::ResolveEscalation,
+                    Action::OpenPr,
+                ],
             ),
             (
                 "agent/critique",
                 vec![Action::AppendEvidence],
-                vec![Action::Approve, Action::Revoke, Action::ResolveEscalation],
+                vec![
+                    Action::Approve,
+                    Action::Revoke,
+                    Action::ResolveEscalation,
+                    Action::OpenPr,
+                ],
             ),
             (
                 "agent/builder",
                 vec![Action::AppendEvidence],
-                vec![Action::Approve, Action::Revoke, Action::ResolveEscalation],
+                vec![
+                    Action::Approve,
+                    Action::Revoke,
+                    Action::ResolveEscalation,
+                    Action::OpenPr,
+                ],
             ),
         ] {
             assert!(is_principal(principal), "{principal} must be canonical");

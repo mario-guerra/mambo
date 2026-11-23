@@ -19,6 +19,7 @@ clap = { version = "4.5.53", features = ["derive"] }
 consistency = { path = "../consistency" }
 contracts = { path = "../contracts" }
 evidence = { path = "../evidence" }
+gh = { path = "../gh" }
 identity = { path = "../identity" }
 model-gateway = { path = "../model-gateway" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
@@ -28,7 +29,7 @@ sha2 = "0.10.9"
 sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "runtime-tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread"] }
 tokio-postgres = "0.7"
+uuid = { version = "1.29.3", features = ["v7"] }
 
 [dev-dependencies]
 orchestration = { path = "../orchestration" }
-uuid = { version = "1.29.3", features = ["v7"] }
