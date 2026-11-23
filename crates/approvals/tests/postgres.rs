@@ -11,12 +11,51 @@ use std::{
 };
 
 use approvals::{ApprovalState, Approvals, ApprovalsError, ConsumeOutcome, consumer_key};
+use identity::{Action, IdentityPolicy};
 use sqlx::{PgPool, Row, postgres::PgConnectOptions};
 
 const REQUEST_ID: &str = "01900000-0000-7000-8000-000000000501";
 const DIGEST: &str = "sha256:55fb3957861b92899befc14f648c8b337c759c05fc3a2b72ff6f9cccc6cff651";
 const OTHER_DIGEST: &str =
     "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+
+/// A manufactured test policy: two operators with the full operator grant
+/// set and one agent with no approval-surface grants at all. Tests never
+/// depend on the live repository config.
+fn test_policy() -> IdentityPolicy {
+    IdentityPolicy::from_toml_str(
+        r#"
+version = 1
+
+[[principals]]
+id = "operator/mario"
+kind = "operator"
+description = "test operator"
+roles = ["operator"]
+
+[[principals]]
+id = "operator/sam"
+kind = "operator"
+description = "second test operator"
+roles = ["operator"]
+
+[[principals]]
+id = "agent/builder"
+kind = "agent"
+description = "test agent without approval grants"
+roles = ["agent"]
+
+[[roles]]
+name = "operator"
+actions = ["approve", "revoke", "resolve-escalation"]
+
+[[roles]]
+name = "agent"
+actions = ["append-evidence"]
+"#,
+    )
+    .expect("test policy loads")
+}
 
 /// macOS clock granularity can collide nanosecond suffixes across tests in
 /// one process; an atomic counter disambiguates.
@@ -94,7 +133,14 @@ async fn consume_is_an_idempotent_handler_keyed_by_durable_step_identity() {
     with_disposable_database("consume", |writer, _| async move {
         let approvals = Approvals::new(writer);
         let approval_id = approvals
-            .reserve(REQUEST_ID, "happy-gate", DIGEST, "operator/mario")
+            .reserve(
+                &test_policy(),
+                Action::Approve,
+                REQUEST_ID,
+                "happy-gate",
+                DIGEST,
+                "operator/mario",
+            )
             .await
             .unwrap();
 
@@ -133,7 +179,14 @@ async fn consume_is_digest_asserting_and_a_mismatch_fails_closed() {
     with_disposable_database("digest", |writer, _| async move {
         let approvals = Approvals::new(writer);
         let approval_id = approvals
-            .reserve(REQUEST_ID, "happy-gate", DIGEST, "operator/mario")
+            .reserve(
+                &test_policy(),
+                Action::Approve,
+                REQUEST_ID,
+                "happy-gate",
+                DIGEST,
+                "operator/mario",
+            )
             .await
             .unwrap();
 
@@ -181,12 +234,19 @@ async fn revoked_approval_can_never_be_consumed() {
     with_disposable_database("revoke", |writer, _| async move {
         let approvals = Approvals::new(writer);
         let approval_id = approvals
-            .reserve(REQUEST_ID, "happy-gate", DIGEST, "operator/mario")
+            .reserve(
+                &test_policy(),
+                Action::Approve,
+                REQUEST_ID,
+                "happy-gate",
+                DIGEST,
+                "operator/mario",
+            )
             .await
             .unwrap();
 
         approvals
-            .revoke(&approval_id, "operator/sam")
+            .revoke(&test_policy(), &approval_id, "operator/sam")
             .await
             .unwrap();
         match approvals
@@ -197,7 +257,10 @@ async fn revoked_approval_can_never_be_consumed() {
             other => panic!("expected AlreadyRevoked, got {other:?}"),
         }
         // A second revocation also fails closed naming the recorded state.
-        match approvals.revoke(&approval_id, "operator/mario").await {
+        match approvals
+            .revoke(&test_policy(), &approval_id, "operator/mario")
+            .await
+        {
             Err(ApprovalsError::AlreadyRevoked { by }) => assert_eq!(by, "operator/sam"),
             other => panic!("expected AlreadyRevoked, got {other:?}"),
         }
@@ -215,7 +278,14 @@ async fn concurrent_revoke_and_consume_race_has_exactly_one_winner() {
     with_disposable_database("race", |writer, _| async move {
         let approvals = Approvals::new(writer);
         let approval_id = approvals
-            .reserve(REQUEST_ID, "happy-gate", DIGEST, "operator/mario")
+            .reserve(
+                &test_policy(),
+                Action::Approve,
+                REQUEST_ID,
+                "happy-gate",
+                DIGEST,
+                "operator/mario",
+            )
             .await
             .unwrap();
 
@@ -229,7 +299,11 @@ async fn concurrent_revoke_and_consume_race_has_exactly_one_winner() {
         let revoke_side = {
             let approvals = approvals.clone();
             let approval_id = approval_id.clone();
-            tokio::spawn(async move { approvals.revoke(&approval_id, "operator/sam").await })
+            tokio::spawn(async move {
+                approvals
+                    .revoke(&test_policy(), &approval_id, "operator/sam")
+                    .await
+            })
         };
         let consume_result = consume_side.await.unwrap();
         let revoke_result = revoke_side.await.unwrap();
@@ -265,11 +339,18 @@ async fn writer_role_update_is_scoped_to_the_approvals_table_only() {
     with_disposable_database("grants", |writer, migrator| async move {
         let approvals = Approvals::new(writer.clone());
         let approval_id = approvals
-            .reserve(REQUEST_ID, "happy-gate", DIGEST, "operator/mario")
+            .reserve(
+                &test_policy(),
+                Action::Approve,
+                REQUEST_ID,
+                "happy-gate",
+                DIGEST,
+                "operator/mario",
+            )
             .await
             .unwrap();
         // The one UPDATE grant in the factory: the approval CAS row.
-        approvals.revoke(&approval_id, "operator/mario").await.unwrap();
+        approvals.revoke(&test_policy(), &approval_id, "operator/mario").await.unwrap();
 
         let grants = sqlx::query(
             "SELECT has_table_privilege('factory_writer', 'approvals', 'UPDATE') AS approvals_update, \
@@ -317,7 +398,14 @@ async fn table_checks_reject_invalid_digests_states_and_inconsistent_rows() {
         // Client-side validation fails closed before any write.
         assert!(matches!(
             approvals
-                .reserve(REQUEST_ID, "happy-gate", "plan-v2", "operator/mario")
+                .reserve(
+                    &test_policy(),
+                    Action::Approve,
+                    REQUEST_ID,
+                    "happy-gate",
+                    "plan-v2",
+                    "operator/mario",
+                )
                 .await,
             Err(ApprovalsError::InvalidDigest(_))
         ));
@@ -364,6 +452,146 @@ async fn table_checks_reject_invalid_digests_states_and_inconsistent_rows() {
                 .await
                 .is_ok()
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
+async fn identity_denied_reserve_and_revoke_write_nothing() {
+    with_disposable_database("identity", |writer, _| async move {
+        let approvals = Approvals::new(writer.clone());
+        let policy = test_policy();
+        let count = || async {
+            sqlx::query("SELECT count(*)::bigint AS rows FROM approvals")
+                .fetch_one(&writer)
+                .await
+                .unwrap()
+                .try_get::<i64, _>("rows")
+                .unwrap()
+        };
+
+        // An undeclared principal cannot reserve: fail closed, no insert.
+        match approvals
+            .reserve(
+                &policy,
+                Action::Approve,
+                REQUEST_ID,
+                "happy-gate",
+                DIGEST,
+                "operator/ghost",
+            )
+            .await
+        {
+            Err(ApprovalsError::Denied {
+                principal,
+                action,
+                rule,
+            }) => {
+                assert_eq!(principal, "operator/ghost");
+                assert_eq!(action, Action::Approve);
+                assert_eq!(rule, "principal_not_declared");
+            }
+            other => panic!("expected Denied, got {other:?}"),
+        }
+        assert_eq!(count().await, 0);
+
+        // A declared principal without the grant cannot reserve either.
+        match approvals
+            .reserve(
+                &policy,
+                Action::Approve,
+                REQUEST_ID,
+                "happy-gate",
+                DIGEST,
+                "agent/builder",
+            )
+            .await
+        {
+            Err(ApprovalsError::Denied {
+                principal,
+                action,
+                rule,
+            }) => {
+                assert_eq!(principal, "agent/builder");
+                assert_eq!(action, Action::Approve);
+                assert_eq!(rule, "action_not_granted");
+            }
+            other => panic!("expected Denied, got {other:?}"),
+        }
+        assert_eq!(count().await, 0);
+
+        // Only approve and resolve-escalation can mint an approval row,
+        // even for a principal that holds other grants.
+        match approvals
+            .reserve(
+                &policy,
+                Action::Revoke,
+                REQUEST_ID,
+                "happy-gate",
+                DIGEST,
+                "operator/mario",
+            )
+            .await
+        {
+            Err(ApprovalsError::Denied { rule, .. }) => {
+                assert_eq!(rule, "action_not_reservable");
+            }
+            other => panic!("expected Denied, got {other:?}"),
+        }
+        assert_eq!(count().await, 0);
+
+        // A granted resolve-escalation reserve succeeds.
+        let approval_id = approvals
+            .reserve(
+                &policy,
+                Action::ResolveEscalation,
+                REQUEST_ID,
+                "happy-gate",
+                DIGEST,
+                "operator/mario",
+            )
+            .await
+            .unwrap();
+        assert_eq!(count().await, 1);
+
+        // A denied revoke leaves the reserved row untouched.
+        match approvals
+            .revoke(&policy, &approval_id, "agent/builder")
+            .await
+        {
+            Err(ApprovalsError::Denied {
+                principal,
+                action,
+                rule,
+            }) => {
+                assert_eq!(principal, "agent/builder");
+                assert_eq!(action, Action::Revoke);
+                assert_eq!(rule, "action_not_granted");
+            }
+            other => panic!("expected Denied, got {other:?}"),
+        }
+        match approvals
+            .revoke(&policy, &approval_id, "operator/ghost")
+            .await
+        {
+            Err(ApprovalsError::Denied { rule, .. }) => {
+                assert_eq!(rule, "principal_not_declared");
+            }
+            other => panic!("expected Denied, got {other:?}"),
+        }
+        let row = approvals.get(&approval_id).await.unwrap().unwrap();
+        assert_eq!(row.state, ApprovalState::Reserved);
+        assert_eq!(row.consumer_key, None);
+        assert_eq!(row.state_changed_by, None);
+
+        // The granted revoke still works after the denials.
+        approvals
+            .revoke(&policy, &approval_id, "operator/sam")
+            .await
+            .unwrap();
+        let row = approvals.get(&approval_id).await.unwrap().unwrap();
+        assert_eq!(row.state, ApprovalState::Revoked);
     })
     .await;
 }

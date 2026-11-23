@@ -12,6 +12,7 @@ members = [
     "consistency",
     "artifact-store",
     "approvals",
+    "identity",
     "salsa-cli",
     "sandbox",
 ]

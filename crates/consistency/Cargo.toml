@@ -17,6 +17,7 @@ uuid = "1.29.3"
 approvals = { path = "../approvals" }
 artifact-store = { path = "../artifact-store" }
 evidence = { path = "../evidence" }
+identity = { path = "../identity" }
 model-gateway = { path = "../model-gateway" }
 opentelemetry = { version = "0.33.1", features = ["trace"] }
 opentelemetry_sdk = { version = "0.33.1", features = ["testing"] }

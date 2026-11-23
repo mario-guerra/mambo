@@ -17,12 +17,40 @@ use std::{
 use approvals::{ApprovalState, Approvals, ApprovalsError, ConsumeOutcome, consumer_key};
 use artifact_store::{ArtifactStore, Provenance, digest};
 use evidence::EvidenceStore;
+use identity::{Action, IdentityPolicy};
 use orchestration::consumption::{ConsumptionError, consume_verified};
 use sqlx::{PgPool, postgres::PgConnectOptions};
 
 const REQUEST_ID: &str = "01900000-0000-7000-8000-000000000d01";
 
 static DISAMBIGUATOR: AtomicU32 = AtomicU32::new(0);
+
+/// A manufactured test policy granting the operator role to the test
+/// principals; tests never depend on the live repository config.
+fn test_policy() -> IdentityPolicy {
+    IdentityPolicy::from_toml_str(
+        r#"
+version = 1
+
+[[principals]]
+id = "operator/mario"
+kind = "operator"
+description = "test operator"
+roles = ["operator"]
+
+[[principals]]
+id = "operator/sam"
+kind = "operator"
+description = "second test operator"
+roles = ["operator"]
+
+[[roles]]
+name = "operator"
+actions = ["approve", "revoke", "resolve-escalation"]
+"#,
+    )
+    .expect("test policy loads")
+}
 
 fn isolated_options(environment: &str, database: &str) -> PgConnectOptions {
     let url = std::env::var(environment).expect("explicit disposable test database URL");
@@ -113,7 +141,14 @@ async fn seed(
         .await
         .unwrap();
     let approval_id = approvals
-        .reserve(REQUEST_ID, "plan-approval", &plan_digest, "operator/mario")
+        .reserve(
+            &test_policy(),
+            Action::Approve,
+            REQUEST_ID,
+            "plan-approval",
+            &plan_digest,
+            "operator/mario",
+        )
         .await
         .unwrap();
     (plan_digest, approval_id)
@@ -231,7 +266,7 @@ async fn revoked_approval_never_releases_artifact_bytes() {
         let evidence = EvidenceStore::new(writer.clone());
         let (plan_digest, approval_id) = seed(&approvals, &artifacts, &evidence).await;
         approvals
-            .revoke(&approval_id, "operator/sam")
+            .revoke(&test_policy(), &approval_id, "operator/sam")
             .await
             .unwrap();
 

@@ -20,6 +20,8 @@ use std::{
 
 use approvals::{ApprovalState, Approvals, ApprovalsError, ConsumeOutcome, consumer_key};
 use artifact_store::{ArtifactStore, Provenance, digest};
+use identity::{Action, IdentityPolicy};
+
 use consistency::binding::{
     BindingApproval, BindingApprovalState, BindingRecord, DigestBindingReport, check_digest_binding,
 };
@@ -28,6 +30,33 @@ use orchestration::consumption::{ConsumptionError, consume_verified};
 use sqlx::{PgPool, postgres::PgConnectOptions};
 
 const REQUEST_ID: &str = "01900000-0000-7000-8000-00000000f501";
+
+/// A manufactured test policy granting the operator role to the test
+/// principals; tests never depend on the live repository config.
+fn test_policy() -> IdentityPolicy {
+    IdentityPolicy::from_toml_str(
+        r#"
+version = 1
+
+[[principals]]
+id = "operator/mario"
+kind = "operator"
+description = "test operator"
+roles = ["operator"]
+
+[[principals]]
+id = "operator/sam"
+kind = "operator"
+description = "second test operator"
+roles = ["operator"]
+
+[[roles]]
+name = "operator"
+actions = ["approve", "revoke", "resolve-escalation"]
+"#,
+    )
+    .expect("test policy loads")
+}
 
 fn isolated_options(environment: &str, database: &str) -> PgConnectOptions {
     let url = std::env::var(environment).expect("explicit disposable test database URL");
@@ -157,7 +186,14 @@ async fn walkthrough_approve_reject_wrong_digest_consume_replay_stays_green() {
             .await
             .unwrap();
         let approval_id = approvals
-            .reserve(REQUEST_ID, "plan-approval", &plan_digest, "operator/mario")
+            .reserve(
+                &test_policy(),
+                Action::Approve,
+                REQUEST_ID,
+                "plan-approval",
+                &plan_digest,
+                "operator/mario",
+            )
             .await
             .unwrap();
         let report = binding_report(&approvals, &artifacts, &evidence).await;

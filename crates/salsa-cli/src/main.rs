@@ -1,5 +1,6 @@
 //! Command-line entry point for SALSA.
 
+mod identity_check;
 mod migrate;
 mod plan;
 
@@ -33,6 +34,7 @@ use evidence::{
     ChainBreak, ChainVerification, EvidenceError, EvidenceRecord, EvidenceStore,
     get_by_request_id_database_url, verify_chain_database_url,
 };
+use identity::{Action, IdentityPolicy};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -874,6 +876,18 @@ impl LatestEnvelope {
         Ok(digest.clone())
     }
 
+    /// The accountable principal of the last plan-producing stage, when
+    /// recorded (SALSA-2-06 producer-self-approval rule). v0 stage records
+    /// carry no actor, so a v0 plan has no reconstructible producer. All
+    /// identity rules bind on `actor.accountable`, never on `performer`.
+    fn plan_producer_accountable(&self) -> Option<String> {
+        match self {
+            Self::V0(_) => None,
+            Self::V1(envelope) => plan_producer_accountable_v1(&envelope.stages),
+            Self::V2(envelope) => plan_producer_accountable_v1(&envelope.stages),
+        }
+    }
+
     /// Builds a v1 evidence envelope for the same request carrying forward
     /// provenance, policy, and economics. v0 stage records cannot be
     /// re-asserted in v1 (no recorded actor), so `stages` is empty: the
@@ -969,6 +983,29 @@ fn last_plan_producing_stage_v1(
         .ok_or_else(|| {
             "latest evidence envelope has no plan-producing stage (architect or revise)".to_owned()
         })
+}
+
+/// The accountable actor of the last plan-producing stage of a v1/v2 stage
+/// list, when the stage records one.
+fn plan_producer_accountable_v1(stages: &[StageRecordV1]) -> Option<String> {
+    stages
+        .iter()
+        .rfind(|stage| matches!(stage.name, StageNameV1::Architect | StageNameV1::Revise))
+        .and_then(|stage| stage.actor.as_ref())
+        .map(|actor| actor.accountable.clone())
+}
+
+/// The producer counterpart of `plan_digest_at_or_before`: the accountable
+/// actor of the plan-producing stage whose digest an escalation-resolving
+/// approval binds (same E2-17 boundary scan).
+fn plan_producer_accountable_at_or_before(
+    history: &[RequestRecord],
+    boundary_index: usize,
+) -> Option<String> {
+    history[..=boundary_index]
+        .iter()
+        .rfind(|record| record.envelope.has_plan_producing_stage())
+        .and_then(|record| record.envelope.plan_producer_accountable())
 }
 
 /// N3's `--digest` assertion for scripted use: the located digest must match
@@ -1278,6 +1315,14 @@ fn approve_plan_command(
             return ExitCode::FAILURE;
         }
     };
+    // Fail closed before any store is touched: no policy, no command.
+    let policy = match identity_check::load_repository_policy() {
+        Ok(policy) => policy,
+        Err(error) => {
+            eprintln!("plan approval failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
         Err(error) => {
@@ -1291,6 +1336,7 @@ fn approve_plan_command(
             .map_err(|error| CommandFailure::new(format!("database connection failed: {error}")))?;
         let result = approve_plan_inner(
             &pool,
+            &policy,
             request_id,
             approver,
             resolve_escalation,
@@ -1318,6 +1364,7 @@ fn approve_plan_command(
 /// the row-without-evidence gap — detection, not prevention.
 async fn approve_plan_inner(
     pool: &sqlx::PgPool,
+    policy: &IdentityPolicy,
     request_id: &str,
     approver: &str,
     resolve_escalation: bool,
@@ -1341,6 +1388,17 @@ async fn approve_plan_inner(
     let history = parse_request_records(&records).map_err(CommandFailure::new)?;
     let path = approval_eligibility(request_id, &history, resolve_escalation)
         .map_err(CommandFailure::new)?;
+    // N2: the chronology determines the action this grant exercises — an
+    // ordinary grant from a pending plan is `approve`; a grant through an
+    // accepted disposition resolution is `resolve-escalation`. The policy
+    // must grant it before anything else happens.
+    let action = match path {
+        ApprovalPath::Pending => Action::Approve,
+        ApprovalPath::ResolvedEscalation { .. } => Action::ResolveEscalation,
+    };
+    policy
+        .require(approver, action)
+        .map_err(|error| CommandFailure::new(error.to_string()))?;
     let latest = &history
         .last()
         .expect("eligibility requires a non-empty history")
@@ -1356,11 +1414,33 @@ async fn approve_plan_inner(
     }
     .map_err(CommandFailure::new)?;
     assert_located_digest(&digest, asserted_digest).map_err(CommandFailure::new)?;
+    // N2: the producer of the gated plan can never approve it, regardless
+    // of grants. The producer is the accountable actor of the stage that
+    // carries the located digest (v0 stages record no actor).
+    let producer = match path {
+        ApprovalPath::Pending => latest.plan_producer_accountable(),
+        ApprovalPath::ResolvedEscalation { escalation_index } => {
+            plan_producer_accountable_at_or_before(&history, escalation_index)
+        }
+    };
+    if producer.as_deref() == Some(approver) {
+        return Err(CommandFailure::new(format!(
+            "identity denial: principal={approver} action={action} rule=producer_self_approval \
+             (the approver is the accountable producer of the gated plan)"
+        )));
+    }
     println!("plan digest: {digest}");
 
     let store = approvals::Approvals::new(pool.clone());
     let approval_id = store
-        .reserve(request_id, PLAN_APPROVAL_GATE, &digest, approver)
+        .reserve(
+            policy,
+            action,
+            request_id,
+            PLAN_APPROVAL_GATE,
+            &digest,
+            approver,
+        )
         .await
         .map_err(|error| CommandFailure::new(error.to_string()))?;
     println!("approval id: {approval_id}");
@@ -1384,6 +1464,14 @@ fn approve_revoke_command(approval_id: &str, by: &str) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Fail closed before any store is touched: no policy, no command.
+    let policy = match identity_check::load_repository_policy() {
+        Ok(policy) => policy,
+        Err(error) => {
+            eprintln!("approval revocation failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
         Err(error) => {
@@ -1395,7 +1483,7 @@ fn approve_revoke_command(approval_id: &str, by: &str) -> ExitCode {
         let pool = sqlx::PgPool::connect(&database_url)
             .await
             .map_err(|error| CommandFailure::new(format!("database connection failed: {error}")))?;
-        let result = approve_revoke_inner(&pool, approval_id, by).await;
+        let result = approve_revoke_inner(&pool, &policy, approval_id, by).await;
         pool.close().await;
         result
     });
@@ -1419,17 +1507,23 @@ fn approve_revoke_command(approval_id: &str, by: &str) -> ExitCode {
 /// record is appended after the state-machine write.
 async fn approve_revoke_inner(
     pool: &sqlx::PgPool,
+    policy: &IdentityPolicy,
     approval_id: &str,
     by: &str,
 ) -> Result<(String, i64), CommandFailure> {
+    // N2: the revoke grant is checked inside the store before its CAS
+    // update; a denied revocation changes no row and appends no evidence.
     let store = approvals::Approvals::new(pool.clone());
-    store.revoke(approval_id, by).await.map_err(|error| {
-        if matches!(error, approvals::ApprovalsError::NotFound(_)) {
-            CommandFailure::not_found(error.to_string())
-        } else {
-            CommandFailure::new(error.to_string())
-        }
-    })?;
+    store
+        .revoke(policy, approval_id, by)
+        .await
+        .map_err(|error| {
+            if matches!(error, approvals::ApprovalsError::NotFound(_)) {
+                CommandFailure::not_found(error.to_string())
+            } else {
+                CommandFailure::new(error.to_string())
+            }
+        })?;
     let row = store
         .get(approval_id)
         .await
@@ -1656,6 +1750,11 @@ fn escalation_resolve_command(
         Ok(bytes) => bytes,
         Err(failure) => return fail(failure),
     };
+    // Fail closed before any store is touched: no policy, no command.
+    let policy = match identity_check::load_repository_policy() {
+        Ok(policy) => policy,
+        Err(error) => return fail(CommandFailure::new(error)),
+    };
     let database_url = match database_url() {
         Ok(url) => url,
         Err(_) => {
@@ -1672,9 +1771,15 @@ fn escalation_resolve_command(
         let pool = sqlx::PgPool::connect(&database_url)
             .await
             .map_err(|error| CommandFailure::new(format!("database connection failed: {error}")))?;
-        let result =
-            resolve_escalation_inner(&pool, request_id, decision, approver, &disposition_bytes)
-                .await;
+        let result = resolve_escalation_inner(
+            &pool,
+            &policy,
+            request_id,
+            decision,
+            approver,
+            &disposition_bytes,
+        )
+        .await;
         pool.close().await;
         result
     });
@@ -1702,11 +1807,18 @@ fn escalation_resolve_command(
 /// no longer escalated and fails with the same stable message.
 async fn resolve_escalation_inner(
     pool: &sqlx::PgPool,
+    policy: &IdentityPolicy,
     request_id: &str,
     decision: EscalationDecision,
     approver: &str,
     disposition_bytes: &[u8],
 ) -> Result<(String, i64), CommandFailure> {
+    // N2: recording a disposition exercises resolve-escalation. The check
+    // precedes every read and write — a refused resolution stores no CAS
+    // document and appends no evidence.
+    policy
+        .require(approver, Action::ResolveEscalation)
+        .map_err(|error| CommandFailure::new(error.to_string()))?;
     let evidence = EvidenceStore::new(pool.clone());
     let records = evidence
         .get_by_request_id(request_id)
@@ -2110,6 +2222,16 @@ fn consistency_command(request_id: &str, json_output: bool) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // The identity section (SALSA-2-06) needs the repository policy; an
+    // unloadable policy fails the whole check closed — identity findings
+    // can never be silently skipped.
+    let policy = match identity_check::load_repository_policy() {
+        Ok(policy) => policy,
+        Err(error) => {
+            emit_consistency_error(json_output, "identity_config_invalid", &error);
+            return ExitCode::FAILURE;
+        }
+    };
     // Database-backed approval and disposition findings are computed before
     // any telemetry query so they are reported even when Jaeger or the
     // attribution store is unavailable (SALSA-2-14).
@@ -2139,6 +2261,11 @@ fn consistency_command(request_id: &str, json_output: bool) -> ExitCode {
     let approval_issues = approval_consistency_issues(&approval_rows, &v1_envelopes);
     let mut disposition_issues = disposition_history_issues(&history);
     disposition_issues.extend(cas_issues);
+    // Identity findings (SALSA-2-06 N4a): declared principals, chronology-
+    // reconstructed grant actions, producer self-approval, and row
+    // transition actors — computed before any telemetry query so they are
+    // reported even when Jaeger or the attribution store is unavailable.
+    let identity_findings = identity_check::identity_report(&policy, &history, &approval_rows);
     // The three-way digest binding (defect 8, SALSA-2-08): gate = approval
     // = consumption, computed before any telemetry query so the section is
     // reported even when Jaeger or the attribution store is unavailable. A
@@ -2182,6 +2309,7 @@ fn consistency_command(request_id: &str, json_output: bool) -> ExitCode {
                 &approval_issues,
                 &disposition_issues,
                 &digest_binding,
+                &identity_findings,
             );
             return ExitCode::FAILURE;
         }
@@ -2190,7 +2318,8 @@ fn consistency_command(request_id: &str, json_output: bool) -> ExitCode {
     let clean = report.is_clean()
         && approval_issues.is_empty()
         && disposition_issues.is_empty()
-        && digest_binding.is_clean();
+        && digest_binding.is_clean()
+        && identity_findings.is_clean();
     if json_output {
         let mut value = serde_json::to_value(&report).expect("consistency report serializes");
         value["approval_issues"] =
@@ -2199,6 +2328,8 @@ fn consistency_command(request_id: &str, json_output: bool) -> ExitCode {
             serde_json::to_value(&disposition_issues).expect("disposition issues serialize");
         value["digest_binding"] =
             serde_json::to_value(&digest_binding).expect("digest binding report serializes");
+        value["identity"] =
+            serde_json::to_value(&identity_findings).expect("identity report serializes");
         if !clean {
             value["status"] = Value::String("inconsistent".to_owned());
         }
@@ -2209,7 +2340,7 @@ fn consistency_command(request_id: &str, json_output: bool) -> ExitCode {
     } else if clean {
         println!(
             "Consistency is clean for {}: {} stages, {} invocations, and {} approval(s) \
-             checked; three-way digest binding verified",
+             checked; three-way digest binding verified; identity grants verified",
             report.request_id,
             report.stages_checked,
             report.invocations_checked,
@@ -2218,13 +2349,17 @@ fn consistency_command(request_id: &str, json_output: bool) -> ExitCode {
         for note in &digest_binding.informational {
             println!("note: {note}");
         }
+        for note in &identity_findings.v0_actor_observations {
+            println!("note: {note}");
+        }
     } else {
         println!(
             "Consistency check found {} issue(s) for {}:",
             report.issues.len()
                 + approval_issues.len()
                 + disposition_issues.len()
-                + binding_issue_count(&digest_binding),
+                + binding_issue_count(&digest_binding)
+                + identity_findings.issues.len(),
             report.request_id
         );
         for issue in &report.issues {
@@ -2237,6 +2372,12 @@ fn consistency_command(request_id: &str, json_output: bool) -> ExitCode {
             println!("- {issue}");
         }
         print_binding_issues(&digest_binding, |line| println!("{line}"));
+        for issue in &identity_findings.issues {
+            println!("- {issue}");
+        }
+        for note in &identity_findings.v0_actor_observations {
+            println!("note: {note}");
+        }
     }
     if clean {
         ExitCode::SUCCESS
@@ -2249,6 +2390,7 @@ fn consistency_command(request_id: &str, json_output: bool) -> ExitCode {
 /// disposition findings are still reported alongside the live-store failure
 /// classification. The command stays non-zero because complete cross-store
 /// consistency could not be established.
+#[allow(clippy::too_many_arguments)]
 fn emit_consistency_degraded(
     json_output: bool,
     reason: &str,
@@ -2256,6 +2398,7 @@ fn emit_consistency_degraded(
     approval_issues: &[String],
     disposition_issues: &[String],
     digest_binding: &DigestBindingReport,
+    identity_findings: &identity_check::IdentityReport,
 ) {
     if json_output {
         println!(
@@ -2267,6 +2410,7 @@ fn emit_consistency_degraded(
                 "approval_issues": approval_issues,
                 "disposition_issues": disposition_issues,
                 "digest_binding": digest_binding,
+                "identity": identity_findings,
             })
         );
     } else {
@@ -2278,6 +2422,9 @@ fn emit_consistency_degraded(
             eprintln!("- {issue}");
         }
         print_binding_issues(digest_binding, |line| eprintln!("{line}"));
+        for issue in &identity_findings.issues {
+            eprintln!("- {issue}");
+        }
     }
 }
 
@@ -2643,10 +2790,10 @@ mod tests {
         LatestEnvelope, PLAN_APPROVAL_GATE, PendingEscalation, PendingEscalationsOutput,
         RequestRecord, approval_consistency_issues, approval_eligibility, approve_plan_inner,
         approve_revoke_inner, assert_located_digest, binding_approvals, consumed_digest_cas_map,
-        coverage_report, disposition_document, disposition_history_issues, import_directory,
-        is_artifact_hex_name, parse_request_records, pending_escalations, plan_digest_at_or_before,
-        plan_grant_envelope, pretty_json, resolve_escalation_inner, revocation_defect,
-        revocation_envelope, v1_envelopes, validate_disposition_linkage,
+        coverage_report, disposition_document, disposition_history_issues, identity_check,
+        import_directory, is_artifact_hex_name, parse_request_records, pending_escalations,
+        plan_digest_at_or_before, plan_grant_envelope, pretty_json, resolve_escalation_inner,
+        revocation_defect, revocation_envelope, v1_envelopes, validate_disposition_linkage,
     };
     use approvals::{ApprovalRow, ApprovalState};
     use artifact_store::{ArtifactStore, Provenance, digest};
@@ -2739,6 +2886,12 @@ mod tests {
         .unwrap();
         sqlx::raw_sql(include_str!(
             "../../artifact-store/migrations/0001_artifact_store.sql"
+        ))
+        .execute(&migrator)
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../artifact-store/migrations/0002_operator_provenance.sql"
         ))
         .execute(&migrator)
         .await
@@ -3059,6 +3212,55 @@ mod tests {
     }
 
     const REQUEST_ID: &str = "01900000-0000-7000-8000-000000000001";
+
+    /// A manufactured identity policy for tests: two operators with the
+    /// full operator grant set, one approve-only operator, one
+    /// revoke-and-resolve-only operator, and agents without any approval
+    /// grants. Tests never depend on the live repository config.
+    fn test_policy() -> identity::IdentityPolicy {
+        identity::IdentityPolicy::from_toml_str(
+            r#"
+version = 1
+
+[[principals]]
+id = "operator/mario"
+kind = "operator"
+description = "test operator"
+roles = ["operator"]
+
+[[principals]]
+id = "operator/sam"
+kind = "operator"
+description = "second test operator"
+roles = ["operator"]
+
+[[principals]]
+id = "operator/approve-only"
+kind = "operator"
+description = "operator granted approve but not resolve-escalation"
+roles = ["approver"]
+
+[[principals]]
+id = "agent/architect"
+kind = "agent"
+description = "plan-producing agent without approval grants"
+roles = ["agent"]
+
+[[roles]]
+name = "operator"
+actions = ["approve", "revoke", "resolve-escalation"]
+
+[[roles]]
+name = "approver"
+actions = ["approve"]
+
+[[roles]]
+name = "agent"
+actions = ["append-evidence"]
+"#,
+        )
+        .expect("test policy loads")
+    }
 
     fn record_hash_fixture(index: u8) -> String {
         format!("{index:x}").repeat(64)
@@ -3678,8 +3880,7 @@ mod tests {
 
                 // An asserted digest that does not match the located one
                 // fails closed before any row is written.
-                let mismatch = approve_plan_inner(
-                    &writer,
+                let mismatch = approve_plan_inner(&writer, &test_policy(),
                     request_id,
                     "operator/mario",
                     false,
@@ -3689,8 +3890,7 @@ mod tests {
                 .expect_err("digest mismatch fails closed");
                 assert!(mismatch.message.contains("does not match asserted"));
 
-                let seq = approve_plan_inner(
-                    &writer,
+                let seq = approve_plan_inner(&writer, &test_policy(),
                     request_id,
                     "operator/mario",
                     false,
@@ -3710,7 +3910,7 @@ mod tests {
                 assert!(approval_consistency_issues(&rows, &envelopes).is_empty());
 
                 let (digest, revoke_seq) =
-                    approve_revoke_inner(&writer, &rows[0].approval_id, "operator/sam")
+                    approve_revoke_inner(&writer, &test_policy(), &rows[0].approval_id, "operator/sam")
                         .await
                         .expect("revocation succeeds");
                 assert_eq!(digest, approved);
@@ -3719,7 +3919,7 @@ mod tests {
                 assert_eq!(rows[0].state, ApprovalState::Revoked);
                 assert_eq!(rows[0].state_changed_by.as_deref(), Some("operator/sam"));
 
-                let second = approve_revoke_inner(&writer, &rows[0].approval_id, "operator/sam")
+                let second = approve_revoke_inner(&writer, &test_policy(), &rows[0].approval_id, "operator/sam")
                     .await
                     .expect_err("an already-revoked approval cannot be revoked again");
                 assert!(second.message.contains("revoked"));
@@ -3727,6 +3927,480 @@ mod tests {
                 let records = evidence.get_by_request_id(request_id).await.unwrap();
                 let envelopes = v1_envelopes(&records).unwrap();
                 assert!(approval_consistency_issues(&rows, &envelopes).is_empty());
+            })
+            .await;
+        });
+    }
+
+    // ---- identity checker (SALSA-2-06 N4/N4a) ----
+
+    /// A grant evidence record appended after `source`, exactly as the
+    /// approval verb writes it.
+    fn grant_history_record(
+        seq: i64,
+        source: &LatestEnvelope,
+        approver: &str,
+        digest: &str,
+    ) -> RequestRecord {
+        let at = DateTime::parse_from_rfc3339("2026-11-20T16:05:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let bytes = plan_grant_envelope(source, approver, digest, at).unwrap();
+        history_record(seq, LatestEnvelope::parse(&bytes).unwrap())
+    }
+
+    fn pending_plan_record(seq: i64) -> RequestRecord {
+        history_record(
+            seq,
+            v0_latest(
+                &v0_stage(
+                    1,
+                    "architect",
+                    &format!(r#"["{}"]"#, plan_digest_fixture(0xa)),
+                ),
+                r#"{"status":"pending"}"#,
+            ),
+        )
+    }
+
+    /// A v1 planning record whose architect stage names its accountable
+    /// producer — the shape the producer-self-approval check binds on.
+    fn v1_actor_plan_record(seq: i64, accountable: &str, digest: &str) -> RequestRecord {
+        let bytes = format!(
+            r#"{{"schema_version":"evidence-envelope.v1","request_id":"{REQUEST_ID}","request_type":"plan","provenance":{{"workflow_version":"test","policy_version":"test"}},"stages":[{{"stage_id":"01900000-0000-7000-8000-000000000002","name":"architect","kind":"deterministic","actor":{{"performer":{{"kind":"human","id":"author"}},"accountable":"{accountable}"}},"verdict_kind":"report-only","verdict":"report","started_at":"2026-11-20T12:00:00Z","ended_at":"2026-11-20T12:00:01Z","attempts":1,"artifacts":["{digest}"]}}],"policy":{{"risk_tier":"T0","decisions":[]}},"economics":{{"model_cost_usd":0.0,"budget_utilization":0.0}},"outcome":{{"status":"pending"}}}}"#
+        );
+        history_record(seq, LatestEnvelope::parse(bytes.as_bytes()).unwrap())
+    }
+
+    #[test]
+    fn identity_report_is_clean_for_lawful_approve_and_resolve_histories() {
+        let policy = test_policy();
+        let digest = plan_digest_fixture(0xa);
+
+        // Ordinary approval: grant immediately after a pending plan
+        // reconstructs `approve`, which operator/mario holds.
+        let pending = pending_plan_record(1);
+        let grant = grant_history_record(2, &pending.envelope, "operator/mario", &digest);
+        let history = vec![pending, grant];
+        let report = identity_check::identity_report(&policy, &history, &[]);
+        assert!(report.is_clean(), "issues: {:?}", report.issues);
+        assert!(report.v0_actor_observations.is_empty());
+
+        // Escalation path: grant after a VALID accepted disposition
+        // resolution reconstructs `resolve-escalation`.
+        let mut history = escalated_history();
+        history.push(history_record(
+            3,
+            accepted_resolution(2, &record_hash_fixture(2)),
+        ));
+        let grant = grant_history_record(4, &history[0].envelope, "operator/mario", &digest);
+        history.push(grant);
+        let report = identity_check::identity_report(&policy, &history, &[]);
+        assert!(report.is_clean(), "issues: {:?}", report.issues);
+    }
+
+    #[test]
+    fn identity_report_flags_grants_outside_the_reconstructed_action() {
+        let policy = test_policy();
+        let digest = plan_digest_fixture(0xa);
+
+        // operator/approve-only holds `approve` but not
+        // `resolve-escalation`: a grant through an accepted disposition
+        // exercised the latter and is a finding.
+        let mut history = escalated_history();
+        history.push(history_record(
+            3,
+            accepted_resolution(2, &record_hash_fixture(2)),
+        ));
+        history.push(grant_history_record(
+            4,
+            &history[0].envelope,
+            "operator/approve-only",
+            &digest,
+        ));
+        let report = identity_check::identity_report(&policy, &history, &[]);
+        assert_eq!(report.issues.len(), 1, "issues: {:?}", report.issues);
+        assert!(report.issues[0].contains("resolve-escalation"));
+        assert!(report.issues[0].contains("rule action_not_granted"));
+
+        // agent/architect is declared but holds no approval grant at all.
+        let pending = pending_plan_record(1);
+        let grant = grant_history_record(2, &pending.envelope, "agent/architect", &digest);
+        let history = vec![pending, grant];
+        let report = identity_check::identity_report(&policy, &history, &[]);
+        assert_eq!(report.issues.len(), 1, "issues: {:?}", report.issues);
+        assert!(report.issues[0].contains("approve"));
+        assert!(report.issues[0].contains("rule action_not_granted"));
+    }
+
+    #[test]
+    fn identity_report_flags_chronology_failures_and_never_softens_them() {
+        let policy = test_policy();
+        let digest = plan_digest_fixture(0xa);
+        let source = pending_plan_record(1).envelope;
+
+        // A grant as the first record of a request has no preceding plan.
+        let history = vec![grant_history_record(1, &source, "operator/mario", &digest)];
+        let report = identity_check::identity_report(&policy, &history, &[]);
+        assert_eq!(report.issues.len(), 1, "issues: {:?}", report.issues);
+        assert!(report.issues[0].contains("first record"));
+
+        // A grant directly after a bare escalation is a chronology
+        // failure — never an ordinary approval.
+        let mut history = escalated_history();
+        history.push(grant_history_record(3, &source, "operator/mario", &digest));
+        let report = identity_check::identity_report(&policy, &history, &[]);
+        assert_eq!(report.issues.len(), 1, "issues: {:?}", report.issues);
+        assert!(report.issues[0].contains("bare escalation"));
+
+        // A grant after a REJECTED disposition resolution is equally
+        // unlawful: only an accepted resolution authorizes one.
+        let mut history = escalated_history();
+        history.push(history_record(
+            3,
+            rejected_resolution(2, &record_hash_fixture(2)),
+        ));
+        history.push(grant_history_record(4, &source, "operator/mario", &digest));
+        let report = identity_check::identity_report(&policy, &history, &[]);
+        assert_eq!(report.issues.len(), 1, "issues: {:?}", report.issues);
+        assert!(report.issues[0].contains("only an accepted resolution"));
+    }
+
+    #[test]
+    fn identity_report_flags_undeclared_principals() {
+        let policy = test_policy();
+        let digest = plan_digest_fixture(0xa);
+
+        // Undeclared approver on a grant entry.
+        let pending = pending_plan_record(1);
+        let grant = grant_history_record(2, &pending.envelope, "operator/ghost", &digest);
+        let history = vec![pending, grant];
+        let report = identity_check::identity_report(&policy, &history, &[]);
+        assert_eq!(report.issues.len(), 1, "issues: {:?}", report.issues);
+        assert!(report.issues[0].contains("operator/ghost"));
+        assert!(report.issues[0].contains("rule principal_not_declared"));
+
+        // Undeclared accountable actor on a v1 stage.
+        let history = vec![v1_actor_plan_record(1, "operator/ghost", &digest)];
+        let report = identity_check::identity_report(&policy, &history, &[]);
+        assert_eq!(report.issues.len(), 1, "issues: {:?}", report.issues);
+        assert!(report.issues[0].contains("accountable principal operator/ghost"));
+    }
+
+    #[test]
+    fn identity_report_flags_producer_self_approval() {
+        let policy = test_policy();
+        let digest = plan_digest_fixture(0xa);
+        let plan = v1_actor_plan_record(1, "operator/mario", &digest);
+        let grant = grant_history_record(2, &plan.envelope, "operator/mario", &digest);
+        let history = vec![plan, grant];
+        let report = identity_check::identity_report(&policy, &history, &[]);
+        assert!(!report.is_clean());
+        assert!(
+            report
+                .issues
+                .iter()
+                .all(|issue| issue.contains("rule producer_self_approval")),
+            "issues: {:?}",
+            report.issues
+        );
+
+        // A different declared approver with the grant is lawful.
+        let plan = v1_actor_plan_record(1, "operator/mario", &digest);
+        let grant = grant_history_record(2, &plan.envelope, "operator/sam", &digest);
+        let history = vec![plan, grant];
+        let report = identity_check::identity_report(&policy, &history, &[]);
+        assert!(report.is_clean(), "issues: {:?}", report.issues);
+    }
+
+    #[test]
+    fn undecodable_evidence_fails_before_any_identity_report() {
+        // `salsa check consistency` parses the history (and `v1_envelopes`)
+        // before the identity section is ever computed: an undecodable
+        // record is a generic `invalid_evidence` pre-report error naming
+        // the sequence, never an identity finding.
+        let record = evidence::EvidenceRecord {
+            seq: 7,
+            request_id: REQUEST_ID.to_owned(),
+            prev_record_hash: record_hash_fixture(1),
+            record_hash: record_hash_fixture(2),
+            envelope: b"not an envelope".to_vec(),
+        };
+        let error = match parse_request_records(std::slice::from_ref(&record)) {
+            Err(error) => error,
+            Ok(_) => panic!("undecodable evidence must fail the parse"),
+        };
+        assert!(error.contains("evidence seq 7"), "error: {error}");
+        assert!(!error.contains("identity"), "error: {error}");
+        let error = v1_envelopes(std::slice::from_ref(&record)).unwrap_err();
+        assert!(error.contains("seq 7"), "error: {error}");
+        assert!(!error.contains("identity"), "error: {error}");
+    }
+
+    #[test]
+    fn identity_report_keeps_v0_approvals_informational_only() {
+        let policy = test_policy();
+        // The historical pre-2-06 approver string is NOT a declared
+        // principal (its prefix is not a valid kind) — v0 records predate
+        // identity enforcement, so this surfaces as an observation, never
+        // a finding.
+        let bytes = format!(
+            r#"{{"schema_version":"evidence-envelope.v0","request_id":"{REQUEST_ID}","provenance":{{"workflow_version":"test","policy_version":"test"}},"stages":[],"policy":{{"risk_tier":"T0","decisions":[]}},"economics":{{"model_cost_usd":0.0,"budget_utilization":0.0}},"decisions":{{"approvals":[{{"approver":"mario-guerra/architect-delegate","surface":"plan-approval","at":"2026-11-20T12:00:00Z"}}]}},"outcome":{{"status":"pending"}}}}"#
+        );
+        let history = vec![history_record(
+            1,
+            LatestEnvelope::parse(bytes.as_bytes()).unwrap(),
+        )];
+        let report = identity_check::identity_report(&policy, &history, &[]);
+        assert!(report.is_clean(), "issues: {:?}", report.issues);
+        assert_eq!(report.v0_actor_observations.len(), 1);
+        assert!(report.v0_actor_observations[0].contains("mario-guerra/architect-delegate"));
+        assert!(report.v0_actor_observations[0].contains("informational"));
+    }
+
+    #[test]
+    fn identity_report_validates_approval_rows_fail_closed() {
+        let policy = test_policy();
+
+        // Reserved rows validate the approver only.
+        let reserved = approval_row(ApprovalState::Reserved);
+        let report = identity_check::identity_report(&policy, &[], std::slice::from_ref(&reserved));
+        assert!(report.is_clean(), "issues: {:?}", report.issues);
+        let mut ghost = approval_row(ApprovalState::Reserved);
+        ghost.approver = "operator/ghost".to_owned();
+        let report = identity_check::identity_report(&policy, &[], std::slice::from_ref(&ghost));
+        assert_eq!(report.issues.len(), 1);
+        assert!(report.issues[0].contains("rule principal_not_declared"));
+
+        // Revoked rows: `state_changed_by` is the revoking principal and
+        // must be declared and hold `revoke`.
+        let lawful = approval_row(ApprovalState::Revoked);
+        let report = identity_check::identity_report(&policy, &[], std::slice::from_ref(&lawful));
+        assert!(report.is_clean(), "issues: {:?}", report.issues);
+        let mut missing = approval_row(ApprovalState::Revoked);
+        missing.state_changed_by = None;
+        let report = identity_check::identity_report(&policy, &[], std::slice::from_ref(&missing));
+        assert_eq!(report.issues.len(), 1);
+        assert!(report.issues[0].contains("without a recorded revoking principal"));
+        let mut undeclared = approval_row(ApprovalState::Revoked);
+        undeclared.state_changed_by = Some("operator/ghost".to_owned());
+        let report =
+            identity_check::identity_report(&policy, &[], std::slice::from_ref(&undeclared));
+        assert_eq!(report.issues.len(), 1);
+        assert!(report.issues[0].contains("rule principal_not_declared"));
+        let mut ungranted = approval_row(ApprovalState::Revoked);
+        ungranted.state_changed_by = Some("operator/approve-only".to_owned());
+        let report =
+            identity_check::identity_report(&policy, &[], std::slice::from_ref(&ungranted));
+        assert_eq!(report.issues.len(), 1);
+        assert!(report.issues[0].contains("rule action_not_granted"));
+
+        // Consumed rows: `state_changed_by` is the durable consumer key,
+        // never a principal — it must equal `consumer_key` verbatim and is
+        // never identity-validated (the key is not a principal at all).
+        let mut consumed = approval_row(ApprovalState::Consumed);
+        let key = format!("{REQUEST_ID}/code/1");
+        consumed.consumer_key = Some(key.clone());
+        consumed.state_changed_by = Some(key.clone());
+        let report = identity_check::identity_report(&policy, &[], std::slice::from_ref(&consumed));
+        assert!(report.is_clean(), "issues: {:?}", report.issues);
+        let mut mismatched = approval_row(ApprovalState::Consumed);
+        mismatched.consumer_key = Some(key);
+        mismatched.state_changed_by = Some("operator/mario".to_owned());
+        let report =
+            identity_check::identity_report(&policy, &[], std::slice::from_ref(&mismatched));
+        assert_eq!(report.issues.len(), 1);
+        assert!(report.issues[0].contains("durable consumer key"));
+    }
+
+    #[test]
+    #[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
+    fn identity_enforcement_refuses_unlawful_principals_and_writes_nothing() {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            with_disposable_database("identity", |writer| async move {
+                let policy = test_policy();
+                let request_id = "01900000-0000-7000-8000-000000000801";
+                let approved = plan_digest_fixture(0xd);
+                // v1 seed: the architect stage names operator/approve-only
+                // as its accountable producer, so the producer
+                // self-approval refusal is exercisable end to end.
+                let seed = format!(
+                    r#"{{"schema_version":"evidence-envelope.v1","request_id":"{request_id}","request_type":"plan","provenance":{{"workflow_version":"test","policy_version":"test"}},"stages":[{{"stage_id":"01900000-0000-7000-8000-000000000802","name":"architect","kind":"deterministic","actor":{{"performer":{{"kind":"human","id":"author"}},"accountable":"operator/approve-only"}},"verdict_kind":"report-only","verdict":"report","started_at":"2026-11-20T12:00:00Z","ended_at":"2026-11-20T12:00:01Z","attempts":1,"artifacts":["{approved}"]}}],"policy":{{"risk_tier":"T0","decisions":[]}},"economics":{{"model_cost_usd":0.0,"budget_utilization":0.0}},"outcome":{{"status":"pending"}}}}"#
+                );
+                let evidence = EvidenceStore::new(writer.clone());
+                evidence.append(seed.as_bytes()).await.unwrap();
+
+                let footprint = |expect_rows: usize, expect_records: usize| {
+                    let store = approvals::Approvals::new(writer.clone());
+                    let evidence = EvidenceStore::new(writer.clone());
+                    async move {
+                        let rows = store.for_request(request_id).await.unwrap();
+                        assert_eq!(rows.len(), expect_rows, "approval row count");
+                        let records = evidence.get_by_request_id(request_id).await.unwrap();
+                        assert_eq!(records.len(), expect_records, "evidence record count");
+                        rows
+                    }
+                };
+
+                // An undeclared principal is refused and writes nothing.
+                let denied =
+                    approve_plan_inner(&writer, &policy, request_id, "operator/ghost", false, None)
+                        .await
+                        .expect_err("undeclared principal is refused");
+                assert!(denied.message.contains("principal=operator/ghost"));
+                assert!(denied.message.contains("rule=principal_not_declared"));
+                footprint(0, 1).await;
+
+                // A declared principal without the approve grant is refused
+                // and writes nothing.
+                let denied = approve_plan_inner(
+                    &writer,
+                    &policy,
+                    request_id,
+                    "agent/architect",
+                    false,
+                    None,
+                )
+                .await
+                .expect_err("ungranted principal is refused");
+                assert!(denied.message.contains("principal=agent/architect"));
+                assert!(denied.message.contains("action=approve"));
+                assert!(denied.message.contains("rule=action_not_granted"));
+                footprint(0, 1).await;
+
+                // The accountable producer of the gated plan is refused even
+                // though it holds the approve grant.
+                let denied = approve_plan_inner(
+                    &writer,
+                    &policy,
+                    request_id,
+                    "operator/approve-only",
+                    false,
+                    None,
+                )
+                .await
+                .expect_err("producer self-approval is refused regardless of grants");
+                assert!(denied.message.contains("rule=producer_self_approval"));
+                footprint(0, 1).await;
+
+                // A granted non-producer approves; a grant row and grant
+                // evidence record are written.
+                approve_plan_inner(&writer, &policy, request_id, "operator/mario", false, None)
+                    .await
+                    .expect("granted approval succeeds");
+                let rows = footprint(1, 2).await;
+                assert_eq!(rows[0].state, ApprovalState::Reserved);
+
+                // Revoke without the grant (declared and undeclared) is
+                // refused and the row is untouched.
+                let denied = approve_revoke_inner(
+                    &writer,
+                    &policy,
+                    &rows[0].approval_id,
+                    "operator/approve-only",
+                )
+                .await
+                .expect_err("ungranted revoke is refused");
+                assert!(denied.message.contains("action=revoke"));
+                assert!(denied.message.contains("rule=action_not_granted"));
+                let denied =
+                    approve_revoke_inner(&writer, &policy, &rows[0].approval_id, "operator/ghost")
+                        .await
+                        .expect_err("undeclared revoke is refused");
+                assert!(denied.message.contains("rule=principal_not_declared"));
+                let rows = footprint(1, 2).await;
+                assert_eq!(rows[0].state, ApprovalState::Reserved);
+
+                // A granted revoke flips the row and appends evidence.
+                approve_revoke_inner(&writer, &policy, &rows[0].approval_id, "operator/sam")
+                    .await
+                    .expect("granted revoke succeeds");
+                let rows = footprint(1, 3).await;
+                assert_eq!(rows[0].state, ApprovalState::Revoked);
+                assert_eq!(rows[0].state_changed_by.as_deref(), Some("operator/sam"));
+
+                // The checker's identity section is clean over the lawful
+                // history and rows.
+                let records = evidence.get_by_request_id(request_id).await.unwrap();
+                let history = parse_request_records(&records).unwrap();
+                let report = identity_check::identity_report(&policy, &history, &rows);
+                assert!(report.is_clean(), "issues: {:?}", report.issues);
+                assert!(report.v0_actor_observations.is_empty());
+
+                // Escalation resolution: a refused resolution stores no CAS
+                // document and appends no evidence.
+                let escalated_request = "01900000-0000-7000-8000-000000000802";
+                let escalated_seed = format!(
+                    r#"{{"schema_version":"evidence-envelope.v0","request_id":"{escalated_request}","provenance":{{"workflow_version":"test","policy_version":"test"}},"stages":[{{"stage_id":"01900000-0000-7000-8000-000000000803","name":"architect","kind":"deterministic","verdict_kind":"report-only","verdict":"report","started_at":"2026-11-20T12:00:00Z","ended_at":"2026-11-20T12:00:01Z","attempts":1,"artifacts":["{approved}"]}}],"policy":{{"risk_tier":"T0","decisions":[]}},"economics":{{"model_cost_usd":0.0,"budget_utilization":0.0}},"outcome":{{"status":"escalated","escalation":{{"gate":"happy-gate","iterations":3,"defects":["DEFECT: missing retry policy"]}}}}}}"#
+                );
+                evidence.append(escalated_seed.as_bytes()).await.unwrap();
+                let document = b"# Disposition\n\nAccepted: defects addressed.\n";
+                let cas_count = || {
+                    let writer = writer.clone();
+                    async move {
+                        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM artifacts")
+                            .fetch_one(&writer)
+                            .await
+                            .unwrap();
+                        count
+                    }
+                };
+                let denied = resolve_escalation_inner(
+                    &writer,
+                    &policy,
+                    escalated_request,
+                    EscalationDecision::Accept,
+                    "operator/approve-only",
+                    document,
+                )
+                .await
+                .expect_err("ungranted resolution is refused");
+                assert!(denied.message.contains("action=resolve-escalation"));
+                assert!(denied.message.contains("rule=action_not_granted"));
+                assert_eq!(cas_count().await, 0, "refused resolution stores no CAS");
+                assert_eq!(
+                    evidence
+                        .get_by_request_id(escalated_request)
+                        .await
+                        .unwrap()
+                        .len(),
+                    1,
+                    "refused resolution appends no evidence"
+                );
+
+                // A granted resolution writes the CAS document + v2 record.
+                resolve_escalation_inner(
+                    &writer,
+                    &policy,
+                    escalated_request,
+                    EscalationDecision::Accept,
+                    "operator/mario",
+                    document,
+                )
+                .await
+                .expect("granted resolution succeeds");
+                assert_eq!(cas_count().await, 1);
+
+                // A manufactured out-of-grant fixture is caught by the
+                // checker: a grant appended after the accepted resolution
+                // exercised resolve-escalation, which operator/approve-only
+                // does not hold.
+                let records = evidence.get_by_request_id(escalated_request).await.unwrap();
+                let history = parse_request_records(&records).unwrap();
+                let unlawful = plan_grant_envelope(
+                    &history.last().unwrap().envelope,
+                    "operator/approve-only",
+                    &approved,
+                    Utc::now(),
+                )
+                .unwrap();
+                evidence.append(&unlawful).await.unwrap();
+                let records = evidence.get_by_request_id(escalated_request).await.unwrap();
+                let history = parse_request_records(&records).unwrap();
+                let report = identity_check::identity_report(&policy, &history, &[]);
+                assert_eq!(report.issues.len(), 1, "issues: {:?}", report.issues);
+                assert!(report.issues[0].contains("resolve-escalation"));
+                assert!(report.issues[0].contains("rule action_not_granted"));
             })
             .await;
         });
@@ -4078,15 +4752,14 @@ mod tests {
 
                 // Approval is blocked before a disposition exists.
                 let blocked =
-                    approve_plan_inner(&writer, request_id, "operator/mario", true, None)
+                    approve_plan_inner(&writer, &test_policy(), request_id, "operator/mario", true, None)
                         .await
                         .expect_err("escalation without disposition is unapprovable");
                 assert!(blocked.message.contains("salsa escalation resolve"));
 
                 // Resolve accept: CAS artifact + conditional v2 append.
                 let document = b"# Disposition\n\nAccepted: defects addressed by revision.\n";
-                let (digest, seq) = resolve_escalation_inner(
-                    &writer,
+                let (digest, seq) = resolve_escalation_inner(&writer, &test_policy(),
                     request_id,
                     EscalationDecision::Accept,
                     "operator/mario",
@@ -4109,8 +4782,7 @@ mod tests {
 
                 // A replay after commit fails closed with the stable stale
                 // message: the latest record is no longer escalated.
-                let replay = resolve_escalation_inner(
-                    &writer,
+                let replay = resolve_escalation_inner(&writer, &test_policy(),
                     request_id,
                     EscalationDecision::Accept,
                     "operator/mario",
@@ -4123,12 +4795,11 @@ mod tests {
                 // Approval still requires the explicit flag, then binds the
                 // E2-17 boundary digest from the planning history.
                 let implicit =
-                    approve_plan_inner(&writer, request_id, "operator/mario", false, None)
+                    approve_plan_inner(&writer, &test_policy(), request_id, "operator/mario", false, None)
                         .await
                         .expect_err("resolved escalation still requires the flag");
                 assert!(implicit.message.contains("--resolve-escalation"));
-                let grant_seq = approve_plan_inner(
-                    &writer,
+                let grant_seq = approve_plan_inner(&writer, &test_policy(),
                     request_id,
                     "operator/mario",
                     true,
@@ -4184,8 +4855,7 @@ mod tests {
                     )
                     .await
                     .unwrap();
-                resolve_escalation_inner(
-                    &writer,
+                resolve_escalation_inner(&writer, &test_policy(),
                     rejected_request,
                     EscalationDecision::Reject,
                     "operator/mario",
@@ -4195,7 +4865,7 @@ mod tests {
                 .expect("rejection succeeds");
                 assert!(pending_escalations(&evidence).await.unwrap().is_empty());
                 let blocked =
-                    approve_plan_inner(&writer, rejected_request, "operator/mario", true, None)
+                    approve_plan_inner(&writer, &test_policy(), rejected_request, "operator/mario", true, None)
                         .await
                         .expect_err("rejected disposition stays unapprovable");
                 assert!(blocked.message.contains("rejected"));
@@ -4221,8 +4891,7 @@ mod tests {
                     .await
                     .unwrap()
                     .len();
-                let failure = resolve_escalation_inner(
-                    &writer,
+                let failure = resolve_escalation_inner(&writer, &test_policy(),
                     provenance_request,
                     EscalationDecision::Accept,
                     "operator/mario",

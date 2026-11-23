@@ -100,6 +100,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 name = "approvals"
 version = "0.1.0"
 dependencies = [
+ "identity",
  "sqlx",
  "tokio",
  "uuid",
@@ -459,6 +460,7 @@ dependencies = [
  "artifact-store",
  "contracts",
  "evidence",
+ "identity",
  "model-gateway",
  "opentelemetry",
  "opentelemetry_sdk",
@@ -1314,6 +1316,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "identity"
+version = "0.1.0"
+dependencies = [
+ "toml",
+]
+
+[[package]]
 name = "idna"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1850,6 +1859,7 @@ dependencies = [
  "context-snapshot",
  "contracts",
  "evidence",
+ "identity",
  "intake",
  "model-gateway",
  "policy",
@@ -2600,6 +2610,7 @@ dependencies = [
  "consistency",
  "contracts",
  "evidence",
+ "identity",
  "model-gateway",
  "reqwest 0.12.28",
  "serde",

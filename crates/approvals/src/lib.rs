@@ -13,6 +13,7 @@
 
 use std::{error::Error as StdError, fmt, str::FromStr};
 
+use identity::{Action, AuthorizationError, IdentityPolicy};
 use sqlx::{PgPool, Row, postgres::PgRow};
 use uuid::Uuid;
 
@@ -102,6 +103,13 @@ pub enum ApprovalsError {
         approved_digest: String,
         asserted_digest: String,
     },
+    /// The identity policy refused the principal/action pair (SALSA-2-06).
+    /// Raised before any write; a denied call leaves the table unchanged.
+    Denied {
+        principal: String,
+        action: Action,
+        rule: &'static str,
+    },
     Corrupt(String),
     Database(sqlx::Error),
 }
@@ -140,6 +148,14 @@ impl fmt::Display for ApprovalsError {
                 "digest mismatch: approval binds {approved_digest} but the \
                  consumer asserted {asserted_digest}"
             ),
+            Self::Denied {
+                principal,
+                action,
+                rule,
+            } => write!(
+                formatter,
+                "identity denial: principal={principal} action={action} rule={rule}"
+            ),
             Self::Corrupt(message) => formatter.write_str(message),
             Self::Database(error) => error.fmt(formatter),
         }
@@ -161,6 +177,25 @@ impl From<sqlx::Error> for ApprovalsError {
     }
 }
 
+impl From<AuthorizationError> for ApprovalsError {
+    fn from(error: AuthorizationError) -> Self {
+        let AuthorizationError::Denied {
+            principal,
+            action,
+            rule,
+        } = error;
+        Self::Denied {
+            principal,
+            action,
+            rule,
+        }
+    }
+}
+
+/// The rule name when a reserve call names an action that can never mint
+/// an approval row (only `approve` and `resolve-escalation` grant).
+pub const RULE_ACTION_NOT_RESERVABLE: &str = "action_not_reservable";
+
 /// Access to the approval state machine through the runtime writer pool.
 #[derive(Clone)]
 pub struct Approvals {
@@ -175,8 +210,16 @@ impl Approvals {
 
     /// Inserts a new `reserved` approval bound to `approved_digest` and
     /// returns the generated UUIDv7 `approval_id`.
+    ///
+    /// Identity enforcement (SALSA-2-06): the caller names the `action` it
+    /// is exercising (`approve` for an ordinary grant, `resolve-escalation`
+    /// for a disposition-driven grant; nothing else can mint an approval
+    /// row) and the `policy` must grant it to `approver`. Denials are
+    /// raised before the insert, so a refused reserve writes nothing.
     pub async fn reserve(
         &self,
+        policy: &IdentityPolicy,
+        action: Action,
         request_id: &str,
         gate: &str,
         approved_digest: &str,
@@ -192,6 +235,14 @@ impl Approvals {
         if !is_principal(approver) {
             return Err(ApprovalsError::InvalidPrincipal(approver.to_owned()));
         }
+        if !matches!(action, Action::Approve | Action::ResolveEscalation) {
+            return Err(ApprovalsError::Denied {
+                principal: approver.to_owned(),
+                action,
+                rule: RULE_ACTION_NOT_RESERVABLE,
+            });
+        }
+        policy.require(approver, action)?;
         let approval_id = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO approvals (approval_id, request_id, gate, approved_digest, approver) \
@@ -277,11 +328,21 @@ impl Approvals {
 
     /// Atomically revokes a reserved approval. A lost race (already
     /// consumed or already revoked) fails closed naming the recorded state.
-    pub async fn revoke(&self, approval_id: &str, by: &str) -> Result<(), ApprovalsError> {
+    ///
+    /// Identity enforcement (SALSA-2-06): `by` must hold the `revoke`
+    /// grant in `policy`. Denials are raised before the update, so a
+    /// refused revoke leaves the row unchanged.
+    pub async fn revoke(
+        &self,
+        policy: &IdentityPolicy,
+        approval_id: &str,
+        by: &str,
+    ) -> Result<(), ApprovalsError> {
         let approval_id = parse_uuid(approval_id)?;
         if !is_principal(by) {
             return Err(ApprovalsError::InvalidPrincipal(by.to_owned()));
         }
+        policy.require(by, Action::Revoke)?;
         let affected = sqlx::query(
             "UPDATE approvals SET state = 'revoked', state_changed_by = $2, \
              state_changed_at = now(), consumer_key = $3 \
@@ -396,24 +457,11 @@ pub fn is_digest(value: &str) -> bool {
 
 /// Canonical principal form `^[a-z0-9][a-z0-9-]*(/[a-z0-9][a-z0-9-]*)?$`,
 /// byte equality only — mirrors the evidence-envelope.v1 `principal` shape.
+/// Since SALSA-2-06 the implementation is owned by `crates/identity`; this
+/// re-export keeps the existing call sites and tests stable.
 #[must_use]
 pub fn is_principal(value: &str) -> bool {
-    let mut segments = value.split('/');
-    let Some(first) = segments.next() else {
-        return false;
-    };
-    let second = segments.next();
-    segments.next().is_none()
-        && is_principal_segment(first)
-        && second.is_none_or(is_principal_segment)
-}
-
-fn is_principal_segment(segment: &str) -> bool {
-    let mut bytes = segment.bytes();
-    bytes
-        .next()
-        .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
-        && bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    identity::is_principal(value)
 }
 
 #[cfg(test)]
