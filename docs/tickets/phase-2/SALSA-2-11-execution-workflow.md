@@ -1,6 +1,6 @@
 # SALSA-2-11: Execution workflow: code → review → fix → test, digest-after-verify
 
-**Sprint:** 2 · **Priority:** P0 · **Effort:** L · **Status:** READY (SALSA-2-08 merged d6ada67)
+**Sprint:** 2 · **Priority:** P0 · **Effort:** L · **Status:** PLANNED (plan approved seq 54, digest sha256:f49debd3…; builder dispatch held until SALSA-2-06 merges — shared crates)
 **Dispatch mode:** factory planning run (not direct).
 
 ## 1. Overview
