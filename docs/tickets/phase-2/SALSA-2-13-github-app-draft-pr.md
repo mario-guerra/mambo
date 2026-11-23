@@ -82,10 +82,10 @@ are never written to disk, evidence, audit rows, or logs, and are
 redacted from error values (unit-tested). Every mint is paired with a
 revoke at publication-step completion (success or failure) or at the
 factory authority bound, whichever comes first. A failed revocation is
-(a) a typed policy exception recorded in the request's evidence and
+(a) a typed exception recorded on the mint's credential-audit row and
 (b) a security event the publication step reports loudly (non-success
-outcome escalated per the execution workflow's escalation path) — the
-evidence can never claim a bound that was not enforced.
+process outcome; the `credentials` consistency section reports a defect
+until operator disposition) — representation per N10.
 
 **N3 — Credential audit rows + conformance check.** `crates/gh` owns
 `crates/gh/migrations/0001_credential_audit.sql` creating
@@ -183,16 +183,13 @@ them from unavailable source.
    `get_by_request_id` to render the PR comment; it appends nothing to
    the chain (N9.1).
 4. **Typed revocation-failure exception — no schema change.**
-   `evidence-envelope.v2` `policy.exceptions[]` entries are
-   `{kind, detail, at}` with closed kind enum `[budget-overshoot,
-   policy-waiver, manual-override, tooling-defect, other]`. Binding
-   representation: revocation failure is `kind: "other"` with `detail`
-   beginning with the exact prefix
-   `github-credential-revocation-failure: `. Mutual exclusivity of
-   post-revocation outcomes: success = audit row `revoked_at` set and no
-   exception recorded; failure = audit row exception column set AND the
-   envelope exception entry present AND a non-success escalated outcome.
-   Never both; the `credentials` checker section enforces the pairing.
+   Superseded in part by N10: the exception is recorded on the mint's
+   credential-audit row (typed kind + detail with the exact prefix
+   `github-credential-revocation-failure: `), NOT in the sealed request
+   envelope. Mutual exclusivity of post-revocation outcomes: success =
+   audit row `revoked_at` set and no exception recorded; failure =
+   audit row exception set AND a non-success process outcome. Never
+   both; the `credentials` checker section enforces the pairing.
 5. **Consistency reporting + CLI dispatch.** The new `credentials`
    section follows the SALSA-2-06 `crates/salsa-cli/src/identity_check.rs`
    pattern (plain-data report assembled fail-closed, surfaced on clean
@@ -270,6 +267,35 @@ architecture position, not an option menu; the plan implements it.
    anchored on the claimed digest — never "latest" — and fails closed
    on zero or multiple matches. Publication consumes it read-only.
 
+**N10 — Revocation-failure evidence representation (amendment 3,
+2026-11-22; binding resolution to the seq-57 defect — "Option B").**
+The seq-57 critique correctly identified a contradiction between the
+original N2/AC2 (revocation failure = typed policy exception in the
+request's evidence envelope) and N9.1 (publication appends nothing to
+the chain) given that the terminal execute envelope is sealed before
+`salsa publish` runs. Binding resolution, adopted WITHOUT modifying
+ADR-0004:
+
+- A failed revocation during the post-terminal publication step is
+  recorded as (1) a typed exception on the mint's credential-audit row,
+  (2) a loud non-success outcome of the `salsa publish` invocation
+  (non-zero exit, explicit security-event message), and (3) a
+  `credentials` consistency-section defect that persists until operator
+  disposition. It is NOT appended to the request's evidence chain.
+- Why this conforms to ADR-0004 as written: the ADR requires the
+  envelope exception "so the evidence cannot claim a bound that was not
+  enforced." A publication credential is minted after the request's
+  envelope is sealed; the sealed envelope asserts nothing about this
+  credential, so there is no enforcement claim to correct. The
+  invariant the ADR protects — enforcement failure is never silent and
+  is quantifiable over mint rows — is carried entirely by the audit
+  ledger plus the consistency check, which ADR-0004 itself designates
+  as the mint/revocation system of record.
+- Forward constraint: if a later phase moves publication in-workflow
+  (pre-terminal, under an envelope version with a publication stage),
+  the in-envelope exception requirement binds again for that shape.
+  Record this boundary in the exit report's gap-ledger row.
+
 ### Operator preconditions (not builder work)
 
 The operator must register the GitHub App ("FAB"), install it on the
@@ -293,7 +319,8 @@ installations, any change to frozen schemas or locked files.
 2. Credential service mints downscoped installation tokens and revokes
    them deterministically; tokens never appear in disk, logs, errors,
    evidence, or audit rows (tested); revocation failure produces the
-   typed evidence exception plus a loud non-success outcome.
+   typed audit-row exception plus a loud non-success outcome plus a
+   `credentials` consistency defect until operator disposition (N10).
 3. `credential_audit` migration registered; `salsa check consistency`
    `credentials` section enforces mint↔revocation/exception pairing over
    the mint rows themselves.
