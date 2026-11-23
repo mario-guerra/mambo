@@ -296,6 +296,44 @@ ADR-0004:
   the in-envelope exception requirement binds again for that shape.
   Record this boundary in the exit report's gap-ledger row.
 
+**N10a — Credential-defect disposition contract (amendment 4,
+2026-11-22; binding resolution to the seq-58 defect).** Defines the
+operator-disposition mechanics N10 references. This deliberately reuses
+the existing identity gate and the immutable-row house pattern; it does
+NOT touch the evidence chain or the 2-14 chained-disposition machinery.
+
+- **Anomaly targets (closed set):** exactly two defect classes in the
+  `credentials` consistency section: (1) mint rows carrying a
+  revocation-failure exception; (2) `token-expired-unrevoked` rows
+  (outstanding past `expires_at` + 5 min skew, N9.2 crash-loss).
+- **Storage:** a `credential_dispositions` table in the same
+  `crates/gh/migrations/0001_credential_audit.sql` migration: columns
+  id, mint_row_id (FK to the audit table, UNIQUE — at most one
+  disposition per mint row), resolver principal, note (non-empty),
+  created_at. Writer role gets INSERT and SELECT only (immutable rows,
+  the `execution_claims` precedent).
+- **Identity gate:** recording a disposition requires
+  `IdentityPolicy::require(resolver, Action::ResolveEscalation)`
+  fail-closed. Ruling: reusing the existing `resolve-escalation` action
+  for credential-defect disposition is authorized — it is the same
+  operator-reserved semantic (acknowledging and closing a defect); no
+  new action enters the closed vocabulary.
+- **Recording CLI:** `salsa gh resolve-credential <mint-row-id>
+  --resolver <principal> --note <text>`. Refuses fail-closed when: the
+  identity gate denies; the mint row does not exist; the row is not in
+  a defect state (revoked cleanly, or still in-flight); or a
+  disposition already exists (idempotent error, nothing written).
+- **Semantics:** a disposition records that the operator reviewed the
+  exposure and accepts the TTL bound. It never retroactively marks
+  revocation successful; audit rows stay immutable and the pairing
+  check still reports the row — as a resolved finding, not a defect.
+- **Checker exit transition:** the `credentials` section lists every
+  anomaly with its disposition state. Any undispositioned anomaly =
+  defect = `salsa check consistency` non-success exit. Dispositioned
+  anomalies are reported (resolver, note, timestamp) but do not fail
+  the check. All other mint rows must be revoked or in-flight; anything
+  else is a defect regardless of disposition.
+
 ### Operator preconditions (not builder work)
 
 The operator must register the GitHub App ("FAB"), install it on the
