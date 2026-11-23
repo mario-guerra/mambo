@@ -152,6 +152,71 @@ expose the step as `salsa publish <request-id>` (same admission path)
 and record the gap in the exit report rather than modifying 2-11's
 workflow beyond an additive call site.
 
+**N8 — Verified integration surfaces (amendment 1, 2026-11-22; binding
+resolutions to the seq-55 planning escalation).** The planning run held
+because the declared context omitted the merged SALSA-2-11 surfaces. The
+facts below were verified by the architect against main (post-2-11 merge,
+`3a3634d`) and are binding; the plan builds on them without re-deriving
+them from unavailable source.
+
+1. **Execution terminal + result-tree retrieval.** The request-final
+   claim key literal is `request:result-tree:v1`
+   (`orchestration::execution::machine::RESULT_TREE_CLAIM_KEY`, mirrored
+   as `consistency::execution::RESULT_TREE_CLAIM_KEY`). Claims live in
+   `execution_claims` (owned by
+   `crates/orchestration/migrations/0001_execution_state.sql`, already in
+   the migrate REGISTRY), written atomically with stage completion by
+   `orchestration::execution::persistence`; the writer role has no
+   UPDATE/DELETE on the table. Publication admission reads the claim row
+   for the request, then resolves the digest through CAS.
+2. **CAS retrieval + digest verification.**
+   `artifact_store::ArtifactStore::{put, get, exists}` and
+   `artifact_store::digest(bytes) -> String` (canonical
+   `sha256:<64 hex>`). `get` returns stored bytes; the caller re-verifies
+   the digest over the returned bytes before use (the digest-verified
+   resolve pattern in `crates/consistency/src/execution.rs`).
+3. **Evidence append + read.** `evidence::EvidenceStore::{append,
+   append_idempotent}` append validated envelope bytes;
+   `evidence::get_by_request_id` reads a request's records ordered by
+   seq; env-URL helpers `get_by_request_id_database_url` /
+   `append_database_url` exist. The publication StageRecord is appended
+   with `append_idempotent` so replays are byte-stable (the SALSA-2-11
+   terminal-envelope precedent in
+   `orchestration::execution::machine::build_terminal_envelope`).
+4. **Typed revocation-failure exception — no schema change.**
+   `evidence-envelope.v2` `policy.exceptions[]` entries are
+   `{kind, detail, at}` with closed kind enum `[budget-overshoot,
+   policy-waiver, manual-override, tooling-defect, other]`. Binding
+   representation: revocation failure is `kind: "other"` with `detail`
+   beginning with the exact prefix
+   `github-credential-revocation-failure: `. Mutual exclusivity of
+   post-revocation outcomes: success = audit row `revoked_at` set and no
+   exception recorded; failure = audit row exception column set AND the
+   envelope exception entry present AND a non-success escalated outcome.
+   Never both; the `credentials` checker section enforces the pairing.
+5. **Consistency reporting + CLI dispatch.** The new `credentials`
+   section follows the SALSA-2-06 `crates/salsa-cli/src/identity_check.rs`
+   pattern (plain-data report assembled fail-closed, surfaced on clean
+   and degraded paths); the execution precedent dispatches via a
+   dedicated command function (`execution_consistency_command`) called
+   from `salsa check consistency` in `crates/salsa-cli/src/main.rs`
+   (clap derive subcommands; `fn main` at the top level dispatches).
+   `main.rs` (~216 KiB) is deliberately NOT in the declared planning
+   context; these dispatch facts are binding and sufficient — the plan
+   adds a new subcommand variant plus a command function, mirroring the
+   execution-consistency wiring.
+6. **Safe Git credential delivery.** `stage_runner::gitops` exposes the
+   house `git` invocation helpers (incl. `export_archive`). Binding
+   mechanism for authenticated push: the installation token is delivered
+   ONLY via a process-private environment variable consumed by an
+   ephemeral inline credential helper configured per invocation
+   (`-c credential.helper=` inline shell that echoes
+   `username=x-access-token` / `password=$<var>`); the `-c` literal
+   contains no secret, the token never enters the remote URL,
+   `.git/config`, any file on disk, or the command line. Publication may
+   add its own helper functions beside `gitops` rather than widening the
+   runner's surface.
+
 ### Operator preconditions (not builder work)
 
 The operator must register the GitHub App ("FAB"), install it on the
