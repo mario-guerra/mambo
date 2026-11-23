@@ -10,16 +10,17 @@ workspace = true
 [dependencies]
 contracts = { path = "../contracts" }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.154"
 uuid = "1.29.3"
 
 [dev-dependencies]
+approvals = { path = "../approvals" }
 artifact-store = { path = "../artifact-store" }
 evidence = { path = "../evidence" }
 model-gateway = { path = "../model-gateway" }
 opentelemetry = { version = "0.33.1", features = ["trace"] }
 opentelemetry_sdk = { version = "0.33.1", features = ["testing"] }
 orchestration = { path = "../orchestration" }
-serde_json = "1.0.154"
 sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "runtime-tokio"] }
 stage-runner = { path = "../stage-runner", features = ["testing"] }
 tempfile = "3.23.0"

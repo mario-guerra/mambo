@@ -10,6 +10,7 @@ workspace = true
 [dependencies]
 contracts = { path = "../contracts" }
 hex = "0.4.3"
+serde_json = "1.0.154"
 opentelemetry = { version = "0.33.1", features = ["trace"] }
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "reqwest-blocking-client"] }
 opentelemetry_sdk = { version = "0.33.1", features = ["trace"] }

@@ -2,10 +2,14 @@
 //!
 //! One row per approval; both transitions are a single-row atomic
 //! compare-and-swap (`UPDATE … WHERE state = 'reserved'`), so revocation
-//! and consumption can never both win. `consume` is an idempotent handler
-//! in the defect-2 sense: replaying a committed consumption with the same
-//! `consumer_key` returns success instead of acting twice. There is no
-//! other write path to the table.
+//! and consumption can never both win. `consume` is digest-asserting
+//! (defect 8): the caller states the digest it is about to act on and the
+//! CAS predicate includes `approved_digest`, so an approval can only ever
+//! be consumed against the exact digest it binds. `consume` is also an
+//! idempotent handler in the defect-2 sense: replaying a committed
+//! consumption with the same `consumer_key` and the same digest returns
+//! the committed row instead of acting twice; a replay with a different
+//! digest fails closed. There is no other write path to the table.
 
 use std::{error::Error as StdError, fmt, str::FromStr};
 
@@ -46,6 +50,25 @@ impl ApprovalState {
     }
 }
 
+/// How a successful [`Approvals::consume`] call concluded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsumeOutcome {
+    /// This call performed the `reserved → consumed` transition.
+    Consumed,
+    /// The approval was already consumed by the same `consumer_key`
+    /// against the same digest; the committed row is returned unchanged.
+    Replayed,
+}
+
+/// The result of a successful digest-asserting consumption: the approval
+/// row as committed plus whether this call transitioned it or replayed a
+/// prior committed consumption.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsumeResult {
+    pub approval: ApprovalRow,
+    pub outcome: ConsumeOutcome,
+}
+
 /// One approval row as stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalRow {
@@ -69,8 +92,16 @@ pub enum ApprovalsError {
     InvalidGate,
     InvalidConsumerKey(String),
     NotFound(String),
-    AlreadyConsumed { consumer_key: String },
-    AlreadyRevoked { by: String },
+    AlreadyConsumed {
+        consumer_key: String,
+    },
+    AlreadyRevoked {
+        by: String,
+    },
+    DigestMismatch {
+        approved_digest: String,
+        asserted_digest: String,
+    },
     Corrupt(String),
     Database(sqlx::Error),
 }
@@ -101,6 +132,14 @@ impl fmt::Display for ApprovalsError {
             Self::AlreadyRevoked { by } => {
                 write!(formatter, "approval is already revoked by {by}")
             }
+            Self::DigestMismatch {
+                approved_digest,
+                asserted_digest,
+            } => write!(
+                formatter,
+                "digest mismatch: approval binds {approved_digest} but the \
+                 consumer asserted {asserted_digest}"
+            ),
             Self::Corrupt(message) => formatter.write_str(message),
             Self::Database(error) => error.fmt(formatter),
         }
@@ -168,33 +207,70 @@ impl Approvals {
         Ok(approval_id.to_string())
     }
 
-    /// Atomically consumes a reserved approval. `consumer_key` is the
+    /// Atomically consumes a reserved approval against an asserted digest
+    /// (defect 8: consumption is digest-asserting). `consumer_key` is the
     /// caller's durable-step identity (`<request_id>/<stage>/<attempt>`,
-    /// see [`consumer_key`]). Replaying a committed consumption with the
-    /// same key succeeds idempotently; any other lost race fails closed
-    /// naming the recorded state.
-    pub async fn consume(&self, approval_id: &str, key: &str) -> Result<(), ApprovalsError> {
+    /// see [`consumer_key`]); `asserted_digest` is the exact digest the
+    /// consumer is about to act on and participates in the CAS predicate,
+    /// so the transition can only commit when it equals the row's
+    /// `approved_digest`. Replaying a committed consumption with the same
+    /// key and the same digest returns the committed row with
+    /// [`ConsumeOutcome::Replayed`]; a replay or attempt with a different
+    /// digest fails closed with [`ApprovalsError::DigestMismatch`]; any
+    /// other lost race fails closed naming the recorded state.
+    pub async fn consume(
+        &self,
+        approval_id: &str,
+        key: &str,
+        asserted_digest: &str,
+    ) -> Result<ConsumeResult, ApprovalsError> {
         let approval_id = parse_uuid(approval_id)?;
         if key.is_empty() || key == REVOKED_CONSUMER_KEY {
             return Err(ApprovalsError::InvalidConsumerKey(key.to_owned()));
         }
-        let affected = sqlx::query(
+        if !is_digest(asserted_digest) {
+            return Err(ApprovalsError::InvalidDigest(asserted_digest.to_owned()));
+        }
+        let updated = sqlx::query(
             "UPDATE approvals SET state = 'consumed', consumer_key = $2, \
              state_changed_by = $2, state_changed_at = now() \
-             WHERE approval_id = $1::uuid AND state = 'reserved'",
+             WHERE approval_id = $1::uuid AND state = 'reserved' \
+             AND approved_digest = $3 \
+             RETURNING approval_id::text, request_id::text, gate, approved_digest, \
+             approver, state, consumer_key, state_changed_by",
         )
         .bind(approval_id.to_string())
         .bind(key)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        if affected == 1 {
-            return Ok(());
+        .bind(asserted_digest)
+        .fetch_optional(&self.pool)
+        .await?;
+        if let Some(row) = updated {
+            return Ok(ConsumeResult {
+                approval: row_from_pg(row)?,
+                outcome: ConsumeOutcome::Consumed,
+            });
         }
-        // Zero rows: the CAS lost. Read the row to report the exact state.
+        // Zero rows: the CAS lost (wrong state or wrong digest). Read the
+        // row to classify exactly. Revocation is reported as such; for any
+        // live row the digest verdict comes before replay detection so a
+        // wrong-digest attempt is never softened into a replay.
         let row = self.require(&approval_id).await?;
+        if row.state == ApprovalState::Revoked {
+            return Err(lost_race(&row, ApprovalState::Revoked));
+        }
+        if row.approved_digest != asserted_digest {
+            return Err(ApprovalsError::DigestMismatch {
+                approved_digest: row.approved_digest,
+                asserted_digest: asserted_digest.to_owned(),
+            });
+        }
         match row.state {
-            ApprovalState::Consumed if row.consumer_key.as_deref() == Some(key) => Ok(()),
+            ApprovalState::Consumed if row.consumer_key.as_deref() == Some(key) => {
+                Ok(ConsumeResult {
+                    approval: row,
+                    outcome: ConsumeOutcome::Replayed,
+                })
+            }
             other => Err(lost_race(&row, other)),
         }
     }

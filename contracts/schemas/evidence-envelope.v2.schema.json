@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://software-fab.dev/schemas/evidence-envelope.v2.schema.json",
   "title": "EvidenceEnvelope",
-  "description": "What actually happened for one request, version 2 (SALSA-2-14, T3 authorization E2-16: additive versioning, no rewrites — v0 and v1 stay frozen and v0/v1/v2 records coexist in one version-agnostic chain). v2 is v1 plus exactly one addition: an outcome.disposition object ({artifact_digest, author, resolves_evidence_seq, resolves_record_hash}) that records an operator's escalation-disposition resolution as a first-class, digest-identified artifact. disposition is valid only on accepted or rejected disposition-resolution outcomes; every other v1 shape and invariant carries forward unchanged. A record validates as v2 only when it explicitly declares schema_version evidence-envelope.v2 — never by shape inference. Chain metadata (seq, prev_record_hash, record_hash) remain store columns, deliberately NOT fields of this schema (ADR-0007). There is no artifact identity other than the digest.",
+  "description": "What actually happened for one request, version 2 (SALSA-2-14, T3 authorization E2-16: additive versioning, no rewrites — v0 and v1 stay frozen and v0/v1/v2 records coexist in one version-agnostic chain). v2 is v1 plus two authorized additions: an outcome.disposition object ({artifact_digest, author, resolves_evidence_seq, resolves_record_hash}) that records an operator's escalation-disposition resolution as a first-class, digest-identified artifact, and (SALSA-2-08, T3 authorization E2-18) an optional top-level consumptions array (sibling of approvals) whose entries ({approval_id, gate, approved_digest, consumer_key, consumed_at}) narrate approval consumption for the defect-8 three-way digest binding. disposition is valid only on accepted or rejected disposition-resolution outcomes; records without consumptions remain valid; every other v1 shape and invariant carries forward unchanged. A record validates as v2 only when it explicitly declares schema_version evidence-envelope.v2 — never by shape inference. Chain metadata (seq, prev_record_hash, record_hash) remain store columns, deliberately NOT fields of this schema (ADR-0007). There is no artifact identity other than the digest.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version", "request_id", "request_type", "provenance", "stages", "policy", "economics", "outcome"],
@@ -343,6 +343,22 @@
           "approver": { "$ref": "#/$defs/principal" },
           "approved_digest": { "$ref": "#/$defs/digest" },
           "granted_at": { "type": "string", "format": "date-time" }
+        }
+      }
+    },
+    "consumptions": {
+      "type": "array",
+      "description": "SALSA-2-08, T3 authorization E2-18 (additive amendment): the consumption leg of the defect-8 three-way digest binding. Each entry narrates that one reserved approval was consumed against the exact approved digest. approval_id is the immutable consumption-event identity: exactly one semantic narration exists per consumed approval_id across the request's chain (append-or-return; conflicting reuse of an approval_id with a differing gate, digest, or consumer key is an integrity failure) — schema-inexpressible, enforced by the coded validator and the event-scoped append in crates/evidence. Records without consumptions remain valid; the approvals row stays authoritative for consumption state.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["approval_id", "gate", "approved_digest", "consumer_key", "consumed_at"],
+        "properties": {
+          "approval_id": { "$ref": "#/$defs/uuidv7" },
+          "gate": { "type": "string" },
+          "approved_digest": { "$ref": "#/$defs/digest" },
+          "consumer_key": { "type": "string", "minLength": 1 },
+          "consumed_at": { "type": "string", "format": "date-time" }
         }
       }
     },

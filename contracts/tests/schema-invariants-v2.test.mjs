@@ -68,10 +68,14 @@ const v1Cmp = stripDescriptions(evSchemaV1);
 const v2Cmp = stripDescriptions(evSchemaV2);
 delete v2Cmp.properties.outcome.properties.disposition;
 v2Cmp.properties.outcome.allOf = v2Cmp.properties.outcome.allOf.slice(0, 2);
+// E2-18 (SALSA-2-08): the second authorized additive delta — the optional
+// top-level consumptions array. Removed here so the parity check keeps
+// proving no OTHER drift from v1 exists.
+delete v2Cmp.properties.consumptions;
 v2Cmp.properties.schema_version = { const: "evidence-envelope.v1" };
 v2Cmp.$id = v1Cmp.$id;
 assert(
-  "G1: aside from schema_version, $id, outcome.disposition, and the three disposition conditionals, v2 is byte-for-byte v1 (descriptions excluded)",
+  "G1: aside from schema_version, $id, outcome.disposition, the three disposition conditionals, and the E2-18 consumptions array, v2 is byte-for-byte v1 (descriptions excluded)",
   JSON.stringify(v2Cmp) === JSON.stringify(v1Cmp)
 );
 
@@ -162,6 +166,55 @@ expect("F5b: unknown disposition field is INVALID (additionalProperties: false)"
   withDisposition({ prose: "resolved because…" }), false);
 expect("F5c: duplicate prose/ruling fields are INVALID (the document lives in the CAS, not the envelope)",
   withDisposition({ ruling: "approve" }), false);
+
+// ---- Consumption narration (SALSA-2-08, T3 authorization E2-18) --------------
+const consumption = {
+  approval_id: uuid7,
+  gate: "plan-approval",
+  approved_digest: digestA,
+  consumer_key: "01932c5a-1234-7abc-8def-0123456789ab/code/1",
+  consumed_at: "2026-11-22T20:00:00Z"
+};
+const withConsumptions = (entries) => ({
+  ...baseResolution,
+  outcome: { status: "pending" },
+  consumptions: entries
+});
+const consumptionWith = (over) => withConsumptions([{ ...consumption, ...over }]);
+expect("C1: a record with one well-formed consumptions entry is valid",
+  withConsumptions([consumption]), true);
+expect("C2: a v2 record WITHOUT consumptions remains valid (additive optional)",
+  { ...baseResolution, outcome: { status: "pending" } }, true);
+expect("C3: an empty consumptions array is valid",
+  withConsumptions([]), true);
+expect("C4: non-UUIDv7 approval_id is INVALID",
+  consumptionWith({ approval_id: "550e8400-e29b-41d4-a716-446655440000" }), false);
+expect("C4b: non-uuid approval_id is INVALID",
+  consumptionWith({ approval_id: "approval-1" }), false);
+expect("C5: non-digest approved_digest is INVALID",
+  consumptionWith({ approved_digest: "plan-v2" }), false);
+expect("C5b: uppercase-hex approved_digest is INVALID",
+  consumptionWith({ approved_digest: "sha256:" + "A".repeat(64) }), false);
+expect("C6: empty consumer_key is INVALID (minLength 1)",
+  consumptionWith({ consumer_key: "" }), false);
+expect("C7: non-date-time consumed_at is INVALID",
+  consumptionWith({ consumed_at: "yesterday" }), false);
+for (const field of ["approval_id", "gate", "approved_digest", "consumer_key", "consumed_at"]) {
+  expect(`C8: missing ${field} is INVALID (all five identity fields required)`,
+    consumptionWith({ [field]: undefined }), false);
+}
+expect("C9: unknown consumption field is INVALID (additionalProperties: false)",
+  consumptionWith({ approver: "mario" }), false);
+expectAgainst(evV1, "C10: consumptions is INVALID under the v1 schema (v1 untouched)",
+  {
+    schema_version: "evidence-envelope.v1", request_id: uuid7, request_type: "plan",
+    provenance: { workflow_version: "plan.v1", policy_version: "risk-tiers.v0" },
+    stages: [],
+    policy: { risk_tier: "T2", decisions: [{ decision: "human-approval-required", rule: "rt.v0#t2-plan", at: "2026-11-20T20:00:00Z" }] },
+    economics: { model_cost_usd: 0.02, budget_utilization: 0.4 },
+    outcome: { status: "pending" },
+    consumptions: [consumption]
+  }, false);
 
 // ---- Cross-version: v1 stays frozen ------------------------------------------
 expectAgainst(evV1, "X1: outcome.disposition is INVALID under the v1 schema (v1 untouched)",

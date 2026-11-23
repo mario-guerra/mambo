@@ -4,16 +4,24 @@ mod migrate;
 mod plan;
 
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     io::{self, Write},
     process::ExitCode,
 };
 
-use artifact_store::{ArtifactStore, Provenance};
+use artifact_store::{ArtifactStore, ArtifactStoreError, Provenance};
 
 use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
-use consistency::{AttributionRecord, SpanRecord, check_consistency};
+use consistency::{
+    AttributionRecord, SpanRecord,
+    binding::{
+        BindingApproval, BindingApprovalState, BindingRecord, DigestBindingReport,
+        check_digest_binding,
+    },
+    check_consistency,
+};
 use contracts::{
     AcceptanceBasis, Accounting, DispositionResolutionV2, EVIDENCE_SCHEMA_VERSION,
     EVIDENCE_SCHEMA_VERSION_V1, EVIDENCE_SCHEMA_VERSION_V2, EscalationRecordV1, EvidenceApprovalV1,
@@ -934,6 +942,7 @@ impl LatestEnvelope {
             economics: base.economics,
             decisions: None,
             approvals: None,
+            consumptions: None,
             pull_request: None,
             release: None,
             outcome,
@@ -1857,6 +1866,49 @@ fn approval_consistency_issues(
     issues
 }
 
+/// Approval rows as plain binding-check data (SALSA-2-08).
+fn binding_approvals(rows: &[approvals::ApprovalRow]) -> Vec<BindingApproval> {
+    rows.iter()
+        .map(|row| BindingApproval {
+            approval_id: row.approval_id.clone(),
+            gate: row.gate.clone(),
+            approver: row.approver.clone(),
+            approved_digest: row.approved_digest.clone(),
+            state: match row.state {
+                approvals::ApprovalState::Reserved => BindingApprovalState::Reserved,
+                approvals::ApprovalState::Consumed => BindingApprovalState::Consumed,
+                approvals::ApprovalState::Revoked => BindingApprovalState::Revoked,
+            },
+            consumer_key: row.consumer_key.clone(),
+        })
+        .collect()
+}
+
+/// Verifying CAS reads for every consumed approval's digest (SALSA-2-08):
+/// `true` only when the artifact resolved and its bytes re-hashed to the
+/// digest; a missing or corrupt artifact maps to `false`. A store access
+/// failure is a hard error, not a finding.
+async fn consumed_digest_cas_map(
+    rows: &[approvals::ApprovalRow],
+    store: &ArtifactStore,
+) -> Result<BTreeMap<String, bool>, String> {
+    let mut verified = BTreeMap::new();
+    for row in rows {
+        if row.state != approvals::ApprovalState::Consumed
+            || verified.contains_key(&row.approved_digest)
+        {
+            continue;
+        }
+        let resolved = match store.get(&row.approved_digest).await {
+            Ok(artifact) => artifact.is_some(),
+            Err(ArtifactStoreError::DigestMismatch) => false,
+            Err(error) => return Err(format!("artifact store query failed: {error}")),
+        };
+        verified.insert(row.approved_digest.clone(), resolved);
+    }
+    Ok(verified)
+}
+
 fn verify_before_retrieval(database_url: &str) -> bool {
     match verify_chain_database_url(database_url) {
         Ok(ChainVerification::Clean {
@@ -2061,17 +2113,22 @@ fn consistency_command(request_id: &str, json_output: bool) -> ExitCode {
     // Database-backed approval and disposition findings are computed before
     // any telemetry query so they are reported even when Jaeger or the
     // attribution store is unavailable (SALSA-2-14).
-    let (approval_rows, cas_issues) = match runtime.block_on(async {
+    let (approval_rows, cas_issues, consumed_cas) = match runtime.block_on(async {
         let pool = sqlx::PgPool::connect(&database_url)
             .await
             .map_err(|error| format!("approvals database connection failed: {error}"))?;
+        let store = ArtifactStore::new(pool.clone());
         let approval_rows = approvals::Approvals::new(pool.clone())
             .for_request(request_id)
             .await
             .map_err(|error| format!("approvals query failed: {error}"));
-        let cas_issues = disposition_cas_issues(&history, &ArtifactStore::new(pool.clone())).await;
+        let cas_issues = disposition_cas_issues(&history, &store).await;
+        let consumed_cas = match &approval_rows {
+            Ok(rows) => consumed_digest_cas_map(rows, &store).await,
+            Err(_) => Ok(BTreeMap::new()),
+        };
         pool.close().await;
-        Ok::<_, String>((approval_rows?, cas_issues?))
+        Ok::<_, String>((approval_rows?, cas_issues?, consumed_cas?))
     }) {
         Ok(values) => values,
         Err(error) => {
@@ -2082,6 +2139,28 @@ fn consistency_command(request_id: &str, json_output: bool) -> ExitCode {
     let approval_issues = approval_consistency_issues(&approval_rows, &v1_envelopes);
     let mut disposition_issues = disposition_history_issues(&history);
     disposition_issues.extend(cas_issues);
+    // The three-way digest binding (defect 8, SALSA-2-08): gate = approval
+    // = consumption, computed before any telemetry query so the section is
+    // reported even when Jaeger or the attribution store is unavailable. A
+    // malformed record fails the whole check closed.
+    let binding_records: Vec<BindingRecord<'_>> = records
+        .iter()
+        .map(|record| BindingRecord {
+            seq: record.seq,
+            envelope: &record.envelope,
+        })
+        .collect();
+    let digest_binding = match check_digest_binding(
+        &binding_records,
+        &binding_approvals(&approval_rows),
+        &consumed_cas,
+    ) {
+        Ok(report) => report,
+        Err(error) => {
+            emit_consistency_error(json_output, "invalid_evidence", &error);
+            return ExitCode::FAILURE;
+        }
+    };
     let jaeger_url =
         std::env::var(JAEGER_QUERY_URL_ENV).unwrap_or_else(|_| DEFAULT_JAEGER_QUERY_URL.to_owned());
     let (spans, attributions) = match runtime.block_on(async {
@@ -2102,18 +2181,24 @@ fn consistency_command(request_id: &str, json_output: bool) -> ExitCode {
                 &error,
                 &approval_issues,
                 &disposition_issues,
+                &digest_binding,
             );
             return ExitCode::FAILURE;
         }
     };
     let report = check_consistency(&envelope, &contracts, &spans, &attributions);
-    let clean = report.is_clean() && approval_issues.is_empty() && disposition_issues.is_empty();
+    let clean = report.is_clean()
+        && approval_issues.is_empty()
+        && disposition_issues.is_empty()
+        && digest_binding.is_clean();
     if json_output {
         let mut value = serde_json::to_value(&report).expect("consistency report serializes");
         value["approval_issues"] =
             serde_json::to_value(&approval_issues).expect("approval issues serialize");
         value["disposition_issues"] =
             serde_json::to_value(&disposition_issues).expect("disposition issues serialize");
+        value["digest_binding"] =
+            serde_json::to_value(&digest_binding).expect("digest binding report serializes");
         if !clean {
             value["status"] = Value::String("inconsistent".to_owned());
         }
@@ -2123,16 +2208,23 @@ fn consistency_command(request_id: &str, json_output: bool) -> ExitCode {
         );
     } else if clean {
         println!(
-            "Consistency is clean for {}: {} stages, {} invocations, and {} approval(s) checked",
+            "Consistency is clean for {}: {} stages, {} invocations, and {} approval(s) \
+             checked; three-way digest binding verified",
             report.request_id,
             report.stages_checked,
             report.invocations_checked,
             approval_rows.len()
         );
+        for note in &digest_binding.informational {
+            println!("note: {note}");
+        }
     } else {
         println!(
             "Consistency check found {} issue(s) for {}:",
-            report.issues.len() + approval_issues.len() + disposition_issues.len(),
+            report.issues.len()
+                + approval_issues.len()
+                + disposition_issues.len()
+                + binding_issue_count(&digest_binding),
             report.request_id
         );
         for issue in &report.issues {
@@ -2144,6 +2236,7 @@ fn consistency_command(request_id: &str, json_output: bool) -> ExitCode {
         for issue in &disposition_issues {
             println!("- {issue}");
         }
+        print_binding_issues(&digest_binding, |line| println!("{line}"));
     }
     if clean {
         ExitCode::SUCCESS
@@ -2162,6 +2255,7 @@ fn emit_consistency_degraded(
     message: &str,
     approval_issues: &[String],
     disposition_issues: &[String],
+    digest_binding: &DigestBindingReport,
 ) {
     if json_output {
         println!(
@@ -2172,6 +2266,7 @@ fn emit_consistency_degraded(
                 "message": message,
                 "approval_issues": approval_issues,
                 "disposition_issues": disposition_issues,
+                "digest_binding": digest_binding,
             })
         );
     } else {
@@ -2182,6 +2277,25 @@ fn emit_consistency_degraded(
         for issue in disposition_issues {
             eprintln!("- {issue}");
         }
+        print_binding_issues(digest_binding, |line| eprintln!("{line}"));
+    }
+}
+
+/// The number of three-way binding divergences across all three legs.
+fn binding_issue_count(report: &DigestBindingReport) -> usize {
+    report.gate_issues.len() + report.approval_issues.len() + report.consumption_issues.len()
+}
+
+/// Prints every binding issue through `emit`, one `- kind: detail` line
+/// each, in gate/approval/consumption leg order.
+fn print_binding_issues(report: &DigestBindingReport, emit: impl Fn(String)) {
+    for issue in report
+        .gate_issues
+        .iter()
+        .chain(&report.approval_issues)
+        .chain(&report.consumption_issues)
+    {
+        emit(format!("- {}: {}", issue.kind, issue.detail));
     }
 }
 
@@ -2528,16 +2642,17 @@ mod tests {
         DISPOSITION_MEDIA_TYPE, EscalationCommand, EscalationDecision, ImportOutcome,
         LatestEnvelope, PLAN_APPROVAL_GATE, PendingEscalation, PendingEscalationsOutput,
         RequestRecord, approval_consistency_issues, approval_eligibility, approve_plan_inner,
-        approve_revoke_inner, assert_located_digest, coverage_report, disposition_document,
-        disposition_history_issues, import_directory, is_artifact_hex_name, parse_request_records,
-        pending_escalations, plan_digest_at_or_before, plan_grant_envelope, pretty_json,
-        resolve_escalation_inner, revocation_defect, revocation_envelope, v1_envelopes,
-        validate_disposition_linkage,
+        approve_revoke_inner, assert_located_digest, binding_approvals, consumed_digest_cas_map,
+        coverage_report, disposition_document, disposition_history_issues, import_directory,
+        is_artifact_hex_name, parse_request_records, pending_escalations, plan_digest_at_or_before,
+        plan_grant_envelope, pretty_json, resolve_escalation_inner, revocation_defect,
+        revocation_envelope, v1_envelopes, validate_disposition_linkage,
     };
     use approvals::{ApprovalRow, ApprovalState};
     use artifact_store::{ArtifactStore, Provenance, digest};
     use chrono::{DateTime, Utc};
     use clap::Parser;
+    use consistency::binding::BindingApprovalState;
     use contracts::{AcceptanceBasis, EvidenceEnvelopeV1, OutcomeStatus};
     use evidence::EvidenceStore;
     use sqlx::{PgPool, postgres::PgConnectOptions};
@@ -3367,6 +3482,86 @@ mod tests {
             consumer_key: revoked.then(|| "revoked".to_owned()),
             state_changed_by: revoked.then(|| "operator/sam".to_owned()),
         }
+    }
+
+    #[test]
+    fn binding_approvals_carries_every_row_field_and_state() {
+        let mut consumed = approval_row(ApprovalState::Consumed);
+        consumed.consumer_key = Some("01900000-0000-7000-8000-000000000001/code/1".to_owned());
+        let rows = [
+            approval_row(ApprovalState::Reserved),
+            consumed.clone(),
+            approval_row(ApprovalState::Revoked),
+        ];
+        let mapped = binding_approvals(&rows);
+        assert_eq!(mapped.len(), 3);
+        assert_eq!(mapped[0].state, BindingApprovalState::Reserved);
+        assert_eq!(mapped[0].consumer_key, None);
+        assert_eq!(mapped[1].state, BindingApprovalState::Consumed);
+        assert_eq!(mapped[1].consumer_key, consumed.consumer_key);
+        assert_eq!(mapped[1].approval_id, consumed.approval_id);
+        assert_eq!(mapped[1].gate, consumed.gate);
+        assert_eq!(mapped[1].approver, consumed.approver);
+        assert_eq!(mapped[1].approved_digest, consumed.approved_digest);
+        assert_eq!(mapped[2].state, BindingApprovalState::Revoked);
+    }
+
+    #[test]
+    #[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
+    fn consumed_digest_cas_map_distinguishes_verified_missing_and_corrupt() {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            with_disposable_database("casmap", |writer| async move {
+                let store = ArtifactStore::new(writer.clone());
+                let stored = store
+                    .put(b"approved plan", "text/markdown", Provenance::Factory)
+                    .await
+                    .unwrap();
+                let corrupted = store
+                    .put(b"tampered plan", "text/markdown", Provenance::Factory)
+                    .await
+                    .unwrap();
+                // Corruption needs the owning role: the writer is
+                // INSERT/SELECT-only on artifacts by design.
+                let database: String = sqlx::query_scalar("SELECT current_database()")
+                    .fetch_one(&writer)
+                    .await
+                    .unwrap();
+                let owner = PgPool::connect_with(isolated_options(
+                    "SALSA_TEST_MIGRATE_DATABASE_URL",
+                    &database,
+                ))
+                .await
+                .unwrap();
+                sqlx::query("UPDATE artifacts SET content = $1 WHERE digest = $2")
+                    .bind(b"other bytes".as_slice())
+                    .bind(&corrupted)
+                    .execute(&owner)
+                    .await
+                    .unwrap();
+                owner.close().await;
+
+                let consumed_row = |digest: &str| {
+                    let mut row = approval_row(ApprovalState::Consumed);
+                    row.approved_digest = digest.to_owned();
+                    row
+                };
+                let rows = [
+                    consumed_row(&stored),
+                    consumed_row(&digest(b"never stored")),
+                    consumed_row(&corrupted),
+                    // Only consumed rows reach the verifying read.
+                    approval_row(ApprovalState::Reserved),
+                    approval_row(ApprovalState::Revoked),
+                ];
+                let map = consumed_digest_cas_map(&rows, &store).await.unwrap();
+                assert_eq!(map.len(), 3);
+                assert_eq!(map.get(&stored), Some(&true));
+                assert_eq!(map.get(&digest(b"never stored")), Some(&false));
+                assert_eq!(map.get(&corrupted), Some(&false));
+                assert!(!map.contains_key(&approval_row(ApprovalState::Reserved).approved_digest));
+            })
+            .await;
+        });
     }
 
     #[test]

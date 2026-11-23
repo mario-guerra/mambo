@@ -1,5 +1,6 @@
 //! Restate adapters for the durable planning workflow.
 
+pub mod consumption;
 pub mod workflow;
 
 use artifact_store::ArtifactStore;

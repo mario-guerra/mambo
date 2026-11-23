@@ -6,9 +6,9 @@ use std::{collections::HashSet, error::Error as StdError, fmt};
 
 use contracts::{
     AcceptanceBasis, Accounting, EVIDENCE_SCHEMA_VERSION, EVIDENCE_SCHEMA_VERSION_V1,
-    EVIDENCE_SCHEMA_VERSION_V2, EvidenceEnvelope, EvidenceEnvelopeV1, EvidenceEnvelopeV2,
-    EvidenceOutcomeV1, EvidenceRequestTypeV1, EvidenceSchemaVersionProbe, ExceptionKind,
-    OutcomeStatus, StageKind, StageVerdict, VerdictKind,
+    EVIDENCE_SCHEMA_VERSION_V2, EvidenceConsumptionV2, EvidenceEnvelope, EvidenceEnvelopeV1,
+    EvidenceEnvelopeV2, EvidenceOutcomeV1, EvidenceOutcomeV2, EvidenceRequestTypeV1,
+    EvidenceSchemaVersionProbe, ExceptionKind, OutcomeStatus, StageKind, StageVerdict, VerdictKind,
 };
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Row, Transaction, types::Json};
@@ -79,6 +79,11 @@ pub enum EvidenceError {
     /// longer matches the escalation the caller observed. Nothing was
     /// written; the failure is stable (no retry is promised or implied).
     StaleResolution(String),
+    /// SALSA-2-08 (E2-18): a consumption narration reused an `approval_id`
+    /// — the immutable consumption-event identity — with a differing gate,
+    /// approved digest, or consumer key. Nothing was written; the failure
+    /// is a fail-closed integrity error, never retried into success.
+    ConflictingConsumption(String),
 }
 
 impl fmt::Display for EvidenceError {
@@ -92,6 +97,9 @@ impl fmt::Display for EvidenceError {
             Self::StaleResolution(message) => {
                 write!(formatter, "stale escalation resolution: {message}")
             }
+            Self::ConflictingConsumption(message) => {
+                write!(formatter, "conflicting consumption narration: {message}")
+            }
         }
     }
 }
@@ -99,7 +107,10 @@ impl fmt::Display for EvidenceError {
 impl StdError for EvidenceError {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         match self {
-            Self::InvalidEnvelope(_) | Self::Runtime(_) | Self::StaleResolution(_) => None,
+            Self::InvalidEnvelope(_)
+            | Self::Runtime(_)
+            | Self::StaleResolution(_)
+            | Self::ConflictingConsumption(_) => None,
             Self::Database(error) => Some(error),
         }
     }
@@ -109,6 +120,18 @@ impl From<sqlx::Error> for EvidenceError {
     fn from(error: sqlx::Error) -> Self {
         Self::Database(error)
     }
+}
+
+/// The result of [`EvidenceStore::append_consumption`]: the chain position
+/// of the single semantic narration for one consumed approval, the entry as
+/// recorded, and whether this call appended it (`appended`) or returned a
+/// previously committed narration (append-or-return, E2-18).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsumptionNarration {
+    pub seq: i64,
+    pub record_hash: String,
+    pub entry: EvidenceConsumptionV2,
+    pub appended: bool,
 }
 
 /// Access to the evidence store through the runtime writer connection pool.
@@ -270,6 +293,122 @@ impl EvidenceStore {
         // (6) Commit releases both locks together.
         transaction.commit().await?;
         Ok(result)
+    }
+
+    /// Appends the single semantic consumption narration for one consumed
+    /// approval (SALSA-2-08, T3 authorization E2-18), or returns the
+    /// narration already committed for it — append-or-return keyed by
+    /// `approval_id`, the immutable consumption-event identity.
+    ///
+    /// In one transaction: (1) take the same global `chain_head` row lock
+    /// every append path uses — all appends serialize on it, so two
+    /// concurrent narrators of one consumption can never both miss an
+    /// existing record (the E2-18 event-scoped serialization requirement);
+    /// (2) take a transaction-scoped advisory lock derived from the
+    /// approval UUID (event-scoped, mirroring the disposition pattern; lock
+    /// order is always global chain head first); (3) scan the request's
+    /// records under both locks for an existing narration carrying this
+    /// `approval_id`; (4) a semantically identical entry (same gate,
+    /// approved digest, and consumer key) returns the committed record
+    /// unchanged — including its original `consumed_at`; a record reusing
+    /// the `approval_id` with ANY differing identity field is an integrity
+    /// failure ([`EvidenceError::ConflictingConsumption`]) and nothing is
+    /// written; (5) otherwise derive the narration envelope from the
+    /// request's latest record (provenance, policy, and economics carry
+    /// forward; `stages` is empty; outcome is `pending` — the record
+    /// narrates the consumption event, the approvals row stays
+    /// authoritative for consumption state) and append it with the
+    /// already-held chain cursor.
+    ///
+    /// [`EvidenceStore::append_idempotent`] is request-keyed and is
+    /// deliberately NOT reused here (E2-18 binding semantics, point 4).
+    pub async fn append_consumption(
+        &self,
+        request_id: &str,
+        entry: &EvidenceConsumptionV2,
+    ) -> Result<ConsumptionNarration, EvidenceError> {
+        validate_consumption_entry(entry)?;
+
+        let mut transaction = self.pool.begin().await?;
+        // (1) Global chain-head lock, then (2) the event-scoped advisory
+        // lock, always in that order so narrators cannot deadlock against
+        // any other append path.
+        let (last_seq, previous_hash) = lock_chain_head(&mut transaction).await?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(request_advisory_key(entry.approval_id.as_bytes()))
+            .execute(&mut *transaction)
+            .await?;
+
+        // (3) Scan the request's history under the locks.
+        let rows = sqlx::query(
+            "SELECT seq, request_id::text, prev_record_hash, record_hash, envelope \
+             FROM evidence_records WHERE request_id = $1::uuid ORDER BY seq",
+        )
+        .bind(request_id)
+        .fetch_all(&mut *transaction)
+        .await?;
+        let records = rows
+            .into_iter()
+            .map(record_from_row)
+            .collect::<Result<Vec<_>, EvidenceError>>()?;
+        let Some(latest) = records.last() else {
+            return invalid("cannot narrate consumption: request has no evidence records");
+        };
+
+        // (4) Append-or-return, fail closed on conflicting reuse.
+        for record in &records {
+            for existing in declared_consumptions(&record.envelope)? {
+                if existing.approval_id != entry.approval_id {
+                    continue;
+                }
+                if existing.gate == entry.gate
+                    && existing.approved_digest == entry.approved_digest
+                    && existing.consumer_key == entry.consumer_key
+                {
+                    transaction.commit().await?;
+                    return Ok(ConsumptionNarration {
+                        seq: record.seq,
+                        record_hash: record.record_hash.clone(),
+                        entry: existing,
+                        appended: false,
+                    });
+                }
+                return Err(EvidenceError::ConflictingConsumption(format!(
+                    "approval {} is already narrated at seq {} binding gate {:?}, digest {}, \
+                     consumer key {:?}; refusing reuse with differing identity fields",
+                    entry.approval_id,
+                    record.seq,
+                    existing.gate,
+                    existing.approved_digest,
+                    existing.consumer_key
+                )));
+            }
+        }
+
+        // (5) Build, validate, and append the narration envelope with the
+        // cursor values read under the still-held chain-head lock.
+        let envelope = narration_envelope(&latest.envelope, entry)?;
+        if envelope.request_id.to_string() != request_id {
+            return invalid("consumption narration request_id does not match the target request");
+        }
+        validate_v2_contract(&envelope)?;
+        let envelope_bytes = serde_json::to_vec(&envelope)
+            .map_err(|error| EvidenceError::Runtime(error.to_string()))?;
+        let (seq, record_hash) = insert_chained_record(
+            &mut transaction,
+            last_seq,
+            &previous_hash,
+            request_id,
+            &envelope_bytes,
+        )
+        .await?;
+        transaction.commit().await?;
+        Ok(ConsumptionNarration {
+            seq,
+            record_hash,
+            entry: entry.clone(),
+            appended: true,
+        })
     }
 
     /// Retrieves a request's records in a repeatable, read-only transaction.
@@ -743,11 +882,13 @@ fn validate_v1_contract(envelope: &EvidenceEnvelopeV1) -> Result<(), EvidenceErr
     Ok(())
 }
 
-/// Complete coded validation for `evidence-envelope.v2` (SALSA-2-14, E2-16).
+/// Complete coded validation for `evidence-envelope.v2` (SALSA-2-14, E2-16;
+/// consumptions added by SALSA-2-08, E2-18).
 ///
-/// v2 is v1 plus exactly one addition — `outcome.disposition` — so every
-/// shared rule is checked by delegating to the frozen v1 validator over a
-/// v1 view of the envelope (identical fields, outcome minus disposition).
+/// v2 is v1 plus two authorized additions — `outcome.disposition` and the
+/// top-level `consumptions` array — so every shared rule is checked by
+/// delegating to the frozen v1 validator over a v1 view of the envelope
+/// (identical fields, minus the v2 additions).
 /// The v1 code path itself is untouched. The v2-only rules follow: the
 /// disposition object is valid only on accepted/rejected
 /// disposition-resolution outcomes, its fields are shape-checked, an
@@ -783,6 +924,21 @@ fn validate_v2_contract(envelope: &EvidenceEnvelopeV2) -> Result<(), EvidenceErr
         },
     };
     validate_v1_contract(&v1_view)?;
+
+    // SALSA-2-08 (E2-18): consumption narration entries. Shape rules per
+    // entry, plus the schema-inexpressible invariant that `approval_id` —
+    // the immutable consumption-event identity — is never repeated within
+    // one envelope (exactly one semantic narration per consumed approval;
+    // cross-record uniqueness is enforced by the event-scoped append).
+    if let Some(consumptions) = &envelope.consumptions {
+        let mut approval_ids = HashSet::new();
+        for consumption in consumptions {
+            validate_consumption_entry(consumption)?;
+            if !approval_ids.insert(consumption.approval_id) {
+                return invalid("consumption approval_id must be unique within an envelope");
+            }
+        }
+    }
 
     if let Some(disposition) = &envelope.outcome.disposition {
         if !matches!(
@@ -830,6 +986,123 @@ fn validate_v2_contract(envelope: &EvidenceEnvelopeV2) -> Result<(), EvidenceErr
     }
 
     Ok(())
+}
+
+/// Shape rules for one consumption narration entry (E2-18): `approval_id`
+/// is UUIDv7 (the approvals state machine mints its identities with
+/// `Uuid::now_v7`), the gate and consumer key are non-empty, and the
+/// approved digest uses the canonical form. Shared by the v2 envelope
+/// validator and the upfront check in `append_consumption`.
+fn validate_consumption_entry(entry: &EvidenceConsumptionV2) -> Result<(), EvidenceError> {
+    if entry.approval_id.get_version_num() != 7 {
+        return invalid("consumption approval_id must be UUIDv7");
+    }
+    if entry.gate.is_empty() {
+        return invalid("consumption gate must not be empty");
+    }
+    if !is_digest(&entry.approved_digest) {
+        return invalid("consumption approved_digest must be a sha256 digest reference");
+    }
+    if entry.consumer_key.is_empty() {
+        return invalid("consumption consumer_key must not be empty");
+    }
+    Ok(())
+}
+
+/// The consumption entries of one stored record, by declared version only:
+/// v0 and v1 records have none by definition; a declared v2 record is
+/// decoded typed and any malformed record fails closed — never skipped.
+fn declared_consumptions(
+    envelope_bytes: &[u8],
+) -> Result<Vec<EvidenceConsumptionV2>, EvidenceError> {
+    let probe = Json::<EvidenceSchemaVersionProbe>::decode_from_bytes(envelope_bytes)
+        .map_err(|error| EvidenceError::InvalidEnvelope(error.to_string()))?
+        .0;
+    if probe.schema_version != EVIDENCE_SCHEMA_VERSION_V2 {
+        return Ok(Vec::new());
+    }
+    let envelope = Json::<EvidenceEnvelopeV2>::decode_from_bytes(envelope_bytes)
+        .map_err(|error| EvidenceError::InvalidEnvelope(error.to_string()))?
+        .0;
+    Ok(envelope.consumptions.unwrap_or_default())
+}
+
+/// Builds the v2 consumption-narration envelope for a request from its
+/// latest record, by declared version only: provenance, policy, economics,
+/// and (for v1/v2) `request_type` carry forward; `stages` is empty — the
+/// record narrates the consumption event and never re-asserts pipeline
+/// stages; the outcome is `pending` because the request itself is neither
+/// concluded nor re-adjudicated by a consumption.
+fn narration_envelope(
+    latest_envelope_bytes: &[u8],
+    entry: &EvidenceConsumptionV2,
+) -> Result<EvidenceEnvelopeV2, EvidenceError> {
+    let probe = Json::<EvidenceSchemaVersionProbe>::decode_from_bytes(latest_envelope_bytes)
+        .map_err(|error| EvidenceError::InvalidEnvelope(error.to_string()))?
+        .0;
+    let (request_id, request_type, provenance, policy, economics) =
+        if probe.schema_version == EVIDENCE_SCHEMA_VERSION {
+            let latest = Json::<EvidenceEnvelope>::decode_from_bytes(latest_envelope_bytes)
+                .map_err(|error| EvidenceError::InvalidEnvelope(error.to_string()))?
+                .0;
+            (
+                latest.request_id,
+                EvidenceRequestTypeV1::Plan,
+                latest.provenance,
+                latest.policy,
+                latest.economics,
+            )
+        } else if probe.schema_version == EVIDENCE_SCHEMA_VERSION_V1 {
+            let latest = Json::<EvidenceEnvelopeV1>::decode_from_bytes(latest_envelope_bytes)
+                .map_err(|error| EvidenceError::InvalidEnvelope(error.to_string()))?
+                .0;
+            (
+                latest.request_id,
+                latest.request_type,
+                latest.provenance,
+                latest.policy,
+                latest.economics,
+            )
+        } else if probe.schema_version == EVIDENCE_SCHEMA_VERSION_V2 {
+            let latest = Json::<EvidenceEnvelopeV2>::decode_from_bytes(latest_envelope_bytes)
+                .map_err(|error| EvidenceError::InvalidEnvelope(error.to_string()))?
+                .0;
+            (
+                latest.request_id,
+                latest.request_type,
+                latest.provenance,
+                latest.policy,
+                latest.economics,
+            )
+        } else {
+            return invalid(format!(
+                "unsupported declared schema_version {:?}",
+                probe.schema_version
+            ));
+        };
+    Ok(EvidenceEnvelopeV2 {
+        schema_version: EVIDENCE_SCHEMA_VERSION_V2.to_owned(),
+        request_id,
+        request_type,
+        provenance,
+        stages: Vec::new(),
+        compensations: None,
+        checks: None,
+        policy,
+        economics,
+        decisions: None,
+        approvals: None,
+        consumptions: Some(vec![entry.clone()]),
+        pull_request: None,
+        release: None,
+        outcome: EvidenceOutcomeV2 {
+            status: OutcomeStatus::Pending,
+            acceptance_basis: None,
+            measures: None,
+            escalation: None,
+            disposition: None,
+        },
+    })
 }
 
 /// A chain record hash as stored: 64 lowercase hex characters, unprefixed.
@@ -1542,6 +1815,122 @@ mod tests {
         .replace("evidence-envelope.v2", "evidence-envelope.v1")
         .into_bytes();
         assert!(validate_declared_envelope(&v1_with_disposition).is_err());
+    }
+
+    /// A v2 envelope carrying a `consumptions` array (E2-18 narration).
+    fn v2_consumptions_envelope(consumptions: &str) -> Vec<u8> {
+        format!(
+            r#"{{"schema_version":"evidence-envelope.v2","request_id":"01900000-0000-7000-8000-000000000002","request_type":"plan","provenance":{{"workflow_version":"test","policy_version":"test"}},"stages":[],"policy":{{"risk_tier":"T0","decisions":[]}},"economics":{{"model_cost_usd":0.0,"budget_utilization":0.0}},"consumptions":{consumptions},"outcome":{{"status":"pending"}}}}"#
+        )
+        .into_bytes()
+    }
+
+    fn consumption(approval_id: &str, gate: &str, digest: &str, consumer_key: &str) -> String {
+        format!(
+            r#"{{"approval_id":"{approval_id}","gate":"{gate}","approved_digest":"{digest}","consumer_key":"{consumer_key}","consumed_at":"2026-11-22T20:00:00Z"}}"#
+        )
+    }
+
+    const APPROVAL_A: &str = "01900000-0000-7000-8000-00000000c0a1";
+    const APPROVAL_B: &str = "01900000-0000-7000-8000-00000000c0a2";
+
+    #[test]
+    fn v2_consumption_entries_validate_shape_and_identity_rules() {
+        let key = "01900000-0000-7000-8000-000000000002/code/1";
+        // One well-formed entry, an empty array, and two distinct
+        // approvals: all valid.
+        let one = consumption(APPROVAL_A, "plan-approval", DIGEST_A, key);
+        assert!(validate_declared_envelope(&v2_consumptions_envelope(&format!("[{one}]"))).is_ok());
+        assert!(validate_declared_envelope(&v2_consumptions_envelope("[]")).is_ok());
+        let two = format!(
+            "[{one},{}]",
+            consumption(APPROVAL_B, "plan-approval", DIGEST_B, key)
+        );
+        assert!(validate_declared_envelope(&v2_consumptions_envelope(&two)).is_ok());
+
+        // approval_id must be UUIDv7.
+        let non_v7 = consumption(
+            "550e8400-e29b-41d4-a716-446655440000",
+            "plan-approval",
+            DIGEST_A,
+            key,
+        );
+        assert!(
+            validate_declared_envelope(&v2_consumptions_envelope(&format!("[{non_v7}]"))).is_err()
+        );
+        // Gate and consumer key must be non-empty.
+        let empty_gate = consumption(APPROVAL_A, "", DIGEST_A, key);
+        assert!(
+            validate_declared_envelope(&v2_consumptions_envelope(&format!("[{empty_gate}]")))
+                .is_err()
+        );
+        let empty_key = consumption(APPROVAL_A, "plan-approval", DIGEST_A, "");
+        assert!(
+            validate_declared_envelope(&v2_consumptions_envelope(&format!("[{empty_key}]")))
+                .is_err()
+        );
+        // The approved digest must use the canonical form.
+        let bad_digest = consumption(APPROVAL_A, "plan-approval", "plan-v2", key);
+        assert!(
+            validate_declared_envelope(&v2_consumptions_envelope(&format!("[{bad_digest}]")))
+                .is_err()
+        );
+        // approval_id is the immutable consumption-event identity: it is
+        // never repeated within one envelope, even with identical fields.
+        let duplicated = format!("[{one},{one}]");
+        assert!(validate_declared_envelope(&v2_consumptions_envelope(&duplicated)).is_err());
+    }
+
+    #[test]
+    fn v1_never_carries_consumptions_and_unknown_entry_fields_are_rejected() {
+        let key = "01900000-0000-7000-8000-000000000002/code/1";
+        let one = consumption(APPROVAL_A, "plan-approval", DIGEST_A, key);
+        // v1 stays frozen: the closed v1 typed model rejects consumptions.
+        let v1_with_consumptions = String::from_utf8(v2_consumptions_envelope(&format!("[{one}]")))
+            .unwrap()
+            .replace("evidence-envelope.v2", "evidence-envelope.v1")
+            .into_bytes();
+        assert!(validate_declared_envelope(&v1_with_consumptions).is_err());
+        // An entry with an unknown field is rejected (closed typed model).
+        let unknown_field = format!(
+            r#"[{{"approval_id":"{APPROVAL_A}","gate":"plan-approval","approved_digest":"{DIGEST_A}","consumer_key":"{key}","consumed_at":"2026-11-22T20:00:00Z","approver":"mario"}}]"#
+        );
+        assert!(validate_declared_envelope(&v2_consumptions_envelope(&unknown_field)).is_err());
+    }
+
+    #[test]
+    fn narration_envelope_carries_forward_and_narrates_only_the_consumption() {
+        let entry = contracts::EvidenceConsumptionV2 {
+            approval_id: APPROVAL_A.parse().unwrap(),
+            gate: "plan-approval".to_owned(),
+            approved_digest: DIGEST_A.to_owned(),
+            consumer_key: "01900000-0000-7000-8000-000000000002/code/1".to_owned(),
+            consumed_at: "2026-11-22T20:00:00Z".parse().unwrap(),
+        };
+        // Derivation works from any declared version; the result is a valid
+        // v2 record with empty stages, a pending outcome, and exactly the
+        // narrated entry.
+        let latest = v1_envelope(
+            "plan",
+            &v1_stage("architect", "000001", "planner", DIGEST_A),
+            &approval("mario", DIGEST_A),
+        );
+        let narration = super::narration_envelope(&latest, &entry).unwrap();
+        assert_eq!(narration.schema_version, "evidence-envelope.v2");
+        assert!(narration.stages.is_empty());
+        assert_eq!(narration.approvals, None);
+        assert_eq!(narration.outcome.status, contracts::OutcomeStatus::Pending);
+        assert_eq!(narration.consumptions, Some(vec![entry.clone()]));
+        let bytes = serde_json::to_vec(&narration).unwrap();
+        assert_eq!(
+            validate_declared_envelope(&bytes).unwrap(),
+            "01900000-0000-7000-8000-000000000002"
+        );
+        // An unsupported declared version in the latest record fails closed.
+        assert!(
+            super::narration_envelope(br#"{"schema_version":"evidence-envelope.v3"}"#, &entry)
+                .is_err()
+        );
     }
 
     #[test]

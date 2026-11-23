@@ -10,11 +10,13 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use approvals::{ApprovalState, Approvals, ApprovalsError, consumer_key};
+use approvals::{ApprovalState, Approvals, ApprovalsError, ConsumeOutcome, consumer_key};
 use sqlx::{PgPool, Row, postgres::PgConnectOptions};
 
 const REQUEST_ID: &str = "01900000-0000-7000-8000-000000000501";
 const DIGEST: &str = "sha256:55fb3957861b92899befc14f648c8b337c759c05fc3a2b72ff6f9cccc6cff651";
+const OTHER_DIGEST: &str =
+    "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
 
 /// macOS clock granularity can collide nanosecond suffixes across tests in
 /// one process; an atomic counter disambiguates.
@@ -97,12 +99,17 @@ async fn consume_is_an_idempotent_handler_keyed_by_durable_step_identity() {
             .unwrap();
 
         let key = consumer_key(REQUEST_ID, "code", 1);
-        approvals.consume(&approval_id, &key).await.unwrap();
+        let first = approvals.consume(&approval_id, &key, DIGEST).await.unwrap();
+        assert_eq!(first.outcome, ConsumeOutcome::Consumed);
+        assert_eq!(first.approval.state, ApprovalState::Consumed);
+        assert_eq!(first.approval.consumer_key.as_deref(), Some(key.as_str()));
         // Replay of a committed step: idempotent success, not a second act.
-        approvals.consume(&approval_id, &key).await.unwrap();
+        let replay = approvals.consume(&approval_id, &key, DIGEST).await.unwrap();
+        assert_eq!(replay.outcome, ConsumeOutcome::Replayed);
+        assert_eq!(replay.approval, first.approval);
         // A different durable step fails closed naming the recorded state.
         let other = consumer_key(REQUEST_ID, "code", 2);
-        match approvals.consume(&approval_id, &other).await {
+        match approvals.consume(&approval_id, &other, DIGEST).await {
             Err(ApprovalsError::AlreadyConsumed { consumer_key }) => {
                 assert_eq!(consumer_key, key);
             }
@@ -122,6 +129,54 @@ async fn consume_is_an_idempotent_handler_keyed_by_durable_step_identity() {
 
 #[tokio::test]
 #[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
+async fn consume_is_digest_asserting_and_a_mismatch_fails_closed() {
+    with_disposable_database("digest", |writer, _| async move {
+        let approvals = Approvals::new(writer);
+        let approval_id = approvals
+            .reserve(REQUEST_ID, "happy-gate", DIGEST, "operator/mario")
+            .await
+            .unwrap();
+
+        // Asserting a different digest fails closed naming both digests and
+        // performs no state transition: the row stays reserved, unkeyed.
+        let key = consumer_key(REQUEST_ID, "code", 1);
+        match approvals.consume(&approval_id, &key, OTHER_DIGEST).await {
+            Err(ApprovalsError::DigestMismatch {
+                approved_digest,
+                asserted_digest,
+            }) => {
+                assert_eq!(approved_digest, DIGEST);
+                assert_eq!(asserted_digest, OTHER_DIGEST);
+            }
+            other => panic!("expected DigestMismatch, got {other:?}"),
+        }
+        let row = approvals.get(&approval_id).await.unwrap().unwrap();
+        assert_eq!(row.state, ApprovalState::Reserved);
+        assert_eq!(row.consumer_key, None);
+        assert_eq!(row.state_changed_by, None);
+
+        // A syntactically invalid digest fails before touching the row.
+        assert!(matches!(
+            approvals.consume(&approval_id, &key, "plan-v2").await,
+            Err(ApprovalsError::InvalidDigest(_))
+        ));
+
+        // The exact approved digest consumes.
+        let result = approvals.consume(&approval_id, &key, DIGEST).await.unwrap();
+        assert_eq!(result.outcome, ConsumeOutcome::Consumed);
+
+        // A replay with the same key but a different digest is NOT an
+        // idempotent success: the digest verdict precedes replay detection.
+        match approvals.consume(&approval_id, &key, OTHER_DIGEST).await {
+            Err(ApprovalsError::DigestMismatch { .. }) => {}
+            other => panic!("expected DigestMismatch on divergent replay, got {other:?}"),
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
 async fn revoked_approval_can_never_be_consumed() {
     with_disposable_database("revoke", |writer, _| async move {
         let approvals = Approvals::new(writer);
@@ -135,7 +190,7 @@ async fn revoked_approval_can_never_be_consumed() {
             .await
             .unwrap();
         match approvals
-            .consume(&approval_id, &consumer_key(REQUEST_ID, "code", 1))
+            .consume(&approval_id, &consumer_key(REQUEST_ID, "code", 1), DIGEST)
             .await
         {
             Err(ApprovalsError::AlreadyRevoked { by }) => assert_eq!(by, "operator/sam"),
@@ -169,7 +224,7 @@ async fn concurrent_revoke_and_consume_race_has_exactly_one_winner() {
             let approvals = approvals.clone();
             let approval_id = approval_id.clone();
             let key = key.clone();
-            tokio::spawn(async move { approvals.consume(&approval_id, &key).await })
+            tokio::spawn(async move { approvals.consume(&approval_id, &key, DIGEST).await })
         };
         let revoke_side = {
             let approvals = approvals.clone();
@@ -183,7 +238,8 @@ async fn concurrent_revoke_and_consume_race_has_exactly_one_winner() {
         match (consume_result, revoke_result) {
             // Consume won: the revoke must have lost with AlreadyConsumed
             // and the row must record the consumer key.
-            (Ok(()), Err(ApprovalsError::AlreadyConsumed { consumer_key })) => {
+            (Ok(result), Err(ApprovalsError::AlreadyConsumed { consumer_key })) => {
+                assert_eq!(result.outcome, ConsumeOutcome::Consumed);
                 assert_eq!(consumer_key, key);
                 assert_eq!(row.state, ApprovalState::Consumed);
                 assert_eq!(row.consumer_key.as_deref(), Some(key.as_str()));

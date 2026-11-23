@@ -455,6 +455,7 @@ checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
 name = "consistency"
 version = "0.1.0"
 dependencies = [
+ "approvals",
  "artifact-store",
  "contracts",
  "evidence",
@@ -727,6 +728,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
+ "serde_json",
  "sha2 0.10.9",
  "sqlx",
  "tokio",
@@ -1842,6 +1844,7 @@ dependencies = [
 name = "orchestration"
 version = "0.1.0"
 dependencies = [
+ "approvals",
  "artifact-store",
  "chrono",
  "context-snapshot",
