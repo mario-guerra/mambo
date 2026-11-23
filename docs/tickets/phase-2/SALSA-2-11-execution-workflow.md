@@ -1,6 +1,6 @@
 # SALSA-2-11: Execution workflow: code → review → fix → test, digest-after-verify
 
-**Sprint:** 2 · **Priority:** P0 · **Effort:** L · **Status:** BLOCKED (on SALSA-2-08 merge; SALSA-2-02 and SALSA-2-10 merged premises)
+**Sprint:** 2 · **Priority:** P0 · **Effort:** L · **Status:** READY (SALSA-2-08 merged d6ada67)
 **Dispatch mode:** factory planning run (not direct).
 
 ## 1. Overview
