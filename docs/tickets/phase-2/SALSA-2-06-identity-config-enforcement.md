@@ -1,6 +1,6 @@
 # SALSA-2-06: Identity config + enforcement + checker grants
 
-**Sprint:** 2 · **Priority:** P1 · **Effort:** S–M · **Status:** PLANNED — plan approved on-chain (req 01a20597, seq 50, digest sha256:cc1983ea…); builder dispatch pending
+**Sprint:** 2 · **Priority:** P1 · **Effort:** S–M · **Status:** MERGED — plan approved on-chain (req 01a20597, seq 50, digest sha256:cc1983ea…); built, reviewed, and merged to main (commit 4b0203d, merge e7c1078)
 **Dispatch mode:** factory planning run (not direct).
 
 ## 1. Overview
