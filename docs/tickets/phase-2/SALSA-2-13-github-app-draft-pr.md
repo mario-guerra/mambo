@@ -1,6 +1,6 @@
 # SALSA-2-13: GitHub App identity, draft PR, evidence envelope as PR comment
 
-**Sprint:** 2 · **Priority:** P0 · **Effort:** M–L · **Status:** READY — dependencies merged (SALSA-2-06, SALSA-2-11); planning run next
+**Sprint:** 2 · **Priority:** P0 · **Effort:** M–L · **Status:** PLANNED — plan approved on-chain (request 01a20639-922f-75c1-84c1-421aa0c543e7, digest sha256:d8e041cf9c40117f84e3616e86d4591891aef6882272d2fab27df1bc0d9f11ad, approval seq 60)
 **Dispatch mode:** factory planning run (not direct).
 
 ## 1. Overview
