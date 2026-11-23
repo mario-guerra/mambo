@@ -788,9 +788,11 @@ pub struct EvidenceOutcomeV1 {
 // ---------------------------------------------------------------------------
 // evidence-envelope.v2 (SALSA-2-14, T3 authorization E2-16)
 //
-// v2 is v1 plus exactly one addition: `outcome.disposition`, the typed
-// linkage that records an operator's escalation-disposition resolution as a
-// first-class, digest-identified artifact. Every other v1 shape carries
+// v2 is v1 plus two authorized additions: `outcome.disposition` (E2-16),
+// the typed linkage that records an operator's escalation-disposition
+// resolution as a first-class, digest-identified artifact, and the optional
+// top-level `consumptions` array (SALSA-2-08, E2-18), the consumption leg
+// of the defect-8 three-way digest binding. Every other v1 shape carries
 // forward unchanged (the v1 types are reused directly). A record is treated
 // as v2 only when it explicitly declares `schema_version` =
 // `evidence-envelope.v2` — never by shape inference; v0 and v1 stay frozen.
@@ -814,11 +816,31 @@ pub struct EvidenceEnvelopeV2 {
     pub decisions: Option<DecisionsV1>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub approvals: Option<Vec<EvidenceApprovalV1>>,
+    /// SALSA-2-08, T3 authorization E2-18 (additive amendment): the
+    /// consumption leg of the defect-8 three-way digest binding. Optional —
+    /// v2 records without `consumptions` remain valid.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consumptions: Option<Vec<EvidenceConsumptionV2>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pull_request: Option<PullRequestV1>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub release: Option<Release>,
     pub outcome: EvidenceOutcomeV2,
+}
+
+/// One consumption narration (E2-18): `approval_id` is the immutable
+/// consumption-event identity; exactly one semantic narration exists per
+/// consumed approval. Append-or-return and the conflicting-reuse integrity
+/// failure are enforced by the event-scoped append in `crates/evidence` —
+/// the approvals row remains authoritative for consumption state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceConsumptionV2 {
+    pub approval_id: Uuid,
+    pub gate: String,
+    pub approved_digest: String,
+    pub consumer_key: String,
+    pub consumed_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
