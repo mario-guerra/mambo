@@ -160,6 +160,37 @@ and builder must implement them exactly and must not reopen them.
   parser (top-level `verdict`/`findings` only) accommodates this;
   provenance lives inside findings entries.
 
+**N7a — Decomposition member selection (amendment 2, 2026-11-23;
+resolves the plan's blocking `tickets.v1` pre-flight gate).** The
+`tickets.v1` artifact is `text/markdown` whose structure is mandated by
+the pinned tickets skill (`contracts/stages/tickets.v0.json` `skill_ref`
+content hash): each ticket begins with a level-1 heading
+`# <TICKET-ID>: <Title>`. The architect ratifies that skill-mandated
+template as the binding member-boundary convention:
+
+- A **member boundary** is a line matching `^# <PARENT>-<SUFFIX>: `
+  where `<PARENT>` is the parent ticket identifier carried in the
+  planning request and `<SUFFIX>` is `[A-Za-z0-9]+`. The document
+  preamble heading (`# <PARENT>: …`, no suffix) is not a member.
+- **Member canonical bytes** run from the first byte of its boundary
+  line to the byte before the next boundary line, or to EOF for the
+  last member (trailing shared sections are deterministically part of
+  the last member; acceptable and documented).
+- `ticket_index` is the zero-based position in boundary-line order.
+  `ticket_digest` = SHA-256 of the member's exact canonical bytes.
+- **Fail closed** at admission on: zero members, duplicate member IDs,
+  out-of-range index, or a decomposition whose preamble heading does not
+  name `<PARENT>`.
+- No ticket-level repository-binding field exists; per the plan, the
+  sole validated request target repository is the authoritative binding.
+  Do not invent such a field or an equality check against it.
+
+This is an architect-ratified convention citation, not a builder-invented
+parser; the plan's corresponding Phase-0 gate is thereby **resolved**.
+The other blocking gates (execution identity source, post-PASS
+result-tree producer, canonical archive representation) remain builder
+reconnaissance duties, verifiable in code.
+
 ### Normative requirements
 
 **N1 — Durable execution workflow.** A Restate-hosted workflow composes
