@@ -125,9 +125,9 @@ id; (4) render the request's evidence envelope as a single PR comment —
 human-readable chain summary: per-stage records (stage, actor, verdict,
 artifact digests), the approval (approver, seq, digest), the result-tree
 digest, and the exact `salsa verify-chain` / `salsa evidence <id>
---verify` commands; (5) append a publication `StageRecord` to evidence
-whose artifact (CAS JSON) records PR number, PR URL, comment id, branch,
-head commit SHA, and the result-tree digest. Every GitHub failure is
+--verify` commands; (5) insert a durable publication record row (see
+N9.1) recording PR number, PR URL, comment id, branch, head commit SHA,
+and the result-tree digest. Every GitHub failure is
 fail-closed: no partial success is recorded as success; branch-exists
 and PR-exists conflicts resolve idempotently by digest comparison
 (same digest ⇒ adopt the existing branch/PR and continue; different
@@ -179,10 +179,9 @@ them from unavailable source.
    append_idempotent}` append validated envelope bytes;
    `evidence::get_by_request_id` reads a request's records ordered by
    seq; env-URL helpers `get_by_request_id_database_url` /
-   `append_database_url` exist. The publication StageRecord is appended
-   with `append_idempotent` so replays are byte-stable (the SALSA-2-11
-   terminal-envelope precedent in
-   `orchestration::execution::machine::build_terminal_envelope`).
+   `append_database_url` exist. Publication reads the chain via
+   `get_by_request_id` to render the PR comment; it appends nothing to
+   the chain (N9.1).
 4. **Typed revocation-failure exception — no schema change.**
    `evidence-envelope.v2` `policy.exceptions[]` entries are
    `{kind, detail, at}` with closed kind enum `[budget-overshoot,
@@ -217,6 +216,60 @@ them from unavailable source.
    add its own helper functions beside `gitops` rather than widening the
    runner's surface.
 
+**N9 — Owner rulings (amendment 2, 2026-11-22; binding resolutions to
+the four seq-56 planning defects).** Each ruling below is a decided
+architecture position, not an option menu; the plan implements it.
+
+1. **Publication record — no evidence-chain append.** The frozen
+   `evidence-envelope.v2` `stageName` enum has no publication name and
+   `request_type` is `{plan, execute}`; bumping the envelope version is
+   out of scope for this ticket. Publication therefore appends NOTHING
+   to the evidence chain. The durable record is a `publication_records`
+   table added in the same `crates/gh/migrations/0001_credential_audit.sql`
+   migration: columns for request_id (unique), result-tree digest,
+   branch, head commit SHA, PR number, PR URL, comment id, created_at;
+   the writer role gets INSERT and SELECT only (no UPDATE/DELETE), the
+   2-11 `execution_claims` precedent. The `credentials` consistency
+   section additionally verifies each publication row against the
+   request's `request:result-tree:v1` claim digest and the existence of
+   its terminal envelope. The Phase 2 exit criterion is unaffected: the
+   chained artifact rendered on the PR is the terminal execute envelope,
+   which already exists.
+2. **Crash-safe revocation — TTL is the accepted crash bound.** Tokens
+   remain process-memory-only; no recoverable-secret mechanism is
+   permitted (persisting a token widens exposure to disk and is
+   rejected). Mint audit rows record `expires_at` (mint time + the
+   platform ~1 h TTL, per ADR-0004). The consistency pairing check
+   treats mint rows in three disjoint states: revoked, exception-
+   recorded, or outstanding. Outstanding rows with `now < expires_at +
+   5 min skew` are reported as in-flight (not defects); outstanding rows
+   past that bound are loud defect findings
+   (`token-expired-unrevoked`, classification crash-loss) requiring
+   operator disposition, exactly like any other consistency defect.
+   Worst-case exposure on process loss equals the platform TTL — the
+   bound ADR-0004 already accepts; no watchdog or recovery daemon.
+3. **App-bot Git identity — config-pinned bytes.** The result-tree
+   artifact is `git archive` output: tree bytes with NO commit
+   metadata. Publication constructs exactly one new commit from those
+   bytes; there is no pre-existing commit to preserve, verify, or
+   rewrite. `config/github-app.v1.toml` gains required fields
+   `bot_name` and `bot_email` (operator fills after App registration
+   with GitHub's `<app-slug>[bot]` /
+   `<bot-user-id>+<app-slug>[bot]@users.noreply.github.com` values).
+   Author AND committer are set to exactly these configured bytes (via
+   `GIT_AUTHOR_*`/`GIT_COMMITTER_*` env on the commit invocation);
+   any comparison uses exact byte equality against config; rotation is
+   a config change. No GitHub API identity lookup at publish time; the
+   live smoke (N6) asserts GitHub attributes the PR to the App bot.
+4. **Final-test-inputs query — digest-anchored, additive.** Authorized:
+   one additive read-only method on the execution persistence repo
+   (`crates/orchestration/src/execution/persistence.rs`) that, given
+   `(request_id, result_tree_digest)`, returns the unique completed
+   operation whose recorded outputs contain that digest, exposing its
+   durable `input_digest_set` plus stage/attempt metadata. Selection is
+   anchored on the claimed digest — never "latest" — and fails closed
+   on zero or multiple matches. Publication consumes it read-only.
+
 ### Operator preconditions (not builder work)
 
 The operator must register the GitHub App ("FAB"), install it on the
@@ -248,8 +301,8 @@ installations, any change to frozen schemas or locked files.
    publication refuses before any GitHub call without the grant.
 5. Publication step: digest-verified admission from
    `request:result-tree:v1`, branch + draft PR + rendered evidence
-   envelope comment + publication StageRecord, fail-closed errors,
-   digest-keyed idempotency on conflicts — all mock-tested.
+   envelope comment + durable publication record row (N9.1), fail-closed
+   errors, digest-keyed idempotency on conflicts — all mock-tested.
 6. Live smoke test exists (`--ignored`, `SALSA_GITHUB_LIVE=1`-gated)
    implementing ADR-0004 conformance check 1; skipped cleanly when
    ungated.
