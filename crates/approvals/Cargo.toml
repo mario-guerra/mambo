@@ -8,6 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+identity = { path = "../identity" }
 sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "runtime-tokio"] }
 uuid = { version = "1.29.3", features = ["v7"] }
 

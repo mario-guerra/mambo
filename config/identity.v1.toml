@@ -1,0 +1,61 @@
+# SALSA static identity model v1 (SALSA-2-06, defect 6).
+#
+# Declares every principal that may act on the factory's protected verbs,
+# the roles they hold, and the role→action grants over the closed action
+# vocabulary: approve, revoke, resolve-escalation, dispatch,
+# append-evidence, open-pr. Principal ids use the frozen v1 canonical
+# `kind/name` form (evidence-envelope.v1 `principal`), compared by byte
+# equality only — no aliasing, no normalization.
+#
+# This file is loaded fail-closed by `crates/identity`: unknown kinds,
+# roles, actions, duplicates, or malformed principals refuse the whole
+# config. It carries no secrets, no credentials, and no model identifiers.
+# At n=1 it verifies role membership, not cryptographic identity; the
+# authn cut is recorded in docs/enterprise-gap-ledger.md.
+
+version = 1
+
+[[principals]]
+id = "operator/mario-guerra"
+kind = "operator"
+description = "The accountable human operator of the n=1 factory"
+roles = ["operator"]
+
+[[principals]]
+id = "service/orchestration"
+kind = "service"
+description = "The orchestration control-plane service"
+roles = ["service"]
+
+[[principals]]
+id = "agent/architect"
+kind = "agent"
+description = "The plan-producing architect agent"
+roles = ["agent"]
+
+[[principals]]
+id = "agent/critique"
+kind = "agent"
+description = "The plan-reviewing critique agent"
+roles = ["agent"]
+
+[[principals]]
+id = "agent/builder"
+kind = "agent"
+description = "The implementation builder agent"
+roles = ["agent"]
+
+# Role→action grants. `open-pr` is part of the closed vocabulary but is
+# deliberately granted to no role until SALSA-2-13 owns PR identity.
+
+[[roles]]
+name = "operator"
+actions = ["approve", "revoke", "resolve-escalation"]
+
+[[roles]]
+name = "service"
+actions = ["dispatch", "append-evidence"]
+
+[[roles]]
+name = "agent"
+actions = ["append-evidence"]

@@ -24,6 +24,7 @@ tokio-postgres = "0.7"
 uuid = { version = "1.29.3", features = ["serde", "v7"] }
 
 [dev-dependencies]
+identity = { path = "../identity" }
 stage-runner = { path = "../stage-runner", features = ["testing"] }
 tempfile = "3.23.0"
 

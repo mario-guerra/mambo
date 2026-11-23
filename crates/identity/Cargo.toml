@@ -1,0 +1,13 @@
+[package]
+name = "identity"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# The workspace-locked TOML parser already used by model-gateway and
+# sandbox; this crate adds no external dependency (SALSA-2-06 N6).
+toml = "0.8"
