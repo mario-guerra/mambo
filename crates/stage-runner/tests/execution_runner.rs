@@ -357,6 +357,9 @@ enum WorkloadScript {
     BadReviewAndSucceed,
     /// Exit with the given status without touching the workspace.
     Exit(i32),
+    /// Write an untracked file outside the runner-owned directories, then
+    /// exit 0: a passing test over a tree the commit cannot represent.
+    TaintAndExitZero,
     /// Never finish: supervision observes the deadline.
     Hang,
     /// Commit real work, then hang (timeout with exportable work).
@@ -453,6 +456,9 @@ impl WorkloadSupervisor for FakeSupervisor {
                     b"{\"verdict\": \"MAYBE\"}",
                 )
                 .unwrap();
+            }
+            WorkloadScript::TaintAndExitZero => {
+                fs::write(workspace.join("stray.txt"), "untracked\n").unwrap();
             }
             _ => {}
         }
@@ -711,8 +717,26 @@ fn test_stage_is_deterministic_with_exit_derived_verdicts() {
         let mut harness = Harness::new("test", WorkloadScript::Exit(code));
         let report = harness.run().unwrap();
         assert_eq!(report.verdict, verdict);
-        assert_eq!(report.artifacts.len(), 1);
         assert_eq!(report.artifacts[0].name, "test-report.v1");
+        if verdict == StageVerdict::Pass {
+            // Digest-after-verify: a passing test additionally exports
+            // the canonical result tree of the tested HEAD.
+            assert_eq!(report.artifacts.len(), 2);
+            assert_eq!(report.artifacts[1].name, "result-tree.v1");
+            let head = report.head.clone().expect("tested HEAD is recorded");
+            assert_eq!(head.len(), 40, "head is a full commit id");
+            let archive = harness.cas.objects[&report.artifacts[1].digest].clone();
+            assert!(!archive.is_empty(), "archive carries the tested tree");
+            assert!(
+                harness
+                    .cas
+                    .media_types
+                    .contains(&"application/x-tar".to_owned())
+            );
+        } else {
+            assert_eq!(report.artifacts.len(), 1);
+            assert!(report.head.is_none(), "no result tree on failure");
+        }
 
         // Zero facade/model interactions on the deterministic path.
         assert!(harness.facade.calls.is_empty());
@@ -746,6 +770,25 @@ fn test_stage_is_deterministic_with_exit_derived_verdicts() {
         let persisted = events.iter().position(|name| *name == "cas_persisted");
         assert!(quiesced.unwrap() < persisted.unwrap());
     }
+}
+
+#[test]
+fn passing_test_over_a_dirtied_worktree_fails_closed_without_a_result_tree() {
+    // The workload leaves an untracked file outside the runner-owned
+    // directories and the tests pass: the committed tree cannot represent
+    // the tested filesystem, so no result tree may be digested.
+    let mut harness = Harness::new("test", WorkloadScript::TaintAndExitZero);
+    let error = failure(harness.run().unwrap_err());
+    assert_eq!(error.taxonomy, FailureTaxonomy::Substantive);
+    assert!(error.detail.contains("stray.txt"));
+    assert!(
+        !harness
+            .cas
+            .media_types
+            .contains(&"application/x-tar".to_owned()),
+        "no result tree reaches the CAS"
+    );
+    assert!(harness.sandbox.destroyed, "cleanup still runs");
 }
 
 #[test]

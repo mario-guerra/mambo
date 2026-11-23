@@ -1,6 +1,7 @@
 //! Shared contract, evidence, span, and attribution consistency checks.
 
 pub mod binding;
+pub mod execution;
 
 use std::collections::{HashMap, HashSet};
 

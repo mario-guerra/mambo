@@ -1,6 +1,7 @@
 //! Restate adapters for the durable planning workflow.
 
 pub mod consumption;
+pub mod execution;
 pub mod workflow;
 
 use artifact_store::ArtifactStore;
@@ -96,6 +97,42 @@ impl EvidenceAppendService {
             Ok(Json(EvidenceAppendResponse { seq, hash }))
         })
         .name("terminal-evidence-append")
+        .await
+        .map_err(Into::into)
+    }
+}
+
+/// The durable execution workflow (SALSA-2-11): one handler invocation per
+/// execution request, keyed by the caller-minted UUIDv7 `request_id`. The
+/// whole composition runs as one durable step because every effect behind
+/// it is idempotent under the durable request identity: approval
+/// consumption replays by consumer key, operation rows replay completed
+/// stages (or escalate in-doubt ones), claims are immutable, and the
+/// terminal envelope is a pure function of durable rows appended
+/// idempotently — a retry converges on byte-identical evidence instead of
+/// re-running verified work.
+struct ExecutionWorkflow;
+#[workflow(name = "ExecutionWorkflow")]
+impl ExecutionWorkflow {
+    #[handler(name = "execute")]
+    async fn execute(
+        &self,
+        ctx: WorkflowContext<'_>,
+        Json(request): Json<execution::ExecutionRequest>,
+    ) -> HandlerResult<Json<execution::wiring::ExecutionDispatchResponse>> {
+        if ctx.key() != request.request_id.to_string() {
+            return Err(
+                TerminalError::new("workflow key must equal the execution request_id").into(),
+            );
+        }
+        ctx.run(move || async move {
+            execution::wiring::drive_execution(&request)
+                .await
+                .map(Json)
+                .map_err(TerminalError::new)
+                .map_err(Into::into)
+        })
+        .name("execution")
         .await
         .map_err(Into::into)
     }
@@ -407,6 +444,7 @@ pub async fn serve(address: std::net::SocketAddr, runtime: TrustedRuntimeConfig)
             })
             .bind(PlanningStageService { store })
             .bind(EvidenceAppendService)
+            .bind(ExecutionWorkflow)
             .build(),
     )
     .listen_and_serve(address)

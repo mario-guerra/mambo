@@ -282,6 +282,54 @@ pub fn export_diff(workspace: &Path, pinned_base: &str) -> Result<Vec<u8>, GitOp
     run_git(workspace, &["diff", &format!("{pinned_base}..HEAD")])
 }
 
+/// Canonical result-tree export (SALSA-2-11, defect 4): `git archive` of
+/// one committed tree in uncompressed tar format. The bytes represent the
+/// committed repository tree ONLY — `.git` and anything untracked
+/// (including runner-owned directories) are structurally excluded by
+/// `git archive`. The caller addresses the bytes by their CAS SHA-256;
+/// a Git commit or tree id is never the result-tree digest.
+pub fn export_archive(workspace: &Path, commit: &str) -> Result<Vec<u8>, GitOpsError> {
+    if !is_full_commit_id(commit) {
+        return Err(GitOpsError::Git {
+            operation: "archive".to_owned(),
+            detail: format!("not a full commit id: {commit}"),
+        });
+    }
+    run_git(workspace, &["archive", "--format=tar", commit])
+}
+
+/// Worktree mutations relative to `HEAD`, as `git status --porcelain`
+/// entries (tracked and untracked), EXCLUDING paths beneath the named
+/// top-level directories (the runner-owned input/output directories). Any
+/// returned entry means the tested filesystem cannot be represented by the
+/// canonical committed-tree archive and the caller must fail closed.
+pub fn worktree_mutations(
+    workspace: &Path,
+    excluded_top_level: &[&str],
+) -> Result<Vec<String>, GitOpsError> {
+    let stdout = run_git(
+        workspace,
+        &["status", "--porcelain", "--untracked-files=all"],
+    )?;
+    let text = String::from_utf8_lossy(&stdout);
+    let under_excluded = |side: &str| {
+        excluded_top_level
+            .iter()
+            .any(|excluded| side == *excluded || side.starts_with(&format!("{excluded}/")))
+    };
+    Ok(text
+        .lines()
+        .filter(|line| !line.is_empty())
+        .filter(|line| {
+            // Porcelain v1: two status columns, a space, then the path
+            // (rename entries use `old -> new`; either side counts).
+            let path = line.get(3..).unwrap_or("");
+            path.is_empty() || !path.split(" -> ").all(under_excluded)
+        })
+        .map(str::to_owned)
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

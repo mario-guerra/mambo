@@ -28,7 +28,9 @@ use sandbox::{
     provision_workspace,
 };
 
-use crate::adapters::{self, INPUT_DIR, StageIdentityValues, TestCommand, facade_environment};
+use crate::adapters::{
+    self, INPUT_DIR, OUTPUT_DIR, StageIdentityValues, TestCommand, facade_environment,
+};
 use crate::gitops;
 use crate::{FailureTaxonomy, RunnerConfig, budget_taxonomy, load_skill};
 
@@ -44,6 +46,11 @@ pub const PATCH_DIFF_ARTIFACT: &str = "patch-diff.v1";
 pub const REVIEW_ARTIFACT: &str = "review.v1";
 pub const REVIEW_FINDINGS_ARTIFACT: &str = "review-findings.v1";
 pub const TEST_REPORT_ARTIFACT: &str = "test-report.v1";
+/// Canonical post-PASS result tree (SALSA-2-11, defect 4): a `git archive`
+/// tar of the tested `HEAD` commit, exported from the quiesced workspace
+/// before cleanup and addressed by its CAS SHA-256 — never a Git object id.
+pub const RESULT_TREE_ARTIFACT: &str = "result-tree.v1";
+pub const RESULT_TREE_MEDIA_TYPE: &str = "application/x-tar";
 
 /// Content-addressed store access as the runner needs it. Implementations
 /// must return the SHA-256 reference computed by the store itself
@@ -228,7 +235,8 @@ pub struct StageArtifact {
 pub struct ExecutionReport {
     pub verdict: StageVerdict,
     pub artifacts: Vec<StageArtifact>,
-    /// Workspace `HEAD` after the workload, for `code`/`fix`.
+    /// Workspace `HEAD` after the workload: the exported commit for
+    /// `code`/`fix`, and the tested commit for a passing `test` stage.
     pub head: Option<String>,
     pub requests_served: u64,
 }
@@ -758,7 +766,9 @@ fn execute(
 
     // Deterministic test verdict comes from the exit status.
     if stage == ExecStage::Test {
-        return persist_test_report(prepared, deps, success, exit_code, &stdout, &stderr);
+        return persist_test_report(
+            prepared, deps, &workspace, success, exit_code, &stdout, &stderr,
+        );
     }
 
     // Probabilistic agent failure: budget-stop taxonomy when the facade
@@ -937,6 +947,7 @@ fn persist_review_outputs(
 fn persist_test_report(
     prepared: &Prepared,
     deps: &mut ExecutionDeps<'_>,
+    workspace: &Path,
     success: bool,
     exit_code: Option<i32>,
     stdout: &[u8],
@@ -963,10 +974,56 @@ fn persist_test_report(
     let content = serde_json::to_vec(&report_json)
         .map_err(|error| ExecutionFailure::new(FailureTaxonomy::Tooling, error.to_string()))?;
     let artifact = put_artifact(deps, TEST_REPORT_ARTIFACT, &content, JSON_MEDIA_TYPE)?;
+    let mut artifacts = vec![artifact];
+    let mut head = None;
+    // Digest-after-verify (SALSA-2-11, defect 4): ONLY after a passing
+    // test, while the quiesced workspace is still live and before cleanup
+    // destroys it, export the tested HEAD as the canonical result tree.
+    // The tested filesystem must be representable by the committed tree:
+    // any mutation outside the runner-owned input/output directories
+    // fails closed instead of digesting a tree the tests did not see.
+    if success {
+        let mutations =
+            gitops::worktree_mutations(workspace, &[INPUT_DIR, OUTPUT_DIR]).map_err(|error| {
+                ExecutionFailure::new(
+                    FailureTaxonomy::Tooling,
+                    format!("worktree status failed: {error}"),
+                )
+            })?;
+        if !mutations.is_empty() {
+            return Err(ExecutionFailure::new(
+                FailureTaxonomy::Substantive,
+                format!(
+                    "tested worktree mutated outside runner-owned directories; the \
+                     canonical result tree cannot represent the tested filesystem: {}",
+                    mutations.join(", ")
+                ),
+            ));
+        }
+        let tested_head = gitops::rev_parse_head(workspace).map_err(|error| {
+            ExecutionFailure::new(
+                FailureTaxonomy::Tooling,
+                format!("cannot read tested HEAD: {error}"),
+            )
+        })?;
+        let archive = gitops::export_archive(workspace, &tested_head).map_err(|error| {
+            ExecutionFailure::new(
+                FailureTaxonomy::Tooling,
+                format!("result-tree archive export failed: {error}"),
+            )
+        })?;
+        artifacts.push(put_artifact(
+            deps,
+            RESULT_TREE_ARTIFACT,
+            &archive,
+            RESULT_TREE_MEDIA_TYPE,
+        )?);
+        head = Some(tested_head);
+    }
     Ok(ExecutionReport {
         verdict,
-        artifacts: vec![artifact],
-        head: None,
+        artifacts,
+        head,
         requests_served: 0,
     })
 }
