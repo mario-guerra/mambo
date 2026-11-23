@@ -1,6 +1,6 @@
 # SALSA-2-13: GitHub App identity, draft PR, evidence envelope as PR comment
 
-**Sprint:** 2 · **Priority:** P0 · **Effort:** M–L · **Status:** AUTHORED — dispatch blocked on SALSA-2-11 merge (SALSA-2-06 merged)
+**Sprint:** 2 · **Priority:** P0 · **Effort:** M–L · **Status:** READY — dependencies merged (SALSA-2-06, SALSA-2-11); planning run next
 **Dispatch mode:** factory planning run (not direct).
 
 ## 1. Overview
