@@ -34,6 +34,10 @@ const REGISTRY: &[EmbeddedMigration] = &[
         identity: "orchestration/0001_execution_state.sql",
         sql: include_str!("../../orchestration/migrations/0001_execution_state.sql"),
     },
+    EmbeddedMigration {
+        identity: "gh/0001_credential_audit.sql",
+        sql: include_str!("../../gh/migrations/0001_credential_audit.sql"),
+    },
 ];
 
 #[derive(Debug)]

@@ -348,3 +348,101 @@ async fn the_writer_role_cannot_rewrite_or_delete_claims() {
     assert!(delete.is_err(), "DELETE on execution_claims must be denied");
     disposable.drop_database().await;
 }
+
+/// SALSA-2-13 (ticket N9.4): the final completed operation is anchored on
+/// the exact `(request_id, result_tree_digest)` pair — never "latest by
+/// recency". Zero matches and multiple matches both fail closed.
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+async fn the_final_operation_lookup_is_digest_anchored_and_unique() {
+    let disposable = disposable_repo().await;
+    let repo = &disposable.repo;
+    let request_id = Uuid::now_v7();
+    let tree = digest(0x41);
+
+    // No completed operation claims the digest yet: fail closed.
+    let missing = repo
+        .completed_operation_for_output_digest(request_id, &tree)
+        .await;
+    assert!(missing.is_err(), "zero matches must refuse: {missing:?}");
+
+    // One earlier operation with a *different* output digest is never
+    // selected, no matter how recent it is.
+    repo.insert_dispatched(request_id, "code", 1, Uuid::now_v7(), &[digest(0x01)])
+        .await
+        .unwrap();
+    repo.complete_operation(
+        request_id,
+        "code",
+        1,
+        "report",
+        CompletionDisposition::Completed,
+        &[OperationOutput {
+            name: "patch.v1".to_owned(),
+            digest: digest(0x42),
+        }],
+        &[],
+    )
+    .await
+    .unwrap();
+    repo.insert_dispatched(request_id, "test", 1, Uuid::now_v7(), &[digest(0x02)])
+        .await
+        .unwrap();
+    repo.complete_operation(
+        request_id,
+        "test",
+        1,
+        "pass",
+        CompletionDisposition::Completed,
+        &[OperationOutput {
+            name: "result-tree.v1".to_owned(),
+            digest: tree.clone(),
+        }],
+        &[],
+    )
+    .await
+    .unwrap();
+
+    let found = repo
+        .completed_operation_for_output_digest(request_id, &tree)
+        .await
+        .unwrap();
+    assert_eq!(found.stage_name, "test");
+    assert_eq!(found.attempt, 1);
+    assert_eq!(found.input_digest_set, vec![digest(0x02)]);
+    assert_eq!(found.operation.verdict, "pass");
+
+    // Another request claiming the same digest never leaks across the
+    // request boundary.
+    let other_request = Uuid::now_v7();
+    let cross = repo
+        .completed_operation_for_output_digest(other_request, &tree)
+        .await;
+    assert!(cross.is_err(), "requests are isolated: {cross:?}");
+
+    // A second completed operation of the same request carrying the same
+    // digest makes the lookup ambiguous: fail closed, never pick one.
+    repo.insert_dispatched(request_id, "test", 2, Uuid::now_v7(), &[digest(0x03)])
+        .await
+        .unwrap();
+    repo.complete_operation(
+        request_id,
+        "test",
+        2,
+        "pass",
+        CompletionDisposition::Completed,
+        &[OperationOutput {
+            name: "result-tree.v1".to_owned(),
+            digest: tree.clone(),
+        }],
+        &[],
+    )
+    .await
+    .unwrap();
+    let ambiguous = repo
+        .completed_operation_for_output_digest(request_id, &tree)
+        .await;
+    assert!(ambiguous.is_err(), "two matches must refuse: {ambiguous:?}");
+
+    disposable.drop_database().await;
+}

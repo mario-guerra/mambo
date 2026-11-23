@@ -1,0 +1,37 @@
+# SALSA GitHub App operational configuration v1 (SALSA-2-13).
+#
+# Non-secret operational values only. The App private key NEVER lives in
+# this file or anywhere in the repository: `salsa publish` reads its
+# filesystem path exclusively from the SALSA_GITHUB_APP_PRIVATE_KEY_PATH
+# environment variable and refuses paths inside the worktree or files
+# readable by other users.
+#
+# The operator fills the placeholder values below after registering the
+# GitHub App ("FAB") and installing it on the target repository. The
+# committed placeholders are deliberately fail-closed: `installation_id = 0`
+# is rejected by the loader, so publication refuses to run until the real
+# registration values are supplied. Loaded fail-closed by `crates/gh`:
+# unknown fields, missing fields, empty values, a non-https API base URL,
+# or malformed repository/bot identities refuse the whole config.
+
+version = 1
+
+# GitHub App client id (JWT issuer). Placeholder until registration.
+app_client_id = "Iv23li0000000000PLACEHOLDER"
+
+# Installation id of the App on the target repository. 0 is an invalid
+# placeholder: the loader rejects it so publication fails closed until the
+# operator records the real installation id.
+installation_id = 0
+
+# The sole repository this factory publishes to, in owner/repo form.
+repository = "mario-guerra/salsa"
+
+# GitHub REST API base. https is mandatory; the loader rejects anything else.
+api_base_url = "https://api.github.com"
+
+# Config-pinned bot identity (ticket N9.3): commits and comment adoption
+# use exactly these values. GitHub Apps act as `<app-slug>[bot]` with the
+# users.noreply address `<user-id>+<app-slug>[bot]@users.noreply.github.com`.
+bot_name = "fab-salsa[bot]"
+bot_email = "000000000+fab-salsa[bot]@users.noreply.github.com"

@@ -25,7 +25,7 @@ roles = ["operator"]
 id = "service/orchestration"
 kind = "service"
 description = "The orchestration control-plane service"
-roles = ["service"]
+roles = ["service", "publisher"]
 
 [[principals]]
 id = "agent/architect"
@@ -45,8 +45,10 @@ kind = "agent"
 description = "The implementation builder agent"
 roles = ["agent"]
 
-# Role→action grants. `open-pr` is part of the closed vocabulary but is
-# deliberately granted to no role until SALSA-2-13 owns PR identity.
+# Role→action grants. `open-pr` (SALSA-2-13) belongs exclusively to the
+# `publisher` role, held only by the orchestration service: publication is
+# a control-plane act performed under the GitHub App identity, and no
+# human or agent principal may open PRs as the factory.
 
 [[roles]]
 name = "operator"
@@ -59,3 +61,7 @@ actions = ["dispatch", "append-evidence"]
 [[roles]]
 name = "agent"
 actions = ["append-evidence"]
+
+[[roles]]
+name = "publisher"
+actions = ["open-pr"]
