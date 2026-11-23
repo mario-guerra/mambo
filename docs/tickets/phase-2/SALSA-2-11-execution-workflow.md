@@ -75,6 +75,91 @@ SALSA-2-15.
   and append the new digest **with lineage** to the old one; silent
   mutation after digest is a consistency-check failure.
 
+**N7 — Binding architect resolutions (amendment 1, 2026-11-23).** The
+first planning run (request `01a205c0-39b6-7312-8f8b-bb0f7082e3ad`,
+evidence seq 51) correctly escalated six open design questions
+(E-SALSA-2-11-01 … 06). The following resolutions are binding; the plan
+and builder must implement them exactly and must not reopen them.
+
+- **E-SALSA-2-11-01 (evidence representation for final digest, lineage,
+  silent-mutation detection).** No frozen-schema change: envelope-v2
+  stage `artifacts[]` entries are opaque CAS digests and are sufficient.
+  (1) The final result-tree digest is recorded three ways: as a durable
+  idempotency claim under key `request:result-tree:v1` (N3), as an
+  artifact digest on the passing test stage's `StageRecord`, and named in
+  the terminal envelope's outcome basis. (2) Post-finalization re-digest
+  lineage is a CAS-persisted JSON lineage document
+  (`{"predecessor_digest", "successor_digest", "reason"}`) whose digest
+  is appended to the mutating stage's `artifacts[]` — a CAS artifact, not
+  a new schema. (3) Silent-mutation detection: extend `crates/consistency`
+  with an execution leg — for each completed execution request, the
+  claimed final digest must equal the terminal-evidence digest and
+  resolve in the CAS; a differing digest without a lineage document is a
+  check failure. Wire into `salsa check consistency`. Builder is granted
+  `crates/consistency/src` and `crates/salsa-cli/src` for this.
+- **E-SALSA-2-11-02 (persistence owner).** Orchestration owns execution
+  state. Migration `crates/orchestration/migrations/0001_execution_state.sql`
+  creates `execution_operations` and `execution_claims`; registered in
+  the salsa-cli migrate REGISTRY (precedent: artifact-store `0002`,
+  SALSA-2-19). Builder is granted `crates/salsa-cli/src/migrate.rs` for
+  registration.
+- **E-SALSA-2-11-03 (approved-plan-to-ticket binding).** The execution
+  request carries `{planning_request_id, approval_id,
+  asserted_plan_digest, decomposition_digest, ticket_index}`. Admission:
+  (1) `consume_verified` proves approval → plan bytes; (2) load the
+  planning request's terminal evidence record via the existing evidence
+  read API, require `converged`, and require both `asserted_plan_digest`
+  and `decomposition_digest` to appear among that record's stage artifact
+  digests; (3) fetch the decomposition from CAS, parse `tickets.v1`,
+  select `ticket_index` (out-of-range = fail closed), compute the
+  selected ticket's content digest, and record
+  `{decomposition_digest, ticket_index, ticket_digest}` in execution
+  evidence. A caller-supplied ticket digest is never authority — the
+  ticket is always derived from the consumed plan's sibling decomposition
+  artifact. One execution run executes exactly one ticket; sibling
+  tickets are separate runs.
+- **E-SALSA-2-11-04 (test-command source of truth).** A new
+  `config/test-commands.v1.toml` registry: exact-match key = target repo
+  (as carried in the request envelope's `target_refs`), value =
+  `{argv, cwd}`. Resolution is a deterministic exact-key lookup — no
+  fallbacks, no precedence chains, no convention probing; absent,
+  duplicate, or malformed entries fail closed before dispatch. The
+  resolved command serializes to `test-command.v1` `{argv, cwd}`, is
+  validated with `adapters::parse_test_command`, and is CAS-persisted at
+  dispatch. No model ever selects or edits the command. This config
+  addition is authorized.
+- **E-SALSA-2-11-05 (durable operation boundary and crash recovery;
+  fail-closed in-doubt).** Operation identity `(request_id, stage_name,
+  attempt)` is inserted into `execution_operations` (state `dispatched`)
+  and committed **before** the runner is invoked. Completion is a single
+  transaction that records the store-returned artifact digests and the
+  associated claims and moves the row to `completed`. Evidence append
+  follows and is idempotent (2-08 append-or-return under chain-head
+  lock). Crash-window behavior: (a) before the pre-dispatch insert —
+  replay re-runs admission; nothing was dispatched; safe. (b) in-flight
+  or post-CAS-publication (indistinguishable from outside) — replay finds
+  `dispatched` without `completed` = **in-doubt**: append an escalated
+  terminal envelope naming the operation; never auto-redispatch an
+  artifact-producing stage. (c) post-completion, pre-evidence — resume
+  narration via the idempotent append. (d) post-append — replay observes
+  the existing record. No exactly-once claim is made for model
+  execution; the system is effectively-once via fail-closed escalation.
+  Orphaned CAS artifacts from in-doubt operations are harmless
+  (content-addressed) and must be noted in the exit report.
+- **E-SALSA-2-11-06 (test-failure-to-fix path).** No stage-contract
+  change. On test `FAIL`, a deterministic transformer in orchestration
+  derives schema-valid `review-findings.v1` bytes
+  (`{"verdict": "HOLD", "findings": [...]}`) from the persisted failed
+  `test-report.v1`. Every findings entry carries explicit provenance:
+  `{"source": "deterministic-test-transformer", "test_report":
+  "<digest>", "patch": "<digest>", ...diagnostics}`. The derived artifact
+  is CAS-persisted; the fix stage's `StageRecord` inputs reference both
+  the derived findings digest and the originating test-report digest
+  (lineage). Never reuse preceding review-GO findings as test
+  diagnostics; never relabel `test-report.v1` bytes. The strict findings
+  parser (top-level `verdict`/`findings` only) accommodates this;
+  provenance lives inside findings entries.
+
 ### Normative requirements
 
 **N1 — Durable execution workflow.** A Restate-hosted workflow composes
