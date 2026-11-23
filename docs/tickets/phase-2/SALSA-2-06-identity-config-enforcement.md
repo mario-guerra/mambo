@@ -1,6 +1,6 @@
 # SALSA-2-06: Identity config + enforcement + checker grants
 
-**Sprint:** 2 · **Priority:** P1 · **Effort:** S–M · **Status:** READY (SALSA-2-05 merged)
+**Sprint:** 2 · **Priority:** P1 · **Effort:** S–M · **Status:** PLANNED — plan approved on-chain (req 01a20597, seq 50, digest sha256:cc1983ea…); builder dispatch pending
 **Dispatch mode:** factory planning run (not direct).
 
 ## 1. Overview

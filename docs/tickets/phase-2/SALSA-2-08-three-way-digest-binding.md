@@ -1,6 +1,6 @@
 # SALSA-2-08: Three-way digest binding (gate = approval = consumption)
 
-**Sprint:** 2 · **Priority:** P0 · **Effort:** S–M · **Status:** PLANNED — plan converged (req 01a2056f, seq 45); E2-18 resolved; build blocked on SALSA-2-14 merge (v2 schema must exist)
+**Sprint:** 2 · **Priority:** P0 · **Effort:** S–M · **Status:** MERGED (d6ada67)
 **Dispatch mode:** factory planning run (not direct).
 
 ## 1. Overview
