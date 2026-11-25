@@ -987,3 +987,73 @@ drops gateway invocation spans (`NoopSpanSink`), never initializes the
 OTLP exporter the planning path already uses, and leaves facade events
 undrained in memory. Remediation is the emergent ticket **SALSA-2-21**
 (gateway reachability per option (a) + execution-path observability).
+
+## E2-21 — Probabilistic-stage skills are interactive IDE personas; code stage completes without committing (AWAITING T3 RULING)
+
+**Found:** 2026-11-25, SALSA-2-15 exit dogfood, first execution runs after
+SALSA-2-21 merged (requests `01a213b0-cd88…`, `01a213b3-dc44…`, evidence
+seq 72 and 75). **The E2-20 remediation works:** the agent reached the
+facade through the Plane-A proxy on the isolated network — real model
+calls, live token attribution, and the full agent lifecycle visible as
+spans in the collector (workflow → stage → lifecycle events → facade
+events → per-call GenAI spans). The new observability is what made this
+defect diagnosable in minutes.
+
+**Defect.** Both runs escalate at the code gate with
+`stage-failure (Substantive): workload produced no commit beyond the
+pinned base`. The trace shows the agent completing "successfully" in
+~9.5 s after exactly 3 model calls with tiny outputs (~213/97/89 tokens)
+and no workspace mutation. Root cause: the stage skill pinned by
+`contracts/stages/code.v0.json` (`.agent/workflows/code.md`) is an
+*interactive IDE persona* from the solo protocol, and it directly
+contradicts the stage's headless output protocol:
+
+- the skill commands **"No Direct Commits: All changes MUST be
+  reviewed. Use the `@review-code` command after completion."** — the
+  appended stage protocol says the opposite ("Commit your changes in
+  the workspace; completed commits beyond the pinned base are the stage
+  output"); the agent obeys the skill, briefly analyzes, and exits;
+- it prescribes npm/pytest validation (a Rust workspace), `@command`
+  operational interfaces, and a conversational output format
+  ("Open Questions: numbered list…") that has no meaning under
+  headless `codex exec`.
+
+`review.md` and `fix.md` are the same class: `@review-code`/
+`@apply-remediation` command menus, conversational closers ("Would you
+like me to demonstrate…"), IDE-tool assumptions. The review stage's
+two-file output protocol may mask it; the fix stage would hit the same
+wall as code.
+
+**Why this is not §7 glue.** The skills live under `.agent/workflows/*`
+(locked, T3) and are pinned by content hash in
+`contracts/stages/{code,review,fix}.v0.json`; any remediation edits a
+locked path and re-pins contract hashes. Precedent: E2-04
+(operator-approved T3 skill edit + re-pin, commit `9ab9b2c`).
+
+**Options.**
+
+- **(a) Author purpose-built headless stage skills** —
+  `.agent/workflows/stage-code.md`, `stage-review.md`, `stage-fix.md`
+  — written for unattended `codex exec` in the stage sandbox
+  (workspace-checkout semantics, commit-as-output protocol, cargo-based
+  validation, no interactive commands, no questions-to-nobody), and
+  re-pin the three contracts' `skill_ref`s to them. Leaves the solo-
+  protocol IDE workflows untouched for their original purpose.
+- **(b) Amend the three existing skills in place** to be
+  dual-use (strip interactive-only directives, add headless stage
+  semantics), re-pin hashes. Precedent E2-04, but it mutates personal
+  IDE workflows that work well interactively.
+- **(c) Prompt-override glue:** strengthen `build_instructions` to
+  explicitly supersede conflicting skill directives. No locked-file
+  edit, but it institutionalizes prompt-fighting between a pinned skill
+  and its stage protocol and leaves the contradiction in the contract.
+  Not recommended.
+
+**Recommendation:** (a). The dogfood's purpose is to surface exactly
+this: stage skills are factory components with different requirements
+from interactive workflows, and the contract layer already treats them
+as pinned, versioned inputs.
+
+Three approvals burned by this defect class so far (seq 64 pre-E2-20,
+67 by E2-20, 70 and 73 by E2-21); each re-approval is a one-line CLI
+call after the `801d99d` glue fix.
