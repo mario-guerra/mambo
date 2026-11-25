@@ -898,6 +898,18 @@ fn execute(
     let (success, exit_code, stdout, stderr) =
         exited.expect("non-timeout path carries an exit observation");
 
+    // Operator-facing transcript of the probabilistic workload: without
+    // this the agent's reasoning is unrecoverable after the workspace is
+    // destroyed (the dogfood's hardest-won lesson). Logged, not persisted
+    // as an artifact, pending a dedicated observability ticket.
+    if stage != ExecStage::Test {
+        eprintln!(
+            "=== workload transcript (exit {exit_code:?}) ===\n--- stdout ---\n{}\n--- stderr ---\n{}\n=== end workload transcript ===",
+            String::from_utf8_lossy(&stdout),
+            String::from_utf8_lossy(&stderr)
+        );
+    }
+
     // Deterministic test verdict comes from the exit status.
     if stage == ExecStage::Test {
         return persist_test_report(
