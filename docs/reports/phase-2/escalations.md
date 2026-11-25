@@ -910,3 +910,70 @@ remediation ticket):**
    `response.output_text.delta` → … → `response.completed` with usage).
    A validating, budgeting pass-through facade is therefore the
    feasibility-proven design baseline for SALSA-2-20.
+
+## E2-20 — Model-gateway facade is unreachable from the Plane-A sandbox (AWAITING T3 RULING)
+
+The resumed SALSA-2-15 dogfood execution run (request
+`01a21357-5d30-74b9-b8b5-a029b563d5cf`, evidence seq 69) escalated at the
+code stage: the agent exited 143 after repeated `ERROR: Reconnecting...
+waiting for network`. The agent never reached the model gateway. With the
+SALSA-2-20 responses facade merged, the wire protocol is no longer the
+blocker — the network path itself has never been implemented.
+
+**Finding (two coupled gaps, verified live):**
+
+1. **The facade lease advertises its bind address, not a
+   sandbox-visible one.** `FacadeRegistration.base_url` is
+   `http://{local_addr}/v1`, where `local_addr` is the host loopback
+   bind (the facade refuses non-loopback binds by design). The stage
+   runner passes this URL verbatim into the agent's provider config.
+   Inside the stage container — which sits on an isolated internal
+   Docker network — `127.0.0.1:<port>` is the container's own loopback:
+   connection refused, verified by probe from inside the live sandbox.
+2. **The egress policy denies the facade's port.** ADR-0005's port
+   matrix specifies that plane-A stage containers reach the model
+   gateway *via the egress proxy* (network layer: proxy allowlist), and
+   `config/plane-a.toml` already allowlists `host.docker.internal` for
+   the code/review/fix stages for exactly this purpose. But the
+   rendered squid policy hardcodes `salsa_safe_ports` = {80, 443} and
+   denies everything else, while the facade binds an *ephemeral* host
+   port. Even with the correct hostname, the proxy would deny the
+   request (`http_access deny !salsa_safe_ports` fires before the
+   destination allow).
+
+Neither prior validation exercised this path: the SALSA-2-20 live
+conformance probe ran the pinned runtime on the default bridge network
+with `--add-host host.docker.internal:host-gateway` and no proxy (it
+validated the wire protocol, not Plane-A topology); the Plane-A live
+tests validate egress denial and allowlisted domains on ports 80/443,
+not the gateway leg.
+
+**Why this is not §7 glue.** The remediation spans the squid policy
+template (`infra/plane-a/squid-policy.conf.tmpl`, the SALSA-2-09
+security artifact), the sandbox crate's render/verify/launch chain, and
+the stage-runner's lease plumbing — a deliberate change to the rendered
+egress security policy, not a defect-local patch.
+
+**Proposed remediation (emergent ticket, zero new dependencies):**
+
+(a) **Gateway leg rendered per stage, tightest-scope allow.** Extend the
+    policy template with `{{gateway_host}}`/`{{gateway_port}}` tokens
+    and a single rule allowing plain-HTTP to exactly that
+    host:port pair, placed before the safe-ports deny; render it only
+    for stages that hold a facade lease (deterministic stages keep the
+    current policy byte-for-byte). The sandbox launch API carries an
+    optional gateway endpoint; the stage runner, which binds the facade
+    before sandbox launch, passes the facade port and rewrites the
+    lease's agent-facing base_url host to the sandbox-visible gateway
+    host (`host.docker.internal` on the current Docker Desktop
+    topology, carried in config — never hardcoded in the template).
+    This implements ADR-0005's existing port-matrix row; it does not
+    widen it: the added allow is one host, one port, one stage
+    lifetime.
+
+(b) Alternative: bind the facade to a fixed configured port and
+    allowlist it statically in the template. Simpler plumbing, but the
+    port is then open for every stage (including deterministic stages
+    with no lease) and collides with parallel stage facades later.
+
+Recommendation: (a). Awaiting T3 ruling to author the emergent ticket.
