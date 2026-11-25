@@ -827,3 +827,56 @@ no new invention):**
 **Sequencing:** the 2-08 build dispatches only after SALSA-2-14 merges
 (the v2 schema file must exist first; the builds also overlap in
 `crates/approvals` and `crates/salsa-cli`).
+
+## E2-19 — Frozen chat wire profile is unservable by the pinned agent runtime (AWAITING T3 RULING)
+
+**Date:** 2026-11-25 · **Source:** SALSA-2-15 exit dogfood, first live
+execution dispatch (request `01a21328-dccd-7243-a920-0beae23b793e`,
+evidence seq 66, escalated at gate `code`).
+
+**Defect.** The execution facade's frozen wire profile
+(`codex-rust-v0.171.0-chat-sse-v1`, SALSA-2-10) speaks the OpenAI
+chat-completions SSE protocol, and `wire_api = "chat"` is what the stage
+adapter configures the agent with. The sandbox image's pinned agent
+runtime (Codex CLI rust-v0.171.0, ADR-0003 / SALSA-2-09) **hard-rejects
+`wire_api = "chat"` at config load** — upstream removed chat-completions
+support in openai/codex#10157 (2026-02-03); only `"responses"` is
+accepted. The profile was authored against 0.171.0 but never validated
+against the live binary (SALSA-2-11's live leg was deferred to this
+dogfood). Reproduced byte-exact against the pinned image digest
+`sha256:268b1094…`: config load fails before any model call.
+
+**Consequence.** No probabilistic execution stage (code/review/fix) can
+run. Admission, blessed consumption, and fail-closed escalation all
+worked as designed (seq 66 records the defect on-chain). A first argv
+defect found by the same dispatch (skill frontmatter parsed as flags)
+was fixed as recorded glue (`--` end-of-options separator, commit
+pending in the exit report); this second defect is **not glue** — it
+requires either re-pinning the agent runtime or implementing a new wire
+profile.
+
+**Options for ruling:**
+
+- **(a) Re-pin the agent runtime backward.** Pin the last
+  chat-supporting Codex release (pre-2026-02-03, ≈ nine months old) in
+  `infra/plane-a/Dockerfile.sandbox`, rebuild the sandbox image, update
+  the digest in `config/plane-a.toml`, and version-bump the profile id
+  (its name embeds v0.171.0). Small change set; keeps the frozen
+  chat facade untouched. Cost: the factory's agent runtime is frozen on
+  an EOL protocol the ecosystem has removed; capability gap vs. current
+  agent releases; the debt deepens permanently.
+
+- **(b) New frozen wire profile speaking the responses API.** Implement
+  responses-API request parsing + SSE event emission in the facade
+  (`crates/model-gateway`: facade.rs 481 lines, wire_profile.rs 322
+  lines today; estimated +400–600 lines + tests), as a new profile id,
+  keeping the upstream Azure translation unchanged. Keeps the pinned
+  modern runtime and ecosystem alignment. Cost: its own ticket (not
+  glue), delays the dogfood until built and merged.
+
+**Recommendation:** (b). The chat protocol is dead upstream; (a) buys
+one dogfood at the price of freezing the factory on a removed protocol.
+The dogfood's purpose is to surface exactly this class of defect.
+
+**Status:** awaiting operator ruling (T3): (a) or (b), and whether the
+new work is an emergent Phase-2 ticket or Phase-3 scope.
