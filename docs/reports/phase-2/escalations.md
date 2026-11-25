@@ -988,7 +988,7 @@ OTLP exporter the planning path already uses, and leaves facade events
 undrained in memory. Remediation is the emergent ticket **SALSA-2-21**
 (gateway reachability per option (a) + execution-path observability).
 
-## E2-21 — Probabilistic-stage skills are interactive IDE personas; code stage completes without committing (AWAITING T3 RULING)
+## E2-21 — Probabilistic-stage skills are interactive IDE personas; code stage completes without committing (RULED)
 
 **Found:** 2026-11-25, SALSA-2-15 exit dogfood, first execution runs after
 SALSA-2-21 merged (requests `01a213b0-cd88…`, `01a213b3-dc44…`, evidence
@@ -1057,3 +1057,10 @@ as pinned, versioned inputs.
 Three approvals burned by this defect class so far (seq 64 pre-E2-20,
 67 by E2-20, 70 and 73 by E2-21); each re-approval is a one-line CLI
 call after the `801d99d` glue fix.
+
+**Ruling (operator, 2026-11-25):** option (a) — the interactive IDE
+workflow skills do not map cleanly to the agentic platform; author
+purpose-built headless stage skills and re-pin the three contracts.
+T3 approval covers creating `.agent/workflows/stage-{code,review,fix}.md`
+and the `skill_ref` re-pins in `contracts/stages/{code,review,fix}.v0.json`.
+The original solo-protocol workflows remain untouched.
