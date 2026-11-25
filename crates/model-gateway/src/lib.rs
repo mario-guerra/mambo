@@ -90,6 +90,21 @@ pub struct GatewayRequest {
     pub input_artifacts: Vec<ContextArtifactUsage>,
 }
 
+/// A frozen responses-profile pass-through invocation (SALSA-2-20): the
+/// provider-bound body is the agent's validated request with ONLY the
+/// top-level `model` value replaced by the routed model, and
+/// `actual_input_tokens` is the deterministic `len().div_ceil(4)` estimate
+/// over exactly those bytes (E2-15).
+#[derive(Debug, Clone)]
+pub(crate) struct ResponsesPassthrough {
+    pub request_id: String,
+    pub stage_id: String,
+    pub route_class: String,
+    pub provider_bound_body: String,
+    pub actual_input_tokens: u64,
+    pub max_output_tokens: u64,
+}
+
 /// A response can only be constructed by `Gateway::invoke` after attribution
 /// and span recording both succeed.
 #[derive(Debug, Clone, PartialEq)]
@@ -277,6 +292,64 @@ impl Gateway {
             truncation,
         ))
     }
+
+    /// SALSA-2-20: one permitted responses pass-through call — upstream
+    /// relay, cost calculation, durable attribution, and span recording.
+    /// Returns only after attribution and span recording both succeed, like
+    /// `invoke_permitted`.
+    async fn relay_responses_permitted(
+        &self,
+        passthrough: &ResponsesPassthrough,
+    ) -> Result<(provider::ResponsesRelay, AttributionRow), GatewayError> {
+        let route = self.routing.route(&passthrough.route_class)?;
+        let relay = self
+            .provider
+            .relay_responses(&passthrough.provider_bound_body)
+            .await?;
+        let cost_usd = calculate_cost(route.price, &relay.usage)?;
+        let attribution = AttributionRow {
+            request_id: passthrough.request_id.clone(),
+            stage_id: passthrough.stage_id.clone(),
+            invocation: ModelInvocation {
+                provider: route.provider.clone(),
+                model: route.model.clone(),
+                input_tokens: relay.usage.input_tokens,
+                cached_input_tokens: relay.usage.cached_input_tokens,
+                output_tokens: relay.usage.output_tokens,
+                cost_usd: Some(cost_usd),
+                accounting: Accounting::GatewayMetered,
+                imputation_method: None,
+            },
+            routing_table_version: self.routing.version().to_owned(),
+            recorded_at: SystemTime::now(),
+            input_artifacts: Vec::new(),
+        };
+        self.store.0.write(&attribution).await?;
+
+        let cached = relay.usage.cached_input_tokens.unwrap_or(0);
+        let cache_hit_rate = if relay.usage.input_tokens == 0 {
+            0.0
+        } else {
+            cached as f64 / relay.usage.input_tokens as f64
+        };
+        self.spans
+            .record(&InvocationSpan {
+                request_id: passthrough.request_id.clone(),
+                stage_id: passthrough.stage_id.clone(),
+                operation_name: "responses",
+                provider: route.provider.clone(),
+                model: route.model.clone(),
+                input_tokens: relay.usage.input_tokens,
+                output_tokens: relay.usage.output_tokens,
+                cached_input_tokens: relay.usage.cached_input_tokens,
+                cache_hit_rate,
+                routing_table_version: self.routing.version().to_owned(),
+                event: None,
+            })
+            .await?;
+
+        Ok((relay, attribution))
+    }
 }
 
 #[derive(Clone)]
@@ -386,6 +459,78 @@ impl GatewaySession {
                     } else {
                         Ok(response)
                     };
+                }
+                Err(GatewayError::Provider(error))
+                    if attempt < max_attempts
+                        && matches!(
+                            error,
+                            ProviderError::Transport(_) | ProviderError::Timeout
+                        ) =>
+                {
+                    attempt += 1;
+                    on_transport_retry(attempt);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// SALSA-2-20 (frozen responses profile): one admitted budget decision
+    /// per facade request (ONE turn), with the input estimate taken over the
+    /// exact provider-bound serialized bytes (E2-15). Transport-class
+    /// failures (`Transport`/`Timeout`) are retried up to `max_attempts`
+    /// total attempts reusing the single admitted decision; because the
+    /// upstream stream is fully buffered before any byte is relayed to the
+    /// agent, every retry happens strictly before the first relayed byte.
+    /// The pass-through forwards the agent's body verbatim (model swapped),
+    /// so the budget clamp cannot rewrite its output cap: authoritative
+    /// control is the budget refusal before the call plus post-call
+    /// gateway-metered spend recorded against subsequent calls.
+    pub(crate) async fn relay_responses_with_transport_retry(
+        &self,
+        passthrough: ResponsesPassthrough,
+        max_attempts: u32,
+        mut on_transport_retry: impl FnMut(u32) + Send,
+    ) -> Result<provider::ResponsesRelay, GatewayError> {
+        for (name, value) in [
+            ("request_id", passthrough.request_id.as_str()),
+            ("stage_id", passthrough.stage_id.as_str()),
+            ("route_class", passthrough.route_class.as_str()),
+        ] {
+            if value.trim().is_empty() {
+                return Err(GatewayError::InvalidRequest(format!(
+                    "{name} must not be empty"
+                )));
+            }
+        }
+        if passthrough.route_class != self.route_class {
+            return Err(GatewayError::InvalidRequest(
+                "request route_class does not match the admitted session".to_owned(),
+            ));
+        }
+        let route = self.gateway.routing.route(&passthrough.route_class)?;
+        let mut budget = self.budget.lock().await;
+        // The decision's output clamp is not enforceable on a verbatim
+        // pass-through; the refusal (429 before any upstream call) is.
+        let _decision = budget
+            .check_call(
+                route,
+                passthrough.actual_input_tokens,
+                passthrough.max_output_tokens,
+                Instant::now(),
+            )
+            .map_err(GatewayError::Budget)?;
+        let max_attempts = max_attempts.max(1);
+        let mut attempt: u32 = 1;
+        loop {
+            match self.gateway.relay_responses_permitted(&passthrough).await {
+                Ok((relay, attribution)) => {
+                    let cost = attribution
+                        .invocation
+                        .cost_usd
+                        .expect("gateway-metered attribution has a cost");
+                    budget.record_attributed_spend(cost);
+                    return Ok(relay);
                 }
                 Err(GatewayError::Provider(error))
                     if attempt < max_attempts

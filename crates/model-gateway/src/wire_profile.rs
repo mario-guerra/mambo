@@ -1,12 +1,25 @@
-//! Frozen Codex wire profile (SALSA-2-10-01).
+//! Frozen Codex wire profiles (SALSA-2-10-01, SALSA-2-20).
 //!
-//! Exactly ONE provider-wire profile is supported for the pinned agent
-//! runtime (Codex CLI `rust-v0.171.0`, installed in the Plane A sandbox
-//! image by SALSA-2-09). The facade accepts requests that conform to this
+//! The SERVING profile for the pinned agent runtime (Codex CLI
+//! `rust-v0.171.0`, installed in the Plane A sandbox image by SALSA-2-09)
+//! is the responses profile `codex-rust-v0.171.0-responses-sse-v1`
+//! ([`RESPONSES_PROFILE_ID`]): a validating, budgeting pass-through of the
+//! OpenAI responses API (`POST {base_url}/responses`, always streaming,
+//! `store: false`). The facade accepts requests that conform to this
 //! profile and rejects every other shape before any provider or session
-//! invocation — fail closed, never degrade or guess.
+//! invocation — fail closed, never degrade or guess. See
+//! [`parse_responses_request`] for the frozen request shape.
 //!
-//! The profile freezes:
+//! **SUPERSEDED (E2-19, operator ruling 2026-11-25):** the original chat
+//! profile `codex-rust-v0.171.0-chat-sse-v1` ([`PROFILE_ID`], [`WIRE_API`],
+//! [`parse_chat_request`]) is unservable by the pinned runtime — Codex CLI
+//! rust-v0.171.0 hard-rejects `wire_api = "chat"` at config load — and its
+//! tool-stripping, text-only semantics could never drive a headless agent.
+//! It remains in the tree per the SALSA-2-20 ticket (removal is a later
+//! cleanup decision); `codex_config_overrides` now selects the responses
+//! profile.
+//!
+//! The superseded chat profile froze:
 //! - **Wire API:** OpenAI-compatible `chat` completions at
 //!   `POST {base_url}/chat/completions`, always streaming (`stream: true`
 //!   required; SSE response framing with a terminal usage event and
@@ -40,12 +53,21 @@ use crate::prompt::{ContextSegment, DynamicSegment, PromptAssembly, SchemaSegmen
 /// The pinned agent runtime this profile was frozen against.
 pub const CODEX_RUNTIME_PIN: &str = "rust-v0.171.0";
 
-/// The only supported Codex wire API.
+/// SUPERSEDED (E2-19): the chat wire API, hard-rejected by the pinned
+/// runtime at config load. The serving wire API is [`RESPONSES_WIRE_API`].
 pub const WIRE_API: &str = "chat";
 
-/// Stable identifier for the frozen profile, carried on observability
-/// events (`codex_wire_profile_selected`).
+/// SUPERSEDED (E2-19): stable identifier for the frozen chat profile. The
+/// serving profile is [`RESPONSES_PROFILE_ID`].
 pub const PROFILE_ID: &str = "codex-rust-v0.171.0-chat-sse-v1";
+
+/// The serving Codex wire API (SALSA-2-20): the OpenAI responses API, the
+/// only `wire_api` value the pinned runtime accepts.
+pub const RESPONSES_WIRE_API: &str = "responses";
+
+/// Stable identifier for the frozen responses profile, carried on
+/// observability events (`codex_wire_profile_selected`).
+pub const RESPONSES_PROFILE_ID: &str = "codex-rust-v0.171.0-responses-sse-v1";
 
 /// Codex provider id used in `-c model_providers.<id>.…` overrides.
 pub const PROVIDER_ID: &str = "salsa";
@@ -92,15 +114,17 @@ const STATIC_SEGMENT: &str =
     "SALSA execution-stage facade; frozen Codex chat profile codex-rust-v0.171.0-chat-sse-v1.";
 const SCHEMA_SEGMENT: &str = "openai.chat-completions.sse.v1";
 
-/// Codex `-c` configuration overrides selecting this profile for a facade
-/// reachable at `base_url` (e.g. `http://host.docker.internal:<port>/v1`).
-/// Token and identity values travel ONLY through the environment
-/// (`explicit_environment`); they never appear in configuration or argv.
+/// Codex `-c` configuration overrides selecting the frozen responses
+/// profile ([`RESPONSES_PROFILE_ID`]) for a facade reachable at `base_url`
+/// (e.g. `http://host.docker.internal:<port>/v1`); the pinned runtime
+/// derives `POST {base_url}/responses` from it. Token and identity values
+/// travel ONLY through the environment (`explicit_environment`); they never
+/// appear in configuration or argv.
 pub fn codex_config_overrides(base_url: &str) -> Vec<String> {
     vec![
         format!("model_providers.{PROVIDER_ID}.name={PROVIDER_ID}"),
         format!("model_providers.{PROVIDER_ID}.base_url={base_url}"),
-        format!("model_providers.{PROVIDER_ID}.wire_api={WIRE_API}"),
+        format!("model_providers.{PROVIDER_ID}.wire_api={RESPONSES_WIRE_API}"),
         format!("model_providers.{PROVIDER_ID}.env_key={TOKEN_ENV}"),
         format!(
             "model_providers.{PROVIDER_ID}.env_http_headers={{\"X-Salsa-Request-Id\"=\"{REQUEST_ID_ENV}\",\"X-Salsa-Stage-Id\"=\"{STAGE_ID_ENV}\",\"X-Salsa-Stage-Name\"=\"{STAGE_NAME_ENV}\"}}"
@@ -116,9 +140,11 @@ pub(crate) struct ParsedChatRequest {
     pub max_output_tokens: u64,
 }
 
-/// Parse and validate a chat-completions request body against the frozen
-/// profile. Every violation is rejected before any provider or session
-/// invocation; the returned reason never contains message content.
+/// SUPERSEDED (E2-19): parse and validate a chat-completions request body
+/// against the frozen chat profile. The serving parser is
+/// [`parse_responses_request`]. Every violation is rejected before any
+/// provider or session invocation; the returned reason never contains
+/// message content.
 pub(crate) fn parse_chat_request(body: &str) -> Result<ParsedChatRequest, String> {
     let value = json::parse(body).map_err(|error| format!("malformed JSON: {error}"))?;
     let object = value
@@ -211,9 +237,121 @@ pub(crate) fn parse_chat_request(body: &str) -> Result<ParsedChatRequest, String
     })
 }
 
+/// Top-level request keys the frozen responses profile accepts — exactly
+/// the set the pinned runtime emits (captured live, E2-19 post-ruling
+/// probe). Anything else is an unsupported shape and fails closed. Tool
+/// declarations ride INSIDE `input` as an `additional_tools` item and are
+/// forwarded verbatim — a headless agent acts through them.
+const RESPONSES_ALLOWED_TOP_LEVEL_KEYS: &[&str] = &[
+    "model",
+    "stream",
+    "input",
+    "tool_choice",
+    "parallel_tool_calls",
+    "reasoning",
+    "store",
+    "include",
+    "prompt_cache_key",
+    "text",
+    "client_metadata",
+];
+
+/// A facade request accepted by the frozen responses profile. Holds the
+/// byte span of the top-level `model` value so the provider-bound body can
+/// be produced by splicing ONLY the routed model into the otherwise
+/// verbatim agent request — the agent never chooses the model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedResponsesRequest {
+    model_span: (usize, usize),
+}
+
+impl ParsedResponsesRequest {
+    /// The exact provider-bound serialized bytes: the validated agent body
+    /// with the client-asserted `model` value replaced by the routed model
+    /// and every other byte unchanged.
+    pub(crate) fn provider_bound_body(&self, body: &str, routed_model: &str) -> String {
+        let (start, end) = self.model_span;
+        format!(
+            "{}{}{}",
+            &body[..start],
+            crate::provider::encode_json_string(routed_model),
+            &body[end..]
+        )
+    }
+}
+
+/// Parse and validate a responses-API request body against the frozen
+/// responses profile (SALSA-2-20), fail closed: the exact captured key set
+/// is the allowlist; `stream` must be `true` (never silently downgraded);
+/// `store` must be `false` (the protocol is stateless per request); `input`
+/// must be a non-empty array of objects; the client-asserted `model` must
+/// be a string and is ignored and replaced by the routed model. Every
+/// violation is rejected before any provider or session invocation; the
+/// returned reason never contains message content.
+pub(crate) fn parse_responses_request(body: &str) -> Result<ParsedResponsesRequest, String> {
+    let value = json::parse(body).map_err(|error| format!("malformed JSON: {error}"))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| "request must be a JSON object".to_owned())?;
+
+    for key in object.keys() {
+        if !RESPONSES_ALLOWED_TOP_LEVEL_KEYS.contains(&key.as_str()) {
+            return Err(format!("unsupported request field {key:?}"));
+        }
+    }
+
+    // The frozen profile always streams; a non-streaming request is an
+    // unsupported wire mode, never silently downgraded.
+    match object.get("stream").and_then(Value::as_bool) {
+        Some(true) => {}
+        _ => return Err("unsupported wire mode: the frozen profile requires stream=true".into()),
+    }
+
+    // The frozen profile is stateless per request: the pinned runtime
+    // replays full history in `input` and asserts `store: false`. A
+    // storing request is an unsupported persistence mode.
+    match object.get("store").and_then(Value::as_bool) {
+        Some(false) => {}
+        _ => {
+            return Err(
+                "unsupported persistence mode: the frozen profile requires store=false".into(),
+            );
+        }
+    }
+
+    let input = object
+        .get("input")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "input must be an array".to_owned())?;
+    if input.is_empty() {
+        return Err("input must not be empty".into());
+    }
+    if input.iter().any(|item| item.as_object().is_none()) {
+        return Err("each input item must be an object".into());
+    }
+
+    if object.get("model").and_then(Value::as_str).is_none() {
+        return Err("model must be a string".into());
+    }
+
+    // Byte spans over the raw body for the model splice; duplicated
+    // top-level keys fail closed here (an ambiguous splice target).
+    let spans = json::top_level_value_spans(body)?;
+    let model_span = spans
+        .get("model")
+        .copied()
+        .ok_or_else(|| "model must be a string".to_owned())?;
+    Ok(ParsedResponsesRequest { model_span })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The exact request body the pinned runtime POSTed to
+    /// `{base_url}/responses` (captured live, E2-19 post-ruling probe).
+    const CAPTURED_RESPONSES_REQUEST: &str =
+        include_str!("../tests/fixtures/codex-0.171.0-responses-request.json");
 
     fn request(extra: &str) -> String {
         format!(
@@ -304,7 +442,10 @@ mod tests {
     fn config_overrides_select_the_profile_without_secret_values() {
         let overrides = codex_config_overrides("http://host.docker.internal:43117/v1");
         let joined = overrides.join(" ");
-        assert!(joined.contains("wire_api=chat"));
+        // E2-19: the pinned runtime hard-rejects wire_api=chat; the
+        // overrides select the frozen responses profile.
+        assert!(joined.contains("wire_api=responses"));
+        assert!(!joined.contains("wire_api=chat"));
         assert!(joined.contains("env_key=SALSA_STAGE_TOKEN"));
         assert!(joined.contains("base_url=http://host.docker.internal:43117/v1"));
         assert!(joined.contains("X-Salsa-Request-Id"));
@@ -318,5 +459,145 @@ mod tests {
         let second_body = request("").replace("\"content\":\"hi\"", "\"content\":\"different\"");
         let second = parse_chat_request(&second_body).expect("second");
         assert_eq!(first.prompt.stable_prefix(), second.prompt.stable_prefix());
+    }
+
+    /// A minimal conforming responses-profile body (placeholder model name;
+    /// real model names exist only under `config/`).
+    fn responses_request(extra: &str) -> String {
+        format!(
+            "{{\"model\":\"agent-asserted-model\",\"stream\":true,\"store\":false,\"input\":[{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"hi\"}}]}}]{extra}}}"
+        )
+    }
+
+    #[test]
+    fn accepts_the_captured_pinned_runtime_request_unchanged() {
+        let parsed = parse_responses_request(CAPTURED_RESPONSES_REQUEST)
+            .expect("the captured 0.171.0 fixture conforms to the frozen profile");
+        // The model splice replaces ONLY the client-asserted model value:
+        // every other byte of the 61369-byte capture is forwarded verbatim.
+        let bound = parsed.provider_bound_body(CAPTURED_RESPONSES_REQUEST, "routed-model");
+        assert!(bound.starts_with("{\"model\":\"routed-model\",\"stream\":true,"));
+        let original_tail = CAPTURED_RESPONSES_REQUEST
+            .split_once(",\"stream\":true,")
+            .expect("fixture carries stream")
+            .1;
+        assert!(bound.ends_with(original_tail));
+    }
+
+    #[test]
+    fn accepts_the_minimal_conforming_responses_shape_with_all_captured_keys() {
+        parse_responses_request(&responses_request("")).expect("minimal conforming request");
+        let full = responses_request(
+            ",\"tool_choice\":\"auto\",\"parallel_tool_calls\":false,\"reasoning\":{\"effort\":\"low\"},\"include\":[],\"prompt_cache_key\":\"k\",\"text\":{\"verbosity\":\"low\"},\"client_metadata\":{}",
+        );
+        parse_responses_request(&full).expect("every captured top-level key is accepted");
+    }
+
+    #[test]
+    fn rejects_unknown_top_level_keys_with_a_distinct_reason() {
+        let body = responses_request(",\"max_output_tokens\":64");
+        assert!(
+            parse_responses_request(&body)
+                .unwrap_err()
+                .contains("unsupported request field")
+        );
+    }
+
+    #[test]
+    fn rejects_non_streaming_responses_requests_instead_of_downgrading() {
+        let body = responses_request("").replace("\"stream\":true", "\"stream\":false");
+        assert!(
+            parse_responses_request(&body)
+                .unwrap_err()
+                .contains("stream=true")
+        );
+        let absent = "{\"model\":\"m\",\"store\":false,\"input\":[{\"type\":\"message\"}]}";
+        assert!(
+            parse_responses_request(absent)
+                .unwrap_err()
+                .contains("stream=true")
+        );
+    }
+
+    #[test]
+    fn rejects_storing_requests_with_a_distinct_reason() {
+        let body = responses_request("").replace("\"store\":false", "\"store\":true");
+        assert!(
+            parse_responses_request(&body)
+                .unwrap_err()
+                .contains("store=false")
+        );
+        let absent = "{\"model\":\"m\",\"stream\":true,\"input\":[{\"type\":\"message\"}]}";
+        assert!(
+            parse_responses_request(absent)
+                .unwrap_err()
+                .contains("store=false")
+        );
+    }
+
+    #[test]
+    fn rejects_empty_input_with_a_distinct_reason() {
+        let body = "{\"model\":\"m\",\"stream\":true,\"store\":false,\"input\":[]}";
+        assert_eq!(
+            parse_responses_request(body).unwrap_err(),
+            "input must not be empty"
+        );
+        let not_array = "{\"model\":\"m\",\"stream\":true,\"store\":false,\"input\":\"x\"}";
+        assert_eq!(
+            parse_responses_request(not_array).unwrap_err(),
+            "input must be an array"
+        );
+        let scalar_item = "{\"model\":\"m\",\"stream\":true,\"store\":false,\"input\":[1]}";
+        assert_eq!(
+            parse_responses_request(scalar_item).unwrap_err(),
+            "each input item must be an object"
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_bodies_and_ambiguous_model_shapes() {
+        assert!(
+            parse_responses_request("not json")
+                .unwrap_err()
+                .contains("malformed JSON")
+        );
+        assert!(
+            parse_responses_request("[]")
+                .unwrap_err()
+                .contains("JSON object")
+        );
+        let missing_model = "{\"stream\":true,\"store\":false,\"input\":[{\"type\":\"message\"}]}";
+        assert_eq!(
+            parse_responses_request(missing_model).unwrap_err(),
+            "model must be a string"
+        );
+        let non_string_model =
+            "{\"model\":7,\"stream\":true,\"store\":false,\"input\":[{\"type\":\"message\"}]}";
+        assert_eq!(
+            parse_responses_request(non_string_model).unwrap_err(),
+            "model must be a string"
+        );
+        // A duplicated model key is an ambiguous splice target: fail closed.
+        let duplicated = "{\"model\":\"a\",\"model\":\"b\",\"stream\":true,\"store\":false,\"input\":[{\"type\":\"message\"}]}";
+        assert!(
+            parse_responses_request(duplicated)
+                .unwrap_err()
+                .contains("duplicate request field")
+        );
+    }
+
+    #[test]
+    fn validation_reasons_never_echo_message_content() {
+        let marker = "SECRET-CONTENT-MARKER";
+        for body in [
+            format!(
+                "{{\"model\":\"m\",\"stream\":false,\"store\":false,\"input\":[{{\"type\":\"message\",\"content\":\"{marker}\"}}]}}"
+            ),
+            format!("{{\"model\":\"m\",\"stream\":true,\"store\":false,\"input\":\"{marker}\"}}"),
+            format!("{{\"model\":\"m\",\"stream\":true,\"store\":false,\"input\":[\"{marker}\"]}}"),
+        ] {
+            let reason = parse_responses_request(&body).unwrap_err();
+            assert!(!reason.contains(marker), "reason echoed content: {reason}");
+        }
     }
 }

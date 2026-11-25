@@ -61,6 +61,52 @@ impl Value {
     }
 }
 
+/// Byte spans (`start..end`) of every top-level member value of a JSON
+/// object, keyed by member name. The spans index into `source`, so a caller
+/// can splice a replacement value while leaving every other byte of the
+/// document untouched (SALSA-2-20: the responses pass-through swaps only the
+/// top-level `model` value). Non-object documents and DUPLICATED top-level
+/// keys fail closed — a duplicate key would make any splice ambiguous.
+pub(crate) fn top_level_value_spans(
+    source: &str,
+) -> Result<BTreeMap<String, (usize, usize)>, String> {
+    let mut parser = Parser {
+        bytes: source.as_bytes(),
+        position: 0,
+    };
+    parser.whitespace();
+    parser
+        .expect(b'{')
+        .map_err(|_| "request must be a JSON object".to_owned())?;
+    let mut spans = BTreeMap::new();
+    parser.whitespace();
+    if !parser.consume(b'}') {
+        loop {
+            parser.whitespace();
+            let key = parser.string()?;
+            parser.whitespace();
+            parser.expect(b':')?;
+            parser.whitespace();
+            let start = parser.position;
+            parser.value()?;
+            let end = parser.position;
+            if spans.insert(key.clone(), (start, end)).is_some() {
+                return Err(format!("duplicate request field {key:?}"));
+            }
+            parser.whitespace();
+            if parser.consume(b'}') {
+                break;
+            }
+            parser.expect(b',')?;
+        }
+    }
+    parser.whitespace();
+    if parser.position != parser.bytes.len() {
+        return Err("trailing JSON data".to_owned());
+    }
+    Ok(spans)
+}
+
 pub(crate) fn parse(source: &str) -> Result<Value, String> {
     let mut parser = Parser {
         bytes: source.as_bytes(),

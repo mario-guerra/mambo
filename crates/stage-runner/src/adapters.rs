@@ -332,12 +332,15 @@ mod tests {
         // The prompt rides behind an end-of-options separator so leading
         // `-` bytes (YAML frontmatter) can never be parsed as flags.
         assert_eq!(&argv[argv.len() - 2], "--");
-        // Configuration selects the frozen profile and the facade base URL…
+        // Configuration selects the frozen responses profile (SALSA-2-20;
+        // the pinned runtime hard-rejects wire_api=chat, E2-19) and the
+        // facade base URL…
         assert!(
             argv.iter()
                 .any(|arg| arg.contains("base_url=http://host.docker.internal:43117/v1"))
         );
-        assert!(argv.iter().any(|arg| arg.contains("wire_api=chat")));
+        assert!(argv.iter().any(|arg| arg.contains("wire_api=responses")));
+        assert!(!argv.iter().any(|arg| arg.contains("wire_api=chat")));
         // …while the token travels only through the explicit environment.
         assert!(
             argv.iter()

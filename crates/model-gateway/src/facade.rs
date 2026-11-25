@@ -2,10 +2,15 @@
 //!
 //! The facade makes `model_gateway::Gateway` reachable from inside a stage
 //! sandbox (container → stage proxy → `host.docker.internal` → loopback
-//! listener) speaking exactly the frozen Codex wire profile
-//! (`wire_profile`). It is structurally incapable of bypassing attribution:
-//! the only model path is the admitted `GatewaySession` owned by a
-//! registration — `Gateway::invoke` is never used.
+//! listener) speaking exactly the frozen Codex wire profiles
+//! (`wire_profile`). The SERVING route is `POST /v1/responses` — the frozen
+//! responses profile (SALSA-2-20), a validating, budgeting pass-through.
+//! The chat route `POST /v1/chat/completions` is SUPERSEDED (E2-19: the
+//! pinned runtime hard-rejects `wire_api = "chat"`) and remains in the tree
+//! per the SALSA-2-20 ticket. The facade is structurally incapable of
+//! bypassing attribution: the only model path is the admitted
+//! `GatewaySession` owned by a registration — `Gateway::invoke` is never
+//! used.
 //!
 //! Registration model (E-SALSA-2-10-03 adjunct, E-SALSA-2-10-05):
 //! - `register` admits exactly ONE `GatewaySession` for the frozen
@@ -38,9 +43,9 @@ use uuid::Uuid;
 use crate::budget::{BudgetStop, StageBudget};
 use crate::provider;
 use crate::wire_profile::{
-    self, PROFILE_ID, REQUEST_ID_HEADER, STAGE_ID_HEADER, STAGE_NAME_HEADER,
+    self, REQUEST_ID_HEADER, RESPONSES_PROFILE_ID, STAGE_ID_HEADER, STAGE_NAME_HEADER,
 };
-use crate::{Gateway, GatewayError, GatewayRequest, GatewaySession};
+use crate::{Gateway, GatewayError, GatewayRequest, GatewaySession, ResponsesPassthrough};
 
 /// Pinned default facade port (loopback only; containers reach it as
 /// `host.docker.internal:<port>` via Docker Desktop host-loopback
@@ -172,6 +177,11 @@ impl FacadeHandle {
             events: Mutex::new(Vec::new()),
         });
         let router = Router::new()
+            // Serving route: the frozen responses profile (SALSA-2-20); the
+            // pinned runtime derives `{base_url}/responses` from its
+            // configured base URL.
+            .route("/v1/responses", post(responses))
+            // SUPERSEDED chat route (E2-19), kept per the SALSA-2-20 ticket.
             .route("/v1/chat/completions", post(chat_completions))
             .with_state(Arc::clone(&state));
         let (shutdown, signal) = tokio::sync::oneshot::channel::<()>();
@@ -226,7 +236,7 @@ impl FacadeHandle {
             .insert(registration_id.clone(), registration);
         self.state.record(FacadeEvent::WireProfileSelected {
             registration_id: registration_id.clone(),
-            profile: PROFILE_ID,
+            profile: RESPONSES_PROFILE_ID,
         });
         Ok(FacadeRegistration {
             registration_id,
@@ -283,6 +293,180 @@ fn plain(status: StatusCode, reason: &str) -> Response {
     (status, reason.to_owned()).into_response()
 }
 
+/// `POST /v1/responses` — the frozen responses profile (SALSA-2-20): a
+/// validating, budgeting pass-through. Gate order is identical to the chat
+/// route: bearer token (401) → identity headers (403) → frozen wire parse
+/// (400) → budget admission (429) → upstream invocation (errors map to
+/// 502). The validated agent body is forwarded with ONLY the routed model
+/// spliced in, and the upstream SSE bytes are relayed back verbatim; actual
+/// usage comes from the `response.completed` event. The pinned runtime's
+/// extra metadata headers (`x-codex-*`, `session-id`, …) are ignored, not
+/// rejected.
+async fn responses(
+    State(state): State<Arc<FacadeState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    // 1. Bearer token gate (401): unknown and revoked tokens are the same
+    // fail-closed outcome. Digest comparison is constant-time per entry.
+    let Some(token) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .filter(|token| !token.is_empty())
+    else {
+        return plain(StatusCode::UNAUTHORIZED, "missing bearer token");
+    };
+    let presented: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+    let matched = {
+        let registrations = state
+            .registrations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut matched: Option<String> = None;
+        for (registration_id, registration) in registrations.iter() {
+            if bool::from(registration.token_digest.ct_eq(&presented)) {
+                matched = Some(registration_id.clone());
+            }
+        }
+        matched
+    };
+    let Some(registration_id) = matched else {
+        return plain(StatusCode::UNAUTHORIZED, "token is not registered");
+    };
+
+    // 2. Identity gate (403): all three headers must be present and exactly
+    // equal to the frozen registration identity.
+    let (identity, session, retry_attempts) = {
+        let registrations = state
+            .registrations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(registration) = registrations.get(&registration_id) else {
+            return plain(StatusCode::UNAUTHORIZED, "token is not registered");
+        };
+        (
+            registration.identity.clone(),
+            registration.session.clone(),
+            registration.transport_retry_max_attempts,
+        )
+    };
+    for (name, expected) in [
+        (REQUEST_ID_HEADER, &identity.request_id),
+        (STAGE_ID_HEADER, &identity.stage_id),
+        (STAGE_NAME_HEADER, &identity.stage_name),
+    ] {
+        // Exactly one value, exactly equal: duplicated identity headers are
+        // an ambiguous shape and fail closed like a mismatch.
+        let mut values = headers.get_all(name).iter();
+        match (
+            values.next().and_then(|value| value.to_str().ok()),
+            values.next(),
+        ) {
+            (Some(value), None) if value == expected => {}
+            _ => {
+                return plain(
+                    StatusCode::FORBIDDEN,
+                    "stage identity is absent, duplicated, or does not match the registration",
+                );
+            }
+        }
+    }
+
+    // 3. Frozen wire profile gate (400): fail-closed responses parse. The
+    // reason never contains message content.
+    let parsed = match wire_profile::parse_responses_request(&body) {
+        Ok(parsed) => parsed,
+        Err(reason) => return plain(StatusCode::BAD_REQUEST, &reason),
+    };
+
+    // 4. Model splice (the agent never chooses the model) and token
+    // accounting over the EXACT provider-bound serialized request bytes
+    // with the deterministic in-process estimation rule (E2-15).
+    let route = match state.gateway.routing.route(&identity.stage_name) {
+        Ok(route) => route,
+        Err(error) => return plain(StatusCode::BAD_GATEWAY, &error.to_string()),
+    };
+    let provider_bound_body = parsed.provider_bound_body(&body, &route.model);
+    let actual_input_tokens =
+        u64::try_from(provider_bound_body.len().div_ceil(4)).unwrap_or(u64::MAX);
+    state.record(FacadeEvent::TokenizerCounted {
+        registration_id: registration_id.clone(),
+        actual_input_tokens,
+    });
+
+    // 5. The one admitted session: one budget decision per facade request;
+    // transport-class retries reuse it, strictly before the first relayed
+    // byte (the upstream stream is fully buffered before relay).
+    let passthrough = ResponsesPassthrough {
+        request_id: identity.request_id.clone(),
+        stage_id: identity.stage_id.clone(),
+        route_class: identity.stage_name.clone(),
+        provider_bound_body,
+        actual_input_tokens,
+        max_output_tokens: wire_profile::DEFAULT_MAX_OUTPUT_TOKENS,
+    };
+    let retry_state = Arc::clone(&state);
+    let retry_registration_id = registration_id.clone();
+    let outcome = session
+        .relay_responses_with_transport_retry(passthrough, retry_attempts, move |attempt| {
+            retry_state.record(FacadeEvent::TransportRetry {
+                registration_id: retry_registration_id.clone(),
+                attempt,
+            });
+        })
+        .await;
+
+    match outcome {
+        Ok(relay) => {
+            {
+                let mut registrations = state
+                    .registrations
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(registration) = registrations.get_mut(&registration_id) {
+                    registration.requests_served += 1;
+                }
+            }
+            relay_sse(relay.sse_body)
+        }
+        Err(GatewayError::Budget(stop)) => {
+            {
+                let mut registrations = state
+                    .registrations
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(registration) = registrations.get_mut(&registration_id) {
+                    registration.budget_stop = Some(stop.clone());
+                }
+            }
+            plain(
+                StatusCode::TOO_MANY_REQUESTS,
+                &format!("budget enforcement stopped invocation: {stop:?}"),
+            )
+        }
+        Err(GatewayError::InvalidRequest(reason)) => plain(StatusCode::BAD_REQUEST, &reason),
+        Err(error) => plain(StatusCode::BAD_GATEWAY, &error.to_string()),
+    }
+}
+
+/// Verbatim relay of the upstream responses-API SSE bytes.
+fn relay_sse(sse_body: String) -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/event-stream"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        sse_body,
+    )
+        .into_response()
+}
+
+/// SUPERSEDED (E2-19): `POST /v1/chat/completions` — the frozen chat
+/// profile route, unservable by the pinned runtime (it hard-rejects
+/// `wire_api = "chat"` at config load). Kept in the tree per the SALSA-2-20
+/// ticket; the serving route is [`responses`].
 async fn chat_completions(
     State(state): State<Arc<FacadeState>>,
     headers: HeaderMap,

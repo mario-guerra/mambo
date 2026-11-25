@@ -54,6 +54,8 @@ fn routing() -> RoutingTable {
 enum Behavior {
     /// Serve a well-formed completion.
     Respond,
+    /// Serve a canned responses-API SSE stream (SALSA-2-20).
+    RespondResponsesSse,
     /// Accept, then close without writing — a transport-class failure.
     DropConnection,
     /// Serve HTTP 500 — a non-retryable server failure.
@@ -61,6 +63,19 @@ enum Behavior {
 }
 
 const PROVIDER_BODY: &str = "{\"choices\":[{\"message\":{\"content\":\"agent reply\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":30,\"prompt_tokens_details\":{\"cached_tokens\":20}}}";
+
+/// The responses-API SSE sequence the feasibility probe observed upstream
+/// (abridged); `response.completed` carries the authoritative usage.
+const RESPONSES_SSE_BODY: &str = "event: response.created\n\
+data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_stub\"}}\n\n\
+event: response.output_item.added\n\
+data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}\n\n\
+event: response.output_text.delta\n\
+data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"stub says hi\"}\n\n\
+event: response.output_item.done\n\
+data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"stub says hi\"}]}}\n\n\
+event: response.completed\n\
+data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_stub\",\"usage\":{\"input_tokens\":200,\"input_tokens_details\":{\"cached_tokens\":50},\"output_tokens\":40,\"output_tokens_details\":{\"reasoning_tokens\":0},\"total_tokens\":240}}}\n\n";
 
 struct MockProvider {
     base_url: String,
@@ -126,6 +141,10 @@ async fn mock_provider(behaviors: Vec<Behavior>) -> MockProvider {
                 Behavior::Respond => format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{PROVIDER_BODY}",
                     PROVIDER_BODY.len()
+                ),
+                Behavior::RespondResponsesSse => format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{RESPONSES_SSE_BODY}",
+                    RESPONSES_SSE_BODY.len()
                 ),
                 Behavior::ServerError => {
                     "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
@@ -199,6 +218,34 @@ fn chat_body() -> String {
 
 fn completions_url(facade: &FacadeHandle) -> String {
     format!("http://{}/v1/chat/completions", facade.local_addr())
+}
+
+/// A conforming frozen responses-profile body (SALSA-2-20). The model is a
+/// placeholder the facade must ignore and replace; real model names exist
+/// only under `config/`.
+fn responses_body() -> String {
+    "{\"model\":\"agent-asserted-model\",\"stream\":true,\"input\":[{\"type\":\"additional_tools\",\"tools\":[{\"type\":\"custom\",\"name\":\"exec\"}]},{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"say hi\"}]}],\"tool_choice\":\"auto\",\"parallel_tool_calls\":false,\"reasoning\":{\"effort\":\"low\"},\"store\":false,\"include\":[],\"prompt_cache_key\":\"k\",\"text\":{\"verbosity\":\"low\"},\"client_metadata\":{}}"
+        .to_owned()
+}
+
+fn responses_url(facade: &FacadeHandle) -> String {
+    format!("http://{}/v1/responses", facade.local_addr())
+}
+
+/// A fully conforming responses-route request for the given registration.
+fn conforming_responses(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+    identity: &FacadeIdentity,
+) -> reqwest::RequestBuilder {
+    client
+        .post(url)
+        .bearer_auth(token)
+        .header("x-salsa-request-id", &identity.request_id)
+        .header("x-salsa-stage-id", &identity.stage_id)
+        .header("x-salsa-stage-name", &identity.stage_name)
+        .body(responses_body())
 }
 
 /// A fully conforming request for the given registration.
@@ -409,7 +456,8 @@ async fn happy_path_streams_sse_reuses_the_token_and_attributes_the_stage_identi
     assert_eq!(counted, vec![expected, expected]);
     assert!(events.iter().any(|event| matches!(
         event,
-        FacadeEvent::WireProfileSelected { profile, .. } if *profile == wire_profile::PROFILE_ID
+        FacadeEvent::WireProfileSelected { profile, .. }
+            if *profile == wire_profile::RESPONSES_PROFILE_ID
     )));
 
     let report = harness
@@ -519,5 +567,284 @@ async fn transport_failures_retry_within_one_turn_and_server_errors_do_not() {
             .iter()
             .any(|event| matches!(event, FacadeEvent::TransportRetry { .. }))
     );
+    harness.facade.shutdown().await;
+}
+
+/// SALSA-2-20 AC4: the responses route applies the same fail-closed gate
+/// order as the chat route — 401 (missing/unknown token), 403
+/// (absent/duplicated/mismatched identity), 400 (frozen wire parse) — all
+/// before any provider or session invocation.
+#[tokio::test]
+async fn responses_route_gates_mirror_the_chat_route_and_fail_closed() {
+    let harness = harness(Vec::new()).await;
+    let registration = harness
+        .facade
+        .register(identity(), budget(8), 15.0, 1)
+        .expect("registration admits");
+    let url = responses_url(&harness.facade);
+    let identity = identity();
+
+    // Missing bearer token.
+    let response = harness
+        .client
+        .post(&url)
+        .body(responses_body())
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(response.status(), 401);
+
+    // A token that was never minted.
+    let response = conforming_responses(&harness.client, &url, &"0".repeat(64), &identity)
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(response.status(), 401);
+
+    // Identity header mismatch, duplication, and absence.
+    let response = harness
+        .client
+        .post(&url)
+        .bearer_auth(&registration.token)
+        .header("x-salsa-request-id", &identity.request_id)
+        .header("x-salsa-stage-id", "someone-else")
+        .header("x-salsa-stage-name", &identity.stage_name)
+        .body(responses_body())
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(response.status(), 403);
+    let response = conforming_responses(&harness.client, &url, &registration.token, &identity)
+        .header("x-salsa-stage-id", "someone-else")
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(response.status(), 403);
+    let response = harness
+        .client
+        .post(&url)
+        .bearer_auth(&registration.token)
+        .body(responses_body())
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(response.status(), 403);
+
+    // Frozen-profile violations (AC2 shapes over the wire): non-streaming,
+    // storing, unknown top-level key, empty input, malformed body.
+    for bad in [
+        responses_body().replace("\"stream\":true", "\"stream\":false"),
+        responses_body().replace("\"store\":false", "\"store\":true"),
+        responses_body().replace(
+            "\"store\":false",
+            "\"store\":false,\"max_output_tokens\":64",
+        ),
+        "{\"model\":\"m\",\"stream\":true,\"store\":false,\"input\":[]}".to_owned(),
+        "not json".to_owned(),
+    ] {
+        let response = conforming_responses(&harness.client, &url, &registration.token, &identity)
+            .body(bad)
+            .send()
+            .await
+            .expect("send");
+        assert_eq!(response.status(), 400);
+    }
+
+    // The provider was never contacted and no attribution row exists.
+    assert_eq!(harness.provider.hits.load(Ordering::SeqCst), 0);
+    assert!(harness.store.0.lock().expect("rows").is_empty());
+    harness.facade.shutdown().await;
+}
+
+/// SALSA-2-20 AC1 (hermetic leg) + AC3: the responses route relays the
+/// upstream SSE bytes verbatim, splices ONLY the routed model into the
+/// provider-bound body, estimates input tokens over those exact bytes, and
+/// records actual usage from `response.completed`.
+#[tokio::test]
+async fn responses_route_relays_upstream_sse_verbatim_and_accounts_completed_usage() {
+    let harness = harness(vec![Behavior::RespondResponsesSse]).await;
+    let registration = harness
+        .facade
+        .register(identity(), budget(8), 15.0, 1)
+        .expect("registration admits");
+    let url = responses_url(&harness.facade);
+    let identity = identity();
+
+    let response = conforming_responses(&harness.client, &url, &registration.token, &identity)
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("text/event-stream")
+    );
+    // Verbatim relay: the agent receives exactly the upstream SSE bytes.
+    let body = response.text().await.expect("sse body");
+    assert_eq!(body, RESPONSES_SSE_BODY);
+
+    // The provider-bound body is the agent request with ONLY the model
+    // swapped: the agent-asserted model never reaches the provider, and
+    // everything after it (including the in-input tool declarations) is
+    // byte-identical.
+    let bodies = harness.provider.bodies.lock().expect("bodies").clone();
+    assert_eq!(bodies.len(), 1);
+    assert!(!bodies[0].contains("agent-asserted-model"));
+    let sent_tail = responses_body()
+        .split_once(",\"stream\":true,")
+        .expect("conforming body carries stream")
+        .1
+        .to_owned();
+    assert!(bodies[0].ends_with(&format!(",\"stream\":true,{sent_tail}")));
+    assert!(bodies[0].contains("\"type\":\"additional_tools\""));
+
+    // E2-15: the tokenizer event is len().div_ceil(4) over the EXACT
+    // provider-bound serialized bytes the provider received.
+    let expected = u64::try_from(bodies[0].len().div_ceil(4)).expect("token fit");
+    assert!(harness.facade.events().iter().any(|event| matches!(
+        event,
+        FacadeEvent::TokenizerCounted { actual_input_tokens, .. }
+            if *actual_input_tokens == expected
+    )));
+
+    // AC3: actual usage comes from the response.completed event.
+    let rows = harness.store.0.lock().expect("rows").clone();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].request_id, "req-1");
+    assert_eq!(rows[0].stage_id, "stage-1");
+    assert_eq!(rows[0].invocation.input_tokens, 200);
+    assert_eq!(rows[0].invocation.cached_input_tokens, Some(50));
+    assert_eq!(rows[0].invocation.output_tokens, 40);
+    assert_eq!(
+        rows[0].invocation.accounting,
+        contracts::Accounting::GatewayMetered
+    );
+
+    let report = harness
+        .facade
+        .revoke(&registration.registration_id)
+        .expect("revocation report");
+    assert_eq!(report.requests_served, 1);
+    assert_eq!(report.budget_stop, None);
+    harness.facade.shutdown().await;
+}
+
+/// SALSA-2-20 AC3: when the input estimate over the provider-bound bytes
+/// exceeds the remaining budget, the responses route refuses with 429
+/// BEFORE any upstream call, and the stop surfaces in the revocation report.
+#[tokio::test]
+async fn responses_route_budget_stop_is_429_before_any_upstream_call() {
+    let harness = harness(Vec::new()).await;
+    let route = routing().route("code").expect("code route").clone();
+    // The tightest admissible stage budget for the route; an input estimate
+    // whose cost exceeds it must be refused before any spend.
+    let stage_budget = StageBudget {
+        cost_usd: route.expected_case_usd,
+        wall_time_seconds: 60,
+        max_agent_turns: 8,
+    };
+    let registration = harness
+        .facade
+        .register(identity(), stage_budget, 15.0, 1)
+        .expect("registration admits");
+    let url = responses_url(&harness.facade);
+    let identity = identity();
+
+    // Pad the user text until the deterministic estimate over the
+    // provider-bound bytes costs more than the whole stage budget.
+    let oversized_tokens =
+        (route.expected_case_usd / route.price.input_usd_per_token).ceil() as usize + 1024;
+    let padding = "x".repeat(oversized_tokens * 4);
+    let body = responses_body().replace("say hi", &padding);
+
+    let response = conforming_responses(&harness.client, &url, &registration.token, &identity)
+        .body(body)
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(response.status(), 429);
+    assert!(
+        response
+            .text()
+            .await
+            .expect("refusal body")
+            .contains("FirstCallInputCostExceedsRemaining")
+    );
+    // No upstream call, no attribution row: the refusal happened first.
+    assert_eq!(harness.provider.hits.load(Ordering::SeqCst), 0);
+    assert!(harness.store.0.lock().expect("rows").is_empty());
+
+    let report = harness
+        .facade
+        .revoke(&registration.registration_id)
+        .expect("revocation report");
+    assert_eq!(report.requests_served, 0);
+    assert_eq!(
+        report.budget_stop,
+        Some(model_gateway::BudgetStop::FirstCallInputCostExceedsRemaining)
+    );
+    harness.facade.shutdown().await;
+}
+
+/// SALSA-2-20: transport-class failures on the responses route retry within
+/// the single admitted budget decision — and because the upstream stream is
+/// fully buffered before relay, every retry happens before the first relayed
+/// byte. Non-transport upstream errors surface as 502 without retry.
+#[tokio::test]
+async fn responses_route_transport_retries_reuse_one_turn_and_server_errors_are_502() {
+    let harness = harness(vec![
+        Behavior::DropConnection,
+        Behavior::RespondResponsesSse,
+    ])
+    .await;
+    let registration = harness
+        .facade
+        .register(identity(), budget(1), 15.0, 2)
+        .expect("registration admits");
+    let url = responses_url(&harness.facade);
+    let identity = identity();
+
+    let response = conforming_responses(&harness.client, &url, &registration.token, &identity)
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(response.status(), 200);
+    assert_eq!(harness.provider.hits.load(Ordering::SeqCst), 2);
+    assert!(
+        harness
+            .facade
+            .events()
+            .iter()
+            .any(|event| matches!(event, FacadeEvent::TransportRetry { attempt: 2, .. }))
+    );
+
+    // Exactly ONE turn was consumed for the retried call: with
+    // max_agent_turns = 1 the next request is the turn-cap refusal, again
+    // before any upstream call.
+    let next = conforming_responses(&harness.client, &url, &registration.token, &identity)
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(next.status(), 429);
+    assert_eq!(harness.provider.hits.load(Ordering::SeqCst), 2);
+    harness.facade.shutdown().await;
+
+    // A provider 5xx is not transport-class: no retry, surfaced as 502.
+    let harness = self::harness(vec![Behavior::ServerError, Behavior::RespondResponsesSse]).await;
+    let registration = harness
+        .facade
+        .register(self::identity(), budget(2), 15.0, 3)
+        .expect("registration admits");
+    let url = responses_url(&harness.facade);
+    let response = conforming_responses(&harness.client, &url, &registration.token, &identity)
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(response.status(), 502);
+    assert_eq!(harness.provider.hits.load(Ordering::SeqCst), 1);
+    drop(registration);
     harness.facade.shutdown().await;
 }

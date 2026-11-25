@@ -44,10 +44,20 @@ impl fmt::Display for ProviderError {
 
 impl std::error::Error for ProviderError {}
 
+/// A buffered verbatim relay of an upstream responses-API SSE stream
+/// (SALSA-2-20): the exact bytes to forward to the agent, plus the actual
+/// usage extracted from the terminal `response.completed` event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResponsesRelay {
+    pub sse_body: String,
+    pub usage: ProviderUsage,
+}
+
 #[derive(Debug, Clone)]
 pub struct OpenAiCompatibleClient {
     client: Client,
     endpoint: String,
+    responses_endpoint: String,
     api_key: String,
 }
 
@@ -70,11 +80,39 @@ impl OpenAiCompatibleClient {
             .build()
             .map_err(map_reqwest_error)?;
         let base_url = base_url.into();
+        let base = base_url.trim_end_matches('/');
         Ok(Self {
             client,
-            endpoint: format!("{}/v1/chat/completions", base_url.trim_end_matches('/')),
+            endpoint: format!("{base}/v1/chat/completions"),
+            responses_endpoint: format!("{base}/v1/responses"),
             api_key: api_key.into(),
         })
+    }
+
+    /// SALSA-2-20 pass-through: POST the exact provider-bound bytes to the
+    /// provider's `/v1/responses` endpoint, buffer the streamed SSE response
+    /// fully (so transport-class retries always happen before the first byte
+    /// is relayed to the agent), and extract actual usage from the terminal
+    /// `response.completed` event.
+    pub(crate) async fn relay_responses(
+        &self,
+        provider_bound_body: &str,
+    ) -> Result<ResponsesRelay, ProviderError> {
+        let response = self
+            .client
+            .post(&self.responses_endpoint)
+            .bearer_auth(&self.api_key)
+            .header("content-type", "application/json")
+            .header("accept", "text/event-stream")
+            .body(provider_bound_body.to_owned())
+            .send()
+            .await
+            .map_err(map_reqwest_error)?;
+        let status = response.status();
+        let body = response.text().await.map_err(map_reqwest_error)?;
+        let sse_body = success_body(status, body)?;
+        let usage = parse_responses_stream_usage(&sse_body)?;
+        Ok(ResponsesRelay { sse_body, usage })
     }
 
     pub(crate) async fn complete(
@@ -114,7 +152,9 @@ pub(crate) fn build_request_body(
     )
 }
 
-fn classify_status(status: StatusCode, body: String) -> Result<ProviderResponse, ProviderError> {
+/// Shared HTTP status classification: returns the body on success, the
+/// typed provider error otherwise.
+fn success_body(status: StatusCode, body: String) -> Result<String, ProviderError> {
     if status.is_client_error() {
         return Err(ProviderError::Client {
             status: status.as_u16(),
@@ -133,6 +173,11 @@ fn classify_status(status: StatusCode, body: String) -> Result<ProviderResponse,
             status.as_u16()
         )));
     }
+    Ok(body)
+}
+
+fn classify_status(status: StatusCode, body: String) -> Result<ProviderResponse, ProviderError> {
+    let body = success_body(status, body)?;
     if body.lines().any(|line| line.starts_with("data:")) {
         parse_stream_response(&body)
     } else {
@@ -179,6 +224,57 @@ fn parse_stream_response(body: &str) -> Result<ProviderResponse, ProviderError> 
         finish_reason,
         usage,
     })
+}
+
+/// Extract actual usage from a responses-API SSE stream: the terminal
+/// `response.completed` event carries `response.usage` with `input_tokens`,
+/// `output_tokens`, and optional `input_tokens_details.cached_tokens`.
+/// Non-usage events are relayed verbatim without interpretation, so payloads
+/// that are not single-line JSON are skipped rather than rejected; a stream
+/// without a usage-bearing `response.completed` event fails closed.
+fn parse_responses_stream_usage(body: &str) -> Result<ProviderUsage, ProviderError> {
+    for payload in body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data:").map(str::trim))
+        .filter(|payload| !payload.is_empty() && *payload != "[DONE]")
+    {
+        let Ok(event) = json::parse(payload) else {
+            continue;
+        };
+        if event.get("type").and_then(json::Value::as_str) != Some("response.completed") {
+            continue;
+        }
+        let usage = event
+            .get("response")
+            .and_then(|response| response.get("usage"))
+            .ok_or_else(|| {
+                ProviderError::InvalidResponse("response.completed must carry usage".to_owned())
+            })?;
+        let input_tokens = required_u64(usage, "input_tokens")?;
+        let output_tokens = required_u64(usage, "output_tokens")?;
+        let cached_input_tokens = usage
+            .get("input_tokens_details")
+            .and_then(|details| details.get("cached_tokens"))
+            .map(|value| {
+                value.as_u64().ok_or_else(|| {
+                    ProviderError::InvalidResponse("cached_tokens must be a u64".to_owned())
+                })
+            })
+            .transpose()?;
+        if cached_input_tokens.is_some_and(|cached| cached > input_tokens) {
+            return Err(ProviderError::InvalidResponse(
+                "cached_tokens exceeds input_tokens".to_owned(),
+            ));
+        }
+        return Ok(ProviderUsage {
+            input_tokens,
+            cached_input_tokens,
+            output_tokens,
+        });
+    }
+    Err(ProviderError::InvalidResponse(
+        "responses stream usage is required".to_owned(),
+    ))
 }
 
 fn parse_response(body: &str) -> Result<ProviderResponse, ProviderError> {
@@ -339,6 +435,41 @@ mod tests {
         assert_eq!(response.usage.input_tokens, 10);
         assert_eq!(response.usage.cached_input_tokens, Some(7));
         assert_eq!(response.usage.output_tokens, 3);
+    }
+
+    #[test]
+    fn responses_usage_comes_from_the_completed_event() {
+        let stream = "event: response.created\n\
+             data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}\n\n\
+             event: response.output_text.delta\n\
+             data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n\
+             event: response.completed\n\
+             data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"usage\":{\"input_tokens\":200,\"input_tokens_details\":{\"cached_tokens\":50},\"output_tokens\":40,\"output_tokens_details\":{\"reasoning_tokens\":0},\"total_tokens\":240}}}\n\n";
+        let usage = parse_responses_stream_usage(stream).expect("usage extracted");
+        assert_eq!(usage.input_tokens, 200);
+        assert_eq!(usage.cached_input_tokens, Some(50));
+        assert_eq!(usage.output_tokens, 40);
+    }
+
+    #[test]
+    fn responses_streams_without_completed_usage_fail_closed() {
+        let no_completed =
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}\n\n";
+        assert!(matches!(
+            parse_responses_stream_usage(no_completed),
+            Err(ProviderError::InvalidResponse(_))
+        ));
+        let completed_without_usage =
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\"}}\n\n";
+        assert!(matches!(
+            parse_responses_stream_usage(completed_without_usage),
+            Err(ProviderError::InvalidResponse(_))
+        ));
+        let cached_exceeds_input = "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"input_tokens_details\":{\"cached_tokens\":2},\"output_tokens\":0}}}\n\n";
+        assert!(matches!(
+            parse_responses_stream_usage(cached_exceeds_input),
+            Err(ProviderError::InvalidResponse(_))
+        ));
     }
 
     #[test]
