@@ -828,7 +828,7 @@ no new invention):**
 (the v2 schema file must exist first; the builds also overlap in
 `crates/approvals` and `crates/salsa-cli`).
 
-## E2-19 — Frozen chat wire profile is unservable by the pinned agent runtime (AWAITING T3 RULING)
+## E2-19 — Frozen chat wire profile is unservable by the pinned agent runtime (RULED)
 
 **Date:** 2026-11-25 · **Source:** SALSA-2-15 exit dogfood, first live
 execution dispatch (request `01a21328-dccd-7243-a920-0beae23b793e`,
@@ -878,5 +878,35 @@ profile.
 one dogfood at the price of freezing the factory on a removed protocol.
 The dogfood's purpose is to surface exactly this class of defect.
 
-**Status:** awaiting operator ruling (T3): (a) or (b), and whether the
-new work is an emergent Phase-2 ticket or Phase-3 scope.
+**Ruling (operator, 2026-11-25):** **(b)** — implement a responses-API
+wire profile in the facade, scoped as an **emergent Phase-2 ticket**
+(SALSA-2-20). The agent runtime pin is unchanged; the SALSA-2-15 dogfood
+resumes after SALSA-2-20 merges.
+
+**Post-ruling findings (operator probes, 2026-11-25, recorded for the
+remediation ticket):**
+
+1. **The defect is deeper than the protocol name.** The frozen chat
+   profile rejects *all tool declarations* (`tools` must be absent or
+   an empty array) and its upstream path is text-only end to end. A
+   headless agent acts by having the model emit structured tool calls;
+   a facade that strips tool declarations can never drive one. Even on
+   a chat-speaking runtime the profile could not have served the code
+   stage. SALSA-2-20 is therefore scoped as a *functional
+   agent-serving* profile, not a re-framing of the same text-only
+   semantics.
+2. **Wire shape captured live.** The pinned runtime
+   (image `sha256:268b1094…`) POSTs `{base_url}/responses` with
+   `Accept: text/event-stream` and a body whose top-level keys are
+   exactly `model, stream, input, tool_choice, parallel_tool_calls,
+   reasoning, store, include, prompt_cache_key, text, client_metadata`;
+   tool declarations ride *inside* `input` as an `additional_tools`
+   item. Full fixture retained for the build.
+3. **Pass-through upstream is proven feasible.** The upstream
+   provider's native `/v1/responses` endpoint accepted the captured
+   request byte-identical (model swapped to the routed model) and
+   returned HTTP 200 with the full responses-API SSE sequence
+   (`response.created` → `response.output_item.added` →
+   `response.output_text.delta` → … → `response.completed` with usage).
+   A validating, budgeting pass-through facade is therefore the
+   feasibility-proven design baseline for SALSA-2-20.
