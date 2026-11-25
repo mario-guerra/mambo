@@ -1200,13 +1200,13 @@ fn validate_disposition_linkage(
     Ok(resolved_index)
 }
 
-/// E2-17 historical boundary: the digest that satisfies an
-/// escalation-resolving approval comes from the last plan-producing
-/// (`architect` or `revise`) record of this request's own history at or
-/// before the resolved escalation. That record's last plan-producing stage
-/// must carry exactly one canonical digest. A digest appearing only after
-/// the escalation, or only in another request, never qualifies; no
-/// qualifying stage fails closed.
+/// E2-17 historical boundary: the digest an approval binds comes from the
+/// last plan-producing (`architect` or `revise`) record of this request's
+/// own history at or before the boundary — the resolved escalation for an
+/// escalation-resolving approval, the latest record for an ordinary pending
+/// grant. That record's last plan-producing stage must carry exactly one
+/// canonical digest. A digest appearing only after the boundary, or only in
+/// another request, never qualifies; no qualifying stage fails closed.
 fn plan_digest_at_or_before(
     history: &[RequestRecord],
     boundary_index: usize,
@@ -1216,7 +1216,7 @@ fn plan_digest_at_or_before(
         .rfind(|record| record.envelope.has_plan_producing_stage())
         .ok_or_else(|| {
             "no plan-producing stage (architect or revise) exists in the request history at or \
-             before the resolved escalation"
+             before the approval boundary"
                 .to_owned()
         })?
         .envelope
@@ -1458,8 +1458,12 @@ async fn approve_plan_inner(
     // E2-17: a resolved escalation binds the plan digest from the request's
     // own history at or before the escalation — never from the disposition
     // record's empty stage list, and never from a later or foreign record.
+    // The pending path uses the same backward scan over the whole history:
+    // a stage-less narration record (such as the consumption entry a
+    // dispatched execution appends) on top of the terminal plan must not
+    // make the plan unapprovable for a retry (SALSA-2-15 dogfood glue).
     let digest = match path {
-        ApprovalPath::Pending => latest.plan_digest(),
+        ApprovalPath::Pending => plan_digest_at_or_before(&history, history.len() - 1),
         ApprovalPath::ResolvedEscalation { escalation_index } => {
             plan_digest_at_or_before(&history, escalation_index)
         }
@@ -1470,7 +1474,9 @@ async fn approve_plan_inner(
     // of grants. The producer is the accountable actor of the stage that
     // carries the located digest (v0 stages record no actor).
     let producer = match path {
-        ApprovalPath::Pending => latest.plan_producer_accountable(),
+        ApprovalPath::Pending => {
+            plan_producer_accountable_at_or_before(&history, history.len() - 1)
+        }
         ApprovalPath::ResolvedEscalation { escalation_index } => {
             plan_producer_accountable_at_or_before(&history, escalation_index)
         }
@@ -4418,6 +4424,25 @@ actions = ["append-evidence"]
             plan_digest_at_or_before(&ambiguous, 1)
                 .unwrap_err()
                 .contains("exactly one artifacts entry")
+        );
+
+        // SALSA-2-15 dogfood glue: a stage-less pending narration (such as a
+        // consumption entry) on top of the terminal plan record must not hide
+        // the plan digest from an ordinary re-approval scan at the latest
+        // boundary.
+        let narrated = vec![
+            history_record(
+                1,
+                v0_latest(
+                    &v0_stage(1, "architect", &format!(r#"["{architect}"]"#)),
+                    r#"{"status":"pending"}"#,
+                ),
+            ),
+            history_record(2, v0_latest("", r#"{"status":"pending"}"#)),
+        ];
+        assert_eq!(
+            plan_digest_at_or_before(&narrated, narrated.len() - 1).unwrap(),
+            architect
         );
     }
 
