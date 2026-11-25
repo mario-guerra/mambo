@@ -1,6 +1,6 @@
 # SALSA-2-21 — Plane-A gateway reachability and agent-lifecycle observability
 
-**Sprint:** 2 (emergent) · **Priority:** P0 · **Effort:** M · **Status:** READY
+**Sprint:** 2 (emergent) · **Priority:** P0 · **Effort:** M · **Status:** MERGED (4950a8a; DoD 424/0, live Plane-A probe green)
 
 **Depends on:** SALSA-2-20 (merged). Touches `infra/plane-a/`,
 `crates/sandbox`, `crates/stage-runner`, `crates/orchestration`,
