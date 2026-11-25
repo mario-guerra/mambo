@@ -82,6 +82,13 @@ pub fn codex_exec_argv(container_name: &str, base_url: &str, instructions: &str)
         "--cd".to_owned(),
         CONTAINER_WORKSPACE.to_owned(),
         "--skip-git-repo-check".to_owned(),
+        // The stage container IS the sandbox (pinned image, scoped lease
+        // credential, egress proxy allowlist, destroyed after quiesce).
+        // Codex's own self-sandboxing is redundant here and unavailable
+        // anyway (no bubblewrap in the image); without this flag headless
+        // exec defaults to a read-only sandbox and every model-generated
+        // command fails, so the stage can never produce a commit.
+        "--dangerously-bypass-approvals-and-sandbox".to_owned(),
     ];
     for override_value in wire_profile::codex_config_overrides(base_url) {
         argv.push("-c".to_owned());
@@ -328,6 +335,9 @@ mod tests {
         assert!(argv.contains(&"--cd".to_owned()));
         assert!(argv.contains(&"/workspace".to_owned()));
         assert!(argv.contains(&"--skip-git-repo-check".to_owned()));
+        // External isolation is the container, not Codex self-sandboxing
+        // (which would silently make every stage a read-only no-op).
+        assert!(argv.contains(&"--dangerously-bypass-approvals-and-sandbox".to_owned()));
         assert_eq!(argv.last().unwrap(), "do the work");
         // The prompt rides behind an end-of-options separator so leading
         // `-` bytes (YAML frontmatter) can never be parsed as flags.
