@@ -7,7 +7,7 @@
 # readable by other users.
 #
 # The operator fills the placeholder values below after registering the
-# GitHub App ("FAB") and installing it on the target repository. The
+# GitHub App ("salsa-bot") and installing it on the target repository. The
 # committed placeholders are deliberately fail-closed: `installation_id = 0`
 # is rejected by the loader, so publication refuses to run until the real
 # registration values are supplied. Loaded fail-closed by `crates/gh`:
@@ -33,5 +33,5 @@ api_base_url = "https://api.github.com"
 # Config-pinned bot identity (ticket N9.3): commits and comment adoption
 # use exactly these values. GitHub Apps act as `<app-slug>[bot]` with the
 # users.noreply address `<user-id>+<app-slug>[bot]@users.noreply.github.com`.
-bot_name = "fab-salsa[bot]"
-bot_email = "000000000+fab-salsa[bot]@users.noreply.github.com"
+bot_name = "salsa-bot[bot]"
+bot_email = "360737964+salsa-bot[bot]@users.noreply.github.com"
