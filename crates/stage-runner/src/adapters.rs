@@ -87,6 +87,10 @@ pub fn codex_exec_argv(container_name: &str, base_url: &str, instructions: &str)
         argv.push("-c".to_owned());
         argv.push(override_value);
     }
+    // End-of-options separator: skill text may begin with `-` (for example
+    // the `---` of YAML frontmatter), which the agent CLI would otherwise
+    // parse as a flag instead of the prompt positional.
+    argv.push("--".to_owned());
     argv.push(instructions.to_owned());
     argv
 }
@@ -325,6 +329,9 @@ mod tests {
         assert!(argv.contains(&"/workspace".to_owned()));
         assert!(argv.contains(&"--skip-git-repo-check".to_owned()));
         assert_eq!(argv.last().unwrap(), "do the work");
+        // The prompt rides behind an end-of-options separator so leading
+        // `-` bytes (YAML frontmatter) can never be parsed as flags.
+        assert_eq!(&argv[argv.len() - 2], "--");
         // Configuration selects the frozen profile and the facade base URL…
         assert!(
             argv.iter()
