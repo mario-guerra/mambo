@@ -1,6 +1,6 @@
 # SALSA-2-20 — Responses-API wire profile: an agent-serving facade protocol
 
-**Sprint:** 2 (emergent) · **Priority:** P0 · **Effort:** M · **Status:** READY
+**Sprint:** 2 (emergent) · **Priority:** P0 · **Effort:** M · **Status:** MERGED (fbabf87; DoD 405/0, live conformance probe green)
 
 **Depends on:** nothing unmerged. Touches `crates/model-gateway` and
 `crates/stage-runner` only.
