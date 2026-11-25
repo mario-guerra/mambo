@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::compose::{check_agreement, parse_compose_topology};
-use crate::config::{SandboxConfig, allowlist_for};
+use crate::config::{GatewayEndpoint, SandboxConfig, allowlist_for};
 use crate::error::SandboxError;
 use crate::names::{ResourceNames, StageIdentity};
 use crate::policy::render_policy;
@@ -152,6 +152,12 @@ impl SandboxHandle {
 /// internal network with proxy environment set and `{request_id, stage_id,
 /// stage_name}` labels. No privileged mode, no docker socket, no named
 /// volumes, no implicit credentials — only `explicit_environment` is added.
+/// A `gateway` endpoint (facade-leased stages, SALSA-2-21) adds the single
+/// host:port plain-HTTP allow to the rendered proxy policy.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "launch surface mirrors the per-stage identity and policy inputs"
+)]
 pub fn launch(
     config: &SandboxConfig,
     workspace: WorkspaceHandle,
@@ -160,6 +166,7 @@ pub fn launch(
     stage_name: &str,
     timeout: Duration,
     explicit_environment: &BTreeMap<OsString, OsString>,
+    gateway: Option<&GatewayEndpoint>,
 ) -> Result<SandboxHandle, SandboxError> {
     let identity = StageIdentity::new(request_id, stage_id, stage_name)?;
     launch_with(
@@ -169,6 +176,7 @@ pub fn launch(
         &identity,
         timeout,
         explicit_environment,
+        gateway,
     )
 }
 
@@ -220,6 +228,10 @@ pub fn wait_and_quiesce_until(
 /// removes the partial stage resources (bounded per-command grace), verifies
 /// absence, and surfaces the typed timeout as the primary error. The
 /// returned handle's wall-time bound is the same absolute deadline.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "launch surface mirrors the per-stage identity and policy inputs"
+)]
 pub fn launch_until(
     config: &SandboxConfig,
     workspace: WorkspaceHandle,
@@ -228,6 +240,7 @@ pub fn launch_until(
     stage_name: &str,
     deadline: Instant,
     explicit_environment: &BTreeMap<OsString, OsString>,
+    gateway: Option<&GatewayEndpoint>,
 ) -> Result<SandboxHandle, SandboxError> {
     let identity = StageIdentity::new(request_id, stage_id, stage_name)?;
     launch_until_with(
@@ -237,6 +250,7 @@ pub fn launch_until(
         &identity,
         deadline,
         explicit_environment,
+        gateway,
     )
 }
 
@@ -247,6 +261,7 @@ pub(crate) fn launch_until_with(
     identity: &StageIdentity,
     deadline: Instant,
     explicit_environment: &BTreeMap<OsString, OsString>,
+    gateway: Option<&GatewayEndpoint>,
 ) -> Result<SandboxHandle, SandboxError> {
     // Deterministic names derive before any external work; a pre-expired
     // deadline must start no Docker command.
@@ -269,6 +284,7 @@ pub(crate) fn launch_until_with(
         identity,
         LaunchDeadline::Absolute(deadline),
         explicit_environment,
+        gateway,
     ) {
         Ok(handle) => Ok(handle),
         Err((error, cleanup_failure)) => {
@@ -307,6 +323,7 @@ pub(crate) fn launch_with(
     identity: &StageIdentity,
     timeout: Duration,
     explicit_environment: &BTreeMap<OsString, OsString>,
+    gateway: Option<&GatewayEndpoint>,
 ) -> Result<SandboxHandle, SandboxError> {
     if timeout.is_zero() {
         return Err(SandboxError::InvalidConfig(
@@ -320,6 +337,7 @@ pub(crate) fn launch_with(
         identity,
         LaunchDeadline::Relative(timeout),
         explicit_environment,
+        gateway,
     ) {
         Ok(handle) => Ok(handle),
         Err((error, cleanup_failure)) => Err(append_cleanup_detail(error, cleanup_failure)),
@@ -336,9 +354,17 @@ fn launch_attempt(
     identity: &StageIdentity,
     deadline: LaunchDeadline,
     explicit_environment: &BTreeMap<OsString, OsString>,
+    gateway: Option<&GatewayEndpoint>,
 ) -> Result<SandboxHandle, (SandboxError, Option<String>)> {
-    let prepared = prepare_launch(runner, config, &workspace, identity, explicit_environment)
-        .map_err(|error| (error, None))?;
+    let prepared = prepare_launch(
+        runner,
+        config,
+        &workspace,
+        identity,
+        explicit_environment,
+        gateway,
+    )
+    .map_err(|error| (error, None))?;
 
     // Dedicated internal network → dual-homed proxy → stage container.
     let result = start_stage_resources(
@@ -386,6 +412,7 @@ fn prepare_launch(
     workspace: &WorkspaceHandle,
     identity: &StageIdentity,
     explicit_environment: &BTreeMap<OsString, OsString>,
+    gateway: Option<&GatewayEndpoint>,
 ) -> Result<PreparedLaunch, SandboxError> {
     if workspace.request_id() != identity.request_id || workspace.stage_id() != identity.stage_id {
         return Err(SandboxError::InvalidIdentifier {
@@ -485,7 +512,7 @@ fn prepare_launch(
     make_world_writable(&log_dir);
 
     let policy_file = names.proxy_state_dir.join("squid.conf");
-    let provision = provision_policy(runner, config, identity, &allowlist, &policy_file);
+    let provision = provision_policy(runner, config, identity, &allowlist, &policy_file, gateway);
     if let Err(error) = provision {
         let _ = fs::remove_dir_all(&names.proxy_state_dir);
         return Err(error);
@@ -505,6 +532,7 @@ fn provision_policy(
     identity: &StageIdentity,
     allowlist: &crate::config::DomainAllowlist,
     policy_file: &Path,
+    gateway: Option<&GatewayEndpoint>,
 ) -> Result<(), SandboxError> {
     let template = fs::read_to_string(&config.proxy().policy_template).map_err(|error| {
         SandboxError::ProxyProvisionFailed(format!(
@@ -512,7 +540,7 @@ fn provision_policy(
             config.proxy().policy_template.display()
         ))
     })?;
-    let rendered = render_policy(&template, identity, allowlist, config.proxy().port)?;
+    let rendered = render_policy(&template, identity, allowlist, config.proxy().port, gateway)?;
     fs::write(policy_file, rendered).map_err(|error| {
         SandboxError::ProxyProvisionFailed(format!("cannot write rendered policy: {error}"))
     })?;
@@ -1242,6 +1270,7 @@ test = ["crates.io"]
             &identity(),
             Duration::from_secs(300),
             &BTreeMap::new(),
+            None,
         )
         .expect("launch succeeds")
     }
@@ -1301,6 +1330,40 @@ test = ["crates.io"]
         assert!(calls[connect].contains("salsa-plane-a-egress"));
     }
 
+    // SALSA-2-21: a launch carrying a gateway endpoint renders the single
+    // host:port gateway allow into the stage proxy policy; a launch
+    // without one renders no gateway rules at all.
+    #[test]
+    fn launch_renders_gateway_rules_only_when_an_endpoint_is_supplied() {
+        let gateway_fixture = fixture("gateway");
+        let runner = FakeRunner::new(happy_responder);
+        let gateway =
+            GatewayEndpoint::new("host.docker.internal", 43117).expect("gateway endpoint");
+        let handle = launch_with(
+            &runner,
+            &gateway_fixture.config,
+            gateway_fixture.workspace.clone(),
+            &identity(),
+            Duration::from_secs(300),
+            &BTreeMap::new(),
+            Some(&gateway),
+        )
+        .expect("launch succeeds");
+        let rendered =
+            fs::read_to_string(handle.proxy_state_dir().join("squid.conf")).expect("policy");
+        assert!(rendered.contains("acl salsa_gateway_dst dstdomain host.docker.internal"));
+        assert!(rendered.contains("acl salsa_gateway_port port 43117"));
+        assert!(rendered.contains("http_access deny salsa_connect salsa_gateway_port"));
+        assert!(rendered.contains("http_access allow salsa_gateway_dst salsa_gateway_port"));
+        destroy_with(&runner, &handle).expect("destroy");
+
+        let plain_fixture = fixture("no-gateway");
+        let handle = launch_happy(&plain_fixture, &runner);
+        let rendered =
+            fs::read_to_string(handle.proxy_state_dir().join("squid.conf")).expect("policy");
+        assert!(!rendered.contains("salsa_gateway"));
+    }
+
     #[test]
     fn launch_resolves_the_allowlist_before_any_docker_resource() {
         let fixture = fixture("unknown-stage");
@@ -1312,6 +1375,7 @@ test = ["crates.io"]
             &StageIdentity::new("r1", "s1", "deploy").expect("identity"),
             Duration::from_secs(300),
             &BTreeMap::new(),
+            None,
         );
         assert_eq!(
             result.unwrap_err(),
@@ -1340,6 +1404,7 @@ test = ["crates.io"]
             &identity(),
             Duration::from_secs(300),
             &BTreeMap::new(),
+            None,
         );
         assert_eq!(result.unwrap_err(), SandboxError::DockerUnavailable);
     }
@@ -1361,6 +1426,7 @@ test = ["crates.io"]
             &identity(),
             Duration::from_secs(300),
             &BTreeMap::new(),
+            None,
         );
         assert!(matches!(result, Err(SandboxError::InvalidConfig(_))));
         assert!(
@@ -1390,6 +1456,7 @@ test = ["crates.io"]
             &identity(),
             Duration::from_secs(300),
             &BTreeMap::new(),
+            None,
         );
         assert!(matches!(result, Err(SandboxError::InvalidConfig(_))));
         assert!(
@@ -1418,6 +1485,7 @@ test = ["crates.io"]
             &identity(),
             Duration::from_secs(300),
             &BTreeMap::new(),
+            None,
         );
         assert!(matches!(
             result,
@@ -1455,6 +1523,7 @@ test = ["crates.io"]
                 &identity(),
                 Duration::from_secs(300),
                 &env,
+                None,
             );
             assert!(
                 matches!(
@@ -1483,6 +1552,7 @@ test = ["crates.io"]
             &identity(),
             Duration::from_secs(300),
             &env,
+            None,
         )
         .expect("launch");
         let calls = runner.calls();
@@ -1517,6 +1587,7 @@ test = ["crates.io"]
             &identity(),
             Duration::from_nanos(1),
             &BTreeMap::new(),
+            None,
         )
         .expect("launch");
         std::thread::sleep(Duration::from_millis(2));
@@ -1613,6 +1684,7 @@ test = ["crates.io"]
             &StageIdentity::new("other", "s1", "code").expect("identity"),
             Duration::from_secs(300),
             &BTreeMap::new(),
+            None,
         );
         assert!(matches!(
             result,
@@ -1636,6 +1708,7 @@ test = ["crates.io"]
             &identity(),
             Duration::from_secs(300),
             &BTreeMap::new(),
+            None,
         );
         assert!(matches!(result, Err(SandboxError::ProxyProvisionFailed(_))));
         assert!(
@@ -1798,6 +1871,7 @@ test = ["crates.io"]
             &identity(),
             Instant::now() - Duration::from_millis(1),
             &BTreeMap::new(),
+            None,
         );
         assert_eq!(
             result.expect_err("pre-expired deadline must fail"),
@@ -1821,6 +1895,7 @@ test = ["crates.io"]
             &identity(),
             Instant::now() + Duration::from_secs(300),
             &BTreeMap::new(),
+            None,
         );
         assert_eq!(
             result.expect_err("hung launch must time out"),
@@ -1869,6 +1944,7 @@ test = ["crates.io"]
             &identity(),
             started + Duration::from_millis(250),
             &BTreeMap::new(),
+            None,
         );
         let elapsed = started.elapsed();
         assert_eq!(
@@ -1898,6 +1974,7 @@ test = ["crates.io"]
             &identity(),
             deadline,
             &BTreeMap::new(),
+            None,
         )
         .expect("launch succeeds");
         assert_eq!(handle.deadline, deadline);

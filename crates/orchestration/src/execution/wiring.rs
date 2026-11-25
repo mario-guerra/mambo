@@ -16,9 +16,13 @@ use approvals::Approvals;
 use artifact_store::ArtifactStore;
 use contracts::{Accounting, ModelInvocation, StageContract};
 use evidence::EvidenceStore;
+use evidence::telemetry::{
+    AttributeValue, ComponentName, ModelCallReference, RequestId, RequestReference, SpanScope,
+    StageId, StageReference, Telemetry,
+};
 use model_gateway::{
-    FacadeHandle, Gateway, NoopSpanSink, OpenAiCompatibleClient, PostgresAttributionStore,
-    RoutingTable,
+    FacadeHandle, Gateway, GatewaySpanEvent, InvocationSpan, OpenAiCompatibleClient,
+    PostgresAttributionStore, RoutingTable, SpanFuture, SpanSink,
 };
 use sandbox::load_config;
 use stage_runner::execution::{
@@ -213,12 +217,119 @@ impl FacadeAccess for NoFacade {
     }
 }
 
-/// Discarding event sink: runner lifecycle events are advisory here; every
-/// evidential fact is re-derived from durable rows.
-struct DiscardEvents;
+/// The live telemetry context of one execution dispatch (SALSA-2-21): the
+/// configured pipeline, the request reference, and the open workflow root
+/// span every stage span parents to. Dropped last, after every stage.
+pub struct ExecutionSpans {
+    telemetry: Telemetry,
+    request_ref: RequestReference,
+    workflow: SpanScope,
+}
 
-impl EventSink for DiscardEvents {
-    fn record(&mut self, _event: ExecutionEvent) {}
+/// Agent-lifecycle event sink (SALSA-2-21): every runner lifecycle event
+/// becomes a named event on the live stage span. Identifiers, counts, and
+/// statuses only — never prompt, artifact, or response content.
+struct ExecutionEventSink {
+    span: Option<std::sync::Arc<SpanScope>>,
+}
+
+impl EventSink for ExecutionEventSink {
+    fn record(&mut self, event: ExecutionEvent) {
+        if let Some(span) = self.span.as_ref() {
+            span.add_event(event.name(), event_attributes(&event));
+        }
+    }
+}
+
+/// The non-sensitive attribute payload of one lifecycle event.
+fn event_attributes(event: &ExecutionEvent) -> Vec<(&'static str, AttributeValue)> {
+    match event {
+        ExecutionEvent::PatchMaterialized { head } => {
+            vec![("head", AttributeValue::Text(head.clone()))]
+        }
+        ExecutionEvent::AgentCompleted { success } | ExecutionEvent::TestCompleted { success } => {
+            vec![("success", AttributeValue::Flag(*success))]
+        }
+        ExecutionEvent::SandboxQuiesced { timed_out } => {
+            vec![("timed_out", AttributeValue::Flag(*timed_out))]
+        }
+        ExecutionEvent::ArtifactExported { name } => {
+            vec![("name", AttributeValue::Text(name.clone()))]
+        }
+        ExecutionEvent::CasPersisted { name, digest } => vec![
+            ("name", AttributeValue::Text(name.clone())),
+            ("digest", AttributeValue::Text(digest.clone())),
+        ],
+        ExecutionEvent::FacadeWireProfileSelected { profile } => {
+            vec![("profile", AttributeValue::Text(profile.clone()))]
+        }
+        ExecutionEvent::FacadeTokenizerCounted {
+            actual_input_tokens,
+        } => vec![(
+            "actual_input_tokens",
+            AttributeValue::Integer(i64::try_from(*actual_input_tokens).unwrap_or(i64::MAX)),
+        )],
+        ExecutionEvent::FacadeTransportRetry { attempt } => {
+            vec![("attempt", AttributeValue::Integer(i64::from(*attempt)))]
+        }
+        ExecutionEvent::FacadeRevoked {
+            requests_served,
+            budget_stop,
+        } => {
+            let mut attributes = vec![(
+                "requests_served",
+                AttributeValue::Integer(i64::try_from(*requests_served).unwrap_or(i64::MAX)),
+            )];
+            if let Some(stop) = budget_stop {
+                attributes.push(("budget_stop", AttributeValue::Text(stop.clone())));
+            }
+            attributes
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Gateway span sink (SALSA-2-21): each gateway invocation becomes a
+/// GenAI-semconv model-call span beneath the live stage span, via the
+/// evidence crate's existing helpers. Recording never fails an invocation:
+/// malformed metadata is dropped, not surfaced as a gateway error.
+struct TelemetrySpanSink {
+    telemetry: Telemetry,
+    request_ref: RequestReference,
+    stage_ref: StageReference,
+    parent: std::sync::Arc<SpanScope>,
+}
+
+impl SpanSink for TelemetrySpanSink {
+    fn record<'a>(&'a self, span: &'a InvocationSpan) -> SpanFuture<'a> {
+        let model_call = ComponentName::new(span.provider.clone())
+            .and_then(|provider| {
+                ComponentName::new(span.model.clone()).map(|model| (provider, model))
+            })
+            .ok()
+            .and_then(|(provider, model)| {
+                ModelCallReference::new(
+                    provider,
+                    model,
+                    span.input_tokens,
+                    span.output_tokens,
+                    span.cached_input_tokens,
+                )
+                .ok()
+            });
+        if let Some(model_call) = model_call {
+            let scope = self.telemetry.model_call_span(
+                &self.parent,
+                &self.request_ref,
+                &self.stage_ref,
+                &model_call,
+            );
+            if span.event == Some(GatewaySpanEvent::BudgetClampTruncation) {
+                scope.add_event("budget_clamp_truncation", Vec::new());
+            }
+        }
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Production [`StageDriver`] over the merged runner and Plane A adapters.
@@ -230,6 +341,7 @@ pub struct RunnerStageDriver {
     repository: String,
     budget_usd: f64,
     spent_usd: f64,
+    spans: Option<ExecutionSpans>,
 }
 
 impl RunnerStageDriver {
@@ -241,6 +353,7 @@ impl RunnerStageDriver {
         pinned_base: String,
         repository: String,
         budget_usd: f64,
+        spans: Option<ExecutionSpans>,
     ) -> Self {
         Self {
             runtime,
@@ -250,12 +363,14 @@ impl RunnerStageDriver {
             repository,
             budget_usd,
             spent_usd: 0.0,
+            spans,
         }
     }
 
     async fn probabilistic_facade(
         &self,
         wall_time_seconds: u64,
+        span_sink: std::sync::Arc<dyn SpanSink>,
     ) -> Result<FacadeHandle, DriverFailure> {
         let tooling = |detail: String| DriverFailure {
             taxonomy: "tooling".to_owned(),
@@ -281,13 +396,17 @@ impl RunnerStageDriver {
             routing,
             provider,
             std::sync::Arc::new(PostgresAttributionStore::new(client)),
-            std::sync::Arc::new(NoopSpanSink),
+            span_sink,
         );
         FacadeHandle::bind(gateway, self.runtime.facade_bind)
             .await
             .map_err(|error| tooling(format!("facade bind failed: {error}")))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal composition over already-validated dispatch state"
+    )]
     fn run_blocking(
         &self,
         contract: &StageContract,
@@ -296,6 +415,7 @@ impl RunnerStageDriver {
         workspace_root: &Path,
         stage_id: Uuid,
         stage_name: &str,
+        stage_span: Option<std::sync::Arc<SpanScope>>,
     ) -> Result<DriverStageOutcome, DriverFailure> {
         let tooling = |detail: String| DriverFailure {
             taxonomy: "tooling".to_owned(),
@@ -303,6 +423,10 @@ impl RunnerStageDriver {
         };
         let sandbox_config = load_config(&self.runtime.plane_a_config_path)
             .map_err(|error| tooling(format!("plane-a config failed: {error}")))?;
+        // SALSA-2-21: the container-visible gateway hostname rides the
+        // request; a probabilistic stage without one fails closed inside
+        // the runner before any provisioning.
+        let gateway_sandbox_host = sandbox_config.gateway_sandbox_host().map(str::to_owned);
         let mut sandbox = PlaneAStageSandbox::new(
             sandbox_config,
             workspace_root.to_path_buf(),
@@ -317,12 +441,13 @@ impl RunnerStageDriver {
             store: self.store.clone(),
         };
         let mut supervisor = DockerExecSupervisor;
-        let mut events = DiscardEvents;
+        let mut events = ExecutionEventSink { span: stage_span };
         let request = RunnerStageRequest {
             contract,
             pinned_base: self.pinned_base.clone(),
             inputs,
             remaining_request_usd: (self.budget_usd - self.spent_usd).max(0.0),
+            gateway_sandbox_host,
         };
         let mut deps = ExecutionDeps {
             repository_root: &self.runtime.repository_root,
@@ -388,6 +513,20 @@ impl StageDriver for RunnerStageDriver {
             detail: format!("cannot create workspace root: {error}"),
         })?;
         let workspace_root = self.runtime.workspace_root.clone();
+        // SALSA-2-21: one stage span per dispatch, beneath the workflow
+        // span; lifecycle events and model-call spans attach to it. Held
+        // until after facade shutdown so every gateway span lands first.
+        let stage_telemetry = self.spans.as_ref().and_then(|spans| {
+            let stage_ref =
+                StageReference::new(StageId::from_bytes(*stage_id.as_bytes())?, contract.name);
+            let scope = std::sync::Arc::new(spans.telemetry.stage_span(
+                &spans.workflow,
+                &spans.request_ref,
+                &stage_ref,
+            ));
+            Some((spans, stage_ref, scope))
+        });
+        let stage_span = stage_telemetry.as_ref().map(|(_, _, scope)| scope.clone());
         if dispatch.stage == ExecStage::Test {
             let mut facade = NoFacade;
             self.run_blocking(
@@ -397,10 +536,20 @@ impl StageDriver for RunnerStageDriver {
                 &workspace_root,
                 stage_id,
                 stage_name,
+                stage_span,
             )
         } else {
+            let span_sink: std::sync::Arc<dyn SpanSink> = match stage_telemetry.as_ref() {
+                Some((spans, stage_ref, scope)) => std::sync::Arc::new(TelemetrySpanSink {
+                    telemetry: spans.telemetry.clone(),
+                    request_ref: spans.request_ref,
+                    stage_ref: stage_ref.clone(),
+                    parent: scope.clone(),
+                }),
+                None => std::sync::Arc::new(model_gateway::NoopSpanSink),
+            };
             let handle = self
-                .probabilistic_facade(contract.budgets.wall_time_seconds)
+                .probabilistic_facade(contract.budgets.wall_time_seconds, span_sink)
                 .await?;
             let result = {
                 let mut facade = GatewayFacadeAccess::new(&handle);
@@ -411,6 +560,7 @@ impl StageDriver for RunnerStageDriver {
                     &workspace_root,
                     stage_id,
                     stage_name,
+                    stage_span,
                 )
             };
             handle.shutdown().await;
@@ -527,9 +677,23 @@ pub struct ExecutionDispatchResponse {
 /// request identity.
 pub async fn drive_execution(
     request: &ExecutionRequest,
+    telemetry: Option<&Telemetry>,
 ) -> Result<ExecutionDispatchResponse, String> {
     let runtime = ExecutionRuntime::from_env()?;
     let config = runtime.engine_config()?;
+
+    // SALSA-2-21: one workflow root span per dispatch when telemetry is
+    // configured; stage spans parent to it inside the driver.
+    let spans = telemetry.and_then(|telemetry| {
+        let request_id = RequestId::from_bytes(*request.request_id.as_bytes())?;
+        let request_ref = RequestReference::new(request_id, None);
+        let workflow = telemetry.workflow_span(&request_ref);
+        Some(ExecutionSpans {
+            telemetry: telemetry.clone(),
+            request_ref,
+            workflow,
+        })
+    });
 
     let artifact_pool = sqlx::PgPool::connect(&runtime.artifact_database_url)
         .await
@@ -563,6 +727,7 @@ pub async fn drive_execution(
                 admission.target.pinned_ref.clone(),
                 admission.target.repository.clone(),
                 config.budget_usd,
+                spans,
             );
             run_execution(
                 request,
@@ -628,4 +793,256 @@ async fn admission_refusal(
         evidence_seq: seq,
         evidence_hash: hash,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::StageName;
+    use evidence::telemetry::{
+        GEN_AI_PROVIDER_NAME_ATTRIBUTE, GEN_AI_REQUEST_MODEL_ATTRIBUTE,
+        GEN_AI_USAGE_CACHED_INPUT_TOKENS_ATTRIBUTE, GEN_AI_USAGE_INPUT_TOKENS_ATTRIBUTE,
+        GEN_AI_USAGE_OUTPUT_TOKENS_ATTRIBUTE, REQUEST_ID_ATTRIBUTE, STAGE_ID_ATTRIBUTE,
+        STAGE_NAME_ATTRIBUTE,
+    };
+    use std::sync::Arc;
+
+    fn references() -> (RequestReference, StageReference, Uuid, Uuid) {
+        let request_uuid = Uuid::now_v7();
+        let stage_uuid = Uuid::now_v7();
+        let request_id = RequestId::from_bytes(*request_uuid.as_bytes()).expect("v7");
+        let stage_id = StageId::from_bytes(*stage_uuid.as_bytes()).expect("v7");
+        (
+            RequestReference::new(request_id, None),
+            StageReference::new(stage_id, StageName::Code),
+            request_uuid,
+            stage_uuid,
+        )
+    }
+
+    fn attribute<'a>(attributes: &'a [(String, String)], key: &str) -> Option<&'a str> {
+        attributes
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// Every lifecycle event variant lands on the stage span as a named
+    /// span event, and the stage span itself carries the correlation
+    /// attributes. Payloads stay identifiers, counts, and statuses.
+    #[test]
+    fn event_sink_records_every_execution_event_variant_on_the_stage_span() {
+        let (telemetry, capture) = Telemetry::capturing();
+        let (request_ref, stage_ref, request_uuid, stage_uuid) = references();
+        let workflow = telemetry.workflow_span(&request_ref);
+        let stage = Arc::new(telemetry.stage_span(&workflow, &request_ref, &stage_ref));
+        let events = vec![
+            ExecutionEvent::WorkspaceProvisioned,
+            ExecutionEvent::PatchMaterialized {
+                head: "0123abcd".to_owned(),
+            },
+            ExecutionEvent::FacadeRegistered,
+            ExecutionEvent::SandboxLaunchStarted,
+            ExecutionEvent::SandboxLaunched,
+            ExecutionEvent::SandboxLaunchTimeout,
+            ExecutionEvent::SandboxLaunchCleanupCompleted,
+            ExecutionEvent::WorkloadExecStarted,
+            ExecutionEvent::AgentCompleted { success: true },
+            ExecutionEvent::TestCompleted { success: false },
+            ExecutionEvent::WorkloadExecTimeout,
+            ExecutionEvent::WorkloadExecTerminated,
+            ExecutionEvent::SandboxQuiesced { timed_out: true },
+            ExecutionEvent::ArtifactExported {
+                name: "patch.diff".to_owned(),
+            },
+            ExecutionEvent::CasPersisted {
+                name: "patch.diff".to_owned(),
+                digest: "sha256:00".to_owned(),
+            },
+            ExecutionEvent::FacadeWireProfileSelected {
+                profile: "responses-sse".to_owned(),
+            },
+            ExecutionEvent::FacadeTokenizerCounted {
+                actual_input_tokens: 321,
+            },
+            ExecutionEvent::FacadeTransportRetry { attempt: 2 },
+            ExecutionEvent::FacadeRevoked {
+                requests_served: 4,
+                budget_stop: Some("TurnCapExceeded".to_owned()),
+            },
+            ExecutionEvent::SandboxDestroyed,
+        ];
+        let expected: Vec<&'static str> = events.iter().map(ExecutionEvent::name).collect();
+        let mut sink = ExecutionEventSink {
+            span: Some(Arc::clone(&stage)),
+        };
+        for event in events {
+            sink.record(event);
+        }
+        drop(sink);
+        drop(stage);
+        drop(workflow);
+        telemetry.flush().expect("flush");
+
+        let spans = capture.spans();
+        let stage_span = spans
+            .iter()
+            .find(|span| span.name == "factory.stage")
+            .expect("stage span exported");
+        assert_eq!(
+            attribute(&stage_span.attributes, REQUEST_ID_ATTRIBUTE),
+            Some(request_uuid.to_string().as_str())
+        );
+        assert_eq!(
+            attribute(&stage_span.attributes, STAGE_ID_ATTRIBUTE),
+            Some(stage_uuid.to_string().as_str())
+        );
+        assert_eq!(
+            attribute(&stage_span.attributes, STAGE_NAME_ATTRIBUTE),
+            Some("code")
+        );
+        let recorded: Vec<&str> = stage_span
+            .events
+            .iter()
+            .map(|event| event.name.as_str())
+            .collect();
+        assert_eq!(recorded, expected);
+        let revoked = stage_span
+            .events
+            .iter()
+            .find(|event| event.name == "facade_revoked")
+            .expect("facade_revoked event");
+        assert_eq!(attribute(&revoked.attributes, "requests_served"), Some("4"));
+        assert_eq!(
+            attribute(&revoked.attributes, "budget_stop"),
+            Some("TurnCapExceeded")
+        );
+        let counted = stage_span
+            .events
+            .iter()
+            .find(|event| event.name == "tokenizer_counted")
+            .expect("tokenizer_counted event");
+        assert_eq!(
+            attribute(&counted.attributes, "actual_input_tokens"),
+            Some("321")
+        );
+    }
+
+    /// A sink with no stage span is a silent no-op (telemetry absent).
+    #[test]
+    fn event_sink_without_a_span_discards_events() {
+        let mut sink = ExecutionEventSink { span: None };
+        sink.record(ExecutionEvent::WorkspaceProvisioned);
+    }
+
+    /// The gateway span sink turns an `InvocationSpan` into a GenAI
+    /// model-call span under the stage span, with usage attributes and the
+    /// budget-clamp event; recording never returns an error.
+    #[tokio::test]
+    async fn span_sink_records_invocation_spans_with_gen_ai_usage_attributes() {
+        let (telemetry, capture) = Telemetry::capturing();
+        let (request_ref, stage_ref, request_uuid, stage_uuid) = references();
+        let workflow = telemetry.workflow_span(&request_ref);
+        let stage = Arc::new(telemetry.stage_span(&workflow, &request_ref, &stage_ref));
+        let sink = TelemetrySpanSink {
+            telemetry: telemetry.clone(),
+            request_ref,
+            stage_ref,
+            parent: Arc::clone(&stage),
+        };
+        let invocation = InvocationSpan {
+            request_id: request_uuid.to_string(),
+            stage_id: stage_uuid.to_string(),
+            operation_name: "chat",
+            provider: "stub-provider".to_owned(),
+            model: "stub-model".to_owned(),
+            input_tokens: 200,
+            output_tokens: 12,
+            cached_input_tokens: Some(8),
+            cache_hit_rate: 0.04,
+            routing_table_version: "v2".to_owned(),
+            event: Some(GatewaySpanEvent::BudgetClampTruncation),
+        };
+        sink.record(&invocation).await.expect("record is total");
+        drop(sink);
+        drop(stage);
+        drop(workflow);
+        telemetry.flush().expect("flush");
+
+        let spans = capture.spans();
+        let call = spans
+            .iter()
+            .find(|span| span.name == "gen_ai.client.operation")
+            .expect("model-call span exported");
+        assert_eq!(
+            attribute(&call.attributes, REQUEST_ID_ATTRIBUTE),
+            Some(request_uuid.to_string().as_str())
+        );
+        assert_eq!(
+            attribute(&call.attributes, STAGE_ID_ATTRIBUTE),
+            Some(stage_uuid.to_string().as_str())
+        );
+        assert_eq!(
+            attribute(&call.attributes, GEN_AI_PROVIDER_NAME_ATTRIBUTE),
+            Some("stub-provider")
+        );
+        assert_eq!(
+            attribute(&call.attributes, GEN_AI_REQUEST_MODEL_ATTRIBUTE),
+            Some("stub-model")
+        );
+        assert_eq!(
+            attribute(&call.attributes, GEN_AI_USAGE_INPUT_TOKENS_ATTRIBUTE),
+            Some("200")
+        );
+        assert_eq!(
+            attribute(&call.attributes, GEN_AI_USAGE_OUTPUT_TOKENS_ATTRIBUTE),
+            Some("12")
+        );
+        assert_eq!(
+            attribute(&call.attributes, GEN_AI_USAGE_CACHED_INPUT_TOKENS_ATTRIBUTE),
+            Some("8")
+        );
+        assert_eq!(call.events.len(), 1);
+        assert_eq!(call.events[0].name, "budget_clamp_truncation");
+    }
+
+    /// Invalid provider/model metadata is dropped rather than surfaced as
+    /// a gateway error: recording stays total.
+    #[tokio::test]
+    async fn span_sink_drops_invalid_metadata_without_failing_the_invocation() {
+        let (telemetry, capture) = Telemetry::capturing();
+        let (request_ref, stage_ref, request_uuid, stage_uuid) = references();
+        let workflow = telemetry.workflow_span(&request_ref);
+        let stage = Arc::new(telemetry.stage_span(&workflow, &request_ref, &stage_ref));
+        let sink = TelemetrySpanSink {
+            telemetry: telemetry.clone(),
+            request_ref,
+            stage_ref,
+            parent: Arc::clone(&stage),
+        };
+        let invocation = InvocationSpan {
+            request_id: request_uuid.to_string(),
+            stage_id: stage_uuid.to_string(),
+            operation_name: "chat",
+            provider: "has spaces \u{7}".to_owned(),
+            model: "stub-model".to_owned(),
+            input_tokens: 1,
+            output_tokens: 1,
+            cached_input_tokens: None,
+            cache_hit_rate: 0.0,
+            routing_table_version: "v2".to_owned(),
+            event: None,
+        };
+        sink.record(&invocation).await.expect("record is total");
+        drop(sink);
+        drop(stage);
+        drop(workflow);
+        telemetry.flush().expect("flush");
+        assert!(
+            capture
+                .spans()
+                .iter()
+                .all(|span| span.name != "gen_ai.client.operation")
+        );
+    }
 }

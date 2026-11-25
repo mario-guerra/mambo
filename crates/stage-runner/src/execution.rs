@@ -22,9 +22,11 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use contracts::{RetryClass, StageContract, StageKind, StageName, StageVerdict, VerdictKind};
-use model_gateway::{BudgetStop, FacadeHandle, FacadeIdentity, GatewayError, StageBudget};
+use model_gateway::{
+    BudgetStop, FacadeEvent, FacadeHandle, FacadeIdentity, GatewayError, StageBudget,
+};
 use sandbox::{
-    SandboxConfig, SandboxError, SandboxHandle, StageCompletion, WorkspaceHandle,
+    GatewayEndpoint, SandboxConfig, SandboxError, SandboxHandle, StageCompletion, WorkspaceHandle,
     provision_workspace,
 };
 
@@ -93,6 +95,12 @@ pub trait FacadeAccess {
         transport_retry_max_attempts: u32,
     ) -> Result<FacadeLease, FacadeRegisterError>;
     fn revoke(&mut self, registration_id: &str) -> Result<FacadeStop, String>;
+    /// Drain the facade's buffered non-sensitive events (SALSA-2-21); the
+    /// runner surfaces them as execution events at revocation. The default
+    /// keeps facade-free fakes trivial.
+    fn drain_events(&mut self) -> Vec<FacadeEvent> {
+        Vec::new()
+    }
 }
 
 /// Sandbox lifecycle as the runner drives it. The real implementation
@@ -101,11 +109,14 @@ pub trait FacadeAccess {
 pub trait StageSandbox {
     /// Provision the clean pinned-base workspace; returns its host path.
     fn provision(&mut self) -> Result<PathBuf, SandboxError>;
-    /// Launch the stage runtime against the shared absolute deadline.
+    /// Launch the stage runtime against the shared absolute deadline. A
+    /// `gateway` endpoint (facade-leased stages, SALSA-2-21) adds the
+    /// single host:port plain-HTTP gateway allow to the stage proxy policy.
     fn launch_until(
         &mut self,
         environment: &BTreeMap<OsString, OsString>,
         deadline: Instant,
+        gateway: Option<&GatewayEndpoint>,
     ) -> Result<(), SandboxError>;
     /// Quiesce against the same deadline: stage runtime removed, workspace
     /// retained for export.
@@ -151,21 +162,53 @@ pub trait WorkloadSupervisor {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecutionEvent {
     WorkspaceProvisioned,
-    PatchMaterialized { head: String },
+    PatchMaterialized {
+        head: String,
+    },
     FacadeRegistered,
     SandboxLaunchStarted,
     SandboxLaunched,
     SandboxLaunchTimeout,
     SandboxLaunchCleanupCompleted,
     WorkloadExecStarted,
-    AgentCompleted { success: bool },
-    TestCompleted { success: bool },
+    AgentCompleted {
+        success: bool,
+    },
+    TestCompleted {
+        success: bool,
+    },
     WorkloadExecTimeout,
     WorkloadExecTerminated,
-    SandboxQuiesced { timed_out: bool },
-    ArtifactExported { name: String },
-    CasPersisted { name: String, digest: String },
-    FacadeRevoked { requests_served: u64 },
+    SandboxQuiesced {
+        timed_out: bool,
+    },
+    ArtifactExported {
+        name: String,
+    },
+    CasPersisted {
+        name: String,
+        digest: String,
+    },
+    /// Drained facade event (SALSA-2-21): which frozen wire profile served
+    /// the lease. Identifier only.
+    FacadeWireProfileSelected {
+        profile: String,
+    },
+    /// Drained facade event: deterministic input-token count over the exact
+    /// provider-bound bytes. Count only — never content.
+    FacadeTokenizerCounted {
+        actual_input_tokens: u64,
+    },
+    /// Drained facade event: a bounded transport-only retry attempt.
+    FacadeTransportRetry {
+        attempt: u32,
+    },
+    FacadeRevoked {
+        requests_served: u64,
+        /// Terminal budget stop (if any), as its stable debug identifier —
+        /// a status, never content.
+        budget_stop: Option<String>,
+    },
     SandboxDestroyed,
 }
 
@@ -189,6 +232,9 @@ impl ExecutionEvent {
             Self::SandboxQuiesced { .. } => "sandbox_quiesced",
             Self::ArtifactExported { .. } => "artifact_exported",
             Self::CasPersisted { .. } => "cas_persisted",
+            Self::FacadeWireProfileSelected { .. } => "codex_wire_profile_selected",
+            Self::FacadeTokenizerCounted { .. } => "tokenizer_counted",
+            Self::FacadeTransportRetry { .. } => "provider_transport_retry",
             Self::FacadeRevoked { .. } => "facade_revoked",
             Self::SandboxDestroyed => "sandbox_destroyed",
         }
@@ -209,6 +255,11 @@ pub struct ExecutionRequest<'a> {
     pub pinned_base: String,
     pub inputs: BTreeMap<String, String>,
     pub remaining_request_usd: f64,
+    /// The container-visible hostname for the model-gateway facade
+    /// (`[gateway].sandbox_host`, SALSA-2-21). Required for probabilistic
+    /// stages — a missing value fails closed before any provisioning —
+    /// and unused by the deterministic test stage.
+    pub gateway_sandbox_host: Option<String>,
 }
 
 /// Collaborators the runner drives. All interaction goes through these
@@ -303,6 +354,29 @@ struct LifecycleState {
     cleanup_errors: Vec<String>,
 }
 
+/// The facade's actually-bound port, from the host-local base URL the
+/// registration advertises (`http://<addr>:<port>/v1`). Anything that does
+/// not carry an explicit nonzero port fails closed.
+fn facade_port(base_url: &str) -> Result<u16, String> {
+    let rest = base_url
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("not a plain-HTTP URL: {base_url}"))?;
+    let authority = rest
+        .split('/')
+        .next()
+        .ok_or_else(|| format!("no authority in {base_url}"))?;
+    let (_, port) = authority
+        .rsplit_once(':')
+        .ok_or_else(|| format!("no explicit port in {base_url}"))?;
+    let port: u16 = port
+        .parse()
+        .map_err(|error| format!("invalid port in {base_url}: {error}"))?;
+    if port == 0 {
+        return Err(format!("port must be nonzero in {base_url}"));
+    }
+    Ok(port)
+}
+
 fn is_sha256_ref(value: &str) -> bool {
     value
         .strip_prefix("sha256:")
@@ -374,6 +448,19 @@ fn validate(request: &ExecutionRequest<'_>) -> Result<ExecStage, ExecutionFailur
         if contract.retry.class != RetryClass::TransportOnly {
             return Err(tooling(
                 "probabilistic execution stages are transport-only retry".to_owned(),
+            ));
+        }
+        // SALSA-2-21 fail-closed: a facade-leased stage without a
+        // container-visible gateway hostname would launch an agent that can
+        // never reach the model gateway. Refuse before any provisioning.
+        if request
+            .gateway_sandbox_host
+            .as_deref()
+            .is_none_or(|host| host.trim().is_empty())
+        {
+            return Err(tooling(
+                "probabilistic stage requires gateway_sandbox_host (config [gateway].sandbox_host)"
+                    .to_owned(),
             ));
         }
     } else {
@@ -503,8 +590,30 @@ fn revoke_now(deps: &mut ExecutionDeps<'_>, lifecycle: &mut LifecycleState) {
     };
     match deps.facade.revoke(&lease.registration_id) {
         Ok(stop) => {
+            // SALSA-2-21: surface the facade's buffered non-sensitive
+            // events (identifiers and counts only) before the terminal
+            // revocation event.
+            for event in deps.facade.drain_events() {
+                deps.events.record(match event {
+                    FacadeEvent::WireProfileSelected { profile, .. } => {
+                        ExecutionEvent::FacadeWireProfileSelected {
+                            profile: profile.to_owned(),
+                        }
+                    }
+                    FacadeEvent::TokenizerCounted {
+                        actual_input_tokens,
+                        ..
+                    } => ExecutionEvent::FacadeTokenizerCounted {
+                        actual_input_tokens,
+                    },
+                    FacadeEvent::TransportRetry { attempt, .. } => {
+                        ExecutionEvent::FacadeTransportRetry { attempt }
+                    }
+                });
+            }
             deps.events.record(ExecutionEvent::FacadeRevoked {
                 requests_served: stop.requests_served,
+                budget_stop: stop.budget_stop.as_ref().map(|stop| format!("{stop:?}")),
             });
             lifecycle.revocation = Some(stop);
         }
@@ -614,7 +723,9 @@ fn execute(
     };
 
     // Facade registration: probabilistic stages only. The deterministic
-    // test path constructs no facade, no token, no model configuration.
+    // test path constructs no facade, no token, no model configuration —
+    // and no gateway allow in its proxy policy.
+    let mut gateway: Option<GatewayEndpoint> = None;
     if stage.is_probabilistic() {
         let budget = StageBudget {
             cost_usd: contract.budgets.cost_usd.unwrap_or_default(),
@@ -638,7 +749,27 @@ fn execute(
                     tooling(format!("facade registration failed: {detail}"))
                 }
             })?;
-        lifecycle.lease = Some(lease);
+        // SALSA-2-21: the facade advertises its host-local bind address;
+        // from inside the sandbox the gateway is reachable only as the
+        // configured sandbox host at the facade's actually-bound port. The
+        // lease the agent sees carries the container-visible URL; the
+        // host:port pair also becomes the stage proxy's gateway allow.
+        let host = request
+            .gateway_sandbox_host
+            .as_deref()
+            .expect("validated probabilistic stage carries a gateway host");
+        let port = facade_port(&lease.base_url).map_err(|detail| {
+            tooling(format!(
+                "cannot derive the facade port from the registration base URL: {detail}"
+            ))
+        })?;
+        let endpoint = GatewayEndpoint::new(host, port)
+            .map_err(|error| tooling(format!("invalid gateway endpoint: {error}")))?;
+        lifecycle.lease = Some(FacadeLease {
+            base_url: format!("http://{host}:{port}/v1"),
+            ..lease
+        });
+        gateway = Some(endpoint);
         deps.events.record(ExecutionEvent::FacadeRegistered);
     }
 
@@ -653,7 +784,10 @@ fn execute(
     let deadline = Instant::now() + Duration::from_secs(contract.budgets.wall_time_seconds);
 
     deps.events.record(ExecutionEvent::SandboxLaunchStarted);
-    match deps.sandbox.launch_until(&environment, deadline) {
+    match deps
+        .sandbox
+        .launch_until(&environment, deadline, gateway.as_ref())
+    {
         Ok(()) => deps.events.record(ExecutionEvent::SandboxLaunched),
         Err(SandboxError::Timeout { .. }) => {
             // No workload started; sandbox cleaned its partial resources.
@@ -1089,6 +1223,7 @@ impl StageSandbox for PlaneAStageSandbox {
         &mut self,
         environment: &BTreeMap<OsString, OsString>,
         deadline: Instant,
+        gateway: Option<&GatewayEndpoint>,
     ) -> Result<(), SandboxError> {
         let workspace = self.workspace.take().ok_or_else(|| {
             SandboxError::InvalidConfig("launch requires a provisioned workspace".to_owned())
@@ -1101,6 +1236,7 @@ impl StageSandbox for PlaneAStageSandbox {
             &self.stage_name,
             deadline,
             environment,
+            gateway,
         )?;
         self.handle = Some(handle);
         Ok(())
@@ -1287,5 +1423,9 @@ impl FacadeAccess for GatewayFacadeAccess<'_> {
                 budget_stop: report.budget_stop,
             })
             .ok_or_else(|| "unknown facade registration".to_owned())
+    }
+
+    fn drain_events(&mut self) -> Vec<FacadeEvent> {
+        self.handle.take_events()
     }
 }

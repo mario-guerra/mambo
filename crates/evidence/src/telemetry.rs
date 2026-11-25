@@ -317,6 +317,21 @@ impl Telemetry {
         Self { provider }
     }
 
+    /// An in-process capturing telemetry pipeline for tests (SALSA-2-21):
+    /// spans are exported synchronously into the returned [`SpanCapture`]
+    /// instead of leaving the process. No global state is installed.
+    #[must_use]
+    pub fn capturing() -> (Self, SpanCapture) {
+        let capture = SpanCapture::default();
+        let exporter = CapturingExporter {
+            spans: std::sync::Arc::clone(&capture.spans),
+        };
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter)
+            .build();
+        (Self { provider }, capture)
+    }
+
     /// Flushes completed spans, returning exporter failures to the caller.
     pub fn flush(&self) -> opentelemetry_sdk::error::OTelSdkResult {
         self.provider.force_flush()
@@ -451,14 +466,125 @@ impl Telemetry {
     }
 }
 
+/// A typed, OpenTelemetry-free span-event attribute value (SALSA-2-21):
+/// identifiers, counts, and statuses only — callers have no channel for
+/// prompt or response content beyond what they deliberately stringify.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AttributeValue {
+    /// An identifier or status string.
+    Text(String),
+    /// A count or other integral measurement.
+    Integer(i64),
+    /// A boolean status.
+    Flag(bool),
+}
+
+impl From<AttributeValue> for opentelemetry::Value {
+    fn from(value: AttributeValue) -> Self {
+        match value {
+            AttributeValue::Text(text) => Self::from(text),
+            AttributeValue::Integer(number) => Self::from(number),
+            AttributeValue::Flag(flag) => Self::from(flag),
+        }
+    }
+}
+
 /// An active span; dropping it ends the span and makes it eligible for export.
 pub struct SpanScope {
     context: Context,
 }
 
+impl SpanScope {
+    /// Records a named point-in-time event on this span (SALSA-2-21):
+    /// stable event names with identifier/count/status attributes only.
+    pub fn add_event(&self, name: &'static str, attributes: Vec<(&'static str, AttributeValue)>) {
+        let attributes = attributes
+            .into_iter()
+            .map(|(key, value)| KeyValue::new(key, opentelemetry::Value::from(value)))
+            .collect();
+        self.context.span().add_event(name, attributes);
+    }
+}
+
 impl Drop for SpanScope {
     fn drop(&mut self) {
         self.context.span().end();
+    }
+}
+
+/// A captured span event: name plus stringified attributes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedSpanEvent {
+    pub name: String,
+    pub attributes: Vec<(String, String)>,
+}
+
+/// A captured span: name, stringified attributes, and events, in export
+/// order. Values are stringified so capture consumers need no OpenTelemetry
+/// dependency of their own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedSpan {
+    pub name: String,
+    pub attributes: Vec<(String, String)>,
+    pub events: Vec<CapturedSpanEvent>,
+}
+
+/// Read side of [`Telemetry::capturing`]: the spans exported so far.
+#[derive(Debug, Clone, Default)]
+pub struct SpanCapture {
+    spans: std::sync::Arc<std::sync::Mutex<Vec<CapturedSpan>>>,
+}
+
+impl SpanCapture {
+    /// Snapshot of every span exported so far.
+    #[must_use]
+    pub fn spans(&self) -> Vec<CapturedSpan> {
+        self.spans
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+#[derive(Debug, Default)]
+struct CapturingExporter {
+    spans: std::sync::Arc<std::sync::Mutex<Vec<CapturedSpan>>>,
+}
+
+impl opentelemetry_sdk::trace::SpanExporter for CapturingExporter {
+    fn export(
+        &self,
+        batch: Vec<opentelemetry_sdk::trace::SpanData>,
+    ) -> impl std::future::Future<Output = opentelemetry_sdk::error::OTelSdkResult> + Send {
+        let captured: Vec<CapturedSpan> = batch
+            .into_iter()
+            .map(|span| CapturedSpan {
+                name: span.name.into_owned(),
+                attributes: span
+                    .attributes
+                    .iter()
+                    .map(|kv| (kv.key.to_string(), kv.value.to_string()))
+                    .collect(),
+                events: span
+                    .events
+                    .events
+                    .into_iter()
+                    .map(|event| CapturedSpanEvent {
+                        name: event.name.into_owned(),
+                        attributes: event
+                            .attributes
+                            .iter()
+                            .map(|kv| (kv.key.to_string(), kv.value.to_string()))
+                            .collect(),
+                    })
+                    .collect(),
+            })
+            .collect();
+        self.spans
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(captured);
+        std::future::ready(Ok(()))
     }
 }
 
@@ -503,4 +629,58 @@ fn uuid_string(bytes: &[u8; 16]) -> String {
         &value[16..20],
         &value[20..32]
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request_reference() -> RequestReference {
+        let mut bytes = [0_u8; 16];
+        bytes[6] = 0x70;
+        bytes[8] = 0x80;
+        RequestReference::new(RequestId::from_bytes(bytes).expect("uuid v7"), None)
+    }
+
+    // SALSA-2-21: span events land on the exported span with their typed
+    // attributes stringified, in recording order.
+    #[test]
+    fn capturing_pipeline_exports_span_events_with_typed_attributes() {
+        let (telemetry, capture) = Telemetry::capturing();
+        {
+            let span = telemetry.workflow_span(&request_reference());
+            span.add_event(
+                "facade_revoked",
+                vec![
+                    ("requests_served", AttributeValue::Integer(3)),
+                    (
+                        "budget_stop",
+                        AttributeValue::Text("TurnCapExceeded".to_owned()),
+                    ),
+                    ("success", AttributeValue::Flag(true)),
+                ],
+            );
+        }
+        telemetry.flush().expect("flush");
+        let spans = capture.spans();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].name, "factory.workflow");
+        assert!(
+            spans[0]
+                .attributes
+                .iter()
+                .any(|(key, _)| key == REQUEST_ID_ATTRIBUTE)
+        );
+        assert_eq!(
+            spans[0].events,
+            vec![CapturedSpanEvent {
+                name: "facade_revoked".to_owned(),
+                attributes: vec![
+                    ("requests_served".to_owned(), "3".to_owned()),
+                    ("budget_stop".to_owned(), "TurnCapExceeded".to_owned()),
+                    ("success".to_owned(), "true".to_owned()),
+                ],
+            }]
+        );
+    }
 }

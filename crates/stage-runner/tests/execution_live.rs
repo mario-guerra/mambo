@@ -351,8 +351,9 @@ impl StageSandbox for StagedSandbox {
         &mut self,
         environment: &BTreeMap<std::ffi::OsString, std::ffi::OsString>,
         deadline: Instant,
+        gateway: Option<&sandbox::GatewayEndpoint>,
     ) -> Result<(), SandboxError> {
-        self.inner.launch_until(environment, deadline)
+        self.inner.launch_until(environment, deadline, gateway)
     }
 
     fn wait_and_quiesce_until(
@@ -504,6 +505,16 @@ fn live_fixture(wall_time_seconds: u64) -> LiveFixture {
     }
 }
 
+/// The container-visible gateway hostname from the committed config
+/// (SALSA-2-21): probabilistic requests carry it so the rendered proxy
+/// policy allows the facade's host:port.
+fn gateway_sandbox_host() -> Option<String> {
+    load_config(&repo_root().join("config/plane-a.toml"))
+        .expect("committed config loads")
+        .gateway_sandbox_host()
+        .map(str::to_owned)
+}
+
 fn plane_a_sandbox(fixture: &LiveFixture, request_id: &str, stage_id: &str) -> PlaneAStageSandbox {
     let config =
         load_config(&repo_root().join("config/plane-a.toml")).expect("committed config loads");
@@ -575,6 +586,7 @@ fn live_code_stage_reaches_facade_and_exports_a_verified_bundle() {
                 cas.put(b"ticket: live conformance", "text/plain").unwrap(),
             )]),
             remaining_request_usd: 10.0,
+            gateway_sandbox_host: gateway_sandbox_host(),
         };
         let mut deps = ExecutionDeps {
             repository_root: &fixture.root,
@@ -683,6 +695,7 @@ fn live_timeout_is_bounded_by_one_deadline_and_cleans_up() {
             pinned_base: fixture.base.clone(),
             inputs: BTreeMap::from([("ticket".to_owned(), ticket_digest)]),
             remaining_request_usd: 10.0,
+            gateway_sandbox_host: gateway_sandbox_host(),
         };
         let mut deps = ExecutionDeps {
             repository_root: &fixture.root,

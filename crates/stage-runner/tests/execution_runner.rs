@@ -13,8 +13,8 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use contracts::{StageContract, StageVerdict};
-use model_gateway::{BudgetStop, StageBudget};
-use sandbox::{SandboxError, StageCompletion};
+use model_gateway::{BudgetStop, FacadeEvent, StageBudget};
+use sandbox::{GatewayEndpoint, SandboxError, StageCompletion};
 use stage_runner::FailureTaxonomy;
 use stage_runner::execution::{
     EventSink, ExecutionCas, ExecutionDeps, ExecutionError, ExecutionEvent, ExecutionRequest,
@@ -170,6 +170,7 @@ struct FakeFacade {
     stop: FacadeStop,
     fail_revoke: bool,
     calls: Vec<FacadeCall>,
+    events: Vec<FacadeEvent>,
 }
 
 impl FakeFacade {
@@ -182,6 +183,7 @@ impl FakeFacade {
             },
             fail_revoke: false,
             calls: Vec::new(),
+            events: Vec::new(),
         }
     }
 
@@ -213,7 +215,10 @@ impl FacadeAccess for FakeFacade {
         Ok(FacadeLease {
             registration_id: "registration-1".to_owned(),
             token: "fake-bearer-token-value".to_owned(),
-            base_url: "http://host.docker.internal:43117/v1".to_owned(),
+            // The host-local bind address a real registration advertises;
+            // the runner must rewrite it to the container-visible URL
+            // (SALSA-2-21 AC3).
+            base_url: "http://127.0.0.1:43117/v1".to_owned(),
         })
     }
 
@@ -224,6 +229,10 @@ impl FacadeAccess for FakeFacade {
             return Err("revocation refused".to_owned());
         }
         Ok(self.stop.clone())
+    }
+
+    fn drain_events(&mut self) -> Vec<FacadeEvent> {
+        std::mem::take(&mut self.events)
     }
 }
 
@@ -251,6 +260,7 @@ struct FakeSandbox {
     launch_deadline: Option<Instant>,
     quiesce_deadline: Option<Instant>,
     launch_environment: Option<BTreeMap<OsString, OsString>>,
+    launch_gateway: Option<Option<(String, u16)>>,
     launched: bool,
     destroyed: bool,
 }
@@ -268,6 +278,7 @@ impl FakeSandbox {
             launch_deadline: None,
             quiesce_deadline: None,
             launch_environment: None,
+            launch_gateway: None,
             launched: false,
             destroyed: false,
         }
@@ -297,9 +308,12 @@ impl StageSandbox for FakeSandbox {
         &mut self,
         environment: &BTreeMap<OsString, OsString>,
         deadline: Instant,
+        gateway: Option<&GatewayEndpoint>,
     ) -> Result<(), SandboxError> {
         self.launch_deadline = Some(deadline);
         self.launch_environment = Some(environment.clone());
+        self.launch_gateway =
+            Some(gateway.map(|endpoint| (endpoint.host().to_owned(), endpoint.port())));
         match self.launch_behavior {
             LaunchBehavior::Succeed => {
                 self.launched = true;
@@ -497,6 +511,7 @@ struct Harness {
     events: Events,
     inputs: BTreeMap<String, String>,
     skill_root: tempfile::TempDir,
+    gateway_sandbox_host: Option<String>,
 }
 
 impl Harness {
@@ -543,6 +558,7 @@ impl Harness {
             events: Events::default(),
             inputs,
             skill_root,
+            gateway_sandbox_host: Some("host.docker.internal".to_owned()),
         }
     }
 
@@ -552,6 +568,7 @@ impl Harness {
             pinned_base: self.fixture.base.clone(),
             inputs: self.inputs.clone(),
             remaining_request_usd: 10.0,
+            gateway_sandbox_host: self.gateway_sandbox_host.clone(),
         };
         let mut deps = ExecutionDeps {
             repository_root: self.skill_root.path(),
@@ -640,7 +657,23 @@ fn code_happy_path_shares_one_deadline_and_orders_the_lifecycle() {
         assert_eq!(argv[0], "docker");
         assert_eq!(argv[1], "exec");
         assert!(argv.contains(&"codex".to_owned()));
+        // AC3 (SALSA-2-21): the registration advertised the host-local
+        // bind (127.0.0.1:43117); the agent must be configured with the
+        // container-visible URL and never the host-local one.
+        assert!(
+            argv.iter()
+                .any(|arg| arg.contains("http://host.docker.internal:43117/v1")),
+            "codex argv must carry the container-visible facade URL"
+        );
+        assert!(argv.iter().all(|arg| !arg.contains("127.0.0.1")));
     }
+
+    // AC2/AC3 (SALSA-2-21): the launch carried the gateway endpoint —
+    // configured hostname paired with the facade's actually-bound port.
+    assert_eq!(
+        harness.sandbox.launch_gateway,
+        Some(Some(("host.docker.internal".to_owned(), 43117)))
+    );
 
     // Registration carried the contract budget and transport retry bound.
     assert!(matches!(
@@ -742,6 +775,8 @@ fn test_stage_is_deterministic_with_exit_derived_verdicts() {
         assert!(harness.facade.calls.is_empty());
         let environment = harness.sandbox.launch_environment.clone().unwrap();
         assert!(environment.is_empty(), "no token, no identity env");
+        // SALSA-2-21: no lease, no gateway allow in the proxy policy.
+        assert_eq!(harness.sandbox.launch_gateway, Some(None));
 
         {
             let state = harness.supervisor.state.borrow();
@@ -1002,4 +1037,75 @@ fn validation_failures_happen_before_any_lifecycle_work() {
     let error = failure(harness.run().unwrap_err());
     assert_eq!(error.taxonomy, FailureTaxonomy::Format);
     assert!(harness.event_names().is_empty());
+}
+
+// SALSA-2-21 fail-closed: a probabilistic stage without a configured
+// gateway hostname refuses before any provisioning — it must not launch an
+// agent that can never reach the model gateway. The deterministic test
+// stage needs no gateway host.
+#[test]
+fn probabilistic_stage_without_a_gateway_host_fails_closed_before_provisioning() {
+    for missing in [None, Some(String::new()), Some("  ".to_owned())] {
+        let mut harness = Harness::new("code", WorkloadScript::CommitAndSucceed);
+        harness.gateway_sandbox_host = missing;
+        let error = failure(harness.run().unwrap_err());
+        assert_eq!(error.taxonomy, FailureTaxonomy::Tooling);
+        assert!(error.detail.contains("gateway_sandbox_host"));
+        assert!(harness.event_names().is_empty(), "no lifecycle started");
+        assert!(harness.facade.calls.is_empty());
+    }
+
+    let mut harness = Harness::new("test", WorkloadScript::Exit(0));
+    harness.gateway_sandbox_host = None;
+    harness.run().expect("deterministic stage needs no gateway");
+}
+
+// SALSA-2-21 AC5: the facade's buffered events are drained at revocation
+// and surface as named execution events, in order, before facade_revoked.
+#[test]
+fn drained_facade_events_surface_in_order_before_facade_revoked() {
+    let mut harness = Harness::new("code", WorkloadScript::CommitAndSucceed);
+    harness.facade.events = vec![
+        FacadeEvent::WireProfileSelected {
+            registration_id: "registration-1".to_owned(),
+            profile: "responses.v1",
+        },
+        FacadeEvent::TokenizerCounted {
+            registration_id: "registration-1".to_owned(),
+            actual_input_tokens: 321,
+        },
+        FacadeEvent::TransportRetry {
+            registration_id: "registration-1".to_owned(),
+            attempt: 1,
+        },
+    ];
+    harness.facade.stop = FacadeStop {
+        requests_served: 2,
+        budget_stop: Some(BudgetStop::TurnCapExceeded),
+    };
+    harness.run().unwrap();
+
+    let names = harness.event_names();
+    let wire = names
+        .iter()
+        .position(|name| *name == "codex_wire_profile_selected")
+        .expect("wire profile event surfaced");
+    assert_eq!(names[wire + 1], "tokenizer_counted");
+    assert_eq!(names[wire + 2], "provider_transport_retry");
+    assert_eq!(names[wire + 3], "facade_revoked");
+    assert!(
+        harness.events.0.contains(&ExecutionEvent::FacadeRevoked {
+            requests_served: 2,
+            budget_stop: Some("TurnCapExceeded".to_owned()),
+        }),
+        "revocation carries served count and budget-stop status"
+    );
+    assert!(
+        harness
+            .events
+            .0
+            .contains(&ExecutionEvent::FacadeTokenizerCounted {
+                actual_input_tokens: 321,
+            })
+    );
 }

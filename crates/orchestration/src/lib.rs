@@ -111,7 +111,9 @@ impl EvidenceAppendService {
 /// terminal envelope is a pure function of durable rows appended
 /// idempotently — a retry converges on byte-identical evidence instead of
 /// re-running verified work.
-struct ExecutionWorkflow;
+struct ExecutionWorkflow {
+    telemetry: Arc<Option<Telemetry>>,
+}
 #[workflow(name = "ExecutionWorkflow")]
 impl ExecutionWorkflow {
     #[handler(name = "execute")]
@@ -125,8 +127,9 @@ impl ExecutionWorkflow {
                 TerminalError::new("workflow key must equal the execution request_id").into(),
             );
         }
+        let telemetry = Arc::clone(&self.telemetry);
         ctx.run(move || async move {
-            execution::wiring::drive_execution(&request)
+            execution::wiring::drive_execution(&request, telemetry.as_ref().as_ref())
                 .await
                 .map(Json)
                 .map_err(TerminalError::new)
@@ -440,11 +443,11 @@ pub async fn serve(address: std::net::SocketAddr, runtime: TrustedRuntimeConfig)
         Endpoint::builder()
             .bind(PlanWorkflow {
                 runtime: Arc::new(runtime),
-                telemetry,
+                telemetry: Arc::clone(&telemetry),
             })
             .bind(PlanningStageService { store })
             .bind(EvidenceAppendService)
-            .bind(ExecutionWorkflow)
+            .bind(ExecutionWorkflow { telemetry })
             .build(),
     )
     .listen_and_serve(address)

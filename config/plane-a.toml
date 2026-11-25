@@ -75,3 +75,14 @@ review = ["host.docker.internal"]
 fix = ["host.docker.internal", "github.com", "crates.io", "index.crates.io", "static.crates.io"]
 # test: deterministic arbiter; no model traffic, dependency hosts only.
 test = ["crates.io", "index.crates.io", "static.crates.io"]
+
+# Model-gateway reachability (SALSA-2-21, E2-20 option (a)): the hostname
+# at which stage containers — always via the stage proxy — reach factory
+# services bound to the Docker host's loopback. On this topology (Docker
+# Desktop, macOS) that is Docker's host alias. The facade's bound port is
+# per-stage and ephemeral, so only the hostname is configured here; the
+# runner pairs it with the actual facade port at launch, and the rendered
+# proxy policy allows plain HTTP to exactly that host:port for stages that
+# hold a facade lease. Missing or empty value fails leased stages closed.
+[gateway]
+sandbox_host = "host.docker.internal"

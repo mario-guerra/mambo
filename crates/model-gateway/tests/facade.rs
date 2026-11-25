@@ -466,6 +466,13 @@ async fn happy_path_streams_sse_reuses_the_token_and_attributes_the_stage_identi
         .expect("revocation report");
     assert_eq!(report.requests_served, 2);
     assert_eq!(report.budget_stop, None);
+
+    // SALSA-2-21: the runner drains the buffered events exactly once at
+    // revocation; a second drain observes an empty buffer.
+    let drained = harness.facade.take_events();
+    assert_eq!(drained, events);
+    assert!(harness.facade.take_events().is_empty());
+    assert!(harness.facade.events().is_empty());
     harness.facade.shutdown().await;
 }
 

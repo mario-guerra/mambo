@@ -21,6 +21,7 @@ acl salsa_safe_ports port 80
 acl salsa_safe_ports port 443
 acl salsa_connect method CONNECT
 
+{{gateway_access_lines}}
 # Default-deny policy: plain HTTP and HTTPS CONNECT are allowed only to
 # allowlisted hosts on safe ports; everything else is denied and logged.
 http_access deny !salsa_safe_ports

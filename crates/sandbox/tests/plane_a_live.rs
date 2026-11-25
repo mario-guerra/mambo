@@ -110,6 +110,7 @@ fn plane_a_isolation_conformance() {
         "code",
         Duration::from_secs(600),
         &BTreeMap::new(),
+        None,
     )
     .expect("launch succeeds");
 
@@ -236,6 +237,7 @@ fn plane_a_isolation_conformance() {
         "code",
         Duration::from_secs(2),
         &BTreeMap::new(),
+        None,
     )
     .expect("second launch");
     match wait(&handle2) {

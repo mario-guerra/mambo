@@ -21,6 +21,46 @@ pub struct SandboxConfig {
     compose_file: PathBuf,
     proxy: ProxyConfig,
     stage_allowlists: BTreeMap<String, DomainAllowlist>,
+    gateway_sandbox_host: Option<String>,
+}
+
+/// The container-visible model-gateway endpoint for a stage that holds a
+/// facade lease (SALSA-2-21, E2-20 option (a)): the configured
+/// `[gateway].sandbox_host` plus the facade's actually-bound port. Carried
+/// through launch into policy render, where it becomes the tightest-scope
+/// plain-HTTP allow for exactly this `host:port`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatewayEndpoint {
+    host: String,
+    port: u16,
+}
+
+impl GatewayEndpoint {
+    /// Fail-closed constructor: the host must be an exact DNS hostname and
+    /// the port nonzero, otherwise no policy may be rendered from it.
+    pub fn new(host: &str, port: u16) -> Result<Self, SandboxError> {
+        validate_hostname(host)
+            .map_err(|reason| SandboxError::InvalidConfig(format!("gateway host: {reason}")))?;
+        if port == 0 {
+            return Err(SandboxError::InvalidConfig(
+                "gateway port must be in 1..=65535".to_owned(),
+            ));
+        }
+        Ok(Self {
+            host: host.to_owned(),
+            port,
+        })
+    }
+
+    #[must_use]
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    #[must_use]
+    pub const fn port(&self) -> u16 {
+        self.port
+    }
 }
 
 /// Stage-proxy settings from `[proxy]`.
@@ -80,6 +120,16 @@ impl SandboxConfig {
     pub fn proxy(&self) -> &ProxyConfig {
         &self.proxy
     }
+
+    /// The hostname at which stage containers (via the stage proxy) reach
+    /// host-loopback factory services, from the optional `[gateway]`
+    /// section. `None` when the section is absent: stages that hold a
+    /// facade lease must then fail closed instead of launching an agent
+    /// that can never reach the gateway (SALSA-2-21).
+    #[must_use]
+    pub fn gateway_sandbox_host(&self) -> Option<&str> {
+        self.gateway_sandbox_host.as_deref()
+    }
 }
 
 /// Load and validate `config/plane-a.toml`. Fail-closed: missing or
@@ -119,6 +169,7 @@ pub(crate) fn parse_config(source: &str, base: &Path) -> Result<SandboxConfig, S
             "sandbox_image",
             "proxy",
             "stage_allowlists",
+            "gateway",
         ],
         "top level",
     )?;
@@ -220,6 +271,24 @@ pub(crate) fn parse_config(source: &str, base: &Path) -> Result<SandboxConfig, S
         }
     }
 
+    // Optional `[gateway]` section (SALSA-2-21): when present it must be
+    // well-formed and carry a valid hostname; when absent, leased stages
+    // fail closed at the runner instead of launching unreachable agents.
+    let gateway_sandbox_host = match table.get("gateway") {
+        None => None,
+        Some(value) => {
+            let gateway_table = value
+                .as_table()
+                .ok_or_else(|| SandboxError::InvalidConfig("gateway must be a table".to_owned()))?;
+            reject_unknown_keys(gateway_table, &["sandbox_host"], "gateway")?;
+            let host = required_string(gateway_table, "sandbox_host", "gateway")?;
+            validate_hostname(host).map_err(|reason| {
+                SandboxError::InvalidConfig(format!("gateway.sandbox_host: {reason}"))
+            })?;
+            Some(host.to_owned())
+        }
+    };
+
     Ok(SandboxConfig {
         version,
         sandbox_image,
@@ -234,6 +303,7 @@ pub(crate) fn parse_config(source: &str, base: &Path) -> Result<SandboxConfig, S
             policy_template,
         },
         stage_allowlists,
+        gateway_sandbox_host,
     })
 }
 
@@ -419,6 +489,9 @@ code = ["host.docker.internal", "github.com"]
 review = ["host.docker.internal"]
 fix = ["github.com"]
 test = ["crates.io"]
+
+[gateway]
+sandbox_host = "host.docker.internal"
 "#
         )
     }
@@ -614,6 +687,72 @@ test = ["crates.io"]
         let source = valid_source().replace("port = 3128", "port = 0");
         assert!(matches!(
             parse(&source),
+            Err(SandboxError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn gateway_section_parses_and_exposes_the_sandbox_host() {
+        let config = parse(&valid_source()).expect("valid config");
+        assert_eq!(config.gateway_sandbox_host(), Some("host.docker.internal"));
+    }
+
+    #[test]
+    fn missing_gateway_section_resolves_to_none() {
+        let source =
+            valid_source().replace("[gateway]\nsandbox_host = \"host.docker.internal\"\n", "");
+        let config = parse(&source).expect("valid config without gateway");
+        assert_eq!(config.gateway_sandbox_host(), None);
+    }
+
+    #[test]
+    fn empty_gateway_sandbox_host_rejects() {
+        let source = valid_source().replace(
+            "sandbox_host = \"host.docker.internal\"",
+            "sandbox_host = \"\"",
+        );
+        assert!(matches!(
+            parse(&source),
+            Err(SandboxError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn invalid_gateway_sandbox_host_rejects() {
+        for bad in ["http://host.docker.internal", "10.0.0.1", "host:8080"] {
+            let source = valid_source().replace(
+                "sandbox_host = \"host.docker.internal\"",
+                &format!("sandbox_host = \"{bad}\""),
+            );
+            assert!(
+                matches!(parse(&source), Err(SandboxError::InvalidConfig(_))),
+                "expected rejection for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_gateway_key_rejects() {
+        let source = format!("{}port = 1234\n", valid_source());
+        assert!(matches!(
+            parse(&source),
+            Err(SandboxError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn gateway_endpoint_fails_closed_on_invalid_host_or_port() {
+        assert!(GatewayEndpoint::new("host.docker.internal", 43117).is_ok());
+        assert!(matches!(
+            GatewayEndpoint::new("host.docker.internal", 0),
+            Err(SandboxError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            GatewayEndpoint::new("", 43117),
+            Err(SandboxError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            GatewayEndpoint::new("10.0.0.1", 43117),
             Err(SandboxError::InvalidConfig(_))
         ));
     }

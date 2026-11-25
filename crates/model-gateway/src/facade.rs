@@ -268,6 +268,19 @@ impl FacadeHandle {
             .clone()
     }
 
+    /// Drain the recorded non-sensitive events (SALSA-2-21): the runner
+    /// pulls them exactly once at facade revocation to surface them as
+    /// agent-lifecycle execution events; the buffer is left empty.
+    pub fn take_events(&self) -> Vec<FacadeEvent> {
+        std::mem::take(
+            &mut *self
+                .state
+                .events
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
     /// Graceful shutdown of the listener.
     pub async fn shutdown(mut self) {
         if let Some(shutdown) = self.shutdown.take() {
