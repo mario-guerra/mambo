@@ -13,8 +13,8 @@ use evidence::telemetry::{
 use policy::{POLICY_VERSION, WorkflowType, evaluate};
 use serde::{Deserialize, Serialize};
 use stage_runner::{
-    AccountedGatewayInvoker, AccountedRunReport, GatewayAccounting, RunReport, RunnerConfig,
-    StageEmitter, run_accounted_planning_stage,
+    AccountedGatewayInvoker, AccountedRunReport, GatewayAccounting, GatewayInvoker, GatewayReply,
+    InvocationFailure, RunReport, RunnerConfig, StageEmitter, run_accounted_planning_stage,
 };
 use std::{
     collections::BTreeMap,
@@ -565,6 +565,79 @@ fn ensure_expected_digest(expected: &str, actual: &str) -> Result<(), PlanningEr
     }
 }
 
+/// Derives the parent ticket identifier from the request's declared ticket
+/// path, mirroring the dispatcher derivation in `salsa-cli` (`SALSA-N-NN`
+/// from the first three dash segments when they match `UPPER-digits-digits`,
+/// otherwise the full file stem). Returns `None` when no ticket path is
+/// declared, in which case N7a enforcement is skipped (execution admission
+/// remains the fail-closed authority).
+fn parent_ticket_identifier(envelope: &RequestEnvelope) -> Option<String> {
+    let path = envelope.targets.first()?.paths.as_ref()?.first()?;
+    let stem = Path::new(path).file_stem()?.to_str()?;
+    if stem.is_empty() {
+        return None;
+    }
+    let mut segments = stem.split('-');
+    if let (Some(prefix), Some(phase), Some(number)) =
+        (segments.next(), segments.next(), segments.next())
+        && !prefix.is_empty()
+        && prefix.chars().all(|c| c.is_ascii_uppercase())
+        && !phase.is_empty()
+        && phase.chars().all(|c| c.is_ascii_digit())
+        && !number.is_empty()
+        && number.chars().all(|c| c.is_ascii_digit())
+    {
+        return Some(format!("{prefix}-{phase}-{number}"));
+    }
+    Some(stem.to_owned())
+}
+
+/// The deterministic N7a grammar instruction appended to every tickets-stage
+/// prompt (SALSA-2-11 ratified the grammar; the pinned skill predates it).
+fn tickets_grammar_instruction(parent: &str) -> String {
+    format!(
+        "\n\nDECOMPOSITION DOCUMENT GRAMMAR (deterministic; enforced byte-exactly at \
+         execution admission — a violation makes every member unexecutable):\n\
+         - The document MUST contain a preamble heading line of the exact form \
+         `# {parent}: <document title>` before any member heading.\n\
+         - Every member ticket MUST begin at a line of the exact form \
+         `# {parent}-<SUFFIX>: <member title>`, where <SUFFIX> is one or more ASCII \
+         alphanumerics (examples: `# {parent}-01: ...`, `# {parent}-T1: ...`).\n\
+         - Declare at least one member; member identifiers must be unique.\n\
+         - Use no other `#`-level (h1) headings anywhere in the document."
+    )
+}
+
+/// Validates a tickets-stage output against the N7a member grammar using the
+/// execution admission parser itself, so planning and admission can never
+/// disagree about conformance.
+fn validate_tickets_decomposition(parent: &str, output: &str) -> Result<(), PlanningError> {
+    crate::execution::tickets::select_member(parent, output.as_bytes(), 0)
+        .map(|_| ())
+        .map_err(|error| {
+            PlanningError::Validation(format!(
+                "tickets decomposition violates the N7a grammar for parent {parent}: {error}"
+            ))
+        })
+}
+
+/// Appends the deterministic N7a grammar instruction to each tickets-stage
+/// prompt while delegating accounting untouched.
+struct TicketsGrammarInvoker<'a, G> {
+    inner: &'a mut G,
+    instruction: String,
+}
+impl<G: GatewayInvoker> GatewayInvoker for TicketsGrammarInvoker<'_, G> {
+    fn invoke(&mut self, prompt: &str) -> Result<GatewayReply, InvocationFailure> {
+        self.inner.invoke(&format!("{prompt}{}", self.instruction))
+    }
+}
+impl<G: AccountedGatewayInvoker> AccountedGatewayInvoker for TicketsGrammarInvoker<'_, G> {
+    fn take_accounting(&mut self) -> GatewayAccounting {
+        self.inner.take_accounting()
+    }
+}
+
 pub async fn execute_stage<G: AccountedGatewayInvoker>(
     request: StageExecutionRequest,
     gateway: &mut G,
@@ -659,11 +732,34 @@ pub async fn execute_stage<G: AccountedGatewayInvoker>(
             );
             let staged = StagedInputs::materialize(store, &contract).await?;
             let config = staged.runner_config(&request.invocation.repository_root);
-            let accounted = compute_probabilistic_stage(&config, &contract, gateway, &mut emitter)?;
+            // SALSA-2-15 dogfood glue: the N7a decomposition grammar
+            // (execution::tickets) is enforced at execution admission, but the
+            // hash-pinned tickets skill predates its ratification. Communicate
+            // the grammar deterministically and validate the output with the
+            // admission parser so a nonconformant decomposition fails at
+            // planning time instead of surfacing later as an unexecutable
+            // artifact.
+            let parent_ticket = if request.name == StageName::Tickets {
+                parent_ticket_identifier(&request.invocation.request.request)
+            } else {
+                None
+            };
+            let accounted = if let Some(parent) = parent_ticket.as_deref() {
+                let mut invoker = TicketsGrammarInvoker {
+                    inner: gateway,
+                    instruction: tickets_grammar_instruction(parent),
+                };
+                compute_probabilistic_stage(&config, &contract, &mut invoker, &mut emitter)?
+            } else {
+                compute_probabilistic_stage(&config, &contract, gateway, &mut emitter)?
+            };
             drop(staged);
             let output = accounted.output.ok_or_else(|| {
                 PlanningError::Validation("probabilistic stage has no output".to_owned())
             })?;
+            if let Some(parent) = parent_ticket.as_deref() {
+                validate_tickets_decomposition(parent, &output)?;
+            }
             if request.name == StageName::Revise {
                 let diff = plan_revision_diff(
                     store,
@@ -1473,5 +1569,85 @@ mod tests {
     fn line_diff_falls_back_when_documents_are_too_large() {
         let huge = "x\n".repeat(3000);
         assert!(line_diff(&huge, &huge).starts_with("REVISION TOO LARGE TO DIFF"));
+    }
+
+    fn envelope_with_ticket_path(path: &str) -> RequestEnvelope {
+        serde_json::from_value(json!({
+            "schema_version": "request-envelope.v0",
+            "id": "01900000-0000-7000-8000-000000000333",
+            "created_at": "2026-11-20T12:00:00Z",
+            "type": "plan",
+            "requester": {"principal": "operator", "kind": "human"},
+            "purpose": "Plan fixture",
+            "targets": [{"repo": "fixture/repo", "ref": "HEAD", "paths": [path]}],
+            "outcome": "Planning package",
+            "risk": {"tier": "T0", "reversibility": "reversible"},
+            "authority": {"max_credential_ttl_seconds": 300},
+            "budgets": {"wall_time_seconds": 3600, "cost_usd": 20.0},
+            "execution_profile": {"plane_requirements": ["linux-container"]},
+            "rollout_profile": "plan-only"
+        }))
+        .expect("typed request")
+    }
+
+    #[test]
+    fn parent_ticket_identifier_mirrors_the_dispatcher_derivation() {
+        let conventional =
+            envelope_with_ticket_path("docs/tickets/phase-2/SALSA-2-15-T1-salsa-version-verb.md");
+        assert_eq!(
+            super::parent_ticket_identifier(&conventional).as_deref(),
+            Some("SALSA-2-15")
+        );
+        let unconventional = envelope_with_ticket_path("notes/some-ticket.md");
+        assert_eq!(
+            super::parent_ticket_identifier(&unconventional).as_deref(),
+            Some("some-ticket")
+        );
+        let mut pathless = envelope_with_ticket_path("x.md");
+        pathless.targets[0].paths = None;
+        assert_eq!(super::parent_ticket_identifier(&pathless), None);
+    }
+
+    #[test]
+    fn tickets_decomposition_validation_uses_the_admission_parser() {
+        let conformant = "# SALSA-2-15: Decomposition\n\npreamble\n\n\
+                          # SALSA-2-15-T1: Version verb\nbody\n";
+        super::validate_tickets_decomposition("SALSA-2-15", conformant)
+            .expect("conformant decomposition passes");
+        // The live SALSA-2-15-T1 dogfood defect: a member heading without the
+        // preamble heading must fail at planning time.
+        let missing_preamble = "# SALSA-2-15-T1: Version verb\nbody\n";
+        let error = super::validate_tickets_decomposition("SALSA-2-15", missing_preamble)
+            .expect_err("missing preamble fails closed");
+        assert!(error.to_string().contains("N7a"));
+    }
+
+    #[test]
+    fn tickets_grammar_invoker_appends_the_instruction_verbatim() {
+        struct Capture {
+            prompt: Option<String>,
+        }
+        impl stage_runner::GatewayInvoker for Capture {
+            fn invoke(
+                &mut self,
+                prompt: &str,
+            ) -> Result<stage_runner::GatewayReply, stage_runner::InvocationFailure> {
+                self.prompt = Some(prompt.to_owned());
+                Ok(stage_runner::GatewayReply {
+                    output: "ok".to_owned(),
+                })
+            }
+        }
+        let mut capture = Capture { prompt: None };
+        let mut invoker = super::TicketsGrammarInvoker {
+            inner: &mut capture,
+            instruction: super::tickets_grammar_instruction("SALSA-2-15"),
+        };
+        use stage_runner::GatewayInvoker as _;
+        invoker.invoke("BASE PROMPT").expect("delegated invoke");
+        let prompt = capture.prompt.expect("captured prompt");
+        assert!(prompt.starts_with("BASE PROMPT"));
+        assert!(prompt.contains("# SALSA-2-15: <document title>"));
+        assert!(prompt.contains("# SALSA-2-15-<SUFFIX>: <member title>"));
     }
 }

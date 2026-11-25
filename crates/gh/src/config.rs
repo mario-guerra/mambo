@@ -280,20 +280,19 @@ bot_email = "1234+fab-salsa[bot]@users.noreply.github.com"
         assert!(GitHubAppConfig::from_toml_str(&bad_email).is_err());
     }
 
-    /// The committed repository config must parse structurally but refuse
-    /// to load: its placeholder `installation_id = 0` keeps publication
-    /// fail-closed until the operator registers the App.
+    /// The committed repository config carries the live App registration
+    /// (SALSA-2-15 operator precondition): it must stay valid TOML and must
+    /// load cleanly. Before registration this test asserted the placeholder
+    /// `installation_id = 0` kept publication fail-closed.
     #[test]
-    fn committed_placeholder_config_is_fail_closed() {
+    fn committed_registered_config_loads() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
             .join(GITHUB_APP_CONFIG_RELATIVE_PATH);
         let text = std::fs::read_to_string(&path).expect("committed config exists");
         assert!(text.parse::<toml::Table>().is_ok(), "must stay valid TOML");
-        assert!(matches!(
-            GitHubAppConfig::from_toml_str(&text),
-            Err(ConfigError::Invalid(detail)) if detail.contains("installation_id")
-        ));
+        let config = GitHubAppConfig::from_toml_str(&text).expect("registered config loads");
+        assert!(config.installation_id != 0, "registration must be real");
     }
 
     #[cfg(unix)]
