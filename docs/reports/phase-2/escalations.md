@@ -911,7 +911,7 @@ remediation ticket):**
    A validating, budgeting pass-through facade is therefore the
    feasibility-proven design baseline for SALSA-2-20.
 
-## E2-20 — Model-gateway facade is unreachable from the Plane-A sandbox (AWAITING T3 RULING)
+## E2-20 — Model-gateway facade is unreachable from the Plane-A sandbox (RULED)
 
 The resumed SALSA-2-15 dogfood execution run (request
 `01a21357-5d30-74b9-b8b5-a029b563d5cf`, evidence seq 69) escalated at the
@@ -977,3 +977,13 @@ egress security policy, not a defect-local patch.
     with no lease) and collides with parallel stage facades later.
 
 Recommendation: (a). Awaiting T3 ruling to author the emergent ticket.
+
+**Ruling (operator, T3, 2026-11-25): option (a)**, with one addition —
+proper tracing/observability must be built in so the entire agent
+lifecycle can be tracked. The operator probe of the failed run surfaced
+that the execution path currently emits no telemetry at all: the
+production wiring discards runner lifecycle events (`DiscardEvents`),
+drops gateway invocation spans (`NoopSpanSink`), never initializes the
+OTLP exporter the planning path already uses, and leaves facade events
+undrained in memory. Remediation is the emergent ticket **SALSA-2-21**
+(gateway reachability per option (a) + execution-path observability).
