@@ -129,6 +129,13 @@ pub fn codex_config_overrides(base_url: &str) -> Vec<String> {
         format!(
             "model_providers.{PROVIDER_ID}.env_http_headers={{\"X-Salsa-Request-Id\"=\"{REQUEST_ID_ENV}\",\"X-Salsa-Stage-Id\"=\"{STAGE_ID_ENV}\",\"X-Salsa-Stage-Name\"=\"{STAGE_NAME_ENV}\"}}"
         ),
+        // Upstream providers rate-limit in bursts (429 with Retry-After);
+        // the runtime's default retry budget gave up mid-stage during the
+        // Phase-2 dogfood. Raised so transient upstream throttling does not
+        // kill an otherwise healthy stage; facade budget refusals are
+        // terminal regardless of retries.
+        format!("model_providers.{PROVIDER_ID}.request_max_retries=10"),
+        format!("model_providers.{PROVIDER_ID}.stream_max_retries=10"),
         format!("model_provider={PROVIDER_ID}"),
     ]
 }
@@ -449,6 +456,8 @@ mod tests {
         assert!(joined.contains("env_key=SALSA_STAGE_TOKEN"));
         assert!(joined.contains("base_url=http://host.docker.internal:43117/v1"));
         assert!(joined.contains("X-Salsa-Request-Id"));
+        assert!(joined.contains("request_max_retries=10"));
+        assert!(joined.contains("stream_max_retries=10"));
         // Configuration names environment variables, never their values.
         assert!(!joined.contains("Bearer"));
     }

@@ -51,6 +51,23 @@ RUN set -eux; \
     /usr/local/bin/codex --version; \
     test -x /usr/local/bin/codex-code-mode-host
 
+# Rust DoD toolchain (Phase-2 dogfood): stage agents run `cargo fmt
+# --check`, `cargo clippy`, and `cargo test` inside the container with no
+# egress to static.rust-lang.org. The base image ships the minimal rustup
+# profile (no rustfmt/clippy) under a version-named toolchain, so the
+# workspace's `channel = "stable"` triggers a runtime network sync that the
+# stage proxy correctly denies. Install the components at build time
+# (rustup hash-verifies them against the pinned 1.95.0 channel manifest)
+# and pin the resolved toolchain + cargo PATH for login shells — the agent
+# runtime execs `bash -lc`, whose /etc/profile resets the image's PATH.
+RUN set -eux; \
+    rustup component add rustfmt clippy; \
+    toolchain="$(rustup show active-toolchain | head -n1 | awk '{print $1}')"; \
+    printf 'export PATH="/usr/local/cargo/bin:${PATH}"\nexport RUSTUP_TOOLCHAIN="%s"\n' "${toolchain}" \
+      > /etc/profile.d/50-salsa-rust.sh; \
+    chmod 0644 /etc/profile.d/50-salsa-rust.sh; \
+    bash -lc 'cargo fmt --version && cargo clippy --version && command -v cargo'
+
 # Non-root stage user (N1). Runtime code additionally verifies the image
 # user is non-root before launching a stage container.
 RUN useradd --create-home --uid 10001 --shell /bin/bash sandbox
