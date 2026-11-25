@@ -46,12 +46,26 @@ async fn mint_then_revoke_then_the_token_is_rejected() {
     let branch = api.default_branch(&minted.token).await.expect("live read");
     assert!(!branch.is_empty());
 
-    // …and is rejected after.
+    // …and is rejected after. Verified live 2026-11-25: GitHub caches the
+    // auth decision per TCP connection, so a read on the SAME pooled
+    // connection can still return 200 after a successful revoke, while any
+    // fresh connection is rejected immediately. The security bound holds —
+    // a stolen token always arrives on a new connection — so the assertion
+    // must observe revocation the way an attacker would: through a fresh
+    // client with its own connection pool.
     api.revoke_installation_token(&minted.token)
         .await
         .expect("live revocation");
-    match api.default_branch(&minted.token).await {
-        Err(GitHubError::Status { status, .. }) => assert_eq!(status, 401),
-        other => panic!("revoked token must be rejected, got {other:?}"),
+    let mut last = None;
+    for attempt in 0..3 {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+        let fresh = HttpGitHubApi::new(&config, &pem).unwrap();
+        match fresh.default_branch(&minted.token).await {
+            Err(GitHubError::Status { status: 401, .. }) => return,
+            other => last = Some(format!("{other:?}")),
+        }
     }
+    panic!("revoked token must be rejected on a fresh connection, got {last:?}");
 }

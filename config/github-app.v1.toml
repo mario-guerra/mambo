@@ -6,23 +6,19 @@
 # environment variable and refuses paths inside the worktree or files
 # readable by other users.
 #
-# The operator fills the placeholder values below after registering the
-# GitHub App ("salsa-bot") and installing it on the target repository. The
-# committed placeholders are deliberately fail-closed: `installation_id = 0`
-# is rejected by the loader, so publication refuses to run until the real
-# registration values are supplied. Loaded fail-closed by `crates/gh`:
-# unknown fields, missing fields, empty values, a non-https API base URL,
-# or malformed repository/bot identities refuse the whole config.
+# Registered 2026-11-25: GitHub App "salsa-bot" installed on the target
+# repository with contents:RW + pull_requests:RW. Loaded fail-closed by
+# `crates/gh`: unknown fields, missing fields, empty values, a non-https
+# API base URL, or malformed repository/bot identities refuse the whole
+# config.
 
 version = 1
 
-# GitHub App client id (JWT issuer). Placeholder until registration.
-app_client_id = "Iv23li0000000000PLACEHOLDER"
+# GitHub App client id (JWT issuer).
+app_client_id = "Iv23liaPRIdhiDnqdOUu"
 
-# Installation id of the App on the target repository. 0 is an invalid
-# placeholder: the loader rejects it so publication fails closed until the
-# operator records the real installation id.
-installation_id = 0
+# Installation id of the App on the target repository.
+installation_id = 185423479
 
 # The sole repository this factory publishes to, in owner/repo form.
 repository = "mario-guerra/salsa"
