@@ -21,11 +21,17 @@ ARG TARGETARCH
 ARG CODEX_RELEASE=rust-v0.171.0
 ARG CODEX_SHA256_ARM64=bcf50b836385e51bd2976ab2bbe92b1b08a1cbe37712eb8dbe378aa78d24871c
 ARG CODEX_SHA256_AMD64=01baa2e47809f8597be5b2f8abd4e4dfe3fb5bcb6e504c2fbaaad97056c15e8d
+# Tool-execution host required by the pinned Codex runtime (its tool router
+# spawns /usr/local/bin/codex-code-mode-host for every model-generated
+# command; without it, every stage tool call fails closed and a code stage
+# can never commit). Same release, same pinning discipline.
+ARG CODE_MODE_HOST_SHA256_ARM64=7669c881b78669b5f13ddb99996b5cef3fb10dab5b69f43be31d19e82e9cd62b
+ARG CODE_MODE_HOST_SHA256_AMD64=d78619030c1b8d0a4d9c9c67667c1bfa23ad9d9edc63d87ffeaa86796f3d868c
 
 RUN set -eux; \
     case "${TARGETARCH}" in \
-      arm64) codex_arch="aarch64"; codex_sha="${CODEX_SHA256_ARM64}" ;; \
-      amd64) codex_arch="x86_64"; codex_sha="${CODEX_SHA256_AMD64}" ;; \
+      arm64) codex_arch="aarch64"; codex_sha="${CODEX_SHA256_ARM64}"; host_sha="${CODE_MODE_HOST_SHA256_ARM64}" ;; \
+      amd64) codex_arch="x86_64"; codex_sha="${CODEX_SHA256_AMD64}"; host_sha="${CODE_MODE_HOST_SHA256_AMD64}" ;; \
       *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
     curl -fsSLo /tmp/codex.tar.gz \
@@ -35,7 +41,15 @@ RUN set -eux; \
     mv "/usr/local/bin/codex-${codex_arch}-unknown-linux-musl" /usr/local/bin/codex; \
     chmod 0755 /usr/local/bin/codex; \
     rm -f /tmp/codex.tar.gz; \
-    /usr/local/bin/codex --version
+    curl -fsSLo /tmp/codex-code-mode-host.tar.gz \
+      "https://github.com/openai/codex/releases/download/${CODEX_RELEASE}/codex-code-mode-host-${codex_arch}-unknown-linux-musl.tar.gz"; \
+    echo "${host_sha}  /tmp/codex-code-mode-host.tar.gz" | sha256sum -c -; \
+    tar -xzf /tmp/codex-code-mode-host.tar.gz -C /usr/local/bin; \
+    mv "/usr/local/bin/codex-code-mode-host-${codex_arch}-unknown-linux-musl" /usr/local/bin/codex-code-mode-host; \
+    chmod 0755 /usr/local/bin/codex-code-mode-host; \
+    rm -f /tmp/codex-code-mode-host.tar.gz; \
+    /usr/local/bin/codex --version; \
+    test -x /usr/local/bin/codex-code-mode-host
 
 # Non-root stage user (N1). Runtime code additionally verifies the image
 # user is non-root before launching a stage container.
