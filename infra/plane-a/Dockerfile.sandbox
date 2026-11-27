@@ -80,6 +80,14 @@ RUN set -eux; \
     env -u RUSTUP_TOOLCHAIN cargo --version; \
     cd / && rm -rf /tmp/toolchain-probe
 
+# Cap cargo build parallelism. Stage containers share the Docker VM's
+# memory with no per-container limit; an unconstrained `cargo test
+# --workspace` spawns one job per CPU and overlapping multi-GB test-binary
+# links exhaust the VM (ld killed with signal 9, and OOM-killed rustc jobs
+# surfacing as spurious E0463). Image-level ENV reaches every exec path,
+# including shell-free `docker exec` argv where profile.d never runs.
+ENV CARGO_BUILD_JOBS=4
+
 # Non-root stage user (N1). Runtime code additionally verifies the image
 # user is non-root before launching a stage container.
 RUN useradd --create-home --uid 10001 --shell /bin/bash sandbox
