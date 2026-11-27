@@ -92,11 +92,16 @@ impl CommandRunner for SystemRunner {
             }
             if Instant::now() >= deadline {
                 // Bounded termination and reaping: kill, then wait so no
-                // zombie outlives the supervised call.
+                // zombie outlives the supervised call. The drain threads are
+                // deliberately not joined: kill() reaches only the direct
+                // child, and a forked grandchild (e.g. dash fork-execs its
+                // -c command on some platforms) can hold the pipe write ends
+                // open past the deadline. The threads read discarded output
+                // and exit on their own once the pipes finally close.
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = join_drained(stdout);
-                let _ = join_drained(stderr);
+                drop(stdout);
+                drop(stderr);
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     format!("{program} exceeded the stage deadline and was terminated"),
