@@ -60,13 +60,25 @@ RUN set -eux; \
 # (rustup hash-verifies them against the pinned 1.95.0 channel manifest)
 # and pin the resolved toolchain + cargo PATH for login shells — the agent
 # runtime execs `bash -lc`, whose /etc/profile resets the image's PATH.
+# The pin must also hold for shell-free `docker exec` paths (the
+# deterministic test stage runs `cargo test` as direct argv, where
+# profile.d never executes), so the installed toolchain is additionally
+# symlinked as stable-<triple> ("stable" is a reserved rustup link name):
+# the workspace's `channel = "stable"` then resolves to a locally
+# installed toolchain with no network sync on any exec path.
 RUN set -eux; \
     rustup component add rustfmt clippy; \
     toolchain="$(rustup show active-toolchain | head -n1 | awk '{print $1}')"; \
+    triple="${toolchain#*.*.*-}"; \
+    ln -s "${toolchain}" "/usr/local/rustup/toolchains/stable-${triple}"; \
     printf 'export PATH="/usr/local/cargo/bin:${PATH}"\nexport RUSTUP_TOOLCHAIN="%s"\n' "${toolchain}" \
       > /etc/profile.d/50-salsa-rust.sh; \
     chmod 0644 /etc/profile.d/50-salsa-rust.sh; \
-    bash -lc 'cargo fmt --version && cargo clippy --version && command -v cargo'
+    bash -lc 'cargo fmt --version && cargo clippy --version && command -v cargo'; \
+    mkdir /tmp/toolchain-probe && cd /tmp/toolchain-probe; \
+    printf '[toolchain]\nchannel = "stable"\n' > rust-toolchain.toml; \
+    env -u RUSTUP_TOOLCHAIN cargo --version; \
+    cd / && rm -rf /tmp/toolchain-probe
 
 # Non-root stage user (N1). Runtime code additionally verifies the image
 # user is non-root before launching a stage container.
