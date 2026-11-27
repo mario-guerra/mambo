@@ -288,6 +288,11 @@ pub fn export_diff(workspace: &Path, pinned_base: &str) -> Result<Vec<u8>, GitOp
 /// (including runner-owned directories) are structurally excluded by
 /// `git archive`. The caller addresses the bytes by their CAS SHA-256;
 /// a Git commit or tree id is never the result-tree digest.
+///
+/// `tar.umask` is pinned to 022: `git archive` derives tar entry modes as
+/// `0666/0777 & ~tar.umask`, and its default umask of 002 emits 664/775 —
+/// which publish admission (gh::archive) refuses as non-canonical. Pinning
+/// restores the canonical 644/755 the tree entries represent.
 pub fn export_archive(workspace: &Path, commit: &str) -> Result<Vec<u8>, GitOpsError> {
     if !is_full_commit_id(commit) {
         return Err(GitOpsError::Git {
@@ -295,7 +300,10 @@ pub fn export_archive(workspace: &Path, commit: &str) -> Result<Vec<u8>, GitOpsE
             detail: format!("not a full commit id: {commit}"),
         });
     }
-    run_git(workspace, &["archive", "--format=tar", commit])
+    run_git(
+        workspace,
+        &["-c", "tar.umask=022", "archive", "--format=tar", commit],
+    )
 }
 
 /// Worktree mutations relative to `HEAD`, as `git status --porcelain`
@@ -406,6 +414,72 @@ mod tests {
             fs::read_to_string(target.join("work.txt")).unwrap(),
             "patch\n"
         );
+    }
+
+    #[test]
+    fn export_archive_emits_canonical_tar_modes() {
+        let (_temp, repo, _base) = base_repo();
+        let script = repo.join("run.sh");
+        fs::write(&script, "#!/bin/sh\n").unwrap();
+        let mut permissions = fs::metadata(&script).unwrap().permissions();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            permissions.set_mode(0o755);
+        }
+        fs::set_permissions(&script, permissions).unwrap();
+        git_in(&repo, &["add", "."]);
+        git_in(
+            &repo,
+            &[
+                "-c",
+                "user.name=salsa-test",
+                "-c",
+                "user.email=salsa-test@example.invalid",
+                "commit",
+                "--quiet",
+                "-m",
+                "add executable",
+            ],
+        );
+        let head = rev_parse_head(&repo).unwrap();
+
+        let archive = export_archive(&repo, &head).unwrap();
+        // Tar header: name at 0..100, mode octal text at 100..108. git
+        // archive defaults to tar.umask=002 (modes 664/775); the export
+        // must pin it so publish admission's 644/755 check accepts.
+        let mut offset = 0;
+        let mut modes = std::collections::BTreeMap::new();
+        while offset + 512 <= archive.len() {
+            let header = &archive[offset..offset + 512];
+            if header.iter().all(|&byte| byte == 0) {
+                break;
+            }
+            let name = String::from_utf8_lossy(&header[..100])
+                .trim_end_matches('\0')
+                .to_owned();
+            let mode = u32::from_str_radix(
+                String::from_utf8_lossy(&header[100..108])
+                    .trim_end_matches('\0')
+                    .trim(),
+                8,
+            )
+            .unwrap_or(0)
+                & 0o7777;
+            let size = usize::from_str_radix(
+                String::from_utf8_lossy(&header[124..136])
+                    .trim_end_matches('\0')
+                    .trim(),
+                8,
+            )
+            .unwrap_or(0);
+            if header[156] == b'0' || header[156] == 0 {
+                modes.insert(name, mode);
+            }
+            offset += 512 + size.div_ceil(512) * 512;
+        }
+        assert_eq!(modes.get("base.txt"), Some(&0o644));
+        assert_eq!(modes.get("run.sh"), Some(&0o755));
     }
 
     #[test]
