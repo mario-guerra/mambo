@@ -1064,3 +1064,20 @@ purpose-built headless stage skills and re-pin the three contracts.
 T3 approval covers creating `.agent/workflows/stage-{code,review,fix}.md`
 and the `skill_ref` re-pins in `contracts/stages/{code,review,fix}.v0.json`.
 The original solo-protocol workflows remain untouched.
+
+---
+
+## 2026-11-27 — SALSA-2-15 exit dogfood: closure note
+
+The exit dogfood converged and published. Every escalation raised by the
+dogfood execution attempts (interactive-skill hang, codex
+self-sandboxing, missing tool-host binary, turn caps / missing DoD
+toolchain / upstream 429s, Restate abort timeout, rustup offline channel
+resolution, linker OOM, grandchild pipe block, tar.umask archive modes)
+was dispositioned by a DoD-green glue fix and a successful re-run;
+the full defect chain and fix commits are recorded in
+`docs/reports/phase-2/SALSA-2-15-exit-report.md` §4–5. Accepted run:
+request `01a21e49-819c-7b26-baaa-d6a2cadb9a1a`, evidence seq 115,
+draft PR #1. No open escalations remain from the dogfood itself;
+pre-SALSA-2-14 historical pending escalations still await operator bulk
+disposition.

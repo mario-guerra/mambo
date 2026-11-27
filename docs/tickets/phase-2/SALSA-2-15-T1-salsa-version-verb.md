@@ -1,7 +1,10 @@
 # SALSA-2-15-T1: `salsa version` verb with build provenance
 
 **Parent:** SALSA-2-15 (Phase 2 exit dogfood target) · **Effort:** S
-**Status:** READY — built BY the factory, not by a dispatched builder.
+**Status:** DONE — built BY the factory (request
+`01a21e49-819c-7b26-baaa-d6a2cadb9a1a`); draft PR #1 open. Per
+SALSA-2-15 §3 the PR stays a draft; merging is a separate operator
+decision.
 
 ## 1. Overview
 

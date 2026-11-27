@@ -1,8 +1,9 @@
 # SALSA-2-15: Phase 2 exit dogfood — the factory builds one of its own tickets
 
-**Sprint:** 2 · **Priority:** P0 · **Effort:** M · **Status:** READY — all
-dependencies merged (SALSA-2-00…2-14, 2-16…2-19); live run BLOCKED on
-operator preconditions (§4) until the GitHub App is registered.
+**Sprint:** 2 · **Priority:** P0 · **Effort:** M · **Status:** COMPLETE —
+exit dogfood converged (request `01a21e49-819c-7b26-baaa-d6a2cadb9a1a`);
+draft PR #1 published by salsa-bot; all verifications clean. See
+`docs/reports/phase-2/SALSA-2-15-exit-report.md`.
 **Dispatch mode:** operator-driven live run + architect-authored exit
 report (not a factory planning run; this ticket *is* the factory's own
 pipeline exercised end-to-end).
