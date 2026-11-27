@@ -42,6 +42,17 @@ while [ "$attempt" -lt 60 ]; do
   case "$status" in
     2??|409)
       echo "deployment $DEPLOYMENT_URI registered (HTTP $status)"
+      # Stage handlers block for the full stage wall budget (up to 1h), far
+      # beyond Restate's default 1m inactivity / 10m abort timeouts, which
+      # would sever the invocation mid-stage and strand the sandbox. Raise
+      # both to cover the largest wall budget plus margin.
+      for service in ExecutionWorkflow PlanningStageService PlanWorkflow; do
+        timeout_status=$(curl -s -o /dev/null -w '%{http_code}' \
+          -X PATCH "$RESTATE_ADMIN_URL/services/$service" \
+          -H 'Content-Type: application/json' \
+          -d '{"inactivity_timeout":"75m","abort_timeout":"75m"}' || true)
+        echo "service $service timeouts raised (HTTP $timeout_status)"
+      done
       # Healthcheck marker: the service is healthy only once registered.
       touch /tmp/deployment-registered
       registered=yes
