@@ -137,3 +137,13 @@ rustup still ignore the pin; local DoD on such hosts remains advisory,
 with CI as the authority. Operator option recorded: install rustup
 locally for exact parity. The red run itself serves as organic AC2
 red-run evidence for SALSA-3-01 (CI fails on warnings).
+
+Operator ruling (2026-11-29, post-fix): the fix-forward-by-architect
+lane used here and in E3-04 is CLOSED. The factory must be
+self-healing; the architect is scaffolding, not a runtime component,
+and no future decision or plan may assume its involvement. From now
+on, defects in the factory's own codebase are remediated by the
+factory itself (ticket -> plan -> build -> publish), with the operator
+as the only human touchpoint. The autonomous CI-red -> remediation
+intake loop is recorded as enterprise gap ledger #32; until it is
+built, remediation tickets are operator-submitted and factory-built.
