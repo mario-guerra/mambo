@@ -3,6 +3,7 @@
 mod identity_check;
 mod migrate;
 mod plan;
+mod version;
 
 use std::{
     collections::BTreeMap,
@@ -66,6 +67,12 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Report the compiled package version and Git provenance.
+    Version {
+        /// Emit the fixed machine-readable version contract.
+        #[arg(long)]
+        json: bool,
+    },
     /// Verify the complete evidence hash chain using FACTORY_WRITER_DATABASE_URL.
     VerifyChain {
         /// Emit stable JSON fields: status, records_checked, last_seq, chain_head,
@@ -263,6 +270,7 @@ enum ArtifactCommand {
 
 fn main() -> ExitCode {
     match Cli::parse().command {
+        Some(Command::Version { json }) => version::version_command(json),
         Some(Command::VerifyChain { json }) => verify_chain_command(json),
         Some(Command::Evidence {
             request_id,
