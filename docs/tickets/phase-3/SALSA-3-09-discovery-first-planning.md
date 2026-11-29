@@ -1,8 +1,8 @@
 # SALSA-3-09 — Discovery-first planning skill *(direct)*
 
 **Sprint:** 3 / W1 (pulled ahead — gates W0 completion) ·
-**Priority:** P0 · **Effort:** S · **Status:** AWAITING T3 GRANT
-(scoped skill-edit exception; see §6)
+**Priority:** P0 · **Effort:** S · **Status:** READY (T3 grant
+recorded 2026-11-29; see §6)
 
 **Depends on:** nothing buildable — ratified by SCOPE.md Amendment A3
 (2026-11-29). Blocks the regression re-runs of SALSA-3-04 and
@@ -98,10 +98,8 @@ plan for each closes the escalations.
 Editing `.agent/workflows/architect.md`, `revise.md` and repinning
 `contracts/stages/{architect,revise}.v0.json` requires a scoped T3
 exception covering exactly those four files, this ticket only
-(precedent: A1 extension for SALSA-3-07). Amendment A3 anticipates
-this grant at W1 decomposition; this ticket is that decomposition
-for the planning-skill item. Status flips to READY when the grant is
-recorded here.
+(precedent: A1 extension for SALSA-3-07). **GRANTED 2026-11-29 by
+operator/mario-guerra** — recorded as the A3 extension in SCOPE.md.
 
 ## 7. Out of scope
 

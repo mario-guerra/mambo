@@ -34,9 +34,15 @@ escalations E3-02/E3-03, against the successful SALSA-3-03
 counter-example). SALSA-3-04 and SALSA-3-08 are PARKED and re-run as
 regression tests of the improved skill; SALSA-3-06 remains serialized
 behind SALSA-3-08. The skill edit requires repinning
-`skill_ref.content_hash` in `contracts/stages/*.v0.json`; the scoped
-T3 exception for exactly those files will be granted at W1
-decomposition (precedent: the A1 extension for SALSA-3-07).
+`skill_ref.content_hash` in `contracts/stages/*.v0.json`. **A3
+extension (2026-11-29, operator-approved at SALSA-3-09 authoring):**
+the operator grants a T3 exception scoped to **SALSA-3-09 only**,
+covering exactly `.agent/workflows/architect.md`,
+`.agent/workflows/revise.md` (additive directive text) and the
+corresponding `skill_ref.content_hash` repins in
+`contracts/stages/architect.v0.json` and
+`contracts/stages/revise.v0.json` (precedent: the A1 extension for
+SALSA-3-07).
 
 **A1 extension (2026-11-29, operator-approved at W0 decomposition):**
 W0-7's skill directives require editing locked stage-skill files. The
