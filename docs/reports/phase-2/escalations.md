@@ -1108,3 +1108,17 @@ construction fidelity-preserving for tracked-but-ignored files, and
 (b) add a publish-admission invariant: any file deleted relative to the
 pinned base must be attributable to the agent's declared change set,
 else refuse. Fail-closed, same posture as the mode and budget checks.
+
+---
+
+## 2026-11-29 — Bulk disposition executed (operator ruling)
+
+Operator approved the bulk disposition of all 41 historical unresolved
+escalations (25 critique, 10 code, 4 test, 1 review, 1 admission).
+Executed via `salsa escalation resolve --decision reject
+--approver operator/mario-guerra --disposition-file
+docs/reports/phase-2/bulk-disposition-2026-11-29.md` — 41/41 succeeded,
+0 failures. Chain grew seq 115 → 156 and verifies clean (head hash
+`4e805654d004270b2017d2f4aea08ce5f2fb1cb636de7f18f4ad5938dc45798f`).
+`salsa escalation list` is now empty. E2-22 was excluded and remains
+OPEN pending its Phase 3 fix ticket.

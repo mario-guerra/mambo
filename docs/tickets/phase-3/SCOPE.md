@@ -1,9 +1,11 @@
-# Phase 3 scope — Operator & User Experience (DRAFT)
+# Phase 3 scope — Operator & User Experience (RATIFIED)
 
-**Status: DRAFT — not ratified.** Authored 2026-11-20 at operator request
-as forward-looking scope; nothing here is buildable until the operator
-ratifies a final version after Phase 2 exit (SALSA-2-15). Phase 2 scope
-and tickets take precedence over anything in this document.
+**Status: RATIFIED 2026-11-29 by operator/mario-guerra — W1–W4 in
+scope, W5 (conversational intake) CUT.** Authored 2026-11-20 as
+forward-looking scope; ratified after the Phase 2 exit dogfood
+converged (SALSA-2-15, draft PR #1 merged). Build order: W1 → W3
+(runs index first) → W2 → W4. W5 is removed from Phase 3 entirely;
+revisiting it requires a new scope amendment.
 
 ## Mission
 
@@ -85,12 +87,13 @@ authority differentiated by role (requester vs approver vs operator),
 and the producer-never-approves invariant enforced across *people*, not
 just stages. This is the gate for any real second user.
 
-### W5 — Conversational intake (explicitly deferred candidate)
+### W5 — Conversational intake (CUT at ratification, 2026-11-29)
 
 Drafting a ticket interactively ("chat" in the architecture diagram).
 Deliberately last and severable: it depends on W1 (a ticket contract to
 draft against) and adds the least governance value per unit of effort.
-Ratification may cut it from Phase 3 without affecting W1–W4.
+**Cut from Phase 3 at ratification per the section's own severability
+clause; not buildable without a new scope amendment.**
 
 ## Non-goals (Phase 3 explicitly does not include)
 
