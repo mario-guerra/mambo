@@ -1,8 +1,12 @@
-//! Publication of one completed execution request (SALSA-2-13): verify the
-//! durable execution facts, assemble the result-tree commit on the pinned
-//! base, push `salsa/<request-id>`, open (or adopt) the draft pull
-//! request, post (or adopt) the single evidence comment, record the
-//! durable publication facts, and always finalize the credential.
+//! Publication of one completed execution request (SALSA-2-13, extended
+//! by SALSA-3-08): verify the durable execution facts, assemble the
+//! result-tree commit on the pinned base, and push `salsa/<request-id>`
+//! to the selected target. The local target (ADR-0010's golden path)
+//! pushes to an operator-configured local Git repository with zero
+//! GitHub credentials and zero GitHub API calls; the GitHub target
+//! additionally opens (or adopts) the draft pull request, posts (or
+//! adopts) the single evidence comment, and always finalizes the
+//! credential. Both targets record the durable publication facts.
 //!
 //! Admission is fail-closed and happens before any credential is minted
 //! or any remote mutation is attempted. Idempotency is content-anchored:
@@ -11,6 +15,7 @@
 //! the evidence chain (ticket N9.1).
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use artifact_store::ArtifactStore;
 use chrono::Utc;
@@ -33,7 +38,9 @@ use crate::credentials::{MintError, RevocationOutcome, finalize_credential, mint
 use crate::gitwork::{
     GitError, commit_worktree, fetch, init_repo, ls_remote_head, push_commit, remote_tree_files,
 };
-use crate::persistence::{CredentialLedger, GhStoreError, PublicationLedger, PublicationRecord};
+use crate::persistence::{
+    CredentialLedger, GhStoreError, PublicationLedger, PublicationRecord, PublicationTarget,
+};
 use crate::scan;
 
 /// The ticket-mandated measure key carrying the admitted ticket digest in
@@ -51,17 +58,40 @@ pub fn publication_branch(request_id: Uuid) -> String {
     format!("salsa/{request_id}")
 }
 
+/// Commit identity of local-target publications (SALSA-3-08): the local
+/// golden path requires no GitHub App configuration, so authorship is a
+/// fixed factory identity. Provenance is anchored by the result-tree
+/// digest in the commit message, never by authorship.
+pub const LOCAL_BOT_NAME: &str = "salsa-factory";
+/// See [`LOCAL_BOT_NAME`].
+pub const LOCAL_BOT_EMAIL: &str = "salsa-factory@localhost";
+
+/// Where to publish. The `Local` variant structurally carries no GitHub
+/// API handle, App configuration, or credential inputs: the golden path
+/// (ADR-0010) cannot mint, revoke, or call GitHub by construction.
+pub enum PublishTarget<'a> {
+    /// An operator-configured local Git repository (bare or a working
+    /// clone), addressed as a path remote and mutated only by the
+    /// creation of the publication ref.
+    Local { repository: &'a Path },
+    /// The configured GitHub repository, with the full draft-PR and
+    /// evidence-comment workflow under a short-lived minted credential.
+    GitHub {
+        config: &'a GitHubAppConfig,
+        api: &'a dyn GitHubApi,
+        /// The authenticated git remote (https in production; tests
+        /// inject local bare repositories).
+        remote_url: &'a str,
+    },
+}
+
 /// Everything `publish` needs. The caller (CLI) has already verified the
 /// evidence hash chain; `evidence` carries the request's envelope bytes in
 /// chain order.
 pub struct PublishContext<'a> {
     pub request_id: Uuid,
-    pub config: &'a GitHubAppConfig,
+    pub target: PublishTarget<'a>,
     pub policy: &'a IdentityPolicy,
-    pub api: &'a dyn GitHubApi,
-    /// The authenticated git remote (https in production; tests inject
-    /// local bare repositories).
-    pub remote_url: &'a str,
     pub pool: PgPool,
     pub evidence: &'a [Vec<u8>],
     /// Pinned secret/dependency scanner configuration for the admission
@@ -77,6 +107,11 @@ pub struct PublicationFacts {
     /// True when an identical prior publication was adopted instead of
     /// re-executed.
     pub reused: bool,
+    /// The rendered evidence envelope of a fresh local publication, for
+    /// the CLI to deliver to the operator. `None` for GitHub targets
+    /// (the envelope lands as the PR comment) and for durable replays
+    /// (the body is re-derivable from the same durable inputs).
+    pub envelope_markdown: Option<String>,
 }
 
 /// Every way publication refuses or fails. Variants carry no token
@@ -182,6 +217,7 @@ pub async fn publish(context: PublishContext<'_>) -> Result<PublicationFacts, Pu
             return Ok(PublicationFacts {
                 record: existing,
                 reused: true,
+                envelope_markdown: None,
             });
         }
         return Err(PublishError::Conflict(format!(
@@ -258,15 +294,20 @@ pub async fn publish(context: PublishContext<'_>) -> Result<PublicationFacts, Pu
         .content;
     let pr_title = ticket_title(&ticket_bytes)?;
 
-    // 8. Pinned target: the sole target binding must name the configured
-    //    repository.
+    // 8. Pinned target: exactly one target binding supplies the pinned
+    //    base. For GitHub it must also name the configured repository;
+    //    for local targets containment is enforced by fetching the
+    //    pinned base from the local repository itself (a target that
+    //    does not contain it fails closed below).
     let target_refs = envelope.provenance.target_refs.clone().unwrap_or_default();
     let target = parse_sole_target(&target_refs)
         .map_err(|error| PublishError::Admission(format!("target binding: {error:?}")))?;
-    if target.repository != context.config.repository {
+    if let PublishTarget::GitHub { config, .. } = &context.target
+        && target.repository != config.repository
+    {
         return Err(PublishError::Admission(format!(
             "execution target repository {:?} is not the configured publication repository {:?}",
-            target.repository, context.config.repository
+            target.repository, config.repository
         )));
     }
 
@@ -286,20 +327,50 @@ pub async fn publish(context: PublishContext<'_>) -> Result<PublicationFacts, Pu
         &final_operation.stage_name,
     );
 
-    // 11. Credential window: mint (audit row persists first), do all
-    //     remote work, then always finalize.
+    // 11. Target dispatch. Shared admission (steps 1–10) is complete;
+    //     only target-specific side effects remain.
+    let (config, api, remote_url) = match context.target {
+        PublishTarget::Local { repository } => {
+            // The golden path: push-only local publication. No
+            // credential exists on this arm by construction.
+            return publish_local(
+                context.request_id,
+                &publications,
+                repository,
+                &target.pinned_ref,
+                &tree,
+                &tree_digest,
+                &claimed_digest,
+                &comment_body,
+                context.scanners,
+            )
+            .await;
+        }
+        PublishTarget::GitHub {
+            config,
+            api,
+            remote_url,
+        } => (config, api, remote_url),
+    };
+
+    // Credential window (GitHub only): mint (audit row persists first),
+    // do all remote work, then always finalize.
     let minted = mint_credential(
-        context.api,
+        api,
         &ledger,
         context.request_id,
-        context.config.installation_id,
-        &context.config.repository,
+        config.installation_id,
+        &config.repository,
     )
     .await
     .map_err(PublishError::Mint)?;
 
     let publication = publish_with_token(
-        &context,
+        context.request_id,
+        config,
+        api,
+        remote_url,
+        context.scanners,
         &publications,
         &minted.token,
         &target.pinned_ref,
@@ -311,7 +382,7 @@ pub async fn publish(context: PublishContext<'_>) -> Result<PublicationFacts, Pu
     )
     .await;
 
-    let revocation = finalize_credential(context.api, &ledger, minted.mint_id, &minted.token).await;
+    let revocation = finalize_credential(api, &ledger, minted.mint_id, &minted.token).await;
 
     match (publication, revocation) {
         (Ok(facts), Ok(RevocationOutcome::Revoked)) => Ok(facts),
@@ -334,29 +405,43 @@ pub async fn publish(context: PublishContext<'_>) -> Result<PublicationFacts, Pu
     }
 }
 
-/// The remote-side work performed while the credential is live: branch
-/// create-or-adopt, draft PR create-or-adopt, comment create-or-adopt,
-/// then the durable publication record.
+/// The outcome of the target-agnostic branch phase.
+#[derive(Debug)]
+pub struct BranchOutcome {
+    /// The head commit of `salsa/<request-id>` on the target.
+    pub head_sha: String,
+    /// False when an existing identical branch was adopted without any
+    /// ref update.
+    pub pushed: bool,
+}
+
+/// The shared, target-agnostic git phase (SALSA-3-08): fail-closed guard
+/// evaluation over the pinned base, then content-anchored create-or-adopt
+/// of the publication branch. Runs entirely in an isolated temporary
+/// workspace; the target is touched only as a remote, and the only
+/// possible mutation is the non-forced creation of `salsa/<request-id>`.
+/// `token` is `None` for local path remotes.
 #[allow(clippy::too_many_arguments)]
-async fn publish_with_token(
-    context: &PublishContext<'_>,
-    publications: &PublicationLedger,
-    token: &SecretToken,
+pub fn admit_and_push_branch(
+    request_id: Uuid,
+    remote_url: &str,
+    token: Option<&SecretToken>,
     pinned_base: &str,
     tree: &ValidatedTree,
     tree_digest: &str,
     claimed_digest: &str,
-    pr_title: &str,
-    comment_body: &str,
-) -> Result<PublicationFacts, PublishError> {
-    let branch = publication_branch(context.request_id);
+    bot_name: &str,
+    bot_email: &str,
+    scanners: &scan::ScannerConfig,
+) -> Result<BranchOutcome, PublishError> {
+    let branch = publication_branch(request_id);
     let workdir = tempfile::tempdir().map_err(|error| PublishError::Io(error.to_string()))?;
     let work = workdir.path();
     init_repo(work).map_err(PublishError::Git)?;
 
     // The guard runs after a read-only fetch of the pinned base but before
     // materialization, commit creation, push, or any GitHub API operation.
-    fetch(work, context.remote_url, pinned_base, Some(token)).map_err(|error| {
+    fetch(work, remote_url, pinned_base, token).map_err(|error| {
         PublishError::Admission(format!(
             "pinned base {pinned_base} could not be fetched for guard evaluation: {error}"
         ))
@@ -370,15 +455,12 @@ async fn publish_with_token(
     // SALSA-3-02: the secret and dependency-advisory guards run at the
     // same fail-closed seam, still before materialization, commit, push,
     // or any GitHub API mutation.
-    scan::evaluate(context.scanners, &base_files, tree).map_err(PublishError::Admission)?;
+    scan::evaluate(scanners, &base_files, tree).map_err(PublishError::Admission)?;
 
     // Branch create-or-adopt, anchored on canonical tree content.
-    let head_sha = match ls_remote_head(work, context.remote_url, &branch, Some(token))
-        .map_err(PublishError::Git)?
-    {
+    match ls_remote_head(work, remote_url, &branch, token).map_err(PublishError::Git)? {
         Some(remote_head) => {
-            fetch(work, context.remote_url, &remote_head, Some(token))
-                .map_err(PublishError::Git)?;
+            fetch(work, remote_url, &remote_head, token).map_err(PublishError::Git)?;
             let remote_files = remote_tree_files(work, &remote_head).map_err(|error| {
                 PublishError::Conflict(format!(
                     "existing branch {branch} cannot be content-verified: {error}"
@@ -391,10 +473,13 @@ async fn publish_with_token(
                      (remote tree {remote_digest}, verified tree {tree_digest}); refusing to touch it"
                 )));
             }
-            remote_head
+            Ok(BranchOutcome {
+                head_sha: remote_head,
+                pushed: false,
+            })
         }
         None => {
-            fetch(work, context.remote_url, pinned_base, Some(token)).map_err(|error| {
+            fetch(work, remote_url, pinned_base, token).map_err(|error| {
                 PublishError::Git(GitError(format!(
                     "pinned base {pinned_base} could not be fetched: {error}"
                 )))
@@ -404,23 +489,111 @@ async fn publish_with_token(
                 work,
                 pinned_base,
                 &tree.files,
-                &context.config.bot_name,
-                &context.config.bot_email,
-                &format!(
-                    "SALSA publication {}\n\nresult-tree {claimed_digest}",
-                    context.request_id
-                ),
+                bot_name,
+                bot_email,
+                &format!("SALSA publication {request_id}\n\nresult-tree {claimed_digest}"),
             )
             .map_err(PublishError::Git)?;
-            push_commit(work, context.remote_url, &commit, &branch, Some(token))
-                .map_err(PublishError::Git)?;
-            commit
+            push_commit(work, remote_url, &commit, &branch, token).map_err(PublishError::Git)?;
+            Ok(BranchOutcome {
+                head_sha: commit,
+                pushed: true,
+            })
         }
+    }
+}
+
+/// Local-target publication (ADR-0010's golden path): the shared branch
+/// phase against the local path remote with no token, then the durable
+/// record. No credential and no GitHub API exist on this path.
+#[allow(clippy::too_many_arguments)]
+async fn publish_local(
+    request_id: Uuid,
+    publications: &PublicationLedger,
+    repository: &Path,
+    pinned_base: &str,
+    tree: &ValidatedTree,
+    tree_digest: &str,
+    claimed_digest: &str,
+    envelope_markdown: &str,
+    scanners: &scan::ScannerConfig,
+) -> Result<PublicationFacts, PublishError> {
+    let remote_url = repository.to_str().ok_or_else(|| {
+        PublishError::Admission(format!(
+            "local target path {} is not valid UTF-8",
+            repository.display()
+        ))
+    })?;
+    let outcome = admit_and_push_branch(
+        request_id,
+        remote_url,
+        None,
+        pinned_base,
+        tree,
+        tree_digest,
+        claimed_digest,
+        LOCAL_BOT_NAME,
+        LOCAL_BOT_EMAIL,
+        scanners,
+    )?;
+    let record = PublicationRecord {
+        request_id,
+        result_tree_digest: claimed_digest.to_owned(),
+        branch: publication_branch(request_id),
+        head_sha: outcome.head_sha,
+        target: PublicationTarget::Local,
+        pr_number: None,
+        pr_url: None,
+        comment_id: None,
+        created_at: Utc::now(),
     };
+    publications
+        .insert(&record)
+        .await
+        .map_err(PublishError::Store)?;
+    Ok(PublicationFacts {
+        record,
+        reused: false,
+        envelope_markdown: Some(envelope_markdown.to_owned()),
+    })
+}
+
+/// The remote-side work performed while the credential is live: branch
+/// create-or-adopt, draft PR create-or-adopt, comment create-or-adopt,
+/// then the durable publication record.
+#[allow(clippy::too_many_arguments)]
+async fn publish_with_token(
+    request_id: Uuid,
+    config: &GitHubAppConfig,
+    api: &dyn GitHubApi,
+    remote_url: &str,
+    scanners: &scan::ScannerConfig,
+    publications: &PublicationLedger,
+    token: &SecretToken,
+    pinned_base: &str,
+    tree: &ValidatedTree,
+    tree_digest: &str,
+    claimed_digest: &str,
+    pr_title: &str,
+    comment_body: &str,
+) -> Result<PublicationFacts, PublishError> {
+    let branch = publication_branch(request_id);
+    let head_sha = admit_and_push_branch(
+        request_id,
+        remote_url,
+        Some(token),
+        pinned_base,
+        tree,
+        tree_digest,
+        claimed_digest,
+        &config.bot_name,
+        &config.bot_email,
+        scanners,
+    )?
+    .head_sha;
 
     // Draft PR create-or-adopt.
-    let pulls = context
-        .api
+    let pulls = api
         .pull_requests_for_head(token, &branch)
         .await
         .map_err(PublishError::GitHub)?;
@@ -430,19 +603,15 @@ async fn publish_with_token(
         .collect();
     let pull = match matching.len() {
         0 => {
-            let base = context
-                .api
+            let base = api
                 .default_branch(token)
                 .await
                 .map_err(PublishError::GitHub)?;
             let body = format!(
                 "Automated SALSA publication.\n\n\
-                 - Request: `{}`\n- Result tree: `{claimed_digest}`\n",
-                context.request_id
+                 - Request: `{request_id}`\n- Result tree: `{claimed_digest}`\n"
             );
-            context
-                .api
-                .create_draft_pull_request(token, pr_title, &body, &branch, &base)
+            api.create_draft_pull_request(token, pr_title, &body, &branch, &base)
                 .await
                 .map_err(PublishError::GitHub)?
         }
@@ -466,9 +635,8 @@ async fn publish_with_token(
 
     // Evidence comment create-or-adopt: exactly one marker comment,
     // authored by the configured bot, agreeing on the digest.
-    let marker = publication_marker(context.request_id);
-    let comments = context
-        .api
+    let marker = publication_marker(request_id);
+    let comments = api
         .issue_comments(token, pull.number)
         .await
         .map_err(PublishError::GitHub)?;
@@ -478,19 +646,17 @@ async fn publish_with_token(
         .collect();
     let comment_id = match marked.len() {
         0 => {
-            context
-                .api
-                .create_issue_comment(token, pull.number, comment_body)
+            api.create_issue_comment(token, pull.number, comment_body)
                 .await
                 .map_err(PublishError::GitHub)?
                 .id
         }
         1 => {
             let existing = marked[0];
-            if existing.author_login != context.config.bot_name {
+            if existing.author_login != config.bot_name {
                 return Err(PublishError::Conflict(format!(
                     "publication comment on #{} is authored by {:?}, not the configured bot {:?}",
-                    pull.number, existing.author_login, context.config.bot_name
+                    pull.number, existing.author_login, config.bot_name
                 )));
             }
             if !existing.body.contains(claimed_digest) {
@@ -512,13 +678,14 @@ async fn publish_with_token(
 
     // Durable facts only after branch, PR, and comment all exist.
     let record = PublicationRecord {
-        request_id: context.request_id,
+        request_id,
         result_tree_digest: claimed_digest.to_owned(),
         branch,
         head_sha,
-        pr_number: pull.number as i64,
-        pr_url: pull.html_url.clone(),
-        comment_id: comment_id as i64,
+        target: PublicationTarget::Github,
+        pr_number: Some(pull.number as i64),
+        pr_url: Some(pull.html_url.clone()),
+        comment_id: Some(comment_id as i64),
         created_at: Utc::now(),
     };
     publications
@@ -528,6 +695,7 @@ async fn publish_with_token(
     Ok(PublicationFacts {
         record,
         reused: false,
+        envelope_markdown: None,
     })
 }
 

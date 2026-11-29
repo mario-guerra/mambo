@@ -12,7 +12,7 @@ use std::str::FromStr;
 
 use chrono::{Duration, Utc};
 use gh::persistence::{
-    CredentialLedger, GhStoreError, PublicationLedger, PublicationRecord,
+    CredentialLedger, GhStoreError, PublicationLedger, PublicationRecord, PublicationTarget,
     REVOCATION_EXCEPTION_PREFIX,
 };
 use sqlx::PgPool;
@@ -244,16 +244,18 @@ async fn publication_records_round_trip_and_refuse_duplicates() {
         result_tree_digest: format!("sha256:{}", "a".repeat(64)),
         branch: "salsa/req".to_owned(),
         head_sha: "b".repeat(40),
-        pr_number: 7,
-        pr_url: "https://github.com/mario-guerra/salsa/pull/7".to_owned(),
-        comment_id: 99,
+        target: PublicationTarget::Github,
+        pr_number: Some(7),
+        pr_url: Some("https://github.com/mario-guerra/salsa/pull/7".to_owned()),
+        comment_id: Some(99),
         created_at: Utc::now(),
     };
     ledger.insert(&record).await.unwrap();
     let read = ledger.get(record.request_id).await.unwrap().unwrap();
     assert_eq!(read.result_tree_digest, record.result_tree_digest);
     assert_eq!(read.branch, record.branch);
-    assert_eq!(read.pr_number, 7);
+    assert_eq!(read.target, PublicationTarget::Github);
+    assert_eq!(read.pr_number, Some(7));
     assert_eq!(ledger.all().await.unwrap().len(), 1);
 
     // One publication record per request, forever.
@@ -264,6 +266,36 @@ async fn publication_records_round_trip_and_refuse_duplicates() {
     malformed.request_id = Uuid::now_v7();
     malformed.result_tree_digest = "not-a-digest".to_owned();
     assert!(ledger.insert(&malformed).await.is_err());
+
+    // SALSA-3-08: a local record round-trips with no PR-shaped fields.
+    let local = PublicationRecord {
+        request_id: Uuid::now_v7(),
+        result_tree_digest: format!("sha256:{}", "e".repeat(64)),
+        branch: "salsa/local".to_owned(),
+        head_sha: "f".repeat(40),
+        target: PublicationTarget::Local,
+        pr_number: None,
+        pr_url: None,
+        comment_id: None,
+        created_at: Utc::now(),
+    };
+    ledger.insert(&local).await.unwrap();
+    let read = ledger.get(local.request_id).await.unwrap().unwrap();
+    assert_eq!(read.target, PublicationTarget::Local);
+    assert_eq!(read.pr_number, None);
+    assert_eq!(read.pr_url, None);
+    assert_eq!(read.comment_id, None);
+
+    // The target-shape CHECK refuses mixed shapes: a local record with a
+    // PR number, and a github record missing one.
+    let mut mixed = local.clone();
+    mixed.request_id = Uuid::now_v7();
+    mixed.pr_number = Some(12);
+    assert!(ledger.insert(&mixed).await.is_err());
+    let mut partial = record.clone();
+    partial.request_id = Uuid::now_v7();
+    partial.comment_id = None;
+    assert!(ledger.insert(&partial).await.is_err());
 
     db.drop_database().await;
 }
@@ -286,9 +318,10 @@ async fn the_writer_role_cannot_update_or_delete_audit_history() {
             result_tree_digest: format!("sha256:{}", "c".repeat(64)),
             branch: "salsa/x".to_owned(),
             head_sha: "d".repeat(40),
-            pr_number: 1,
-            pr_url: "https://example.invalid/pr/1".to_owned(),
-            comment_id: 2,
+            target: PublicationTarget::Github,
+            pr_number: Some(1),
+            pr_url: Some("https://example.invalid/pr/1".to_owned()),
+            comment_id: Some(2),
             created_at: Utc::now(),
         })
         .await

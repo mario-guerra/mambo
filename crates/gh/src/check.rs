@@ -331,9 +331,10 @@ mod tests {
                 result_tree_digest: digest.to_owned(),
                 branch: format!("salsa/{}", Uuid::from_u128(id)),
                 head_sha: "a".repeat(40),
-                pr_number: 7,
-                pr_url: "https://github.com/mario-guerra/salsa/pull/7".to_owned(),
-                comment_id: 9,
+                target: crate::persistence::PublicationTarget::Github,
+                pr_number: Some(7),
+                pr_url: Some("https://github.com/mario-guerra/salsa/pull/7".to_owned()),
+                comment_id: Some(9),
                 created_at: Utc::now(),
             }
         }

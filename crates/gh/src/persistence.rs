@@ -56,16 +56,45 @@ pub struct CredentialDispositionRow {
     pub created_at: DateTime<Utc>,
 }
 
-/// The durable idempotency record of one completed publication.
+/// Where a publication landed (SALSA-3-08). Serialized as the exact
+/// lowercase text the `publication_records.target` CHECK admits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublicationTarget {
+    Github,
+    Local,
+}
+
+impl PublicationTarget {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Github => "github",
+            Self::Local => "local",
+        }
+    }
+
+    fn parse(text: &str) -> Result<Self, GhStoreError> {
+        match text {
+            "github" => Ok(Self::Github),
+            "local" => Ok(Self::Local),
+            other => Err(GhStoreError(format!("unknown publication target: {other}"))),
+        }
+    }
+}
+
+/// The durable idempotency record of one completed publication. The
+/// PR-shaped fields are target-conditional: always present for `github`,
+/// always absent for `local` (schema-enforced by
+/// `publication_records_target_shape`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublicationRecord {
     pub request_id: Uuid,
     pub result_tree_digest: String,
     pub branch: String,
     pub head_sha: String,
-    pub pr_number: i64,
-    pub pr_url: String,
-    pub comment_id: i64,
+    pub target: PublicationTarget,
+    pub pr_number: Option<i64>,
+    pub pr_url: Option<String>,
+    pub comment_id: Option<i64>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -267,7 +296,7 @@ impl CredentialLedger {
 }
 
 const PUBLICATION_COLUMNS: &str = "request_id::text AS request_id, result_tree_digest, branch, \
-     head_sha, pr_number, pr_url, comment_id, \
+     head_sha, target, pr_number, pr_url, comment_id, \
      (extract(epoch FROM created_at) * 1000000)::bigint AS created_at_us";
 
 fn publication_row(row: &sqlx::postgres::PgRow) -> Result<PublicationRecord, GhStoreError> {
@@ -277,6 +306,7 @@ fn publication_row(row: &sqlx::postgres::PgRow) -> Result<PublicationRecord, GhS
         result_tree_digest: row.try_get("result_tree_digest")?,
         branch: row.try_get("branch")?,
         head_sha: row.try_get::<String, _>("head_sha")?.trim().to_owned(),
+        target: PublicationTarget::parse(row.try_get::<String, _>("target")?.as_str())?,
         pr_number: row.try_get("pr_number")?,
         pr_url: row.try_get("pr_url")?,
         comment_id: row.try_get("comment_id")?,
@@ -300,13 +330,15 @@ impl PublicationLedger {
     pub async fn insert(&self, record: &PublicationRecord) -> Result<(), GhStoreError> {
         sqlx::query(
             "INSERT INTO publication_records \
-             (request_id, result_tree_digest, branch, head_sha, pr_number, pr_url, comment_id) \
-             VALUES ($1::uuid, $2, $3, $4, $5, $6, $7)",
+             (request_id, result_tree_digest, branch, head_sha, target, pr_number, pr_url, \
+              comment_id) \
+             VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8)",
         )
         .bind(record.request_id.to_string())
         .bind(&record.result_tree_digest)
         .bind(&record.branch)
         .bind(&record.head_sha)
+        .bind(record.target.as_str())
         .bind(record.pr_number)
         .bind(&record.pr_url)
         .bind(record.comment_id)
@@ -347,6 +379,15 @@ mod tests {
             REVOCATION_EXCEPTION_PREFIX,
             "github-credential-revocation-failure: "
         );
+    }
+
+    #[test]
+    fn publication_target_text_round_trips_and_refuses_unknowns() {
+        for target in [PublicationTarget::Github, PublicationTarget::Local] {
+            assert_eq!(PublicationTarget::parse(target.as_str()).unwrap(), target);
+        }
+        assert!(PublicationTarget::parse("gitlab").is_err());
+        assert!(PublicationTarget::parse("").is_err());
     }
 
     #[test]

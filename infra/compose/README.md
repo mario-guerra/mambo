@@ -60,6 +60,77 @@ restart the service (`docker compose restart planning-endpoint`) to plan
 commits made after it came up. Dispatch runs with
 `salsa plan <ticket-file>`.
 
+## The local golden path (publish without GitHub)
+
+Local is the default publication target (ADR-0010): a single operator gets
+from clone to a reviewable local branch with zero GitHub credentials.
+
+1. **Clone the repository** and install the toolchain pinned by
+   `crates/rust-toolchain.toml`.
+2. **Configure the model endpoint secret** in `.env` (the
+   `SALSA_MODEL_GATEWAY_API_KEY` placeholder), as described under
+   *Configure* above.
+3. **Start the Compose stack**: `docker compose --profile dev up -d` and
+   `./smoke.sh`.
+4. **Submit work** through intake and the planning dispatch flow described
+   under *Planning dispatch services*; drive the request through its
+   stages until it converges with an accepted result tree.
+5. **Publish and review the local branch.** Point the publisher at any
+   local Git repository — bare or working clone — that contains the
+   request's pinned base commit, then publish:
+
+   ```bash
+   # One-time, per target repository: let the publisher fetch the pinned
+   # base commit by sha, exactly as GitHub does.
+   git -C /path/to/target/repo config uploadpack.allowAnySHA1InWant true
+   git -C /path/to/target/repo config uploadpack.allowTipSHA1InWant true
+
+   export SALSA_LOCAL_PUBLISH_REPO=/path/to/target/repo
+   salsa publish <request-id>
+   ```
+
+   All publication guards run unchanged on this path — evidence-chain
+   verification, identity policy, the deletion guards, and the secret and
+   dependency scanners — and the verified result lands as the non-forced
+   branch `salsa/<request-id>`. The target repository is touched only as a
+   Git remote: its worktree, index, `HEAD`, and every pre-existing ref
+   stay untouched. The evidence envelope that a GitHub publication posts
+   as a PR comment is written to `salsa-publication-<request-id>.md` in
+   the directory you ran the command from. Review the branch:
+
+   ```bash
+   # Inside the target repository:
+   git diff main...salsa/<request-id>
+
+   # Or from any other clone:
+   git fetch "$SALSA_LOCAL_PUBLISH_REPO" salsa/<request-id>
+   git diff main...FETCH_HEAD
+   ```
+
+6. **Merge through your normal Git workflow** (for example
+   `git merge --no-ff salsa/<request-id>`). SALSA never merges; the
+   publication branch is the hand-off point.
+
+Re-running `salsa publish` for the same request replays the durable
+publication facts without pushing again; a `salsa/<request-id>` branch
+that already exists with different content is a refused conflict.
+
+## Optional team operation: publishing to GitHub
+
+GitHub publication is opt-in for teams that review through pull requests;
+it is not required for the golden path. It needs the GitHub App identity
+material (the committed `github-app` configuration plus the App private
+key on the publishing host) and publishes the same verified branch as a
+draft PR with the evidence envelope as a comment:
+
+```bash
+salsa publish <request-id> --target github
+```
+
+Credential minting, scoped tokens, and immediate revocation apply only to
+this target; the local target performs zero credential operations and
+zero GitHub API calls.
+
 ## Evidence-chain verification
 
 The `verify-chain` service runs `salsa verify-chain --json` when the stack starts

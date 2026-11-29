@@ -23,9 +23,12 @@ use gh::api::{
 use gh::check::{PublicationObservation, credentials_report};
 use gh::config::GitHubAppConfig;
 use gh::persistence::{
-    CredentialLedger, PublicationLedger, PublicationRecord, REVOCATION_EXCEPTION_PREFIX,
+    CredentialLedger, PublicationLedger, PublicationRecord, PublicationTarget,
+    REVOCATION_EXCEPTION_PREFIX,
 };
-use gh::publish::{PublishContext, PublishError, publication_branch, publication_marker, publish};
+use gh::publish::{
+    PublishContext, PublishError, PublishTarget, publication_branch, publication_marker, publish,
+};
 use identity::IdentityPolicy;
 use orchestration::execution::machine::{
     CompletedStageRecord, EnvelopeIdentity, ExecStage, NamedDigest, RESULT_TREE_CLAIM_KEY,
@@ -569,10 +572,34 @@ async fn run_publish(
     let scanners = gh::scan::ScannerConfig::resolve(&repo_root).expect("scanner configuration");
     publish(PublishContext {
         request_id: seeded.request_id,
-        config: &config,
+        target: PublishTarget::GitHub {
+            config: &config,
+            api,
+            remote_url,
+        },
         policy,
-        api,
-        remote_url,
+        pool,
+        evidence: &seeded.evidence,
+        scanners: &scanners,
+    })
+    .await
+}
+
+/// Drives a publication at the SALSA-3-08 local target: no GitHub App
+/// config, no API double, no credential inputs exist on this path by
+/// construction.
+async fn run_publish_local(
+    seeded: &Seeded,
+    policy: &IdentityPolicy,
+    repository: &Path,
+    pool: PgPool,
+) -> Result<gh::publish::PublicationFacts, PublishError> {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let scanners = gh::scan::ScannerConfig::resolve(&repo_root).expect("scanner configuration");
+    publish(PublishContext {
+        request_id: seeded.request_id,
+        target: PublishTarget::Local { repository },
+        policy,
         pool,
         evidence: &seeded.evidence,
         scanners: &scanners,
@@ -601,7 +628,7 @@ async fn publish_creates_branch_draft_pr_comment_record_and_revokes() {
     let branch = publication_branch(seeded.request_id);
     assert_eq!(facts.record.branch, branch);
     assert_eq!(facts.record.result_tree_digest, seeded.claimed_digest);
-    assert_eq!(facts.record.pr_number, 7);
+    assert_eq!(facts.record.pr_number, Some(7));
 
     // The branch exists on the remote, parented on the pinned base, and
     // authored by the config-pinned bot identity.
@@ -734,9 +761,10 @@ async fn a_publication_record_with_a_different_digest_is_a_conflict() {
             result_tree_digest: format!("sha256:{}", "f".repeat(64)),
             branch: publication_branch(seeded.request_id),
             head_sha: "e".repeat(40),
-            pr_number: 3,
-            pr_url: "https://example.invalid/pr/3".to_owned(),
-            comment_id: 4,
+            target: PublicationTarget::Github,
+            pr_number: Some(3),
+            pr_url: Some("https://example.invalid/pr/3".to_owned()),
+            comment_id: Some(4),
             created_at: Utc::now(),
         })
         .await
@@ -1021,4 +1049,69 @@ async fn authorization_is_refused_before_any_store_or_remote_io() {
     let state = api.state.lock().unwrap();
     assert_eq!(state.mint_calls, 0);
     assert_eq!(state.created_pulls.len(), 0);
+}
+
+// ---------------------------------------------------------------------
+// SALSA-3-08: the local publication target.
+// ---------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+async fn local_publication_pushes_branch_records_local_row_and_mints_nothing() {
+    let db = disposable_db().await;
+    let root = tempfile::tempdir().unwrap();
+    let (remote_url, base_sha) = seeded_remote(root.path());
+    let seeded = seed_accepted_execution(&db.writer, &base_sha).await;
+    let policy = granting_policy();
+
+    let facts = run_publish_local(&seeded, &policy, Path::new(&remote_url), db.writer.clone())
+        .await
+        .unwrap();
+    assert!(!facts.reused);
+    let branch = publication_branch(seeded.request_id);
+    assert_eq!(facts.record.branch, branch);
+    assert_eq!(facts.record.result_tree_digest, seeded.claimed_digest);
+
+    // The durable record carries the local target shape: no PR, no URL,
+    // no comment.
+    assert_eq!(facts.record.target, PublicationTarget::Local);
+    assert_eq!(facts.record.pr_number, None);
+    assert_eq!(facts.record.pr_url, None);
+    assert_eq!(facts.record.comment_id, None);
+
+    // The branch exists on the target, parented on the pinned base, and
+    // authored by the fixed local bot identity (no config exists on this
+    // path to pin one).
+    let head = remote_branch_head(root.path(), &remote_url, &branch).unwrap();
+    assert_eq!(head, facts.record.head_sha);
+    let parent = git(
+        root.path(),
+        &["--git-dir", &remote_url, "rev-parse", &format!("{head}^")],
+    );
+    assert_eq!(parent, base_sha);
+
+    // The evidence envelope is handed back for local delivery and binds
+    // this exact publication.
+    let envelope = facts.envelope_markdown.as_deref().unwrap();
+    assert!(envelope.contains(&publication_marker(seeded.request_id)));
+    assert!(envelope.contains(&seeded.claimed_digest));
+
+    // The golden path involves zero GitHub credentials: the credential
+    // audit ledger stays empty end to end.
+    let mints: i64 = sqlx::query_scalar("SELECT count(*) FROM credential_mints")
+        .fetch_one(&db.writer)
+        .await
+        .unwrap();
+    assert_eq!(mints, 0, "a local publication must not mint credentials");
+
+    // Replay returns the durable facts without pushing or re-rendering.
+    let replay = run_publish_local(&seeded, &policy, Path::new(&remote_url), db.writer.clone())
+        .await
+        .unwrap();
+    assert!(replay.reused);
+    assert_eq!(replay.record.head_sha, facts.record.head_sha);
+    assert_eq!(replay.record.target, PublicationTarget::Local);
+    assert_eq!(replay.envelope_markdown, None);
+
+    db.drop_database().await;
 }

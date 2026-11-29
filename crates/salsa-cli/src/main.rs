@@ -45,8 +45,8 @@ use gh::{
     check::{CredentialsReport, PublicationObservation, credentials_report},
     config::{GITHUB_APP_CONFIG_RELATIVE_PATH, GitHubAppConfig, read_private_key_pem},
     credentials::TOKEN_EXPIRY_GRACE_SECONDS,
-    persistence::{CredentialLedger, PublicationLedger},
-    publish::{PublicationFacts, PublishContext, PublishError, publish},
+    persistence::{CredentialLedger, PublicationLedger, PublicationTarget},
+    publish::{PublicationFacts, PublishContext, PublishError, PublishTarget, publish},
     scan::ScannerConfig,
 };
 use identity::{Action, IdentityPolicy};
@@ -56,6 +56,9 @@ use uuid::Uuid;
 
 const DATABASE_URL_ENV: &str = "FACTORY_WRITER_DATABASE_URL";
 const MIGRATE_DATABASE_URL_ENV: &str = "FACTORY_MIGRATE_DATABASE_URL";
+/// Names the local Git repository (bare or working clone) that the
+/// default `salsa publish` target pushes to (SALSA-3-08, ADR-0010).
+const LOCAL_PUBLISH_REPO_ENV: &str = "SALSA_LOCAL_PUBLISH_REPO";
 const JAEGER_QUERY_URL_ENV: &str = "SALSA_JAEGER_QUERY_URL";
 const DEFAULT_JAEGER_QUERY_URL: &str = "http://127.0.0.1:16686";
 const NOT_FOUND_EXIT_CODE: u8 = 2;
@@ -122,11 +125,18 @@ enum Command {
         #[command(subcommand)]
         command: ArtifactCommand,
     },
-    /// Publish an accepted execution result as a draft PR with its
-    /// evidence-envelope comment (SALSA-2-13).
+    /// Publish an accepted execution result (SALSA-2-13, SALSA-3-08).
+    /// The default `local` target pushes the verified result tree as
+    /// branch `salsa/<request-id>` to the repository named by
+    /// SALSA_LOCAL_PUBLISH_REPO, with zero GitHub credentials; the
+    /// explicit `github` target opens a draft PR with its
+    /// evidence-envelope comment.
     Publish {
         /// Evidence request UUID of the completed execution.
         request_id: String,
+        /// Publication target (ADR-0010: local is the golden path).
+        #[arg(long, value_enum, default_value_t = PublishTargetArg::Local)]
+        target: PublishTargetArg,
         /// Emit stable JSON publication facts.
         #[arg(long)]
         json: bool,
@@ -230,6 +240,16 @@ enum EscalationCommand {
         #[arg(long)]
         disposition_file: String,
     },
+}
+
+/// Where `salsa publish` lands the verified result tree (SALSA-3-08).
+/// Defaults to `local`, ADR-0010's zero-credential golden path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum PublishTargetArg {
+    /// Push to the local Git repository named by SALSA_LOCAL_PUBLISH_REPO.
+    Local,
+    /// Push to the configured GitHub repository and open a draft PR.
+    Github,
 }
 
 /// The operator's accountable verdict on an escalated plan. No default:
@@ -339,7 +359,11 @@ fn main() -> ExitCode {
         Some(Command::Artifact {
             command: ArtifactCommand::Coverage,
         }) => artifact_coverage_command(),
-        Some(Command::Publish { request_id, json }) => publish_command(&request_id, json),
+        Some(Command::Publish {
+            request_id,
+            target,
+            json,
+        }) => publish_command(&request_id, target, json),
         Some(Command::Gh {
             command:
                 GhCommand::ResolveCredential {
@@ -2245,18 +2269,34 @@ fn emit_broken(json: bool, chain_break: &ChainBreak) {
     }
 }
 
-/// `salsa publish <request-id>` (SALSA-2-13): verifies the evidence chain
-/// at this CLI boundary, loads the repository-pinned identity policy and
-/// GitHub App configuration fail-closed, and hands the verified envelope
-/// bytes to the publication pipeline. The remote is always the configured
-/// repository on github.com — publication has no target override.
-fn publish_command(request_id: &str, json_output: bool) -> ExitCode {
+/// `salsa publish <request-id> [--target <local|github>]` (SALSA-2-13,
+/// SALSA-3-08): verifies the evidence chain at this CLI boundary, loads
+/// the repository-pinned identity policy fail-closed, and hands the
+/// verified envelope bytes to the publication pipeline. The default
+/// `local` target (ADR-0010's golden path) pushes to the repository
+/// named by SALSA_LOCAL_PUBLISH_REPO and needs no GitHub credentials;
+/// GitHub App configuration, the App private key, and the GitHub API
+/// client are loaded only for the explicit `github` target.
+fn publish_command(request_id: &str, target: PublishTargetArg, json_output: bool) -> ExitCode {
     let request_uuid = match Uuid::parse_str(request_id) {
         Ok(id) => id,
         Err(error) => {
             eprintln!("publish failed: invalid request id {request_id}: {error}");
             return ExitCode::FAILURE;
         }
+    };
+    // SALSA-3-08: a missing or invalid local target path fails here,
+    // before any database read, credential mint, GitHub API call, or
+    // git action.
+    let local_repository = match target {
+        PublishTargetArg::Local => match local_publish_repository() {
+            Ok(path) => Some(path),
+            Err(error) => {
+                eprintln!("publish refused: {error}");
+                return ExitCode::FAILURE;
+            }
+        },
+        PublishTargetArg::Github => None,
     };
     let database_url = match database_url() {
         Ok(url) => url,
@@ -2310,20 +2350,6 @@ fn publish_command(request_id: &str, json_output: bool) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let config = match GitHubAppConfig::load(&root.join(GITHUB_APP_CONFIG_RELATIVE_PATH)) {
-        Ok(config) => config,
-        Err(error) => {
-            eprintln!("publish refused: github-app config is not loadable: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let private_key = match read_private_key_pem(&root) {
-        Ok(pem) => pem,
-        Err(error) => {
-            eprintln!("publish refused: app private key is not loadable: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
     // SALSA-3-02: the pinned scanner configuration is mandatory; a host
     // without the committed policy files cannot publish.
     let scanners = match ScannerConfig::resolve(&root) {
@@ -2333,14 +2359,37 @@ fn publish_command(request_id: &str, json_output: bool) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let api = match HttpGitHubApi::new(&config, &private_key) {
-        Ok(api) => api,
-        Err(error) => {
-            eprintln!("publish failed: {error}");
-            return ExitCode::FAILURE;
+    // GitHub App configuration, private key, API client, and remote are
+    // prerequisites of the explicit github target only (SALSA-3-08): the
+    // local golden path must work with zero GitHub credentials.
+    let github = match target {
+        PublishTargetArg::Local => None,
+        PublishTargetArg::Github => {
+            let config = match GitHubAppConfig::load(&root.join(GITHUB_APP_CONFIG_RELATIVE_PATH)) {
+                Ok(config) => config,
+                Err(error) => {
+                    eprintln!("publish refused: github-app config is not loadable: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let private_key = match read_private_key_pem(&root) {
+                Ok(pem) => pem,
+                Err(error) => {
+                    eprintln!("publish refused: app private key is not loadable: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let api = match HttpGitHubApi::new(&config, &private_key) {
+                Ok(api) => api,
+                Err(error) => {
+                    eprintln!("publish failed: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let remote_url = format!("https://github.com/{}.git", config.repository);
+            Some((config, api, remote_url))
         }
     };
-    let remote_url = format!("https://github.com/{}.git", config.repository);
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
         Err(error) => {
@@ -2352,16 +2401,26 @@ fn publish_command(request_id: &str, json_output: bool) -> ExitCode {
         .iter()
         .map(|record| record.envelope.clone())
         .collect();
+    let publish_target = if let Some(repository) = local_repository.as_deref() {
+        PublishTarget::Local { repository }
+    } else {
+        let (config, api, remote_url) = github
+            .as_ref()
+            .expect("github prerequisites are loaded for the github target");
+        PublishTarget::GitHub {
+            config,
+            api,
+            remote_url,
+        }
+    };
     let outcome = runtime.block_on(async {
         let pool = sqlx::PgPool::connect(&database_url)
             .await
             .map_err(|error| format!("factory database connection failed: {error}"))?;
         let result = publish(PublishContext {
             request_id: request_uuid,
-            config: &config,
+            target: publish_target,
             policy: &policy,
-            api: &api,
-            remote_url: &remote_url,
             pool: pool.clone(),
             evidence: &evidence,
             scanners: &scanners,
@@ -2372,7 +2431,21 @@ fn publish_command(request_id: &str, json_output: bool) -> ExitCode {
     });
     match outcome {
         Ok(Ok(facts)) => {
-            emit_publication_facts(json_output, &facts);
+            let envelope_path = match write_local_envelope(&facts) {
+                Ok(path) => path,
+                Err(error) => {
+                    // The publication itself is durable; the undelivered
+                    // envelope is still a failed operator contract.
+                    eprintln!("publish failed: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            emit_publication_facts(
+                json_output,
+                &facts,
+                local_repository.as_deref(),
+                envelope_path.as_deref(),
+            );
             ExitCode::SUCCESS
         }
         Ok(Err(error)) => {
@@ -2384,7 +2457,7 @@ fn publish_command(request_id: &str, json_output: bool) -> ExitCode {
                 facts: Some(facts), ..
             } = &error
             {
-                emit_publication_facts(json_output, facts);
+                emit_publication_facts(json_output, facts, local_repository.as_deref(), None);
             }
             eprintln!("publish failed: {error}");
             ExitCode::FAILURE
@@ -2396,8 +2469,56 @@ fn publish_command(request_id: &str, json_output: bool) -> ExitCode {
     }
 }
 
+/// Resolves and validates the local publication target (SALSA-3-08):
+/// SALSA_LOCAL_PUBLISH_REPO must be set and must name an existing
+/// directory — a bare repository or a working clone.
+fn local_publish_repository() -> Result<std::path::PathBuf, String> {
+    let raw = std::env::var(LOCAL_PUBLISH_REPO_ENV).map_err(|_| {
+        format!(
+            "{LOCAL_PUBLISH_REPO_ENV} is not set; the local publication target needs the path \
+             of a local Git repository (bare or working clone)"
+        )
+    })?;
+    if raw.trim().is_empty() {
+        return Err(format!("{LOCAL_PUBLISH_REPO_ENV} is set but empty"));
+    }
+    let path = std::path::PathBuf::from(&raw);
+    if !path.is_dir() {
+        return Err(format!(
+            "{LOCAL_PUBLISH_REPO_ENV}={raw} does not name an existing directory"
+        ));
+    }
+    Ok(path)
+}
+
+/// Writes the rendered evidence envelope of a fresh local publication to
+/// `salsa-publication-<request-id>.md` in the operator's working
+/// directory. Returns the written path; `None` when the facts carry no
+/// envelope (GitHub target or durable replay).
+fn write_local_envelope(facts: &PublicationFacts) -> Result<Option<std::path::PathBuf>, String> {
+    let Some(body) = facts.envelope_markdown.as_deref() else {
+        return Ok(None);
+    };
+    let path =
+        std::path::PathBuf::from(format!("salsa-publication-{}.md", facts.record.request_id));
+    std::fs::write(&path, body).map_err(|error| {
+        format!(
+            "evidence envelope could not be written to {}: {error}",
+            path.display()
+        )
+    })?;
+    Ok(Some(path))
+}
+
 /// Prints the durable publication facts, stable-JSON or human-readable.
-fn emit_publication_facts(json_output: bool, facts: &PublicationFacts) {
+/// Local-target output includes the review/merge instructions of the
+/// golden path (ADR-0010) and the written evidence-envelope path.
+fn emit_publication_facts(
+    json_output: bool,
+    facts: &PublicationFacts,
+    local_repository: Option<&std::path::Path>,
+    envelope_path: Option<&std::path::Path>,
+) {
     let record = &facts.record;
     if json_output {
         println!(
@@ -2408,26 +2529,63 @@ fn emit_publication_facts(json_output: bool, facts: &PublicationFacts) {
                 "result_tree_digest": record.result_tree_digest,
                 "branch": record.branch,
                 "head_sha": record.head_sha,
+                "target": record.target.as_str(),
                 "pr_number": record.pr_number,
                 "pr_url": record.pr_url,
                 "comment_id": record.comment_id,
+                "evidence_path": envelope_path.map(|path| path.display().to_string()),
             })
         );
+        return;
+    }
+    let verb = if facts.reused {
+        "Adopted the existing publication of"
     } else {
-        println!(
-            "{} request {} as draft PR #{} ({}): branch {} at {}, evidence comment {}",
-            if facts.reused {
-                "Adopted the existing publication of"
-            } else {
-                "Published"
-            },
-            record.request_id,
-            record.pr_number,
-            record.pr_url,
-            record.branch,
-            record.head_sha,
-            record.comment_id
-        );
+        "Published"
+    };
+    match record.target {
+        PublicationTarget::Github => {
+            // The PR-shaped fields are always present on github records
+            // (schema CHECK publication_records_target_shape).
+            println!(
+                "{} request {} as draft PR #{} ({}): branch {} at {}, evidence comment {}",
+                verb,
+                record.request_id,
+                record.pr_number.unwrap_or_default(),
+                record.pr_url.as_deref().unwrap_or_default(),
+                record.branch,
+                record.head_sha,
+                record.comment_id.unwrap_or_default()
+            );
+        }
+        PublicationTarget::Local => {
+            println!(
+                "{} request {} to the local target: branch {} at {}",
+                verb, record.request_id, record.branch, record.head_sha
+            );
+            match envelope_path {
+                Some(path) => println!("Evidence envelope: {}", path.display()),
+                None => {
+                    println!("Evidence envelope: delivered when this request was first published")
+                }
+            }
+            println!("Review the publication:");
+            println!(
+                "  inside the target repository:  git diff main...{}",
+                record.branch
+            );
+            if let Some(repository) = local_repository {
+                println!(
+                    "  from another clone:            git fetch {} {} && git diff main...FETCH_HEAD",
+                    repository.display(),
+                    record.branch
+                );
+            }
+            println!(
+                "Merge through your normal Git workflow (e.g. git merge --no-ff {}); SALSA never merges.",
+                record.branch
+            );
+        }
     }
 }
 
@@ -3470,6 +3628,35 @@ mod tests {
     use sqlx::{PgPool, postgres::PgConnectOptions};
     use std::process::ExitCode;
     use std::{path::PathBuf, str::FromStr};
+
+    #[test]
+    fn publish_target_defaults_to_local_and_refuses_unknowns() {
+        // SALSA-3-08: local is the default target (ADR-0010 golden path).
+        let default = Cli::try_parse_from(["salsa", "publish", "an-id"]).unwrap();
+        assert!(matches!(
+            default.command,
+            Some(Command::Publish { request_id, target: super::PublishTargetArg::Local, .. })
+                if request_id == "an-id"
+        ));
+        // GitHub remains available by explicit opt-in only.
+        let github =
+            Cli::try_parse_from(["salsa", "publish", "an-id", "--target", "github"]).unwrap();
+        assert!(matches!(
+            github.command,
+            Some(Command::Publish {
+                target: super::PublishTargetArg::Github,
+                ..
+            })
+        ));
+        // Exactly one target per invocation; unknown names are refused.
+        assert!(Cli::try_parse_from(["salsa", "publish", "an-id", "--target", "gitlab"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "salsa", "publish", "an-id", "--target", "local", "--target", "github"
+            ])
+            .is_err()
+        );
+    }
 
     #[test]
     fn parses_artifact_import_and_coverage_commands() {
