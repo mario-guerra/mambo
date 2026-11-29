@@ -8,6 +8,7 @@ const DEFAULT_REASONING_EFFORT: &str = "low";
 pub struct RoutingTable {
     version: String,
     safety_factor: f64,
+    daily_ceiling_usd: f64,
     request_budget_defaults: RequestBudgetDefaults,
     routes: BTreeMap<String, Route>,
 }
@@ -88,6 +89,13 @@ impl RoutingTable {
         self.safety_factor
     }
 
+    /// Factory-wide daily spend ceiling in USD per UTC calendar day
+    /// (SALSA-3-04). Required, finite, and positive at parse time: a table
+    /// without a valid ceiling fails startup rather than running uncapped.
+    pub fn daily_ceiling_usd(&self) -> f64 {
+        self.daily_ceiling_usd
+    }
+
     pub fn planning_budget_default_usd(&self) -> f64 {
         self.request_budget_defaults.planning_usd
     }
@@ -121,6 +129,7 @@ impl FromStr for RoutingTable {
                 "safety_factor must be finite and positive".to_owned(),
             ));
         }
+        let daily_ceiling_usd = parse_daily_ceiling(table)?;
         let request_budget_defaults = parse_request_budget_defaults(table)?;
         let route_values = table
             .get("routes")
@@ -163,10 +172,27 @@ impl FromStr for RoutingTable {
         Ok(Self {
             version,
             safety_factor,
+            daily_ceiling_usd,
             request_budget_defaults,
             routes,
         })
     }
+}
+
+/// SALSA-3-04: the daily ceiling is mandatory and fail-closed — a missing,
+/// zero, negative, or non-finite value rejects the whole table at startup.
+fn parse_daily_ceiling(table: &toml::Table) -> Result<f64, RoutingError> {
+    let ceiling = table
+        .get("daily_ceiling")
+        .and_then(toml::Value::as_table)
+        .ok_or_else(|| RoutingError::Invalid("daily_ceiling table is required".to_owned()))?;
+    let usd = required_float(ceiling, "usd")?;
+    if !usd.is_finite() || usd <= 0.0 {
+        return Err(RoutingError::Invalid(
+            "daily_ceiling usd must be finite and positive".to_owned(),
+        ));
+    }
+    Ok(usd)
 }
 
 fn parse_request_budget_defaults(
@@ -281,9 +307,14 @@ mod tests {
     const SHIPPED_TABLE: &str = include_str!("../../../config/routing.v2.toml");
 
     fn table_source(route_fields: &str, defaults: &str) -> String {
+        table_source_with_ceiling(route_fields, defaults, VALID_CEILING)
+    }
+
+    fn table_source_with_ceiling(route_fields: &str, defaults: &str, ceiling: &str) -> String {
         format!(
             "version = \"routing.test\"\n\
              safety_factor = 2.0\n\
+             {ceiling}\n\
              {defaults}\n\
              [routes.architect]\n\
              provider = \"openai-compatible\"\n\
@@ -299,6 +330,8 @@ mod tests {
 
     const VALID_DEFAULTS: &str =
         "[request_budget_defaults]\nplanning_usd = 5.0\nexecution_usd = 15.0\n";
+
+    const VALID_CEILING: &str = "[daily_ceiling]\nusd = 50.0\n";
 
     #[test]
     fn reasoning_effort_defaults_to_low_when_absent() {
@@ -352,6 +385,41 @@ mod tests {
                 "defaults {defaults:?} must be rejected"
             );
         }
+    }
+
+    // SALSA-3-04: the daily ceiling is mandatory and fail-closed at startup.
+    #[test]
+    fn daily_ceiling_rejects_missing_zero_negative_and_non_finite_values() {
+        let cases = [
+            "",
+            "[daily_ceiling]\n",
+            "[daily_ceiling]\nusd = 0.0\n",
+            "[daily_ceiling]\nusd = -5.0\n",
+            "[daily_ceiling]\nusd = inf\n",
+            "[daily_ceiling]\nusd = nan\n",
+            "daily_ceiling = 50.0\n",
+        ];
+        for ceiling in cases {
+            let result =
+                table_source_with_ceiling("", VALID_DEFAULTS, ceiling).parse::<RoutingTable>();
+            assert!(
+                matches!(result, Err(RoutingError::Invalid(_))),
+                "ceiling {ceiling:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn daily_ceiling_parses_from_configuration() {
+        let table: RoutingTable = table_source("", VALID_DEFAULTS).parse().expect("parses");
+        assert!((table.daily_ceiling_usd() - 50.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn shipped_table_carries_a_positive_daily_ceiling() {
+        let table: RoutingTable = SHIPPED_TABLE.parse().expect("shipped table parses");
+        assert!(table.daily_ceiling_usd() > 0.0);
+        assert!(table.daily_ceiling_usd().is_finite());
     }
 
     #[test]

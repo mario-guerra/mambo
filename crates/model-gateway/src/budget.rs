@@ -19,6 +19,11 @@ pub enum BudgetStop {
     ClampTruncation,
     TurnCapExceeded,
     WallTimeCapExceeded,
+    /// SALSA-3-04: the factory-wide daily spend ceiling for the current UTC
+    /// day is exhausted. Distinct from `AdmissionRefused` (per-request
+    /// budget): this refusal is global to the factory and resets only at
+    /// UTC day rollover.
+    DailyCeilingReached,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -33,6 +38,10 @@ pub struct BudgetSession {
     spent_so_far_usd: f64,
     turns: u64,
     deadline: Instant,
+    /// Standing daily-ledger reservation (expected-case cost x safety
+    /// factor) still held by this session; drained as attributed spend
+    /// reconciles against it (SALSA-3-04).
+    ledger_reserve_usd: f64,
 }
 
 impl BudgetSession {
@@ -61,6 +70,7 @@ impl BudgetSession {
             spent_so_far_usd: 0.0,
             turns: 0,
             deadline: now + Duration::from_secs(budget.wall_time_seconds),
+            ledger_reserve_usd: route.expected_case_usd * safety_factor,
         })
     }
 
@@ -106,6 +116,15 @@ impl BudgetSession {
 
     pub(crate) fn record_attributed_spend(&mut self, cost_usd: f64) {
         self.spent_so_far_usd += cost_usd;
+    }
+
+    /// Portion of the standing daily-ledger reservation released by an
+    /// attributed cost: the ledger swaps reservation for attributed spend
+    /// without double counting, and never releases more than it holds.
+    pub(crate) fn take_ledger_release(&mut self, cost_usd: f64) -> f64 {
+        let release = cost_usd.max(0.0).min(self.ledger_reserve_usd);
+        self.ledger_reserve_usd -= release;
+        release
     }
 
     pub fn remaining_usd(&self) -> f64 {

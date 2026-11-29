@@ -38,8 +38,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use artifact_store::{ArtifactStore, Provenance};
 use contracts::StageContract;
 use model_gateway::{
-    AttributionRow, AttributionStore, FacadeHandle, Gateway, NoopSpanSink, OpenAiCompatibleClient,
-    RoutingTable, StoreFuture,
+    AttributionRow, AttributionStore, FacadeHandle, Gateway, InMemoryDailySpendLedger,
+    NoopSpanSink, OpenAiCompatibleClient, RoutingTable, StoreFuture,
 };
 use sandbox::{SandboxError, StageCompletion, load_config};
 use sqlx::{PgPool, postgres::PgConnectOptions};
@@ -237,6 +237,7 @@ async fn live_facade(behaviors: Vec<Behavior>) -> LiveFacade {
             .expect("provider client"),
         attribution.clone(),
         Arc::new(NoopSpanSink),
+        Arc::new(InMemoryDailySpendLedger::default()),
     );
     let facade = FacadeHandle::bind(gateway, "127.0.0.1:0".parse().expect("loopback addr"))
         .await
@@ -562,7 +563,7 @@ fn live_code_stage_reaches_facade_and_exports_a_verified_bundle() {
         store,
         puts: Vec::new(),
     };
-    let mut facade_access = GatewayFacadeAccess::new(&live.facade);
+    let mut facade_access = GatewayFacadeAccess::new(&live.facade, runtime.handle().clone());
     let mut sandbox = StagedSandbox {
         inner: plane_a_sandbox(&fixture, &request_id, &stage_id),
         script: Some(workload_script(facade_port)),
@@ -672,7 +673,7 @@ fn live_timeout_is_bounded_by_one_deadline_and_cleans_up() {
     let container = format!("salsa-plane-a-{request_id}-{stage_id}");
 
     let mut cas = NoWriteCas::default();
-    let mut facade_access = GatewayFacadeAccess::new(&live.facade);
+    let mut facade_access = GatewayFacadeAccess::new(&live.facade, runtime.handle().clone());
     let mut sandbox = StagedSandbox {
         inner: plane_a_sandbox(&fixture, &request_id, &stage_id),
         script: None,

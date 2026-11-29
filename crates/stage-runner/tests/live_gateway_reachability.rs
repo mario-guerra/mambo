@@ -28,8 +28,9 @@ use std::{
 };
 
 use model_gateway::{
-    AttributionRow, AttributionStore, FacadeHandle, FacadeIdentity, Gateway, NoopSpanSink,
-    OpenAiCompatibleClient, RoutingTable, StageBudget, StoreFuture,
+    AttributionRow, AttributionStore, FacadeHandle, FacadeIdentity, Gateway,
+    InMemoryDailySpendLedger, NoopSpanSink, OpenAiCompatibleClient, RoutingTable, StageBudget,
+    StoreFuture,
 };
 use sandbox::{GatewayEndpoint, load_config, provision_workspace};
 use stage_runner::adapters::{StageIdentityValues, codex_exec_argv, facade_environment};
@@ -184,6 +185,7 @@ fn pinned_agent_reaches_the_facade_through_the_sandbox_proxy() {
             .expect("provider client"),
         store.clone(),
         Arc::new(NoopSpanSink),
+        Arc::new(InMemoryDailySpendLedger::default()),
     );
     let facade = runtime
         .block_on(FacadeHandle::bind(
@@ -197,8 +199,8 @@ fn pinned_agent_reaches_the_facade_through_the_sandbox_proxy() {
         stage_id: stage_id.clone(),
         stage_name: "code".to_owned(),
     };
-    let registration = facade
-        .register(
+    let registration = runtime
+        .block_on(facade.register(
             identity.clone(),
             StageBudget {
                 cost_usd: 2.0,
@@ -207,7 +209,7 @@ fn pinned_agent_reaches_the_facade_through_the_sandbox_proxy() {
             },
             15.0,
             1,
-        )
+        ))
         .expect("registration admits");
 
     // The container-visible gateway endpoint (SALSA-2-21): the configured

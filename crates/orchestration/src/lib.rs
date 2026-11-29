@@ -12,8 +12,8 @@ use evidence::{
 };
 use model_gateway::{
     ContextArtifactUsage, ContextSegment, DynamicSegment, Gateway, GatewayError, GatewayRequest,
-    NoopSpanSink, OpenAiCompatibleClient, PostgresAttributionStore, PromptAssembly, RoutingTable,
-    SchemaSegment, StageBudget, StaticSegment,
+    NoopSpanSink, OpenAiCompatibleClient, PostgresAttributionStore, PostgresDailySpendLedger,
+    PromptAssembly, RoutingTable, SchemaSegment, StageBudget, StaticSegment,
 };
 use restate_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -302,11 +302,22 @@ async fn landed_gateway_invoker(
     tokio::spawn(async move {
         let _ = connection.await;
     });
+    // SALSA-3-04: the daily spend ledger owns its own connection to the
+    // same factory database; admission reservations must not serialize
+    // behind attribution writes.
+    let (ledger_client, ledger_connection) =
+        tokio_postgres::connect(&database_url, tokio_postgres::NoTls)
+            .await
+            .map_err(|e| e.to_string())?;
+    tokio::spawn(async move {
+        let _ = ledger_connection.await;
+    });
     let gateway = Gateway::new(
         routing,
         provider,
         Arc::new(PostgresAttributionStore::new(client)),
         Arc::new(NoopSpanSink),
+        Arc::new(PostgresDailySpendLedger::new(ledger_client)),
     );
     let ceiling = request.invocation.request.request.budgets.cost_usd;
     Ok(LandedGatewayInvoker {

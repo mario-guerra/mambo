@@ -1387,12 +1387,16 @@ impl WorkloadSupervisor for DockerExecSupervisor {
 /// Real facade access over a bound [`FacadeHandle`].
 pub struct GatewayFacadeAccess<'a> {
     handle: &'a FacadeHandle,
+    /// Runtime handle for bridging the synchronous [`FacadeAccess`] trait to
+    /// the now-asynchronous registration (SALSA-3-04: admission consults the
+    /// durable daily spend ledger). Same bridge shape as the blocking CAS.
+    runtime: tokio::runtime::Handle,
 }
 
 impl<'a> GatewayFacadeAccess<'a> {
     #[must_use]
-    pub const fn new(handle: &'a FacadeHandle) -> Self {
-        Self { handle }
+    pub fn new(handle: &'a FacadeHandle, runtime: tokio::runtime::Handle) -> Self {
+        Self { handle, runtime }
     }
 }
 
@@ -1405,8 +1409,8 @@ impl FacadeAccess for GatewayFacadeAccess<'_> {
         transport_retry_max_attempts: u32,
     ) -> Result<FacadeLease, FacadeRegisterError> {
         let registration = self
-            .handle
-            .register(
+            .runtime
+            .block_on(self.handle.register(
                 FacadeIdentity {
                     request_id: identity.request_id.clone(),
                     stage_id: identity.stage_id.clone(),
@@ -1415,7 +1419,7 @@ impl FacadeAccess for GatewayFacadeAccess<'_> {
                 budget,
                 remaining_request_usd,
                 transport_retry_max_attempts,
-            )
+            ))
             .map_err(|error| match error {
                 GatewayError::Budget(stop) => FacadeRegisterError::Budget(stop),
                 other => FacadeRegisterError::Other(other.to_string()),

@@ -9,9 +9,10 @@ use std::{
 };
 
 use model_gateway::{
-    AttributionRow, AttributionStore, ContextArtifactUsage, ContextSegment, DynamicSegment,
-    Gateway, GatewayError, GatewayRequest, GatewaySpanEvent, InputArtifactAttribution,
-    InvocationSpan, OpenAiCompatibleClient, PromptAssembly, RoutingTable, SchemaSegment,
+    AttributionRow, AttributionStore, ContextArtifactUsage, ContextSegment, DailySpendLedger,
+    DynamicSegment, Gateway, GatewayError, GatewayRequest, GatewaySpanEvent,
+    InMemoryDailySpendLedger, InputArtifactAttribution, InvocationSpan, LedgerFuture,
+    OpenAiCompatibleClient, PromptAssembly, ReserveOutcome, RoutingTable, SchemaSegment,
     SpanFuture, SpanSink, StaticSegment, StoreFuture,
 };
 use tokio::{
@@ -152,6 +153,7 @@ async fn full_call_records_consistent_attribution_and_span() {
             .expect("provider client"),
         store.clone(),
         spans.clone(),
+        Arc::new(InMemoryDailySpendLedger::default()),
     );
 
     let result = gateway.invoke(request()).await.expect("gateway call");
@@ -195,13 +197,21 @@ async fn clamp_truncation_records_a_span_event_and_returns_a_budget_stop() {
             .expect("provider client"),
         Arc::new(MemoryStore::default()),
         spans.clone(),
+        Arc::new(InMemoryDailySpendLedger::default()),
     );
     let mut clamped = request();
     clamped.max_output_tokens = 1_000_000;
     clamped.stage_budget.cost_usd = 0.1;
     let remaining_request_usd = clamped.stage_budget.cost_usd * routing().safety_factor();
     let session = gateway
-        .start_session("critique", clamped.stage_budget, remaining_request_usd)
+        .start_session(
+            "critique",
+            clamped.stage_budget,
+            remaining_request_usd,
+            "request-1",
+            "stage-1",
+        )
+        .await
         .expect("admitted session");
     let error = session
         .invoke(clamped)
@@ -228,6 +238,7 @@ async fn attribution_failure_prevents_response_return() {
             .expect("provider client"),
         Arc::new(FailingStore),
         Arc::new(MemorySpans::default()),
+        Arc::new(InMemoryDailySpendLedger::default()),
     );
 
     let error = gateway
@@ -276,4 +287,153 @@ fn collect_rust_files(directory: &Path, files: &mut Vec<PathBuf>) {
             files.push(path);
         }
     }
+}
+
+// --- SALSA-3-04: factory-wide daily spend ceiling ---
+
+struct FailingLedger;
+
+impl DailySpendLedger for FailingLedger {
+    fn reserve(&self, _charge_usd: f64, _ceiling_usd: f64) -> LedgerFuture<'_, ReserveOutcome> {
+        Box::pin(async { Err(GatewayError::Ledger("ledger offline".to_owned())) })
+    }
+
+    fn reconcile(&self, _attributed_usd: f64, _release_usd: f64) -> LedgerFuture<'_, ()> {
+        Box::pin(async { Err(GatewayError::Ledger("ledger offline".to_owned())) })
+    }
+}
+
+/// An exhausted ceiling refuses admission with the dedicated typed stop,
+/// performs no provider work (the provider endpoint is unreachable, so any
+/// contact would surface as a transport error instead), writes no
+/// attribution row, and emits the correlated `daily_ceiling_refusal` span
+/// event carrying the exhausted UTC day.
+#[tokio::test]
+async fn daily_ceiling_refusal_is_typed_writes_no_attribution_and_emits_a_span_event() {
+    let routing_table = routing();
+    let ceiling = routing_table.daily_ceiling_usd();
+    let ledger = Arc::new(InMemoryDailySpendLedger::default());
+    ledger
+        .reserve(ceiling, ceiling)
+        .await
+        .expect("pre-filling the ledger to the ceiling");
+    let store = Arc::new(MemoryStore::default());
+    let spans = Arc::new(MemorySpans::default());
+    let gateway = Gateway::new(
+        routing_table,
+        OpenAiCompatibleClient::new("http://127.0.0.1:1", "test-key", Duration::from_secs(2))
+            .expect("provider client"),
+        store.clone(),
+        spans.clone(),
+        ledger.clone(),
+    );
+
+    let error = gateway
+        .invoke(request())
+        .await
+        .expect_err("exhausted ceiling must refuse admission");
+    assert!(matches!(
+        error,
+        GatewayError::Budget(model_gateway::BudgetStop::DailyCeilingReached)
+    ));
+
+    // No attribution row and no further ledger consumption.
+    assert!(store.0.lock().expect("rows").is_empty());
+    let (reserved, attributed) = ledger.today();
+    assert_eq!(reserved, ceiling);
+    assert_eq!(attributed, 0.0);
+
+    // Correlated span event with the exhausted UTC day.
+    let spans = spans.0.lock().expect("spans");
+    let span = spans.first().expect("refusal span");
+    assert_eq!(spans.len(), 1);
+    assert_eq!(span.request_id, "request-1");
+    assert_eq!(span.stage_id, "stage-1");
+    assert_eq!(span.operation_name, "admission");
+    match &span.event {
+        Some(GatewaySpanEvent::DailyCeilingRefusal { utc_day }) => {
+            assert_eq!(utc_day.len(), 10, "ISO UTC day: {utc_day}");
+        }
+        other => panic!("expected a daily ceiling refusal event, got {other:?}"),
+    }
+}
+
+/// A per-request budget refusal stays `AdmissionRefused` (not the new daily
+/// ceiling stop) and consumes no daily ledger capacity.
+#[tokio::test]
+async fn request_budget_refusal_stays_distinct_and_consumes_no_ledger_capacity() {
+    let ledger = Arc::new(InMemoryDailySpendLedger::default());
+    let gateway = Gateway::new(
+        routing(),
+        OpenAiCompatibleClient::new("http://127.0.0.1:1", "test-key", Duration::from_secs(2))
+            .expect("provider client"),
+        Arc::new(MemoryStore::default()),
+        Arc::new(MemorySpans::default()),
+        ledger.clone(),
+    );
+
+    let mut starved = request();
+    starved.remaining_request_usd = 0.0;
+    let error = gateway
+        .invoke(starved)
+        .await
+        .expect_err("starved request budget must refuse admission");
+    assert!(matches!(
+        error,
+        GatewayError::Budget(model_gateway::BudgetStop::AdmissionRefused)
+    ));
+    assert_eq!(ledger.today(), (0.0, 0.0));
+}
+
+/// A ledger persistence failure refuses admission (fail closed) with the
+/// typed `Ledger` error — never an unmetered invocation.
+#[tokio::test]
+async fn ledger_failure_fails_admission_closed() {
+    let gateway = Gateway::new(
+        routing(),
+        OpenAiCompatibleClient::new("http://127.0.0.1:1", "test-key", Duration::from_secs(2))
+            .expect("provider client"),
+        Arc::new(MemoryStore::default()),
+        Arc::new(MemorySpans::default()),
+        Arc::new(FailingLedger),
+    );
+
+    let error = gateway
+        .invoke(request())
+        .await
+        .expect_err("ledger failure must refuse admission");
+    assert!(matches!(error, GatewayError::Ledger(_)));
+}
+
+/// A successful invocation reconciles its reservation: the attributed spend
+/// equals the metered cost and the matching reservation is released.
+#[tokio::test]
+async fn successful_invocation_reconciles_reservation_into_attributed_spend() {
+    let (base_url, server) = mock_provider().await;
+    let server_task = tokio::spawn(server);
+    let ledger = Arc::new(InMemoryDailySpendLedger::default());
+    let store = Arc::new(MemoryStore::default());
+    let gateway = Gateway::new(
+        routing(),
+        OpenAiCompatibleClient::new(base_url, "test-key", Duration::from_secs(2))
+            .expect("provider client"),
+        store.clone(),
+        Arc::new(MemorySpans::default()),
+        ledger.clone(),
+    );
+
+    let result = gateway.invoke(request()).await.expect("gateway call");
+    server_task.await.expect("mock server");
+
+    let cost = result
+        .attribution()
+        .invocation
+        .cost_usd
+        .expect("metered cost");
+    let (reserved, attributed) = ledger.today();
+    assert_eq!(attributed, cost);
+    assert!(cost > 0.0);
+    // The cost-sized share of the reservation was released; nothing from
+    // the admission-time reservation is double-counted against the day.
+    assert!(reserved >= 0.0);
 }

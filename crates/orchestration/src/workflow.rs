@@ -142,9 +142,21 @@ pub enum PlanningError {
     Intake(intake::IntakeError),
     Validation(String),
     ArtifactStore(artifact_store::ArtifactStoreError),
-    DigestMismatch { expected: String, actual: String },
+    DigestMismatch {
+        expected: String,
+        actual: String,
+    },
     MissingArtifact(String),
+    /// SALSA-3-04: admission refused by the factory-wide daily spend
+    /// ceiling. Carried as its own variant so the failed-stage record can
+    /// type the refusal as `budget-admission-refused` and name the
+    /// greppable `factory-daily-ceiling:` defect.
+    DailyCeiling,
 }
+
+/// Greppable evidence-chain defect for a daily-ceiling admission refusal
+/// (same deterministic-prefix convention as `exhaustion-without-named-defects`).
+pub const DAILY_CEILING_DEFECT: &str = "factory-daily-ceiling: admission refused — the factory-wide UTC daily spend ceiling is exhausted";
 impl fmt::Display for PlanningError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -164,6 +176,7 @@ impl fmt::Display for PlanningError {
                     "artifact {reference} is not present in the artifact store"
                 )
             }
+            Self::DailyCeiling => f.write_str(DAILY_CEILING_DEFECT),
         }
     }
 }
@@ -754,6 +767,13 @@ pub async fn execute_stage<G: AccountedGatewayInvoker>(
                 compute_probabilistic_stage(&config, &contract, gateway, &mut emitter)?
             };
             drop(staged);
+            // SALSA-3-04: a daily-ceiling refusal produced no output and
+            // must terminate the workflow as its own typed failure, not as
+            // a generic missing-output validation error.
+            if accounted.report.taxonomy == Some(stage_runner::FailureTaxonomy::BudgetDailyCeiling)
+            {
+                return Err(PlanningError::DailyCeiling);
+            }
             let output = accounted.output.ok_or_else(|| {
                 PlanningError::Validation("probabilistic stage has no output".to_owned())
             })?;
@@ -875,9 +895,19 @@ pub fn failed_stage(
     contract.stage_id = execution_stage_id(contract.stage_id, request.sequence);
     let verdict = failing_verdict(contract.verdict_spec.kind);
     let now = Utc::now();
+    // SALSA-3-04: a daily-ceiling refusal is a typed budget admission
+    // refusal on the evidence chain (the frozen `pre_invocation_failure`
+    // enum is closed; `budget-admission-refused` is its admission class),
+    // never a dispatch timeout.
     let pre_failure = (contract.kind == StageKind::Probabilistic
         && accounting.model_invocations.is_empty())
-    .then_some(contracts::PreInvocationFailure::DispatchTimeout);
+    .then(|| {
+        if detail == DAILY_CEILING_DEFECT {
+            contracts::PreInvocationFailure::BudgetAdmissionRefused
+        } else {
+            contracts::PreInvocationFailure::DispatchTimeout
+        }
+    });
     let report = RunReport {
         verdict,
         attempts: 1,
@@ -1649,5 +1679,79 @@ mod tests {
         assert!(prompt.starts_with("BASE PROMPT"));
         assert!(prompt.contains("# SALSA-2-15: <document title>"));
         assert!(prompt.contains("# SALSA-2-15-<SUFFIX>: <member title>"));
+    }
+
+    /// SALSA-3-04: a stage failed by the daily ceiling types the refusal as
+    /// `budget-admission-refused` on the evidence chain and carries the
+    /// greppable `factory-daily-ceiling:` defect; every other no-invocation
+    /// failure keeps the dispatch-timeout classification.
+    #[test]
+    fn daily_ceiling_failed_stage_is_typed_as_a_budget_admission_refusal() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("repository root");
+        let request_envelope: RequestEnvelope = serde_json::from_value(json!({
+            "schema_version":"request-envelope.v0", "id":"01900000-0000-7000-8000-000000000333",
+            "created_at":"2026-11-17T12:00:00Z", "type":"plan", "requester":{"principal":"operator","kind":"human"},
+            "purpose":"Daily ceiling fixture", "targets":[{"repo":"fixture/repo","ref":"HEAD","paths":["src/lib.rs"]}],
+            "outcome":"Planning package", "risk":{"tier":"T0","reversibility":"reversible"},
+            "authority":{"max_credential_ttl_seconds":300}, "budgets":{"wall_time_seconds":3600,"cost_usd":20.0},
+            "execution_profile":{"plane_requirements":["linux-container"]}, "rollout_profile":"plan-only"
+        }))
+        .expect("request envelope fixture");
+        let request = super::StageExecutionRequest {
+            invocation: ResolvedPlanningInvocation {
+                request: PlanningRequest {
+                    request: request_envelope,
+                    target_refs: vec!["fixture/repo@0123456789abcdef".to_owned()],
+                    checkout_ref: "fixture".to_owned(),
+                    context_budget_bytes: 1_000_000,
+                },
+                pinned_checkout: root.join("fixture"),
+                repository_root: root.clone(),
+                contract_root: root.join("contracts/stages"),
+            },
+            name: StageName::Critique,
+            sequence: 0,
+            artifacts: BTreeMap::new(),
+            risk_tier: None,
+            prior_model_spend_usd: 0.0,
+        };
+
+        let refused = super::failed_stage(
+            &request,
+            super::DAILY_CEILING_DEFECT.to_owned(),
+            stage_runner::GatewayAccounting::default(),
+        )
+        .expect("failed stage assembles");
+        assert_eq!(
+            refused.record.pre_invocation_failure,
+            Some(contracts::PreInvocationFailure::BudgetAdmissionRefused)
+        );
+        assert_eq!(
+            refused.record.defects,
+            Some(vec![super::DAILY_CEILING_DEFECT.to_owned()])
+        );
+
+        let other = super::failed_stage(
+            &request,
+            "probabilistic stage has no output".to_owned(),
+            stage_runner::GatewayAccounting::default(),
+        )
+        .expect("failed stage assembles");
+        assert_eq!(
+            other.record.pre_invocation_failure,
+            Some(contracts::PreInvocationFailure::DispatchTimeout)
+        );
+    }
+
+    /// SALSA-3-04: the daily-ceiling planning error renders the exact
+    /// greppable defect string.
+    #[test]
+    fn daily_ceiling_planning_error_displays_the_greppable_defect() {
+        let rendered = PlanningError::DailyCeiling.to_string();
+        assert_eq!(rendered, super::DAILY_CEILING_DEFECT);
+        assert!(rendered.starts_with("factory-daily-ceiling: "));
     }
 }

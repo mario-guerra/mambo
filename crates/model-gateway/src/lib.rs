@@ -6,6 +6,7 @@ mod attribution;
 mod budget;
 mod facade;
 mod json;
+mod ledger;
 mod prompt;
 mod provider;
 mod routing;
@@ -30,6 +31,10 @@ pub use facade::{
     DEFAULT_FACADE_PORT, FacadeError, FacadeEvent, FacadeHandle, FacadeIdentity,
     FacadeRegistration, RevocationReport,
 };
+pub use ledger::{
+    DailySpendLedger, InMemoryDailySpendLedger, LedgerFuture, PostgresDailySpendLedger,
+    ReserveOutcome,
+};
 pub use prompt::{ContextSegment, DynamicSegment, PromptAssembly, SchemaSegment, StaticSegment};
 pub use provider::{OpenAiCompatibleClient, ProviderError, ProviderResponse, ProviderUsage};
 pub use routing::{PriceCard, Route, RoutingError, RoutingTable};
@@ -41,6 +46,11 @@ pub type SpanFuture<'a> = Pin<Box<dyn Future<Output = Result<(), GatewayError>> 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GatewaySpanEvent {
     BudgetClampTruncation,
+    /// SALSA-3-04: admission refused because the factory-wide daily spend
+    /// ceiling for the named UTC day is exhausted.
+    DailyCeilingRefusal {
+        utc_day: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -130,6 +140,11 @@ pub enum GatewayError {
     Attribution(String),
     Span(String),
     Budget(BudgetStop),
+    /// Daily spend ledger persistence failed. Distinct from
+    /// `Budget(BudgetStop::DailyCeilingReached)`: this is an infrastructure
+    /// fault that still refuses admission (fail closed), not a capacity
+    /// refusal.
+    Ledger(String),
     InvalidRequest(String),
 }
 
@@ -141,6 +156,7 @@ impl fmt::Display for GatewayError {
             Self::Attribution(reason) => write!(f, "attribution write failed: {reason}"),
             Self::Span(reason) => write!(f, "span recording failed: {reason}"),
             Self::Budget(stop) => write!(f, "budget enforcement stopped invocation: {stop:?}"),
+            Self::Ledger(reason) => write!(f, "daily spend ledger failed: {reason}"),
             Self::InvalidRequest(reason) => write!(f, "invalid gateway request: {reason}"),
         }
     }
@@ -166,6 +182,7 @@ pub struct Gateway {
     provider: OpenAiCompatibleClient,
     store: SharedStore,
     spans: Arc<dyn SpanSink>,
+    ledger: Arc<dyn DailySpendLedger>,
 }
 
 impl Gateway {
@@ -174,20 +191,30 @@ impl Gateway {
         provider: OpenAiCompatibleClient,
         store: Arc<dyn AttributionStore>,
         spans: Arc<dyn SpanSink>,
+        ledger: Arc<dyn DailySpendLedger>,
     ) -> Self {
         Self {
             routing,
             provider,
             store: SharedStore(store),
             spans,
+            ledger,
         }
     }
 
-    pub fn start_session(
+    /// Admits one stage session: per-request budget admission first (no
+    /// ledger capacity is consumed by a request-budget refusal), then the
+    /// factory-wide daily ceiling reservation (SALSA-3-04). A ceiling
+    /// refusal emits a correlated `daily_ceiling_refusal` span event and
+    /// returns `Budget(DailyCeilingReached)` before any provider work; a
+    /// ledger persistence failure refuses admission too (fail closed).
+    pub async fn start_session(
         &self,
         route_class: impl Into<String>,
         budget: StageBudget,
         remaining_request_usd: f64,
+        request_id: &str,
+        stage_id: &str,
     ) -> Result<GatewaySession, GatewayError> {
         let route_class = route_class.into();
         let route = self.routing.route(&route_class)?;
@@ -199,6 +226,29 @@ impl Gateway {
             Instant::now(),
         )
         .map_err(GatewayError::Budget)?;
+        let charge_usd = route.expected_case_usd * self.routing.safety_factor();
+        let outcome = self
+            .ledger
+            .reserve(charge_usd, self.routing.daily_ceiling_usd())
+            .await?;
+        if let ReserveOutcome::CeilingReached { utc_day } = outcome {
+            self.spans
+                .record(&InvocationSpan {
+                    request_id: request_id.to_owned(),
+                    stage_id: stage_id.to_owned(),
+                    operation_name: "admission",
+                    provider: route.provider.clone(),
+                    model: route.model.clone(),
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cached_input_tokens: None,
+                    cache_hit_rate: 0.0,
+                    routing_table_version: self.routing.version().to_owned(),
+                    event: Some(GatewaySpanEvent::DailyCeilingRefusal { utc_day }),
+                })
+                .await?;
+            return Err(GatewayError::Budget(BudgetStop::DailyCeilingReached));
+        }
         Ok(GatewaySession {
             gateway: self.clone(),
             route_class,
@@ -210,11 +260,15 @@ impl Gateway {
         &self,
         request: GatewayRequest,
     ) -> Result<AttributedResponse, GatewayError> {
-        let session = self.start_session(
-            request.route_class.clone(),
-            request.stage_budget,
-            request.remaining_request_usd,
-        )?;
+        let session = self
+            .start_session(
+                request.route_class.clone(),
+                request.stage_budget,
+                request.remaining_request_usd,
+                &request.request_id,
+                &request.stage_id,
+            )
+            .await?;
         session.invoke(request).await
     }
 
@@ -396,6 +450,8 @@ impl GatewaySession {
                     .cost_usd
                     .expect("gateway-metered attribution has a cost");
                 budget.record_attributed_spend(cost);
+                let release = budget.take_ledger_release(cost);
+                self.gateway.ledger.reconcile(cost, release).await?;
                 if truncation {
                     Err(GatewayError::Budget(BudgetStop::ClampTruncation))
                 } else {
@@ -454,6 +510,8 @@ impl GatewaySession {
                         .cost_usd
                         .expect("gateway-metered attribution has a cost");
                     budget.record_attributed_spend(cost);
+                    let release = budget.take_ledger_release(cost);
+                    self.gateway.ledger.reconcile(cost, release).await?;
                     return if truncation {
                         Err(GatewayError::Budget(BudgetStop::ClampTruncation))
                     } else {
@@ -530,6 +588,8 @@ impl GatewaySession {
                         .cost_usd
                         .expect("gateway-metered attribution has a cost");
                     budget.record_attributed_spend(cost);
+                    let release = budget.take_ledger_release(cost);
+                    self.gateway.ledger.reconcile(cost, release).await?;
                     return Ok(relay);
                 }
                 Err(GatewayError::Provider(error))

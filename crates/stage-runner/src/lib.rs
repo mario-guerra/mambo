@@ -27,6 +27,9 @@ pub enum FailureTaxonomy {
     BudgetClampTruncation,
     BudgetTurnCap,
     BudgetWallTimeCap,
+    /// SALSA-3-04: the factory-wide daily spend ceiling refused admission.
+    /// Distinct from `BudgetAdmissionRefused` (per-request budget).
+    BudgetDailyCeiling,
     Tooling,
     SecurityEvent,
 }
@@ -46,7 +49,9 @@ pub const fn taxonomy_action(class: FailureTaxonomy) -> TaxonomyAction {
         FailureTaxonomy::Transport => TaxonomyAction::RetryStage,
         FailureTaxonomy::Format => TaxonomyAction::RepairFormat,
         FailureTaxonomy::Substantive => TaxonomyAction::RouteVerdict,
-        FailureTaxonomy::BudgetAdmissionRefused => TaxonomyAction::FailBeforeInvocation,
+        FailureTaxonomy::BudgetAdmissionRefused | FailureTaxonomy::BudgetDailyCeiling => {
+            TaxonomyAction::FailBeforeInvocation
+        }
         FailureTaxonomy::BudgetFirstCallRefused
         | FailureTaxonomy::BudgetMidStageRefused
         | FailureTaxonomy::BudgetTurnCap
@@ -356,6 +361,19 @@ fn run_verdict_loop<I: GatewayInvoker>(
                     output: None,
                 });
             }
+            // SALSA-3-04: the factory-wide daily ceiling also refuses before
+            // any invocation, but keeps its own taxonomy so consumers can
+            // distinguish it from a per-request admission refusal.
+            Err(InvocationFailure::Budget(model_gateway::BudgetStop::DailyCeilingReached)) => {
+                return Ok(RunReport {
+                    verdict: failing_verdict(kind),
+                    attempts,
+                    format_repairs: 0,
+                    pre_invocation_budget_refusal: true,
+                    taxonomy: Some(FailureTaxonomy::BudgetDailyCeiling),
+                    output: None,
+                });
+            }
             Err(InvocationFailure::Budget(stop)) => {
                 return Ok(RunReport {
                     verdict: failing_verdict(kind),
@@ -457,6 +475,7 @@ const fn budget_taxonomy(stop: model_gateway::BudgetStop) -> FailureTaxonomy {
         model_gateway::BudgetStop::ClampTruncation => FailureTaxonomy::BudgetClampTruncation,
         model_gateway::BudgetStop::TurnCapExceeded => FailureTaxonomy::BudgetTurnCap,
         model_gateway::BudgetStop::WallTimeCapExceeded => FailureTaxonomy::BudgetWallTimeCap,
+        model_gateway::BudgetStop::DailyCeilingReached => FailureTaxonomy::BudgetDailyCeiling,
     }
 }
 
@@ -762,6 +781,36 @@ mod tests {
         assert_eq!(
             report.taxonomy,
             Some(FailureTaxonomy::BudgetAdmissionRefused)
+        );
+    }
+
+    /// SALSA-3-04: the factory-wide daily ceiling refusal is also a
+    /// pre-invocation failure, but carries its own taxonomy distinct from
+    /// the per-request admission refusal.
+    #[test]
+    fn daily_ceiling_refusal_is_a_distinct_pre_invocation_failure() {
+        let mut gateway = FakeGateway::new(vec![Err(InvocationFailure::Budget(
+            model_gateway::BudgetStop::DailyCeilingReached,
+        ))]);
+        let report = run_verdict_loop(
+            VerdictKind::PassFail,
+            2,
+            1,
+            "persona".to_owned(),
+            &mut gateway,
+        )
+        .expect("daily ceiling refusal is a terminal stage result");
+        assert_eq!(report.verdict, StageVerdict::Fail);
+        assert!(report.pre_invocation_budget_refusal);
+        assert_eq!(report.format_repairs, 0);
+        assert_eq!(report.taxonomy, Some(FailureTaxonomy::BudgetDailyCeiling));
+        assert_ne!(
+            report.taxonomy,
+            Some(FailureTaxonomy::BudgetAdmissionRefused)
+        );
+        assert_eq!(
+            taxonomy_action(FailureTaxonomy::BudgetDailyCeiling),
+            TaxonomyAction::FailBeforeInvocation
         );
     }
 

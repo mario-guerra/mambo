@@ -204,19 +204,26 @@ impl FacadeHandle {
     }
 
     /// Register a stage: admits exactly one `GatewaySession` (admission
-    /// errors surface unchanged) and mints the per-launch bearer token.
-    pub fn register(
+    /// errors surface unchanged, including the SALSA-3-04 daily ceiling
+    /// refusal) and mints the per-launch bearer token.
+    pub async fn register(
         &self,
         identity: FacadeIdentity,
         stage_budget: StageBudget,
         remaining_request_usd: f64,
         transport_retry_max_attempts: u32,
     ) -> Result<FacadeRegistration, GatewayError> {
-        let session = self.state.gateway.start_session(
-            identity.stage_name.clone(),
-            stage_budget,
-            remaining_request_usd,
-        )?;
+        let session = self
+            .state
+            .gateway
+            .start_session(
+                identity.stage_name.clone(),
+                stage_budget,
+                remaining_request_usd,
+                &identity.request_id,
+                &identity.stage_id,
+            )
+            .await?;
         let token = mint_token();
         let registration_id = Uuid::new_v4().to_string();
         let registration = Registration {

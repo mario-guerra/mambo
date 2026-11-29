@@ -18,8 +18,9 @@ use std::{
 };
 
 use model_gateway::{
-    AttributionRow, AttributionStore, FacadeHandle, FacadeIdentity, Gateway, NoopSpanSink,
-    OpenAiCompatibleClient, RoutingTable, StageBudget, StoreFuture, wire_profile,
+    AttributionRow, AttributionStore, FacadeHandle, FacadeIdentity, Gateway,
+    InMemoryDailySpendLedger, NoopSpanSink, OpenAiCompatibleClient, RoutingTable, StageBudget,
+    StoreFuture, wire_profile,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -151,6 +152,7 @@ async fn pinned_codex_completes_a_turn_against_the_responses_facade() {
             .expect("provider client"),
         store.clone(),
         Arc::new(NoopSpanSink),
+        Arc::new(InMemoryDailySpendLedger::default()),
     );
     let facade = FacadeHandle::bind(gateway, "127.0.0.1:0".parse().expect("loopback addr"))
         .await
@@ -171,6 +173,7 @@ async fn pinned_codex_completes_a_turn_against_the_responses_facade() {
             15.0,
             1,
         )
+        .await
         .expect("registration admits");
 
     // Containers reach the loopback facade as host.docker.internal:<port>

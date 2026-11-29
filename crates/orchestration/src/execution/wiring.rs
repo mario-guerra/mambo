@@ -22,7 +22,7 @@ use evidence::telemetry::{
 };
 use model_gateway::{
     FacadeHandle, Gateway, GatewaySpanEvent, InvocationSpan, OpenAiCompatibleClient,
-    PostgresAttributionStore, RoutingTable, SpanFuture, SpanSink,
+    PostgresAttributionStore, PostgresDailySpendLedger, RoutingTable, SpanFuture, SpanSink,
 };
 use sandbox::load_config;
 use stage_runner::execution::{
@@ -324,8 +324,20 @@ impl SpanSink for TelemetrySpanSink {
                 &self.stage_ref,
                 &model_call,
             );
-            if span.event == Some(GatewaySpanEvent::BudgetClampTruncation) {
-                scope.add_event("budget_clamp_truncation", Vec::new());
+            match &span.event {
+                Some(GatewaySpanEvent::BudgetClampTruncation) => {
+                    scope.add_event("budget_clamp_truncation", Vec::new());
+                }
+                // SALSA-3-04: daily ceiling refusals surface as a span event
+                // carrying the exhausted UTC day, mirroring the
+                // budget_clamp_truncation convention.
+                Some(GatewaySpanEvent::DailyCeilingRefusal { utc_day }) => {
+                    scope.add_event(
+                        "daily_ceiling_refusal",
+                        vec![("utc_day", AttributeValue::Text(utc_day.clone()))],
+                    );
+                }
+                None => {}
             }
         }
         Box::pin(async { Ok(()) })
@@ -392,11 +404,24 @@ impl RunnerStageDriver {
         tokio::spawn(async move {
             let _ = connection.await;
         });
+        // SALSA-3-04: the daily spend ledger owns its own connection to
+        // the same factory database; admission reservations must not
+        // serialize behind attribution writes.
+        let (ledger_client, ledger_connection) = tokio_postgres::connect(
+            &self.runtime.attribution_database_url,
+            tokio_postgres::NoTls,
+        )
+        .await
+        .map_err(|error| tooling(format!("daily spend ledger connect failed: {error}")))?;
+        tokio::spawn(async move {
+            let _ = ledger_connection.await;
+        });
         let gateway = Gateway::new(
             routing,
             provider,
             std::sync::Arc::new(PostgresAttributionStore::new(client)),
             span_sink,
+            std::sync::Arc::new(PostgresDailySpendLedger::new(ledger_client)),
         );
         FacadeHandle::bind(gateway, self.runtime.facade_bind)
             .await
@@ -552,7 +577,8 @@ impl StageDriver for RunnerStageDriver {
                 .probabilistic_facade(contract.budgets.wall_time_seconds, span_sink)
                 .await?;
             let result = {
-                let mut facade = GatewayFacadeAccess::new(&handle);
+                let mut facade =
+                    GatewayFacadeAccess::new(&handle, tokio::runtime::Handle::current());
                 self.run_blocking(
                     &contract,
                     inputs,
@@ -1004,6 +1030,54 @@ mod tests {
         );
         assert_eq!(call.events.len(), 1);
         assert_eq!(call.events[0].name, "budget_clamp_truncation");
+    }
+
+    /// SALSA-3-04: a daily-ceiling refusal span surfaces as a
+    /// `daily_ceiling_refusal` event carrying the exhausted UTC day.
+    #[tokio::test]
+    async fn span_sink_records_the_daily_ceiling_refusal_event_with_its_utc_day() {
+        let (telemetry, capture) = Telemetry::capturing();
+        let (request_ref, stage_ref, request_uuid, stage_uuid) = references();
+        let workflow = telemetry.workflow_span(&request_ref);
+        let stage = Arc::new(telemetry.stage_span(&workflow, &request_ref, &stage_ref));
+        let sink = TelemetrySpanSink {
+            telemetry: telemetry.clone(),
+            request_ref,
+            stage_ref,
+            parent: Arc::clone(&stage),
+        };
+        let invocation = InvocationSpan {
+            request_id: request_uuid.to_string(),
+            stage_id: stage_uuid.to_string(),
+            operation_name: "admission",
+            provider: "stub-provider".to_owned(),
+            model: "stub-model".to_owned(),
+            input_tokens: 0,
+            output_tokens: 0,
+            cached_input_tokens: None,
+            cache_hit_rate: 0.0,
+            routing_table_version: "v2".to_owned(),
+            event: Some(GatewaySpanEvent::DailyCeilingRefusal {
+                utc_day: "2026-11-29".to_owned(),
+            }),
+        };
+        sink.record(&invocation).await.expect("record is total");
+        drop(sink);
+        drop(stage);
+        drop(workflow);
+        telemetry.flush().expect("flush");
+
+        let spans = capture.spans();
+        let call = spans
+            .iter()
+            .find(|span| span.name == "gen_ai.client.operation")
+            .expect("model-call span exported");
+        assert_eq!(call.events.len(), 1);
+        assert_eq!(call.events[0].name, "daily_ceiling_refusal");
+        assert_eq!(
+            attribute(&call.events[0].attributes, "utc_day"),
+            Some("2026-11-29")
+        );
     }
 
     /// Invalid provider/model metadata is dropped rather than surfaced as

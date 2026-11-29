@@ -11,6 +11,15 @@ safety_factor = 2.0
 planning_usd = 5.0
 execution_usd = 15.0
 
+# SALSA-3-04: factory-wide daily spend ceiling (USD per UTC calendar day,
+# reservations + attributed spend across every request). Admission refuses
+# once the day's ledger reaches this value. Versioned with the routing
+# policy. $50 ≈ 4–5 full dogfood requests at the Phase 2 observed cost
+# (~$10.72/request) — generous for current volume while bounding a
+# runaway-loop day to a known, survivable amount.
+[daily_ceiling]
+usd = 50.0
+
 # expected_case_usd values are operator-seeded starting estimates
 # (ADR-0006: recalibrated from trailing stage-economics medians once 20
 # completed stages per class exist; every recalibration is a version bump).

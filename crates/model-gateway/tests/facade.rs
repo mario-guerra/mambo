@@ -16,8 +16,8 @@ use std::{
 
 use model_gateway::{
     AttributionRow, AttributionStore, FacadeError, FacadeEvent, FacadeHandle, FacadeIdentity,
-    Gateway, NoopSpanSink, OpenAiCompatibleClient, RoutingTable, StageBudget, StoreFuture,
-    wire_profile,
+    Gateway, InMemoryDailySpendLedger, NoopSpanSink, OpenAiCompatibleClient, RoutingTable,
+    StageBudget, StoreFuture, wire_profile,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -181,6 +181,7 @@ async fn harness(behaviors: Vec<Behavior>) -> Harness {
             .expect("provider client"),
         store.clone(),
         Arc::new(NoopSpanSink),
+        Arc::new(InMemoryDailySpendLedger::default()),
     );
     let facade = FacadeHandle::bind(gateway, "127.0.0.1:0".parse().expect("loopback addr"))
         .await
@@ -272,6 +273,7 @@ async fn facade_refuses_non_loopback_binding_and_proves_loopback_local_addr() {
             .expect("provider client"),
         Arc::new(MemoryStore::default()),
         Arc::new(NoopSpanSink),
+        Arc::new(InMemoryDailySpendLedger::default()),
     );
     let refused =
         FacadeHandle::bind(gateway.clone(), "0.0.0.0:0".parse().expect("routable addr")).await;
@@ -292,6 +294,7 @@ async fn fail_closed_paths_reject_before_any_provider_or_session_invocation() {
     let registration = harness
         .facade
         .register(identity(), budget(8), 15.0, 1)
+        .await
         .expect("registration admits");
     let url = completions_url(&harness.facade);
     let identity = identity();
@@ -392,6 +395,7 @@ async fn happy_path_streams_sse_reuses_the_token_and_attributes_the_stage_identi
     let registration = harness
         .facade
         .register(identity(), budget(8), 15.0, 1)
+        .await
         .expect("registration admits");
     let url = completions_url(&harness.facade);
     let identity = identity();
@@ -482,6 +486,7 @@ async fn mid_stage_turn_cap_refusal_is_429_and_surfaces_in_the_revocation_report
     let registration = harness
         .facade
         .register(identity(), budget(1), 15.0, 1)
+        .await
         .expect("registration admits");
     let url = completions_url(&harness.facade);
     let identity = identity();
@@ -527,6 +532,7 @@ async fn transport_failures_retry_within_one_turn_and_server_errors_do_not() {
     let registration = harness
         .facade
         .register(identity(), budget(1), 15.0, 2)
+        .await
         .expect("registration admits");
     let url = completions_url(&harness.facade);
     let identity = identity();
@@ -559,6 +565,7 @@ async fn transport_failures_retry_within_one_turn_and_server_errors_do_not() {
     let registration = harness
         .facade
         .register(self::identity(), budget(2), 15.0, 3)
+        .await
         .expect("registration admits");
     let url = completions_url(&harness.facade);
     let response = conforming(&harness.client, &url, &registration.token, &identity)
@@ -587,6 +594,7 @@ async fn responses_route_gates_mirror_the_chat_route_and_fail_closed() {
     let registration = harness
         .facade
         .register(identity(), budget(8), 15.0, 1)
+        .await
         .expect("registration admits");
     let url = responses_url(&harness.facade);
     let identity = identity();
@@ -673,6 +681,7 @@ async fn responses_route_relays_upstream_sse_verbatim_and_accounts_completed_usa
     let registration = harness
         .facade
         .register(identity(), budget(8), 15.0, 1)
+        .await
         .expect("registration admits");
     let url = responses_url(&harness.facade);
     let identity = identity();
@@ -756,6 +765,7 @@ async fn responses_route_budget_stop_is_429_before_any_upstream_call() {
     let registration = harness
         .facade
         .register(identity(), stage_budget, 15.0, 1)
+        .await
         .expect("registration admits");
     let url = responses_url(&harness.facade);
     let identity = identity();
@@ -810,6 +820,7 @@ async fn responses_route_transport_retries_reuse_one_turn_and_server_errors_are_
     let registration = harness
         .facade
         .register(identity(), budget(1), 15.0, 2)
+        .await
         .expect("registration admits");
     let url = responses_url(&harness.facade);
     let identity = identity();
@@ -844,6 +855,7 @@ async fn responses_route_transport_retries_reuse_one_turn_and_server_errors_are_
     let registration = harness
         .facade
         .register(self::identity(), budget(2), 15.0, 3)
+        .await
         .expect("registration admits");
     let url = responses_url(&harness.facade);
     let response = conforming_responses(&harness.client, &url, &registration.token, &identity)
