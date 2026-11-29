@@ -147,3 +147,11 @@ factory itself (ticket -> plan -> build -> publish), with the operator
 as the only human touchpoint. The autonomous CI-red -> remediation
 intake loop is recorded as enterprise gap ledger #32; until it is
 built, remediation tickets are operator-submitted and factory-built.
+
+Ruling extension (2026-11-29, ratified): the principle generalizes
+beyond defect repair. The end-state system is self-sufficient and
+escalates to the operator only when something truly requires a human
+ruling; every remaining architect function (review, merge, dispatch,
+status bookkeeping, rebases) is scaffolding to be inventoried and
+retired into either a factory verb or an escalation-only operator
+action. The explicit scaffolding inventory is owed at W4 scoping.
