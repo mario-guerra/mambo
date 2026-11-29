@@ -1,8 +1,11 @@
 # SALSA-3-06 — Publish dry-run
 
 **Sprint:** 3 / W0 · **Priority:** P1 · **Effort:** S · **Status:**
-BLOCKED on SALSA-3-05 and SALSA-3-08 (last of the serialized publish
-chain).
+MERGED (b3f2f8c — `salsa publish --dry-run` runs the identical
+read-only admission + guard/branch-probe prefix for both targets and
+renders intent instead of executing; zero-side-effect proofs + live
+rehearsal in the exit note; remediation row 1.7 REMEDIATED. W0 chain
+complete).
 
 **Depends on:** SALSA-3-05, SALSA-3-08 (both merged). Touches
 `crates/gh`, `crates/salsa-cli`.
