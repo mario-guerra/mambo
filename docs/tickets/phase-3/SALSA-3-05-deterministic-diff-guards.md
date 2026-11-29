@@ -1,6 +1,6 @@
 # SALSA-3-05 — Deterministic diff guards at publish admission (E2-22 fix)
 
-**Sprint:** 3 / W0 · **Priority:** P0 · **Effort:** M · **Status:** READY
+**Sprint:** 3 / W0 · **Priority:** P0 · **Effort:** M · **Status:** MERGED (7bc1b9a)
 
 **Depends on:** nothing, but **serializes the publish chain**: 3-08
 and 3-06 build on this ticket's guard seam, and 3-02's scanners plug
