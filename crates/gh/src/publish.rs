@@ -25,6 +25,7 @@ use orchestration::execution::persistence::ExecutionStateRepo;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::admission;
 use crate::api::{GitHubApi, GitHubError, PullRequestFacts, SecretToken};
 use crate::archive::{ValidatedTree, canonical_tree_digest, materialize, validate_archive};
 use crate::config::GitHubAppConfig;
@@ -348,6 +349,20 @@ async fn publish_with_token(
     let work = workdir.path();
     init_repo(work).map_err(PublishError::Git)?;
 
+    // The guard runs after a read-only fetch of the pinned base but before
+    // materialization, commit creation, push, or any GitHub API operation.
+    fetch(work, context.remote_url, pinned_base, Some(token)).map_err(|error| {
+        PublishError::Admission(format!(
+            "pinned base {pinned_base} could not be fetched for guard evaluation: {error}"
+        ))
+    })?;
+    let base_files = remote_tree_files(work, pinned_base).map_err(|error| {
+        PublishError::Admission(format!(
+            "cannot enumerate pinned base for guard evaluation: {error}"
+        ))
+    })?;
+    admission::evaluate(pinned_base, &base_files, tree).map_err(PublishError::Admission)?;
+
     // Branch create-or-adopt, anchored on canonical tree content.
     let head_sha = match ls_remote_head(work, context.remote_url, &branch, Some(token))
         .map_err(PublishError::Git)?
@@ -379,6 +394,7 @@ async fn publish_with_token(
             let commit = commit_worktree(
                 work,
                 pinned_base,
+                &tree.files,
                 &context.config.bot_name,
                 &context.config.bot_email,
                 &format!(

@@ -163,11 +163,18 @@ pub fn push_commit(
 pub fn commit_worktree(
     dir: &Path,
     parent: &str,
+    files: &[TreeFile],
     bot_name: &str,
     bot_email: &str,
     message: &str,
 ) -> Result<String, GitError> {
     run_git(dir, &["add", "-A"], &[], None)?;
+    // `git add -A` deliberately honors .gitignore, so explicitly force-add
+    // only files enumerated by the validated tree. This retains
+    // tracked-but-ignored paths without promoting ignored worktree residue.
+    for file in files {
+        run_git(dir, &["add", "-f", "--", &file.path], &[], None)?;
+    }
     let tree = run_git(dir, &["write-tree"], &[], None)?.trim().to_owned();
     let identity = [
         ("GIT_AUTHOR_NAME", bot_name),
@@ -344,6 +351,7 @@ mod tests {
         let commit = commit_worktree(
             &work,
             &base,
+            &tree.files,
             "fab-salsa[bot]",
             "1+fab-salsa[bot]@users.noreply.github.com",
             "SALSA publication test",
@@ -382,6 +390,63 @@ mod tests {
             ls_remote_head(&verify, remote_url, "salsa/absent", None)
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn force_stages_validated_tracked_ignored_files_without_untracked_residue() {
+        let (root, base) = bare_remote_with_base();
+        let remote = root.path().join("remote.git");
+        let work = root.path().join("ignored-work");
+        std::fs::create_dir(&work).unwrap();
+        init_repo(&work).unwrap();
+        fetch(&work, remote.to_str().unwrap(), &base, None).unwrap();
+        let tree = ValidatedTree {
+            files: vec![
+                TreeFile {
+                    path: ".gitignore".to_owned(),
+                    mode: FileMode::Regular,
+                    content: b".fixture-secret\n".to_vec(),
+                },
+                TreeFile {
+                    path: "infra/compose/.fixture-secret".to_owned(),
+                    mode: FileMode::Regular,
+                    content: b"synthetic-placeholder\n".to_vec(),
+                },
+                TreeFile {
+                    path: "README.md".to_owned(),
+                    mode: FileMode::Regular,
+                    content: b"# base\n".to_vec(),
+                },
+            ],
+        };
+        materialize(&tree, &work).unwrap();
+        std::fs::create_dir_all(work.join("untracked")).unwrap();
+        std::fs::write(
+            work.join("untracked/.fixture-secret"),
+            "not in result tree\n",
+        )
+        .unwrap();
+        let commit = commit_worktree(
+            &work,
+            &base,
+            &tree.files,
+            "bot",
+            "bot@example.invalid",
+            "test",
+        )
+        .unwrap();
+        let published = remote_tree_files(&work, &commit).unwrap();
+        assert!(
+            published
+                .iter()
+                .any(|file| file.path == "infra/compose/.fixture-secret"
+                    && file.content == b"synthetic-placeholder\n")
+        );
+        assert!(
+            !published
+                .iter()
+                .any(|file| file.path == "untracked/.fixture-secret")
         );
     }
 

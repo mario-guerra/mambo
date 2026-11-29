@@ -46,7 +46,7 @@ theirs to flip:
 | 1.12 | No prompt-injection defenses | Documented structural defense model + provenance labeling + injection-aware stage skills; no scanner claims | W0-7 | REMEDIATED (pending re-audit) | `docs/reports/phase-3/injection-defense-model.md`; hostile-ticket delimiter unit test; repinned code/review/fix skill hashes |
 | 1.13 | No dependency verification | cargo-deny (advisories, sources, licenses) in CI + publish-admission guard on manifest changes | W0-2 | OPEN | `deny.toml`; CI step; admission test with a known-bad advisory fixture |
 | 1.14 | DoD not in CI | Rust CI: fmt, clippy `-D warnings`, workspace tests, ajv suite on every PR/push | W0-1 | REMEDIATED (pending re-audit) | `.github/workflows/rust-ci.yml`; local DoD and ajv suite green; red/green run URLs pending operator push |
-| 1.15 | No test-deletion guard | Deterministic publish-admission guards: unexplained deletions (incl. tracked-but-ignored, = E2-22 fix) and test deletion/weakening | W0-5 | OPEN | Admission refusal tests for both guard classes; E2-22 closed in escalations ledger |
+| 1.15 | No test-deletion guard | Deterministic publish-admission guards: unexplained deletions (incl. tracked-but-ignored, = E2-22 fix) and test deletion/weakening | W0-5 | REMEDIATED (pending re-audit) | `crates/gh` deterministic tree guard tests; tracked-but-ignored publication regression; E2-22 closure citing `e3b0192` |
 
 ## Tier 2 rows
 

@@ -1084,7 +1084,7 @@ disposition.
 
 ---
 
-## E2-22 — Publication silently deleted a tracked-but-ignored file (2026-11-29, OPEN)
+## E2-22 — Publication silently deleted a tracked-but-ignored file (2026-11-29, CLOSED)
 
 Merging dogfood draft PR #1 (`beefaf1`) deleted
 `infra/compose/.env.example` from main. The file existed at the pinned
@@ -1108,6 +1108,16 @@ construction fidelity-preserving for tracked-but-ignored files, and
 (b) add a publish-admission invariant: any file deleted relative to the
 pinned base must be attributable to the agent's declared change set,
 else refuse. Fail-closed, same posture as the mode and budget checks.
+
+**Closure (SALSA-3-05):** Closed by this commit. The repair traced the
+first reproducible loss boundary to the publication worktree index:
+`git add -A` in `commit_worktree` ignored an archive-materialized tracked
+`.env.*` path because the throwaway repository had no inherited index. The
+fix force-stages only validated result-tree paths, preserving tracked ignored
+bytes without admitting ignored untracked files. Deterministic base/result
+tree admission guards now require exact reviewed declarations for deletions
+and guarded test changes. Regression coverage includes the E2-22 shape; the
+historical bad result-tree commit is `e3b0192`.
 
 ---
 

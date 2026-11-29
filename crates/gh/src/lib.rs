@@ -28,6 +28,7 @@
 //! * [`check`] — the pure `credentials` consistency section consumed by
 //!   `salsa check consistency`.
 
+pub mod admission;
 pub mod api;
 pub mod archive;
 pub mod check;
