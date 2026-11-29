@@ -1,9 +1,10 @@
 # SALSA-3-04 — Factory-wide daily spend ceiling
 
 **Sprint:** 3 / W0 · **Priority:** P0 · **Effort:** M · **Status:**
-PLANNED (E3-02 CLOSED 2026-11-29 — regression re-plan
-`01a22944-e8e5-71b1-9e66-f9617a0c1779` converged discovery-first;
-discovery sub-ticket SALSA-3-04-01 ready for dispatch)
+MERGED (discovery b967498; implementation 65d7d00 — config-sourced
+$50/UTC-day ceiling, durable atomic reservation ledger, typed
+chain-visible refusal; live refusal evidence deferred to next dogfood
+per exit note)
 
 **Depends on:** nothing (parallel-safe with 01/03/05/07). Touches
 `crates/model-gateway`, `config/routing.v2.toml`, and whichever
