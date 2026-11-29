@@ -1,7 +1,8 @@
 # SALSA-3-02 — Secret and dependency scanning: CI + publish admission
 
 **Sprint:** 3 / W0 · **Priority:** P0 · **Effort:** M · **Status:**
-BLOCKED on SALSA-3-01 and SALSA-3-05.
+MERGED (2c5e7cc; AC1 red/green CI run URLs pending operator push — see
+exit note)
 
 **Depends on:** SALSA-3-01 (CI exists), SALSA-3-05 (admission guard
 seam exists; this ticket plugs scanners into it). Touches
