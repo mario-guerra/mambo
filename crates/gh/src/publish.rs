@@ -32,7 +32,9 @@ use uuid::Uuid;
 
 use crate::admission;
 use crate::api::{GitHubApi, GitHubError, PullRequestFacts, SecretToken};
-use crate::archive::{ValidatedTree, canonical_tree_digest, materialize, validate_archive};
+use crate::archive::{
+    TreeFile, ValidatedTree, canonical_tree_digest, materialize, validate_archive,
+};
 use crate::config::GitHubAppConfig;
 use crate::credentials::{MintError, RevocationOutcome, finalize_credential, mint_credential};
 use crate::gitwork::{
@@ -180,49 +182,71 @@ impl std::fmt::Display for PublishError {
 
 impl std::error::Error for PublishError {}
 
-/// Publishes one completed execution request. See the module docs for the
-/// exact sequence; every step is fail-closed.
-pub async fn publish(context: PublishContext<'_>) -> Result<PublicationFacts, PublishError> {
+/// The outcome of the shared read-only admission prefix (steps 1–10):
+/// either the durable facts of an identical prior publication, or
+/// everything the write phase — and the dry-run renderer — needs.
+enum AdmittedPublication {
+    /// The request is already durably published at the same verified
+    /// digest; a (re-)publication adopts these facts as-is.
+    Replay(PublicationRecord),
+    Fresh(Box<AdmissionFacts>),
+}
+
+/// The verified, side-effect-free facts admission establishes before any
+/// publication write.
+struct AdmissionFacts {
+    claimed_digest: String,
+    pinned_base: String,
+    tree: ValidatedTree,
+    tree_digest: String,
+    pr_title: String,
+    comment_body: String,
+}
+
+/// Steps 1–10 of publication: the shared, strictly read-only admission
+/// prefix. Shared verbatim between [`publish`] and [`plan_publish`]
+/// (SALSA-3-06); ordering and diagnostics are identical to the real
+/// publication path because they *are* the real publication path.
+async fn admit_publication(
+    request_id: Uuid,
+    pool: &PgPool,
+    evidence: &[Vec<u8>],
+    policy: &IdentityPolicy,
+    configured_github_repository: Option<&str>,
+) -> Result<AdmittedPublication, PublishError> {
     // 1. Authorization precedes every side effect, read or write.
-    context
-        .policy
+    policy
         .require(ORCHESTRATION_PRINCIPAL, Action::OpenPr)
         .map_err(|error| PublishError::Authorization(error.to_string()))?;
 
-    let repo = ExecutionStateRepo::new(context.pool.clone());
-    let store = ArtifactStore::new(context.pool.clone());
-    let publications = PublicationLedger::new(context.pool.clone());
-    let ledger = CredentialLedger::new(context.pool.clone());
+    let repo = ExecutionStateRepo::new(pool.clone());
+    let store = ArtifactStore::new(pool.clone());
+    let publications = PublicationLedger::new(pool.clone());
 
     // 2. The request-scoped result-tree claim anchors everything.
     let claimed_digest = repo
-        .claimed_digest(context.request_id, RESULT_TREE_CLAIM_KEY)
+        .claimed_digest(request_id, RESULT_TREE_CLAIM_KEY)
         .await
         .map_err(|error| PublishError::Admission(error.to_string()))?
         .ok_or_else(|| {
             PublishError::Admission(format!(
-                "request {} has no {RESULT_TREE_CLAIM_KEY} claim; nothing to publish",
-                context.request_id
+                "request {request_id} has no {RESULT_TREE_CLAIM_KEY} claim; nothing to publish"
             ))
         })?;
 
     // 3. Replay: durable facts return as-is for the same verified digest;
     //    a different digest is a conflict, never a second publication.
     if let Some(existing) = publications
-        .get(context.request_id)
+        .get(request_id)
         .await
         .map_err(PublishError::Store)?
     {
         if existing.result_tree_digest == claimed_digest {
-            return Ok(PublicationFacts {
-                record: existing,
-                reused: true,
-                envelope_markdown: None,
-            });
+            return Ok(AdmittedPublication::Replay(existing));
         }
         return Err(PublishError::Conflict(format!(
-            "request {} is already published at {} but the execution claim is {}",
-            context.request_id, existing.result_tree_digest, claimed_digest
+            "request {request_id} is already published at {} but the execution claim is {}",
+            existing.result_tree_digest, claimed_digest
         )));
     }
 
@@ -247,13 +271,13 @@ pub async fn publish(context: PublishContext<'_>) -> Result<PublicationFacts, Pu
     // 5. Digest-anchored final-operation lookup (N9.4): unique, never
     //    "latest by recency".
     let final_operation = repo
-        .completed_operation_for_output_digest(context.request_id, &claimed_digest)
+        .completed_operation_for_output_digest(request_id, &claimed_digest)
         .await
         .map_err(|error| PublishError::Admission(error.to_string()))?;
 
     // 6. The terminal execute envelope must exist, be accepted, carry the
     //    claimed digest, and show a passing test stage.
-    let envelope = terminal_execute_envelope(context.request_id, context.evidence)?;
+    let envelope = terminal_execute_envelope(request_id, evidence)?;
     if envelope.outcome.status != OutcomeStatus::Accepted {
         return Err(PublishError::Admission(format!(
             "terminal envelope outcome is {:?}, not accepted",
@@ -302,12 +326,13 @@ pub async fn publish(context: PublishContext<'_>) -> Result<PublicationFacts, Pu
     let target_refs = envelope.provenance.target_refs.clone().unwrap_or_default();
     let target = parse_sole_target(&target_refs)
         .map_err(|error| PublishError::Admission(format!("target binding: {error:?}")))?;
-    if let PublishTarget::GitHub { config, .. } = &context.target
-        && target.repository != config.repository
+    if let Some(repository) = configured_github_repository
+        && target.repository != repository
     {
         return Err(PublishError::Admission(format!(
-            "execution target repository {:?} is not the configured publication repository {:?}",
-            target.repository, config.repository
+            "execution target repository {:?} is not the configured publication repository \
+             {repository:?}",
+            target.repository
         )));
     }
 
@@ -318,14 +343,54 @@ pub async fn publish(context: PublishContext<'_>) -> Result<PublicationFacts, Pu
 
     // 10. Approver enrichment for the evidence comment (approvals rows via
     //     consumption approval ids), read before any credential exists.
-    let approvers = consumption_approvers(&context.pool, &envelope).await?;
+    let approvers = consumption_approvers(pool, &envelope).await?;
     let comment_body = render_publication_comment(
-        context.request_id,
+        request_id,
         &claimed_digest,
         &envelope,
         &approvers,
         &final_operation.stage_name,
     );
+
+    Ok(AdmittedPublication::Fresh(Box::new(AdmissionFacts {
+        claimed_digest,
+        pinned_base: target.pinned_ref,
+        tree,
+        tree_digest,
+        pr_title,
+        comment_body,
+    })))
+}
+
+/// Publishes one completed execution request. See the module docs for the
+/// exact sequence; every step is fail-closed.
+pub async fn publish(context: PublishContext<'_>) -> Result<PublicationFacts, PublishError> {
+    let publications = PublicationLedger::new(context.pool.clone());
+    let ledger = CredentialLedger::new(context.pool.clone());
+
+    // Steps 1–10: the shared read-only admission prefix.
+    let configured_repository = match &context.target {
+        PublishTarget::GitHub { config, .. } => Some(config.repository.as_str()),
+        PublishTarget::Local { .. } => None,
+    };
+    let admission = match admit_publication(
+        context.request_id,
+        &context.pool,
+        context.evidence,
+        context.policy,
+        configured_repository,
+    )
+    .await?
+    {
+        AdmittedPublication::Replay(record) => {
+            return Ok(PublicationFacts {
+                record,
+                reused: true,
+                envelope_markdown: None,
+            });
+        }
+        AdmittedPublication::Fresh(admission) => admission,
+    };
 
     // 11. Target dispatch. Shared admission (steps 1–10) is complete;
     //     only target-specific side effects remain.
@@ -337,11 +402,11 @@ pub async fn publish(context: PublishContext<'_>) -> Result<PublicationFacts, Pu
                 context.request_id,
                 &publications,
                 repository,
-                &target.pinned_ref,
-                &tree,
-                &tree_digest,
-                &claimed_digest,
-                &comment_body,
+                &admission.pinned_base,
+                &admission.tree,
+                &admission.tree_digest,
+                &admission.claimed_digest,
+                &admission.comment_body,
                 context.scanners,
             )
             .await;
@@ -373,12 +438,12 @@ pub async fn publish(context: PublishContext<'_>) -> Result<PublicationFacts, Pu
         context.scanners,
         &publications,
         &minted.token,
-        &target.pinned_ref,
-        &tree,
-        &tree_digest,
-        &claimed_digest,
-        &pr_title,
-        &comment_body,
+        &admission.pinned_base,
+        &admission.tree,
+        &admission.tree_digest,
+        &admission.claimed_digest,
+        &admission.pr_title,
+        &admission.comment_body,
     )
     .await;
 
@@ -415,6 +480,124 @@ pub struct BranchOutcome {
     pub pushed: bool,
 }
 
+/// What the branch phase would do to the target, established without
+/// performing it (SALSA-3-06).
+#[derive(Debug)]
+pub enum BranchAction {
+    /// `salsa/<request-id>` does not exist: publication would push a new
+    /// commit parented on the pinned base.
+    Push,
+    /// The branch already exists with identical canonical tree content;
+    /// publication would adopt it without any ref update.
+    Adopt { head_sha: String },
+}
+
+/// The read-only outcome of the branch-planning phase: the enumerated
+/// pinned-base tree (for the file-level delta) and the action a real
+/// publication would take.
+#[derive(Debug)]
+pub struct BranchPlan {
+    pub base_files: Vec<TreeFile>,
+    pub action: BranchAction,
+}
+
+/// The deterministic commit message of a publication branch.
+pub fn publication_commit_message(request_id: Uuid, claimed_digest: &str) -> String {
+    format!("SALSA publication {request_id}\n\nresult-tree {claimed_digest}")
+}
+
+/// The read-only prefix of the branch phase, shared verbatim between
+/// [`admit_and_push_branch`] and the dry-run planner: fail-closed guard
+/// evaluation over the pinned base (SALSA-3-05 deletion guards, then the
+/// SALSA-3-02 content scanners), followed by the content-anchored
+/// branch-existence probe. `git fetch` and `git ls-remote` never mutate
+/// the remote; everything else happens in the isolated workspace `work`.
+#[allow(clippy::too_many_arguments)]
+fn plan_branch_in(
+    work: &Path,
+    request_id: Uuid,
+    remote_url: &str,
+    token: Option<&SecretToken>,
+    pinned_base: &str,
+    tree: &ValidatedTree,
+    tree_digest: &str,
+    scanners: &scan::ScannerConfig,
+) -> Result<BranchPlan, PublishError> {
+    let branch = publication_branch(request_id);
+
+    // The guard runs after a read-only fetch of the pinned base but before
+    // materialization, commit creation, push, or any GitHub API operation.
+    fetch(work, remote_url, pinned_base, token).map_err(|error| {
+        PublishError::Admission(format!(
+            "pinned base {pinned_base} could not be fetched for guard evaluation: {error}"
+        ))
+    })?;
+    let base_files = remote_tree_files(work, pinned_base).map_err(|error| {
+        PublishError::Admission(format!(
+            "cannot enumerate pinned base for guard evaluation: {error}"
+        ))
+    })?;
+    admission::evaluate(pinned_base, &base_files, tree).map_err(PublishError::Admission)?;
+    // SALSA-3-02: the secret and dependency-advisory guards run at the
+    // same fail-closed seam, still before materialization, commit, push,
+    // or any GitHub API mutation.
+    scan::evaluate(scanners, &base_files, tree).map_err(PublishError::Admission)?;
+
+    // Branch existence probe, anchored on canonical tree content.
+    let action = match ls_remote_head(work, remote_url, &branch, token)
+        .map_err(PublishError::Git)?
+    {
+        Some(remote_head) => {
+            fetch(work, remote_url, &remote_head, token).map_err(PublishError::Git)?;
+            let remote_files = remote_tree_files(work, &remote_head).map_err(|error| {
+                PublishError::Conflict(format!(
+                    "existing branch {branch} cannot be content-verified: {error}"
+                ))
+            })?;
+            let remote_digest = canonical_tree_digest(&remote_files);
+            if remote_digest != tree_digest {
+                return Err(PublishError::Conflict(format!(
+                    "branch {branch} exists with different content \
+                     (remote tree {remote_digest}, verified tree {tree_digest}); refusing to touch it"
+                )));
+            }
+            BranchAction::Adopt {
+                head_sha: remote_head,
+            }
+        }
+        None => BranchAction::Push,
+    };
+    Ok(BranchPlan { base_files, action })
+}
+
+/// Plans the branch phase against the target without mutating it
+/// (SALSA-3-06): guard evaluation plus the branch probe, in an isolated
+/// temporary workspace, with no materialization, commit, or push.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_branch(
+    request_id: Uuid,
+    remote_url: &str,
+    token: Option<&SecretToken>,
+    pinned_base: &str,
+    tree: &ValidatedTree,
+    tree_digest: &str,
+    scanners: &scan::ScannerConfig,
+) -> Result<BranchPlan, PublishError> {
+    let workdir = tempfile::tempdir().map_err(|error| PublishError::Io(error.to_string()))?;
+    let work = workdir.path();
+    init_repo(work).map_err(PublishError::Git)?;
+    plan_branch_in(
+        work,
+        request_id,
+        remote_url,
+        token,
+        pinned_base,
+        tree,
+        tree_digest,
+        scanners,
+    )
+}
+
 /// The shared, target-agnostic git phase (SALSA-3-08): fail-closed guard
 /// evaluation over the pinned base, then content-anchored create-or-adopt
 /// of the publication branch. Runs entirely in an isolated temporary
@@ -439,46 +622,22 @@ pub fn admit_and_push_branch(
     let work = workdir.path();
     init_repo(work).map_err(PublishError::Git)?;
 
-    // The guard runs after a read-only fetch of the pinned base but before
-    // materialization, commit creation, push, or any GitHub API operation.
-    fetch(work, remote_url, pinned_base, token).map_err(|error| {
-        PublishError::Admission(format!(
-            "pinned base {pinned_base} could not be fetched for guard evaluation: {error}"
-        ))
-    })?;
-    let base_files = remote_tree_files(work, pinned_base).map_err(|error| {
-        PublishError::Admission(format!(
-            "cannot enumerate pinned base for guard evaluation: {error}"
-        ))
-    })?;
-    admission::evaluate(pinned_base, &base_files, tree).map_err(PublishError::Admission)?;
-    // SALSA-3-02: the secret and dependency-advisory guards run at the
-    // same fail-closed seam, still before materialization, commit, push,
-    // or any GitHub API mutation.
-    scan::evaluate(scanners, &base_files, tree).map_err(PublishError::Admission)?;
-
-    // Branch create-or-adopt, anchored on canonical tree content.
-    match ls_remote_head(work, remote_url, &branch, token).map_err(PublishError::Git)? {
-        Some(remote_head) => {
-            fetch(work, remote_url, &remote_head, token).map_err(PublishError::Git)?;
-            let remote_files = remote_tree_files(work, &remote_head).map_err(|error| {
-                PublishError::Conflict(format!(
-                    "existing branch {branch} cannot be content-verified: {error}"
-                ))
-            })?;
-            let remote_digest = canonical_tree_digest(&remote_files);
-            if remote_digest != tree_digest {
-                return Err(PublishError::Conflict(format!(
-                    "branch {branch} exists with different content \
-                     (remote tree {remote_digest}, verified tree {tree_digest}); refusing to touch it"
-                )));
-            }
-            Ok(BranchOutcome {
-                head_sha: remote_head,
-                pushed: false,
-            })
-        }
-        None => {
+    let plan = plan_branch_in(
+        work,
+        request_id,
+        remote_url,
+        token,
+        pinned_base,
+        tree,
+        tree_digest,
+        scanners,
+    )?;
+    match plan.action {
+        BranchAction::Adopt { head_sha } => Ok(BranchOutcome {
+            head_sha,
+            pushed: false,
+        }),
+        BranchAction::Push => {
             fetch(work, remote_url, pinned_base, token).map_err(|error| {
                 PublishError::Git(GitError(format!(
                     "pinned base {pinned_base} could not be fetched: {error}"
@@ -491,7 +650,7 @@ pub fn admit_and_push_branch(
                 &tree.files,
                 bot_name,
                 bot_email,
-                &format!("SALSA publication {request_id}\n\nresult-tree {claimed_digest}"),
+                &publication_commit_message(request_id, claimed_digest),
             )
             .map_err(PublishError::Git)?;
             push_commit(work, remote_url, &commit, &branch, token).map_err(PublishError::Git)?;
@@ -501,6 +660,198 @@ pub fn admit_and_push_branch(
             })
         }
     }
+}
+
+/// The deterministic body of the draft publication pull request.
+pub fn pull_request_body(request_id: Uuid, claimed_digest: &str) -> String {
+    format!(
+        "Automated SALSA publication.\n\n\
+         - Request: `{request_id}`\n- Result tree: `{claimed_digest}`\n"
+    )
+}
+
+/// The declared file-level delta between the pinned base and the verified
+/// result tree: lexically sorted adds, modifies (content or mode), and
+/// deletes. Deletions reaching a rendered intent are exactly the declared
+/// ones — the SALSA-3-05 guards refused everything else beforehand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileDelta {
+    pub adds: Vec<String>,
+    pub modifies: Vec<String>,
+    pub deletes: Vec<String>,
+}
+
+/// Computes the [`FileDelta`] of `tree` against the pinned-base files.
+pub fn file_delta(base: &[TreeFile], tree: &ValidatedTree) -> FileDelta {
+    let before: BTreeMap<&str, &TreeFile> =
+        base.iter().map(|file| (file.path.as_str(), file)).collect();
+    let after: BTreeMap<&str, &TreeFile> = tree
+        .files
+        .iter()
+        .map(|file| (file.path.as_str(), file))
+        .collect();
+    let mut delta = FileDelta {
+        adds: Vec::new(),
+        modifies: Vec::new(),
+        deletes: Vec::new(),
+    };
+    for (path, file) in &after {
+        match before.get(path) {
+            None => delta.adds.push((*path).to_owned()),
+            Some(previous) if previous.content != file.content || previous.mode != file.mode => {
+                delta.modifies.push((*path).to_owned());
+            }
+            Some(_) => {}
+        }
+    }
+    for path in before.keys() {
+        if !after.contains_key(path) {
+            delta.deletes.push((*path).to_owned());
+        }
+    }
+    delta
+}
+
+/// Where a dry-run would publish (SALSA-3-06). Structurally carries no
+/// [`GitHubApi`] handle, credential inputs, or private key: the dry-run
+/// path cannot mint a credential or call GitHub by construction.
+pub enum DryRunTarget<'a> {
+    /// See [`PublishTarget::Local`].
+    Local { repository: &'a Path },
+    /// The configured GitHub repository, rendered only. The remote is
+    /// probed read-only (fetch/ls-remote) without a token; a remote that
+    /// refuses anonymous reads fails closed as an admission refusal.
+    GitHub {
+        config: &'a GitHubAppConfig,
+        remote_url: &'a str,
+    },
+}
+
+/// Everything [`plan_publish`] needs; mirrors [`PublishContext`] minus
+/// every write-capable handle.
+pub struct DryRunContext<'a> {
+    pub request_id: Uuid,
+    pub target: DryRunTarget<'a>,
+    pub policy: &'a IdentityPolicy,
+    pub pool: PgPool,
+    pub evidence: &'a [Vec<u8>],
+    pub scanners: &'a scan::ScannerConfig,
+}
+
+/// The rendered outcome of a dry-run: what a real publication would do.
+#[derive(Debug)]
+pub enum PublicationIntent {
+    /// The request is already durably published at the same verified
+    /// digest; a real publish would adopt these facts without touching
+    /// anything.
+    Replay { record: PublicationRecord },
+    /// A real publish would execute this fresh publication.
+    Fresh(Box<FreshIntent>),
+}
+
+/// The fully admitted, fully rendered intent of a would-be fresh
+/// publication. Ephemeral: nothing here is persisted.
+#[derive(Debug)]
+pub struct FreshIntent {
+    pub request_id: Uuid,
+    pub target: PublicationTarget,
+    /// The resolved target identity: the local repository path, or the
+    /// configured GitHub `owner/repository`.
+    pub target_identity: String,
+    pub result_tree_digest: String,
+    pub branch: String,
+    pub pinned_base: String,
+    pub action: BranchAction,
+    pub delta: FileDelta,
+    pub commit_message: String,
+    /// GitHub targets only: the draft PR title from the admitted ticket.
+    pub pr_title: Option<String>,
+    /// GitHub targets only: the deterministic draft PR body.
+    pub pr_body: Option<String>,
+    /// The rendered evidence envelope: posted as the PR comment on GitHub
+    /// targets, delivered as the envelope markdown file on local targets.
+    pub evidence_comment: String,
+}
+
+/// Rehearses one publication without publication side effects
+/// (SALSA-3-06): the identical steps 1–10 admission prefix of
+/// [`publish`], then the identical read-only guard/branch-probe prefix of
+/// the git phase, then intent construction instead of execution. Mints
+/// nothing, pushes nothing, calls no GitHub API, inserts no publication
+/// record, and appends no evidence; refusals carry the same diagnostics
+/// as a real publication.
+pub async fn plan_publish(context: DryRunContext<'_>) -> Result<PublicationIntent, PublishError> {
+    let configured_repository = match &context.target {
+        DryRunTarget::GitHub { config, .. } => Some(config.repository.as_str()),
+        DryRunTarget::Local { .. } => None,
+    };
+    let admission = match admit_publication(
+        context.request_id,
+        &context.pool,
+        context.evidence,
+        context.policy,
+        configured_repository,
+    )
+    .await?
+    {
+        AdmittedPublication::Replay(record) => return Ok(PublicationIntent::Replay { record }),
+        AdmittedPublication::Fresh(admission) => admission,
+    };
+
+    let (target, target_identity, remote_url, pr_title, pr_body) = match &context.target {
+        DryRunTarget::Local { repository } => {
+            let remote_url = repository.to_str().ok_or_else(|| {
+                PublishError::Admission(format!(
+                    "local target path {} is not valid UTF-8",
+                    repository.display()
+                ))
+            })?;
+            (
+                PublicationTarget::Local,
+                remote_url.to_owned(),
+                remote_url.to_owned(),
+                None,
+                None,
+            )
+        }
+        DryRunTarget::GitHub { config, remote_url } => (
+            PublicationTarget::Github,
+            config.repository.clone(),
+            (*remote_url).to_owned(),
+            Some(admission.pr_title.clone()),
+            Some(pull_request_body(
+                context.request_id,
+                &admission.claimed_digest,
+            )),
+        ),
+    };
+
+    // The identical read-only git-phase prefix: guards, then the branch
+    // probe. No token exists on any dry-run path.
+    let plan = plan_branch(
+        context.request_id,
+        &remote_url,
+        None,
+        &admission.pinned_base,
+        &admission.tree,
+        &admission.tree_digest,
+        context.scanners,
+    )?;
+
+    Ok(PublicationIntent::Fresh(Box::new(FreshIntent {
+        request_id: context.request_id,
+        target,
+        target_identity,
+        result_tree_digest: admission.claimed_digest.clone(),
+        branch: publication_branch(context.request_id),
+        pinned_base: admission.pinned_base.clone(),
+        delta: file_delta(&plan.base_files, &admission.tree),
+        action: plan.action,
+        commit_message: publication_commit_message(context.request_id, &admission.claimed_digest),
+        pr_title,
+        pr_body,
+        evidence_comment: admission.comment_body.clone(),
+    })))
 }
 
 /// Local-target publication (ADR-0010's golden path): the shared branch
@@ -607,10 +958,7 @@ async fn publish_with_token(
                 .default_branch(token)
                 .await
                 .map_err(PublishError::GitHub)?;
-            let body = format!(
-                "Automated SALSA publication.\n\n\
-                 - Request: `{request_id}`\n- Result tree: `{claimed_digest}`\n"
-            );
+            let body = pull_request_body(request_id, claimed_digest);
             api.create_draft_pull_request(token, pr_title, &body, &branch, &base)
                 .await
                 .map_err(PublishError::GitHub)?

@@ -46,7 +46,10 @@ use gh::{
     config::{GITHUB_APP_CONFIG_RELATIVE_PATH, GitHubAppConfig, read_private_key_pem},
     credentials::TOKEN_EXPIRY_GRACE_SECONDS,
     persistence::{CredentialLedger, PublicationLedger, PublicationTarget},
-    publish::{PublicationFacts, PublishContext, PublishError, PublishTarget, publish},
+    publish::{
+        BranchAction, DryRunContext, DryRunTarget, PublicationFacts, PublicationIntent,
+        PublishContext, PublishError, PublishTarget, plan_publish, publish,
+    },
     scan::ScannerConfig,
 };
 use identity::{Action, IdentityPolicy};
@@ -137,6 +140,13 @@ enum Command {
         /// Publication target (ADR-0010: local is the golden path).
         #[arg(long, value_enum, default_value_t = PublishTargetArg::Local)]
         target: PublishTargetArg,
+        /// Rehearse the publication (SALSA-3-06): run every read-only
+        /// verification and admission step of the real path, then render
+        /// what would be published instead of publishing. Zero side
+        /// effects: no credential mint, no git push, no GitHub API write,
+        /// no publication record, no evidence append.
+        #[arg(long)]
+        dry_run: bool,
         /// Emit stable JSON publication facts.
         #[arg(long)]
         json: bool,
@@ -362,8 +372,9 @@ fn main() -> ExitCode {
         Some(Command::Publish {
             request_id,
             target,
+            dry_run,
             json,
-        }) => publish_command(&request_id, target, json),
+        }) => publish_command(&request_id, target, dry_run, json),
         Some(Command::Gh {
             command:
                 GhCommand::ResolveCredential {
@@ -2277,7 +2288,18 @@ fn emit_broken(json: bool, chain_break: &ChainBreak) {
 /// named by SALSA_LOCAL_PUBLISH_REPO and needs no GitHub credentials;
 /// GitHub App configuration, the App private key, and the GitHub API
 /// client are loaded only for the explicit `github` target.
-fn publish_command(request_id: &str, target: PublishTargetArg, json_output: bool) -> ExitCode {
+///
+/// With `--dry-run` (SALSA-3-06) every prerequisite, verification, and
+/// admission step above runs identically; the pipeline call is
+/// [`plan_publish`] — whose target type carries no API handle or
+/// credential input — and the rendered publication intent replaces
+/// execution. Refusals keep their real diagnostics and exit status.
+fn publish_command(
+    request_id: &str,
+    target: PublishTargetArg,
+    dry_run: bool,
+    json_output: bool,
+) -> ExitCode {
     let request_uuid = match Uuid::parse_str(request_id) {
         Ok(id) => id,
         Err(error) => {
@@ -2401,6 +2423,51 @@ fn publish_command(request_id: &str, target: PublishTargetArg, json_output: bool
         .iter()
         .map(|record| record.envelope.clone())
         .collect();
+    if dry_run {
+        // SALSA-3-06: identical prerequisites and admission, but the
+        // pipeline entry is the read-only planner. [`DryRunTarget`]
+        // carries no API handle: this path cannot mint or write.
+        let dry_run_target = if let Some(repository) = local_repository.as_deref() {
+            DryRunTarget::Local { repository }
+        } else {
+            let (config, _api, remote_url) = github
+                .as_ref()
+                .expect("github prerequisites are loaded for the github target");
+            DryRunTarget::GitHub { config, remote_url }
+        };
+        let outcome = runtime.block_on(async {
+            let pool = sqlx::PgPool::connect(&database_url)
+                .await
+                .map_err(|error| format!("factory database connection failed: {error}"))?;
+            let result = plan_publish(DryRunContext {
+                request_id: request_uuid,
+                target: dry_run_target,
+                policy: &policy,
+                pool: pool.clone(),
+                evidence: &evidence,
+                scanners: &scanners,
+            })
+            .await;
+            pool.close().await;
+            Ok::<_, String>(result)
+        });
+        return match outcome {
+            Ok(Ok(intent)) => {
+                emit_publication_intent(json_output, &intent);
+                ExitCode::SUCCESS
+            }
+            Ok(Err(error)) => {
+                // Same refusal diagnostics and exit semantics as a real
+                // publication: rehearsing the failure is the point.
+                eprintln!("publish failed: {error}");
+                ExitCode::FAILURE
+            }
+            Err(error) => {
+                eprintln!("publish failed: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let publish_target = if let Some(repository) = local_repository.as_deref() {
         PublishTarget::Local { repository }
     } else {
@@ -2586,6 +2653,186 @@ fn emit_publication_facts(
                 record.branch
             );
         }
+    }
+}
+
+/// Stable JSON for a rendered publication intent (`salsa publish
+/// --dry-run --json`, SALSA-3-06). Follows the publish JSON conventions;
+/// `status` is always `dry-run` so output can never be mistaken for an
+/// executed publication.
+fn publication_intent_json(intent: &PublicationIntent) -> Value {
+    match intent {
+        PublicationIntent::Replay { record } => json!({
+            "status": "dry-run",
+            "mode": "would-adopt",
+            "request_id": record.request_id.to_string(),
+            "result_tree_digest": record.result_tree_digest,
+            "branch": record.branch,
+            "head_sha": record.head_sha,
+            "target": record.target.as_str(),
+            "pr_number": record.pr_number,
+            "pr_url": record.pr_url,
+            "comment_id": record.comment_id,
+        }),
+        PublicationIntent::Fresh(fresh) => {
+            let adopted_head_sha = match &fresh.action {
+                BranchAction::Push => None,
+                BranchAction::Adopt { head_sha } => Some(head_sha.clone()),
+            };
+            json!({
+                "status": "dry-run",
+                "mode": "would-publish",
+                "request_id": fresh.request_id.to_string(),
+                "target": fresh.target.as_str(),
+                "target_identity": fresh.target_identity,
+                "result_tree_digest": fresh.result_tree_digest,
+                "branch": fresh.branch,
+                "pinned_base": fresh.pinned_base,
+                "branch_action": match &fresh.action {
+                    BranchAction::Push => "push",
+                    BranchAction::Adopt { .. } => "adopt",
+                },
+                "adopted_head_sha": adopted_head_sha,
+                "delta": {
+                    "adds": fresh.delta.adds,
+                    "modifies": fresh.delta.modifies,
+                    "deletes": fresh.delta.deletes,
+                },
+                "commit_message": fresh.commit_message,
+                "pr_title": fresh.pr_title,
+                "pr_body": fresh.pr_body,
+                "evidence_comment": fresh.evidence_comment,
+            })
+        }
+    }
+}
+
+/// Indents every line of a rendered multi-line block by two spaces.
+fn indented_block(text: &str) -> String {
+    text.lines()
+        .map(|line| format!("  {line}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Human-readable rendering of a publication intent (SALSA-3-06). Every
+/// line describes what a real publish *would* do; nothing was executed.
+fn publication_intent_text(intent: &PublicationIntent) -> String {
+    let mut out = String::new();
+    match intent {
+        PublicationIntent::Replay { record } => {
+            out.push_str(&format!(
+                "Dry-run: request {} is already published — a real publish would adopt the \
+                 existing publication and change nothing.\n",
+                record.request_id
+            ));
+            out.push_str(&format!("Target: {}\n", record.target.as_str()));
+            out.push_str(&format!(
+                "Branch: {} at {}\n",
+                record.branch, record.head_sha
+            ));
+            out.push_str(&format!("Result tree: {}\n", record.result_tree_digest));
+            if let (Some(pr_number), Some(pr_url)) = (record.pr_number, record.pr_url.as_deref()) {
+                out.push_str(&format!("Draft PR: #{pr_number} ({pr_url})\n"));
+            }
+            if let Some(comment_id) = record.comment_id {
+                out.push_str(&format!("Evidence comment: {comment_id}\n"));
+            }
+        }
+        PublicationIntent::Fresh(fresh) => {
+            out.push_str(&format!(
+                "Dry-run: rehearsed publication of request {} — nothing was published.\n",
+                fresh.request_id
+            ));
+            out.push_str(&format!(
+                "Target: {} ({})\n",
+                fresh.target.as_str(),
+                fresh.target_identity
+            ));
+            out.push_str(&format!(
+                "Branch: {} from pinned base {}\n",
+                fresh.branch, fresh.pinned_base
+            ));
+            match &fresh.action {
+                BranchAction::Push => {
+                    out.push_str("Action: would push a new commit to the branch.\n");
+                }
+                BranchAction::Adopt { head_sha } => out.push_str(&format!(
+                    "Action: would adopt the existing identical branch at {head_sha}.\n"
+                )),
+            }
+            out.push_str(&format!("Result tree: {}\n", fresh.result_tree_digest));
+            out.push_str(&format!(
+                "File delta: {} added, {} modified, {} deleted\n",
+                fresh.delta.adds.len(),
+                fresh.delta.modifies.len(),
+                fresh.delta.deletes.len()
+            ));
+            for path in &fresh.delta.adds {
+                out.push_str(&format!("  A {path}\n"));
+            }
+            for path in &fresh.delta.modifies {
+                out.push_str(&format!("  M {path}\n"));
+            }
+            for path in &fresh.delta.deletes {
+                out.push_str(&format!("  D {path} (declared)\n"));
+            }
+            out.push_str("Commit message:\n");
+            out.push_str(&indented_block(&fresh.commit_message));
+            out.push('\n');
+            if let Some(pr_title) = fresh.pr_title.as_deref() {
+                out.push_str(&format!("Draft PR title: {pr_title}\n"));
+                out.push_str(
+                    "Draft PR base: the repository default branch, resolved at publish time\n",
+                );
+            }
+            if let Some(pr_body) = fresh.pr_body.as_deref() {
+                out.push_str("Draft PR body:\n");
+                out.push_str(&indented_block(pr_body));
+                out.push('\n');
+            }
+            match fresh.target {
+                PublicationTarget::Github => {
+                    out.push_str("Evidence comment (posted on the draft PR):\n");
+                    out.push_str(&indented_block(&fresh.evidence_comment));
+                    out.push('\n');
+                }
+                PublicationTarget::Local => {
+                    out.push_str(&format!(
+                        "Evidence envelope (written to salsa-publication-{}.md on a real \
+                         publish):\n",
+                        fresh.request_id
+                    ));
+                    out.push_str(&indented_block(&fresh.evidence_comment));
+                    out.push('\n');
+                    out.push_str("Review the publication after a real publish:\n");
+                    out.push_str(&format!(
+                        "  inside the target repository:  git diff main...{}\n",
+                        fresh.branch
+                    ));
+                    out.push_str(&format!(
+                        "  from another clone:            git fetch {} {} && git diff \
+                         main...FETCH_HEAD\n",
+                        fresh.target_identity, fresh.branch
+                    ));
+                    out.push_str(&format!(
+                        "Merge through your normal Git workflow (e.g. git merge --no-ff {}); \
+                         SALSA never merges.\n",
+                        fresh.branch
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Prints a rendered publication intent, stable-JSON or human-readable.
+fn emit_publication_intent(json_output: bool, intent: &PublicationIntent) {
+    if json_output {
+        println!("{}", publication_intent_json(intent));
+    } else {
+        print!("{}", publication_intent_text(intent));
     }
 }
 
@@ -3625,6 +3872,9 @@ mod tests {
         AcceptanceBasis, Accounting, EvidenceEnvelopeV1, ModelInvocation, OutcomeStatus,
     };
     use evidence::EvidenceStore;
+    use gh::persistence::{PublicationRecord, PublicationTarget};
+    use gh::publish::{BranchAction, FileDelta, FreshIntent};
+    use serde_json::json;
     use sqlx::{PgPool, postgres::PgConnectOptions};
     use std::process::ExitCode;
     use std::{path::PathBuf, str::FromStr};
@@ -3656,6 +3906,198 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn publish_dry_run_is_opt_in_and_composes_with_target_and_json() {
+        // SALSA-3-06: the default is a real publication.
+        let default = Cli::try_parse_from(["salsa", "publish", "an-id"]).unwrap();
+        assert!(matches!(
+            default.command,
+            Some(Command::Publish { dry_run: false, .. })
+        ));
+        let dry = Cli::try_parse_from([
+            "salsa",
+            "publish",
+            "an-id",
+            "--dry-run",
+            "--target",
+            "github",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            dry.command,
+            Some(Command::Publish {
+                dry_run: true,
+                json: true,
+                target: super::PublishTargetArg::Github,
+                ..
+            })
+        ));
+    }
+
+    // -------------------------------------------------------------------
+    // SALSA-3-06: the dry-run render matrix over fixed intents.
+    // -------------------------------------------------------------------
+
+    fn fresh_intent(target: PublicationTarget) -> super::PublicationIntent {
+        let github = target == PublicationTarget::Github;
+        super::PublicationIntent::Fresh(Box::new(FreshIntent {
+            request_id: uuid::Uuid::from_u128(7),
+            target,
+            target_identity: if github {
+                "octo/widgets".to_owned()
+            } else {
+                "/srv/targets/widgets.git".to_owned()
+            },
+            result_tree_digest: format!("sha256:{}", "a".repeat(64)),
+            branch: "salsa/00000000-0000-0000-0000-000000000007".to_owned(),
+            pinned_base: "b".repeat(40),
+            action: BranchAction::Push,
+            delta: FileDelta {
+                adds: vec!["src/new.rs".to_owned()],
+                modifies: vec!["README.md".to_owned()],
+                deletes: vec!["old.txt".to_owned()],
+            },
+            commit_message: "SALSA publication\n\nrequest: 7".to_owned(),
+            pr_title: github.then(|| "TICKET-1: a title".to_owned()),
+            pr_body: github.then(|| "Automated publication body".to_owned()),
+            evidence_comment: "<!-- marker -->\nenvelope".to_owned(),
+        }))
+    }
+
+    #[test]
+    fn dry_run_json_renders_the_full_github_intent() {
+        let value = super::publication_intent_json(&fresh_intent(PublicationTarget::Github));
+        assert_eq!(value["status"], "dry-run");
+        assert_eq!(value["mode"], "would-publish");
+        assert_eq!(value["request_id"], "00000000-0000-0000-0000-000000000007");
+        assert_eq!(value["target"], "github");
+        assert_eq!(value["target_identity"], "octo/widgets");
+        assert_eq!(
+            value["result_tree_digest"],
+            format!("sha256:{}", "a".repeat(64))
+        );
+        assert_eq!(
+            value["branch"],
+            "salsa/00000000-0000-0000-0000-000000000007"
+        );
+        assert_eq!(value["pinned_base"], "b".repeat(40));
+        assert_eq!(value["branch_action"], "push");
+        assert_eq!(value["adopted_head_sha"], serde_json::Value::Null);
+        assert_eq!(value["delta"]["adds"], json!(["src/new.rs"]));
+        assert_eq!(value["delta"]["modifies"], json!(["README.md"]));
+        assert_eq!(value["delta"]["deletes"], json!(["old.txt"]));
+        assert_eq!(value["commit_message"], "SALSA publication\n\nrequest: 7");
+        assert_eq!(value["pr_title"], "TICKET-1: a title");
+        assert_eq!(value["pr_body"], "Automated publication body");
+        assert_eq!(value["evidence_comment"], "<!-- marker -->\nenvelope");
+    }
+
+    #[test]
+    fn dry_run_json_renders_local_intent_and_adoption() {
+        let mut intent = fresh_intent(PublicationTarget::Local);
+        if let super::PublicationIntent::Fresh(fresh) = &mut intent {
+            fresh.action = BranchAction::Adopt {
+                head_sha: "c".repeat(40),
+            };
+        }
+        let value = super::publication_intent_json(&intent);
+        assert_eq!(value["target"], "local");
+        assert_eq!(value["target_identity"], "/srv/targets/widgets.git");
+        assert_eq!(value["branch_action"], "adopt");
+        assert_eq!(value["adopted_head_sha"], "c".repeat(40));
+        assert_eq!(value["pr_title"], serde_json::Value::Null);
+        assert_eq!(value["pr_body"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn dry_run_json_renders_replay_of_the_durable_record() {
+        let intent = super::PublicationIntent::Replay {
+            record: PublicationRecord {
+                request_id: uuid::Uuid::from_u128(7),
+                result_tree_digest: format!("sha256:{}", "a".repeat(64)),
+                branch: "salsa/00000000-0000-0000-0000-000000000007".to_owned(),
+                head_sha: "d".repeat(40),
+                target: PublicationTarget::Github,
+                pr_number: Some(12),
+                pr_url: Some("https://example.invalid/pr/12".to_owned()),
+                comment_id: Some(99),
+                created_at: Utc::now(),
+            },
+        };
+        let value = super::publication_intent_json(&intent);
+        assert_eq!(value["status"], "dry-run");
+        assert_eq!(value["mode"], "would-adopt");
+        assert_eq!(value["head_sha"], "d".repeat(40));
+        assert_eq!(value["pr_number"], 12);
+        assert_eq!(value["pr_url"], "https://example.invalid/pr/12");
+        assert_eq!(value["comment_id"], 99);
+    }
+
+    #[test]
+    fn dry_run_text_states_rehearsal_and_renders_every_fact() {
+        let text = super::publication_intent_text(&fresh_intent(PublicationTarget::Github));
+        assert!(text.starts_with("Dry-run: rehearsed publication of request"));
+        assert!(text.contains("nothing was published"));
+        assert!(text.contains("Target: github (octo/widgets)"));
+        assert!(text.contains(&format!(
+            "Branch: salsa/00000000-0000-0000-0000-000000000007 from pinned base {}",
+            "b".repeat(40)
+        )));
+        assert!(text.contains("Action: would push a new commit"));
+        assert!(text.contains(&format!("Result tree: sha256:{}", "a".repeat(64))));
+        assert!(text.contains("File delta: 1 added, 1 modified, 1 deleted"));
+        assert!(text.contains("  A src/new.rs"));
+        assert!(text.contains("  M README.md"));
+        assert!(text.contains("  D old.txt (declared)"));
+        assert!(text.contains("Commit message:\n  SALSA publication"));
+        assert!(text.contains("Draft PR title: TICKET-1: a title"));
+        assert!(text.contains("resolved at publish time"));
+        assert!(text.contains("Evidence comment (posted on the draft PR):"));
+        // GitHub intents carry no local review instructions.
+        assert!(!text.contains("git merge --no-ff"));
+    }
+
+    #[test]
+    fn dry_run_text_for_local_targets_includes_review_instructions() {
+        let text = super::publication_intent_text(&fresh_intent(PublicationTarget::Local));
+        assert!(text.contains("Target: local (/srv/targets/widgets.git)"));
+        assert!(text.contains(
+            "Evidence envelope (written to \
+             salsa-publication-00000000-0000-0000-0000-000000000007.md"
+        ));
+        assert!(text.contains("git diff main...salsa/00000000-0000-0000-0000-000000000007"));
+        assert!(text.contains("git fetch /srv/targets/widgets.git"));
+        assert!(text.contains("SALSA never merges."));
+        assert!(!text.contains("Draft PR"));
+    }
+
+    #[test]
+    fn dry_run_text_for_replay_states_adoption() {
+        let intent = super::PublicationIntent::Replay {
+            record: PublicationRecord {
+                request_id: uuid::Uuid::from_u128(7),
+                result_tree_digest: format!("sha256:{}", "a".repeat(64)),
+                branch: "salsa/00000000-0000-0000-0000-000000000007".to_owned(),
+                head_sha: "d".repeat(40),
+                target: PublicationTarget::Local,
+                pr_number: None,
+                pr_url: None,
+                comment_id: None,
+                created_at: Utc::now(),
+            },
+        };
+        let text = super::publication_intent_text(&intent);
+        assert!(text.starts_with("Dry-run: request"));
+        assert!(text.contains("already published"));
+        assert!(text.contains("would adopt the existing publication and change nothing"));
+        assert!(text.contains(&format!(
+            "Branch: salsa/00000000-0000-0000-0000-000000000007 at {}",
+            "d".repeat(40)
+        )));
+        assert!(!text.contains("Draft PR"));
     }
 
     #[test]

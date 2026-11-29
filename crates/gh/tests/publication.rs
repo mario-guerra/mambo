@@ -27,7 +27,8 @@ use gh::persistence::{
     REVOCATION_EXCEPTION_PREFIX,
 };
 use gh::publish::{
-    PublishContext, PublishError, PublishTarget, publication_branch, publication_marker, publish,
+    BranchAction, DryRunContext, DryRunTarget, PublicationIntent, PublishContext, PublishError,
+    PublishTarget, plan_publish, publication_branch, publication_marker, publish,
 };
 use identity::IdentityPolicy;
 use orchestration::execution::machine::{
@@ -1112,6 +1113,250 @@ async fn local_publication_pushes_branch_records_local_row_and_mints_nothing() {
     assert_eq!(replay.record.head_sha, facts.record.head_sha);
     assert_eq!(replay.record.target, PublicationTarget::Local);
     assert_eq!(replay.envelope_markdown, None);
+
+    db.drop_database().await;
+}
+
+// ---------------------------------------------------------------------
+// SALSA-3-06: publish dry-run against the full durable-fact pipeline.
+// ---------------------------------------------------------------------
+
+/// Every ref of a bare target, as stable `sha name` lines: the strongest
+/// available zero-mutation witness for the Git side.
+fn refs_of(root: &Path, remote_url: &str) -> Vec<String> {
+    git(
+        root,
+        &[
+            "--git-dir",
+            remote_url,
+            "for-each-ref",
+            "--format=%(objectname) %(refname)",
+        ],
+    )
+    .lines()
+    .map(str::to_owned)
+    .collect()
+}
+
+async fn mint_count(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM credential_mints")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// Drives a dry-run at the GitHub target. Zero credentials exist on this
+/// path *by construction*: [`DryRunTarget::GitHub`] carries no
+/// [`GitHubApi`] handle, so no test double is even wired in.
+async fn run_dry_run_github(
+    seeded: &Seeded,
+    policy: &IdentityPolicy,
+    remote_url: &str,
+    pool: PgPool,
+) -> Result<PublicationIntent, PublishError> {
+    let config = test_config();
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let scanners = gh::scan::ScannerConfig::resolve(&repo_root).expect("scanner configuration");
+    plan_publish(DryRunContext {
+        request_id: seeded.request_id,
+        target: DryRunTarget::GitHub {
+            config: &config,
+            remote_url,
+        },
+        policy,
+        pool,
+        evidence: &seeded.evidence,
+        scanners: &scanners,
+    })
+    .await
+}
+
+async fn run_dry_run_local(
+    seeded: &Seeded,
+    policy: &IdentityPolicy,
+    repository: &Path,
+    pool: PgPool,
+) -> Result<PublicationIntent, PublishError> {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let scanners = gh::scan::ScannerConfig::resolve(&repo_root).expect("scanner configuration");
+    plan_publish(DryRunContext {
+        request_id: seeded.request_id,
+        target: DryRunTarget::Local { repository },
+        policy,
+        pool,
+        evidence: &seeded.evidence,
+        scanners: &scanners,
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+async fn dry_run_github_renders_full_intent_with_zero_side_effects() {
+    let db = disposable_db().await;
+    let root = tempfile::tempdir().unwrap();
+    let (remote_url, base_sha) = seeded_remote(root.path());
+    let seeded = seed_accepted_execution(&db.writer, &base_sha).await;
+    let policy = granting_policy();
+    let refs_before = refs_of(root.path(), &remote_url);
+    let mints_before = mint_count(&db.writer).await;
+
+    let intent = run_dry_run_github(&seeded, &policy, &remote_url, db.writer.clone())
+        .await
+        .unwrap();
+
+    // The rendered intent carries every fact of the would-be publication.
+    let fresh = match intent {
+        PublicationIntent::Fresh(fresh) => fresh,
+        PublicationIntent::Replay { .. } => panic!("an unpublished request must render Fresh"),
+    };
+    assert_eq!(fresh.request_id, seeded.request_id);
+    assert_eq!(fresh.target, PublicationTarget::Github);
+    assert_eq!(fresh.target_identity, "mario-guerra/salsa");
+    assert_eq!(fresh.result_tree_digest, seeded.claimed_digest);
+    assert_eq!(fresh.branch, publication_branch(seeded.request_id));
+    assert_eq!(fresh.pinned_base, base_sha);
+    assert!(matches!(fresh.action, BranchAction::Push));
+    // Delta vs. the seeded base (README.md only): rendered exactly.
+    assert_eq!(fresh.delta.adds, ["run.sh", "src/lib.rs"]);
+    assert_eq!(fresh.delta.modifies, ["README.md"]);
+    assert!(fresh.delta.deletes.is_empty());
+    // The draft PR and evidence comment render byte-identically to the
+    // real path: same title source, same body builder, same envelope.
+    assert_eq!(
+        fresh.pr_title.as_deref(),
+        Some("SALSA-2-13: GitHub App identity, draft PR, evidence envelope as PR comment")
+    );
+    let pr_body = fresh.pr_body.as_deref().unwrap();
+    assert!(pr_body.contains(&seeded.request_id.to_string()));
+    assert!(pr_body.contains(&seeded.claimed_digest));
+    assert!(
+        fresh
+            .evidence_comment
+            .contains(&publication_marker(seeded.request_id))
+    );
+    assert!(fresh.evidence_comment.contains(&seeded.claimed_digest));
+    assert!(fresh.evidence_comment.contains("operator/mario-guerra"));
+    assert!(
+        fresh
+            .commit_message
+            .contains(&seeded.request_id.to_string())
+    );
+
+    // Zero side effects, on every channel the real path writes to:
+    // no ref moved, no branch exists, no publication record, no
+    // credential mint, no credential audit row.
+    assert_eq!(refs_of(root.path(), &remote_url), refs_before);
+    assert!(
+        remote_branch_head(root.path(), &remote_url, &fresh.branch).is_none(),
+        "dry-run must not create the publication branch"
+    );
+    assert!(
+        PublicationLedger::new(db.writer.clone())
+            .get(seeded.request_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "dry-run must not record a publication"
+    );
+    assert_eq!(mint_count(&db.writer).await, mints_before);
+    assert!(
+        CredentialLedger::new(db.writer.clone())
+            .audit_rows()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    db.drop_database().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+async fn dry_run_local_renders_intent_then_replay_after_real_publication() {
+    let db = disposable_db().await;
+    let root = tempfile::tempdir().unwrap();
+    let (remote_url, base_sha) = seeded_remote(root.path());
+    let seeded = seed_accepted_execution(&db.writer, &base_sha).await;
+    let policy = granting_policy();
+    let refs_before = refs_of(root.path(), &remote_url);
+
+    let intent = run_dry_run_local(&seeded, &policy, Path::new(&remote_url), db.writer.clone())
+        .await
+        .unwrap();
+    let fresh = match intent {
+        PublicationIntent::Fresh(fresh) => fresh,
+        PublicationIntent::Replay { .. } => panic!("an unpublished request must render Fresh"),
+    };
+    assert_eq!(fresh.target, PublicationTarget::Local);
+    assert_eq!(fresh.target_identity, remote_url);
+    assert_eq!(fresh.pinned_base, base_sha);
+    // Local targets have no PR; the envelope is still fully rendered.
+    assert_eq!(fresh.pr_title, None);
+    assert_eq!(fresh.pr_body, None);
+    assert!(
+        fresh
+            .evidence_comment
+            .contains(&publication_marker(seeded.request_id))
+    );
+    assert_eq!(refs_of(root.path(), &remote_url), refs_before);
+    assert!(
+        PublicationLedger::new(db.writer.clone())
+            .get(seeded.request_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(mint_count(&db.writer).await, 0);
+
+    // After a real local publication, the dry-run reports replay of the
+    // durable record — and still changes nothing.
+    let facts = run_publish_local(&seeded, &policy, Path::new(&remote_url), db.writer.clone())
+        .await
+        .unwrap();
+    let refs_after_publish = refs_of(root.path(), &remote_url);
+    let replay = run_dry_run_local(&seeded, &policy, Path::new(&remote_url), db.writer.clone())
+        .await
+        .unwrap();
+    match replay {
+        PublicationIntent::Replay { record } => {
+            assert_eq!(record.head_sha, facts.record.head_sha);
+            assert_eq!(record.target, PublicationTarget::Local);
+        }
+        PublicationIntent::Fresh(_) => panic!("a published request must render Replay"),
+    }
+    assert_eq!(refs_of(root.path(), &remote_url), refs_after_publish);
+    assert_eq!(mint_count(&db.writer).await, 0);
+
+    db.drop_database().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+async fn dry_run_refuses_with_the_real_diagnostic_and_zero_side_effects() {
+    let db = disposable_db().await;
+    let root = tempfile::tempdir().unwrap();
+    let (remote_url, base_sha) = seeded_remote(root.path());
+    let seeded = seed_accepted_execution(&db.writer, &base_sha).await;
+    let refs_before = refs_of(root.path(), &remote_url);
+
+    // Step 1 of the shared admission prefix: the identity policy. The
+    // dry-run surfaces the real refusal diagnostic because it *is* the
+    // real admission code.
+    let error = run_dry_run_github(&seeded, &denying_policy(), &remote_url, db.writer.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, PublishError::Authorization(_)), "{error}");
+
+    assert_eq!(refs_of(root.path(), &remote_url), refs_before);
+    assert!(
+        PublicationLedger::new(db.writer.clone())
+            .get(seeded.request_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(mint_count(&db.writer).await, 0);
 
     db.drop_database().await;
 }
