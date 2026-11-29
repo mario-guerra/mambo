@@ -110,3 +110,30 @@ Phase 2); unrelated to SALSA-3-03, which does not touch gitops.
 Disposition: FIXED 2026-11-29 by the architect (deterministic
 character substitution that always differs from the original); see the
 "fix flaky doctored-head test" commit on main.
+
+---
+
+## E3-05 — CI clippy red on main: Rust toolchain was floating, not pinned (2026-11-29, FIXED)
+
+The first operator push of the merged W0 work went red in CI: two
+clippy lints in `crates/salsa-cli/src/kill.rs` (`unused_imports` on a
+test-module `Read as _`, and `useless_borrows_in_formatting`, a lint
+new in the latest stable clippy). Every local DoD run — builder's and
+architect's — was green on the same tree.
+
+Root cause: `crates/rust-toolchain.toml` declared `channel = "stable"`,
+a floating channel, so CI resolved a newer toolchain than any local
+run; and the architect's host runs a Homebrew-installed Rust without
+rustup, so the toolchain file is not honored locally at all. The
+"pinned tool identity" principle ratified in SALSA-3-02 (sha256-pinned
+gitleaks/cargo-deny) was never applied to the Rust toolchain itself.
+SALSA-3-01's CI did its job: it caught the skew and blocked nothing
+silently.
+
+Disposition: FIXED 2026-11-29 by the architect (fix-forward on main,
+same lane as E3-04): both lints fixed; `rust-toolchain.toml` pinned to
+an exact version (`channel = "1.100.0"`). Residual risk: hosts without
+rustup still ignore the pin; local DoD on such hosts remains advisory,
+with CI as the authority. Operator option recorded: install rustup
+locally for exact parity. The red run itself serves as organic AC2
+red-run evidence for SALSA-3-01 (CI fails on warnings).

@@ -651,7 +651,7 @@ fn truncated(body: &str) -> String {
         while !body.is_char_boundary(end) {
             end -= 1;
         }
-        format!("{}…", &body[..end].trim())
+        format!("{}…", body[..end].trim())
     }
 }
 
@@ -1175,12 +1175,7 @@ fn render_report(request_id: Uuid, report: &RequestKillReport) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        cell::RefCell,
-        collections::BTreeMap,
-        io::{Read as _, Write as _},
-        net::TcpListener,
-    };
+    use std::{cell::RefCell, collections::BTreeMap, io::Write as _, net::TcpListener};
 
     use chrono::Utc;
     use serde_json::{Value, json};
