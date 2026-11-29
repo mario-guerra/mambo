@@ -174,3 +174,24 @@ schema. Remediation candidate (factory-built, per the self-healing
 ruling): DB-backed test suites must provision an isolated scratch
 database/schema and tear it down; the dev stack's `factory` database
 is production state, not a fixture. Ticket candidate for W1.
+
+---
+
+## E3-07 — Migration-role ownership skew on gh/0001 tables (2026-11-29, FIXED)
+
+Applying `gh/0002` via `salsa migrate` as `factory_migrate` failed with
+"must be owner of table publication_records". Root cause: the gh/0001
+and orchestration/0001 table sets were applied with superuser
+credentials at the time, leaving six tables owned by `postgres` instead
+of `factory_migrate`; `ALTER TABLE` migrations run as the migrate role
+therefore fail on exactly those tables. Fixed by reassigning ownership
+of the six tables (`publication_records`, `credential_dispositions`,
+`credential_mints`, `credential_revocation_outcomes`,
+`execution_claims`, `execution_operations`) to `factory_migrate`;
+`gh/0002` then applied and recorded cleanly.
+
+Remediation candidate (factory-built): `salsa migrate` should assert
+that every table it manages is owned by the migrate role and refuse
+with an actionable message otherwise, so ownership skew is caught at
+apply time rather than mid-ALTER. Ticket candidate alongside E3-06's
+test-isolation convention (W1).
