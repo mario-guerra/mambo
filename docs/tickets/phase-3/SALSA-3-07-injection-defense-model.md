@@ -1,6 +1,6 @@
 # SALSA-3-07 — Injection defense model *(direct)*
 
-**Sprint:** 3 / W0 · **Priority:** P1 · **Effort:** S · **Status:** READY
+**Sprint:** 3 / W0 · **Priority:** P1 · **Effort:** S · **Status:** MERGED (bad6297)
 
 **Depends on:** nothing (parallel-safe). Touches
 `docs/reports/phase-3/` (threat-model document — note: this is a

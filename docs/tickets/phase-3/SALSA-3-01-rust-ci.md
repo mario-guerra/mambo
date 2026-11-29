@@ -1,6 +1,6 @@
 # SALSA-3-01 — Rust CI: DoD on every PR and push *(direct)*
 
-**Sprint:** 3 / W0 · **Priority:** P0 · **Effort:** S · **Status:** READY
+**Sprint:** 3 / W0 · **Priority:** P0 · **Effort:** S · **Status:** MERGED (26df5c4; AC2/AC3 run URLs pending operator CI trigger — see exit note)
 
 **Depends on:** nothing. Touches `.github/workflows/*` **under the
 Amendment A1 T3 exception** (this ticket and SALSA-3-02 only) and may
