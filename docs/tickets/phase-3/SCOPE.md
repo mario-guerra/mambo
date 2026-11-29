@@ -18,6 +18,13 @@ minimal alerting (audit rows 2.12/3.5). Approving A1 grants the T3
 exception required for W0-1/W0-2 to add CI workflow files under the
 locked path `.github/workflows/*` (precedent: E2-04).
 
+**Amendment A2 (2026-11-29, operator-approved):** deployment topology
+is governed by ADR-0010 — operator-owned single-tenant instances,
+local compose canonical, poller-first W2 intake, and (per same-day
+ADR amendment) a zero-GitHub golden path: the publish verb gains a
+`local` default target (W0-8), demoting the GitHub App to the opt-in
+`github` target that W2/W4 build on.
+
 ## Mission
 
 Phase 1 proved the factory can plan under supervision; Phase 2 proves it
@@ -79,6 +86,16 @@ deterministic controls — no new probabilistic stages.
   human-only merge), provenance labeling of untrusted inputs in stage
   prompts, and injection-awareness directives in the headless stage
   skills. Explicitly does **not** claim scanner-based prevention.
+- **W0-8 — Local publication target** (ADR-0010 amendment,
+  2026-11-29): the publish verb becomes a two-target abstraction with
+  `local` as the default — push the verified result tree to the target
+  repository as a new `salsa/<request-id>` branch (never touching the
+  working tree or existing branches, fail-closed on collision), with
+  the GitHub App demoted to the opt-in `github` target. This is the
+  golden path: clone → one model secret → compose up → submit →
+  review the branch locally. Placed in W0 because W0-5 and W0-6
+  already rework publish admission, and both guards must cover both
+  targets from day one.
 
 Exit: every W0 ticket lands DoD-green with its audit rows flipped and
 evidence recorded in `docs/audit/remediation-plan-2026-11-29.md`.
@@ -109,7 +126,10 @@ posture so a laptop factory and a cloud factory behave identically.
 Webhook delivery with signature verification is an optional
 latency upgrade for deployments that already expose a public endpoint;
 the poller remains the correctness mechanism. Requesters install
-nothing:
+nothing. W2 and the GitHub App it authenticates with are the opt-in
+`github` publication target (ADR-0010 as amended); the zero-GitHub
+golden path (`local` target, W0-8) is the default and is **not** a
+prerequisite for anything in W2:
 
 - labeling an issue (e.g. `salsa:plan`) submits it: an intake adapter
   normalizes issue + linked ticket file into a `request-envelope`
