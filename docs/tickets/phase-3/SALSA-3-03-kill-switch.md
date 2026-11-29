@@ -1,6 +1,6 @@
 # SALSA-3-03 — Kill switch: `salsa kill`
 
-**Sprint:** 3 / W0 · **Priority:** P0 · **Effort:** M · **Status:** READY
+**Sprint:** 3 / W0 · **Priority:** P0 · **Effort:** M · **Status:** MERGED (58bee7c)
 (amended 2026-11-29 after phase-0 discovery — see
 `docs/reports/phase-3/SALSA-3-03-discovery.md`)
 

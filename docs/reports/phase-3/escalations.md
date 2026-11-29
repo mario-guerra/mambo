@@ -71,3 +71,21 @@ and the regression re-runs converge.
 Disposition: RULED 2026-11-29 by operator/mario-guerra — same ruling
 as E3-02: SALSA-3-08 PARKED; W1 planning-skill ticket ratified;
 re-run as a regression test of the improved skill.
+
+---
+
+## E3-04 — Flaky test: doctored-head SHA collision (2026-11-29, FIXED)
+
+During the architect's independent DoD re-run of SALSA-3-03,
+`gitops::tests::materialize_rejects_doctored_head_before_checkout_lands`
+(`crates/stage-runner/src/gitops.rs`) failed once: the test "doctors"
+the exported head commit by replacing its final hex character with
+`'0'`, so whenever the randomly generated commit SHA already ends in
+`'0'` (p = 1/16 per run) the doctoring is a no-op and
+`materialize_patch` legitimately succeeds, panicking the
+`unwrap_err()`. Pre-existing latent defect (introduced with the test,
+Phase 2); unrelated to SALSA-3-03, which does not touch gitops.
+
+Disposition: FIXED 2026-11-29 by the architect (deterministic
+character substitution that always differs from the original); see the
+"fix flaky doctored-head test" commit on main.

@@ -1,8 +1,8 @@
 # SALSA-3-09 — Discovery-first planning skill *(direct)*
 
 **Sprint:** 3 / W1 (pulled ahead — gates W0 completion) ·
-**Priority:** P0 · **Effort:** S · **Status:** READY (T3 grant
-recorded 2026-11-29; see §6)
+**Priority:** P0 · **Effort:** S · **Status:** MERGED (95b0151;
+regression re-runs of 3-04/3-08 pending per §5)
 
 **Depends on:** nothing buildable — ratified by SCOPE.md Amendment A3
 (2026-11-29). Blocks the regression re-runs of SALSA-3-04 and
