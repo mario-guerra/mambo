@@ -1,6 +1,8 @@
 # SALSA-3-03 — Kill switch: `salsa kill`
 
 **Sprint:** 3 / W0 · **Priority:** P0 · **Effort:** M · **Status:** READY
+(amended 2026-11-29 after phase-0 discovery — see
+`docs/reports/phase-3/SALSA-3-03-discovery.md`)
 
 **Depends on:** nothing (parallel-safe with 01/04/05/07). Touches
 `crates/salsa-cli`, `crates/orchestration`, `crates/sandbox`, and
@@ -24,23 +26,50 @@ on the evidence chain.
 
 ## 2. Verified facts (build against these)
 
-- Intake records the Restate invocation id of the plan workflow it
-  starts: `IntakeRecord.invocation_id`
-  (`crates/intake/src/lib.rs:164`), persisted at admission.
+- **Correction (discovery, 2026-11-29):** the original claim that
+  `IntakeRecord.invocation_id` is "persisted at admission" was wrong.
+  Intake state is an in-memory `Mutex<HashMap>`
+  (`crates/intake/src/lib.rs:62-80`) and does not survive restart.
+  Do NOT build invocation discovery on intake state. Instead:
+  Restate itself is the durable invocation store — the admin API at
+  `127.0.0.1:9070` exposes `POST /query` executing SQL over
+  `sys_invocation` (columns: `id`, `target`, `status`,
+  `last_failure`; send `accept: application/json`). Invocation
+  targets encode the request key, giving request-id correlation with
+  no local persistence. (The intake durability gap itself is logged
+  as a ledger item, out of this ticket's scope.)
 - The Restate admin API is bound host-side at `127.0.0.1:9070`
-  (`infra/compose/docker-compose.yml`); Restate's admin API supports
-  invocation cancellation/kill — verify the exact endpoint and
-  semantics against the **pinned Restate version in the compose file**
-  before coding (do not design from memory of a different version).
+  (`infra/compose/docker-compose.yml`), pinned `restatedev/restate:1.8.1`.
+  Cancellation surfaces verified by discovery:
+  `PATCH /invocations/{id}/cancel`, `PATCH /invocations/{id}/kill`,
+  `DELETE /invocations/{id}?mode=Cancel|Kill|Purge`; 409 = already
+  terminal.
 - Sandbox lifecycle is owned by `crates/sandbox`
   (`src/lifecycle.rs`); stage containers are labeled/launched through
   it. Investigate what handle (container name/id) exists durably to
   terminate a live sandbox for a given request.
-- The evidence envelope schema is **frozen**
-  (`contracts/schemas/*.v0.schema.json`). If a kill record does not
-  fit an existing record type, the ticket's plan must say which
-  existing type it uses (e.g. exception/escalation-style record) —
-  proposing a schema change is a STOP-and-escalate, not a workaround.
+- The evidence envelope schemas are **frozen**. The existing record
+  type that fits a kill (verified against
+  `contracts/schemas/evidence-envelope.v2.schema.json`, already routed
+  by `validate_declared_envelope`): a terminal v2 envelope with
+  `outcome.status: "abandoned"`, `stages: []` legal (no `minItems`),
+  one `compensations[]` entry per fenced invocation
+  (`mutation_ref: "restate-invocation:<id>"`,
+  `action: "cancel-invocation"`) and per terminated container
+  (`mutation_ref: "container:<id>"`, `action: "stop-container"`),
+  `result` ∈ {compensated, failed, manual-intervention-required}, and
+  an `approvals[]` entry carrying the operator principal
+  (`gate: "operator-kill"`, `approved_digest` = digest of the request
+  envelope acted on). Remaining required fields (`request_type`,
+  `provenance`, `policy`, `economics`) are reconstructible from the
+  durable request envelope in CAS. No schema change is needed or
+  permitted.
+- Stage containers are Docker-labeled with request/stage identity by
+  `crates/sandbox/src/lifecycle.rs:580-706`; enumerate live
+  containers for a request via `docker ps --filter label=…`. No
+  durable "lifecycle fence" is required — best-effort stop with
+  faithful recording of failures (via `compensations[].result`) is
+  the bar.
 
 ## 3. Required change
 
