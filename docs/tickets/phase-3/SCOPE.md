@@ -100,7 +100,16 @@ The ticket format is currently tribal knowledge encoded by example in
 ### W2 — GitHub-issue intake
 
 The first non-CLI front door, chosen because it meets users where work
-already lives:
+already lives. **Deployment stance (Amendment A2, 2026-11-29):**
+governed by ADR-0010 — factory instances are operator-owned and
+single-tenant, local compose is the canonical deployment, and W2 intake
+is **poller-first** (authenticated outbound poll, idempotent by issue
+id + event cursor), preserving the factory's zero-inbound-surface
+posture so a laptop factory and a cloud factory behave identically.
+Webhook delivery with signature verification is an optional
+latency upgrade for deployments that already expose a public endpoint;
+the poller remains the correctness mechanism. Requesters install
+nothing:
 
 - labeling an issue (e.g. `salsa:plan`) submits it: an intake adapter
   normalizes issue + linked ticket file into a `request-envelope`

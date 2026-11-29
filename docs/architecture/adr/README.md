@@ -110,3 +110,5 @@ independent review:
 | ADR-0006 | Thin model gateway (routing, budgets, attribution) |
 | ADR-0007 | Observability: evidence / OTel / economics, separated |
 | ADR-0008 | Token efficiency: minimum viable context |
+| ADR-0009 | Schema migration mechanism (`salsa migrate`) |
+| ADR-0010 | Deployment topology: operator-owned, local-first, poller-first intake |
