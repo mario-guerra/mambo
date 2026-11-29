@@ -27,6 +27,8 @@
 //!   durable publication record, and guaranteed credential finalization.
 //! * [`check`] — the pure `credentials` consistency section consumed by
 //!   `salsa check consistency`.
+//! * [`scan`] — fail-closed secret (gitleaks) and dependency-advisory
+//!   (cargo-deny) guards at publication admission (SALSA-3-02).
 
 pub mod admission;
 pub mod api;
@@ -37,3 +39,4 @@ pub mod credentials;
 pub mod gitwork;
 pub mod persistence;
 pub mod publish;
+pub mod scan;

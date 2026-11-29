@@ -1,0 +1,32 @@
+# SALSA secret-scanning policy (SALSA-3-02, audit row 1.9).
+#
+# One ruleset, two enforcement points: the full-tree CI job
+# (.github/workflows/rust-ci.yml) and the publish-admission secret guard
+# (crates/gh/src/scan.rs). Both pin gitleaks 8.30.1 and pass this file via
+# --config, so the effective rules are explicit and identical everywhere.
+#
+# Allowlists below are the complete, documented set of existing-tree
+# exceptions. Every entry is narrow (exact rule + exact synthetic value or
+# exact fixture path) so the admission guard still refuses real credentials
+# anywhere else. Adding an entry here is a reviewed policy change.
+
+[extend]
+# Start from the embedded default gitleaks 8.30.1 ruleset.
+useDefault = true
+
+[[allowlists]]
+description = "Synthetic placeholder idempotency key in the contracts invariant fixtures (not a credential; literal documented test value)"
+targetRules = ["generic-api-key"]
+regexTarget = "match"
+regexes = ['''idempotency_key: "0123456789abcdef"''']
+
+[[allowlists]]
+description = "Recorded Codex capture fixture: prompt_cache_key is a UUIDv7 request correlation id, not a credential"
+targetRules = ["generic-api-key"]
+regexTarget = "match"
+regexes = ['''prompt_cache_key\\?":\\?"01a2133b-29cd-74c3-ac65-cae70e9e8bd7''']
+
+[[allowlists]]
+description = "TEST-ONLY RSA key deliberately committed for the GitHub App JWT signing tests; registered nowhere, grants nothing (see the in-file comment)"
+targetRules = ["private-key"]
+paths = ['''crates/gh/tests/http_api\.rs''']

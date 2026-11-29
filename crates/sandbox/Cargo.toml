@@ -3,6 +3,7 @@ name = "sandbox"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 
 # Zero new dependencies (SALSA-2-09): container/git interaction is
 # std::process::Command; config parsing reuses the workspace-locked toml

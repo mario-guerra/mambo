@@ -34,6 +34,7 @@ use crate::gitwork::{
     GitError, commit_worktree, fetch, init_repo, ls_remote_head, push_commit, remote_tree_files,
 };
 use crate::persistence::{CredentialLedger, GhStoreError, PublicationLedger, PublicationRecord};
+use crate::scan;
 
 /// The ticket-mandated measure key carrying the admitted ticket digest in
 /// terminal execution evidence.
@@ -63,6 +64,10 @@ pub struct PublishContext<'a> {
     pub remote_url: &'a str,
     pub pool: PgPool,
     pub evidence: &'a [Vec<u8>],
+    /// Pinned secret/dependency scanner configuration for the admission
+    /// guards (SALSA-3-02). Always required: publication without working
+    /// scanners refuses fail-closed.
+    pub scanners: &'a scan::ScannerConfig,
 }
 
 /// The durable outcome of a successful publication.
@@ -362,6 +367,10 @@ async fn publish_with_token(
         ))
     })?;
     admission::evaluate(pinned_base, &base_files, tree).map_err(PublishError::Admission)?;
+    // SALSA-3-02: the secret and dependency-advisory guards run at the
+    // same fail-closed seam, still before materialization, commit, push,
+    // or any GitHub API mutation.
+    scan::evaluate(context.scanners, &base_files, tree).map_err(PublishError::Admission)?;
 
     // Branch create-or-adopt, anchored on canonical tree content.
     let head_sha = match ls_remote_head(work, context.remote_url, &branch, Some(token))

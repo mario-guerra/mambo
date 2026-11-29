@@ -47,6 +47,7 @@ use gh::{
     credentials::TOKEN_EXPIRY_GRACE_SECONDS,
     persistence::{CredentialLedger, PublicationLedger},
     publish::{PublicationFacts, PublishContext, PublishError, publish},
+    scan::ScannerConfig,
 };
 use identity::{Action, IdentityPolicy};
 use serde::Serialize;
@@ -2323,6 +2324,15 @@ fn publish_command(request_id: &str, json_output: bool) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // SALSA-3-02: the pinned scanner configuration is mandatory; a host
+    // without the committed policy files cannot publish.
+    let scanners = match ScannerConfig::resolve(&root) {
+        Ok(scanners) => scanners,
+        Err(error) => {
+            eprintln!("publish refused: scanner configuration is not loadable: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     let api = match HttpGitHubApi::new(&config, &private_key) {
         Ok(api) => api,
         Err(error) => {
@@ -2354,6 +2364,7 @@ fn publish_command(request_id: &str, json_output: bool) -> ExitCode {
             remote_url: &remote_url,
             pool: pool.clone(),
             evidence: &evidence,
+            scanners: &scanners,
         })
         .await;
         pool.close().await;

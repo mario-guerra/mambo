@@ -560,6 +560,13 @@ async fn run_publish(
     pool: PgPool,
 ) -> Result<gh::publish::PublicationFacts, PublishError> {
     let config = test_config();
+    // SALSA-3-02: production scanner resolution against this repository's
+    // committed policy files. These gated tests therefore additionally
+    // require the pinned gitleaks on PATH (or SALSA_GITLEAKS_BIN); the
+    // published fixture trees carry no Cargo state, so cargo-deny and the
+    // advisory database are not exercised here (see tests/scanners.rs).
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let scanners = gh::scan::ScannerConfig::resolve(&repo_root).expect("scanner configuration");
     publish(PublishContext {
         request_id: seeded.request_id,
         config: &config,
@@ -568,6 +575,7 @@ async fn run_publish(
         remote_url,
         pool,
         evidence: &seeded.evidence,
+        scanners: &scanners,
     })
     .await
 }

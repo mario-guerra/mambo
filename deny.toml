@@ -1,0 +1,58 @@
+# SALSA dependency policy (SALSA-3-02, audit row 1.13), enforced by
+# cargo-deny 0.18.9 in two places with identical configuration: the CI job
+# (.github/workflows/rust-ci.yml, full `check` from crates/) and the
+# publish-admission dependency guard (crates/gh/src/scan.rs, `check
+# advisories` with fetching disabled).
+#
+# Advisory data is deterministic: a RustSec advisory-db clone pinned to the
+# exact commit recorded in crates/gh/src/scan.rs (ADVISORY_DB_COMMIT),
+# provisioned at install time into $CARGO_HOME/advisory-dbs (the default
+# db-path) and identity-verified before every guarded run. Checks run with
+# --disable-fetch so the network is never a policy input at check time.
+# Refresh owner: operator (see crates/README.md).
+
+[advisories]
+# Every ignore below is a documented allowance for the advisory state of the
+# existing tree at adoption time (ticket rule: honest policy, no silent
+# blanket ignores). Each entry must carry a reason and should be removed by
+# the dependency upgrade that resolves it.
+ignore = [
+    { id = "RUSTSEC-2023-0071", reason = "rsa 0.9.10 Marvin timing sidechannel: no fixed release exists upstream; reached via sqlx-postgres and jsonwebtoken in the existing tree; RSA operations here sign GitHub App JWTs with an operator-held key over TLS, not a network-observable decryption oracle" },
+    { id = "RUSTSEC-2026-0387", reason = "pre-existing advisory against the pinned tree at policy adoption; this ticket may not change Cargo.lock — upgrade tracked for the next dependency-maintenance ticket" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.45 marked unmaintained: pre-existing, widely used workspace dependency; migration (e.g. to jiff) is a cross-cutting change outside this ticket's scope" },
+    { id = "RUSTSEC-2026-0592", reason = "url 2.5.8 stack overflow on nested blob: URLs: pre-existing advisory against the pinned tree; the factory never parses attacker-supplied blob: URLs; upgrade tracked for the next dependency-maintenance ticket" },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 AVX-512 backend bug: pre-existing advisory against the pinned tree; upgrade tracked for the next dependency-maintenance ticket" },
+]
+
+[licenses]
+# The complete license set observed in the current graph; permissive-only.
+# Copyleft is NOT allowed: the only copyleft expression in the graph
+# (r-efi's LGPL-2.1-or-later) is an OR alternative satisfied by MIT.
+allow = [
+    "Apache-2.0",
+    "BSD-1-Clause",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+
+[bans]
+# Duplicate versions are endemic to the existing lock (windows-sys, rand,
+# hashbrown, ...): keep visibility without failing the build.
+multiple-versions = "warn"
+wildcards = "deny"
+# Workspace crates reference each other by path without versions (private,
+# unpublished); registry wildcards remain denied.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
