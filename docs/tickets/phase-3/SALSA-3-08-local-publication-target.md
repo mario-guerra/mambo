@@ -1,10 +1,11 @@
 # SALSA-3-08 — Local publication target (the golden path)
 
 **Sprint:** 3 / W0 · **Priority:** P0 · **Effort:** M · **Status:**
-PLANNED (E3-03 CLOSED 2026-11-29 — regression re-plan
-`01a22944-e930-77bb-a6ea-03c15e4465fb` converged discovery-first;
-discovery sub-ticket SALSA-3-08-01 ready for dispatch; 3-06 remains
-serialized behind this ticket).
+MERGED (discovery 4091c38; implementation 6f96df8 — `local` is the
+default publication target per ADR-0010: zero credentials, shared
+admission, isolated non-forced push, target-aware durable record via
+gh/0002, golden-path docs in infra/compose/README.md; live e2e evidence
+deferred to next dogfood per exit note. 3-06 UNBLOCKED).
 
 **Depends on:** SALSA-3-05 (merged guard seam). Touches `crates/gh`,
 `crates/salsa-cli`, `infra/compose/README.md`.
