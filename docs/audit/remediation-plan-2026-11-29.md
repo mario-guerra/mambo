@@ -45,7 +45,7 @@ theirs to flip:
 | 1.11 | No PII scrubbing of inputs | DEFERRED — n=1, operator-authored tickets, no regulated data | ledger (new row) | DEFERRED | New gap-ledger row 26 with scaling path |
 | 1.12 | No prompt-injection defenses | Documented structural defense model + provenance labeling + injection-aware stage skills; no scanner claims | W0-7 | OPEN | Threat-model doc; provenance labels visible in stage prompt assembly; skill directives |
 | 1.13 | No dependency verification | cargo-deny (advisories, sources, licenses) in CI + publish-admission guard on manifest changes | W0-2 | OPEN | `deny.toml`; CI step; admission test with a known-bad advisory fixture |
-| 1.14 | DoD not in CI | Rust CI: fmt, clippy `-D warnings`, workspace tests, ajv suite on every PR/push | W0-1 | OPEN | `.github/workflows/` workflow file; a red build on an intentionally broken branch |
+| 1.14 | DoD not in CI | Rust CI: fmt, clippy `-D warnings`, workspace tests, ajv suite on every PR/push | W0-1 | REMEDIATED (pending re-audit) | `.github/workflows/rust-ci.yml`; local DoD and ajv suite green; red/green run URLs pending operator push |
 | 1.15 | No test-deletion guard | Deterministic publish-admission guards: unexplained deletions (incl. tracked-but-ignored, = E2-22 fix) and test deletion/weakening | W0-5 | OPEN | Admission refusal tests for both guard classes; E2-22 closed in escalations ledger |
 
 ## Tier 2 rows
@@ -70,7 +70,7 @@ theirs to flip:
 | 3.6 | GitHub-only adapters | Partially remediated by W2 (second intake adapter proves the seam); git-host/CI adapters stay single | W2 | OPEN | W2 adapter behind config |
 | 3.8 | No local-AI-tool governance | DEFERRED — moot at n=1 | ledger (new row) | DEFERRED | New gap-ledger row 29 (shared) |
 | 3.9 | One environment | DEFERRED — staging environment for the factory deferred until n>1 adoption | ledger (new row) | DEFERRED | New gap-ledger row 30 |
-| 3.10 | No factory CI | Same remediation as 1.14 | W0-1 | OPEN | Same as 1.14 |
+| 3.10 | No factory CI | Same remediation as 1.14 | W0-1 | REMEDIATED (pending re-audit) | `.github/workflows/rust-ci.yml`; local DoD and ajv suite green; red/green run URLs pending operator push |
 | 3.11 | No runbooks/on-call | Runbook doc ("factory opens broken PRs", "kill and recover", "chain verification fails") written during W0 while dogfood failure modes are fresh; on-call rotation deferred | W0 (doc) + ledger | OPEN | `docs/operations/runbooks.md` exists with the three scenarios |
 | 3.12 | Single operator, asserted identity | DEFERRED to W4 (multi-user identity is the ratified scaling path; ledger #25 names the IdP swap) | W4 | OPEN | W4 identity work; ledger #25 |
 | 3.13 | No operator changelog | Lightweight `CHANGELOG.md` for factory behavior changes, started at W0, maintained per merge | W0 (doc) | OPEN | Changelog exists and covers W0 merges |
