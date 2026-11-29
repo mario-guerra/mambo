@@ -25,6 +25,14 @@ ADR amendment) a zero-GitHub golden path: the publish verb gains a
 `local` default target (W0-8), demoting the GitHub App to the opt-in
 `github` target that W2/W4 build on.
 
+**A1 extension (2026-11-29, operator-approved at W0 decomposition):**
+W0-7's skill directives require editing locked stage-skill files. The
+operator grants a T3 exception scoped to **SALSA-3-07 only**, covering
+exactly `.agent/workflows/stage-code.md`, `stage-review.md`,
+`stage-fix.md` (additive injection-awareness directive text) and the
+corresponding `skill_ref.content_hash` repins in
+`contracts/stages/*.v0.json`.
+
 ## Mission
 
 Phase 1 proved the factory can plan under supervision; Phase 2 proves it
