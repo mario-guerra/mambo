@@ -507,7 +507,14 @@ mod tests {
 
         // Doctor the advertised head commit in the header without touching
         // pack bytes: the fetch of the advertised object must fail loudly.
-        let doctored_head = format!("{}{}", &exported.head[..39], "0");
+        // Substitute a final hex char guaranteed to differ from the real one
+        // (a fixed "0" was a no-op whenever the SHA already ended in '0').
+        let replacement = if exported.head.ends_with('0') {
+            "1"
+        } else {
+            "0"
+        };
+        let doctored_head = format!("{}{}", &exported.head[..39], replacement);
         let text = String::from_utf8_lossy(&exported.bundle).into_owned();
         let doctored = text
             .replacen(&exported.head, &doctored_head, 1)
