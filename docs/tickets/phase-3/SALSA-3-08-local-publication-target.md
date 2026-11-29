@@ -1,9 +1,10 @@
 # SALSA-3-08 — Local publication target (the golden path)
 
 **Sprint:** 3 / W0 · **Priority:** P0 · **Effort:** M · **Status:**
-PARKED (E3-03 ruling 2026-11-29 — re-run as regression test of the W1
-planning-skill fix, SCOPE.md Amendment A3; 3-06 remains serialized
-behind this ticket).
+PLANNED (E3-03 CLOSED 2026-11-29 — regression re-plan
+`01a22944-e930-77bb-a6ea-03c15e4465fb` converged discovery-first;
+discovery sub-ticket SALSA-3-08-01 ready for dispatch; 3-06 remains
+serialized behind this ticket).
 
 **Depends on:** SALSA-3-05 (merged guard seam). Touches `crates/gh`,
 `crates/salsa-cli`, `infra/compose/README.md`.

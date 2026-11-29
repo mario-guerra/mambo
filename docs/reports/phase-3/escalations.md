@@ -23,7 +23,7 @@ factory database). Not a blocker for W0.
 
 ---
 
-## E3-02 — SALSA-3-04 planning run escalated at critique gate (2026-11-29, RULED)
+## E3-02 — SALSA-3-04 planning run escalated at critique gate (2026-11-29, CLOSED)
 
 Planning run `01a22903-6e6f-7677-996d-af1d65445574` for SALSA-3-04
 escalated after 4 critique iterations (~$0.85): the architect stage
@@ -46,9 +46,19 @@ context snapshot; see SCOPE.md Amendment A3). SALSA-3-04 is PARKED
 and will be re-run as the first regression test of the improved
 skill.
 
+Regression outcome: CLOSED 2026-11-29. After SALSA-3-09 merged and
+the planning endpoint restarted, regression re-plan
+`01a22944-e8e5-71b1-9e66-f9617a0c1779` (against main `8baecb6`)
+converged on the first pass (architect → critique go → happy-gate go,
+no revise cycles). The emitted plan is a discovery-gated
+decomposition: sub-ticket 01 is read-only discovery producing a
+verified-facts report with `path:line` citations; implementation
+sub-tickets 02–04 are explicitly DEFERRED UNTIL discovery acceptance.
+SALSA-3-04 is unparked for dispatch of its discovery sub-ticket.
+
 ---
 
-## E3-03 — SALSA-3-08 planning run escalated with the identical defect (2026-11-29, RULED)
+## E3-03 — SALSA-3-08 planning run escalated with the identical defect (2026-11-29, CLOSED)
 
 Planning run `01a22919-3873-762c-b33f-23764599145d` for SALSA-3-08
 escalated at the critique gate after 4 iterations — the identical
@@ -71,6 +81,17 @@ and the regression re-runs converge.
 Disposition: RULED 2026-11-29 by operator/mario-guerra — same ruling
 as E3-02: SALSA-3-08 PARKED; W1 planning-skill ticket ratified;
 re-run as a regression test of the improved skill.
+
+Regression outcome: CLOSED 2026-11-29. Regression re-plan
+`01a22944-e930-77bb-a6ea-03c15e4465fb` (against main `8baecb6`)
+converged after one critique hold → revise → go cycle plus one
+happy-gate hold → revise → go cycle — exercising exactly the revise.md
+escape hatch SALSA-3-09 added (restructuring into discovery-first is
+the minimal compliant edit). The emitted plan authorizes a single
+read-only discovery ticket with mandatory `file:line` citations and
+defers all implementation until plan-gate acceptance of the discovery
+report. SALSA-3-08 is unparked; the publish-chain tail (3-08 → 3-06)
+is unblocked pending discovery execution.
 
 ---
 
