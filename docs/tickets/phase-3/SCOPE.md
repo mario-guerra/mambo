@@ -60,7 +60,15 @@ already lives:
 ### W3 — Operator dashboard (read-only first)
 
 Fleet-level visibility across requests, built strictly over existing
-stores (evidence chain, artifacts, approvals) with zero new write paths:
+stores (evidence chain, artifacts, approvals) with zero new write paths.
+
+**Operator requirement (2026-11-29, post-SALSA-2-15):** every evidence
+verb today takes a request ID as input, but nothing surfaces request IDs
+to the operator — discovery currently requires raw psql against
+`evidence_records`. The dashboard's first deliverable is therefore a
+**browsable runs index**: all requests with ID, type, ticket, current
+status, and timestamps, no prior knowledge required, each row a
+drill-down into the full run detail below.
 
 - per-request timeline: stages, verdicts, defects, spend, artifacts;
 - queue views: awaiting ratification, escalated, in flight, terminal;
