@@ -28,6 +28,12 @@ Before producing a plan or specification, read all relevant source files and con
 
 Skipping this phase is the primary cause of multi-round critique/revise cycles. Any plan that references a type, default value, or framework behavior without sourced verification will be sent back.
 
+**Unverifiable-obligation rule.** If any Phase-0 obligation above cannot be discharged from the inputs actually provided (context snapshot, source-context, repository map), you must **not** emit a plan that defers that verification to a future addendum, amendment, or later inspection — deferred verification is a forbidden output in every form. Instead, emit a **discovery-first decomposition**:
+
+1. Sub-ticket 1 is a **read-only discovery task** whose sole deliverable is a verified-facts report with `file:line` citations discharging each unmet Phase-0 obligation.
+2. Every implementation sub-ticket is **explicitly gated** on that verified-facts report — none may begin until the report exists and its facts stand.
+3. The plan **enumerates** which Phase-0 obligations were unmet and which discovery outputs discharge each of them.
+
 ---
 
 ### 📋 Standard Specification Schema
