@@ -1081,3 +1081,30 @@ request `01a21e49-819c-7b26-baaa-d6a2cadb9a1a`, evidence seq 115,
 draft PR #1. No open escalations remain from the dogfood itself;
 pre-SALSA-2-14 historical pending escalations still await operator bulk
 disposition.
+
+---
+
+## E2-22 — Publication silently deleted a tracked-but-ignored file (2026-11-29, OPEN)
+
+Merging dogfood draft PR #1 (`beefaf1`) deleted
+`infra/compose/.env.example` from main. The file existed at the pinned
+base `6079ff1` (force-added past `.gitignore` rule `.env.*`), but the
+published result tree `e3b0192` did not contain it, so the PR diff
+carried the deletion. Review GO and tests PASS could not catch it, and
+publish admission has no unexplained-deletion check.
+
+**Root-cause hypothesis:** somewhere between sandbox seeding and
+result-tree construction the tree is rebuilt via a `.gitignore`-respecting
+path (e.g. `git add -A` over an archive-seeded worktree with no inherited
+index), so tracked-but-ignored files silently fall out of the tree.
+
+**Immediate remediation:** `infra/compose/.env.example` restored on main
+from `6079ff1` (this commit). `git ls-files -ci --exclude-standard`
+confirms it is the only tracked-but-ignored file in the repository, so
+the blast radius was one placeholder file with no secrets.
+
+**Required fix (Phase 3 ticket candidate):** (a) make result-tree
+construction fidelity-preserving for tracked-but-ignored files, and
+(b) add a publish-admission invariant: any file deleted relative to the
+pinned base must be attributable to the agent's declared change set,
+else refuse. Fail-closed, same posture as the mode and budget checks.
