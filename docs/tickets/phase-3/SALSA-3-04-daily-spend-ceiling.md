@@ -1,6 +1,8 @@
 # SALSA-3-04 — Factory-wide daily spend ceiling
 
-**Sprint:** 3 / W0 · **Priority:** P0 · **Effort:** M · **Status:** READY
+**Sprint:** 3 / W0 · **Priority:** P0 · **Effort:** M · **Status:**
+PARKED (E3-02 ruling 2026-11-29 — re-run as regression test of the W1
+planning-skill fix, SCOPE.md Amendment A3)
 
 **Depends on:** nothing (parallel-safe with 01/03/05/07). Touches
 `crates/model-gateway`, `config/routing.v2.toml`, and whichever

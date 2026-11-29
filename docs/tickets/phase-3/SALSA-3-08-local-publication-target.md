@@ -1,8 +1,9 @@
 # SALSA-3-08 — Local publication target (the golden path)
 
 **Sprint:** 3 / W0 · **Priority:** P0 · **Effort:** M · **Status:**
-BLOCKED on SALSA-3-05 (serialized publish chain; 3-06 follows this
-ticket).
+PARKED (E3-03 ruling 2026-11-29 — re-run as regression test of the W1
+planning-skill fix, SCOPE.md Amendment A3; 3-06 remains serialized
+behind this ticket).
 
 **Depends on:** SALSA-3-05 (merged guard seam). Touches `crates/gh`,
 `crates/salsa-cli`, `infra/compose/README.md`.

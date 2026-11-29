@@ -25,6 +25,19 @@ ADR amendment) a zero-GitHub golden path: the publish verb gains a
 `local` default target (W0-8), demoting the GitHub App to the opt-in
 `github` target that W2/W4 build on.
 
+**Amendment A3 (2026-11-29, operator-approved):** W1 additionally
+includes a **planning-skill ticket**: the architect stage skill must
+emit a discovery-first decomposition when a ticket's verification
+obligations cannot be met from the context snapshot, instead of
+asserting plans that defer verification (the failure mode of
+escalations E3-02/E3-03, against the successful SALSA-3-03
+counter-example). SALSA-3-04 and SALSA-3-08 are PARKED and re-run as
+regression tests of the improved skill; SALSA-3-06 remains serialized
+behind SALSA-3-08. The skill edit requires repinning
+`skill_ref.content_hash` in `contracts/stages/*.v0.json`; the scoped
+T3 exception for exactly those files will be granted at W1
+decomposition (precedent: the A1 extension for SALSA-3-07).
+
 **A1 extension (2026-11-29, operator-approved at W0 decomposition):**
 W0-7's skill directives require editing locked stage-skill files. The
 operator grants a T3 exception scoped to **SALSA-3-07 only**, covering
