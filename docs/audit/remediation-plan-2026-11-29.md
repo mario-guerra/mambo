@@ -39,7 +39,7 @@ theirs to flip:
 |---|---|---|---|---|---|
 | 1.2 | Plane B egress open | DEFERRED — pre-existing ledger #17/#19; Plane B is not used by the execution loop | — | DEFERRED (ledger #17, #19) | Ledger rows; no Plane B stage contracts |
 | 1.5 | No daily/global spend cap | Global daily ceiling in gateway budget module; admission refuses at ceiling | W0-4 | OPEN | Ceiling in `config/routing.v2.toml`; refusal unit test in `crates/model-gateway`; live refusal evidence record |
-| 1.6 | No kill switch | `salsa kill <id>` / `--all`: fence Restate, kill sandboxes, typed evidence record | W0-3 | OPEN | CLI verb exists; integration test; evidence record of a live kill |
+| 1.6 | No kill switch | `salsa kill <id>` / `--all`: fence Restate, kill sandboxes, typed evidence record | W0-3 | REMEDIATED (pending re-audit) | `salsa kill` in `crates/salsa-cli/src/kill.rs` (unit + fake-admin integration tests); live kill record seq 164 for request `01a22937-614d-7d55-8158-e43782f645ef` with green `verify-chain` — see `docs/reports/phase-3/SALSA-3-03-exit-note.md` |
 | 1.7 | No dry-run | DISPUTED ❌→⚠️ (see above); residue: publish rehearsal | W0-6 | OPEN | `salsa publish --dry-run` renders branch/PR/envelope, zero GitHub API writes (assert via credential-audit: no mint) |
 | 1.9 | No secret scanning on diffs | gitleaks in CI + deterministic publish-admission guard | W0-2 | OPEN | CI workflow step; admission refusal test with a seeded fake secret |
 | 1.11 | No PII scrubbing of inputs | DEFERRED — n=1, operator-authored tickets, no regulated data | ledger (new row) | DEFERRED | New gap-ledger row 26 with scaling path |

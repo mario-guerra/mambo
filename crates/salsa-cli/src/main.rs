@@ -1,6 +1,7 @@
 //! Command-line entry point for SALSA.
 
 mod identity_check;
+mod kill;
 mod migrate;
 mod plan;
 mod version;
@@ -147,6 +148,20 @@ enum Command {
         /// Exit immediately after admission instead of watching the run.
         #[arg(long)]
         no_watch: bool,
+    },
+    /// Kill a request: cancel its durable Restate invocation(s), stop its
+    /// labeled sandbox containers, and append a terminal kill evidence
+    /// record (SALSA-3-03).
+    Kill {
+        /// Evidence request UUID of the run to kill.
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        request_id: Option<String>,
+        /// Kill every request with a non-terminal Restate invocation.
+        #[arg(long)]
+        all: bool,
+        /// Explicit confirmation; required by --all (and only valid there).
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -338,6 +353,11 @@ fn main() -> ExitCode {
             budget_usd,
             no_watch,
         }) => plan::plan_command(&ticket_file, &paths, budget_usd, no_watch),
+        Some(Command::Kill {
+            request_id,
+            all,
+            yes,
+        }) => kill::kill_command(request_id.as_deref(), all, yes),
         None => {
             println!("salsa {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -3457,6 +3477,37 @@ mod tests {
             })
         ));
         assert!(Cli::try_parse_from(["salsa", "artifact", "import"]).is_err());
+    }
+
+    #[test]
+    fn kill_command_forms_are_enforced_at_parse_time() {
+        let single =
+            Cli::try_parse_from(["salsa", "kill", "0193e5a0-0000-7000-8000-000000000000"]).unwrap();
+        assert!(matches!(
+            single.command,
+            Some(Command::Kill {
+                request_id: Some(id),
+                all: false,
+                yes: false,
+            }) if id == "0193e5a0-0000-7000-8000-000000000000"
+        ));
+        let all = Cli::try_parse_from(["salsa", "kill", "--all", "--yes"]).unwrap();
+        assert!(matches!(
+            all.command,
+            Some(Command::Kill {
+                request_id: None,
+                all: true,
+                yes: true,
+            })
+        ));
+        // --all without --yes and --yes without --all parse; the runtime
+        // refuses both before doing any work (boolean flags carry a default
+        // value, so clap's requires/conflicts cannot police them).
+        assert!(Cli::try_parse_from(["salsa", "kill", "--all"]).is_ok());
+        assert!(Cli::try_parse_from(["salsa", "kill", "--yes", "some-id"]).is_ok());
+        // A bare kill and a request id combined with --all are malformed.
+        assert!(Cli::try_parse_from(["salsa", "kill"]).is_err());
+        assert!(Cli::try_parse_from(["salsa", "kill", "some-id", "--all"]).is_err());
     }
 
     #[test]
