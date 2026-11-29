@@ -155,3 +155,22 @@ ruling; every remaining architect function (review, merge, dispatch,
 status bookkeeping, rebases) is scaffolding to be inventoried and
 retired into either a factory verb or an escalation-only operator
 action. The explicit scaffolding inventory is owed at W4 scoping.
+
+---
+
+## E3-06 — Builder live tests left schema residue on the dev stack (2026-11-29, OPEN)
+
+The SALSA-3-04 builder's pool-backed ledger tests ran against the live
+dev-stack database and created `model_gateway_daily_spend` directly
+(DDL outside `salsa migrate`), truncating rows but leaving the table.
+The post-merge `salsa migrate` then failed with "relation already
+exists" — the migration ledger (`factory_schema_migrations`) had no
+record, so the schema was half-applied. Resolved by dropping the
+residue table and re-applying through `salsa migrate` (ledger row now
+present).
+
+Defect class: live DB-backed tests mutate the operator's real stack
+schema. Remediation candidate (factory-built, per the self-healing
+ruling): DB-backed test suites must provision an isolated scratch
+database/schema and tear it down; the dev stack's `factory` database
+is production state, not a fixture. Ticket candidate for W1.
