@@ -7,6 +7,17 @@ converged (SALSA-2-15, draft PR #1 merged). Build order: W1 → W3
 (runs index first) → W2 → W4. W5 is removed from Phase 3 entirely;
 revisiting it requires a new scope amendment.
 
+**Amendment A1 (2026-11-29, operator-approved):** inserts **W0 —
+production-hardening sprint** ahead of W1, remediating the Tier-1
+blockers of the 2026-11-29 production-readiness audit
+(`docs/audit/audit-report-2026-11-29.md`). Build order becomes
+**W0 → W1 → W3 → W2 → W4**. Remediation tracking for auditor
+re-verification lives in
+`docs/audit/remediation-plan-2026-11-29.md`. W3 additionally absorbs
+minimal alerting (audit rows 2.12/3.5). Approving A1 grants the T3
+exception required for W0-1/W0-2 to add CI workflow files under the
+locked path `.github/workflows/*` (precedent: E2-04).
+
 ## Mission
 
 Phase 1 proved the factory can plan under supervision; Phase 2 proves it
@@ -29,6 +40,48 @@ the operator who built it. Phase 3 closes the gap between "working
 factory" and "platform someone else could adopt."
 
 ## Candidate workstreams (to be decomposed into tickets at ratification)
+
+### W0 — Production-hardening sprint (Amendment A1)
+
+The Phase 2 exit merged a factory-authored PR into a real repository,
+which means the audit's Tier-1 gate ("no automated PR touches a real
+repo until every row passes") is already in breach. W0 closes the
+cheap, high-leverage Tier-1 gaps before any new front door opens, and
+fixes the one open defect (E2-22) the merge itself exposed. Strictly
+deterministic controls — no new probabilistic stages.
+
+- **W0-1 — Rust CI** (audit 1.14, 3.10): a workflow running
+  `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D
+  warnings`, `cargo test --workspace`, and the ajv contracts suite on
+  every PR and push to main. CI becomes the source of truth for the
+  DoD instead of the operator's laptop. Touches locked
+  `.github/workflows/*` under the A1 T3 exception.
+- **W0-2 — Secret and dependency scanning** (1.9, 1.13): gitleaks and
+  cargo-deny in CI, and the same checks as deterministic
+  publish-admission guards over generated diffs, fail-closed.
+- **W0-3 — Kill switch** (1.6): `salsa kill <request-id>` and
+  `salsa kill --all`; fences the Restate invocation(s), terminates
+  sandboxes, appends a typed evidence record for the kill.
+- **W0-4 — Factory-wide daily spend ceiling** (1.5): a global
+  daily cap in the model-gateway budget module alongside the existing
+  per-request budgets; admission refuses when the ceiling is reached.
+- **W0-5 — Deterministic diff guards** (1.15, E2-22): fail-closed
+  checks at publish admission — (a) no unexplained file deletions
+  relative to the pinned base (the E2-22 fidelity fix, including
+  tracked-but-ignored files), (b) no test deletions/weakening without
+  a declared, reviewable justification in the change set.
+- **W0-6 — Publish dry-run** (1.7): `salsa publish --dry-run` renders
+  the branch, PR body, and evidence-envelope comment without touching
+  GitHub, so the publish path is rehearsable.
+- **W0-7 — Injection defense model** (1.12): documented threat model
+  naming the structural defenses (independent adversarial review,
+  deterministic gates, sandboxed egress-allowlisted execution,
+  human-only merge), provenance labeling of untrusted inputs in stage
+  prompts, and injection-awareness directives in the headless stage
+  skills. Explicitly does **not** claim scanner-based prevention.
+
+Exit: every W0 ticket lands DoD-green with its audit rows flipped and
+evidence recorded in `docs/audit/remediation-plan-2026-11-29.md`.
 
 ### W1 — Ticket specification as a contract
 
