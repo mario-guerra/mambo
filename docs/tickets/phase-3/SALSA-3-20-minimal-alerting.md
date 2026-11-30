@@ -1,7 +1,7 @@
 # SALSA-3-20 — Minimal alerting: verify-chain, queue depth, daily spend
 
 **Sprint:** 3 / W3 · **Priority:** P1 · **Effort:** M · **Status:**
-PLANNED (discovery merged 04de6be; implementation re-plan pending)
+MERGED
 
 **Depends on:** SALSA-3-17 (queue-depth derivation). Touches
 `crates/**` (a new alerter binary), `infra/compose/` (new service),
