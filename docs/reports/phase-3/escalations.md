@@ -312,3 +312,50 @@ healthy; and the first subsequent admission
 E3-01's durable intake is now live, not merely merged. Residual work
 tracked by gap #34 (merge-implies-redeploy): the rebuild/redeploy
 above was performed manually by the operator lane.
+
+---
+
+## E3-09 — Total loss of the factory's durable stores on Docker VM reset; evidence chain was never a permanent record (2026-11-30, OPEN)
+
+Discovered during SALSA-3-20 post-merge deployment: `docker compose up
+-d alerter` met a blank Docker daemon. Operator confirmed the Docker
+Desktop VM disk was reset between ~18:27Z (last verified live contact:
+plan-verdict queries and artifact fetches succeeded) and 19:10:35Z
+(compose recreated `fab-control-plane_postgres-data` empty; init
+scripts ran; zero tables).
+
+**Lost, permanently:** the entire live evidence chain
+(`evidence_records`, phases 1–3), intake records, approvals,
+model-gateway attribution and spend history, CAS artifact store, and
+all Restate invocation state. The `restate-data`,
+`verification-logs`, and `planning-checkouts` volumes were destroyed
+with the VM. No backup existed anywhere; `infra/` contains no dump or
+export tooling.
+
+**Survives:** the full git history (code, tickets, every discovery /
+delta / exit report — the human-readable record of every run), the
+exported plan files for the two in-flight tickets, and all
+configuration and secrets.
+
+**The finding, stated plainly:** hash-chaining provides
+tamper-evidence, not permanence. The factory's core durability claim
+— an append-only, verifiable evidence chain — rested on a single
+Docker named volume inside one desktop VM. A disk reset is inside the
+threat model of any real deployment; the chain was therefore never a
+permanent record. Neither the architecture reviews, the external
+audit remediation rounds, nor eight escalations caught this. Recorded
+as gap #36 (backup/DR for the factory's durable stores).
+
+**Detection worked:** the first production cycle of the SALSA-3-20
+alerter — deployed minutes after the reset — fired
+`check_failed:chain`, `check_failed:queue`, and `check_failed:spend`
+against the empty store within seconds of boot. The factory's newest
+component correctly alarmed on the factory's oldest unexamined
+assumption.
+
+**Operator ruling (2026-11-30):** loss accepted; the store is
+re-initialized via `salsa migrate` and the factory starts a new
+evidence chain from genesis. Backup/DR becomes mandatory scope (gap
+#36); until it lands, the chain remains tamper-evident but not
+durable, and that caveat holds for every claim the collateral makes
+about permanence.
