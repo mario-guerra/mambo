@@ -24,6 +24,7 @@ gh = { path = "../gh" }
 identity = { path = "../identity" }
 model-gateway = { path = "../model-gateway" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+runs = { path = "../runs" }
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.10.9"

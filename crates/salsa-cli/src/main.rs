@@ -4,6 +4,7 @@ mod identity_check;
 mod kill;
 mod migrate;
 mod plan;
+mod runs;
 mod ticket;
 mod version;
 
@@ -189,6 +190,16 @@ enum Command {
         /// Explicit confirmation; required by --all (and only valid there).
         #[arg(long)]
         yes: bool,
+    },
+    /// List every run in the factory with its operator queue, sub-status,
+    /// activity window, and evidence count (SALSA-3-17). Read-only.
+    Runs {
+        /// Only list runs in one queue.
+        #[arg(long, value_enum)]
+        queue: Option<runs::QueueArg>,
+        /// Emit the compact JSON array of run summaries.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -416,6 +427,7 @@ fn main() -> ExitCode {
             all,
             yes,
         }) => kill::kill_command(request_id.as_deref(), all, yes),
+        Some(Command::Runs { queue, json }) => runs::runs_command(queue, json),
         None => {
             println!("salsa {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
