@@ -193,11 +193,39 @@ enum Command {
     },
     /// List every run in the factory with its operator queue, sub-status,
     /// activity window, and evidence count (SALSA-3-17). Read-only.
+    /// Subcommands (SALSA-3-18): `show` and `spend`.
+    #[command(args_conflicts_with_subcommands = true)]
     Runs {
         /// Only list runs in one queue.
         #[arg(long, value_enum)]
         queue: Option<runs::QueueArg>,
         /// Emit the compact JSON array of run summaries.
+        #[arg(long)]
+        json: bool,
+        #[command(subcommand)]
+        command: Option<RunsCommand>,
+    },
+}
+
+/// SALSA-3-18 `runs` subcommands. The parent's bare/`--queue`/`--json`
+/// parses are frozen (SALSA-3-17); `args_conflicts_with_subcommands = true`
+/// keeps parent flags and subcommands disjoint, so a mixed invocation is a
+/// clap usage error (exit 2), never a silent reinterpretation.
+#[derive(Debug, Subcommand)]
+enum RunsCommand {
+    /// Render one run's timeline: stages, verdicts, artifacts, approvals,
+    /// spend (SALSA-3-18). Read-only.
+    Show {
+        /// The run's request id (UUID).
+        request_id: Uuid,
+        /// Emit the run detail as compact JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Render spend roll-ups grouped by declared ticket path (SALSA-3-18).
+    /// Read-only.
+    Spend {
+        /// Emit the spend report as compact JSON.
         #[arg(long)]
         json: bool,
     },
@@ -427,7 +455,15 @@ fn main() -> ExitCode {
             all,
             yes,
         }) => kill::kill_command(request_id.as_deref(), all, yes),
-        Some(Command::Runs { queue, json }) => runs::runs_command(queue, json),
+        Some(Command::Runs {
+            queue,
+            json,
+            command,
+        }) => match command {
+            None => runs::runs_command(queue, json),
+            Some(RunsCommand::Show { request_id, json }) => runs::show_command(&request_id, json),
+            Some(RunsCommand::Spend { json }) => runs::spend_command(json),
+        },
         None => {
             println!("salsa {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS

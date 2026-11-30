@@ -135,6 +135,7 @@ async fn with_seeded_scratch_db(test: impl FnOnce(String) + Send + 'static) {
                 include_str!("../../evidence/migrations/0001_evidence_store.sql"),
                 include_str!("../../intake/migrations/0001_intake_records.sql"),
                 include_str!("../../approvals/migrations/0001_approvals.sql"),
+                include_str!("../../model-gateway/migrations/0001_model_attribution.sql"),
             ] {
                 sqlx::raw_sql(sql)
                     .execute(&migrate)
@@ -211,6 +212,22 @@ async fn seed(migrate: &PgPool, writer: &PgPool) {
         .execute(migrate)
         .await
         .expect("seed: pin inserted_at");
+
+    // One attribution row naming a stage no envelope carries: `runs show`
+    // must surface it as an unattributed-stage-spend event, and `runs
+    // spend` groups it under `unknown` (no declared_ticket_path column in
+    // this schema generation).
+    sqlx::query(
+        "INSERT INTO model_gateway_attribution (request_id, stage_id, provider, model, \
+         input_tokens, cached_input_tokens, output_tokens, cost_usd, accounting_class, \
+         routing_table_version) \
+         VALUES ($1, 'orphan-stage', 'test-provider', 'test-model', 100, NULL, 50, 0.75, \
+         'gateway-metered', 'v0')",
+    )
+    .bind(CONVERGED_RUN)
+    .execute(migrate)
+    .await
+    .expect("seed: attribution row");
 }
 
 fn run_against(writer_url: &str, args: &[&str]) -> Output {
@@ -287,6 +304,195 @@ async fn runs_renders_plain_json_filtered_and_empty_outputs() {
         let output = run_against(&writer_url, &["runs", "--queue", "terminal", "--json"]);
         assert_eq!(output.status.code(), Some(0));
         assert_eq!(output.stdout, b"[]\n");
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------
+// SALSA-3-18: `runs show` / `runs spend` offline conformance.
+// ---------------------------------------------------------------------
+
+#[test]
+fn show_without_a_request_id_is_a_usage_error() {
+    let output = salsa(&["runs", "show"]).output().expect("spawn salsa");
+    assert_eq!(output.status.code(), Some(2), "clap usage error exits 2");
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
+    assert!(stderr.contains("request"), "{stderr}");
+}
+
+#[test]
+fn show_with_an_invalid_uuid_is_a_usage_error() {
+    let output = salsa(&["runs", "show", "not-a-uuid"])
+        .output()
+        .expect("spawn salsa");
+    assert_eq!(output.status.code(), Some(2), "clap value error exits 2");
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
+    assert!(stderr.contains("invalid value"), "{stderr}");
+}
+
+#[test]
+fn spend_rejects_the_parent_queue_flag() {
+    // `--queue` belongs to the bare `runs` listing; subcommands must not
+    // inherit it (frozen §8.1: args conflict with subcommands).
+    let output = salsa(&["runs", "spend", "--queue", "in-flight"])
+        .output()
+        .expect("spawn salsa");
+    assert_eq!(output.status.code(), Some(2), "clap usage error exits 2");
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn show_and_spend_fail_closed_without_a_database_url() {
+    for args in [
+        &["runs", "show", "019b0000-0000-7000-8000-000000000001"][..],
+        &["runs", "spend"][..],
+    ] {
+        let output = salsa(args)
+            .env_remove("FACTORY_WRITER_DATABASE_URL")
+            .output()
+            .expect("spawn salsa");
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(output.stdout.is_empty(), "no stdout on failure");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "runs failed: FACTORY_WRITER_DATABASE_URL is not set\n"
+        );
+    }
+}
+
+#[test]
+fn runs_help_lists_the_nested_subcommands_and_keeps_the_parent_flags() {
+    let output = salsa(&["runs", "--help"]).output().expect("spawn salsa");
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for expected in ["show", "spend", "--queue", "--json"] {
+        assert!(stdout.contains(expected), "help must list {expected}");
+    }
+}
+
+#[test]
+fn parent_queue_and_json_flags_still_parse_without_a_subcommand() {
+    // Frozen 3-17 surface: flag parsing succeeds (the exit-1 environment
+    // failure proves we reached the runs command, not a clap error).
+    let output = salsa(&["runs", "--queue", "in-flight", "--json"])
+        .env_remove("FACTORY_WRITER_DATABASE_URL")
+        .output()
+        .expect("spawn salsa");
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "runs failed: FACTORY_WRITER_DATABASE_URL is not set\n"
+    );
+}
+
+// ---------------------------------------------------------------------
+// SALSA-3-18: gated end-to-end output contracts.
+// ---------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+async fn show_renders_frozen_plain_and_json_outputs() {
+    with_seeded_scratch_db(|writer_url| {
+        let output = run_against(&writer_url, &["runs", "show", CONVERGED_RUN]);
+        assert_eq!(output.status.code(), Some(0));
+        assert!(output.stderr.is_empty(), "no stderr on success");
+        let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+        assert_eq!(
+            stdout,
+            format!(
+                "request_id={CONVERGED_RUN} workflow_type=plan ticket_path=unknown \
+                 risk_tier=T2 queue=awaiting-ratification sub_status=converged \
+                 first_activity_at=2025-12-29T07:20:12.245123Z \
+                 last_activity_at=2025-12-29T07:20:12.245123Z evidence_record_count=1\n\
+                 event=unattributed-stage-spend at=2025-12-29T07:20:12.245123Z \
+                 spend_usd=0.75 input_tokens=100 cached_input_tokens=0 output_tokens=50 \
+                 invocations=1 stage_id=orphan-stage\n\
+                 total cost_usd=0.75 input_tokens=100 cached_input_tokens=0 \
+                 output_tokens=50 invocations=1\n"
+            )
+        );
+
+        let output = run_against(&writer_url, &["runs", "show", CONVERGED_RUN, "--json"]);
+        assert_eq!(output.status.code(), Some(0));
+        assert!(output.stderr.is_empty(), "no stderr on success");
+        let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+        assert_eq!(
+            stdout,
+            format!(
+                "{{\"summary\":{{\"request_id\":\"{CONVERGED_RUN}\",\
+                 \"workflow_type\":\"plan\",\"ticket_path\":\"unknown\",\
+                 \"risk_tier\":\"T2\",\"queue\":\"awaiting-ratification\",\
+                 \"sub_status\":\"converged\",\
+                 \"first_activity_at\":\"2025-12-29T07:20:12.245123Z\",\
+                 \"last_activity_at\":\"2025-12-29T07:20:12.245123Z\",\
+                 \"evidence_record_count\":1}},\
+                 \"events\":[{{\"kind\":\"unattributed-stage-spend\",\
+                 \"at\":\"2025-12-29T07:20:12.245123Z\",\
+                 \"stage_id\":\"orphan-stage\",\
+                 \"spend\":{{\"cost_usd\":0.75,\"input_tokens\":100,\
+                 \"cached_input_tokens\":0,\"output_tokens\":50,\
+                 \"invocations\":1}}}}],\
+                 \"spend\":{{\"cost_usd\":0.75,\"input_tokens\":100,\
+                 \"cached_input_tokens\":0,\"output_tokens\":50,\
+                 \"invocations\":1}}}}\n"
+            )
+        );
+
+        // Not in the run universe: exit 2, empty stdout, fixed stderr line.
+        let missing = "019b0000-0000-7000-8000-00000000ffff";
+        let output = run_against(&writer_url, &["runs", "show", missing]);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            format!("runs failed: request not found: {missing}\n")
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+async fn spend_renders_frozen_plain_and_json_outputs() {
+    with_seeded_scratch_db(|writer_url| {
+        let output = run_against(&writer_url, &["runs", "spend"]);
+        assert_eq!(output.status.code(), Some(0));
+        assert!(output.stderr.is_empty(), "no stderr on success");
+        let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+        assert_eq!(
+            stdout,
+            format!(
+                "group cost_usd=0.75 input_tokens=100 cached_input_tokens=0 \
+                 output_tokens=50 invocations=1 ticket=unknown\n  \
+                 request cost_usd=0.75 input_tokens=100 cached_input_tokens=0 \
+                 output_tokens=50 invocations=1 request_id={CONVERGED_RUN}\n\
+                 total cost_usd=0.75 input_tokens=100 cached_input_tokens=0 \
+                 output_tokens=50 invocations=1\n"
+            )
+        );
+
+        let output = run_against(&writer_url, &["runs", "spend", "--json"]);
+        assert_eq!(output.status.code(), Some(0));
+        assert!(output.stderr.is_empty(), "no stderr on success");
+        let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+        assert_eq!(
+            stdout,
+            format!(
+                "{{\"groups\":[{{\"ticket_path\":\"unknown\",\
+                 \"totals\":{{\"cost_usd\":0.75,\"input_tokens\":100,\
+                 \"cached_input_tokens\":0,\"output_tokens\":50,\
+                 \"invocations\":1}},\
+                 \"requests\":[{{\"request_id\":\"{CONVERGED_RUN}\",\
+                 \"totals\":{{\"cost_usd\":0.75,\"input_tokens\":100,\
+                 \"cached_input_tokens\":0,\"output_tokens\":50,\
+                 \"invocations\":1}}}}]}}],\
+                 \"total\":{{\"cost_usd\":0.75,\"input_tokens\":100,\
+                 \"cached_input_tokens\":0,\"output_tokens\":50,\
+                 \"invocations\":1}}}}\n"
+            )
+        );
     })
     .await;
 }

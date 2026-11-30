@@ -18,7 +18,7 @@ use std::panic;
 use std::pin::Pin;
 
 use evidence::EvidenceStore;
-use runs::{Queue, RunsFilter, RunsStore, SubStatus, UNKNOWN};
+use runs::{Queue, RunSpend, RunsFilter, RunsStore, SubStatus, TimelineEvent, UNKNOWN};
 use serde_json::json;
 use sqlx::{Connection, PgConnection, PgPool};
 use uuid::Uuid;
@@ -87,6 +87,9 @@ fn guarded_url(environment: &str, database: &str) -> String {
 struct ScratchDb {
     migrate: PgPool,
     writer: PgPool,
+    /// The guarded writer-role URL for this scratch database (used by the
+    /// SALSA-3-18 topology test to route a pool through the counting relay).
+    writer_url: String,
 }
 
 type TestBody = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -116,6 +119,7 @@ async fn try_in_scratch_database(
             include_str!("../../evidence/migrations/0001_evidence_store.sql"),
             include_str!("../../intake/migrations/0001_intake_records.sql"),
             include_str!("../../approvals/migrations/0001_approvals.sql"),
+            include_str!("../../model-gateway/migrations/0001_model_attribution.sql"),
         ] {
             sqlx::raw_sql(sql)
                 .execute(&migrate)
@@ -123,7 +127,12 @@ async fn try_in_scratch_database(
                 .expect("migrate: apply migration to the scratch database");
         }
         let writer = PgPool::connect(&writer_url).await.expect("writer pool");
-        test(ScratchDb { migrate, writer }).await;
+        test(ScratchDb {
+            migrate,
+            writer,
+            writer_url,
+        })
+        .await;
     })
     .await;
 
@@ -624,6 +633,807 @@ async fn empty_database_lists_nothing() {
             let store = RunsStore::new(db.writer.clone());
             let listing = store.list(&RunsFilter::default()).await.expect("lists");
             assert!(listing.is_empty());
+        })
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------
+// SALSA-3-18: per-request timeline (`show`) and spend roll-ups (`spend`).
+// ---------------------------------------------------------------------
+
+/// A valid deterministic stage object (v0 and v1/v2 compatible shape).
+fn stage_json(
+    stage_id: &str,
+    verdict: &str,
+    attempts: u64,
+    started_at: &str,
+    ended_at: &str,
+) -> serde_json::Value {
+    json!({
+        "stage_id": stage_id,
+        "name": "architect",
+        "kind": "deterministic",
+        "verdict_kind": "pass-fail",
+        "verdict": verdict,
+        "started_at": started_at,
+        "ended_at": ended_at,
+        "attempts": attempts,
+    })
+}
+
+/// Inserts one model-gateway attribution row (`request_id`/`stage_id` are
+/// TEXT by design — spend may precede intake or reference unknown stages).
+async fn seed_attribution(
+    db: &ScratchDb,
+    request_id: &str,
+    stage_id: &str,
+    input_tokens: i64,
+    cached_input_tokens: Option<i64>,
+    output_tokens: i64,
+    cost_usd: f64,
+) {
+    sqlx::query(
+        "INSERT INTO model_gateway_attribution (request_id, stage_id, provider, model, \
+         input_tokens, cached_input_tokens, output_tokens, cost_usd, accounting_class, \
+         routing_table_version) \
+         VALUES ($1, $2, 'test-provider', 'test-model', $3, $4, $5, $6, 'gateway-metered', 'v0')",
+    )
+    .bind(request_id)
+    .bind(stage_id)
+    .bind(input_tokens)
+    .bind(cached_input_tokens)
+    .bind(output_tokens)
+    .bind(cost_usd)
+    .execute(&db.migrate)
+    .await
+    .expect("seed: insert attribution row");
+}
+
+/// Inserts an approvals row with a pinned `granted_at` for byte-stable
+/// timeline assertions.
+async fn seed_approval_pinned(
+    db: &ScratchDb,
+    approval_id: &str,
+    request_id: &str,
+    gate: &str,
+    state: &str,
+    granted_at_offset: f64,
+) {
+    sqlx::query(
+        "INSERT INTO approvals (approval_id, request_id, gate, approved_digest, approver, state, \
+         consumer_key, state_changed_by, granted_at) \
+         VALUES ($1::uuid, $2::uuid, $3, $4, 'operator/mario', $5, \
+         CASE WHEN $5 = 'reserved' THEN NULL ELSE 'consumer' END, \
+         CASE WHEN $5 = 'reserved' THEN NULL ELSE 'operator/mario' END, to_timestamp($6))",
+    )
+    .bind(approval_id)
+    .bind(request_id)
+    .bind(gate)
+    .bind(format!("sha256:{}", "d".repeat(64)))
+    .bind(state)
+    .bind(EPOCH_BASE + granted_at_offset)
+    .execute(&db.migrate)
+    .await
+    .expect("seed: insert pinned approvals row");
+}
+
+const STAGE_A: &str = "019b0000-0000-7000-8000-0000000000a1";
+const STAGE_B: &str = "019b0000-0000-7000-8000-0000000000a2";
+const APPROVAL_1: &str = "019b0000-0000-7000-8000-0000000000f1";
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+async fn show_builds_the_timeline_merges_stages_and_attaches_spend() {
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            // Record 1 (v0): stages A and B. Record 2 (v2): stage A
+            // replaced (new verdict/attempts/timestamps), one consumption,
+            // an escalation with an inline disposition. Record 3: seed-era
+            // corruption (not JSON). Plus intake, one approval, and
+            // attribution for stage A and for an orphan stage id.
+            let record1 = versioned_envelope(
+                "evidence-envelope.v0",
+                RUN_A,
+                "plan",
+                "T1",
+                "pending",
+                json!({}),
+                json!({ "stages": [
+                    stage_json(STAGE_A, "pass", 1, "2025-12-29T08:00:00Z", "2025-12-29T08:05:00Z"),
+                    stage_json(STAGE_B, "pass", 1, "2025-12-29T08:10:00Z", "2025-12-29T08:15:00Z"),
+                ] }),
+            );
+            // v0 carries no request_type; strip it by rebuilding.
+            let mut record1_value: serde_json::Value =
+                serde_json::from_slice(&record1).expect("fixture json");
+            record1_value
+                .as_object_mut()
+                .expect("object")
+                .remove("request_type");
+            let record1 = serde_json::to_vec(&record1_value).expect("fixture bytes");
+            seed_evidence(&db, &record1, 10.0).await;
+
+            let record2 = versioned_envelope(
+                "evidence-envelope.v2",
+                RUN_A,
+                "plan",
+                "T1",
+                "escalated",
+                json!({ "escalation": {
+                    "gate": "plan-approval",
+                    "iterations": 2,
+                    "defects": ["architect and critique disagree"],
+                    "disposition": {
+                        "text": "proceed with the architect variant",
+                        "author": "operator/mario",
+                        "ruling": "approve",
+                        "defect_digests": [format!("sha256:{}", "b".repeat(64))],
+                    },
+                } }),
+                json!({
+                    "stages": [
+                        stage_json(STAGE_A, "fail", 2, "2025-12-29T09:00:00Z", "2025-12-29T09:05:00Z"),
+                    ],
+                    "consumptions": [{
+                        "approval_id": APPROVAL_1,
+                        "gate": "plan-approval",
+                        "approved_digest": format!("sha256:{}", "a".repeat(64)),
+                        "consumer_key": "builder",
+                        "consumed_at": "2025-12-29T09:10:00Z",
+                    }],
+                }),
+            );
+            seed_evidence(&db, &record2, 20.0).await;
+            seed_unreadable(&db, 1_000, RUN_A, 30.0).await;
+            seed_intake(&db, RUN_A, "T1", 5.0).await;
+            seed_approval_pinned(&db, APPROVAL_1, RUN_A, "plan-approval", "consumed", 15.0).await;
+
+            seed_attribution(&db, RUN_A, STAGE_A, 100, Some(10), 50, 0.50).await;
+            seed_attribution(&db, RUN_A, STAGE_A, 200, None, 60, 0.25).await;
+            seed_attribution(&db, RUN_A, "pre-intake-stage", 30, Some(5), 7, 0.25).await;
+
+            let store = RunsStore::new(db.writer.clone());
+            let detail = store
+                .show(RUN_A)
+                .await
+                .expect("show succeeds")
+                .expect("run exists");
+
+            // Header byte-compatibility: identical struct to the run's own
+            // `list` entry (same classification, window, count).
+            let listing = store.list(&RunsFilter::default()).await.expect("lists");
+            let listed = listing
+                .iter()
+                .find(|summary| summary.request_id == RUN_A)
+                .expect("listed");
+            assert_eq!(&detail.summary, listed);
+            assert_eq!(detail.summary.evidence_record_count, 3);
+
+            // Event order is the §6.4 total order over `at`:
+            // unattributed (last_activity 07:20:30) → stage A (09:00 — the
+            // *replaced* content) → consumption (09:10)… with stage B
+            // (08:10), the approval (07:20:15), the escalation (09:05 = max
+            // ended_at of the latest record's own stages), and the
+            // unreadable record (09:10, rank 5 after consumption's rank 2).
+            let kinds: Vec<String> = detail
+                .events
+                .iter()
+                .map(|event| match event {
+                    TimelineEvent::Stage { stage_id, .. } => format!("stage:{stage_id}"),
+                    TimelineEvent::Approval { approval_id, .. } => {
+                        format!("approval:{approval_id}")
+                    }
+                    TimelineEvent::Consumption { consumer_key, .. } => {
+                        format!("consumption:{consumer_key}")
+                    }
+                    TimelineEvent::Escalation { gate, .. } => format!("escalation:{gate}"),
+                    TimelineEvent::Disposition { author, .. } => format!("disposition:{author}"),
+                    TimelineEvent::UnreadableRecord { seq, .. } => format!("unreadable:{seq}"),
+                    TimelineEvent::UnattributedStageSpend { stage_id, .. } => {
+                        format!("unattributed:{stage_id}")
+                    }
+                })
+                .collect();
+            assert_eq!(
+                kinds,
+                vec![
+                    format!("approval:{APPROVAL_1}"),
+                    "unattributed:pre-intake-stage".to_owned(),
+                    format!("stage:{STAGE_B}"),
+                    format!("stage:{STAGE_A}"),
+                    "escalation:plan-approval".to_owned(),
+                    "consumption:builder".to_owned(),
+                    "unreadable:1000".to_owned(),
+                ]
+            );
+
+            // Stage A carries the *latest* record's content and version
+            // label, plus its SQL-aggregated spend row.
+            let stage_a = detail
+                .events
+                .iter()
+                .find_map(|event| match event {
+                    TimelineEvent::Stage {
+                        stage_id,
+                        verdict,
+                        attempts,
+                        schema_version,
+                        spend,
+                        ..
+                    } if stage_id == STAGE_A => {
+                        Some((verdict.clone(), *attempts, schema_version.clone(), spend.clone()))
+                    }
+                    _ => None,
+                })
+                .expect("stage A present");
+            assert_eq!(stage_a.0, "fail");
+            assert_eq!(stage_a.1, 2);
+            assert_eq!(stage_a.2, "evidence-envelope.v2");
+            assert_eq!(
+                stage_a.3,
+                Some(RunSpend {
+                    cost_usd: 0.75,
+                    input_tokens: 300,
+                    cached_input_tokens: 10,
+                    output_tokens: 110,
+                    invocations: 2,
+                })
+            );
+
+            // Stage B retains the v0 record's content; no attribution rows
+            // ⇒ spend: None (never a fabricated zero row).
+            let stage_b = detail
+                .events
+                .iter()
+                .find_map(|event| match event {
+                    TimelineEvent::Stage {
+                        stage_id,
+                        schema_version,
+                        spend,
+                        ..
+                    } if stage_id == STAGE_B => Some((schema_version.clone(), spend.clone())),
+                    _ => None,
+                })
+                .expect("stage B present");
+            assert_eq!(stage_b.0, "evidence-envelope.v0");
+            assert_eq!(stage_b.1, None);
+
+            // The escalation carries the inline disposition verbatim.
+            let escalation = detail
+                .events
+                .iter()
+                .find_map(|event| match event {
+                    TimelineEvent::Escalation {
+                        iterations,
+                        defects,
+                        disposition,
+                        ..
+                    } => Some((*iterations, defects.clone(), disposition.clone())),
+                    _ => None,
+                })
+                .expect("escalation present");
+            assert_eq!(escalation.0, 2);
+            assert_eq!(escalation.1, vec!["architect and critique disagree".to_owned()]);
+            let disposition = escalation.2.expect("inline disposition");
+            assert_eq!(disposition.ruling, "approve");
+            assert_eq!(disposition.text, "proceed with the architect variant");
+
+            // The unreadable record degrades, never errors.
+            let unreadable = detail
+                .events
+                .iter()
+                .find_map(|event| match event {
+                    TimelineEvent::UnreadableRecord { seq, detail, .. } => {
+                        Some((*seq, detail.clone()))
+                    }
+                    _ => None,
+                })
+                .expect("unreadable present");
+            assert_eq!(unreadable.0, 1_000);
+            assert!(!unreadable.1.is_empty());
+
+            // The request total is the Q4 `()` grouping-set row.
+            assert_eq!(
+                detail.spend,
+                RunSpend {
+                    cost_usd: 1.0,
+                    input_tokens: 330,
+                    cached_input_tokens: 15,
+                    output_tokens: 117,
+                    invocations: 3,
+                }
+            );
+
+            // Not in the run universe ⇒ Ok(None), not an error.
+            let missing = store
+                .show("019b0000-0000-7000-8000-0000000000ff")
+                .await
+                .expect("show succeeds");
+            assert!(missing.is_none());
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+async fn show_renders_disposition_resolution_and_empty_attribution_total() {
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            // A v2 disposition-resolution record (accepted + human-verdict
+            // + outcome.disposition); no attribution rows at all.
+            let record = versioned_envelope(
+                "evidence-envelope.v2",
+                RUN_C,
+                "plan",
+                "T2",
+                "accepted",
+                json!({
+                    "acceptance_basis": ["human-verdict"],
+                    "disposition": {
+                        "artifact_digest": format!("sha256:{}", "e".repeat(64)),
+                        "author": "operator/mario",
+                        "resolves_evidence_seq": 1,
+                        "resolves_record_hash": "f".repeat(64),
+                    },
+                }),
+                json!({}),
+            );
+            seed_evidence(&db, &record, 10.0).await;
+
+            let store = RunsStore::new(db.writer.clone());
+            let detail = store
+                .show(RUN_C)
+                .await
+                .expect("show succeeds")
+                .expect("run exists");
+
+            let disposition = detail
+                .events
+                .iter()
+                .find_map(|event| match event {
+                    TimelineEvent::Disposition {
+                        at,
+                        artifact_digest,
+                        author,
+                        resolves_evidence_seq,
+                        resolves_record_hash,
+                    } => Some((
+                        *at,
+                        artifact_digest.clone(),
+                        author.clone(),
+                        *resolves_evidence_seq,
+                        resolves_record_hash.clone(),
+                    )),
+                    _ => None,
+                })
+                .expect("disposition event");
+            assert_eq!(disposition.0, detail.summary.last_activity_at);
+            assert_eq!(disposition.1, format!("sha256:{}", "e".repeat(64)));
+            assert_eq!(disposition.2, "operator/mario");
+            assert_eq!(disposition.3, 1);
+            assert_eq!(disposition.4, "f".repeat(64));
+
+            // Empty attribution ⇒ the Q4 `()` grouping set still returns
+            // exactly one all-zero total row.
+            assert_eq!(
+                detail.spend,
+                RunSpend {
+                    cost_usd: 0.0,
+                    input_tokens: 0,
+                    cached_input_tokens: 0,
+                    output_tokens: 0,
+                    invocations: 0,
+                }
+            );
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+async fn spend_groups_by_ticket_with_capability_gate_and_reconciles() {
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            let store = RunsStore::new(db.writer.clone());
+
+            // Empty attribution ⇒ zero group rows, all-zero grand total.
+            let report = store.spend().await.expect("spend succeeds");
+            assert!(report.groups.is_empty());
+            assert_eq!(report.total.invocations, 0);
+            assert!((report.total.cost_usd - 0.0).abs() < f64::EPSILON);
+
+            // Column-absent generation: every row groups under `unknown`.
+            seed_attribution(&db, RUN_A, STAGE_A, 100, Some(10), 50, 1.00).await;
+            seed_attribution(&db, RUN_B, STAGE_B, 20, None, 5, 0.50).await;
+            let report = store.spend().await.expect("spend succeeds");
+            assert_eq!(report.groups.len(), 1);
+            assert_eq!(report.groups[0].ticket_path, UNKNOWN);
+            assert_eq!(report.groups[0].requests.len(), 2);
+            assert_eq!(report.total.invocations, 2);
+
+            // Future generation: SALSA-3-21's migration adds the column.
+            sqlx::raw_sql(include_str!(
+                "../../intake/migrations/0002_declared_ticket_path.sql"
+            ))
+            .execute(&db.migrate)
+            .await
+            .expect("apply the declared_ticket_path migration");
+
+            // RUN_A and RUN_E share a declared ticket; RUN_C declares a
+            // different one; RUN_B's intake declares NULL; RUN_D declares
+            // the empty string; `no intake` has attribution only.
+            for (run, offset) in [(RUN_A, 5.0), (RUN_B, 6.0), (RUN_C, 7.0), (RUN_D, 8.0), (RUN_E, 9.0)] {
+                seed_intake(&db, run, "T1", offset).await;
+            }
+            for (run, path) in [
+                (RUN_A, "docs/tickets/phase-3/a.md"),
+                (RUN_E, "docs/tickets/phase-3/a.md"),
+                (RUN_C, "docs/tickets/phase-3/b.md"),
+            ] {
+                sqlx::query(
+                    "UPDATE intake_records SET declared_ticket_path = $1 WHERE request_id = $2::uuid",
+                )
+                .bind(path)
+                .bind(run)
+                .execute(&db.migrate)
+                .await
+                .expect("declare a ticket path");
+            }
+            sqlx::query(
+                "UPDATE intake_records SET declared_ticket_path = '' WHERE request_id = $1::uuid",
+            )
+            .bind(RUN_D)
+            .execute(&db.migrate)
+            .await
+            .expect("declare an empty ticket path");
+
+            seed_attribution(&db, RUN_E, STAGE_B, 40, Some(4), 9, 0.25).await;
+            seed_attribution(&db, RUN_C, STAGE_A, 10, None, 2, 0.10).await;
+            seed_attribution(&db, RUN_D, STAGE_A, 11, None, 3, 0.05).await;
+            seed_attribution(&db, "no intake", "free stage", 12, Some(1), 4, 0.15).await;
+
+            let report = store.spend().await.expect("spend succeeds");
+            let shapes: Vec<(String, Vec<String>)> = report
+                .groups
+                .iter()
+                .map(|group| {
+                    (
+                        group.ticket_path.clone(),
+                        group
+                            .requests
+                            .iter()
+                            .map(|request| request.request_id.clone())
+                            .collect(),
+                    )
+                })
+                .collect();
+            // Groups bytewise-ascending with `unknown` last; request ids
+            // bytewise-ascending within each group. NULL, empty-string, and
+            // missing-intake attribution all land in `unknown` — no row is
+            // ever dropped.
+            assert_eq!(
+                shapes,
+                vec![
+                    (
+                        "docs/tickets/phase-3/a.md".to_owned(),
+                        vec![RUN_A.to_owned(), RUN_E.to_owned()],
+                    ),
+                    ("docs/tickets/phase-3/b.md".to_owned(), vec![RUN_C.to_owned()]),
+                    (
+                        UNKNOWN.to_owned(),
+                        vec![RUN_B.to_owned(), RUN_D.to_owned(), "no intake".to_owned()],
+                    ),
+                ]
+            );
+            // SQL-produced ticket totals (never re-summed in Rust).
+            assert_eq!(report.groups[0].totals.invocations, 2);
+            assert!((report.groups[0].totals.cost_usd - 1.25).abs() < 1e-12);
+            assert_eq!(report.groups[2].totals.invocations, 3);
+            assert_eq!(report.total.invocations, 6);
+
+            // AC2-style reconciliation: a direct SQL aggregate with the
+            // byte-identical expressions must equal the reported grand
+            // total exactly (both values are PostgreSQL-produced).
+            let row = sqlx::query(
+                "SELECT coalesce(sum(cost_usd), 0)::float8 AS cost_usd, \
+                 coalesce(sum(input_tokens), 0)::bigint AS input_tokens, \
+                 coalesce(sum(cached_input_tokens), 0)::bigint AS cached_input_tokens, \
+                 coalesce(sum(output_tokens), 0)::bigint AS output_tokens, \
+                 count(*)::bigint AS invocations FROM model_gateway_attribution",
+            )
+            .fetch_one(&db.migrate)
+            .await
+            .expect("reconciliation query");
+            use sqlx::Row as _;
+            let direct_cost: f64 = row.try_get("cost_usd").expect("cost");
+            let direct_invocations: i64 = row.try_get("invocations").expect("invocations");
+            let direct_input: i64 = row.try_get("input_tokens").expect("input");
+            assert_eq!(report.total.cost_usd.to_bits(), direct_cost.to_bits());
+            assert_eq!(report.total.invocations, direct_invocations);
+            assert_eq!(report.total.input_tokens, direct_input);
+        })
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------
+// SALSA-3-18: query-topology proof — a counting TCP relay (std-only)
+// between the pool and the scratch server, with an N+1 negative control.
+// ---------------------------------------------------------------------
+
+/// Incremental PostgreSQL frontend-frame parser: skips untyped startup
+/// frames (SSLRequest 80877103 / GSSENCRequest 80877104 leave the parser in
+/// startup state; the StartupMessage completes it), then counts every
+/// tagged `B` (Bind — one extended-protocol execution, counted even when
+/// the prepared statement is cached) and `Q` (simple query) frame.
+/// Insensitive to read-boundary placement.
+struct FrameCounter {
+    buffer: Vec<u8>,
+    startup_done: bool,
+    executions: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl FrameCounter {
+    fn feed(&mut self, bytes: &[u8]) {
+        self.buffer.extend_from_slice(bytes);
+        loop {
+            if self.startup_done {
+                if self.buffer.len() < 5 {
+                    return;
+                }
+                let tag = self.buffer[0];
+                let length =
+                    u32::from_be_bytes(self.buffer[1..5].try_into().expect("four length bytes"))
+                        as usize;
+                if self.buffer.len() < 1 + length {
+                    return;
+                }
+                if tag == b'B' || tag == b'Q' {
+                    self.executions
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                self.buffer.drain(..1 + length);
+            } else {
+                if self.buffer.len() < 8 {
+                    return;
+                }
+                let length =
+                    u32::from_be_bytes(self.buffer[0..4].try_into().expect("four length bytes"))
+                        as usize;
+                if self.buffer.len() < length {
+                    return;
+                }
+                let code = u32::from_be_bytes(self.buffer[4..8].try_into().expect("code bytes"));
+                // SSLRequest/GSSENCRequest precede the real StartupMessage.
+                if code != 80_877_103 && code != 80_877_104 {
+                    self.startup_done = true;
+                }
+                self.buffer.drain(..length);
+            }
+        }
+    }
+}
+
+/// Starts the relay on 127.0.0.1:0 forwarding to `upstream`; returns its
+/// bound address. Frontend bytes are counted then forwarded verbatim;
+/// backend bytes are copied verbatim. Threads exit on EOF/error.
+fn start_counting_relay(
+    upstream: String,
+    executions: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) -> std::net::SocketAddr {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("relay bind");
+    let address = listener.local_addr().expect("relay address");
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let Ok(client) = client else { break };
+            let Ok(server) = std::net::TcpStream::connect(&upstream) else {
+                break;
+            };
+            let mut client_reader = client.try_clone().expect("clone client");
+            let mut server_writer = server.try_clone().expect("clone server");
+            let mut counter = FrameCounter {
+                buffer: Vec::new(),
+                startup_done: false,
+                executions: executions.clone(),
+            };
+            std::thread::spawn(move || {
+                let mut chunk = [0_u8; 8192];
+                loop {
+                    match client_reader.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            counter.feed(&chunk[..n]);
+                            if server_writer.write_all(&chunk[..n]).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = server_writer.shutdown(std::net::Shutdown::Write);
+            });
+            let mut server_reader = server;
+            let mut client_writer = client;
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut server_reader, &mut client_writer);
+                let _ = client_writer.shutdown(std::net::Shutdown::Write);
+            });
+        }
+    });
+    address
+}
+
+/// Rewrites a PostgreSQL URL's host:port at the relay and forces
+/// `sslmode=disable` so the relayed byte stream stays plaintext.
+fn relay_url(url: &str, relay: std::net::SocketAddr) -> (String, String) {
+    let (scheme, rest) = url.split_once("://").expect("postgres URL scheme");
+    let (authority, path) = rest.split_once('/').expect("postgres URL path");
+    let (userinfo, host_port) = match authority.rsplit_once('@') {
+        Some((userinfo, host_port)) => (Some(userinfo), host_port),
+        None => (None, authority),
+    };
+    let relayed_authority = match userinfo {
+        Some(userinfo) => format!("{userinfo}@{relay}"),
+        None => relay.to_string(),
+    };
+    let separator = if path.contains('?') { '&' } else { '?' };
+    (
+        format!("{scheme}://{relayed_authority}/{path}{separator}sslmode=disable"),
+        host_port.to_owned(),
+    )
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+async fn query_topology_is_fixed_and_the_relay_detects_n_plus_one() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            // Small cardinality: one record, two stages, two attribution rows.
+            let record = versioned_envelope(
+                "evidence-envelope.v2",
+                RUN_A,
+                "plan",
+                "T1",
+                "pending",
+                json!({}),
+                json!({ "stages": [
+                    stage_json(STAGE_A, "pass", 1, "2025-12-29T08:00:00Z", "2025-12-29T08:05:00Z"),
+                    stage_json(STAGE_B, "pass", 1, "2025-12-29T08:10:00Z", "2025-12-29T08:15:00Z"),
+                ] }),
+            );
+            seed_evidence(&db, &record, 10.0).await;
+            seed_intake(&db, RUN_A, "T1", 5.0).await;
+            seed_approval_pinned(&db, APPROVAL_1, RUN_A, "plan-approval", "reserved", 15.0).await;
+            seed_attribution(&db, RUN_A, STAGE_A, 10, None, 2, 0.10).await;
+            seed_attribution(&db, RUN_A, STAGE_B, 11, None, 3, 0.15).await;
+
+            let executions = Arc::new(AtomicUsize::new(0));
+            // First pass extracts the upstream host:port; the relay address
+            // from the second pass is the one actually used.
+            let (_, upstream) = relay_url(&db.writer_url, "0.0.0.0:0".parse().expect("address"));
+            let relay = start_counting_relay(upstream, executions.clone());
+            let (relayed_url, _) = relay_url(&db.writer_url, relay);
+
+            let pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(1)
+                .connect(&relayed_url)
+                .await
+                .expect("pool through the relay");
+            let store = RunsStore::new(pool.clone());
+
+            // Warm-up: establishes the single connection; its own frames
+            // precede every snapshot.
+            sqlx::raw_sql("SELECT 1")
+                .execute(&pool)
+                .await
+                .expect("warm-up");
+
+            let delta = |executions: &Arc<AtomicUsize>, before: usize| {
+                executions.load(Ordering::SeqCst) - before
+            };
+
+            // show (found), small cardinality.
+            let before = executions.load(Ordering::SeqCst);
+            store.show(RUN_A).await.expect("show").expect("found");
+            let show_small = delta(&executions, before);
+
+            // Grow the cardinality (6 more stages in a later record, more
+            // attribution) — seeded through the direct pools, not the relay.
+            let more_stages: Vec<serde_json::Value> = (0..6)
+                .map(|index| {
+                    stage_json(
+                        &format!("019b0000-0000-7000-8000-0000000000b{index}"),
+                        "pass",
+                        1,
+                        "2025-12-29T10:00:00Z",
+                        "2025-12-29T10:05:00Z",
+                    )
+                })
+                .collect();
+            let bigger = versioned_envelope(
+                "evidence-envelope.v2",
+                RUN_A,
+                "plan",
+                "T1",
+                "pending",
+                json!({}),
+                json!({ "stages": more_stages }),
+            );
+            seed_evidence(&db, &bigger, 20.0).await;
+            for index in 0..6 {
+                seed_attribution(
+                    &db,
+                    RUN_A,
+                    &format!("019b0000-0000-7000-8000-0000000000b{index}"),
+                    5,
+                    None,
+                    1,
+                    0.01,
+                )
+                .await;
+            }
+
+            // show (found), large cardinality: the delta must not move.
+            let before = executions.load(Ordering::SeqCst);
+            store.show(RUN_A).await.expect("show").expect("found");
+            let show_large = delta(&executions, before);
+            assert_eq!(
+                show_small, show_large,
+                "show topology must be fixed across result cardinality"
+            );
+            // {Q0, Q1, Q3, Q4} are extended-protocol Binds; Q2
+            // (EvidenceStore::get_by_request_id) wraps its SELECT in an
+            // explicit transaction — BEGIN (Q) + SET TRANSACTION (B) +
+            // SELECT (B) + COMMIT (Q) — so the fixed constant is 4 + 4 = 8.
+            assert_eq!(show_small, 8, "show executes the fixed query set");
+
+            // show (not found): exactly {Q0, Q1}.
+            let before = executions.load(Ordering::SeqCst);
+            let missing = store
+                .show("019b0000-0000-7000-8000-0000000000ff")
+                .await
+                .expect("show");
+            assert!(missing.is_none());
+            assert_eq!(delta(&executions, before), 2);
+
+            // spend at two cardinalities: exactly {Q0, Q5, Q6}.
+            let before = executions.load(Ordering::SeqCst);
+            store.spend().await.expect("spend");
+            let spend_small = delta(&executions, before);
+            seed_attribution(&db, RUN_B, "another stage", 7, Some(2), 2, 0.02).await;
+            seed_attribution(&db, RUN_C, "third stage", 8, None, 2, 0.03).await;
+            let before = executions.load(Ordering::SeqCst);
+            store.spend().await.expect("spend");
+            let spend_large = delta(&executions, before);
+            assert_eq!(spend_small, spend_large);
+            assert_eq!(spend_small, 3, "spend executes the fixed query set");
+
+            // Negative control: a deliberate per-item loop must register as
+            // linear growth — the instrument's sensitivity is asserted on
+            // every run.
+            for n in [3_usize, 9] {
+                let before = executions.load(Ordering::SeqCst);
+                for index in 0..n {
+                    sqlx::query("SELECT 1 FROM model_gateway_attribution WHERE stage_id = $1")
+                        .bind(format!("control-{index}"))
+                        .fetch_all(&pool)
+                        .await
+                        .expect("negative-control query");
+                }
+                assert_eq!(
+                    delta(&executions, before),
+                    n,
+                    "the relay must detect per-item query growth"
+                );
+            }
+
+            pool.close().await;
         })
     })
     .await;

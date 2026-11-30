@@ -28,10 +28,11 @@ use std::fmt;
 use chrono::{DateTime, Utc};
 use contracts::{
     EVIDENCE_SCHEMA_VERSION, EVIDENCE_SCHEMA_VERSION_V1, EVIDENCE_SCHEMA_VERSION_V2,
-    EvidenceEnvelope, EvidenceEnvelopeV1, EvidenceEnvelopeV2, EvidenceRequestTypeV1,
-    EvidenceSchemaVersionProbe, OutcomeStatus,
+    EvidenceConsumptionV2, EvidenceEnvelope, EvidenceEnvelopeV1, EvidenceEnvelopeV2,
+    EvidenceRequestTypeV1, EvidenceSchemaVersionProbe, ModelInvocation, OutcomeStatus,
 };
-use serde::{Serialize, Serializer};
+use evidence::{EvidenceError, EvidenceRecord, EvidenceStore};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sqlx::postgres::PgRow;
 use sqlx::{PgPool, Row};
 
@@ -75,6 +76,30 @@ impl fmt::Display for Queue {
 impl Serialize for Queue {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for Queue {
+    /// Inverse of the frozen wire spelling (SALSA-3-18: typed DTO consumers
+    /// round-trip `RunDetail`/`RunSummary` JSON). Serialization bytes are
+    /// untouched.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        match value.as_str() {
+            "in-flight" => Ok(Self::InFlight),
+            "awaiting-ratification" => Ok(Self::AwaitingRatification),
+            "escalated" => Ok(Self::Escalated),
+            "terminal" => Ok(Self::Terminal),
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &[
+                    "in-flight",
+                    "awaiting-ratification",
+                    "escalated",
+                    "terminal",
+                ],
+            )),
+        }
     }
 }
 
@@ -140,9 +165,35 @@ impl Serialize for SubStatus {
     }
 }
 
+impl<'de> Deserialize<'de> for SubStatus {
+    /// Inverse of the frozen wire spelling (SALSA-3-18): the reserved
+    /// labels map to their variants; any other string is an escalation gate
+    /// verbatim (`EscalationGate` renders its gate as the label, so the
+    /// round-trip is lossless for every value the library emits except a
+    /// gate that collides with a reserved label — impossible for the
+    /// factory's gate constants). Serialization bytes are untouched.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        Ok(match value.as_str() {
+            "planning" => Self::Planning,
+            "converged" => Self::Converged,
+            "ratified" => Self::Ratified,
+            "execution-dispatched" => Self::ExecutionDispatched,
+            "resolution-accepted" => Self::ResolutionAccepted,
+            "unreadable" => Self::Unreadable,
+            UNKNOWN => Self::Unknown,
+            "abandoned" => Self::Abandoned,
+            "rejected" => Self::Rejected,
+            "completed" => Self::Completed,
+            _ => Self::EscalationGate(value),
+        })
+    }
+}
+
 /// One run in the index. Serde field order is the frozen JSON key order —
-/// do not reorder fields.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+/// do not reorder fields. (`Deserialize` added by SALSA-3-18 for typed DTO
+/// consumers; the serialization bytes are unchanged.)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunSummary {
     pub request_id: String,
     pub workflow_type: String,
@@ -349,6 +400,148 @@ impl LatestEnvelope {
                 .is_some_and(|approvals| !approvals.is_empty()),
         }
     }
+
+    // --- SALSA-3-18 timeline accessors ---------------------------------
+
+    /// The declaring record's `schema_version` string, verbatim.
+    fn schema_version(&self) -> &str {
+        match self {
+            Self::V0(envelope) => &envelope.schema_version,
+            Self::V1(envelope) => &envelope.schema_version,
+            Self::V2(envelope) => &envelope.schema_version,
+        }
+    }
+
+    /// Every stage record as a [`TimelineEvent::Stage`] with `spend: None`
+    /// (attribution attaches later) and this record's version label (§6.7).
+    fn stage_events(&self) -> Vec<TimelineEvent> {
+        let schema_version = self.schema_version().to_owned();
+        match self {
+            Self::V0(envelope) => envelope
+                .stages
+                .iter()
+                .map(|stage| TimelineEvent::Stage {
+                    at: stage.started_at,
+                    stage_id: stage.stage_id.to_string(),
+                    name: stage.name.as_str().to_owned(),
+                    stage_kind: stage.kind.as_str().to_owned(),
+                    verdict: stage.verdict.as_str().to_owned(),
+                    verdict_kind: stage.verdict_kind.as_str().to_owned(),
+                    attempts: stage.attempts,
+                    started_at: stage.started_at,
+                    ended_at: stage.ended_at,
+                    execution_plane: stage.execution_plane.clone(),
+                    defects: stage.defects.clone().unwrap_or_default(),
+                    artifacts: stage.artifacts.clone().unwrap_or_default(),
+                    model_invocations: stage.model_invocations.clone().unwrap_or_default(),
+                    spend: None,
+                    schema_version: schema_version.clone(),
+                })
+                .collect(),
+            Self::V1(envelope) => stage_events_v1(&envelope.stages, &schema_version),
+            Self::V2(envelope) => stage_events_v1(&envelope.stages, &schema_version),
+        }
+    }
+
+    /// v2 consumption narration entries ([] for v0/v1).
+    fn consumption_entries(&self) -> &[EvidenceConsumptionV2] {
+        match self {
+            Self::V0(_) | Self::V1(_) => &[],
+            Self::V2(envelope) => envelope.consumptions.as_deref().unwrap_or(&[]),
+        }
+    }
+
+    /// `outcome.escalation`, normalized across versions (v0 carries no
+    /// inline disposition).
+    fn escalation_parts(
+        &self,
+    ) -> Option<(String, u32, Vec<String>, Option<EscalationDisposition>)> {
+        match self {
+            Self::V0(envelope) => envelope.outcome.escalation.as_ref().map(|escalation| {
+                (
+                    escalation.gate.clone(),
+                    escalation.iterations,
+                    escalation.defects.clone(),
+                    None,
+                )
+            }),
+            Self::V1(envelope) => envelope
+                .outcome
+                .escalation
+                .as_ref()
+                .map(escalation_parts_v1),
+            Self::V2(envelope) => envelope
+                .outcome
+                .escalation
+                .as_ref()
+                .map(escalation_parts_v1),
+        }
+    }
+
+    /// v2 `outcome.disposition` (None for v0/v1).
+    fn disposition_resolution(&self) -> Option<&contracts::DispositionResolutionV2> {
+        match self {
+            Self::V0(_) | Self::V1(_) => None,
+            Self::V2(envelope) => envelope.outcome.disposition.as_ref(),
+        }
+    }
+
+    /// The maximum `ended_at` over this record's own stage records (§6.4
+    /// escalation `at` rule).
+    fn max_stage_ended_at(&self) -> Option<DateTime<Utc>> {
+        match self {
+            Self::V0(envelope) => envelope.stages.iter().map(|stage| stage.ended_at).max(),
+            Self::V1(envelope) => envelope.stages.iter().map(|stage| stage.ended_at).max(),
+            Self::V2(envelope) => envelope.stages.iter().map(|stage| stage.ended_at).max(),
+        }
+    }
+}
+
+/// Shared v1/v2 stage-event mapping (both versions carry `StageRecordV1`).
+fn stage_events_v1(
+    stages: &[contracts::StageRecordV1],
+    schema_version: &str,
+) -> Vec<TimelineEvent> {
+    stages
+        .iter()
+        .map(|stage| TimelineEvent::Stage {
+            at: stage.started_at,
+            stage_id: stage.stage_id.to_string(),
+            name: stage.name.as_str().to_owned(),
+            stage_kind: stage.kind.as_str().to_owned(),
+            verdict: stage.verdict.as_str().to_owned(),
+            verdict_kind: stage.verdict_kind.as_str().to_owned(),
+            attempts: stage.attempts,
+            started_at: stage.started_at,
+            ended_at: stage.ended_at,
+            execution_plane: stage.execution_plane.clone(),
+            defects: stage.defects.clone().unwrap_or_default(),
+            artifacts: stage.artifacts.clone().unwrap_or_default(),
+            model_invocations: stage.model_invocations.clone().unwrap_or_default(),
+            spend: None,
+            schema_version: schema_version.to_owned(),
+        })
+        .collect()
+}
+
+/// Shared v1/v2 escalation normalization.
+fn escalation_parts_v1(
+    escalation: &contracts::EscalationRecordV1,
+) -> (String, u32, Vec<String>, Option<EscalationDisposition>) {
+    (
+        escalation.gate.clone(),
+        escalation.iterations,
+        escalation.defects.clone(),
+        escalation
+            .disposition
+            .as_ref()
+            .map(|disposition| EscalationDisposition {
+                text: disposition.text.clone(),
+                author: disposition.author.clone(),
+                ruling: disposition.ruling.as_str().to_owned(),
+                defect_digests: disposition.defect_digests.clone(),
+            }),
+    )
 }
 
 const fn unreadable() -> EnvelopeClassification {
@@ -605,6 +798,705 @@ impl RunsStore {
                 .push(ApprovalRecord { gate, state });
         }
         Ok(grouped)
+    }
+
+    // -----------------------------------------------------------------
+    // SALSA-3-18: per-request timeline (`show`) and spend roll-ups
+    // (`spend`). Additive only — `list` and its SQL are untouched.
+    // -----------------------------------------------------------------
+
+    /// Per-request timeline + spend. `Ok(None)` when the request id is not
+    /// in the run universe (evidence ∪ intake — identical to [`Self::list`]'s
+    /// universe). Fixed query topology {Q0 capability, Q1 header, Q2 chain,
+    /// Q3 approvals, Q4 stage-spend + request total}; not-found executes
+    /// exactly {Q0, Q1}.
+    ///
+    /// `request_id` is treated as canonical UUID text and bound to
+    /// `$1::uuid` (Q1–Q3) and `$1` TEXT (Q4); a malformed id raises a
+    /// PostgreSQL cast error ⇒ [`RunsError::Database`] (fail closed —
+    /// adapters pre-validate).
+    ///
+    /// # Errors
+    ///
+    /// [`RunsError::Database`] on connection/query failure (including token
+    /// `::bigint` cast overflow — never wrapped or truncated);
+    /// [`RunsError::Corrupt`] on row shapes the queries make impossible.
+    /// A malformed envelope is never an error — it degrades to an
+    /// `unreadable-record` timeline event.
+    pub async fn show(&self, request_id: &str) -> Result<Option<RunDetail>, RunsError> {
+        // Q0 — capability (checked per call, never cached).
+        let has_ticket_path: bool = sqlx::query_scalar(CAPABILITY_SQL)
+            .fetch_one(&self.pool)
+            .await?;
+        let projection = if has_ticket_path {
+            TICKET_PATH_PRESENT_PROJECTION
+        } else {
+            TICKET_PATH_ABSENT_PROJECTION
+        };
+        // Q1 — header. Zero rows ⇒ not in the run universe; Q2–Q4 never run.
+        let Some(row) = sqlx::query(&show_run_query(projection))
+            .bind(request_id)
+            .fetch_optional(&self.pool)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let run_row = RunRow::decode(&row)?;
+        // Q2 — the complete evidence chain, seq ascending.
+        let records = EvidenceStore::new(self.pool.clone())
+            .get_by_request_id(request_id)
+            .await
+            .map_err(evidence_error_to_runs)?;
+        // Q3 — run-level approvals: one query, two in-memory mappings
+        // (classification corroboration + approval events).
+        let approval_rows = sqlx::query(SHOW_APPROVALS_SQL)
+            .bind(request_id)
+            .fetch_all(&self.pool)
+            .await?;
+        let approvals = approval_rows
+            .iter()
+            .map(|row| ApprovalDetailRow::decode(row, request_id))
+            .collect::<Result<Vec<_>, _>>()?;
+        // Q4 — stage spend + SQL-produced request total, one statement with
+        // the GROUPING(stage_id) discriminator.
+        let spend_rows = sqlx::query(SHOW_SPEND_SQL)
+            .bind(request_id)
+            .fetch_all(&self.pool)
+            .await?;
+        let mut stage_spend = Vec::new();
+        // Empty attribution: the `()` grouping set still yields exactly one
+        // all-zero total row; default defensively anyway rather than panic.
+        let mut request_total = RunSpend::zero();
+        for row in &spend_rows {
+            let is_request_total: i32 = row.try_get("is_request_total")?;
+            let spend = RunSpend::decode(row)?;
+            if is_request_total == 1 {
+                request_total = spend;
+            } else {
+                let stage_id: Option<String> = row.try_get("stage_id")?;
+                let stage_id = stage_id.ok_or_else(|| {
+                    RunsError::Corrupt(format!(
+                        "request {request_id}: stage-spend row with NULL stage_id"
+                    ))
+                })?;
+                stage_spend.push(StageSpendRow { stage_id, spend });
+            }
+        }
+
+        let approval_records: Vec<ApprovalRecord> = approvals
+            .iter()
+            .map(|row| ApprovalRecord {
+                gate: row.gate.clone(),
+                state: row.state.clone(),
+            })
+            .collect();
+        let summary = summarize_run(run_row, &approval_records)?;
+        Ok(Some(assemble_run_detail(
+            summary,
+            &records,
+            approvals,
+            stage_spend,
+            request_total,
+        )))
+    }
+
+    /// Factory-wide spend roll-up grouped by declared ticket path. Fixed
+    /// query topology {Q0 capability, Q5 grouped ticket/request totals, Q6
+    /// grand total}. Every attribution row lands in exactly one group;
+    /// rows without a durable ticket identity group under `"unknown"`,
+    /// always ordered last. All totals map directly from SQL aggregate
+    /// rows — Rust never re-sums.
+    ///
+    /// # Errors
+    ///
+    /// [`RunsError::Database`] on connection/query failure (including token
+    /// `::bigint` cast overflow); [`RunsError::Corrupt`] on row shapes the
+    /// query makes impossible.
+    pub async fn spend(&self) -> Result<SpendReport, RunsError> {
+        // Q0 — capability: schemas lacking `declared_ticket_path` never
+        // execute SQL naming that column.
+        let has_ticket_path: bool = sqlx::query_scalar(CAPABILITY_SQL)
+            .fetch_one(&self.pool)
+            .await?;
+        let groups_sql = if has_ticket_path {
+            SPEND_GROUPS_PRESENT_SQL
+        } else {
+            SPEND_GROUPS_ABSENT_SQL
+        };
+        // Q5 — grouped ticket/request totals with the GROUPING(request_id)
+        // discriminator; SQL produces the frozen ordering.
+        let rows = sqlx::query(groups_sql).fetch_all(&self.pool).await?;
+        let mut decoded = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let is_ticket_total: i32 = row.try_get("is_ticket_total")?;
+            let ticket_path: String = row.try_get("ticket_path")?;
+            let request_id: Option<String> = row.try_get("request_id")?;
+            decoded.push(SpendGroupRow {
+                is_ticket_total,
+                ticket_path,
+                request_id,
+                spend: RunSpend::decode(row)?,
+            });
+        }
+        let groups = group_spend_rows(decoded)?;
+        // Q6 — grand total: identical aggregate expressions to the AC2
+        // reconciliation query; one row even over zero input rows.
+        let total_row = sqlx::query(SPEND_TOTAL_SQL).fetch_one(&self.pool).await?;
+        let total = RunSpend::decode(&total_row)?;
+        Ok(SpendReport { groups, total })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SALSA-3-18 public DTO contract. Serde field order = declaration order =
+// frozen JSON key order; do not reorder fields.
+// ---------------------------------------------------------------------------
+
+/// One SQL-produced aggregate row (never summed in Rust).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunSpend {
+    pub cost_usd: f64,
+    pub input_tokens: i64,
+    pub cached_input_tokens: i64,
+    pub output_tokens: i64,
+    pub invocations: i64,
+}
+
+impl RunSpend {
+    /// The empty-attribution aggregate (what the SQL `()` grouping set
+    /// produces over zero input rows).
+    #[must_use]
+    pub const fn zero() -> Self {
+        Self {
+            cost_usd: 0.0,
+            input_tokens: 0,
+            cached_input_tokens: 0,
+            output_tokens: 0,
+            invocations: 0,
+        }
+    }
+
+    fn decode(row: &PgRow) -> Result<Self, RunsError> {
+        Ok(Self {
+            cost_usd: row.try_get("cost_usd")?,
+            input_tokens: row.try_get("input_tokens")?,
+            cached_input_tokens: row.try_get("cached_input_tokens")?,
+            output_tokens: row.try_get("output_tokens")?,
+            invocations: row.try_get("invocations")?,
+        })
+    }
+}
+
+/// One run's full detail: the frozen SALSA-3-17 summary, the totally
+/// ordered timeline, and the SQL-produced request spend total.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunDetail {
+    pub summary: RunSummary,
+    pub events: Vec<TimelineEvent>,
+    pub spend: RunSpend,
+}
+
+/// The factory-wide spend roll-up: groups in frozen order (`ticket_path`
+/// ascending bytewise, `unknown` last), then the grand total.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpendReport {
+    pub groups: Vec<SpendGroup>,
+    pub total: RunSpend,
+}
+
+/// One ticket's spend: the SQL-produced ticket total plus per-request
+/// subtotals (`request_id` ascending bytewise).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpendGroup {
+    pub ticket_path: String,
+    pub totals: RunSpend,
+    pub requests: Vec<RequestSpend>,
+}
+
+/// One request's spend subtotal inside a ticket group. `request_id` is the
+/// attribution TEXT value, verbatim.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RequestSpend {
+    pub request_id: String,
+    pub totals: RunSpend,
+}
+
+/// Mirror of `contracts::EscalationDispositionV1` (owned by `runs` so the
+/// DTO surface is self-contained; field-for-field identical).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EscalationDisposition {
+    pub text: String,
+    pub author: String,
+    pub ruling: String,
+    pub defect_digests: Vec<String>,
+}
+
+/// One timeline event. Internally tagged (`"kind"`), kebab-case variants;
+/// JSON shape per event: `{"kind":"<variant>","at":"<rfc3339>", …fields in
+/// declaration order}`. The v0 stage field named `kind` (deterministic vs
+/// probabilistic) is renamed `stage_kind` to avoid colliding with the tag.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum TimelineEvent {
+    /// One merged pipeline stage (source: envelope stage records).
+    Stage {
+        at: DateTime<Utc>,
+        stage_id: String,
+        name: String,
+        stage_kind: String,
+        verdict: String,
+        verdict_kind: String,
+        attempts: u64,
+        started_at: DateTime<Utc>,
+        ended_at: DateTime<Utc>,
+        execution_plane: Option<String>,
+        defects: Vec<String>,
+        artifacts: Vec<String>,
+        model_invocations: Vec<ModelInvocation>,
+        spend: Option<RunSpend>,
+        schema_version: String,
+    },
+    /// One approvals-table row (run-level — approvals associate by
+    /// `request_id` only; no stage association is invented).
+    Approval {
+        at: DateTime<Utc>,
+        approval_id: String,
+        gate: String,
+        state: String,
+        approver: Option<String>,
+        approved_digest: Option<String>,
+        consumer_key: Option<String>,
+        state_changed_by: Option<String>,
+        granted_at: DateTime<Utc>,
+        state_changed_at: Option<DateTime<Utc>>,
+    },
+    /// One v2 consumption entry (run-level; exact duplicates deduplicate).
+    Consumption {
+        at: DateTime<Utc>,
+        approval_id: String,
+        gate: String,
+        approved_digest: String,
+        consumer_key: String,
+        consumed_at: DateTime<Utc>,
+    },
+    /// Latest parseable record's `outcome.escalation` (run-level).
+    Escalation {
+        at: DateTime<Utc>,
+        gate: String,
+        iterations: u32,
+        defects: Vec<String>,
+        disposition: Option<EscalationDisposition>,
+    },
+    /// Latest parseable record's v2 `outcome.disposition` (run-level).
+    Disposition {
+        at: DateTime<Utc>,
+        artifact_digest: String,
+        author: String,
+        resolves_evidence_seq: u64,
+        resolves_record_hash: String,
+    },
+    /// A chain record that failed version dispatch or typed validation.
+    UnreadableRecord {
+        at: DateTime<Utc>,
+        seq: i64,
+        record_hash: String,
+        detail: String,
+    },
+    /// Attribution rows whose `stage_id` matches no envelope stage.
+    UnattributedStageSpend {
+        at: DateTime<Utc>,
+        stage_id: String,
+        spend: RunSpend,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// SALSA-3-18 fixed SQL. All statements are parameterized, static (two
+// capability variants where noted), and SELECT-only; covered by
+// `frozen_queries_are_selects` and the string-literal write-verb guard.
+// ---------------------------------------------------------------------------
+
+/// Q1 — the single-request header: the run-universe query with every
+/// filterable leg bound to one id (single bind on all three legs). No ORDER
+/// BY — at most one row exists.
+fn show_run_query(ticket_path_projection: &str) -> String {
+    format!(
+        "SELECT u.request_id::text AS request_id, \
+         (extract(epoch FROM COALESCE(agg.first_activity_at, i.admitted_at)) * 1000000)::bigint AS first_activity_at_us, \
+         (extract(epoch FROM COALESCE(agg.last_activity_at, i.admitted_at)) * 1000000)::bigint AS last_activity_at_us, \
+         COALESCE(agg.record_count, 0)::bigint AS evidence_record_count, \
+         latest.envelope AS latest_envelope, \
+         i.risk_tier AS intake_risk_tier, \
+         {ticket_path_projection}, \
+         (i.request_id IS NOT NULL) AS has_intake \
+         FROM (SELECT request_id FROM evidence_records WHERE request_id = $1::uuid \
+         UNION SELECT request_id FROM intake_records WHERE request_id = $1::uuid) AS u \
+         LEFT JOIN (SELECT request_id, min(inserted_at) AS first_activity_at, \
+         max(inserted_at) AS last_activity_at, count(*)::bigint AS record_count, \
+         max(seq) AS latest_seq FROM evidence_records WHERE request_id = $1::uuid \
+         GROUP BY request_id) AS agg ON agg.request_id = u.request_id \
+         LEFT JOIN evidence_records AS latest ON latest.seq = agg.latest_seq \
+         LEFT JOIN intake_records AS i ON i.request_id = u.request_id"
+    )
+}
+
+/// Q3 — single-id run-level approvals (superset of `APPROVALS_SQL`'s
+/// columns), deterministic order.
+const SHOW_APPROVALS_SQL: &str = "SELECT approval_id::text AS approval_id, gate, state, approver, \
+     approved_digest, consumer_key, state_changed_by, \
+     (extract(epoch FROM granted_at) * 1000000)::bigint AS granted_at_us, \
+     (extract(epoch FROM state_changed_at) * 1000000)::bigint AS state_changed_at_us \
+     FROM approvals WHERE request_id = $1::uuid ORDER BY granted_at ASC, approval_id ASC";
+
+/// Q4 — stage spend plus the SQL-produced request total in one statement;
+/// `GROUPING(stage_id)` is the explicit discriminator. `$1` is canonical
+/// UUID text bound against the TEXT column. The `()` grouping set yields
+/// exactly one all-zero row over zero input rows.
+const SHOW_SPEND_SQL: &str = "SELECT GROUPING(stage_id)::int AS is_request_total, stage_id, \
+     coalesce(sum(cost_usd), 0)::float8 AS cost_usd, \
+     coalesce(sum(input_tokens), 0)::bigint AS input_tokens, \
+     coalesce(sum(cached_input_tokens), 0)::bigint AS cached_input_tokens, \
+     coalesce(sum(output_tokens), 0)::bigint AS output_tokens, \
+     count(*)::bigint AS invocations \
+     FROM model_gateway_attribution WHERE request_id = $1 \
+     GROUP BY GROUPING SETS ((stage_id), ()) \
+     ORDER BY is_request_total ASC, stage_id ASC";
+
+/// Q5 (column-present variant) — grouped ticket/request totals in one
+/// statement; `GROUPING(request_id)` is the explicit discriminator.
+/// `intake_records.request_id` is PRIMARY KEY, so the LEFT JOIN cannot
+/// multiply rows and preserves every attribution row.
+const SPEND_GROUPS_PRESENT_SQL: &str = "SELECT GROUPING(request_id)::int AS is_ticket_total, ticket_path, request_id, \
+     coalesce(sum(cost_usd), 0)::float8 AS cost_usd, \
+     coalesce(sum(input_tokens), 0)::bigint AS input_tokens, \
+     coalesce(sum(cached_input_tokens), 0)::bigint AS cached_input_tokens, \
+     coalesce(sum(output_tokens), 0)::bigint AS output_tokens, \
+     count(*)::bigint AS invocations \
+     FROM (SELECT coalesce(nullif(i.declared_ticket_path, ''), 'unknown') AS ticket_path, \
+     a.request_id, a.cost_usd, a.input_tokens, a.cached_input_tokens, a.output_tokens \
+     FROM model_gateway_attribution a \
+     LEFT JOIN intake_records i ON i.request_id::text = a.request_id) AS t \
+     GROUP BY GROUPING SETS ((ticket_path, request_id), (ticket_path)) \
+     ORDER BY (ticket_path = 'unknown') ASC, ticket_path ASC, is_ticket_total ASC, request_id ASC";
+
+/// Q5 (column-absent variant) — selected by Q0; never names the column and
+/// drops the join entirely (its only purpose is path resolution).
+const SPEND_GROUPS_ABSENT_SQL: &str = "SELECT GROUPING(request_id)::int AS is_ticket_total, ticket_path, request_id, \
+     coalesce(sum(cost_usd), 0)::float8 AS cost_usd, \
+     coalesce(sum(input_tokens), 0)::bigint AS input_tokens, \
+     coalesce(sum(cached_input_tokens), 0)::bigint AS cached_input_tokens, \
+     coalesce(sum(output_tokens), 0)::bigint AS output_tokens, \
+     count(*)::bigint AS invocations \
+     FROM (SELECT 'unknown'::text AS ticket_path, \
+     a.request_id, a.cost_usd, a.input_tokens, a.cached_input_tokens, a.output_tokens \
+     FROM model_gateway_attribution a) AS t \
+     GROUP BY GROUPING SETS ((ticket_path, request_id), (ticket_path)) \
+     ORDER BY (ticket_path = 'unknown') ASC, ticket_path ASC, is_ticket_total ASC, request_id ASC";
+
+/// Q6 — the grand total; byte-identical aggregate expressions to the AC2
+/// direct-SQL reconciliation query. One row even over zero input rows.
+const SPEND_TOTAL_SQL: &str = "SELECT coalesce(sum(cost_usd), 0)::float8 AS cost_usd, \
+     coalesce(sum(input_tokens), 0)::bigint AS input_tokens, \
+     coalesce(sum(cached_input_tokens), 0)::bigint AS cached_input_tokens, \
+     coalesce(sum(output_tokens), 0)::bigint AS output_tokens, \
+     count(*)::bigint AS invocations \
+     FROM model_gateway_attribution";
+
+// ---------------------------------------------------------------------------
+// SALSA-3-18 derivation internals (pure; unit-tested without a database).
+// ---------------------------------------------------------------------------
+
+/// One decoded Q3 row.
+struct ApprovalDetailRow {
+    approval_id: String,
+    gate: String,
+    state: String,
+    approver: Option<String>,
+    approved_digest: Option<String>,
+    consumer_key: Option<String>,
+    state_changed_by: Option<String>,
+    granted_at: DateTime<Utc>,
+    state_changed_at: Option<DateTime<Utc>>,
+}
+
+impl ApprovalDetailRow {
+    fn decode(row: &PgRow, request_id: &str) -> Result<Self, RunsError> {
+        let granted_at_us: i64 = row.try_get("granted_at_us")?;
+        let state_changed_at_us: Option<i64> = row.try_get("state_changed_at_us")?;
+        Ok(Self {
+            approval_id: row.try_get("approval_id")?,
+            gate: row.try_get("gate")?,
+            state: row.try_get("state")?,
+            approver: row.try_get("approver")?,
+            approved_digest: row.try_get("approved_digest")?,
+            consumer_key: row.try_get("consumer_key")?,
+            state_changed_by: row.try_get("state_changed_by")?,
+            granted_at: micros_to_datetime(granted_at_us, "granted_at", request_id)?,
+            state_changed_at: state_changed_at_us
+                .map(|micros| micros_to_datetime(micros, "state_changed_at", request_id))
+                .transpose()?,
+        })
+    }
+}
+
+/// One decoded Q4 stage row (`is_request_total = 0`).
+struct StageSpendRow {
+    stage_id: String,
+    spend: RunSpend,
+}
+
+/// One decoded Q5 row.
+struct SpendGroupRow {
+    is_ticket_total: i32,
+    ticket_path: String,
+    request_id: Option<String>,
+    spend: RunSpend,
+}
+
+/// A record's parse outcome for timeline derivation: dispatch by declared
+/// `schema_version` exactly as the evidence validator does.
+enum RecordParse {
+    Parsed(LatestEnvelope),
+    Unreadable { detail: String },
+}
+
+fn parse_timeline_record(bytes: &[u8]) -> RecordParse {
+    // An undeclared/unsupported version gets the frozen detail spelling;
+    // every other failure carries the validator's error text.
+    if let Ok(probe) = serde_json::from_slice::<EvidenceSchemaVersionProbe>(bytes) {
+        let version = probe.schema_version;
+        if version != EVIDENCE_SCHEMA_VERSION
+            && version != EVIDENCE_SCHEMA_VERSION_V1
+            && version != EVIDENCE_SCHEMA_VERSION_V2
+        {
+            return RecordParse::Unreadable {
+                detail: format!("unsupported schema_version {version}"),
+            };
+        }
+    }
+    if let Err(error) = evidence::validate_declared(bytes) {
+        return RecordParse::Unreadable {
+            detail: error.to_string(),
+        };
+    }
+    // validate_declared accepted the bytes, so this decode cannot fail;
+    // fail closed to unreadable anyway rather than panic.
+    match LatestEnvelope::parse(bytes) {
+        Some(envelope) => RecordParse::Parsed(envelope),
+        None => RecordParse::Unreadable {
+            detail: "declared schema_version failed typed decoding".to_owned(),
+        },
+    }
+}
+
+/// The §6.4 composite order key: (`at`, kind rank, stable id), ascending,
+/// stable sort. Text ids compare bytewise; the unreadable kind orders by
+/// `seq` numerically (ranks never mix id shapes).
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum EventOrderId {
+    Seq(i64),
+    Text(String),
+}
+
+fn event_order_key(event: &TimelineEvent) -> (DateTime<Utc>, u8, EventOrderId) {
+    match event {
+        TimelineEvent::Stage { at, stage_id, .. } => (*at, 0, EventOrderId::Text(stage_id.clone())),
+        TimelineEvent::Approval {
+            at, approval_id, ..
+        } => (*at, 1, EventOrderId::Text(approval_id.clone())),
+        TimelineEvent::Consumption {
+            at, approval_id, ..
+        } => (*at, 2, EventOrderId::Text(approval_id.clone())),
+        TimelineEvent::Escalation { at, gate, .. } => (*at, 3, EventOrderId::Text(gate.clone())),
+        TimelineEvent::Disposition {
+            at,
+            artifact_digest,
+            ..
+        } => (*at, 4, EventOrderId::Text(artifact_digest.clone())),
+        TimelineEvent::UnreadableRecord { at, seq, .. } => (*at, 5, EventOrderId::Seq(*seq)),
+        TimelineEvent::UnattributedStageSpend { at, stage_id, .. } => {
+            (*at, 6, EventOrderId::Text(stage_id.clone()))
+        }
+    }
+}
+
+/// Assembles the timeline and spend mapping from already-fetched inputs.
+/// Pure: every rule here (stage merge/replacement, unreadable degradation,
+/// consumption dedupe, escalation/disposition harvest, attribution
+/// matching, total order) is unit-tested without a database.
+fn assemble_run_detail(
+    summary: RunSummary,
+    records: &[EvidenceRecord],
+    approvals: Vec<ApprovalDetailRow>,
+    stage_spend: Vec<StageSpendRow>,
+    request_total: RunSpend,
+) -> RunDetail {
+    // Stage merge: identity = stage_id; a later record carrying an
+    // already-seen stage_id replaces the earlier stage's entire content
+    // (append-history semantics); empty `stages: []` removes nothing.
+    let mut stages: HashMap<String, TimelineEvent> = HashMap::new();
+    let mut consumptions: Vec<EvidenceConsumptionV2> = Vec::new();
+    let mut unreadables: Vec<TimelineEvent> = Vec::new();
+    let mut latest_parsed: Option<LatestEnvelope> = None;
+    // Running maximum `at` among record-derived events (stage started_at,
+    // consumption consumed_at) from parseable records processed so far —
+    // the unreadable-record `at` rule.
+    let mut max_record_event_at: Option<DateTime<Utc>> = None;
+
+    for record in records {
+        match parse_timeline_record(&record.envelope) {
+            RecordParse::Parsed(envelope) => {
+                for event in envelope.stage_events() {
+                    if let TimelineEvent::Stage {
+                        started_at,
+                        stage_id,
+                        ..
+                    } = &event
+                    {
+                        max_record_event_at = Some(
+                            max_record_event_at.map_or(*started_at, |max| max.max(*started_at)),
+                        );
+                        stages.insert(stage_id.clone(), event);
+                    }
+                }
+                for entry in envelope.consumption_entries() {
+                    max_record_event_at = Some(
+                        max_record_event_at
+                            .map_or(entry.consumed_at, |max| max.max(entry.consumed_at)),
+                    );
+                    // Exact duplicates (all five fields equal) deduplicate.
+                    if !consumptions.contains(entry) {
+                        consumptions.push(entry.clone());
+                    }
+                }
+                latest_parsed = Some(envelope);
+            }
+            RecordParse::Unreadable { detail } => {
+                unreadables.push(TimelineEvent::UnreadableRecord {
+                    at: max_record_event_at.unwrap_or(summary.first_activity_at),
+                    seq: record.seq,
+                    record_hash: record.record_hash.clone(),
+                    detail,
+                });
+            }
+        }
+    }
+
+    let mut events: Vec<TimelineEvent> = Vec::new();
+
+    // Attribution attaches by exact (request-scoped) stage_id text match;
+    // unmatched rows stay visible as unattributed-stage-spend events.
+    for row in stage_spend {
+        if let Some(TimelineEvent::Stage { spend, .. }) = stages.get_mut(&row.stage_id) {
+            *spend = Some(row.spend);
+        } else {
+            events.push(TimelineEvent::UnattributedStageSpend {
+                at: summary.last_activity_at,
+                stage_id: row.stage_id,
+                spend: row.spend,
+            });
+        }
+    }
+    events.extend(stages.into_values());
+
+    for row in approvals {
+        events.push(TimelineEvent::Approval {
+            at: row.granted_at,
+            approval_id: row.approval_id,
+            gate: row.gate,
+            state: row.state,
+            approver: row.approver,
+            approved_digest: row.approved_digest,
+            consumer_key: row.consumer_key,
+            state_changed_by: row.state_changed_by,
+            granted_at: row.granted_at,
+            state_changed_at: row.state_changed_at,
+        });
+    }
+
+    for entry in consumptions {
+        events.push(TimelineEvent::Consumption {
+            at: entry.consumed_at,
+            approval_id: entry.approval_id.to_string(),
+            gate: entry.gate,
+            approved_digest: entry.approved_digest,
+            consumer_key: entry.consumer_key,
+            consumed_at: entry.consumed_at,
+        });
+    }
+
+    // Escalation and disposition: latest parseable record's outcome only.
+    if let Some(latest) = &latest_parsed {
+        if let Some((gate, iterations, defects, disposition)) = latest.escalation_parts() {
+            events.push(TimelineEvent::Escalation {
+                at: latest
+                    .max_stage_ended_at()
+                    .unwrap_or(summary.last_activity_at),
+                gate,
+                iterations,
+                defects,
+                disposition,
+            });
+        }
+        if let Some(resolution) = latest.disposition_resolution() {
+            events.push(TimelineEvent::Disposition {
+                at: summary.last_activity_at,
+                artifact_digest: resolution.artifact_digest.clone(),
+                author: resolution.author.clone(),
+                resolves_evidence_seq: resolution.resolves_evidence_seq,
+                resolves_record_hash: resolution.resolves_record_hash.clone(),
+            });
+        }
+    }
+
+    events.extend(unreadables);
+    events.sort_by_key(event_order_key);
+
+    RunDetail {
+        summary,
+        events,
+        spend: request_total,
+    }
+}
+
+/// Maps Q5 rows into groups preserving SQL order exactly: within a ticket,
+/// request rows (`is_ticket_total = 0`) precede the single ticket-total row
+/// (`= 1`), which closes the group. Rust groups — it never sums.
+fn group_spend_rows(rows: Vec<SpendGroupRow>) -> Result<Vec<SpendGroup>, RunsError> {
+    let mut groups: Vec<SpendGroup> = Vec::new();
+    let mut pending: Vec<RequestSpend> = Vec::new();
+    for row in rows {
+        if row.is_ticket_total == 0 {
+            let request_id = row.request_id.ok_or_else(|| {
+                RunsError::Corrupt(format!(
+                    "spend: request-subtotal row for ticket {:?} with NULL request_id",
+                    row.ticket_path
+                ))
+            })?;
+            pending.push(RequestSpend {
+                request_id,
+                totals: row.spend,
+            });
+        } else {
+            groups.push(SpendGroup {
+                ticket_path: row.ticket_path,
+                totals: row.spend,
+                requests: std::mem::take(&mut pending),
+            });
+        }
+    }
+    if !pending.is_empty() {
+        return Err(RunsError::Corrupt(
+            "spend: request-subtotal rows without a closing ticket-total row".to_owned(),
+        ));
+    }
+    Ok(groups)
+}
+
+fn evidence_error_to_runs(error: EvidenceError) -> RunsError {
+    match error {
+        EvidenceError::Database(inner) => RunsError::Database(inner),
+        other => RunsError::Corrupt(other.to_string()),
     }
 }
 
@@ -1084,5 +1976,625 @@ mod tests {
         // The absent-column variant must never name the column.
         assert!(!runs_query(TICKET_PATH_ABSENT_PROJECTION).contains("declared_ticket_path"));
         assert!(runs_query(TICKET_PATH_PRESENT_PROJECTION).contains("i.declared_ticket_path"));
+        // SALSA-3-18 additions are SELECT-only too.
+        for sql in [
+            SHOW_APPROVALS_SQL,
+            SHOW_SPEND_SQL,
+            SPEND_GROUPS_PRESENT_SQL,
+            SPEND_GROUPS_ABSENT_SQL,
+            SPEND_TOTAL_SQL,
+        ] {
+            assert!(sql.starts_with("SELECT "));
+        }
+        for projection in [
+            TICKET_PATH_PRESENT_PROJECTION,
+            TICKET_PATH_ABSENT_PROJECTION,
+        ] {
+            assert!(show_run_query(projection).starts_with("SELECT "));
+        }
+        assert!(!show_run_query(TICKET_PATH_ABSENT_PROJECTION).contains("declared_ticket_path"));
+        assert!(show_run_query(TICKET_PATH_PRESENT_PROJECTION).contains("i.declared_ticket_path"));
+        // The capability gate exists for exactly one column; the absent
+        // spend variant must never name it (and drops the join entirely).
+        assert!(!SPEND_GROUPS_ABSENT_SQL.contains("declared_ticket_path"));
+        assert!(!SPEND_GROUPS_ABSENT_SQL.contains("JOIN"));
+        assert!(
+            SPEND_GROUPS_PRESENT_SQL
+                .contains("coalesce(nullif(i.declared_ticket_path, ''), 'unknown')")
+        );
+    }
+
+    // --- SALSA-3-18: timeline derivation, ordering, spend mapping ------
+
+    fn record(seq: i64, envelope: Vec<u8>) -> EvidenceRecord {
+        EvidenceRecord {
+            seq,
+            request_id: "01900000-0000-7000-8000-000000000001".to_owned(),
+            prev_record_hash: "0".repeat(64),
+            record_hash: format!("{seq:064}"),
+            envelope,
+        }
+    }
+
+    fn summary_fixture() -> RunSummary {
+        RunSummary {
+            request_id: "01900000-0000-7000-8000-000000000001".to_owned(),
+            workflow_type: "plan".to_owned(),
+            ticket_path: UNKNOWN.to_owned(),
+            risk_tier: "T1".to_owned(),
+            queue: Queue::AwaitingRatification,
+            sub_status: SubStatus::Converged,
+            first_activity_at: DateTime::from_timestamp_micros(1_767_200_000_000_000)
+                .expect("valid"),
+            last_activity_at: DateTime::from_timestamp_micros(1_767_200_600_000_000)
+                .expect("valid"),
+            evidence_record_count: 1,
+        }
+    }
+
+    /// A valid v0 deterministic stage object.
+    fn stage_json(stage_id: &str, started_at: &str, ended_at: &str) -> serde_json::Value {
+        json!({
+            "stage_id": stage_id,
+            "name": "architect",
+            "kind": "deterministic",
+            "verdict_kind": "pass-fail",
+            "verdict": "pass",
+            "started_at": started_at,
+            "ended_at": ended_at,
+            "attempts": 1,
+        })
+    }
+
+    fn v0_envelope_with_stages(stages: serde_json::Value) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "schema_version": "evidence-envelope.v0",
+            "request_id": "01900000-0000-7000-8000-000000000001",
+            "provenance": { "workflow_version": "test", "policy_version": "test" },
+            "stages": stages,
+            "policy": { "risk_tier": "T1", "decisions": [] },
+            "economics": { "model_cost_usd": 0.0, "budget_utilization": 0.0 },
+            "outcome": { "status": "pending" },
+        }))
+        .expect("serializable fixture")
+    }
+
+    const STAGE_A: &str = "01900000-0000-7000-8000-0000000000aa";
+    const STAGE_B: &str = "01900000-0000-7000-8000-0000000000bb";
+
+    fn assemble(records: &[EvidenceRecord]) -> RunDetail {
+        assemble_run_detail(
+            summary_fixture(),
+            records,
+            Vec::new(),
+            Vec::new(),
+            RunSpend::zero(),
+        )
+    }
+
+    #[test]
+    fn stage_merge_later_record_replaces_entire_stage_content() {
+        // Record 1: stage A (pass) + stage B. Record 2 (v2): stage A again
+        // with a different verdict and later timestamps — the retained
+        // stage must be record 2's content including its version label.
+        let first = v0_envelope_with_stages(json!([
+            stage_json(STAGE_A, "2026-12-31T10:00:00Z", "2026-12-31T10:05:00Z"),
+            stage_json(STAGE_B, "2026-12-31T10:10:00Z", "2026-12-31T10:15:00Z"),
+        ]));
+        let second = serde_json::to_vec(&json!({
+            "schema_version": "evidence-envelope.v2",
+            "request_id": "01900000-0000-7000-8000-000000000001",
+            "request_type": "plan",
+            "provenance": { "workflow_version": "test", "policy_version": "test" },
+            "stages": [{
+                "stage_id": STAGE_A,
+                "name": "architect",
+                "kind": "deterministic",
+                "verdict_kind": "pass-fail",
+                "verdict": "fail",
+                "started_at": "2026-12-31T11:00:00Z",
+                "ended_at": "2026-12-31T11:05:00Z",
+                "attempts": 2,
+            }],
+            "policy": { "risk_tier": "T1", "decisions": [] },
+            "economics": { "model_cost_usd": 0.0, "budget_utilization": 0.0 },
+            "outcome": { "status": "pending" },
+        }))
+        .expect("serializable fixture");
+        let detail = assemble(&[record(1, first), record(2, second)]);
+        let stages: Vec<_> = detail
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                TimelineEvent::Stage {
+                    stage_id,
+                    verdict,
+                    attempts,
+                    schema_version,
+                    ..
+                } => Some((
+                    stage_id.as_str(),
+                    verdict.as_str(),
+                    *attempts,
+                    schema_version.as_str(),
+                )),
+                _ => None,
+            })
+            .collect();
+        // Exactly two stages; A carries record 2's full content + label.
+        assert_eq!(stages.len(), 2);
+        assert!(stages.contains(&(STAGE_B, "pass", 1, "evidence-envelope.v0")));
+        assert!(stages.contains(&(STAGE_A, "fail", 2, "evidence-envelope.v2")));
+    }
+
+    #[test]
+    fn empty_stages_array_removes_nothing() {
+        let first = v0_envelope_with_stages(json!([stage_json(
+            STAGE_A,
+            "2026-12-31T10:00:00Z",
+            "2026-12-31T10:05:00Z"
+        ),]));
+        let second = v0_envelope_with_stages(json!([]));
+        let detail = assemble(&[record(1, first), record(2, second)]);
+        let stage_count = detail
+            .events
+            .iter()
+            .filter(|event| matches!(event, TimelineEvent::Stage { .. }))
+            .count();
+        assert_eq!(stage_count, 1);
+    }
+
+    #[test]
+    fn unreadable_record_degrades_to_event_with_running_max_at() {
+        let first = v0_envelope_with_stages(json!([stage_json(
+            STAGE_A,
+            "2026-12-31T10:00:00Z",
+            "2026-12-31T10:05:00Z"
+        ),]));
+        let detail = assemble(&[record(1, first), record(2, b"not json".to_vec())]);
+        let unreadable = detail
+            .events
+            .iter()
+            .find_map(|event| match event {
+                TimelineEvent::UnreadableRecord {
+                    at, seq, detail, ..
+                } => Some((*at, *seq, detail.clone())),
+                _ => None,
+            })
+            .expect("unreadable event");
+        // `at` = running max of record-derived events from lower seqs.
+        assert_eq!(unreadable.0.to_rfc3339(), "2026-12-31T10:00:00+00:00");
+        assert_eq!(unreadable.1, 2);
+        assert!(!unreadable.2.is_empty());
+    }
+
+    #[test]
+    fn unreadable_first_record_uses_first_activity_at() {
+        let detail = assemble(&[record(1, b"not json".to_vec())]);
+        match &detail.events[..] {
+            [TimelineEvent::UnreadableRecord { at, .. }] => {
+                assert_eq!(*at, summary_fixture().first_activity_at);
+            }
+            other => panic!("expected one unreadable event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unsupported_schema_version_uses_frozen_detail_spelling() {
+        let bytes = serde_json::to_vec(&json!({
+            "schema_version": "evidence-envelope.v9",
+            "request_id": "01900000-0000-7000-8000-000000000001",
+        }))
+        .expect("serializable fixture");
+        let detail = assemble(&[record(1, bytes)]);
+        match &detail.events[..] {
+            [TimelineEvent::UnreadableRecord { detail, .. }] => {
+                assert_eq!(detail, "unsupported schema_version evidence-envelope.v9");
+            }
+            other => panic!("expected one unreadable event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn consumptions_harvest_from_every_v2_record_with_exact_dedupe() {
+        let consumption = json!({
+            "approval_id": "01900000-0000-7000-8000-00000000000a",
+            "gate": "plan-approval",
+            "approved_digest": format!("sha256:{}", "a".repeat(64)),
+            "consumer_key": "builder",
+            "consumed_at": "2026-12-31T12:00:00Z",
+        });
+        // v2 forbids a repeated approval_id within one envelope, so the
+        // distinct entry carries its own id; the cross-record exact
+        // duplicate exercises the dedupe rule.
+        let distinct = json!({
+            "approval_id": "01900000-0000-7000-8000-00000000000b",
+            "gate": "plan-approval",
+            "approved_digest": format!("sha256:{}", "a".repeat(64)),
+            "consumer_key": "reviewer",
+            "consumed_at": "2026-12-31T12:30:00Z",
+        });
+        let first = v2_envelope(
+            "plan",
+            "pending",
+            json!({}),
+            Some(json!([consumption.clone()])),
+        );
+        let second = v2_envelope(
+            "plan",
+            "pending",
+            json!({}),
+            Some(json!([consumption, distinct])),
+        );
+        let detail = assemble(&[record(1, first), record(2, second)]);
+        let consumers: Vec<_> = detail
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                TimelineEvent::Consumption { consumer_key, .. } => Some(consumer_key.clone()),
+                _ => None,
+            })
+            .collect();
+        // The exact duplicate deduplicates; the distinct entry survives.
+        assert_eq!(consumers, vec!["builder".to_owned(), "reviewer".to_owned()]);
+    }
+
+    #[test]
+    fn escalation_and_disposition_come_from_latest_parseable_record_only() {
+        let first = v0_envelope(
+            "escalated",
+            json!({ "escalation": { "gate": "stale-gate", "iterations": 1, "defects": [] } }),
+        );
+        let second = v2_envelope(
+            "plan",
+            "escalated",
+            json!({ "escalation": {
+                "gate": "plan-approval",
+                "iterations": 3,
+                "defects": ["d1"],
+                "disposition": {
+                    "text": "approved with caveats",
+                    "author": "operator",
+                    "ruling": "approve",
+                    "defect_digests": [format!("sha256:{}", "b".repeat(64))],
+                },
+            } }),
+            None,
+        );
+        let detail = assemble(&[record(1, first), record(2, second)]);
+        let escalations: Vec<_> = detail
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                TimelineEvent::Escalation {
+                    gate,
+                    iterations,
+                    disposition,
+                    ..
+                } => Some((gate.clone(), *iterations, disposition.clone())),
+                _ => None,
+            })
+            .collect();
+        // Exactly one escalation event — the latest record's.
+        assert_eq!(escalations.len(), 1);
+        assert_eq!(escalations[0].0, "plan-approval");
+        assert_eq!(escalations[0].1, 3);
+        let disposition = escalations[0].2.as_ref().expect("disposition");
+        assert_eq!(disposition.ruling, "approve");
+        assert_eq!(disposition.author, "operator");
+    }
+
+    #[test]
+    fn v0_escalation_has_no_disposition() {
+        let bytes = v0_envelope(
+            "escalated",
+            json!({ "escalation": { "gate": "plan-approval", "iterations": 2, "defects": [] } }),
+        );
+        let detail = assemble(&[record(1, bytes)]);
+        match &detail.events[..] {
+            [TimelineEvent::Escalation { disposition, .. }] => assert!(disposition.is_none()),
+            other => panic!("expected one escalation event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn attribution_attaches_by_exact_stage_id_else_unattributed() {
+        let bytes = v0_envelope_with_stages(json!([stage_json(
+            STAGE_A,
+            "2026-12-31T10:00:00Z",
+            "2026-12-31T10:05:00Z"
+        ),]));
+        let spend_a = RunSpend {
+            cost_usd: 1.25,
+            input_tokens: 100,
+            cached_input_tokens: 10,
+            output_tokens: 50,
+            invocations: 2,
+        };
+        let spend_orphan = RunSpend {
+            cost_usd: 0.50,
+            input_tokens: 5,
+            cached_input_tokens: 0,
+            output_tokens: 3,
+            invocations: 1,
+        };
+        let detail = assemble_run_detail(
+            summary_fixture(),
+            &[record(1, bytes)],
+            Vec::new(),
+            vec![
+                StageSpendRow {
+                    stage_id: STAGE_A.to_owned(),
+                    spend: spend_a.clone(),
+                },
+                StageSpendRow {
+                    stage_id: "no-such-stage".to_owned(),
+                    spend: spend_orphan.clone(),
+                },
+            ],
+            RunSpend {
+                cost_usd: 1.75,
+                input_tokens: 105,
+                cached_input_tokens: 10,
+                output_tokens: 53,
+                invocations: 3,
+            },
+        );
+        let stage_spend = detail
+            .events
+            .iter()
+            .find_map(|event| match event {
+                TimelineEvent::Stage { spend, .. } => Some(spend.clone()),
+                _ => None,
+            })
+            .expect("stage event");
+        assert_eq!(stage_spend, Some(spend_a));
+        let unattributed = detail
+            .events
+            .iter()
+            .find_map(|event| match event {
+                TimelineEvent::UnattributedStageSpend {
+                    at,
+                    stage_id,
+                    spend,
+                } => Some((*at, stage_id.clone(), spend.clone())),
+                _ => None,
+            })
+            .expect("unattributed event");
+        assert_eq!(unattributed.0, summary_fixture().last_activity_at);
+        assert_eq!(unattributed.1, "no-such-stage");
+        assert_eq!(unattributed.2, spend_orphan);
+        // The request total is the SQL row, never re-summed.
+        assert_eq!(detail.spend.invocations, 3);
+    }
+
+    #[test]
+    fn event_order_is_total_and_deterministic() {
+        // Stage B starts before stage A; an approval shares stage A's
+        // timestamp exactly — kind rank (stage=0 < approval=1) breaks the
+        // tie regardless of insertion order.
+        let bytes = v0_envelope_with_stages(json!([
+            stage_json(STAGE_A, "2026-12-31T10:10:00Z", "2026-12-31T10:15:00Z"),
+            stage_json(STAGE_B, "2026-12-31T10:00:00Z", "2026-12-31T10:05:00Z"),
+        ]));
+        let granted_at = DateTime::parse_from_rfc3339("2026-12-31T10:10:00Z")
+            .expect("valid")
+            .with_timezone(&Utc);
+        let detail = assemble_run_detail(
+            summary_fixture(),
+            &[record(1, bytes)],
+            vec![ApprovalDetailRow {
+                approval_id: "01900000-0000-7000-8000-00000000000a".to_owned(),
+                gate: "plan-approval".to_owned(),
+                state: "active".to_owned(),
+                approver: Some("operator".to_owned()),
+                approved_digest: Some(format!("sha256:{}", "a".repeat(64))),
+                consumer_key: None,
+                state_changed_by: None,
+                granted_at,
+                state_changed_at: None,
+            }],
+            Vec::new(),
+            RunSpend::zero(),
+        );
+        let kinds: Vec<_> = detail
+            .events
+            .iter()
+            .map(|event| match event {
+                TimelineEvent::Stage { stage_id, .. } => format!("stage:{stage_id}"),
+                TimelineEvent::Approval { approval_id, .. } => format!("approval:{approval_id}"),
+                other => panic!("unexpected event {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                format!("stage:{STAGE_B}"),
+                format!("stage:{STAGE_A}"),
+                "approval:01900000-0000-7000-8000-00000000000a".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn spend_group_rows_map_by_discriminator_without_summing() {
+        let spend = |cost: f64, invocations: i64| RunSpend {
+            cost_usd: cost,
+            input_tokens: 1,
+            cached_input_tokens: 0,
+            output_tokens: 1,
+            invocations,
+        };
+        let groups = group_spend_rows(vec![
+            SpendGroupRow {
+                is_ticket_total: 0,
+                ticket_path: "docs/tickets/a.md".to_owned(),
+                request_id: Some("r1".to_owned()),
+                spend: spend(1.0, 1),
+            },
+            SpendGroupRow {
+                is_ticket_total: 0,
+                ticket_path: "docs/tickets/a.md".to_owned(),
+                request_id: Some("r2".to_owned()),
+                spend: spend(2.0, 2),
+            },
+            SpendGroupRow {
+                is_ticket_total: 1,
+                ticket_path: "docs/tickets/a.md".to_owned(),
+                request_id: None,
+                spend: spend(3.0, 3),
+            },
+            SpendGroupRow {
+                is_ticket_total: 0,
+                ticket_path: UNKNOWN.to_owned(),
+                request_id: Some("r3".to_owned()),
+                spend: spend(0.5, 1),
+            },
+            SpendGroupRow {
+                is_ticket_total: 1,
+                ticket_path: UNKNOWN.to_owned(),
+                request_id: None,
+                spend: spend(0.5, 1),
+            },
+        ])
+        .expect("well-formed rows");
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].ticket_path, "docs/tickets/a.md");
+        assert_eq!(groups[0].requests.len(), 2);
+        // The ticket total is the SQL discriminator row verbatim.
+        assert!((groups[0].totals.cost_usd - 3.0).abs() < f64::EPSILON);
+        assert_eq!(groups[1].ticket_path, UNKNOWN);
+        assert_eq!(groups[1].requests[0].request_id, "r3");
+    }
+
+    #[test]
+    fn spend_group_rows_without_closing_total_are_corrupt() {
+        let result = group_spend_rows(vec![SpendGroupRow {
+            is_ticket_total: 0,
+            ticket_path: "docs/tickets/a.md".to_owned(),
+            request_id: Some("r1".to_owned()),
+            spend: RunSpend::zero(),
+        }]);
+        assert!(matches!(result, Err(RunsError::Corrupt(_))));
+    }
+
+    #[test]
+    fn empty_spend_rows_map_to_empty_groups() {
+        assert!(group_spend_rows(Vec::new()).expect("empty ok").is_empty());
+    }
+
+    #[test]
+    fn dto_json_shapes_are_frozen() {
+        // Key order = declaration order; internally tagged kebab-case kinds;
+        // `spend: null` (not omitted) on unattributed stages.
+        let detail = RunDetail {
+            summary: summary_fixture(),
+            events: vec![TimelineEvent::UnreadableRecord {
+                at: summary_fixture().first_activity_at,
+                seq: 7,
+                record_hash: "h".to_owned(),
+                detail: "bad".to_owned(),
+            }],
+            spend: RunSpend::zero(),
+        };
+        let json = serde_json::to_string(&detail).expect("serializable");
+        let at_json =
+            serde_json::to_string(&summary_fixture().first_activity_at).expect("serializable");
+        assert!(json.starts_with("{\"summary\":{\"request_id\":"));
+        assert!(json.contains(&format!(
+            "\"events\":[{{\"kind\":\"unreadable-record\",\"at\":{at_json},\"seq\":7,\"record_hash\":\"h\",\"detail\":\"bad\"}}]"
+        )));
+        assert!(json.ends_with(
+            "\"spend\":{\"cost_usd\":0.0,\"input_tokens\":0,\"cached_input_tokens\":0,\"output_tokens\":0,\"invocations\":0}}"
+        ));
+
+        let stage = TimelineEvent::Stage {
+            at: summary_fixture().first_activity_at,
+            stage_id: STAGE_A.to_owned(),
+            name: "architect".to_owned(),
+            stage_kind: "deterministic".to_owned(),
+            verdict: "pass".to_owned(),
+            verdict_kind: "pass-fail".to_owned(),
+            attempts: 1,
+            started_at: summary_fixture().first_activity_at,
+            ended_at: summary_fixture().last_activity_at,
+            execution_plane: None,
+            defects: Vec::new(),
+            artifacts: Vec::new(),
+            model_invocations: Vec::new(),
+            spend: None,
+            schema_version: "evidence-envelope.v0".to_owned(),
+        };
+        let stage_json = serde_json::to_string(&stage).expect("serializable");
+        assert!(stage_json.starts_with("{\"kind\":\"stage\",\"at\":"));
+        // The v0 `kind` field is renamed; `spend` is explicit null.
+        assert!(stage_json.contains("\"stage_kind\":\"deterministic\""));
+        assert!(stage_json.contains("\"spend\":null"));
+
+        let report = SpendReport {
+            groups: vec![SpendGroup {
+                ticket_path: UNKNOWN.to_owned(),
+                totals: RunSpend::zero(),
+                requests: vec![RequestSpend {
+                    request_id: "r1".to_owned(),
+                    totals: RunSpend::zero(),
+                }],
+            }],
+            total: RunSpend::zero(),
+        };
+        let report_json = serde_json::to_string(&report).expect("serializable");
+        assert!(report_json.starts_with("{\"groups\":[{\"ticket_path\":\"unknown\",\"totals\":"));
+        assert!(report_json.contains("\"requests\":[{\"request_id\":\"r1\",\"totals\":"));
+        assert!(report_json.ends_with("\"total\":{\"cost_usd\":0.0,\"input_tokens\":0,\"cached_input_tokens\":0,\"output_tokens\":0,\"invocations\":0}}"));
+    }
+
+    #[test]
+    fn run_detail_round_trips_through_json() {
+        let detail = RunDetail {
+            summary: summary_fixture(),
+            events: vec![TimelineEvent::Escalation {
+                at: summary_fixture().last_activity_at,
+                gate: "plan-approval".to_owned(),
+                iterations: 2,
+                defects: vec!["d1".to_owned()],
+                disposition: None,
+            }],
+            spend: RunSpend::zero(),
+        };
+        let json = serde_json::to_string(&detail).expect("serializable");
+        let back: RunDetail = serde_json::from_str(&json).expect("deserializable");
+        assert_eq!(back, detail);
+    }
+
+    #[test]
+    fn queue_and_sub_status_deserialize_inverse_of_wire_spelling() {
+        for queue in [
+            Queue::InFlight,
+            Queue::AwaitingRatification,
+            Queue::Escalated,
+            Queue::Terminal,
+        ] {
+            let json = serde_json::to_string(&queue).expect("serializable");
+            let back: Queue = serde_json::from_str(&json).expect("deserializable");
+            assert_eq!(back, queue);
+        }
+        assert!(serde_json::from_str::<Queue>("\"bogus\"").is_err());
+        for sub_status in [
+            SubStatus::Planning,
+            SubStatus::Converged,
+            SubStatus::Ratified,
+            SubStatus::ExecutionDispatched,
+            SubStatus::ResolutionAccepted,
+            SubStatus::Unreadable,
+            SubStatus::Unknown,
+            SubStatus::Abandoned,
+            SubStatus::Rejected,
+            SubStatus::Completed,
+            SubStatus::EscalationGate("plan-approval".to_owned()),
+        ] {
+            let json = serde_json::to_string(&sub_status).expect("serializable");
+            let back: SubStatus = serde_json::from_str(&json).expect("deserializable");
+            assert_eq!(back, sub_status);
+        }
     }
 }
