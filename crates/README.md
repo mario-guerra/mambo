@@ -111,3 +111,43 @@ the pkcs crates and trip the `private-key` rule; they are deliberately
 **not** allowlisted (an allowlisted directory name would become a hiding
 place at publish admission). CI always scans a fresh checkout; locally,
 scan a fresh clone or ignore findings under `crates/target/`.
+
+## Database-backed tests (disposable-database convention, E3-06)
+
+The dev stack's `factory` database is production state — the evidence
+chain, spend ledger, and publication records — never a test fixture.
+E3-06 documents a suite that treated it as one and broke the next
+`salsa migrate`. The following is normative for every DB-backed test
+suite in this workspace:
+
+* DB-backed test suites **MUST** use the disposable-database harness:
+  provision a uniquely named scratch database per test from
+  `SALSA_TEST_ADMIN_DATABASE_URL` (owner `factory_migrate`), apply the
+  crate's own migration SQL to that scratch database through
+  `SALSA_TEST_MIGRATE_DATABASE_URL`, exercise it through
+  `SALSA_TEST_WRITER_DATABASE_URL`, then drop it and assert zero
+  residue (`pg_database` absence check). Reference implementations:
+  `crates/gh/tests/credential_store.rs`,
+  `crates/model-gateway/tests/ledger_postgres.rs` (the latter adds the
+  factory guard, panic-safe cleanup, and the residue assertion).
+* Tests **MUST NOT** connect to, or run DDL against, any database
+  named `factory`. Harnesses **MUST** reject a `factory` target before
+  opening a connection (see `ensure_not_factory` in
+  `ledger_postgres.rs`, with ungated regression coverage).
+* `salsa migrate` is the **only** migration path for real databases.
+  Applying migration SQL directly (`include_str!`) is permitted solely
+  against a harness-provisioned scratch database.
+* Suites **MUST** stay `#[ignore]`d with the marker
+  `requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)` and
+  activate only via explicit environment plus `-- --ignored`.
+
+Activation example (throwaway server with the factory role topology —
+placeholder credentials, never the live stack):
+
+```sh
+cd crates
+SALSA_TEST_ADMIN_DATABASE_URL=postgres://postgres:CHANGEME@127.0.0.1:15999/postgres \
+SALSA_TEST_MIGRATE_DATABASE_URL=postgres://factory_migrate:CHANGEME@127.0.0.1:15999/postgres \
+SALSA_TEST_WRITER_DATABASE_URL=postgres://factory_writer:CHANGEME@127.0.0.1:15999/postgres \
+cargo test -p model-gateway --test ledger_postgres -- --ignored
+```
