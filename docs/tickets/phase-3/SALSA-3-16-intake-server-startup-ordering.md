@@ -1,7 +1,7 @@
 # SALSA-3-16 — intake-server boots its runtime before its store (E3-08)
 
 **Sprint:** 3 / W1 · **Priority:** P0 · **Effort:** S · **Status:**
-PROPOSED
+MERGED
 
 **Depends on:** SALSA-3-12 (merged). Touches `crates/intake` only.
 
