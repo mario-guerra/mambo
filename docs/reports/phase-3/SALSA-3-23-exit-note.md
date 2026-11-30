@@ -175,3 +175,41 @@ staleness of that guarantee is itself alarmed (`backup_stale`,
 default 24 h, with the server-tightening note). Restate state and
 container images remain reconstructible and out of scope (ticket §4,
 proven during E3-09 recovery).
+
+## 7. Live acceptance (operator ops, 2026-11-30)
+
+Performed by the architect in the sanctioned ops lane after the
+ff-merge of `feaee62` (discovery) + `697c5a4` (implementation);
+independent DoD from the worktree: fmt clean, clippy clean,
+**758 passed / 0 failed** (+37 over the 721 baseline), AJV suites
+71+71+48+5 green.
+
+- **AC2 (live backup):** `SALSA_BACKUP_HOST_DIR=/Users/mariog/Work/salsa-backups`
+  set; `backup` + `alerter` images built and deployed. First cycle at
+  boot: `status=verified`, dump
+  `factory-20261130T233625Z-01a22ed1193d7744a0d6ad05437cb1cc.dump`
+  (511753 bytes, sha256 `630597bc…3631d4`) landed on the **host**
+  filesystem with a matching `salsa-backup-manifest.v1` record —
+  outside the Docker VM failure domain that E3-09 wiped.
+- **AC3 (restore drill):** throwaway postgres:16.6-alpine on
+  127.0.0.1:15997 (never the live stack; ports 15990–15996 left to
+  builders), init roles created, `pg_restore --exit-on-error` OK,
+  `salsa verify-chain --json` →
+  `{"status":"clean","records_checked":5,"last_seq":5}`. Wall clock
+  **2 s**; RTO recorded in runbook §2/§5 with the VM-provisioning
+  caveat. Drill container removed.
+- **AC4 (live staleness alert):** with
+  `SALSA_ALERTER_BACKUP_MAX_AGE_SECS=1`, `backup_stale` fired
+  (`age_secs:86, max_age_secs:1`, newest-verified timestamp in
+  detail); restoring the default produced `recovered`. The alert log
+  also captured an unplanned honest cycle: `check_failed:backup`
+  fired at alerter boot (manifest not yet created by the first backup
+  cycle) and recovered one tick later — fail-closed behavior observed
+  live, unprompted.
+- **AC6 (deployment):** both services healthy under
+  `docker compose ps`; alerter holds only the read-only mount and the
+  writer URL; the superuser URL is confined to the backup service env
+  (concession §5 upheld in the deployed topology).
+
+The evidence chain now has an off-VM, verified, alarmed backup lane:
+gap #36 is closed for the deployed laptop topology.

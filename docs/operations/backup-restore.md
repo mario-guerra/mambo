@@ -37,9 +37,12 @@ read-only and raises `backup_stale` / `backup_verification_failed`.
 - **RPO: 6 hours** (one interval) under defaults. Worst case, a VM
   loss discards everything written since the newest *verified* dump.
   Tighten `SALSA_BACKUP_INTERVAL_SECS` to shrink it.
-- **RTO: _operator-fill_ — measured during the restore drill (§5).**
-  Record the measured wall-clock time here after the first drill:
-  `RTO (measured YYYY-MM-DD): ___ minutes`.
+- **RTO (measured 2026-11-30): under 1 minute** for §3 steps 2–4 on a
+  throwaway postgres:16.6-alpine container on the backup host (2 s
+  wall clock: fresh initdb + roles, `pg_restore` of a 512 KB dump,
+  clean `verify-chain`). This excludes re-provisioning the Docker VM
+  itself; budget VM reinstall + image pulls on top for a true
+  bare-host recovery.
 
 Staleness alerting: the default `SALSA_ALERTER_BACKUP_MAX_AGE_SECS`
 is **86400 s (24 h) — deliberately lax for a laptop deployment that
@@ -122,7 +125,7 @@ Quarterly, or after any topology change:
 
 | Drill date | Dump | Clean chain? | Measured RTO |
 |---|---|---|---|
-| _operator-fill_ | | | |
+| 2026-11-30 | `factory-20261130T233625Z-01a22ed1193d7744a0d6ad05437cb1cc.dump` (sha256 `630597bc…3631d4`) | yes — `{"status":"clean","records_checked":5}` | 2 s (restore+verify; see §2 caveat) |
 
 ## 6. Security posture (recorded concession)
 
