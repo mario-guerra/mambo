@@ -121,6 +121,47 @@ git history — which is itself the point.
   through the same plan → critique → build → verify → merge pipeline
   as feature work. The remediation lane *is* the factory.
 
+## Proof-by-incident (2026-11-30 session — W3 + A4 material)
+
+- **The alerter's first production cycle was a real disaster, and it
+  worked.** Within hours of the minimal-alerting service (3-20)
+  deploying, a Docker VM reset destroyed every factory store (E3-09).
+  The alerter fired `check_failed` for all three checks against the
+  destroyed database, deduplicated correctly for 35 minutes of
+  recovery work, then recorded `recovered` for all three — the full
+  fired → dedup → recovered lifecycle proven by a genuine incident on
+  day one, journal preserved as evidence.
+- **E3-09 itself is honest collateral**: hash-chaining is
+  tamper-evidence, not permanence — the factory's own gap ledger
+  (row #36) records that its durability claim was false until
+  backup/DR (3-23) shipped. A platform that documents the moment it
+  discovered its own guarantee was wrong, then fixes it through its
+  own pipeline, is making a different kind of claim than a feature
+  list.
+- **Discovery gates falsify the architect's tickets — four times
+  now.** The discovery-first protocol (A3) produced reports that
+  corrected architect-authored text with source evidence: a topology
+  constant the architect predicted wrong (3-18), a verdict value the
+  ticket named that doesn't exist in the frozen enum (3-22), a
+  self-contradictory invariant that would have forbidden the restore
+  writes the ticket required (3-23, caught by the critique gate at
+  $0.10 before any code), and four contract defects in the
+  execution-closure plan including an internally impossible
+  commit/evidence ordering (3-24, two critique holds + two
+  happy-gate holds). The gates grade the boss's homework and win.
+- **The dashboard observed its own construction.** The first run
+  fully visible in the 3-19 dashboard was the planning run of the
+  ticket that improved the dashboard (3-22) — critique holds rendered
+  as collapsed defect disclosures in a UI whose plan those defects
+  shaped.
+- **The autonomy ratchet was designed before it was needed.** The
+  frozen Phase 0 risk-tier policy already contained the merge-autonomy
+  machinery (objective acceptance basis, trailing-window promotion,
+  automatic demotion, sampling floor, n=1 honesty bound); when the
+  operator overrode the auto-merge non-goal (Amendment A4), the ADR
+  for the engine (ADR-0011) changed zero policy — architecture that
+  anticipated its own loosening.
+
 One-pager framing hook: "Ask your harness for its incident ledger."
 
 ## One-pager requirements (W4)
