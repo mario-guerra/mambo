@@ -1,7 +1,7 @@
 # SALSA-3-20 — Minimal alerting: verify-chain, queue depth, daily spend
 
 **Sprint:** 3 / W3 · **Priority:** P1 · **Effort:** M · **Status:**
-PROPOSED
+PLANNED (discovery merged 04de6be; implementation re-plan pending)
 
 **Depends on:** SALSA-3-17 (queue-depth derivation). Touches
 `crates/**` (a new alerter binary), `infra/compose/` (new service),
@@ -96,3 +96,24 @@ ruling applied to observability.
 None. Workspace-existing crates only: tokio for intervals and
 `reqwest 0.12` (already a dependency of four workspace crates, e.g.
 `crates/intake/Cargo.toml:17`) for the webhook channel.
+
+## 6. Amendment
+
+(amended 2026-11-30, architect approval of the discovery specification,
+`docs/reports/phase-3/SALSA-3-20-discovery.md` §12/§14)
+
+- **Specification approved.** The §12 Implementation Specification in
+  the discovery report is accepted as binding for SALSA-3-20-02; the
+  §14 approval gate is satisfied by this amendment.
+- **Read-only credential (discovery §7 judgment call): approved.** The
+  alerter connects as `factory_writer` with
+  `default_transaction_read_only=on` set at the connection level — no
+  new role, no DDL, matching the `verify-chain` read-only-transaction
+  precedent. A dedicated read-only role is enterprise hardening, not
+  W3 scope.
+- **Journal/sink split: approved.** `state.jsonl` (dedup/reminder
+  state, always written) is distinct from `alerts.jsonl` (local
+  channel sink); exactly one channel backend is instantiated per
+  process.
+- **Spend basis: approved.** The daily-spend check reads
+  `reserved + attributed` to match the ceiling's own refusal scale.
