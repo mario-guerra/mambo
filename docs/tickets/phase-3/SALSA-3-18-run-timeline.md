@@ -3,9 +3,10 @@
 **Sprint:** 3 / W3 · **Priority:** P1 · **Effort:** M · **Status:**
 PROPOSED
 
-**Depends on:** SALSA-3-17 (runs read model). Touches `crates/**` (the
-runs read-model library and `crates/salsa-cli`) and
-`docs/reports/phase-3/`.
+**Depends on:** SALSA-3-17 (runs read model) and SALSA-3-21 (declared
+ticket path persisted at intake — required for spend-by-ticket).
+Touches `crates/**` (the runs read-model library and
+`crates/salsa-cli`) and `docs/reports/phase-3/`.
 
 **Spec basis:** `SCOPE.md §W3` — "per-request timeline: stages,
 verdicts, defects, spend, artifacts" and "spend roll-ups per
@@ -29,9 +30,13 @@ of this data already; nothing presents it.
 - Evidence envelopes carry an ordered stage history (stage id, verdict
   or report, artifact hashes) — the same data the operator reads today
   by dumping `envelope` JSON by hand.
-- Ticket attribution requires joining through `intake_records`
-  (`request_id` → declared ticket path); runs admitted before
-  SALSA-3-12 have no intake row and MUST roll up under `unknown`.
+- Ticket attribution joins through `intake_records` on
+  `declared_ticket_path` — the column SALSA-3-21 adds (amended
+  2026-11-30: discovery `docs/reports/phase-3/SALSA-3-17-discovery.md`
+  §6.2 refuted the earlier claim that `target_refs` carries the
+  declared path; it stores `repo@sha` pins only). Runs admitted before
+  SALSA-3-12, and rows predating SALSA-3-21, MUST roll up under
+  `unknown`.
 
 ## 3. Required change
 

@@ -1,7 +1,7 @@
 # SALSA-3-17 — Runs read model and `salsa runs` index
 
 **Sprint:** 3 / W3 · **Priority:** P0 · **Effort:** M · **Status:**
-PROPOSED
+PLANNED (discovery merged f14352e; implementation re-plan pending)
 
 **Depends on:** none (W1 complete; reads stores created by SALSA-2-03,
 SALSA-2-05, SALSA-3-12). Touches `crates/**` (a new read-model library
@@ -103,3 +103,33 @@ in?" computed in exactly one place.
 
 None. The workspace already provides sqlx, serde, serde_json, tokio,
 and clap; table rendering uses plain formatting.
+
+## 7. Amendment
+
+(amended 2026-11-30, architect ruling on discovery escalations E1–E3,
+`docs/reports/phase-3/SALSA-3-17-discovery.md` §11)
+
+- **E1 (ticket path not persisted).** The Verified-facts bullet
+  claiming `target_refs` carries the declared ticket path is **refuted
+  by source** (`crates/intake/src/lib.rs:362-378` — pins only) and is
+  withdrawn. Ruling: the ticket-path column reads
+  `intake_records.declared_ticket_path` where present — the column
+  SALSA-3-21 adds — and renders `unknown` otherwise. AC1 is reworded
+  accordingly below. SALSA-3-17 does **not** depend on SALSA-3-21; the
+  column simply lights up once 3-21's backfill-free migration lands.
+- **E2 (no queue for ratified-not-yet-dispatched).** Ruling: a latest
+  record of `accepted` that is a grant maps to **in flight** with
+  sub-status `ratified`; an `accepted` disposition resolution maps to
+  **in flight** with sub-status `resolution-accepted`. Rationale: in
+  both states the factory or operator owes a next action — surfacing
+  them as in flight prevents silent stalls, which is the point of the
+  index.
+- **E3 (mid-planning runs invisible).** Ruling: scope is widened — the
+  index MUST also list admitted runs that have an `intake_records` row
+  but zero `evidence_records` rows (the source-backed detection signal
+  from discovery §11-E3), as **in flight** with sub-status `planning`.
+- **AC1 is restated as:** `salsa runs` against the live factory
+  database lists every distinct `request_id` present in
+  `evidence_records` **or** `intake_records`, with ticket path from
+  `declared_ticket_path` where present and `unknown` otherwise (exit
+  note shows the real output).
