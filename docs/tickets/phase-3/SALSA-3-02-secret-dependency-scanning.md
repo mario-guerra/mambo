@@ -56,18 +56,18 @@ distinct exposures:
 
 ## 3. Acceptance criteria
 
-1. CI: both scanner jobs green on the ticket branch; a seeded fake
+1. [ ] CI: both scanner jobs green on the ticket branch; a seeded fake
    secret on a scratch branch turns gitleaks red (run URL in exit
    note; scratch branch deleted).
-2. Admission tests: a result tree introducing a seeded fake secret
+2. [x] Admission tests: a result tree introducing a seeded fake secret
    refuses, naming path + rule, redacting content; a manifest change
    matching a known advisory fixture refuses; clean trees pass.
-3. Scanner availability is fail-closed at admission: if the scanner
+3. [x] Scanner availability is fail-closed at admission: if the scanner
    binary/config is missing where the guard must run, publication
    refuses (a missing scanner must not become a silent skip).
-4. Remediation plan rows 1.9 and 1.13 flipped to
+4. [x] Remediation plan rows 1.9 and 1.13 flipped to
    `REMEDIATED (pending re-audit)`, same commit.
-5. DoD green from `crates/`.
+5. [x] DoD green from `crates/`.
 
 ## 4. Out of scope
 

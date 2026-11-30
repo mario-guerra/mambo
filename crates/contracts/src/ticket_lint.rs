@@ -1,0 +1,1072 @@
+//! Deterministic, offline lint for ticket files (SALSA-3-10).
+//!
+//! The normative authority is `docs/operations/ticket-template.md`:
+//! every rule in [`RULES`] enforces exactly one MUST/MUST NOT sentence
+//! of that template, tagged there with the same stable rule id. The
+//! lint is pure text-in/diagnostics-out — no IO, no network, no
+//! database, no environment reads, no subprocess, no model — so both
+//! the `salsa ticket lint` CLI and the intake service (SALSA-3-11) can
+//! call [`lint_ticket`] in-process on ticket content they obtained
+//! themselves.
+
+/// One violation of the normative ticket template.
+///
+/// Carries everything a caller needs to render an actionable
+/// diagnostic: the stable rule id, a 1-based location, what is wrong,
+/// and what to change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Violation {
+    /// Stable rule id, e.g. `"TKT008"`.
+    pub rule: &'static str,
+    /// 1-based line; 1 for whole-file findings.
+    pub line: usize,
+    /// 1-based character column; 1 unless a narrower span is known.
+    pub column: usize,
+    /// What is wrong, specific to this finding.
+    pub message: String,
+    /// What to change, in the template's own terminology.
+    pub remedy: &'static str,
+}
+
+/// A location-bearing finding produced by one rule's check function;
+/// [`lint_ticket`] attaches the owning rule's id and remedy.
+struct Finding {
+    line: usize,
+    column: usize,
+    message: String,
+}
+
+impl Finding {
+    fn new(line: usize, column: usize, message: String) -> Self {
+        Self {
+            line,
+            column,
+            message,
+        }
+    }
+
+    /// A whole-file finding anchored at 1:1.
+    fn whole_file(message: String) -> Self {
+        Self::new(1, 1, message)
+    }
+}
+
+/// One mechanically checked, normative template rule.
+pub struct Rule {
+    /// Stable rule id (`TKT001`…); never renumbered.
+    pub id: &'static str,
+    /// The template's normative sentence this rule enforces.
+    pub requirement: &'static str,
+    /// The remedy attached to every violation of this rule.
+    pub remedy: &'static str,
+    check: fn(&TicketSource) -> Vec<Finding>,
+}
+
+/// The closed status vocabulary (template rule TKT003).
+pub const STATUS_VOCABULARY: [&str; 7] = [
+    "PROPOSED", "PLANNED", "PARKED", "BLOCKED", "BUILDING", "MERGED", "CUT",
+];
+
+/// Required level-2 sections in their mandatory relative order
+/// (template rules TKT006/TKT007).
+pub const REQUIRED_SECTIONS: [&str; 5] = [
+    "Why",
+    "Required change",
+    "Acceptance criteria",
+    "Out of scope",
+    "Permitted new dependencies",
+];
+
+const SPRINT: &str = "**Sprint:**";
+const PRIORITY: &str = "**Priority:**";
+const EFFORT: &str = "**Effort:**";
+const STATUS: &str = "**Status:**";
+const DEPENDS_ON: &str = "**Depends on:**";
+const SPEC_BASIS: &str = "**Spec basis:**";
+const AMENDMENT_OPENER: &str = "(amended ";
+
+/// The complete rule table. Table-driven by design: adding a rule means
+/// adding one entry here plus its normative sentence in the template.
+pub static RULES: &[Rule] = &[
+    Rule {
+        id: "TKT001",
+        requirement: "Line 1 MUST be the title heading `# SALSA-<N>-<NN> — <title>` \
+                      (an em dash, and a non-empty title).",
+        remedy: "retitle line 1 to `# SALSA-N-NN — <title>`",
+        check: check_title,
+    },
+    Rule {
+        id: "TKT002",
+        requirement: "The prelude MUST contain each metadata key **Sprint:**, \
+                      **Priority:**, **Effort:**, and **Status:** exactly once, in \
+                      that order, before **Depends on:**.",
+        remedy: "add the missing key, remove the duplicate, or restore the order \
+                 Sprint, Priority, Effort, Status",
+        check: check_metadata_keys,
+    },
+    Rule {
+        id: "TKT003",
+        requirement: "The **Status:** value MUST start with one of PROPOSED, PLANNED, \
+                      PARKED, BLOCKED, BUILDING, MERGED, or CUT (a parenthetical may \
+                      follow).",
+        remedy: "use a closed-vocabulary status word (PROPOSED, PLANNED, PARKED, \
+                 BLOCKED, BUILDING, MERGED, CUT)",
+        check: check_status_vocabulary,
+    },
+    Rule {
+        id: "TKT004",
+        requirement: "The prelude MUST contain **Depends on:** exactly once, with its \
+                      value starting on the same line.",
+        remedy: "add `**Depends on:** <dependencies or none>` to the prelude",
+        check: check_depends_on,
+    },
+    Rule {
+        id: "TKT005",
+        requirement: "The prelude MUST contain **Spec basis:** exactly once, after \
+                      **Depends on:**, with its value starting on the same line.",
+        remedy: "add `**Spec basis:** <authority>` to the prelude, after \
+                 **Depends on:**",
+        check: check_spec_basis,
+    },
+    Rule {
+        id: "TKT006",
+        requirement: "Each required section — Why, Required change, Acceptance \
+                      criteria, Out of scope, Permitted new dependencies — MUST \
+                      appear exactly once as a level-2 (`##`) heading.",
+        remedy: "add the missing `## N. <section>` heading, or remove the duplicate",
+        check: check_required_sections,
+    },
+    Rule {
+        id: "TKT007",
+        requirement: "The required sections MUST appear in the template order: Why, \
+                      Required change, Acceptance criteria, Out of scope, Permitted \
+                      new dependencies (additional sections may appear between them).",
+        remedy: "reorder the sections to the template order",
+        check: check_section_order,
+    },
+    Rule {
+        id: "TKT008",
+        requirement: "The Acceptance criteria section MUST contain at least one \
+                      checkbox-style criterion (a list item carrying `[ ]` or `[x]`).",
+        remedy: "make at least one acceptance criterion a checkbox list item, e.g. \
+                 `- [ ] <criterion>` or `1. [ ] <criterion>`",
+        check: check_acceptance_checkbox,
+    },
+    Rule {
+        id: "TKT009",
+        requirement: "The Out of scope section MUST NOT be empty.",
+        remedy: "state explicitly what is out of scope",
+        check: check_out_of_scope_nonempty,
+    },
+    Rule {
+        id: "TKT010",
+        requirement: "A ticket MUST NOT contain more than one amendment block \
+                      (`(amended <date> …)`).",
+        remedy: "collapse the amendments into one block, or rewrite the ticket clean",
+        check: check_amendment_cardinality,
+    },
+    Rule {
+        id: "TKT011",
+        requirement: "Every backticked file:line citation MUST have the form \
+                      `path:line` or `path:line-line`.",
+        remedy: "cite verified claims as `path:line` or `path:line-line`",
+        check: check_citation_syntax,
+    },
+];
+
+/// Lint one ticket's full text against [`RULES`].
+///
+/// Never fails and never panics: malformed input produces violations,
+/// not errors. The returned violations are sorted by
+/// `(line, column, rule id)`, so output is deterministic for identical
+/// input regardless of environment.
+#[must_use]
+pub fn lint_ticket(content: &str) -> Vec<Violation> {
+    let source = TicketSource::parse(content);
+    let mut violations: Vec<Violation> = Vec::new();
+    for rule in RULES {
+        for finding in (rule.check)(&source) {
+            violations.push(Violation {
+                rule: rule.id,
+                line: finding.line,
+                column: finding.column,
+                message: finding.message,
+                remedy: rule.remedy,
+            });
+        }
+    }
+    violations.sort_by(|a, b| (a.line, a.column, a.rule).cmp(&(b.line, b.column, b.rule)));
+    violations
+}
+
+/// One source line with its fenced-code-block classification.
+struct SourceLine<'a> {
+    /// 1-based line number.
+    number: usize,
+    text: &'a str,
+    /// Inside (or delimiting) a ``` fence; excluded from all scans.
+    fenced: bool,
+}
+
+/// A level-2 heading outside code fences.
+struct Heading<'a> {
+    /// 1-based line number.
+    line: usize,
+    /// Heading text after `## `.
+    text: &'a str,
+}
+
+/// Structural extraction of a ticket. Extraction never fails; each
+/// rule inspects the parts it needs, so one structural defect cannot
+/// suppress evaluation of independent rules.
+struct TicketSource<'a> {
+    lines: Vec<SourceLine<'a>>,
+    /// Number of leading lines before the first level-2 heading.
+    prelude_len: usize,
+    headings: Vec<Heading<'a>>,
+}
+
+impl<'a> TicketSource<'a> {
+    fn parse(content: &'a str) -> Self {
+        let mut lines = Vec::new();
+        let mut in_fence = false;
+        for (index, text) in content.lines().enumerate() {
+            let is_delimiter = text.trim_start().starts_with("```");
+            if is_delimiter {
+                in_fence = !in_fence;
+            }
+            lines.push(SourceLine {
+                number: index + 1,
+                text,
+                // Delimiter lines themselves count as fenced.
+                fenced: in_fence || is_delimiter,
+            });
+        }
+        let headings: Vec<Heading<'a>> = lines
+            .iter()
+            .filter(|line| !line.fenced)
+            .filter_map(|line| {
+                line.text.strip_prefix("## ").map(|text| Heading {
+                    line: line.number,
+                    text: text.trim(),
+                })
+            })
+            .collect();
+        let prelude_len = headings
+            .first()
+            .map_or(lines.len(), |heading| heading.line - 1);
+        Self {
+            lines,
+            prelude_len,
+            headings,
+        }
+    }
+
+    /// Non-fenced prelude lines (before the first `##` heading).
+    fn prelude_lines(&self) -> impl Iterator<Item = &SourceLine<'a>> {
+        self.lines[..self.prelude_len]
+            .iter()
+            .filter(|line| !line.fenced)
+    }
+
+    /// All occurrences of `marker` in the prelude, as
+    /// `(line number, 1-based character column)`, in source order.
+    fn prelude_marker_positions(&self, marker: &str) -> Vec<(usize, usize)> {
+        let mut positions = Vec::new();
+        for line in self.prelude_lines() {
+            let mut start = 0;
+            while let Some(found) = line.text[start..].find(marker) {
+                let byte_offset = start + found;
+                let column = line.text[..byte_offset].chars().count() + 1;
+                positions.push((line.number, column));
+                start = byte_offset + marker.len();
+            }
+        }
+        positions
+    }
+
+    /// The remainder of the line after the single `marker` occurrence.
+    fn prelude_marker_value(&self, marker: &str) -> Option<&'a str> {
+        self.prelude_lines().find_map(|line| {
+            line.text
+                .find(marker)
+                .map(|offset| &line.text[offset + marker.len()..])
+        })
+    }
+
+    /// Headings matching a required section name (template match: the
+    /// text after optional `N. ` numbering equals the name or continues
+    /// with a non-alphanumeric character).
+    fn matching_headings(&self, name: &str) -> Vec<&Heading<'a>> {
+        self.headings
+            .iter()
+            .filter(|heading| section_name_matches(heading.text, name))
+            .collect()
+    }
+
+    /// Content lines of the uniquely matching section: the heading's
+    /// 1-based line and the lines up to the next `##` heading or EOF.
+    /// `None` unless exactly one heading matches (TKT006 owns that
+    /// diagnostic; dependent rules stay silent).
+    fn section_content(&self, name: &str) -> Option<(usize, Vec<&SourceLine<'a>>)> {
+        let matches = self.matching_headings(name);
+        let [heading] = matches.as_slice() else {
+            return None;
+        };
+        let start = heading.line; // 0-based index of the line after the heading
+        let end = self
+            .headings
+            .iter()
+            .map(|other| other.line)
+            .filter(|&line| line > heading.line)
+            .min()
+            .map_or(self.lines.len(), |next| next - 1);
+        let content = self.lines[start..end]
+            .iter()
+            .filter(|line| !line.fenced)
+            .collect();
+        Some((heading.line, content))
+    }
+}
+
+/// `heading` (after `## `) matches required section `name` when the
+/// optional `N. ` numbering is stripped and the text equals `name` or
+/// continues with a non-alphanumeric character (e.g.
+/// `1. Why — a live defect, not a hypothetical` matches `Why`).
+fn section_name_matches(heading: &str, name: &str) -> bool {
+    let unnumbered = strip_list_number(heading).unwrap_or(heading);
+    match unnumbered.strip_prefix(name) {
+        Some(rest) => !rest.chars().next().is_some_and(char::is_alphanumeric),
+        None => false,
+    }
+}
+
+/// Strips a `N. ` or `N) ` ordered-list/numbering prefix.
+fn strip_list_number(text: &str) -> Option<&str> {
+    let digits_end = text.find(|c: char| !c.is_ascii_digit())?;
+    if digits_end == 0 {
+        return None;
+    }
+    let rest = &text[digits_end..];
+    let rest = rest.strip_prefix('.').or_else(|| rest.strip_prefix(')'))?;
+    let trimmed = rest.trim_start();
+    if trimmed.len() == rest.len() {
+        return None; // require whitespace after the marker
+    }
+    Some(trimmed)
+}
+
+// --- rule checks -----------------------------------------------------------
+
+fn check_title(source: &TicketSource) -> Vec<Finding> {
+    let first = source.lines.first().map_or("", |line| line.text);
+    if title_line_is_valid(first) {
+        Vec::new()
+    } else {
+        vec![Finding::new(
+            1,
+            1,
+            "the first line is not a ticket title of the form \
+             `# SALSA-<N>-<NN> — <title>`"
+                .to_owned(),
+        )]
+    }
+}
+
+fn title_line_is_valid(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("# SALSA-") else {
+        return false;
+    };
+    let Some((ticket_id, title)) = rest.split_once(" — ") else {
+        return false;
+    };
+    let mut parts = ticket_id.split('-');
+    let (Some(phase), Some(number), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let all_digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+    all_digits(phase) && all_digits(number) && !title.trim().is_empty()
+}
+
+fn check_metadata_keys(source: &TicketSource) -> Vec<Finding> {
+    let keys = [SPRINT, PRIORITY, EFFORT, STATUS];
+    let mut findings = Vec::new();
+    let mut last_position: Option<(usize, usize)> = None;
+    let mut ordered = true;
+    for key in keys {
+        let positions = source.prelude_marker_positions(key);
+        match positions.as_slice() {
+            [] => findings.push(Finding::whole_file(format!(
+                "metadata key {key} is missing from the ticket prelude"
+            ))),
+            [position] => {
+                if last_position.is_some_and(|previous| *position < previous) {
+                    ordered = false;
+                    findings.push(Finding::new(
+                        position.0,
+                        position.1,
+                        format!(
+                            "metadata key {key} is out of order; required order is \
+                             Sprint, Priority, Effort, Status"
+                        ),
+                    ));
+                }
+                last_position = Some(*position);
+            }
+            [_, duplicates @ ..] => {
+                for duplicate in duplicates {
+                    findings.push(Finding::new(
+                        duplicate.0,
+                        duplicate.1,
+                        format!("metadata key {key} appears more than once"),
+                    ));
+                }
+            }
+        }
+    }
+    if ordered
+        && let (Some(status), Some(depends)) = (
+            source.prelude_marker_positions(STATUS).first().copied(),
+            source.prelude_marker_positions(DEPENDS_ON).first().copied(),
+        )
+        && depends < status
+    {
+        findings.push(Finding::new(
+            status.0,
+            status.1,
+            format!("metadata key {STATUS} must appear before {DEPENDS_ON}"),
+        ));
+    }
+    findings
+}
+
+fn check_status_vocabulary(source: &TicketSource) -> Vec<Finding> {
+    let positions = source.prelude_marker_positions(STATUS);
+    let [(line, column)] = positions.as_slice() else {
+        return Vec::new(); // TKT002 owns missing/duplicate **Status:**.
+    };
+    let same_line = source
+        .prelude_marker_value(STATUS)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    // The metadata block wraps in practice; a value starting on the
+    // next non-blank prelude line is valid.
+    let value = if same_line.is_empty() {
+        source
+            .prelude_lines()
+            .filter(|candidate| candidate.number > *line)
+            .map(|candidate| candidate.text.trim())
+            .find(|text| !text.is_empty())
+            .unwrap_or("")
+            .to_owned()
+    } else {
+        same_line
+    };
+    let first_word: String = value
+        .chars()
+        .take_while(|c| c.is_ascii_uppercase())
+        .collect();
+    if STATUS_VOCABULARY.contains(&first_word.as_str()) {
+        Vec::new()
+    } else {
+        vec![Finding::new(
+            *line,
+            *column,
+            format!(
+                "status value {value:?} does not start with a closed-vocabulary \
+                 status word"
+            ),
+        )]
+    }
+}
+
+fn check_single_valued_marker(source: &TicketSource, marker: &str) -> Vec<Finding> {
+    let positions = source.prelude_marker_positions(marker);
+    match positions.as_slice() {
+        [] => vec![Finding::whole_file(format!(
+            "{marker} is missing from the ticket prelude"
+        ))],
+        [(line, column)] => {
+            let value = source.prelude_marker_value(marker).unwrap_or("");
+            if value.trim().is_empty() {
+                vec![Finding::new(
+                    *line,
+                    *column,
+                    format!("{marker} has no value on its own line"),
+                )]
+            } else {
+                Vec::new()
+            }
+        }
+        [_, duplicates @ ..] => duplicates
+            .iter()
+            .map(|(line, column)| {
+                Finding::new(*line, *column, format!("{marker} appears more than once"))
+            })
+            .collect(),
+    }
+}
+
+fn check_depends_on(source: &TicketSource) -> Vec<Finding> {
+    check_single_valued_marker(source, DEPENDS_ON)
+}
+
+fn check_spec_basis(source: &TicketSource) -> Vec<Finding> {
+    let mut findings = check_single_valued_marker(source, SPEC_BASIS);
+    if let (Some(spec), Some(depends)) = (
+        source.prelude_marker_positions(SPEC_BASIS).first().copied(),
+        source.prelude_marker_positions(DEPENDS_ON).first().copied(),
+    ) && spec < depends
+    {
+        findings.push(Finding::new(
+            spec.0,
+            spec.1,
+            format!("{SPEC_BASIS} must appear after {DEPENDS_ON}"),
+        ));
+    }
+    findings
+}
+
+fn check_required_sections(source: &TicketSource) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    for name in REQUIRED_SECTIONS {
+        let matches = source.matching_headings(name);
+        match matches.as_slice() {
+            [] => findings.push(Finding::whole_file(format!(
+                "required section \"{name}\" has no `##` heading"
+            ))),
+            [_] => {}
+            [_, duplicates @ ..] => {
+                for duplicate in duplicates {
+                    findings.push(Finding::new(
+                        duplicate.line,
+                        1,
+                        format!("required section \"{name}\" appears more than once"),
+                    ));
+                }
+            }
+        }
+    }
+    findings
+}
+
+fn check_section_order(source: &TicketSource) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    let mut highest_line = 0;
+    for name in REQUIRED_SECTIONS {
+        let matches = source.matching_headings(name);
+        let [heading] = matches.as_slice() else {
+            continue; // TKT006 owns missing/duplicate sections.
+        };
+        if heading.line < highest_line {
+            findings.push(Finding::new(
+                heading.line,
+                1,
+                format!(
+                    "section \"{name}\" is out of order; required order is Why, \
+                     Required change, Acceptance criteria, Out of scope, Permitted \
+                     new dependencies"
+                ),
+            ));
+        } else {
+            highest_line = heading.line;
+        }
+    }
+    findings
+}
+
+fn check_acceptance_checkbox(source: &TicketSource) -> Vec<Finding> {
+    let Some((heading_line, content)) = source.section_content("Acceptance criteria") else {
+        return Vec::new(); // TKT006 owns the missing section.
+    };
+    if content.iter().any(|line| is_checkbox_item(line.text)) {
+        Vec::new()
+    } else {
+        vec![Finding::new(
+            heading_line,
+            1,
+            "the Acceptance criteria section contains no checkbox-style criterion".to_owned(),
+        )]
+    }
+}
+
+/// A list item (`-`, `*`, `+`, `N.`, or `N)`) carrying a `[ ]`, `[x]`,
+/// or `[X]` checkbox.
+fn is_checkbox_item(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let after_marker = ["- ", "* ", "+ "]
+        .iter()
+        .find_map(|marker| trimmed.strip_prefix(marker))
+        .or_else(|| strip_list_number(trimmed));
+    let Some(rest) = after_marker else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    ["[ ]", "[x]", "[X]"].iter().any(|checkbox| {
+        rest.strip_prefix(checkbox)
+            .is_some_and(|after| after.is_empty() || after.starts_with(' '))
+    })
+}
+
+fn check_out_of_scope_nonempty(source: &TicketSource) -> Vec<Finding> {
+    let Some((heading_line, content)) = source.section_content("Out of scope") else {
+        return Vec::new(); // TKT006 owns the missing section.
+    };
+    if content.iter().any(|line| !line.text.trim().is_empty()) {
+        Vec::new()
+    } else {
+        vec![Finding::new(
+            heading_line,
+            1,
+            "the Out of scope section is empty".to_owned(),
+        )]
+    }
+}
+
+fn check_amendment_cardinality(source: &TicketSource) -> Vec<Finding> {
+    let mut occurrences = Vec::new();
+    for line in source.lines.iter().filter(|line| !line.fenced) {
+        let mut start = 0;
+        while let Some(found) = line.text[start..].find(AMENDMENT_OPENER) {
+            let byte_offset = start + found;
+            let column = line.text[..byte_offset].chars().count() + 1;
+            occurrences.push((line.number, column));
+            start = byte_offset + AMENDMENT_OPENER.len();
+        }
+    }
+    occurrences
+        .iter()
+        .skip(1)
+        .map(|(line, column)| {
+            Finding::new(
+                *line,
+                *column,
+                "more than one amendment block; a ticket carries at most one amendment".to_owned(),
+            )
+        })
+        .collect()
+}
+
+fn check_citation_syntax(source: &TicketSource) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    for line in source.lines.iter().filter(|line| !line.fenced) {
+        for (column, span) in backtick_spans(line.text) {
+            if is_citation_candidate(span) && !is_valid_citation(span) {
+                findings.push(Finding::new(
+                    line.number,
+                    column,
+                    format!(
+                        "`{span}` looks like a file:line citation but is not \
+                         `path:line` or `path:line-line`"
+                    ),
+                ));
+            }
+        }
+    }
+    findings
+}
+
+/// Single-backtick inline code spans on one line, as
+/// `(1-based character column of the span's first character, span)`.
+fn backtick_spans(line: &str) -> Vec<(usize, &str)> {
+    let mut spans = Vec::new();
+    let mut column = 0;
+    let mut open: Option<(usize, usize)> = None; // (column after tick, byte offset)
+    for (byte_offset, ch) in line.char_indices() {
+        column += 1;
+        if ch != '`' {
+            continue;
+        }
+        match open.take() {
+            None => open = Some((column + 1, byte_offset + ch.len_utf8())),
+            Some((start_column, start_offset)) => {
+                spans.push((start_column, &line[start_offset..byte_offset]));
+            }
+        }
+    }
+    spans
+}
+
+/// A span attempts a file:line citation when a `:` is immediately
+/// preceded by a `.`-separated lowercase-alphabetic extension and
+/// immediately followed by a digit. This excludes hosts/ports
+/// (`127.0.0.1:9070`), image tags (`restatedev/restate:1.8.1`), and
+/// digests (`sha256:…`).
+fn is_citation_candidate(span: &str) -> bool {
+    span.match_indices(':').any(|(offset, _)| {
+        let digit_follows = span[offset + 1..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit());
+        digit_follows && ends_with_file_extension(&span[..offset])
+    })
+}
+
+fn ends_with_file_extension(head: &str) -> bool {
+    head.rsplit_once('.').is_some_and(|(stem, extension)| {
+        !stem.is_empty()
+            && !extension.is_empty()
+            && extension.chars().all(|c| c.is_ascii_lowercase())
+    })
+}
+
+/// `path.ext:N` or `path.ext:N-N`, nothing else.
+fn is_valid_citation(span: &str) -> bool {
+    let Some((head, tail)) = span.split_once(':') else {
+        return false;
+    };
+    if !ends_with_file_extension(head) || head.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let all_digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+    match tail.split_once('-') {
+        None => all_digits(tail),
+        Some((from, to)) => all_digits(from) && all_digits(to),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CONFORMING: &str = "\
+# SALSA-9-99 — Test ticket
+
+**Sprint:** 9 / W9 · **Priority:** P0 · **Effort:** S · **Status:**
+PROPOSED
+
+**Depends on:** none.
+
+**Spec basis:** test fixture.
+
+## 1. Why
+
+Because.
+
+## 2. Required change
+
+Change `crates/contracts/src/lib.rs:1`.
+
+## 3. Acceptance criteria
+
+- [ ] One criterion.
+
+## 4. Out of scope
+
+Everything else.
+
+## 5. Permitted new dependencies
+
+None.
+";
+
+    fn rules_fired(content: &str) -> Vec<&'static str> {
+        lint_ticket(content).into_iter().map(|v| v.rule).collect()
+    }
+
+    #[test]
+    fn conforming_ticket_yields_no_violations() {
+        assert_eq!(lint_ticket(CONFORMING), Vec::new());
+    }
+
+    #[test]
+    fn empty_input_reports_whole_file_rules() {
+        let fired = rules_fired("");
+        for rule in ["TKT001", "TKT002", "TKT004", "TKT005", "TKT006"] {
+            assert!(fired.contains(&rule), "{rule} missing from {fired:?}");
+        }
+    }
+
+    #[test]
+    fn tkt001_accepts_direct_marker_suffix() {
+        let content = CONFORMING.replacen(
+            "# SALSA-9-99 — Test ticket",
+            "# SALSA-9-99 — Test ticket *(direct)*",
+            1,
+        );
+        assert_eq!(lint_ticket(&content), Vec::new());
+    }
+
+    #[test]
+    fn tkt001_rejects_hyphen_instead_of_em_dash() {
+        let content = CONFORMING.replacen(
+            "# SALSA-9-99 — Test ticket",
+            "# SALSA-9-99 - Test ticket",
+            1,
+        );
+        let violations = lint_ticket(&content);
+        assert_eq!(violations[0].rule, "TKT001");
+        assert_eq!((violations[0].line, violations[0].column), (1, 1));
+    }
+
+    #[test]
+    fn tkt001_rejects_non_numeric_ticket_id() {
+        let content = CONFORMING.replacen("SALSA-9-99", "SALSA-ix-99", 1);
+        assert!(rules_fired(&content).contains(&"TKT001"));
+    }
+
+    #[test]
+    fn tkt002_reports_missing_key() {
+        let content = CONFORMING.replacen("**Effort:** S · ", "", 1);
+        let violations = lint_ticket(&content);
+        let finding = violations.iter().find(|v| v.rule == "TKT002").unwrap();
+        assert!(finding.message.contains("**Effort:**"));
+        assert_eq!((finding.line, finding.column), (1, 1));
+    }
+
+    #[test]
+    fn tkt002_reports_duplicate_key() {
+        let content = CONFORMING.replacen(
+            "**Depends on:** none.",
+            "**Sprint:** again\n\n**Depends on:** none.",
+            1,
+        );
+        let violations = lint_ticket(&content);
+        let finding = violations.iter().find(|v| v.rule == "TKT002").unwrap();
+        assert!(finding.message.contains("more than once"));
+        assert_eq!(finding.line, 6);
+    }
+
+    #[test]
+    fn tkt002_reports_misordered_keys() {
+        let content = CONFORMING.replacen(
+            "**Sprint:** 9 / W9 · **Priority:** P0",
+            "**Priority:** P0 · **Sprint:** 9 / W9",
+            1,
+        );
+        let violations = lint_ticket(&content);
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.rule == "TKT002" && v.message.contains("out of order"))
+        );
+    }
+
+    #[test]
+    fn tkt003_accepts_wrapped_merged_with_parenthetical() {
+        let content = CONFORMING.replacen("\nPROPOSED\n", "\nMERGED (abc1234; notes)\n", 1);
+        assert_eq!(lint_ticket(&content), Vec::new());
+    }
+
+    #[test]
+    fn tkt003_rejects_unknown_status_word() {
+        let content = CONFORMING.replacen("\nPROPOSED\n", "\nSHIPPED\n", 1);
+        let violations = lint_ticket(&content);
+        let finding = violations.iter().find(|v| v.rule == "TKT003").unwrap();
+        assert!(finding.message.contains("SHIPPED"));
+    }
+
+    #[test]
+    fn tkt003_silent_when_status_key_missing() {
+        let content = CONFORMING.replacen("**Status:**\nPROPOSED", "", 1);
+        let fired = rules_fired(&content);
+        assert!(fired.contains(&"TKT002"));
+        assert!(!fired.contains(&"TKT003"));
+    }
+
+    #[test]
+    fn tkt004_rejects_missing_depends_on() {
+        let content = CONFORMING.replacen("**Depends on:** none.\n\n", "", 1);
+        assert!(rules_fired(&content).contains(&"TKT004"));
+    }
+
+    #[test]
+    fn tkt004_rejects_empty_same_line_value() {
+        let content = CONFORMING.replacen("**Depends on:** none.", "**Depends on:**", 1);
+        let violations = lint_ticket(&content);
+        let finding = violations.iter().find(|v| v.rule == "TKT004").unwrap();
+        assert!(finding.message.contains("no value"));
+        assert_eq!(finding.line, 6);
+    }
+
+    #[test]
+    fn tkt005_rejects_spec_basis_before_depends_on() {
+        let content = CONFORMING.replacen(
+            "**Depends on:** none.\n\n**Spec basis:** test fixture.",
+            "**Spec basis:** test fixture.\n\n**Depends on:** none.",
+            1,
+        );
+        let violations = lint_ticket(&content);
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.rule == "TKT005" && v.message.contains("after"))
+        );
+    }
+
+    #[test]
+    fn tkt006_reports_each_missing_section() {
+        let content = CONFORMING.replacen("## 4. Out of scope\n\nEverything else.\n\n", "", 1);
+        let violations = lint_ticket(&content);
+        let finding = violations.iter().find(|v| v.rule == "TKT006").unwrap();
+        assert!(finding.message.contains("Out of scope"));
+    }
+
+    #[test]
+    fn tkt006_reports_duplicate_section() {
+        let content = format!("{CONFORMING}\n## 6. Why\n\nAgain.\n");
+        let violations = lint_ticket(&content);
+        let finding = violations.iter().find(|v| v.rule == "TKT006").unwrap();
+        assert!(finding.message.contains("more than once"));
+    }
+
+    #[test]
+    fn tkt006_accepts_heading_suffix_and_extra_sections() {
+        let content = CONFORMING.replacen(
+            "## 1. Why\n",
+            "## 1. Why — a live defect, not a hypothetical\n\nText.\n\n\
+             ## 1b. Verified facts (build against these)\n",
+            1,
+        );
+        assert_eq!(lint_ticket(&content), Vec::new());
+    }
+
+    #[test]
+    fn tkt006_does_not_match_why_prefix_of_longer_word() {
+        let content = CONFORMING.replacen("## 1. Why\n", "## 1. Whyever\n", 1);
+        let violations = lint_ticket(&content);
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.rule == "TKT006" && v.message.contains("\"Why\""))
+        );
+    }
+
+    #[test]
+    fn tkt007_reports_out_of_order_sections() {
+        let content = CONFORMING
+            .replacen("## 4. Out of scope", "## 4. Permitted new dependencies", 1)
+            .replacen("## 5. Permitted new dependencies", "## 5. Out of scope", 1);
+        let violations = lint_ticket(&content);
+        let finding = violations.iter().find(|v| v.rule == "TKT007").unwrap();
+        assert!(finding.message.contains("out of order"));
+    }
+
+    #[test]
+    fn tkt008_accepts_ordered_list_checkbox() {
+        let content = CONFORMING.replacen("- [ ] One criterion.", "1. [x] One criterion.", 1);
+        assert_eq!(lint_ticket(&content), Vec::new());
+    }
+
+    #[test]
+    fn tkt008_rejects_criteria_without_checkboxes() {
+        let content = CONFORMING.replacen("- [ ] One criterion.", "1. One criterion.", 1);
+        let violations = lint_ticket(&content);
+        let finding = violations.iter().find(|v| v.rule == "TKT008").unwrap();
+        assert!(finding.message.contains("checkbox"));
+    }
+
+    #[test]
+    fn tkt008_silent_when_section_missing() {
+        let content = CONFORMING.replacen(
+            "## 3. Acceptance criteria\n\n- [ ] One criterion.\n\n",
+            "",
+            1,
+        );
+        let fired = rules_fired(&content);
+        assert!(fired.contains(&"TKT006"));
+        assert!(!fired.contains(&"TKT008"));
+    }
+
+    #[test]
+    fn tkt009_rejects_empty_out_of_scope() {
+        let content = CONFORMING.replacen("Everything else.\n", "\n", 1);
+        let violations = lint_ticket(&content);
+        assert!(violations.iter().any(|v| v.rule == "TKT009"));
+    }
+
+    #[test]
+    fn tkt010_accepts_single_amendment() {
+        let content = CONFORMING.replacen(
+            "PROPOSED\n",
+            "PROPOSED\n(amended 2026-11-29 after discovery — see the report)\n",
+            1,
+        );
+        assert_eq!(lint_ticket(&content), Vec::new());
+    }
+
+    #[test]
+    fn tkt010_rejects_second_amendment() {
+        let content = CONFORMING.replacen(
+            "Because.",
+            "(amended 2026-11-28 once)\nBecause.\n(amended 2026-11-29 twice)",
+            1,
+        );
+        let violations = lint_ticket(&content);
+        let finding = violations.iter().find(|v| v.rule == "TKT010").unwrap();
+        assert!(finding.message.contains("more than one amendment"));
+    }
+
+    #[test]
+    fn tkt011_accepts_valid_citation_forms_and_non_citations() {
+        let content = CONFORMING.replacen(
+            "Because.",
+            "See `crates/intake/src/lib.rs:62-80`, `lib.rs:207`, \
+             `127.0.0.1:9070`, `restatedev/restate:1.8.1`, and `sha256:0a1b`.",
+            1,
+        );
+        assert_eq!(lint_ticket(&content), Vec::new());
+    }
+
+    #[test]
+    fn tkt011_rejects_malformed_citation_tail() {
+        let content = CONFORMING.replacen("Because.", "See `src/lib.rs:12:5`.", 1);
+        let violations = lint_ticket(&content);
+        let finding = violations.iter().find(|v| v.rule == "TKT011").unwrap();
+        assert!(finding.message.contains("src/lib.rs:12:5"));
+        assert_eq!(finding.line, 12);
+    }
+
+    #[test]
+    fn tkt011_ignores_spans_inside_code_fences() {
+        let content = CONFORMING.replacen(
+            "Because.",
+            "Because.\n\n```text\n`src/lib.rs:12:5`\n## Not a heading\n```",
+            1,
+        );
+        assert_eq!(lint_ticket(&content), Vec::new());
+    }
+
+    #[test]
+    fn malformed_structure_still_evaluates_independent_rules() {
+        // Break the title, drop a metadata key, remove checkboxes, and
+        // empty Out of scope all at once: every rule still reports.
+        let content = CONFORMING
+            .replacen("# SALSA-9-99 — Test ticket", "SALSA title", 1)
+            .replacen("**Effort:** S · ", "", 1)
+            .replacen("- [ ] One criterion.", "1. One criterion.", 1)
+            .replacen("Everything else.\n", "\n", 1);
+        let fired = rules_fired(&content);
+        for rule in ["TKT001", "TKT002", "TKT008", "TKT009"] {
+            assert!(fired.contains(&rule), "{rule} missing from {fired:?}");
+        }
+    }
+
+    #[test]
+    fn violations_sorted_by_line_column_then_rule_id() {
+        let content = CONFORMING
+            .replacen("# SALSA-9-99 — Test ticket", "bad title", 1)
+            .replacen("**Effort:** S · ", "", 1);
+        let violations = lint_ticket(&content);
+        let keys: Vec<(usize, usize, &str)> = violations
+            .iter()
+            .map(|v| (v.line, v.column, v.rule))
+            .collect();
+        let mut sorted = keys.clone();
+        sorted.sort_unstable();
+        assert_eq!(keys, sorted);
+        // Same location (1:1): rule-id order breaks the tie.
+        assert_eq!(violations[0].rule, "TKT001");
+        assert_eq!(violations[1].rule, "TKT002");
+    }
+
+    #[test]
+    fn rule_table_ids_are_unique_and_sorted() {
+        let ids: Vec<&str> = RULES.iter().map(|rule| rule.id).collect();
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(ids, sorted);
+    }
+}

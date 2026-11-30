@@ -54,17 +54,17 @@ read-only `contents` permission explicitly.
 
 ## 4. Acceptance criteria
 
-1. The workflow exists, triggers on `pull_request` and `push` to
+1. [x] The workflow exists, triggers on `pull_request` and `push` to
    `main`, and runs all four DoD legs from the correct directories.
-2. Evidence of a red run: a deliberately broken change (e.g. a clippy
+2. [ ] Evidence of a red run: a deliberately broken change (e.g. a clippy
    warning) on a scratch branch fails the workflow; the failing run
    URL or log excerpt is pasted into the exit note in
    `docs/reports/phase-3/`. The scratch branch is deleted afterwards.
-3. Evidence of a green run on the ticket branch itself.
-4. Remediation plan rows 1.14 and 3.10 flipped to
+3. [ ] Evidence of a green run on the ticket branch itself.
+4. [x] Remediation plan rows 1.14 and 3.10 flipped to
    `REMEDIATED (pending re-audit)` with the run URLs as verification
    evidence, in the same commit.
-5. DoD green locally from `crates/` (fmt, clippy, tests) and ajv suite
+5. [x] DoD green locally from `crates/` (fmt, clippy, tests) and ajv suite
    from `contracts/tests`.
 
 ## 5. Out of scope

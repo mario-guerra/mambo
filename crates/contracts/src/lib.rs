@@ -6,6 +6,8 @@
 //! [`chrono`] is used for timestamps because its serde support validates and
 //! round-trips RFC 3339 values without introducing a second wire format.
 
+pub mod ticket_lint;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;

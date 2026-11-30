@@ -4,6 +4,7 @@ mod identity_check;
 mod kill;
 mod migrate;
 mod plan;
+mod ticket;
 mod version;
 
 use std::{
@@ -170,6 +171,11 @@ enum Command {
         #[arg(long)]
         no_watch: bool,
     },
+    /// Ticket-contract operations (SALSA-3-10).
+    Ticket {
+        #[command(subcommand)]
+        command: TicketCommand,
+    },
     /// Kill a request: cancel its durable Restate invocation(s), stop its
     /// labeled sandbox containers, and append a terminal kill evidence
     /// record (SALSA-3-03).
@@ -183,6 +189,19 @@ enum Command {
         /// Explicit confirmation; required by --all (and only valid there).
         #[arg(long)]
         yes: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum TicketCommand {
+    /// Validate ticket files against the normative template
+    /// (docs/operations/ticket-template.md). Deterministic and offline;
+    /// exits 0 silently when every file conforms, otherwise emits one
+    /// actionable diagnostic per violation and exits nonzero.
+    Lint {
+        /// One or more ticket markdown files.
+        #[arg(required = true, value_name = "PATH")]
+        paths: Vec<String>,
     },
 }
 
@@ -389,6 +408,9 @@ fn main() -> ExitCode {
             budget_usd,
             no_watch,
         }) => plan::plan_command(&ticket_file, &paths, budget_usd, no_watch),
+        Some(Command::Ticket {
+            command: TicketCommand::Lint { paths },
+        }) => ticket::lint_command(&paths),
         Some(Command::Kill {
             request_id,
             all,

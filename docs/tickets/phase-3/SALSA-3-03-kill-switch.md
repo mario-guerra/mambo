@@ -93,17 +93,17 @@ on the evidence chain.
 
 ## 4. Acceptance criteria
 
-1. Unit/integration tests: unknown request id refuses; terminal
+1. [x] Unit/integration tests: unknown request id refuses; terminal
    request no-ops; the evidence record is appended with the correct
    fields and chains verifiably.
-2. A live kill evidence record: start a disposable request, kill it
+2. [x] A live kill evidence record: start a disposable request, kill it
    mid-flight, paste `salsa evidence <id>` output showing the kill
    record, and `salsa verify-chain` green, into the exit note.
-3. `--all` requires `--yes`, refuses otherwise.
-4. Remediation plan row 1.6 flipped to
+3. [x] `--all` requires `--yes`, refuses otherwise.
+4. [x] Remediation plan row 1.6 flipped to
    `REMEDIATED (pending re-audit)` with the live-kill evidence
    reference, in the same commit.
-5. DoD green from `crates/`.
+5. [x] DoD green from `crates/`.
 
 ## 5. Out of scope
 

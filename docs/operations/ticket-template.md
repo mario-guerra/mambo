@@ -1,0 +1,132 @@
+# The normative ticket template
+
+This document is the contract for SALSA ticket files (SALSA-3-10). It
+codifies the existing phase-3 ticket practice — it does not invent a
+new format. Section 2 is **normative**: every MUST/MUST NOT sentence
+there is mechanically enforced by `salsa ticket lint` under the rule id
+tagged beside it, and the lint enforces **no rule that is not listed
+there**. Section 3 is guidance and is **not** mechanically checked.
+
+The key words MUST, MUST NOT, and SHOULD are used as in RFC 2119.
+
+## 1. Canonical skeleton
+
+```markdown
+# SALSA-3-NN — <title>
+
+**Sprint:** 3 / W1 · **Priority:** P0 · **Effort:** M · **Status:**
+PROPOSED
+
+**Depends on:** <tickets that must merge first, or "none">. Touches
+<crates/docs this ticket modifies>.
+
+**Spec basis:** <the authority this ticket executes: SCOPE section,
+escalation id, ADR, audit row>.
+
+## 1. Why
+
+<The problem in plain language and why it matters.>
+
+## 2. Required change
+
+1. <Numbered, normative statements of what must be built.>
+
+## 3. Acceptance criteria
+
+- [ ] <Checkbox criteria; all must hold for the ticket to be done.>
+
+## 4. Out of scope
+
+- <Explicitly forbidden work, even if trivially easy.>
+
+## 5. Permitted new dependencies
+
+None. <Or the exhaustive list; anything unlisted is forbidden.>
+```
+
+## 2. Normative rules (mechanically enforced)
+
+### Title and metadata
+
+- **[TKT001]** Line 1 MUST be the title heading
+  `# SALSA-<N>-<NN> — <title>`: literal `# SALSA-`, the numeric
+  phase and ticket numbers joined by `-`, a spaced em dash (` — `),
+  and a non-empty title. A trailing marker such as `*(direct)*` is
+  part of the title and is allowed.
+- **[TKT002]** The prelude (everything before the first `##` heading)
+  MUST contain each metadata key `**Sprint:**`, `**Priority:**`,
+  `**Effort:**`, and `**Status:**` exactly once, in that order, before
+  `**Depends on:**`. The block may wrap across lines.
+- **[TKT003]** The `**Status:**` value MUST start with one of the
+  closed vocabulary words `PROPOSED`, `PLANNED`, `PARKED`, `BLOCKED`,
+  `BUILDING`, `MERGED`, or `CUT` (upper-case). A parenthetical may
+  follow, e.g. `MERGED (58bee7c)`.
+- **[TKT004]** The prelude MUST contain `**Depends on:**` exactly
+  once, and its value MUST start on the same line (use `none` when
+  there are no dependencies).
+- **[TKT005]** The prelude MUST contain `**Spec basis:**` exactly
+  once, after `**Depends on:**`, and its value MUST start on the same
+  line.
+
+### Sections
+
+- **[TKT006]** Each required section — `Why`, `Required change`,
+  `Acceptance criteria`, `Out of scope`, `Permitted new dependencies`
+  — MUST appear exactly once as a level-2 (`##`) heading. Headings
+  may carry a `N.` number and a suffix after the name (e.g.
+  `## 1. Why — a live defect, not a hypothetical`); `###` subsections
+  are free-form.
+- **[TKT007]** The required sections MUST appear in the order listed
+  in TKT006. Additional sections (e.g. `Verified facts`,
+  `Post-merge validation`, `Grant required`) may appear anywhere
+  between or after them.
+- **[TKT008]** The Acceptance criteria section MUST contain at least
+  one checkbox-style criterion: a list item (`-`, `*`, `+`, `N.`, or
+  `N)`) carrying `[ ]` or `[x]`.
+- **[TKT009]** The Out of scope section MUST NOT be empty.
+
+### Amendments and citations
+
+- **[TKT010]** A ticket MUST NOT contain more than one amendment
+  block. An amendment block opens with `(amended <date> …`. If a
+  second amendment would be needed, the ticket is rewritten clean
+  instead, so planning always consumes one coherent document.
+- **[TKT011]** Verified claims are cited in backticks as `file:line`
+  (`crates/intake/src/lib.rs:62-80`) or as an anchored doc reference
+  (`SCOPE.md §W1`). Any backticked span that attempts a file:line
+  citation — i.e. has a file extension immediately before a colon
+  followed by a digit — MUST have exactly the form `path:line` or
+  `path:line-line`. Spans that are not file:line citations (hosts,
+  ports, image tags, digests) are not constrained.
+
+## 3. Guidance (not mechanically checked)
+
+- Number the `##` sections sequentially from 1.
+- `**Priority:**` SHOULD be one of P0/P1/P2 and `**Effort:**` one of
+  S/M/L.
+- A `Verified facts` section SHOULD precede `Required change` whenever
+  the ticket asserts the current state of the code; every normative
+  claim in it is verified at source (run the cited tool, read the
+  cited file) before the ticket lands.
+- Acceptance criteria SHOULD all be checkbox items, numbered
+  (`1. [ ] …`) when other documents cross-reference them ("AC2").
+  Checked boxes record criteria verified at merge time.
+- `Out of scope` lists work that is forbidden even if trivially easy;
+  `Permitted new dependencies` is exhaustive — anything unlisted is
+  forbidden.
+
+## 4. Checking a ticket
+
+```bash
+salsa ticket lint docs/tickets/phase-3/SALSA-3-NN-<name>.md [more...]
+```
+
+The command is deterministic and fully offline (no database, no
+network, no model). It exits `0` with no output when every file
+conforms; otherwise it exits nonzero and emits one actionable
+diagnostic per violation to stderr, as
+`path:line:column: rule-id: message (fix: remedy)`. Unreadable and
+non-UTF-8 files are reported the same way and do not stop later files
+from being checked. The same checks are callable in-process from
+workspace crates via `contracts::ticket_lint::lint_ticket` (the seam
+intake enforcement, SALSA-3-11, consumes).

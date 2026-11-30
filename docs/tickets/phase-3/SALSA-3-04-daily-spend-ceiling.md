@@ -53,22 +53,22 @@ needs a global ceiling before any front door opens.
 
 ## 3. Acceptance criteria
 
-1. Unit tests: admission under the ceiling admits; at/over the ceiling
+1. [x] Unit tests: admission under the ceiling admits; at/over the ceiling
    refuses with the distinct typed refusal; the day rollover (UTC)
    resets the gate; missing/zero/negative config fails closed at
    startup.
-2. Restart durability test: accumulated spend is not forgotten across
+2. [x] Restart durability test: accumulated spend is not forgotten across
    a gateway process restart (pool-backed test, same discipline the
    approvals/evidence crates already use).
-3. Concurrency: two sessions racing the last dollar cannot both be
+3. [x] Concurrency: two sessions racing the last dollar cannot both be
    admitted past the ceiling (atomic read-check-reserve, test proves
    it).
-4. Remediation plan row 1.5 flipped to `REMEDIATED (pending
+4. [x] Remediation plan row 1.5 flipped to `REMEDIATED (pending
    re-audit)` with the refusal-test reference, in the same commit.
    The live refusal evidence record the plan's verification column
    names may be produced at the next dogfood and noted as pending in
    the exit note.
-5. DoD green from `crates/`.
+5. [x] DoD green from `crates/`.
 
 ## 4. Out of scope
 

@@ -46,18 +46,18 @@ real thing.
 
 ## 3. Acceptance criteria
 
-1. Tests: dry-run of a publishable request renders all fields and
+1. [x] Tests: dry-run of a publishable request renders all fields and
    leaves mint table, publication table, evidence chain, and the
    target repository untouched (assert row counts/refs before ==
    after); dry-run surfaces admission refusals (guard fixture from
    SALSA-3-05) without side effects; works against both targets.
-2. A live rehearsal pasted in the exit note: `salsa publish --dry-run`
+2. [x] A live rehearsal pasted in the exit note: `salsa publish --dry-run`
    against a real past request id, plus
    `select count(*) from credential_mints` unchanged before/after.
-3. Remediation plan row 1.7 flipped to
+3. [x] Remediation plan row 1.7 flipped to
    `REMEDIATED (pending re-audit)`, noting the dispute's residue
    framing, same commit.
-4. DoD green from `crates/`.
+4. [x] DoD green from `crates/`.
 
 ## 4. Out of scope
 

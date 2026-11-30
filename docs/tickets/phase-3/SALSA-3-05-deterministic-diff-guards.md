@@ -71,20 +71,20 @@ justification.
 
 ## 3. Acceptance criteria
 
-1. A regression test reproducing E2-22: a pinned base containing a
+1. [x] A regression test reproducing E2-22: a pinned base containing a
    tracked-but-ignored file publishes to a tree that still contains
    it, byte-identical.
-2. Admission refusal tests: (a) a result tree silently deleting a file
+2. [x] Admission refusal tests: (a) a result tree silently deleting a file
    refuses with a message naming every undeclared deleted path; (b) a
    tree deleting a test function/file refuses; (c) the same trees with
    a well-formed declaration pass; (d) a declaration naming paths that
    are not actually deleted refuses (no blanket pre-authorizations).
-3. E2-22 closed in `docs/reports/phase-2/escalations.md` with a
+3. [x] E2-22 closed in `docs/reports/phase-2/escalations.md` with a
    closure note citing the root-cause commit (ratified exception to
    the phase-3 reports path).
-4. Remediation plan row 1.15 flipped to
+4. [x] Remediation plan row 1.15 flipped to
    `REMEDIATED (pending re-audit)`, same commit.
-5. DoD green from `crates/`.
+5. [x] DoD green from `crates/`.
 
 ## 4. Out of scope
 

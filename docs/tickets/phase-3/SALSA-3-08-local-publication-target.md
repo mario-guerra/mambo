@@ -78,19 +78,19 @@ review a local branch" the complete golden path.
 
 ## 4. Acceptance criteria
 
-1. End-to-end test against a local repository: publish lands
+1. [x] End-to-end test against a local repository: publish lands
    `salsa/<request-id>` with the verified tree; working tree, HEAD,
    and all pre-existing branches are byte-for-byte untouched; republish
    of identical content adopts (no duplicate); same branch with
    different content refuses.
-2. Zero-credential assertion: the `local` path completes with no mint
+2. [x] Zero-credential assertion: the `local` path completes with no mint
    row, no revocation row, and no `GitHubApi` invocation.
-3. Guard inheritance: an undeclared-deletion tree (SALSA-3-05 fixture)
+3. [x] Guard inheritance: an undeclared-deletion tree (SALSA-3-05 fixture)
    refuses on the `local` target with the same admission error.
-4. The `github` target is behaviorally unchanged (existing publish
+4. [x] The `github` target is behaviorally unchanged (existing publish
    tests still pass unmodified or with mechanical-only updates).
-5. Golden-path walkthrough present in `infra/compose/README.md`.
-6. DoD green from `crates/`. (No audit row: cite ADR-0010 in the exit
+5. [x] Golden-path walkthrough present in `infra/compose/README.md`.
+6. [x] DoD green from `crates/`. (No audit row: cite ADR-0010 in the exit
    note; no remediation-plan edit.)
 
 ## 5. Out of scope

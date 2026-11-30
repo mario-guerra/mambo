@@ -61,19 +61,19 @@ spans in prompts and telling stage agents what to distrust.
 
 ## 3. Acceptance criteria
 
-1. The threat-model document exists, covers every untrusted input
+1. [x] The threat-model document exists, covers every untrusted input
    class named above, and maps each to structural defenses with honest
    non-claims.
-2. Unit test: prompt assembly wraps untrusted spans in the provenance
+2. [x] Unit test: prompt assembly wraps untrusted spans in the provenance
    delimiters (fixture with a hostile ticket body shows the label, not
    bare concatenation).
-3. Skill text updated with the data-not-instructions directive;
+3. [x] Skill text updated with the data-not-instructions directive;
    content hashes repinned; a stage run against the edited skill loads
    it cleanly (hash-verification test or live probe noted in the exit
    note). No file outside the A1-extension grant is touched.
-4. Remediation plan row 1.12 flipped to
+4. [x] Remediation plan row 1.12 flipped to
    `REMEDIATED (pending re-audit)`, same commit.
-5. DoD green from `crates/`.
+5. [x] DoD green from `crates/`.
 
 ## 4. Out of scope
 

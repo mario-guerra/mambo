@@ -77,13 +77,13 @@ this ticket makes it the mandated behavior.
 
 ## 4. Acceptance criteria
 
-1. Both skill edits are strictly additive — no existing directive
+1. [x] Both skill edits are strictly additive — no existing directive
    text changed or removed (diff-inspectable).
-2. Content hashes repinned; the ajv contracts suite passes; a
+2. [x] Content hashes repinned; the ajv contracts suite passes; a
    hash-verification test or live `load_skill` probe against the
    edited skills is cited in the exit note.
-3. No file outside the four named in the header is touched.
-4. DoD green from `crates/`.
+3. [x] No file outside the four named in the header is touched.
+4. [x] DoD green from `crates/`.
 
 ## 5. Post-merge validation (architect/operator-owned, not the builder's)
 
