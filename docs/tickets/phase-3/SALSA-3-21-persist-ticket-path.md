@@ -1,7 +1,7 @@
 # SALSA-3-21 — Persist the declared ticket path at intake admission
 
 **Sprint:** 3 / W3 · **Priority:** P1 · **Effort:** S · **Status:**
-PROPOSED
+PLANNED (discovery merged 74558b4; implementation re-plan pending)
 
 **Depends on:** none (extends SALSA-3-12's store at the SALSA-3-11
 seam). Touches `crates/intake` (one migration + the admission write)
