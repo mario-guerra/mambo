@@ -1,7 +1,7 @@
 # SALSA-3-13 — `salsa migrate` asserts migration-role ownership (E3-07)
 
 **Sprint:** 3 / W1 · **Priority:** P2 · **Effort:** S · **Status:**
-PROPOSED
+MERGED
 
 **Depends on:** none. Touches `crates/salsa-cli`
 (`src/migrate.rs`).

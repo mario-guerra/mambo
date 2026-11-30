@@ -1,7 +1,7 @@
 # SALSA-3-15 — DB-backed tests adopt the disposable-database harness (E3-06)
 
 **Sprint:** 3 / W1 · **Priority:** P2 · **Effort:** S · **Status:**
-PROPOSED
+MERGED
 
 **Depends on:** none. Touches `crates/model-gateway`
 (`tests/ledger_postgres.rs`), `crates/README.md`.

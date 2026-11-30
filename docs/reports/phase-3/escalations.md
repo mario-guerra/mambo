@@ -167,7 +167,7 @@ action. The explicit scaffolding inventory is owed at W4 scoping.
 
 ---
 
-## E3-06 — Builder live tests left schema residue on the dev stack (2026-11-29, OPEN)
+## E3-06 — Builder live tests left schema residue on the dev stack (2026-11-29, FIXED)
 
 The SALSA-3-04 builder's pool-backed ledger tests ran against the live
 dev-stack database and created `model_gateway_daily_spend` directly
@@ -183,6 +183,14 @@ schema. Remediation candidate (factory-built, per the self-healing
 ruling): DB-backed test suites must provision an isolated scratch
 database/schema and tear it down; the dev stack's `factory` database
 is production state, not a fixture. Ticket candidate for W1.
+
+FIXED — SALSA-3-15 (merged 2026-11-29, `c14c741`): the model-gateway
+ledger tests adopt the disposable scratch-database harness
+(`SALSA_TEST_*_DATABASE_URL`), with an ungated regression test that
+refuses any database named `factory` before any connection or DDL,
+panic-safe teardown, and an in-suite zero-residue assertion.
+`crates/README.md` now carries the normative convention. CI Postgres
+provisioning deferred (locked workflow path).
 
 ---
 
@@ -204,6 +212,13 @@ that every table it manages is owned by the migrate role and refuse
 with an actionable message otherwise, so ownership skew is caught at
 apply time rather than mid-ALTER. Ticket candidate alongside E3-06's
 test-isolation convention (W1).
+
+Systematic remediation landed — SALSA-3-13 (merged 2026-11-29,
+`716e9cf`): `salsa migrate` now asserts migration-role ownership of
+every managed table before any DDL (one read-only catalog query;
+fresh-DB vacuous pass), refusing with deterministic, quoted
+`ALTER TABLE … OWNER TO …` corrective statements on skew. Verified by
+a disposable-database test that recreates this exact incident.
 
 ---
 
