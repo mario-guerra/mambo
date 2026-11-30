@@ -118,6 +118,7 @@ async fn disposable_db() -> Disposable {
     // model-gateway attribution + daily spend, and the evidence store.
     for migration in [
         include_str!("../migrations/0001_intake_records.sql"),
+        include_str!("../migrations/0002_declared_ticket_path.sql"),
         include_str!("../../model-gateway/migrations/0001_model_attribution.sql"),
         include_str!("../../model-gateway/migrations/0002_daily_spend_ledger.sql"),
         include_str!("../../evidence/migrations/0001_evidence_store.sql"),

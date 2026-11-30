@@ -32,6 +32,10 @@ pub struct IntakeRecord {
     pub target_refs: Vec<String>,
     pub policy_rule: String,
     pub policy_decision: PolicyDecisionValue,
+    /// The canonical ticket identity the SALSA-3-11 lint resolved at
+    /// admission (`targets[0].paths[0]`), stored verbatim for plan
+    /// requests; `None` for every other request type (SALSA-3-21).
+    pub declared_ticket_path: Option<String>,
 }
 
 /// Durable-store failures. Never interpreted as "record absent".
@@ -89,7 +93,8 @@ pub enum IntakeStore {
 const RECORD_COLUMNS: &str = "request_id::text AS request_id, ticket_digest, \
      requester_principal, \
      (extract(epoch FROM submitted_at) * 1000000)::bigint AS submitted_at_us, \
-     risk_tier, target_refs::text AS target_refs, policy_rule, policy_decision";
+     risk_tier, target_refs::text AS target_refs, policy_rule, policy_decision, \
+     declared_ticket_path";
 
 impl IntakeStore {
     /// Looks up the admission record for a request id.
@@ -135,9 +140,10 @@ impl IntakeStore {
                 sqlx::query(
                     "INSERT INTO intake_records \
                      (request_id, ticket_digest, requester_principal, submitted_at, \
-                      risk_tier, target_refs, policy_rule, policy_decision, disposition) \
+                      risk_tier, target_refs, policy_rule, policy_decision, \
+                      declared_ticket_path, disposition) \
                      VALUES ($1::uuid, $2, $3, to_timestamp($4::bigint / 1000000.0), \
-                             $5, $6::jsonb, $7, $8, 'admitted') \
+                             $5, $6::jsonb, $7, $8, $9, 'admitted') \
                      ON CONFLICT (request_id) DO NOTHING",
                 )
                 .bind(&record.request_id)
@@ -148,6 +154,7 @@ impl IntakeStore {
                 .bind(target_refs)
                 .bind(&record.policy_rule)
                 .bind(record.policy_decision.as_str())
+                .bind(&record.declared_ticket_path)
                 .execute(pool)
                 .await?;
                 Ok(())
@@ -237,5 +244,6 @@ fn record_from_row(row: &sqlx::postgres::PgRow) -> Result<IntakeRecord, StoreErr
         target_refs,
         policy_rule: row.try_get("policy_rule")?,
         policy_decision,
+        declared_ticket_path: row.try_get("declared_ticket_path")?,
     })
 }

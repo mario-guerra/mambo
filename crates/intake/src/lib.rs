@@ -364,9 +364,17 @@ impl IntakeState {
         // target pinning (the content source), before the durable record
         // and everything downstream of it. A refusal leaves no record, no
         // dispatch, no spend reservation, and no model invocation.
-        if matches!(request.request_type, RequestType::Plan) {
-            lint_plan_ticket(&request.targets, &target_refs, &self.0.local_repositories)?;
-        }
+        // SALSA-3-21: the lint's canonical ticket path becomes part of the
+        // durable record; non-plan requests are never linted and store NULL.
+        let declared_ticket_path = if matches!(request.request_type, RequestType::Plan) {
+            Some(lint_plan_ticket(
+                &request.targets,
+                &target_refs,
+                &self.0.local_repositories,
+            )?)
+        } else {
+            None
+        };
         let record = IntakeRecord {
             request_id: id.clone(),
             ticket_digest: ticket_digest.clone(),
@@ -376,6 +384,7 @@ impl IntakeState {
             target_refs,
             policy_rule: format!("{}@{}", classification.rule, policy::POLICY_VERSION),
             policy_decision,
+            declared_ticket_path,
         };
         // Fail-closed (E3-01): the admission record must be durable BEFORE
         // any dispatch. A write failure refuses the request outright, so no
@@ -897,12 +906,15 @@ fn pin_targets(
 /// and workflow's shared convention (`salsa plan` puts it first; the
 /// workflow derives the parent ticket from `targets[0].paths[0]`) — read
 /// from the pinned commit object, never from a request-supplied filesystem
-/// path or the mutable working tree.
+/// path or the mutable working tree. On success it returns that canonical
+/// declared ticket path verbatim — the exact requester-declared string the
+/// lint proved readable — for persistence in the admission record
+/// (SALSA-3-21).
 fn lint_plan_ticket(
     targets: &[RequestTarget],
     target_refs: &[String],
     repositories: &HashMap<String, PathBuf>,
-) -> Result<(), ApiError> {
+) -> Result<String, ApiError> {
     let target = targets
         .first()
         .ok_or_else(|| ApiError::TicketUnreadable("plan request declares no targets".to_owned()))?;
@@ -929,7 +941,7 @@ fn lint_plan_ticket(
     let content = read_pinned_ticket(repository, sha, ticket_path)?;
     let violations = ticket_lint::lint_ticket(&content);
     if violations.is_empty() {
-        Ok(())
+        Ok(ticket_path.clone())
     } else {
         Err(ApiError::TicketLint {
             path: ticket_path.clone(),
@@ -1895,6 +1907,45 @@ None.
         let refused = request(app, "POST", "/requests", Some(plan.to_string()));
         assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(refused.body["kind"], "ticket_lint");
+        std::fs::remove_dir_all(repository).expect("remove fixture repo");
+    }
+
+    /// SALSA-3-21: a successful plan admission persists exactly the
+    /// canonical ticket path the lint resolved (`targets[0].paths[0]`) in
+    /// the durable record; non-plan admissions persist no path at all.
+    #[test]
+    fn plan_admissions_record_the_declared_ticket_path_and_others_record_none() {
+        let (repository, _) = fixture_repository();
+        let store = IntakeStore::Memory(MemoryStore::new());
+        let app = router(state_with_parts(
+            repository.clone(),
+            WorkflowInitiator::Stub,
+            store.clone(),
+        ));
+
+        let admitted = request(
+            app.clone(),
+            "POST",
+            "/requests",
+            Some(plan_request("docs/tickets/ok.md").to_string()),
+        );
+        assert_eq!(admitted.status, StatusCode::ACCEPTED);
+        let record = block_on(store.find_record(REQUEST_ID))
+            .expect("request store available")
+            .expect("admitted plan record");
+        assert_eq!(
+            record.declared_ticket_path,
+            Some("docs/tickets/ok.md".to_owned())
+        );
+
+        let mut implement = valid_request();
+        implement["id"] = json!(SECOND_REQUEST_ID);
+        let accepted = request(app, "POST", "/requests", Some(implement.to_string()));
+        assert_eq!(accepted.status, StatusCode::ACCEPTED);
+        let record = block_on(store.find_record(SECOND_REQUEST_ID))
+            .expect("request store available")
+            .expect("admitted implement record");
+        assert_eq!(record.declared_ticket_path, None);
         std::fs::remove_dir_all(repository).expect("remove fixture repo");
     }
 
