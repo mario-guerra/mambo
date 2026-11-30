@@ -1,7 +1,7 @@
 # SALSA-3-24 — Plan execution closure: the factory consumes its own plans
 
 **Sprint:** 3 / W2 · **Priority:** P0 · **Effort:** L · **Status:**
-PROPOSED
+PLANNED (discovery merged f942b49; implementation re-plan pending)
 
 **Depends on:** SALSA-2-11 (execution loop), SALSA-2-12 (`salsa plan`),
 SALSA-3-08 (local publication target), SALSA-3-17/3-18 (runs index and
@@ -116,3 +116,37 @@ the factory's execution engine, and the factory is a harness.
 None. Workspace-existing crates only; the dispatch verb composes
 existing seams (intake client, approvals, evidence, runs read-model,
 Restate orchestration).
+
+## 6. Amendment
+
+(amended 2026-11-30, architect approval of the discovery report,
+`docs/reports/phase-3/SALSA-3-24-discovery.md`, merged f942b49)
+
+- **Discovery GO accepted.** The report's §6 determinations, §7
+  locked-path matrix, and §8 touch-set are binding for the Phase 1
+  implementation decomposition.
+- **Dispatch seam ratified (ticket §2.1 corrected by discovery).**
+  §2.1's "through intake — the existing F1 front door" was falsified:
+  intake routes every request to `PlanWorkflow` and no
+  intake→ExecutionWorkflow path exists. Dispatch invokes
+  `ExecutionWorkflow` via direct Restate ingress — the SALSA-2-15
+  precedent — exactly as the discovery §8 touch #1 specifies. Routing
+  `implement` envelopes through intake's HTTP seam remains future
+  work and is not required by any AC of this ticket.
+- **Open question 1 (gate-declaration syntax):** decided by the
+  Phase 1 decomposition; constraints fixed here — a single dedicated
+  line inside the member section of the digest-bound decomposition,
+  parsed fail-closed (malformed declaration = error, absent
+  declaration = ungated), per discovery §6.1.
+- **Open question 2 (gate-GO approval surface):** a `salsa approve`
+  subcommand extension, not logic inside the execute verb — approvals
+  remain a distinct, digest-bound CLI surface (W3 ruling precedent).
+- **Open question 3 (member-binding presentation):** raw consumer
+  keys in `runs show` are acceptable for this ticket; friendlier
+  labels are optional scope, not an AC.
+- **Residual concurrency race acknowledged** (discovery §6.8): two
+  concurrent operator invocations of the dispatch verb may
+  double-dispatch the same member under two fresh approvals; bounded,
+  lineage-visible, accepted under the single-operator CLI posture.
+  The Phase 1 plan must state it; detection derives from the same
+  sequencer derivation.
