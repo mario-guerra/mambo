@@ -1,0 +1,156 @@
+//! End-to-end tests for the `salsa plan` SALSA-3-11 lint-refusal path:
+//! real binary, real exit codes, real streams, against a single-request
+//! mock intake. A structured `ticket_lint` refusal renders every
+//! violation in the canonical `salsa ticket lint` line format and exits
+//! nonzero; any other refusal body keeps the pre-existing opaque
+//! rendering.
+
+use std::{
+    fs,
+    io::{Read, Write},
+    net::TcpListener,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    thread,
+};
+
+/// Spawns a mock intake that accepts exactly one HTTP/1.1 request and
+/// answers it with `status_line` + the JSON `body`, then returns the
+/// request's first line for sanity checks.
+fn mock_intake(
+    status_line: &'static str,
+    body: &'static str,
+) -> (String, thread::JoinHandle<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock intake");
+    let url = format!("http://{}", listener.local_addr().expect("mock address"));
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept submission");
+        let mut buffer = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        let (request_line, content_length) = loop {
+            let read = stream.read(&mut chunk).expect("read request");
+            assert!(read > 0, "client closed before headers");
+            buffer.extend_from_slice(&chunk[..read]);
+            if let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&buffer[..end]).into_owned();
+                let request_line = headers.lines().next().unwrap_or_default().to_owned();
+                let content_length: usize = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse().expect("content length"))
+                    })
+                    .expect("Content-Length header");
+                buffer.drain(..end + 4);
+                break (request_line, content_length);
+            }
+        };
+        while buffer.len() < content_length {
+            let read = stream.read(&mut chunk).expect("read body");
+            assert!(read > 0, "client closed mid-body");
+            buffer.extend_from_slice(&chunk[..read]);
+        }
+        let response = format!(
+            "{status_line}\r\ncontent-type: application/json\r\n\
+             content-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream
+            .write_all(response.as_bytes())
+            .expect("write response");
+        request_line
+    });
+    (url, handle)
+}
+
+/// A git repository containing one committed ticket file; returns the
+/// ticket's absolute path.
+fn ticket_in_repository(test: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("docs/tickets")).expect("create fixture repo");
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "Plan Test"]);
+    git(&["config", "user.email", "plan-test@example.invalid"]);
+    let ticket = dir.join("docs/tickets/SALSA-9-99-test.md");
+    fs::write(&ticket, "# SALSA-9-99 — Test ticket\n\nBody.\n").expect("write ticket");
+    git(&["add", "."]);
+    git(&["commit", "-qm", "fixture"]);
+    ticket
+}
+
+fn run_plan(ticket: &Path, intake_url: &str) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_salsa"))
+        .arg("plan")
+        .arg(ticket)
+        .args(["--budget-usd", "1.0", "--no-watch"])
+        .env("SALSA_INTAKE_URL", intake_url)
+        .env("SALSA_OPERATOR_PRINCIPAL", "operator")
+        .env("SALSA_OPERATOR_TOKEN", "secret")
+        .output()
+        .expect("run salsa plan")
+}
+
+#[test]
+fn lint_refusal_renders_every_violation_canonically_and_exits_nonzero() {
+    let refusal = r#"{"kind":"ticket_lint","violations":[
+        {"path":"docs/tickets/SALSA-9-99-test.md","line":3,"column":1,
+         "rule":"TKT002","message":"missing metadata line","remedy":"add it"},
+        {"path":"docs/tickets/SALSA-9-99-test.md","line":9,"column":1,
+         "rule":"TKT009","message":"empty section","remedy":"fill it"}]}"#;
+    let (url, handle) = mock_intake("HTTP/1.1 422 Unprocessable Entity", refusal);
+    let ticket = ticket_in_repository("lint-refusal");
+    let output = run_plan(&ticket, &url);
+
+    let request_line = handle.join().expect("mock intake thread");
+    assert!(
+        request_line.starts_with("POST /requests "),
+        "{request_line}"
+    );
+    assert!(!output.status.success(), "refusal must exit nonzero");
+    assert!(output.stdout.is_empty(), "diagnostics go to stderr");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "plan refused: the ticket failed the normative template lint",
+            "docs/tickets/SALSA-9-99-test.md:3:1: TKT002: missing metadata line (fix: add it)",
+            "docs/tickets/SALSA-9-99-test.md:9:1: TKT009: empty section (fix: fill it)",
+        ],
+        "canonical `salsa ticket lint` line format, complete and in order"
+    );
+}
+
+#[test]
+fn non_lint_422_bodies_keep_the_opaque_rendering() {
+    let (url, handle) = mock_intake(
+        "HTTP/1.1 422 Unprocessable Entity",
+        r#"{"errors":[{"pointer":"/id","message":"not a UUIDv7"}]}"#,
+    );
+    let ticket = ticket_in_repository("opaque-refusal");
+    let output = run_plan(&ticket, &url);
+
+    handle.join().expect("mock intake thread");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.starts_with("plan failed: intake returned HTTP 422"),
+        "pre-existing opaque rendering preserved: {stderr}"
+    );
+    assert!(!stderr.contains("normative template lint"), "{stderr}");
+}

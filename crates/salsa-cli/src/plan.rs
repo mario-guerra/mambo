@@ -105,7 +105,30 @@ fn run(
         .enable_all()
         .build()
         .map_err(|error| error.to_string())?;
-    let admission = runtime.block_on(submit(&intake_url, &token, &envelope))?;
+    let admission = match runtime.block_on(submit(&intake_url, &token, &envelope)) {
+        Ok(admission) => admission,
+        // SALSA-3-11: intake's structured ticket-lint refusal renders every
+        // violation in the canonical `salsa ticket lint` line format, so the
+        // operator can fix the ticket and resubmit without consulting logs.
+        Err(SubmitError::TicketLint(violations)) => {
+            eprintln!("plan refused: the ticket failed the normative template lint");
+            for violation in &violations {
+                eprintln!(
+                    "{}",
+                    crate::ticket::render_violation(
+                        &violation.path,
+                        violation.line,
+                        violation.column,
+                        &violation.rule,
+                        &violation.message,
+                        &violation.remedy,
+                    )
+                );
+            }
+            return Ok(ExitCode::FAILURE);
+        }
+        Err(SubmitError::Other(error)) => return Err(error),
+    };
     let invocation_id = admission["invocation_id"].as_str().unwrap_or("(unknown)");
     println!("request id:    {request_id}");
     println!("invocation id: {invocation_id}");
@@ -229,20 +252,71 @@ fn uuid_v7() -> Result<String, String> {
     ))
 }
 
-async fn submit(intake_url: &str, token: &str, envelope: &Value) -> Result<Value, String> {
+/// How a submission failed: intake's structured SALSA-3-11 ticket-lint
+/// refusal, or anything else (rendered opaquely, exactly as before).
+enum SubmitError {
+    TicketLint(Vec<LintViolation>),
+    Other(String),
+}
+
+/// One intake ticket-lint violation, decoded from the `kind:
+/// "ticket_lint"` refusal payload.
+struct LintViolation {
+    path: String,
+    line: usize,
+    column: usize,
+    rule: String,
+    message: String,
+    remedy: String,
+}
+
+/// Decodes only intake's explicit `{"kind": "ticket_lint", "violations":
+/// [...]}` refusal with every required field present and well-typed; any
+/// other body — malformed, unknown, or pre-existing error shapes — returns
+/// `None` so the caller preserves the opaque raw-body behavior.
+fn decode_lint_refusal(body: &str) -> Option<Vec<LintViolation>> {
+    let value: Value = serde_json::from_str(body).ok()?;
+    if value.get("kind")?.as_str()? != "ticket_lint" {
+        return None;
+    }
+    let violations = value.get("violations")?.as_array()?;
+    if violations.is_empty() {
+        return None;
+    }
+    let mut decoded = Vec::with_capacity(violations.len());
+    for violation in violations {
+        decoded.push(LintViolation {
+            path: violation.get("path")?.as_str()?.to_owned(),
+            line: usize::try_from(violation.get("line")?.as_u64()?).ok()?,
+            column: usize::try_from(violation.get("column")?.as_u64()?).ok()?,
+            rule: violation.get("rule")?.as_str()?.to_owned(),
+            message: violation.get("message")?.as_str()?.to_owned(),
+            remedy: violation.get("remedy")?.as_str()?.to_owned(),
+        });
+    }
+    Some(decoded)
+}
+
+async fn submit(intake_url: &str, token: &str, envelope: &Value) -> Result<Value, SubmitError> {
     let response = reqwest::Client::new()
         .post(format!("{}/requests", intake_url.trim_end_matches('/')))
         .bearer_auth(token)
         .json(envelope)
         .send()
         .await
-        .map_err(|error| format!("intake submission failed: {error}"))?;
+        .map_err(|error| SubmitError::Other(format!("intake submission failed: {error}")))?;
     let status = response.status();
     let body = response.text().await.unwrap_or_default();
     if status.as_u16() != 202 {
-        return Err(format!("intake returned HTTP {status}: {body}"));
+        if let Some(violations) = decode_lint_refusal(&body) {
+            return Err(SubmitError::TicketLint(violations));
+        }
+        return Err(SubmitError::Other(format!(
+            "intake returned HTTP {status}: {body}"
+        )));
     }
-    serde_json::from_str(&body).map_err(|error| format!("intake returned invalid JSON: {error}"))
+    serde_json::from_str(&body)
+        .map_err(|error| SubmitError::Other(format!("intake returned invalid JSON: {error}")))
 }
 
 /// Polls attribution progress and the evidence store until the terminal
@@ -312,8 +386,53 @@ async fn watch(database_url: &str, request_id: &str) -> Result<ExitCode, String>
 
 #[cfg(test)]
 mod tests {
-    use super::{ticket_identifier, uuid_v7};
+    use super::{decode_lint_refusal, ticket_identifier, uuid_v7};
     use std::path::Path;
+
+    /// A complete, well-typed SALSA-3-11 lint refusal decodes into every
+    /// field of every violation, in order.
+    #[test]
+    fn lint_refusal_decodes_every_field_in_order() {
+        let body = r#"{"kind":"ticket_lint","violations":[
+            {"path":"docs/t.md","line":3,"column":1,"rule":"TKT008",
+             "message":"m1","remedy":"r1"},
+            {"path":"docs/t.md","line":9,"column":2,"rule":"TKT009",
+             "message":"m2","remedy":"r2"}]}"#;
+        let violations = decode_lint_refusal(body).expect("decodes");
+        assert_eq!(violations.len(), 2);
+        assert_eq!(violations[0].path, "docs/t.md");
+        assert_eq!(violations[0].line, 3);
+        assert_eq!(violations[0].column, 1);
+        assert_eq!(violations[0].rule, "TKT008");
+        assert_eq!(violations[0].message, "m1");
+        assert_eq!(violations[0].remedy, "r1");
+        assert_eq!(violations[1].rule, "TKT009");
+    }
+
+    /// Anything other than the explicit, fully well-typed lint refusal —
+    /// non-JSON, pre-existing error shapes, a wrong `kind`, an empty or
+    /// missing violation list, or a violation missing/mistyping a field —
+    /// returns `None` so the opaque raw-body rendering is preserved.
+    #[test]
+    fn non_lint_refusals_are_left_opaque() {
+        for body in [
+            "not json",
+            r#"{"error":"ticket is not valid UTF-8"}"#,
+            r#"{"errors":[{"pointer":"/id","message":"bad"}]}"#,
+            r#"{"kind":"something_else","violations":[]}"#,
+            r#"{"kind":"ticket_lint"}"#,
+            r#"{"kind":"ticket_lint","violations":[]}"#,
+            r#"{"kind":"ticket_lint","violations":[{"path":"t.md","line":1,
+                "column":1,"rule":"TKT001","message":"m"}]}"#,
+            r#"{"kind":"ticket_lint","violations":[{"path":"t.md","line":"one",
+                "column":1,"rule":"TKT001","message":"m","remedy":"r"}]}"#,
+        ] {
+            assert!(
+                decode_lint_refusal(body).is_none(),
+                "must stay opaque: {body}"
+            );
+        }
+    }
 
     #[test]
     fn uuid_v7_has_version_and_variant_bits() {

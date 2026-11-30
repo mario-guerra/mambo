@@ -20,7 +20,7 @@ use axum::{
 };
 use contracts::{
     ExecutionPlane, PolicyDecisionValue, REQUEST_SCHEMA_VERSION, RequestEnvelope, RequestTarget,
-    RequestType, RiskTier,
+    RequestType, RiskTier, ticket_lint,
 };
 use jsonschema::Validator;
 use serde::{Deserialize, Serialize};
@@ -114,6 +114,17 @@ enum ApiError {
     InvalidSchema(Vec<String>),
     InvalidEnvelope(String),
     UnresolvableTarget(String),
+    /// The declared ticket path cannot be read at the pinned commit
+    /// (missing path, non-blob object, or invalid UTF-8): client-
+    /// addressable, refused before admission (SALSA-3-11).
+    TicketUnreadable(String),
+    /// The declared plan ticket failed the normative template lint
+    /// (SALSA-3-11): refused fail-closed before any record, dispatch,
+    /// spend, or model invocation, carrying every violation.
+    TicketLint {
+        path: String,
+        violations: Vec<ticket_lint::Violation>,
+    },
     /// The Restate send was not accepted: the request is NOT admitted (N1,
     /// fail-closed) and the body names the initiation failure.
     Initiation(String),
@@ -137,11 +148,31 @@ impl IntoResponse for ApiError {
                 Json(json!({ "error": error })),
             )
                 .into_response(),
-            Self::UnresolvableTarget(error) => (
+            Self::UnresolvableTarget(error) | Self::TicketUnreadable(error) => (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 Json(json!({ "error": error })),
             )
                 .into_response(),
+            Self::TicketLint { path, violations } => {
+                let violations: Vec<Value> = violations
+                    .iter()
+                    .map(|violation| {
+                        json!({
+                            "path": path,
+                            "line": violation.line,
+                            "column": violation.column,
+                            "rule": violation.rule,
+                            "message": violation.message,
+                            "remedy": violation.remedy,
+                        })
+                    })
+                    .collect();
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({ "kind": "ticket_lint", "violations": violations })),
+                )
+                    .into_response()
+            }
             Self::Initiation(error) => (
                 StatusCode::BAD_GATEWAY,
                 Json(json!({ "error": format!("workflow initiation failed: {error}") })),
@@ -329,6 +360,13 @@ impl IntakeState {
             PolicyDecisionValue::AutoProceed
         };
         let target_refs = pin_targets(&request.targets, &self.0.local_repositories)?;
+        // SALSA-3-11: fail-closed ticket lint for plan admission — after
+        // target pinning (the content source), before the durable record
+        // and everything downstream of it. A refusal leaves no record, no
+        // dispatch, no spend reservation, and no model invocation.
+        if matches!(request.request_type, RequestType::Plan) {
+            lint_plan_ticket(&request.targets, &target_refs, &self.0.local_repositories)?;
+        }
         let record = IntakeRecord {
             request_id: id.clone(),
             ticket_digest: ticket_digest.clone(),
@@ -564,7 +602,11 @@ async fn authenticate(
         (status = 202, description = "Request accepted and plan workflow initiated", body = SubmissionResponse),
         (status = 401, description = "Bearer authentication required"),
         (status = 409, description = "Request id was already admitted with a different payload"),
-        (status = 422, description = "Request schema validation failed", body = SchemaErrors),
+        (status = 422, description = "Request refused before admission: envelope schema \
+            validation failed (`errors` array), a target or the declared plan ticket is \
+            unresolvable/unreadable at the pinned commit (`error` string), or the plan \
+            ticket failed the normative template lint (`kind` == `ticket_lint` with the \
+            complete `violations` list)", body = SchemaErrors),
         (status = 500, description = "Durable admission record could not be written; request not admitted"),
         (status = 502, description = "Workflow initiation was not accepted; request not admitted")
     )
@@ -850,6 +892,98 @@ fn pin_targets(
         .collect()
 }
 
+/// SALSA-3-11: enforces the normative ticket lint on a plan request. The
+/// ticket is the first declared path of the first target — the producer's
+/// and workflow's shared convention (`salsa plan` puts it first; the
+/// workflow derives the parent ticket from `targets[0].paths[0]`) — read
+/// from the pinned commit object, never from a request-supplied filesystem
+/// path or the mutable working tree.
+fn lint_plan_ticket(
+    targets: &[RequestTarget],
+    target_refs: &[String],
+    repositories: &HashMap<String, PathBuf>,
+) -> Result<(), ApiError> {
+    let target = targets
+        .first()
+        .ok_or_else(|| ApiError::TicketUnreadable("plan request declares no targets".to_owned()))?;
+    let ticket_path = target
+        .paths
+        .as_ref()
+        .and_then(|paths| paths.first())
+        .ok_or_else(|| {
+            ApiError::TicketUnreadable(
+                "plan request declares no ticket path (targets[0].paths[0])".to_owned(),
+            )
+        })?;
+    let repository = repositories.get(&target.repo).ok_or_else(|| {
+        ApiError::Internal(format!(
+            "pinned repository `{}` has no local checkout",
+            target.repo
+        ))
+    })?;
+    let sha = target_refs
+        .first()
+        .and_then(|pin| pin.rsplit_once('@'))
+        .map(|(_, sha)| sha)
+        .ok_or_else(|| ApiError::Internal("pinned target ref is malformed".to_owned()))?;
+    let content = read_pinned_ticket(repository, sha, ticket_path)?;
+    let violations = ticket_lint::lint_ticket(&content);
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(ApiError::TicketLint {
+            path: ticket_path.clone(),
+            violations,
+        })
+    }
+}
+
+/// Reads the declared ticket path as a UTF-8 blob at the pinned commit in
+/// the local repository checkout — the same object store `pin_targets`
+/// resolved the commit against. The object name starts with the validated
+/// 40-hex pin, so it can never be parsed as a git option. Missing paths,
+/// non-blob objects, and non-UTF-8 content are client-addressable
+/// refusals; a git subprocess that cannot run or an unreadable verified
+/// blob is an internal error.
+fn read_pinned_ticket(repository: &Path, sha: &str, path: &str) -> Result<String, ApiError> {
+    let object = format!("{sha}:{path}");
+    let typed = Command::new("git")
+        .arg("-C")
+        .arg(repository)
+        .args(["cat-file", "-t", &object])
+        .output()
+        .map_err(|error| ApiError::Internal(format!("git cat-file could not run: {error}")))?;
+    if !typed.status.success() {
+        return Err(ApiError::TicketUnreadable(format!(
+            "declared ticket path `{path}` does not exist at pinned commit {sha}"
+        )));
+    }
+    let object_type = String::from_utf8_lossy(&typed.stdout).trim().to_owned();
+    if object_type != "blob" {
+        return Err(ApiError::TicketUnreadable(format!(
+            "declared ticket path `{path}` is not a regular file at pinned commit {sha} \
+             (git object type `{object_type}`)"
+        )));
+    }
+    let content = Command::new("git")
+        .arg("-C")
+        .arg(repository)
+        .args(["cat-file", "blob", &object])
+        .output()
+        .map_err(|error| ApiError::Internal(format!("git cat-file could not run: {error}")))?;
+    if !content.status.success() {
+        return Err(ApiError::Internal(format!(
+            "git could not read blob `{object}`: {}",
+            String::from_utf8_lossy(&content.stderr).trim()
+        )));
+    }
+    String::from_utf8(content.stdout).map_err(|_| {
+        ApiError::TicketUnreadable(format!(
+            "declared ticket path `{path}` at pinned commit {sha} is not valid UTF-8"
+        ))
+    })
+}
+
 fn higher_tier(left: RiskTier, right: RiskTier) -> RiskTier {
     let mut state = policy::TierState::new(left);
     if state.raise(right).is_err() {
@@ -913,6 +1047,7 @@ mod tests {
     };
     use contracts::{
         PolicyDecisionValue, REQUEST_SCHEMA_VERSION, RequestTarget, RequestType, RiskTier,
+        ticket_lint,
     };
     use serde_json::{Value, json};
     use tower::ServiceExt;
@@ -923,7 +1058,49 @@ mod tests {
     };
 
     const REQUEST_ID: &str = "018f47a1-7b6c-7abc-8def-0123456789ab";
+    const SECOND_REQUEST_ID: &str = "018f47a1-7b6c-7abc-8def-0123456789ac";
     const TARGET_REPO: &str = "example/service";
+
+    /// A ticket that satisfies every normative template rule (mirrors the
+    /// lint library's own conforming fixture).
+    const CONFORMING_TICKET: &str = "\
+# SALSA-9-99 — Test ticket
+
+**Sprint:** 9 / W9 · **Priority:** P0 · **Effort:** S · **Status:**
+PROPOSED
+
+**Depends on:** none.
+
+**Spec basis:** test fixture.
+
+## 1. Why
+
+Because.
+
+## 2. Required change
+
+Change.
+
+## 3. Acceptance criteria
+
+- [ ] One criterion.
+
+## 4. Out of scope
+
+Everything else.
+
+## 5. Permitted new dependencies
+
+None.
+";
+
+    /// The conforming ticket broken twice: no checkbox criterion (TKT008)
+    /// and an empty Out of scope section (TKT009).
+    fn broken_ticket() -> String {
+        CONFORMING_TICKET
+            .replacen("- [ ] One criterion.", "1. One criterion.", 1)
+            .replacen("Everything else.\n", "\n", 1)
+    }
 
     fn valid_request() -> Value {
         json!({
@@ -945,6 +1122,14 @@ mod tests {
             "execution_profile": {"plane_requirements": ["macos"]},
             "rollout_profile": "plan-only"
         })
+    }
+
+    /// A schema-valid `plan` envelope whose ticket is `ticket_path`.
+    fn plan_request(ticket_path: &str) -> Value {
+        let mut value = valid_request();
+        value["type"] = json!("plan");
+        value["targets"][0]["paths"] = json!([ticket_path]);
+        value
     }
 
     fn fixture_repository() -> (PathBuf, String) {
@@ -970,6 +1155,16 @@ mod tests {
         );
         std::fs::create_dir_all(path.join("src")).expect("create source directory");
         std::fs::write(path.join("src/main.rs"), "fn main() {}\n").expect("write fixture");
+        std::fs::create_dir_all(path.join("docs/tickets")).expect("create tickets directory");
+        std::fs::write(path.join("docs/tickets/ok.md"), CONFORMING_TICKET)
+            .expect("write ticket fixture");
+        std::fs::write(path.join("docs/tickets/broken.md"), broken_ticket())
+            .expect("write ticket fixture");
+        std::fs::write(
+            path.join("docs/tickets/binary.md"),
+            [0x23, 0x20, 0xff, 0xfe, 0x0a],
+        )
+        .expect("write ticket fixture");
         run_git(&path, ["add", "."]);
         run_git(&path, ["commit", "-qm", "fixture"]);
         let output = Command::new("git")
@@ -1479,6 +1674,318 @@ mod tests {
         let status = request(app, "GET", &format!("/requests/{REQUEST_ID}"), None);
         assert_eq!(status.status, StatusCode::OK);
         assert_eq!(status.body["risk_tier"], "T2");
+        std::fs::remove_dir_all(repository).expect("remove fixture repo");
+    }
+
+    /// Spawns a mock Restate ingress capturing each `(workflow key, raw
+    /// send body)` so dispatch absence and dispatch bytes are directly
+    /// observable.
+    async fn mock_ingress() -> (String, Arc<std::sync::Mutex<Option<(String, String)>>>) {
+        use axum::{Router as MockRouter, extract::Path as MockPath, routing::post as mock_post};
+        let received: Arc<std::sync::Mutex<Option<(String, String)>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let sink = received.clone();
+        let mock = MockRouter::new().route(
+            "/PlanWorkflow/{id}/plan/send",
+            mock_post(
+                move |MockPath(id): MockPath<String>, body: String| async move {
+                    *sink.lock().expect("mock sink") = Some((id, body));
+                    axum::Json(json!({ "invocationId": "inv_mock123", "status": "Accepted" }))
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mock ingress listener");
+        let url = format!("http://{}", listener.local_addr().expect("mock address"));
+        tokio::spawn(async move {
+            axum::serve(listener, mock).await.expect("mock ingress");
+        });
+        (url, received)
+    }
+
+    async fn post_request(
+        app: axum::Router,
+        body: String,
+    ) -> (StatusCode, Value, axum::body::Bytes) {
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/requests")
+                    .header(AUTHORIZATION, "Bearer secret")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .expect("build HTTP request"),
+            )
+            .await
+            .expect("router response");
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read response");
+        let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, value, bytes)
+    }
+
+    /// SALSA-3-11: a malformed plan ticket is refused with the complete
+    /// structured violation list — every violation, all six fields, in the
+    /// lint library's deterministic order — and provably before every side
+    /// effect: no durable record, no invocation correlation, and an empty
+    /// ingress dispatch sink.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn malformed_plan_ticket_is_refused_with_every_violation_and_no_side_effects() {
+        let (ingress_url, received) = mock_ingress().await;
+        let (repository, _) = fixture_repository();
+        let state = state_with_parts(
+            repository.clone(),
+            WorkflowInitiator::Restate(RestateInitiator {
+                ingress_url,
+                checkout_ref: "salsa".to_owned(),
+                context_budget_bytes: 524_288,
+            }),
+            IntakeStore::Memory(MemoryStore::new()),
+        );
+        let app = router(state.clone());
+        let (status, body, _) =
+            post_request(app, plan_request("docs/tickets/broken.md").to_string()).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body["kind"], "ticket_lint");
+
+        // Parity oracle: the refusal carries exactly what the lint library
+        // reports for the committed content, in library order, with the
+        // declared ticket path as every violation's file label.
+        let expected: Vec<Value> = ticket_lint::lint_ticket(&broken_ticket())
+            .iter()
+            .map(|violation| {
+                json!({
+                    "path": "docs/tickets/broken.md",
+                    "line": violation.line,
+                    "column": violation.column,
+                    "rule": violation.rule,
+                    "message": violation.message,
+                    "remedy": violation.remedy,
+                })
+            })
+            .collect();
+        assert!(expected.len() >= 2, "fixture must break several rules");
+        assert_eq!(body["violations"], json!(expected));
+        let rules: Vec<&str> = body["violations"]
+            .as_array()
+            .expect("violations array")
+            .iter()
+            .map(|violation| violation["rule"].as_str().expect("rule string"))
+            .collect();
+        assert_eq!(rules, ["TKT008", "TKT009"]);
+        for violation in body["violations"].as_array().expect("violations array") {
+            for field in ["path", "rule", "message", "remedy"] {
+                assert!(
+                    violation[field]
+                        .as_str()
+                        .is_some_and(|value| !value.is_empty()),
+                    "{field} must be a non-empty string: {violation}"
+                );
+            }
+            for field in ["line", "column"] {
+                assert!(
+                    violation[field].as_u64().is_some_and(|value| value >= 1),
+                    "{field} must be a 1-based number: {violation}"
+                );
+            }
+        }
+
+        // Fail-closed and side-effect-bounded: nothing durable, nothing
+        // dispatched.
+        assert!(
+            state
+                .0
+                .store
+                .find_record(REQUEST_ID)
+                .await
+                .expect("request store available")
+                .is_none()
+        );
+        assert!(
+            state
+                .0
+                .store
+                .find_invocation(REQUEST_ID)
+                .await
+                .expect("request store available")
+                .is_none()
+        );
+        assert!(received.lock().expect("mock sink").is_none());
+        std::fs::remove_dir_all(repository).expect("remove fixture repo");
+    }
+
+    /// SALSA-3-11 accepted-path regression: a conforming plan ticket is
+    /// admitted with byte-identical response and workflow-send payloads —
+    /// the pre-lint shapes, fixed here as explicit byte oracles.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn conforming_plan_ticket_keeps_the_exact_response_and_dispatch_bytes() {
+        let (ingress_url, received) = mock_ingress().await;
+        let (repository, sha) = fixture_repository();
+        let state = state_with_parts(
+            repository.clone(),
+            WorkflowInitiator::Restate(RestateInitiator {
+                ingress_url,
+                checkout_ref: "salsa".to_owned(),
+                context_budget_bytes: 524_288,
+            }),
+            IntakeStore::Memory(MemoryStore::new()),
+        );
+        let envelope = plan_request("docs/tickets/ok.md");
+        let (status, _, bytes) = post_request(router(state), envelope.to_string()).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+
+        // Fixed accepted-response byte oracle (pre-lint field order).
+        let expected_response = format!(
+            "{{\"id\":\"{REQUEST_ID}\",\"status\":\"pending\",\"risk_tier\":\"T0\",\
+             \"target_refs\":[\"{TARGET_REPO}@{sha}\"],\"invocation_id\":\"inv_mock123\"}}"
+        );
+        assert_eq!(
+            String::from_utf8(bytes.to_vec()).expect("utf8 body"),
+            expected_response
+        );
+
+        // Fixed workflow-send byte oracle: the canonical serialization of
+        // the submitted envelope plus the two documented intake mutations
+        // (classified tier authority, plane override), wrapped in the send
+        // structure — independent of the implementation's own output.
+        let mut dispatched = envelope;
+        dispatched["execution_profile"]["plane_requirements"] = json!(["linux-container"]);
+        let expected_send = serde_json::to_string(&json!({
+            "request": {
+                "request": dispatched,
+                "target_refs": [format!("{TARGET_REPO}@{sha}")],
+                "checkout_ref": "salsa",
+                "context_budget_bytes": 524_288,
+            }
+        }))
+        .expect("serialize expected send");
+        let (key, send_body) = received
+            .lock()
+            .expect("mock sink")
+            .clone()
+            .expect("the conforming plan was dispatched");
+        assert_eq!(key, REQUEST_ID);
+        assert_eq!(send_body, expected_send);
+        std::fs::remove_dir_all(repository).expect("remove fixture repo");
+    }
+
+    /// SALSA-3-11 request-type isolation: the same malformed ticket path is
+    /// admitted as `implement` (never linted) and refused as `plan`.
+    #[test]
+    fn implement_requests_are_not_linted_but_plans_are() {
+        let (repository, _) = fixture_repository();
+        let app = router(state(repository.clone()));
+
+        let mut implement = valid_request();
+        implement["targets"][0]["paths"] = json!(["docs/tickets/broken.md"]);
+        let accepted = request(
+            app.clone(),
+            "POST",
+            "/requests",
+            Some(implement.to_string()),
+        );
+        assert_eq!(accepted.status, StatusCode::ACCEPTED);
+
+        let mut plan = plan_request("docs/tickets/broken.md");
+        plan["id"] = json!(SECOND_REQUEST_ID);
+        let refused = request(app, "POST", "/requests", Some(plan.to_string()));
+        assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(refused.body["kind"], "ticket_lint");
+        std::fs::remove_dir_all(repository).expect("remove fixture repo");
+    }
+
+    /// SALSA-3-11 duplicate ordering: an already-admitted plan resubmission
+    /// is answered by the durable duplicate lookup BEFORE pinning and
+    /// linting — proven by resubmitting through a state with no local
+    /// checkouts at all, where any pin or lint attempt would refuse.
+    #[test]
+    fn admitted_duplicates_are_resolved_before_pinning_and_linting() {
+        let (repository, _) = fixture_repository();
+        let store = IntakeStore::Memory(MemoryStore::new());
+        let body = plan_request("docs/tickets/ok.md").to_string();
+        let first = request(
+            router(state_with_parts(
+                repository.clone(),
+                WorkflowInitiator::Stub,
+                store.clone(),
+            )),
+            "POST",
+            "/requests",
+            Some(body.clone()),
+        );
+        assert_eq!(first.status, StatusCode::ACCEPTED);
+
+        let bare = IntakeState::new("secret", HashMap::new(), WorkflowInitiator::Stub, store)
+            .expect("valid intake state");
+        let duplicate = request(router(bare), "POST", "/requests", Some(body));
+        assert_eq!(duplicate.status, StatusCode::ACCEPTED);
+        assert_eq!(duplicate.body, first.body);
+        std::fs::remove_dir_all(repository).expect("remove fixture repo");
+    }
+
+    /// SALSA-3-11 target-content classification: missing path, invalid
+    /// UTF-8, non-blob object, and an absent declared ticket path are all
+    /// singular-error HTTP 422 refusals (never fabricated lint violations)
+    /// with no record and no dispatch.
+    #[test]
+    fn unreadable_ticket_content_is_refused_as_singular_422_with_no_side_effects() {
+        let (repository, _) = fixture_repository();
+        let state = state_with_parts(
+            repository.clone(),
+            WorkflowInitiator::Stub,
+            IntakeStore::Memory(MemoryStore::new()),
+        );
+        let app = router(state.clone());
+        let cases = [
+            ("docs/absent.md", "does not exist"),
+            ("docs/tickets/binary.md", "not valid UTF-8"),
+            ("docs/tickets", "not a regular file"),
+        ];
+        for (path, fragment) in cases {
+            let refused = request(
+                app.clone(),
+                "POST",
+                "/requests",
+                Some(plan_request(path).to_string()),
+            );
+            assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY, "{path}");
+            let error = refused.body["error"].as_str().expect("singular error");
+            assert!(error.contains(fragment), "{path}: {error}");
+            assert!(
+                refused.body.get("kind").is_none(),
+                "{path}: must not be a lint refusal"
+            );
+        }
+
+        // A plan that declares no paths has no ticket to lint: fail closed.
+        let mut no_paths = plan_request("docs/tickets/ok.md");
+        no_paths["targets"][0]
+            .as_object_mut()
+            .expect("target object")
+            .remove("paths");
+        let refused = request(app, "POST", "/requests", Some(no_paths.to_string()));
+        assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            refused.body["error"]
+                .as_str()
+                .expect("singular error")
+                .contains("no ticket path")
+        );
+
+        assert!(
+            block_on(state.0.store.find_record(REQUEST_ID))
+                .expect("request store available")
+                .is_none()
+        );
+        assert!(
+            block_on(state.0.store.find_invocation(REQUEST_ID))
+                .expect("request store available")
+                .is_none()
+        );
         std::fs::remove_dir_all(repository).expect("remove fixture repo");
     }
 

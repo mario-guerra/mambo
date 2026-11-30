@@ -11,10 +11,29 @@ use std::{fs, process::ExitCode};
 
 use contracts::ticket_lint::{Violation, lint_ticket};
 
+/// Canonical one-line diagnostic shared by `salsa ticket lint` and the
+/// `salsa plan` lint-refusal renderer (SALSA-3-11): field-based so both
+/// the lint library's static `Violation`s and intake's owned response
+/// diagnostics format identically, byte for byte.
+pub(crate) fn render_violation(
+    path: &str,
+    line: usize,
+    column: usize,
+    rule: &str,
+    message: &str,
+    remedy: &str,
+) -> String {
+    format!("{path}:{line}:{column}: {rule}: {message} (fix: {remedy})")
+}
+
 fn render(path: &str, violation: &Violation) -> String {
-    format!(
-        "{path}:{}:{}: {}: {} (fix: {})",
-        violation.line, violation.column, violation.rule, violation.message, violation.remedy
+    render_violation(
+        path,
+        violation.line,
+        violation.column,
+        violation.rule,
+        &violation.message,
+        violation.remedy,
     )
 }
 
