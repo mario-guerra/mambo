@@ -1,7 +1,7 @@
 # SALSA-3-14 — Converged result trees must be publishable: file-mode canonicalization
 
 **Sprint:** 3 / W1 · **Priority:** P1 · **Effort:** S · **Status:**
-PROPOSED
+MERGED
 
 **Depends on:** none. Touches the result-tree production seam
 (expected: `crates/stage-runner` and/or `crates/orchestration`;
