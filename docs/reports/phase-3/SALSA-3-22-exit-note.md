@@ -96,3 +96,25 @@ check, empty states on all pages).
    colors, detail timeline with collapsed defects, spend hierarchy,
    and `title` hover for full identifiers — presentation judgment per
    AC8 rests with the operator.
+
+## Live acceptance (architect, post-merge)
+
+Recorded after rebuilding/redeploying the dashboard image at
+`de5b2a0` against the live stack (127.0.0.1:8088):
+
+- `/health` 200, `/` 200, `/spend` 200, `POST /` 405 — frozen surface
+  intact.
+- Index renders severity badges for all four queues
+  (`queue-escalated`, `queue-in-flight`, `queue-awaiting-ratification`,
+  `queue-terminal`) and relative ages (`45m ago`, `1h ago`); zero
+  `<script>` tags served.
+- Detail page for run `01a22e33-029b-7a94-b4c2-2d1d98d86fca` (this
+  ticket's own plan run) renders `ol.timeline`, verdict badges
+  (4 pass / 2 hold / 4 neutral), two collapsed
+  `<details><summary>defects (1)</summary>` disclosures for the
+  critique holds, and the full request id preserved in `title`.
+- Spend page renders grouped currency (`$1.57`, `$1.14`, grand total
+  `$2.71`).
+
+Browser-level visual judgment (AC8 final word) rests with the
+operator.
