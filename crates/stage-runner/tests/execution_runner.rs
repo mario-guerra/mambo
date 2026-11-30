@@ -374,6 +374,13 @@ enum WorkloadScript {
     /// Write an untracked file outside the runner-owned directories, then
     /// exit 0: a passing test over a tree the commit cannot represent.
     TaintAndExitZero,
+    /// Commit a group-writable (0664) file and an executable (0755) file,
+    /// then exit 0: capture must canonicalize to a publishable tree
+    /// (SALSA-3-14, the SALSA-3-06 mode-664 defect shape).
+    CommitModeVariantsAndExitZero,
+    /// Commit a symlink, then exit 0: the result tree is structurally
+    /// unpublishable and capture must fail closed (SALSA-3-14).
+    CommitSymlinkAndExitZero,
     /// Never finish: supervision observes the deadline.
     Hang,
     /// Commit real work, then hang (timeout with exportable work).
@@ -473,6 +480,57 @@ impl WorkloadSupervisor for FakeSupervisor {
             }
             WorkloadScript::TaintAndExitZero => {
                 fs::write(workspace.join("stray.txt"), "untracked\n").unwrap();
+            }
+            WorkloadScript::CommitModeVariantsAndExitZero => {
+                fs::write(workspace.join("notes.md"), "group writable\n").unwrap();
+                fs::write(workspace.join("run.sh"), "#!/bin/sh\n").unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    // The SALSA-3-06 defect shape: group-writable modes.
+                    fs::set_permissions(
+                        workspace.join("notes.md"),
+                        fs::Permissions::from_mode(0o664),
+                    )
+                    .unwrap();
+                    fs::set_permissions(
+                        workspace.join("run.sh"),
+                        fs::Permissions::from_mode(0o775),
+                    )
+                    .unwrap();
+                }
+                git_in(&workspace, &["add", "notes.md", "run.sh"]);
+                git_in(
+                    &workspace,
+                    &[
+                        "-c",
+                        "user.name=salsa-test",
+                        "-c",
+                        "user.email=salsa-test@example.invalid",
+                        "commit",
+                        "--quiet",
+                        "-m",
+                        "mode variants",
+                    ],
+                );
+            }
+            WorkloadScript::CommitSymlinkAndExitZero => {
+                #[cfg(unix)]
+                std::os::unix::fs::symlink("agent.txt", workspace.join("loop-link")).unwrap();
+                git_in(&workspace, &["add", "loop-link"]);
+                git_in(
+                    &workspace,
+                    &[
+                        "-c",
+                        "user.name=salsa-test",
+                        "-c",
+                        "user.email=salsa-test@example.invalid",
+                        "commit",
+                        "--quiet",
+                        "-m",
+                        "symlink",
+                    ],
+                );
             }
             _ => {}
         }
@@ -816,6 +874,68 @@ fn passing_test_over_a_dirtied_worktree_fails_closed_without_a_result_tree() {
     let error = failure(harness.run().unwrap_err());
     assert_eq!(error.taxonomy, FailureTaxonomy::Substantive);
     assert!(error.detail.contains("stray.txt"));
+    assert!(
+        !harness
+            .cas
+            .media_types
+            .contains(&"application/x-tar".to_owned()),
+        "no result tree reaches the CAS"
+    );
+    assert!(harness.sandbox.destroyed, "cleanup still runs");
+}
+
+#[cfg(unix)]
+#[test]
+fn captured_result_tree_is_canonicalized_and_strictly_publishable() {
+    // SALSA-3-14 / SALSA-3-06 defect shape: builder output carrying a
+    // group-writable (0664) file and a group-writable executable (0775)
+    // must be captured as a result tree the publish path's strict
+    // validator accepts: 644 for regular files, 755 for executables.
+    use stage_runner::archive::{FileMode, validate_archive};
+
+    let mut harness = Harness::new("test", WorkloadScript::CommitModeVariantsAndExitZero);
+    let report = harness.run().unwrap();
+    assert_eq!(report.verdict, StageVerdict::Pass);
+    assert_eq!(report.artifacts[1].name, "result-tree.v1");
+    let archive_bytes = harness.cas.objects[&report.artifacts[1].digest].clone();
+    let tree = validate_archive(&archive_bytes)
+        .expect("stored result tree passes the strict publish validator");
+    let mode_of = |path: &str| {
+        tree.files
+            .iter()
+            .find(|file| file.path == path)
+            .unwrap_or_else(|| panic!("{path} missing from result tree"))
+            .mode
+    };
+    assert_eq!(mode_of("notes.md"), FileMode::Regular, "0664 → 644");
+    assert_eq!(mode_of("run.sh"), FileMode::Executable, "executable → 755");
+}
+
+#[cfg(unix)]
+#[test]
+fn unpublishable_result_tree_fails_capture_before_any_cas_write() {
+    // SALSA-3-14: a deliberately unpublishable tree (a committed symlink)
+    // must fail the run at result capture — Substantive, naming the
+    // offending path and observed mode — so the request can never
+    // converge, and nothing reaches the CAS.
+    let mut harness = Harness::new("test", WorkloadScript::CommitSymlinkAndExitZero);
+    let error = failure(harness.run().unwrap_err());
+    assert_eq!(error.taxonomy, FailureTaxonomy::Substantive);
+    assert!(
+        error.detail.contains("result tree is unpublishable"),
+        "capture-phase classification: {}",
+        error.detail
+    );
+    assert!(
+        error.detail.contains("symlink") && error.detail.contains("\"loop-link\""),
+        "names the offending entry and path: {}",
+        error.detail
+    );
+    assert!(
+        error.detail.contains("mode "),
+        "names the observed numeric mode: {}",
+        error.detail
+    );
     assert!(
         !harness
             .cas

@@ -1158,6 +1158,25 @@ fn persist_test_report(
                 format!("result-tree archive export failed: {error}"),
             )
         })?;
+        // SALSA-3-14: convergence is a promise of publishability. Regular
+        // file modes are canonicalized to the publishable set (644, or 755
+        // for executables) and the SAME strict validator the publish path
+        // runs (`gh::archive` re-exports this module) must accept the
+        // archive BEFORE it becomes a CAS artifact — an unpublishable tree
+        // deterministically fails the run here, at capture, naming the
+        // offending path and mode, instead of at publish days later.
+        let archive = crate::archive::canonicalize_modes(&archive).map_err(|error| {
+            ExecutionFailure::new(
+                FailureTaxonomy::Substantive,
+                format!("result-tree mode canonicalization failed: {error}"),
+            )
+        })?;
+        crate::archive::validate_archive(&archive).map_err(|error| {
+            ExecutionFailure::new(
+                FailureTaxonomy::Substantive,
+                format!("result tree is unpublishable: {error}"),
+            )
+        })?;
         artifacts.push(put_artifact(
             deps,
             RESULT_TREE_ARTIFACT,

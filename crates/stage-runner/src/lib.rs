@@ -1,6 +1,7 @@
 //! Deterministic rails around one planning stage, plus the execution-stage
 //! runner (SALSA-2-10): agent-in-workspace, git-bundle export.
 pub mod adapters;
+pub mod archive;
 pub mod execution;
 pub mod gitops;
 
