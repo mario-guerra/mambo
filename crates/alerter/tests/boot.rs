@@ -47,6 +47,12 @@ fn spawn_alerter(dir: &std::path::Path, interval_secs: &str) -> ChildGuard {
         )
         .env("SALSA_ALERTER_INTERVAL_SECS", interval_secs)
         .env("SALSA_ALERTER_CONFIG_ROOT", repository_root)
+        // An absent manifest: the backup check deterministically fails
+        // with check_failed:backup, keeping this suite fully offline.
+        .env(
+            "SALSA_ALERTER_BACKUP_MANIFEST_PATH",
+            dir.join("backups/manifest.jsonl").as_os_str(),
+        )
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -138,8 +144,9 @@ fn local_default_channel_fires_check_failed_alerts_when_the_database_is_down() {
     let mut guard = spawn_alerter(&dir, "1");
     await_marker(&mut guard, &dir.join("alerter-ready"));
 
-    // All three checks fail against the unreachable database, so the
-    // default local channel must receive fired check_failed:* events.
+    // All four checks fail — three against the unreachable database, the
+    // backup check against its absent manifest — so the default local
+    // channel must receive fired check_failed:* events.
     let deadline = Instant::now() + BOOT_DEADLINE;
     let lines: Vec<serde_json::Value> = loop {
         let contents = std::fs::read_to_string(&alerts_path).unwrap_or_default();
@@ -147,18 +154,18 @@ fn local_default_channel_fires_check_failed_alerts_when_the_database_is_down() {
             .lines()
             .map(|line| serde_json::from_str(line).expect("sink lines are complete JSON"))
             .collect();
-        if parsed.len() >= 3 {
+        if parsed.len() >= 4 {
             break parsed;
         }
         assert!(
             Instant::now() < deadline,
-            "expected 3 fired alerts within {BOOT_DEADLINE:?}, saw {}",
+            "expected 4 fired alerts within {BOOT_DEADLINE:?}, saw {}",
             parsed.len()
         );
         std::thread::sleep(POLL_INTERVAL);
     };
 
-    for check in ["chain", "queue", "spend"] {
+    for check in ["chain", "queue", "spend", "backup"] {
         let event = lines
             .iter()
             .find(|line| line["condition"] == format!("check_failed:{check}"))

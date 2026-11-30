@@ -21,9 +21,12 @@ pub const ENV_IN_FLIGHT_MAX: &str = "SALSA_ALERTER_IN_FLIGHT_MAX";
 pub const ENV_AWAITING_RATIFICATION_MAX: &str = "SALSA_ALERTER_AWAITING_RATIFICATION_MAX";
 pub const ENV_SPEND_WARN_FRACTION: &str = "SALSA_ALERTER_SPEND_WARN_FRACTION";
 pub const ENV_CONFIG_ROOT: &str = "SALSA_ALERTER_CONFIG_ROOT";
+pub const ENV_BACKUP_MANIFEST_PATH: &str = "SALSA_ALERTER_BACKUP_MANIFEST_PATH";
+pub const ENV_BACKUP_MAX_AGE_SECS: &str = "SALSA_ALERTER_BACKUP_MAX_AGE_SECS";
 
 const DEFAULT_ALERTS_PATH: &str = "/var/lib/salsa/alerts/alerts.jsonl";
 const DEFAULT_STATE_PATH: &str = "/var/lib/salsa/alerts/state.jsonl";
+const DEFAULT_BACKUP_MANIFEST_PATH: &str = "/var/lib/salsa/backups/manifest.jsonl";
 const READY_MARKER_NAME: &str = "alerter-ready";
 
 /// Exactly one notification backend is instantiated per process.
@@ -71,6 +74,8 @@ pub struct Config {
     pub awaiting_ratification_max: u64,
     pub spend_warn_fraction: f64,
     pub config_root: PathBuf,
+    pub backup_manifest_path: PathBuf,
+    pub backup_max_age_secs: u64,
 }
 
 impl Config {
@@ -173,6 +178,15 @@ impl Config {
             )));
         }
 
+        // SALSA-3-23 §10: 86 400 s (24 h) default is deliberately lax for
+        // a laptop deployment that sleeps; servers tighten it.
+        let backup_max_age_secs = parse_u64(ENV_BACKUP_MAX_AGE_SECS, 86_400)?;
+        if backup_max_age_secs < 1 {
+            return Err(ConfigError(format!(
+                "{ENV_BACKUP_MAX_AGE_SECS} must be >= 1"
+            )));
+        }
+
         Ok(Self {
             database_url,
             channel,
@@ -186,6 +200,10 @@ impl Config {
             awaiting_ratification_max,
             spend_warn_fraction,
             config_root: PathBuf::from(get(ENV_CONFIG_ROOT).unwrap_or(".")),
+            backup_manifest_path: PathBuf::from(
+                get(ENV_BACKUP_MANIFEST_PATH).unwrap_or(DEFAULT_BACKUP_MANIFEST_PATH),
+            ),
+            backup_max_age_secs,
         })
     }
 
@@ -256,6 +274,11 @@ mod tests {
         assert!((config.spend_warn_fraction - 0.8).abs() < f64::EPSILON);
         assert_eq!(config.config_root, PathBuf::from("."));
         assert_eq!(
+            config.backup_manifest_path,
+            PathBuf::from(DEFAULT_BACKUP_MANIFEST_PATH)
+        );
+        assert_eq!(config.backup_max_age_secs, 86_400);
+        assert_eq!(
             config.ready_marker_path(),
             PathBuf::from("/var/lib/salsa/alerts/alerter-ready")
         );
@@ -307,6 +330,26 @@ mod tests {
             config.webhook_url.as_deref(),
             Some("https://hooks.example/token-abc")
         );
+    }
+
+    #[test]
+    fn backup_knobs_are_parsed_and_validated() {
+        let mut vars = base_vars();
+        vars.insert(
+            ENV_BACKUP_MANIFEST_PATH.to_owned(),
+            "/mnt/backups/manifest.jsonl".to_owned(),
+        );
+        vars.insert(ENV_BACKUP_MAX_AGE_SECS.to_owned(), "43200".to_owned());
+        let config = Config::from_vars(&vars).unwrap();
+        assert_eq!(
+            config.backup_manifest_path,
+            PathBuf::from("/mnt/backups/manifest.jsonl")
+        );
+        assert_eq!(config.backup_max_age_secs, 43_200);
+
+        vars.insert(ENV_BACKUP_MAX_AGE_SECS.to_owned(), "0".to_owned());
+        let error = Config::from_vars(&vars).unwrap_err();
+        assert!(error.to_string().contains(ENV_BACKUP_MAX_AGE_SECS));
     }
 
     #[test]

@@ -146,13 +146,16 @@ verify-chain`; do not attempt a repair with verification tooling.
 
 ## Minimal alerting
 
-The `alerter` service (SALSA-3-20) runs three checks on a fixed interval
-(default 300 s) over read-only database connections: evidence-chain
-verification (`chain_broken`), queue state from the runs index
-(`queue_escalated`, `queue_unreadable`, and the two depth thresholds), and
-daily spend — `reserved + attributed` for the current UTC day — against the
-`[daily_ceiling]` in `config/routing.v2.toml` (`daily_spend_warning` at the
-warn fraction, default 0.8). A failing check raises its own
+The `alerter` service (SALSA-3-20) runs four checks on a fixed interval
+(default 300 s): evidence-chain verification (`chain_broken`), queue state
+from the runs index (`queue_escalated`, `queue_unreadable`, and the two
+depth thresholds), and daily spend — `reserved + attributed` for the
+current UTC day — against the `[daily_ceiling]` in
+`config/routing.v2.toml` (`daily_spend_warning` at the warn fraction,
+default 0.8), all over read-only database connections; plus backup
+staleness (SALSA-3-23: `backup_stale`, `backup_verification_failed`) read
+purely from the backup manifest on its read-only mount — see the backup
+section below. A failing check raises its own
 `check_failed:<check>` condition instead of silently skipping. Each
 condition fires once, reminds every `SALSA_ALERTER_REMINDER_SECS` (default
 6 h) while still active, and emits exactly one `recovered` when it clears.
@@ -163,7 +166,8 @@ local JSONL sink; set `SALSA_ALERTER_CHANNEL=webhook` plus
 event instead. In webhook mode `alerts.jsonl` is not written. Non-secret
 overrides (`SALSA_ALERTER_INTERVAL_SECS`, `SALSA_ALERTER_REMINDER_SECS`,
 `SALSA_ALERTER_IN_FLIGHT_MAX`, `SALSA_ALERTER_AWAITING_RATIFICATION_MAX`,
-`SALSA_ALERTER_SPEND_WARN_FRACTION`) pass through from `.env`.
+`SALSA_ALERTER_SPEND_WARN_FRACTION`, `SALSA_ALERTER_BACKUP_MANIFEST_PATH`,
+`SALSA_ALERTER_BACKUP_MAX_AGE_SECS`) pass through from `.env`.
 
 Both the dedup journal (`state.jsonl`, written regardless of channel) and
 the local sink (`alerts.jsonl`) live in the `alerter-alerts` volume at
@@ -187,6 +191,31 @@ alert payloads are secret-redacted; no URL or credential ever appears.
 Deploy with `docker compose build alerter && docker compose up -d alerter`;
 roll back by stopping the service (`docker compose rm -sf alerter`) — it
 owns no factory state, so removal is side-effect-free.
+
+## Off-VM backups with verified restore
+
+The `backup` service (SALSA-3-23) dumps the factory database on a fixed
+interval (default 6 h, `SALSA_BACKUP_INTERVAL_SECS`) with `pg_dump
+--format=custom`, restores each dump into a throwaway
+`salsa_backup_verify_*` scratch database, runs the evidence-chain
+verification library against the restore, and only then publishes the dump
+atomically next to an appended `manifest.jsonl` record (`verified`,
+`dump_failed`, or `verification_failed`). Everything lands on a **host
+bind mount** — set `SALSA_BACKUP_HOST_DIR` in `.env` to a directory
+outside the VM failure domain (required; compose refuses to start without
+it). The alerter mounts the same directory read-only and raises
+`backup_stale` when the newest verified dump is older than
+`SALSA_ALERTER_BACKUP_MAX_AGE_SECS` (default 24 h) and
+`backup_verification_failed` when the latest attempt did not verify.
+
+Retention keeps the newest `SALSA_BACKUP_RETAIN_VERIFIED` (default 7)
+verified dumps and never deletes the only verified dump. The service's
+superuser connection exists solely for the scratch-database lifecycle and
+the dump read; the URL is confined to this one service and a code-level
+guard refuses to create or drop any database outside the
+`salsa_backup_verify_` prefix. The healthcheck probes `/tmp/backup-ready`,
+written before the first database call. Restore procedure, RPO/RTO, and
+the restore-drill checklist live in `docs/operations/backup-restore.md`.
 
 ## Operator dashboard
 

@@ -143,7 +143,7 @@ async fn run_loop(
     }
 }
 
-/// One scheduled cycle: run the three independent checks, assemble
+/// One scheduled cycle: run the four independent checks, assemble
 /// observations, drive the durable state machine and delivery, and emit
 /// exactly one secret-redacted structured JSON log line.
 async fn run_cycle(
@@ -156,17 +156,20 @@ async fn run_cycle(
 ) {
     let now = Utc::now();
     let routing_table_path = config.routing_table_path();
-    // The three checks are independent (§12.2); running them
-    // concurrently bounds the cycle by the slowest check, not the sum.
+    // The four checks are independent (§12.2); running the database
+    // checks concurrently bounds the cycle by the slowest check, not the
+    // sum. The backup check is filesystem-only (SALSA-3-23 §9).
     let (chain, queue, spend) = tokio::join!(
         checks::chain::run(pool),
         checks::queue::run(pool),
         checks::spend::run(pool, &routing_table_path),
     );
+    let backup = checks::backup::run(&config.backup_manifest_path, now);
     let input = CycleInput {
         chain: chain.map_err(|error| redact(&error, secrets)),
         queue: queue.map_err(|error| redact(&error, secrets)),
         spend: spend.map_err(|error| redact(&error, secrets)),
+        backup: backup.map_err(|error| redact(&error, secrets)),
     };
     let assembled = checks::assemble(config, input);
     let report = engine.process(now, assembled.observations, channel).await;
@@ -181,6 +184,7 @@ async fn run_cycle(
             "chain": assembled.chain_status.as_str(),
             "queue": assembled.queue_status.as_str(),
             "spend": assembled.spend_status.as_str(),
+            "backup": assembled.backup_status.as_str(),
         },
         "transitions": report.transitions,
         "channel": channel.kind().as_str(),

@@ -1,0 +1,18 @@
+FROM rust:1.85-alpine AS builder
+
+WORKDIR /workspace
+RUN apk add --no-cache build-base
+COPY crates /workspace/crates
+COPY contracts/schemas /workspace/contracts/schemas
+COPY contracts/stages /workspace/contracts/stages
+
+WORKDIR /workspace/crates
+RUN cargo build --release --package backup --bin backup
+
+FROM alpine:3.20
+# pg_dump/pg_restore 16.x: matches the postgres:16.x server (the client
+# must be >= the server major for a faithful dump).
+RUN apk add --no-cache postgresql16-client
+COPY --from=builder /workspace/crates/target/release/backup /usr/local/bin/backup
+
+ENTRYPOINT ["/usr/local/bin/backup"]

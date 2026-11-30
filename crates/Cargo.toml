@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "alerter",
+    "backup",
     "contracts",
     "intake",
     "policy",

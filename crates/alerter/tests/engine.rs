@@ -9,12 +9,14 @@ mod common;
 use std::collections::HashMap;
 use std::path::Path;
 
+use alerter::checks::backup;
 use alerter::checks::spend::SpendReading;
 use alerter::checks::{self, CheckStatus, CycleInput};
 use alerter::config::Config;
 use alerter::event::{
-    AlertEvent, CHAIN_BROKEN, CHECK_FAILED_CHAIN, CHECK_FAILED_QUEUE, CHECK_FAILED_SPEND, Check,
-    DAILY_SPEND_WARNING, EventKind, QUEUE_IN_FLIGHT_DEPTH,
+    AlertEvent, BACKUP_STALE, CHAIN_BROKEN, CHECK_FAILED_BACKUP, CHECK_FAILED_CHAIN,
+    CHECK_FAILED_QUEUE, CHECK_FAILED_SPEND, Check, DAILY_SPEND_WARNING, EventKind,
+    QUEUE_IN_FLIGHT_DEPTH,
 };
 use alerter::state::{Engine, JournalRecord, Observation, replay};
 use chrono::{DateTime, TimeZone, Utc};
@@ -82,11 +84,25 @@ fn healthy_spend() -> SpendReading {
     }
 }
 
+fn healthy_backup() -> Result<backup::BackupReading, String> {
+    Ok(backup::BackupReading {
+        newest: backup::RecordSummary {
+            at: at(0),
+            status: "verified".to_owned(),
+            filename: Some("factory-fresh.dump".to_owned()),
+            error: None,
+        },
+        newest_verified_at: Some(at(0)),
+        newest_verified_age_secs: Some(60),
+    })
+}
+
 fn healthy_input() -> CycleInput {
     CycleInput {
         chain: Ok(clean_chain()),
         queue: Ok(Vec::new()),
         spend: Ok(healthy_spend()),
+        backup: healthy_backup(),
     }
 }
 
@@ -311,6 +327,7 @@ async fn delivery_aggregation_covers_success_failure_and_partial() {
             chain: Ok(broken_chain()),
             queue: Ok((0..11).map(|i| in_flight_run(&format!("r{i}"))).collect()),
             spend: Ok(healthy_spend()),
+            backup: healthy_backup(),
         },
     );
     let report = engine.process(at(0), two_active.observations, &ok).await;
@@ -328,6 +345,7 @@ async fn delivery_aggregation_covers_success_failure_and_partial() {
             chain: Ok(broken_chain()),
             queue: Ok((0..11).map(|i| in_flight_run(&format!("r{i}"))).collect()),
             spend: Ok(healthy_spend()),
+            backup: healthy_backup(),
         },
     );
     let report = engine
@@ -347,6 +365,7 @@ async fn delivery_aggregation_covers_success_failure_and_partial() {
             chain: Ok(broken_chain()),
             queue: Ok((0..11).map(|i| in_flight_run(&format!("r{i}"))).collect()),
             spend: Ok(healthy_spend()),
+            backup: healthy_backup(),
         },
     );
     let report = engine
@@ -443,11 +462,13 @@ async fn tri_state_regression_chain() {
             chain: Ok(broken_chain()),
             queue: Ok(Vec::new()),
             spend: Ok(healthy_spend()),
+            backup: healthy_backup(),
         },
         || CycleInput {
             chain: Err("chain verification failed: <redacted>".to_owned()),
             queue: Ok(Vec::new()),
             spend: Ok(healthy_spend()),
+            backup: healthy_backup(),
         },
         healthy_input,
     )
@@ -464,11 +485,13 @@ async fn tri_state_regression_queue() {
             chain: Ok(clean_chain()),
             queue: Ok((0..11).map(|i| in_flight_run(&format!("r{i}"))).collect()),
             spend: Ok(healthy_spend()),
+            backup: healthy_backup(),
         },
         || CycleInput {
             chain: Ok(clean_chain()),
             queue: Err("runs listing failed: <redacted>".to_owned()),
             spend: Ok(healthy_spend()),
+            backup: healthy_backup(),
         },
         healthy_input,
     )
@@ -489,15 +512,128 @@ async fn tri_state_regression_spend() {
                 utc_day: "2026-11-30".to_owned(),
                 ceiling_usd: 50.0,
             }),
+            backup: healthy_backup(),
         },
         || CycleInput {
             chain: Ok(clean_chain()),
             queue: Ok(Vec::new()),
             spend: Err("daily-spend query failed: <redacted>".to_owned()),
+            backup: healthy_backup(),
         },
         healthy_input,
     )
     .await;
+}
+
+#[tokio::test]
+async fn tri_state_regression_backup() {
+    tri_state_sequence(
+        "tri-backup",
+        BACKUP_STALE,
+        CHECK_FAILED_BACKUP,
+        || CycleInput {
+            chain: Ok(clean_chain()),
+            queue: Ok(Vec::new()),
+            spend: Ok(healthy_spend()),
+            backup: Ok(backup::BackupReading {
+                newest: backup::RecordSummary {
+                    at: at(0),
+                    status: "dump_failed".to_owned(),
+                    filename: None,
+                    error: Some("pg_dump failed".to_owned()),
+                },
+                newest_verified_at: None,
+                newest_verified_age_secs: None,
+            }),
+        },
+        || CycleInput {
+            chain: Ok(clean_chain()),
+            queue: Ok(Vec::new()),
+            spend: Ok(healthy_spend()),
+            backup: Err("backup manifest unreadable: <redacted>".to_owned()),
+        },
+        healthy_input,
+    )
+    .await;
+}
+
+/// The offline backup-staleness E2E (SALSA-3-23 §13.3): a real manifest
+/// file on disk drives fresh-quiet → stale-fired → dedup-suppressed →
+/// recovered-once through the full engine. Filesystem-only.
+#[tokio::test]
+async fn backup_staleness_fires_dedups_and_recovers_from_a_real_manifest() {
+    let dir = scratch_dir("engine-backup-staleness");
+    let manifest_path = dir.join("manifest.jsonl");
+    let config = config();
+    let ok = FakeChannel::always_ok();
+    let mut engine = Engine::from_journal(&dir.join("state.jsonl"), 21_600).unwrap();
+
+    let verified_line = |at: &str| {
+        format!(
+            "{{\"schema\":\"salsa-backup-manifest.v1\",\"at\":\"{at}\",\"status\":\"verified\",\
+             \"filename\":\"factory-x.dump\",\"size_bytes\":10,\"sha256\":\"{}\",\"error\":null}}\n",
+            "a".repeat(64)
+        )
+    };
+    let input_at = |now| CycleInput {
+        chain: Ok(clean_chain()),
+        queue: Ok(Vec::new()),
+        spend: Ok(healthy_spend()),
+        backup: checks::backup::run(&manifest_path, now),
+    };
+
+    // 1. Fresh verified backup (one hour old against a 24 h threshold):
+    // fully quiet.
+    std::fs::write(&manifest_path, verified_line("2026-11-30T11:00:00Z")).unwrap();
+    let assembled = checks::assemble(&config, input_at(at(0)));
+    assert_eq!(assembled.backup_status, CheckStatus::Ok);
+    let report = engine.process(at(0), assembled.observations, &ok).await;
+    assert!(
+        report.transitions.is_empty(),
+        "fresh: no transitions, got {:?}",
+        report.transitions
+    );
+
+    // 2. The same manifest a day later: stale fires exactly once.
+    let later = at(0) + chrono::Duration::days(2);
+    let assembled = checks::assemble(&config, input_at(later));
+    assert_eq!(assembled.backup_status, CheckStatus::Active);
+    let report = engine.process(later, assembled.observations, &ok).await;
+    assert_eq!(
+        report.transitions,
+        vec![format!("fired:{BACKUP_STALE}")],
+        "stale fires once"
+    );
+
+    // 3. Still stale next cycle, inside the reminder window: suppressed.
+    let next = later + chrono::Duration::seconds(300);
+    let assembled = checks::assemble(&config, input_at(next));
+    let report = engine.process(next, assembled.observations, &ok).await;
+    assert!(
+        report.transitions.is_empty(),
+        "dedup: no transitions, got {:?}",
+        report.transitions
+    );
+
+    // 4. A fresh verified record lands: exactly one recovery.
+    let fresh = next + chrono::Duration::seconds(300);
+    std::fs::write(
+        &manifest_path,
+        format!(
+            "{}{}",
+            verified_line("2026-11-30T11:00:00Z"),
+            verified_line("2026-12-02T11:00:00Z")
+        ),
+    )
+    .unwrap();
+    let assembled = checks::assemble(&config, input_at(fresh));
+    assert_eq!(assembled.backup_status, CheckStatus::Ok);
+    let report = engine.process(fresh, assembled.observations, &ok).await;
+    assert_eq!(
+        report.transitions,
+        vec![format!("recovered:{BACKUP_STALE}")],
+        "recovery exactly once"
+    );
 }
 
 #[test]
@@ -509,11 +645,13 @@ fn assemble_reports_statuses_and_embeds_redacted_errors() {
             chain: Ok(broken_chain()),
             queue: Err("runs listing failed: <redacted>".to_owned()),
             spend: Ok(healthy_spend()),
+            backup: healthy_backup(),
         },
     );
     assert_eq!(assembled.chain_status, CheckStatus::Active);
     assert_eq!(assembled.queue_status, CheckStatus::Error);
     assert_eq!(assembled.spend_status, CheckStatus::Ok);
+    assert_eq!(assembled.backup_status, CheckStatus::Ok);
     // Every queue underlying condition is Unknown; check_failed:queue is
     // active and carries the pre-redacted error string.
     let (_, _, failed) = assembled

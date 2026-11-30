@@ -246,6 +246,21 @@ async fn seed_spend(db: &ScratchDb, reserved_usd: f64, attributed_usd: f64) {
 /// and whose paths live in `dir`; `extra` overlays threshold overrides.
 fn test_config(db: &ScratchDb, dir: &Path, extra: &[(&str, &str)]) -> Config {
     let repository_root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    // A fresh verified backup manifest keeps the (filesystem-only)
+    // backup check quiet, so this suite's transition assertions stay
+    // focused on the database-backed checks under test.
+    let manifest_path = dir.join("backup-manifest.jsonl");
+    std::fs::write(
+        &manifest_path,
+        format!(
+            "{{\"schema\":\"salsa-backup-manifest.v1\",\"at\":\"{}\",\"status\":\"verified\",\
+             \"filename\":\"factory-fixture.dump\",\"size_bytes\":10,\"sha256\":\"{}\",\
+             \"error\":null}}\n",
+            Utc::now().to_rfc3339(),
+            "a".repeat(64)
+        ),
+    )
+    .expect("write the backup-manifest fixture");
     let mut vars = HashMap::from([
         (
             "FACTORY_WRITER_DATABASE_URL".to_owned(),
@@ -262,6 +277,10 @@ fn test_config(db: &ScratchDb, dir: &Path, extra: &[(&str, &str)]) -> Config {
         (
             "SALSA_ALERTER_CONFIG_ROOT".to_owned(),
             repository_root.to_owned(),
+        ),
+        (
+            "SALSA_ALERTER_BACKUP_MANIFEST_PATH".to_owned(),
+            manifest_path.to_string_lossy().into_owned(),
         ),
     ]);
     for (key, value) in extra {
@@ -284,6 +303,9 @@ async fn run_one_cycle(config: &Config, pool: &PgPool, engine: &mut Engine) -> V
         chain,
         queue,
         spend,
+        // The real filesystem check against the configured manifest path
+        // (each test controls the fixture file or its absence).
+        backup: checks::backup::run(&config.backup_manifest_path, Utc::now()),
     };
     let assembled = checks::assemble(config, input);
     let sink = LocalJsonlSink::new(config.alerts_path.clone());

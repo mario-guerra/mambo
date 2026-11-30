@@ -16,9 +16,12 @@ pub const QUEUE_UNREADABLE: &str = "queue_unreadable";
 pub const QUEUE_AWAITING_RATIFICATION_DEPTH: &str = "queue_awaiting_ratification_depth";
 pub const QUEUE_IN_FLIGHT_DEPTH: &str = "queue_in_flight_depth";
 pub const DAILY_SPEND_WARNING: &str = "daily_spend_warning";
+pub const BACKUP_STALE: &str = "backup_stale";
+pub const BACKUP_VERIFICATION_FAILED: &str = "backup_verification_failed";
 pub const CHECK_FAILED_CHAIN: &str = "check_failed:chain";
 pub const CHECK_FAILED_QUEUE: &str = "check_failed:queue";
 pub const CHECK_FAILED_SPEND: &str = "check_failed:spend";
+pub const CHECK_FAILED_BACKUP: &str = "check_failed:backup";
 
 /// The event kind: fire on transition into alarm, remind while standing,
 /// record recovery exactly once.
@@ -48,6 +51,7 @@ pub enum Check {
     Chain,
     Queue,
     Spend,
+    Backup,
 }
 
 impl Check {
@@ -57,6 +61,7 @@ impl Check {
             Self::Chain => "chain",
             Self::Queue => "queue",
             Self::Spend => "spend",
+            Self::Backup => "backup",
         }
     }
 }

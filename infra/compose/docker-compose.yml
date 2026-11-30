@@ -186,12 +186,48 @@ services:
       SALSA_ALERTER_IN_FLIGHT_MAX: ${SALSA_ALERTER_IN_FLIGHT_MAX:-}
       SALSA_ALERTER_AWAITING_RATIFICATION_MAX: ${SALSA_ALERTER_AWAITING_RATIFICATION_MAX:-}
       SALSA_ALERTER_SPEND_WARN_FRACTION: ${SALSA_ALERTER_SPEND_WARN_FRACTION:-}
+      SALSA_ALERTER_BACKUP_MANIFEST_PATH: ${SALSA_ALERTER_BACKUP_MANIFEST_PATH:-}
+      SALSA_ALERTER_BACKUP_MAX_AGE_SECS: ${SALSA_ALERTER_BACKUP_MAX_AGE_SECS:-}
     volumes:
       - ../..:/srv/repo:ro
       - alerter-alerts:/var/lib/salsa/alerts
+      # Read-only view of the off-VM backup directory (SALSA-3-23): the
+      # staleness check consumes manifest.jsonl, never writes to it.
+      - ${SALSA_BACKUP_HOST_DIR:?set SALSA_BACKUP_HOST_DIR in .env}:/var/lib/salsa/backups:ro
     healthcheck:
       # The readiness marker is written after boot, before any DB call.
       test: ["CMD", "test", "-f", "/var/lib/salsa/alerts/alerter-ready"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - control-plane
+
+  # Off-VM database backups with verified restore (SALSA-3-23): scheduled
+  # pg_dump of the factory database, restored into a prefix-scoped scratch
+  # database and verified via the evidence-chain library before the dump
+  # is published to the host bind mount (outside the VM failure domain).
+  # The superuser URL is confined to THIS service only — it exists solely
+  # for the scratch-database lifecycle and the pg_dump read.
+  backup:
+    build:
+      context: ../..
+      dockerfile: infra/compose/Dockerfile.backup
+    environment:
+      SALSA_BACKUP_ADMIN_DATABASE_URL: postgresql://postgres:${POSTGRES_SUPERUSER_PASSWORD}@postgres:5432/factory
+      # Optional non-secret overrides (defaults apply when unset).
+      SALSA_BACKUP_INTERVAL_SECS: ${SALSA_BACKUP_INTERVAL_SECS:-}
+      SALSA_BACKUP_RETAIN_VERIFIED: ${SALSA_BACKUP_RETAIN_VERIFIED:-}
+      SALSA_BACKUP_COMMAND_TIMEOUT_SECS: ${SALSA_BACKUP_COMMAND_TIMEOUT_SECS:-}
+    volumes:
+      # Host bind mount — dumps and the manifest land outside the VM.
+      - ${SALSA_BACKUP_HOST_DIR:?set SALSA_BACKUP_HOST_DIR in .env}:/var/lib/salsa/backups
+    healthcheck:
+      # The readiness marker is written after boot, before any DB call.
+      test: ["CMD", "test", "-f", "/tmp/backup-ready"]
       interval: 2s
       timeout: 3s
       retries: 30
