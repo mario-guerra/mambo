@@ -1,7 +1,7 @@
 # SALSA-3-10 — Normative ticket template and `salsa ticket lint`
 
 **Sprint:** 3 / W1 · **Priority:** P0 · **Effort:** M · **Status:**
-PROPOSED
+MERGED
 
 **Depends on:** none. Touches `crates/salsa-cli`,
 `docs/operations/` (new template documentation).
