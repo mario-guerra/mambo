@@ -195,3 +195,31 @@ that every table it manages is owned by the migrate role and refuse
 with an actionable message otherwise, so ownership skew is caught at
 apply time rather than mid-ALTER. Ticket candidate alongside E3-06's
 test-isolation convention (W1).
+
+---
+
+## Operator ruling — policy-gated autonomous merge (2026-11-29)
+
+Amends the self-sufficiency ruling's merge stance and supersedes the
+"SALSA never merges" framing (ADR-0010 and the local-target CLI
+output): requiring a human review of every change would make SALSA
+another harness, not an autonomous factory. Instead, **the operator
+defines the criteria the system must meet for SALSA to merge a change
+itself** — what evidence must exist and what bar must be met — and the
+bar scales with the change's blast radius and reversibility. A small,
+easily reversible change clears a low bar; a change touching
+production surfaces (APIs, schemas, credentials, contracts) clears a
+high one or escalates to the operator. The operator remains the
+author of the policy and the audience of its audit trail, not the
+reviewer of every diff.
+
+Consequences:
+- Gap ledger #33 opened: risk-tiered merge policy engine (classifier +
+  per-tier evidence requirements + policy-gated merge verb), the
+  centerpiece of the W4 scaffolding retirement.
+- ADR-0010's "merge through the operator's normal Git workflow"
+  stance requires an operator-ratified amendment (locked path — T3).
+  Amendment draft owed with the W4 scoping package.
+- The `salsa publish` local-target output line "SALSA never merges"
+  becomes stale once the merge verb exists; updating it belongs to the
+  merge-policy ticket, not to a hand edit now.
