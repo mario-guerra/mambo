@@ -1,7 +1,7 @@
 # SALSA-3-18 — Per-request timeline and spend roll-ups
 
 **Sprint:** 3 / W3 · **Priority:** P1 · **Effort:** M · **Status:**
-PROPOSED
+PLANNED (discovery merged 96e6747; implementation re-plan pending)
 
 **Depends on:** SALSA-3-17 (runs read model) and SALSA-3-21 (declared
 ticket path persisted at intake — required for spend-by-ticket).
