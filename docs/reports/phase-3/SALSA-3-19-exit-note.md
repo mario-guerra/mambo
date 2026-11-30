@@ -125,3 +125,23 @@ stack (not reachable from this build, by rule):
    (ticket AC1/AC5 operator half).
 3. Confirm the service goes `healthy` and that stopping PostgreSQL
    leaves `/health` green while pages render the generic 500.
+
+---
+
+## Operator live acceptance (2026-11-30)
+
+Deployed via `docker compose --profile dev build dashboard && up -d
+dashboard`; container healthy. Verified against the live store at
+`127.0.0.1:8088` (loopback-only):
+
+- `/health` → 200 (DB-independent)
+- `/` → runs index with same-instant queue-depth header
+  (`awaiting-ratification: 1` — the genesis run), row link to detail
+- `/runs/01a22e05-…` → full stage timeline of the genesis planning run
+  (intake-classify through final critique go)
+- `/spend` → ticket-grouped roll-up showing
+  `SALSA-3-19-dashboard.md` at cost_usd=1.57
+- `POST /` → 405 (no mutation surface)
+
+W3 acceptance complete: all five tickets (3-17, 3-18, 3-19, 3-20,
+3-21) merged, deployed, and live-verified.
