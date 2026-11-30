@@ -52,12 +52,51 @@ const REGISTRY: &[EmbeddedMigration] = &[
     },
 ];
 
+/// One factory-managed table whose owner is not the role `salsa migrate`
+/// is connecting as (escalation E3-07).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OwnershipMismatch {
+    schema: String,
+    table: String,
+    actual_owner: String,
+    expected_owner: String,
+}
+
+impl OwnershipMismatch {
+    /// The exact statement an operator must run to repair the mismatch.
+    /// The tool never executes it (reporting only; repair is out of scope).
+    fn corrective_sql(&self) -> String {
+        format!(
+            "ALTER TABLE {}.{} OWNER TO {};",
+            quote_identifier(&self.schema),
+            quote_identifier(&self.table),
+            quote_identifier(&self.expected_owner)
+        )
+    }
+}
+
+/// Double-quotes a PostgreSQL identifier, escaping embedded quotes.
+fn quote_identifier(identifier: &str) -> String {
+    format!("\"{}\"", identifier.replace('"', "\"\""))
+}
+
 #[derive(Debug)]
 pub(crate) enum MigrationError {
     Database(sqlx::Error),
     UnknownIdentity(String),
     AlreadyApplied(String),
     Drift(String),
+    OwnershipSkew(Vec<OwnershipMismatch>),
+}
+
+impl MigrationError {
+    fn ownership_skew(mut mismatches: Vec<OwnershipMismatch>) -> Self {
+        mismatches.sort_by(|left, right| {
+            (left.schema.as_str(), left.table.as_str())
+                .cmp(&(right.schema.as_str(), right.table.as_str()))
+        });
+        Self::OwnershipSkew(mismatches)
+    }
 }
 
 impl std::fmt::Display for MigrationError {
@@ -72,6 +111,26 @@ impl std::fmt::Display for MigrationError {
             }
             Self::Drift(identity) => {
                 write!(formatter, "applied migration content drift: {identity}")
+            }
+            Self::OwnershipSkew(mismatches) => {
+                write!(
+                    formatter,
+                    "ownership preflight refused the run before any DDL; \
+                     {} factory-managed table(s) are not owned by the migration role:",
+                    mismatches.len()
+                )?;
+                for mismatch in mismatches {
+                    write!(
+                        formatter,
+                        "\n  {}.{}: owned by \"{}\", expected \"{}\"; corrective: {}",
+                        mismatch.schema,
+                        mismatch.table,
+                        mismatch.actual_owner,
+                        mismatch.expected_owner,
+                        mismatch.corrective_sql()
+                    )?;
+                }
+                Ok(())
             }
         }
     }
@@ -118,11 +177,119 @@ async fn migrate_pool(
     result
 }
 
+/// Table names created by one embedded migration. Every registry statement
+/// has the shape `CREATE TABLE <unqualified_lowercase_name> (...)` in the
+/// default `public` schema; `IF NOT EXISTS` is tolerated for robustness.
+fn created_tables(sql: &str) -> Vec<String> {
+    let tokens: Vec<&str> = sql.split_whitespace().collect();
+    let mut tables = Vec::new();
+    let mut index = 0;
+    while index + 1 < tokens.len() {
+        if tokens[index].eq_ignore_ascii_case("create")
+            && tokens[index + 1].eq_ignore_ascii_case("table")
+        {
+            let mut name_index = index + 2;
+            if tokens
+                .get(name_index)
+                .is_some_and(|token| token.eq_ignore_ascii_case("if"))
+                && tokens
+                    .get(name_index + 1)
+                    .is_some_and(|token| token.eq_ignore_ascii_case("not"))
+                && tokens
+                    .get(name_index + 2)
+                    .is_some_and(|token| token.eq_ignore_ascii_case("exists"))
+            {
+                name_index += 3;
+            }
+            if let Some(raw) = tokens.get(name_index) {
+                let name = raw.split('(').next().unwrap_or("").to_ascii_lowercase();
+                if !name.is_empty() {
+                    tables.push(name);
+                }
+            }
+            index = name_index;
+        }
+        index += 1;
+    }
+    tables
+}
+
+/// Parallel (identity, table) columns for every table any registry
+/// migration creates, for array binding into the preflight query.
+fn managed_registry_tables() -> (Vec<String>, Vec<String>) {
+    let mut identities = Vec::new();
+    let mut tables = Vec::new();
+    for migration in REGISTRY {
+        for table in created_tables(migration.sql) {
+            identities.push(migration.identity.to_owned());
+            tables.push(table);
+        }
+    }
+    (identities, tables)
+}
+
+/// Single read-only catalog query: of the candidate (identity, table)
+/// pairs, keep those whose identity is recorded in
+/// `factory_schema_migrations` (factory-managed) and whose table currently
+/// exists in `public`, and return the ones not owned by `current_user` —
+/// the active migration role on this very connection.
+const OWNERSHIP_PREFLIGHT_QUERY: &str = "SELECT DISTINCT n.nspname AS schema_name, c.relname AS table_name, \
+     pg_get_userbyid(c.relowner) AS actual_owner, current_user AS expected_owner \
+     FROM unnest($1::text[], $2::text[]) AS m(identity, table_name) \
+     JOIN factory_schema_migrations f ON f.identity = m.identity \
+     JOIN pg_catalog.pg_class c ON c.relname = m.table_name AND c.relkind = 'r' \
+     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace AND n.nspname = 'public' \
+     WHERE pg_get_userbyid(c.relowner) <> current_user \
+     ORDER BY schema_name, table_name";
+
+/// Read-only ownership preflight (E3-07). Runs on the same physical
+/// connection as all migration DDL, before any DDL — including the
+/// `factory_schema_migrations` setup statement. Issues no ownership or
+/// privilege mutation; on mismatch it reports every mis-owned table with
+/// the exact corrective statement and fails closed.
+async fn assert_managed_table_ownership(
+    connection: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
+) -> Result<(), MigrationError> {
+    let (identities, tables) = managed_registry_tables();
+    let rows = match sqlx::query(OWNERSHIP_PREFLIGHT_QUERY)
+        .bind(identities)
+        .bind(tables)
+        .fetch_all(&mut **connection)
+        .await
+    {
+        Ok(rows) => rows,
+        // 42P01 (undefined_table): factory_schema_migrations has never been
+        // created, so the database has no factory-managed tables yet.
+        Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("42P01") => {
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let mismatches = rows
+        .into_iter()
+        .map(|row| {
+            Ok(OwnershipMismatch {
+                schema: row.try_get("schema_name")?,
+                table: row.try_get("table_name")?,
+                actual_owner: row.try_get("actual_owner")?,
+                expected_owner: row.try_get("expected_owner")?,
+            })
+        })
+        .collect::<Result<Vec<_>, sqlx::Error>>()?;
+    if mismatches.is_empty() {
+        Ok(())
+    } else {
+        Err(MigrationError::ownership_skew(mismatches))
+    }
+}
+
 async fn migrate_connection(
     connection: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
     baseline: &[String],
     applied_by: &str,
 ) -> Result<(), MigrationError> {
+    assert_managed_table_ownership(connection).await?;
+
     sqlx::raw_sql(
         "CREATE TABLE IF NOT EXISTS factory_schema_migrations (\
          identity TEXT PRIMARY KEY, sha256 TEXT NOT NULL, \
@@ -218,7 +385,10 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
 
-    use super::{MigrationError, REGISTRY, migrate, migration_hash};
+    use super::{
+        MigrationError, OwnershipMismatch, REGISTRY, created_tables, migrate, migration_hash,
+        quote_identifier,
+    };
     use sqlx::{ConnectOptions, PgPool, postgres::PgConnectOptions};
 
     fn unique_database(label: &str) -> String {
@@ -235,12 +405,14 @@ mod tests {
         PgConnectOptions::from_str(&url).unwrap().database(database)
     }
 
-    fn maintenance_options() -> PgConnectOptions {
+    fn admin_options(database: &str) -> PgConnectOptions {
         let url = std::env::var("SALSA_TEST_ADMIN_DATABASE_URL")
             .expect("explicit disposable maintenance database URL");
-        PgConnectOptions::from_str(&url)
-            .unwrap()
-            .database("postgres")
+        PgConnectOptions::from_str(&url).unwrap().database(database)
+    }
+
+    fn maintenance_options() -> PgConnectOptions {
+        admin_options("postgres")
     }
 
     async fn create_database(database: &str) {
@@ -305,6 +477,87 @@ mod tests {
             .collect::<Vec<_>>();
         registered.sort();
         assert_eq!(registered, migrations);
+    }
+
+    #[test]
+    fn created_tables_derives_managed_set_from_registry_sql() {
+        let find = |identity: &str| {
+            REGISTRY
+                .iter()
+                .find(|migration| migration.identity == identity)
+                .unwrap()
+        };
+        assert_eq!(
+            created_tables(find("artifact-store/0001_artifact_store.sql").sql),
+            ["artifacts"]
+        );
+        assert_eq!(
+            created_tables(find("gh/0001_credential_audit.sql").sql),
+            [
+                "credential_mints",
+                "credential_revocation_outcomes",
+                "publication_records",
+                "credential_dispositions"
+            ]
+        );
+        // ALTER-only migrations manage no new tables.
+        assert!(created_tables(find("gh/0002_publication_target.sql").sql).is_empty());
+        assert!(created_tables(find("artifact-store/0002_operator_provenance.sql").sql).is_empty());
+        // IF NOT EXISTS and case variants are tolerated.
+        assert_eq!(
+            created_tables("create table if not exists Widgets (id int);"),
+            ["widgets"]
+        );
+        // Every derived name across the registry is a plain lowercase identifier.
+        for migration in REGISTRY {
+            for table in created_tables(migration.sql) {
+                assert!(
+                    table
+                        .bytes()
+                        .all(|byte| byte.is_ascii_lowercase() || byte == b'_'),
+                    "unexpected derived table name {table:?} in {}",
+                    migration.identity
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn quote_identifier_escapes_embedded_quotes() {
+        assert_eq!(quote_identifier("factory_migrate"), "\"factory_migrate\"");
+        assert_eq!(quote_identifier("odd\"role"), "\"odd\"\"role\"");
+    }
+
+    #[test]
+    fn ownership_skew_aggregates_orders_and_renders_corrective_sql() {
+        let mismatch = |table: &str, owner: &str| OwnershipMismatch {
+            schema: "public".to_owned(),
+            table: table.to_owned(),
+            actual_owner: owner.to_owned(),
+            expected_owner: "factory_migrate".to_owned(),
+        };
+        let error = MigrationError::ownership_skew(vec![
+            mismatch("publication_records", "postgres"),
+            mismatch("credential_mints", "postgres"),
+        ]);
+        let rendered = error.to_string();
+        assert!(rendered.contains("2 factory-managed table(s)"));
+        let first = rendered.find("public.credential_mints").unwrap();
+        let second = rendered.find("public.publication_records").unwrap();
+        assert!(
+            first < second,
+            "mismatches must be deterministically ordered"
+        );
+        assert!(
+            rendered.contains(
+                "ALTER TABLE \"public\".\"credential_mints\" OWNER TO \"factory_migrate\";"
+            )
+        );
+        assert!(rendered.contains(
+            "ALTER TABLE \"public\".\"publication_records\" OWNER TO \"factory_migrate\";"
+        ));
+        assert!(rendered.contains("owned by \"postgres\""));
+        assert!(rendered.contains("expected \"factory_migrate\""));
     }
 
     #[test]
@@ -381,6 +634,100 @@ mod tests {
         .unwrap();
         assert_eq!(count, 0);
         pool.close().await;
+        drop_database(&database).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
+    async fn migration_refuses_on_managed_table_ownership_skew() {
+        // E3-07: a managed table created with admin (superuser) credentials
+        // is owned by the wrong role; `salsa migrate` must refuse before any
+        // pending DDL, name the table, and emit the exact correction.
+        let database = unique_database("ownership");
+        create_database(&database).await;
+        let url = disposable_options(&database).to_url_lossy().to_string();
+
+        let admin = PgPool::connect_with(admin_options(&database))
+            .await
+            .unwrap();
+        let admin_role: String = sqlx::query_scalar("SELECT current_user")
+            .fetch_one(&admin)
+            .await
+            .unwrap();
+        let migrator = PgPool::connect(&url).await.unwrap();
+        let migrate_role: String = sqlx::query_scalar("SELECT current_user")
+            .fetch_one(&migrator)
+            .await
+            .unwrap();
+        assert_ne!(
+            admin_role, migrate_role,
+            "harness must provide distinct admin and migrate roles"
+        );
+
+        // Recreate the live defect: the table applied out-of-band with admin
+        // credentials, then recorded as a baseline through the normal entry
+        // point (which inserts ledger rows but runs no migration DDL).
+        let v0001 = REGISTRY
+            .iter()
+            .find(|migration| migration.identity == "artifact-store/0001_artifact_store.sql")
+            .unwrap();
+        sqlx::raw_sql(v0001.sql).execute(&admin).await.unwrap();
+        migrate(&url, &[v0001.identity.to_owned()], "test:ownership")
+            .await
+            .unwrap();
+
+        // Incremental run has nine pending migrations and one mis-owned
+        // managed table: refusal, before any pending DDL.
+        let error = migrate(&url, &[], "test:ownership").await.unwrap_err();
+        let MigrationError::OwnershipSkew(mismatches) = &error else {
+            panic!("expected ownership skew, got: {error}");
+        };
+        assert_eq!(mismatches.len(), 1);
+        assert_eq!(mismatches[0].schema, "public");
+        assert_eq!(mismatches[0].table, "artifacts");
+        assert_eq!(mismatches[0].actual_owner, admin_role);
+        assert_eq!(mismatches[0].expected_owner, migrate_role);
+        let corrective =
+            format!("ALTER TABLE \"public\".\"artifacts\" OWNER TO \"{migrate_role}\";");
+        let rendered = error.to_string();
+        assert!(
+            rendered.contains(&corrective),
+            "missing correction: {rendered}"
+        );
+        assert!(rendered.contains(&format!("owned by \"{admin_role}\"")));
+
+        // No pending DDL took effect (evidence/0001 is the first pending
+        // migration) and the migration history was not mutated.
+        assert!(
+            sqlx::query_scalar::<_, bool>("SELECT to_regclass('public.chain_head') IS NULL")
+                .fetch_one(&migrator)
+                .await
+                .unwrap()
+        );
+        let recorded: i64 = sqlx::query_scalar("SELECT count(*) FROM factory_schema_migrations")
+            .fetch_one(&migrator)
+            .await
+            .unwrap();
+        assert_eq!(recorded, 1);
+
+        // The reported statement is the exact repair: applying it restores
+        // the clean path and the same entry point applies all pending work.
+        sqlx::raw_sql(&corrective).execute(&admin).await.unwrap();
+        migrate(&url, &[], "test:ownership").await.unwrap();
+        let recorded: i64 = sqlx::query_scalar("SELECT count(*) FROM factory_schema_migrations")
+            .fetch_one(&migrator)
+            .await
+            .unwrap();
+        assert_eq!(recorded, REGISTRY.len() as i64);
+        assert!(
+            sqlx::query_scalar::<_, bool>("SELECT to_regclass('public.chain_head') IS NOT NULL")
+                .fetch_one(&migrator)
+                .await
+                .unwrap()
+        );
+
+        admin.close().await;
+        migrator.close().await;
         drop_database(&database).await;
     }
 
