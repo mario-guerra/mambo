@@ -1,0 +1,155 @@
+//! The three scheduled checks (discovery §12.2) and the per-cycle
+//! assembly of condition observations. Each check is independent: one
+//! failing check raises its `check_failed:<check>` condition while the
+//! others still run, underlying conditions keep their last known state on
+//! unknown/error, and only a successful inactive observation recovers.
+
+pub mod chain;
+pub mod queue;
+pub mod spend;
+
+use serde_json::json;
+
+use crate::config::Config;
+use crate::event::{AlertEvent, CHECK_FAILED_CHAIN, CHECK_FAILED_QUEUE, CHECK_FAILED_SPEND, Check};
+use crate::state::Observation;
+
+/// One check's cycle-log status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckStatus {
+    Ok,
+    Active,
+    Error,
+}
+
+impl CheckStatus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Active => "active",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// The three raw check results of one cycle. Error strings MUST be
+/// pre-redacted by the caller before they enter this structure — they are
+/// embedded verbatim in `check_failed:*` payloads and the cycle log.
+#[derive(Debug)]
+pub struct CycleInput {
+    pub chain: Result<evidence::ChainVerification, String>,
+    pub queue: Result<Vec<runs::RunSummary>, String>,
+    pub spend: Result<spend::SpendReading, String>,
+}
+
+/// One cycle's assembled observations plus per-check statuses.
+#[derive(Debug)]
+pub struct CycleObservations {
+    pub observations: Vec<(String, Check, Observation)>,
+    pub chain_status: CheckStatus,
+    pub queue_status: CheckStatus,
+    pub spend_status: CheckStatus,
+}
+
+fn push_check(
+    observations: &mut Vec<(String, Check, Observation)>,
+    check: Check,
+    failed_key: &str,
+    underlying: Result<Vec<(String, Observation)>, &String>,
+) -> CheckStatus {
+    match underlying {
+        Ok(conditions) => {
+            let any_active = conditions
+                .iter()
+                .any(|(_, observation)| matches!(observation, Observation::Active(_)));
+            for (condition, observation) in conditions {
+                observations.push((condition, check, observation));
+            }
+            // A successful check evaluates its own failure condition
+            // inactive, producing the ordinary recovery when applicable.
+            observations.push((failed_key.to_owned(), check, Observation::Inactive));
+            if any_active {
+                CheckStatus::Active
+            } else {
+                CheckStatus::Ok
+            }
+        }
+        Err(error) => {
+            // Unknown/error: every underlying condition of this check
+            // keeps its last known state; only `check_failed:<check>`
+            // activates, carrying the (pre-redacted) error.
+            for condition in underlying_keys(check) {
+                observations.push(((*condition).to_owned(), check, Observation::Unknown));
+            }
+            observations.push((
+                failed_key.to_owned(),
+                check,
+                Observation::Active(json!({ "error": error })),
+            ));
+            CheckStatus::Error
+        }
+    }
+}
+
+const fn underlying_keys(check: Check) -> &'static [&'static str] {
+    match check {
+        Check::Chain => &[crate::event::CHAIN_BROKEN],
+        Check::Queue => &[
+            crate::event::QUEUE_ESCALATED,
+            crate::event::QUEUE_UNREADABLE,
+            crate::event::QUEUE_AWAITING_RATIFICATION_DEPTH,
+            crate::event::QUEUE_IN_FLIGHT_DEPTH,
+        ],
+        Check::Spend => &[crate::event::DAILY_SPEND_WARNING],
+    }
+}
+
+/// Derives every condition observation of one cycle from the three raw
+/// check results (chain, then queue, then spend — discovery §12.2 order).
+#[must_use]
+pub fn assemble(config: &Config, input: CycleInput) -> CycleObservations {
+    let mut observations = Vec::new();
+
+    let chain_status = push_check(
+        &mut observations,
+        Check::Chain,
+        CHECK_FAILED_CHAIN,
+        input.chain.as_ref().map(chain::conditions),
+    );
+    let queue_status = push_check(
+        &mut observations,
+        Check::Queue,
+        CHECK_FAILED_QUEUE,
+        input.queue.as_ref().map(|summaries| {
+            queue::conditions(
+                summaries,
+                config.awaiting_ratification_max,
+                config.in_flight_max,
+            )
+        }),
+    );
+    let spend_status = push_check(
+        &mut observations,
+        Check::Spend,
+        CHECK_FAILED_SPEND,
+        input
+            .spend
+            .as_ref()
+            .map(|reading| vec![spend::condition(reading, config.spend_warn_fraction)]),
+    );
+
+    CycleObservations {
+        observations,
+        chain_status,
+        queue_status,
+        spend_status,
+    }
+}
+
+/// Convenience used by integration tests: true when `event` is a fired
+/// event for `condition`.
+#[must_use]
+pub fn is_fired_for(event: &AlertEvent, condition: &str) -> bool {
+    matches!(event.kind, crate::event::EventKind::Fired) && event.condition == condition
+}

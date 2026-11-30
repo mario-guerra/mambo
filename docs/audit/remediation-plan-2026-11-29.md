@@ -57,7 +57,7 @@ theirs to flip:
 | 2.6 | No call-graph context | DEFERRED — pre-existing ledger #14/#24 (code-index service) | — | DEFERRED (ledger #14, #24) | Ledger rows |
 | 2.8 | No eval pipeline | DEFERRED to Phase 4 with named precondition: sampling-floor labels accumulating since Phase 2 become the golden-set seed | ledger (new row) | DEFERRED | New gap-ledger row 27 |
 | 2.11 | Ad-hoc log sanitization | Systematic invariant: sanitization test suite over gateway traces/logs, same posture as consistency checks | W3 | OPEN | Invariant tests in `crates/consistency` or gateway; seeded-secret trace test |
-| 2.12 | No alerting | Minimal alerting absorbed into W3: scheduled verify-chain + queue depth + daily spend, one notification channel | W3 | OPEN | Scheduled job config; a fired test alert |
+| 2.12 | No alerting | Minimal alerting absorbed into W3: scheduled verify-chain + queue depth + daily spend, one notification channel | W3 | REMEDIATED (pending re-audit) | Alerting half (SALSA-3-20): `alerter` compose service (`crates/alerter`, `infra/compose/Dockerfile.alerter`) runs all three checks on a 300 s interval over read-only connections (`default_transaction_read_only=on`) with a durable dedup/reminder/recovery journal and exactly one channel (local JSONL default, generic webhook opt-in); fired `chain_broken`/queue/`daily_spend_warning` test alerts from the gated suite (`crates/alerter/tests/alerter_postgres.rs`), offline boot/channel/engine suites green; live compose fired-alert verification pending operator run — see `docs/reports/phase-3/SALSA-3-20-exit-note.md`. Metrics/cycle-time half of this row stays open (deferred per ticket Amendment A1) |
 
 ## Tier 3 rows
 
@@ -66,7 +66,7 @@ theirs to flip:
 | 3.1 | CLI agents bypass gateway | DEFERRED — pre-existing ledger #7 (post-hoc reconciliation is the n=1 design) | — | DEFERRED (ledger #7) | Ledger row; attribution reconciliation tests |
 | 3.3 | No provider fallback/playbook | DEFERRED — written deprecation/migration playbook added as docs; automated failover deferred | ledger (new row) | DEFERRED | New gap-ledger row 28; playbook doc |
 | 3.4 | No per-team limits | DEFERRED — n=1 by design | ledger (new row) | DEFERRED | New gap-ledger row 29 |
-| 3.5 | No same-day spend alerts | Folded into W3 alerting (see 2.12) | W3 | OPEN | Daily-spend alert fires in test |
+| 3.5 | No same-day spend alerts | Folded into W3 alerting (see 2.12) | W3 | REMEDIATED (pending re-audit) | `daily_spend_warning` fires when `reserved_usd + attributed_usd` for the current UTC day reaches the warn fraction (default 0.8) of `daily_ceiling_usd` from `config/routing.v2.toml`, with exact-boundary unit coverage and a fired + recovered E2E in the gated suite (`crates/alerter/tests/alerter_postgres.rs`) — see `docs/reports/phase-3/SALSA-3-20-exit-note.md` |
 | 3.6 | GitHub-only adapters | Partially remediated by W2 (second intake adapter proves the seam); git-host/CI adapters stay single | W2 | OPEN | W2 adapter behind config |
 | 3.8 | No local-AI-tool governance | DEFERRED — moot at n=1 | ledger (new row) | DEFERRED | New gap-ledger row 29 (shared) |
 | 3.9 | One environment | DEFERRED — staging environment for the factory deferred until n>1 adoption | ledger (new row) | DEFERRED | New gap-ledger row 30 |

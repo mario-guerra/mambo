@@ -143,6 +143,50 @@ manually (P1 has no automated ratchet control) and stop all evidence export
 until the break is investigated. Inspect it with `docker compose logs
 verify-chain`; do not attempt a repair with verification tooling.
 
+## Minimal alerting
+
+The `alerter` service (SALSA-3-20) runs three checks on a fixed interval
+(default 300 s) over read-only database connections: evidence-chain
+verification (`chain_broken`), queue state from the runs index
+(`queue_escalated`, `queue_unreadable`, and the two depth thresholds), and
+daily spend — `reserved + attributed` for the current UTC day — against the
+`[daily_ceiling]` in `config/routing.v2.toml` (`daily_spend_warning` at the
+warn fraction, default 0.8). A failing check raises its own
+`check_failed:<check>` condition instead of silently skipping. Each
+condition fires once, reminds every `SALSA_ALERTER_REMINDER_SECS` (default
+6 h) while still active, and emits exactly one `recovered` when it clears.
+
+Exactly one notification channel is active per process. The default is the
+local JSONL sink; set `SALSA_ALERTER_CHANNEL=webhook` plus
+`SALSA_ALERTER_WEBHOOK_URL` (a secret — set it only in `.env`) to POST each
+event instead. In webhook mode `alerts.jsonl` is not written. Non-secret
+overrides (`SALSA_ALERTER_INTERVAL_SECS`, `SALSA_ALERTER_REMINDER_SECS`,
+`SALSA_ALERTER_IN_FLIGHT_MAX`, `SALSA_ALERTER_AWAITING_RATIFICATION_MAX`,
+`SALSA_ALERTER_SPEND_WARN_FRACTION`) pass through from `.env`.
+
+Both the dedup journal (`state.jsonl`, written regardless of channel) and
+the local sink (`alerts.jsonl`) live in the `alerter-alerts` volume at
+`/var/lib/salsa/alerts`. Read the alerts:
+
+```sh
+docker compose exec alerter tail -f /var/lib/salsa/alerts/alerts.jsonl
+# or without a running service:
+docker run --rm -v salsa-control-plane_alerter-alerts:/alerts:ro alpine:3.20 \
+  cat /alerts/alerts.jsonl
+```
+
+The healthcheck probes the readiness marker
+(`/var/lib/salsa/alerts/alerter-ready`), written after boot and before the
+first database call, so the service goes healthy even when the database is
+unreachable — that situation surfaces as `check_failed:*` alerts, never as
+a crash loop. Delivery is at-least-once: after a crash or an unacknowledged
+webhook delivery, one duplicate event per affected condition is possible
+(the journal fails toward re-firing, never toward silence). Log lines and
+alert payloads are secret-redacted; no URL or credential ever appears.
+Deploy with `docker compose build alerter && docker compose up -d alerter`;
+roll back by stopping the service (`docker compose rm -sf alerter`) — it
+owns no factory state, so removal is side-effect-free.
+
 ## Preserved pre-rename volumes
 
 The Compose project is now `salsa-control-plane`, but its three top-level

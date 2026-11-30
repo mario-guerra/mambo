@@ -166,6 +166,41 @@ services:
     networks:
       - control-plane
 
+  # Minimal alerting (SALSA-3-20): scheduled verify-chain, queue-depth,
+  # and daily-spend checks over read-only connections; exactly one
+  # notification channel (local JSONL by default, webhook via .env).
+  alerter:
+    build:
+      context: ../..
+      dockerfile: infra/compose/Dockerfile.alerter
+    environment:
+      FACTORY_WRITER_DATABASE_URL: postgresql://factory_writer:${FACTORY_WRITER_PASSWORD}@postgres:5432/factory
+      SALSA_ALERTER_CONFIG_ROOT: /srv/repo
+      # Optional non-secret overrides (defaults apply when unset). The
+      # webhook URL is a secret: set it only via .env, never inline here.
+      SALSA_ALERTER_CHANNEL: ${SALSA_ALERTER_CHANNEL:-}
+      SALSA_ALERTER_WEBHOOK_URL: ${SALSA_ALERTER_WEBHOOK_URL:-}
+      SALSA_ALERTER_WEBHOOK_TIMEOUT_SECS: ${SALSA_ALERTER_WEBHOOK_TIMEOUT_SECS:-}
+      SALSA_ALERTER_INTERVAL_SECS: ${SALSA_ALERTER_INTERVAL_SECS:-}
+      SALSA_ALERTER_REMINDER_SECS: ${SALSA_ALERTER_REMINDER_SECS:-}
+      SALSA_ALERTER_IN_FLIGHT_MAX: ${SALSA_ALERTER_IN_FLIGHT_MAX:-}
+      SALSA_ALERTER_AWAITING_RATIFICATION_MAX: ${SALSA_ALERTER_AWAITING_RATIFICATION_MAX:-}
+      SALSA_ALERTER_SPEND_WARN_FRACTION: ${SALSA_ALERTER_SPEND_WARN_FRACTION:-}
+    volumes:
+      - ../..:/srv/repo:ro
+      - alerter-alerts:/var/lib/salsa/alerts
+    healthcheck:
+      # The readiness marker is written after boot, before any DB call.
+      test: ["CMD", "test", "-f", "/var/lib/salsa/alerts/alerter-ready"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - control-plane
+
 networks:
   control-plane:
     driver: bridge
@@ -180,3 +215,5 @@ volumes:
     name: fab-control-plane_verification-logs
   # Post-rename volume (new in SALSA-2-12); holds disposable pinned checkouts.
   planning-checkouts:
+  # Alerter state journal and local alerts sink (new in SALSA-3-20).
+  alerter-alerts:
