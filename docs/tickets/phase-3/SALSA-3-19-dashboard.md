@@ -1,7 +1,7 @@
 # SALSA-3-19 — Read-only operator dashboard
 
 **Sprint:** 3 / W3 · **Priority:** P1 · **Effort:** M · **Status:**
-PROPOSED
+MERGED
 
 **Depends on:** SALSA-3-17 and SALSA-3-18 (runs read model, timeline,
 spend roll-ups). Touches `crates/**` (a new dashboard server binary),
