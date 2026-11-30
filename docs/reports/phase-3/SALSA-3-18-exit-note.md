@@ -171,3 +171,24 @@ data. On the re-initialized store, `salsa runs` and `salsa runs spend`
 execute cleanly (empty list, zero totals, exit 0). Full AC1–AC3
 evidence will be captured against the first post-genesis planning run
 (SALSA-3-19 submission).
+
+### Live AC1–AC3 evidence (2026-11-30, genesis run)
+
+Captured by the operator lane against the first post-E3-09 planning run
+(`01a22e05-d202-7dfb-9401-5654688bf833`, the SALSA-3-19 plan
+submission):
+
+- **AC1 (`salsa runs show`):** rendered the full timeline — 12 stage
+  events (intake-classify → context-snapshot → architect → 3×
+  critique-hold/revise rounds → final go), each with verdict, verdict
+  kind, per-stage spend/tokens, v0 artifact digests, and critique
+  defect text; header shows `queue=awaiting-ratification
+  sub_status=converged`, ticket path from `declared_ticket_path`.
+- **AC2 (`salsa runs spend`):** ticket-grouped roll-up — group
+  `docs/tickets/phase-3/SALSA-3-19-dashboard.md` cost_usd=1.57,
+  input_tokens=409990, output_tokens=31520, invocations=12; request
+  subtotal and grand total agree.
+- **AC3 (mid-run visibility):** while the run was mid-planning (intake
+  row, zero evidence records), `salsa runs` and `salsa runs show`
+  both listed it as `queue=in-flight sub_status=planning` with the
+  declared ticket path — the E3 amendment behavior, live.
