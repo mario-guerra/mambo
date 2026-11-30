@@ -4,7 +4,7 @@ Append-only. Each entry: what happened, evidence, disposition.
 
 ---
 
-## E3-01 — Intake request state is in-memory only (2026-11-29, MERGED / NOT LIVE — see E3-08)
+## E3-01 — Intake request state is in-memory only (2026-11-29, FIXED)
 
 Discovered during SALSA-3-03 phase-0 discovery
 (`docs/reports/phase-3/SALSA-3-03-discovery.md`): intake state,
@@ -24,11 +24,11 @@ Disposition: MERGED, not yet live — SALSA-3-12 (merged 2026-11-29) removed the
 `intake/0001_intake_records.sql`, applied via `salsa migrate`)
 strictly before Restate dispatch, with idempotent duplicate semantics
 and crash-window re-dispatch recovery from the stored pins. The
-deployed intake service, however, still runs pre-3-12 code: the image
-rebuild exposed a startup-ordering defect that crash-loops the server
-(E3-08), and the deployment was rolled back to last-known-good.
-Closes for real when SALSA-3-16 merges and the rebuilt image serves a
-durably recorded admission.
+deployment initially lagged the merge: the image rebuild exposed a
+startup-ordering defect (E3-08, fixed by SALSA-3-16), after which the
+rebuilt image booted healthy and admission
+`01a22a28-b814-773f-8fa5-018e422a2ae5` was durably recorded —
+closing this escalation with live evidence.
 
 ---
 
@@ -301,6 +301,14 @@ Consequences:
   durable intake records; their invocations exist in Restate and
   proceed normally.
 
-Disposition: OPEN — closes when SALSA-3-16 merges, the intake image
-rebuild boots healthy, and a subsequent admission writes a durable
-record.
+Disposition: FIXED 2026-11-29 — all three closure conditions met:
+SALSA-3-16 merged (`6e6795a`: runtime-before-store ordering plus an
+unconditional offline boot regression test that spawns the real
+compiled binary and demonstrably fails on pre-fix code with the exact
+production panic); the intake image rebuilt from post-fix main boots
+healthy; and the first subsequent admission
+(`01a22a28-b814-773f-8fa5-018e422a2ae5`) wrote a durable
+`intake_records` row with its `intake_dispatches` correlation —
+E3-01's durable intake is now live, not merely merged. Residual work
+tracked by gap #34 (merge-implies-redeploy): the rebuild/redeploy
+above was performed manually by the operator lane.
