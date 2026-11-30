@@ -7,50 +7,51 @@
 {% if report.groups.is_empty() %}
 <p class="empty">No attributed spend.</p>
 {% else %}
-{% for group in report.groups %}
-<section class="event">
-  <h3>{{ group.ticket_path }}</h3>
-  <table>
-    <thead>
-      <tr><th>request_id</th><th>cost_usd</th><th>input_tokens</th><th>cached_input_tokens</th><th>output_tokens</th><th>invocations</th></tr>
-    </thead>
-    <tbody>
-      {% for request in group.requests %}
-      <tr>
-        <td><a href="/runs/{{ request.request_id|urlencode_strict }}">{{ request.request_id }}</a></td>
-        <td>{{ request.totals.cost_usd }}</td>
-        <td>{{ request.totals.input_tokens }}</td>
-        <td>{{ request.totals.cached_input_tokens }}</td>
-        <td>{{ request.totals.output_tokens }}</td>
-        <td>{{ request.totals.invocations }}</td>
-      </tr>
-      {% endfor %}
-      <tr>
-        <th>group total</th>
-        <th>{{ group.totals.cost_usd }}</th>
-        <th>{{ group.totals.input_tokens }}</th>
-        <th>{{ group.totals.cached_input_tokens }}</th>
-        <th>{{ group.totals.output_tokens }}</th>
-        <th>{{ group.totals.invocations }}</th>
-      </tr>
-    </tbody>
-  </table>
-</section>
-{% endfor %}
-{% endif %}
-<h2>Grand total</h2>
+<div class="table-wrap">
 <table>
   <thead>
-    <tr><th>cost_usd</th><th>input_tokens</th><th>cached_input_tokens</th><th>output_tokens</th><th>invocations</th></tr>
+    <tr><th>ticket / request_id</th><th class="num">cost_usd</th><th class="num">input_tokens</th><th class="num">cached_input_tokens</th><th class="num">output_tokens</th><th class="num">invocations</th></tr>
   </thead>
   <tbody>
-    <tr>
-      <td>{{ report.total.cost_usd }}</td>
-      <td>{{ report.total.input_tokens }}</td>
-      <td>{{ report.total.cached_input_tokens }}</td>
-      <td>{{ report.total.output_tokens }}</td>
-      <td>{{ report.total.invocations }}</td>
+    {% for group in report.groups %}
+    <tr class="spend-group">
+      <th><span title="{{ group.ticket_path }}">{{ group.ticket_stem }}</span></th>
+      <th class="num">{{ group.totals.cost_usd }}</th>
+      <th class="num">{{ group.totals.input_tokens }}</th>
+      <th class="num">{{ group.totals.cached_input_tokens }}</th>
+      <th class="num">{{ group.totals.output_tokens }}</th>
+      <th class="num">{{ group.totals.invocations }}</th>
+    </tr>
+    {% for request in group.requests %}
+    <tr class="spend-request">
+      <td><a class="mono" href="/runs/{{ request.request_id|urlencode_strict }}" title="{{ request.request_id }}">{{ request.request_id_short }}</a></td>
+      <td class="num">{{ request.totals.cost_usd }}</td>
+      <td class="num">{{ request.totals.input_tokens }}</td>
+      <td class="num">{{ request.totals.cached_input_tokens }}</td>
+      <td class="num">{{ request.totals.output_tokens }}</td>
+      <td class="num">{{ request.totals.invocations }}</td>
+    </tr>
+    {% endfor %}
+    {% endfor %}
+  </tbody>
+</table>
+</div>
+{% endif %}
+<h2>Grand total</h2>
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th class="num">cost_usd</th><th class="num">input_tokens</th><th class="num">cached_input_tokens</th><th class="num">output_tokens</th><th class="num">invocations</th></tr>
+  </thead>
+  <tbody>
+    <tr class="spend-grand-total">
+      <td class="num">{{ report.total.cost_usd }}</td>
+      <td class="num">{{ report.total.input_tokens }}</td>
+      <td class="num">{{ report.total.cached_input_tokens }}</td>
+      <td class="num">{{ report.total.output_tokens }}</td>
+      <td class="num">{{ report.total.invocations }}</td>
     </tr>
   </tbody>
 </table>
+</div>
 {% endblock %}

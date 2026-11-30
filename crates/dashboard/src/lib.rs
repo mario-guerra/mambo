@@ -16,6 +16,8 @@
 //! all-or-nothing: either read failing yields a generic 500, never a
 //! partial page.
 
+mod present;
+
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -142,11 +144,14 @@ async fn index(State(state): State<DashboardState>, Query(params): Query<IndexPa
         Ok(summaries) => summaries,
         Err(error) => return database_error_page(&error),
     };
+    // Render-time `now`, captured once per request after the store read
+    // (SALSA-3-22 discovery §5.4) — call count and order are unchanged.
+    let now = Utc::now();
     let depths = QueueDepths::tally(&summaries);
     let rows: Vec<RunRowView> = summaries
         .iter()
         .filter(|summary| filter.is_none_or(|queue| queue == summary.queue))
-        .map(RunRowView::from_summary)
+        .map(|summary| RunRowView::from_summary(summary, now))
         .collect();
     render(&IndexTemplate {
         depths,
@@ -176,9 +181,12 @@ async fn run_detail(
         Ok(None) => return not_found_page(),
         Err(error) => return database_error_page(&error),
     };
+    // Render-time `now`, captured once per request after both store
+    // reads succeed (SALSA-3-22 discovery §5.4).
+    let now = Utc::now();
     render(&DetailTemplate {
         depths: QueueDepths::tally(&summaries),
-        run: DetailView::from_detail(&detail),
+        run: DetailView::from_detail(&detail, now),
     })
 }
 
@@ -266,30 +274,42 @@ fn cost(cost_usd: f64) -> String {
     format!("{cost_usd:.2}")
 }
 
-/// One index row.
+/// One index row (also the detail header). Full values (`request_id`,
+/// `ticket_path`, ISO timestamps) feed `href`/`title` attributes;
+/// shortened/relative forms are display text only (discovery §5.3/§5.4).
 struct RunRowView {
     request_id: String,
+    request_id_short: String,
     workflow_type: String,
     ticket_path: String,
+    ticket_stem: String,
     risk_tier: String,
     queue: &'static str,
+    queue_class: &'static str,
     sub_status: String,
     first_activity_at: String,
+    first_activity_age: String,
     last_activity_at: String,
+    last_activity_age: String,
     evidence_record_count: i64,
 }
 
 impl RunRowView {
-    fn from_summary(summary: &RunSummary) -> Self {
+    fn from_summary(summary: &RunSummary, now: DateTime<Utc>) -> Self {
         Self {
             request_id: summary.request_id.clone(),
+            request_id_short: present::short_request_id(&summary.request_id),
             workflow_type: summary.workflow_type.clone(),
             ticket_path: summary.ticket_path.clone(),
+            ticket_stem: present::ticket_stem(&summary.ticket_path),
             risk_tier: summary.risk_tier.clone(),
             queue: summary.queue.as_str(),
+            queue_class: present::queue_class(summary.queue.as_str()),
             sub_status: summary.sub_status.label().to_owned(),
             first_activity_at: ts(&summary.first_activity_at),
+            first_activity_age: present::relative_age(now, summary.first_activity_at),
             last_activity_at: ts(&summary.last_activity_at),
+            last_activity_age: present::relative_age(now, summary.last_activity_at),
             evidence_record_count: summary.evidence_record_count,
         }
     }
@@ -301,11 +321,38 @@ struct EventField {
     value: String,
 }
 
-/// One timeline event, flattened for rendering.
+/// One timeline event, flattened for rendering. `stage` is populated
+/// only for [`TimelineEvent::Stage`] (enhanced timeline treatment,
+/// discovery §5.5); every other variant keeps its generic field list
+/// with content and order unchanged.
 struct EventView {
     kind: &'static str,
     at: String,
+    age: String,
+    stage: Option<StageView>,
     fields: Vec<EventField>,
+}
+
+/// One artifact inside a stage event: display text (schema-aware
+/// shortening, discovery §5.3) plus the full original value for `title`.
+struct ArtifactView {
+    display: String,
+    full: String,
+}
+
+/// The enhanced stage-event view: prominent name, verdict badge class,
+/// muted metadata line, collapsed defects, artifact sub-list.
+struct StageView {
+    name: String,
+    verdict: String,
+    verdict_class: &'static str,
+    started_at: String,
+    started_age: String,
+    ended_at: String,
+    ended_age: String,
+    meta: String,
+    defects: Vec<String>,
+    artifacts: Vec<ArtifactView>,
 }
 
 fn field(name: &'static str, value: String) -> EventField {
@@ -333,7 +380,7 @@ fn joined(values: &[String]) -> String {
 
 impl EventView {
     #[allow(clippy::too_many_lines)]
-    fn from_event(event: &TimelineEvent) -> Self {
+    fn from_event(event: &TimelineEvent, now: DateTime<Utc>) -> Self {
         match event {
             TimelineEvent::Stage {
                 at,
@@ -352,28 +399,51 @@ impl EventView {
                 spend,
                 schema_version,
             } => {
-                let mut fields = vec![
-                    field("stage_id", stage_id.clone()),
-                    field("name", name.clone()),
-                    field("stage_kind", stage_kind.clone()),
-                    field("verdict", verdict.clone()),
-                    field("verdict_kind", verdict_kind.clone()),
-                    field("attempts", attempts.to_string()),
-                    field("started_at", ts(started_at)),
-                    field("ended_at", ts(ended_at)),
-                    field("execution_plane", opt_text(execution_plane.as_deref())),
-                    field("schema_version", schema_version.clone()),
-                    field("artifacts", joined(artifacts)),
-                    field("defects", joined(defects)),
-                    field("model_invocations", model_invocations.len().to_string()),
+                let mut meta = vec![
+                    format!("kind: {stage_kind} ({verdict_kind})"),
+                    format!("attempts: {attempts}"),
+                    format!("plane: {}", opt_text(execution_plane.as_deref())),
+                    format!("model invocations: {}", model_invocations.len()),
                 ];
                 if let Some(spend) = spend {
-                    spend_fields(&mut fields, spend);
+                    meta.push(format!("cost: {}", present::format_usd(spend.cost_usd)));
+                    meta.push(format!("in: {}", present::group_i64(spend.input_tokens)));
+                    meta.push(format!(
+                        "cached: {}",
+                        present::group_i64(spend.cached_input_tokens)
+                    ));
+                    meta.push(format!("out: {}", present::group_i64(spend.output_tokens)));
+                    meta.push(format!(
+                        "invocations: {}",
+                        present::group_i64(spend.invocations)
+                    ));
                 }
+                meta.push(format!("stage_id: {stage_id}"));
+                meta.push(schema_version.clone());
                 Self {
                     kind: "stage",
                     at: ts(at),
-                    fields,
+                    age: present::relative_age(now, *at),
+                    stage: Some(StageView {
+                        name: name.clone(),
+                        verdict: verdict.clone(),
+                        verdict_class: present::verdict_class(verdict),
+                        started_at: ts(started_at),
+                        started_age: present::relative_age(now, *started_at),
+                        ended_at: ts(ended_at),
+                        ended_age: present::relative_age(now, *ended_at),
+                        meta: meta.join(" · "),
+                        defects: defects.clone(),
+                        artifacts: artifacts
+                            .iter()
+                            .map(|artifact| {
+                                let (display, full) =
+                                    present::artifact_display(artifact, schema_version);
+                                ArtifactView { display, full }
+                            })
+                            .collect(),
+                    }),
+                    fields: Vec::new(),
                 }
             }
             TimelineEvent::Approval {
@@ -390,6 +460,8 @@ impl EventView {
             } => Self {
                 kind: "approval",
                 at: ts(at),
+                age: present::relative_age(now, *at),
+                stage: None,
                 fields: vec![
                     field("approval_id", approval_id.clone()),
                     field("gate", gate.clone()),
@@ -412,6 +484,8 @@ impl EventView {
             } => Self {
                 kind: "consumption",
                 at: ts(at),
+                age: present::relative_age(now, *at),
+                stage: None,
                 fields: vec![
                     field("approval_id", approval_id.clone()),
                     field("gate", gate.clone()),
@@ -449,6 +523,8 @@ impl EventView {
                 Self {
                     kind: "escalation",
                     at: ts(at),
+                    age: present::relative_age(now, *at),
+                    stage: None,
                     fields,
                 }
             }
@@ -461,6 +537,8 @@ impl EventView {
             } => Self {
                 kind: "disposition",
                 at: ts(at),
+                age: present::relative_age(now, *at),
+                stage: None,
                 fields: vec![
                     field("artifact_digest", artifact_digest.clone()),
                     field("author", author.clone()),
@@ -476,6 +554,8 @@ impl EventView {
             } => Self {
                 kind: "unreadable-record",
                 at: ts(at),
+                age: present::relative_age(now, *at),
+                stage: None,
                 fields: vec![
                     field("seq", seq.to_string()),
                     field("record_hash", record_hash.clone()),
@@ -492,6 +572,8 @@ impl EventView {
                 Self {
                     kind: "unattributed-stage-spend",
                     at: ts(at),
+                    age: present::relative_age(now, *at),
+                    stage: None,
                     fields,
                 }
             }
@@ -509,43 +591,51 @@ struct DetailView {
 }
 
 impl DetailView {
-    fn from_detail(detail: &RunDetail) -> Self {
+    fn from_detail(detail: &RunDetail, now: DateTime<Utc>) -> Self {
         Self {
-            summary: RunRowView::from_summary(&detail.summary),
-            events: detail.events.iter().map(EventView::from_event).collect(),
+            summary: RunRowView::from_summary(&detail.summary, now),
+            events: detail
+                .events
+                .iter()
+                .map(|event| EventView::from_event(event, now))
+                .collect(),
             spend: SpendTotalsView::from_spend(&detail.spend),
         }
     }
 }
 
-/// One [`RunSpend`] aggregate, pre-formatted.
+/// One [`RunSpend`] aggregate, pre-formatted (`$`-prefixed two-decimal
+/// cost, locale-plain grouped integers — discovery §5.6). The library
+/// aggregates are formatted verbatim, never re-summed.
 struct SpendTotalsView {
     cost_usd: String,
-    input_tokens: i64,
-    cached_input_tokens: i64,
-    output_tokens: i64,
-    invocations: i64,
+    input_tokens: String,
+    cached_input_tokens: String,
+    output_tokens: String,
+    invocations: String,
 }
 
 impl SpendTotalsView {
     fn from_spend(spend: &RunSpend) -> Self {
         Self {
-            cost_usd: cost(spend.cost_usd),
-            input_tokens: spend.input_tokens,
-            cached_input_tokens: spend.cached_input_tokens,
-            output_tokens: spend.output_tokens,
-            invocations: spend.invocations,
+            cost_usd: present::format_usd(spend.cost_usd),
+            input_tokens: present::group_i64(spend.input_tokens),
+            cached_input_tokens: present::group_i64(spend.cached_input_tokens),
+            output_tokens: present::group_i64(spend.output_tokens),
+            invocations: present::group_i64(spend.invocations),
         }
     }
 }
 
 struct RequestSpendView {
     request_id: String,
+    request_id_short: String,
     totals: SpendTotalsView,
 }
 
 struct SpendGroupView {
     ticket_path: String,
+    ticket_stem: String,
     totals: SpendTotalsView,
     requests: Vec<RequestSpendView>,
 }
@@ -563,12 +653,14 @@ impl SpendReportView {
                 .iter()
                 .map(|group| SpendGroupView {
                     ticket_path: group.ticket_path.clone(),
+                    ticket_stem: present::ticket_stem(&group.ticket_path),
                     totals: SpendTotalsView::from_spend(&group.totals),
                     requests: group
                         .requests
                         .iter()
                         .map(|request| RequestSpendView {
                             request_id: request.request_id.clone(),
+                            request_id_short: present::short_request_id(&request.request_id),
                             totals: SpendTotalsView::from_spend(&request.totals),
                         })
                         .collect(),
@@ -667,6 +759,7 @@ mod tests {
     use axum::body::{Body, to_bytes};
     use axum::http::Request;
     use chrono::TimeZone;
+    use runs::{RequestSpend, SpendGroup};
     use tower::ServiceExt;
 
     fn summary(request_id: &str, queue: Queue) -> RunSummary {
@@ -681,6 +774,12 @@ mod tests {
             last_activity_at: Utc.timestamp_opt(1_766_992_900, 0).unwrap(),
             evidence_record_count: 3,
         }
+    }
+
+    /// Deterministic render-time "now" for view-model tests: 200 s after
+    /// the fixture's `first_activity_at`, 100 s after `last_activity_at`.
+    fn test_now() -> DateTime<Utc> {
+        Utc.timestamp_opt(1_766_993_000, 0).unwrap()
     }
 
     #[test]
@@ -738,7 +837,7 @@ mod tests {
         let html = IndexTemplate {
             depths: QueueDepths::tally(std::slice::from_ref(&row)),
             filter_label: "all",
-            rows: vec![RunRowView::from_summary(&row)],
+            rows: vec![RunRowView::from_summary(&row, test_now())],
         }
         .render()
         .expect("index template renders");
@@ -762,7 +861,7 @@ mod tests {
         let html = IndexTemplate {
             depths: QueueDepths::tally(std::slice::from_ref(&row)),
             filter_label: "all",
-            rows: vec![RunRowView::from_summary(&row)],
+            rows: vec![RunRowView::from_summary(&row, test_now())],
         }
         .render()
         .expect("index template renders");
@@ -779,7 +878,7 @@ mod tests {
         let html = IndexTemplate {
             depths: QueueDepths::tally(std::slice::from_ref(&row)),
             filter_label: "all",
-            rows: vec![RunRowView::from_summary(&row)],
+            rows: vec![RunRowView::from_summary(&row, test_now())],
         }
         .render()
         .expect("index template renders");
@@ -912,5 +1011,349 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    // -- SALSA-3-22 presentation tests (rendered HTML, DB-free). --------
+
+    fn uuid_summary(queue: Queue) -> RunSummary {
+        summary("0193c9e4-7f3a-7000-8000-0123456789ab", queue)
+    }
+
+    fn stage_event(
+        schema_version: &str,
+        defects: Vec<String>,
+        artifacts: Vec<String>,
+    ) -> TimelineEvent {
+        TimelineEvent::Stage {
+            at: Utc.timestamp_opt(1_766_992_810, 0).unwrap(),
+            stage_id: "019b0000-0000-7000-8000-0000000000d1".to_owned(),
+            name: "architect".to_owned(),
+            stage_kind: "deterministic".to_owned(),
+            verdict: "pass".to_owned(),
+            verdict_kind: "pass-fail".to_owned(),
+            attempts: 1,
+            started_at: Utc.timestamp_opt(1_766_992_805, 0).unwrap(),
+            ended_at: Utc.timestamp_opt(1_766_992_808, 0).unwrap(),
+            execution_plane: Some("local".to_owned()),
+            defects,
+            artifacts,
+            model_invocations: Vec::new(),
+            spend: Some(RunSpend {
+                cost_usd: 1.75,
+                input_tokens: 1500,
+                cached_input_tokens: 0,
+                output_tokens: 300,
+                invocations: 2,
+            }),
+            schema_version: schema_version.to_owned(),
+        }
+    }
+
+    fn render_detail(events: Vec<TimelineEvent>) -> String {
+        let detail = RunDetail {
+            summary: uuid_summary(Queue::Escalated),
+            events,
+            spend: RunSpend {
+                cost_usd: 1.57,
+                input_tokens: 409_990,
+                cached_input_tokens: 0,
+                output_tokens: 1_234,
+                invocations: 7,
+            },
+        };
+        DetailTemplate {
+            depths: QueueDepths::tally(std::slice::from_ref(&detail.summary)),
+            run: DetailView::from_detail(&detail, test_now()),
+        }
+        .render()
+        .expect("detail template renders")
+    }
+
+    /// AC1: the index row carries queue/sub-status badge classes, and each
+    /// queue value maps onto its frozen severity class.
+    #[test]
+    fn index_rows_render_queue_and_sub_status_badges() {
+        for (queue, class) in [
+            (Queue::Escalated, "queue-escalated"),
+            (Queue::InFlight, "queue-in-flight"),
+            (Queue::AwaitingRatification, "queue-awaiting-ratification"),
+            (Queue::Terminal, "queue-terminal"),
+        ] {
+            let row = uuid_summary(queue);
+            let html = IndexTemplate {
+                depths: QueueDepths::tally(std::slice::from_ref(&row)),
+                filter_label: "all",
+                rows: vec![RunRowView::from_summary(&row, test_now())],
+            }
+            .render()
+            .expect("index template renders");
+            assert!(
+                html.contains(&format!("badge {class}\">{}", queue.as_str())),
+                "queue badge for {} uses {class}",
+                queue.as_str()
+            );
+            assert!(html.contains("badge badge-sub\">completed"));
+        }
+    }
+
+    /// AC2: a UUID request id is shortened to its first 8 hex chars in the
+    /// link text while the href and the `title` keep the full id; the
+    /// ticket path is reduced to its file stem with the full path in
+    /// `title`.
+    #[test]
+    fn index_rows_shorten_identifiers_without_touching_hrefs() {
+        let row = uuid_summary(Queue::Terminal);
+        let html = IndexTemplate {
+            depths: QueueDepths::tally(std::slice::from_ref(&row)),
+            filter_label: "all",
+            rows: vec![RunRowView::from_summary(&row, test_now())],
+        }
+        .render()
+        .expect("index template renders");
+        assert!(html.contains("href=\"/runs/0193c9e4-7f3a-7000-8000-0123456789ab\""));
+        assert!(html.contains("title=\"0193c9e4-7f3a-7000-8000-0123456789ab\">0193c9e4</a>"));
+        assert!(
+            html.contains(
+                "title=\"docs/tickets/phase-3/SALSA-3-19-dashboard.md\">SALSA-3-19-dashboard<"
+            ),
+            "ticket stem with full path in title"
+        );
+    }
+
+    /// AC3: activity cells show relative ages with the exact RFC 3339
+    /// instant preserved in `title`.
+    #[test]
+    fn index_rows_show_relative_ages_with_iso_titles() {
+        let row = uuid_summary(Queue::InFlight);
+        let html = IndexTemplate {
+            depths: QueueDepths::tally(std::slice::from_ref(&row)),
+            filter_label: "all",
+            rows: vec![RunRowView::from_summary(&row, test_now())],
+        }
+        .render()
+        .expect("index template renders");
+        assert!(html.contains("title=\"2025-12-29T07:20:00Z\">3m ago<"));
+        assert!(html.contains("title=\"2025-12-29T07:21:40Z\">1m ago<"));
+    }
+
+    /// AC4: a stage event renders as a timeline entry with a prominent
+    /// name, verdict badge, defects collapsed in `<details>`, and
+    /// schema-aware artifact shortening (full value in `title`).
+    #[test]
+    fn detail_stage_events_render_timeline_verdict_defects_and_artifacts() {
+        let html = render_detail(vec![stage_event(
+            "evidence-envelope.v1",
+            vec!["critique: unpinned dependency left-pad".to_owned()],
+            vec![format!("sha256:{}", "a".repeat(64))],
+        )]);
+        assert!(html.contains("<ol class=\"timeline\">"));
+        assert!(html.contains("event event-stage"));
+        assert!(html.contains("architect <span class=\"badge verdict-pass\">pass</span>"));
+        assert!(html.contains("<details class=\"defects\">"));
+        assert!(html.contains("<summary>defects (1)</summary>"));
+        assert!(html.contains("critique: unpinned dependency left-pad"));
+        let full = format!("sha256:{}", "a".repeat(64));
+        assert!(html.contains(&format!("title=\"{full}\">sha256:aaaaaaaaaaaa<")));
+    }
+
+    /// AC4 guard: v0 envelopes never shorten artifacts, even digest-shaped
+    /// ones (v0 artifacts are free text by contract).
+    #[test]
+    fn detail_v0_artifacts_are_never_shortened() {
+        let full = format!("sha256:{}", "a".repeat(64));
+        let html = render_detail(vec![stage_event(
+            "evidence-envelope.v0",
+            Vec::new(),
+            vec![full.clone()],
+        )]);
+        assert!(html.contains(&format!("title=\"{full}\">{full}<")));
+        assert!(!html.contains("sha256:aaaaaaaaaaaa<"));
+    }
+
+    /// AC4 guard: every non-stage variant stays visible in library order
+    /// with its generic field list intact.
+    #[test]
+    fn detail_keeps_all_non_stage_variants_visible_in_order() {
+        let at = Utc.timestamp_opt(1_766_992_820, 0).unwrap();
+        let events = vec![
+            stage_event("evidence-envelope.v1", Vec::new(), Vec::new()),
+            TimelineEvent::Approval {
+                at,
+                approval_id: "ap-1".to_owned(),
+                gate: "human-review".to_owned(),
+                state: "granted".to_owned(),
+                approver: Some("mario".to_owned()),
+                approved_digest: None,
+                consumer_key: None,
+                state_changed_by: None,
+                granted_at: at,
+                state_changed_at: None,
+            },
+            TimelineEvent::Consumption {
+                at,
+                approval_id: "ap-1".to_owned(),
+                gate: "human-review".to_owned(),
+                approved_digest: format!("sha256:{}", "b".repeat(64)),
+                consumer_key: "ck-1".to_owned(),
+                consumed_at: at,
+            },
+            TimelineEvent::Escalation {
+                at,
+                gate: "builder".to_owned(),
+                iterations: 3,
+                defects: vec!["defect-a".to_owned()],
+                disposition: None,
+            },
+            TimelineEvent::Disposition {
+                at,
+                artifact_digest: format!("sha256:{}", "c".repeat(64)),
+                author: "operator".to_owned(),
+                resolves_evidence_seq: 4,
+                resolves_record_hash: "d".repeat(64),
+            },
+            TimelineEvent::UnreadableRecord {
+                at,
+                seq: 9,
+                record_hash: "e".repeat(64),
+                detail: "unknown schema_version".to_owned(),
+            },
+            TimelineEvent::UnattributedStageSpend {
+                at,
+                stage_id: "019b0000-0000-7000-8000-0000000000ff".to_owned(),
+                spend: RunSpend::zero(),
+            },
+        ];
+        let html = render_detail(events);
+        let kinds = [
+            "event event-stage",
+            "event event-approval",
+            "event event-consumption",
+            "event event-escalation",
+            "event event-disposition",
+            "event event-unreadable-record",
+            "event event-unattributed-stage-spend",
+        ];
+        let mut last = 0;
+        for kind in kinds {
+            let index = html.find(kind).unwrap_or_else(|| panic!("{kind} present"));
+            assert!(index > last, "{kind} appears in library order");
+            last = index;
+        }
+        // The generic field lists stay intact for non-stage variants.
+        for needle in [
+            "approval_id",
+            "consumer_key",
+            "iterations",
+            "resolves_evidence_seq",
+            "record_hash",
+            "stage_id",
+        ] {
+            assert!(html.contains(needle), "field {needle} still rendered");
+        }
+    }
+
+    /// AC5: spend numbers are humanized — `$`-prefixed two-decimal cost
+    /// and thousands-grouped token counts — and the spend page carries the
+    /// group/request/grand-total row hierarchy.
+    #[test]
+    fn spend_page_formats_numbers_and_marks_row_hierarchy() {
+        let totals = RunSpend {
+            cost_usd: 1.57,
+            input_tokens: 409_990,
+            cached_input_tokens: 0,
+            output_tokens: 1_234,
+            invocations: 2,
+        };
+        let report = SpendReport {
+            groups: vec![SpendGroup {
+                ticket_path: "docs/tickets/phase-3/SALSA-3-19-dashboard.md".to_owned(),
+                totals: totals.clone(),
+                requests: vec![RequestSpend {
+                    request_id: "0193c9e4-7f3a-7000-8000-0123456789ab".to_owned(),
+                    totals: totals.clone(),
+                }],
+            }],
+            total: totals,
+        };
+        let html = SpendTemplate {
+            depths: QueueDepths::tally(&[]),
+            report: SpendReportView::from_report(&report),
+        }
+        .render()
+        .expect("spend template renders");
+        assert!(html.contains("$1.57"));
+        assert!(html.contains("409,990"));
+        assert!(html.contains("1,234"));
+        assert!(html.contains("tr class=\"spend-group\""));
+        assert!(html.contains("tr class=\"spend-request\""));
+        assert!(html.contains("tr class=\"spend-grand-total\""));
+        assert!(html.contains(">SALSA-3-19-dashboard<"));
+        assert!(html.contains("title=\"0193c9e4-7f3a-7000-8000-0123456789ab\">0193c9e4</a>"));
+    }
+
+    /// AC6/AC7 structural guard: every page renders with the inline
+    /// stylesheet and zero scripts or external fetches.
+    #[test]
+    fn rendered_pages_have_inline_css_and_no_scripts_or_external_urls() {
+        let row = uuid_summary(Queue::InFlight);
+        let index = IndexTemplate {
+            depths: QueueDepths::tally(std::slice::from_ref(&row)),
+            filter_label: "all",
+            rows: vec![RunRowView::from_summary(&row, test_now())],
+        }
+        .render()
+        .expect("index renders");
+        let detail = render_detail(vec![stage_event(
+            "evidence-envelope.v1",
+            Vec::new(),
+            Vec::new(),
+        )]);
+        let spend = SpendTemplate {
+            depths: QueueDepths::tally(&[]),
+            report: SpendReportView::from_report(&SpendReport {
+                groups: Vec::new(),
+                total: RunSpend::zero(),
+            }),
+        }
+        .render()
+        .expect("spend renders");
+        for (page, html) in [("index", &index), ("detail", &detail), ("spend", &spend)] {
+            assert!(html.contains("<style>"), "{page} carries the inline CSS");
+            assert!(!html.contains("<script"), "{page} has no scripts");
+            assert!(
+                !html.contains("href=\"http"),
+                "{page} has no external links"
+            );
+            assert!(!html.contains("src=\"http"), "{page} fetches nothing");
+            assert!(!html.contains("url(http"), "{page} CSS fetches nothing");
+            assert!(!html.contains("@import"), "{page} CSS imports nothing");
+        }
+    }
+
+    /// AC7: every page keeps its frozen empty-state message.
+    #[test]
+    fn empty_states_are_rendered_on_every_page() {
+        let index = IndexTemplate {
+            depths: QueueDepths::tally(&[]),
+            filter_label: "all",
+            rows: Vec::new(),
+        }
+        .render()
+        .expect("index renders");
+        assert!(index.contains("No runs in this view."));
+
+        let detail = render_detail(Vec::new());
+        assert!(detail.contains("No timeline events."));
+
+        let spend = SpendTemplate {
+            depths: QueueDepths::tally(&[]),
+            report: SpendReportView::from_report(&SpendReport {
+                groups: Vec::new(),
+                total: RunSpend::zero(),
+            }),
+        }
+        .render()
+        .expect("spend renders");
+        assert!(spend.contains("No attributed spend."));
     }
 }

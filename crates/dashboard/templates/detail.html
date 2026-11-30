@@ -3,50 +3,84 @@
 {% block title %}SALSA run {{ run.summary.request_id }}{% endblock %}
 
 {% block content %}
-<h1>Run {{ run.summary.request_id }}</h1>
+<h1 class="mono" title="{{ run.summary.request_id }}">Run {{ run.summary.request_id_short }}</h1>
+<p>
+  <span class="badge {{ run.summary.queue_class }}">{{ run.summary.queue }}</span>
+  <span class="badge badge-sub">{{ run.summary.sub_status }}</span>
+</p>
+<div class="table-wrap">
 <table>
   <tbody>
+    <tr><th>request_id</th><td class="mono">{{ run.summary.request_id }}</td></tr>
     <tr><th>workflow</th><td>{{ run.summary.workflow_type }}</td></tr>
-    <tr><th>ticket</th><td>{{ run.summary.ticket_path }}</td></tr>
+    <tr><th>ticket</th><td><span title="{{ run.summary.ticket_path }}">{{ run.summary.ticket_stem }}</span></td></tr>
     <tr><th>tier</th><td>{{ run.summary.risk_tier }}</td></tr>
-    <tr><th>queue</th><td>{{ run.summary.queue }}</td></tr>
-    <tr><th>sub-status</th><td>{{ run.summary.sub_status }}</td></tr>
-    <tr><th>first activity</th><td>{{ run.summary.first_activity_at }}</td></tr>
-    <tr><th>last activity</th><td>{{ run.summary.last_activity_at }}</td></tr>
-    <tr><th>evidence records</th><td>{{ run.summary.evidence_record_count }}</td></tr>
+    <tr><th>first activity</th><td><span title="{{ run.summary.first_activity_at }}">{{ run.summary.first_activity_age }}</span> — {{ run.summary.first_activity_at }}</td></tr>
+    <tr><th>last activity</th><td><span title="{{ run.summary.last_activity_at }}">{{ run.summary.last_activity_age }}</span> — {{ run.summary.last_activity_at }}</td></tr>
+    <tr><th>evidence records</th><td class="num">{{ run.summary.evidence_record_count }}</td></tr>
   </tbody>
 </table>
+</div>
 
 <h2>Spend</h2>
+<div class="table-wrap">
 <table>
   <thead>
-    <tr><th>cost_usd</th><th>input_tokens</th><th>cached_input_tokens</th><th>output_tokens</th><th>invocations</th></tr>
+    <tr><th class="num">cost_usd</th><th class="num">input_tokens</th><th class="num">cached_input_tokens</th><th class="num">output_tokens</th><th class="num">invocations</th></tr>
   </thead>
   <tbody>
     <tr>
-      <td>{{ run.spend.cost_usd }}</td>
-      <td>{{ run.spend.input_tokens }}</td>
-      <td>{{ run.spend.cached_input_tokens }}</td>
-      <td>{{ run.spend.output_tokens }}</td>
-      <td>{{ run.spend.invocations }}</td>
+      <td class="num">{{ run.spend.cost_usd }}</td>
+      <td class="num">{{ run.spend.input_tokens }}</td>
+      <td class="num">{{ run.spend.cached_input_tokens }}</td>
+      <td class="num">{{ run.spend.output_tokens }}</td>
+      <td class="num">{{ run.spend.invocations }}</td>
     </tr>
   </tbody>
 </table>
+</div>
 
 <h2>Timeline</h2>
 {% if run.events.is_empty() %}
 <p class="empty">No timeline events.</p>
 {% else %}
-{% for event in run.events %}
-<section class="event">
-  <h3>{{ event.kind }} — {{ event.at }}</h3>
-  <dl>
-    {% for field in event.fields %}
-    <dt>{{ field.name }}</dt>
-    <dd>{{ field.value }}</dd>
-    {% endfor %}
-  </dl>
-</section>
-{% endfor %}
+<ol class="timeline">
+  {% for event in run.events %}
+  <li>
+  <section class="event event-{{ event.kind }}">
+    {% if let Some(stage) = event.stage %}
+    <h3>{{ stage.name }} <span class="badge {{ stage.verdict_class }}">{{ stage.verdict }}</span></h3>
+    <p class="muted"><span class="badge badge-sub">stage</span> <span title="{{ event.at }}">{{ event.age }}</span> · started <span title="{{ stage.started_at }}">{{ stage.started_age }}</span> · ended <span title="{{ stage.ended_at }}">{{ stage.ended_age }}</span></p>
+    <p class="meta muted">{{ stage.meta }}</p>
+    {% if !stage.defects.is_empty() %}
+    <details class="defects">
+      <summary>defects ({{ stage.defects.len() }})</summary>
+      <ul>
+        {% for defect in stage.defects %}
+        <li>{{ defect }}</li>
+        {% endfor %}
+      </ul>
+    </details>
+    {% endif %}
+    {% if !stage.artifacts.is_empty() %}
+    <ul class="artifacts">
+      {% for artifact in stage.artifacts %}
+      <li class="mono" title="{{ artifact.full }}">{{ artifact.display }}</li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+    {% else %}
+    <h3><span class="badge badge-sub">{{ event.kind }}</span> <span title="{{ event.at }}">{{ event.age }}</span> <span class="muted">{{ event.at }}</span></h3>
+    <dl>
+      {% for field in event.fields %}
+      <dt>{{ field.name }}</dt>
+      <dd>{{ field.value }}</dd>
+      {% endfor %}
+    </dl>
+    {% endif %}
+  </section>
+  </li>
+  {% endfor %}
+</ol>
 {% endif %}
 {% endblock %}

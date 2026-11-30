@@ -325,6 +325,20 @@ fn position(haystack: &str, needle: &str) -> usize {
         .unwrap_or_else(|| panic!("{needle} not found in page"))
 }
 
+/// Local thousands-grouping for parity assertions (SALSA-3-22 renders
+/// token counts grouped); the crate's presentation helpers are private.
+fn grouped(value: i64) -> String {
+    let digits = value.abs().to_string();
+    let mut out = String::new();
+    for (index, ch) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    if value < 0 { format!("-{out}") } else { out }
+}
+
 // ---------------------------------------------------------------------
 // Rendered-page parity with the library the dashboard consumes.
 // ---------------------------------------------------------------------
@@ -416,17 +430,20 @@ async fn detail_page_matches_the_library_show() {
             assert!(page.contains(RUN_TERMINAL));
             assert!(page.contains(detail.summary.sub_status.label()));
             assert!(page.contains(detail.summary.queue.as_str()));
-            // The stage event renders with its library-provided fields.
-            assert!(page.contains("stage —"), "stage event header: {page}");
+            // The stage event renders with its library-provided fields
+            // (SALSA-3-22: timeline entry marker instead of the old
+            // "stage — <at>" header; presentation-only change).
+            assert!(page.contains("event event-stage"), "stage event: {page}");
             assert!(page.contains(STAGE_IMPLEMENT), "{page}");
             assert!(page.contains("pass"), "{page}");
-            // Request spend total is the library aggregate, verbatim
-            // formatting (two attribution rows: 1.25 + 0.50).
+            // Request spend total is the library aggregate (two
+            // attribution rows: 1.25 + 0.50); SALSA-3-22 renders the
+            // two-decimal cost with a `$` prefix and groups token counts.
             assert!(
                 page.contains(&format!("{:.2}", detail.spend.cost_usd)),
                 "{page}"
             );
-            assert!(page.contains(&detail.spend.input_tokens.to_string()));
+            assert!(page.contains(&grouped(detail.spend.input_tokens)));
             // All four queue-depth counts are on the detail page too.
             assert!(page.contains("in-flight: 1"), "{page}");
             assert!(page.contains("awaiting-ratification: 1"), "{page}");
@@ -500,7 +517,8 @@ async fn spend_page_matches_the_library_report() {
             assert!(page.contains(&group.ticket_path));
             assert!(page.contains(&format!("{:.2}", group.totals.cost_usd)));
             assert!(page.contains(&format!("{:.2}", report.total.cost_usd)));
-            assert!(page.contains(&group.totals.input_tokens.to_string()));
+            // SALSA-3-22 groups token counts with thousands separators.
+            assert!(page.contains(&grouped(group.totals.input_tokens)));
             assert!(page.contains(RUN_TERMINAL), "per-request subtotal row");
             // All four queue-depth counts are on the spend page too.
             assert!(page.contains("in-flight: 1"), "{page}");

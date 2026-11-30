@@ -14,6 +14,7 @@
 {% if rows.is_empty() %}
 <p class="empty">No runs in this view.</p>
 {% else %}
+<div class="table-wrap">
 <table>
   <thead>
     <tr>
@@ -25,24 +26,25 @@
       <th>sub-status</th>
       <th>first activity</th>
       <th>last activity</th>
-      <th>records</th>
+      <th class="num">records</th>
     </tr>
   </thead>
   <tbody>
     {% for row in rows %}
     <tr>
-      <td><a href="/runs/{{ row.request_id|urlencode_strict }}">{{ row.request_id }}</a></td>
+      <td><a class="mono" href="/runs/{{ row.request_id|urlencode_strict }}" title="{{ row.request_id }}">{{ row.request_id_short }}</a></td>
       <td>{{ row.workflow_type }}</td>
-      <td>{{ row.ticket_path }}</td>
+      <td><span title="{{ row.ticket_path }}">{{ row.ticket_stem }}</span></td>
       <td>{{ row.risk_tier }}</td>
-      <td>{{ row.queue }}</td>
-      <td>{{ row.sub_status }}</td>
-      <td>{{ row.first_activity_at }}</td>
-      <td>{{ row.last_activity_at }}</td>
-      <td>{{ row.evidence_record_count }}</td>
+      <td><span class="badge {{ row.queue_class }}">{{ row.queue }}</span></td>
+      <td><span class="badge badge-sub">{{ row.sub_status }}</span></td>
+      <td><span title="{{ row.first_activity_at }}">{{ row.first_activity_age }}</span></td>
+      <td><span title="{{ row.last_activity_at }}">{{ row.last_activity_age }}</span></td>
+      <td class="num">{{ row.evidence_record_count }}</td>
     </tr>
     {% endfor %}
   </tbody>
 </table>
+</div>
 {% endif %}
 {% endblock %}
