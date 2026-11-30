@@ -1,7 +1,7 @@
 # SALSA-3-11 — Fail-closed ticket lint at plan intake
 
 **Sprint:** 3 / W1 · **Priority:** P0 · **Effort:** S · **Status:**
-PLANNED (discovery merged bf3bd1e; implementation re-plan pending)
+MERGED
 
 **Depends on:** SALSA-3-10 (lint library). Touches `crates/intake`,
 `crates/salsa-cli`.
