@@ -1,7 +1,7 @@
 # SALSA-3-17 — Runs read model and `salsa runs` index
 
 **Sprint:** 3 / W3 · **Priority:** P0 · **Effort:** M · **Status:**
-PLANNED (discovery merged f14352e; implementation re-plan pending)
+MERGED
 
 **Depends on:** none (W1 complete; reads stores created by SALSA-2-03,
 SALSA-2-05, SALSA-3-12). Touches `crates/**` (a new read-model library
