@@ -64,6 +64,64 @@ this product.
   seam (3-08, ADR-0010).
 - Self-healing direction: CI-red on main becomes intake for the factory
   to fix itself (gap ledger #32, W2 poller skeleton).
+- Ticket contract enforced mechanically: a normative template whose
+  every rule is checked by a deterministic, offline linter — the same
+  library the intake seam consumes, so malformed work is refused before
+  a single model token is spent (3-10, 3-11).
+- Durable admission ledger: every admitted request is an append-only
+  database row written *before* dispatch — restart-safe, idempotent,
+  first-writer-wins; "what entered the factory" is a SQL query, not a
+  log grep (3-12).
+- Convergence is a promise of publishability: result trees are
+  canonicalized and strictly validated at capture with the *same*
+  validator the publish path runs, so an unpublishable artifact fails
+  the run in seconds, not at ship time days later (3-14).
+- The factory's own database is defended from the factory: tests
+  physically cannot touch production state (ungated refusal of the
+  `factory` database before any connection), and `salsa migrate`
+  refuses to run DDL over tables the migration role doesn't own,
+  printing the exact corrective statements (3-13, 3-15).
+
+## Proof-by-incident (2026-11-29 session — the strongest material)
+
+These are *lived* demonstrations, not features. Each one is fully
+reconstructable from the escalations ledger, the evidence chain, and
+git history — which is itself the point.
+
+- **The critique gate refused bad plans — repeatedly.** An
+  implementation plan submitted without its discovery report in
+  context was held **four consecutive times** by the adversarial
+  critique stage ("does not consume the merged discovery report"),
+  then escalated fail-closed at $0.68 spent. No human caught this; the
+  pipeline did. A harness would have cheerfully built from the
+  ungrounded plan. (Run `01a22a1c…`, E-ledger context.)
+- **Fail-closed cost $0.00 when context was missing.** A plan request
+  whose ticket wasn't in the pinned checkout failed deterministically
+  at context-snapshot — before any model was invoked. Zero spend,
+  honest `abandoned` outcome in the evidence envelope. (Run
+  `01a22a08-c62d…`.)
+- **The factory caught its own deployment skew.** Post-merge
+  verification (a SQL query against the new admission ledger) exposed
+  that deployed service images were two days and nine merges stale —
+  "restart ≠ redeploy" (E3-08). The evidence trail, not an outage,
+  surfaced it. Rebuilding then exposed a latent startup defect the
+  test suite structurally couldn't catch; the fix shipped as an
+  ordinary factory ticket with a revert-proof regression test that
+  boots the real binary (3-16), and the incident closed with live
+  evidence: the next admission durably recorded. Gap #34
+  (merge-implies-redeploy) opened from the lesson.
+- **Escalations close with evidence, not assertions.** E3-01, E3-06,
+  E3-07, E3-08 each ended with a merged remediation ticket plus a
+  verifiable artifact: a durable row, a zero-residue assertion, a
+  recreated-incident test, a silent preflight pass on the live
+  stack. The ledger reads as an audit trail because it is one.
+- **Defects became tickets, not hand-fixes.** Under the standing
+  ruling (architect never hand-fixes code), every defect found this
+  session — including ones blocking deployment — was remediated
+  through the same plan → critique → build → verify → merge pipeline
+  as feature work. The remediation lane *is* the factory.
+
+One-pager framing hook: "Ask your harness for its incident ledger."
 
 ## One-pager requirements (W4)
 
