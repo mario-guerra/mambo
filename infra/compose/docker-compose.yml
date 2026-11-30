@@ -201,6 +201,34 @@ services:
     networks:
       - control-plane
 
+  # Read-only operator dashboard (SALSA-3-19): server-rendered runs index,
+  # per-run timeline, and spend roll-up over the typed `runs` read model.
+  # Loopback-only on the host; strictly read-only — the pool forces
+  # default_transaction_read_only=on on every connection (3-20 precedent).
+  dashboard:
+    build:
+      context: ../..
+      dockerfile: infra/compose/Dockerfile.dashboard
+    environment:
+      FACTORY_WRITER_DATABASE_URL: postgresql://factory_writer:${FACTORY_WRITER_PASSWORD}@postgres:5432/factory
+      # Bind all interfaces inside the container; the host publication
+      # below is what stays loopback-only.
+      SALSA_DASHBOARD_BIND_ADDR: 0.0.0.0
+      SALSA_DASHBOARD_PORT: "8088"
+    ports:
+      - "127.0.0.1:8088:8088"
+    healthcheck:
+      # /health is DB-independent: it proves boot, not database reach.
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8088/health"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - control-plane
+
 networks:
   control-plane:
     driver: bridge

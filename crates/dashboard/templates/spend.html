@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+
+{% block title %}SALSA spend{% endblock %}
+
+{% block content %}
+<h1>Spend</h1>
+{% if report.groups.is_empty() %}
+<p class="empty">No attributed spend.</p>
+{% else %}
+{% for group in report.groups %}
+<section class="event">
+  <h3>{{ group.ticket_path }}</h3>
+  <table>
+    <thead>
+      <tr><th>request_id</th><th>cost_usd</th><th>input_tokens</th><th>cached_input_tokens</th><th>output_tokens</th><th>invocations</th></tr>
+    </thead>
+    <tbody>
+      {% for request in group.requests %}
+      <tr>
+        <td><a href="/runs/{{ request.request_id|urlencode_strict }}">{{ request.request_id }}</a></td>
+        <td>{{ request.totals.cost_usd }}</td>
+        <td>{{ request.totals.input_tokens }}</td>
+        <td>{{ request.totals.cached_input_tokens }}</td>
+        <td>{{ request.totals.output_tokens }}</td>
+        <td>{{ request.totals.invocations }}</td>
+      </tr>
+      {% endfor %}
+      <tr>
+        <th>group total</th>
+        <th>{{ group.totals.cost_usd }}</th>
+        <th>{{ group.totals.input_tokens }}</th>
+        <th>{{ group.totals.cached_input_tokens }}</th>
+        <th>{{ group.totals.output_tokens }}</th>
+        <th>{{ group.totals.invocations }}</th>
+      </tr>
+    </tbody>
+  </table>
+</section>
+{% endfor %}
+{% endif %}
+<h2>Grand total</h2>
+<table>
+  <thead>
+    <tr><th>cost_usd</th><th>input_tokens</th><th>cached_input_tokens</th><th>output_tokens</th><th>invocations</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>{{ report.total.cost_usd }}</td>
+      <td>{{ report.total.input_tokens }}</td>
+      <td>{{ report.total.cached_input_tokens }}</td>
+      <td>{{ report.total.output_tokens }}</td>
+      <td>{{ report.total.invocations }}</td>
+    </tr>
+  </tbody>
+</table>
+{% endblock %}

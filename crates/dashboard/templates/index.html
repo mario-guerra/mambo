@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+
+{% block title %}SALSA runs — {{ filter_label }}{% endblock %}
+
+{% block content %}
+<h1>Runs ({{ filter_label }})</h1>
+<p class="filters">
+  <a href="/">all</a>
+  <a href="/?queue=in-flight">in-flight</a>
+  <a href="/?queue=awaiting-ratification">awaiting-ratification</a>
+  <a href="/?queue=escalated">escalated</a>
+  <a href="/?queue=terminal">terminal</a>
+</p>
+{% if rows.is_empty() %}
+<p class="empty">No runs in this view.</p>
+{% else %}
+<table>
+  <thead>
+    <tr>
+      <th>request_id</th>
+      <th>workflow</th>
+      <th>ticket</th>
+      <th>tier</th>
+      <th>queue</th>
+      <th>sub-status</th>
+      <th>first activity</th>
+      <th>last activity</th>
+      <th>records</th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for row in rows %}
+    <tr>
+      <td><a href="/runs/{{ row.request_id|urlencode_strict }}">{{ row.request_id }}</a></td>
+      <td>{{ row.workflow_type }}</td>
+      <td>{{ row.ticket_path }}</td>
+      <td>{{ row.risk_tier }}</td>
+      <td>{{ row.queue }}</td>
+      <td>{{ row.sub_status }}</td>
+      <td>{{ row.first_activity_at }}</td>
+      <td>{{ row.last_activity_at }}</td>
+      <td>{{ row.evidence_record_count }}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+{% endblock %}

@@ -1,0 +1,52 @@
+{% extends "base.html" %}
+
+{% block title %}SALSA run {{ run.summary.request_id }}{% endblock %}
+
+{% block content %}
+<h1>Run {{ run.summary.request_id }}</h1>
+<table>
+  <tbody>
+    <tr><th>workflow</th><td>{{ run.summary.workflow_type }}</td></tr>
+    <tr><th>ticket</th><td>{{ run.summary.ticket_path }}</td></tr>
+    <tr><th>tier</th><td>{{ run.summary.risk_tier }}</td></tr>
+    <tr><th>queue</th><td>{{ run.summary.queue }}</td></tr>
+    <tr><th>sub-status</th><td>{{ run.summary.sub_status }}</td></tr>
+    <tr><th>first activity</th><td>{{ run.summary.first_activity_at }}</td></tr>
+    <tr><th>last activity</th><td>{{ run.summary.last_activity_at }}</td></tr>
+    <tr><th>evidence records</th><td>{{ run.summary.evidence_record_count }}</td></tr>
+  </tbody>
+</table>
+
+<h2>Spend</h2>
+<table>
+  <thead>
+    <tr><th>cost_usd</th><th>input_tokens</th><th>cached_input_tokens</th><th>output_tokens</th><th>invocations</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>{{ run.spend.cost_usd }}</td>
+      <td>{{ run.spend.input_tokens }}</td>
+      <td>{{ run.spend.cached_input_tokens }}</td>
+      <td>{{ run.spend.output_tokens }}</td>
+      <td>{{ run.spend.invocations }}</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2>Timeline</h2>
+{% if run.events.is_empty() %}
+<p class="empty">No timeline events.</p>
+{% else %}
+{% for event in run.events %}
+<section class="event">
+  <h3>{{ event.kind }} — {{ event.at }}</h3>
+  <dl>
+    {% for field in event.fields %}
+    <dt>{{ field.name }}</dt>
+    <dd>{{ field.value }}</dd>
+    {% endfor %}
+  </dl>
+</section>
+{% endfor %}
+{% endif %}
+{% endblock %}

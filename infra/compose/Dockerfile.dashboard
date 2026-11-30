@@ -1,0 +1,17 @@
+FROM rust:1.85-alpine AS builder
+
+WORKDIR /workspace
+RUN apk add --no-cache build-base
+COPY crates /workspace/crates
+COPY contracts/schemas /workspace/contracts/schemas
+COPY contracts/stages /workspace/contracts/stages
+
+WORKDIR /workspace/crates
+RUN cargo build --release --package dashboard --bin dashboard
+
+FROM alpine:3.20
+# curl: the compose healthcheck probes /health over HTTP.
+RUN apk add --no-cache curl
+COPY --from=builder /workspace/crates/target/release/dashboard /usr/local/bin/dashboard
+
+ENTRYPOINT ["/usr/local/bin/dashboard"]

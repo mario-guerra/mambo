@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}SALSA dashboard{% endblock %}</title>
+<style>
+  body { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; margin: 1.5rem; color: #1a1a1a; }
+  header { border-bottom: 2px solid #1a1a1a; padding-bottom: 0.75rem; margin-bottom: 1rem; }
+  nav a { margin-right: 1rem; }
+  ul.depths { list-style: none; padding: 0; display: flex; gap: 1.5rem; margin: 0.5rem 0 0 0; }
+  ul.depths li { background: #f0f0f0; padding: 0.2rem 0.6rem; border-radius: 4px; }
+  table { border-collapse: collapse; width: 100%; margin-top: 0.5rem; }
+  th, td { border: 1px solid #ccc; padding: 0.3rem 0.5rem; text-align: left; vertical-align: top; }
+  th { background: #f0f0f0; }
+  p.filters a { margin-right: 0.75rem; }
+  p.empty { color: #555; font-style: italic; }
+  section.event { border: 1px solid #ccc; border-radius: 4px; padding: 0.5rem 0.75rem; margin: 0.5rem 0; }
+  section.event h3 { margin: 0 0 0.4rem 0; font-size: 1rem; }
+  dl { display: grid; grid-template-columns: max-content 1fr; gap: 0.15rem 1rem; margin: 0; }
+  dt { color: #555; }
+  dd { margin: 0; overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<header>
+  <nav>
+    <a href="/">runs</a>
+    <a href="/spend">spend</a>
+  </nav>
+  <ul class="depths">
+    <li>in-flight: {{ depths.in_flight }}</li>
+    <li>awaiting-ratification: {{ depths.awaiting_ratification }}</li>
+    <li>escalated: {{ depths.escalated }}</li>
+    <li>terminal: {{ depths.terminal }}</li>
+  </ul>
+</header>
+<main>
+{% block content %}{% endblock %}
+</main>
+</body>
+</html>

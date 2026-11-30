@@ -41,6 +41,7 @@ docker compose --profile dev up -d
 | Jaeger UI | `http://127.0.0.1:16686` | Loopback |
 | Restate ingress/admin | `127.0.0.1:8080` / `127.0.0.1:9070` | Loopback |
 | Intake (`POST /requests`) | `127.0.0.1:3000` | Loopback |
+| Dashboard (`GET /`) | `http://127.0.0.1:8088` | Loopback |
 
 The database is `factory`. `factory_migrate` is the future DDL role and
 `factory_writer` is the runtime role. This ticket creates both as login roles
@@ -186,6 +187,25 @@ alert payloads are secret-redacted; no URL or credential ever appears.
 Deploy with `docker compose build alerter && docker compose up -d alerter`;
 roll back by stopping the service (`docker compose rm -sf alerter`) — it
 owns no factory state, so removal is side-effect-free.
+
+## Operator dashboard
+
+The `dashboard` service (SALSA-3-19) is a read-only, server-rendered HTML
+view over the typed `runs` read model — the same library surface `salsa
+runs` uses. Open `http://127.0.0.1:8088` for the runs index (filter with
+`?queue=in-flight|awaiting-ratification|escalated|terminal`), click a run
+for its per-request timeline and spend, and `http://127.0.0.1:8088/spend`
+for the factory-wide spend roll-up. Every page shows the four queue-depth
+counts, derived from the same single query as the page body.
+
+The service is GET-only (mutating methods get 405) and connects with
+`default_transaction_read_only=on`, so PostgreSQL itself rejects any write
+on its connections. It binds loopback-only on the host (`127.0.0.1:8088`)
+and needs no volume: templates are compiled into the binary. `/health` is
+database-independent — the container goes healthy even while PostgreSQL is
+unreachable; pages then render a generic 500 until it returns. Deploy with
+`docker compose build dashboard && docker compose up -d dashboard`; roll
+back with `docker compose rm -sf dashboard` — it owns no factory state.
 
 ## Preserved pre-rename volumes
 

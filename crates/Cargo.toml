@@ -15,6 +15,7 @@ members = [
     "approvals",
     "identity",
     "runs",
+    "dashboard",
     "salsa-cli",
     "sandbox",
 ]
