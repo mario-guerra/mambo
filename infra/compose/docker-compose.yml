@@ -62,6 +62,8 @@ services:
       SALSA_RESTATE_INGRESS_URL: http://restate:8080
       SALSA_INTAKE_BIND_ADDR: 0.0.0.0
       SALSA_INTAKE_PORT: "3000"
+      # SALSA-3-12: durable admission records via the runtime writer role.
+      FACTORY_WRITER_DATABASE_URL: postgresql://factory_writer:${FACTORY_WRITER_PASSWORD}@postgres:5432/factory
     volumes:
       - ../..:/srv/repo:ro
     ports:

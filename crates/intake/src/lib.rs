@@ -6,7 +6,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 use axum::{
@@ -18,16 +18,20 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use chrono::Utc;
 use contracts::{
-    ExecutionPlane, PolicyDecision, PolicyDecisionValue, REQUEST_SCHEMA_VERSION, RequestEnvelope,
-    RequestTarget, RequestType, RiskTier,
+    ExecutionPlane, PolicyDecisionValue, REQUEST_SCHEMA_VERSION, RequestEnvelope, RequestTarget,
+    RequestType, RiskTier,
 };
 use jsonschema::Validator;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use utoipa::{OpenApi, ToSchema};
+
+mod store;
+
+pub use store::{IntakeRecord, IntakeStore, MemoryStore, StoreError};
 
 const REQUEST_SCHEMA: &str =
     include_str!("../../../contracts/schemas/request-envelope.v0.schema.json");
@@ -66,17 +70,10 @@ struct IntakeInner {
     local_repositories: HashMap<String, PathBuf>,
     initiator: WorkflowInitiator,
     http: reqwest::Client,
-    requests: Mutex<HashMap<String, StoredRequest>>,
-}
-
-#[derive(Clone)]
-struct StoredRequest {
-    envelope: RequestEnvelope,
-    status: WorkflowStatus,
-    target_refs: Vec<String>,
-    decisions: Vec<PolicyDecision>,
-    invocation_id: String,
-    evidence_ref: Option<String>,
+    /// Durable admission records (SALSA-3-12, E3-01): the sole authority
+    /// for request → invocation → ticket correlation. Restarting intake
+    /// loses nothing.
+    store: IntakeStore,
 }
 
 #[derive(Clone, Copy, Serialize, ToSchema)]
@@ -120,6 +117,10 @@ enum ApiError {
     /// The Restate send was not accepted: the request is NOT admitted (N1,
     /// fail-closed) and the body names the initiation failure.
     Initiation(String),
+    /// A request id was re-submitted with a materially different payload:
+    /// the admitted record is immutable, so the conflicting envelope is
+    /// refused (SALSA-3-12).
+    DuplicateConflict(String),
     Internal(String),
 }
 
@@ -146,6 +147,9 @@ impl IntoResponse for ApiError {
                 Json(json!({ "error": format!("workflow initiation failed: {error}") })),
             )
                 .into_response(),
+            Self::DuplicateConflict(error) => {
+                (StatusCode::CONFLICT, Json(json!({ "error": error }))).into_response()
+            }
             Self::Internal(error) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": error })),
@@ -186,9 +190,16 @@ impl IntakeState {
         operator_token: impl Into<String>,
         local_repositories: HashMap<String, PathBuf>,
         initiator: WorkflowInitiator,
+        store: IntakeStore,
     ) -> Result<Self, IntakeError> {
         let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        Self::with_trusted_root(operator_token, local_repositories, initiator, &repo_root)
+        Self::with_trusted_root(
+            operator_token,
+            local_repositories,
+            initiator,
+            store,
+            &repo_root,
+        )
     }
 
     /// Loads `.lockedfiles` from an explicit trusted repository/config root
@@ -198,6 +209,7 @@ impl IntakeState {
         operator_token: impl Into<String>,
         local_repositories: HashMap<String, PathBuf>,
         initiator: WorkflowInitiator,
+        store: IntakeStore,
         trusted_root: &Path,
     ) -> Result<Self, IntakeError> {
         let operator_token = operator_token.into();
@@ -222,18 +234,29 @@ impl IntakeState {
             local_repositories,
             initiator,
             http,
-            requests: Mutex::new(HashMap::new()),
+            store,
         })))
     }
 
     /// Builds the production state from the environment: bearer token from
     /// `SALSA_OPERATOR_TOKEN`, Restate ingress from `SALSA_RESTATE_INGRESS_URL`
-    /// (required, fail-closed), workflow inputs from `SALSA_CHECKOUT_REF` and
+    /// (required, fail-closed), the durable record store from
+    /// `FACTORY_WRITER_DATABASE_URL` (required, fail-closed; SALSA-3-12),
+    /// workflow inputs from `SALSA_CHECKOUT_REF` and
     /// `SALSA_CONTEXT_BUDGET_BYTES` (harness-value defaults), and the trusted
     /// `.lockedfiles` root from `SALSA_CONFIG_ROOT` when set.
     pub fn from_env(local_repositories: HashMap<String, PathBuf>) -> Result<Self, IntakeError> {
         let token = env::var("SALSA_OPERATOR_TOKEN")
             .map_err(|_| IntakeError::Environment("SALSA_OPERATOR_TOKEN must be set".to_owned()))?;
+        let database_url = env::var("FACTORY_WRITER_DATABASE_URL").map_err(|_| {
+            IntakeError::Environment("FACTORY_WRITER_DATABASE_URL must be set".to_owned())
+        })?;
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy(&database_url)
+            .map_err(|error| {
+                IntakeError::Environment(format!("invalid FACTORY_WRITER_DATABASE_URL: {error}"))
+            })?;
+        let store = IntakeStore::Postgres(pool);
         let ingress_url = env::var("SALSA_RESTATE_INGRESS_URL").map_err(|_| {
             IntakeError::Environment("SALSA_RESTATE_INGRESS_URL must be set".to_owned())
         })?;
@@ -253,10 +276,14 @@ impl IntakeState {
             context_budget_bytes,
         });
         match env::var("SALSA_CONFIG_ROOT") {
-            Ok(root) => {
-                Self::with_trusted_root(token, local_repositories, initiator, Path::new(&root))
-            }
-            Err(_) => Self::new(token, local_repositories, initiator),
+            Ok(root) => Self::with_trusted_root(
+                token,
+                local_repositories,
+                initiator,
+                store,
+                Path::new(&root),
+            ),
+            Err(_) => Self::new(token, local_repositories, initiator, store),
         }
     }
 
@@ -274,19 +301,17 @@ impl IntakeState {
         let mut request: RequestEnvelope = serde_json::from_value(value)
             .map_err(|error| ApiError::InvalidEnvelope(error.to_string()))?;
         let id = request.id.to_string();
-        // Idempotency for the common case: an already-admitted request id
-        // returns the stored response. The workflow itself is keyed by the
-        // request id inside Restate, so a lost store (process restart) simply
-        // surfaces Restate's own idempotent response below.
-        {
-            let requests = self
-                .0
-                .requests
-                .lock()
-                .map_err(|_| ApiError::Internal("request store is unavailable".to_owned()))?;
-            if let Some(existing) = requests.get(&id) {
-                return Ok(submission_response(existing));
-            }
+        // The payload identity is the canonical serialization of the parsed
+        // envelope as submitted, before intake's tier/plane overrides.
+        let ticket_digest = ticket_digest(&request)?;
+
+        // Durable idempotency (SALSA-3-12): the record store — not process
+        // memory — decides whether this request id was already admitted, so
+        // restarts change nothing.
+        if let Some(existing) = self.0.store.find_record(&id).await.map_err(store_error)? {
+            return self
+                .resolve_resubmission(existing, &ticket_digest, &mut request)
+                .await;
         }
 
         let classification =
@@ -298,41 +323,95 @@ impl IntakeState {
         // while applying the scheduler-owned plane decision at intake.
         request.execution_profile.plane_requirements = vec![ExecutionPlane::LinuxContainer];
 
-        let decisions = vec![PolicyDecision {
-            decision: if tier == RiskTier::T3 {
-                PolicyDecisionValue::HumanApprovalRequired
-            } else {
-                PolicyDecisionValue::AutoProceed
-            },
-            rule: format!("{}@{}", classification.rule, policy::POLICY_VERSION),
-            at: Utc::now(),
-        }];
-        let target_refs = pin_targets(&request.targets, &self.0.local_repositories)?;
-        // N1 atomicity, fail-closed: the durable async send must be accepted
-        // by Restate before the request is admitted; otherwise nothing is
-        // stored and the caller receives the named initiation failure.
-        let invocation_id = self.initiate_workflow(&id, &request, &target_refs).await?;
-        let stored = StoredRequest {
-            envelope: request,
-            status: WorkflowStatus::Pending,
-            target_refs,
-            decisions,
-            invocation_id,
-            evidence_ref: None,
+        let policy_decision = if tier == RiskTier::T3 {
+            PolicyDecisionValue::HumanApprovalRequired
+        } else {
+            PolicyDecisionValue::AutoProceed
         };
-        let response = submission_response(&stored);
-        let mut requests = self
+        let target_refs = pin_targets(&request.targets, &self.0.local_repositories)?;
+        let record = IntakeRecord {
+            request_id: id.clone(),
+            ticket_digest: ticket_digest.clone(),
+            requester_principal: request.requester.principal.clone(),
+            submitted_at: request.created_at,
+            risk_tier: tier,
+            target_refs,
+            policy_rule: format!("{}@{}", classification.rule, policy::POLICY_VERSION),
+            policy_decision,
+        };
+        // Fail-closed (E3-01): the admission record must be durable BEFORE
+        // any dispatch. A write failure refuses the request outright, so no
+        // invocation can ever exist without a record.
+        self.0
+            .store
+            .insert_record(&record)
+            .await
+            .map_err(store_error)?;
+        // A concurrent duplicate may have inserted first (the insert is
+        // conflict-tolerant); the durable row is the authority for the
+        // pins, tier, and digest everybody must agree on.
+        let authoritative = self
             .0
-            .requests
-            .lock()
-            .map_err(|_| ApiError::Internal("request store is unavailable".to_owned()))?;
-        // A concurrent duplicate may have admitted first; Restate keyed both
-        // sends to one workflow, so surfacing the earlier record is identical.
-        if let Some(existing) = requests.get(&id) {
-            return Ok(submission_response(existing));
+            .store
+            .find_record(&id)
+            .await
+            .map_err(store_error)?
+            .ok_or_else(|| ApiError::Internal("admitted record is unreadable".to_owned()))?;
+        if authoritative.ticket_digest != ticket_digest {
+            return Err(duplicate_conflict(&id));
         }
-        requests.insert(id, stored);
-        Ok(response)
+        // Restate keys the workflow by the request id, so a concurrent or
+        // repeated send converges on one invocation.
+        let invocation_id = self
+            .initiate_workflow(&id, &request, &authoritative.target_refs)
+            .await?;
+        let invocation_id = self
+            .0
+            .store
+            .record_invocation(&id, &invocation_id)
+            .await
+            .map_err(store_error)?;
+        Ok(submission_response(&authoritative, invocation_id))
+    }
+
+    /// Resolves a re-submitted request id against its immutable admission
+    /// record: identical payloads are idempotent (the stored correlation is
+    /// returned, re-dispatching only when the invocation was never
+    /// recorded), conflicting payloads are refused.
+    async fn resolve_resubmission(
+        &self,
+        existing: IntakeRecord,
+        ticket_digest: &str,
+        request: &mut RequestEnvelope,
+    ) -> Result<SubmissionResponse, ApiError> {
+        if existing.ticket_digest != ticket_digest {
+            return Err(duplicate_conflict(&existing.request_id));
+        }
+        if let Some(invocation_id) = self
+            .0
+            .store
+            .find_invocation(&existing.request_id)
+            .await
+            .map_err(store_error)?
+        {
+            return Ok(submission_response(&existing, invocation_id));
+        }
+        // Admitted-but-undispatched crash/failure window: re-dispatch the
+        // same workflow key (idempotent inside Restate) using the stored
+        // authoritative tier and pins — a moved git ref between submissions
+        // cannot fork the correlation.
+        request.risk.tier = existing.risk_tier;
+        request.execution_profile.plane_requirements = vec![ExecutionPlane::LinuxContainer];
+        let invocation_id = self
+            .initiate_workflow(&existing.request_id, request, &existing.target_refs)
+            .await?;
+        let invocation_id = self
+            .0
+            .store
+            .record_invocation(&existing.request_id, &invocation_id)
+            .await
+            .map_err(store_error)?;
+        Ok(submission_response(&existing, invocation_id))
     }
 
     /// Submits the plan workflow invocation with the durable async send form
@@ -406,20 +485,20 @@ impl IntakeState {
         }
     }
 
-    fn get(&self, id: &str) -> Result<Option<RequestStatusResponse>, ApiError> {
-        let requests = self
+    async fn get(&self, id: &str) -> Result<Option<RequestStatusResponse>, ApiError> {
+        let id = id.to_ascii_lowercase();
+        Ok(self
             .0
-            .requests
-            .lock()
-            .map_err(|_| ApiError::Internal("request store is unavailable".to_owned()))?;
-        Ok(requests
-            .get(&id.to_ascii_lowercase())
-            .map(|request| RequestStatusResponse {
-                id: id.to_ascii_lowercase(),
-                status: status_text(request.status).to_owned(),
-                risk_tier: request.envelope.risk.tier.as_str().to_owned(),
-                target_refs: request.target_refs.clone(),
-                evidence_ref: request.evidence_ref.clone(),
+            .store
+            .find_record(&id)
+            .await
+            .map_err(store_error)?
+            .map(|record| RequestStatusResponse {
+                id,
+                status: status_text(WorkflowStatus::Pending).to_owned(),
+                risk_tier: record.risk_tier.as_str().to_owned(),
+                target_refs: record.target_refs,
+                evidence_ref: None,
             }))
     }
 
@@ -484,7 +563,9 @@ async fn authenticate(
     responses(
         (status = 202, description = "Request accepted and plan workflow initiated", body = SubmissionResponse),
         (status = 401, description = "Bearer authentication required"),
+        (status = 409, description = "Request id was already admitted with a different payload"),
         (status = 422, description = "Request schema validation failed", body = SchemaErrors),
+        (status = 500, description = "Durable admission record could not be written; request not admitted"),
         (status = 502, description = "Workflow initiation was not accepted; request not admitted")
     )
 )]
@@ -514,6 +595,7 @@ async fn get_request(
 ) -> Result<Json<RequestStatusResponse>, StatusCode> {
     match state
         .get(&id)
+        .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     {
         Some(request) => Ok(Json(request)),
@@ -783,15 +865,34 @@ fn status_text(status: WorkflowStatus) -> &'static str {
     }
 }
 
-fn submission_response(request: &StoredRequest) -> SubmissionResponse {
-    let _first_policy_decision = request.decisions.first();
+fn submission_response(record: &IntakeRecord, invocation_id: String) -> SubmissionResponse {
     SubmissionResponse {
-        id: request.envelope.id.to_string(),
-        status: status_text(request.status).to_owned(),
-        risk_tier: request.envelope.risk.tier.as_str().to_owned(),
-        target_refs: request.target_refs.clone(),
-        invocation_id: request.invocation_id.clone(),
+        id: record.request_id.clone(),
+        status: status_text(WorkflowStatus::Pending).to_owned(),
+        risk_tier: record.risk_tier.as_str().to_owned(),
+        target_refs: record.target_refs.clone(),
+        invocation_id,
     }
+}
+
+/// `sha256:` + hex digest of the canonical serialization of the parsed
+/// envelope — deterministic across clients' JSON key ordering, and computed
+/// before intake's tier/plane overrides so it captures the submitted intent.
+fn ticket_digest(envelope: &RequestEnvelope) -> Result<String, ApiError> {
+    let canonical = serde_json::to_string(envelope)
+        .map_err(|error| ApiError::Internal(format!("envelope is unserializable: {error}")))?;
+    Ok(format!("sha256:{:x}", Sha256::digest(canonical.as_bytes())))
+}
+
+fn store_error(error: StoreError) -> ApiError {
+    ApiError::Internal(error.to_string())
+}
+
+fn duplicate_conflict(request_id: &str) -> ApiError {
+    ApiError::DuplicateConflict(format!(
+        "request {request_id} was already admitted with a different payload; \
+         admission records are immutable"
+    ))
 }
 
 #[cfg(test)]
@@ -811,15 +912,14 @@ mod tests {
         http::{Request, StatusCode, header::AUTHORIZATION},
     };
     use contracts::{
-        ExecutionPlane, PolicyDecisionValue, REQUEST_SCHEMA_VERSION, RequestTarget, RequestType,
-        RiskTier,
+        PolicyDecisionValue, REQUEST_SCHEMA_VERSION, RequestTarget, RequestType, RiskTier,
     };
     use serde_json::{Value, json};
     use tower::ServiceExt;
 
     use super::{
-        IntakeState, RestateInitiator, WorkflowInitiator, classify_request, load_locked_globs,
-        openapi_document, router,
+        IntakeState, IntakeStore, MemoryStore, RestateInitiator, WorkflowInitiator,
+        classify_request, load_locked_globs, openapi_document, router,
     };
 
     const REQUEST_ID: &str = "018f47a1-7b6c-7abc-8def-0123456789ab";
@@ -848,12 +948,19 @@ mod tests {
     }
 
     fn fixture_repository() -> (PathBuf, String) {
+        // The timestamp alone can collide across concurrently starting
+        // tests; a process-wide counter keeps every fixture path unique.
+        static FIXTURE_SEQUENCE: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let sequence = FIXTURE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("clock after epoch")
             .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("salsa-intake-git-{}-{unique}", std::process::id()));
+        let path = std::env::temp_dir().join(format!(
+            "salsa-intake-git-{}-{unique}-{sequence}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&path).expect("create fixture repo");
         run_git(&path, ["init", "-q"]);
         run_git(&path, ["config", "user.name", "Intake Test"]);
@@ -898,12 +1005,36 @@ mod tests {
     }
 
     fn state_with_initiator(repository: PathBuf, initiator: WorkflowInitiator) -> IntakeState {
+        state_with_parts(
+            repository,
+            initiator,
+            IntakeStore::Memory(MemoryStore::new()),
+        )
+    }
+
+    fn state_with_parts(
+        repository: PathBuf,
+        initiator: WorkflowInitiator,
+        store: IntakeStore,
+    ) -> IntakeState {
         IntakeState::new(
             "secret",
             HashMap::from([(TARGET_REPO.to_owned(), repository)]),
             initiator,
+            store,
         )
         .expect("valid intake state")
+    }
+
+    /// Reserves a loopback address with nothing listening: any dispatch
+    /// attempt against it fails as an initiation error (HTTP 502).
+    fn unreachable_initiator() -> WorkflowInitiator {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("probe listener");
+        WorkflowInitiator::Restate(RestateInitiator {
+            ingress_url: format!("http://{}", listener.local_addr().expect("probe port")),
+            checkout_ref: "salsa".to_owned(),
+            context_budget_bytes: 524_288,
+        })
     }
 
     fn request(app: axum::Router, method: &str, uri: &str, body: Option<String>) -> ResponseData {
@@ -1025,18 +1156,22 @@ mod tests {
             json!([format!("{TARGET_REPO}@{expected_sha}")])
         );
         {
-            let requests = state.0.requests.lock().expect("request store available");
-            let stored = requests.get(REQUEST_ID).expect("request is stored");
-            assert_eq!(
-                stored.envelope.execution_profile.plane_requirements,
-                [ExecutionPlane::LinuxContainer]
+            let record = block_on(state.0.store.find_record(REQUEST_ID))
+                .expect("request store available")
+                .expect("request is stored");
+            assert_eq!(record.risk_tier, RiskTier::T2);
+            assert_eq!(record.requester_principal, "operator");
+            assert_eq!(record.policy_decision, PolicyDecisionValue::AutoProceed);
+            assert!(record.policy_rule.ends_with(policy::POLICY_VERSION));
+            assert!(
+                record.ticket_digest.starts_with("sha256:") && record.ticket_digest.len() == 71,
+                "{}",
+                record.ticket_digest
             );
-            assert_eq!(stored.decisions.len(), 1);
-            assert_eq!(
-                stored.decisions[0].decision,
-                PolicyDecisionValue::AutoProceed
-            );
-            assert!(stored.decisions[0].rule.ends_with(policy::POLICY_VERSION));
+            let invocation = block_on(state.0.store.find_invocation(REQUEST_ID))
+                .expect("request store available")
+                .expect("invocation is recorded");
+            assert_eq!(invocation, "stub-invocation");
         }
 
         let duplicate = request(app.clone(), "POST", "/requests", Some(body));
@@ -1120,6 +1255,12 @@ mod tests {
         assert_eq!(request["request"]["id"], REQUEST_ID);
         assert_eq!(request["checkout_ref"], "salsa");
         assert_eq!(request["context_budget_bytes"], 524_288);
+        // The scheduler-owned plane decision is applied to the dispatched
+        // envelope at intake.
+        assert_eq!(
+            request["request"]["execution_profile"]["plane_requirements"],
+            json!(["linux-container"])
+        );
         assert_eq!(
             request["target_refs"],
             json!([format!("{TARGET_REPO}@{expected_sha}")])
@@ -1128,24 +1269,16 @@ mod tests {
     }
 
     /// N1 fail-closed: when the ingress is unreachable the send is not
-    /// accepted, the response is an upstream failure naming the initiation
-    /// failure, and the request is NOT admitted.
+    /// accepted and the response is an upstream failure naming the
+    /// initiation failure. Under SALSA-3-12 the durable admission record is
+    /// written BEFORE the dispatch attempt, so the failure leaves exactly
+    /// the recoverable state: a record with no invocation correlation.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn unreachable_ingress_fails_closed_without_admitting() {
-        // Bind-and-drop reserves a loopback port with nothing listening.
-        let unreachable = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("probe listener");
-            format!("http://{}", listener.local_addr().expect("probe port"))
-        };
+    async fn unreachable_ingress_fails_closed_leaving_a_recoverable_record() {
         let (repository, _) = fixture_repository();
-        let app = router(state_with_initiator(
-            repository.clone(),
-            WorkflowInitiator::Restate(RestateInitiator {
-                ingress_url: unreachable,
-                checkout_ref: "salsa".to_owned(),
-                context_budget_bytes: 524_288,
-            }),
-        ));
+        let store = IntakeStore::Memory(MemoryStore::new());
+        let state = state_with_parts(repository.clone(), unreachable_initiator(), store);
+        let app = router(state.clone());
         let response = app
             .clone()
             .oneshot(
@@ -1167,7 +1300,68 @@ mod tests {
         let error = body["error"].as_str().expect("named initiation error");
         assert!(error.starts_with("workflow initiation failed:"), "{error}");
 
-        // Fail-closed: nothing was half-admitted.
+        // Persistence-before-dispatch: the admission record is durable, the
+        // invocation correlation is absent — never the other way around.
+        assert!(
+            state
+                .0
+                .store
+                .find_record(REQUEST_ID)
+                .await
+                .expect("request store available")
+                .is_some()
+        );
+        assert!(
+            state
+                .0
+                .store
+                .find_invocation(REQUEST_ID)
+                .await
+                .expect("request store available")
+                .is_none()
+        );
+        std::fs::remove_dir_all(repository).expect("remove fixture repo");
+    }
+
+    /// SALSA-3-12 fail-closed: when the durable admission write fails, the
+    /// request is refused as an internal error (HTTP 500) — not as a
+    /// dispatch failure (HTTP 502) — proving no dispatch was ever attempted
+    /// against the deliberately unreachable ingress, and nothing is stored.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn record_write_failure_refuses_admission_without_any_dispatch() {
+        let (repository, _) = fixture_repository();
+        let store = IntakeStore::Memory(MemoryStore::refusing_writes("records volume is gone"));
+        let app = router(state_with_parts(
+            repository.clone(),
+            unreachable_initiator(),
+            store,
+        ));
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/requests")
+                    .header(AUTHORIZATION, "Bearer secret")
+                    .header("content-type", "application/json")
+                    .body(Body::from(valid_request().to_string()))
+                    .expect("build HTTP request"),
+            )
+            .await
+            .expect("router response");
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read response");
+        let body: Value = serde_json::from_slice(&bytes).expect("JSON body");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("records volume is gone")),
+            "{body}"
+        );
+
+        // Refused means invisible: no correlation exists for the id.
         let status = app
             .oneshot(
                 Request::builder()
@@ -1180,6 +1374,111 @@ mod tests {
             .await
             .expect("router response");
         assert_eq!(status.status(), StatusCode::NOT_FOUND);
+        std::fs::remove_dir_all(repository).expect("remove fixture repo");
+    }
+
+    /// SALSA-3-12 recovery + restart durability (memory-double semantics;
+    /// the Postgres equivalent lives in tests/postgres.rs): a record whose
+    /// dispatch failed is healed by an identical re-submission — including
+    /// through a recreated process state sharing only the durable store —
+    /// and ends with exactly one record and one invocation correlation.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn identical_resubmission_recovers_an_undispatched_record() {
+        let (repository, _) = fixture_repository();
+        let store = IntakeStore::Memory(MemoryStore::new());
+        let body = valid_request().to_string();
+
+        let failed = router(state_with_parts(
+            repository.clone(),
+            unreachable_initiator(),
+            store.clone(),
+        ))
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/requests")
+                .header(AUTHORIZATION, "Bearer secret")
+                .header("content-type", "application/json")
+                .body(Body::from(body.clone()))
+                .expect("build HTTP request"),
+        )
+        .await
+        .expect("router response");
+        assert_eq!(failed.status(), StatusCode::BAD_GATEWAY);
+
+        // A fresh state over the same durable store (process restart): the
+        // identical re-submission re-dispatches the same workflow key and
+        // records the invocation correlation.
+        let recovered_state = state_with_parts(repository.clone(), WorkflowInitiator::Stub, store);
+        let recovered = router(recovered_state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/requests")
+                    .header(AUTHORIZATION, "Bearer secret")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .expect("build HTTP request"),
+            )
+            .await
+            .expect("router response");
+        assert_eq!(recovered.status(), StatusCode::ACCEPTED);
+        let bytes = to_bytes(recovered.into_body(), usize::MAX)
+            .await
+            .expect("read response");
+        let response: Value = serde_json::from_slice(&bytes).expect("JSON body");
+        assert_eq!(response["id"], REQUEST_ID);
+        assert_eq!(response["invocation_id"], "stub-invocation");
+        assert_eq!(
+            recovered_state
+                .0
+                .store
+                .find_invocation(REQUEST_ID)
+                .await
+                .expect("request store available")
+                .as_deref(),
+            Some("stub-invocation")
+        );
+        std::fs::remove_dir_all(repository).expect("remove fixture repo");
+    }
+
+    /// SALSA-3-12 duplicate conflict: a request id re-submitted with a
+    /// materially different payload is refused with 409 and the immutable
+    /// original record keeps answering reads.
+    #[test]
+    fn conflicting_payload_for_an_admitted_id_is_refused() {
+        let (repository, _) = fixture_repository();
+        let app = router(state(repository.clone()));
+
+        let accepted = request(
+            app.clone(),
+            "POST",
+            "/requests",
+            Some(valid_request().to_string()),
+        );
+        assert_eq!(accepted.status, StatusCode::ACCEPTED);
+
+        let mut conflicting = valid_request();
+        conflicting["purpose"] = json!("Entirely different work");
+        let refused = request(
+            app.clone(),
+            "POST",
+            "/requests",
+            Some(conflicting.to_string()),
+        );
+        assert_eq!(refused.status, StatusCode::CONFLICT);
+        assert!(
+            refused.body["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("different payload")),
+            "{}",
+            refused.body
+        );
+
+        // The original admission is untouched.
+        let status = request(app, "GET", &format!("/requests/{REQUEST_ID}"), None);
+        assert_eq!(status.status, StatusCode::OK);
+        assert_eq!(status.body["risk_tier"], "T2");
         std::fs::remove_dir_all(repository).expect("remove fixture repo");
     }
 
