@@ -4,7 +4,7 @@ Append-only. Each entry: what happened, evidence, disposition.
 
 ---
 
-## E3-01 — Intake request state is in-memory only (2026-11-29, OPEN)
+## E3-01 — Intake request state is in-memory only (2026-11-29, FIXED)
 
 Discovered during SALSA-3-03 phase-0 discovery
 (`docs/reports/phase-3/SALSA-3-03-discovery.md`): intake state,
@@ -18,8 +18,12 @@ Impact: operator tooling must not rely on intake for request/invocation
 correlation (SALSA-3-03 now queries Restate `sys_invocation` directly);
 `salsa status`-style listings after a restart would be empty.
 
-Disposition: OPEN — candidate W1 ticket (durable intake table in the
-factory database). Not a blocker for W0.
+Disposition: FIXED — SALSA-3-12 (merged 2026-11-29) removed the
+`Mutex<HashMap>` entirely: admissions are recorded in append-only
+`intake_records`/`intake_dispatches` tables (migration
+`intake/0001_intake_records.sql`, applied via `salsa migrate`)
+strictly before Restate dispatch, with idempotent duplicate semantics
+and crash-window re-dispatch recovery from the stored pins.
 
 ---
 
