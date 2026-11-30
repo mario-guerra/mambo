@@ -44,6 +44,32 @@ corresponding `skill_ref.content_hash` repins in
 `contracts/stages/revise.v0.json` (precedent: the A1 extension for
 SALSA-3-07).
 
+**Amendment A4 (2026-11-30, operator-approved):** W2 is restructured
+from a single intake wave into **autonomy closure, ordered by risk**,
+and the **"Auto-merge" non-goal is overridden** — policy-governed
+merge is now an explicit Phase 3 goal per the operator's ruling
+("if we have to wait on a human to review every change then we've
+built another harness, not an autonomous software factory"). W2 build
+order becomes:
+
+1. **Backup/DR** (gap #36, incident E3-09): scheduled off-host
+   `pg_dump` of the factory store plus an alerter backup-staleness
+   check. Hash-chaining is tamper-evidence, not permanence; a VM reset
+   must never again be able to destroy the only copy of the chain.
+2. **Plan execution closure** (gap #35): a converged plan is ratified
+   on-chain and consumed by the factory itself — multi-member
+   sequencing and discovery/GO gates dispatched through the SALSA-2-11
+   execution loop — retiring the D4 architect-subagent carve-out for
+   tickets the loop can execute.
+3. **Merge-policy engine** (gap #33): declarative, operator-defined
+   evidence bars per risk tier (blast radius × reversibility); SALSA
+   merges autonomously when a change's evidence meets its tier's bar,
+   and escalates to the operator only above-tier. Governed by a new
+   ADR authored before the ticket.
+4. **GitHub-issue intake poller** — the original W2 content, unchanged
+   (poller-first per ADR-0010), now deliberately last so the factory
+   can build its own front door autonomously.
+
 **A1 extension (2026-11-29, operator-approved at W0 decomposition):**
 W0-7's skill directives require editing locked stage-skill files. The
 operator grants a T3 exception scoped to **SALSA-3-07 only**, covering
@@ -143,6 +169,10 @@ The ticket format is currently tribal knowledge encoded by example in
 
 ### W2 — GitHub-issue intake
 
+**Restructured by Amendment A4 (2026-11-30):** this section's intake
+content is now W2 item 4, preceded by backup/DR, plan execution
+closure, and the merge-policy engine (see A4 above).
+
 The first non-CLI front door, chosen because it meets users where work
 already lives. **Deployment stance (Amendment A2, 2026-11-29):**
 governed by ADR-0010 — factory instances are operator-owned and
@@ -206,8 +236,11 @@ clause; not buildable without a new scope amendment.**
 
 ## Non-goals (Phase 3 explicitly does not include)
 
-- **Auto-merge.** Merge authority stays human; the ratchet question is
-  revisited no earlier than Phase 4 with track-record data.
+- ~~**Auto-merge.** Merge authority stays human; the ratchet question
+  is revisited no earlier than Phase 4 with track-record data.~~
+  **Overridden by Amendment A4 (2026-11-30):** policy-governed merge
+  under risk-tiered, operator-defined evidence bars is now an explicit
+  Phase 3 goal (W2 item 3).
 - **Write actions in the dashboard.** Approvals stay digest-bound in the
   CLI until the dashboard earns an authenticated write path.
 - **New workflow types.** `review`, `fix`, `investigate`, `maintenance`
