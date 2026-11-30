@@ -1,7 +1,7 @@
 # SALSA-3-22 — Dashboard ergonomics: visual hierarchy, readable identifiers, humane defaults
 
 **Sprint:** 3 / W3 · **Priority:** P1 · **Effort:** S · **Status:**
-PROPOSED
+MERGED (discovery c6ae962, implementation de5b2a0)
 
 **Depends on:** SALSA-3-19 (the dashboard being improved). Touches
 `crates/dashboard/**` only (templates, embedded stylesheet, rendering
