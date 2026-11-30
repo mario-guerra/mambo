@@ -154,3 +154,20 @@ Append the sanitized outputs and the reconciliation table to this exit
 note. **SALSA-3-18 must not be marked closed before that evidence is
 present**, and the §3.2 topology-constant deviation (8 vs predicted 5)
 needs explicit architect ratification.
+
+---
+
+## Architect ratification addendum (2026-11-30)
+
+The §3.2 topology-constant deviation (measured `show` = 8 frames vs the
+delta report's predicted 5; Q2's read-only transaction wrapper
+contributes BEGIN/SET/COMMIT) is **ratified**: the query *set* is
+unchanged, the constant is cardinality-independent, and the tests
+assert the measured values with the N+1 negative control intact.
+
+Live-acceptance status: the E3-09 store loss (see escalations ledger)
+emptied the live database before AC1–AC3 could run against historical
+data. On the re-initialized store, `salsa runs` and `salsa runs spend`
+execute cleanly (empty list, zero totals, exit 0). Full AC1–AC3
+evidence will be captured against the first post-genesis planning run
+(SALSA-3-19 submission).
