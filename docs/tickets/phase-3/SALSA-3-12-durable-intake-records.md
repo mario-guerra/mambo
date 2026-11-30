@@ -1,7 +1,7 @@
 # SALSA-3-12 — Durable intake records (E3-01)
 
 **Sprint:** 3 / W1 · **Priority:** P1 · **Effort:** M · **Status:**
-PROPOSED
+MERGED
 
 **Depends on:** none (if SALSA-3-11 lands first, its refusal-record
 decision defers to this ticket). Touches `crates/intake`, new
