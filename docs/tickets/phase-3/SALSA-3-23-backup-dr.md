@@ -1,7 +1,7 @@
 # SALSA-3-23 — Backup/DR: off-VM database backups with verified restore
 
 **Sprint:** 3 / W2 · **Priority:** P0 · **Effort:** M · **Status:**
-PROPOSED
+MERGED (discovery feaee62 + implementation 697c5a4; live acceptance pending operator ops)
 
 **Depends on:** SALSA-3-20 (the alerter, which gains a backup-staleness
 check). Touches `crates/**` (a new backup binary + one new alerter
