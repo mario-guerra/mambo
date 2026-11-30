@@ -22,11 +22,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bind: IpAddr = env::var("SALSA_INTAKE_BIND_ADDR")
         .unwrap_or_else(|_| "127.0.0.1".to_owned())
         .parse()?;
-    let state = intake::IntakeState::from_env(HashMap::from([(repository_slug, repository_path)]))?;
-
-    tokio::runtime::Builder::new_multi_thread()
+    // The runtime must exist before `IntakeState::from_env`: the store's
+    // `connect_lazy` spawns a pool maintenance task and panics without a
+    // Tokio reactor (E3-08).
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?
-        .block_on(intake::serve(state, SocketAddr::new(bind, port)))?;
+        .build()?;
+    let state = {
+        let _runtime_context = runtime.enter();
+        intake::IntakeState::from_env(HashMap::from([(repository_slug, repository_path)]))?
+    };
+    runtime.block_on(intake::serve(state, SocketAddr::new(bind, port)))?;
     Ok(())
 }
