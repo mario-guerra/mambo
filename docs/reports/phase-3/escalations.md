@@ -4,7 +4,7 @@ Append-only. Each entry: what happened, evidence, disposition.
 
 ---
 
-## E3-01 — Intake request state is in-memory only (2026-11-29, FIXED)
+## E3-01 — Intake request state is in-memory only (2026-11-29, MERGED / NOT LIVE — see E3-08)
 
 Discovered during SALSA-3-03 phase-0 discovery
 (`docs/reports/phase-3/SALSA-3-03-discovery.md`): intake state,
@@ -18,12 +18,17 @@ Impact: operator tooling must not rely on intake for request/invocation
 correlation (SALSA-3-03 now queries Restate `sys_invocation` directly);
 `salsa status`-style listings after a restart would be empty.
 
-Disposition: FIXED — SALSA-3-12 (merged 2026-11-29) removed the
+Disposition: MERGED, not yet live — SALSA-3-12 (merged 2026-11-29) removed the
 `Mutex<HashMap>` entirely: admissions are recorded in append-only
 `intake_records`/`intake_dispatches` tables (migration
 `intake/0001_intake_records.sql`, applied via `salsa migrate`)
 strictly before Restate dispatch, with idempotent duplicate semantics
-and crash-window re-dispatch recovery from the stored pins.
+and crash-window re-dispatch recovery from the stored pins. The
+deployed intake service, however, still runs pre-3-12 code: the image
+rebuild exposed a startup-ordering defect that crash-loops the server
+(E3-08), and the deployment was rolled back to last-known-good.
+Closes for real when SALSA-3-16 merges and the rebuilt image serves a
+durably recorded admission.
 
 ---
 
@@ -227,3 +232,60 @@ Consequences:
 - The `salsa publish` local-target output line "SALSA never merges"
   becomes stale once the merge verb exists; updating it belongs to the
   merge-policy ticket, not to a hand edit now.
+
+---
+
+## E3-08 — Deployed service images stale relative to merged code; SALSA-3-12 intake-server startup defect (2026-11-29, OPEN)
+
+Discovered immediately after merging SALSA-3-12: the first three plan
+submissions following the merge produced **zero rows** in the new
+`intake_records` table. Root cause is two distinct defects.
+
+**(a) Restart ≠ redeploy.** The `intake` and `planning-endpoint`
+service binaries are compiled into their images at `docker build`
+time; `docker compose restart` / `up -d --force-recreate` re-pins the
+repo checkout but keeps the stale binary. Both running images dated
+2026-11-27 — predating every Phase-3 W0 and W1 merge. The post-merge
+"restart planning-endpoint" operational step has therefore never
+deployed new runtime code; it only refreshed the planning context
+snapshot. Nothing before 3-12 happened to require a runtime
+redeployment (W0 changes ran host-side via salsa-cli or in planning
+semantics the stale binary already had), which is why this stayed
+invisible until a merge changed a deployed service's behavior.
+
+**(b) SALSA-3-12 crash on boot.** Rebuilding the intake image exposed
+a defect the ticket's tests could not catch: `intake-server.rs` main
+is synchronous and calls `IntakeState::from_env` — which calls
+`sqlx`'s `connect_lazy`, spawning a background task that requires a
+Tokio reactor — *before* constructing the runtime. The rebuilt
+container crash-loops (`panicked at sqlx-core .../pool/inner.rs:529:
+this functionality requires a Tokio context`). Unit tests construct
+their own runtime and the Postgres integration tests are env-gated
+`#[ignore]`, so no test boots the actual server binary.
+
+Operational response (deployment surgery, no code hand-fix): the
+pre-3-12 image had been pruned by the rebuild, so the last-known-good
+image was rebuilt from commit `9c349a4` (post-3-10, pre-3-12) via a
+temporary worktree and deployed; intake is healthy on pre-3-12
+in-memory admission. The planning-endpoint image remains on its
+2026-11-27 binary and will be rebuilt once the three in-flight W1
+planning runs converge (swapping a service binary mid-journal is a
+Restate replay hazard).
+
+Consequences:
+- E3-01 disposition amended: SALSA-3-12 is merged but NOT live;
+  durable admission takes effect only when the fix ticket lands and
+  the image is rebuilt.
+- Remediation ticket SALSA-3-16 authored (runtime-before-store
+  startup ordering + a smoke test that boots the real server binary).
+- Gap ledger #34 opened: merge must imply redeploy for affected
+  services — an ops verb and eventually a pipeline stage, not an
+  operator memory item.
+- The three requests admitted during the window
+  (`01a22a01-2d4c…`, `01a22a01-2d8c…`, `01a22a01-2db6…`) have no
+  durable intake records; their invocations exist in Restate and
+  proceed normally.
+
+Disposition: OPEN — closes when SALSA-3-16 merges, the intake image
+rebuild boots healthy, and a subsequent admission writes a durable
+record.
