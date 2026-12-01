@@ -58,9 +58,15 @@ change to any other admission check.
    `before` and `after` still returns true.
 5. [ ] Unit tests cover at minimum: a string containing a lone `}`; a
    `b'{'` byte literal; a raw string `r#"{"#` with an unpaired brace;
-   line and block comments containing braces; a nested block comment;
-   an escaped quote inside a string (`"\"}"`); and a real unbalanced
-   source still refusing.
+   a **zero-hash** raw string `r"{"` and byte raw string `br"}"`
+   (their closing delimiter is the bare quote — a previous candidate
+   consumed only hash-terminated closers and masked the rest of the
+   file); line and block comments containing braces; a nested block
+   comment; a **valid** escaped-quote string fixture containing a
+   brace (`"\"}"`), and a **valid** escaped character literal
+   (`'\\'`, `'\''`) — fixtures must be real compilable Rust, each
+   followed by a real `#[test]` function whose extraction is
+   asserted; and a genuinely unbalanced source still refusing.
 6. [ ] No other admission behavior changes. Declarations, deletion and
    test-path findings are untouched.
 
@@ -102,6 +108,10 @@ gap #38)
   the single member that also applies the §2 change and commits it.
   Standalone no-commit discovery members are forbidden in this
   ticket's decomposition.
+- **Maintain exactly one candidate commit at all times.** Apply later
+  changes with `git commit --amend` (never stack a second commit); a
+  prior candidate was held solely for carrying two commits with the
+  required subject. Configure git author identity before committing.
 - This does not change §2 scope, §3 acceptance criteria, or §5
   exclusions.
 
