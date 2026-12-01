@@ -62,3 +62,26 @@ gate.
 ## 5. Permitted new dependencies
 
 None.
+
+## 6. Amendment
+
+(amended 2026-12-01, architect ruling after live execution escalation
+`01a22f13-e055-7294-835b-4c7967fbf85b`; gap #38)
+
+- **Every plan member must produce at least one commit beyond the
+  pinned base.** The execution plane's acceptance contract requires a
+  workload commit (the result tree must differ from the base);
+  read-only or evidence-only members cannot be accepted. A live
+  dogfood run proved the deadlock: the converged plan's discovery
+  member forbade any commit, the stage agent obeyed the plan, and the
+  machinery correctly escalated with "workload produced no commit
+  beyond the pinned base" ($2.04 spent, two review/fix iterations).
+- **Discovery findings are delivered inside commit-producing
+  members.** Any pre-implementation fact-finding this ticket needs is
+  performed within a member that also commits its deliverable — for
+  example, a single member that verifies the harness facts, applies
+  the §2 repair, and commits the fix together with the §3 exit note.
+  Standalone no-commit discovery members are forbidden in this
+  ticket's decomposition.
+- This does not change §2 scope, §3 acceptance criteria, or §4
+  exclusions.
