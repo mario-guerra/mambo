@@ -56,7 +56,14 @@ closed on the same line (live examples on `main`:
    - line comments (`//`) and block comments (`/* */`, including
      nested block comments),
    - string literals (`"…"`, with escape handling) and byte strings
-     (`b"…"`),
+     (`b"…"`). **Multiline strings are valid Rust (take 9 material
+     defect):** a RAW newline inside a plain or byte string literal is
+     legal and MUST be masked, not refused — `main` contains them
+     today (`crates/gh/tests/http_api.rs` PEM fixture,
+     `crates/contracts/src/ticket_lint.rs`, `crates/intake/src/lib.rs`,
+     `crates/salsa-cli/tests/ticket_lint_cli.rs`). Backslash-newline
+     continuation (`"…\` at end of line) likewise. Only a string still
+     open at end of file refuses,
    - raw strings (`r"…"`, `r#"…"#`, any hash depth, and `br…` forms),
    - char and byte-char literals (`'{'`, `b'{'`).
 
@@ -95,8 +102,17 @@ closed on the same line (live examples on `main`:
    inside strings or comments cannot be mistaken for a real test
    attribute (today a string containing a bare `#[test…` line would
    refuse with "unsupported test attribute form").
-3. [ ] The exact current content of `crates/salsa-cli/src/main.rs` (at
-   the pinned base this ticket builds on) passes the scan.
+3. [ ] **EVERY tracked `.rs` file in the repository (at the pinned
+   base this ticket builds on) passes the scan** — not just
+   `crates/salsa-cli/src/main.rs`. This MUST be enforced by a unit
+   test in `crates/gh/src/admission.rs` that walks
+   `git ls-files '*.rs'` from the workspace root and asserts
+   `annotated_functions` refuses none of them. This test is the
+   regression embodiment of gap #43/#44: three consecutive review
+   cycles missed a corpus false positive (take 9: raw newlines in
+   multiline strings refused 4 tracked files) that this test catches
+   mechanically. A claimed false-positive review finding is material
+   only with a corpus witness or a compiling fixture.
 4. [ ] Genuinely unbalanced code braces still refuse, and removed-test
    detection still works: deleting a `#[test]` function between
    `before` and `after` still returns true.
@@ -107,7 +123,9 @@ closed on the same line (live examples on `main`:
    consumed only hash-terminated closers and masked the rest of the
    file); line and block comments containing braces; a nested block
    comment; a **valid** escaped-quote string fixture containing a
-   brace (`"\"}"`), and a **valid** escaped character literal
+   brace (`"\"}"`); a **multiline plain string literal containing a
+   raw newline and a `}`** (PEM-style, take 9 regression); and a
+   **valid** escaped character literal
    (`'\\'`, `'\''`) — fixtures must be real compilable Rust, each
    followed by a real `#[test]` function whose extraction is
    asserted; and a genuinely unbalanced source still refusing.
