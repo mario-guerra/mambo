@@ -91,12 +91,29 @@ closed on the same line (live examples on `main`:
 ## 4. Hard constraint — the fix must publish through the UNFIXED guard
 
 This candidate is itself published through today's byte-counting
-guard. The modified `crates/gh/src/admission.rs` must therefore keep
-**equal counts of raw `{` and `}` bytes** (it is 88/88 today). Pair
-every brace-bearing literal you add (in code or tests), or add a
-compensating brace inside a comment, and verify with
-`python3 -c "s=open('crates/gh/src/admission.rs','rb').read(); print(s.count(b'{'), s.count(b'}'))"`
-before committing.
+guard, which tracks a **running depth over raw `{`/`}` bytes**: it
+refuses if the depth ever goes negative mid-file AND if the final
+depth is nonzero. Equal totals are NOT sufficient — a previous
+accepted candidate was refused at publish (2026-12-01) because a
+`}`-bearing fixture literal appeared before its `{` counterpart,
+dipping the running depth negative while totals stayed 174/174.
+
+The modified `crates/gh/src/admission.rs` must therefore satisfy a
+**prefix-nonnegative, zero-final raw brace scan**: at every byte
+position, `count('{') ≥ count('}')` so far, and equal at EOF. Order
+your fixtures so any `{`-bearing literal precedes its `}`-bearing
+pair (or pair braces within one literal/comment), and verify before
+committing with:
+
+```
+python3 -c "
+s=open('crates/gh/src/admission.rs','rb').read(); d=0
+for i,b in enumerate(s):
+    d += (b==123) - (b==125)
+    assert d>=0, f'negative depth at byte {i}'
+assert d==0, 'nonzero final depth'
+print('raw brace scan OK')"
+```
 
 ## 5. Out of scope
 
