@@ -59,6 +59,23 @@ closed on the same line (live examples on `main`:
      (`b"…"`),
    - raw strings (`r"…"`, `r#"…"#`, any hash depth, and `br…` forms),
    - char and byte-char literals (`'{'`, `b'{'`).
+
+   **Char-literal vs lifetime/label disambiguation (review finding,
+   take 6):** an apostrophe opens a char literal ONLY when it lexes
+   as one — `'x'`, `'\n'`, `'\\'`, `'\''`, `'\xNN'`, `'\u{…}'`.
+   Lifetimes (`'a`, `&'static str`), loop labels (`'outer:`,
+   `break 'outer`), and bounds (`T: 'a`) must NOT open a literal:
+   pairing unrelated apostrophes masks everything between them and
+   can hide a real `#[test]` from removal detection (a false
+   NEGATIVE — the worst guard failure). Practical rule: after a
+   non-`b` apostrophe, treat it as a char literal only if the content
+   matches one char or one valid escape followed by a closing `'`;
+   otherwise it is lifetime/label syntax — consume nothing.
+
+   **Escape validation (review finding, take 6):** only valid escape
+   forms are masked (`\n \r \t \0 \\ \' \" \xNN \u{…}`). A malformed
+   escape (e.g. `'\{'`) must FAIL CLOSED — refuse the file — rather
+   than silently mask its content.
 2. [ ] The `#[test]` attribute/function-signature extraction operates on
    the same literal/comment-stripped view, so attribute-shaped text
    inside strings or comments cannot be mistaken for a real test
@@ -84,8 +101,19 @@ closed on the same line (live examples on `main`:
    `#[tokio::test(flavor = "multi_thread", worker_threads = 2)]`
    lines are accepted and the following function name extracted;
    `#[test_case(1)]`-style unknown attributes still refuse. Each case
-   unit-tested.
-7. [ ] No other admission behavior changes. Declarations, deletion and
+   unit-tested. **Exact accepted grammar (review findings, take 6):**
+   the trimmed line starts with `#[tokio::test(` and ends with `)]`;
+   the argument region between them keeps paren depth ≥ 0 at every
+   byte with final depth 0 relative to the opening paren, and NOTHING
+   (not even whitespace-separated tokens) follows the final `)]` on
+   the line. Malformed forms refuse: `#[tokio::test() junk]`,
+   `#[tokio::test() extra())]`, `#[tokio::test(a))(]`.
+7. [ ] Regression tests for the disambiguation rules: a real
+   `#[test]` function BETWEEN two lifetime-bearing declarations
+   (`fn a<'x>(v: &'x str) …`) is extracted, and its removal is
+   detected; a lone label (`'outer: loop { break 'outer; }`) does not
+   mask subsequent code; a malformed escape (`'\{'`) refuses.
+8. [ ] No other admission behavior changes. Declarations, deletion and
    test-path findings are untouched.
 
 ## 4. Hard constraint — the fix must publish through the UNFIXED guard
