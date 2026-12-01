@@ -84,7 +84,28 @@ before committing.
 
 None.
 
-## 7. Done means
+## 7. Amendment
+
+(amended 2026-12-01, architect ruling after live execution escalation
+`01a23206-6887-7275-b41d-ce598e62c32c`; same class as SALSA-3-25 §6 /
+gap #38)
+
+- **Every plan member must produce at least one commit beyond the
+  pinned base.** The execution plane's acceptance contract requires a
+  workload commit; read-only or evidence-only members cannot be
+  accepted. This ticket's first live run proved it again: the
+  converged plan's discovery member forbade commits, the agent obeyed,
+  and the machinery escalated with "workload produced no commit
+  beyond the pinned base" ($0.82 spent).
+- **Discovery findings are delivered inside commit-producing
+  members.** Any fact-finding this ticket needs is performed within
+  the single member that also applies the §2 change and commits it.
+  Standalone no-commit discovery members are forbidden in this
+  ticket's decomposition.
+- This does not change §2 scope, §3 acceptance criteria, or §5
+  exclusions.
+
+## 8. Done means
 
 `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D
 warnings`, `cargo test --workspace` all green from `crates/`; exactly
