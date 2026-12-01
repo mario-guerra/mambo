@@ -1,6 +1,8 @@
 # ADR-0011: Merge-policy engine — evidence-gated autonomous merge
 
-**Status:** Proposed (awaiting operator ratification) · **Date:**
+**Status:** Accepted (operator-ratified 2026-11-30, as written —
+including the n=1 honesty bound: T2 caps at sample-merge until
+non-operator acceptance signals exist) · **Date:**
 2026-11-30 (file created under explicit operator T3 authorization
 granted with SCOPE.md Amendment A4 — `docs/architecture/adr/*` is
 locked; the operator overrode the Phase 3 "auto-merge" non-goal the
