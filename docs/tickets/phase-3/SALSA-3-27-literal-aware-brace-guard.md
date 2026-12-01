@@ -38,7 +38,7 @@ change to any other admission check.
 
 ## 3. Acceptance criteria
 
-1. The brace-balance scan in `annotated_functions` ignores braces
+1. [ ] The brace-balance scan in `annotated_functions` ignores braces
    that occur inside:
    - line comments (`//`) and block comments (`/* */`, including
      nested block comments),
@@ -46,22 +46,22 @@ change to any other admission check.
      (`b"…"`),
    - raw strings (`r"…"`, `r#"…"#`, any hash depth, and `br…` forms),
    - char and byte-char literals (`'{'`, `b'{'`).
-2. The `#[test]` attribute/function-signature extraction operates on
+2. [ ] The `#[test]` attribute/function-signature extraction operates on
    the same literal/comment-stripped view, so attribute-shaped text
    inside strings or comments cannot be mistaken for a real test
    attribute (today a string containing a bare `#[test…` line would
    refuse with "unsupported test attribute form").
-3. The exact current content of `crates/salsa-cli/src/main.rs` (at
+3. [ ] The exact current content of `crates/salsa-cli/src/main.rs` (at
    the pinned base this ticket builds on) passes the scan.
-4. Genuinely unbalanced code braces still refuse, and removed-test
+4. [ ] Genuinely unbalanced code braces still refuse, and removed-test
    detection still works: deleting a `#[test]` function between
    `before` and `after` still returns true.
-5. Unit tests cover at minimum: a string containing a lone `}`; a
+5. [ ] Unit tests cover at minimum: a string containing a lone `}`; a
    `b'{'` byte literal; a raw string `r#"{"#` with an unpaired brace;
    line and block comments containing braces; a nested block comment;
    an escaped quote inside a string (`"\"}"`); and a real unbalanced
    source still refusing.
-6. No other admission behavior changes. Declarations, deletion and
+6. [ ] No other admission behavior changes. Declarations, deletion and
    test-path findings are untouched.
 
 ## 4. Hard constraint — the fix must publish through the UNFIXED guard
