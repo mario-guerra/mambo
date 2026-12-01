@@ -17,8 +17,11 @@ execution_usd = 15.0
 # policy. $50 ≈ 4–5 full dogfood requests at the Phase 2 observed cost
 # (~$10.72/request) — generous for current volume while bounding a
 # runaway-loop day to a known, survivable amount.
+# 2026-12-01 operator relief (gap #42): raised 50 -> 75 for the SALSA-3-25
+# closure after parked-request reservations stranded ~$20 of the ceiling.
+# Revert to 50 once SALSA-3-24/3-25 close.
 [daily_ceiling]
-usd = 50.0
+usd = 75.0
 
 # expected_case_usd values are operator-seeded starting estimates
 # (ADR-0006: recalibrated from trailing stage-economics medians once 20
