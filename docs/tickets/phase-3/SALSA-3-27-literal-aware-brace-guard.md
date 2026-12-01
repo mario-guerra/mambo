@@ -1,6 +1,6 @@
 # SALSA-3-27 — Literal-aware brace scan in the publish test-function guard
 
-**Sprint:** 3 · **Priority:** P0 · **Effort:** S · **Status:** OPEN
+**Sprint:** 3 · **Priority:** P0 · **Effort:** S · **Status:** PLANNED
 
 **Depends on:** SALSA-3-05 (the guard this ticket repairs).
 
@@ -27,7 +27,16 @@ publication touching `main.rs` is equally blocked.** The file
 compiles; its real braces balance. The guard's lexer is wrong, not
 the source.
 
-## 2. What — acceptance criteria
+## 2. Required change
+
+In `crates/gh/src/admission.rs`, make the removed-test-function
+guard's lexical scan literal- and comment-aware: strip (or skip)
+string literals, raw strings, char/byte literals, and comments before
+counting brace depth and before scanning for `#[test]` /
+`#[tokio::test]` attribute lines. No new dependencies; no behavior
+change to any other admission check.
+
+## 3. Acceptance criteria
 
 1. The brace-balance scan in `annotated_functions` ignores braces
    that occur inside:
@@ -55,7 +64,7 @@ the source.
 6. No other admission behavior changes. Declarations, deletion and
    test-path findings are untouched.
 
-## 3. Hard constraint — the fix must publish through the UNFIXED guard
+## 4. Hard constraint — the fix must publish through the UNFIXED guard
 
 This candidate is itself published through today's byte-counting
 guard. The modified `crates/gh/src/admission.rs` must therefore keep
@@ -65,17 +74,17 @@ compensating brace inside a comment, and verify with
 `python3 -c "s=open('crates/gh/src/admission.rs','rb').read(); print(s.count(b'{'), s.count(b'}'))"`
 before committing.
 
-## 4. Out of scope
+## 5. Out of scope
 
 - Any change outside `crates/gh/src/admission.rs`.
 - Rewriting the guard around a full Rust parser or new dependencies.
 - Relaxing any other admission refusal.
 
-## 5. Permitted new dependencies
+## 6. Permitted new dependencies
 
 None.
 
-## 6. Done means
+## 7. Done means
 
 `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D
 warnings`, `cargo test --workspace` all green from `crates/`; exactly
