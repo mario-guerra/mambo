@@ -102,7 +102,10 @@ closed on the same line (live examples on `main`:
    for `b'…'` the scalar must additionally be ASCII (≤ 0x7F);
    (b) ONE escape from the closed set `\n \r \t \0 \\ \' \"
    \xNN` (exactly two hex digits) plus, for non-byte char literals
-   only, `\u{…}` (1–6 hex digits).
+   only, `\u{…}` (1–6 hex digits, where underscores BETWEEN digits
+   are valid Rust — `'\u{1_F600}'` compiles — and MUST be accepted;
+   take 11's fix loop narrowed the grammar to reject them, a material
+   regression).
    **Anything else — a malformed escape (`'\{'`), non-ASCII byte-char
    content (`b'λ'`), or any form not in this enumeration — must FAIL
    CLOSED: refuse the whole file** (cannot verify test annotations).
