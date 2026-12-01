@@ -171,10 +171,17 @@ gap #38)
   the single member that also applies the §2 change and commits it.
   Standalone no-commit discovery members are forbidden in this
   ticket's decomposition.
-- **Maintain exactly one candidate commit at all times.** Apply later
-  changes with `git commit --amend` (never stack a second commit); a
-  prior candidate was held solely for carrying two commits with the
-  required subject. Configure git author identity before committing.
+- **Maintain exactly one candidate commit at all times.** Create your
+  FIRST commit with a plain `git commit` — its parent must be the
+  pinned base commit. Apply later changes with `git commit --amend`
+  (never stack a second commit); a prior candidate was held solely
+  for carrying two commits with the required subject. **NEVER run
+  `--amend` before you have made your own commit: that rewrites the
+  pinned base commit itself and the bundle export refuses the result
+  with a prerequisite mismatch** (this exact mistake burned a prior
+  run). Before finishing, verify `git rev-parse HEAD~1` prints the
+  pinned base commit hash. Configure git author identity before
+  committing.
 - This does not change §2 scope, §3 acceptance criteria, or §5
   exclusions.
 
