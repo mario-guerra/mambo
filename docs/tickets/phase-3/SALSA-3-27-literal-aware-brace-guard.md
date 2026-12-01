@@ -72,10 +72,24 @@ closed on the same line (live examples on `main`:
    matches one char or one valid escape followed by a closing `'`;
    otherwise it is lifetime/label syntax — consume nothing.
 
-   **Escape validation (review finding, take 6):** only valid escape
-   forms are masked (`\n \r \t \0 \\ \' \" \xNN \u{…}`). A malformed
-   escape (e.g. `'\{'`) must FAIL CLOSED — refuse the file — rather
-   than silently mask its content.
+   **Literal-content rule — complete and closed (review findings,
+   takes 6 and 8):** inside a char (`'…'`) or byte-char (`b'…'`)
+   literal the scanner accepts exactly two forms:
+   (a) ONE unescaped scalar that is not `\`, `'`, or a newline — and
+   for `b'…'` the scalar must additionally be ASCII (≤ 0x7F);
+   (b) ONE escape from the closed set `\n \r \t \0 \\ \' \"
+   \xNN` (exactly two hex digits) plus, for non-byte char literals
+   only, `\u{…}` (1–6 hex digits).
+   **Anything else — a malformed escape (`'\{'`), non-ASCII byte-char
+   content (`b'λ'`), or any form not in this enumeration — must FAIL
+   CLOSED: refuse the whole file** (cannot verify test annotations).
+   Never silently mask, never silently accept. This enumeration is
+   intentionally complete: it covers every form rustc itself accepts,
+   so everything outside it is rustc-invalid source. Range nuances
+   beyond the enumeration (e.g. `\xNN` > 0x7F in a non-byte char
+   literal, out-of-range `\u{…}` scalars) are rustc-invalid input:
+   the scanner MAY refuse them or MAY accept them — either verdict
+   satisfies this ticket (see the materiality boundary below).
 2. [ ] The `#[test]` attribute/function-signature extraction operates on
    the same literal/comment-stripped view, so attribute-shaped text
    inside strings or comments cannot be mistaken for a real test
@@ -112,9 +126,25 @@ closed on the same line (live examples on `main`:
    `#[test]` function BETWEEN two lifetime-bearing declarations
    (`fn a<'x>(v: &'x str) …`) is extracted, and its removal is
    detected; a lone label (`'outer: loop { break 'outer; }`) does not
-   mask subsequent code; a malformed escape (`'\{'`) refuses.
+   mask subsequent code; a malformed escape (`'\{'`) refuses; a
+   non-ASCII byte-char literal (`b'λ'`) refuses.
 8. [ ] No other admission behavior changes. Declarations, deletion and
    test-path findings are untouched.
+
+**Review materiality boundary (operator ruling after take 8).** The
+guard's input corpus is compiler-accepted source *by construction*:
+both the `before` (main) and `after` (tested candidate) versions of
+every scanned file have already passed `cargo test --workspace`, so
+rustc-invalid literal forms can never reach this scanner in
+production. The behavior set enumerated in criteria 1–8 — including
+the closed literal-content rule and its fail-closed refusal of
+everything outside the enumeration — is the COMPLETE required
+behavior for this ticket. A review finding that demands lexer
+behavior beyond this enumeration is material (blocking) ONLY if it
+demonstrates a false NEGATIVE — a masked test-annotation addition or
+removal — on source that rustc accepts. Findings concerning the
+scanner's treatment of rustc-invalid input are already satisfied by
+the fail-closed refusal rule and must be classified as non-blocking.
 
 ## 4. Hard constraint — the fix must publish through the UNFIXED guard
 
