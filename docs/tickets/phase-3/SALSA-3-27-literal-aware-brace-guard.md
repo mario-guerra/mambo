@@ -36,6 +36,19 @@ counting brace depth and before scanning for `#[test]` /
 `#[tokio::test]` attribute lines. No new dependencies; no behavior
 change to any other admission check.
 
+Additionally (gap ledger row #44, hit by the accepted SALSA-3-28
+member on 2026-12-01): the attribute grammar must accept
+**parameterized tokio test attributes** — a trimmed line of the form
+`#[tokio::test(…)]` where `…` is any parenthesized argument list
+closed on the same line (live examples on `main`:
+`#[tokio::test(flavor = "multi_thread")]` and
+`#[tokio::test(flavor = "multi_thread", worker_threads = 2)]` in
+`crates/model-gateway/tests/live_codex_conformance.rs` and
+`ledger_postgres.rs`). These are treated exactly like
+`#[tokio::test]`: the following function name is extracted. All other
+`#[test…`-shaped lines (e.g. `#[test_case(…)]`) keep refusing with
+"unsupported test attribute form".
+
 ## 3. Acceptance criteria
 
 1. [ ] The brace-balance scan in `annotated_functions` ignores braces
@@ -67,7 +80,12 @@ change to any other admission check.
    (`'\\'`, `'\''`) — fixtures must be real compilable Rust, each
    followed by a real `#[test]` function whose extraction is
    asserted; and a genuinely unbalanced source still refusing.
-6. [ ] No other admission behavior changes. Declarations, deletion and
+6. [ ] `#[tokio::test(flavor = "multi_thread")]` and
+   `#[tokio::test(flavor = "multi_thread", worker_threads = 2)]`
+   lines are accepted and the following function name extracted;
+   `#[test_case(1)]`-style unknown attributes still refuse. Each case
+   unit-tested.
+7. [ ] No other admission behavior changes. Declarations, deletion and
    test-path findings are untouched.
 
 ## 4. Hard constraint — the fix must publish through the UNFIXED guard
