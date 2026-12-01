@@ -36,8 +36,6 @@ executor, the repo vs the container image, the guard vs the code it polices,
 the accounting vs reality. Check every such pair against each other at build
 time, because discovering a mismatch at runtime costs money and lost work.*
 
----
-
 ## 0. Vocabulary and how the pipeline works
 
 Read this section once; every later entry leans on it.
@@ -117,8 +115,6 @@ project deliberately wrote out of the loop (§10).
 **False positive.** A guard rejecting something that is actually fine (the
 opposite, accepting something bad, is a false negative). Because guards fail
 closed, their false positives become outages — the theme of §4.
-
----
 
 ## 1. Spec & ticket authoring for machine consumption
 
