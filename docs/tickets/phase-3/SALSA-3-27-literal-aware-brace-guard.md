@@ -79,6 +79,22 @@ closed on the same line (live examples on `main`:
    matches one char or one valid escape followed by a closing `'`;
    otherwise it is lifetime/label syntax — consume nothing.
 
+   **This rule is COMPLETE as stated (take 10 material defect).**
+   Implement it with NO additional contextual heuristics — no
+   preceding-byte or surrounding-token allowlists. Take 10's
+   preceding-byte heuristic (`{`/`}`/`;`) refused the VALID labeled
+   expression `let value = 'label: loop { break 'label 1; };` — a
+   material false positive on compiling Rust. When the content after
+   an apostrophe does not lex as a complete char literal, the
+   required verdict is always: **consume nothing and continue**. That
+   is the correct, fail-closed-safe answer for lifetimes, labels, AND
+   rustc-invalid fragments (`'x;` mid-line, a trailing `'x` at EOF):
+   consume-nothing leaves every subsequent byte visible to the scan,
+   so nothing can be masked. Review findings demanding refusal of
+   rustc-invalid apostrophe fragments are non-material (see the
+   materiality boundary below); complying with them by narrowing
+   label recognition is itself a defect.
+
    **Literal-content rule — complete and closed (review findings,
    takes 6 and 8):** inside a char (`'…'`) or byte-char (`b'…'`)
    literal the scanner accepts exactly two forms:
@@ -145,7 +161,13 @@ closed on the same line (live examples on `main`:
    (`fn a<'x>(v: &'x str) …`) is extracted, and its removal is
    detected; a lone label (`'outer: loop { break 'outer; }`) does not
    mask subsequent code; a malformed escape (`'\{'`) refuses; a
-   non-ASCII byte-char literal (`b'λ'`) refuses.
+   non-ASCII byte-char literal (`b'λ'`) refuses; a labeled loop
+   expression in `let` position
+   (`let value = 'label: loop { break 'label 1; };`) is accepted
+   with its braces counted (take 10 regression); an unterminated
+   apostrophe fragment (`const X: char = 'x;`) is treated as
+   lifetime-like text — consumed as nothing, NOT refused — and a
+   `#[test]` function following it is still extracted.
 8. [ ] No other admission behavior changes. Declarations, deletion and
    test-path findings are untouched.
 
@@ -163,6 +185,17 @@ demonstrates a false NEGATIVE — a masked test-annotation addition or
 removal — on source that rustc accepts. Findings concerning the
 scanner's treatment of rustc-invalid input are already satisfied by
 the fail-closed refusal rule and must be classified as non-blocking.
+
+**Fix-stage conflict rule (operator ruling after take 10).** If a
+review finding demands behavior that contradicts this ticket's
+enumerated criteria or the materiality boundary, the fix stage MUST
+implement the TICKET, not the finding, and state the conflict in its
+fix report instead of complying. Complying with a non-material
+finding at the cost of a ticket criterion is itself a defect: in
+take 10, hold 2 demanded contextual disambiguation for the
+rustc-invalid fragment `'x;`, the fix complied with a preceding-byte
+allowlist, and that allowlist refused valid labeled expressions —
+converting reviewer noise into a material regression.
 
 ## 4. Hard constraint — the fix must publish through the UNFIXED guard
 
