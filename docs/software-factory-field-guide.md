@@ -448,6 +448,27 @@ silently drops the digest reference too — after any re-push, re-pull by
 digest and inspect it before dispatching
 ([runbook](./reports/phase-3/SALSA-3-24-operator-runbook.md)).
 
+**Don't rebuild the world for every ticket.** A late-breaking find, caught
+only after twenty-plus executions: every run started from an empty build
+directory, so each stage recompiled all ~400 third-party Rust dependencies
+from source before compiling the one crate that actually changed — and paid
+that price up to three times (lint pass, test pass, then the independent
+test stage again). That was 10–15 minutes of pure waiting out of every
+20–40 minute execution, and 12–18 GB of temporary disk per run — the
+ammunition for the disk-exhaustion crashes described above (#40). The
+trap is thinking the only alternative is a shared build cache, which is
+genuinely dangerous here: a cache that one run writes and the next run
+reads is a contamination channel into an evidence-chained test verdict.
+The actual fix is to compile the dependencies *into the pinned sandbox
+image itself*, keyed by the lockfile's hash (the cargo-chef pattern):
+dependencies only change when `Cargo.lock` changes, the baked layer is
+immutable and travels under the same image digest the evidence chain
+already records, and each container gets its own throwaway copy-on-write
+view — so runs stay isolated while cold builds shrink to the couple of
+minutes the changed code actually needs (#45). *Principle: hermetic does
+not mean amnesiac. Bake slow-changing build inputs into the pinned,
+immutable image; share nothing mutable between runs.*
+
 **Isolation is layered — and its limits are stated honestly.** The sandbox
 stack layers: separate OS users for the worker and the agent; one-time
 submission tokens that never enter the agent's environment; agents spawned
@@ -683,6 +704,11 @@ and sampler, promotions past sampled review are disabled for production code
     Recording every deliberate cut as an engineering judgment with its
     scaling path is what turns incidents into a roadmap instead of folklore
     ([enterprise-gap-ledger.md](./enterprise-gap-ledger.md)).
+18. **Pre-bake dependency compilation into the sandbox image from the
+    first build.** Key the baked layer on the lockfile hash and keep it
+    immutable; otherwise every execution pays the full cold-build tax in
+    minutes and gigabytes, and you will discover it late — as throughput
+    pain and disk-exhaustion outages — instead of never (#45, #40).
 
 ---
 
