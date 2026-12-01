@@ -64,6 +64,123 @@ impl std::fmt::Display for TicketsError {
 
 impl std::error::Error for TicketsError {}
 
+/// Derives the parent ticket identifier from the decomposition preamble:
+/// the first heading line of the form `# <PARENT>: …` names the parent
+/// (SALSA-3-24; the preamble heading is the N7a authority for the parent
+/// id). The derived id is validated by any subsequent [`select_member`] /
+/// [`members`] call, which fails closed when boundaries do not extend it.
+pub fn preamble_parent_id(decomposition: &[u8]) -> Result<String, TicketsError> {
+    let text = std::str::from_utf8(decomposition).map_err(|_| TicketsError::NotUtf8)?;
+    for line in text.lines() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if let Some(rest) = line.strip_prefix("# ")
+            && let Some((candidate, _)) = rest.split_once(": ")
+            && !candidate.is_empty()
+            && !candidate.chars().any(char::is_whitespace)
+        {
+            return Ok(candidate.to_owned());
+        }
+    }
+    Err(TicketsError::PreambleMismatch {
+        expected: "<any parent heading>".to_owned(),
+    })
+}
+
+/// Parses every member of the decomposition in boundary-line order,
+/// failing closed per N7a exactly as [`select_member`] does.
+pub fn members(parent_id: &str, decomposition: &[u8]) -> Result<Vec<TicketMember>, TicketsError> {
+    let mut parsed = Vec::new();
+    let mut index = 0;
+    loop {
+        match select_member(parent_id, decomposition, index) {
+            Ok(member) => parsed.push(member),
+            Err(TicketsError::IndexOutOfRange { .. }) => return Ok(parsed),
+            Err(error) => return Err(error),
+        }
+        index += 1;
+    }
+}
+
+/// A fail-closed gate declaration violation (SALSA-3-24 §6 grammar).
+#[derive(Debug, PartialEq, Eq)]
+pub enum GateError {
+    /// The member bytes are not valid UTF-8.
+    NotUtf8,
+    /// More than one gate declaration appears in one member section.
+    Duplicate { first: String, second: String },
+    /// A line declares a gate but violates the exact grammar (empty or
+    /// whitespace-bearing identifier, trailing content, malformed
+    /// delimiter, wrong case, or leading whitespace).
+    Malformed { line: String },
+}
+
+impl std::fmt::Display for GateError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotUtf8 => write!(formatter, "member bytes are not valid UTF-8"),
+            Self::Duplicate { first, second } => write!(
+                formatter,
+                "duplicate gate declarations in one member: {first:?} then {second:?}"
+            ),
+            Self::Malformed { line } => write!(
+                formatter,
+                "malformed gate declaration {line:?}: the grammar is exactly \
+                 `Gate: <non-empty gate identifier>` on a dedicated line"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for GateError {}
+
+/// The exact recognized gate declaration prefix (ticket §6 Amendment:
+/// single dedicated line, fail-closed).
+const GATE_PREFIX: &str = "Gate: ";
+
+/// Parses the optional gate declaration from one member's exact canonical
+/// bytes (the digest-bound section selected by [`select_member`]) — the
+/// normative SALSA-3-24 gate grammar seam.
+///
+/// Grammar: exactly one line `Gate: <identifier>` at column 0, where the
+/// identifier is one or more non-whitespace characters and nothing
+/// follows it. Fail-closed rules: absent → `Ok(None)`; duplicate
+/// declarations, empty/whitespace identifiers, trailing content, and any
+/// line whose first token case-insensitively equals `gate:` but does not
+/// match the exact grammar are explicit syntax errors — never silently
+/// ungated.
+pub fn member_gate(member_bytes: &[u8]) -> Result<Option<String>, GateError> {
+    let text = std::str::from_utf8(member_bytes).map_err(|_| GateError::NotUtf8)?;
+    let mut declared: Option<String> = None;
+    for line in text.lines() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if let Some(identifier) = line.strip_prefix(GATE_PREFIX) {
+            if identifier.is_empty() || identifier.chars().any(char::is_whitespace) {
+                return Err(GateError::Malformed {
+                    line: line.to_owned(),
+                });
+            }
+            if let Some(first) = declared {
+                return Err(GateError::Duplicate {
+                    first,
+                    second: identifier.to_owned(),
+                });
+            }
+            declared = Some(identifier.to_owned());
+        } else if line
+            .trim_start()
+            .get(..5)
+            .is_some_and(|token| token.eq_ignore_ascii_case("gate:"))
+        {
+            // A near-miss declaration (wrong case, missing/extra space,
+            // leading whitespace) is a syntax error, not ungated content.
+            return Err(GateError::Malformed {
+                line: line.to_owned(),
+            });
+        }
+    }
+    Ok(declared)
+}
+
 /// Parses the decomposition and selects exactly one member by zero-based
 /// `ticket_index`, failing closed per N7a.
 pub fn select_member(
@@ -214,5 +331,125 @@ mod tests {
         let doc = "# SALSA-2-11: parent\n# SALSA-2-11-A.1: bad suffix\n# SALSA-2-11-B: good\n";
         let member = select_member("SALSA-2-11", doc.as_bytes(), 0).unwrap();
         assert_eq!(member.id, "SALSA-2-11-B");
+    }
+
+    // ----- SALSA-3-24: preamble parent derivation, member enumeration -----
+
+    #[test]
+    fn preamble_parent_id_derives_from_first_heading() {
+        assert_eq!(
+            super::preamble_parent_id(DOC.as_bytes()).unwrap(),
+            "SALSA-2-11"
+        );
+    }
+
+    #[test]
+    fn preamble_parent_id_fails_closed_without_a_heading() {
+        assert!(super::preamble_parent_id(b"no heading here\n").is_err());
+        assert!(super::preamble_parent_id(&[0xFF, 0xFE]).is_err());
+    }
+
+    #[test]
+    fn members_enumerates_every_member_in_boundary_order() {
+        let members = super::members("SALSA-2-11", DOC.as_bytes()).unwrap();
+        assert_eq!(members.len(), 2);
+        assert_eq!(members[0].id, "SALSA-2-11-A");
+        assert_eq!(members[1].id, "SALSA-2-11-B");
+        assert_eq!(
+            members[1],
+            select_member("SALSA-2-11", DOC.as_bytes(), 1).unwrap()
+        );
+    }
+
+    #[test]
+    fn members_fails_closed_exactly_like_select_member() {
+        assert_eq!(
+            super::members("SALSA-2-99", DOC.as_bytes()),
+            Err(TicketsError::PreambleMismatch {
+                expected: "SALSA-2-99".to_owned()
+            })
+        );
+    }
+
+    // ----- SALSA-3-24 §6: fail-closed gate declaration grammar -----
+
+    use super::{GateError, member_gate};
+
+    #[test]
+    fn absent_gate_declaration_is_ungated() {
+        assert_eq!(member_gate(b"# SALSA-X-A: t\nbody\n"), Ok(None));
+    }
+
+    #[test]
+    fn declared_gate_is_parsed_verbatim() {
+        assert_eq!(
+            member_gate(b"# SALSA-X-A: t\nGate: quality-gate\nbody\n"),
+            Ok(Some("quality-gate".to_owned()))
+        );
+    }
+
+    #[test]
+    fn crlf_lines_parse_identically() {
+        assert_eq!(
+            member_gate(b"# SALSA-X-A: t\r\nGate: g1\r\n"),
+            Ok(Some("g1".to_owned()))
+        );
+    }
+
+    #[test]
+    fn duplicate_gate_declarations_fail_closed() {
+        assert_eq!(
+            member_gate(b"Gate: one\nbody\nGate: two\n"),
+            Err(GateError::Duplicate {
+                first: "one".to_owned(),
+                second: "two".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn empty_and_whitespace_identifiers_fail_closed() {
+        for line in ["Gate: \n", "Gate:  padded\n", "Gate: two words\n"] {
+            assert!(
+                matches!(
+                    member_gate(line.as_bytes()),
+                    Err(GateError::Malformed { .. })
+                ),
+                "expected malformed: {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_delimiters_fail_closed_rather_than_ungated() {
+        for line in [
+            "gate: x\n",
+            "Gate:x\n",
+            "  Gate: x\n",
+            "GATE: x\n",
+            "Gate:\n",
+        ] {
+            assert!(
+                matches!(
+                    member_gate(line.as_bytes()),
+                    Err(GateError::Malformed { .. })
+                ),
+                "expected malformed: {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unrelated_colon_words_are_not_declarations() {
+        assert_eq!(
+            member_gate(b"delegate: everything\nNavigate: ok\n"),
+            Ok(None)
+        );
+        assert_eq!(member_gate(b"the Gate: midline mention\n"), Ok(None));
+    }
+
+    #[test]
+    fn gate_errors_are_not_utf8_tolerant() {
+        assert_eq!(member_gate(&[0xFF, 0xFE]), Err(GateError::NotUtf8));
     }
 }

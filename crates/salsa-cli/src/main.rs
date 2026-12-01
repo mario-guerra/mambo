@@ -1,5 +1,6 @@
 //! Command-line entry point for SALSA.
 
+mod execute;
 mod identity_check;
 mod kill;
 mod migrate;
@@ -108,6 +109,16 @@ enum Command {
     Approve {
         #[command(subcommand)]
         command: ApproveCommand,
+    },
+    /// Derive and dispatch the next eligible member of a converged plan
+    /// (SALSA-3-24). All member, digest, and approval identity is derived
+    /// from durable records; nothing is caller-overridable.
+    Execute {
+        /// Planning request UUID whose approved plan is being executed.
+        request_id: String,
+        /// Submit without watching the execution to its terminal record.
+        #[arg(long)]
+        no_watch: bool,
     },
     /// Run cross-store consistency checks.
     Check {
@@ -268,6 +279,16 @@ enum ApproveCommand {
         #[arg(long)]
         by: String,
     },
+    /// Grant and consume a digest-bound gate-GO approval for the plan's
+    /// gate-parked member (SALSA-3-24). Gate, member, and digest identity
+    /// are derived from durable records; nothing is caller-overridable.
+    Gate {
+        /// Planning request UUID.
+        request_id: String,
+        /// Human principal granting the gate release (v1 canonical form).
+        #[arg(long)]
+        approver: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -399,6 +420,17 @@ fn main() -> ExitCode {
         Some(Command::Approve {
             command: ApproveCommand::Revoke { approval_id, by },
         }) => approve_revoke_command(&approval_id, &by),
+        Some(Command::Approve {
+            command:
+                ApproveCommand::Gate {
+                    request_id,
+                    approver,
+                },
+        }) => execute::approve_gate_command(&request_id, &approver),
+        Some(Command::Execute {
+            request_id,
+            no_watch,
+        }) => execute::execute_command(&request_id, no_watch),
         Some(Command::Check {
             command: CheckCommand::Consistency { request_id, json },
         }) => consistency_command(&request_id, json),
@@ -4853,6 +4885,83 @@ mod tests {
             Cli::try_parse_from(["salsa", "approve", "revoke", "x"]).is_err(),
             "--by is required"
         );
+    }
+
+    /// SALSA-3-24: `execute` and `approve gate` take only the planning
+    /// request id (plus operator context) — no member index, digest, gate,
+    /// or approval-id override is accepted.
+    #[test]
+    fn parses_execute_and_gate_without_identity_overrides() {
+        let id = "01900000-0000-7000-8000-000000000001";
+        let execute = Cli::try_parse_from(["salsa", "execute", id]).expect("execute parses");
+        assert!(matches!(
+            execute.command,
+            Some(Command::Execute { request_id, no_watch: false }) if request_id == id
+        ));
+        let no_watch = Cli::try_parse_from(["salsa", "execute", id, "--no-watch"]).unwrap();
+        assert!(matches!(
+            no_watch.command,
+            Some(Command::Execute { no_watch: true, .. })
+        ));
+        for forbidden in [
+            ["salsa", "execute", id, "--ticket-index", "1"].as_slice(),
+            ["salsa", "execute", id, "--digest", "sha256:aa"].as_slice(),
+            ["salsa", "execute", id, "--approval-id", "x"].as_slice(),
+            ["salsa", "execute", id, "extra-positional"].as_slice(),
+        ] {
+            assert!(
+                Cli::try_parse_from(forbidden.iter().copied()).is_err(),
+                "override must be rejected: {forbidden:?}"
+            );
+        }
+        let gate = Cli::try_parse_from([
+            "salsa",
+            "approve",
+            "gate",
+            id,
+            "--approver",
+            "operator/mario",
+        ])
+        .expect("gate approval parses");
+        assert!(matches!(
+            gate.command,
+            Some(Command::Approve {
+                command: ApproveCommand::Gate { request_id, approver }
+            }) if request_id == id && approver == "operator/mario"
+        ));
+        assert!(
+            Cli::try_parse_from(["salsa", "approve", "gate", id]).is_err(),
+            "--approver is required"
+        );
+        for forbidden in [
+            [
+                "salsa",
+                "approve",
+                "gate",
+                id,
+                "--approver",
+                "o/m",
+                "--gate",
+                "g",
+            ]
+            .as_slice(),
+            [
+                "salsa",
+                "approve",
+                "gate",
+                id,
+                "--approver",
+                "o/m",
+                "--digest",
+                "d",
+            ]
+            .as_slice(),
+        ] {
+            assert!(
+                Cli::try_parse_from(forbidden.iter().copied()).is_err(),
+                "override must be rejected: {forbidden:?}"
+            );
+        }
     }
 
     const REQUEST_ID: &str = "01900000-0000-7000-8000-000000000001";

@@ -535,6 +535,27 @@ mod tests {
         );
     }
 
+    /// SALSA-3-24: the parked sub-statuses render through the same
+    /// `Display`/`label()` path as every other variant.
+    #[test]
+    fn plain_line_renders_parked_sub_statuses() {
+        for (sub_status, label) in [
+            (SubStatus::PublicationParked, "publication-parked"),
+            (
+                SubStatus::GateParked("gate-parked:merge-window".to_owned()),
+                "gate-parked:merge-window",
+            ),
+        ] {
+            let mut summary = summary();
+            summary.queue = Queue::InFlight;
+            summary.sub_status = sub_status;
+            assert!(
+                plain_line(&summary).contains(&format!(" sub_status={label} ")),
+                "plain line renders {label}"
+            );
+        }
+    }
+
     /// The frozen `--json` byte contract: a compact single-line JSON array,
     /// field order exactly as declared on `RunSummary`.
     #[test]

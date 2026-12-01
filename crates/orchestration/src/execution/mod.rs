@@ -6,7 +6,9 @@
 //!   blessed consumption of the approved plan, planning-evidence
 //!   convergence + digest binding, N7a decomposition member selection,
 //!   deterministic test-command resolution, sole-target binding.
-//! - [`tickets`] — the N7a decomposition grammar (fail-closed parser).
+//! - [`tickets`] — the N7a decomposition grammar (fail-closed parser) and
+//!   the SALSA-3-24 fail-closed member gate grammar.
+//! - [`closure`] — the pure plan-closure sequencer (SALSA-3-24 T1).
 //! - [`test_commands`] — the `test-commands.v1` registry (E-04).
 //! - [`transformer`] — deterministic test-FAIL → review-findings bridge
 //!   (E-06).
@@ -18,6 +20,7 @@
 //!   (crash-safe dispatch boundaries, claims, terminal evidence).
 
 pub mod admission;
+pub mod closure;
 pub mod engine;
 pub mod lineage;
 pub mod machine;

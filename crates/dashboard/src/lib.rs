@@ -1096,6 +1096,33 @@ mod tests {
         }
     }
 
+    /// SALSA-3-24: the parked sub-statuses render as sub-status badges
+    /// through the same `label()` path as every other variant.
+    #[test]
+    fn index_rows_render_parked_sub_status_badges() {
+        for (sub_status, label) in [
+            (runs::SubStatus::PublicationParked, "publication-parked"),
+            (
+                runs::SubStatus::GateParked("gate-parked:merge-window".to_owned()),
+                "gate-parked:merge-window",
+            ),
+        ] {
+            let mut row = uuid_summary(Queue::InFlight);
+            row.sub_status = sub_status;
+            let html = IndexTemplate {
+                depths: QueueDepths::tally(std::slice::from_ref(&row)),
+                filter_label: "all",
+                rows: vec![RunRowView::from_summary(&row, test_now())],
+            }
+            .render()
+            .expect("index template renders");
+            assert!(
+                html.contains(&format!("badge badge-sub\">{label}")),
+                "sub-status badge renders {label}"
+            );
+        }
+    }
+
     /// AC2: a UUID request id is shortened to its first 8 hex chars in the
     /// link text while the href and the `title` keep the full id; the
     /// ticket path is reduced to its file stem with the full path in

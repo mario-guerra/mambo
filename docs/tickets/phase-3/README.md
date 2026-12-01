@@ -67,6 +67,60 @@ The publish-path chain is strictly serial — 05 → 08 → 06, with 02's
 admission guards after 05 — because all four edit
 `crates/gh/src/publish.rs` and its admission seam.
 
+## Plan execution closure (SALSA-3-24)
+
+With SALSA-3-24 merged, converged plans are consumed inside the
+factory: `salsa execute <planning-request-id>` derives the next
+eligible member from durable evidence, consumes a digest-bound
+operator approval at admission (never in the CLI), and runs the
+member through the existing execution loop. Publication of every
+accepted member and digest-bound gate-GO approvals are evidence-chain
+facts, surfaced in the runs index as `publication-parked` and
+`gate-parked:<gate>` sub-statuses. The operator runbook is
+`docs/reports/phase-3/SALSA-3-24-operator-runbook.md`.
+
+**D4 retirement protocol.** The D4 carve-out — architect-operated
+worktrees and background agents consuming plans outside the factory —
+is retired for in-capability work the moment SALSA-3-24's live
+closure (AC5) completes. From then on:
+
+- Factory tickets whose plan members fit the sandbox loop's
+  capabilities MUST be dispatched through `salsa execute`. Dispatch
+  outside the loop for in-capability work is a protocol violation.
+- The architect-subagent carve-out survives **only** for work the
+  loop cannot yet execute (see the capability boundary in the
+  SALSA-3-24 exit note). **Each such use must name, in its dispatch
+  record, exactly which capability gap forces it** — a per-use
+  rationale, not a standing exemption. A D4 dispatch without a named
+  capability gap is out of protocol.
+- The capability boundary is re-evaluated whenever the loop's stage
+  skills or sandbox change; gaps closed there shrink the carve-out
+  automatically.
+
+**Direct-ingress dispatch boundary.** `salsa execute` submits the
+member's `ExecutionRequest` directly to the Restate ingress
+(`ExecutionWorkflow` durable `/send` handler, keyed by a
+CLI-generated request UUID) — the SALSA-2-15 precedent, ratified in
+the ticket's §6 Amendment. Intake HTTP routing is NOT widened: the
+front door still accepts planning requests only. All authority checks
+stay at workflow admission — the CLI never reserves, consumes, or
+self-authorizes a dispatch approval; admission owns consumption and
+the identical-body resubmission is idempotent under the durable
+request id.
+
+**Accepted concurrency limitation.** Two `salsa execute` invocations
+racing on the same planning request can both pass the read-side
+eligibility check and dispatch duplicate members (each consuming its
+own reserved approval). This race is accepted under the factory's
+single-operator posture (§6 Amendment ruling 4): there is no
+cross-process dispatch lock, and none is planned until a
+multi-operator posture exists. The sequencer detects the resulting
+duplicate lineage afterward and fails closed (refusal, not silent
+progression). Operators must not run concurrent `execute` commands
+against one planning request, and after an uncertain ingress
+submission must wait for the consumption narration (`salsa runs show`)
+instead of dispatching a replacement.
+
 ## Exit (restated from SCOPE.md Amendment A1)
 
 Every W0 ticket lands DoD-green with its audit rows flipped to

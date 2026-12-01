@@ -322,7 +322,7 @@ async fn submit(intake_url: &str, token: &str, envelope: &Value) -> Result<Value
 /// Polls attribution progress and the evidence store until the terminal
 /// evidence record for the request appears, then reports the outcome.
 /// Exit code 0 is a converged plan; escalated/failed outcomes are nonzero.
-async fn watch(database_url: &str, request_id: &str) -> Result<ExitCode, String> {
+pub(crate) async fn watch(database_url: &str, request_id: &str) -> Result<ExitCode, String> {
     let pool = sqlx::PgPool::connect(database_url)
         .await
         .map_err(|error| format!("database connect failed: {error}"))?;

@@ -117,6 +117,15 @@ pub enum SubStatus {
     /// Latest envelope is `pending` with a non-empty `consumptions` array
     /// (a v2 consumption narration): execution was dispatched.
     ExecutionDispatched,
+    /// SALSA-3-24: the dispatched member's execution was accepted but its
+    /// result tree has no exact-match publication record yet — plan
+    /// progression is parked on `salsa publish`.
+    PublicationParked,
+    /// SALSA-3-24: the dispatched member is accepted and published but
+    /// declares a gate awaiting its gate-GO release. Carries the FULL
+    /// prerendered label `gate-parked:<gate>` verbatim (EscalationGate
+    /// style), so the serde round-trip is lossless.
+    GateParked(String),
     /// E2: an accepted disposition-resolution record — the operator resolved
     /// an escalation and the run re-enters the pipeline.
     ResolutionAccepted,
@@ -142,6 +151,8 @@ impl SubStatus {
             Self::Converged => "converged",
             Self::Ratified => "ratified",
             Self::ExecutionDispatched => "execution-dispatched",
+            Self::PublicationParked => "publication-parked",
+            Self::GateParked(label) => label,
             Self::ResolutionAccepted => "resolution-accepted",
             Self::EscalationGate(gate) => gate,
             Self::Unreadable => "unreadable",
@@ -179,6 +190,8 @@ impl<'de> Deserialize<'de> for SubStatus {
             "converged" => Self::Converged,
             "ratified" => Self::Ratified,
             "execution-dispatched" => Self::ExecutionDispatched,
+            "publication-parked" => Self::PublicationParked,
+            value if value.starts_with("gate-parked:") => Self::GateParked(value.to_owned()),
             "resolution-accepted" => Self::ResolutionAccepted,
             "unreadable" => Self::Unreadable,
             UNKNOWN => Self::Unknown,
@@ -248,6 +261,28 @@ const CAPABILITY_SQL: &str = "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribu
 /// Batch approval load: one query for the whole listing (never per-run),
 /// bound as a single text array cast to `uuid[]`. Deterministic order.
 const APPROVALS_SQL: &str = "SELECT request_id::text AS request_id, gate, state, (extract(epoch FROM granted_at) * 1000000)::bigint AS granted_at_us FROM approvals WHERE request_id = ANY($1::uuid[]) ORDER BY granted_at ASC, approval_id ASC";
+
+/// SALSA-3-24 parked-state refinement, batch 1: publication ledger rows for
+/// the dispatched execution requests of every candidate planning run — one
+/// query for the whole listing (never per-run). `SELECT` only.
+const PARK_PUBLICATIONS_SQL: &str = "SELECT request_id::text AS request_id, result_tree_digest FROM publication_records WHERE request_id = ANY($1::uuid[])";
+
+/// SALSA-3-24 parked-state refinement, batch 2: the member-ticket bytes
+/// (CAS content) for every published candidate's `admission.ticket_digest`
+/// measure — one query for the whole listing. `SELECT` only.
+const PARK_ARTIFACTS_SQL: &str = "SELECT digest, content FROM artifacts WHERE digest = ANY($1)";
+
+/// SALSA-3-24 parked-state refinement in [`RunsStore::show`]: the dispatched
+/// execution request's latest envelope (same latest-record semantics as the
+/// run-universe query). `SELECT` only.
+const PARK_EXEC_ENVELOPE_SQL: &str =
+    "SELECT envelope FROM evidence_records WHERE request_id = $1::uuid ORDER BY seq DESC LIMIT 1";
+
+/// SALSA-3-24 parked-state refinement in [`RunsStore::show`]: single-row
+/// variants of the batched listing queries.
+const PARK_PUBLICATION_ONE_SQL: &str =
+    "SELECT result_tree_digest FROM publication_records WHERE request_id = $1::uuid";
+const PARK_ARTIFACT_ONE_SQL: &str = "SELECT content FROM artifacts WHERE digest = $1";
 
 /// The run-universe query, parameterized only by the ticket-path projection
 /// (the absent-column variant must not name the column anywhere, or the
@@ -355,6 +390,25 @@ impl LatestEnvelope {
                 .as_ref()
                 .is_some_and(|consumptions| !consumptions.is_empty()),
         }
+    }
+
+    /// v2 consumption entries, latest-record order preserved. Empty for
+    /// v0/v1 envelopes (the field does not exist there).
+    fn consumptions(&self) -> &[EvidenceConsumptionV2] {
+        match self {
+            Self::V0(_) | Self::V1(_) => &[],
+            Self::V2(envelope) => envelope.consumptions.as_deref().unwrap_or(&[]),
+        }
+    }
+
+    /// `outcome.measures`, empty when absent.
+    fn measures(&self) -> &[String] {
+        let measures = match self {
+            Self::V0(envelope) => &envelope.outcome.measures,
+            Self::V1(envelope) => &envelope.outcome.measures,
+            Self::V2(envelope) => &envelope.outcome.measures,
+        };
+        measures.as_deref().unwrap_or(&[])
     }
 
     /// v2 disposition resolution: `outcome.disposition` present.
@@ -719,6 +773,131 @@ fn summarize_run(row: RunRow, approvals: &[ApprovalRecord]) -> Result<RunSummary
     })
 }
 
+// ---------------------------------------------------------------------
+// SALSA-3-24: parked-state refinement (display only). A planning run whose
+// latest envelope is an execution-dispatch narration (`execution-dispatched`)
+// is refined to `publication-parked` or `gate-parked:<gate>` by reading the
+// dispatched member's terminal evidence, the publication ledger
+// (exact-match on request id + result-tree digest), and the member ticket's
+// gate declaration. The refinement never changes the queue, never writes,
+// and degrades to the unrefined sub-status when any input is missing — the
+// normative progression decisions stay in
+// `orchestration::execution::closure`.
+// ---------------------------------------------------------------------
+
+/// The two request identities bound into an execution consumer key.
+struct ExecutionKey {
+    execution_request_id: String,
+    planning_request_id: String,
+}
+
+/// Display-only projection of the normative execution consumer-key parser
+/// (`orchestration::execution::closure::parse_execution_consumer_key`);
+/// kept private here so `runs` stays independent of `orchestration`.
+/// Shape: `execution:{execution request id}:{planning request id}:{ticket
+/// index}:{plan digest}` with 36-character UUID segments, a decimal index,
+/// and a `sha256:<64 hex>` digest.
+fn parse_execution_key(consumer_key: &str) -> Option<ExecutionKey> {
+    fn split_uuid(rest: &str) -> Option<(&str, &str)> {
+        let (uuid, rest) = rest.split_at_checked(36)?;
+        if uuid.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+            rest.strip_prefix(':').map(|rest| (uuid, rest))
+        } else {
+            None
+        }
+    }
+    let rest = consumer_key.strip_prefix("execution:")?;
+    let (execution_request_id, rest) = split_uuid(rest)?;
+    let (planning_request_id, rest) = split_uuid(rest)?;
+    let (index, digest) = rest.split_once(':')?;
+    if index.is_empty() || !index.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let hex = digest.strip_prefix("sha256:")?;
+    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then(|| ExecutionKey {
+        execution_request_id: execution_request_id.to_owned(),
+        planning_request_id: planning_request_id.to_owned(),
+    })
+}
+
+/// The execution request a planning run's latest envelope dispatched: the
+/// last consumption entry whose consumer key is an execution key bound to
+/// this planning request. `None` when the latest narration is not an
+/// execution dispatch (e.g. a gate-GO release narration).
+fn dispatched_execution_id(envelope_bytes: &[u8], planning_request_id: &str) -> Option<String> {
+    let envelope = LatestEnvelope::parse(envelope_bytes)?;
+    envelope.consumptions().iter().rev().find_map(|entry| {
+        let key = parse_execution_key(&entry.consumer_key)?;
+        (key.planning_request_id == planning_request_id).then_some(key.execution_request_id)
+    })
+}
+
+/// For an accepted execution terminal: the `(result-tree digest, member
+/// ticket digest)` pair from `outcome.measures`. `None` when the latest
+/// execution envelope is anything else — the refinement then leaves the
+/// planning run's sub-status unrefined.
+fn accepted_execution_measures(envelope_bytes: &[u8]) -> Option<(String, String)> {
+    let envelope = LatestEnvelope::parse(envelope_bytes)?;
+    if envelope.outcome_status() != OutcomeStatus::Accepted
+        || envelope.request_type() != EvidenceRequestTypeV1::Execute
+    {
+        return None;
+    }
+    let measure = |prefix: &str| {
+        envelope
+            .measures()
+            .iter()
+            .find_map(|measure| measure.strip_prefix(prefix))
+            .map(str::to_owned)
+    };
+    Some((
+        measure("result-tree.v1=")?,
+        measure("admission.ticket_digest=")?,
+    ))
+}
+
+/// Display-only projection of the normative fail-closed gate grammar
+/// (`orchestration::execution::tickets::member_gate`): exactly one
+/// `Gate: <identifier>` line at column 0, identifier non-empty with no
+/// whitespace; duplicates, malformed declarations, and near-misses are
+/// errors.
+fn member_gate_scan(member_bytes: &[u8]) -> Result<Option<String>, ()> {
+    let text = std::str::from_utf8(member_bytes).map_err(|_| ())?;
+    let mut declared: Option<String> = None;
+    for line in text.lines() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if let Some(identifier) = line.strip_prefix("Gate: ") {
+            if identifier.is_empty()
+                || identifier.chars().any(char::is_whitespace)
+                || declared.is_some()
+            {
+                return Err(());
+            }
+            declared = Some(identifier.to_owned());
+        } else if line
+            .trim_start()
+            .get(..5)
+            .is_some_and(|token| token.eq_ignore_ascii_case("gate:"))
+        {
+            return Err(());
+        }
+    }
+    Ok(declared)
+}
+
+/// The gate-side refinement for a published member: `Some(GateParked)` when
+/// the member declares a gate, `None` (leave unrefined) when ungated. A
+/// missing or malformed member ticket fails closed to
+/// `gate-parked:unknown` — the normative parser would refuse execution of
+/// such a ticket too.
+fn gate_parked_sub_status(member_ticket: Option<&[u8]>) -> Option<SubStatus> {
+    match member_ticket.map(member_gate_scan) {
+        Some(Ok(Some(gate))) => Some(SubStatus::GateParked(format!("gate-parked:{gate}"))),
+        Some(Ok(None)) => None,
+        Some(Err(())) | None => Some(SubStatus::GateParked(format!("gate-parked:{UNKNOWN}"))),
+    }
+}
+
 /// Read-only store over the factory database. Construct with any pool whose
 /// role can `SELECT` from `evidence_records`, `intake_records`, and
 /// `approvals`; the store never writes.
@@ -762,17 +941,109 @@ impl RunsStore {
         let approvals_by_request = self.load_approvals(&request_ids).await?;
         let no_approvals: Vec<ApprovalRecord> = Vec::new();
 
+        // SALSA-3-24: latest envelopes by request id, so the parked-state
+        // refinement can read a dispatched execution's terminal evidence
+        // from rows already fetched (never a per-run query).
+        let envelopes_by_request: HashMap<String, Vec<u8>> = decoded
+            .iter()
+            .filter_map(|row| {
+                row.latest_envelope
+                    .as_ref()
+                    .map(|envelope| (row.request_id.clone(), envelope.clone()))
+            })
+            .collect();
+
         let mut summaries = Vec::with_capacity(decoded.len());
+        let mut candidates: Vec<(usize, String)> = Vec::new();
         for row in decoded {
             let approvals = approvals_by_request
                 .get(&row.request_id)
                 .unwrap_or(&no_approvals);
+            let latest_envelope = row.latest_envelope.clone();
             let summary = summarize_run(row, approvals)?;
-            if filter.queue.is_none_or(|queue| queue == summary.queue) {
-                summaries.push(summary);
+            if summary.sub_status == SubStatus::ExecutionDispatched
+                && summary.workflow_type == EvidenceRequestTypeV1::Plan.as_str()
+                && let Some(envelope) = latest_envelope.as_deref()
+                && let Some(execution_id) = dispatched_execution_id(envelope, &summary.request_id)
+            {
+                candidates.push((summaries.len(), execution_id));
+            }
+            summaries.push(summary);
+        }
+        self.refine_parked(&mut summaries, &candidates, &envelopes_by_request)
+            .await?;
+        summaries.retain(|summary| filter.queue.is_none_or(|queue| queue == summary.queue));
+        Ok(summaries)
+    }
+
+    /// SALSA-3-24: refines `execution-dispatched` planning runs to
+    /// `publication-parked` / `gate-parked:<gate>` with at most two batched
+    /// queries for the whole listing. Display only — queues never change,
+    /// and any missing input leaves the sub-status unrefined.
+    async fn refine_parked(
+        &self,
+        summaries: &mut [RunSummary],
+        candidates: &[(usize, String)],
+        envelopes_by_request: &HashMap<String, Vec<u8>>,
+    ) -> Result<(), RunsError> {
+        let mut accepted: Vec<(usize, String, String, String)> = Vec::new();
+        for (index, execution_id) in candidates {
+            let Some(envelope) = envelopes_by_request.get(execution_id) else {
+                continue;
+            };
+            let Some((result_tree, ticket_digest)) = accepted_execution_measures(envelope) else {
+                continue;
+            };
+            accepted.push((*index, execution_id.clone(), result_tree, ticket_digest));
+        }
+        if accepted.is_empty() {
+            return Ok(());
+        }
+        let execution_ids: Vec<String> = accepted.iter().map(|(_, id, _, _)| id.clone()).collect();
+        let publication_rows = sqlx::query(PARK_PUBLICATIONS_SQL)
+            .bind(&execution_ids)
+            .fetch_all(&self.pool)
+            .await?;
+        let mut published: HashMap<String, String> = HashMap::new();
+        for row in &publication_rows {
+            published.insert(
+                row.try_get("request_id")?,
+                row.try_get("result_tree_digest")?,
+            );
+        }
+        let mut gate_checks: Vec<(usize, String)> = Vec::new();
+        for (index, execution_id, result_tree, ticket_digest) in accepted {
+            // Exact-match progression barrier: the ledger row must carry
+            // this execution's result-tree digest verbatim.
+            if published.get(&execution_id).map(String::as_str) == Some(result_tree.as_str()) {
+                gate_checks.push((index, ticket_digest));
+            } else {
+                summaries[index].sub_status = SubStatus::PublicationParked;
             }
         }
-        Ok(summaries)
+        if gate_checks.is_empty() {
+            return Ok(());
+        }
+        let digests: Vec<String> = gate_checks
+            .iter()
+            .map(|(_, digest)| digest.clone())
+            .collect();
+        let artifact_rows = sqlx::query(PARK_ARTIFACTS_SQL)
+            .bind(&digests)
+            .fetch_all(&self.pool)
+            .await?;
+        let mut contents: HashMap<String, Vec<u8>> = HashMap::new();
+        for row in &artifact_rows {
+            contents.insert(row.try_get("digest")?, row.try_get("content")?);
+        }
+        for (index, ticket_digest) in gate_checks {
+            if let Some(sub_status) =
+                gate_parked_sub_status(contents.get(&ticket_digest).map(Vec::as_slice))
+            {
+                summaries[index].sub_status = sub_status;
+            }
+        }
+        Ok(())
     }
 
     /// One batched query for the whole listing — never a per-run lookup.
@@ -808,8 +1079,10 @@ impl RunsStore {
     /// Per-request timeline + spend. `Ok(None)` when the request id is not
     /// in the run universe (evidence ∪ intake — identical to [`Self::list`]'s
     /// universe). Fixed query topology {Q0 capability, Q1 header, Q2 chain,
-    /// Q3 approvals, Q4 stage-spend + request total}; not-found executes
-    /// exactly {Q0, Q1}.
+    /// Q3 approvals, Q4 stage-spend + request total}, plus — only for a
+    /// dispatched planning run (SALSA-3-24 parked-state refinement) — up to
+    /// {Q5 execution latest envelope, Q6 publication row, Q7 member ticket
+    /// bytes}, all read-only `SELECT`s; not-found executes exactly {Q0, Q1}.
     ///
     /// `request_id` is treated as canonical UUID text and bound to
     /// `$1::uuid` (Q1–Q3) and `$1` TEXT (Q4); a malformed id raises a
@@ -890,7 +1163,41 @@ impl RunsStore {
                 state: row.state.clone(),
             })
             .collect();
-        let summary = summarize_run(run_row, &approval_records)?;
+        let latest_envelope = run_row.latest_envelope.clone();
+        let mut summary = summarize_run(run_row, &approval_records)?;
+        // SALSA-3-24 parked-state refinement (Q5–Q7, dispatched planning
+        // runs only): identical decision rules to the listing refinement,
+        // single-row queries instead of batches.
+        if summary.sub_status == SubStatus::ExecutionDispatched
+            && summary.workflow_type == EvidenceRequestTypeV1::Plan.as_str()
+            && let Some(envelope) = latest_envelope.as_deref()
+            && let Some(execution_id) = dispatched_execution_id(envelope, &summary.request_id)
+        {
+            let execution_envelope: Option<Vec<u8>> = sqlx::query_scalar(PARK_EXEC_ENVELOPE_SQL)
+                .bind(&execution_id)
+                .fetch_optional(&self.pool)
+                .await?;
+            if let Some(execution_envelope) = execution_envelope
+                && let Some((result_tree, ticket_digest)) =
+                    accepted_execution_measures(&execution_envelope)
+            {
+                let published: Option<String> = sqlx::query_scalar(PARK_PUBLICATION_ONE_SQL)
+                    .bind(&execution_id)
+                    .fetch_optional(&self.pool)
+                    .await?;
+                if published.as_deref() == Some(result_tree.as_str()) {
+                    let content: Option<Vec<u8>> = sqlx::query_scalar(PARK_ARTIFACT_ONE_SQL)
+                        .bind(&ticket_digest)
+                        .fetch_optional(&self.pool)
+                        .await?;
+                    if let Some(sub_status) = gate_parked_sub_status(content.as_deref()) {
+                        summary.sub_status = sub_status;
+                    }
+                } else {
+                    summary.sub_status = SubStatus::PublicationParked;
+                }
+            }
+        }
         Ok(Some(assemble_run_detail(
             summary,
             &records,
@@ -1853,6 +2160,11 @@ mod tests {
             SubStatus::ExecutionDispatched.label(),
             "execution-dispatched"
         );
+        assert_eq!(SubStatus::PublicationParked.label(), "publication-parked");
+        assert_eq!(
+            SubStatus::GateParked("gate-parked:merge-window".to_owned()).label(),
+            "gate-parked:merge-window"
+        );
         assert_eq!(SubStatus::ResolutionAccepted.label(), "resolution-accepted");
         assert_eq!(
             SubStatus::EscalationGate("plan-approval".to_owned()).label(),
@@ -2584,6 +2896,8 @@ mod tests {
             SubStatus::Converged,
             SubStatus::Ratified,
             SubStatus::ExecutionDispatched,
+            SubStatus::PublicationParked,
+            SubStatus::GateParked("gate-parked:merge-window".to_owned()),
             SubStatus::ResolutionAccepted,
             SubStatus::Unreadable,
             SubStatus::Unknown,
@@ -2595,6 +2909,142 @@ mod tests {
             let json = serde_json::to_string(&sub_status).expect("serializable");
             let back: SubStatus = serde_json::from_str(&json).expect("deserializable");
             assert_eq!(back, sub_status);
+        }
+        // An arbitrary non-reserved string still falls back to the
+        // escalation-gate variant (SALSA-3-18 behavior preserved).
+        assert_eq!(
+            serde_json::from_str::<SubStatus>("\"some-escalation\"").expect("deserializable"),
+            SubStatus::EscalationGate("some-escalation".to_owned())
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // SALSA-3-24: parked-state refinement helpers.
+    // -----------------------------------------------------------------
+
+    const PLANNING_ID: &str = "01900000-0000-7000-8000-000000000001";
+    const EXECUTION_ID: &str = "01900000-0000-7000-8000-00000000000e";
+
+    fn execution_key(planning: &str) -> String {
+        format!(
+            "execution:{EXECUTION_ID}:{planning}:0:sha256:{}",
+            "a".repeat(64)
+        )
+    }
+
+    fn dispatch_narration(consumer_key: &str) -> Vec<u8> {
+        v2_envelope(
+            "plan",
+            "pending",
+            json!({}),
+            Some(json!([{
+                "approval_id": "01900000-0000-7000-8000-00000000000a",
+                "gate": "happy-gate",
+                "approved_digest": format!("sha256:{}", "a".repeat(64)),
+                "consumer_key": consumer_key,
+                "consumed_at": "2026-11-30T16:00:00Z",
+            }])),
+        )
+    }
+
+    #[test]
+    fn execution_key_parses_and_rejects_non_execution_keys() {
+        let key = parse_execution_key(&execution_key(PLANNING_ID)).expect("parses");
+        assert_eq!(key.execution_request_id, EXECUTION_ID);
+        assert_eq!(key.planning_request_id, PLANNING_ID);
+        for rejected in [
+            "builder".to_owned(),
+            format!(
+                "gate-go:{PLANNING_ID}:0:merge-window:sha256:{}",
+                "a".repeat(64)
+            ),
+            format!("execution:{EXECUTION_ID}:{PLANNING_ID}:0:sha256:short"),
+            format!(
+                "execution:{EXECUTION_ID}:{PLANNING_ID}:x:sha256:{}",
+                "a".repeat(64)
+            ),
+            "execution:tooshort".to_owned(),
+        ] {
+            assert!(parse_execution_key(&rejected).is_none(), "{rejected}");
+        }
+    }
+
+    #[test]
+    fn dispatched_execution_id_recognizes_only_this_plannings_dispatch() {
+        let bytes = dispatch_narration(&execution_key(PLANNING_ID));
+        assert_eq!(
+            dispatched_execution_id(&bytes, PLANNING_ID),
+            Some(EXECUTION_ID.to_owned())
+        );
+        // A gate-GO release narration is not a dispatch.
+        let gate_go = dispatch_narration(&format!(
+            "gate-go:{PLANNING_ID}:0:merge-window:sha256:{}",
+            "a".repeat(64)
+        ));
+        assert_eq!(dispatched_execution_id(&gate_go, PLANNING_ID), None);
+        // A dispatch bound to a different planning request is ignored.
+        assert_eq!(
+            dispatched_execution_id(&bytes, "01900000-0000-7000-8000-0000000000ff"),
+            None
+        );
+    }
+
+    #[test]
+    fn accepted_execution_measures_require_accepted_execute_with_both_measures() {
+        let result_tree = format!("sha256:{}", "b".repeat(64));
+        let ticket = format!("sha256:{}", "c".repeat(64));
+        let accepted = v2_envelope(
+            "execute",
+            "accepted",
+            json!({ "measures": [
+                format!("admission.ticket_digest={ticket}"),
+                format!("result-tree.v1={result_tree}"),
+            ]}),
+            None,
+        );
+        assert_eq!(
+            accepted_execution_measures(&accepted),
+            Some((result_tree.clone(), ticket))
+        );
+        let pending = v2_envelope("execute", "pending", json!({}), None);
+        assert_eq!(accepted_execution_measures(&pending), None);
+        let wrong_type = v2_envelope(
+            "plan",
+            "accepted",
+            json!({ "measures": [format!("result-tree.v1={result_tree}")] }),
+            None,
+        );
+        assert_eq!(accepted_execution_measures(&wrong_type), None);
+        let missing_measure = v2_envelope(
+            "execute",
+            "accepted",
+            json!({ "measures": [format!("result-tree.v1={result_tree}")] }),
+            None,
+        );
+        assert_eq!(accepted_execution_measures(&missing_measure), None);
+    }
+
+    #[test]
+    fn gate_parked_refinement_mirrors_the_fail_closed_grammar() {
+        // Declared gate ⇒ gate-parked with the identifier verbatim.
+        assert_eq!(
+            gate_parked_sub_status(Some(b"# T\n\nGate: merge-window\n")),
+            Some(SubStatus::GateParked("gate-parked:merge-window".to_owned()))
+        );
+        // Ungated ⇒ no refinement (stays execution-dispatched).
+        assert_eq!(gate_parked_sub_status(Some(b"# T\n\nbody\n")), None);
+        // Malformed, duplicate, near-miss, or missing ticket ⇒ fail closed.
+        for parked in [
+            gate_parked_sub_status(Some(b"Gate: two words\n")),
+            gate_parked_sub_status(Some(b"Gate: a\nGate: b\n")),
+            gate_parked_sub_status(Some(b"gate: merge-window\n")),
+            gate_parked_sub_status(Some(b"\xff\xfe")),
+            gate_parked_sub_status(None),
+        ] {
+            assert_eq!(
+                parked,
+                Some(SubStatus::GateParked("gate-parked:unknown".to_owned()))
+            );
         }
     }
 }
