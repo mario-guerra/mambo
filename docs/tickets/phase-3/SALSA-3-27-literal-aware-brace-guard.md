@@ -106,6 +106,18 @@ closed on the same line (live examples on `main`:
    are valid Rust — `'\u{1_F600}'` compiles — and MUST be accepted;
    take 11's fix loop narrowed the grammar to reject them, a material
    regression).
+
+   HARD RULE (take 12 violation): the apostrophe-handling path has
+   exactly TWO permitted outcomes — consume a valid single-scalar or
+   single-escape char/byte literal, or consume NOTHING (lifetime/other).
+   Returning an error (refusing the file) from any apostrophe-reached
+   branch is FORBIDDEN, including for malformed escapes and multi-scalar
+   forms; so is inspecting any byte after a would-be closing apostrophe
+   to decide. Take 12 refused multi-scalar forms when the byte after the
+   closing quote was whitespace or `;,)]}` — which refuses VALID Rust
+   such as a one-line `fn f<'a>() -> char { ';' }` (lifetime earlier on
+   the line makes the scanner meet `';'` via the non-literal path).
+   Required regression: that one-line function must be accepted.
    **Anything else — a malformed escape (`'\{'`), non-ASCII byte-char
    content (`b'λ'`), or any form not in this enumeration — must FAIL
    CLOSED: refuse the whole file** (cannot verify test annotations).
