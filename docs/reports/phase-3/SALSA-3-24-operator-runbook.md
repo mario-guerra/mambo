@@ -201,3 +201,26 @@ containers died with it). Hygiene rules:
   envelopes with `admission.ticket_digest=` and `result-tree.v1=`
   measures.
 - `salsa verify-chain` — clean over the whole journey.
+
+## Known failure: stranded daily-ledger reservations (gap #42, pre-SALSA-3-28)
+
+Until SALSA-3-28 lands, stage reservations on `model_gateway_daily_spend`
+release only as costs attribute; the unspent remainder of every ended stage
+is stranded until UTC rollover. A day with several escalated requests can
+exhaust the ceiling with accounting rather than spend (two $0.00 fail-closed
+outages on 2026-12-01, escalation seq 51 / seq 75).
+
+**Operator settlement procedure** (performed 2026-12-01 ~16:45 UTC, operator
+ruling): verify NO execution is live — every `in-flight` row in `salsa runs
+--json` must be a plan workflow whose execution already reached a terminal
+state, and no stage container is running — then settle the aggregate to
+reality:
+
+    UPDATE model_gateway_daily_spend
+       SET reserved_usd = 0, updated_at = current_timestamp
+     WHERE day = <utc-day>;
+
+This table is operational accounting (not the hash-chained evidence store);
+the settlement mirrors what SALSA-3-28 performs automatically at
+`facade.revoke()`. Never run it while any stage is in flight, and never
+touch `attributed_usd`.
