@@ -13,7 +13,10 @@
 #      rmi must happen first: with the containerd image store, removing
 #      the last tag also drops a coexisting digest reference);
 #   5. stop the registry;
-#   6. verify the digest against config/plane-a.toml (fail on mismatch).
+#   6. cap the daemon's build cache (gap #40: three uncapped rebuilds in
+#      one day filled the Docker VM disk and crashed the engine mid-
+#      execution — every build now prunes its own exhaust);
+#   7. verify the digest against config/plane-a.toml (fail on mismatch).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -71,6 +74,9 @@ docker image inspect "${PINNED_REFERENCE}" >/dev/null || {
     echo "FATAL: daemon did not retain the digest reference after pull" >&2
     exit 1
 }
+
+echo "==> capping build cache (gap #40: unbounded cache crashed the VM)"
+docker builder prune --force --keep-storage "${PLANE_A_BUILD_CACHE_CAP:-4GB}" | tail -n 1
 
 echo "==> pinned sandbox image reference:"
 echo "    ${PINNED_REFERENCE}"

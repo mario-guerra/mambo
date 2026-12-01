@@ -161,6 +161,29 @@ docker compose exec planning-endpoint sh -c \
 Restart the endpoint (or re-run the clone) whenever a plan pins a
 base revision newer than the seeded clone's history.
 
+## Known failure: disk exhaustion crashes the engine (gap #40)
+
+A full host disk or Docker VM disk kills the engine mid-execution
+(observed 2026-12-01: host at 99 %, VM build cache at 16.7 GB after
+three uncapped sandbox rebuilds; the in-flight member's stage
+containers died with it). Hygiene rules:
+
+- `infra/plane-a/build.sh` caps the build cache after every build
+  (`PLANE_A_BUILD_CACHE_CAP`, default 4GB). Do not rebuild images
+  with raw `docker build` outside the script.
+- **Scratch dies with its ticket:** any `.tmp/` worktree or
+  checkout created for a ticket is deleted in the same closure pass
+  that flips the ticket's status. A build worktree carries a cargo
+  `target/` that grows to tens of GB.
+- Before any image rebuild: `df -h /System/Volumes/Data` and
+  `docker system df`; want ≥ 2× the image size free in both.
+- Recovery: free host space, `open -a Docker`,
+  `docker builder prune -af`, restart the compose stack
+  (`--profile dev`) and the plane-a registry, then verify the chain
+  and the pinned image digest before re-dispatching. An interrupted
+  member escalates or is retried by Restate — check `salsa runs`
+  before assuming either.
+
 ## Verification (after every journey)
 
 - `salsa runs --json` — the planning run has left
