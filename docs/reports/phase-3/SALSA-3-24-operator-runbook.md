@@ -183,6 +183,12 @@ containers died with it). Hygiene rules:
   and the pinned image digest before re-dispatching. An interrupted
   member escalates or is retried by Restate — check `salsa runs`
   before assuming either.
+- **Containerd tag/digest trap:** removing a tag that coexists with
+  a digest reference drops the digest reference too (build.sh step 4
+  documents this). After any tag-based re-push to the registry,
+  re-pull by digest and `docker image inspect` the pinned reference
+  before dispatching — admission fails closed on a missing image,
+  but it costs the converged plan.
 
 ## Verification (after every journey)
 
