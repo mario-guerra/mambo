@@ -53,6 +53,11 @@ curl -fsS "http://${REGISTRY_ENDPOINT}/v2/" >/dev/null || {
 }
 
 echo "==> building ${BUILD_TAG} from Dockerfile.sandbox"
+# Stage the workspace toolchain pin into the build context so the image
+# build fails on a repo-pin/image toolchain skew (gap #41) instead of
+# every runtime deterministic test stage.
+cp "${ROOT}/crates/rust-toolchain.toml" "${SCRIPT_DIR}/rust-toolchain.toml"
+trap 'rm -f "${SCRIPT_DIR}/rust-toolchain.toml"; cleanup' EXIT
 docker build --file "${SCRIPT_DIR}/Dockerfile.sandbox" --tag "${BUILD_TAG}" "${SCRIPT_DIR}"
 
 echo "==> pushing to the local registry to obtain the manifest digest"

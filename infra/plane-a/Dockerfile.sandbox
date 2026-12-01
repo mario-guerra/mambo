@@ -1,13 +1,15 @@
 # Plane A sandbox image (SALSA-2-09, ADR-0003/ADR-0005).
 #
 # Every input is pinned to the extent the ecosystem allows:
-#   - Base: docker.io/library/rust:1.95-bookworm by immutable manifest-list
-#     digest (multi-arch index; the daemon selects the native platform).
-#     The full (non-slim) image is built on buildpack-deps:bookworm and
-#     already carries git, curl, and ca-certificates, so no floating
-#     apt-get install is needed at all. The toolchain inside (rustc 1.95.0,
-#     stable) matches crates/rust-toolchain.toml (channel = "stable" at the
-#     time of pinning).
+#   - Base: docker.io/library/rust:1.100.0-bookworm by immutable
+#     manifest-list digest (multi-arch index; the daemon selects the native
+#     platform). The full (non-slim) image is built on
+#     buildpack-deps:bookworm and already carries git, curl, and
+#     ca-certificates. The toolchain inside (rustc 1.100.0) matches
+#     crates/rust-toolchain.toml (channel = "1.100.0", pinned by E3-05) —
+#     a skew here is gap #41: the deterministic test stage execs cargo
+#     directly, rustup honors the repo pin, and the stage proxy correctly
+#     refuses the resulting static.rust-lang.org sync, failing every run.
 #   - Agent runtime (ADR-0003 headless CLI agent): Codex CLI, pinned by
 #     exact release tag AND per-architecture SHA-256 of the release
 #     tarball. The download is checksum-verified before install; a
@@ -15,7 +17,7 @@
 #
 # No `latest` tags, no unpinned installers, no package-manager network
 # fetches.
-FROM docker.io/library/rust@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1
+FROM docker.io/library/rust@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94
 
 ARG TARGETARCH
 ARG CODEX_RELEASE=rust-v0.171.0
@@ -54,18 +56,20 @@ RUN set -eux; \
 # Rust DoD toolchain (Phase-2 dogfood): stage agents run `cargo fmt
 # --check`, `cargo clippy`, and `cargo test` inside the container with no
 # egress to static.rust-lang.org. The base image ships the minimal rustup
-# profile (no rustfmt/clippy) under a version-named toolchain, so the
-# workspace's `channel = "stable"` triggers a runtime network sync that the
-# stage proxy correctly denies. Install the components at build time
-# (rustup hash-verifies them against the pinned 1.95.0 channel manifest)
-# and pin the resolved toolchain + cargo PATH for login shells — the agent
-# runtime execs `bash -lc`, whose /etc/profile resets the image's PATH.
-# The pin must also hold for shell-free `docker exec` paths (the
-# deterministic test stage runs `cargo test` as direct argv, where
-# profile.d never executes), so the installed toolchain is additionally
-# symlinked as stable-<triple> ("stable" is a reserved rustup link name):
-# the workspace's `channel = "stable"` then resolves to a locally
-# installed toolchain with no network sync on any exec path.
+# profile (no rustfmt/clippy) under a version-named toolchain. Install the
+# components at build time (rustup hash-verifies them against the pinned
+# channel manifest) and pin the resolved toolchain + cargo PATH for login
+# shells — the agent runtime execs `bash -lc`, whose /etc/profile resets
+# the image's PATH. The pin must also hold for shell-free `docker exec`
+# paths (the deterministic test stage runs `cargo test` as direct argv,
+# where profile.d never executes): the base's version-named toolchain
+# (1.100.0-<triple>) satisfies the workspace's `channel = "1.100.0"`
+# offline, and a stable-<triple> symlink keeps `channel = "stable"`
+# working too. The probe below exercises the shell-free path against the
+# repository's ACTUAL toolchain file, so a repo-pin/image skew (gap #41)
+# fails the image build instead of every runtime test stage.
+# (build.sh stages crates/rust-toolchain.toml into the build context.)
+COPY rust-toolchain.toml /tmp/build-context/rust-toolchain.toml
 RUN set -eux; \
     rustup component add rustfmt clippy; \
     toolchain="$(rustup show active-toolchain | head -n1 | awk '{print $1}')"; \
@@ -76,9 +80,11 @@ RUN set -eux; \
     chmod 0644 /etc/profile.d/50-salsa-rust.sh; \
     bash -lc 'cargo fmt --version && cargo clippy --version && command -v cargo'; \
     mkdir /tmp/toolchain-probe && cd /tmp/toolchain-probe; \
+    cp /tmp/build-context/rust-toolchain.toml rust-toolchain.toml; \
+    env -u RUSTUP_TOOLCHAIN cargo --version; \
     printf '[toolchain]\nchannel = "stable"\n' > rust-toolchain.toml; \
     env -u RUSTUP_TOOLCHAIN cargo --version; \
-    cd / && rm -rf /tmp/toolchain-probe
+    cd / && rm -rf /tmp/toolchain-probe /tmp/build-context
 
 # Cap cargo build parallelism. Stage containers share the Docker VM's
 # memory with no per-container limit; an unconstrained `cargo test
@@ -87,6 +93,15 @@ RUN set -eux; \
 # surfacing as spurious E0463). Image-level ENV reaches every exec path,
 # including shell-free `docker exec` argv where profile.d never runs.
 ENV CARGO_BUILD_JOBS=4
+
+# Bound the per-stage workspace footprint (gap #40): the workspace is a
+# HOST bind mount and a cold `cargo test --workspace` with default dev
+# debuginfo + incremental state costs 12-18 GB of host disk per stage —
+# twice that exhausted the operator host and crashed the Docker engine
+# mid-member (2026-12-01). Standard CI settings; DoD commands are
+# unaffected.
+ENV CARGO_INCREMENTAL=0
+ENV CARGO_PROFILE_DEV_DEBUG=0
 
 # Throwaway PostgreSQL for DB-gated tests (SALSA-3-25 dogfood): some
 # workspace tests are gated on a disposable postgres the stage agent
