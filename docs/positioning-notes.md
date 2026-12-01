@@ -13,11 +13,11 @@ this file from the README or any external-facing material.
 
 ## Elevator answer
 
-**A coding agent is a power tool. SALSA is the factory that operates
+**A coding agent is a power tool. MAMBO is the factory that operates
 power tools.**
 
 A harness makes *one agent session* productive, with a human driving.
-SALSA is the system of record *around* sessions — and critically, it is
+MAMBO is the system of record *around* sessions — and critically, it is
 **not competing with harnesses, it consumes them**. The builder stage
 can literally be any coding agent under the hood. Asking "why not just
 use a coding agent?" is like asking "why would I need CI when I have a
@@ -25,7 +25,7 @@ compiler?"
 
 ## Differentiator table
 
-| Agent harness | SALSA |
+| Agent harness | MAMBO |
 |---|---|
 | Transcript you can scroll | **Hash-chained, tamper-evident evidence store** — every verdict, artifact, and model call is replayable: who approved this, what did it read, what did it produce |
 | "Watch your API bill" | **Enforced spend governance** — daily ceiling with atomic reservation ledger, fail-closed (SALSA-3-04) |

@@ -1,4 +1,4 @@
-# Submitting work to SALSA — operator guide
+# Submitting work to MAMBO — operator guide
 
 This is the user-facing guide to getting work through the factory: what
 kinds of work it accepts, how to draft a work request, how to submit it,

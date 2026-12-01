@@ -1,7 +1,7 @@
 # Field guide: building an AI software factory
 
-Lessons, pitfalls, and resolutions from building SALSA — a working AI-native
-software factory. SALSA plans, builds, reviews, tests, and publishes changes
+Lessons, pitfalls, and resolutions from building MAMBO — a working AI-native
+software factory. MAMBO plans, builds, reviews, tests, and publishes changes
 to its own codebase, with humans supervising through policy rather than
 reviewing every step. This guide is written for an engineer or architect
 starting a similar build, and it assumes no prior knowledge of this project.
@@ -266,7 +266,7 @@ spec, citing the hold.*
 
 **Evaluator independence must be machine-checkable, or it isn't
 independence.** The final quality gate is only meaningful if the model
-grading the plan is different from the model that wrote it. SALSA enforces
+grading the plan is different from the model that wrote it. MAMBO enforces
 this mechanically: the happy-gate's recorded model set must not overlap the
 planner's, *as written per-stage into the evidence record* — and it must be
 non-empty, because an empty set overlaps nothing and is exactly what a broken

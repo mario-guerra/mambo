@@ -1,4 +1,4 @@
-# SALSA — Software Assembly Line with Supervised Autonomy
+# MAMBO — Mostly Autonomous, Managed Build Orchestration
 
 > An AI-native software assembly line that industrializes the
 > [SOLO Protocol](https://marioguerra.xyz/solo-protocol/): a governed,
@@ -8,6 +8,13 @@
 > (hash-chained evidence per request), yield economics (cost per accepted
 > outcome), and versioned process changes (audit-visible model routing) — not
 > vibes.
+
+> **Naming lineage.** This project was developed under the working name
+> **SALSA** (*Software Assembly Line with Supervised Autonomy*). Ticket IDs
+> (`SALSA-N-NN` / `SF-1-NN`), commit subjects, evidence-chain records, and the
+> current CLI binary `salsa` retain the historical name until the Phase B
+> functional rename lands (see
+> [docs/mambo-rebrand-plan.md](docs/mambo-rebrand-plan.md)).
 
 **Status:** Phase 0 (architecture) is **frozen** — eight ADRs accepted after
 ten rounds of independent adversarial critique, the last with zero material
@@ -50,7 +57,7 @@ execution loop) is **in design**.
 Code is being demoted to a managed output; engineering value is moving to the
 governance layer. The SOLO Protocol proved this works for a single operator
 running manual slash-command loops (plan → critique → revise → confidence gate
-→ tickets → code → review → fix → test). SALSA automates those loops as
+→ tickets → code → review → fix → test). MAMBO automates those loops as
 durable, policy-governed workflows:
 
 - Every probabilistic step runs inside a **deterministic envelope**: typed
@@ -76,7 +83,7 @@ workflows (Restate) drive stages against isolated execution planes, every
 model call flows through the metered gateway, and every step lands in the
 tamper-evident evidence store before a draft PR goes out.
 
-[![SALSA system architecture](architecture-artifacts/png/factory-system.architecture.png)](architecture-artifacts/factory-system.architecture.json)
+[![MAMBO system architecture](architecture-artifacts/png/factory-system.architecture.png)](architecture-artifacts/factory-system.architecture.json)
 
 <details>
 <summary>Text version (terminal-friendly)</summary>

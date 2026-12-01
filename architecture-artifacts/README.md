@@ -1,4 +1,4 @@
-# SALSA Architecture Artifacts
+# MAMBO Architecture Artifacts
 
 Interactive Archify documents grounded in the current repository architecture and contracts.
 
