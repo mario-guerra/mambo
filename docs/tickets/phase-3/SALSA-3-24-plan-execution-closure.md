@@ -1,7 +1,7 @@
 # SALSA-3-24 — Plan execution closure: the factory consumes its own plans
 
 **Sprint:** 3 / W2 · **Priority:** P0 · **Effort:** L · **Status:**
-PLANNED (discovery merged f942b49; implementation re-plan pending)
+MERGED (architectural discovery f942b49; implementation discovery a3db7ba; implementation 7fff03c; live closure AC5/AC6 pending operator dogfood with SALSA-3-25)
 
 **Depends on:** SALSA-2-11 (execution loop), SALSA-2-12 (`salsa plan`),
 SALSA-3-08 (local publication target), SALSA-3-17/3-18 (runs index and
