@@ -52,10 +52,51 @@ in-flight stages.
   nothing twice), and complete its settlement before `revoke`
   returns.
 - **Reconciliation failures are observable.** Report a settlement
-  reconcile failure through the existing `SpanSink` (the same
-  mechanism admission uses for `DailyCeilingRefusal` span events —
-  add a settlement-failure event variant), not `let _ =` discard and
-  not a bare println.
+  reconcile failure through the existing `FacadeEvent` buffer (the
+  non-sensitive event stream the runner drains at revocation and
+  surfaces as execution events) plus a `tracing::warn!`, not
+  `let _ =` discard and not a bare println.
+
+### Source contract (binding — no discovery gate needed)
+
+This contract is complete; plans MUST NOT defer any of it to a
+discovery report or read-only member.
+
+- `crates/model-gateway/src/budget.rs` — add
+  `pub(crate) fn take_remaining_ledger_reserve(&mut self) -> f64` on
+  `BudgetSession`: returns the current `ledger_reserve_usd` and sets
+  it to `0.0`. An exhausted session (per-invocation
+  `take_ledger_release` calls already drained it) returns `0.0`.
+  This IS the remaining-reservation calculation; nothing else
+  recomputes it.
+- `crates/model-gateway/src/lib.rs` — add
+  `pub async fn settle(&self) -> Result<(), GatewayError>` on
+  `GatewaySession`: lock `self.budget`, call
+  `take_remaining_ledger_reserve()`; if the remainder is `> 0.0`,
+  `self.gateway.ledger.reconcile(0.0, remainder).await`; otherwise
+  return `Ok(())` with no ledger call. Idempotent by construction (a
+  second call sees `0.0`).
+- `crates/model-gateway/src/facade.rs` —
+  - `revoke` becomes `pub async fn revoke(&self, registration_id:
+    &str) -> Option<RevocationReport>`: remove the registration from
+    `state.registrations` exactly once (as today — this provides
+    double-revocation idempotency), then `await`
+    `registration.session.settle()` BEFORE returning. On `Err`,
+    record a new `FacadeEvent::SettlementFailed { registration_id:
+    String }` variant via `state.record` and emit `tracing::warn!`,
+    then still return the `RevocationReport` (non-fatal).
+  - `shutdown` (already async): before stopping the listener, drain
+    every remaining registration from the map and settle each the
+    same way (failures: `tracing::warn!`; non-fatal; shutdown always
+    completes).
+- Call sites gaining `.await`:
+  `crates/stage-runner/src/execution.rs` lines ~591 and ~1455, and
+  `crates/stage-runner/tests/live_gateway_reachability.rs` line ~323.
+- Tests live in the existing `crates/model-gateway/tests/facade.rs`
+  (facade-level settlement, failure observability, double-revoke) and
+  inline unit tests in `budget.rs` (take_remaining_ledger_reserve
+  edges). A failing-ledger test double implements `DailySpendLedger`
+  with an erroring `reconcile`.
 - Attribution-time incremental release (`take_ledger_release`)
   remains exactly as is; settlement releases only what is left.
 - A ledger persistence failure during settlement must not panic or
