@@ -140,6 +140,27 @@ manually. Record the merge in the plan's exit note.
 | `no reserved dispatch approval matches …` | Step 1 missing | `salsa approve plan …` |
 | `… the submission outcome is uncertain …` | Ingress transport error | Wait for narration via `salsa runs show`, then re-run `execute` |
 
+An escalated member parks its plan **permanently** — the disposition
+records accountability, not a retry. Recovery is a fresh planning
+run for the same ticket.
+
+## Known failure: missing execution checkout (gap #37)
+
+If a member escalates at `code` with `git clone failed: repository
+'…/checkouts/<owner>/<repo>' does not exist`, the execution-plane
+checkout was lost (the entrypoint reseeds only the planning
+checkout; a volume wipe destroys this one silently). Re-seed it:
+
+```sh
+cd infra/compose
+docker compose exec planning-endpoint sh -c \
+  'mkdir -p /var/lib/salsa/checkouts/<owner> && \
+   git clone --no-local --quiet /srv/repo /var/lib/salsa/checkouts/<owner>/<repo>'
+```
+
+Restart the endpoint (or re-run the clone) whenever a plan pins a
+base revision newer than the seeded clone's history.
+
 ## Verification (after every journey)
 
 - `salsa runs --json` — the planning run has left
