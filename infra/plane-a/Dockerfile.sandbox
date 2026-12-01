@@ -88,6 +88,27 @@ RUN set -eux; \
 # including shell-free `docker exec` argv where profile.d never runs.
 ENV CARGO_BUILD_JOBS=4
 
+# Throwaway PostgreSQL for DB-gated tests (SALSA-3-25 dogfood): some
+# workspace tests are gated on a disposable postgres the stage agent
+# provisions itself (initdb + pg_ctl on an in-container loopback port,
+# 15990–15996 convention). The sandbox has no docker and no apt egress at
+# runtime, so the server binaries must ship in the image. Pinning
+# concession (recorded in the enterprise gap ledger): Debian's archive
+# serves the current bookworm point release only, so this is a
+# distro-package install pinned to the extent the ecosystem allows —
+# the installed version is printed at build time and the binaries are
+# symlinked for shell-free exec paths. Enterprise shape: per-stage
+# service sidecars declared by the test contract.
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends postgresql postgresql-client; \
+    rm -rf /var/lib/apt/lists/*; \
+    pgbin="$(ls -d /usr/lib/postgresql/*/bin | head -n 1)"; \
+    for tool in postgres initdb pg_ctl pg_isready psql createdb dropdb pg_dump pg_restore; do \
+      ln -sf "${pgbin}/${tool}" "/usr/local/bin/${tool}"; \
+    done; \
+    postgres --version; initdb --version
+
 # Non-root stage user (N1). Runtime code additionally verifies the image
 # user is non-root before launching a stage container.
 RUN useradd --create-home --uid 10001 --shell /bin/bash sandbox

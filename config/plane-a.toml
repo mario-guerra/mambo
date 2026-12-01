@@ -27,7 +27,7 @@ compose_file = "infra/plane-a/docker-compose.yml"
 # (infra/plane-a/build.sh is the only supported producer of this value).
 # Never a floating tag, never a bare Docker image ID, never a remote
 # registry.
-reference = "127.0.0.1:5010/salsa/plane-a-sandbox@sha256:a7daa7e3a03d586f9f3ca97ef91fd7a6f080d3a62d258c514f1b12e427cdb44c"
+reference = "127.0.0.1:5010/salsa/plane-a-sandbox@sha256:bb0cef92b59109d0813c62dd0fca191a048c6dbae5583b32a1a0cc328c8b9677"
 
 [proxy]
 # ubuntu/squid 6.6-24.04 (mature, widely deployed forward proxy), pinned
