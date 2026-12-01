@@ -54,8 +54,9 @@ in-flight stages.
 - **Reconciliation failures are observable.** Report a settlement
   reconcile failure through the existing `FacadeEvent` buffer (the
   non-sensitive event stream the runner drains at revocation and
-  surfaces as execution events) plus a `tracing::warn!`, not
-  `let _ =` discard and not a bare println.
+  surfaces as execution events). That buffer is the ONLY required
+  observability mechanism — `model-gateway` has no logging
+  dependency and none may be added; no `tracing`, no println.
 
 ### Source contract (binding — no discovery gate needed)
 
@@ -83,12 +84,12 @@ discovery report or read-only member.
     double-revocation idempotency), then `await`
     `registration.session.settle()` BEFORE returning. On `Err`,
     record a new `FacadeEvent::SettlementFailed { registration_id:
-    String }` variant via `state.record` and emit `tracing::warn!`,
-    then still return the `RevocationReport` (non-fatal).
+    String }` variant via `state.record`, then still return the
+    `RevocationReport` (non-fatal).
   - `shutdown` (already async): before stopping the listener, drain
     every remaining registration from the map and settle each the
-    same way (failures: `tracing::warn!`; non-fatal; shutdown always
-    completes).
+    same way (failures: record the same `FacadeEvent` variant;
+    non-fatal; shutdown always completes).
 - Call sites gaining `.await`:
   `crates/stage-runner/src/execution.rs` lines ~591 and ~1455, and
   `crates/stage-runner/tests/live_gateway_reachability.rs` line ~323.
@@ -147,7 +148,12 @@ before committing.
 - Request-level or plan-level budget bookkeeping (stage-granularity
   settlement makes it unnecessary).
 - Backfilling or mutating existing ledger rows.
-- Any change outside `crates/model-gateway`.
+- Any change outside `crates/model-gateway`, EXCEPT the mechanical
+  `.await` additions at the `revoke` call sites named in the §2
+  source contract (`crates/stage-runner/src/execution.rs` ~591 and
+  ~1455, `crates/stage-runner/tests/live_gateway_reachability.rs`
+  ~323) and any other `revoke`/`shutdown` callers the compiler
+  surfaces. These edits are explicitly authorized by this ticket.
 
 ## 6. Permitted new dependencies
 
@@ -155,6 +161,10 @@ None.
 
 ## 7. Amendment — plan-shape rules (inherited from SALSA-3-25 §6 / SALSA-3-27 §7)
 
+- **The plan contains exactly ONE member: the implementing member.**
+  No discovery phases, no evidence-only precursors, no approval
+  gates between members — the §2 source contract is complete and
+  binding, so there is nothing left to discover before implementing.
 - **Every plan member must produce at least one commit beyond the
   pinned base.** Read-only or evidence-only members cannot be
   accepted; discovery happens inside the implementing member.
