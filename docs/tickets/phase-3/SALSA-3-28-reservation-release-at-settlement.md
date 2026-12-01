@@ -42,6 +42,20 @@ in-flight stages.
   `DailySpendLedger::reconcile` path (attribute `0.0`, release the
   remainder), which already guards against over-release with
   `GREATEST(reserved - x, 0)`.
+- **Settlement is awaited inline, not spawned.** Make `revoke` an
+  `async fn` (its callers run in async contexts) and `await` the
+  reconcile before `revoke` returns; `shutdown` is already async and
+  does the same for every remaining registration. Fire-and-forget
+  `tokio::spawn` settlement is forbidden: a spawned task can be lost
+  at process exit, which recreates this very bug. Take the session
+  out of the registration map exactly once (double revocation settles
+  nothing twice), and complete its settlement before `revoke`
+  returns.
+- **Reconciliation failures are observable.** Report a settlement
+  reconcile failure through the existing `SpanSink` (the same
+  mechanism admission uses for `DailyCeilingRefusal` span events —
+  add a settlement-failure event variant), not `let _ =` discard and
+  not a bare println.
 - Attribution-time incremental release (`take_ledger_release`)
   remains exactly as is; settlement releases only what is left.
 - A ledger persistence failure during settlement must not panic or
@@ -65,8 +79,14 @@ in-flight stages.
 5. [ ] A `reconcile` failure at settlement is reported (span/log) but
    does not fail the revocation path.
 6. [ ] Unit tests cover criteria 1–4 against the in-memory ledger,
-   including the exhausted-reservation and zero-attribution edges.
-7. [ ] Existing admission, invocation, and rollover behavior is
+   including the exhausted-reservation (attributed ≥ reservation → no
+   further release) and zero-attribution (full release) edges.
+7. [ ] A test with a failing ledger proves revoke and shutdown still
+   complete AND the failure is visible via the recorded span events.
+8. [ ] Settlement completion is asserted deterministically — revoke
+   is awaited and the ledger state checked directly afterward; no
+   `yield_now`/sleep-based scheduling assumptions.
+9. [ ] Existing admission, invocation, and rollover behavior is
    unchanged; `cargo test --workspace` green.
 
 ## 4. Hard constraint — publishable through the current brace guard
