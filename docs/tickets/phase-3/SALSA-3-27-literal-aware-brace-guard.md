@@ -1,0 +1,83 @@
+# SALSA-3-27 — Literal-aware brace scan in the publish test-function guard
+
+**Sprint:** 3 · **Priority:** P0 · **Effort:** S · **Status:** OPEN
+
+**Depends on:** SALSA-3-05 (the guard this ticket repairs).
+
+**Spec basis:** gap ledger row #43; SALSA-3-05 (deterministic diff
+guards); ADR-0010 (guards hold for every publication target).
+
+## 1. Why — a live false positive blocking the publish path
+
+Publish admission's removed-test-function guard
+(`crates/gh/src/admission.rs`, `annotated_functions`) sanity-checks
+every modified `.rs` file by counting **raw `{` and `}` bytes** over
+the whole file. That count includes braces inside string literals,
+raw strings, char/byte literals, and comments, so any legitimate Rust
+source whose literal braces don't happen to pair refuses with "Rust
+source has unbalanced braces".
+
+This is live, not hypothetical: `crates/salsa-cli/src/main.rs` on
+`main` today counts 1608 `{` against 1609 `}` (e.g. the lone `}`
+inside the string at the `pretty_json` test fixture, and the `b'{'`
+/ `b'}'` byte literals in the JSON canonicalizer). The accepted
+SALSA-3-25 member (execution `01a231ee-0864…`) modifies `main.rs` and
+was refused at publish admission on 2026-12-01 — **every future
+publication touching `main.rs` is equally blocked.** The file
+compiles; its real braces balance. The guard's lexer is wrong, not
+the source.
+
+## 2. What — acceptance criteria
+
+1. The brace-balance scan in `annotated_functions` ignores braces
+   that occur inside:
+   - line comments (`//`) and block comments (`/* */`, including
+     nested block comments),
+   - string literals (`"…"`, with escape handling) and byte strings
+     (`b"…"`),
+   - raw strings (`r"…"`, `r#"…"#`, any hash depth, and `br…` forms),
+   - char and byte-char literals (`'{'`, `b'{'`).
+2. The `#[test]` attribute/function-signature extraction operates on
+   the same literal/comment-stripped view, so attribute-shaped text
+   inside strings or comments cannot be mistaken for a real test
+   attribute (today a string containing a bare `#[test…` line would
+   refuse with "unsupported test attribute form").
+3. The exact current content of `crates/salsa-cli/src/main.rs` (at
+   the pinned base this ticket builds on) passes the scan.
+4. Genuinely unbalanced code braces still refuse, and removed-test
+   detection still works: deleting a `#[test]` function between
+   `before` and `after` still returns true.
+5. Unit tests cover at minimum: a string containing a lone `}`; a
+   `b'{'` byte literal; a raw string `r#"{"#` with an unpaired brace;
+   line and block comments containing braces; a nested block comment;
+   an escaped quote inside a string (`"\"}"`); and a real unbalanced
+   source still refusing.
+6. No other admission behavior changes. Declarations, deletion and
+   test-path findings are untouched.
+
+## 3. Hard constraint — the fix must publish through the UNFIXED guard
+
+This candidate is itself published through today's byte-counting
+guard. The modified `crates/gh/src/admission.rs` must therefore keep
+**equal counts of raw `{` and `}` bytes** (it is 88/88 today). Pair
+every brace-bearing literal you add (in code or tests), or add a
+compensating brace inside a comment, and verify with
+`python3 -c "s=open('crates/gh/src/admission.rs','rb').read(); print(s.count(b'{'), s.count(b'}'))"`
+before committing.
+
+## 4. Out of scope
+
+- Any change outside `crates/gh/src/admission.rs`.
+- Rewriting the guard around a full Rust parser or new dependencies.
+- Relaxing any other admission refusal.
+
+## 5. Permitted new dependencies
+
+None.
+
+## 6. Done means
+
+`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D
+warnings`, `cargo test --workspace` all green from `crates/`; exactly
+one commit, subject `SALSA-3-27: literal-aware brace scan in publish
+test-function guard`, no trailers.
