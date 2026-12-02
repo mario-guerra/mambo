@@ -1,6 +1,6 @@
 # MAMBO Architecture Artifacts
 
-Interactive Archify documents grounded in the current repository architecture and contracts.
+Interactive Archify documents grounded in the current repository architecture and contracts. They use the **MAMBO Blue Note Cleanroom** treatment: Studio Obsidian, Record Sleeve Cream, Photolith Amber, verified-state Emerald, refusal-only Vermilion, structural grid lines, and restrained print grain.
 
 | Document | Purpose | Interactive artifact | Source |
 |---|---|---|---|
@@ -18,12 +18,14 @@ These diagrams are versioned review collateral, not decoration. The rules:
 
 1. **JSON is the source of truth; HTML and `png/` are generated.** Never
    hand-edit the HTML or PNGs. If representations disagree, the JSON wins
-   and the others are stale. (Exception applied once: the 2026-11-18
-   SALSA rename patched display labels in two HTML files in place rather
-   than regenerating — equivalent output, recorded here.)
-   Regenerate a snapshot after any HTML regeneration:
+   and the others are stale. Deliver each JSON with Archify, then apply the
+   deterministic [MAMBO theme postprocessor](./apply_mambo_theme.py), then
+   regenerate the matching snapshot:
 
    ```sh
+   node /Users/mariog/Work/archify/archify/bin/archify.mjs deliver \
+     <type> <name>.json <name>.html --quality showcase --json
+   python3 apply_mambo_theme.py <name>.html
    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
      --headless=new --disable-gpu --hide-scrollbars \
      --window-size=1800,1200 --virtual-time-budget=8000 \

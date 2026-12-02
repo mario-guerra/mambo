@@ -2,44 +2,47 @@
   "schema_version": 1,
   "diagram_type": "sequence",
   "meta": {
-    "title": "Plan Request Sequence",
     "locale": "en",
     "quality_profile": "showcase",
+    "visual_preset": "editorial",
+    "title": "MAMBO Plan Request Sequence",
     "column_fit": "spread",
     "viewBox": [
-      1120,
-      860
+      1240,
+      920
     ],
     "views": [
       {
-        "id": "normalization",
-        "label": "Normalization",
+        "id": "admission",
+        "label": "Admission",
         "focus": [
           "operator",
           "intake",
+          "ledger",
           "policy"
         ],
-        "note": "Intent becomes a qualified request before any workflow starts."
+        "note": "The system validates and durably records a request before workflow dispatch."
       },
       {
-        "id": "planning",
-        "label": "Planning and gate",
+        "id": "grounding",
+        "label": "Grounding and planning",
         "focus": [
           "orchestrator",
+          "snapshot",
           "runner",
           "models"
         ],
-        "note": "The planner and independent happy gate execute through bounded stages."
+        "note": "The workflow captures a pinned source context before independent planning stages run."
       },
       {
-        "id": "evidence",
-        "label": "Evidence outcome",
+        "id": "proof",
+        "label": "Proof retained",
         "focus": [
           "orchestrator",
           "evidence",
           "operator"
         ],
-        "note": "The package and policy decision are retained as evidence."
+        "note": "The terminal envelope links the plan, decisions, costs, and outcome."
       }
     ]
   },
@@ -47,7 +50,7 @@
     {
       "id": "operator",
       "type": "external",
-      "label": "Operator"
+      "label": "Requester"
     },
     {
       "id": "intake",
@@ -55,14 +58,24 @@
       "label": "Intake"
     },
     {
+      "id": "ledger",
+      "type": "database",
+      "label": "Admissions"
+    },
+    {
       "id": "policy",
-      "type": "security",
+      "type": "cloud",
       "label": "Policy"
     },
     {
       "id": "orchestrator",
       "type": "backend",
-      "label": "Orchestrator"
+      "label": "Restate"
+    },
+    {
+      "id": "snapshot",
+      "type": "database",
+      "label": "Snapshot"
     },
     {
       "id": "runner",
@@ -72,12 +85,12 @@
     {
       "id": "models",
       "type": "external",
-      "label": "Models"
+      "label": "Model Gateway"
     },
     {
       "id": "evidence",
       "type": "database",
-      "label": "Evidence"
+      "label": "Evidence Store"
     }
   ],
   "messages": [
@@ -85,104 +98,112 @@
       "from": "operator",
       "to": "intake",
       "y": 180,
-      "label": "submit intent"
+      "label": "submit ticket or request"
+    },
+    {
+      "from": "intake",
+      "to": "ledger",
+      "y": 250,
+      "label": "append admission fact",
+      "variant": "emphasis"
     },
     {
       "from": "intake",
       "to": "policy",
-      "y": 250,
+      "y": 320,
       "label": "classify risk and authority",
-      "variant": "security"
+      "variant": "emphasis"
     },
     {
       "from": "policy",
       "to": "orchestrator",
-      "y": 320,
-      "label": "start with policy record",
-      "variant": "security"
+      "y": 390,
+      "label": "dispatch admitted request",
+      "variant": "emphasis"
+    },
+    {
+      "from": "orchestrator",
+      "to": "snapshot",
+      "y": 460,
+      "label": "capture pinned repo context",
+      "variant": "emphasis"
     },
     {
       "from": "orchestrator",
       "to": "runner",
-      "y": 390,
-      "label": "run architect stage",
+      "y": 530,
+      "label": "run architect / critique stages",
       "variant": "emphasis"
     },
     {
       "from": "runner",
       "to": "models",
-      "y": 460,
-      "label": "bounded model invocation"
+      "y": 600,
+      "label": "bounded, metered invocation",
+      "variant": "emphasis"
     },
     {
       "from": "models",
       "to": "runner",
-      "y": 530,
-      "label": "plan output",
+      "y": 670,
+      "label": "stage result + attribution",
       "variant": "return"
     },
     {
       "from": "orchestrator",
-      "to": "runner",
-      "y": 600,
-      "label": "run independent happy gate",
-      "variant": "security"
-    },
-    {
-      "from": "orchestrator",
       "to": "evidence",
-      "y": 670,
-      "label": "checkpoint stages and decisions",
-      "variant": "security"
+      "y": 740,
+      "label": "append terminal envelope",
+      "variant": "emphasis"
     },
     {
       "from": "evidence",
       "to": "operator",
-      "y": 740,
-      "label": "planning package and status",
+      "y": 810,
+      "label": "planning package + evidence ref",
       "variant": "return"
     }
   ],
   "activations": [
     {
       "participant": "orchestrator",
-      "from": 320,
-      "to": 700,
+      "from": 390,
+      "to": 770,
       "type": "backend"
     },
     {
       "participant": "runner",
-      "from": 390,
-      "to": 610,
+      "from": 530,
+      "to": 690,
       "type": "backend"
     }
   ],
   "cards": [
     {
-      "dot": "cyan",
-      "title": "Deterministic Envelope",
+      "dot": "amber",
+      "title": "Admission is durable",
       "items": [
-        "Intake validates the request envelope",
-        "The orchestrator owns retries, timeouts, and checkpoints",
-        "The stage runner bounds the agent subprocess"
+        "The admission ledger answers what entered the factory",
+        "Ticket lint and context availability refuse malformed work before spend",
+        "Policy records the applicable authority and budget"
       ]
     },
     {
       "dot": "rose",
-      "title": "Independent Gate",
+      "title": "Models are bounded inputs",
       "items": [
-        "The happy gate does not share the planner model set",
-        "A HOLD returns to bounded remediation",
-        "Policy denial never retries"
+        "Source context is pinned before agents run",
+        "The runner scopes subprocess tools and execution planes",
+        "Gateway accounting records route, tokens, and actual cost"
       ]
     },
     {
       "dot": "emerald",
-      "title": "Retained Result",
+      "title": "The outcome is replayable",
       "items": [
-        "Evidence records model attribution and decisions",
-        "The planning package is versioned",
-        "The operator receives the governed outcome"
+        "The evidence store receives a terminal, validated envelope",
+        "Artifacts are content addressed",
+        "Every response refers back to the request ID and evidence chain"
       ]
     }
   ]

@@ -2,49 +2,52 @@
   "schema_version": 1,
   "diagram_type": "dataflow",
   "meta": {
-    "title": "Evidence and Decision Data Flow",
     "locale": "en",
     "quality_profile": "showcase",
+    "visual_preset": "editorial",
+    "title": "MAMBO Evidence, Publication, and Operations",
     "viewBox": [
       1068,
-      720
+      760
     ],
     "views": [
       {
-        "id": "request-to-evidence",
-        "label": "Request to evidence",
+        "id": "capture",
+        "label": "Capture facts",
         "focus": [
           "request",
+          "admission",
           "stages",
-          "envelope"
+          "attribution"
         ],
-        "note": "Request, stage, and policy records assemble into one evidence envelope."
+        "note": "Admission, stage results, and metered model facts are captured under one request ID."
       },
       {
-        "id": "integrity-path",
-        "label": "Integrity path",
+        "id": "chain",
+        "label": "Chain evidence",
         "focus": [
           "envelope",
           "store",
-          "chain"
+          "artifacts"
         ],
-        "note": "The system of record is insert-only and hash chained."
+        "note": "Validated envelopes and content-addressed artifacts form the system of record."
       },
       {
-        "id": "consumers",
-        "label": "Evidence consumers",
+        "id": "operate",
+        "label": "Publish and operate",
         "focus": [
           "store",
-          "github",
-          "metrics"
+          "artifacts",
+          "publish",
+          "merge"
         ],
-        "note": "Draft PR rendering and economics consume governed evidence."
+        "note": "Verified evidence drives publication, merge decisions, alerts, backups, and read models."
       }
     ]
   },
   "stages": [
     {
-      "label": "Capture"
+      "label": "Admit"
     },
     {
       "label": "Execute"
@@ -56,7 +59,7 @@
       "label": "Retain"
     },
     {
-      "label": "Consume"
+      "label": "Act"
     }
   ],
   "nodes": [
@@ -64,182 +67,193 @@
       "id": "request",
       "type": "frontend",
       "label": "Request Envelope",
-      "sublabel": "intent + authority",
+      "sublabel": "intent",
       "stage": 0,
       "row": 1,
       "tag": "schema validated"
     },
     {
+      "id": "admission",
+      "type": "security",
+      "label": "Admission Ledger",
+      "sublabel": "first writer",
+      "stage": 0,
+      "row": 3,
+      "tag": "durable fact"
+    },
+    {
       "id": "stages",
       "type": "backend",
-      "label": "Stage Records",
-      "sublabel": "verdicts + checks",
+      "label": "Stage Results",
+      "sublabel": "verdicts",
       "stage": 1,
-      "row": 0,
-      "tag": "checkpointed"
+      "row": 1,
+      "tag": "idempotent"
     },
     {
       "id": "attribution",
       "type": "database",
-      "label": "Model Attribution",
-      "sublabel": "tokens + class",
+      "label": "Attribution",
+      "sublabel": "tokens + cost",
       "stage": 1,
-      "row": 2,
-      "tag": "metered or imputed"
-    },
-    {
-      "id": "policy_record",
-      "type": "security",
-      "label": "Policy Record",
-      "sublabel": "tier + decision",
-      "stage": 2,
-      "row": 0,
-      "tag": "versioned rule"
+      "row": 3,
+      "tag": "metered"
     },
     {
       "id": "envelope",
-      "type": "security",
+      "type": "cloud",
       "label": "Evidence Envelope",
-      "sublabel": "stages + outcome",
+      "sublabel": "provenance + outcome",
       "stage": 2,
       "row": 2,
-      "tag": "hashed payload"
+      "tag": "validated payload"
     },
     {
       "id": "store",
       "type": "database",
       "label": "Evidence Store",
-      "sublabel": "insert-only records",
+      "sublabel": "append only",
       "stage": 3,
       "row": 1,
       "tag": "system of record"
     },
     {
-      "id": "chain",
-      "type": "security",
-      "label": "Hash Chain",
-      "sublabel": "hash metadata",
+      "id": "artifacts",
+      "type": "database",
+      "label": "Artifact Store",
+      "sublabel": "content address",
       "stage": 3,
       "row": 3,
-      "tag": "tamper evident",
-      "width": 120
+      "tag": "CAS"
     },
     {
-      "id": "github",
+      "id": "publish",
       "type": "external",
-      "label": "Draft PR Comment",
-      "sublabel": "PR evidence",
+      "label": "Publish Target",
+      "sublabel": "local or GitHub",
       "stage": 4,
-      "row": 0,
-      "tag": "escaped output"
+      "row": 1,
+      "tag": "guarded"
     },
     {
-      "id": "metrics",
-      "type": "backend",
-      "label": "Economics Metrics",
-      "sublabel": "cost + acceptance",
+      "id": "merge",
+      "type": "cloud",
+      "label": "Merge Verdict",
+      "sublabel": "evidence gated",
       "stage": 4,
-      "row": 2,
-      "tag": "derived"
+      "row": 3,
+      "tag": "deterministic"
     }
   ],
   "flows": [
     {
       "from": "request",
+      "to": "admission",
+      "label": "admit",
+      "classification": "durable work order",
+      "variant": "emphasis",
+      "labelAt": [
+        100,
+        440
+      ]
+    },
+    {
+      "from": "request",
       "to": "stages",
       "label": "stage inputs",
-      "classification": "request context",
+      "classification": "bounded context",
       "variant": "emphasis"
     },
     {
       "from": "stages",
       "to": "envelope",
-      "label": "verdicts and checks",
+      "label": "stage records",
       "classification": "execution evidence",
       "variant": "emphasis"
     },
     {
       "from": "attribution",
       "to": "envelope",
-      "label": "cost attribution",
-      "classification": "economics",
+      "label": "actual cost",
+      "classification": "metered facts",
       "variant": "default",
       "route": "bottom-channel",
       "labelAt": [
         425,
-        470
-      ]
-    },
-    {
-      "from": "policy_record",
-      "to": "envelope",
-      "label": "decision record",
-      "classification": "governance",
-      "variant": "security",
-      "labelAt": [
-        530,
-        200
+        520
       ]
     },
     {
       "from": "envelope",
       "to": "store",
-      "label": "evidence payload",
-      "classification": "insert-only",
-      "variant": "security"
+      "label": "validated envelope",
+      "classification": "append-only",
+      "variant": "emphasis",
+      "labelAt": [
+        638,
+        315
+      ]
     },
     {
-      "from": "store",
-      "to": "chain",
-      "label": "record hash",
-      "classification": "integrity metadata",
-      "variant": "security",
+      "from": "envelope",
+      "to": "artifacts",
+      "label": "content refs",
+      "classification": "artifact identities",
+      "variant": "dashed",
       "labelAt": [
-        745,
-        314
+        640,
+        542
       ]
     },
     {
       "from": "store",
-      "to": "github",
-      "label": "rendered envelope",
-      "classification": "PR evidence",
-      "variant": "dashed"
+      "to": "publish",
+      "label": "publish",
+      "classification": "guarded delivery",
+      "variant": "emphasis",
+      "labelAt": [
+        852,
+        315
+      ]
     },
     {
-      "from": "store",
-      "to": "metrics",
-      "label": "joined records",
-      "classification": "derived economics",
-      "variant": "dashed"
+      "from": "artifacts",
+      "to": "merge",
+      "label": "verified tree",
+      "classification": "merge evidence",
+      "variant": "emphasis",
+      "labelAt": [
+        852,
+        485
+      ]
     }
   ],
   "cards": [
     {
-      "dot": "cyan",
-      "title": "Evidence Envelope",
+      "dot": "amber",
+      "title": "No ungrounded claims",
       "items": [
-        "One envelope records provenance, stages, checks, policy, economics, and outcome",
-        "Compensations retain non-transactional mutation recovery",
-        "Request ID links evidence to every delivery artifact"
+        "Admission, stage, policy, and cost facts are distinct records",
+        "A terminal envelope is validated before chain append",
+        "Artifacts are content addressed instead of attached chat history"
       ]
     },
     {
       "dot": "rose",
-      "title": "Integrity Boundary",
+      "title": "Integrity is structural",
       "items": [
-        "Envelope payloads are retained in an insert-only evidence store",
-        "Hash-chain metadata is stored separately from the schema payload",
-        "Evidence rendering neutralizes hostile strings for PR comments"
+        "Evidence rows are insert-only under database grants",
+        "Hash-chain metadata serializes the record order",
+        "Publication and merge consume verified facts, not a live working tree"
       ]
     },
     {
       "dot": "emerald",
-      "title": "Derived Consumers",
+      "title": "Evidence feeds action",
       "items": [
-        "Draft PRs receive rendered evidence comments",
-        "Metrics derive economics and quality measures",
-        "Diagnostics retain references rather than payloads"
+        "The default publish target is a local review branch",
+        "Merge policy evaluates deterministic evidence predicates",
+        "Dashboards, alerts, and backups derive from the same durable facts"
       ]
     }
   ]

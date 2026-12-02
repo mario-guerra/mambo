@@ -2,46 +2,48 @@
   "schema_version": 1,
   "diagram_type": "lifecycle",
   "meta": {
-    "title": "SALSA Request Lifecycle",
     "locale": "en",
     "quality_profile": "showcase",
+    "visual_preset": "editorial",
+    "title": "MAMBO Request Lifecycle",
     "viewBox": [
       1020,
       700
     ],
     "views": [
       {
-        "id": "happy-path",
-        "label": "Happy path",
+        "id": "default-path",
+        "label": "Default path",
         "focus": [
           "received",
-          "qualified",
-          "running",
-          "evaluating",
-          "completed"
+          "admitted",
+          "executing",
+          "verified",
+          "published"
         ],
-        "note": "A qualified request runs under policy and completes with evidence."
+        "note": "A request progresses only after durable admission, bounded execution, and verified publication."
       },
       {
-        "id": "approval-wait",
-        "label": "Approval wait",
+        "id": "approval",
+        "label": "Authority wait",
         "focus": [
-          "evaluating",
+          "verified",
           "approval",
-          "completed",
-          "rejected"
+          "published",
+          "refused"
         ],
-        "note": "Policy may require a human decision before completion."
+        "note": "Policy may require digest-bound approval before delivery or merge."
       },
       {
-        "id": "recovery",
-        "label": "Recovery and escalation",
+        "id": "fail-closed",
+        "label": "Fail-closed exits",
         "focus": [
-          "running",
-          "checkpointed",
-          "failed"
+          "admitted",
+          "executing",
+          "refused",
+          "escalated"
         ],
-        "note": "Failures and budget exhaustion checkpoint instead of abandoning work."
+        "note": "Invalid work, exhausted gates, and unmet evidence predicates do not advance silently."
       }
     ]
   },
@@ -51,12 +53,12 @@
       "label": "Request state"
     },
     {
-      "id": "governance",
-      "label": "Policy and approval"
+      "id": "authority",
+      "label": "Authority + policy"
     },
     {
       "id": "recovery",
-      "label": "Recovery"
+      "label": "Escalation"
     },
     {
       "id": "terminal",
@@ -68,43 +70,43 @@
       "id": "received",
       "type": "start",
       "label": "Received",
-      "sublabel": "intent submitted",
+      "sublabel": "ticket or request",
       "lane": "main",
       "col": 0,
       "step": "01"
     },
     {
-      "id": "qualified",
+      "id": "admitted",
       "type": "active",
-      "label": "Qualified",
-      "sublabel": "envelope valid",
+      "label": "Admitted",
+      "sublabel": "durable ledger fact",
       "lane": "main",
       "col": 1,
       "step": "02"
     },
     {
-      "id": "running",
+      "id": "executing",
       "type": "active",
-      "label": "Running",
-      "sublabel": "durable workflow",
+      "label": "Executing",
+      "sublabel": "bounded workflow",
       "lane": "main",
       "col": 2,
       "step": "03"
     },
     {
-      "id": "evaluating",
+      "id": "verified",
       "type": "decision",
-      "label": "Evaluating",
-      "sublabel": "policy from evidence",
+      "label": "Verified",
+      "sublabel": "evidence predicates",
       "lane": "main",
       "col": 3,
       "step": "04"
     },
     {
-      "id": "completed",
+      "id": "published",
       "type": "success",
-      "label": "Completed",
-      "sublabel": "evidence retained",
+      "label": "Published",
+      "sublabel": "reviewable result",
       "lane": "main",
       "col": 4,
       "step": "05"
@@ -112,35 +114,35 @@
     {
       "id": "approval",
       "type": "waiting",
-      "label": "Human Approval",
-      "sublabel": "T3 or sampled",
-      "lane": "governance",
+      "label": "Approval Wait",
+      "sublabel": "digest-bound authority",
+      "lane": "authority",
       "col": 1,
-      "tag": "wait state"
+      "tag": "policy outcome"
     },
     {
-      "id": "checkpointed",
-      "type": "failure",
-      "label": "Checkpointed",
-      "sublabel": "budget or fault",
+      "id": "escalated",
+      "type": "waiting",
+      "label": "Escalated",
+      "sublabel": "named findings attached",
       "lane": "recovery",
-      "col": 0,
-      "tag": "recoverable"
+      "col": 2,
+      "tag": "bounded exit"
     },
     {
-      "id": "rejected",
+      "id": "refused",
       "type": "failure",
-      "label": "Rejected",
-      "sublabel": "policy denied",
+      "label": "Refused",
+      "sublabel": "no mutation performed",
       "lane": "terminal",
       "col": 0,
       "tag": "terminal"
     },
     {
-      "id": "failed",
+      "id": "abandoned",
       "type": "failure",
-      "label": "Failed",
-      "sublabel": "outcome recorded",
+      "label": "Abandoned",
+      "sublabel": "no valid progress",
       "lane": "terminal",
       "col": 2,
       "tag": "terminal"
@@ -149,43 +151,44 @@
   "transitions": [
     {
       "from": "received",
-      "to": "qualified",
+      "to": "admitted",
       "variant": "emphasis"
     },
     {
-      "from": "qualified",
-      "to": "running",
+      "from": "admitted",
+      "to": "executing",
       "variant": "emphasis"
     },
     {
-      "from": "running",
-      "to": "evaluating",
-      "variant": "security"
+      "from": "executing",
+      "to": "verified",
+      "variant": "emphasis"
     },
     {
-      "from": "evaluating",
-      "to": "completed",
+      "from": "verified",
+      "to": "published",
       "variant": "emphasis",
-      "route": "straight"
+      "route": "straight",
+      "fromSide": "right",
+      "toSide": "left"
     },
     {
-      "from": "evaluating",
+      "from": "verified",
       "to": "approval",
-      "label": "approval required",
-      "variant": "security",
+      "label": "authority required",
+      "variant": "emphasis",
       "route": "drop",
       "fromSide": "bottom",
       "toSide": "top"
     },
     {
       "from": "approval",
-      "to": "completed",
-      "label": "approved",
-      "variant": "security"
+      "to": "published",
+      "variant": "emphasis"
     },
     {
       "from": "approval",
-      "to": "rejected",
+      "to": "refused",
       "label": "denied",
       "variant": "security",
       "route": "drop",
@@ -193,9 +196,18 @@
       "toSide": "top"
     },
     {
-      "from": "running",
-      "to": "checkpointed",
-      "label": "budget exhausted",
+      "from": "admitted",
+      "to": "refused",
+      "label": "lint or context refusal",
+      "variant": "security",
+      "route": "drop",
+      "fromSide": "bottom",
+      "toSide": "top"
+    },
+    {
+      "from": "escalated",
+      "to": "abandoned",
+      "label": "no disposition",
       "variant": "security",
       "route": "drop",
       "fromSide": "bottom",
@@ -204,30 +216,30 @@
   ],
   "cards": [
     {
-      "dot": "cyan",
-      "title": "Durable Progress",
-      "items": [
-        "Accepted requests resume from their last workflow checkpoint",
-        "Envelope validation occurs before workflow admission",
-        "Every terminal state retains its evidence"
-      ]
-    },
-    {
       "dot": "amber",
-      "title": "Governed Authority",
+      "title": "Admission is an event",
       "items": [
-        "Policy decides auto-proceed, sampling, or required approval",
-        "Human approval is a policy outcome, not a hardcoded step",
-        "T3 requests require plan approval"
+        "A request is recorded before workflow dispatch",
+        "Ticket lint and source context refusals spend no model tokens",
+        "The request ID joins every later artifact and operation"
       ]
     },
     {
       "dot": "rose",
-      "title": "Safe Failure",
+      "title": "Authority is explicit",
       "items": [
-        "Budget exhaustion checkpoints and escalates",
-        "Recoverable faults may resume from the checkpoint",
-        "Policy denials never retry"
+        "Approval is a policy output, not a decorative manual step",
+        "Evidence predicates determine whether delivery or merge may proceed",
+        "Denied authority is a terminal refusal, never a retry"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "Mostly autonomous, always auditable",
+      "items": [
+        "Workflows use durable, idempotent operation facts",
+        "Escalations carry named findings rather than opaque failure",
+        "Published output remains linked to its evidence chain"
       ]
     }
   ]

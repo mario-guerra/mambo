@@ -2,49 +2,49 @@
   "schema_version": 2,
   "diagram_type": "workflow",
   "meta": {
-    "title": "Planning Loop Workflow",
     "locale": "en",
     "quality_profile": "showcase",
+    "visual_preset": "editorial",
+    "title": "MAMBO Planning Loop",
     "views": [
       {
-        "id": "main-loop",
-        "label": "Planning loop",
+        "id": "grounded-plan",
+        "label": "Grounded planning",
         "focus": [
           "request",
           "architect",
-          "critique",
-          "happy_gate",
-          "tickets"
+          "critique"
         ],
-        "note": "Independent evaluation decides whether the plan may progress."
+        "note": "The request has passed deterministic admission and carries a pinned source-context snapshot before planning starts."
       },
       {
-        "id": "hold-path",
-        "label": "Hold and revise",
+        "id": "independent-loop",
+        "label": "Independent critique loop",
         "focus": [
+          "architect",
           "critique",
           "revise",
           "happy_gate"
         ],
-        "note": "Named defects return to bounded remediation; revised plans are always re-critiqued before the gate."
+        "note": "Revisions always return to independent critique before the happy gate."
       },
       {
-        "id": "approval",
-        "label": "Policy approval",
+        "id": "ratification",
+        "label": "Ratification and evidence",
         "focus": [
           "tickets",
           "policy",
           "approval",
           "package"
         ],
-        "note": "The policy decision governs delivery of the planning package."
+        "note": "Policy and, where required, human authority govern the retained planning package."
       }
     ]
   },
   "lanes": [
     {
-      "id": "requester",
-      "label": "Request intake"
+      "id": "request",
+      "label": "Request + source"
     },
     {
       "id": "agents",
@@ -52,35 +52,35 @@
     },
     {
       "id": "governance",
-      "label": "Policy and approval"
+      "label": "Policy + approval"
     },
     {
       "id": "evidence",
-      "label": "Evidence and artifacts"
+      "label": "Evidence + artifacts"
     },
     {
-      "id": "exceptions",
-      "label": "Exceptions",
+      "id": "exception",
+      "label": "Escalation",
       "variant": "exception"
     }
   ],
   "phases": [
     {
-      "id": "prepare",
-      "label": "Normalize",
+      "id": "admit",
+      "label": "Admit + ground",
       "fromCol": 0,
-      "toCol": 0
+      "toCol": 1
     },
     {
       "id": "plan",
-      "label": "Plan and evaluate",
-      "fromCol": 1,
+      "label": "Plan + challenge",
+      "fromCol": 2,
       "toCol": 3,
       "variant": "emphasis"
     },
     {
-      "id": "deliver",
-      "label": "Approve and retain",
+      "id": "decide",
+      "label": "Ratify + retain",
       "fromCol": 4,
       "toCol": 5,
       "variant": "security"
@@ -98,11 +98,12 @@
   "nodes": [
     {
       "id": "request",
-      "lane": "requester",
+      "lane": "request",
       "col": 0,
       "type": "frontend",
       "label": "Plan Request",
-      "sublabel": "qualified intent"
+      "sublabel": "admitted + pinned context",
+      "width": 108
     },
     {
       "id": "architect",
@@ -110,34 +111,33 @@
       "col": 1,
       "type": "backend",
       "label": "Architect",
-      "sublabel": "draft plan",
+      "sublabel": "grounded plan",
       "tag": "probabilistic"
     },
     {
       "id": "critique",
       "lane": "agents",
       "col": 2,
-      "type": "security",
+      "type": "cloud",
       "label": "Critique",
-      "sublabel": "named defects",
-      "tag": "independent review"
+      "sublabel": "independent model",
+      "tag": "disjoint route"
     },
     {
       "id": "revise",
-      "lane": "agents",
+      "lane": "exception",
       "col": 3,
       "type": "backend",
       "label": "Revise",
-      "sublabel": "bounded remediation"
+      "sublabel": "named findings"
     },
     {
       "id": "happy_gate",
       "lane": "governance",
       "col": 4,
-      "type": "security",
+      "type": "cloud",
       "label": "Happy Gate",
-      "sublabel": "GO or HOLD",
-      "tag": "disjoint model set"
+      "sublabel": "independent GO / HOLD"
     },
     {
       "id": "tickets",
@@ -145,23 +145,23 @@
       "col": 5,
       "type": "backend",
       "label": "Tickets",
-      "sublabel": "versioned plan output"
+      "sublabel": "execution work orders"
     },
     {
       "id": "policy",
       "lane": "governance",
       "col": 5,
-      "type": "security",
+      "type": "cloud",
       "label": "Policy",
-      "sublabel": "decision record"
+      "sublabel": "ratification decision"
     },
     {
       "id": "approval",
-      "lane": "requester",
+      "lane": "request",
       "col": 5,
       "type": "external",
       "label": "Human Approval",
-      "sublabel": "required for T3"
+      "sublabel": "T3 or escalation"
     },
     {
       "id": "package",
@@ -169,28 +169,21 @@
       "col": 5,
       "type": "database",
       "label": "Plan Package",
-      "sublabel": "artifact and evidence"
+      "sublabel": "chain-recorded outputs"
     }
   ],
   "edges": [
     {
       "from": "request",
       "to": "architect",
-      "label": "normalized envelope",
+      "label": "admitted plan",
       "role": "main"
     },
     {
       "from": "architect",
       "to": "critique",
-      "label": "draft",
+      "label": "draft plan",
       "role": "main"
-    },
-    {
-      "from": "critique",
-      "to": "revise",
-      "label": "HOLD \u00b7 named defects",
-      "role": "error",
-      "variant": "security"
     },
     {
       "from": "critique",
@@ -200,11 +193,18 @@
       "role": "main"
     },
     {
+      "from": "critique",
+      "to": "revise",
+      "label": "HOLD",
+      "variant": "security",
+      "role": "error"
+    },
+    {
       "from": "revise",
       "to": "critique",
-      "label": "revised plan \u00b7 re-critiqued",
-      "role": "return",
-      "variant": "dashed"
+      "label": "re-critique",
+      "variant": "dashed",
+      "role": "return"
     },
     {
       "from": "happy_gate",
@@ -214,23 +214,30 @@
       "role": "main"
     },
     {
+      "from": "happy_gate",
+      "to": "revise",
+      "label": "HOLD",
+      "variant": "security",
+      "role": "return"
+    },
+    {
       "from": "tickets",
       "to": "policy",
       "label": "evidence",
-      "variant": "security",
+      "variant": "emphasis",
       "role": "main"
     },
     {
       "from": "policy",
       "to": "approval",
-      "label": "T3 plan",
-      "variant": "security",
+      "label": "approval required",
+      "variant": "emphasis",
       "role": "branch"
     },
     {
       "from": "policy",
       "to": "package",
-      "label": "record decision",
+      "label": "ratified",
       "variant": "emphasis",
       "role": "main"
     },
@@ -238,44 +245,36 @@
       "from": "approval",
       "to": "package",
       "label": "approved",
-      "variant": "security",
+      "variant": "emphasis",
       "role": "main"
-    },
-    {
-      "from": "happy_gate",
-      "to": "revise",
-      "label": "HOLD",
-      "variant": "security",
-      "role": "return"
     }
   ],
   "cards": [
     {
-      "dot": "cyan",
-      "title": "Independent Evaluation",
+      "dot": "amber",
+      "title": "Grounded before generative",
       "items": [
-        "Critique and happy-gate model sets are disjoint from architect and revise (ref-arch \u00a712 A1)",
-        "HOLD routes defects to bounded remediation; revised plans always return to critique",
-        "The evaluator verdict is evidence, not policy authority",
-        "max_loops exhaustion escalates to human review with the final defects attached"
+        "Ticket lint, risk classification, and budget admission are deterministic",
+        "The context snapshot pins the checkout and bounds source context",
+        "Unadmittable work fails before model invocation"
       ]
     },
     {
-      "dot": "amber",
-      "title": "Policy Authority",
+      "dot": "rose",
+      "title": "Critique is a control",
       "items": [
-        "Policy combines risk tier and track record",
-        "T3 plans require human approval",
-        "All approval outcomes are retained in evidence"
+        "Architect, critique, and happy gate are separate stage roles",
+        "A revision never bypasses critique",
+        "Loop exhaustion produces a bounded, evidence-backed escalation"
       ]
     },
     {
       "dot": "emerald",
-      "title": "Planning Output",
+      "title": "Planning output is evidence",
       "items": [
-        "A successful request produces a versioned planning package",
-        "Tickets are part of the planning output",
-        "Artifacts and evidence remain linked to the request"
+        "Tickets are validated execution work orders",
+        "Ratification is policy-governed and digest-bound",
+        "The planning package is append-only evidence, not a chat transcript"
       ]
     }
   ]
