@@ -127,6 +127,12 @@ impl BudgetSession {
         release
     }
 
+    pub(crate) fn take_remaining_ledger_reserve(&mut self) -> f64 {
+        let reserve = self.ledger_reserve_usd;
+        self.ledger_reserve_usd = 0.0;
+        reserve
+    }
+
     pub fn remaining_usd(&self) -> f64 {
         (self.budget.cost_usd - self.spent_so_far_usd).max(0.0)
     }
@@ -310,6 +316,41 @@ mod tests {
             ),
             Err(BudgetStop::WallTimeCapExceeded)
         );
+    }
+
+    #[test]
+    fn taking_remaining_ledger_reserve_consumes_it_once() {
+        let route = route();
+        let expected = route.expected_case_usd * 2.0;
+        let mut session = BudgetSession::admit(
+            &route,
+            2.0,
+            budget(route.expected_case_usd),
+            expected,
+            Instant::now(),
+        )
+        .expect("admitted session");
+
+        assert_eq!(session.take_remaining_ledger_reserve(), expected);
+        assert_eq!(session.take_remaining_ledger_reserve(), 0.0);
+    }
+
+    #[test]
+    fn taking_remaining_ledger_reserve_after_attribution_returns_only_remainder() {
+        let route = route();
+        let initial = route.expected_case_usd * 2.0;
+        let mut session = BudgetSession::admit(
+            &route,
+            2.0,
+            budget(route.expected_case_usd),
+            initial,
+            Instant::now(),
+        )
+        .expect("admitted session");
+        let release = initial / 2.0;
+        assert_eq!(session.take_ledger_release(release), release);
+        assert_eq!(session.take_remaining_ledger_reserve(), initial - release);
+        assert_eq!(session.take_remaining_ledger_reserve(), 0.0);
     }
 
     proptest! {

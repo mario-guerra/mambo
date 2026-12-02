@@ -414,6 +414,17 @@ pub struct GatewaySession {
 }
 
 impl GatewaySession {
+    pub async fn settle(&self) -> Result<(), GatewayError> {
+        let remainder = {
+            let mut budget = self.budget.lock().await;
+            budget.take_remaining_ledger_reserve()
+        };
+        if remainder == 0.0 {
+            return Ok(());
+        }
+        self.gateway.ledger.reconcile(0.0, remainder).await
+    }
+
     pub async fn invoke(
         &self,
         request: GatewayRequest,

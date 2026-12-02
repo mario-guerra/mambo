@@ -266,6 +266,7 @@ async fn pinned_codex_completes_a_turn_against_the_responses_facade() {
 
     let report = facade
         .revoke(&registration.registration_id)
+        .await
         .expect("revocation report");
     assert!(report.requests_served >= 1);
     facade.shutdown().await;

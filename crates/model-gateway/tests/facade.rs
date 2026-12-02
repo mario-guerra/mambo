@@ -15,9 +15,9 @@ use std::{
 };
 
 use model_gateway::{
-    AttributionRow, AttributionStore, FacadeError, FacadeEvent, FacadeHandle, FacadeIdentity,
-    Gateway, InMemoryDailySpendLedger, NoopSpanSink, OpenAiCompatibleClient, RoutingTable,
-    StageBudget, StoreFuture, wire_profile,
+    AttributionRow, AttributionStore, DailySpendLedger, FacadeError, FacadeEvent, FacadeHandle,
+    FacadeIdentity, Gateway, GatewayError, InMemoryDailySpendLedger, LedgerFuture, NoopSpanSink,
+    OpenAiCompatibleClient, ReserveOutcome, RoutingTable, StageBudget, StoreFuture, wire_profile,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -60,6 +60,11 @@ enum Behavior {
     DropConnection,
     /// Serve HTTP 500 — a non-retryable server failure.
     ServerError,
+    /// Serve a successful completion with a caller-specified metered usage.
+    RespondWithUsage {
+        input_tokens: u64,
+        output_tokens: u64,
+    },
 }
 
 const PROVIDER_BODY: &str = "{\"choices\":[{\"message\":{\"content\":\"agent reply\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":30,\"prompt_tokens_details\":{\"cached_tokens\":20}}}";
@@ -142,6 +147,18 @@ async fn mock_provider(behaviors: Vec<Behavior>) -> MockProvider {
                     "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{PROVIDER_BODY}",
                     PROVIDER_BODY.len()
                 ),
+                Behavior::RespondWithUsage {
+                    input_tokens,
+                    output_tokens,
+                } => {
+                    let body = format!(
+                        "{{\"choices\":[{{\"message\":{{\"content\":\"agent reply\"}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{input_tokens},\"completion_tokens\":{output_tokens}}}}}"
+                    );
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                },
                 Behavior::RespondResponsesSse => format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{RESPONSES_SSE_BODY}",
                     RESPONSES_SSE_BODY.len()
@@ -367,6 +384,7 @@ async fn fail_closed_paths_reject_before_any_provider_or_session_invocation() {
     let report = harness
         .facade
         .revoke(&registration.registration_id)
+        .await
         .expect("active registration revokes");
     assert_eq!(report.requests_served, 0);
     assert_eq!(report.budget_stop, None);
@@ -380,6 +398,7 @@ async fn fail_closed_paths_reject_before_any_provider_or_session_invocation() {
         harness
             .facade
             .revoke(&registration.registration_id)
+            .await
             .is_none()
     );
 
@@ -467,6 +486,7 @@ async fn happy_path_streams_sse_reuses_the_token_and_attributes_the_stage_identi
     let report = harness
         .facade
         .revoke(&registration.registration_id)
+        .await
         .expect("revocation report");
     assert_eq!(report.requests_served, 2);
     assert_eq!(report.budget_stop, None);
@@ -516,6 +536,7 @@ async fn mid_stage_turn_cap_refusal_is_429_and_surfaces_in_the_revocation_report
     let report = harness
         .facade
         .revoke(&registration.registration_id)
+        .await
         .expect("revocation report");
     assert_eq!(report.requests_served, 1);
     assert_eq!(
@@ -742,6 +763,7 @@ async fn responses_route_relays_upstream_sse_verbatim_and_accounts_completed_usa
     let report = harness
         .facade
         .revoke(&registration.registration_id)
+        .await
         .expect("revocation report");
     assert_eq!(report.requests_served, 1);
     assert_eq!(report.budget_stop, None);
@@ -797,6 +819,7 @@ async fn responses_route_budget_stop_is_429_before_any_upstream_call() {
     let report = harness
         .facade
         .revoke(&registration.registration_id)
+        .await
         .expect("revocation report");
     assert_eq!(report.requests_served, 0);
     assert_eq!(
@@ -866,4 +889,268 @@ async fn responses_route_transport_retries_reuse_one_turn_and_server_errors_are_
     assert_eq!(harness.provider.hits.load(Ordering::SeqCst), 1);
     drop(registration);
     harness.facade.shutdown().await;
+}
+
+// SALSA-3-28: settlement releases an admitted session's unconsumed daily reservation.
+#[tokio::test]
+async fn revoke_releases_remaining_daily_reservation_once() {
+    let ledger = Arc::new(InMemoryDailySpendLedger::default());
+    let gateway = Gateway::new(
+        routing(),
+        OpenAiCompatibleClient::new("http://127.0.0.1:1", "internal-key", TIMEOUT)
+            .expect("provider client"),
+        Arc::new(MemoryStore::default()),
+        Arc::new(NoopSpanSink),
+        ledger.clone(),
+    );
+    let facade = FacadeHandle::bind(gateway, "127.0.0.1:0".parse().expect("loopback addr"))
+        .await
+        .expect("facade binds");
+    let registration = facade
+        .register(identity(), budget(8), 15.0, 1)
+        .await
+        .expect("registration admits");
+    assert!(ledger.today().0 > 0.0);
+
+    facade
+        .revoke(&registration.registration_id)
+        .await
+        .expect("revocation report");
+    assert_eq!(ledger.today().0, 0.0);
+    assert!(facade.revoke(&registration.registration_id).await.is_none());
+    facade.shutdown().await;
+}
+
+#[tokio::test]
+async fn shutdown_settles_every_remaining_daily_reservation() {
+    let ledger = Arc::new(InMemoryDailySpendLedger::default());
+    let gateway = Gateway::new(
+        routing(),
+        OpenAiCompatibleClient::new("http://127.0.0.1:1", "internal-key", TIMEOUT)
+            .expect("provider client"),
+        Arc::new(MemoryStore::default()),
+        Arc::new(NoopSpanSink),
+        ledger.clone(),
+    );
+    let facade = FacadeHandle::bind(gateway, "127.0.0.1:0".parse().expect("loopback addr"))
+        .await
+        .expect("facade binds");
+    facade
+        .register(identity(), budget(8), 15.0, 1)
+        .await
+        .expect("first registration");
+    let mut second = identity();
+    second.stage_id = "stage-2".to_owned();
+    facade
+        .register(second, budget(8), 15.0, 1)
+        .await
+        .expect("second registration");
+    assert!(ledger.today().0 > 0.0);
+
+    facade.shutdown().await;
+    assert_eq!(ledger.today().0, 0.0);
+}
+
+struct RecordingSettlementLedger {
+    inner: InMemoryDailySpendLedger,
+    reconciliations: Mutex<Vec<(f64, f64)>>,
+    fail_reconciliation: bool,
+}
+
+impl RecordingSettlementLedger {
+    fn successful() -> Self {
+        Self {
+            inner: InMemoryDailySpendLedger::default(),
+            reconciliations: Mutex::new(Vec::new()),
+            fail_reconciliation: false,
+        }
+    }
+
+    fn today(&self) -> (f64, f64) {
+        self.inner.today()
+    }
+
+    fn reconciliations(&self) -> Vec<(f64, f64)> {
+        self.reconciliations
+            .lock()
+            .expect("reconciliations")
+            .clone()
+    }
+}
+
+impl DailySpendLedger for RecordingSettlementLedger {
+    fn reserve(&self, charge_usd: f64, ceiling_usd: f64) -> LedgerFuture<'_, ReserveOutcome> {
+        self.inner.reserve(charge_usd, ceiling_usd)
+    }
+
+    fn reconcile(&self, attributed_usd: f64, release_usd: f64) -> LedgerFuture<'_, ()> {
+        self.reconciliations
+            .lock()
+            .expect("reconciliations")
+            .push((attributed_usd, release_usd));
+        Box::pin(async move {
+            if self.fail_reconciliation {
+                Err(GatewayError::Ledger("offline".to_owned()))
+            } else {
+                self.inner.reconcile(attributed_usd, release_usd).await
+            }
+        })
+    }
+}
+
+struct FailingSettlementLedger {
+    reconcile_calls: AtomicUsize,
+}
+
+impl DailySpendLedger for FailingSettlementLedger {
+    fn reserve(&self, _charge_usd: f64, _ceiling_usd: f64) -> LedgerFuture<'_, ReserveOutcome> {
+        Box::pin(async {
+            Ok(ReserveOutcome::Admitted {
+                utc_day: "2026-01-01".to_owned(),
+            })
+        })
+    }
+
+    fn reconcile(&self, _attributed_usd: f64, _release_usd: f64) -> LedgerFuture<'_, ()> {
+        self.reconcile_calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Err(GatewayError::Ledger("offline".to_owned())) })
+    }
+}
+
+#[tokio::test]
+async fn revoke_settles_only_the_remaining_reservation_after_attribution() {
+    let provider = mock_provider(vec![Behavior::Respond]).await;
+    let ledger = Arc::new(RecordingSettlementLedger::successful());
+    let gateway = Gateway::new(
+        routing(),
+        OpenAiCompatibleClient::new(provider.base_url.clone(), "internal-key", TIMEOUT)
+            .expect("provider client"),
+        Arc::new(MemoryStore::default()),
+        Arc::new(NoopSpanSink),
+        ledger.clone(),
+    );
+    let facade = FacadeHandle::bind(gateway, "127.0.0.1:0".parse().expect("loopback addr"))
+        .await
+        .expect("facade binds");
+    let registration = facade
+        .register(identity(), budget(8), 15.0, 1)
+        .await
+        .expect("registration admits");
+    let response = conforming(
+        &reqwest::Client::new(),
+        &completions_url(&facade),
+        &registration.token,
+        &identity(),
+    )
+    .send()
+    .await
+    .expect("send");
+    assert_eq!(response.status(), 200);
+
+    let (remaining_before_revoke, attributed_before_revoke) = ledger.today();
+    assert!(remaining_before_revoke > 0.0);
+    assert!(attributed_before_revoke > 0.0);
+    assert_eq!(ledger.reconciliations().len(), 1);
+
+    facade
+        .revoke(&registration.registration_id)
+        .await
+        .expect("revoke completes");
+    assert_eq!(ledger.today(), (0.0, attributed_before_revoke));
+    let reconciliations = ledger.reconciliations();
+    assert_eq!(reconciliations.len(), 2);
+    assert_eq!(reconciliations[1], (0.0, remaining_before_revoke));
+    let _ = facade.shutdown().await;
+}
+
+#[tokio::test]
+async fn revoke_after_complete_attribution_skips_settlement_reconciliation() {
+    let provider = mock_provider(vec![Behavior::RespondWithUsage {
+        input_tokens: 120,
+        output_tokens: 200_000,
+    }])
+    .await;
+    let ledger = Arc::new(RecordingSettlementLedger::successful());
+    let gateway = Gateway::new(
+        routing(),
+        OpenAiCompatibleClient::new(provider.base_url.clone(), "internal-key", TIMEOUT)
+            .expect("provider client"),
+        Arc::new(MemoryStore::default()),
+        Arc::new(NoopSpanSink),
+        ledger.clone(),
+    );
+    let facade = FacadeHandle::bind(gateway, "127.0.0.1:0".parse().expect("loopback addr"))
+        .await
+        .expect("facade binds");
+    let registration = facade
+        .register(identity(), budget(8), 15.0, 1)
+        .await
+        .expect("registration admits");
+    let response = conforming(
+        &reqwest::Client::new(),
+        &completions_url(&facade),
+        &registration.token,
+        &identity(),
+    )
+    .send()
+    .await
+    .expect("send");
+    assert_eq!(response.status(), 200);
+    assert_eq!(ledger.today().0, 0.0);
+    let reconciliations_before_revoke = ledger.reconciliations();
+    assert_eq!(reconciliations_before_revoke.len(), 1);
+
+    facade
+        .revoke(&registration.registration_id)
+        .await
+        .expect("revoke completes");
+    assert_eq!(ledger.reconciliations(), reconciliations_before_revoke);
+    let _ = facade.shutdown().await;
+}
+
+#[tokio::test]
+async fn settlement_failures_are_drained_after_revoke_and_shutdown() {
+    let ledger = Arc::new(FailingSettlementLedger {
+        reconcile_calls: AtomicUsize::new(0),
+    });
+    let gateway = Gateway::new(
+        routing(),
+        OpenAiCompatibleClient::new("http://127.0.0.1:1", "internal-key", TIMEOUT)
+            .expect("provider client"),
+        Arc::new(MemoryStore::default()),
+        Arc::new(NoopSpanSink),
+        ledger.clone(),
+    );
+    let facade = FacadeHandle::bind(gateway, "127.0.0.1:0".parse().expect("loopback addr"))
+        .await
+        .expect("facade binds");
+    let first = facade
+        .register(identity(), budget(8), 15.0, 1)
+        .await
+        .expect("first registration");
+    facade
+        .revoke(&first.registration_id)
+        .await
+        .expect("revoke completes");
+    let revoke_events = facade.take_events();
+    assert!(revoke_events.iter().any(|event| matches!(event, FacadeEvent::SettlementFailed { registration_id } if registration_id == &first.registration_id)));
+
+    let mut second_identity = identity();
+    second_identity.stage_id = "stage-2".to_owned();
+    let second = facade
+        .register(second_identity, budget(8), 15.0, 1)
+        .await
+        .expect("second registration");
+    let mut third_identity = identity();
+    third_identity.stage_id = "stage-3".to_owned();
+    let third = facade
+        .register(third_identity, budget(8), 15.0, 1)
+        .await
+        .expect("third registration");
+
+    let shutdown_events = facade.shutdown().await;
+    assert_eq!(ledger.reconcile_calls.load(Ordering::SeqCst), 3);
+    for registration_id in [&second.registration_id, &third.registration_id] {
+        assert!(shutdown_events.iter().any(|event| matches!(event, FacadeEvent::SettlementFailed { registration_id: failed_registration_id } if failed_registration_id == registration_id)));
+    }
 }

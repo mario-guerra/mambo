@@ -203,6 +203,9 @@ pub enum ExecutionEvent {
     FacadeTransportRetry {
         attempt: u32,
     },
+    FacadeSettlementFailed {
+        registration_id: String,
+    },
     FacadeRevoked {
         requests_served: u64,
         /// Terminal budget stop (if any), as its stable debug identifier —
@@ -235,6 +238,7 @@ impl ExecutionEvent {
             Self::FacadeWireProfileSelected { .. } => "codex_wire_profile_selected",
             Self::FacadeTokenizerCounted { .. } => "tokenizer_counted",
             Self::FacadeTransportRetry { .. } => "provider_transport_retry",
+            Self::FacadeSettlementFailed { .. } => "settlement_failed",
             Self::FacadeRevoked { .. } => "facade_revoked",
             Self::SandboxDestroyed => "sandbox_destroyed",
         }
@@ -608,6 +612,9 @@ fn revoke_now(deps: &mut ExecutionDeps<'_>, lifecycle: &mut LifecycleState) {
                     },
                     FacadeEvent::TransportRetry { attempt, .. } => {
                         ExecutionEvent::FacadeTransportRetry { attempt }
+                    }
+                    FacadeEvent::SettlementFailed { registration_id } => {
+                        ExecutionEvent::FacadeSettlementFailed { registration_id }
                     }
                 });
             }
@@ -1451,8 +1458,8 @@ impl FacadeAccess for GatewayFacadeAccess<'_> {
     }
 
     fn revoke(&mut self, registration_id: &str) -> Result<FacadeStop, String> {
-        self.handle
-            .revoke(registration_id)
+        self.runtime
+            .block_on(self.handle.revoke(registration_id))
             .map(|report| FacadeStop {
                 requests_served: report.requests_served,
                 budget_stop: report.budget_stop,

@@ -319,8 +319,8 @@ fn pinned_agent_reaches_the_facade_through_the_sandbox_proxy() {
     assert_eq!(rows[0].invocation.input_tokens, 200);
     assert_eq!(rows[0].invocation.output_tokens, 12);
 
-    let report = facade
-        .revoke(&registration.registration_id)
+    let report = runtime
+        .block_on(facade.revoke(&registration.registration_id))
         .expect("revocation report");
     assert!(report.requests_served >= 1);
 

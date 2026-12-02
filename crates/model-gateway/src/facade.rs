@@ -96,6 +96,9 @@ pub enum FacadeEvent {
         registration_id: String,
         attempt: u32,
     },
+    SettlementFailed {
+        registration_id: String,
+    },
 }
 
 #[derive(Debug)]
@@ -254,16 +257,23 @@ impl FacadeHandle {
 
     /// End the registration window. The token is dead from this point on;
     /// terminal accounting is returned for the runner's failure taxonomy.
-    pub fn revoke(&self, registration_id: &str) -> Option<RevocationReport> {
-        self.state
+    pub async fn revoke(&self, registration_id: &str) -> Option<RevocationReport> {
+        let registration = self
+            .state
             .registrations
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(registration_id)
-            .map(|registration| RevocationReport {
-                requests_served: registration.requests_served,
-                budget_stop: registration.budget_stop,
-            })
+            .remove(registration_id)?;
+        let report = RevocationReport {
+            requests_served: registration.requests_served,
+            budget_stop: registration.budget_stop,
+        };
+        if registration.session.settle().await.is_err() {
+            self.state.record(FacadeEvent::SettlementFailed {
+                registration_id: registration_id.to_owned(),
+            });
+        }
+        Some(report)
     }
 
     /// Snapshot of recorded non-sensitive events.
@@ -289,11 +299,25 @@ impl FacadeHandle {
     }
 
     /// Graceful shutdown of the listener.
-    pub async fn shutdown(mut self) {
+    pub async fn shutdown(mut self) -> Vec<FacadeEvent> {
+        let registrations = std::mem::take(
+            &mut *self
+                .state
+                .registrations
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        for (registration_id, registration) in registrations {
+            if registration.session.settle().await.is_err() {
+                self.state
+                    .record(FacadeEvent::SettlementFailed { registration_id });
+            }
+        }
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
         }
         let _ = (&mut self.served).await;
+        self.take_events()
     }
 }
 
