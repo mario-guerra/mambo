@@ -22,8 +22,14 @@ execution_usd = 15.0
 # 2026-12-02 reverted 75 -> 50: SALSA-3-25/3-27/3-28 merged, and SALSA-3-28
 # now releases terminal-request reservations at settlement, removing the
 # stranding that motivated the relief.
+# 2026-12-02 operator relief (gap #55): raised 50 -> 75, authorized by
+# operator/mario-guerra. Release-at-settlement does not cover stages that
+# never settle: the take-9 sandbox crashed in-doubt (host disk exhaustion)
+# and leaked ~$22.50 of reservations into the 2026-12-02 UTC day, starving
+# admission at $27.37 real spend. Revert to 50 once the UTC day rolls over
+# or when gap #55's first-class reservation rows land.
 [daily_ceiling]
-usd = 50.0
+usd = 75.0
 
 # expected_case_usd values are operator-seeded starting estimates
 # (ADR-0006: recalibrated from trailing stage-economics medians once 20
