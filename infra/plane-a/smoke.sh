@@ -102,7 +102,10 @@ rendered = (template
     .replace("{{stage_id}}", "${STAGE_ID}")
     .replace("{{stage_name}}", "${STAGE_NAME}")
     .replace("{{proxy_port}}", "${PROXY_PORT}")
-    .replace("{{allowlist_lines}}", """${ALLOWLIST_LINES}"""))
+    .replace("{{allowlist_lines}}", """${ALLOWLIST_LINES}""")
+    # No facade lease in the smoke topology: drop the gateway token line,
+    # exactly as crates/sandbox renders the no-lease case.
+    .replace("{{gateway_access_lines}}\n", ""))
 assert "{{" not in rendered, "unsubstituted template token"
 open(sys.argv[2], "w").write(rendered)
 EOF
