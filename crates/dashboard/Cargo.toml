@@ -9,7 +9,10 @@ publish = false
 workspace = true
 
 [dependencies]
-askama = "0.16.1"
+# default-features off drops askama's `config` feature (askama.toml support,
+# unused here) and with it the unmaintained `basic-toml` transitive dependency
+# flagged by RUSTSEC-2026-0374. Keep only the features the templates use.
+askama = { version = "0.16.1", default-features = false, features = ["derive", "std", "urlencode"] }
 axum = "0.8.4"
 chrono = { version = "0.4.45", features = ["serde"] }
 runs = { path = "../runs" }
