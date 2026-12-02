@@ -7,7 +7,13 @@ export const metadata = {
   description:
     'MAMBO (mambo.build) is a self-hosted Rust control plane for coding agents: policy-gated autonomous merging, disjoint adversarial critique, atomic spend ceilings, and a SHA-256 hash-chained evidence store.',
   alternates: { canonical: 'https://mambo.build/' },
-  icons: { icon: [{ url: asset('/assets/favicon.svg'), type: 'image/svg+xml' }] },
+  icons: {
+    icon: [
+      { url: asset('/assets/favicon.svg'), type: 'image/svg+xml' },
+      { url: asset('/favicon-48.png'), type: 'image/png', sizes: '48x48' },
+    ],
+    apple: [{ url: asset('/apple-touch-icon.png'), sizes: '180x180' }],
+  },
   openGraph: {
     title: 'MAMBO — Mostly Autonomous, Managed Build Orchestration',
     description:
