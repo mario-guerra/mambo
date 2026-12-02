@@ -323,6 +323,44 @@ pub(crate) async fn submit(
         .map_err(|error| SubmitError::Other(format!("intake returned invalid JSON: {error}")))
 }
 
+/// Renders the operator-readable reason lines that follow a non-accepted
+/// `terminal outcome:` line (gap #58): one line per defect string of every
+/// stage whose verdict is `fail`, any outcome measures not already shown as
+/// a stage defect, and a pointer to the full evidence record. Works on the
+/// stored envelope JSON directly so every envelope version renders the same
+/// way, and tolerates missing fields rather than failing the watcher.
+fn render_terminal_failure_lines(envelope: &Value, request_id: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut shown = Vec::new();
+    for stage in envelope["stages"].as_array().into_iter().flatten() {
+        if stage["verdict"].as_str() != Some("fail") {
+            continue;
+        }
+        let name = stage["name"].as_str().unwrap_or("(unknown)");
+        for defect in stage["defects"].as_array().into_iter().flatten() {
+            if let Some(text) = defect.as_str() {
+                shown.push(text.to_owned());
+                lines.push(format!("  stage {name} failed: {text}"));
+            }
+        }
+    }
+    // The workflow mirrors a failed stage's detail into outcome measures;
+    // only measures carrying new information earn their own line.
+    for measure in envelope["outcome"]["measures"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        if let Some(text) = measure.as_str()
+            && !shown.iter().any(|known| known == text)
+        {
+            lines.push(format!("  outcome measure: {text}"));
+        }
+    }
+    lines.push(format!("  full record: mambo evidence {request_id}"));
+    lines
+}
+
 /// Polls attribution progress and the evidence store until the terminal
 /// evidence record for the request appears, then reports the outcome.
 /// Exit code 0 is a converged plan; escalated/failed outcomes are nonzero.
@@ -353,7 +391,15 @@ pub(crate) async fn watch(database_url: &str, request_id: &str) -> Result<ExitCo
             pool.close().await;
             // A converged plan terminates pending its approval gate; any
             // escalated, rejected, or abandoned outcome is a failure exit.
-            return Ok(if matches!(status, "pending" | "accepted") {
+            let converged = matches!(status, "pending" | "accepted");
+            if !converged {
+                // Gap #58: the terminal line names the machine-readable
+                // status; the operator also needs the reason, stated inline.
+                for line in render_terminal_failure_lines(&envelope, request_id) {
+                    println!("{line}");
+                }
+            }
+            return Ok(if converged {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::FAILURE
@@ -390,7 +436,8 @@ pub(crate) async fn watch(database_url: &str, request_id: &str) -> Result<ExitCo
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_lint_refusal, ticket_identifier, uuid_v7};
+    use super::{decode_lint_refusal, render_terminal_failure_lines, ticket_identifier, uuid_v7};
+    use serde_json::json;
     use std::path::Path;
 
     /// A complete, well-typed SALSA-3-11 lint refusal decodes into every
@@ -465,6 +512,54 @@ mod tests {
         assert_eq!(
             ticket_identifier(Path::new("notes/some-ticket.md")),
             "some-ticket"
+        );
+    }
+
+    /// Every defect of every failed stage gets its own named line, a measure
+    /// that repeats a shown defect is suppressed, a measure carrying new
+    /// information prints, and the evidence hint always closes the block.
+    #[test]
+    fn terminal_failure_lines_name_failed_stages_defects_and_the_evidence_hint() {
+        let envelope = json!({
+            "stages": [
+                {"name": "intake-classify", "verdict": "pass"},
+                {"name": "context-snapshot", "verdict": "fail",
+                 "defects": ["could not read /srv/checkouts/salsa/docs/t.md: os error 2"]},
+                {"name": "critique", "verdict": "hold", "defects": ["ignored: not a fail"]},
+                {"name": "tickets", "verdict": "fail", "defects": ["grammar violation", "second"]}
+            ],
+            "outcome": {
+                "status": "abandoned",
+                "measures": ["grammar violation", "spend $1.25 of $20.00"]
+            }
+        });
+        let lines = render_terminal_failure_lines(&envelope, "req-123");
+        assert_eq!(
+            lines,
+            [
+                "  stage context-snapshot failed: could not read \
+                 /srv/checkouts/salsa/docs/t.md: os error 2",
+                "  stage tickets failed: grammar violation",
+                "  stage tickets failed: second",
+                "  outcome measure: spend $1.25 of $20.00",
+                "  full record: mambo evidence req-123",
+            ]
+        );
+    }
+
+    /// An envelope with no failed stages and no measures still points the
+    /// operator at the full record, and malformed shapes never panic.
+    #[test]
+    fn terminal_failure_lines_always_end_with_the_evidence_hint() {
+        let bare = json!({"outcome": {"status": "escalated"}});
+        assert_eq!(
+            render_terminal_failure_lines(&bare, "req-9"),
+            ["  full record: mambo evidence req-9"]
+        );
+        let malformed = json!({"stages": "not-an-array", "outcome": 7});
+        assert_eq!(
+            render_terminal_failure_lines(&malformed, "req-9"),
+            ["  full record: mambo evidence req-9"]
         );
     }
 }

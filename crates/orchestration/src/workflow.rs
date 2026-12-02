@@ -698,6 +698,15 @@ pub async fn execute_stage<G: AccountedGatewayInvoker>(
         }
         StageName::ContextSnapshot => {
             substitute_inputs(&mut contract, &artifacts)?;
+            // Gap #59: intake pins a commit, but nothing advances the
+            // checkout clone this stage reads. Align the clone to the
+            // request's pinned sha before any filesystem read, so the pin
+            // and the materialization can never diverge.
+            crate::checkout::align_pinned_checkout(
+                &request.invocation.pinned_checkout,
+                &request.invocation.request.target_refs,
+            )
+            .map_err(PlanningError::Configuration)?;
             let staged = StagedInputs::materialize(store, &contract).await?;
             let config = staged.runner_config(&request.invocation.repository_root);
             let snapshot = run_context_snapshot_stage(

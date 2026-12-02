@@ -1,0 +1,293 @@
+//! Deterministic alignment of the pinned checkout clone to a planning
+//! request's pinned commit (gap #59).
+//!
+//! Intake pins a commit sha from the product repository, but the
+//! context-snapshot stage reads the working tree of a separate checkout
+//! clone that nothing advances automatically. This module closes that gap:
+//! before any filesystem read, the clone is fetched (only on a miss, the
+//! pinned commit is immutable) and force-checked-out, detached, at exactly
+//! the pinned sha. Every failure is an operator-readable message naming the
+//! operation, the path, and the sha, never a bare OS error.
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+/// Aligns `pinned_checkout` to the commit pinned in the request's primary
+/// `target_refs` entry (`<repo>@<40-hex-sha>`). The first entry is the
+/// primary target by house convention: `salsa plan` puts the planned repo
+/// first, the program workflow reads its epic from `targets[0]`, and
+/// execution admission validates a sole target.
+///
+/// Steps: refuse unless `pinned_checkout/.git` exists (this function must
+/// never touch any other directory), probe for the pinned commit, fetch
+/// from `origin` only when the probe misses, re-probe, then
+/// `checkout --detach --force` so no branch pointer moves.
+pub(crate) fn align_pinned_checkout(
+    pinned_checkout: &Path,
+    target_refs: &[String],
+) -> Result<(), String> {
+    let sha = pinned_sha(target_refs)?;
+    if !pinned_checkout.join(".git").exists() {
+        return Err(format!(
+            "pinned-checkout alignment refused: {} has no .git entry, so it is not the \
+             git clone this stage is allowed to touch (pinned commit {sha})",
+            pinned_checkout.display()
+        ));
+    }
+    if !commit_exists(pinned_checkout, sha)? {
+        let fetch = run_git(
+            pinned_checkout,
+            "fetch from origin",
+            &["fetch", "--quiet", "origin"],
+        )?;
+        if !fetch.status.success() {
+            return Err(format!(
+                "pinned-checkout alignment failed: `git fetch origin` in {} exited with \
+                 {}: {}",
+                pinned_checkout.display(),
+                fetch.status,
+                String::from_utf8_lossy(&fetch.stderr).trim()
+            ));
+        }
+        if !commit_exists(pinned_checkout, sha)? {
+            return Err(format!(
+                "pinned-checkout alignment failed: pinned commit {sha} is absent from {} \
+                 even after `git fetch origin`; the clone's origin does not contain the \
+                 commit intake pinned",
+                pinned_checkout.display()
+            ));
+        }
+    }
+    let checkout = run_git(
+        pinned_checkout,
+        "check out the pinned commit",
+        &["checkout", "--detach", "--force", sha],
+    )?;
+    if !checkout.status.success() {
+        return Err(format!(
+            "pinned-checkout alignment failed: `git checkout --detach --force {sha}` in \
+             {} exited with {}: {}",
+            pinned_checkout.display(),
+            checkout.status,
+            String::from_utf8_lossy(&checkout.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+/// Extracts the pinned 40-hex commit sha from the primary (first)
+/// `target_refs` entry, rejecting anything that is not `<repo>@<40-hex-sha>`.
+fn pinned_sha(target_refs: &[String]) -> Result<&str, String> {
+    let primary = target_refs.first().ok_or_else(|| {
+        "pinned-checkout alignment failed: the planning request carries no target_refs \
+         entry naming a pinned commit"
+            .to_owned()
+    })?;
+    let (_, sha) = primary.rsplit_once('@').ok_or_else(|| {
+        format!(
+            "pinned-checkout alignment failed: target_refs entry `{primary}` is not of \
+             the form <repo>@<40-hex-sha>"
+        )
+    })?;
+    if sha.len() != 40 || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(format!(
+            "pinned-checkout alignment failed: target_refs entry `{primary}` does not \
+             carry a 40-hex commit sha"
+        ));
+    }
+    Ok(sha)
+}
+
+/// True when the pinned sha resolves to a commit object already present in
+/// the clone's object store.
+fn commit_exists(pinned_checkout: &Path, sha: &str) -> Result<bool, String> {
+    let probe = format!("{sha}^{{commit}}");
+    let output = run_git(
+        pinned_checkout,
+        "probe for the pinned commit",
+        &["cat-file", "-e", &probe],
+    )?;
+    Ok(output.status.success())
+}
+
+/// Invokes git against the pinned checkout only, naming the operation and
+/// the path when the process itself cannot be started.
+fn run_git(pinned_checkout: &Path, operation: &str, args: &[&str]) -> Result<Output, String> {
+    Command::new("git")
+        .arg("-C")
+        .arg(pinned_checkout)
+        .args(args)
+        .output()
+        .map_err(|error| {
+            format!(
+                "pinned-checkout alignment failed: could not invoke git to {operation} \
+                 in {}: {error}",
+                pinned_checkout.display()
+            )
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::align_pinned_checkout;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// A process-unique temp directory; the timestamp alone can collide
+    /// across concurrently starting tests, so a counter disambiguates.
+    fn unique_dir(label: &str) -> PathBuf {
+        static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let sequence = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "salsa-align-{label}-{}-{unique}-{sequence}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).expect("create fixture directory");
+        path
+    }
+
+    fn run_git<const N: usize>(path: &Path, args: [&str; N]) {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(path)
+            .args(args)
+            .output()
+            .expect("run git fixture command");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn head_sha(path: &Path) -> String {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(path)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .expect("read fixture commit");
+        assert!(output.status.success());
+        String::from_utf8(output.stdout)
+            .expect("git output utf8")
+            .trim()
+            .to_owned()
+    }
+
+    fn commit_file(repo: &Path, name: &str, content: &str, message: &str) -> String {
+        std::fs::write(repo.join(name), content).expect("write fixture file");
+        run_git(repo, ["add", "."]);
+        run_git(repo, ["commit", "-qm", message]);
+        head_sha(repo)
+    }
+
+    /// An origin repository with one commit and a clone of it, mirroring the
+    /// production topology (checkout clone whose origin is the product repo).
+    fn origin_and_clone() -> (PathBuf, PathBuf, String) {
+        let origin = unique_dir("origin");
+        run_git(&origin, ["init", "-q"]);
+        run_git(&origin, ["config", "user.name", "Align Test"]);
+        run_git(
+            &origin,
+            ["config", "user.email", "align-test@example.invalid"],
+        );
+        let first = commit_file(&origin, "lib.rs", "pub fn v1() {}\n", "v1");
+        let clone = unique_dir("clone");
+        let output = Command::new("git")
+            .arg("clone")
+            .arg("-q")
+            .arg(&origin)
+            .arg(&clone)
+            .output()
+            .expect("clone fixture origin");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        (origin, clone, first)
+    }
+
+    fn refs(repo_at: &str) -> Vec<String> {
+        vec![format!("fixture/repo@{repo_at}")]
+    }
+
+    /// A commit already present locally is checked out detached without any
+    /// dependence on the remote.
+    #[test]
+    fn aligns_to_a_locally_present_commit() {
+        let (_origin, clone, first) = origin_and_clone();
+        align_pinned_checkout(&clone, &refs(&first)).expect("alignment succeeds");
+        assert_eq!(head_sha(&clone), first);
+        // HEAD is detached: symbolic-ref must fail.
+        let symbolic = Command::new("git")
+            .arg("-C")
+            .arg(&clone)
+            .args(["symbolic-ref", "-q", "HEAD"])
+            .output()
+            .expect("probe HEAD");
+        assert!(!symbolic.status.success(), "HEAD must be detached");
+    }
+
+    /// A commit the clone has never seen is fetched from origin and checked
+    /// out, and the working tree matches the pinned commit afterwards; this
+    /// is exactly the evidence-seq-218 failure topology.
+    #[test]
+    fn fetches_and_aligns_to_a_commit_the_clone_has_not_seen() {
+        let (origin, clone, _) = origin_and_clone();
+        let second = commit_file(&origin, "lib.rs", "pub fn v2() {}\n", "v2");
+        align_pinned_checkout(&clone, &refs(&second)).expect("alignment fetches and succeeds");
+        assert_eq!(head_sha(&clone), second);
+        let content = std::fs::read_to_string(clone.join("lib.rs")).expect("aligned tree");
+        assert_eq!(content, "pub fn v2() {}\n");
+    }
+
+    /// A pinned commit that exists nowhere fails after the fetch with a
+    /// message naming the sha and the clone path.
+    #[test]
+    fn names_the_sha_and_path_when_the_commit_exists_nowhere() {
+        let (_origin, clone, _) = origin_and_clone();
+        let absent = "a".repeat(40);
+        let error = align_pinned_checkout(&clone, &refs(&absent)).expect_err("absent commit");
+        assert!(error.contains(&absent), "names the sha: {error}");
+        assert!(
+            error.contains(&clone.display().to_string()),
+            "names the path: {error}"
+        );
+        assert!(
+            error.contains("git fetch origin"),
+            "names the step: {error}"
+        );
+    }
+
+    /// A directory without a .git entry is refused before any git command,
+    /// so alignment can never operate on an arbitrary directory.
+    #[test]
+    fn refuses_a_directory_that_is_not_a_git_clone() {
+        let plain = unique_dir("plain");
+        let sha = "b".repeat(40);
+        let error = align_pinned_checkout(&plain, &refs(&sha)).expect_err("not a clone");
+        assert!(error.contains("has no .git entry"), "{error}");
+        assert!(error.contains(&plain.display().to_string()), "{error}");
+    }
+
+    /// target_refs entries that do not carry a 40-hex sha are rejected with
+    /// the offending entry named, and an empty list is its own clear error.
+    #[test]
+    fn rejects_unparseable_target_refs() {
+        let (_origin, clone, _) = origin_and_clone();
+        let no_sha =
+            align_pinned_checkout(&clone, &["fixture/repo".to_owned()]).expect_err("missing @sha");
+        assert!(no_sha.contains("fixture/repo"), "{no_sha}");
+        let short =
+            align_pinned_checkout(&clone, &refs("0123456789abcdef")).expect_err("short sha");
+        assert!(short.contains("40-hex"), "{short}");
+        let empty = align_pinned_checkout(&clone, &[]).expect_err("empty target_refs");
+        assert!(empty.contains("no target_refs"), "{empty}");
+    }
+}

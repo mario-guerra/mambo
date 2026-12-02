@@ -15,6 +15,20 @@ use std::{
 };
 use tempfile::TempDir;
 
+fn run_git<const N: usize>(path: &Path, args: [&str; N]) {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(args)
+        .output()
+        .expect("run git fixture command");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 fn isolated_options(environment: &str, database: &str) -> PgConnectOptions {
     let url = std::env::var(environment).expect("explicit disposable test database URL");
     PgConnectOptions::from_str(&url).unwrap().database(database)
@@ -114,17 +128,40 @@ impl DisposableStore {
 
 struct Fixture {
     checkouts: TempDir,
+    pinned_sha: String,
 }
 impl Fixture {
     fn new() -> Self {
         let checkouts = tempfile::tempdir().expect("checkout root");
-        fs::create_dir_all(checkouts.path().join("fixture/src")).expect("source directory");
-        fs::write(
-            checkouts.path().join("fixture/src/lib.rs"),
-            "pub fn fixture() {}\n",
-        )
-        .expect("source");
-        Self { checkouts }
+        let repo = checkouts.path().join("fixture");
+        fs::create_dir_all(repo.join("src")).expect("source directory");
+        fs::write(repo.join("src/lib.rs"), "pub fn fixture() {}\n").expect("source");
+        // The pinned checkout must be a real git clone pinned at a real
+        // commit: the context-snapshot stage aligns it to the request's
+        // pinned sha before reading (gap #59).
+        run_git(&repo, ["init", "-q"]);
+        run_git(&repo, ["config", "user.name", "Planning Fixture"]);
+        run_git(
+            &repo,
+            ["config", "user.email", "planning-fixture@example.invalid"],
+        );
+        run_git(&repo, ["add", "."]);
+        run_git(&repo, ["commit", "-qm", "fixture"]);
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .expect("read fixture commit");
+        assert!(output.status.success());
+        let pinned_sha = String::from_utf8(output.stdout)
+            .expect("git output utf8")
+            .trim()
+            .to_owned();
+        Self {
+            checkouts,
+            pinned_sha,
+        }
     }
     fn request(&self) -> PlanningRequest {
         self.request_with_budget(20.0)
@@ -140,7 +177,7 @@ impl Fixture {
         })).expect("typed request");
         PlanningRequest {
             request,
-            target_refs: vec!["fixture/repo@0123456789abcdef".to_owned()],
+            target_refs: vec![format!("fixture/repo@{}", self.pinned_sha)],
             checkout_ref: "fixture".to_owned(),
             context_budget_bytes: 1_000_000,
         }
