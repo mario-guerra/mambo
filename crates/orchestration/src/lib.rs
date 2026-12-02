@@ -207,6 +207,43 @@ impl ExecutionWorkflow {
     }
 }
 
+/// The durable test-stage resume workflow (SALSA-3-39): one invocation per
+/// HumanVerdict accept of a pre-test execution escalation, keyed by the
+/// request's UUIDv7 so at most one resume exists per request. The whole
+/// resume runs as one durable step for the same reason as the execution
+/// workflow: every effect behind it (narration append, operation row,
+/// claims, terminal append) is idempotent under the durable request
+/// identity, so a retry converges on byte-identical evidence.
+struct ExecutionResumeWorkflow {
+    telemetry: Arc<Option<Telemetry>>,
+}
+#[workflow(name = "ExecutionResumeWorkflow")]
+impl ExecutionResumeWorkflow {
+    #[handler(name = "resume")]
+    async fn resume(
+        &self,
+        ctx: WorkflowContext<'_>,
+        Json(request): Json<execution::resume::ExecutionResumeRequest>,
+    ) -> HandlerResult<Json<execution::wiring::ExecutionDispatchResponse>> {
+        if ctx.key() != request.request_id.to_string() {
+            return Err(
+                TerminalError::new("workflow key must equal the execution request_id").into(),
+            );
+        }
+        let telemetry = Arc::clone(&self.telemetry);
+        ctx.run(move || async move {
+            execution::wiring::drive_test_resume(&request, telemetry.as_ref().as_ref())
+                .await
+                .map(Json)
+                .map_err(TerminalError::new)
+                .map_err(Into::into)
+        })
+        .name("execution-resume")
+        .await
+        .map_err(Into::into)
+    }
+}
+
 struct PlanWorkflow {
     runtime: Arc<TrustedRuntimeConfig>,
     telemetry: Arc<Option<Telemetry>>,
@@ -710,7 +747,10 @@ pub async fn serve(address: std::net::SocketAddr, runtime: TrustedRuntimeConfig)
             })
             .bind(ProgramStageService { store })
             .bind(EvidenceAppendService)
-            .bind(ExecutionWorkflow { telemetry })
+            .bind(ExecutionWorkflow {
+                telemetry: Arc::clone(&telemetry),
+            })
+            .bind(ExecutionResumeWorkflow { telemetry })
             .build(),
     )
     .listen_and_serve(address)

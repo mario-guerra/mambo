@@ -43,7 +43,7 @@ use crate::{
     parse_request_records, plan_digest_at_or_before,
 };
 
-const INGRESS_URL_ENV: &str = "SALSA_RESTATE_INGRESS_URL";
+pub(crate) const INGRESS_URL_ENV: &str = "SALSA_RESTATE_INGRESS_URL";
 
 /// Durable facts assembled for one converged plan, ready for the pure
 /// sequencer plus the dispatch-specific identities `execute` needs.

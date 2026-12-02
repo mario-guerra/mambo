@@ -40,6 +40,7 @@ use super::engine::{
 };
 use super::machine::{ExecStage, LoopLimits, NamedDigest, StageDispatch, TerminalOutcome};
 use super::persistence::ExecutionStateRepo;
+use super::resume::{ExecutionResumeRequest, ResumeFacts, resumable_gate, run_test_resume};
 
 /// Provenance version of the execution composition recorded in evidence.
 pub const EXECUTION_WORKFLOW_VERSION: &str = "execution-workflow.v1";
@@ -809,6 +810,199 @@ pub async fn drive_execution(
 async fn close_pools(artifact_pool: sqlx::PgPool, factory_pool: sqlx::PgPool) {
     artifact_pool.close().await;
     factory_pool.close().await;
+}
+
+/// Drives one test-stage resume (SALSA-3-39) against production
+/// collaborators: locates the accepted disposition and the escalated
+/// terminal it resolves, recovers every dispatch input from durable
+/// sources, and runs the resumed test through the merged runner. Safe to
+/// replay: the narration append, the operation row, the claims, and the
+/// terminal append are all idempotent under the durable request identity —
+/// a replay after the resumed terminal landed returns it unchanged.
+pub async fn drive_test_resume(
+    request: &ExecutionResumeRequest,
+    telemetry: Option<&Telemetry>,
+) -> Result<ExecutionDispatchResponse, String> {
+    let runtime = ExecutionRuntime::from_env()?;
+    let config = runtime.engine_config()?;
+
+    let spans = telemetry.and_then(|telemetry| {
+        let request_id = RequestId::from_bytes(*request.request_id.as_bytes())?;
+        let request_ref = RequestReference::new(request_id, None);
+        let workflow = telemetry.workflow_span(&request_ref);
+        Some(ExecutionSpans {
+            telemetry: telemetry.clone(),
+            request_ref,
+            workflow,
+        })
+    });
+
+    let artifact_pool = sqlx::PgPool::connect(&runtime.artifact_database_url)
+        .await
+        .map_err(|error| format!("artifact database connect failed: {error}"))?;
+    let factory_pool = sqlx::PgPool::connect(&runtime.factory_writer_database_url)
+        .await
+        .map_err(|error| format!("factory database connect failed: {error}"))?;
+    let store = ArtifactStore::new(artifact_pool.clone());
+    let evidence_store = EvidenceStore::new(factory_pool.clone());
+    let state = ExecutionStateRepo::new(factory_pool.clone());
+
+    let outcome = match resume_facts(request, &runtime, &store, &evidence_store, &state).await {
+        Ok((facts, target)) => {
+            let mut driver = RunnerStageDriver::new(
+                runtime,
+                store.clone(),
+                request.request_id,
+                target.pinned_ref,
+                target.repository,
+                config.budget_usd,
+                spans,
+            );
+            run_test_resume(&facts, &mut driver, &state, &evidence_store)
+                .await
+                .map_err(|error| error.to_string())
+        }
+        Err(error) => Err(error),
+    };
+    let result = match outcome {
+        Ok(terminal) => {
+            let status = match &terminal.outcome {
+                TerminalOutcome::Converged { .. } => "converged",
+                TerminalOutcome::Escalated { .. } => "escalated",
+            };
+            serde_json::from_slice(&terminal.envelope)
+                .map_err(|error| format!("terminal envelope is not JSON: {error}"))
+                .map(|envelope| ExecutionDispatchResponse {
+                    status: status.to_owned(),
+                    envelope,
+                    evidence_seq: terminal.evidence_seq,
+                    evidence_hash: terminal.evidence_hash,
+                })
+        }
+        Err(error) => Err(error),
+    };
+    close_pools(artifact_pool, factory_pool).await;
+    result
+}
+
+/// Assembles the durable resume facts, fail-closed at every step: the
+/// chain must carry an accepted disposition citing exactly the submitted
+/// digest, that disposition must resolve an escalated execute terminal at
+/// a resumable (pre-test) gate, a completed operation must have recorded a
+/// patch, and the test command re-derives deterministically from the
+/// committed registry exactly like admission (E-04) — the CAS put is
+/// insert-only, so a replay converges on the same digest.
+async fn resume_facts(
+    request: &ExecutionResumeRequest,
+    runtime: &ExecutionRuntime,
+    store: &ArtifactStore,
+    evidence_store: &EvidenceStore,
+    state: &ExecutionStateRepo,
+) -> Result<(ResumeFacts, super::admission::TargetBinding), String> {
+    let records = evidence_store
+        .get_by_request_id(&request.request_id.to_string())
+        .await
+        .map_err(|error| format!("evidence read failed: {error}"))?;
+    // Declared-version parse only (never shape inference): records that do
+    // not declare v2 cannot be the disposition or the escalated terminal.
+    let parsed: Vec<Option<contracts::EvidenceEnvelopeV2>> = records
+        .iter()
+        .map(|record| {
+            serde_json::from_slice::<contracts::EvidenceEnvelopeV2>(&record.envelope)
+                .ok()
+                .filter(|envelope| envelope.schema_version == contracts::EVIDENCE_SCHEMA_VERSION_V2)
+        })
+        .collect();
+    let disposition_position = parsed
+        .iter()
+        .position(|envelope| {
+            envelope.as_ref().is_some_and(|envelope| {
+                envelope.outcome.status == contracts::OutcomeStatus::Accepted
+                    && envelope
+                        .outcome
+                        .disposition
+                        .as_ref()
+                        .is_some_and(|disposition| {
+                            disposition.artifact_digest == request.disposition_digest
+                        })
+            })
+        })
+        .ok_or_else(|| {
+            format!(
+                "no accepted disposition citing {} exists for request {}",
+                request.disposition_digest, request.request_id
+            )
+        })?;
+    let disposition = parsed[disposition_position]
+        .as_ref()
+        .expect("position matched a parsed envelope");
+    let resolves_seq = disposition
+        .outcome
+        .disposition
+        .as_ref()
+        .expect("position matched a disposition record")
+        .resolves_evidence_seq;
+    let resolved_position = records
+        .iter()
+        .position(|record| u64::try_from(record.seq) == Ok(resolves_seq))
+        .ok_or_else(|| {
+            format!("disposition resolves evidence seq {resolves_seq}, which is not in the chain")
+        })?;
+    let escalated = parsed[resolved_position].clone().ok_or_else(|| {
+        format!(
+            "the escalated record at seq {resolves_seq} is not a declared v2 envelope; \
+             only v2 execute escalations are resumable"
+        )
+    })?;
+    let Some(gate) = resumable_gate(&escalated) else {
+        return Err(format!(
+            "the accepted escalation of request {} is not resumable: resume applies only \
+             to escalated execute terminals at a pre-test gate (code, review, fix)",
+            request.request_id
+        ));
+    };
+    let patch_digest = state
+        .latest_completed_patch(request.request_id)
+        .await
+        .map_err(|error| format!("patch recovery failed: {error}"))?
+        .ok_or_else(|| {
+            format!(
+                "request {} escalated at gate {gate} with no completed operation recording \
+                 a patch; there is no candidate to test",
+                request.request_id
+            )
+        })?;
+    let registry_toml = std::fs::read(&runtime.test_commands_path).map_err(|error| {
+        format!(
+            "cannot read test-command registry {}: {error}",
+            runtime.test_commands_path.display()
+        )
+    })?;
+    let target_refs = escalated.provenance.target_refs.clone().unwrap_or_default();
+    let target = super::admission::parse_sole_target(&target_refs)
+        .map_err(|error| format!("target binding: {error:?}"))?;
+    let test_command_bytes =
+        super::test_commands::resolve_test_command(&registry_toml, &target.repository)
+            .map_err(|error| format!("test-command resolution failed: {error}"))?;
+    let test_command_digest = store
+        .put(
+            &test_command_bytes,
+            "application/json",
+            artifact_store::Provenance::Factory,
+        )
+        .await
+        .map_err(|error| format!("test-command persistence failed: {error}"))?;
+    let attempt = super::resume::next_test_attempt(&escalated);
+    Ok((
+        ResumeFacts {
+            escalated,
+            disposition_digest: request.disposition_digest.clone(),
+            patch_digest,
+            test_command_digest,
+            attempt,
+        },
+        target,
+    ))
 }
 
 /// Appends the fail-closed admission-refusal terminal envelope and shapes

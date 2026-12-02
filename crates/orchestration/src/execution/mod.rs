@@ -26,6 +26,7 @@ pub mod engine;
 pub mod lineage;
 pub mod machine;
 pub mod persistence;
+pub mod resume;
 pub mod test_commands;
 pub mod tickets;
 pub mod transformer;
