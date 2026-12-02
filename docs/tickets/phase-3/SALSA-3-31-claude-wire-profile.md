@@ -1,7 +1,6 @@
 # SALSA-3-31 — Facade: frozen Claude Code wire profile
 
-**Sprint:** 3 · **Priority:** P1 · **Effort:** M · **Status:** READY —
-**LAUNCH-BLOCKING** (operator ruling 2026-12-02: the factory does not
+**Sprint:** 3 · **Priority:** P1 · **Effort:** M · **Status:** PLANNED — **LAUNCH-BLOCKING** (operator ruling 2026-12-02: the factory does not
 ship publicly without two consumed harnesses). Dispatch as soon as
 SALSA-3-27 and SALSA-3-28 are MERGED; it precedes all non-blocking
 backlog (SALSA-3-29, SALSA-3-30).
@@ -78,7 +77,7 @@ discovery step starts from capture tests, not doc archaeology:
   support routing Claude Code to non-Claude models — the routing
   policy should pair this harness with Claude-family models.
 
-## 2. What — capture, freeze, serve
+## 2. Required change — capture, freeze, serve
 
 1. **Pin and capture (discovery-first, SALSA-3-09 discipline).** Pin
    one Claude Code release (binary version recorded as a
@@ -121,24 +120,24 @@ discovery step starts from capture tests, not doc archaeology:
 
 ## 3. Acceptance criteria
 
-1. Frozen profile module with pinned-runtime constant, profile id,
+1. [ ] Frozen profile module with pinned-runtime constant, profile id,
    endpoint enumeration, allowed-key lists, and parse functions; every
    unknown key, endpoint, or non-streaming request is rejected as an
    unsupported shape (fail closed, no degradation).
-2. Committed capture fixtures from the pinned runtime, with unit
+2. [ ] Committed capture fixtures from the pinned runtime, with unit
    tests parsing them; a deliberately perturbed fixture (extra key,
    wrong role, non-streaming) is refused in tests.
-3. Facade serves a complete headless Claude Code invocation
+3. [ ] Facade serves a complete headless Claude Code invocation
    end-to-end in the live conformance test (opt-in, hermetic suite
    unaffected), with token/identity transport proven
    environment-only: the token appears in no argv, config, log, or
    event fixture.
-4. Spend attribution rows for a facade-served Claude request carry
+4. [ ] Spend attribution rows for a facade-served Claude request carry
    gateway-metered usage and the stage identity, indistinguishable in
    schema from Codex-served rows.
-5. Codex profile behavior is byte-for-byte unchanged (existing facade
+5. [ ] Codex profile behavior is byte-for-byte unchanged (existing facade
    and wire-profile tests pass unmodified).
-6. `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D
+6. [ ] `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D
    warnings`, `cargo test --workspace` green from `crates/`.
 
 ## 4. Out of scope

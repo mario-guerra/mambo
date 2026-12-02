@@ -26,7 +26,7 @@ The operator's workaround is ad-hoc watcher shell scripts. The first
 question any operator or demo audience asks must be answerable by the
 product.
 
-## 2. What
+## 2. Required change
 
 1. **`salsa status <ticket-path-or-id>`** — a work-item rollup
    accepting either a ticket path or the short ticket id (e.g.
@@ -58,22 +58,22 @@ product.
 
 ## 3. Acceptance criteria
 
-1. `salsa status SALSA-3-27` (and the path form) lists all historical
+1. [ ] `salsa status SALSA-3-27` (and the path form) lists all historical
    runs for the ticket, identifies the current take and its current
    stage/attempt, shows cumulative spend, and surfaces open
    escalations. Unit/integration tests cover: multi-run tickets, a
    ticket with zero runs (clean "no runs" answer), and ambiguous short
    ids (refused with the candidate paths named).
-2. A run is visible in `salsa runs`, `salsa runs show`, and `salsa
+2. [ ] A run is visible in `salsa runs`, `salsa runs show`, and `salsa
    status` immediately after dispatch, with a distinct pre-evidence
    sub_status, and upgrades in place at first evidence. Covered by an
    integration test; no change to evidence-record schemas or hashing.
-3. Escalation-created records for a known execution run carry the
+3. [ ] Escalation-created records for a known execution run carry the
    run's ticket path; the postgres test tier proves the join.
-4. Dashboard renders the ticket-keyed view from the shared query; the
+4. [ ] Dashboard renders the ticket-keyed view from the shared query; the
    existing run-keyed views are unchanged.
-5. `--json` output is stable and documented in the CLI help text.
-6. `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D
+5. [ ] `--json` output is stable and documented in the CLI help text.
+6. [ ] `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D
    warnings`, `cargo test --workspace` green from `crates/`.
 
 ## 4. Out of scope
