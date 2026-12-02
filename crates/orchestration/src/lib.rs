@@ -1,5 +1,6 @@
 //! Restate adapters for the durable planning workflow.
 
+mod checkout;
 pub mod consumption;
 pub mod execution;
 pub mod program;
