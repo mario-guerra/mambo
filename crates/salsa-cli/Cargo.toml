@@ -9,6 +9,13 @@ publish = false
 name = "salsa"
 path = "src/main.rs"
 
+# MAMBO rebrand compat alias (docs/mambo-rebrand-plan.md: compat before
+# cutover). Same CLI, second bin name; `salsa` remains the canonical binary
+# until the Phase B functional rename lands.
+[[bin]]
+name = "mambo"
+path = "src/main.rs"
+
 [lints]
 workspace = true
 

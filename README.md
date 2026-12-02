@@ -66,39 +66,39 @@ operator guide is
 docker compose -f infra/compose/docker-compose.yml up -d
 
 # 2. Author a ticket, then let the linter check it against the contract
-salsa ticket lint docs/tickets/<phase>/<TICKET>.md
+mambo ticket lint docs/tickets/<phase>/<TICKET>.md
 
 # 3. Plan: architect → critique → revise → happy gate, watched live
-salsa plan docs/tickets/<phase>/<TICKET>.md
+mambo plan docs/tickets/<phase>/<TICKET>.md
 
 # 4. Ratify the converged plan (digest-bound, single-consumption approval)
-salsa approve plan
+mambo approve plan
 
 # 5. Execute: code → review → fix → test in an ephemeral sandbox;
 #    member, digest, and approval identity derived from durable records
-salsa execute <planning-request-id>
+mambo execute <planning-request-id>
 
-# 6. Publish the verified result tree as branch salsa/<request-id>
+# 6. Publish the verified result tree as a local review branch
 #    (or --target github for a draft PR with its evidence envelope)
-salsa publish <execution-request-id>
+mambo publish <execution-request-id>
 ```
 
 At any point you can see exactly what the factory is doing and prove it
 hasn't lied about it:
 
 ```bash
-salsa runs                    # every run: queue, sub-status, activity, spend
-salsa runs show <request-id>  # one run's full timeline: stages, verdicts, dollars
-salsa runs spend              # cost roll-ups per ticket
-salsa escalation list         # everything waiting on a human decision
-salsa verify-chain            # recompute the evidence hash chain end to end
-salsa kill <request-id>       # stop a run; the kill itself becomes evidence
+mambo runs                    # every run: queue, sub-status, activity, spend
+mambo runs show <request-id>  # one run's full timeline: stages, verdicts, dollars
+mambo runs spend              # cost roll-ups per ticket
+mambo escalation list         # everything waiting on a human decision
+mambo verify-chain            # recompute the evidence hash chain end to end
+mambo kill <request-id>       # stop a run; the kill itself becomes evidence
 ```
 
 When the factory hits doubt — a critique that won't converge, a budget
 breach, a policy denial — it **fails closed and escalates**: the run parks,
-`salsa escalation list` shows the defect, and a human disposition
-(`salsa escalation resolve … --decision accept|reject`) is recorded on the
+`mambo escalation list` shows the defect, and a human disposition
+(`mambo escalation resolve … --decision accept|reject`) is recorded on the
 chain before anything moves again.
 
 ## Architecture at a glance
@@ -210,7 +210,7 @@ track-record ratchet, never assumed
 evidence envelope — stages, verdicts, model invocations, costs, policy
 decisions, outcome — appended to a SHA-256 hash-chained store where rows
 are *grant-level* immutable (the writer role cannot UPDATE or DELETE;
-conformance-tested). A `salsa verify-chain` tool runs on a daily timer and
+conformance-tested). A `mambo verify-chain` tool runs on a daily timer and
 before any autonomy decision
 ([ADR-0007](docs/architecture/adr/ADR-0007-observability.md)).
 
@@ -237,7 +237,7 @@ outcome is computed from attribution actuals, not estimated
 | `architecture-artifacts/` | Interactive Archify diagrams (JSON sources, HTML viewers, README snapshots) |
 | `assets/brand/` | MAMBO brand marks (amber folded-ribbon logo + mono variant) |
 | `.agent/` | Versioned skills library (workflow personas consumed by factory stages) |
-| `crates/` | Rust workspace: contracts, intake, policy, orchestration, stage-runner, model-gateway, gh, evidence, `salsa` CLI |
+| `crates/` | Rust workspace: contracts, intake, policy, orchestration, stage-runner, model-gateway, gh, evidence, the `mambo` operator CLI |
 | `AGENTS.md` | Bootstrap contract for code-writing model sessions (locked) |
 | `.lockedfiles` | T3-locked paths no agent may modify — the machine-readable freeze |
 
