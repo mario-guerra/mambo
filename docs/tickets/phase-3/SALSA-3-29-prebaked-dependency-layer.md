@@ -61,22 +61,22 @@ immutable dependency layer:
 
 ## 3. Acceptance criteria
 
-1. `infra/plane-a/build.sh` produces an image in which a fresh
+1. [ ] `infra/plane-a/build.sh` produces an image in which a fresh
    container running `cargo test --workspace` against a clean checkout
    of current `main` performs **zero third-party dependency
    compilations** (verify via `cargo build --timings` or by observing
    only workspace-member compilation units in the build log).
-2. End-to-end `cargo test --workspace` wall time in a fresh container
+2. [ ] End-to-end `cargo test --workspace` wall time in a fresh container
    drops from the current 10–15 min cold build to ≤ 5 min on the same
    hardware; record before/after figures in the exit note.
-3. Per-stage transient host-disk footprint drops correspondingly;
+3. [ ] Per-stage transient host-disk footprint drops correspondingly;
    record the measured delta.
-4. The existing pinning discipline is intact: the image is still
+4. [ ] The existing pinning discipline is intact: the image is still
    pulled back by manifest digest, `config/plane-a.toml` is updated
    through the existing flow, no floating tags, no unpinned fetches.
-5. The gap #41 build-time probe still passes (shell-free exec path
+5. [ ] The gap #41 build-time probe still passes (shell-free exec path
    sees the pinned toolchain AND the baked `CARGO_TARGET_DIR`).
-6. A stale-lockfile container (baked layer one revision behind the
+6. [ ] A stale-lockfile container (baked layer one revision behind the
    checkout) still produces a correct `cargo test --workspace` run.
 
 ## 4. Out of scope

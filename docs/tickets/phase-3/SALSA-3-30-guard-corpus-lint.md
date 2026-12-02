@@ -20,7 +20,7 @@ that walks `git ls-files` and asserts the guard refuses nothing on
 main — currently exists only as one ticket's acceptance criterion.
 Nothing stops the next guard ticket from omitting it.
 
-## 2. What — a new intake lint rule
+## 2. Required change — a new intake lint rule
 
 Extend the existing ticket lint (`crates/contracts`, exposed via
 `ticket_lint_cli`) with a **guard-corpus rule**:
@@ -46,12 +46,12 @@ Extend the existing ticket lint (`crates/contracts`, exposed via
 
 ## 3. Acceptance criteria
 
-1. Lint refuses a ticket that names a configured guard path in scope
+1. [ ] Lint refuses a ticket that names a configured guard path in scope
    but lacks a corpus-validation criterion (message cites gap #46).
-2. Lint passes guard tickets that carry the criterion and passes all
+2. [ ] Lint passes guard tickets that carry the criterion and passes all
    existing phase-3 tickets that do not touch guard paths.
-3. SALSA-3-27's final ticket text passes the rule as-is.
-4. `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D
+3. [ ] SALSA-3-27's final ticket text passes the rule as-is.
+4. [ ] `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D
    warnings`, `cargo test --workspace` green from `crates/`.
 
 ## 4. Out of scope
