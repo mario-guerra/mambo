@@ -1,12 +1,12 @@
 <div align="center">
 
-<img src="assets/brand/mambo-logo-mark.svg" width="150" alt="MAMBO — amber folded-ribbon mark">
+<img src="assets/brand/mambo-logo-mark.svg" width="150" alt="MAMBO: amber folded-ribbon mark">
 
 # MAMBO
 
 **MOSTLY AUTONOMOUS · MANAGED BUILD ORCHESTRATION**
 
-*A coding agent is a power tool. MAMBO is the factory that operates it —
+*A coding agent is a power tool. MAMBO is the factory that operates it,
 and merges itself when the evidence bar clears.*
 
 [![Rust](https://img.shields.io/badge/rust-pinned_toolchain-B45309?logo=rust&logoColor=white)](crates/)
@@ -27,8 +27,8 @@ and merges itself when the evidence bar clears.*
 > requests, with autonomy scaled by risk and track record. Like a
 > semiconductor fabrication plant, it is built on lot traceability
 > (hash-chained evidence per request), yield economics (cost per accepted
-> outcome), and versioned process changes (audit-visible model routing) — not
-> vibes. You define the merge evidence bar — scaling with **blast radius ×
+> outcome), and versioned process changes (audit-visible model routing), not
+> vibes. You define the merge evidence bar, scaling with **blast radius ×
 > reversibility**. When every independent check clears on the hash chain,
 > MAMBO ships. When doubt or risk spikes, it fails closed and wakes you with
 > a cryptographic receipt.
@@ -48,12 +48,12 @@ durable, policy-governed workflows:
 - **Autonomy is a policy outcome**, not a hardcoded step: approval requirements
   are a function of risk tier × measured track record, with a permanent
   human-sampling floor that feeds evaluation datasets.
-- One **control plane**, multiple **execution planes** — including a local
+- One **control plane**, multiple **execution planes**, including a local
   macOS plane, because real workloads (iOS apps) demand it.
 
 ## Using the factory
 
-The unit of work is a **ticket** — a structured markdown file stating what
+The unit of work is a **ticket**: a structured markdown file stating what
 to build, what done means, and what is out of bounds. Risk tier, budget, and
 git pin are derived from it at submission; a deterministic offline linter
 refuses malformed work before a single model token is spent. The full
@@ -61,7 +61,7 @@ operator guide is
 [docs/operations/submitting-work.md](docs/operations/submitting-work.md).
 
 ```bash
-# 1. Bring up the control plane (Restate, Postgres, services) — local-first,
+# 1. Bring up the control plane (Restate, Postgres, services); local-first,
 #    zero GitHub required on the golden path
 docker compose -f infra/compose/docker-compose.yml up -d
 
@@ -95,8 +95,8 @@ mambo verify-chain            # recompute the evidence hash chain end to end
 mambo kill <request-id>       # stop a run; the kill itself becomes evidence
 ```
 
-When the factory hits doubt — a critique that won't converge, a budget
-breach, a policy denial — it **fails closed and escalates**: the run parks,
+When the factory hits doubt (a critique that won't converge, a budget
+breach, a policy denial), it **fails closed and escalates**: the run parks,
 `mambo escalation list` shows the defect, and a human disposition
 (`mambo escalation resolve … --decision accept|reject`) is recorded on the
 chain before anything moves again.
@@ -171,8 +171,8 @@ a critique GO; loop exhaustion escalates to a human.
 ## Where it runs and how it's governed
 
 **Deployment: local-first, cloud-ready.** The control plane is a
-docker-compose stack — Restate (self-hosted, single binary), the Rust
-control-plane services, and Postgres for evidence and attribution — runnable
+docker-compose stack of Restate (self-hosted, single binary), the Rust
+control-plane services, and Postgres for evidence and attribution; it runs
 on a Mac or any Docker host. Nothing assumes a cloud provider; contracts are
 plane-neutral, so cloud-hosting later is a re-deployment, not a redesign
 ([ADR-0001](docs/architecture/adr/ADR-0001-durable-orchestration-restate.md),
@@ -181,7 +181,7 @@ plane-neutral, so cloud-hosting later is a re-deployment, not a redesign
 **Execution: one control plane, two isolated planes.** Plane A (default)
 runs each stage in an ephemeral Linux container from a pinned image, on an
 internal network whose only egress is a forward proxy enforcing a per-stage
-domain allowlist — proxy denials are logged policy events. Plane B is a
+domain allowlist; proxy denials are logged policy events. Plane B is a
 registered local macOS worker for workloads that genuinely require it
 (Xcode/iOS), with a two-UID split between the supervising worker and the
 sandboxed agent ([ADR-0005](docs/architecture/adr/ADR-0005-execution-planes.md)).
@@ -191,7 +191,7 @@ factory authenticates as a GitHub App installed per repository with minimum
 permissions (contents, PRs, checks). Stage adapters mint installation tokens
 scoped to the single repo named in the request envelope and actively revoke
 them at stage completion; a failed revocation is a paged security event and
-a typed exception in the evidence — the audit trail cannot claim a bound
+a typed exception in the evidence; the audit trail cannot claim a bound
 that wasn't enforced. Repos are pinned `repo@sha` per request; model access
 flows only through the metered gateway with per-stage ephemeral credentials
 ([ADR-0004](docs/architecture/adr/ADR-0004-identity-github-app.md),
@@ -200,15 +200,15 @@ flows only through the metered gateway with per-stage ephemeral credentials
 **Authorization: policy as data, humans where it counts.** Every request
 carries declared risk, authority, and budgets; the policy engine classifies
 against versioned risk tiers and records its decision as evidence. The App
-cannot approve its own PRs — human review is enforced by GitHub branch
+cannot approve its own PRs; human review is enforced by GitHub branch
 protection for every tier in v1, and autonomy is earned per-tier through a
 track-record ratchet, never assumed
 ([risk-tiers](docs/policies/risk-tiers.md),
 [ADR-0004](docs/architecture/adr/ADR-0004-identity-github-app.md)).
 
 **Evidence: tamper-evident by construction.** Every request produces one
-evidence envelope — stages, verdicts, model invocations, costs, policy
-decisions, outcome — appended to a SHA-256 hash-chained store where rows
+evidence envelope (stages, verdicts, model invocations, costs, policy
+decisions, outcome) appended to a SHA-256 hash-chained store where rows
 are *grant-level* immutable (the writer role cannot UPDATE or DELETE;
 conformance-tested). A `mambo verify-chain` tool runs on a daily timer and
 before any autonomy decision
@@ -227,19 +227,19 @@ outcome is computed from attribution actuals, not estimated
 
 | Path | Purpose |
 |---|---|
-| `docs/architecture/` | Reference architecture (+ amendments) and ADRs — the design of record |
+| `docs/architecture/` | Reference architecture (+ amendments) and ADRs: the design of record |
 | `docs/policies/` | Risk tiers, autonomy ratchet, sampling policy |
 | `docs/critiques/` | Verbatim adversarial critique records (rounds 1–10) that froze Phase 0 |
-| `docs/tickets/` | Sprint ticket packages — the work orders code-writing models execute |
+| `docs/tickets/` | Sprint ticket packages: the work orders code-writing models execute |
 | `docs/reports/` | Ticket deliverables: spike reports, exit reports, escalations |
 | `docs/enterprise-gap-ledger.md` | Every deliberate scope cut vs. the enterprise design, with the scaling path |
-| `contracts/` | Versioned JSON Schema envelopes + the invariant test suite — the primary integration boundary |
+| `contracts/` | Versioned JSON Schema envelopes + the invariant test suite: the primary integration boundary |
 | `architecture-artifacts/` | Interactive Archify diagrams (JSON sources, HTML viewers, README snapshots) |
 | `assets/brand/` | MAMBO brand marks (amber folded-ribbon logo + mono variant) |
 | `.agent/` | Versioned skills library (workflow personas consumed by factory stages) |
 | `crates/` | Rust workspace: contracts, intake, policy, orchestration, stage-runner, model-gateway, gh, evidence, the `mambo` operator CLI |
 | `AGENTS.md` | Bootstrap contract for code-writing model sessions (locked) |
-| `.lockedfiles` | T3-locked paths no agent may modify — the machine-readable freeze |
+| `.lockedfiles` | T3-locked paths no agent may modify: the machine-readable freeze |
 
 ## Design lineage
 
@@ -250,5 +250,5 @@ is intentionally untracked; ADRs cite its stable IDs (`SF-DEC-*`, `SF-Q-*`,
 `SF-CON-*`) so decisions remain traceable without publishing the sources.
 
 MAMBO is built *by* the protocol it industrializes: its own features are
-planned, executed, dispositioned, and published through its own pipeline —
+planned, executed, dispositioned, and published through its own pipeline, with
 every verdict and dollar on the evidence chain.
