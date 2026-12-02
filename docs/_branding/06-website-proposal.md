@@ -183,3 +183,59 @@ Acceptance check (guide §8): `curl -sI https://mostlyautonomous.dev | grep -i '
 3. **Snapshot cadence:** manual field-guide snapshot refresh per deploy acceptable for v1, or should the Pages workflow copy `docs/software-factory-field-guide.md` → `site/content/` before `npm run build` so every deploy re-snapshots `main` automatically (one extra `run` step)?
 4. **`mostlyautonomous.dev` DNS host:** which provider fronts it? Determines Cloudflare Redirect Rule vs. registrar forwarding.
 5. **Fonts:** keep Google Fonts `<link>` (offline fallbacks specified), or self-host woff2 in `site/public/` for zero third-party requests? (Recommended v1.1; licenses permit.)
+
+---
+
+## 7. Addendum — `/architecture` Diagram Showcase (v1.3, 2026-12-02)
+
+### IA
+
+New top-level route `/architecture/` (exports as `architecture/index.html`),
+added to the primary nav on both existing pages, the footer, and as a
+full-width teaser card at the end of the landing Reading Room (§07). Page
+structure: Obsidian masthead (kicker / title / Amber tape, matching the docs
+masthead) → mirror-provenance notice → five numbered diagram sections in
+reading order (system architecture → planning loop → plan-request sequence →
+evidence data flow → request lifecycle), each with 2–4 sentences of context
+grounded in `architecture-artifacts/README.md`, the PNG snapshot, and two
+actions: **INTERACTIVE DOCUMENT ↗** and **JSON SOURCE OF TRUTH ↗** (GitHub) →
+maintenance-contract footnote. Chrome uses Amber only; Emerald/Vermilion
+appear solely inside the diagrams, where they are semantic.
+
+### Embed strategy: PNG-first, click-to-open full-page interactive
+
+Each diagram renders as its static PNG snapshot (lazy-loaded below the fold,
+explicit dimensions so there is no layout shift) that links to the
+self-contained Archify HTML in a new tab. Rationale: iframing five ~720 KB
+interactive documents would force ~3.6 MB of JS-bearing HTML onto every page
+view and trap the documents' own pan/zoom/scroll handling inside nested
+scroll containers; a lightbox would add the site's second client component
+for no gain over a new tab. Click-to-open is zero-JS, fully static-export
+compatible (the artifacts are plain files in `public/architecture/`, served
+directly by Pages and reached via the `asset()` base-path helper, so the
+`/salsa` subpath build works unchanged), gives the interactive document the
+full viewport its guided-views/present-mode UI is designed for, and degrades
+on mobile automatically — small screens read the PNGs (complete renderings)
+and the page says so, while the interactive links remain available.
+
+### Asset mirror & refresh contract
+
+`site/public/architecture/` holds **mirrored, generated artifacts**: the five
+Archify HTML documents and five PNG snapshots copied verbatim from
+`architecture-artifacts/` on `main`. Per the §1 mirror-vs-link policy these
+are build inputs, never editorial forks: the JSON sources in
+`architecture-artifacts/` remain the single source of truth, the HTML/PNG are
+generated from them (Archify deliver → MAMBO theme postprocessor → Chrome
+headless screenshot, per the artifact README), and the site copies must
+**never be hand-edited**. Refresh step, joining the field-guide snapshot in
+the site's snapshot-sync story (Open Question 3): whenever the diagrams are
+regenerated, re-run
+
+```sh
+cp architecture-artifacts/*.html site/public/architecture/
+cp architecture-artifacts/png/*.png site/public/architecture/
+```
+
+and rebuild; if the Pages workflow ever adopts automatic pre-build snapshot
+copying, these two lines belong in the same `run` step. A stale mirror is a
+build problem, not an editorial one.

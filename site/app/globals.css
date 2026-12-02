@@ -1086,6 +1086,121 @@ article.guide hr { border: none; border-top: 1px solid #D8D2C4; margin: 36px 0; 
   border-top: 1px solid var(--mambo-steel);
 }
 
+/* ============ /architecture — diagram showcase ============ */
+/* All reading surfaces dead-straight per the 90/10 rule; Amber chrome only
+   (Emerald/Vermilion stay inside the diagrams, where they are semantic). */
+.arch-section { padding: 72px 0 96px; }
+
+.arch-note {
+  background: var(--mambo-slate);
+  border: 1.5px solid var(--mambo-steel);
+  border-left: 10px solid var(--mambo-amber);
+  padding: 16px 20px;
+  margin: 0 0 56px;
+  max-width: 78ch;
+  font-family: var(--font-mono);
+  font-size: 0.85rem;
+  line-height: 1.6;
+  color: #B4BCC6;
+}
+
+.arch-note strong { color: var(--mambo-cream); }
+.arch-note a { color: var(--mambo-amber); font-weight: 700; text-decoration: none; }
+.arch-note a:hover { text-decoration: underline; }
+
+.arch-list { display: flex; flex-direction: column; gap: 72px; }
+
+.arch-title {
+  margin: 0 0 12px;
+  font-family: var(--font-display);
+  font-size: clamp(1.5rem, 3vw, 2.1rem);
+  letter-spacing: -0.03em;
+  line-height: 1.05;
+}
+
+.arch-body { margin: 0 0 22px; max-width: 72ch; color: #B4BCC6; font-size: 0.98rem; }
+.arch-body strong { color: var(--mambo-cream); }
+.arch-body code {
+  font-family: var(--font-mono);
+  font-size: 0.88em;
+  background: rgba(38, 44, 54, 0.6);
+  padding: 1px 5px;
+}
+
+.arch-figure {
+  position: relative;
+  display: block;
+  border: 1.5px solid var(--mambo-steel);
+  background: var(--mambo-obsidian-deep);
+  line-height: 0;
+  transition: border-color 140ms ease, transform 140ms ease;
+}
+
+.arch-figure:hover { border-color: var(--mambo-amber); transform: translateY(-2px); }
+
+.arch-figure img { width: 100%; height: auto; display: block; }
+
+.arch-figure-cta {
+  position: absolute;
+  right: 14px;
+  bottom: 14px;
+  background: var(--mambo-amber);
+  color: var(--mambo-obsidian);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  line-height: 1;
+  padding: 8px 12px;
+}
+
+.arch-links { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 16px; }
+
+.arch-link {
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  text-decoration: none;
+  color: var(--mambo-obsidian);
+  background: var(--mambo-amber);
+  padding: 9px 14px;
+  border: 1.5px solid var(--mambo-amber);
+}
+
+.arch-link.muted {
+  color: var(--mambo-cream);
+  background: transparent;
+  border-color: var(--mambo-steel);
+}
+
+.arch-link:hover { filter: brightness(1.08); }
+.arch-link.muted:hover { border-color: var(--mambo-amber); filter: none; }
+
+.arch-foot {
+  margin: 72px 0 0;
+  max-width: 78ch;
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  line-height: 1.65;
+  color: var(--mambo-muted);
+  border-top: 1px solid var(--mambo-steel);
+  padding-top: 22px;
+}
+
+.arch-foot a { color: var(--mambo-amber); text-decoration: none; }
+.arch-foot a:hover { text-decoration: underline; }
+
+/* Landing-page teaser card (reading room, full-width row) */
+.read-card.wide {
+  grid-column: span 12;
+  flex-direction: row;
+  align-items: center;
+  gap: 24px;
+  border-left: 10px solid var(--mambo-amber);
+}
+
 /* ============ Responsive collapse ============ */
 @media (max-width: 960px) {
   .hero-asymmetric, .versus-grid, .golden-poster, .tile-full, .merge-panel {
@@ -1097,6 +1212,7 @@ article.guide hr { border: none; border-top: 1px solid #D8D2C4; margin: 36px 0; 
   .pipe-row .pipe-detail { grid-column: 2; }
   .tile-dark, .tile-amber, .tile-white, .tile-split, .tile-full { grid-column: span 12; }
   .read-card.feature, .read-card.half, .read-card.third { grid-column: span 12; }
+  .read-card.wide { flex-direction: column; align-items: flex-start; gap: 0; }
   .nav-links { display: none; }
   .idx-ans { padding-left: 12px; }
 }

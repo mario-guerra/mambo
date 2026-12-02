@@ -29,6 +29,7 @@ const NAV_LINKS = [
   { href: '/#assembly-line', label: 'THE FACTORY' },
   { href: '/#incidents', label: 'INCIDENT LEDGER' },
   { href: '/#golden-path', label: '5-MIN RUN' },
+  { href: '/architecture/', label: 'ARCHITECTURE' },
 ];
 
 // The guide lives at docs/ in the repo; its relative links point at sibling

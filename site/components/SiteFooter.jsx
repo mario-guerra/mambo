@@ -16,6 +16,10 @@ export default function SiteFooter({ className = '' }) {
           <Link href="/docs/field-guide/" style={{ color: 'var(--mambo-amber)', textDecoration: 'none' }}>
             Field Guide
           </Link>{' '}
+          ·{' '}
+          <Link href="/architecture/" style={{ color: 'var(--mambo-amber)', textDecoration: 'none' }}>
+            Architecture
+          </Link>{' '}
           · <a href={REPO_URL}>GitHub (mario-guerra/salsa)</a> ·{' '}
           <a href={`${REPO_URL}/blob/main/docs/enterprise-gap-ledger.md`}>Enterprise Gap Ledger</a>
         </div>

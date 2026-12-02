@@ -11,6 +11,7 @@ const NAV_LINKS = [
   { href: '#incidents', label: 'INCIDENT LEDGER', external: true },
   { href: '#questions', label: '5 QUESTIONS', external: true },
   { href: '#golden-path', label: '5-MIN RUN', external: true },
+  { href: '/architecture/', label: 'ARCHITECTURE' },
   { href: '/docs/field-guide/', label: 'DOCS' },
 ];
 
@@ -615,6 +616,19 @@ export default function Home() {
                 </div>
                 <span className="read-meta">READ ↗</span>
               </a>
+
+              <Link className="read-card wide" href="/architecture/">
+                <div>
+                  <div className="read-tag">ON-SITE · INTERACTIVE</div>
+                  <h3>The control plane, drawn</h3>
+                  <p>
+                    Five interactive architecture diagrams—system map, planning loop, plan-request
+                    sequence, evidence data flow, request lifecycle—with guided views, pan/zoom,
+                    and present mode. Generated from JSON sources in the repo.
+                  </p>
+                </div>
+                <span className="read-meta">VIEW THE DIAGRAMS →</span>
+              </Link>
             </div>
           </div>
         </section>
