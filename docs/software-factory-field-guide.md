@@ -173,6 +173,21 @@ grew an amendment section after a live failure, and later tickets inherit
 those amendments as boilerplate. Treat ticket amendments as versioned spec
 patches, each citing the escalation that forced it.
 
+**Prescribe outcomes, not mechanisms — or verify the mechanism is
+implementable where you prescribe it.** SALSA-3-27's criterion 9 twice
+burned a full take on an operator-authored *implementation prescription*
+that could not be built as written: first "retry on ETXTBSY in the test
+helpers" (take 16), when the exec actually happens inside production
+`run_bounded` — so the only compliant implementations either changed
+production behavior or abstracted it behind a test-aware seam, both
+correctly held by review. The cure was rewriting the criterion as an
+outcome with constraints: *serialize the subprocess-spawning tests behind a
+shared mutex; production `scan.rs` stays byte-identical*. Take 17 satisfied
+it in five lines. *Principle: a spec defect that prescribes an
+unimplementable mechanism is indistinguishable, in the escalation record,
+from a failing builder — and costs the same money. State the invariant and
+the untouchable surfaces; let the builder pick the mechanism.*
+
 ---
 
 ## 2. Planning / critique loop dynamics
@@ -687,6 +702,33 @@ detection of a policy-violating merge), automated revert, and an honesty
 bound for a one-person project: while the same human is requester, approver,
 and sampler, promotions past sampled review are disabled for production code
 (#21, #33, [risk-tiers.md](./policies/risk-tiers.md)).
+
+**The gates catch everyone — including their author.** The ticket-lint
+contract (SALSA-3-10) plus its corpus test (`phase3_corpus_lints_clean`,
+which lints every phase-3 ticket inside `cargo test --workspace`) refused
+five *operator-authored* tickets in one day: SALSA-3-29/-30/-31/-32/-33 all
+used a free-form status word and a renamed required section, and the
+workspace build went red until the operator conformed his own documents to
+the grammar he had commissioned. This is the desired end state, not an
+embarrassment: the same machine check that polices builder output polices
+operator input, and "it's my factory" buys no exemption. *Principle: a
+quality gate is working when its author gets caught by it and fixes his
+artifact instead of the gate.*
+
+**A human override of one gate must not silently void the gates after it.**
+The factory's first HumanVerdict accept (SALSA-3-27 take 17, after the
+review loop issued one defective hold alongside two correct ones) exposed a
+designed-but-unfinished seam: accepting a *review-stage* escalation leaves
+no passing test stage, so no `request:result-tree:v1` claim exists and
+`salsa publish` fail-closed refuses the accepted candidate (#51). A second
+accepted candidate was unpublishable for the inverse reason — it violated
+an output contract (`.salsa/deletion-declarations.toml`) that no stage
+input had ever told it about (#52). Both were operator-merged out-of-band
+with full verification recorded, but every such merge is a hole in the
+provenance story. *Principle: design the road back into the pipeline for
+every escalation verdict — an accept that cannot re-enter the machine
+converts your strongest evidence chain into a human's word exactly where
+it matters most.*
 
 ---
 
