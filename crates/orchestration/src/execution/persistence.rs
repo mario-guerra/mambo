@@ -335,6 +335,41 @@ impl ExecutionStateRepo {
         row.map(|row| completed_from_row(&row)).transpose()
     }
 
+    /// The candidate patch digest a test-stage resume dispatches
+    /// (SALSA-3-39): the `patch.v1` output of the request's most recent
+    /// completed patch-producing operation — any completed `fix` beats
+    /// `code`, higher attempts beat lower, exactly the precedence the
+    /// routing machine applies. `None` when no completed operation
+    /// recorded a patch: the escalated request has no testable candidate
+    /// and a resume must refuse.
+    pub async fn latest_completed_patch(
+        &self,
+        request_id: Uuid,
+    ) -> Result<Option<String>, ExecutionStateError> {
+        let row = sqlx::query(
+            "SELECT output_digest_set FROM execution_operations \
+             WHERE request_id = $1::uuid AND stage_name IN ('code', 'fix') \
+             AND state = 'completed' \
+             ORDER BY (stage_name = 'fix') DESC, attempt DESC LIMIT 1",
+        )
+        .bind(request_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let outputs: Option<serde_json::Value> = row.try_get("output_digest_set")?;
+        let outputs: Vec<OperationOutput> = match outputs {
+            Some(value) => serde_json::from_value(value)
+                .map_err(|error| ExecutionStateError::Corrupt(error.to_string()))?,
+            None => Vec::new(),
+        };
+        Ok(outputs
+            .into_iter()
+            .find(|output| output.name == stage_runner::execution::PATCH_ARTIFACT)
+            .map(|output| output.digest))
+    }
+
     /// Request-scoped claim-or-replay outside a completion transaction
     /// (used for pre-dispatch artifacts such as `test-command.v1`).
     pub async fn claim(

@@ -587,7 +587,7 @@ pub fn build_terminal_envelope(
     }
 }
 
-fn stage_record(stage: &CompletedStageRecord) -> StageRecordV1 {
+pub(crate) fn stage_record(stage: &CompletedStageRecord) -> StageRecordV1 {
     let kind = stage.stage.kind();
     let actor = Some(EvidenceActorV1 {
         performer: match (&stage.performer, kind) {

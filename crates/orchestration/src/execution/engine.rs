@@ -147,6 +147,21 @@ pub trait EvidencePort {
         request_id: Uuid,
         envelope: &[u8],
     ) -> Result<(i64, String), String>;
+
+    /// Latest-record-keyed idempotent append (SALSA-3-39): the resumed
+    /// terminal is the chain's SECOND execute terminal, which
+    /// `append_idempotent` (first-record-keyed) would refuse. Identical
+    /// bytes already latest replay as a no-op.
+    async fn append_latest_idempotent(
+        &self,
+        request_id: Uuid,
+        envelope: &[u8],
+    ) -> Result<(i64, String), String>;
+
+    /// Appends a narration record unless an identical record already
+    /// exists anywhere in the request's chain (SALSA-3-39): a replay after
+    /// the resumed terminal landed must not append the narration twice.
+    async fn append_narration_once(&self, request_id: Uuid, envelope: &[u8]) -> Result<(), String>;
 }
 
 /// Engine configuration resolved by the workflow wiring from trusted
@@ -207,7 +222,7 @@ impl From<MachineError> for EngineError {
     }
 }
 
-fn parse_verdict(value: &str) -> Result<StageVerdict, EngineError> {
+pub(crate) fn parse_verdict(value: &str) -> Result<StageVerdict, EngineError> {
     match value {
         "pass" => Ok(StageVerdict::Pass),
         "fail" => Ok(StageVerdict::Fail),
@@ -220,7 +235,10 @@ fn parse_verdict(value: &str) -> Result<StageVerdict, EngineError> {
     }
 }
 
-fn completion_claims(dispatch: &StageDispatch, outcome: &DriverStageOutcome) -> Vec<PendingClaim> {
+pub(crate) fn completion_claims(
+    dispatch: &StageDispatch,
+    outcome: &DriverStageOutcome,
+) -> Vec<PendingClaim> {
     let mut claims: Vec<PendingClaim> = outcome
         .artifacts
         .iter()
@@ -587,6 +605,30 @@ impl EvidencePort for evidence::EvidenceStore {
             .await
             .map_err(|error| error.to_string())
     }
+
+    async fn append_latest_idempotent(
+        &self,
+        _request_id: Uuid,
+        envelope: &[u8],
+    ) -> Result<(i64, String), String> {
+        Self::append_latest_idempotent(self, envelope)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn append_narration_once(&self, request_id: Uuid, envelope: &[u8]) -> Result<(), String> {
+        let records = self
+            .get_by_request_id(&request_id.to_string())
+            .await
+            .map_err(|error| error.to_string())?;
+        if records.iter().any(|record| record.envelope == envelope) {
+            return Ok(());
+        }
+        Self::append_latest_idempotent(self, envelope)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
 }
 
 /// Builds the escalated terminal envelope for an admission refusal (FR1):
@@ -880,6 +922,25 @@ mod tests {
                 *slot = Some(envelope.to_vec());
             }
             Ok((1, "hash".to_owned()))
+        }
+
+        async fn append_latest_idempotent(
+            &self,
+            request_id: Uuid,
+            envelope: &[u8],
+        ) -> Result<(i64, String), String> {
+            // The engine's run loop never appends a second terminal; the
+            // first-record-keyed semantics suffice for these tests.
+            self.append_idempotent(request_id, envelope).await
+        }
+
+        async fn append_narration_once(
+            &self,
+            _request_id: Uuid,
+            envelope: &[u8],
+        ) -> Result<(), String> {
+            evidence::validate_declared(envelope).map_err(|error| error.to_string())?;
+            Ok(())
         }
     }
 

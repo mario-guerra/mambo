@@ -2612,12 +2612,18 @@ fn escalation_resolve_command(
         result
     });
     match result {
-        Ok((digest, seq)) => {
+        Ok((digest, seq, resume_submitted)) => {
             println!(
                 "resolved escalation for {request_id}; decision={} disposition digest {digest}; \
                  evidence seq {seq}",
                 decision.as_str()
             );
+            if resume_submitted {
+                println!(
+                    "submitted test-stage resume for {request_id}; watch with \
+                     `salsa runs show {request_id}`"
+                );
+            }
             ExitCode::SUCCESS
         }
         Err(failure) => fail(failure),
@@ -2632,7 +2638,11 @@ fn escalation_resolve_command(
 /// a concurrent resolve or ordinary append makes this command fail closed
 /// without a second disposition; the CAS write is at worst detectable
 /// garbage. No retry is promised after commit: a replay finds the request
-/// no longer escalated and fails with the same stable message.
+/// no longer escalated and fails with the same stable message — except for
+/// an accept of a pre-test execution escalation (SALSA-3-39), where a
+/// replay with the byte-identical document re-submits the test-stage
+/// resume instead, so a crash between the append and the submission is
+/// recoverable. The returned flag reports whether a resume was submitted.
 async fn resolve_escalation_inner(
     pool: &sqlx::PgPool,
     policy: &IdentityPolicy,
@@ -2640,7 +2650,7 @@ async fn resolve_escalation_inner(
     decision: EscalationDecision,
     approver: &str,
     disposition_bytes: &[u8],
-) -> Result<(String, i64), CommandFailure> {
+) -> Result<(String, i64, bool), CommandFailure> {
     // N2: recording a disposition exercises resolve-escalation. The check
     // precedes every read and write — a refused resolution stores no CAS
     // document and appends no evidence.
@@ -2660,11 +2670,69 @@ async fn resolve_escalation_inner(
     let latest = LatestEnvelope::parse(&latest_record.envelope).map_err(CommandFailure::new)?;
     let status = latest.outcome_status();
     if status != OutcomeStatus::Escalated {
+        // Crash-window recovery (SALSA-3-39): an accepted disposition citing
+        // exactly this document that resolves a resumable pre-test execute
+        // escalation means a prior run appended the resolution but may have
+        // died before submitting the resume. Re-submit it (the workflow is
+        // keyed by request id, so a duplicate send attaches to the existing
+        // instance) instead of refusing. Every other non-escalated latest
+        // record keeps the stable refusal below.
+        if decision == EscalationDecision::Accept
+            && status == OutcomeStatus::Accepted
+            && let Some(resolution) = latest.disposition()
+            && resolution.artifact_digest == artifact_store::digest(disposition_bytes)
+            && resumable_resolved_escalation(&records, resolution.resolves_evidence_seq)
+        {
+            let ingress_url = resume_ingress_url()?;
+            let request_uuid = resume_request_uuid(request_id)?;
+            submit_resume(
+                &ingress_url,
+                request_uuid,
+                &resolution.artifact_digest,
+                latest_record.seq,
+            )
+            .await?;
+            return Ok((resolution.artifact_digest.clone(), latest_record.seq, true));
+        }
         return Err(CommandFailure::new(format!(
             "latest evidence outcome is {}, expected escalated; nothing to resolve",
             status.as_str()
         )));
     }
+
+    // Test-stage resume eligibility (SALSA-3-39): an accept of an escalated
+    // execute terminal at a pre-test gate resumes the deterministic test
+    // stage. Fail closed before the CAS write: the ingress must be
+    // reachable-by-configuration and a completed operation must already
+    // record a patch, otherwise the accept would strand the request with an
+    // acceptance it cannot honor — reject instead.
+    let resume_gate = match (&decision, &latest) {
+        (EscalationDecision::Accept, LatestEnvelope::V2(envelope)) => {
+            orchestration::execution::resume::resumable_gate(envelope).map(str::to_owned)
+        }
+        _ => None,
+    };
+    let resume_context = match &resume_gate {
+        Some(gate) => {
+            let ingress_url = resume_ingress_url()?;
+            let request_uuid = resume_request_uuid(request_id)?;
+            let state =
+                orchestration::execution::persistence::ExecutionStateRepo::new(pool.clone());
+            let patch = state
+                .latest_completed_patch(request_uuid)
+                .await
+                .map_err(|error| CommandFailure::new(error.to_string()))?;
+            if patch.is_none() {
+                return Err(CommandFailure::new(format!(
+                    "accepting this escalation at gate {gate} would resume the test stage, but \
+                     no completed operation records a patch for {request_id}; there is nothing \
+                     to test — reject instead"
+                )));
+            }
+            Some((ingress_url, request_uuid))
+        }
+        None => None,
+    };
 
     // CAS first. The store is insert-only: identical bytes already stored
     // under a different provenance or media type keep their original row, so
@@ -2740,7 +2808,97 @@ async fn resolve_escalation_inner(
             ),
             other => CommandFailure::new(other.to_string()),
         })?;
-    Ok((digest, seq))
+    if let Some((ingress_url, request_uuid)) = resume_context {
+        submit_resume(&ingress_url, request_uuid, &digest, seq).await?;
+        return Ok((digest, seq, true));
+    }
+    Ok((digest, seq, false))
+}
+
+/// True when the record at `resolves_evidence_seq` is a declared-v2
+/// escalated execute terminal at a resumable pre-test gate — the
+/// crash-window recovery predicate for re-submitting a test-stage resume.
+fn resumable_resolved_escalation(
+    records: &[evidence::EvidenceRecord],
+    resolves_evidence_seq: u64,
+) -> bool {
+    records
+        .iter()
+        .find(|record| u64::try_from(record.seq) == Ok(resolves_evidence_seq))
+        .and_then(|record| {
+            serde_json::from_slice::<EvidenceEnvelopeV2>(&record.envelope)
+                .ok()
+                .filter(|envelope| envelope.schema_version == EVIDENCE_SCHEMA_VERSION_V2)
+        })
+        .is_some_and(|envelope| {
+            orchestration::execution::resume::resumable_gate(&envelope).is_some()
+        })
+}
+
+/// The ingress URL a test-stage resume requires, resolved fail-closed
+/// before any write: an accept that cannot submit its resume must not
+/// record a disposition.
+fn resume_ingress_url() -> Result<String, CommandFailure> {
+    std::env::var(execute::INGRESS_URL_ENV).map_err(|_| {
+        CommandFailure::new(format!(
+            "accepting a pre-test execution escalation resumes the test stage, which requires \
+             {} to be set; set it or reject instead",
+            execute::INGRESS_URL_ENV
+        ))
+    })
+}
+
+/// The execution request id as the UUID the resume workflow is keyed by.
+fn resume_request_uuid(request_id: &str) -> Result<Uuid, CommandFailure> {
+    Uuid::parse_str(request_id).map_err(|error| {
+        CommandFailure::new(format!(
+            "execution request id {request_id} is not a UUID: {error}"
+        ))
+    })
+}
+
+/// Submits the durable test-stage resume (SALSA-3-39) for an accepted
+/// pre-test escalation. The workflow is keyed by the request id, so
+/// repeated sends attach to the same instance; a failure here leaves the
+/// disposition recorded, and re-running the command with the byte-identical
+/// document re-submits.
+async fn submit_resume(
+    ingress_url: &str,
+    request_id: Uuid,
+    disposition_digest: &str,
+    disposition_seq: i64,
+) -> Result<(), CommandFailure> {
+    let request = orchestration::execution::resume::ExecutionResumeRequest {
+        request_id,
+        disposition_digest: disposition_digest.to_owned(),
+    };
+    let url = format!(
+        "{}/ExecutionResumeWorkflow/{}/resume/send",
+        ingress_url.trim_end_matches('/'),
+        request_id
+    );
+    let response = reqwest::Client::new()
+        .post(&url)
+        .json(&request)
+        .send()
+        .await
+        .map_err(|error| {
+            CommandFailure::new(format!(
+                "the disposition is recorded at evidence seq {disposition_seq}, but the \
+                 test-stage resume submission failed: {error}; re-run this command with the \
+                 same document to re-submit the resume"
+            ))
+        })?;
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        return Err(CommandFailure::new(format!(
+            "the disposition is recorded at evidence seq {disposition_seq}, but the resume \
+             ingress returned HTTP {status}: {body}; re-run this command with the same \
+             document to re-submit the resume"
+        )));
+    }
+    Ok(())
 }
 
 /// N6: every approvals row must have matching grant (and revocation, when
@@ -7136,7 +7294,7 @@ actions = ["append-evidence"]
 
                 // Resolve accept: CAS artifact + conditional v2 append.
                 let document = b"# Disposition\n\nAccepted: defects addressed by revision.\n";
-                let (digest, seq) = resolve_escalation_inner(&writer, &test_policy(),
+                let (digest, seq, resume_submitted) = resolve_escalation_inner(&writer, &test_policy(),
                     request_id,
                     EscalationDecision::Accept,
                     "operator/mario",
@@ -7145,6 +7303,7 @@ actions = ["append-evidence"]
                 .await
                 .expect("resolution succeeds");
                 assert_eq!(seq, 2);
+                assert!(!resume_submitted, "a plan escalation never submits a resume");
                 let stored = ArtifactStore::new(writer.clone())
                     .get(&digest)
                     .await
