@@ -17,6 +17,7 @@ sha2 = "0.10.9"
 hex = "0.4.3"
 regex = "1.12.2"
 tempfile = "3.23.0"
+toml = "0.8"
 tokio = { version = "1.48.0", features = ["process", "rt", "time"] }
 
 [dev-dependencies]

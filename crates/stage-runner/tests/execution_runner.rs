@@ -78,11 +78,27 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
+    fixture_with(&[])
+}
+
+fn write_files(dir: &Path, files: &[(&str, &str)]) {
+    for (name, content) in files {
+        let path = dir.join(name);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, content).unwrap();
+    }
+}
+
+/// Source repository whose single base commit also carries `files`.
+fn fixture_with(files: &[(&str, &str)]) -> Fixture {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().to_path_buf();
     let repo = root.join("source");
     fs::create_dir(&repo).unwrap();
     git_in(&repo, &["init", "--quiet", "--initial-branch=main"]);
+    write_files(&repo, files);
     commit_file(&repo, "base.txt", "base\n", "base commit");
     let base = head_of(&repo);
     Fixture {
@@ -95,6 +111,11 @@ fn fixture() -> Fixture {
 
 /// Build a `patch.v1` bundle: one commit on top of the fixture base.
 fn patch_bundle(fixture: &Fixture) -> Vec<u8> {
+    patch_bundle_with(fixture, &[("patch.txt", "patched\n")])
+}
+
+/// Build a `patch.v1` bundle committing the given files on the fixture base.
+fn patch_bundle_with(fixture: &Fixture, files: &[(&str, &str)]) -> Vec<u8> {
     let work = fixture.root.join("patch-author");
     let output = Command::new("git")
         .args([
@@ -106,7 +127,21 @@ fn patch_bundle(fixture: &Fixture) -> Vec<u8> {
         .output()
         .unwrap();
     assert!(output.status.success());
-    commit_file(&work, "patch.txt", "patched\n", "stage patch");
+    write_files(&work, files);
+    git_in(&work, &["add", "."]);
+    git_in(
+        &work,
+        &[
+            "-c",
+            "user.name=salsa-test",
+            "-c",
+            "user.email=salsa-test@example.invalid",
+            "commit",
+            "--quiet",
+            "-m",
+            "stage patch",
+        ],
+    );
     let bundle = fixture.root.join("patch.bundle");
     git_in(
         &work,
@@ -574,7 +609,17 @@ struct Harness {
 
 impl Harness {
     fn new(stage: &str, script: WorkloadScript) -> Self {
-        let fixture = fixture();
+        Self::with_fixture(stage, script, fixture(), None)
+    }
+
+    /// Harness over a caller-built fixture, optionally with a caller-built
+    /// `patch.v1` bundle (defaults to the standard unpoliced `patch.txt`).
+    fn with_fixture(
+        stage: &str,
+        script: WorkloadScript,
+        fixture: Fixture,
+        patch: Option<Vec<u8>>,
+    ) -> Self {
         let mut contract = load_contract(stage);
         let mut cas = MemoryCas::default();
         let mut inputs = BTreeMap::new();
@@ -594,7 +639,8 @@ impl Harness {
             inputs.insert("ticket".to_owned(), cas.seed(b"ticket: do the work"));
         }
         if stage != "code" {
-            inputs.insert("patch".to_owned(), cas.seed(&patch_bundle(&fixture)));
+            let bundle = patch.unwrap_or_else(|| patch_bundle(&fixture));
+            inputs.insert("patch".to_owned(), cas.seed(&bundle));
         }
         if stage == "test" {
             inputs.insert(
@@ -863,6 +909,134 @@ fn test_stage_is_deterministic_with_exit_derived_verdicts() {
         let persisted = events.iter().position(|name| *name == "cas_persisted");
         assert!(quiesced.unwrap() < persisted.unwrap());
     }
+}
+
+/// SALSA-3-40 criteria 2 and 4 (gap #52, the SALSA-3-28 replay): a patch
+/// modifying `tests/` files with no declarations file fails the test stage
+/// BEFORE anything launches, with the publish guard's refusal text — naming
+/// each policed path — in the persisted report, routed as a FAIL verdict.
+#[test]
+fn test_stage_prechecks_declarations_and_refuses_undeclared_test_edits() {
+    let tests_files = [
+        (
+            "crates/model-gateway/tests/facade.rs",
+            "fn placeholder() {}\n",
+        ),
+        (
+            "crates/model-gateway/tests/live_codex_conformance.rs",
+            "fn placeholder() {}\n",
+        ),
+        (
+            "crates/model-gateway/tests/live_gateway_reachability.rs",
+            "fn placeholder() {}\n",
+        ),
+    ];
+    let fixture = fixture_with(&tests_files);
+    let modified: Vec<(&str, &str)> = tests_files
+        .iter()
+        .map(|(name, _)| (*name, "fn modified() {}\n"))
+        .collect();
+    let patch = patch_bundle_with(&fixture, &modified);
+    let mut harness = Harness::with_fixture("test", WorkloadScript::Exit(0), fixture, Some(patch));
+    let report = harness.run().unwrap();
+
+    assert_eq!(report.verdict, StageVerdict::Fail);
+    assert_eq!(report.artifacts.len(), 1);
+    assert_eq!(report.artifacts[0].name, "test-report.v1");
+    let report_bytes = harness.cas.objects[&report.artifacts[0].digest].clone();
+    let parsed: serde_json::Value = serde_json::from_slice(&report_bytes).unwrap();
+    assert_eq!(parsed["verdict"], "fail");
+    assert_eq!(parsed["exit_code"], serde_json::Value::Null);
+    let stderr = parsed["stderr"].as_str().unwrap();
+    assert!(stderr.contains("guard declaration mismatch"), "{stderr}");
+    for (name, _) in &tests_files {
+        assert!(stderr.contains(&format!("{name} [test-path]")), "{stderr}");
+    }
+    assert!(
+        stderr.contains(".salsa/deletion-declarations.toml"),
+        "{stderr}"
+    );
+
+    // Nothing launched and no test command ran: the refusal is pre-launch.
+    let events = harness.event_names();
+    assert!(!events.contains(&"sandbox_launch_started"), "{events:?}");
+    assert!(!events.contains(&"workload_exec_started"), "{events:?}");
+    assert!(harness.supervisor.state.borrow().started_argv.is_empty());
+    assert!(harness.sandbox.destroyed, "cleanup still runs");
+}
+
+/// SALSA-3-40 criterion 2: an exact declarations file admits the guarded
+/// test edit at the pre-check and the test command actually runs.
+#[test]
+fn test_stage_precheck_admits_exactly_declared_test_edits() {
+    let fixture = fixture_with(&[(
+        "crates/model-gateway/tests/facade.rs",
+        "fn placeholder() {}\n",
+    )]);
+    let declaration = format!(
+        "base = \"{}\"\n\n[[declarations]]\npath = \"crates/model-gateway/tests/facade.rs\"\n\
+         categories = [\"test-path\"]\njustification = \"legitimate tests edit\"\n",
+        fixture.base
+    );
+    let patch = patch_bundle_with(
+        &fixture,
+        &[
+            ("crates/model-gateway/tests/facade.rs", "fn modified() {}\n"),
+            (".salsa/deletion-declarations.toml", &declaration),
+        ],
+    );
+    let mut harness = Harness::with_fixture("test", WorkloadScript::Exit(0), fixture, Some(patch));
+    let report = harness.run().unwrap();
+
+    assert_eq!(report.verdict, StageVerdict::Pass);
+    let events = harness.event_names();
+    assert!(events.contains(&"workload_exec_started"), "{events:?}");
+}
+
+/// SALSA-3-40 criterion 2: a patch touching nothing the guard polices needs
+/// no declarations file — the pre-check admits it and the tests run.
+#[test]
+fn test_stage_precheck_admits_unpoliced_changes_without_declarations() {
+    let fixture = fixture_with(&[]);
+    let patch = patch_bundle_with(&fixture, &[("base.txt", "modified base\n")]);
+    let mut harness = Harness::with_fixture("test", WorkloadScript::Exit(0), fixture, Some(patch));
+    let report = harness.run().unwrap();
+
+    assert_eq!(report.verdict, StageVerdict::Pass);
+    let events = harness.event_names();
+    assert!(events.contains(&"workload_exec_started"), "{events:?}");
+}
+
+/// SALSA-3-40 criterion 1 wiring: when the materialized fix-stage diff
+/// touches guard-policed paths, the agent instructions carry the
+/// declarations contract naming the exact path and categories.
+#[test]
+fn fix_stage_instructions_carry_the_declarations_contract_for_policed_diffs() {
+    let fixture = fixture_with(&[(
+        "crates/model-gateway/tests/facade.rs",
+        "fn placeholder() {}\n",
+    )]);
+    let patch = patch_bundle_with(
+        &fixture,
+        &[("crates/model-gateway/tests/facade.rs", "fn modified() {}\n")],
+    );
+    let mut harness = Harness::with_fixture(
+        "fix",
+        WorkloadScript::CommitAndSucceed,
+        fixture,
+        Some(patch),
+    );
+    harness.run().unwrap();
+
+    let state = harness.supervisor.state.borrow();
+    let instructions = state.started_argv[0].last().unwrap().clone();
+    assert!(
+        instructions.contains("## Publication declarations contract"),
+        "{instructions}"
+    );
+    assert!(instructions.contains("`crates/model-gateway/tests/facade.rs` [test-path]"));
+    assert!(instructions.contains(".salsa/deletion-declarations.toml"));
+    assert!(instructions.contains(&format!("base = \"{}\"", harness.fixture.base)));
 }
 
 #[test]
