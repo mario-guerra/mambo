@@ -40,3 +40,6 @@ pub mod gitwork;
 pub mod persistence;
 pub mod publish;
 pub mod scan;
+
+#[cfg(test)]
+pub(crate) mod test_support;

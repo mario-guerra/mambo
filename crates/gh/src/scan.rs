@@ -740,6 +740,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn hung_scanner_is_killed_and_refuses() {
+        let _guard = crate::test_support::SUBPROCESS_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let scratch = tempfile::tempdir().unwrap();
         let bin = scratch.path().join("hung-tool");
         fake_tool(&bin, "#!/bin/sh\nsleep 30\n");
@@ -778,6 +781,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn wrong_gitleaks_version_refuses() {
+        let _guard = crate::test_support::SUBPROCESS_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let scratch = tempfile::tempdir().unwrap();
         let mut config = fake_config(scratch.path());
         let bin = scratch.path().join("gitleaks");
@@ -793,6 +799,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn gitleaks_findings_refuse_with_path_and_rule_only() {
+        let _guard = crate::test_support::SUBPROCESS_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let scratch = tempfile::tempdir().unwrap();
         let mut config = fake_config(scratch.path());
         let bin = scratch.path().join("gitleaks");
@@ -827,6 +836,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unreadable_or_malformed_report_refuses() {
+        let _guard = crate::test_support::SUBPROCESS_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let scratch = tempfile::tempdir().unwrap();
         let mut config = fake_config(scratch.path());
         let silent = scratch.path().join("gitleaks-silent");
@@ -876,6 +888,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn cargo_delta_with_missing_cargo_deny_or_advisory_db_refuses() {
+        let _guard = crate::test_support::SUBPROCESS_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let scratch = tempfile::tempdir().unwrap();
         let mut config = fake_config(scratch.path());
         config.gitleaks_bin = passing_gitleaks(scratch.path());
@@ -895,6 +910,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn advisory_db_identity_mismatch_refuses() {
+        let _guard = crate::test_support::SUBPROCESS_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let scratch = tempfile::tempdir().unwrap();
         let db = git_fixture_repo(scratch.path(), "db");
         let error = verify_advisory_db(&db, ADVISORY_DB_COMMIT).unwrap_err();
@@ -915,6 +933,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn non_cargo_delta_never_invokes_cargo_deny() {
+        let _guard = crate::test_support::SUBPROCESS_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let scratch = tempfile::tempdir().unwrap();
         let mut config = fake_config(scratch.path());
         config.gitleaks_bin = passing_gitleaks(scratch.path());
@@ -934,6 +955,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn cargo_deny_outcome_maps_to_admission_decision() {
+        let _guard = crate::test_support::SUBPROCESS_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let scratch = tempfile::tempdir().unwrap();
         let mut config = fake_config(scratch.path());
         config.gitleaks_bin = passing_gitleaks(scratch.path());

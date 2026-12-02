@@ -229,10 +229,12 @@ fn removed_test_function(before: &[u8], after: &[u8]) -> Result<bool, String> {
 }
 
 /// Bounded grammar: standalone `#[test]`/`#[tokio::test]` followed by a
-/// function signature. Braces must balance; other annotation forms refuse.
+/// function signature. A shared lexical view hides comments and literals
+/// before both brace validation and attribute extraction.
 fn annotated_functions(source: &str) -> Result<BTreeSet<String>, String> {
+    let visible = visible_source(source)?;
     let mut depth = 0i32;
-    for byte in source.bytes() {
+    for byte in visible.bytes() {
         match byte {
             b'{' => depth += 1,
             b'}' => {
@@ -247,16 +249,16 @@ fn annotated_functions(source: &str) -> Result<BTreeSet<String>, String> {
     if depth != 0 {
         return Err("Rust source has unbalanced braces".to_owned());
     }
-    let lines: Vec<_> = source.lines().collect();
+
+    let lines: Vec<_> = visible.lines().collect();
     let mut functions = BTreeSet::new();
     for (index, line) in lines.iter().enumerate() {
         let attribute = line.trim();
-        if attribute == "#[test]" || attribute == "#[tokio::test]" {
+        if test_attribute(attribute)? {
             let mut signature_index = index + 1;
             while let Some(candidate) = lines.get(signature_index) {
                 let candidate = candidate.trim();
-                if (candidate.starts_with("#[") && candidate.ends_with(']'))
-                    || candidate.starts_with("//")
+                if (candidate.starts_with("#[") && candidate.ends_with(']')) || candidate.is_empty()
                 {
                     signature_index += 1;
                 } else {
@@ -279,11 +281,224 @@ fn annotated_functions(source: &str) -> Result<BTreeSet<String>, String> {
                 return Err("annotated test function has unsupported signature".to_owned());
             }
             functions.insert(name);
-        } else if attribute.starts_with("#[test") || attribute.starts_with("#[tokio::test") {
-            return Err("unsupported test attribute form".to_owned());
         }
     }
     Ok(functions)
+}
+
+fn test_attribute(attribute: &str) -> Result<bool, String> {
+    if attribute == "#[test]" || attribute == "#[tokio::test]" {
+        return Ok(true);
+    }
+    if let Some(parameters) = attribute
+        .strip_prefix("#[tokio::test(")
+        .and_then(|rest| rest.strip_suffix(")]"))
+    {
+        return balanced_parameters(parameters)
+            .then_some(true)
+            .ok_or_else(|| "unsupported test attribute form".to_owned());
+    }
+    if attribute.starts_with("#[test")
+        || (attribute.starts_with("#[") && attribute.contains("::test"))
+    {
+        return Err("unsupported test attribute form".to_owned());
+    }
+    Ok(false)
+}
+
+fn balanced_parameters(parameters: &str) -> bool {
+    let mut delimiters = Vec::new();
+    for byte in parameters.bytes() {
+        match byte {
+            b'(' | b'[' | 0x7b => delimiters.push(byte),
+            b')' | b']' | 0x7d
+                if !matches!(
+                    (delimiters.pop(), byte),
+                    (Some(b'('), b')') | (Some(b'['), b']') | (Some(0x7b), 0x7d)
+                ) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    delimiters.is_empty()
+}
+
+fn visible_source(source: &str) -> Result<String, String> {
+    let bytes = source.as_bytes();
+    let mut visible = bytes.to_vec();
+    let mut index = 0;
+    while index < bytes.len() {
+        let end = if bytes[index..].starts_with(b"//") {
+            bytes[index..]
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map(|length| index + length)
+                .unwrap_or(bytes.len())
+        } else if bytes[index..].starts_with(b"/*") {
+            block_comment_end(bytes, index)?
+        } else if let Some(end) = raw_literal_end(bytes, index)? {
+            end
+        } else if bytes[index..].starts_with(b"b\"") || bytes[index] == b'\"' {
+            quoted_literal_end(bytes, index + usize::from(bytes[index] == b'b'))?
+        } else if bytes[index..].starts_with(b"b'") {
+            character_literal_end(bytes, index + 1, true).unwrap_or(index + 1)
+        } else if bytes[index] == b'\'' {
+            character_literal_end(bytes, index, false).unwrap_or(index + 1)
+        } else {
+            index + 1
+        };
+        if end > index + 1 {
+            for byte in &mut visible[index..end] {
+                if *byte != b'\n' && *byte != b'\r' {
+                    *byte = b' ';
+                }
+            }
+        }
+        index = end;
+    }
+    String::from_utf8(visible).map_err(|_| "Rust source is not UTF-8".to_owned())
+}
+
+fn block_comment_end(bytes: &[u8], start: usize) -> Result<usize, String> {
+    let mut depth = 1;
+    let mut index = start + 2;
+    while index + 1 < bytes.len() {
+        match &bytes[index..index + 2] {
+            b"/*" => {
+                depth += 1;
+                index += 2;
+            }
+            b"*/" => {
+                depth -= 1;
+                index += 2;
+                if depth == 0 {
+                    return Ok(index);
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    Err("Rust source has unterminated block comment".to_owned())
+}
+
+fn raw_literal_end(bytes: &[u8], start: usize) -> Result<Option<usize>, String> {
+    let prefix = if bytes[start..].starts_with(b"br") {
+        2
+    } else if bytes[start] == b'r' {
+        1
+    } else {
+        return Ok(None);
+    };
+    let mut quote = start + prefix;
+    while quote < bytes.len() && bytes[quote] == b'#' {
+        quote += 1;
+    }
+    if quote >= bytes.len() || bytes[quote] != b'\"' {
+        return Ok(None);
+    }
+    let hashes = quote - start - prefix;
+    let mut index = quote + 1;
+    while index < bytes.len() {
+        if bytes[index] == b'\"' && bytes[index + 1..].starts_with(&vec![b'#'; hashes]) {
+            return Ok(Some(index + 1 + hashes));
+        }
+        index += 1;
+    }
+    Err("Rust source has unterminated raw string literal".to_owned())
+}
+
+fn quoted_literal_end(bytes: &[u8], quote: usize) -> Result<usize, String> {
+    let mut index = quote + 1;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => {
+                index += 1;
+                if index == bytes.len() {
+                    break;
+                }
+                if bytes[index] == b'\r' {
+                    index += 1;
+                    if index < bytes.len() && bytes[index] == b'\n' {
+                        index += 1;
+                    }
+                } else {
+                    index += 1;
+                }
+            }
+            b'\"' => return Ok(index + 1),
+            _ => index += 1,
+        }
+    }
+    Err("Rust source has unterminated string literal".to_owned())
+}
+
+fn character_literal_end(bytes: &[u8], quote: usize, byte_literal: bool) -> Option<usize> {
+    let mut index = quote + 1;
+    let character_start = *bytes.get(index)?;
+    if matches!(character_start, b'\n' | b'\r' | b'\'') {
+        return None;
+    }
+
+    if character_start == b'\\' {
+        index += 1;
+        match *bytes.get(index)? {
+            b'\\' | b'\'' | b'"' | b'n' | b'r' | b't' | b'0' => index += 1,
+            b'x' => {
+                index += 1;
+                for _ in 0..2 {
+                    if !bytes.get(index).is_some_and(u8::is_ascii_hexdigit) {
+                        return None;
+                    }
+                    index += 1;
+                }
+            }
+            b'u' if !byte_literal => index = unicode_escape_end(bytes, index + 1)?,
+            _ => return None,
+        }
+    } else {
+        let character = std::str::from_utf8(&bytes[index..]).ok()?.chars().next()?;
+        if byte_literal && !character.is_ascii() {
+            return None;
+        }
+        index += character.len_utf8();
+    }
+
+    (bytes.get(index) == Some(&b'\'')).then_some(index + 1)
+}
+
+fn unicode_escape_end(bytes: &[u8], mut index: usize) -> Option<usize> {
+    if bytes.get(index) != Some(&0x7b) {
+        return None;
+    }
+    index += 1;
+
+    let mut digits = 0;
+    let value_start = index;
+    while let Some(&byte) = bytes.get(index) {
+        match byte {
+            0x7d if digits > 0 => break,
+            b'_' if digits > 0 => {}
+            byte if byte.is_ascii_hexdigit() && digits < 6 => {
+                digits += 1;
+            }
+            _ => return None,
+        }
+        index += 1;
+    }
+    if bytes.get(index) != Some(&0x7d) {
+        return None;
+    }
+
+    let hex: String = bytes[value_start..index]
+        .iter()
+        .filter(|byte| **byte != b'_')
+        .map(|byte| char::from(*byte))
+        .collect();
+    let value = u32::from_str_radix(&hex, 16).ok()?;
+    char::from_u32(value)?;
+    Some(index + 1)
 }
 
 #[cfg(test)]
@@ -355,6 +570,110 @@ mod tests {
         let source =
             "#[test]\n// fixture setup\n#[ignore = \"requires fixture\"]\nfn skipped() {}\n";
         assert!(!removed_test_function(source.as_bytes(), source.as_bytes()).unwrap());
+    }
+
+    #[test]
+    fn lexical_forms_hide_braces_and_test_attributes() {
+        let source = r####"
+// #[test] fn line() { }
+/* outer { /* #[test] */ } */
+let ordinary = "#[test] { }";
+let byte = b"#[test] { }";
+let raw = r"#[test] { }";
+let raw_hash = r##"#[test] { }"##;
+let raw_byte = br"#[test] { }";
+let raw_byte_hash = br##"#[test] { }"##;
+let character = '{';
+let byte_character = b'}';
+#[test]
+fn actual() {}
+"####;
+        assert_eq!(
+            annotated_functions(source).unwrap(),
+            BTreeSet::from(["actual".to_owned()])
+        );
+    }
+
+    #[test]
+    fn recognizes_tokio_parameterized_test_and_rejects_bad_forms() {
+        assert_eq!(
+            annotated_functions(
+                r###"#[tokio::test(flavor = "current_thread")]
+async fn named() {}
+"###
+            )
+            .unwrap(),
+            BTreeSet::from(["named".to_owned()])
+        );
+        for source in [
+            "#[tokio::test(]\nfn bad() {}",
+            "#[tokio::test(flavor = \"x\"]\nfn bad() {}",
+            "#[tokio::test(])]\nfn bad() {}",
+            "#[tokio::test([)]\nfn bad() {}",
+            "#[other::test]\nfn bad() {}",
+            "#[test(foo)]\nfn bad() {}",
+        ] {
+            assert!(annotated_functions(source).is_err(), "{source}");
+        }
+    }
+
+    #[test]
+    fn malformed_lexical_forms_and_code_braces_refuse() {
+        for source in [
+            "let x = \"unterminated",
+            "let x = b\"unterminated",
+            "let x = r#\"unterminated",
+            "let x = br#\"unterminated",
+            "/* unterminated",
+            "fn x() \u{7b}",
+        ] {
+            assert!(annotated_functions(source).is_err(), "{source}");
+        }
+    }
+
+    #[test]
+    fn invalid_character_escapes_remain_visible() {
+        for source in [r"let bad = '\q';", r"let bad = '\u{xyz}';"] {
+            let visible = visible_source(source).unwrap();
+            assert_eq!(visible, source, "{source}");
+        }
+    }
+
+    #[test]
+    fn unicode_character_escapes_with_consecutive_or_trailing_underscores_are_hidden() {
+        for source in [
+            r"let character = '\u{10__FFFF}';",
+            r"let character = '\u{10FFFF_}';",
+        ] {
+            let visible = visible_source(source).unwrap();
+            assert!(!visible.contains("u\u{7b}"), "{source}");
+            assert_eq!(visible.lines().count(), source.lines().count(), "{source}");
+        }
+    }
+
+    #[test]
+    fn unrecognized_apostrophes_remain_visible() {
+        let visible = visible_source("let lifetime = 'label: loop {}; let bad = ';").unwrap();
+        assert!(visible.contains("'label"));
+        assert!(visible.contains("= ' ;") || visible.contains("= ';"));
+    }
+
+    #[test]
+    fn repository_rust_source_corpus_is_accepted() {
+        let _guard = crate::test_support::SUBPROCESS_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let output = std::process::Command::new("git")
+            .current_dir(&root)
+            .args(["ls-files", "*.rs"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        for path in String::from_utf8(output.stdout).unwrap().lines() {
+            let source = std::fs::read_to_string(root.join(path)).unwrap();
+            annotated_functions(&source).unwrap_or_else(|error| panic!("{path}: {error}"));
+        }
     }
 
     #[test]
