@@ -1,6 +1,7 @@
 # MAMBO (`mambo.build`) — Website Development & Design Implementation Guide
 
-**Status:** Locked v1.0 (2026-12-01) · **Audience:** Frontend Engineers & Code-Writing Agents  
+**Status:** Locked v1.0 (2026-12-01) · Amended v1.1 (2026-12-02) · **Audience:** Frontend Engineers & Code-Writing Agents  
+**Amendment v1.1 (operator decision, 2026-12-02):** the Act II *interactive* Evidence Bar (tier selector, sabotage toggles, kill-switch toggle, dynamic verdict pane) is **descoped permanently** — interactivity theater adds no value. Act II ships as static, honest content: the ratified merge-disposition table (captioned as what the policy computes at full ratchet) plus a real recorded policy-decision packet. All other sections remain locked as specified.  
 **Purpose:** Single source of truth for building the production website for **MAMBO** (*Mostly Autonomous, Managed Build Orchestration*). Follow this specification and the final HTML prototype verbatim; do not invent alternate visual styles, color accents, or outdated product claims.
 
 > **MANDATORY FIRST STEP FOR IMPLEMENTING AGENTS:**  
@@ -116,10 +117,10 @@ Build the primary landing page (`https://mambo.build/`) following the exact five
 3. **Act I — Monumental Blue Note Poster Hero:**
    - Subtle `80px` structural grid, cropped `22vw` ghost watermark (`0115`), top-right diagonal Vermilion slash, and live-styled `VERIFY-CHAIN: CLEAN` status badge.
    - Oversized folded-ribbon `M` + `-2.6°` `MAMBO` + angled Photolith Amber subtitle strip (`MOSTLY AUTONOMOUS · MANAGED BUILD ORCHESTRATION`).
-   - Asymmetric lower split: left thesis (*"A coding agent is a power tool. MAMBO is the factory that operates it—and merges itself when the evidence bar clears."*) + dual CTAs (`SABOTAGE THE MERGE BAR ↓` / `RUN LOCAL IN 5 MIN`); right floating Sleeve Cream **Guide Entry** receipt card (`LOT 01a21e49 · SEQ 115 · $0.92 · CLEAN`).
-4. **Act II — Interactive "Autonomous Merge Evidence Bar" (`#evidence-bar`):**
-   - **Blast-Radius Selector (`T0 Docs`, `T1 Tests`, `T2 Prod Code`, `T3 .lockedfiles / Migrations`)** paired with **4 sabotageable gate toggles** (`Disjoint Adversarial Critique`, `Deterministic Publish Guards`, `In-Sandbox Test & Digest Binding`, `Daily Spend Ledger`) and an emergency **`$ mambo kill --all`** toggle.
-   - Right pane dynamically updates a rubber-stamped verdict (`● AUTONOMOUS MERGE CLEARED` in Emerald vs. `▲ T3 GATE · HUMAN SIGN-OFF REQUIRED` vs. `■ ESCALATED · FAIL-CLOSED` / `■ DON'T PANIC · GLOBAL PAUSE` in Vermilion), a 4-segment evidence bar meter, and a live formatted JSON policy decision packet.
+   - Asymmetric lower split: left thesis (*"A coding agent is a power tool. MAMBO is the factory that operates it—and merges itself when the evidence bar clears."*) + dual CTAs (`SEE THE MERGE BAR ↓` / `RUN LOCAL IN 5 MIN`; amended v1.1, the sabotage CTA died with the interactive bar); right floating Sleeve Cream **Guide Entry** receipt card (`LOT 01a21e49 · SEQ 115 · $0.92 · CLEAN`).
+4. **Act II — "Autonomous Merge Evidence Bar" (`#evidence-bar`)** *(amended v1.1: static, not interactive)*:
+   - Static merge-disposition table across blast-radius tiers (`T0 Docs`, `T1 Tests`, `T2 Prod Code`, `T3 .lockedfiles / Migrations`) and the machine gates (`Disjoint Adversarial Critique`, `Deterministic Publish Guards`, `In-Sandbox Test & Digest Binding`, `Daily Spend Ledger`), captioned as **what the ratified policy computes at full ratchet** with a footnote that auto-merge is earned over recorded outcomes per `docs/policies/risk-tiers.md`.
+   - A real recorded policy-decision packet (formatted JSON from the evidence chain), presented as a dated artifact — never a simulated live feed.
 5. **Act III — Diagonal Sleeve Cream Incident Magazine Spread (`#incidents`):**
    - Asymmetric 12-column bento spread citing **only verified repository incidents**:
      - **`4× HOLD` (`$0.68`, Run `01a22a1c`):** Disjoint critique refused an ungrounded plan four consecutive times.
@@ -160,7 +161,7 @@ Build the primary landing page (`https://mambo.build/`) following the exact five
 Before shipping `https://mambo.build`:
 - [ ] **Visual Parity:** Matches [`docs/_branding/prototypes/prototype-04-unleashed.html`](./prototypes/prototype-04-unleashed.html) tokens, folded-ribbon `M` geometry, and 90/10 off-kilter hierarchy.
 - [ ] **Canonical & Redirect:** `https://mambo.build/` serves HTTP 200 with canonical tag; `https://mostlyautonomous.dev` returns `301 Moved Permanently` to `https://mambo.build/`.
-- [ ] **Interactive Evidence Bar:** All 4 blast-radius tiers (`T0`–`T3`), all 4 gate sabotage toggles, and `$ mambo kill --all` work via mouse and keyboard with `aria-pressed` state updates.
+- [ ] **Evidence Bar (static, per amendment v1.1):** the merge-disposition table matches `docs/policies/risk-tiers.md`, carries the full-ratchet caption and earned-autonomy footnote, and the policy-decision packet is a real dated artifact from the evidence chain.
 - [ ] **Accessibility & Motion:** WCAG AA text contrast across both Obsidian and Sleeve Cream bands; `@media (prefers-reduced-motion: reduce)` disables the marquee ticker and pulse animations; semantic landmarks (`<header>`, `<main>`, `<nav>`, `<footer>`) and native `<details>`/`<summary>`.
 - [ ] **Responsive Layout:** Clean single-column collapse below `960px` with zero horizontal overflow (`overflow-x: hidden`) and readable code blocks.
 - [ ] **Performance:** Zero heavy client-side JS frameworks required for the marketing page; inline SVGs; crisp fallback fonts if Google Fonts are blocked or offline.
