@@ -1,8 +1,8 @@
 # ADR-0012: Program layer — governed path from epic to sequenced, evidenced work
 
-**Status:** Proposed (authored 2026-12-02 under SCOPE.md Amendment A5's
-T3 authorization — the ADR-0011/A4 precedent; pending operator
-ratification) · **Date:** 2026-12-02 · **Owner:** Mario Guerra
+**Status:** Accepted (operator-ratified 2026-12-02; authored the same
+day under SCOPE.md Amendment A5's T3 authorization — the ADR-0011/A4
+precedent) · **Date:** 2026-12-02 · **Owner:** Mario Guerra
 **Corpus traceability:** operator rulings 2026-12-02 ("It needs to be
 part of the launch feature set, or MAMBO is just an interesting toy
 that is not truly useful for software development"; "there ought to be
