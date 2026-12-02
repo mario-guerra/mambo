@@ -52,7 +52,7 @@ impl QueueArg {
 }
 
 /// Renders one run as the plain-output `key=value` line.
-fn plain_line(summary: &RunSummary) -> String {
+pub(crate) fn plain_line(summary: &RunSummary) -> String {
     format!(
         "request_id={} workflow_type={} ticket_path={} risk_tier={} queue={} sub_status={} first_activity_at={} last_activity_at={} evidence_record_count={}",
         summary.request_id,
@@ -71,7 +71,7 @@ fn plain_line(summary: &RunSummary) -> String {
     )
 }
 
-pub(crate) fn runs_command(queue: Option<QueueArg>, json_output: bool) -> ExitCode {
+pub(crate) fn runs_command(queue: Option<QueueArg>, orphans: bool, json_output: bool) -> ExitCode {
     let database_url = match crate::database_url() {
         Ok(url) => url,
         Err(_) => {
@@ -88,6 +88,7 @@ pub(crate) fn runs_command(queue: Option<QueueArg>, json_output: bool) -> ExitCo
     };
     let filter = RunsFilter {
         queue: queue.map(QueueArg::into_queue),
+        orphans,
     };
     let result = runtime.block_on(async {
         let pool = sqlx::PgPool::connect(&database_url)
@@ -125,7 +126,7 @@ pub(crate) fn runs_command(queue: Option<QueueArg>, json_output: bool) -> ExitCo
 /// Replaces every control character (U+0000–U+001F, U+007F) with U+FFFD.
 /// Applied to every rendered value that is not a closed enum, digest, UUID,
 /// timestamp, or number — terminal-injection hygiene for plain output.
-fn sanitize(value: &str) -> String {
+pub(crate) fn sanitize(value: &str) -> String {
     value
         .chars()
         .map(|c| if c.is_ascii_control() { '\u{FFFD}' } else { c })
@@ -147,7 +148,7 @@ fn opt_text(value: Option<&str>) -> String {
 
 /// The five spend tokens on total/group/request lines (`cost_usd=` leads).
 /// Costs `{:.2}`.
-fn cost_tokens(spend: &RunSpend) -> String {
+pub(crate) fn cost_tokens(spend: &RunSpend) -> String {
     format!(
         "cost_usd={:.2} input_tokens={} cached_input_tokens={} output_tokens={} invocations={}",
         spend.cost_usd,

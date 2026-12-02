@@ -95,11 +95,14 @@ fn scratch_database_name() -> String {
 }
 
 /// Every migration the closure flow touches, in dependency order: evidence
-/// chain, intake (target refs), approvals ledger, CAS artifacts, and the
-/// publication ledger.
+/// chain, intake (target refs, declared ticket path), approvals ledger,
+/// CAS artifacts, the publication ledger, and the SALSA-3-33
+/// dispatch-visibility table `salsa execute` writes at submission.
 const MIGRATIONS: &[&str] = &[
     include_str!("../../evidence/migrations/0001_evidence_store.sql"),
     include_str!("../../intake/migrations/0001_intake_records.sql"),
+    include_str!("../../intake/migrations/0002_declared_ticket_path.sql"),
+    include_str!("../../orchestration/migrations/0002_execution_dispatches.sql"),
     include_str!("../../approvals/migrations/0001_approvals.sql"),
     include_str!("../../artifact-store/migrations/0001_artifact_store.sql"),
     include_str!("../../artifact-store/migrations/0002_operator_provenance.sql"),

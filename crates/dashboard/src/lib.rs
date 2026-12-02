@@ -31,7 +31,7 @@ use axum::routing::get;
 use chrono::{DateTime, SecondsFormat, Utc};
 use runs::{
     EscalationDisposition, Queue, RunDetail, RunSpend, RunSummary, RunsError, RunsFilter,
-    RunsStore, SpendReport, TimelineEvent,
+    RunsStore, SpendReport, TicketStatus, TicketStatusOutcome, TimelineEvent,
 };
 use serde::Deserialize;
 use sqlx::PgPool;
@@ -98,6 +98,7 @@ pub fn router(state: DashboardState) -> Router {
         .route("/", get(index))
         .route("/runs/{request_id}", get(run_detail))
         .route("/spend", get(spend))
+        .route("/ticket", get(ticket_status_page))
         .with_state(state)
 }
 
@@ -204,6 +205,39 @@ async fn spend(State(state): State<DashboardState>) -> Response {
     render(&SpendTemplate {
         depths: QueueDepths::tally(&summaries),
         report: SpendReportView::from_report(&report),
+    })
+}
+
+#[derive(Deserialize)]
+struct TicketParams {
+    ticket: Option<String>,
+}
+
+/// Ticket-centric rollup (SALSA-3-33). One unfiltered `list` serves both
+/// the header counts and — through [`RunsStore::ticket_status_in`], the
+/// exact query logic `salsa status` uses — the rollup, so both views of
+/// the same instant agree. A missing/empty `?ticket=` is a 400 before any
+/// database access; no-runs and ambiguous selectors render as pages, never
+/// errors.
+async fn ticket_status_page(
+    State(state): State<DashboardState>,
+    Query(params): Query<TicketParams>,
+) -> Response {
+    let Some(selector) = params.ticket.filter(|ticket| !ticket.is_empty()) else {
+        return ticket_bad_request_page();
+    };
+    let summaries = match state.store.list(&RunsFilter::default()).await {
+        Ok(summaries) => summaries,
+        Err(error) => return database_error_page(&error),
+    };
+    let outcome = match state.store.ticket_status_in(&selector, &summaries).await {
+        Ok(outcome) => outcome,
+        Err(error) => return database_error_page(&error),
+    };
+    let now = Utc::now();
+    render(&TicketTemplate {
+        depths: QueueDepths::tally(&summaries),
+        view: TicketStatusView::from_outcome(&outcome, now),
     })
 }
 
@@ -672,6 +706,117 @@ impl SpendReportView {
 }
 
 // ---------------------------------------------------------------------------
+// SALSA-3-33 ticket-rollup view models.
+// ---------------------------------------------------------------------------
+
+/// One run row inside the ticket rollup: the standard index row plus the
+/// take ordinal and the current marker.
+struct TicketRunRowView {
+    take: String,
+    current: bool,
+    row: RunRowView,
+}
+
+/// The highlighted current run.
+struct CurrentRunView {
+    request_id: String,
+    request_id_short: String,
+    take: String,
+    queue: &'static str,
+    queue_class: &'static str,
+    sub_status: String,
+    stage_name: String,
+    stage_verdict: String,
+    stage_verdict_class: &'static str,
+    stage_attempts: String,
+}
+
+/// One open escalation line.
+struct OpenEscalationView {
+    request_id: String,
+    request_id_short: String,
+    gate: String,
+}
+
+/// The whole `/ticket` page in one of three shapes: candidates non-empty ⇒
+/// ambiguous selector; otherwise rows empty ⇒ clean no-runs; otherwise the
+/// rollup.
+struct TicketStatusView {
+    ticket: String,
+    candidates: Vec<String>,
+    rows: Vec<TicketRunRowView>,
+    current: Option<CurrentRunView>,
+    spend: SpendTotalsView,
+    escalations: Vec<OpenEscalationView>,
+}
+
+fn opt_take(take: Option<i64>) -> String {
+    take.map_or_else(|| "-".to_owned(), |take| take.to_string())
+}
+
+impl TicketStatusView {
+    fn from_outcome(outcome: &TicketStatusOutcome, now: DateTime<Utc>) -> Self {
+        match outcome {
+            TicketStatusOutcome::Status(status) => Self::from_status(status, now),
+            TicketStatusOutcome::NoRuns { ticket } => {
+                Self::from_status(&TicketStatus::empty(ticket), now)
+            }
+            TicketStatusOutcome::Ambiguous { ticket, candidates } => Self {
+                ticket: ticket.clone(),
+                candidates: candidates.clone(),
+                rows: Vec::new(),
+                current: None,
+                spend: SpendTotalsView::from_spend(&RunSpend::zero()),
+                escalations: Vec::new(),
+            },
+        }
+    }
+
+    fn from_status(status: &TicketStatus, now: DateTime<Utc>) -> Self {
+        Self {
+            ticket: status.ticket_path.clone(),
+            candidates: Vec::new(),
+            rows: status
+                .runs
+                .iter()
+                .map(|run| TicketRunRowView {
+                    take: opt_take(run.take),
+                    current: run.current,
+                    row: RunRowView::from_summary(&run.summary, now),
+                })
+                .collect(),
+            current: status.current.as_ref().map(|current| {
+                let stage = current.stage.as_ref();
+                CurrentRunView {
+                    request_id: current.request_id.clone(),
+                    request_id_short: present::short_request_id(&current.request_id),
+                    take: opt_take(current.take),
+                    queue: current.queue.as_str(),
+                    queue_class: present::queue_class(current.queue.as_str()),
+                    sub_status: current.sub_status.label().to_owned(),
+                    stage_name: stage.map_or_else(|| "-".to_owned(), |s| s.name.clone()),
+                    stage_verdict: stage.map_or_else(|| "-".to_owned(), |s| s.verdict.clone()),
+                    stage_verdict_class: stage
+                        .map_or("verdict-neutral", |s| present::verdict_class(&s.verdict)),
+                    stage_attempts: stage
+                        .map_or_else(|| "-".to_owned(), |s| s.attempts.to_string()),
+                }
+            }),
+            spend: SpendTotalsView::from_spend(&status.spend),
+            escalations: status
+                .open_escalations
+                .iter()
+                .map(|escalation| OpenEscalationView {
+                    request_id: escalation.request_id.clone(),
+                    request_id_short: present::short_request_id(&escalation.request_id),
+                    gate: escalation.gate.clone(),
+                })
+                .collect(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Templates.
 // ---------------------------------------------------------------------------
 
@@ -695,6 +840,13 @@ struct DetailTemplate {
 struct SpendTemplate {
     depths: QueueDepths,
     report: SpendReportView,
+}
+
+#[derive(Template)]
+#[template(path = "ticket.html")]
+struct TicketTemplate {
+    depths: QueueDepths,
+    view: TicketStatusView,
 }
 
 // ---------------------------------------------------------------------------
@@ -721,6 +873,15 @@ fn bad_request_page() -> Response {
         "<!doctype html><html><body><h1>400 — unknown queue filter</h1>\
          <p>Valid values: in-flight, awaiting-ratification, escalated, \
          terminal.</p><p><a href=\"/\">Back to runs</a></p></body></html>",
+    )
+}
+
+fn ticket_bad_request_page() -> Response {
+    status_page(
+        StatusCode::BAD_REQUEST,
+        "<!doctype html><html><body><h1>400 — missing ticket selector</h1>\
+         <p>Provide ?ticket=&lt;ticket path or short id&gt;.</p>\
+         <p><a href=\"/\">Back to runs</a></p></body></html>",
     )
 }
 
@@ -918,7 +1079,7 @@ mod tests {
 
     #[tokio::test]
     async fn mutation_methods_are_rejected_on_every_route() {
-        for path in ["/", "/health", "/runs/some-id", "/spend"] {
+        for path in ["/", "/health", "/runs/some-id", "/spend", "/ticket"] {
             for method in ["POST", "PUT", "PATCH", "DELETE"] {
                 let request = Request::builder()
                     .method(method)
@@ -970,6 +1131,138 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missing_ticket_selector_is_a_400_before_any_database_access() {
+        for uri in ["/ticket", "/ticket?ticket="] {
+            let (status, body) = send(
+                offline_router(),
+                Request::get(uri).body(Body::empty()).unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} must be 400");
+            assert!(body.contains("missing ticket selector"));
+        }
+    }
+
+    fn ticket_fixture() -> TicketStatus {
+        let mut plan = summary("01900000-0000-7000-8000-00000000000a", Queue::Terminal);
+        plan.workflow_type = "plan".to_owned();
+        let mut take_one = summary("01900000-0000-7000-8000-00000000000b", Queue::Escalated);
+        take_one.workflow_type = "execute".to_owned();
+        take_one.sub_status = runs::SubStatus::EscalationGate("plan-approval".to_owned());
+        let mut take_two = summary("01900000-0000-7000-8000-00000000000c", Queue::InFlight);
+        take_two.workflow_type = "execute".to_owned();
+        take_two.sub_status = runs::SubStatus::DispatchedAwaitingEvidence;
+        take_two.evidence_record_count = 0;
+        TicketStatus {
+            ticket_path: plan.ticket_path.clone(),
+            current: Some(runs::CurrentRun {
+                request_id: take_two.request_id.clone(),
+                take: Some(2),
+                queue: take_two.queue,
+                sub_status: take_two.sub_status.clone(),
+                stage: Some(runs::CurrentStage {
+                    name: "review".to_owned(),
+                    verdict: "fail".to_owned(),
+                    attempts: 3,
+                }),
+            }),
+            spend: RunSpend {
+                cost_usd: 1.75,
+                input_tokens: 1000,
+                cached_input_tokens: 10,
+                output_tokens: 50,
+                invocations: 2,
+            },
+            open_escalations: vec![runs::OpenEscalation {
+                request_id: take_one.request_id.clone(),
+                gate: "plan-approval".to_owned(),
+            }],
+            runs: vec![
+                runs::TicketStatusRun {
+                    take: None,
+                    current: false,
+                    summary: plan,
+                },
+                runs::TicketStatusRun {
+                    take: Some(1),
+                    current: false,
+                    summary: take_one,
+                },
+                runs::TicketStatusRun {
+                    take: Some(2),
+                    current: true,
+                    summary: take_two,
+                },
+            ],
+        }
+    }
+
+    /// The ticket rollup page: takes, current marker, current-run stage,
+    /// spend line, and open escalations all render from one view model.
+    #[test]
+    fn ticket_template_renders_takes_current_stage_spend_and_escalations() {
+        let status = ticket_fixture();
+        let view = TicketStatusView::from_status(&status, test_now());
+        let html = TicketTemplate {
+            depths: QueueDepths {
+                in_flight: 1,
+                awaiting_ratification: 0,
+                escalated: 1,
+                terminal: 1,
+            },
+            view,
+        }
+        .render()
+        .expect("ticket template renders");
+        assert!(html.contains("Ticket: docs/tickets/phase-3/SALSA-3-19-dashboard.md"));
+        assert!(html.contains("dispatched-awaiting-evidence"));
+        assert!(html.contains("review"));
+        assert!(html.contains("attempts: 3"));
+        assert!(html.contains("plan-approval"));
+        assert!(html.contains("cost: $1.75"));
+        assert!(html.contains("href=\"/runs/01900000-0000-7000-8000-00000000000c\""));
+        // Current marker appears exactly once (one current run).
+        assert_eq!(html.matches('●').count(), 1);
+    }
+
+    #[test]
+    fn ticket_template_renders_no_runs_and_ambiguous_states() {
+        let empty = TicketStatusView::from_outcome(
+            &TicketStatusOutcome::NoRuns {
+                ticket: "docs/tickets/phase-3/SALSA-3-99-void.md".to_owned(),
+            },
+            test_now(),
+        );
+        let html = TicketTemplate {
+            depths: QueueDepths::tally(&[]),
+            view: empty,
+        }
+        .render()
+        .expect("empty ticket template renders");
+        assert!(html.contains("No runs for this ticket."));
+
+        let ambiguous = TicketStatusView::from_outcome(
+            &TicketStatusOutcome::Ambiguous {
+                ticket: "SALSA-3".to_owned(),
+                candidates: vec![
+                    "docs/tickets/phase-3/SALSA-3-1-a.md".to_owned(),
+                    "docs/tickets/phase-3/SALSA-3-2-b.md".to_owned(),
+                ],
+            },
+            test_now(),
+        );
+        let html = TicketTemplate {
+            depths: QueueDepths::tally(&[]),
+            view: ambiguous,
+        }
+        .render()
+        .expect("ambiguous ticket template renders");
+        assert!(html.contains("Ambiguous ticket id"));
+        assert!(html.contains("href=\"/ticket?ticket=docs%2Ftickets%2Fphase-3%2FSALSA-3-1-a.md\""));
+        assert!(html.contains("SALSA-3-2-b.md"));
+    }
+
+    #[tokio::test]
     async fn malformed_run_id_is_a_404_before_any_database_access() {
         let (status, _) = send(
             offline_router(),
@@ -988,6 +1281,7 @@ mod tests {
             "/?queue=terminal",
             "/runs/0193c9e4-7f3a-7000-8000-0123456789ab",
             "/spend",
+            "/ticket?ticket=SALSA-3-33",
         ] {
             let (status, body) = send(
                 offline_router(),

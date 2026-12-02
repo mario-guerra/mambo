@@ -10,14 +10,17 @@
 //! Hard invariants:
 //! - **Read-only.** Every SQL statement in this crate is a `SELECT`; a
 //!   regression test scans the production sources for write verbs.
-//! - **Total.** Every run (any request id in `evidence_records` or
-//!   `intake_records`) lands in exactly one queue. A malformed envelope
-//!   never panics, never disappears, and never fails the whole listing —
-//!   it classifies as `escalated/unreadable`.
-//! - **Ticket path provenance.** `ticket_path` comes only from
-//!   `intake_records.declared_ticket_path` (when that column exists in the
-//!   connected database) — never derived from pins, artifacts, target refs,
-//!   or filenames. Absent column, absent row, NULL, or empty ⇒ `"unknown"`.
+//! - **Total.** Every run (any request id in `evidence_records`,
+//!   `intake_records`, or — SALSA-3-33 — `execution_dispatches`) lands in
+//!   exactly one queue. A malformed envelope never panics, never
+//!   disappears, and never fails the whole listing — it classifies as
+//!   `escalated/unreadable`.
+//! - **Ticket path provenance.** `ticket_path` comes only from declared
+//!   values: `intake_records.declared_ticket_path`, falling back to the
+//!   dispatch-time `execution_dispatches.ticket_path` (itself copied from
+//!   the planning run's declared value at dispatch; SALSA-3-33) — never
+//!   derived from pins, artifacts, target refs, or filenames. Absent
+//!   column/table, absent row, NULL, or empty ⇒ `"unknown"`.
 //! - **Deterministic order.** Most recent activity first, then request id
 //!   ascending as the tie-break; the ordering is produced by SQL and
 //!   preserved verbatim by consumers.
@@ -108,6 +111,10 @@ impl<'de> Deserialize<'de> for Queue {
 pub enum SubStatus {
     /// E3: an intake row admitted the request but no evidence exists yet.
     Planning,
+    /// SALSA-3-33: a dispatch-visibility row exists for the execution
+    /// request but no evidence does yet — the workflow was submitted or
+    /// admitted and its terminal record has not landed.
+    DispatchedAwaitingEvidence,
     /// Latest envelope is `pending` without consumptions: the planning loop
     /// converged and the record awaits ratification.
     Converged,
@@ -148,6 +155,7 @@ impl SubStatus {
     pub fn label(&self) -> &str {
         match self {
             Self::Planning => "planning",
+            Self::DispatchedAwaitingEvidence => "dispatched-awaiting-evidence",
             Self::Converged => "converged",
             Self::Ratified => "ratified",
             Self::ExecutionDispatched => "execution-dispatched",
@@ -187,6 +195,7 @@ impl<'de> Deserialize<'de> for SubStatus {
         let value = String::deserialize(deserializer)?;
         Ok(match value.as_str() {
             "planning" => Self::Planning,
+            "dispatched-awaiting-evidence" => Self::DispatchedAwaitingEvidence,
             "converged" => Self::Converged,
             "ratified" => Self::Ratified,
             "execution-dispatched" => Self::ExecutionDispatched,
@@ -219,10 +228,18 @@ pub struct RunSummary {
     pub evidence_record_count: i64,
 }
 
-/// Listing filter. `queue: None` lists every run.
+/// Listing filter. `queue: None` lists every run. `orphans` (SALSA-3-33)
+/// restricts the listing to runs whose ticket path is genuinely unknown.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RunsFilter {
     pub queue: Option<Queue>,
+    pub orphans: bool,
+}
+
+/// Pure filter predicate, applied after classification.
+fn filter_matches(filter: &RunsFilter, summary: &RunSummary) -> bool {
+    filter.queue.is_none_or(|queue| queue == summary.queue)
+        && (!filter.orphans || summary.ticket_path == UNKNOWN)
 }
 
 /// Errors surfaced by [`RunsStore::list`].
@@ -253,10 +270,18 @@ impl From<sqlx::Error> for RunsError {
 }
 
 /// Schema-generation capability probe: does the connected database have
-/// `intake_records.declared_ticket_path`? Checked once per [`RunsStore::list`]
-/// call — never cached across calls — so the same binary works against both
-/// schema generations (the column ships with a later ticket's migration).
-const CAPABILITY_SQL: &str = "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = pg_catalog.to_regclass('public.intake_records') AND attname = 'declared_ticket_path' AND attnum > 0 AND NOT attisdropped) AS has_declared_ticket_path";
+/// `intake_records.declared_ticket_path`, and (SALSA-3-33) the
+/// `execution_dispatches` table? One query answering both, checked once per
+/// [`RunsStore`] entry point — never cached across calls — so the same
+/// binary works against every schema generation.
+const CAPABILITY_SQL: &str = "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = pg_catalog.to_regclass('public.intake_records') AND attname = 'declared_ticket_path' AND attnum > 0 AND NOT attisdropped) AS has_declared_ticket_path, (pg_catalog.to_regclass('public.execution_dispatches') IS NOT NULL) AS has_execution_dispatches";
+
+/// What the connected schema generation supports.
+#[derive(Debug, Clone, Copy)]
+struct Capabilities {
+    declared_ticket_path: bool,
+    execution_dispatches: bool,
+}
 
 /// Batch approval load: one query for the whole listing (never per-run),
 /// bound as a single text array cast to `uuid[]`. Deterministic order.
@@ -284,29 +309,71 @@ const PARK_PUBLICATION_ONE_SQL: &str =
     "SELECT result_tree_digest FROM publication_records WHERE request_id = $1::uuid";
 const PARK_ARTIFACT_ONE_SQL: &str = "SELECT content FROM artifacts WHERE digest = $1";
 
-/// The run-universe query, parameterized only by the ticket-path projection
-/// (the absent-column variant must not name the column anywhere, or the
-/// whole statement fails to prepare).
-fn runs_query(ticket_path_projection: &str) -> String {
+/// The run-universe query, parameterized by the ticket-path projection and
+/// by whether the connected schema has `execution_dispatches` (SALSA-3-33).
+/// Absent-capability variants must not name the column/table anywhere, or
+/// the whole statement fails to prepare.
+fn runs_query(ticket_path_projection: &str, with_dispatches: bool) -> String {
+    let legs = dispatch_query_legs(with_dispatches, "");
     format!(
         "SELECT u.request_id::text AS request_id, \
-         (extract(epoch FROM COALESCE(agg.first_activity_at, i.admitted_at)) * 1000000)::bigint AS first_activity_at_us, \
-         (extract(epoch FROM COALESCE(agg.last_activity_at, i.admitted_at)) * 1000000)::bigint AS last_activity_at_us, \
+         (extract(epoch FROM {first}) * 1000000)::bigint AS first_activity_at_us, \
+         (extract(epoch FROM {last}) * 1000000)::bigint AS last_activity_at_us, \
          COALESCE(agg.evidence_record_count, 0)::bigint AS evidence_record_count, \
          latest.envelope AS latest_envelope, \
          i.risk_tier AS intake_risk_tier, \
          {ticket_path_projection}, \
-         (i.request_id IS NOT NULL) AS has_intake \
-         FROM (SELECT request_id FROM evidence_records UNION SELECT request_id FROM intake_records) AS u \
+         (i.request_id IS NOT NULL) AS has_intake, \
+         {fields} \
+         FROM (SELECT request_id FROM evidence_records UNION SELECT request_id FROM intake_records{union}) AS u \
          LEFT JOIN (SELECT request_id, min(inserted_at) AS first_activity_at, max(inserted_at) AS last_activity_at, count(*)::bigint AS evidence_record_count, max(seq) AS latest_seq FROM evidence_records GROUP BY request_id) AS agg ON agg.request_id = u.request_id \
          LEFT JOIN evidence_records AS latest ON latest.seq = agg.latest_seq \
          LEFT JOIN intake_records AS i ON i.request_id = u.request_id \
-         ORDER BY COALESCE(agg.last_activity_at, i.admitted_at) DESC NULLS LAST, u.request_id ASC"
+         {join}\
+         ORDER BY {last} DESC NULLS LAST, u.request_id ASC",
+        first = legs.first_activity,
+        last = legs.last_activity,
+        fields = legs.fields,
+        union = legs.universe_union,
+        join = legs.join,
     )
 }
 
 const TICKET_PATH_PRESENT_PROJECTION: &str = "i.declared_ticket_path AS ticket_path";
 const TICKET_PATH_ABSENT_PROJECTION: &str = "NULL::text AS ticket_path";
+
+/// The dispatch-aware legs of the run-universe queries. `universe_filter`
+/// narrows the union leg in single-run variants (e.g.
+/// `" WHERE request_id = $1::uuid"`); it is empty for listings.
+struct DispatchQueryLegs {
+    fields: &'static str,
+    universe_union: String,
+    join: &'static str,
+    first_activity: &'static str,
+    last_activity: &'static str,
+}
+
+fn dispatch_query_legs(with_dispatches: bool, universe_filter: &str) -> DispatchQueryLegs {
+    if with_dispatches {
+        DispatchQueryLegs {
+            fields: "d.ticket_path AS dispatch_ticket_path, d.risk_tier AS dispatch_risk_tier, (d.request_id IS NOT NULL) AS has_dispatch",
+            universe_union: format!(
+                " UNION SELECT request_id FROM execution_dispatches{universe_filter}"
+            ),
+            join: "LEFT JOIN execution_dispatches AS d ON d.request_id = u.request_id ",
+            first_activity: "COALESCE(agg.first_activity_at, i.admitted_at, d.dispatched_at)",
+            last_activity: "COALESCE(agg.last_activity_at, i.admitted_at, d.dispatched_at)",
+        }
+    } else {
+        DispatchQueryLegs {
+            fields: "NULL::text AS dispatch_ticket_path, NULL::text AS dispatch_risk_tier, FALSE AS has_dispatch",
+            universe_union: String::new(),
+            join: "",
+            first_activity: "COALESCE(agg.first_activity_at, i.admitted_at)",
+            last_activity: "COALESCE(agg.last_activity_at, i.admitted_at)",
+        }
+    }
+}
 
 /// One approvals-ledger row, grouped per request and fed into
 /// classification as a corroborating signal.
@@ -672,6 +739,9 @@ struct RunRow {
     intake_risk_tier: Option<String>,
     ticket_path: Option<String>,
     has_intake: bool,
+    dispatch_ticket_path: Option<String>,
+    dispatch_risk_tier: Option<String>,
+    has_dispatch: bool,
 }
 
 impl RunRow {
@@ -685,6 +755,9 @@ impl RunRow {
             intake_risk_tier: row.try_get("intake_risk_tier")?,
             ticket_path: row.try_get("ticket_path")?,
             has_intake: row.try_get("has_intake")?,
+            dispatch_ticket_path: row.try_get("dispatch_ticket_path")?,
+            dispatch_risk_tier: row.try_get("dispatch_risk_tier")?,
+            has_dispatch: row.try_get("has_dispatch")?,
         })
     }
 }
@@ -701,13 +774,22 @@ fn micros_to_datetime(
     })
 }
 
-/// E1: `ticket_path` only from `declared_ticket_path` — non-empty value or
-/// `"unknown"`; never derived from any other source.
+/// E1: `ticket_path` only from declared values — a non-empty
+/// `declared_ticket_path`, else (SALSA-3-33) the non-empty dispatch-carried
+/// copy of the planning run's declared value, else `"unknown"`; never
+/// derived from any other source.
 fn ticket_path_value(ticket_path: Option<String>) -> String {
     match ticket_path {
         Some(path) if !path.is_empty() => path,
         _ => UNKNOWN.to_owned(),
     }
+}
+
+/// Picks the first non-empty declared ticket path: intake, then dispatch.
+fn declared_ticket_path(intake: Option<String>, dispatch: Option<String>) -> Option<String> {
+    intake
+        .filter(|path| !path.is_empty())
+        .or_else(|| dispatch.filter(|path| !path.is_empty()))
 }
 
 /// Classifies one run-universe row into a [`RunSummary`].
@@ -730,15 +812,25 @@ fn summarize_run(row: RunRow, approvals: &[ApprovalRecord]) -> Result<RunSummary
         micros_to_datetime(last_activity_at_us, "last_activity_at", &row.request_id)?;
 
     let (queue, sub_status, workflow_type, envelope_risk_tier) = if row.evidence_record_count == 0 {
-        if !row.has_intake {
+        if row.has_intake {
+            // E3: admitted at intake, no evidence yet — planning has not
+            // produced its first record.
+            (Queue::InFlight, SubStatus::Planning, None, None)
+        } else if row.has_dispatch {
+            // SALSA-3-33: dispatched for execution, no evidence yet — the
+            // workflow's terminal record has not landed.
+            (
+                Queue::InFlight,
+                SubStatus::DispatchedAwaitingEvidence,
+                Some("execute".to_owned()),
+                None,
+            )
+        } else {
             return Err(RunsError::Corrupt(format!(
-                "request {}: in the run universe with neither evidence nor intake",
+                "request {}: in the run universe with neither evidence, intake, nor dispatch",
                 row.request_id
             )));
         }
-        // E3: admitted at intake, no evidence yet — planning has not
-        // produced its first record.
-        (Queue::InFlight, SubStatus::Planning, None, None)
     } else {
         let Some(envelope) = row.latest_envelope.as_deref() else {
             return Err(RunsError::Corrupt(format!(
@@ -758,12 +850,17 @@ fn summarize_run(row: RunRow, approvals: &[ApprovalRecord]) -> Result<RunSummary
     let workflow_type = workflow_type.unwrap_or_else(|| UNKNOWN.to_owned());
     let risk_tier = envelope_risk_tier
         .or(row.intake_risk_tier)
+        .or(row.dispatch_risk_tier)
         .unwrap_or_else(|| UNKNOWN.to_owned());
+    let ticket_path = ticket_path_value(declared_ticket_path(
+        row.ticket_path,
+        row.dispatch_ticket_path,
+    ));
 
     Ok(RunSummary {
         request_id: row.request_id,
         workflow_type,
-        ticket_path: ticket_path_value(row.ticket_path),
+        ticket_path,
         risk_tier,
         queue,
         sub_status,
@@ -921,15 +1018,13 @@ impl RunsStore {
     /// [`RunsError::Corrupt`] on row shapes the queries make impossible.
     /// A malformed envelope is never an error (⇒ `escalated/unreadable`).
     pub async fn list(&self, filter: &RunsFilter) -> Result<Vec<RunSummary>, RunsError> {
-        let has_ticket_path: bool = sqlx::query_scalar(CAPABILITY_SQL)
-            .fetch_one(&self.pool)
-            .await?;
-        let projection = if has_ticket_path {
+        let capabilities = self.capabilities().await?;
+        let projection = if capabilities.declared_ticket_path {
             TICKET_PATH_PRESENT_PROJECTION
         } else {
             TICKET_PATH_ABSENT_PROJECTION
         };
-        let rows = sqlx::query(&runs_query(projection))
+        let rows = sqlx::query(&runs_query(projection, capabilities.execution_dispatches))
             .fetch_all(&self.pool)
             .await?;
         let decoded = rows
@@ -972,8 +1067,17 @@ impl RunsStore {
         }
         self.refine_parked(&mut summaries, &candidates, &envelopes_by_request)
             .await?;
-        summaries.retain(|summary| filter.queue.is_none_or(|queue| queue == summary.queue));
+        summaries.retain(|summary| filter_matches(filter, summary));
         Ok(summaries)
+    }
+
+    /// One capability probe per entry point (see [`CAPABILITY_SQL`]).
+    async fn capabilities(&self) -> Result<Capabilities, RunsError> {
+        let row = sqlx::query(CAPABILITY_SQL).fetch_one(&self.pool).await?;
+        Ok(Capabilities {
+            declared_ticket_path: row.try_get("has_declared_ticket_path")?,
+            execution_dispatches: row.try_get("has_execution_dispatches")?,
+        })
     }
 
     /// SALSA-3-24: refines `execution-dispatched` planning runs to
@@ -1098,19 +1202,20 @@ impl RunsStore {
     /// `unreadable-record` timeline event.
     pub async fn show(&self, request_id: &str) -> Result<Option<RunDetail>, RunsError> {
         // Q0 — capability (checked per call, never cached).
-        let has_ticket_path: bool = sqlx::query_scalar(CAPABILITY_SQL)
-            .fetch_one(&self.pool)
-            .await?;
-        let projection = if has_ticket_path {
+        let capabilities = self.capabilities().await?;
+        let projection = if capabilities.declared_ticket_path {
             TICKET_PATH_PRESENT_PROJECTION
         } else {
             TICKET_PATH_ABSENT_PROJECTION
         };
         // Q1 — header. Zero rows ⇒ not in the run universe; Q2–Q4 never run.
-        let Some(row) = sqlx::query(&show_run_query(projection))
-            .bind(request_id)
-            .fetch_optional(&self.pool)
-            .await?
+        let Some(row) = sqlx::query(&show_run_query(
+            projection,
+            capabilities.execution_dispatches,
+        ))
+        .bind(request_id)
+        .fetch_optional(&self.pool)
+        .await?
         else {
             return Ok(None);
         };
@@ -1222,9 +1327,7 @@ impl RunsStore {
     pub async fn spend(&self) -> Result<SpendReport, RunsError> {
         // Q0 — capability: schemas lacking `declared_ticket_path` never
         // execute SQL naming that column.
-        let has_ticket_path: bool = sqlx::query_scalar(CAPABILITY_SQL)
-            .fetch_one(&self.pool)
-            .await?;
+        let has_ticket_path = self.capabilities().await?.declared_ticket_path;
         let groups_sql = if has_ticket_path {
             SPEND_GROUPS_PRESENT_SQL
         } else {
@@ -1251,6 +1354,109 @@ impl RunsStore {
         let total_row = sqlx::query(SPEND_TOTAL_SQL).fetch_one(&self.pool).await?;
         let total = RunSpend::decode(&total_row)?;
         Ok(SpendReport { groups, total })
+    }
+
+    // -----------------------------------------------------------------
+    // SALSA-3-33: ticket-centric rollup (`status`). Additive only.
+    // -----------------------------------------------------------------
+
+    /// Ticket-centric rollup: every run for one ticket in dispatch order,
+    /// with take numbers, the current run (and its stage/attempt), the
+    /// ticket's cumulative spend, and open escalations. `selector` is a
+    /// full ticket path or a short id matched against the final path
+    /// segment (case-insensitive); an ambiguous short id is refused with
+    /// the candidate paths, and an unmatched one reports no runs — neither
+    /// is an error.
+    ///
+    /// # Errors
+    ///
+    /// [`RunsError::Database`] / [`RunsError::Corrupt`] exactly as
+    /// [`Self::list`] and [`Self::show`].
+    pub async fn ticket_status(&self, selector: &str) -> Result<TicketStatusOutcome, RunsError> {
+        let summaries = self.list(&RunsFilter::default()).await?;
+        self.ticket_status_in(selector, &summaries).await
+    }
+
+    /// [`Self::ticket_status`] over an already-fetched listing, so callers
+    /// that need both (e.g. the dashboard's queue-depth header plus the
+    /// rollup) classify one snapshot instead of two.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::ticket_status`].
+    pub async fn ticket_status_in(
+        &self,
+        selector: &str,
+        summaries: &[RunSummary],
+    ) -> Result<TicketStatusOutcome, RunsError> {
+        let ticket_path = match resolve_ticket_selector(selector, summaries) {
+            TicketSelection::None => {
+                return Ok(TicketStatusOutcome::NoRuns {
+                    ticket: selector.to_owned(),
+                });
+            }
+            TicketSelection::Ambiguous(candidates) => {
+                return Ok(TicketStatusOutcome::Ambiguous {
+                    ticket: selector.to_owned(),
+                    candidates,
+                });
+            }
+            TicketSelection::Path(path) => path,
+        };
+        let mut ticket_runs: Vec<RunSummary> = summaries
+            .iter()
+            .filter(|summary| summary.ticket_path == ticket_path)
+            .cloned()
+            .collect();
+        // Dispatch order: first activity ascending, request id as the tie
+        // break (same total order the listing uses, reversed).
+        ticket_runs.sort_by(|a, b| {
+            (a.first_activity_at, &a.request_id).cmp(&(b.first_activity_at, &b.request_id))
+        });
+        let (runs, current_index) = assign_takes(ticket_runs);
+
+        let request_ids: Vec<String> = runs
+            .iter()
+            .map(|run| run.summary.request_id.clone())
+            .collect();
+        let spend_row = sqlx::query(TICKET_SPEND_SQL)
+            .bind(&request_ids)
+            .fetch_one(&self.pool)
+            .await?;
+        let spend = RunSpend::decode(&spend_row)?;
+
+        let mut current = None;
+        if let Some(index) = current_index {
+            let run = &runs[index];
+            let stage = match self.show(&run.summary.request_id).await? {
+                Some(detail) => latest_stage(&detail.events),
+                None => None,
+            };
+            current = Some(CurrentRun {
+                request_id: run.summary.request_id.clone(),
+                take: run.take,
+                queue: run.summary.queue,
+                sub_status: run.summary.sub_status.clone(),
+                stage,
+            });
+        }
+
+        let open_escalations = runs
+            .iter()
+            .filter(|run| run.summary.queue == Queue::Escalated)
+            .map(|run| OpenEscalation {
+                request_id: run.summary.request_id.clone(),
+                gate: run.summary.sub_status.label().to_owned(),
+            })
+            .collect();
+
+        Ok(TicketStatusOutcome::Status(TicketStatus {
+            ticket_path,
+            runs,
+            current,
+            spend,
+            open_escalations,
+        }))
     }
 }
 
@@ -1426,24 +1632,32 @@ pub enum TimelineEvent {
 /// Q1 — the single-request header: the run-universe query with every
 /// filterable leg bound to one id (single bind on all three legs). No ORDER
 /// BY — at most one row exists.
-fn show_run_query(ticket_path_projection: &str) -> String {
+fn show_run_query(ticket_path_projection: &str, with_dispatches: bool) -> String {
+    let legs = dispatch_query_legs(with_dispatches, " WHERE request_id = $1::uuid");
     format!(
         "SELECT u.request_id::text AS request_id, \
-         (extract(epoch FROM COALESCE(agg.first_activity_at, i.admitted_at)) * 1000000)::bigint AS first_activity_at_us, \
-         (extract(epoch FROM COALESCE(agg.last_activity_at, i.admitted_at)) * 1000000)::bigint AS last_activity_at_us, \
+         (extract(epoch FROM {first}) * 1000000)::bigint AS first_activity_at_us, \
+         (extract(epoch FROM {last}) * 1000000)::bigint AS last_activity_at_us, \
          COALESCE(agg.record_count, 0)::bigint AS evidence_record_count, \
          latest.envelope AS latest_envelope, \
          i.risk_tier AS intake_risk_tier, \
          {ticket_path_projection}, \
-         (i.request_id IS NOT NULL) AS has_intake \
+         (i.request_id IS NOT NULL) AS has_intake, \
+         {fields} \
          FROM (SELECT request_id FROM evidence_records WHERE request_id = $1::uuid \
-         UNION SELECT request_id FROM intake_records WHERE request_id = $1::uuid) AS u \
+         UNION SELECT request_id FROM intake_records WHERE request_id = $1::uuid{union}) AS u \
          LEFT JOIN (SELECT request_id, min(inserted_at) AS first_activity_at, \
          max(inserted_at) AS last_activity_at, count(*)::bigint AS record_count, \
          max(seq) AS latest_seq FROM evidence_records WHERE request_id = $1::uuid \
          GROUP BY request_id) AS agg ON agg.request_id = u.request_id \
          LEFT JOIN evidence_records AS latest ON latest.seq = agg.latest_seq \
-         LEFT JOIN intake_records AS i ON i.request_id = u.request_id"
+         LEFT JOIN intake_records AS i ON i.request_id = u.request_id \
+         {join}",
+        first = legs.first_activity,
+        last = legs.last_activity,
+        fields = legs.fields,
+        union = legs.universe_union,
+        join = legs.join,
     )
 }
 
@@ -1508,6 +1722,196 @@ const SPEND_TOTAL_SQL: &str = "SELECT coalesce(sum(cost_usd), 0)::float8 AS cost
      coalesce(sum(output_tokens), 0)::bigint AS output_tokens, \
      count(*)::bigint AS invocations \
      FROM model_gateway_attribution";
+
+/// SALSA-3-33 — one ticket's cumulative spend: `SPEND_TOTAL_SQL`'s exact
+/// aggregate expressions restricted to the ticket's request ids
+/// (`model_gateway_attribution.request_id` is TEXT; bound as a text
+/// array). One row even over zero input rows.
+const TICKET_SPEND_SQL: &str = "SELECT coalesce(sum(cost_usd), 0)::float8 AS cost_usd, \
+     coalesce(sum(input_tokens), 0)::bigint AS input_tokens, \
+     coalesce(sum(cached_input_tokens), 0)::bigint AS cached_input_tokens, \
+     coalesce(sum(output_tokens), 0)::bigint AS output_tokens, \
+     count(*)::bigint AS invocations \
+     FROM model_gateway_attribution WHERE request_id = ANY($1)";
+
+// ---------------------------------------------------------------------------
+// SALSA-3-33 ticket-status DTO contract + pure derivation internals. Serde
+// field order = declaration order = frozen JSON key order; do not reorder.
+// ---------------------------------------------------------------------------
+
+/// What [`RunsStore::ticket_status`] resolves a selector into. Only the
+/// `Status` arm carries data worth serializing; the other two are
+/// adapter-rendered (clean no-runs report, ambiguity refusal).
+#[derive(Debug, Clone, PartialEq)]
+pub enum TicketStatusOutcome {
+    Status(TicketStatus),
+    NoRuns {
+        ticket: String,
+    },
+    Ambiguous {
+        ticket: String,
+        candidates: Vec<String>,
+    },
+}
+
+/// One ticket's rollup: every run in dispatch order, the current run, the
+/// cumulative spend, and open escalations.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TicketStatus {
+    pub ticket_path: String,
+    pub runs: Vec<TicketStatusRun>,
+    pub current: Option<CurrentRun>,
+    pub spend: RunSpend,
+    pub open_escalations: Vec<OpenEscalation>,
+}
+
+impl TicketStatus {
+    /// The clean zero-run rollup (what a no-runs ticket serializes as).
+    #[must_use]
+    pub fn empty(ticket_path: &str) -> Self {
+        Self {
+            ticket_path: ticket_path.to_owned(),
+            runs: Vec::new(),
+            current: None,
+            spend: RunSpend::zero(),
+            open_escalations: Vec::new(),
+        }
+    }
+}
+
+/// One run inside a ticket rollup. `take` numbers execution runs 1..N in
+/// dispatch order; non-execution runs (planning et al.) carry no take.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TicketStatusRun {
+    pub take: Option<i64>,
+    pub current: bool,
+    pub summary: RunSummary,
+}
+
+/// The highlighted current run: the latest execution run when one exists,
+/// else the latest run overall.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CurrentRun {
+    pub request_id: String,
+    pub take: Option<i64>,
+    pub queue: Queue,
+    pub sub_status: SubStatus,
+    pub stage: Option<CurrentStage>,
+}
+
+/// The current run's latest timeline stage and its attempt count.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CurrentStage {
+    pub name: String,
+    pub verdict: String,
+    pub attempts: u64,
+}
+
+/// One open escalation: an escalated run and the gate it is parked at
+/// (the sub-status label, `escalated:<gate>` form included verbatim).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OpenEscalation {
+    pub request_id: String,
+    pub gate: String,
+}
+
+/// What [`resolve_ticket_selector`] decides.
+enum TicketSelection {
+    Path(String),
+    Ambiguous(Vec<String>),
+    None,
+}
+
+/// Resolves a selector against the distinct known ticket paths. An exact
+/// path match always wins; otherwise the selector is a case-insensitive
+/// short id matched against the final path segment — equal to it, or a
+/// prefix of it ending at a `-` or `.` boundary (so `salsa-3-2` never
+/// matches `SALSA-3-27-…`). Candidates come back sorted.
+fn resolve_ticket_selector(selector: &str, summaries: &[RunSummary]) -> TicketSelection {
+    let mut paths: Vec<&str> = summaries
+        .iter()
+        .map(|summary| summary.ticket_path.as_str())
+        .filter(|path| *path != UNKNOWN)
+        .collect();
+    paths.sort_unstable();
+    paths.dedup();
+    if paths.contains(&selector) {
+        return TicketSelection::Path(selector.to_owned());
+    }
+    let needle = selector.to_ascii_lowercase();
+    let mut matches: Vec<String> = paths
+        .iter()
+        .filter(|path| short_id_matches(path, &needle))
+        .map(|path| (*path).to_owned())
+        .collect();
+    match matches.len() {
+        0 => TicketSelection::None,
+        1 => TicketSelection::Path(matches.remove(0)),
+        _ => TicketSelection::Ambiguous(matches),
+    }
+}
+
+/// Case-insensitive short-id match against the final path segment.
+fn short_id_matches(path: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return false;
+    }
+    let stem = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    if stem == needle_lower {
+        return true;
+    }
+    match stem.strip_prefix(needle_lower) {
+        Some(rest) => rest.starts_with('-') || rest.starts_with('.'),
+        None => false,
+    }
+}
+
+/// Numbers execution runs 1..N over runs already in dispatch order, and
+/// marks the current run: the latest execution run, else the latest run
+/// overall. Returns the runs and the current index (`None` only for an
+/// empty slice, which callers never produce).
+fn assign_takes(runs: Vec<RunSummary>) -> (Vec<TicketStatusRun>, Option<usize>) {
+    let mut take = 0_i64;
+    let mut out: Vec<TicketStatusRun> = runs
+        .into_iter()
+        .map(|summary| {
+            let run_take = (summary.workflow_type == "execute").then(|| {
+                take += 1;
+                take
+            });
+            TicketStatusRun {
+                take: run_take,
+                current: false,
+                summary,
+            }
+        })
+        .collect();
+    let current = out
+        .iter()
+        .rposition(|run| run.summary.workflow_type == "execute")
+        .or_else(|| out.len().checked_sub(1));
+    if let Some(index) = current {
+        out[index].current = true;
+    }
+    (out, current)
+}
+
+/// The latest stage of a timeline (the events are totally ordered).
+fn latest_stage(events: &[TimelineEvent]) -> Option<CurrentStage> {
+    events.iter().rev().find_map(|event| match event {
+        TimelineEvent::Stage {
+            name,
+            verdict,
+            attempts,
+            ..
+        } => Some(CurrentStage {
+            name: name.clone(),
+            verdict: verdict.clone(),
+            attempts: *attempts,
+        }),
+        _ => None,
+    })
+}
 
 // ---------------------------------------------------------------------------
 // SALSA-3-18 derivation internals (pure; unit-tested without a database).
@@ -1901,6 +2305,9 @@ mod tests {
             intake_risk_tier: None,
             ticket_path: None,
             has_intake,
+            dispatch_ticket_path: None,
+            dispatch_risk_tier: None,
+            has_dispatch: false,
         }
     }
 
@@ -2138,6 +2545,334 @@ mod tests {
         assert_eq!(ticket_path_value(None), UNKNOWN);
     }
 
+    // --- SALSA-3-33: dispatch-time visibility --------------------------
+
+    fn dispatch_row() -> RunRow {
+        let mut row = run_row(0, None, false);
+        row.has_dispatch = true;
+        row.dispatch_ticket_path =
+            Some("docs/tickets/phase-3/SALSA-3-33-work-item-status.md".to_owned());
+        row.dispatch_risk_tier = Some("T2".to_owned());
+        row
+    }
+
+    #[test]
+    fn dispatch_row_without_evidence_is_dispatched_awaiting_evidence() {
+        let summary = summarize_run(dispatch_row(), &[]).expect("classifies");
+        assert_eq!(summary.queue, Queue::InFlight);
+        assert_eq!(summary.sub_status, SubStatus::DispatchedAwaitingEvidence);
+        assert_eq!(summary.workflow_type, "execute");
+        assert_eq!(summary.risk_tier, "T2");
+        assert_eq!(
+            summary.ticket_path,
+            "docs/tickets/phase-3/SALSA-3-33-work-item-status.md"
+        );
+    }
+
+    #[test]
+    fn run_with_neither_evidence_intake_nor_dispatch_is_corrupt() {
+        let row = run_row(0, None, false);
+        assert!(matches!(
+            summarize_run(row, &[]),
+            Err(RunsError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn evidence_classification_wins_over_dispatch_presence() {
+        // First evidence upgrades the run: the dispatch row only fills
+        // metadata gaps from then on.
+        let mut row = dispatch_row();
+        row.evidence_record_count = 1;
+        row.latest_envelope = Some(v2_envelope(
+            "execute",
+            "accepted",
+            json!({ "acceptance_basis": ["ci-green"] }),
+            None,
+        ));
+        let summary = summarize_run(row, &[]).expect("classifies");
+        assert_eq!(summary.queue, Queue::Terminal);
+        assert_eq!(summary.sub_status, SubStatus::Completed);
+        // Dispatch-carried identity still applies (no intake for
+        // execution runs).
+        assert_eq!(
+            summary.ticket_path,
+            "docs/tickets/phase-3/SALSA-3-33-work-item-status.md"
+        );
+    }
+
+    #[test]
+    fn ticket_path_prefers_intake_then_dispatch_then_unknown() {
+        assert_eq!(
+            declared_ticket_path(Some("a.md".to_owned()), Some("b.md".to_owned())),
+            Some("a.md".to_owned())
+        );
+        assert_eq!(
+            declared_ticket_path(Some(String::new()), Some("b.md".to_owned())),
+            Some("b.md".to_owned())
+        );
+        assert_eq!(declared_ticket_path(None, Some(String::new())), None);
+        assert_eq!(declared_ticket_path(None, None), None);
+    }
+
+    #[test]
+    fn orphans_filter_keeps_only_unknown_ticket_paths() {
+        let known = summarize_run(dispatch_row(), &[]).expect("classifies");
+        let mut orphan_row = dispatch_row();
+        orphan_row.dispatch_ticket_path = None;
+        let orphan = summarize_run(orphan_row, &[]).expect("classifies");
+        assert_eq!(orphan.ticket_path, UNKNOWN);
+
+        let all = RunsFilter::default();
+        let orphans_only = RunsFilter {
+            orphans: true,
+            ..RunsFilter::default()
+        };
+        assert!(filter_matches(&all, &known) && filter_matches(&all, &orphan));
+        assert!(!filter_matches(&orphans_only, &known));
+        assert!(filter_matches(&orphans_only, &orphan));
+        // Queue and orphans compose.
+        let terminal_orphans = RunsFilter {
+            queue: Some(Queue::Terminal),
+            orphans: true,
+        };
+        assert!(!filter_matches(&terminal_orphans, &orphan));
+    }
+
+    // --- SALSA-3-33: ticket-status derivation --------------------------
+
+    fn ticket_summary(request_id: &str, workflow_type: &str, ticket_path: &str) -> RunSummary {
+        RunSummary {
+            request_id: request_id.to_owned(),
+            workflow_type: workflow_type.to_owned(),
+            ticket_path: ticket_path.to_owned(),
+            risk_tier: "T2".to_owned(),
+            queue: Queue::InFlight,
+            sub_status: SubStatus::Planning,
+            first_activity_at: DateTime::from_timestamp_micros(1_767_200_000_000_000)
+                .expect("valid timestamp"),
+            last_activity_at: DateTime::from_timestamp_micros(1_767_200_600_000_000)
+                .expect("valid timestamp"),
+            evidence_record_count: 1,
+        }
+    }
+
+    const TICKET_A: &str = "docs/tickets/phase-3/SALSA-3-27-dogfood.md";
+    const TICKET_B: &str = "docs/tickets/phase-3/SALSA-3-2-intake.md";
+
+    #[test]
+    fn selector_resolution_exact_short_ambiguous_and_none() {
+        let summaries = [
+            ticket_summary("r1", "plan", TICKET_A),
+            ticket_summary("r2", "execute", TICKET_A),
+            ticket_summary("r3", "plan", TICKET_B),
+            ticket_summary("r4", "plan", UNKNOWN),
+        ];
+        // Exact path always wins.
+        assert!(matches!(
+            resolve_ticket_selector(TICKET_A, &summaries),
+            TicketSelection::Path(path) if path == TICKET_A
+        ));
+        // Case-insensitive short id against the final segment …
+        assert!(matches!(
+            resolve_ticket_selector("salsa-3-27", &summaries),
+            TicketSelection::Path(path) if path == TICKET_A
+        ));
+        // … bounded at `-`/`.`: "SALSA-3-2" matches only the -2 ticket.
+        assert!(matches!(
+            resolve_ticket_selector("SALSA-3-2", &summaries),
+            TicketSelection::Path(path) if path == TICKET_B
+        ));
+        // Full file name matches too.
+        assert!(matches!(
+            resolve_ticket_selector("SALSA-3-27-dogfood.md", &summaries),
+            TicketSelection::Path(path) if path == TICKET_A
+        ));
+        // Ambiguity is refused with sorted candidates.
+        match resolve_ticket_selector("salsa-3", &summaries) {
+            TicketSelection::Ambiguous(candidates) => {
+                assert_eq!(candidates, vec![TICKET_B.to_owned(), TICKET_A.to_owned()]);
+            }
+            _ => panic!("expected ambiguity"),
+        }
+        // Unmatched or unknown-only selectors resolve to none.
+        assert!(matches!(
+            resolve_ticket_selector("salsa-9-99", &summaries),
+            TicketSelection::None
+        ));
+        assert!(matches!(
+            resolve_ticket_selector(UNKNOWN, &summaries),
+            TicketSelection::None
+        ));
+        assert!(matches!(
+            resolve_ticket_selector("", &summaries),
+            TicketSelection::None
+        ));
+    }
+
+    #[test]
+    fn takes_number_execution_runs_and_mark_latest_execute_current() {
+        let runs = vec![
+            ticket_summary("r1", "plan", TICKET_A),
+            ticket_summary("r2", "execute", TICKET_A),
+            ticket_summary("r3", "execute", TICKET_A),
+            ticket_summary("r4", "plan", TICKET_A),
+        ];
+        let (runs, current) = assign_takes(runs);
+        assert_eq!(
+            runs.iter().map(|run| run.take).collect::<Vec<_>>(),
+            vec![None, Some(1), Some(2), None]
+        );
+        // Current = latest execution run, even with a later planning run.
+        assert_eq!(current, Some(2));
+        assert_eq!(
+            runs.iter().map(|run| run.current).collect::<Vec<_>>(),
+            vec![false, false, true, false]
+        );
+    }
+
+    #[test]
+    fn without_execution_runs_the_latest_run_is_current() {
+        let runs = vec![
+            ticket_summary("r1", "plan", TICKET_A),
+            ticket_summary("r2", "plan", TICKET_A),
+        ];
+        let (runs, current) = assign_takes(runs);
+        assert_eq!(current, Some(1));
+        assert!(runs[1].current && !runs[0].current);
+        assert!(runs.iter().all(|run| run.take.is_none()));
+
+        let (runs, current) = assign_takes(Vec::new());
+        assert!(runs.is_empty());
+        assert_eq!(current, None);
+    }
+
+    #[test]
+    fn latest_stage_takes_the_last_stage_event() {
+        let at = DateTime::from_timestamp_micros(1_767_200_000_000_000).expect("valid");
+        let stage = |name: &str, verdict: &str, attempts: u64| TimelineEvent::Stage {
+            at,
+            stage_id: name.to_owned(),
+            name: name.to_owned(),
+            stage_kind: "deterministic".to_owned(),
+            verdict: verdict.to_owned(),
+            verdict_kind: "deterministic".to_owned(),
+            attempts,
+            started_at: at,
+            ended_at: at,
+            execution_plane: None,
+            defects: Vec::new(),
+            artifacts: Vec::new(),
+            model_invocations: Vec::new(),
+            spend: None,
+            schema_version: "evidence-envelope.v2".to_owned(),
+        };
+        let events = vec![
+            stage("build", "pass", 1),
+            TimelineEvent::Escalation {
+                at,
+                gate: "plan-approval".to_owned(),
+                iterations: 1,
+                defects: Vec::new(),
+                disposition: None,
+            },
+            stage("review", "fail", 3),
+        ];
+        let current = latest_stage(&events).expect("stage exists");
+        assert_eq!(
+            (
+                current.name.as_str(),
+                current.verdict.as_str(),
+                current.attempts
+            ),
+            ("review", "fail", 3)
+        );
+        assert_eq!(latest_stage(&[]), None);
+    }
+
+    #[test]
+    fn ticket_status_json_shape_is_frozen() {
+        let status = TicketStatus {
+            ticket_path: TICKET_A.to_owned(),
+            runs: vec![TicketStatusRun {
+                take: Some(1),
+                current: true,
+                summary: ticket_summary("r2", "execute", TICKET_A),
+            }],
+            current: Some(CurrentRun {
+                request_id: "r2".to_owned(),
+                take: Some(1),
+                queue: Queue::InFlight,
+                sub_status: SubStatus::DispatchedAwaitingEvidence,
+                stage: Some(CurrentStage {
+                    name: "review".to_owned(),
+                    verdict: "fail".to_owned(),
+                    attempts: 3,
+                }),
+            }),
+            spend: RunSpend::zero(),
+            open_escalations: vec![OpenEscalation {
+                request_id: "r1".to_owned(),
+                gate: "plan-approval".to_owned(),
+            }],
+        };
+        let json = serde_json::to_value(&status).expect("serializes");
+        let expected = json!({
+            "ticket_path": TICKET_A,
+            "runs": [{
+                "take": 1,
+                "current": true,
+                "summary": {
+                    "request_id": "r2",
+                    "workflow_type": "execute",
+                    "ticket_path": TICKET_A,
+                    "risk_tier": "T2",
+                    "queue": "in-flight",
+                    "sub_status": "planning",
+                    "first_activity_at": "2025-12-31T16:53:20Z",
+                    "last_activity_at": "2025-12-31T17:03:20Z",
+                    "evidence_record_count": 1,
+                },
+            }],
+            "current": {
+                "request_id": "r2",
+                "take": 1,
+                "queue": "in-flight",
+                "sub_status": "dispatched-awaiting-evidence",
+                "stage": { "name": "review", "verdict": "fail", "attempts": 3 },
+            },
+            "spend": {
+                "cost_usd": 0.0,
+                "input_tokens": 0,
+                "cached_input_tokens": 0,
+                "output_tokens": 0,
+                "invocations": 0,
+            },
+            "open_escalations": [{ "request_id": "r1", "gate": "plan-approval" }],
+        });
+        assert_eq!(json, expected);
+        let back: TicketStatus = serde_json::from_value(json).expect("round-trips");
+        assert_eq!(back, status);
+        // The clean zero-run shape.
+        let empty = serde_json::to_value(TicketStatus::empty("salsa-9-99")).expect("serializes");
+        assert_eq!(
+            empty,
+            json!({
+                "ticket_path": "salsa-9-99",
+                "runs": [],
+                "current": null,
+                "spend": {
+                    "cost_usd": 0.0,
+                    "input_tokens": 0,
+                    "cached_input_tokens": 0,
+                    "output_tokens": 0,
+                    "invocations": 0,
+                },
+                "open_escalations": [],
+            })
+        );
+    }
+
     // --- frozen spellings ----------------------------------------------
 
     #[test]
@@ -2154,6 +2889,10 @@ mod tests {
     #[test]
     fn sub_status_spellings_are_frozen() {
         assert_eq!(SubStatus::Planning.label(), "planning");
+        assert_eq!(
+            SubStatus::DispatchedAwaitingEvidence.label(),
+            "dispatched-awaiting-evidence"
+        );
         assert_eq!(SubStatus::Converged.label(), "converged");
         assert_eq!(SubStatus::Ratified.label(), "ratified");
         assert_eq!(
@@ -2282,12 +3021,29 @@ mod tests {
             TICKET_PATH_PRESENT_PROJECTION,
             TICKET_PATH_ABSENT_PROJECTION,
         ] {
-            let query = runs_query(projection);
-            assert!(query.starts_with("SELECT "));
+            for with_dispatches in [false, true] {
+                let query = runs_query(projection, with_dispatches);
+                assert!(query.starts_with("SELECT "));
+            }
         }
-        // The absent-column variant must never name the column.
-        assert!(!runs_query(TICKET_PATH_ABSENT_PROJECTION).contains("declared_ticket_path"));
-        assert!(runs_query(TICKET_PATH_PRESENT_PROJECTION).contains("i.declared_ticket_path"));
+        // Absent-capability variants must never name the column/table.
+        for with_dispatches in [false, true] {
+            assert!(
+                !runs_query(TICKET_PATH_ABSENT_PROJECTION, with_dispatches)
+                    .contains("declared_ticket_path")
+            );
+            assert!(
+                runs_query(TICKET_PATH_PRESENT_PROJECTION, with_dispatches)
+                    .contains("i.declared_ticket_path")
+            );
+        }
+        for projection in [
+            TICKET_PATH_PRESENT_PROJECTION,
+            TICKET_PATH_ABSENT_PROJECTION,
+        ] {
+            assert!(!runs_query(projection, false).contains("execution_dispatches"));
+            assert!(runs_query(projection, true).contains("execution_dispatches"));
+        }
         // SALSA-3-18 additions are SELECT-only too.
         for sql in [
             SHOW_APPROVALS_SQL,
@@ -2295,6 +3051,7 @@ mod tests {
             SPEND_GROUPS_PRESENT_SQL,
             SPEND_GROUPS_ABSENT_SQL,
             SPEND_TOTAL_SQL,
+            TICKET_SPEND_SQL,
         ] {
             assert!(sql.starts_with("SELECT "));
         }
@@ -2302,10 +3059,22 @@ mod tests {
             TICKET_PATH_PRESENT_PROJECTION,
             TICKET_PATH_ABSENT_PROJECTION,
         ] {
-            assert!(show_run_query(projection).starts_with("SELECT "));
+            for with_dispatches in [false, true] {
+                assert!(show_run_query(projection, with_dispatches).starts_with("SELECT "));
+            }
+            assert!(!show_run_query(projection, false).contains("execution_dispatches"));
+            assert!(show_run_query(projection, true).contains("execution_dispatches"));
         }
-        assert!(!show_run_query(TICKET_PATH_ABSENT_PROJECTION).contains("declared_ticket_path"));
-        assert!(show_run_query(TICKET_PATH_PRESENT_PROJECTION).contains("i.declared_ticket_path"));
+        for with_dispatches in [false, true] {
+            assert!(
+                !show_run_query(TICKET_PATH_ABSENT_PROJECTION, with_dispatches)
+                    .contains("declared_ticket_path")
+            );
+            assert!(
+                show_run_query(TICKET_PATH_PRESENT_PROJECTION, with_dispatches)
+                    .contains("i.declared_ticket_path")
+            );
+        }
         // The capability gate exists for exactly one column; the absent
         // spend variant must never name it (and drops the join entirely).
         assert!(!SPEND_GROUPS_ABSENT_SQL.contains("declared_ticket_path"));
@@ -2893,6 +3662,7 @@ mod tests {
         assert!(serde_json::from_str::<Queue>("\"bogus\"").is_err());
         for sub_status in [
             SubStatus::Planning,
+            SubStatus::DispatchedAwaitingEvidence,
             SubStatus::Converged,
             SubStatus::Ratified,
             SubStatus::ExecutionDispatched,

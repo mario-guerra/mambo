@@ -6,6 +6,7 @@ mod kill;
 mod migrate;
 mod plan;
 mod runs;
+mod status;
 mod ticket;
 mod version;
 
@@ -210,11 +211,36 @@ enum Command {
         /// Only list runs in one queue.
         #[arg(long, value_enum)]
         queue: Option<runs::QueueArg>,
+        /// Only list runs whose ticket path is genuinely unknown
+        /// (SALSA-3-33): no declared intake value and no dispatch-carried
+        /// value.
+        #[arg(long)]
+        orphans: bool,
         /// Emit the compact JSON array of run summaries.
         #[arg(long)]
         json: bool,
         #[command(subcommand)]
         command: Option<RunsCommand>,
+    },
+    /// Ticket-centric rollup (SALSA-3-33): every run for one ticket in
+    /// dispatch order with takes, the current run and its stage/attempt,
+    /// cumulative spend, and open escalations. Read-only.
+    Status {
+        /// Full ticket path (e.g. docs/tickets/phase-3/SALSA-3-33-….md) or
+        /// a short id matched case-insensitively against the file name
+        /// (e.g. SALSA-3-33). An ambiguous short id is refused with the
+        /// candidate paths.
+        ticket: String,
+        /// Emit the rollup as one compact JSON object:
+        /// {"ticket_path","runs":[{"take","current","summary":{run
+        /// summary}}],"current":{"request_id","take","queue","sub_status",
+        /// "stage":{"name","verdict","attempts"}|null}|null,
+        /// "spend":{"cost_usd","input_tokens","cached_input_tokens",
+        /// "output_tokens","invocations"},"open_escalations":[
+        /// {"request_id","gate"}]}. A ticket with no runs emits the same
+        /// shape with empty runs and zero spend.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -489,13 +515,15 @@ fn main() -> ExitCode {
         }) => kill::kill_command(request_id.as_deref(), all, yes),
         Some(Command::Runs {
             queue,
+            orphans,
             json,
             command,
         }) => match command {
-            None => runs::runs_command(queue, json),
+            None => runs::runs_command(queue, orphans, json),
             Some(RunsCommand::Show { request_id, json }) => runs::show_command(&request_id, json),
             Some(RunsCommand::Spend { json }) => runs::spend_command(json),
         },
+        Some(Command::Status { ticket, json }) => status::status_command(&ticket, json),
         None => {
             println!("salsa {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
