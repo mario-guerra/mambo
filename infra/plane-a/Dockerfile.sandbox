@@ -103,6 +103,39 @@ ENV CARGO_BUILD_JOBS=4
 ENV CARGO_INCREMENTAL=0
 ENV CARGO_PROFILE_DEV_DEBUG=0
 
+# Node.js ecosystem toolchain (gap #61: the execution plane was Rust-only
+# and every npm fetch died in a human egress disposition). Node.js LTS,
+# pinned by exact release version AND per-architecture SHA-256 taken from
+# the official SHASUMS256.txt published for the release
+# (https://nodejs.org/dist/v26.14.0/SHASUMS256.txt). The download is
+# checksum-verified before install; a mismatch fails the build. npm ships
+# inside the Node tarball (11.21.3 for this release), so no separate
+# installer runs. The binaries are symlinked into /usr/local/bin (same
+# convention as the PostgreSQL block below), which is on BOTH the login
+# shell PATH (/etc/profile's default includes /usr/local/bin) and the
+# shell-free `docker exec` argv PATH, so no profile.d entry is needed.
+ARG NODE_VERSION=26.14.0
+ARG NODE_SHA256_ARM64=99064162db575e6a4cf77a6c34ea278b41d535808078766ec6ebd833915e872b
+ARG NODE_SHA256_AMD64=9d71dc178e15eb59247e7acfc863b1ad501d0c8feffbec81ff775d43cfb0e8f1
+RUN set -eux; \
+    case "${TARGETARCH}" in \
+      arm64) node_arch="arm64"; node_sha="${NODE_SHA256_ARM64}" ;; \
+      amd64) node_arch="x64"; node_sha="${NODE_SHA256_AMD64}" ;; \
+      *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSLo /tmp/node.tar.xz \
+      "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz"; \
+    echo "${node_sha}  /tmp/node.tar.xz" | sha256sum -c -; \
+    mkdir -p /usr/local/node; \
+    tar -xJf /tmp/node.tar.xz -C /usr/local/node --strip-components=1; \
+    rm -f /tmp/node.tar.xz; \
+    for tool in node npm npx corepack; do \
+      ln -sf "/usr/local/node/bin/${tool}" "/usr/local/bin/${tool}"; \
+    done; \
+    [ "$(node --version)" = "v${NODE_VERSION}" ]; \
+    npm --version; \
+    bash -lc 'node --version && npm --version'
+
 # Throwaway PostgreSQL for DB-gated tests (SALSA-3-25 dogfood): some
 # workspace tests are gated on a disposable postgres the stage agent
 # provisions itself (initdb + pg_ctl on an in-container loopback port,
