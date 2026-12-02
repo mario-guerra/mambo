@@ -20,12 +20,12 @@ export default function SiteFooter({ className = '' }) {
           <Link href="/architecture/" style={{ color: 'var(--mambo-amber)', textDecoration: 'none' }}>
             Architecture
           </Link>{' '}
-          · <a href={REPO_URL}>GitHub (mario-guerra/salsa)</a> ·{' '}
+          · <a href={REPO_URL}>GitHub (mario-guerra/mambo)</a> ·{' '}
           <a href={`${REPO_URL}/blob/main/docs/enterprise-gap-ledger.md`}>Enterprise Gap Ledger</a>
         </div>
         <div className="footer-panic">
           <strong>DON&apos;T PANIC.</strong>
-          <span>$ mambo kill --all · FAIL-CLOSED BY CONSTRUCTION</span>
+          <span>$ mambo kill --all --yes · FAIL-CLOSED BY CONSTRUCTION</span>
         </div>
       </div>
     </footer>

@@ -20,14 +20,18 @@ git clone https://github.com/mario-guerra/mambo
 cp infra/compose/.env.example infra/compose/.env
 docker compose -f infra/compose/docker-compose.yml up -d
 
-# 2. Lint ($0.00), submit & rehearse locally
+# 2. Lint ($0.00), plan, approve, execute
 mambo ticket lint docs/tickets/my-ticket.md
-mambo submit docs/tickets/my-ticket.md --repo /path/to/repo
-mambo publish --target local --dry-run
-mambo publish --target local
+mambo plan docs/tickets/my-ticket.md
+mambo escalation list
+mambo approve plan <request-id> --approver <you>
+mambo execute <request-id>
 
-# 3. Inspect diff & verify cryptographic receipt
-git diff main...mambo/<request-id>
+# 3. Publish locally (rehearse first), inspect, verify
+mambo publish <request-id> --target local --dry-run
+mambo publish <request-id> --target local
+# note: branches & env vars keep the pre-rebrand name SALSA
+git diff main...salsa/<request-id>
 mambo verify-chain`;
 
 export default function Home() {
@@ -50,7 +54,7 @@ export default function Home() {
               </span>
               <span className="live-badge">
                 <span className="pulse-dot" />
-                VERIFY-CHAIN: CLEAN · SEQ 115 · SHA256:4B6F6809
+                VERIFY-CHAIN: CLEAN · SEQ 115 · RECORDED 2026-12-01
               </span>
             </div>
 
@@ -91,11 +95,11 @@ export default function Home() {
                   The entry for MAMBO was recently expanded from <code>Autonomous</code> to{' '}
                   <strong>Mostly Autonomous</strong>—because it merges itself whenever the
                   evidence bar clears, escalates whenever blast radius or doubt spikes, and{' '}
-                  <code>mambo kill --all</code> is always one command away.
+                  <code>mambo kill --all --yes</code> is always one command away.
                 </p>
                 <div className="slip-receipt">
                   <span>LOT 01a21e49 · SEQ 115</span>
-                  <span style={{ color: '#0B7A54' }}>$0.92 · CLEAN</span>
+                  <span style={{ color: 'var(--mambo-emerald-ink)' }}>$0.92 · CLEAN</span>
                 </div>
               </aside>
             </div>
@@ -133,7 +137,7 @@ export default function Home() {
                 <h3>No model grades its own homework.</h3>
                 <p>
                   Planning, critique, review, and test are separate schema-enforced stages
-                  (<code>stage-contract.v0</code>, 76 AJV invariants). Evaluator model sets must
+                  (<code>stage-contract.v0</code>, 70+ schema invariants). Evaluator model sets must
                   be provably disjoint from author model sets—checked on the evidence chain, not
                   by prompt convention.
                 </p>
@@ -176,7 +180,7 @@ export default function Home() {
               </div>
               <div className="pipe-row">
                 <span className="pipe-num">S2</span>
-                <h3 className="pipe-name">Plan &amp; adversarial critique<small>ARCHITECT → CRITIQUE → REVISE → HAPPY-GATE</small></h3>
+                <h3 className="pipe-name">Plan &amp; adversarial critique<small>ARCHITECT → CRITIQUE → REVISE → HAPPY-GATE (CLEAN-EXIT CHECK)</small></h3>
                 <p className="pipe-detail">
                   One model writes the plan; a <strong>provably different model set</strong>{' '}
                   attacks it. Critique loops until defects clear or the loop exhausts and
@@ -216,8 +220,9 @@ export default function Home() {
                 <h3 className="pipe-name">Policy-gated merge<small>EVIDENCE BAR = f(BLAST RADIUS × REVERSIBILITY)</small></h3>
                 <p className="pipe-detail">
                   No hardcoded human-in-the-loop ritual. When every required gate for the
-                  change&apos;s tier clears on the hash chain, <strong>MAMBO merges with zero
-                  human touch</strong>—plus a permanent ≥10% post-merge sampling floor. Any gate
+                  change&apos;s tier clears on the hash chain, the ratified policy computes the
+                  merge disposition: at full ratchet, <strong>an autonomous merge with zero
+                  human touch</strong>, plus a permanent ≥10% post-merge sampling floor. Any gate
                   failure, or any touch of locked territory, halts fail-closed and wakes a named
                   approver with a cryptographic receipt.
                 </p>
@@ -234,13 +239,13 @@ export default function Home() {
                   can be undone.
                 </p>
                 <p>
-                  Emergency override is one command, always: <code>mambo kill --all</code> fences
+                  Emergency override is one command, always: <code>mambo kill --all --yes</code> fences
                   running workflows, terminates sandboxes, and appends a signed kill record to
                   the chain.
                 </p>
               </div>
               <table className="tier-table">
-                <caption>MERGE DISPOSITION WHEN ALL MACHINE GATES ARE GREEN</caption>
+                <caption>WHAT THE RATIFIED POLICY COMPUTES AT FULL RATCHET, ALL MACHINE GATES GREEN</caption>
                 <thead>
                   <tr>
                     <th scope="col">TIER</th>
@@ -274,6 +279,15 @@ export default function Home() {
                     <td className="verdict-human">■ ESCALATED · FAIL-CLOSED</td>
                   </tr>
                 </tbody>
+                <tfoot>
+                  <tr>
+                    <td colSpan={3} className="tier-footnote">
+                      Autonomy is earned: the ratchet starts at mandatory review, promotes on
+                      30-outcome track records, and no tier auto-merges until automated revert
+                      (and its test) exists for the repo class (risk-tiers.md, public).
+                    </td>
+                  </tr>
+                </tfoot>
               </table>
             </div>
           </div>
@@ -322,12 +336,13 @@ export default function Home() {
 
               <article className="poster-tile tile-white">
                 <div>
-                  <div className="tile-tag" style={{ color: '#0B7A54' }}>RUN 01a21e49 · SEQ 115</div>
-                  <div className="giant-stat" style={{ color: '#0B7A54' }}>$0.92</div>
+                  <div className="tile-tag" style={{ color: 'var(--mambo-emerald-ink)' }}>RUN 01a21e49 · SEQ 115</div>
+                  <div className="giant-stat" style={{ color: 'var(--mambo-emerald-ink)' }}>$0.92</div>
                   <h3>The factory built its own CLI verb.</h3>
                 </div>
                 <p style={{ marginTop: 14 }}>
-                  Planned, coded in Plane-A sandbox, reviewed by a disjoint model, tested green,
+                  Planned, coded in the Plane-A sandbox (the isolated Linux build sandbox),
+                  reviewed by a disjoint model, tested green,
                   published with rendered evidence, and revoked its scoped token cleanly (6.1% of
                   budget).
                 </p>
@@ -365,7 +380,7 @@ export default function Home() {
                 </div>
                 <pre className="proof-shell">
                   <span className="proof-cmd">
-                    $ psql &quot;$FACTORY_WRITER_URL&quot; -c &apos;DELETE FROM evidence_records&apos;
+                    $ psql &quot;$FACTORY_WRITER_DATABASE_URL&quot; -c &apos;DELETE FROM evidence_records&apos;
                   </span>
                   {'\n'}
                   <span className="proof-denied">ERROR:  permission denied for table evidence_records</span>
@@ -413,7 +428,7 @@ export default function Home() {
                   </li>
                   <li>
                     <strong>Schema-enforced disjoint critique &amp; review</strong> — evaluators
-                    cannot grade their own homework (76 AJV invariants)
+                    cannot grade their own homework
                   </li>
                   <li>
                     <strong>Atomic daily USD reservation ledger</strong> — fail-closed admission
@@ -503,7 +518,7 @@ export default function Home() {
                   <span className="idx-plus">+</span>
                 </summary>
                 <div className="idx-ans">
-                  <code>mambo kill --all</code> immediately fences running Restate workflows,
+                  <code>mambo kill --all --yes</code> immediately fences running Restate workflows,
                   terminates active Plane-A containers, and appends a signed kill record to the
                   evidence chain. Don&apos;t panic.
                 </div>
@@ -525,6 +540,11 @@ export default function Home() {
                   → Local target default; opt-in GitHub App PRs when ready
                   <br />
                   → Any OpenAI-compatible commercial or local endpoint
+                  <br />
+                  → SALSA was MAMBO&apos;s pre-rebrand working name; <code>salsa/&lt;request-id&gt;</code>{' '}
+                  branches and <code>SALSA_*</code> env vars are immutable history, and{' '}
+                  <code>mambo</code> is an identical alias (
+                  <a href={`${REPO_URL}/blob/main/docs/naming-history.md`}>naming history</a>)
                 </p>
               </div>
               <div className="code-shell">
@@ -535,14 +555,19 @@ export default function Home() {
                   {'\n'}cp infra/compose/.env.example infra/compose/.env
                   {'\n'}docker compose -f infra/compose/docker-compose.yml up -d
                   {'\n\n'}
-                  <span className="code-comment"># 2. Lint ($0.00), submit &amp; rehearse locally</span>
+                  <span className="code-comment"># 2. Lint ($0.00), plan, approve, execute</span>
                   {'\n'}mambo ticket lint docs/tickets/my-ticket.md
-                  {'\n'}mambo submit docs/tickets/my-ticket.md --repo /path/to/repo
-                  {'\n'}mambo publish --target local --dry-run
-                  {'\n'}mambo publish --target local
+                  {'\n'}mambo plan docs/tickets/my-ticket.md
+                  {'\n'}mambo escalation list
+                  {'\n'}mambo approve plan &lt;request-id&gt; --approver &lt;you&gt;
+                  {'\n'}mambo execute &lt;request-id&gt;
                   {'\n\n'}
-                  <span className="code-comment"># 3. Inspect diff &amp; verify cryptographic receipt</span>
-                  {'\n'}git diff main...mambo/&lt;request-id&gt;
+                  <span className="code-comment"># 3. Publish locally (rehearse first), inspect, verify</span>
+                  {'\n'}mambo publish &lt;request-id&gt; --target local --dry-run
+                  {'\n'}mambo publish &lt;request-id&gt; --target local
+                  {'\n'}
+                  <span className="code-comment"># note: branches &amp; env vars keep the pre-rebrand name SALSA</span>
+                  {'\n'}git diff main...salsa/&lt;request-id&gt;
                   {'\n'}mambo verify-chain
                 </pre>
               </div>
@@ -567,7 +592,7 @@ export default function Home() {
                   <div className="read-tag">ON-SITE · LONG READ</div>
                   <h3>Field Guide: Building an AI Software Factory</h3>
                   <p>
-                    723 lines of lessons, pitfalls, and resolutions from building MAMBO—written
+                    A long read of lessons, pitfalls, and resolutions from building MAMBO—written
                     junior-readable, every claim traced to a repo document, every dollar figure
                     real. The one document to read before building your own factory.
                   </p>
@@ -580,7 +605,7 @@ export default function Home() {
                   <div className="read-tag">GITHUB · RADICAL HONESTY</div>
                   <h3>Enterprise Gap Ledger</h3>
                   <p>
-                    47 recorded design gaps with enterprise remediations, maintained live. What
+                    50+ recorded design gaps with enterprise remediations, maintained live. What
                     is n=1 today, what hardens it tomorrow—published, not hidden.
                   </p>
                 </div>

@@ -21,7 +21,7 @@ export const metadata = {
   },
 };
 
-const REPO_BLOB = 'https://github.com/mario-guerra/salsa/blob/main/docs/';
+const REPO_BLOB = 'https://github.com/mario-guerra/mambo/blob/main/docs/';
 const SNAPSHOT_DATE = '2026-12-01';
 
 const NAV_LINKS = [
@@ -76,7 +76,14 @@ export default async function FieldGuidePage() {
                 docs/software-factory-field-guide.md
               </a>{' '}
               (snapshot taken {SNAPSHOT_DATE}). The repository copy is the canonical,
-              continuously maintained source of truth; if they disagree, trust the repo.
+              continuously maintained source of truth; if they disagree, trust the repo. SALSA
+              was MAMBO&apos;s pre-rebrand working name; ticket IDs (<code>SALSA-N-NN</code>),{' '}
+              <code>salsa/&lt;request-id&gt;</code> branches, and <code>SALSA_*</code> env vars
+              are immutable history, and <code>mambo</code> is an identical alias (
+              <a href="https://github.com/mario-guerra/mambo/blob/main/docs/naming-history.md">
+                naming history
+              </a>
+              ).
             </div>
 
             <article className="guide" dangerouslySetInnerHTML={{ __html: html }} />

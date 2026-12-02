@@ -22,6 +22,7 @@
   --mambo-amber-mid: #D97706;
   --mambo-amber-lo: #B45309;
   --mambo-emerald: #10B981;
+  --mambo-emerald-ink: #0B7A54; /* verified state on cream/light surfaces */
   --mambo-vermilion: #E11D48;
 
   /* Typography */
@@ -145,8 +146,8 @@ body::after {
 .nav-links a:hover { color: var(--mambo-amber); }
 
 .nav-pill {
-  background: var(--mambo-vermilion);
-  color: var(--mambo-cream) !important;
+  background: var(--mambo-amber);
+  color: var(--mambo-ink-dark) !important;
   font-weight: 700;
   padding: 7px 13px;
   transform: rotate(-1.6deg);
@@ -347,7 +348,7 @@ body::after {
   background: var(--mambo-cream);
   color: var(--mambo-obsidian);
   padding: 24px 24px 22px;
-  border-top: 8px solid var(--mambo-vermilion);
+  border-top: 8px solid var(--mambo-amber);
   transform: rotate(1.4deg);
   box-shadow: 0 28px 64px rgba(0, 0, 0, 0.65);
   position: relative;
@@ -357,7 +358,7 @@ body::after {
   font-family: var(--font-mono);
   font-size: 0.7rem;
   font-weight: 700;
-  color: var(--mambo-vermilion);
+  color: var(--mambo-amber-lo);
   margin-bottom: 10px;
   display: flex;
   justify-content: space-between;
@@ -585,6 +586,14 @@ body::after {
 .tier-table .verdict-auto { color: var(--mambo-emerald); font-weight: 700; }
 .tier-table .verdict-human { color: var(--mambo-vermilion); font-weight: 700; }
 
+.tier-table .tier-footnote {
+  color: var(--mambo-muted);
+  font-size: 0.7rem;
+  font-weight: 400;
+  border-bottom: none;
+  padding-top: 14px;
+}
+
 /* ============ Sleeve Cream incident magazine band ============ */
 .magazine-band {
   background: var(--mambo-cream);
@@ -594,7 +603,7 @@ body::after {
   clip-path: polygon(0 36px, 100% 0, 100% calc(100% - 36px), 0 100%);
 }
 
-.magazine-band .sec-kicker { color: var(--mambo-vermilion); }
+.magazine-band .sec-kicker { color: var(--mambo-amber-lo); }
 .magazine-band .sec-lead { color: #3A3F47; }
 .magazine-band .sec-lead strong { color: var(--mambo-obsidian); }
 

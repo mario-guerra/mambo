@@ -1,7 +1,7 @@
 import Link from 'next/link';
 import LogoMark from './LogoMark';
 
-const REPO_URL = 'https://github.com/mario-guerra/salsa';
+const REPO_URL = 'https://github.com/mario-guerra/mambo';
 
 export default function SiteNav({ links, domainBadge = 'mambo.build' }) {
   return (

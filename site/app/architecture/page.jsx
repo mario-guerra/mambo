@@ -17,8 +17,8 @@ export const metadata = {
   },
 };
 
-const ARTIFACTS_URL = 'https://github.com/mario-guerra/salsa/tree/main/architecture-artifacts';
-const ARTIFACTS_BLOB = 'https://github.com/mario-guerra/salsa/blob/main/architecture-artifacts';
+const ARTIFACTS_URL = `${REPO_URL}/tree/main/architecture-artifacts`;
+const ARTIFACTS_BLOB = `${REPO_URL}/blob/main/architecture-artifacts`;
 
 const NAV_LINKS = [
   { href: '/', label: 'HOME' },
@@ -52,7 +52,8 @@ const DIAGRAMS = [
     title: 'The planning loop',
     body: (
       <>
-        Architect, critique, revise, happy-gate, policy, and the planning package — the workflow
+        Architect, critique, revise, happy-gate (the clean-exit check), policy, and the planning
+        package — the workflow
         that turns a request into an evidence-backed plan. Revise always returns to critique, a
         critique <strong>GO</strong> is the only entry to the happy-gate, and exhausting the loop
         escalates to a human. This is where the disjoint adversarial critique premise becomes a

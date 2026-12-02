@@ -4,7 +4,7 @@ const ITEMS = [
   '■ BREAK ON 2 DISJOINT CRITIQUE',
   '● SHA-256 INSERT-ONLY EVIDENCE',
   '■ $0.00 TICKET LINT REFUSALS',
-  "● DON'T PANIC · $ mambo kill --all",
+  "● DON'T PANIC · $ mambo kill --all --yes",
 ];
 
 // Marquee duplicates its track for a seamless -50% translate loop.
