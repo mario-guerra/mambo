@@ -19,8 +19,8 @@ use axum::{
     routing::{get, post},
 };
 use contracts::{
-    ExecutionPlane, PolicyDecisionValue, REQUEST_SCHEMA_VERSION, RequestEnvelope, RequestTarget,
-    RequestType, RiskTier, ticket_lint,
+    ExecutionPlane, PROGRAM_REQUEST_SCHEMA_VERSION, PolicyDecisionValue, ProgramRequestEnvelope,
+    REQUEST_SCHEMA_VERSION, RequestEnvelope, RequestTarget, RequestType, RiskTier, ticket_lint,
 };
 use jsonschema::Validator;
 use serde::{Deserialize, Serialize};
@@ -35,6 +35,8 @@ pub use store::{IntakeRecord, IntakeStore, MemoryStore, StoreError};
 
 const REQUEST_SCHEMA: &str =
     include_str!("../../../contracts/schemas/request-envelope.v0.schema.json");
+const PROGRAM_REQUEST_SCHEMA: &str =
+    include_str!("../../../contracts/schemas/program-request.v0.schema.json");
 
 /// Harness-derived default for the pinned checkout reference (N1).
 pub const DEFAULT_CHECKOUT_REF: &str = "salsa";
@@ -66,6 +68,7 @@ pub struct IntakeState(Arc<IntakeInner>);
 struct IntakeInner {
     operator_token: String,
     validator: Validator,
+    program_validator: Validator,
     locked_globs: Vec<String>,
     local_repositories: HashMap<String, PathBuf>,
     initiator: WorkflowInitiator,
@@ -252,6 +255,10 @@ impl IntakeState {
             .map_err(|error| IntakeError::Schema(error.to_string()))?;
         let validator = jsonschema::validator_for(&schema)
             .map_err(|error| IntakeError::Schema(error.to_string()))?;
+        let program_schema: Value = serde_json::from_str(PROGRAM_REQUEST_SCHEMA)
+            .map_err(|error| IntakeError::Schema(error.to_string()))?;
+        let program_validator = jsonschema::validator_for(&program_schema)
+            .map_err(|error| IntakeError::Schema(error.to_string()))?;
         let locked_globs = load_locked_globs(trusted_root)
             .map_err(|error| IntakeError::LockedFiles(error.to_string()))?;
         let http = reqwest::Client::builder()
@@ -261,6 +268,7 @@ impl IntakeState {
         Ok(Self(Arc::new(IntakeInner {
             operator_token,
             validator,
+            program_validator,
             locked_globs,
             local_repositories,
             initiator,
@@ -319,6 +327,14 @@ impl IntakeState {
     }
 
     async fn submit(&self, value: Value) -> Result<SubmissionResponse, ApiError> {
+        // SALSA-3-34: program (epic) requests share the submission endpoint;
+        // the declared schema version routes them to the program admission
+        // path with its own canonical schema and classifier kind label.
+        if value.get("schema_version").and_then(Value::as_str)
+            == Some(PROGRAM_REQUEST_SCHEMA_VERSION)
+        {
+            return self.submit_program(value).await;
+        }
         let errors: Vec<String> = self
             .0
             .validator
@@ -421,6 +437,143 @@ impl IntakeState {
         Ok(submission_response(&authoritative, invocation_id))
     }
 
+    /// Admits a program (epic) request (SALSA-3-34): same durable admission
+    /// discipline as plan requests — validate, classify against
+    /// `.lockedfiles` and the risk-tier classes, pin targets, prove the
+    /// declared epic readable at the pinned commit, persist the record, and
+    /// only then dispatch the durable program workflow.
+    async fn submit_program(&self, value: Value) -> Result<SubmissionResponse, ApiError> {
+        let errors: Vec<String> = self
+            .0
+            .program_validator
+            .iter_errors(&value)
+            .map(|error| error.to_string())
+            .collect();
+        if !errors.is_empty() {
+            return Err(ApiError::InvalidSchema(errors));
+        }
+        let mut request: ProgramRequestEnvelope = serde_json::from_value(value)
+            .map_err(|error| ApiError::InvalidEnvelope(error.to_string()))?;
+        let id = request.id.to_string();
+        let ticket_digest = program_digest(&request)?;
+        if let Some(existing) = self.0.store.find_record(&id).await.map_err(store_error)? {
+            return self
+                .resolve_program_resubmission(existing, &ticket_digest, &mut request)
+                .await;
+        }
+        let classification = classify_program_request(&request.targets, &self.0.locked_globs);
+        let tier = classification.tier;
+        request.risk.tier = tier;
+        request.execution_profile.plane_requirements = vec![ExecutionPlane::LinuxContainer];
+        let policy_decision = if tier == RiskTier::T3 {
+            PolicyDecisionValue::HumanApprovalRequired
+        } else {
+            PolicyDecisionValue::AutoProceed
+        };
+        let target_refs = pin_targets(&request.targets, &self.0.local_repositories)?;
+        // Fail-closed epic readability (the epic is free-form, so there is
+        // no document lint): the declared epic must exist as a UTF-8 blob at
+        // the pinned commit before anything durable happens.
+        verify_pinned_epic(&request.targets, &target_refs, &self.0.local_repositories)?;
+        let record = IntakeRecord {
+            request_id: id.clone(),
+            ticket_digest: ticket_digest.clone(),
+            requester_principal: request.requester.principal.clone(),
+            submitted_at: request.created_at,
+            risk_tier: tier,
+            target_refs,
+            policy_rule: format!("{}@{}", classification.rule, policy::POLICY_VERSION),
+            policy_decision,
+            declared_ticket_path: None,
+        };
+        self.0
+            .store
+            .insert_record(&record)
+            .await
+            .map_err(store_error)?;
+        let authoritative = self
+            .0
+            .store
+            .find_record(&id)
+            .await
+            .map_err(store_error)?
+            .ok_or_else(|| ApiError::Internal("admitted record is unreadable".to_owned()))?;
+        if authoritative.ticket_digest != ticket_digest {
+            return Err(duplicate_conflict(&id));
+        }
+        let invocation_id = self
+            .initiate_program_workflow(&id, &request, &authoritative.target_refs)
+            .await?;
+        let invocation_id = self
+            .0
+            .store
+            .record_invocation(&id, &invocation_id)
+            .await
+            .map_err(store_error)?;
+        Ok(submission_response(&authoritative, invocation_id))
+    }
+
+    /// Program twin of [`Self::resolve_resubmission`].
+    async fn resolve_program_resubmission(
+        &self,
+        existing: IntakeRecord,
+        ticket_digest: &str,
+        request: &mut ProgramRequestEnvelope,
+    ) -> Result<SubmissionResponse, ApiError> {
+        if existing.ticket_digest != ticket_digest {
+            return Err(duplicate_conflict(&existing.request_id));
+        }
+        if let Some(invocation_id) = self
+            .0
+            .store
+            .find_invocation(&existing.request_id)
+            .await
+            .map_err(store_error)?
+        {
+            return Ok(submission_response(&existing, invocation_id));
+        }
+        request.risk.tier = existing.risk_tier;
+        request.execution_profile.plane_requirements = vec![ExecutionPlane::LinuxContainer];
+        let invocation_id = self
+            .initiate_program_workflow(&existing.request_id, request, &existing.target_refs)
+            .await?;
+        let invocation_id = self
+            .0
+            .store
+            .record_invocation(&existing.request_id, &invocation_id)
+            .await
+            .map_err(store_error)?;
+        Ok(submission_response(&existing, invocation_id))
+    }
+
+    /// Submits the program workflow invocation with the durable async send
+    /// form (`POST {ingress}/ProgramWorkflow/{request_id}/run/send`).
+    async fn initiate_program_workflow(
+        &self,
+        request_id: &str,
+        envelope: &ProgramRequestEnvelope,
+        target_refs: &[String],
+    ) -> Result<String, ApiError> {
+        let initiator = match &self.0.initiator {
+            WorkflowInitiator::Stub => return Ok("stub-invocation".to_owned()),
+            WorkflowInitiator::Restate(initiator) => initiator,
+        };
+        let body = json!({
+            "request": {
+                "request": envelope,
+                "target_refs": target_refs,
+                "checkout_ref": initiator.checkout_ref,
+                "context_budget_bytes": initiator.context_budget_bytes,
+                "rejection_note": Value::Null,
+            }
+        });
+        let url = format!(
+            "{}/ProgramWorkflow/{request_id}/run/send",
+            initiator.ingress_url.trim_end_matches('/')
+        );
+        self.send_workflow(url, &body).await
+    }
+
     /// Resolves a re-submitted request id against its immutable admission
     /// record: identical payloads are idempotent (the stored correlation is
     /// returned, re-dispatching only when the invocation was never
@@ -487,11 +640,18 @@ impl IntakeState {
             "{}/PlanWorkflow/{request_id}/plan/send",
             initiator.ingress_url.trim_end_matches('/')
         );
+        self.send_workflow(url, &body).await
+    }
+
+    /// Posts a durable async workflow send and surfaces the invocation id,
+    /// treating a repeated workflow key (HTTP 409 + `x-restate-id`) as the
+    /// idempotent success it is.
+    async fn send_workflow(&self, url: String, body: &Value) -> Result<String, ApiError> {
         let response = self
             .0
             .http
             .post(url)
-            .json(&body)
+            .json(body)
             .send()
             .await
             .map_err(|error| {
@@ -734,6 +894,36 @@ fn classification(request_type: RequestType, tier: RiskTier, rule: &str) -> Clas
     Classification {
         tier,
         rule: format!("intake.{}.{}", request_type.as_str(), rule),
+    }
+}
+
+/// Runs the landed classifier for a program (epic) request from a trusted
+/// runtime repository/config root (SALSA-3-34).
+pub fn classify_landed_program_request_with_root(
+    targets: &[RequestTarget],
+    trusted_root: &Path,
+) -> Result<Classification, IntakeError> {
+    let locked_globs = load_locked_globs(trusted_root)
+        .map_err(|error| IntakeError::LockedFiles(error.to_string()))?;
+    Ok(classify_program_request(targets, &locked_globs))
+}
+
+/// Deterministically classifies a program request's declared epic paths
+/// with the same `.lockedfiles` and risk-tier classes as every other
+/// request kind; only the rule's kind label differs.
+pub fn classify_program_request(
+    targets: &[RequestTarget],
+    locked_globs: &[String],
+) -> Classification {
+    let planning = classify_request(RequestType::Plan, targets, locked_globs);
+    let prefix = format!("intake.{}.", RequestType::Plan.as_str());
+    let rule = planning
+        .rule
+        .strip_prefix(&prefix)
+        .unwrap_or(&planning.rule);
+    Classification {
+        tier: planning.tier,
+        rule: format!("intake.program.{rule}"),
     }
 }
 
@@ -1030,6 +1220,49 @@ fn ticket_digest(envelope: &RequestEnvelope) -> Result<String, ApiError> {
     Ok(format!("sha256:{:x}", Sha256::digest(canonical.as_bytes())))
 }
 
+/// Program twin of [`ticket_digest`]: canonical serialization of the parsed
+/// program envelope as submitted, before intake's tier/plane overrides.
+fn program_digest(envelope: &ProgramRequestEnvelope) -> Result<String, ApiError> {
+    let canonical = serde_json::to_string(envelope)
+        .map_err(|error| ApiError::Internal(format!("envelope is unserializable: {error}")))?;
+    Ok(format!("sha256:{:x}", Sha256::digest(canonical.as_bytes())))
+}
+
+/// SALSA-3-34: fail-closed epic readability for program admission. The epic
+/// is the first declared path of the first target, read from the pinned
+/// commit object. Unlike plan tickets the epic is free-form, so only
+/// existence/UTF-8 readability is enforced — no document lint.
+fn verify_pinned_epic(
+    targets: &[RequestTarget],
+    target_refs: &[String],
+    repositories: &HashMap<String, PathBuf>,
+) -> Result<(), ApiError> {
+    let target = targets.first().ok_or_else(|| {
+        ApiError::TicketUnreadable("program request declares no targets".to_owned())
+    })?;
+    let epic_path = target
+        .paths
+        .as_ref()
+        .and_then(|paths| paths.first())
+        .ok_or_else(|| {
+            ApiError::TicketUnreadable(
+                "program request declares no epic path (targets[0].paths[0])".to_owned(),
+            )
+        })?;
+    let repository = repositories.get(&target.repo).ok_or_else(|| {
+        ApiError::Internal(format!(
+            "pinned repository `{}` has no local checkout",
+            target.repo
+        ))
+    })?;
+    let sha = target_refs
+        .first()
+        .and_then(|pin| pin.rsplit_once('@'))
+        .map(|(_, sha)| sha)
+        .ok_or_else(|| ApiError::Internal("pinned target ref is malformed".to_owned()))?;
+    read_pinned_ticket(repository, sha, epic_path).map(|_| ())
+}
+
 fn store_error(error: StoreError) -> ApiError {
     ApiError::Internal(error.to_string())
 }
@@ -1177,6 +1410,12 @@ None.
             [0x23, 0x20, 0xff, 0xfe, 0x0a],
         )
         .expect("write ticket fixture");
+        std::fs::create_dir_all(path.join("docs/epics")).expect("create epics directory");
+        std::fs::write(
+            path.join("docs/epics/epic.md"),
+            "# Epic: Test program\n\nBudget envelope: $40.00 USD\n",
+        )
+        .expect("write epic fixture");
         run_git(&path, ["add", "."]);
         run_git(&path, ["commit", "-qm", "fixture"]);
         let output = Command::new("git")
@@ -2063,6 +2302,203 @@ None.
         let document = serde_json::to_value(document).expect("serialize OpenAPI document");
         assert!(document["paths"]["/requests"]["post"]["requestBody"].is_object());
         assert!(document["paths"]["/requests/{id}"]["get"]["responses"]["200"].is_object());
+        std::fs::remove_dir_all(repository).expect("remove fixture repo");
+    }
+
+    // --- SALSA-3-34: program (epic) admission -------------------------
+
+    /// A schema-valid `program-request.v0` envelope whose epic is the
+    /// committed fixture brief.
+    fn program_request() -> Value {
+        json!({
+            "schema_version": "program-request.v0",
+            "id": REQUEST_ID,
+            "created_at": "2026-12-02T12:00:00Z",
+            "type": "program",
+            "requester": {"principal": "operator", "kind": "human"},
+            "purpose": "Produce a PRD for the test epic",
+            "targets": [{
+                "repo": TARGET_REPO,
+                "ref": "HEAD",
+                "paths": ["docs/epics/epic.md"]
+            }],
+            "outcome": "A ratified PRD",
+            "risk": {"tier": "T0", "reversibility": "reversible"},
+            "authority": {"max_credential_ttl_seconds": 300},
+            "budgets": {"wall_time_seconds": 3600, "cost_usd": 40.0},
+            "execution_profile": {"plane_requirements": ["macos"]},
+            "rollout_profile": "plan-only"
+        })
+    }
+
+    /// Spawns a mock Restate ingress for the program workflow, capturing
+    /// each `(workflow key, send body)`.
+    async fn program_mock_ingress() -> (String, Arc<std::sync::Mutex<Option<(String, Value)>>>) {
+        use axum::{Router as MockRouter, extract::Path as MockPath, routing::post as mock_post};
+        let received: Arc<std::sync::Mutex<Option<(String, Value)>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let sink = received.clone();
+        let mock = MockRouter::new().route(
+            "/ProgramWorkflow/{id}/run/send",
+            mock_post(
+                move |MockPath(id): MockPath<String>,
+                      axum::Json(body): axum::Json<Value>| async move {
+                    *sink.lock().expect("mock sink") = Some((id, body));
+                    axum::Json(json!({ "invocationId": "inv_prog123", "status": "Accepted" }))
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mock ingress listener");
+        let url = format!("http://{}", listener.local_addr().expect("mock address"));
+        tokio::spawn(async move {
+            axum::serve(listener, mock).await.expect("mock ingress");
+        });
+        (url, received)
+    }
+
+    /// SALSA-3-34 AC2: a valid epic submission is admitted (202 with the
+    /// invocation id) and dispatches the durable program workflow send with
+    /// the pinned targets, the scheduler-owned plane decision, and a null
+    /// rejection note (first run).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn program_admission_initiates_the_program_workflow() {
+        let (ingress_url, received) = program_mock_ingress().await;
+        let (repository, expected_sha) = fixture_repository();
+        let state = state_with_parts(
+            repository.clone(),
+            WorkflowInitiator::Restate(RestateInitiator {
+                ingress_url,
+                checkout_ref: "salsa".to_owned(),
+                context_budget_bytes: 524_288,
+            }),
+            IntakeStore::Memory(MemoryStore::new()),
+        );
+        let app = router(state.clone());
+        let (status, body, _) = post_request(app, program_request().to_string()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["invocation_id"], "inv_prog123");
+        assert_eq!(body["risk_tier"], "T0");
+
+        let (key, workflow_body) = received
+            .lock()
+            .expect("mock sink")
+            .clone()
+            .expect("the program send reached the ingress before admission completed");
+        assert_eq!(key, REQUEST_ID);
+        let request = &workflow_body["request"];
+        assert_eq!(request["request"]["id"], REQUEST_ID);
+        assert_eq!(request["request"]["schema_version"], "program-request.v0");
+        assert_eq!(request["request"]["type"], "program");
+        assert_eq!(request["checkout_ref"], "salsa");
+        assert_eq!(request["context_budget_bytes"], 524_288);
+        assert!(request["rejection_note"].is_null());
+        assert_eq!(
+            request["request"]["execution_profile"]["plane_requirements"],
+            json!(["linux-container"])
+        );
+        assert_eq!(
+            request["target_refs"],
+            json!([format!("{TARGET_REPO}@{expected_sha}")])
+        );
+        // The durable admission record exists with no declared ticket path
+        // (the epic is not a plan ticket).
+        let record = state
+            .0
+            .store
+            .find_record(REQUEST_ID)
+            .await
+            .expect("request store available")
+            .expect("admission record persisted");
+        assert_eq!(record.declared_ticket_path, None);
+        std::fs::remove_dir_all(repository).expect("remove fixture repo");
+    }
+
+    /// SALSA-3-34: resubmitting the identical epic envelope is idempotent
+    /// (202 with the stored correlation); a conflicting payload under the
+    /// same id is refused with 409 before any dispatch.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn program_resubmission_is_idempotent_and_conflicts_are_refused() {
+        let (repository, _) = fixture_repository();
+        let state = state(repository.clone());
+        let app = router(state.clone());
+        let (status, body, _) = post_request(app.clone(), program_request().to_string()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+        let (status, body, _) = post_request(app.clone(), program_request().to_string()).await;
+        assert_eq!(
+            status,
+            StatusCode::ACCEPTED,
+            "identical resubmission: {body}"
+        );
+        assert_eq!(body["invocation_id"], "stub-invocation");
+
+        let mut conflicting = program_request();
+        conflicting["purpose"] = json!("A different purpose entirely");
+        let (status, _, _) = post_request(app, conflicting.to_string()).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        std::fs::remove_dir_all(repository).expect("remove fixture repo");
+    }
+
+    /// SALSA-3-34: an epic declaring a locked path classifies T3 and the
+    /// rule carries the program-specific label.
+    #[test]
+    fn program_classifier_relabels_rules_and_fails_closed() {
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let globs = load_locked_globs(&repo_root).expect("read locked files");
+        let locked = RequestTarget {
+            repo: TARGET_REPO.to_owned(),
+            git_ref: "HEAD".to_owned(),
+            paths: Some(vec!["docs/policies/risk-tiers.md".to_owned()]),
+        };
+        let classification = super::classify_program_request(&[locked], &globs);
+        assert_eq!(classification.tier, RiskTier::T3);
+        assert!(
+            classification.rule.starts_with("intake.program."),
+            "{}",
+            classification.rule
+        );
+        // Missing paths fail closed to T3, exactly like plan requests.
+        let missing = RequestTarget {
+            repo: TARGET_REPO.to_owned(),
+            git_ref: "HEAD".to_owned(),
+            paths: None,
+        };
+        assert_eq!(
+            super::classify_program_request(&[missing], &globs).tier,
+            RiskTier::T3
+        );
+    }
+
+    /// SALSA-3-34 fail-closed: a schema-invalid program envelope is refused
+    /// (422) and an unreadable epic path is refused before anything durable
+    /// happens.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn program_schema_violations_and_unreadable_epics_are_refused() {
+        let (repository, _) = fixture_repository();
+        let state = state(repository.clone());
+        let app = router(state.clone());
+
+        let mut invalid = program_request();
+        invalid.as_object_mut().expect("object").remove("outcome");
+        let (status, _, _) = post_request(app.clone(), invalid.to_string()).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+        let mut missing_epic = program_request();
+        missing_epic["targets"][0]["paths"] = json!(["docs/epics/absent.md"]);
+        let (status, _, _) = post_request(app, missing_epic.to_string()).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+        assert!(
+            state
+                .0
+                .store
+                .find_record(REQUEST_ID)
+                .await
+                .expect("request store available")
+                .is_none()
+        );
         std::fs::remove_dir_all(repository).expect("remove fixture repo");
     }
 

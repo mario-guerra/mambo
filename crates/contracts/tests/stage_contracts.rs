@@ -12,9 +12,26 @@ const STAGE_SCHEMA: &str = include_str!(concat!(
     "/../../contracts/schemas/stage-contract.v0.schema.json"
 ));
 
+const PROGRAM_STAGE_SCHEMA: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../contracts/schemas/program-stage-contract.v0.schema.json"
+));
+
 fn validator() -> Validator {
     let schema = serde_json::from_str(STAGE_SCHEMA).expect("stage schema is JSON");
     jsonschema::validator_for(&schema).expect("stage schema compiles")
+}
+
+fn program_validator() -> Validator {
+    let schema = serde_json::from_str(PROGRAM_STAGE_SCHEMA).expect("program stage schema is JSON");
+    jsonschema::validator_for(&schema).expect("program stage schema compiles")
+}
+
+/// Program-layer stage contracts (SALSA-3-34) declare
+/// `program-stage-contract.v0` and validate against that schema; every
+/// other contract in the directory remains a frozen `stage-contract.v0`.
+fn declares_program_schema(contract: &Value) -> bool {
+    contract["schema_version"] == "program-stage-contract.v0"
 }
 
 fn repository_root() -> PathBuf {
@@ -47,6 +64,7 @@ fn all_stage_contracts_validate_and_reference_hashed_skills() {
     let root = repository_root();
     let stages_dir = root.join("contracts/stages");
     let schema_validator = validator();
+    let program_schema_validator = program_validator();
     let mut contracts = BTreeMap::new();
 
     let mut files = fs::read_dir(&stages_dir)
@@ -60,7 +78,12 @@ fn all_stage_contracts_validate_and_reference_hashed_skills() {
         let contents = fs::read_to_string(path).expect("stage contract is readable");
         let contract: Value = serde_json::from_str(&contents)
             .unwrap_or_else(|error| panic!("{} is invalid JSON: {error}", path.display()));
-        if let Err(error) = schema_validator.validate(&contract) {
+        let active_validator = if declares_program_schema(&contract) {
+            &program_schema_validator
+        } else {
+            &schema_validator
+        };
+        if let Err(error) = active_validator.validate(&contract) {
             panic!("{} failed stage schema validation: {error}", path.display());
         }
 
@@ -102,6 +125,8 @@ fn all_stage_contracts_validate_and_reference_hashed_skills() {
         "fix",
         "happy-gate",
         "intake-classify",
+        "pm",
+        "prd-lint",
         "review",
         "revise",
         "test",

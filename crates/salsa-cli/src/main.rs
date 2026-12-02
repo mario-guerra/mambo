@@ -5,6 +5,7 @@ mod identity_check;
 mod kill;
 mod migrate;
 mod plan;
+mod program;
 mod runs;
 mod ticket;
 mod version;
@@ -34,10 +35,11 @@ use consistency::{
 };
 use contracts::{
     AcceptanceBasis, Accounting, DispositionResolutionV2, EVIDENCE_SCHEMA_VERSION,
-    EVIDENCE_SCHEMA_VERSION_V1, EVIDENCE_SCHEMA_VERSION_V2, EscalationRecordV1, EvidenceApprovalV1,
-    EvidenceEnvelope, EvidenceEnvelopeV1, EvidenceEnvelopeV2, EvidenceOutcomeV1, EvidenceOutcomeV2,
-    EvidenceRequestTypeV1, EvidenceSchemaVersionProbe, ModelInvocation, OutcomeStatus,
-    StageContract, StageName, StageNameV1, StageRecordV1,
+    EVIDENCE_SCHEMA_VERSION_V1, EVIDENCE_SCHEMA_VERSION_V2, EscalationRecord, EscalationRecordV1,
+    EvidenceApprovalV1, EvidenceEnvelope, EvidenceEnvelopeV1, EvidenceEnvelopeV2, EvidenceOutcome,
+    EvidenceOutcomeV1, EvidenceOutcomeV2, EvidenceRequestTypeV1, EvidenceSchemaVersionProbe,
+    ModelInvocation, OutcomeStatus, PROGRAM_EVIDENCE_SCHEMA_VERSION, ProgramEvidenceEnvelope,
+    ProgramRequestEnvelope, ProgramStageName, StageContract, StageName, StageNameV1, StageRecordV1,
 };
 use evidence::{
     ChainBreak, ChainVerification, EvidenceError, EvidenceRecord, EvidenceStore,
@@ -183,6 +185,21 @@ enum Command {
         #[arg(long)]
         no_watch: bool,
     },
+    /// Submit an epic brief to the program layer through intake and watch
+    /// the run (SALSA-3-34, ADR-0012).
+    Program {
+        /// Epic markdown file inside the target repository checkout.
+        epic_file: String,
+        /// Additional repo-relative context paths to pin in the envelope.
+        #[arg(long = "path", value_name = "REPO_PATH")]
+        paths: Vec<String>,
+        /// Cost budget in USD (defaults to the routing table's planning default).
+        #[arg(long)]
+        budget_usd: Option<f64>,
+        /// Exit immediately after admission instead of watching the run.
+        #[arg(long)]
+        no_watch: bool,
+    },
     /// Ticket-contract operations (SALSA-3-10).
     Ticket {
         #[command(subcommand)]
@@ -268,6 +285,26 @@ enum ApproveCommand {
         #[arg(long)]
         resolve_escalation: bool,
         /// Assert the located plan digest matches (for scripted use).
+        #[arg(long)]
+        digest: Option<String>,
+    },
+    /// Gate P (SALSA-3-34): ratify or reject the latest pending PRD of a
+    /// program chain. Ratification reserves, grants, and consumes the
+    /// digest-bound approval in one accountable step; rejection records the
+    /// note and re-runs the PM stage once before escalating.
+    Prd {
+        /// Program request UUID.
+        request_id: String,
+        /// Human principal ratifying or rejecting (v1 canonical form).
+        #[arg(long)]
+        approver: String,
+        /// Reject the PRD instead of ratifying it; requires --note-file.
+        #[arg(long, requires = "note_file")]
+        reject: bool,
+        /// Markdown rejection note naming what must change (UTF-8, non-empty).
+        #[arg(long, requires = "reject")]
+        note_file: Option<String>,
+        /// Assert the located PRD digest matches (for scripted use).
         #[arg(long)]
         digest: Option<String>,
     },
@@ -418,6 +455,22 @@ fn main() -> ExitCode {
             digest.as_deref(),
         ),
         Some(Command::Approve {
+            command:
+                ApproveCommand::Prd {
+                    request_id,
+                    approver,
+                    reject,
+                    note_file,
+                    digest,
+                },
+        }) => approve_prd_command(
+            &request_id,
+            &approver,
+            reject,
+            note_file.as_deref(),
+            digest.as_deref(),
+        ),
+        Some(Command::Approve {
             command: ApproveCommand::Revoke { approval_id, by },
         }) => approve_revoke_command(&approval_id, &by),
         Some(Command::Approve {
@@ -479,6 +532,12 @@ fn main() -> ExitCode {
             budget_usd,
             no_watch,
         }) => plan::plan_command(&ticket_file, &paths, budget_usd, no_watch),
+        Some(Command::Program {
+            epic_file,
+            paths,
+            budget_usd,
+            no_watch,
+        }) => program::program_command(&epic_file, &paths, budget_usd, no_watch),
         Some(Command::Ticket {
             command: TicketCommand::Lint { paths },
         }) => ticket::lint_command(&paths),
@@ -1678,6 +1737,523 @@ async fn approve_plan_inner(
         ))
     })?;
     Ok(seq)
+}
+
+// ---------------------------------------------------------------------------
+// Gate P: `salsa approve prd` (SALSA-3-34, ADR-0012 §Decision item 2).
+// ---------------------------------------------------------------------------
+
+/// The program layer's PRD ratification gate name.
+const PRD_APPROVAL_GATE: &str = "prd";
+/// Workflow-key suffix of the single bounded rework run a rejection buys.
+const PRD_RETRY_SUFFIX: &str = "--prd-retry-1";
+/// Escalation gate recorded when a second rejection exhausts the retry.
+const PRD_RATIFICATION_ESCALATION_GATE: &str = "prd-ratification";
+
+fn approve_prd_command(
+    request_id: &str,
+    approver: &str,
+    reject: bool,
+    note_file: Option<&str>,
+    asserted_digest: Option<&str>,
+) -> ExitCode {
+    let database_url = match database_url() {
+        Ok(url) => url,
+        Err(_) => {
+            eprintln!("prd ratification failed: {DATABASE_URL_ENV} is not set");
+            return ExitCode::FAILURE;
+        }
+    };
+    // Fail closed before any store is touched: no policy, no command.
+    let policy = match identity_check::load_repository_policy() {
+        Ok(policy) => policy,
+        Err(error) => {
+            eprintln!("prd ratification failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("prd ratification failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = runtime.block_on(async {
+        let pool = sqlx::PgPool::connect(&database_url)
+            .await
+            .map_err(|error| CommandFailure::new(format!("database connection failed: {error}")))?;
+        let result = if reject {
+            let note_file = note_file.expect("clap enforces --note-file with --reject");
+            reject_prd_inner(&pool, &policy, request_id, approver, note_file).await
+        } else {
+            approve_prd_inner(&pool, &policy, request_id, approver, asserted_digest).await
+        };
+        pool.close().await;
+        result
+    });
+    match result {
+        Ok(message) => {
+            println!("{message}");
+            ExitCode::SUCCESS
+        }
+        Err(failure) => {
+            eprintln!(
+                "prd ratification failed for {request_id}: {}",
+                failure.message
+            );
+            failure.code
+        }
+    }
+}
+
+/// One program-chain evidence record: seq plus the parsed program envelope.
+/// Gate P only reasons over `program-evidence.v0` records; any other version
+/// on the chain fails the whole read closed.
+#[derive(Debug)]
+struct ProgramRecord {
+    seq: i64,
+    envelope: ProgramEvidenceEnvelope,
+}
+
+fn parse_program_records(records: &[EvidenceRecord]) -> Result<Vec<ProgramRecord>, String> {
+    records
+        .iter()
+        .map(|record| {
+            let probe: EvidenceSchemaVersionProbe = serde_json::from_slice(&record.envelope)
+                .map_err(|error| format!("evidence seq {}: invalid JSON: {error}", record.seq))?;
+            if probe.schema_version != PROGRAM_EVIDENCE_SCHEMA_VERSION {
+                return Err(format!(
+                    "evidence seq {} declares schema_version {:?}; the request is not a \
+                     program chain",
+                    record.seq, probe.schema_version
+                ));
+            }
+            let envelope: ProgramEvidenceEnvelope = serde_json::from_slice(&record.envelope)
+                .map_err(|error| {
+                    format!("evidence seq {}: invalid envelope: {error}", record.seq)
+                })?;
+            Ok(ProgramRecord {
+                seq: record.seq,
+                envelope,
+            })
+        })
+        .collect()
+}
+
+/// Gate P eligibility: the latest record must be the pending PRD terminal
+/// and no record on the chain may already carry a consumption narration
+/// (a consumed grant means the PRD was already ratified).
+fn prd_ratification_eligibility(history: &[ProgramRecord]) -> Result<(), String> {
+    let latest = history
+        .last()
+        .ok_or_else(|| "request has no evidence records".to_owned())?;
+    if latest.envelope.outcome.status != OutcomeStatus::Pending {
+        return Err(format!(
+            "latest evidence outcome is {}, expected pending",
+            latest.envelope.outcome.status.as_str()
+        ));
+    }
+    if let Some(consumed) = history.iter().find(|record| {
+        record
+            .envelope
+            .consumptions
+            .as_ref()
+            .is_some_and(|consumptions| !consumptions.is_empty())
+    }) {
+        return Err(format!(
+            "the PRD was already ratified and consumed (evidence seq {})",
+            consumed.seq
+        ));
+    }
+    Ok(())
+}
+
+/// E2-17 analog for the program chain: the digest Gate P binds comes from
+/// the last PRD-producing (`pm` or `revise`) stage across the chain's own
+/// history, scanning records and stages backward. That stage must carry
+/// exactly one canonical artifact digest; anything else fails closed.
+fn prd_digest(history: &[ProgramRecord]) -> Result<String, String> {
+    for record in history.iter().rev() {
+        for stage in record.envelope.stages.iter().rev() {
+            if !matches!(stage.name, ProgramStageName::Pm | ProgramStageName::Revise) {
+                continue;
+            }
+            let artifacts = stage.artifacts.as_deref().unwrap_or(&[]);
+            return match artifacts {
+                [digest] => Ok(digest.clone()),
+                [] => Err(format!(
+                    "PRD-producing stage {} at seq {} records no artifact digest",
+                    stage.name.as_str(),
+                    record.seq
+                )),
+                many => Err(format!(
+                    "PRD-producing stage {} at seq {} records {} artifact digests; ambiguous",
+                    stage.name.as_str(),
+                    record.seq,
+                    many.len()
+                )),
+            };
+        }
+    }
+    Err("no PRD-producing stage (pm or revise) exists in the request history".to_owned())
+}
+
+/// The Gate P grant evidence record: a stage-less program envelope carrying
+/// the digest-bound `approvals[]` entry and the accepted-on-human-verdict
+/// outcome, derived from the latest record of the same chain.
+fn prd_outcome_envelope(
+    latest: &ProgramEvidenceEnvelope,
+    outcome: EvidenceOutcome,
+    approvals: Option<Vec<EvidenceApprovalV1>>,
+) -> ProgramEvidenceEnvelope {
+    ProgramEvidenceEnvelope {
+        schema_version: PROGRAM_EVIDENCE_SCHEMA_VERSION.to_owned(),
+        request_id: latest.request_id,
+        provenance: latest.provenance.clone(),
+        stages: Vec::new(),
+        compensations: None,
+        checks: None,
+        policy: latest.policy.clone(),
+        economics: latest.economics.clone(),
+        approvals,
+        consumptions: None,
+        decisions: None,
+        release: None,
+        outcome,
+    }
+}
+
+/// Grant flow, mirroring `approve plan`'s reserve-then-append shape and
+/// then welding the SALSA-3-34 consume step on: locate and display the PRD
+/// digest, reserve the state-machine row, append the grant evidence record,
+/// and consume the approval through the blessed `consume_verified` path so
+/// the ratified PRD re-enters the pipeline in one accountable command. A
+/// crash between writes is detection territory (`salsa check consistency`),
+/// exactly as for plans.
+async fn approve_prd_inner(
+    pool: &sqlx::PgPool,
+    policy: &IdentityPolicy,
+    request_id: &str,
+    approver: &str,
+    asserted_digest: Option<&str>,
+) -> Result<String, CommandFailure> {
+    if !approvals::is_principal(approver) {
+        return Err(CommandFailure::new(format!(
+            "approver must be a canonical principal (v1 form): {approver}"
+        )));
+    }
+    let evidence = EvidenceStore::new(pool.clone());
+    let records = evidence
+        .get_by_request_id(request_id)
+        .await
+        .map_err(|error| CommandFailure::new(error.to_string()))?;
+    if records.is_empty() {
+        return Err(CommandFailure::not_found(format!(
+            "evidence request id not found: {request_id}"
+        )));
+    }
+    let history = parse_program_records(&records).map_err(CommandFailure::new)?;
+    prd_ratification_eligibility(&history).map_err(CommandFailure::new)?;
+    policy
+        .require(approver, Action::Approve)
+        .map_err(|error| CommandFailure::new(error.to_string()))?;
+    let digest = prd_digest(&history).map_err(CommandFailure::new)?;
+    assert_located_digest(&digest, asserted_digest).map_err(CommandFailure::new)?;
+    println!("prd digest: {digest}");
+
+    let store = approvals::Approvals::new(pool.clone());
+    let approval_id = store
+        .reserve(
+            policy,
+            Action::Approve,
+            request_id,
+            PRD_APPROVAL_GATE,
+            &digest,
+            approver,
+        )
+        .await
+        .map_err(|error| CommandFailure::new(error.to_string()))?;
+    println!("approval id: {approval_id}");
+
+    let latest = &history
+        .last()
+        .expect("eligibility requires a non-empty history")
+        .envelope;
+    let grant = prd_outcome_envelope(
+        latest,
+        EvidenceOutcome {
+            status: OutcomeStatus::Accepted,
+            acceptance_basis: Some(vec![AcceptanceBasis::HumanVerdict]),
+            measures: None,
+            escalation: None,
+        },
+        Some(vec![EvidenceApprovalV1 {
+            gate: PRD_APPROVAL_GATE.to_owned(),
+            approver: approver.to_owned(),
+            approved_digest: digest.clone(),
+            granted_at: Utc::now(),
+        }]),
+    );
+    let envelope_bytes = serde_json::to_vec(&grant).map_err(|error| {
+        CommandFailure::new(format!(
+            "grant evidence envelope could not be encoded: {error}"
+        ))
+    })?;
+    let (seq, _) = evidence.append(&envelope_bytes).await.map_err(|error| {
+        CommandFailure::new(format!(
+            "approval {approval_id} is reserved but its grant evidence append failed \
+             (salsa check consistency will report the gap): {error}"
+        ))
+    })?;
+
+    let artifacts = ArtifactStore::new(pool.clone());
+    let consumer_key = format!("program:{request_id}:prd-ratification");
+    let consumed = orchestration::consumption::consume_verified(
+        &store,
+        &artifacts,
+        &evidence,
+        &approval_id,
+        &consumer_key,
+        &digest,
+    )
+    .await
+    .map_err(|error| {
+        CommandFailure::new(format!(
+            "approval {approval_id} is granted (evidence seq {seq}) but its consumption \
+             failed (salsa check consistency will report the gap): {error}"
+        ))
+    })?;
+    Ok(format!(
+        "ratified prd for {request_id}; grant evidence seq {seq}; consumption narration \
+         seq {}",
+        consumed.narration.seq
+    ))
+}
+
+/// Rejection flow (ADR-0012: one bounded rework). The accountable note is
+/// content-addressed first; the rejection evidence record names it. A first
+/// rejection dispatches the single rework run (`{id}--prd-retry-1`) with
+/// the note as the PM stage's rejection input; any further rejection
+/// escalates the chain to the operator instead of looping.
+async fn reject_prd_inner(
+    pool: &sqlx::PgPool,
+    policy: &IdentityPolicy,
+    request_id: &str,
+    approver: &str,
+    note_file: &str,
+) -> Result<String, CommandFailure> {
+    if !approvals::is_principal(approver) {
+        return Err(CommandFailure::new(format!(
+            "approver must be a canonical principal (v1 form): {approver}"
+        )));
+    }
+    let note = fs::read_to_string(note_file)
+        .map_err(|error| CommandFailure::new(format!("cannot read note file: {error}")))?;
+    if note.trim().is_empty() {
+        return Err(CommandFailure::new(
+            "rejection note must not be empty".to_owned(),
+        ));
+    }
+    let evidence = EvidenceStore::new(pool.clone());
+    let records = evidence
+        .get_by_request_id(request_id)
+        .await
+        .map_err(|error| CommandFailure::new(error.to_string()))?;
+    if records.is_empty() {
+        return Err(CommandFailure::not_found(format!(
+            "evidence request id not found: {request_id}"
+        )));
+    }
+    let history = parse_program_records(&records).map_err(CommandFailure::new)?;
+    prd_ratification_eligibility(&history).map_err(CommandFailure::new)?;
+    policy
+        .require(approver, Action::Approve)
+        .map_err(|error| CommandFailure::new(error.to_string()))?;
+
+    let artifacts = ArtifactStore::new(pool.clone());
+    let note_digest = artifacts
+        .put(note.as_bytes(), "text/markdown", Provenance::Factory)
+        .await
+        .map_err(|error| CommandFailure::new(format!("note artifact put failed: {error}")))?;
+    println!("rejection note: {note_digest}");
+
+    // Bounded rework: rejections already on the chain count against the
+    // single retry the design grants, before this one is appended.
+    let prior_rejections = history
+        .iter()
+        .filter(|record| record.envelope.outcome.status == OutcomeStatus::Rejected)
+        .count();
+    let latest = &history
+        .last()
+        .expect("eligibility requires a non-empty history")
+        .envelope;
+
+    if prior_rejections >= 1 {
+        // Retry already spent: escalate to the operator, do not loop.
+        let escalated = prd_outcome_envelope(
+            latest,
+            EvidenceOutcome {
+                status: OutcomeStatus::Escalated,
+                acceptance_basis: None,
+                measures: None,
+                escalation: Some(EscalationRecord {
+                    gate: PRD_RATIFICATION_ESCALATION_GATE.to_owned(),
+                    iterations: u32::try_from(prior_rejections + 1).unwrap_or(u32::MAX),
+                    defects: vec![format!(
+                        "prd rejected again by {approver} after the bounded rework run; \
+                         note {note_digest}"
+                    )],
+                }),
+            },
+            None,
+        );
+        let envelope_bytes = serde_json::to_vec(&escalated).map_err(|error| {
+            CommandFailure::new(format!("escalation envelope could not be encoded: {error}"))
+        })?;
+        let (seq, _) = evidence
+            .append(&envelope_bytes)
+            .await
+            .map_err(|error| CommandFailure::new(error.to_string()))?;
+        return Ok(format!(
+            "rejected prd for {request_id}; rework exhausted — escalated to the operator \
+             (gate {PRD_RATIFICATION_ESCALATION_GATE}, evidence seq {seq})"
+        ));
+    }
+
+    // Recover the verbatim program envelope from the chain's first
+    // intake-classify stage artifact (its durable submission copy).
+    let program_ref = history
+        .iter()
+        .flat_map(|record| record.envelope.stages.iter())
+        .find(|stage| stage.name == ProgramStageName::IntakeClassify)
+        .and_then(|stage| stage.artifacts.as_ref())
+        .and_then(|artifacts| artifacts.first())
+        .cloned()
+        .ok_or_else(|| {
+            CommandFailure::new(
+                "no intake-classify stage artifact on the chain; the program envelope \
+                 cannot be recovered for the rework dispatch"
+                    .to_owned(),
+            )
+        })?;
+    let program_bytes = artifacts
+        .get(&program_ref)
+        .await
+        .map_err(|error| CommandFailure::new(format!("program envelope read failed: {error}")))?
+        .ok_or_else(|| {
+            CommandFailure::new(format!(
+                "program envelope artifact {program_ref} is missing"
+            ))
+        })?;
+    let program: ProgramRequestEnvelope =
+        serde_json::from_slice(&program_bytes.content).map_err(|error| {
+            CommandFailure::new(format!("stored program envelope is invalid: {error}"))
+        })?;
+    let target_refs = latest
+        .provenance
+        .target_refs
+        .clone()
+        .filter(|refs| !refs.is_empty())
+        .ok_or_else(|| {
+            CommandFailure::new(
+                "the chain's provenance records no target refs; the rework dispatch \
+                 cannot pin the checkout"
+                    .to_owned(),
+            )
+        })?;
+    let ingress_url = std::env::var(PRD_INGRESS_URL_ENV).map_err(|_| {
+        CommandFailure::new(format!(
+            "{PRD_INGRESS_URL_ENV} must be set to dispatch the rework run"
+        ))
+    })?;
+
+    let rejected = prd_outcome_envelope(
+        latest,
+        EvidenceOutcome {
+            status: OutcomeStatus::Rejected,
+            acceptance_basis: None,
+            measures: Some(vec![format!(
+                "prd rejected by {approver}; note {note_digest}; one rework run dispatched"
+            )]),
+            escalation: None,
+        },
+        None,
+    );
+    let envelope_bytes = serde_json::to_vec(&rejected).map_err(|error| {
+        CommandFailure::new(format!("rejection envelope could not be encoded: {error}"))
+    })?;
+    let (seq, _) = evidence
+        .append(&envelope_bytes)
+        .await
+        .map_err(|error| CommandFailure::new(error.to_string()))?;
+
+    dispatch_prd_retry(&ingress_url, request_id, &program, &target_refs, &note).await?;
+    Ok(format!(
+        "rejected prd for {request_id}; rejection evidence seq {seq}; rework run \
+         {request_id}{PRD_RETRY_SUFFIX} dispatched"
+    ))
+}
+
+/// Restate ingress for the Gate P rework dispatch (same variable the
+/// execute verb uses).
+const PRD_INGRESS_URL_ENV: &str = "SALSA_RESTATE_INGRESS_URL";
+
+/// Dispatches the single bounded rework run with the durable async send
+/// form, mirroring intake's admission dispatch body exactly, plus the
+/// rejection note the PM stage consumes as `rejection-note.v1`. Restate
+/// keys the workflow by `{id}--prd-retry-1`, so a repeat of this command
+/// after a crash is idempotent.
+async fn dispatch_prd_retry(
+    ingress_url: &str,
+    request_id: &str,
+    program: &ProgramRequestEnvelope,
+    target_refs: &[String],
+    note: &str,
+) -> Result<(), CommandFailure> {
+    // Harness-value defaults, mirroring intake's admission dispatch
+    // (`intake::DEFAULT_CHECKOUT_REF` / `DEFAULT_CONTEXT_BUDGET_BYTES`).
+    let checkout_ref = std::env::var("SALSA_CHECKOUT_REF").unwrap_or_else(|_| "salsa".to_owned());
+    let context_budget_bytes = match std::env::var("SALSA_CONTEXT_BUDGET_BYTES") {
+        Ok(value) => value.parse::<usize>().map_err(|_| {
+            CommandFailure::new("SALSA_CONTEXT_BUDGET_BYTES must be a positive integer".to_owned())
+        })?,
+        Err(_) => 524_288,
+    };
+    let body = json!({
+        "request": {
+            "request": program,
+            "target_refs": target_refs,
+            "checkout_ref": checkout_ref,
+            "context_budget_bytes": context_budget_bytes,
+            "rejection_note": note,
+        }
+    });
+    let url = format!(
+        "{}/ProgramWorkflow/{request_id}{PRD_RETRY_SUFFIX}/run/send",
+        ingress_url.trim_end_matches('/')
+    );
+    let response = reqwest::Client::new()
+        .post(&url)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|error| {
+            CommandFailure::new(format!(
+                "rework dispatch failed: {error}; the rejection is recorded — re-run this \
+                 command to retry the dispatch idempotently"
+            ))
+        })?;
+    let status = response.status();
+    // 409 with a recorded invocation is Restate's idempotent repeat of the
+    // same workflow key: the rework run already exists.
+    if !status.is_success() && status.as_u16() != 409 {
+        let body = response.text().await.unwrap_or_default();
+        return Err(CommandFailure::new(format!(
+            "rework ingress returned HTTP {status}: {body}"
+        )));
+    }
+    Ok(())
 }
 
 fn approve_revoke_command(approval_id: &str, by: &str) -> ExitCode {
@@ -6753,5 +7329,215 @@ actions = ["append-evidence"]
                 command: CheckCommand::Consistency { json: true, .. }
             })
         ));
+    }
+
+    // --- SALSA-3-34: Gate P (`approve prd`) unit coverage ----------------
+
+    fn program_terminal_json(status: &str, consumptions: Option<serde_json::Value>) -> Vec<u8> {
+        let mut envelope = json!({
+            "schema_version": "program-evidence.v0",
+            "request_id": "01900000-0000-7000-8000-000000000411",
+            "provenance": {
+                "workflow_version": "program.v1",
+                "policy_version": "risk-tiers.v0",
+                "target_refs": ["fixture/repo@0123456789abcdef0123456789abcdef01234567"]
+            },
+            "stages": [
+                {
+                    "stage_id": "01900000-0000-7000-8000-000000000422",
+                    "name": "pm",
+                    "kind": "probabilistic",
+                    "verdict_kind": "report-only",
+                    "verdict": "report",
+                    "started_at": "2026-12-02T12:00:00Z",
+                    "ended_at": "2026-12-02T12:01:00Z",
+                    "attempts": 1,
+                    "artifacts": [format!("sha256:{}", "ab".repeat(32))]
+                }
+            ],
+            "policy": {"risk_tier": "T1", "decisions": []},
+            "economics": {"model_cost_usd": 0.5, "budget_utilization": 0.0125},
+            "outcome": {"status": status}
+        });
+        if let Some(consumptions) = consumptions {
+            envelope["consumptions"] = consumptions;
+        }
+        serde_json::to_vec(&envelope).expect("fixture bytes")
+    }
+
+    fn program_history(records: &[Vec<u8>]) -> Vec<super::ProgramRecord> {
+        let rows: Vec<evidence::EvidenceRecord> = records
+            .iter()
+            .enumerate()
+            .map(|(index, bytes)| evidence::EvidenceRecord {
+                seq: i64::try_from(index).unwrap() + 1,
+                request_id: "01900000-0000-7000-8000-000000000411".to_owned(),
+                prev_record_hash: String::new(),
+                record_hash: String::new(),
+                envelope: bytes.clone(),
+            })
+            .collect();
+        super::parse_program_records(&rows).expect("program records parse")
+    }
+
+    #[test]
+    fn program_and_approve_prd_verbs_parse() {
+        let program = Cli::try_parse_from([
+            "salsa",
+            "program",
+            "examples/epic-sample.md",
+            "--budget-usd",
+            "25.0",
+            "--no-watch",
+        ])
+        .unwrap();
+        assert!(matches!(
+            program.command,
+            Some(Command::Program { epic_file, budget_usd: Some(budget), no_watch: true, .. })
+                if epic_file == "examples/epic-sample.md"
+                    && (budget - 25.0).abs() < f64::EPSILON
+        ));
+        let approve =
+            Cli::try_parse_from(["salsa", "approve", "prd", "an-id", "--approver", "operator"])
+                .unwrap();
+        assert!(matches!(
+            approve.command,
+            Some(Command::Approve { command: ApproveCommand::Prd { request_id, reject: false, .. } })
+                if request_id == "an-id"
+        ));
+        // A rejection without a note file is refused at parse time, and a
+        // note file without --reject likewise: the pair travels together.
+        assert!(
+            Cli::try_parse_from([
+                "salsa",
+                "approve",
+                "prd",
+                "an-id",
+                "--approver",
+                "o",
+                "--reject"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "salsa",
+                "approve",
+                "prd",
+                "an-id",
+                "--approver",
+                "o",
+                "--note-file",
+                "note.md"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn prd_eligibility_requires_a_pending_unconsumed_terminal() {
+        let pending = program_history(&[program_terminal_json("pending", None)]);
+        super::prd_ratification_eligibility(&pending).expect("pending terminal is eligible");
+
+        let escalated = program_history(&[program_terminal_json("escalated", None)]);
+        let error = super::prd_ratification_eligibility(&escalated).unwrap_err();
+        assert!(error.contains("expected pending"), "{error}");
+
+        let consumed = program_history(&[
+            program_terminal_json("pending", None),
+            program_terminal_json(
+                "pending",
+                Some(json!([{
+                    "approval_id": "01900000-0000-7000-8000-000000000433",
+                    "gate": "prd",
+                    "approved_digest": format!("sha256:{}", "ab".repeat(32)),
+                    "consumer_key": "program:x:prd-ratification",
+                    "consumed_at": "2026-12-02T12:05:00Z"
+                }])),
+            ),
+        ]);
+        let error = super::prd_ratification_eligibility(&consumed).unwrap_err();
+        assert!(error.contains("already ratified"), "{error}");
+    }
+
+    #[test]
+    fn prd_digest_binds_the_last_pm_or_revise_artifact_and_fails_closed() {
+        let history = program_history(&[program_terminal_json("pending", None)]);
+        assert_eq!(
+            super::prd_digest(&history).expect("digest located"),
+            format!("sha256:{}", "ab".repeat(32))
+        );
+
+        // A pm stage with no (or several) artifacts is ambiguous: refuse.
+        let mut naked: serde_json::Value =
+            serde_json::from_slice(&program_terminal_json("pending", None)).unwrap();
+        naked["stages"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("artifacts");
+        let history = program_history(&[serde_json::to_vec(&naked).unwrap()]);
+        assert!(
+            super::prd_digest(&history)
+                .unwrap_err()
+                .contains("no artifact digest")
+        );
+
+        let mut doubled: serde_json::Value =
+            serde_json::from_slice(&program_terminal_json("pending", None)).unwrap();
+        doubled["stages"][0]["artifacts"] = json!([
+            format!("sha256:{}", "ab".repeat(32)),
+            format!("sha256:{}", "cd".repeat(32))
+        ]);
+        let history = program_history(&[serde_json::to_vec(&doubled).unwrap()]);
+        assert!(
+            super::prd_digest(&history)
+                .unwrap_err()
+                .contains("ambiguous")
+        );
+    }
+
+    #[test]
+    fn non_program_chains_are_refused_by_the_program_parser() {
+        let plan_envelope = json!({"schema_version": "evidence-envelope.v0"});
+        let rows = vec![evidence::EvidenceRecord {
+            seq: 1,
+            request_id: "an-id".to_owned(),
+            prev_record_hash: String::new(),
+            record_hash: String::new(),
+            envelope: serde_json::to_vec(&plan_envelope).unwrap(),
+        }];
+        let error = super::parse_program_records(&rows).unwrap_err();
+        assert!(error.contains("not a program chain"), "{error}");
+    }
+
+    #[test]
+    fn prd_grant_envelope_is_stage_less_and_carries_the_approval() {
+        let history = program_history(&[program_terminal_json("pending", None)]);
+        let latest = &history[0].envelope;
+        let digest = format!("sha256:{}", "ab".repeat(32));
+        let envelope = super::prd_outcome_envelope(
+            latest,
+            contracts::EvidenceOutcome {
+                status: OutcomeStatus::Accepted,
+                acceptance_basis: Some(vec![AcceptanceBasis::HumanVerdict]),
+                measures: None,
+                escalation: None,
+            },
+            Some(vec![super::EvidenceApprovalV1 {
+                gate: super::PRD_APPROVAL_GATE.to_owned(),
+                approver: "operator".to_owned(),
+                approved_digest: digest.clone(),
+                granted_at: Utc::now(),
+            }]),
+        );
+        assert!(envelope.stages.is_empty());
+        assert_eq!(envelope.request_id, latest.request_id);
+        assert_eq!(envelope.outcome.status, OutcomeStatus::Accepted);
+        let approvals = envelope.approvals.as_deref().expect("approval present");
+        assert_eq!(approvals.len(), 1);
+        assert_eq!(approvals[0].approved_digest, digest);
+        // The grant record validates under the program evidence schema.
+        evidence::validate_declared(&serde_json::to_vec(&envelope).unwrap())
+            .expect("grant envelope is schema-valid");
     }
 }

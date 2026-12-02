@@ -2,6 +2,7 @@
 
 pub mod consumption;
 pub mod execution;
+pub mod program;
 pub mod workflow;
 
 use artifact_store::ArtifactStore;
@@ -15,12 +16,16 @@ use model_gateway::{
     NoopSpanSink, OpenAiCompatibleClient, PostgresAttributionStore, PostgresDailySpendLedger,
     PromptAssembly, RoutingTable, SchemaSegment, StageBudget, StaticSegment,
 };
+use program::{
+    ProgramMachine, ProgramRequest, ProgramStageExecutionRequest, ProgramStageExecutionResponse,
+    program_failed_stage, program_fallback_failed_stage, validate_terminal_program_envelope,
+};
 use restate_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
 use stage_runner::{
     AccountedGatewayInvoker, GatewayAccounting, GatewayInvoker, GatewayReply, InvocationFailure,
 };
-use std::{env, fs, str::FromStr, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, env, fs, str::FromStr, sync::Arc, time::Duration};
 use workflow::{
     PlanningMachine, PlanningRequest, StageExecutionRequest, StageExecutionResponse,
     TrustedRuntimeConfig, failed_stage, fallback_failed_stage, validate_terminal_envelope,
@@ -33,6 +38,16 @@ pub struct DurablePlanRequest {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct DurablePlanResponse {
     pub envelope: EvidenceEnvelope,
+    pub evidence_seq: i64,
+    pub evidence_hash: String,
+}
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct DurableProgramRequest {
+    pub request: ProgramRequest,
+}
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct DurableProgramResponse {
+    pub envelope: contracts::ProgramEvidenceEnvelope,
     pub evidence_seq: i64,
     pub evidence_hash: String,
 }
@@ -68,6 +83,28 @@ impl PlanningStageService {
     }
 }
 
+/// Program-stage twin of [`PlanningStageService`]: one handler invocation
+/// per program stage, sharing the process-wide artifact store.
+struct ProgramStageService {
+    store: ArtifactStore,
+}
+#[service(name = "ProgramStageService")]
+impl ProgramStageService {
+    #[handler(name = "execute")]
+    async fn execute(
+        &self,
+        ctx: Context<'_>,
+        Json(request): Json<ProgramStageExecutionRequest>,
+    ) -> HandlerResult<Json<ProgramStageExecutionResponse>> {
+        let name = request.name.as_str().to_owned();
+        let store = self.store.clone();
+        ctx.run(move || async move { Ok(Json(execute_landed_program_stage(request, store).await)) })
+            .name(format!("stage:{name}"))
+            .await
+            .map_err(Into::into)
+    }
+}
+
 struct EvidenceAppendService;
 #[service(name = "EvidenceAppendService")]
 impl EvidenceAppendService {
@@ -97,6 +134,35 @@ impl EvidenceAppendService {
             Ok(Json(EvidenceAppendResponse { seq, hash }))
         })
         .name("terminal-evidence-append")
+        .await
+        .map_err(Into::into)
+    }
+
+    /// Program chains legitimately accrue one run-terminal envelope per run
+    /// (first run, then the bounded Gate P rework run), so the program
+    /// append is idempotent against the chain's *latest* record rather
+    /// than its first.
+    #[handler(name = "append_program")]
+    async fn append_program(
+        &self,
+        ctx: Context<'_>,
+        Json(request): Json<EvidenceAppendRequest>,
+    ) -> HandlerResult<Json<EvidenceAppendResponse>> {
+        ctx.run(move || async move {
+            let url = env::var("FACTORY_WRITER_DATABASE_URL")
+                .map_err(|_| TerminalError::new("FACTORY_WRITER_DATABASE_URL is not set"))?;
+            let pool = sqlx::PgPool::connect(&url).await.map_err(|error| {
+                TerminalError::new(format!("evidence database connect failed: {error}"))
+            })?;
+            let result = EvidenceStore::new(pool.clone())
+                .append_latest_idempotent(&request.envelope)
+                .await
+                .map_err(|error| TerminalError::new(error.to_string()));
+            pool.close().await;
+            let (seq, hash) = result?;
+            Ok(Json(EvidenceAppendResponse { seq, hash }))
+        })
+        .name("terminal-program-evidence-append")
         .await
         .map_err(Into::into)
     }
@@ -203,6 +269,81 @@ impl PlanWorkflow {
     }
 }
 
+/// The durable program workflow (SALSA-3-34): keyed by the program
+/// `request_id`, optionally suffixed for the single bounded rework run Gate
+/// P dispatches after a rejection (`{id}--prd-retry-1`), so both runs stay
+/// durable under distinct workflow identities while sharing one evidence
+/// chain.
+struct ProgramWorkflow {
+    runtime: Arc<TrustedRuntimeConfig>,
+    telemetry: Arc<Option<Telemetry>>,
+}
+#[workflow(name = "ProgramWorkflow")]
+impl ProgramWorkflow {
+    #[handler(name = "run")]
+    async fn run(
+        &self,
+        ctx: WorkflowContext<'_>,
+        Json(request): Json<DurableProgramRequest>,
+    ) -> HandlerResult<Json<DurableProgramResponse>> {
+        let request_id = RequestId::from_bytes(*request.request.request.id.as_bytes())
+            .ok_or_else(|| TerminalError::new("request id is not UUIDv7"))?;
+        if !ctx
+            .key()
+            .starts_with(&request.request.request.id.to_string())
+        {
+            return Err(
+                TerminalError::new("workflow key must begin with the program request_id").into(),
+            );
+        }
+        let request_ref = RequestReference::new(request_id, None);
+        let telemetry = self.telemetry.as_ref().as_ref();
+        let workflow_span = telemetry.map(|value| value.workflow_span(&request_ref));
+        let mut machine = ProgramMachine::new(request.request, &self.runtime)
+            .map_err(|error| TerminalError::new(error.to_string()))?;
+        while let Some(stage_request) = machine.stage_request() {
+            let Json(response) = ctx
+                .service_client::<ProgramStageServiceClient>()
+                .execute(Json(stage_request))
+                .call()
+                .await?;
+            let record = match &response {
+                ProgramStageExecutionResponse::Completed(result) => &result.record,
+                ProgramStageExecutionResponse::Failed(failure) => &failure.record,
+            };
+            if let (Some(telemetry), Some(parent), Some(stage_id)) = (
+                telemetry.as_ref(),
+                workflow_span.as_ref(),
+                StageId::from_bytes(*record.stage_id.as_bytes()),
+            ) {
+                let _stage_span = telemetry.stage_span(
+                    parent,
+                    &request_ref,
+                    &StageReference::new(stage_id, program::planning_alias(record.name)),
+                );
+            }
+            machine
+                .apply_response(response)
+                .map_err(|error| TerminalError::new(error.to_string()))?;
+        }
+        let envelope = machine
+            .finish()
+            .map_err(|error| TerminalError::new(error.to_string()))?;
+        let bytes = validate_terminal_program_envelope(&envelope)
+            .map_err(|error| TerminalError::new(error.to_string()))?;
+        let Json(appended) = ctx
+            .service_client::<EvidenceAppendServiceClient>()
+            .append_program(Json(EvidenceAppendRequest { envelope: bytes }))
+            .call()
+            .await?;
+        Ok(Json(DurableProgramResponse {
+            envelope,
+            evidence_seq: appended.seq,
+            evidence_hash: appended.hash,
+        }))
+    }
+}
+
 async fn execute_landed_stage(
     request: StageExecutionRequest,
     store: ArtifactStore,
@@ -245,6 +386,91 @@ async fn execute_with_gateway<G: AccountedGatewayInvoker>(
     let request_ref = RequestReference::new(request_id, request.risk_tier);
     workflow::execute_stage(request, gateway, None, None, &request_ref, store).await
 }
+async fn execute_landed_program_stage(
+    request: ProgramStageExecutionRequest,
+    store: ArtifactStore,
+) -> ProgramStageExecutionResponse {
+    let deterministic = matches!(
+        request.name,
+        contracts::ProgramStageName::IntakeClassify
+            | contracts::ProgramStageName::ContextSnapshot
+            | contracts::ProgramStageName::PrdLint
+    );
+    let result = if deterministic {
+        let mut gateway = NoCallGateway;
+        execute_program_with_gateway(request.clone(), &mut gateway, &store)
+            .await
+            .map_err(|error| (error.to_string(), gateway.take_accounting()))
+    } else {
+        match landed_program_gateway_invoker(&request).await {
+            Ok(mut gateway) => execute_program_with_gateway(request.clone(), &mut gateway, &store)
+                .await
+                .map_err(|error| (error.to_string(), gateway.take_accounting())),
+            Err(error) => Err((error, GatewayAccounting::default())),
+        }
+    };
+    match result {
+        Ok(result) => {
+            let _ = audit_stage_name(result.record.name.as_str());
+            ProgramStageExecutionResponse::Completed(result)
+        }
+        Err((detail, accounting)) => {
+            let failure = program_failed_stage(&request, detail.clone(), accounting)
+                .unwrap_or_else(|_| program_fallback_failed_stage(&request, detail));
+            let _ = audit_stage_name(failure.record.name.as_str());
+            ProgramStageExecutionResponse::Failed(failure)
+        }
+    }
+}
+async fn execute_program_with_gateway<G: AccountedGatewayInvoker>(
+    request: ProgramStageExecutionRequest,
+    gateway: &mut G,
+    store: &ArtifactStore,
+) -> Result<program::ProgramStageExecutionResult, workflow::PlanningError> {
+    let request_id = RequestId::from_bytes(*request.program.id.as_bytes()).ok_or_else(|| {
+        workflow::PlanningError::Validation("request id is not UUIDv7".to_owned())
+    })?;
+    let request_ref = RequestReference::new(request_id, request.risk_tier);
+    program::execute_program_stage(request, gateway, None, None, &request_ref, store).await
+}
+async fn landed_program_gateway_invoker(
+    request: &ProgramStageExecutionRequest,
+) -> Result<LandedGatewayInvoker, String> {
+    let (contract, route) = match request.name {
+        // The pm stage routes by its own program route class; its contract
+        // is the versioned program stage contract (name-erased for the
+        // frozen runner types by the loader).
+        contracts::ProgramStageName::Pm => {
+            let contract = program::load_pm_contract(&request.invocation.contract_root)
+                .map_err(|error| error.to_string())?;
+            if contract.model_route.is_none() {
+                return Err("pm has no planning gateway route".to_owned());
+            }
+            (contract, "pm".to_owned())
+        }
+        other => {
+            let name = program::planning_alias(other);
+            let contract_path = request
+                .invocation
+                .contract_root
+                .join(format!("{}.v0.json", name.as_str()));
+            let contract: StageContract =
+                serde_json::from_slice(&fs::read(&contract_path).map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?;
+            let route = route_class(&contract)?;
+            (contract, route)
+        }
+    };
+    landed_invoker_with_contract(
+        &request.invocation,
+        &contract,
+        route,
+        request.sequence,
+        request.prior_model_spend_usd,
+        &request.artifacts,
+    )
+    .await
+}
 fn is_deterministic(request: &StageExecutionRequest) -> bool {
     fs::read(
         request
@@ -257,6 +483,9 @@ fn is_deterministic(request: &StageExecutionRequest) -> bool {
     .is_some_and(|contract| contract.kind == contracts::StageKind::Deterministic)
 }
 fn audit_stage(record: &contracts::StageRecord) -> Result<(), String> {
+    audit_stage_name(record.name.as_str())
+}
+fn audit_stage_name(name: &str) -> Result<(), String> {
     if let Ok(path) = env::var("SALSA_PLANNING_EFFECT_LOG") {
         use std::io::Write as _;
         let mut file = fs::OpenOptions::new()
@@ -264,7 +493,7 @@ fn audit_stage(record: &contracts::StageRecord) -> Result<(), String> {
             .append(true)
             .open(path)
             .map_err(|e| e.to_string())?;
-        writeln!(file, "{}", record.name.as_str()).map_err(|e| e.to_string())?;
+        writeln!(file, "{name}").map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -279,13 +508,30 @@ async fn landed_gateway_invoker(
     let contract: StageContract =
         serde_json::from_slice(&fs::read(&contract_path).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
+    let route = route_class(&contract)?;
+    landed_invoker_with_contract(
+        &request.invocation,
+        &contract,
+        route,
+        request.sequence,
+        request.prior_model_spend_usd,
+        &request.artifacts,
+    )
+    .await
+}
+/// Shared landed-invoker construction: routing table, provider, attribution
+/// and daily-ledger connections, and per-stage budget arithmetic — used by
+/// both the planning and program stage services.
+async fn landed_invoker_with_contract(
+    invocation: &workflow::ResolvedPlanningInvocation,
+    contract: &StageContract,
+    route_class: String,
+    sequence: u32,
+    prior_model_spend_usd: f64,
+    artifacts: &BTreeMap<String, String>,
+) -> Result<LandedGatewayInvoker, String> {
     let routing_path = env::var("SALSA_ROUTING_TABLE_PATH").map_or_else(
-        |_| {
-            request
-                .invocation
-                .repository_root
-                .join("config/routing.v2.toml")
-        },
+        |_| invocation.repository_root.join("config/routing.v2.toml"),
         Into::into,
     );
     let routing =
@@ -319,21 +565,20 @@ async fn landed_gateway_invoker(
         Arc::new(NoopSpanSink),
         Arc::new(PostgresDailySpendLedger::new(ledger_client)),
     );
-    let ceiling = request.invocation.request.request.budgets.cost_usd;
+    let ceiling = invocation.request.request.budgets.cost_usd;
     Ok(LandedGatewayInvoker {
         gateway,
         handle: tokio::runtime::Handle::current(),
-        request_id: request.invocation.request.request.id.to_string(),
-        stage_id: execution_stage_id(contract.stage_id, request.sequence).to_string(),
-        route_class: route_class(&contract)?,
+        request_id: invocation.request.request.id.to_string(),
+        stage_id: execution_stage_id(contract.stage_id, sequence).to_string(),
+        route_class,
         budget: StageBudget {
             cost_usd: contract.budgets.cost_usd.unwrap_or(ceiling),
             wall_time_seconds: contract.budgets.wall_time_seconds,
             max_agent_turns: contract.budgets.max_agent_turns.unwrap_or(1),
         },
-        remaining_request_usd: (ceiling - request.prior_model_spend_usd).max(0.0),
-        input_artifacts: request
-            .artifacts
+        remaining_request_usd: (ceiling - prior_model_spend_usd).max(0.0),
+        input_artifacts: artifacts
             .values()
             .cloned()
             .map(|artifact_id| ContextArtifactUsage {
@@ -453,10 +698,17 @@ pub async fn serve(address: std::net::SocketAddr, runtime: TrustedRuntimeConfig)
     HttpServer::new(
         Endpoint::builder()
             .bind(PlanWorkflow {
+                runtime: Arc::new(runtime.clone()),
+                telemetry: Arc::clone(&telemetry),
+            })
+            .bind(ProgramWorkflow {
                 runtime: Arc::new(runtime),
                 telemetry: Arc::clone(&telemetry),
             })
-            .bind(PlanningStageService { store })
+            .bind(PlanningStageService {
+                store: store.clone(),
+            })
+            .bind(ProgramStageService { store })
             .bind(EvidenceAppendService)
             .bind(ExecutionWorkflow { telemetry })
             .build(),

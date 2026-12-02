@@ -33,9 +33,9 @@ const FIRST_REVIEW_FINDINGS: &str =
     "FIRST REVIEW: no prior gate findings exist for this plan. Perform a full review.";
 const FIRST_REVIEW_DIFF: &str = "FIRST REVIEW: no revision has occurred; the entire plan is new.";
 
-const MEDIA_TYPE_JSON: &str = "application/json";
-const MEDIA_TYPE_MARKDOWN: &str = "text/markdown";
-const MEDIA_TYPE_PLAIN: &str = "text/plain";
+pub(crate) const MEDIA_TYPE_JSON: &str = "application/json";
+pub(crate) const MEDIA_TYPE_MARKDOWN: &str = "text/markdown";
+pub(crate) const MEDIA_TYPE_PLAIN: &str = "text/plain";
 
 /// Durable, caller-supplied planning data. It contains stable references only.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,7 +69,7 @@ impl TrustedRuntimeConfig {
         })
     }
 
-    fn resolve(
+    pub(crate) fn resolve(
         &self,
         request: &PlanningRequest,
     ) -> Result<ResolvedPlanningInvocation, PlanningError> {
@@ -496,11 +496,11 @@ pub async fn run_local<G: AccountedGatewayInvoker>(
 /// content address from a directory, so the awaited CAS reads land in a
 /// scratch directory that is deleted on drop. Durability lives exclusively in
 /// the artifact store; nothing here survives the stage call.
-struct StagedInputs {
+pub(crate) struct StagedInputs {
     root: PathBuf,
 }
 impl StagedInputs {
-    async fn materialize(
+    pub(crate) async fn materialize(
         store: &ArtifactStore,
         contract: &StageContract,
     ) -> Result<Self, PlanningError> {
@@ -523,7 +523,7 @@ impl StagedInputs {
         Ok(staged)
     }
 
-    fn runner_config(&self, repository_root: &Path) -> RunnerConfig {
+    pub(crate) fn runner_config(&self, repository_root: &Path) -> RunnerConfig {
         RunnerConfig {
             artifact_root: self.root.clone(),
             repository_root: repository_root.to_path_buf(),
@@ -539,7 +539,7 @@ impl Drop for StagedInputs {
 /// Synchronous computation-only probabilistic stage execution. The gateway
 /// invoker owns any bridging to asynchronous model calls; all artifact
 /// persistence stays in the asynchronous [`execute_stage`] caller.
-fn compute_probabilistic_stage<G: AccountedGatewayInvoker>(
+pub(crate) fn compute_probabilistic_stage<G: AccountedGatewayInvoker>(
     config: &RunnerConfig,
     contract: &StageContract,
     gateway: &mut G,
@@ -928,7 +928,7 @@ pub fn failed_stage(
     Ok(FailedStage { record, detail })
 }
 
-fn record(
+pub(crate) fn record(
     contract: &StageContract,
     report: RunReport,
     artifacts: Vec<String>,
@@ -959,7 +959,7 @@ fn record(
         model_invocations: (!invocations.is_empty()).then_some(invocations),
     }
 }
-fn deterministic_report(verdict: StageVerdict) -> RunReport {
+pub(crate) fn deterministic_report(verdict: StageVerdict) -> RunReport {
     RunReport {
         verdict,
         attempts: 1,
@@ -970,11 +970,11 @@ fn deterministic_report(verdict: StageVerdict) -> RunReport {
     }
 }
 #[derive(Default)]
-struct CaptureEmitter {
+pub(crate) struct CaptureEmitter {
     report: Option<RunReport>,
 }
 impl CaptureEmitter {
-    fn take(self) -> Result<RunReport, PlanningError> {
+    pub(crate) fn take(self) -> Result<RunReport, PlanningError> {
         self.report
             .ok_or_else(|| PlanningError::Validation("stage emitted no terminal report".to_owned()))
     }
@@ -985,14 +985,14 @@ impl StageEmitter for CaptureEmitter {
     }
 }
 
-fn load_contract(root: &Path, name: StageName) -> Result<StageContract, PlanningError> {
+pub(crate) fn load_contract(root: &Path, name: StageName) -> Result<StageContract, PlanningError> {
     let path = root.join(format!("{}.v0.json", name.as_str()));
     let bytes = fs::read(&path)
         .map_err(|e| PlanningError::Contract(format!("failed to load {}: {e}", path.display())))?;
     serde_json::from_slice(&bytes)
         .map_err(|e| PlanningError::Contract(format!("invalid {}: {e}", path.display())))
 }
-fn substitute_inputs(
+pub(crate) fn substitute_inputs(
     contract: &mut StageContract,
     artifacts: &BTreeMap<String, String>,
 ) -> Result<(), PlanningError> {
@@ -1024,25 +1024,25 @@ fn exhausted(
     })?;
     Ok(count >= u32::from(limit))
 }
-fn execution_stage_id(template: Uuid, sequence: u32) -> Uuid {
+pub(crate) fn execution_stage_id(template: Uuid, sequence: u32) -> Uuid {
     let mut bytes = *template.as_bytes();
     bytes[12..16].copy_from_slice(&sequence.to_be_bytes());
     Uuid::from_bytes(bytes)
 }
-fn named_defects(output: &str) -> Vec<String> {
+pub(crate) fn named_defects(output: &str) -> Vec<String> {
     output
         .lines()
         .filter_map(|line| line.strip_prefix("DEFECT: ").map(str::to_owned))
         .collect()
 }
-fn failing_verdict(kind: VerdictKind) -> StageVerdict {
+pub(crate) fn failing_verdict(kind: VerdictKind) -> StageVerdict {
     match kind {
         VerdictKind::PassFail => StageVerdict::Fail,
         VerdictKind::GoHold => StageVerdict::Hold,
         VerdictKind::ReportOnly => StageVerdict::Report,
     }
 }
-fn pending() -> EvidenceOutcome {
+pub(crate) fn pending() -> EvidenceOutcome {
     EvidenceOutcome {
         status: OutcomeStatus::Pending,
         acceptance_basis: None,
@@ -1055,7 +1055,7 @@ fn pending() -> EvidenceOutcome {
 /// lines, the single canonical entry below is synthesized (deterministic,
 /// greppable prefix) — the schema's `minItems: 1` is satisfied by evidence
 /// of the defect-less exhaustion itself, never by relaxing the schema.
-fn escalated(gate: &str, iterations: u32, defects: Vec<String>) -> EvidenceOutcome {
+pub(crate) fn escalated(gate: &str, iterations: u32, defects: Vec<String>) -> EvidenceOutcome {
     let defects = if defects.is_empty() {
         vec![format!(
             "exhaustion-without-named-defects: {gate} exhausted after {iterations} iterations"
@@ -1149,11 +1149,14 @@ fn line_diff(previous: &str, revised: &str) -> String {
     }
 }
 
-async fn put_json(store: &ArtifactStore, value: &impl Serialize) -> Result<String, PlanningError> {
+pub(crate) async fn put_json(
+    store: &ArtifactStore,
+    value: &impl Serialize,
+) -> Result<String, PlanningError> {
     let bytes = serde_json::to_vec(value).map_err(|e| PlanningError::Validation(e.to_string()))?;
     put_bytes(store, &bytes, MEDIA_TYPE_JSON).await
 }
-async fn put_bytes(
+pub(crate) async fn put_bytes(
     store: &ArtifactStore,
     bytes: &[u8],
     media_type: &str,
@@ -1171,7 +1174,7 @@ async fn put_bytes(
 /// 1.0 returns `None`, keeping non-overshoot envelopes byte-identical to the
 /// pre-exception assembly. Nothing is clamped or capped here: utilization
 /// above the 2.0 schema ceiling still fails closed in validation (N2).
-fn budget_overshoot_exceptions(
+pub(crate) fn budget_overshoot_exceptions(
     model_spend_usd: f64,
     budget_usd: f64,
     budget_utilization: f64,

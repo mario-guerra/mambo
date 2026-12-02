@@ -6,6 +6,7 @@
 //! [`chrono`] is used for timestamps because its serde support validates and
 //! round-trips RFC 3339 values without introducing a second wire format.
 
+pub mod prd_lint;
 pub mod ticket_lint;
 
 use chrono::{DateTime, Utc};
@@ -877,4 +878,171 @@ pub struct DispositionResolutionV2 {
     pub author: String,
     pub resolves_evidence_seq: u64,
     pub resolves_record_hash: String,
+}
+
+// ---------------------------------------------------------------------------
+// Program layer (SALSA-3-34, ADR-0012 Decision items 1-2): additive parallel
+// contract family. The planning/execution types above stay frozen; the
+// program layer mirrors their shapes with its own schema_version constants
+// and stage vocabulary. Dispatch is by declared schema_version only.
+// ---------------------------------------------------------------------------
+
+pub const PROGRAM_REQUEST_SCHEMA_VERSION: &str = "program-request.v0";
+pub const PROGRAM_STAGE_SCHEMA_VERSION: &str = "program-stage-contract.v0";
+pub const PROGRAM_EVIDENCE_SCHEMA_VERSION: &str = "program-evidence.v0";
+
+string_enum!(ProgramRequestType {
+    Program => "program",
+});
+string_enum!(ProgramStageName {
+    IntakeClassify => "intake-classify",
+    ContextSnapshot => "context-snapshot",
+    Pm => "pm",
+    Critique => "critique",
+    Revise => "revise",
+    PrdLint => "prd-lint",
+});
+
+/// Qualified program-level intent: shape-identical to [`RequestEnvelope`]
+/// except the schema version and request type are pinned to the program
+/// layer. `targets[0].paths[0]` names the epic brief inside the pinned repo.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProgramRequestEnvelope {
+    pub schema_version: String,
+    pub id: Uuid,
+    pub created_at: DateTime<Utc>,
+    #[serde(rename = "type")]
+    pub request_type: ProgramRequestType,
+    pub requester: Requester,
+    pub purpose: String,
+    pub targets: Vec<RequestTarget>,
+    pub outcome: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spec_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acceptance_refs: Option<Vec<String>>,
+    pub risk: RequestRisk,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<DataClassification>,
+    pub authority: Authority,
+    pub budgets: RequestBudgets,
+    pub execution_profile: ExecutionProfile,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence_profile: Option<EvidenceProfile>,
+    pub rollout_profile: RolloutProfile,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rollback_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub callback: Option<String>,
+}
+
+impl ProgramRequestEnvelope {
+    /// Derives the planning-shaped view of this program request: identical
+    /// envelope with `type: plan` under the frozen request schema. The
+    /// shared planning-class stages (context-snapshot, critique, revise)
+    /// consume this view so their frozen contracts resolve unchanged.
+    #[must_use]
+    pub fn derived_plan_envelope(&self) -> RequestEnvelope {
+        RequestEnvelope {
+            schema_version: REQUEST_SCHEMA_VERSION.to_owned(),
+            id: self.id,
+            created_at: self.created_at,
+            request_type: RequestType::Plan,
+            requester: self.requester.clone(),
+            purpose: self.purpose.clone(),
+            targets: self.targets.clone(),
+            outcome: self.outcome.clone(),
+            spec_ref: self.spec_ref.clone(),
+            acceptance_refs: self.acceptance_refs.clone(),
+            risk: self.risk.clone(),
+            data: self.data.clone(),
+            authority: self.authority.clone(),
+            budgets: self.budgets.clone(),
+            execution_profile: self.execution_profile.clone(),
+            evidence_profile: self.evidence_profile,
+            rollout_profile: self.rollout_profile,
+            rollback_ref: self.rollback_ref.clone(),
+            callback: self.callback.clone(),
+        }
+    }
+}
+
+/// One executed program-layer stage: [`StageRecord`] with the program stage
+/// vocabulary.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProgramStageRecord {
+    pub stage_id: Uuid,
+    pub name: ProgramStageName,
+    pub kind: StageKind,
+    pub verdict_kind: VerdictKind,
+    pub verdict: StageVerdict,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub defects: Option<Vec<String>>,
+    pub started_at: DateTime<Utc>,
+    pub ended_at: DateTime<Utc>,
+    pub attempts: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format_repairs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_plane: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifacts: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pre_invocation_failure: Option<PreInvocationFailure>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_invocations: Option<Vec<ModelInvocation>>,
+}
+
+impl ProgramStageRecord {
+    /// Reclassifies a planning-stage record into the program vocabulary
+    /// under the given program stage name (shared planning-class stages
+    /// keep their own name; the PM stage re-labels its authoring record).
+    #[must_use]
+    pub fn from_planning(record: StageRecord, name: ProgramStageName) -> Self {
+        Self {
+            stage_id: record.stage_id,
+            name,
+            kind: record.kind,
+            verdict_kind: record.verdict_kind,
+            verdict: record.verdict,
+            defects: record.defects,
+            started_at: record.started_at,
+            ended_at: record.ended_at,
+            attempts: record.attempts,
+            format_repairs: record.format_repairs,
+            execution_plane: record.execution_plane,
+            artifacts: record.artifacts,
+            pre_invocation_failure: record.pre_invocation_failure,
+            model_invocations: record.model_invocations,
+        }
+    }
+}
+
+/// Append-only evidence for one program-layer request: the v0 envelope
+/// shape with the program stage vocabulary plus the digest-bound approvals
+/// and consumptions arrays (Gate P: PRD ratification).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProgramEvidenceEnvelope {
+    pub schema_version: String,
+    pub request_id: Uuid,
+    pub provenance: Provenance,
+    pub stages: Vec<ProgramStageRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compensations: Option<Vec<CompensationRecord>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checks: Option<Checks>,
+    pub policy: PolicyRecord,
+    pub economics: Economics,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approvals: Option<Vec<EvidenceApprovalV1>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consumptions: Option<Vec<EvidenceConsumptionV2>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decisions: Option<Decisions>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release: Option<Release>,
+    pub outcome: EvidenceOutcome,
 }

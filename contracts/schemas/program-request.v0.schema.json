@@ -1,0 +1,369 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://software-fab.dev/schemas/program-request.v0.schema.json",
+  "title": "ProgramRequestEnvelope",
+  "description": "Qualified program-level intent entering the factory (ADR-0012 Decision item 1). Shape-identical to request-envelope.v0 except schema_version and type are pinned to the program layer; targets[0].paths[0] names the epic brief document inside the pinned repo.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "id",
+    "created_at",
+    "type",
+    "requester",
+    "purpose",
+    "targets",
+    "outcome",
+    "risk",
+    "authority",
+    "budgets",
+    "execution_profile",
+    "rollout_profile"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "program-request.v0"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-7[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$",
+      "description": "UUIDv7 (version/variant nibbles enforced by pattern); also the idempotency root for all side effects of this request."
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "type": {
+      "const": "program",
+      "description": "Program-layer workflow type. A program request runs epic intake plus the PM stage and terminates at Gate P (PRD ratification)."
+    },
+    "requester": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "principal",
+        "kind"
+      ],
+      "properties": {
+        "principal": {
+          "type": "string",
+          "description": "Human user id or upstream system id."
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "human",
+            "system",
+            "workflow"
+          ]
+        },
+        "parent_request_id": {
+          "type": "string",
+          "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-7[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$",
+          "description": "Set when kind=workflow: causal trace link for delegation."
+        }
+      }
+    },
+    "purpose": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Versioned workflow purpose statement; shown in all audit surfaces."
+    },
+    "targets": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "repo",
+          "ref"
+        ],
+        "properties": {
+          "repo": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/[A-Za-z0-9._-]{1,100}$",
+            "description": "owner/name (GitHub naming rules enforced by pattern)."
+          },
+          "ref": {
+            "type": "string",
+            "description": "Branch, tag, or commit SHA pinned at intake."
+          },
+          "paths": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^[^/]"
+            },
+            "description": "Declared repo-relative paths this request intends to touch (literal paths, not globs; no leading slash). Requester assertion, not ground truth: the intake tier classifier matches these against .lockedfiles globs and they set the tier FLOOR only \u2014 actual changed paths observed during execution may raise the tier mid-flight (never lower it). Amendment 2026-11-17 (additive, optional): a target with no declared paths, or any path that is not a clean repo-relative path, classifies fail-closed to T3."
+          }
+        }
+      }
+    },
+    "outcome": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Measurable user/business result that defines acceptance."
+    },
+    "spec_ref": {
+      "type": "string",
+      "description": "Immutable reference (path@sha or artifact id) to the governing spec, if one exists yet."
+    },
+    "acceptance_refs": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Tests or evaluators whose pass defines done."
+    },
+    "risk": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tier",
+        "reversibility"
+      ],
+      "properties": {
+        "tier": {
+          "type": "string",
+          "enum": [
+            "T0",
+            "T1",
+            "T2",
+            "T3"
+          ],
+          "description": "Per docs/policies/risk-tiers.md. May be raised mid-flight, never lowered."
+        },
+        "blast_radius": {
+          "type": "string",
+          "description": "Bounded description of worst plausible harm."
+        },
+        "reversibility": {
+          "type": "string",
+          "enum": [
+            "reversible",
+            "compensatable",
+            "irreversible"
+          ]
+        }
+      }
+    },
+    "data": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "classifications": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Data classes the workflow may touch (v0 vocabulary: public, internal)."
+        }
+      }
+    },
+    "authority": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "max_credential_ttl_seconds"
+      ],
+      "properties": {
+        "max_credential_ttl_seconds": {
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 3600,
+          "description": "Factory-enforced authority bound, NOT a platform mint parameter: GitHub installation tokens have a fixed ~1h platform TTL with no shorter-mint API. The credential service enforces this bound by actively revoking the token (DELETE /installation/token) at stage completion or bound expiry, whichever is first; mint/revocation actuals are recorded as audit rows and a failed revocation is a security event plus a typed policy exception in the evidence envelope (ADR-0004)."
+        },
+        "github": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "installation_id",
+            "scopes"
+          ],
+          "properties": {
+            "installation_id": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "scopes": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string"
+              },
+              "description": "Requested GitHub App permission scopes; effective authority is their intersection with the installation grant."
+            }
+          },
+          "description": "Provider-specific credential block. Optional so the envelope stays provider-neutral; required for mutating rollout profiles by the conditional block below."
+        }
+      }
+    },
+    "budgets": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "wall_time_seconds",
+        "cost_usd"
+      ],
+      "properties": {
+        "wall_time_seconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "cost_usd": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Total model + metered spend ceiling; gateway reserves a recovery fraction. Strictly positive \u2014 a $0 request would be admitted only to fail every stage's admission check."
+        },
+        "tokens": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Optional secondary ceiling. Absent means no explicit token ceiling \u2014 cost_usd and wall_time_seconds remain the always-required ceilings. When present, strictly positive: 0 is the same admit-to-fail defect as a $0 cost_usd, not a way to express 'unlimited'."
+        },
+        "tool_calls": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Optional secondary ceiling; absent = no explicit ceiling. Strictly positive when present (0 would be admit-to-fail)."
+        },
+        "llm_calls": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Optional secondary ceiling; absent = no explicit ceiling. Strictly positive when present (0 would be admit-to-fail)."
+        }
+      }
+    },
+    "execution_profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "plane_requirements"
+      ],
+      "properties": {
+        "plane_requirements": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "linux-container",
+              "macos"
+            ]
+          },
+          "minItems": 1,
+          "description": "Capabilities the execution plane must provide; no silent fallback across planes."
+        },
+        "image": {
+          "type": "string",
+          "description": "Pinned container image for linux-container stages."
+        }
+      }
+    },
+    "evidence_profile": {
+      "type": "string",
+      "enum": [
+        "standard",
+        "security-extended"
+      ],
+      "default": "standard",
+      "description": "Evidence depth; T3 requests require security-extended."
+    },
+    "rollout_profile": {
+      "type": "string",
+      "enum": [
+        "plan-only",
+        "draft-pr",
+        "auto-merge-eligible"
+      ],
+      "description": "Maximum mutation this request may reach; policy may restrict further, never expand."
+    },
+    "rollback_ref": {
+      "type": "string",
+      "description": "Tested revert procedure reference; required for auto-merge-eligible requests by the conditional block below."
+    },
+    "callback": {
+      "type": "string",
+      "format": "uri",
+      "description": "Optional completion notification endpoint."
+    }
+  },
+  "allOf": [
+    {
+      "description": "Mutating rollout profiles require GitHub credentials.",
+      "if": {
+        "properties": {
+          "rollout_profile": {
+            "enum": [
+              "draft-pr",
+              "auto-merge-eligible"
+            ]
+          }
+        },
+        "required": [
+          "rollout_profile"
+        ]
+      },
+      "then": {
+        "properties": {
+          "authority": {
+            "type": "object",
+            "required": [
+              "max_credential_ttl_seconds",
+              "github"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "description": "Auto-merge eligibility requires a tested rollback procedure (reversibility precedes autonomy).",
+      "if": {
+        "properties": {
+          "rollout_profile": {
+            "const": "auto-merge-eligible"
+          }
+        },
+        "required": [
+          "rollout_profile"
+        ]
+      },
+      "then": {
+        "required": [
+          "rollback_ref"
+        ]
+      }
+    },
+    {
+      "description": "Irreversible changes may never be auto-merge-eligible.",
+      "if": {
+        "properties": {
+          "risk": {
+            "type": "object",
+            "properties": {
+              "reversibility": {
+                "const": "irreversible"
+              }
+            },
+            "required": [
+              "reversibility"
+            ]
+          }
+        },
+        "required": [
+          "risk"
+        ]
+      },
+      "then": {
+        "properties": {
+          "rollout_profile": {
+            "enum": [
+              "plan-only",
+              "draft-pr"
+            ]
+          }
+        }
+      }
+    }
+  ]
+}
