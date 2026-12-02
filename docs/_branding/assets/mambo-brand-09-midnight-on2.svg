@@ -1,0 +1,219 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000" width="1600" height="1000">
+  <defs>
+    <style>
+      .sans-heavy { font-family: "Avenir Next", "Helvetica Neue", sans-serif; font-weight: 800; }
+      .sans-bold  { font-family: "Avenir Next", "Helvetica Neue", sans-serif; font-weight: 700; }
+      .sans-med   { font-family: "Avenir Next", "Helvetica Neue", sans-serif; font-weight: 500; }
+      .mono       { font-family: "Menlo", "SF Mono", "Courier New", monospace; font-weight: 500; }
+      .mono-bold  { font-family: "Menlo", "SF Mono", "Courier New", monospace; font-weight: 700; }
+    </style>
+  </defs>
+
+  <!-- Midnight Vinyl 2am Canvas -->
+  <rect width="1600" height="1000" fill="#0D0C10"/>
+
+  <!-- Fine Warm Brass Hairline Grid -->
+  <line x1="800" y1="0" x2="800" y2="1000" stroke="#2A2630" stroke-width="1.5"/>
+  <line x1="0" y1="500" x2="1600" y2="500" stroke="#2A2630" stroke-width="1.5"/>
+
+  <!-- ============================================================ -->
+  <!-- QUADRANT 1 (TOP-LEFT): ON-2 VINYL ORBIT MARK & WORDMARK      -->
+  <!-- ============================================================ -->
+  <g transform="translate(64, 54)">
+    <text x="0" y="0" class="mono-bold" font-size="12.5" fill="#9E958A" letter-spacing="1.5">01 // PRIMARY LOCKUP — MIDNIGHT VINYL &amp; ON-2 ORBIT</text>
+
+    <!-- Concentric Vinyl Groove + On-2 Partner Orbit Mark (164x164) -->
+    <g transform="translate(82, 134)">
+      <!-- Outer Vinyl Grooves -->
+      <circle cx="0" cy="0" r="78" fill="#16141A" stroke="#322D38" stroke-width="2"/>
+      <circle cx="0" cy="0" r="66" fill="none" stroke="#E5A93C" stroke-width="1.5" opacity="0.4"/>
+      <circle cx="0" cy="0" r="54" fill="none" stroke="#E5A93C" stroke-width="1.5" opacity="0.25"/>
+
+      <!-- Interlocking Lead (Brass) & Follow (Velvet Rose) Orbital Dance Arcs -->
+      <path d="M -42 -26 A 50 50 0 0 1 42 -26" fill="none" stroke="#E5A93C" stroke-width="10" stroke-linecap="round"/>
+      <path d="M 42 26 A 50 50 0 0 1 -42 26" fill="none" stroke="#E03E52" stroke-width="10" stroke-linecap="round"/>
+
+      <!-- Beat 2 & Beat 6 Break Notches on the Vinyl Perimeter -->
+      <circle cx="55" cy="-55" r="8" fill="#E03E52" stroke="#0D0C10" stroke-width="2"/>
+      <circle cx="-55" cy="55" r="8" fill="#2EC4B6" stroke="#0D0C10" stroke-width="2"/>
+
+      <!-- Center 45 RPM Brass Spindle -->
+      <circle cx="0" cy="0" r="18" fill="#E5A93C"/>
+      <circle cx="0" cy="0" r="6" fill="#0D0C10"/>
+    </g>
+
+    <!-- Sleek Luxury Modernist Wordmark -->
+    <text x="192" y="152" class="sans-heavy" font-size="96" fill="#F3ECE0" letter-spacing="6">MAMBO</text>
+    <line x1="194" y1="170" x2="672" y2="170" stroke="#E5A93C" stroke-width="2"/>
+    <text x="194" y="198" class="mono-bold" font-size="13" fill="#E5A93C" letter-spacing="1">MOSTLY AUTONOMOUS · MANAGED BUILD ORCHESTRATION</text>
+
+    <!-- 2am Motto Card -->
+    <g transform="translate(0, 258)">
+      <rect x="0" y="0" width="672" height="118" rx="4" fill="#1A171C" stroke="#2D2834" stroke-width="1.5"/>
+      <rect x="0" y="0" width="6" height="118" rx="2" fill="#E5A93C"/>
+      <text x="28" y="42" class="sans-bold" font-size="20" fill="#F3ECE0">Built for the 2am pipeline — runs on the beat while you sleep.</text>
+      <text x="28" y="74" class="mono" font-size="13" fill="#B6ADA2">Beats 2 &amp; 6 are mandatory independent breaks (Critique + Review).</text>
+      <text x="28" y="98" class="mono-bold" font-size="12.5" fill="#2EC4B6">45 RPM DISCIPLINE  ·  ZERO DRIFT  ·  HASH-CHAINED GROOVE</text>
+    </g>
+  </g>
+
+  <!-- ============================================================ -->
+  <!-- QUADRANT 2 (TOP-RIGHT): SUPPER-CLUB VINYL COLOR SYSTEM       -->
+  <!-- ============================================================ -->
+  <g transform="translate(864, 54)">
+    <text x="0" y="0" class="mono-bold" font-size="12.5" fill="#9E958A" letter-spacing="1.5">02 // MIDNIGHT VINYL PALETTE</text>
+
+    <g transform="translate(0, 48)">
+      <rect x="0" y="0" width="122" height="142" rx="4" fill="#0D0C10" stroke="#3B3544" stroke-width="1.5"/>
+      <text x="0" y="170" class="mono-bold" font-size="14" fill="#F3ECE0">#0D0C10</text>
+      <text x="0" y="188" class="sans-med" font-size="12" fill="#9E958A">Midnight Vinyl</text>
+
+      <rect x="137" y="0" width="122" height="142" rx="4" fill="#1A171C" stroke="#3B3544" stroke-width="1.5"/>
+      <text x="137" y="170" class="mono-bold" font-size="14" fill="#F3ECE0">#1A171C</text>
+      <text x="137" y="188" class="sans-med" font-size="12" fill="#9E958A">Mahogany Slate</text>
+
+      <rect x="274" y="0" width="122" height="142" rx="4" fill="#E5A93C"/>
+      <text x="274" y="170" class="mono-bold" font-size="14" fill="#E5A93C">#E5A93C</text>
+      <text x="274" y="188" class="sans-med" font-size="12" fill="#9E958A">Spotlight Brass</text>
+
+      <rect x="411" y="0" width="122" height="142" rx="4" fill="#E03E52"/>
+      <text x="411" y="170" class="mono-bold" font-size="14" fill="#E03E52">#E03E52</text>
+      <text x="411" y="188" class="sans-med" font-size="12" fill="#9E958A">Velvet Rose</text>
+
+      <rect x="548" y="0" width="124" height="142" rx="4" fill="#2EC4B6"/>
+      <text x="548" y="170" class="mono-bold" font-size="14" fill="#2EC4B6">#2EC4B6</text>
+      <text x="548" y="188" class="sans-med" font-size="12" fill="#9E958A">Emerald Cue</text>
+    </g>
+
+    <!-- Typography Specimen -->
+    <g transform="translate(0, 286)">
+      <line x1="0" y1="0" x2="672" y2="0" stroke="#2A2630" stroke-width="1.5"/>
+      <text x="0" y="42" class="sans-heavy" font-size="30" fill="#F3ECE0" letter-spacing="3">AVENIR NEXT + MENLO MONO</text>
+      <text x="0" y="76" class="mono" font-size="14" fill="#9E958A">Warm brass &amp; velvet dark mode — zero cold SaaS purple glow.</text>
+    </g>
+  </g>
+
+  <!-- ============================================================ -->
+  <!-- QUADRANT 3 (BOTTOM-LEFT): 8-COUNT ON-2 PIPELINE BEAT GRID    -->
+  <!-- ============================================================ -->
+  <g transform="translate(64, 544)">
+    <text x="0" y="0" class="mono-bold" font-size="12.5" fill="#9E958A" letter-spacing="1.5">03 // UI COMPONENT — 8-COUNT ON-2 CHOREOGRAPHY SEQUENCER</text>
+
+    <rect x="0" y="22" width="672" height="368" rx="6" fill="#1A171C" stroke="#2F2A36" stroke-width="1.5"/>
+
+    <!-- Top Bar -->
+    <text x="24" y="56" class="mono-bold" font-size="13" fill="#E5A93C">RUN 01a21e49 · 8-BEAT MEASURE (ON-2 BREAKS ENFORCED)</text>
+    <text x="524" y="56" class="mono-bold" font-size="13" fill="#2EC4B6">● CHAIN CLEAN</text>
+    <line x1="24" y1="70" x2="648" y2="70" stroke="#2F2A36" stroke-width="1.5"/>
+
+    <!-- 8-Count Sequencer Cells (2 rows of 4 beats: Planning 1-4, Execution 5-8) -->
+    <!-- Row 1: Planning Phrase (Beats 1 - 4) -->
+    <text x="24" y="102" class="mono" font-size="11.5" fill="#9E958A">PHRASE A // PLANNING LOOP</text>
+    <g transform="translate(24, 114)">
+      <!-- Beat 1 -->
+      <rect x="0" y="0" width="144" height="96" rx="4" fill="#121015" stroke="#36303F" stroke-width="1.5"/>
+      <text x="14" y="26" class="mono-bold" font-size="12" fill="#9E958A">BEAT 1</text>
+      <text x="14" y="56" class="sans-bold" font-size="16" fill="#F3ECE0">INTAKE</text>
+      <text x="14" y="80" class="mono" font-size="11" fill="#2EC4B6">lint $0.00</text>
+
+      <!-- Beat 2 (BREAK!) -->
+      <rect x="160" y="0" width="144" height="96" rx="4" fill="#2A1419" stroke="#E03E52" stroke-width="2.2"/>
+      <text x="174" y="26" class="mono-bold" font-size="12" fill="#E03E52">BEAT 2 · BREAK</text>
+      <text x="174" y="56" class="sans-bold" font-size="16" fill="#F3ECE0">CRITIQUE</text>
+      <text x="174" y="80" class="mono" font-size="11" fill="#E03E52">disjoint model</text>
+
+      <!-- Beat 3 -->
+      <rect x="320" y="0" width="144" height="96" rx="4" fill="#121015" stroke="#36303F" stroke-width="1.5"/>
+      <text x="334" y="26" class="mono-bold" font-size="12" fill="#9E958A">BEAT 3</text>
+      <text x="334" y="56" class="sans-bold" font-size="16" fill="#F3ECE0">REVISE</text>
+      <text x="334" y="80" class="mono" font-size="11" fill="#E5A93C">loop ≤ 3</text>
+
+      <!-- Beat 4 -->
+      <rect x="480" y="0" width="144" height="96" rx="4" fill="#142322" stroke="#2EC4B6" stroke-width="1.8"/>
+      <text x="494" y="26" class="mono-bold" font-size="12" fill="#2EC4B6">BEAT 4 · HOLD</text>
+      <text x="494" y="56" class="sans-bold" font-size="16" fill="#F3ECE0">HAPPY GATE</text>
+      <text x="494" y="80" class="mono" font-size="11" fill="#2EC4B6">verdict: GO</text>
+    </g>
+
+    <!-- Row 2: Execution Phrase (Beats 5 - 8) -->
+    <text x="24" y="244" class="mono" font-size="11.5" fill="#9E958A">PHRASE B // EXECUTION LOOP</text>
+    <g transform="translate(24, 256)">
+      <!-- Beat 5 -->
+      <rect x="0" y="0" width="144" height="96" rx="4" fill="#121015" stroke="#36303F" stroke-width="1.5"/>
+      <text x="14" y="26" class="mono-bold" font-size="12" fill="#9E958A">BEAT 5</text>
+      <text x="14" y="56" class="sans-bold" font-size="16" fill="#F3ECE0">CODE</text>
+      <text x="14" y="80" class="mono" font-size="11" fill="#E5A93C">sandboxed</text>
+
+      <!-- Beat 6 (BREAK!) -->
+      <rect x="160" y="0" width="144" height="96" rx="4" fill="#2A1419" stroke="#E03E52" stroke-width="2.2"/>
+      <text x="174" y="26" class="mono-bold" font-size="12" fill="#E03E52">BEAT 6 · BREAK</text>
+      <text x="174" y="56" class="sans-bold" font-size="16" fill="#F3ECE0">REVIEW</text>
+      <text x="174" y="80" class="mono" font-size="11" fill="#E03E52">adversarial</text>
+
+      <!-- Beat 7 -->
+      <rect x="320" y="0" width="144" height="96" rx="4" fill="#121015" stroke="#36303F" stroke-width="1.5"/>
+      <text x="334" y="26" class="mono-bold" font-size="12" fill="#9E958A">BEAT 7</text>
+      <text x="334" y="56" class="sans-bold" font-size="16" fill="#F3ECE0">TEST/SCAN</text>
+      <text x="334" y="80" class="mono" font-size="11" fill="#2EC4B6">gitleaks PASS</text>
+
+      <!-- Beat 8 -->
+      <rect x="480" y="0" width="144" height="96" rx="4" fill="#241E12" stroke="#E5A93C" stroke-width="2"/>
+      <text x="494" y="26" class="mono-bold" font-size="12" fill="#E5A93C">BEAT 8 · SHIP</text>
+      <text x="494" y="56" class="sans-bold" font-size="16" fill="#F3ECE0">BRANCH/PR</text>
+      <text x="494" y="80" class="mono" font-size="11" fill="#E5A93C">$0.92 · SEQ 115</text>
+    </g>
+  </g>
+
+  <!-- ============================================================ -->
+  <!-- QUADRANT 4 (BOTTOM-RIGHT): 45 RPM VINYL EVIDENCE CENTER LABEL -->
+  <!-- ============================================================ -->
+  <g transform="translate(864, 544)">
+    <text x="0" y="0" class="mono-bold" font-size="12.5" fill="#9E958A" letter-spacing="1.5">04 // ARTIFACT — 45 RPM VINYL EVIDENCE RECORD</text>
+
+    <!-- Full 45 RPM Vinyl Disc + Brass/Ivory Center Label -->
+    <g transform="translate(200, 206)">
+      <!-- Black Vinyl Disc with Grooves -->
+      <circle cx="0" cy="0" r="174" fill="#141318" stroke="#2D2834" stroke-width="2"/>
+      <circle cx="0" cy="0" r="158" fill="none" stroke="#26232D" stroke-width="1.5"/>
+      <circle cx="0" cy="0" r="142" fill="none" stroke="#26232D" stroke-width="1.5"/>
+      <circle cx="0" cy="0" r="126" fill="none" stroke="#26232D" stroke-width="1.5"/>
+
+      <!-- Authentic 45 RPM Center Label (Brass top half / Ivory bottom half) -->
+      <circle cx="0" cy="0" r="106" fill="#F3ECE0"/>
+      <path d="M -106 0 A 106 106 0 0 1 106 0 Z" fill="#E5A93C"/>
+      <line x1="-106" y1="0" x2="106" y2="0" stroke="#0D0C10" stroke-width="3"/>
+
+      <!-- Label Typography -->
+      <text x="0" y="-56" text-anchor="middle" class="sans-heavy" font-size="24" fill="#0D0C10" letter-spacing="3">MAMBO</text>
+      <text x="0" y="-34" text-anchor="middle" class="mono-bold" font-size="9.5" fill="#0D0C10">MOSTLY AUTONOMOUS</text>
+
+      <!-- Spindle Hole -->
+      <circle cx="0" cy="0" r="18" fill="#0D0C10"/>
+
+      <!-- Bottom Ivory Evidence Print -->
+      <text x="0" y="40" text-anchor="middle" class="mono-bold" font-size="11" fill="#0D0C10">SIDE A · SEQ 0115</text>
+      <text x="0" y="58" text-anchor="middle" class="mono-bold" font-size="11" fill="#E03E52">SPEND: $0.92 USD</text>
+      <text x="0" y="76" text-anchor="middle" class="mono" font-size="9.5" fill="#443E38">sha256:4b6f680981</text>
+    </g>
+
+    <!-- Right Sleeve Spec Strip -->
+    <g transform="translate(410, 62)">
+      <rect x="0" y="0" width="262" height="292" rx="4" fill="#1A171C" stroke="#2F2A36" stroke-width="1.5"/>
+      <rect x="0" y="0" width="262" height="38" rx="4" fill="#E03E52"/>
+      <text x="16" y="24" class="mono-bold" font-size="12" fill="#F3ECE0">CATALOG // PRESSING 01</text>
+
+      <text x="16" y="74" class="mono-bold" font-size="12" fill="#E5A93C">TRACK 01</text>
+      <text x="16" y="94" class="sans-bold" font-size="14" fill="#F3ECE0">Break on 2 (Critique)</text>
+
+      <text x="16" y="132" class="mono-bold" font-size="12" fill="#E5A93C">TRACK 02</text>
+      <text x="16" y="152" class="sans-bold" font-size="14" fill="#F3ECE0">Insert-Only Groove</text>
+
+      <text x="16" y="190" class="mono-bold" font-size="12" fill="#E5A93C">TRACK 03</text>
+      <text x="16" y="210" class="sans-bold" font-size="14" fill="#F3ECE0">Kill --All (Hard Stop)</text>
+
+      <rect x="16" y="236" width="230" height="38" rx="3" fill="#2EC4B6"/>
+      <text x="131" y="260" text-anchor="middle" class="mono-bold" font-size="12.5" fill="#0D0C10">VERIFY-CHAIN: CLEAN</text>
+    </g>
+  </g>
+</svg>
+

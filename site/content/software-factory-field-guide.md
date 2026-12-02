@@ -1,0 +1,722 @@
+# Field guide: building an AI software factory
+
+Lessons, pitfalls, and resolutions from building MAMBO — a working AI-native
+software factory. MAMBO plans, builds, reviews, tests, and publishes changes
+to its own codebase, with humans supervising through policy rather than
+reviewing every step. This guide is written for an engineer or architect
+starting a similar build, and it assumes no prior knowledge of this project.
+
+Every claim traces to a repo document. Citations use gap-ledger row numbers
+(`#N` → [enterprise-gap-ledger.md](./enterprise-gap-ledger.md)), escalation
+IDs (`E2-NN`/`E3-NN` → [phase-2](./reports/phase-2/escalations.md) /
+[phase-3](./reports/phase-3/escalations.md) escalation ledgers), and ticket
+IDs (`SALSA-N-NN` → `docs/tickets/`).
+
+**What "supervised autonomy" means here.** No workflow has a hardcoded
+"a human must approve this" step. Instead, a written policy
+([risk-tiers.md](./policies/risk-tiers.md)) computes how much human approval
+each change needs, from two inputs: how risky the change is (its *risk
+tier*) and the factory's measured track record. The policy includes: a
+deterministic classifier assigning a tier from the file paths a change
+declares (no declared paths? it *fails closed* — when unsure, assume the
+strictest tier); a machine quality gate whose evaluating model must be
+provably different from the model that wrote the plan; a "ratchet" that
+grants more autonomy only on verified evidence; and a rule that humans always
+spot-check at least 10% of auto-approved work. Every gate fails closed, and
+every decision is written to a tamper-evident log (the *evidence chain*,
+defined below).
+
+**How to read this.** Each entry follows the same shape: the pitfall, what it
+cost (real dollars or outages where known), the fix, and the generalized
+principle. Dollar figures are real model-API spend recorded by the factory's
+own accounting. The one-sentence version of the whole guide: *your factory
+will fail exactly where two "contracts" (two documents or configs that are
+supposed to agree) silently disagree — the spec vs the plan, the plan vs the
+executor, the repo vs the container image, the guard vs the code it polices,
+the accounting vs reality. Check every such pair against each other at build
+time, because discovering a mismatch at runtime costs money and lost work.*
+
+## 0. Vocabulary and how the pipeline works
+
+Read this section once; every later entry leans on it.
+
+**The pipeline.** A unit of work enters as a **ticket**: a Markdown spec with
+scope, acceptance criteria, and constraints, written for machine consumption.
+The flow is: **intake** (the ticket is admitted and classified) → **planning**
+(models turn the ticket into a plan) → **approval** (a human or policy
+approves the plan) → **execution** (sandboxed agents do the work) →
+**review/test** (independent checks) → **publish** (the result becomes a git
+branch) → **merge** (into main). Each step records what it did and why.
+
+**Stage.** One step of a workflow, run by one model invocation or one
+deterministic program. Planning stages include: *architect* (writes the
+plan), *critique* (reviews it), *revise* (fixes it per the critique), and
+*happy-gate* (a final independent go/no-go check). Execution stages include
+*code*, *review*, *fix*, and *test*. Each stage has a versioned contract
+describing its inputs and outputs, and a **skill** — the pinned prompt/
+instruction file the model runs with.
+
+**Plan and members.** A plan decomposes a ticket into one or more
+**members** — sub-tasks executed one at a time, each by a sandboxed agent. A
+plan is **converged** when the critique and happy-gate stages have both said
+GO; getting there typically takes a few paid model iterations, so a converged
+plan represents real money (usually $1–3). Losing one means paying to re-plan.
+
+**Pinned base.** The exact git commit a member starts from. The member's
+output is its **result tree** — the state of the files when it finishes,
+identified by a cryptographic **digest** (a SHA-256 hash; if one byte
+differs, the digest differs). The execution plane accepts a member only if
+its result tree contains at least one commit beyond the pinned base.
+
+**Evidence chain.** An append-only database log of every decision, verdict,
+approval, and cost. Each record includes a hash of the previous record, so
+any tampering or deletion is detectable (like git history, for operational
+events). "Digest-bound" means a record names the exact hash of the artifact
+it refers to, so it can't be quietly swapped.
+
+**CAS (content-addressed store).** Artifact storage where each blob is keyed
+by the hash of its own content. The evidence chain stores the hash; the CAS
+stores the bytes; together they make every input and output replayable.
+
+**Context snapshot.** What the planner is allowed to see: a structural map of
+the repository plus the contents of files the ticket declares as targets —
+*not* a live checkout. This matters constantly in §1 and §2.
+
+**Model gateway.** The proxy all model API calls route through. It enforces
+budgets per stage: before a stage runs, it **reserves** an expected amount
+against a factory-wide daily spending ceiling; as calls happen, real cost is
+**attributed**; when the stage ends, the unused remainder should be released
+back (**settlement**). §5 is about what happens when it isn't.
+
+**Admission and guards.** "Admission" is any checkpoint where the factory
+decides whether to let work proceed. **Deterministic guards** are plain
+(non-AI) programs at these checkpoints — for example, publish admission
+refuses a diff that deletes a test without declaring it. Guards fail closed:
+when a guard can't positively verify something, it refuses.
+
+**Escalation.** When a stage or agent hits something it cannot resolve, it
+stops and files an escalation for a human ruling, instead of guessing. An
+escalated member **parks** its plan permanently — recovery is a fresh
+planning run, so every unnecessary escalation costs a converged plan.
+
+**Locked files / T3.** A list of high-blast-radius paths (policies, ADRs,
+workflow skills, CI definitions) that no agent may modify without explicit
+human approval. T3 is the strictest risk tier.
+
+**Idempotent.** Safe to repeat: doing it twice has the same effect as doing
+it once. Crash recovery leans on this — re-submitting the *same* request is
+safe; submitting a new duplicate request is not.
+
+**Operator and architect.** The **operator** is the human who owns the
+factory, approves plans, and rules on escalations. The **architect** was an
+AI assistant used while building the factory itself — scaffolding the
+project deliberately wrote out of the loop (§10).
+
+**False positive.** A guard rejecting something that is actually fine (the
+opposite, accepting something bad, is a false negative). Because guards fail
+closed, their false positives become outages — the theme of §4.
+
+## 1. Spec & ticket authoring for machine consumption
+
+Tickets are the factory's input contract. The most expensive failures in this
+project were spec defects — discovered by machines that did exactly what the
+spec said.
+
+**Planners have no code access — give them a binding source contract.** The
+planning stage sees only the context snapshot, never a live checkout. So a
+ticket that requires internal API changes must spell out everything the
+planner would otherwise need to look up: exact function signatures, file
+paths, every call site that must change, and where the tests go. If it
+doesn't, the critique stage (correctly) demands verification the planner
+cannot perform, and the loop deadlocks. SALSA-3-28's section titled "Source
+contract (binding — no discovery gate needed)" is the template
+([ticket](./tickets/phase-3/SALSA-3-28-reservation-release-at-settlement.md)
+§2). *Principle: anything the planner must know but cannot verify from its
+inputs belongs verbatim in the ticket, explicitly marked as binding.*
+
+**Unverified "verified facts" burn whole plan runs.** SALSA-2-02's ticket
+claimed new contract files were "picked up automatically." It omitted that an
+existing test pinned the exact set of allowed files — so two acceptance
+criteria could not both be satisfied, and the builder discovered this only
+after the planning money was spent (E2-13). SALSA-3-03's ticket likewise
+asserted a persistence behavior that didn't exist (E3-01). *Principle: every
+factual claim in a ticket needs a source citation (`path:line`). And adopt an
+amendment protocol: when layered amendments start contradicting each other,
+rewrite the ticket clean instead of adding another layer (E2-08 fix #4).*
+
+**Self-contradictions deadlock the loop.** Example: a ticket forbids changes
+outside crate X, but its own source contract requires edits to call sites in
+crate Y. The critique gate finds a genuine, unresolvable defect and can never
+pass the plan. SALSA-3-28 §5 shows the resolution — an explicit exception:
+"no change outside `model-gateway`, EXCEPT the mechanical `.await` additions
+at the call sites named in §2 … explicitly authorized by this ticket."
+*Principle: before submitting a ticket, check its scope rules against its
+prescribed mechanism. The critique gate will find the contradiction for you
+at ~$1–2 per failed attempt.*
+
+**Write plan-shape rules the executor actually enforces.** The execution
+plane only accepts members that produce a commit. But planners, trained
+toward careful decomposition, reliably emitted "discovery" members that were
+explicitly read-only. The plan contract and the execution contract disagreed
+about what a member even is. The mismatch burned a converged plan and $2.04:
+the agent obeyed the plan's "no commit," and the machinery correctly rejected
+the commitless result (#38, SALSA-3-25 §6). The amendment pattern that
+stopped it: *every member commits its deliverable; fact-finding happens
+inside the implementing member; keep exactly one candidate commit, updated
+with `git commit --amend`; use the exact required commit subject*
+(SALSA-3-27 §7, SALSA-3-28 §7). *Principle: planner and executor must share
+one enforced vocabulary of member types, checked when the plan converges —
+until that exists, the ticket must restate the executor's acceptance rules.*
+
+**Amendments are the learning mechanism.** Tickets SALSA-3-25/-27/-28 each
+grew an amendment section after a live failure, and later tickets inherit
+those amendments as boilerplate. Treat ticket amendments as versioned spec
+patches, each citing the escalation that forced it.
+
+---
+
+## 2. Planning / critique loop dynamics
+
+The generate → critique → revise loop is the factory's core. The hard-won
+lesson: it does not converge by default. You have to engineer convergence.
+
+**A gate with no materiality threshold passes nothing.** The original
+critique skill told the model to report "anything you don't like." A strong
+model told to find anything it dislikes will always find something. Result:
+four planning runs, ~$7.7, zero GO verdicts, and defect counts *rising*
+2→5→14 across iterations (E2-04). The fix was a materiality rubric: the
+`DEFECT:` label is reserved for findings that would fail an acceptance
+criterion, violate a stated invariant, or force rework; style preferences
+become non-blocking advisories; and GO is the *required* verdict when no
+material defects remain. *Principle: a gate that can never pass provides no
+signal. Adding a materiality bar is calibration, not weakening.*
+
+**Critique is a stochastic sampler, not an exhaustive checker — so build the
+loop to converge.** Even after the rubric, six runs and ~$17 produced 1 GO in
+20 evaluator passes. The root-cause investigation (E2-08 — the single most
+valuable investigation of the project) found why. Each critique pass surfaces
+a *different random subset* of the real defects, not all of them. Meanwhile,
+revise rewrote the whole document, and the next critique re-read the whole
+document with no memory of prior findings. Full rewrite × memoryless
+re-review means each iteration is an independent low-probability coin flip —
+non-convergence was structural, not a model failure. Four changes made the
+loop convergent:
+
+1. Gates publish their findings as a structured artifact, and the next pass
+   does a *scoped re-review*: verify each prior defect is resolved, review
+   only the regions that changed, treat unchanged regions as settled.
+2. Revise makes minimal targeted edits only, and the orchestrator computes a
+   deterministic line-diff of each revision so the next reviewer knows
+   exactly what moved.
+3. A routing bug was fixed: revise now consumes the findings of *whichever
+   gate held last*. (Before the fix, a happy-gate HOLD sent revise the stale
+   GO critique — revise literally could not see why it was revising.)
+4. A context floor: dependency manifests and the locked-file list are always
+   included in the planner's inputs, whatever the ticket declares.
+
+Result: defects fell 3→1→0 over three passes, $2.62 versus ~$17 before.
+*Principle: give the loop memory, diffs, and a materiality bar, and route
+gate findings to the reviser — otherwise every iteration is a fresh coin
+flip.*
+
+**Plans must not invent architecture.** One ticket falsely claimed "the
+existing migration flow" would apply its database migration. No such flow
+existed. Forced to make the plan executable anyway, the revise stage
+competently designed a whole migration mechanism *inside the plan*. The plan
+was rejected at ratification: a per-ticket plan binds nothing, weighs no
+alternatives, and is undiscoverable later as architecture. The mechanism was
+instead decided properly in an architecture decision record (E2-09 →
+ADR-0009). *Principle: plans resolve ambiguity only within ticket scope;
+cross-cutting gaps escalate to an ADR. Write this boundary into the planning
+skill itself.*
+
+**Teach the planner its escape hatches.** Two planning runs escalated with
+the identical failure: the architect stage, unable to verify facts from its
+snapshot, kept deferring verification to a "future addendum" instead of
+restructuring the plan so verification happens first (E3-02/E3-03). The fix
+was to the *skill*, not the tickets (SALSA-3-09) — and re-running the two
+parked tickets served as the regression test of the improved skill. Both
+converged. *Principle: repeated identical escalations are a skill defect,
+not a ticket defect. Fix the skill, then re-run the failures as its
+regression suite.*
+
+**Budget the loop and cap its iterations — and expect the cap to bite on
+runs that were actually converging.** Raising the iteration cap from 3 to 4
+(~$0.60 per extra iteration of insurance) rescued loops that were converging
+monotonically but dying at the cap (E2-06). Track cumulative planning spend
+per ticket: it is your loudest early signal that a spec or skill is
+defective.
+
+---
+
+## 3. Review-loop dynamics: holds are usually right
+
+**Treat reviewer holds as spec bugs. Amend the ticket; don't fight the
+reviewer.** Across the whole project, holds issued after the materiality
+rubric landed were verified true at a rate that makes "the reviewer is
+wrong" the losing bet. E2-05's two final holds were both confirmed on
+inspection (a schema contradiction, and a dependency the fix needed but the
+ticket forbade adding); the cure was a small ticket amendment and one clean
+rerun. Later, a candidate was held *solely* for carrying two commits where
+the ticket demanded one — and the response was to add an explicit "use
+`--amend`, never stack a second commit" rule to the ticket, not to override
+the reviewer (SALSA-3-27 §7). *Principle: a hold loop encodes a real
+contradiction between the spec and reality. The cheap exit is amending the
+spec, citing the hold.*
+
+**Evaluator independence must be machine-checkable, or it isn't
+independence.** The final quality gate is only meaningful if the model
+grading the plan is different from the model that wrote it. MAMBO enforces
+this mechanically: the happy-gate's recorded model set must not overlap the
+planner's, *as written per-stage into the evidence record* — and it must be
+non-empty, because an empty set overlaps nothing and is exactly what a broken
+or faked evaluator looks like ([risk-tiers.md](./policies/risk-tiers.md)).
+The autonomy ratchet refuses to loosen on outcomes whose independence is
+merely asserted. *Principle: one routing-table edit can silently make the
+evaluator and the generator the same model. Verify independence from recorded
+evidence at every ratchet evaluation.*
+
+**Verdicts are evidence, not authority.** The machine gate outputs GO/HOLD;
+a separate policy engine decides what that verdict *means* (auto-proceed,
+sampled review, or required human approval). Keeping those two concerns
+separate is what allowed recalibrating the gate (E2-04) without touching any
+approval semantics.
+
+---
+
+## 4. Deterministic guards: validate against the corpus you police
+
+Deterministic guards (SALSA-3-05) — plain programs that check diffs at
+publish time — are the cheapest, most reliable safety layer in the factory.
+They were also its sharpest foot-gun, for one reason: a fail-closed guard's
+false positives are outages.
+
+**A naive lexer turns valid code into publish outages.** One guard protects
+against silently removed tests. To sanity-check a file, it counted raw `{`
+and `}` bytes — including braces inside string literals and comments, which a
+real parser would skip. `salsa-cli/src/main.rs` legitimately contains 1608
+`{` and 1609 `}` (the extra one lives inside a string). So an already
+accepted, already reviewed member was refused at publish with "unbalanced
+braces" — and *every* future change touching that file was blocked (#43,
+fixed by
+[SALSA-3-27](./tickets/phase-3/SALSA-3-27-literal-aware-brace-guard.md)).
+
+**Bounded grammars accrete false-positive classes one outage at a time.**
+Days later, the *same guard's* test-attribute grammar refused
+`#[tokio::test(flavor = "multi_thread")]` — a legitimate form that already
+existed on main — blocking a second accepted member that had merely touched a
+file containing it (#44). *Principle: before a guard ships, run it against
+every tracked file in the corpus it will police, as a CI test. Both outages
+would have been caught at the guard's own merge, for the cost of one test.*
+
+**A guard-fix must pass the unfixed guard — and the ticket must state the
+guard's exact semantics.** Here's the chicken-and-egg: the fix for the brace
+guard is itself a code change, full of brace-heavy test fixtures, and it must
+publish *through the still-broken guard*. The first candidate was refused —
+because the live guard doesn't just compare totals, it tracks *running
+depth* and refuses if the count ever dips negative mid-file. The ticket
+constraint had only said "keep totals equal." The amended constraint states
+the exact algorithm and ships a one-line verification script to run before
+committing (SALSA-3-27 §4). *Principle: when a change must pass through the
+system it repairs, the ticket must encode that system's precise current
+behavior — not a paraphrase of it.*
+
+**Guards must understand provenance — where each file came from — not just
+diffs.** A publication silently deleted a tracked-but-gitignored file
+(`.env.example`, force-added past an ignore rule). The publish path rebuilt
+the result tree with `git add -A` in a fresh throwaway repo that had no
+inherited index, so git's ignore rules dropped the file. Review said GO,
+tests said PASS; neither could see it (E2-22). The fix: stage only validated
+result-tree paths explicitly (preserving tracked-but-ignored bytes), plus a
+new admission rule — any deletion relative to the pinned base must be
+attributable to the agent's declared change set, else refuse. *Principle: the
+publish path must preserve file fidelity by construction, and fail closed on
+any deletion it cannot explain.*
+
+---
+
+## 5. Budget & spend controls
+
+Recall from §0: every stage *reserves* expected spend against a daily
+ceiling, real cost is *attributed* as calls happen, and the unused remainder
+should be *released* when the stage ends (settlement).
+
+**Ceilings work; reservation hygiene is the hard part.** The factory-wide
+daily ceiling (SALSA-3-04) did its job: a runaway day was bounded to a known
+dollar amount, fail-closed. But in v1, unused reservations were released only
+at the UTC day rollover. So requests that had already *terminally failed*
+(escalated and permanently parked) kept holding their reservations all day.
+On the heaviest dogfood day, ~$20 of a $34.65 standing reservation belonged
+to dead requests — and the ceiling refused a live member one fix short of
+completion, twice in one day, while actual marginal spend was $0.00 (#42,
+escalation seq 51/75). Fix: terminal states release their remaining
+reservation at settlement, the moment the stage ends
+([SALSA-3-28](./tickets/phase-3/SALSA-3-28-reservation-release-at-settlement.md)).
+*Principle: accounting that reserves but never releases converts a safety
+ceiling into an end-of-day availability cliff. The ceiling must reflect live
+exposure, not dead bookkeeping.*
+
+**Settlement must be awaited inline, never fire-and-forget.** A settlement
+spawned as a detached background task can be lost if the process exits first
+— which would recreate the exact stranded-reservation bug being fixed.
+SALSA-3-28 §2 therefore makes the stage-end call async and *waits* for the
+ledger update before returning. It also requires removing the stage's
+registration exactly once (revoking twice must not release twice — the
+operation is idempotent), and reporting settlement failures without failing
+shutdown. *Principle: money bookkeeping rides the synchronous path of the
+lifecycle event that triggers it.*
+
+**Meter everything, attribute everything.** Each stage is admitted with an
+expected cost × safety factor. Calls routed through the gateway are enforced
+per call; agents that can't be proxied are reconciled after the fact against
+provider reports (#7); agents billed by subscription rather than per token
+are carried as an imputed cost with the estimation method recorded (#18).
+Every per-run dollar figure in this guide exists because attribution was
+built early (ADR-0006) — those figures made every later cost/benefit ruling
+possible.
+
+**Kill switches are cheap; build them first.** Per-request ceilings on wall
+time, tokens, dollars, and tool calls; loop detection (an agent repeating the
+same action, or making no progress); and one global pause flag that halts
+intake and suspends running work at the next checkpoint
+([risk-tiers.md](./policies/risk-tiers.md) §Kill switches).
+
+---
+
+## 6. Execution plane & sandbox engineering
+
+The execution plane is where sandboxed agents actually run — Docker
+containers with pinned images, restricted network egress, and scoped
+credentials.
+
+**Toolchain versions skew silently between the repo and the image — and
+partial masking makes it worse.** The repo pinned Rust `1.100.0` (E3-05)
+while the sandbox image still shipped `1.95.0`. Agent stages *hid* the skew,
+because their login shells exported an environment variable forcing the
+image's toolchain. But the deterministic test stage runs cargo directly,
+without a login shell — so rustup honored the repo's pin, tried to download
+the missing toolchain, the sandbox's network allowlist (correctly) refused
+the download, and every test stage failed in ~1.5 seconds. This was
+discovered inside execution attempt #8, after $3.94 of fix-loop spend (#41).
+Fix: the image build itself now probes the shell-free execution path against
+the repo's actual toolchain file — a skew fails the image build, not a paid
+run. *Principle: environment contracts get linted against each other at
+build time; and every stage must see one consistent toolchain regardless of
+how it enters the shell.*
+
+**Pin toolchains to exact versions from day one.** `channel = "stable"`
+floats: CI resolved a newer linter than any local machine and went red on
+main with warnings nobody could reproduce locally (E3-05). The "pinned tool
+identity" rule (hash-pinned scanners, SALSA-3-02) applies to the compiler
+too.
+
+**Headless stages need purpose-built skills.** The first execution stages
+reused prompts written for an interactive IDE assistant — prompts saying "No
+direct commits — all changes MUST be reviewed; use the `@review-code`
+command." The stage protocol says the opposite: in a headless sandbox, *the
+commit is the stage's output*. Agents obeyed the skill: they briefly
+analyzed, changed nothing, and exited "successfully" in 9.5 seconds —
+burning three dispatch approvals before diagnosis (E2-21). Fix: write
+dedicated headless stage skills and re-pin the stage contracts to them;
+don't try to out-prompt a pinned skill with extra glue. *Principle: stage
+skills are versioned factory components with different requirements from
+interactive assistant prompts. Never reuse one as the other.*
+
+**Workspace provisioning must be declarative and self-healing.** The
+execution plane's git checkout had been seeded by hand during an earlier
+ticket and never documented or automated. A VM reset (E3-09, §7) silently
+destroyed it. The next dispatch failed at `git clone`, escalated, and —
+because an escalated member parks its plan permanently — burned a converged
+plan worth $0.59 (#37). *Principle: anything seeded by hand will eventually
+be forgotten. Environment loss should degrade to a startup cost (re-clone on
+boot), never a dispatch failure.*
+
+**Watch the disk you schedule work onto.** The host disk hit 99% full — a
+15 GB temporary build worktree had outlived its ticket by two phases — while
+Docker separately accumulated 16.7 GB of build cache in one day. Docker then
+crashed while failing to rotate its own logs, killing the in-flight member's
+containers. No alert fired at any point; the discovery mechanism was the
+crash (#40). Fixes: every producer bounds its own waste (the image build
+script prunes build cache to a cap after each build; sandbox builds disable
+incremental compilation and debug symbols, roughly halving their footprint;
+scratch directories are deleted in the same pass that closes their ticket),
+and free-disk headroom became an alerter check. *Principle: a platform that
+schedules work onto a disk it does not monitor will always discover
+exhaustion as an outage.* Related trap from the same incident family: in
+containerd, deleting an image *tag* that coexists with a *digest* reference
+silently drops the digest reference too — after any re-push, re-pull by
+digest and inspect it before dispatching
+([runbook](./reports/phase-3/SALSA-3-24-operator-runbook.md)).
+
+**Don't rebuild the world for every ticket.** A late-breaking find, caught
+only after twenty-plus executions: every run started from an empty build
+directory, so each stage recompiled all ~400 third-party Rust dependencies
+from source before compiling the one crate that actually changed — and paid
+that price up to three times (lint pass, test pass, then the independent
+test stage again). That was 10–15 minutes of pure waiting out of every
+20–40 minute execution, and 12–18 GB of temporary disk per run — the
+ammunition for the disk-exhaustion crashes described above (#40). The
+trap is thinking the only alternative is a shared build cache, which is
+genuinely dangerous here: a cache that one run writes and the next run
+reads is a contamination channel into an evidence-chained test verdict.
+The actual fix is to compile the dependencies *into the pinned sandbox
+image itself*, keyed by the lockfile's hash (the cargo-chef pattern):
+dependencies only change when `Cargo.lock` changes, the baked layer is
+immutable and travels under the same image digest the evidence chain
+already records, and each container gets its own throwaway copy-on-write
+view — so runs stay isolated while cold builds shrink to the couple of
+minutes the changed code actually needs (#45). *Principle: hermetic does
+not mean amnesiac. Bake slow-changing build inputs into the pinned,
+immutable image; share nothing mutable between runs.*
+
+**Isolation is layered — and its limits are stated honestly.** The sandbox
+stack layers: separate OS users for the worker and the agent; one-time
+submission tokens that never enter the agent's environment; agents spawned
+with an empty environment; a between-stages janitor that resets state and
+verifies every postcondition; default-deny network egress with a short
+explicit allowlist; and hostile-input handling when collecting agent output.
+The residual risk is stated adversarially in the ledger: any local
+privilege-escalation bug defeats all user-space controls at once, and a VM
+boundary is the scheduled structural fix (#19, #4, #17). Prompt-injection
+defense is likewise structural — provenance labels on untrusted text,
+independent adversarial review, fail-closed gates, scoped credentials — with
+*no claim that a scanner detects malicious text*
+([injection-defense-model.md](./reports/phase-3/injection-defense-model.md)).
+
+**Isolate tests from production state.** Database-backed tests once created
+tables directly on the operator's real stack, outside the migration system,
+so the next real migration failed with "relation already exists" (E3-06).
+Fix: a disposable scratch-database harness whose *first act* — before any
+connection — is refusing any database named `factory`. Relatedly, tables
+created with superuser credentials later blocked the proper migration role
+from altering them; the migration tool now asserts it owns every managed
+table before running any DDL (E3-07).
+
+---
+
+## 7. Durability & backups: the chain that wasn't permanent
+
+**Hash-chaining gives tamper-evidence, not permanence.** Every durable store
+— the evidence chain, the CAS, intake records, approvals, spend history,
+workflow state — lived in Docker volumes inside one desktop VM, with no
+backup of any kind. A VM disk reset destroyed the entire live evidence chain
+(E3-09, #36). Hash-chaining meant nobody could have *tampered* with the
+records; nothing made the records *survive*. Neither architecture reviews,
+external audit rounds, nor eight prior escalations had caught this. What
+survived was everything in git: code, tickets, and every human-readable
+report. *Principle: durability of an append-only store is a backup/DR
+property, not a data-structure property. Give the database the same off-host
+survivability that version control gives your documents.*
+
+**The remediation shape (SALSA-3-23):** periodic `pg_dump` to storage
+outside the VM's failure domain; *every* dump restore-tested into a scratch
+database with a clean chain verification before it counts as a backup; a
+manifest and retention policy; alerter checks that fire when the latest
+backup is stale or unverifiable; a rehearsed restore drill; and recorded
+RPO/RTO — worst-case data loss 6 hours, recovery under 1 minute. *An
+unverified backup is a hope, not a backup.*
+
+**Unobserved infrastructure fails silently — the alerter earns its keep
+immediately.** A periodic health-checker (SALSA-3-20) happened to deploy
+minutes after the VM reset. It fired chain/queue/spend failures within
+seconds of boot against the empty store — the factory's newest component
+alarming on its oldest unexamined assumption. The same component later
+absorbed backup-staleness and disk-headroom checks. *Principle: build the
+alerter early, and turn every new "this could fail silently" lesson into a
+check on it.*
+
+**Merge ≠ deploy.** Service binaries are compiled into Docker images at
+build time. Restarting a container after a merge deploys *nothing* — it
+reruns the old image. Both long-running services were two days and nine
+merges stale before changed behavior exposed it (E3-08, #34). The rebuild
+then surfaced a second lesson: the new binary crashed on boot with a bug no
+unit test could catch, fixed with a smoke test that boots the *actual
+compiled binary* (SALSA-3-16). *Principle: track which commits are inside
+which running image, make merge imply redeploy for the affected services,
+and smoke-test the artifact you actually ship.*
+
+---
+
+## 8. Instruction & contract consistency
+
+**Repo-committed agent instructions are config — lint them against the
+pipeline contract.** The repo's committed `AGENTS.md` (the instruction file
+agents read first) still carried rules from Phase 1. The first sandboxed
+agent to start real work read it, concluded — correctly — that the
+factory-supplied Phase-3 ticket violated binding repo instructions, and
+refused to commit. It escalated in 19 seconds for $0.13. Worse: the stale
+file was itself on the locked list, so no agent could have fixed it (#39).
+*Principle: the agent's refusal was correct fail-closed behavior — the
+system owed it consistent instructions. Keep the repo instruction file
+phase-agnostic (permanent invariants only; the stage-supplied ticket is
+authoritative for scope), and regression-test it against the stage-input
+contract so a contradiction is a build failure, not a paid runtime
+escalation.*
+
+**The same failure class recurs everywhere; learn to see it.** Toolchain pin
+vs image (#41). Plan member vocabulary vs execution acceptance (#38). Ticket
+scope rules vs ticket source contract (SALSA-3-28). Human-readable policy
+prose vs the normative machine-readable path list — resolved by embedding a
+mirror of the list in the prose and a committed test that fails if they
+diverge ([risk-tiers.md](./policies/risk-tiers.md)). *Principle: for every
+pair of documents or configs that can disagree, either derive one from the
+other, or add a CI check that fails on divergence.*
+
+**Normative text needs a single authority.** Where prose summarizes a
+machine-readable source, say explicitly that the prose carries no authority
+of its own, and let a committed test keep the two in sync.
+
+---
+
+## 9. Evidence chain & auditability
+
+**Make every decision a digest-bound evidence record.** Approvals bind to
+the hash of the exact plan approved; dispatching a member consumes exactly
+one matching reserved approval; gate sign-offs bind to the result tree's
+hash; a publication must match both the request ID *and* the digest
+([runbook](./reports/phase-3/SALSA-3-24-operator-runbook.md)). This is what
+turns "re-running this command is safe, but dispatching a replacement would
+race the in-flight one" from operator folklore into a mechanical fact.
+
+**What the planner saw must be replayable.** The planner's context snapshot
+is stored as a digest-addressed artifact on the chain (#24), so any
+post-mortem can reconstruct exactly what the model knew. Any fancier
+retrieval system (search indexes, embeddings) is unacceptable as a
+replacement *unless* it preserves this replayability. This property paid for
+itself in every post-mortem in this guide.
+
+**Choose your throughput ceiling consciously.** All evidence writes
+serialize through a single database row lock to guarantee a gapless sequence
+— a deliberate v1 ceiling of one write at a time, with a known sharding path
+for later (#20). *Principle: it's fine to accept a bottleneck; say it out
+loud in the ADR so it reads as a judgment, not an oversight.*
+
+**Observability is what makes defects cheap.** The "agent exits without
+committing" defect (E2-21) was diagnosed *in minutes*, because full-lifecycle
+tracing — workflow → stage → agent lifecycle → per-model-call spans — had
+just landed (ADR-0007). The inverse lesson: any handoff that *doesn't*
+produce evidence rots invisibly. Every one of ~40 historical converged plans
+sat in `awaiting-ratification` forever, because the plan→build handoff
+happened outside the factory and left no record — invisible until a
+runs-index view made the structural truth undeniable (#35). *Principle: an
+un-evidenced handoff is a gap you cannot even measure until you build the
+view that exposes it.*
+
+**Instrument before you need it; verify the chain routinely.** Run chain
+verification after every operator journey; the autonomy ratchet refuses to
+evaluate on top of an unverified chain
+([risk-tiers.md](./policies/risk-tiers.md)).
+
+---
+
+## 10. Operator workflows
+
+**Close the direct-fix lane early, and mean it.** Twice, the supervising AI
+architect fixed factory defects directly on main (E3-04 a flaky test, E3-05
+lint errors) — fast, convenient, and corrosive. The operator ruling closed
+that lane permanently: the architect is scaffolding, not a runtime
+component, and factory defects are now fixed by the factory itself, through
+the same ticket→plan→build→publish pipeline, with the operator as the only
+human touchpoint (#32). The discipline was tested immediately: the brace-
+guard fix (SALSA-3-27) was published *through the factory's own broken
+publish pipeline*, with no bypass taken (#43). *Principle: every direct fix
+is autonomy your factory never earns. The self-healing loop is just another
+intake source.*
+
+**Escalation dispositions are accountability, not retries.** An escalated
+member parks its plan permanently; the human ruling records what happened
+and why; recovery is a fresh planning run
+([runbook](./reports/phase-3/SALSA-3-24-operator-runbook.md)). The
+append-only escalation ledgers — every entry: what happened, evidence,
+ruling (`PARKED`, `FIXED`, `RULED`), and regression outcome — are the
+project's institutional memory. This guide is essentially a digest of them.
+
+**On an uncertain submission: wait, never re-dispatch.** If submitting a
+member errors at the transport layer, the outcome is unknown — it may or may
+not be running. Re-submitting the *same* request is safe (the workflow is
+keyed by request ID, so a duplicate is idempotent); dispatching a *new*
+request races the possibly-in-flight one. The runbook's refusal table maps
+every parked state to exactly one correct operator action.
+
+**Manual workarounds need the same discipline as code.** The stranded-
+reservation outage (#42) was relieved by hand, but via a documented
+procedure: explicit preconditions (verify nothing is in flight), one bounded
+SQL statement (zero the reservations, never touch attributed spend), and an
+explicit note that the procedure mirrors what the ticketed fix automates.
+*Principle: an operator workaround is the spec for the automation that
+replaces it — write it that way the first time.*
+
+**Merge authority scales with blast radius, by written policy.** The
+operator writes the evidence bar each risk tier must clear before the
+factory may merge on its own. Auto-merge waits on tripwires (automatic
+detection of a policy-violating merge), automated revert, and an honesty
+bound for a one-person project: while the same human is requester, approver,
+and sampler, promotions past sampled review are disabled for production code
+(#21, #33, [risk-tiers.md](./policies/risk-tiers.md)).
+
+---
+
+## 11. If we started again: build and validate in this order
+
+1. **Evidence chain + CAS + digest-bound approvals first.** Every later
+   lesson was learnable only because decisions and artifacts were on a
+   verifiable, replayable chain (ADR-0007; §9).
+2. **Backups with restore-verification the same week** — before the chain
+   holds anything you'd mourn. Hash-chaining is not permanence (#36, E3-09).
+3. **Budget metering, attribution, per-request kill switches, and a daily
+   ceiling** — with reservation release at terminal settlement designed in,
+   not retrofitted (#42, ADR-0006).
+4. **The alerter**, seeded with chain, queue, spend, backup-staleness, and
+   disk-headroom checks. Unobserved infrastructure fails silently (#40,
+   E3-09).
+5. **Pin everything to exact versions** — toolchain, scanners, images — and
+   lint repo pins against image pins at image-build time (#41, E3-05).
+6. **A convergent critique loop**: materiality rubric, structured findings
+   with scoped re-review, minimal diffed revisions, correct gate→revise
+   routing, context floor (E2-04, E2-08). Budget it and cap it.
+7. **A ticket lint** enforcing source citations, binding source contracts
+   for internal-API work, scope/mechanism consistency, and the executor's
+   member-acceptance rules (§1; SALSA-3-10/-3-11).
+8. **One member-type vocabulary** shared by planner and executor, enforced
+   when plans converge — decide up front whether no-commit (evidence-only)
+   members exist (#38).
+9. **Deterministic publish guards, each validated against every tracked
+   file in the corpus it polices, in CI, before it ships** (#43, #44,
+   E2-22).
+10. **Headless, purpose-built stage skills** pinned by content hash — never
+    reuse interactive assistant prompts (E2-21).
+11. **Phase-agnostic agent instructions, regression-tested against the
+    stage-input contract** (#39).
+12. **Declarative, self-healing workspace provisioning** — no hand-seeded
+    state anywhere (#37).
+13. **Merge-implies-redeploy with real-binary smoke tests** from the first
+    deployed service (#34, E3-08).
+14. **Scratch-database test isolation that refuses the production database
+    by name**, and migrations that assert role ownership before DDL (E3-06,
+    E3-07).
+15. **Risk tiers + an autonomy ratchet with machine-checked evaluator
+    independence and a human sampling floor** — written policy before the
+    first autonomous action ([risk-tiers.md](./policies/risk-tiers.md)).
+16. **Close the direct-fix lane** as soon as the pipeline can carry its own
+    repairs — and prove it by shipping a factory fix through the broken
+    factory (#32, #43).
+17. **Keep a gap ledger and append-only escalation ledgers from day one.**
+    Recording every deliberate cut as an engineering judgment with its
+    scaling path is what turns incidents into a roadmap instead of folklore
+    ([enterprise-gap-ledger.md](./enterprise-gap-ledger.md)).
+18. **Pre-bake dependency compilation into the sandbox image from the
+    first build.** Key the baked layer on the lockfile hash and keep it
+    immutable; otherwise every execution pays the full cold-build tax in
+    minutes and gigabytes, and you will discover it late — as throughput
+    pain and disk-exhaustion outages — instead of never (#45, #40).
+
+---
+
+*Sources: the [gap ledger](./enterprise-gap-ledger.md), the
+[phase-1](./reports/phase-1/escalations.md) /
+[phase-2](./reports/phase-2/escalations.md) /
+[phase-3](./reports/phase-3/escalations.md) escalation ledgers, the
+[operator runbook](./reports/phase-3/SALSA-3-24-operator-runbook.md),
+[risk-tiers.md](./policies/risk-tiers.md), the [ADRs](./architecture/adr/),
+and the exit reports under `docs/reports/`. Dollar and time figures are
+evidence-chain attribution as quoted in those documents.*

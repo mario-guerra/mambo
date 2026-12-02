@@ -1,0 +1,224 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000" width="1600" height="1000">
+  <defs>
+    <style>
+      .disp-heavy { font-family: "Helvetica Neue", "Arial Narrow", "Futura", sans-serif; font-weight: 900; }
+      .sans-bold  { font-family: "Avenir Next", "Helvetica Neue", sans-serif; font-weight: 700; }
+      .sans-med   { font-family: "Avenir Next", "Helvetica Neue", sans-serif; font-weight: 500; }
+      .mono       { font-family: "Menlo", "SF Mono", "Courier New", monospace; font-weight: 500; }
+      .mono-bold  { font-family: "Menlo", "SF Mono", "Courier New", monospace; font-weight: 700; }
+    </style>
+    <g id="mambo-interlock-m">
+      <polygon points="8,88 8,14 26,6 50,36 74,6 92,14 92,88 74,94 74,34 50,62 26,34 26,94" fill="#F59E0B"/>
+      <polygon points="8,14 26,6 26,94 8,88" fill="#D98206"/>
+      <polygon points="92,14 74,6 74,94 92,88" fill="#D98206"/>
+      <polygon points="30,84 30,50 50,72 70,50 70,84 58,90 50,80 42,90" fill="#FBBF24"/>
+    </g>
+    <g id="mambo-interlock-m-dark">
+      <polygon points="8,88 8,14 26,6 50,36 74,6 92,14 92,88 74,94 74,34 50,62 26,34 26,94" fill="#121117"/>
+      <polygon points="30,84 30,50 50,72 70,50 70,84 58,90 50,80 42,90" fill="#F59E0B"/>
+    </g>
+  </defs>
+
+  <!-- Deep Dark Midnight Canvas -->
+  <rect width="1600" height="1000" fill="#0B0C10"/>
+
+  <!-- Structural Grid -->
+  <line x1="800" y1="0" x2="800" y2="1000" stroke="#22232D" stroke-width="1.5"/>
+  <line x1="0" y1="500" x2="1600" y2="500" stroke="#22232D" stroke-width="1.5"/>
+
+  <!-- ============================================================ -->
+  <!-- QUADRANT 1 (TOP-LEFT): BREAK-ON-2 OFF-BEAT LOCKUP            -->
+  <!-- ============================================================ -->
+  <g transform="translate(64, 54)">
+    <text x="0" y="0" class="mono-bold" font-size="12.5" fill="#9295A1" letter-spacing="1.5">01 // REMIX 11 — THE OFF-BEAT SEQUENCER (BREAK ON 2)</text>
+
+    <!-- Tilted Interlocking M inside an Off-Kilter Framed Vinyl Emblem -->
+    <g transform="translate(8, 52)">
+      <polygon points="6,0 162,8 154,162 0,154" fill="#15161E" stroke="#2E303E" stroke-width="2"/>
+      <!-- Subtle Vinyl Groove Arcs in Background -->
+      <circle cx="81" cy="81" r="64" fill="none" stroke="#F59E0B" stroke-width="1.2" opacity="0.25"/>
+      <circle cx="81" cy="81" r="52" fill="none" stroke="#F59E0B" stroke-width="1.2" opacity="0.18"/>
+      <!-- Leaning Interlocking M (-4° kinetic dance tilt, ZERO people!) -->
+      <use href="#mambo-interlock-m" transform="translate(27, 30) rotate(-4 50 50) scale(1.06)"/>
+      <!-- Tiny Beat-2 Red Accent Dot -->
+      <circle cx="140" cy="24" r="7" fill="#E11D48"/>
+    </g>
+
+    <!-- BREAK-ON-2 WORDMARK: Tight Board #1 letters where ONLY the 2nd letter 'A' breaks off-beat in Amber! -->
+    <g transform="translate(198, 160)">
+      <text x="0"   y="0"   class="disp-heavy" font-size="108" fill="#F4F1EA">M</text>
+      <text x="96"  y="-11" class="disp-heavy" font-size="108" fill="#F59E0B" transform="rotate(3.5 130 -45)">A</text>
+      <text x="172" y="0"   class="disp-heavy" font-size="108" fill="#F4F1EA">M</text>
+      <text x="268" y="0"   class="disp-heavy" font-size="108" fill="#F4F1EA">B</text>
+      <text x="342" y="0"   class="disp-heavy" font-size="108" fill="#F4F1EA">O</text>
+    </g>
+
+    <!-- Crisp Cut-Paper Subtitle Strip -->
+    <polygon points="198,180 672,184 670,214 196,210" fill="#181922" stroke="#F59E0B" stroke-width="1.5"/>
+    <text x="212" y="202" class="mono-bold" font-size="12.5" fill="#F4F1EA" letter-spacing="0.7">MOSTLY AUTONOMOUS, MANAGED BUILD ORCHESTRATION</text>
+
+    <!-- Concept Note -->
+    <g transform="translate(0, 260)">
+      <rect x="0" y="0" width="672" height="122" rx="4" fill="#14151C" stroke="#262836" stroke-width="1.5"/>
+      <!-- Tilted "BEAT 2" Cut-Paper Tag -->
+      <polygon points="22,22 146,18 144,44 20,48" fill="#E11D48"/>
+      <text x="34" y="38" class="mono-bold" font-size="12" fill="#F4F1EA">BREAK ON 2</text>
+      <text x="166" y="40" class="sans-bold" font-size="18" fill="#F4F1EA">The second beat breaks the rhythm on purpose.</text>
+      <text x="22" y="76" class="mono" font-size="13" fill="#A6AAB8">Letter 2 ('A') steps off-axis just like Beat 2 Critique breaks a bad plan.</text>
+      <text x="22" y="102" class="mono-bold" font-size="12.5" fill="#10B981">NO CARTOON DANCERS  ·  PURE TYPOGRAPHIC &amp; UI RHYTHM</text>
+    </g>
+  </g>
+
+  <!-- ============================================================ -->
+  <!-- QUADRANT 2 (TOP-RIGHT): COLOR SYSTEM & DEEP THOUGHT COPY     -->
+  <!-- ============================================================ -->
+  <g transform="translate(864, 54)">
+    <text x="0" y="0" class="mono-bold" font-size="12.5" fill="#9295A1" letter-spacing="1.5">02 // MIDNIGHT DECK PALETTE &amp; EDITORIAL VOICE</text>
+
+    <g transform="translate(0, 48)">
+      <rect x="0" y="0" width="122" height="132" rx="3" fill="#0B0C10" stroke="#313344" stroke-width="1.5"/>
+      <text x="0" y="158" class="mono-bold" font-size="14" fill="#F4F1EA">#0B0C10</text>
+      <text x="0" y="176" class="sans-med" font-size="12" fill="#9295A1">Obsidian Pitch</text>
+
+      <rect x="137" y="0" width="122" height="132" rx="3" fill="#15161E" stroke="#313344" stroke-width="1.5"/>
+      <text x="137" y="158" class="mono-bold" font-size="14" fill="#F4F1EA">#15161E</text>
+      <text x="137" y="176" class="sans-med" font-size="12" fill="#9295A1">Deck Surface</text>
+
+      <rect x="274" y="0" width="122" height="132" rx="3" fill="#F59E0B"/>
+      <text x="274" y="158" class="mono-bold" font-size="14" fill="#F59E0B">#F59E0B</text>
+      <text x="274" y="176" class="sans-med" font-size="12" fill="#9295A1">Break Amber</text>
+
+      <rect x="411" y="0" width="122" height="132" rx="3" fill="#E11D48"/>
+      <text x="411" y="158" class="mono-bold" font-size="14" fill="#E11D48">#E11D48</text>
+      <text x="411" y="176" class="sans-med" font-size="12" fill="#9295A1">Hold Crimson</text>
+
+      <rect x="548" y="0" width="124" height="132" rx="3" fill="#10B981"/>
+      <text x="548" y="158" class="mono-bold" font-size="14" fill="#10B981">#10B981</text>
+      <text x="548" y="176" class="sans-med" font-size="12" fill="#9295A1">Verify Emerald</text>
+    </g>
+
+    <!-- Hitchhiker's Guide Editorial Copy Callout -->
+    <g transform="translate(0, 260)">
+      <polygon points="0,0 672,4 668,122 4,118" fill="#15161E" stroke="#2D3040" stroke-width="1.5"/>
+      <text x="24" y="34" class="mono-bold" font-size="12" fill="#F59E0B">VERBAL HOOK // THE DEEP THOUGHT PROBLEM</text>
+      <text x="24" y="66" class="sans-bold" font-size="17" fill="#F4F1EA">“Harnesses burn $40 generating a confident, unverified 42.</text>
+      <text x="24" y="92" class="sans-bold" font-size="17" fill="#10B981">MAMBO lints the question at $0.00 before a token leaves.”</text>
+    </g>
+  </g>
+
+  <!-- ============================================================ -->
+  <!-- QUADRANT 3 (BOTTOM-LEFT): 8-COUNT SEQUENCER + OFF-BEAT STAMPS -->
+  <!-- ============================================================ -->
+  <g transform="translate(64, 544)">
+    <text x="0" y="0" class="mono-bold" font-size="12.5" fill="#9295A1" letter-spacing="1.5">03 // W3 DASHBOARD UI — 8-COUNT ON-2 SEQUENCER</text>
+
+    <rect x="0" y="22" width="672" height="368" rx="6" fill="#14151C" stroke="#2A2C3B" stroke-width="1.5"/>
+
+    <!-- Top Telemetry Bar with Vinyl Mini-Disc Icon -->
+    <circle cx="34" cy="48" r="11" fill="#0B0C10" stroke="#F59E0B" stroke-width="2"/>
+    <circle cx="34" cy="48" r="3.5" fill="#F59E0B"/>
+    <text x="56" y="53" class="mono-bold" font-size="13" fill="#F4F1EA">RUN 01a21e49  ·  8-BEAT MEASURE</text>
+    <text x="520" y="53" class="mono-bold" font-size="13" fill="#10B981">● CHAIN CLEAN</text>
+    <line x1="22" y1="70" x2="650" y2="70" stroke="#262836" stroke-width="1.5"/>
+
+    <!-- Row 1: Planning (Beats 1-4) -->
+    <text x="24" y="100" class="mono" font-size="11" fill="#9295A1">PHRASE A // PLAN</text>
+    <g transform="translate(24, 114)">
+      <rect x="0" y="0" width="144" height="94" rx="4" fill="#0E0F14" stroke="#2D3040" stroke-width="1.5"/>
+      <text x="14" y="24" class="mono-bold" font-size="11.5" fill="#9295A1">01</text>
+      <text x="14" y="54" class="sans-bold" font-size="16" fill="#F4F1EA">INTAKE</text>
+      <text x="14" y="78" class="mono" font-size="11" fill="#10B981">lint $0.00</text>
+
+      <!-- Beat 2: Off-Kilter Cut-Paper Highlighted Break Cell -->
+      <rect x="160" y="0" width="144" height="94" rx="4" fill="#26121A" stroke="#E11D48" stroke-width="2"/>
+      <polygon points="212,-10 310,-15 308,10 210,15" fill="#E11D48"/>
+      <text x="260" y="5" text-anchor="middle" class="mono-bold" font-size="10.5" fill="#F4F1EA" transform="rotate(-2.5 260 5)">BREAK ON 2</text>
+      <text x="174" y="24" class="mono-bold" font-size="11.5" fill="#E11D48">02</text>
+      <text x="174" y="54" class="sans-bold" font-size="16" fill="#F4F1EA">CRITIQUE</text>
+      <text x="174" y="78" class="mono" font-size="11" fill="#F59E0B">disjoint model</text>
+
+      <rect x="320" y="0" width="144" height="94" rx="4" fill="#0E0F14" stroke="#2D3040" stroke-width="1.5"/>
+      <text x="334" y="24" class="mono-bold" font-size="11.5" fill="#9295A1">03</text>
+      <text x="334" y="54" class="sans-bold" font-size="16" fill="#F4F1EA">REVISE</text>
+      <text x="334" y="78" class="mono" font-size="11" fill="#F59E0B">bounded ≤ 3</text>
+
+      <rect x="480" y="0" width="144" height="94" rx="4" fill="#0E201C" stroke="#10B981" stroke-width="1.8"/>
+      <text x="494" y="24" class="mono-bold" font-size="11.5" fill="#10B981">04 · HOLD</text>
+      <text x="494" y="54" class="sans-bold" font-size="16" fill="#F4F1EA">HAPPY GATE</text>
+      <text x="494" y="78" class="mono" font-size="11" fill="#10B981">verdict: GO</text>
+    </g>
+
+    <!-- Row 2: Execution (Beats 5-8) -->
+    <text x="24" y="242" class="mono" font-size="11" fill="#9295A1">PHRASE B // BUILD &amp; PUBLISH</text>
+    <g transform="translate(24, 256)">
+      <rect x="0" y="0" width="144" height="94" rx="4" fill="#0E0F14" stroke="#2D3040" stroke-width="1.5"/>
+      <text x="14" y="24" class="mono-bold" font-size="11.5" fill="#9295A1">05</text>
+      <text x="14" y="54" class="sans-bold" font-size="16" fill="#F4F1EA">CODE</text>
+      <text x="14" y="78" class="mono" font-size="11" fill="#F59E0B">plane-a sandbox</text>
+
+      <!-- Beat 6: Off-Kilter Cut-Paper Highlighted Break Cell -->
+      <rect x="160" y="0" width="144" height="94" rx="4" fill="#26121A" stroke="#E11D48" stroke-width="2"/>
+      <polygon points="212,-10 310,-15 308,10 210,15" fill="#E11D48"/>
+      <text x="260" y="5" text-anchor="middle" class="mono-bold" font-size="10.5" fill="#F4F1EA" transform="rotate(-2.5 260 5)">BREAK ON 6</text>
+      <text x="174" y="24" class="mono-bold" font-size="11.5" fill="#E11D48">06</text>
+      <text x="174" y="54" class="sans-bold" font-size="16" fill="#F4F1EA">REVIEW</text>
+      <text x="174" y="78" class="mono" font-size="11" fill="#F59E0B">adversarial</text>
+
+      <rect x="320" y="0" width="144" height="94" rx="4" fill="#0E0F14" stroke="#2D3040" stroke-width="1.5"/>
+      <text x="334" y="24" class="mono-bold" font-size="11.5" fill="#9295A1">07</text>
+      <text x="334" y="54" class="sans-bold" font-size="16" fill="#F4F1EA">GUARDS</text>
+      <text x="334" y="78" class="mono" font-size="11" fill="#10B981">gitleaks PASS</text>
+
+      <rect x="480" y="0" width="144" height="94" rx="4" fill="#241B0D" stroke="#F59E0B" stroke-width="2"/>
+      <text x="494" y="24" class="mono-bold" font-size="11.5" fill="#F59E0B">08 · SHIP</text>
+      <text x="494" y="54" class="sans-bold" font-size="16" fill="#F4F1EA">BRANCH/PR</text>
+      <text x="494" y="78" class="mono" font-size="11" fill="#F59E0B">$0.92 · SEQ 115</text>
+    </g>
+  </g>
+
+  <!-- ============================================================ -->
+  <!-- QUADRANT 4 (BOTTOM-RIGHT): PERFORATED EVIDENCE STUB + VINYL  -->
+  <!-- ============================================================ -->
+  <g transform="translate(864, 544)">
+    <text x="0" y="0" class="mono-bold" font-size="12.5" fill="#9295A1" letter-spacing="1.5">04 // ARTIFACT — ADMISSION STUB (PR EVIDENCE COMMENT)</text>
+
+    <!-- Perforated Ballroom Ticket Stub in Record Sleeve Cream -->
+    <g transform="translate(0, 30)">
+      <rect x="0" y="0" width="672" height="236" rx="6" fill="#F4F1EA"/>
+      <!-- Tear notches -->
+      <circle cx="486" cy="0" r="14" fill="#0B0C10"/>
+      <circle cx="486" cy="236" r="14" fill="#0B0C10"/>
+      <line x1="486" y1="18" x2="486" y2="218" stroke="#0B0C10" stroke-width="2" stroke-dasharray="6,6"/>
+
+      <!-- Left Amber Spine + Dark Interlocking M -->
+      <rect x="0" y="0" width="16" height="236" fill="#F59E0B"/>
+      <use href="#mambo-interlock-m-dark" transform="translate(34, 34) scale(0.62)"/>
+
+      <text x="114" y="48" class="mono-bold" font-size="12" fill="#E11D48">ADMIT ONE REQUEST // DURABLE LEDGER</text>
+      <text x="114" y="88" class="disp-heavy" font-size="38" fill="#0B0C10" letter-spacing="-1">MAMBO RUN #0115</text>
+
+      <line x1="34" y1="108" x2="462" y2="108" stroke="#D5CFC4" stroke-width="1.5"/>
+
+      <text x="34" y="138" class="mono-bold" font-size="13.5" fill="#0B0C10">LOT   : 01a21e49-819c-7b26-baaa</text>
+      <text x="34" y="164" class="mono-bold" font-size="13.5" fill="#0B0C10">SPEND : $0.92 USD (6.1% OF $15 CAP)</text>
+      <text x="34" y="190" class="mono-bold" font-size="13.5" fill="#0B7A54">CHAIN : sha256:4b6f6809819b [CLEAN]</text>
+      <text x="34" y="216" class="mono" font-size="11" fill="#635D56">INSERT-ONLY · UPDATE/DELETE DENIED AT DB GRANT</text>
+
+      <!-- Right Tear-Off Stub with Half-Vinyl Accent & Off-Kilter GO Stamp -->
+      <text x="580" y="48" text-anchor="middle" class="mono-bold" font-size="11.5" fill="#635D56">GATE VERDICT</text>
+      <polygon points="514,68 646,62 644,120 512,126" fill="#10B981"/>
+      <text x="579" y="106" text-anchor="middle" class="disp-heavy" font-size="34" fill="#0B0C10" transform="rotate(-2 579 106)">GO</text>
+      <text x="580" y="160" text-anchor="middle" class="mono-bold" font-size="13" fill="#0B0C10">TIER T2</text>
+      <text x="580" y="182" text-anchor="middle" class="mono-bold" font-size="11" fill="#E11D48">HUMAN MERGE</text>
+      <text x="580" y="208" text-anchor="middle" class="mono" font-size="10" fill="#635D56">DON'T PANIC</text>
+    </g>
+
+    <!-- Bottom Off-Kilter Strip Banner -->
+    <g transform="translate(0, 294)">
+      <polygon points="4,4 670,0 668,90 0,94" fill="#F59E0B"/>
+      <text x="26" y="44" class="disp-heavy" font-size="28" fill="#0B0C10" letter-spacing="-0.5">MAMBO // MOSTLY AUTONOMOUS.</text>
+      <text x="26" y="72" class="mono-bold" font-size="13" fill="#0B0C10">ASK YOUR CODING AGENT HARNESS FOR ITS INCIDENT LEDGER.</text>
+    </g>
+  </g>
+</svg>
+
