@@ -226,12 +226,26 @@ closed on the same line (live examples on `main`:
    exec fail with `Text file busy` (os error 26). This killed the
    deterministic test stage in takes 11 and 15 on otherwise-sound
    candidates. Because this ticket's required test introduces the
-   interaction, this ticket fixes it: in the `scan.rs` TEST helpers
-   that write-then-execute fake tool binaries, retry the spawn on
-   ETXTBSY (bounded, e.g. up to 20 attempts with a ~10 ms sleep),
-   leaving all non-test scan behavior untouched. This is the ONLY
-   permitted change outside `admission.rs`, and it must be declared in
-   the change set.
+   interaction, this ticket fixes it.
+
+   **Required mechanism (supersedes the earlier "retry on ETXTBSY"
+   prescription, which was unimplementable test-side — the exec
+   happens inside production `run_bounded` when tests exercise it, so
+   a retry would have to live in production code; take 16 was
+   correctly held for exactly that):** serialize, don't retry. Add a
+   shared static mutex in `gh` test-support code (poison-tolerant,
+   e.g. `lock().unwrap_or_else(PoisonError::into_inner)`). EVERY
+   `scan.rs` test that writes-then-executes a fake tool binary holds
+   it for the test's full duration, and the criterion-3 corpus test
+   holds it while spawning `git`. With no concurrent subprocess
+   activity in the test binary, no forked child can inherit a
+   just-written fake tool's write handle, so ETXTBSY cannot occur.
+   Production code in `scan.rs` (including the `run_bounded` spawn
+   path) must remain BYTE-IDENTICAL — no new abstractions, no
+   `cfg(test)` branches in production functions. Test-code changes in
+   `scan.rs` and the new test-support mutex are the ONLY permitted
+   changes outside `admission.rs`, and they must be declared in the
+   change set.
 
 **Review materiality boundary (operator ruling after take 8).** The
 guard's input corpus is compiler-accepted source *by construction*:
