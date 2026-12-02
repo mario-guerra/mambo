@@ -42,6 +42,10 @@ the bottom.
 - **Plan:** rename crate dir + package to `mambo-cli`, `[[bin]]` to `mambo`;
   optionally ship a `salsa` alias bin (or symlink) for one release; update
   docs/scripts in the same ticket.
+- **Interim (landed 2026-12-02):** a `mambo` compat alias `[[bin]]` now
+  ships from `crates/salsa-cli` (same `src/main.rs`; compat-before-cutover
+  ground rule). `mambo <verb>` is real today; `salsa` remains canonical and
+  everything internal still invokes it. B1 remains the full cutover.
 - **Blast radius:** HIGH. Compose services, entrypoints
   (`infra/compose/planning-endpoint-entrypoint.sh`), CI, operator muscle
   memory, and every runbook invoke `salsa`. Requires image rebuilds and
@@ -198,9 +202,11 @@ the bottom.
   `salsa publish <request-id> [--target local|github] [--dry-run]`
   (SALSA-2-13, SALSA-3-06, SALSA-3-08; `crates/salsa-cli/src/main.rs`,
   `crates/gh/src/publish.rs`). The gap is the binary name only, closed by
-  B1. Until B1 lands, any public copy showing `mambo …` commands describes
+  B1. ~~Until B1 lands, any public copy showing `mambo …` commands describes
   the future interface, not the shipping one — the website must not imply a
-  `mambo` binary exists today.
+  `mambo` binary exists today.~~ **Resolved 2026-12-02:** the `mambo` compat
+  alias bin (see B1 interim note) makes `mambo …` commands real; public copy
+  may use them.
 
 ## Suggested ticket sequencing
 
