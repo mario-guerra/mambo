@@ -179,6 +179,7 @@ the bottom.
 
 ### B10. Architecture artifacts (generated display labels)
 
+- **Status: DONE** — operator commit `e856858` (2026-12-02) regenerated the artifacts with MAMBO labels per the maintenance contract.
 - **Locations:** `architecture-artifacts/*.json` (source of truth) and
   generated `*.html` / `png/` with SALSA display labels
   (`factory-system.architecture.*`, `request-lifecycle.lifecycle.*`).
