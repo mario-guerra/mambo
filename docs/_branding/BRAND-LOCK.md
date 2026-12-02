@@ -15,9 +15,9 @@
 
 | Asset | Purpose | Path |
 |---|---|---|
-| **Master Brand Sheet** | Complete visual lockup, palette, Sleeve Cream evidence card, and sticker suite | [mambo-brand-13-blue-note-offkilter.png](file:///Users/mariog/Work/worktree/branding/docs/_branding/assets/mambo-brand-13-blue-note-offkilter.png) · [SVG](file:///Users/mariog/Work/worktree/branding/docs/_branding/assets/mambo-brand-13-blue-note-offkilter.svg) |
-| **Primary Color Logo** | Folded origami ribbon `M` in Photolith Amber (dark surfaces, favicons, stickers) | [mambo-logo-mark.svg](file:///Users/mariog/Work/worktree/branding/docs/_branding/assets/mambo-logo-mark.svg) · [PNG](file:///Users/mariog/Work/worktree/branding/docs/_branding/assets/mambo-logo-mark.png) |
-| **Monochrome Dark Logo** | Solid Studio Obsidian `M` (Sleeve Cream cards, light docs, print) | [mambo-logo-mark-mono.svg](file:///Users/mariog/Work/worktree/branding/docs/_branding/assets/mambo-logo-mark-mono.svg) |
+| **Master Brand Sheet** | Complete visual lockup, palette, Sleeve Cream evidence card, and sticker suite | [mambo-brand-13-blue-note-offkilter.png](./assets/mambo-brand-13-blue-note-offkilter.png) · [SVG](./assets/mambo-brand-13-blue-note-offkilter.svg) |
+| **Primary Color Logo** | Folded origami ribbon `M` in Photolith Amber (dark surfaces, favicons, stickers) | [mambo-logo-mark.svg](./assets/mambo-logo-mark.svg) · [PNG](./assets/mambo-logo-mark.png) |
+| **Monochrome Dark Logo** | Solid Studio Obsidian `M` (Sleeve Cream cards, light docs, print) | [mambo-logo-mark-mono.svg](./assets/mambo-logo-mark-mono.svg) |
 
 ---
 

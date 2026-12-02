@@ -35,7 +35,7 @@ Every great developer brand lives in productive tension. **MAMBO** has one built
 
 *Mid-Century Swiss Rhythm Meets Semiconductor Wafer-Fab Telemetry*
 
-**Concept Sheet:** [mambo-brand-01-blue-note-cleanroom.jpg](file:///Users/mariog/Work/worktree/branding/docs/_branding/assets/mambo-brand-01-blue-note-cleanroom.jpg)
+**Concept Sheet:** [mambo-brand-01-blue-note-cleanroom.jpg](./assets/mambo-brand-01-blue-note-cleanroom.jpg)
 
 ![MAMBO Brand Direction 1 — Blue Note Cleanroom](./assets/mambo-brand-01-blue-note-cleanroom.jpg)
 
@@ -82,7 +82,7 @@ In the 1950s and 60s, Reid Miles designed the legendary Blue Note Records sleeve
 
 *Dieter Rams Industrial Hardware Meets Exception-Based Autonomy*
 
-**Concept Sheet:** [mambo-brand-02-braun-control-deck.jpg](file:///Users/mariog/Work/worktree/branding/docs/_branding/assets/mambo-brand-02-braun-control-deck.jpg)
+**Concept Sheet:** [mambo-brand-02-braun-control-deck.jpg](./assets/mambo-brand-02-braun-control-deck.jpg)
 
 ![MAMBO Brand Direction 2 — Braun Control Deck](./assets/mambo-brand-02-braun-control-deck.jpg)
 
@@ -123,7 +123,7 @@ On a control deck, **"Mostly Autonomous"** makes immediate, visceral sense: you 
 
 *Aviation Black-Box Telemetry & Cryptographic Proof*
 
-**Concept Sheet:** [mambo-brand-03-flight-recorder.jpg](file:///Users/mariog/Work/worktree/branding/docs/_branding/assets/mambo-brand-03-flight-recorder.jpg)
+**Concept Sheet:** [mambo-brand-03-flight-recorder.jpg](./assets/mambo-brand-03-flight-recorder.jpg)
 
 ![MAMBO Brand Direction 3 — Forensic Flight Recorder](./assets/mambo-brand-03-flight-recorder.jpg)
 
@@ -191,7 +191,7 @@ Why are aircraft "black boxes" actually painted **international safety orange**?
 
 *1972 NYC Subway Schematic Meets SBB Swiss Railway Precision*
 
-**Concept Sheet:** [mambo-brand-04-vignelli-transit.png](file:///Users/mariog/Work/worktree/branding/docs/_branding/assets/mambo-brand-04-vignelli-transit.png) ([SVG source](file:///Users/mariog/Work/worktree/branding/docs/_branding/assets/mambo-brand-04-vignelli-transit.svg))
+**Concept Sheet:** [mambo-brand-04-vignelli-transit.png](./assets/mambo-brand-04-vignelli-transit.png) ([SVG source](./assets/mambo-brand-04-vignelli-transit.svg))
 
 ![MAMBO Brand Direction 4 — Vignelli Swiss Transit Control](./assets/mambo-brand-04-vignelli-transit.png)
 
@@ -212,7 +212,7 @@ Inspired by Massimo Vignelli's 1972 NYC Subway Map and the Swiss Federal Railway
 
 *Mid-Century Flat-Ink Silkscreen Modernism Meets Forensic Code Proof*
 
-**Concept Sheet:** [mambo-brand-05-havana-modernist.png](file:///Users/mariog/Work/worktree/branding/docs/_branding/assets/mambo-brand-05-havana-modernist.png) ([SVG source](file:///Users/mariog/Work/worktree/branding/docs/_branding/assets/mambo-brand-05-havana-modernist.svg))
+**Concept Sheet:** [mambo-brand-05-havana-modernist.png](./assets/mambo-brand-05-havana-modernist.png) ([SVG source](./assets/mambo-brand-05-havana-modernist.svg))
 
 ![MAMBO Brand Direction 5 — Havana Paul Rand Modernist Print](./assets/mambo-brand-05-havana-modernist.png)
 
@@ -231,7 +231,7 @@ Stop running away from the cultural warmth of the word **MAMBO**—elevate it to
 
 *1974 Unix Technical Monograph Meets IBM 80-Column Evidence Card*
 
-**Concept Sheet:** [mambo-brand-06-bell-labs-punchcard.png](file:///Users/mariog/Work/worktree/branding/docs/_branding/assets/mambo-brand-06-bell-labs-punchcard.png) ([SVG source](file:///Users/mariog/Work/worktree/branding/docs/_branding/assets/mambo-brand-06-bell-labs-punchcard.svg))
+**Concept Sheet:** [mambo-brand-06-bell-labs-punchcard.png](./assets/mambo-brand-06-bell-labs-punchcard.png) ([SVG source](./assets/mambo-brand-06-bell-labs-punchcard.svg))
 
 ![MAMBO Brand Direction 6 — Bell Labs Punch-Card and Phosphor](./assets/mambo-brand-06-bell-labs-punchcard.png)
 
@@ -263,7 +263,7 @@ Strip away every ounce of modern SaaS marketing gloss and channel **1974 Bell La
 
 *1950s Ballroom Footwork Manual Meets Architectural Blueprint*
 
-**Concept Sheet:** [mambo-brand-07-step-chart.png](file:///Users/mariog/Work/worktree/branding/docs/_branding/assets/mambo-brand-07-step-chart.png) ([SVG source](file:///Users/mariog/Work/worktree/branding/docs/_branding/assets/mambo-brand-07-step-chart.svg))
+**Concept Sheet:** [mambo-brand-07-step-chart.png](./assets/mambo-brand-07-step-chart.png) ([SVG source](./assets/mambo-brand-07-step-chart.svg))
 
 ![MAMBO Brand Direction 7 — The Step Chart](./assets/mambo-brand-07-step-chart.png)
 
@@ -282,7 +282,7 @@ Classic 1950s ballroom instruction diagrams are already iconic works of technica
 
 *1950s NYC Palladium Marquee Energy × Kinetic Paper-Cut Modernism*
 
-**Concept Sheet:** [mambo-brand-08-palladium-bass.png](file:///Users/mariog/Work/worktree/branding/docs/_branding/assets/mambo-brand-08-palladium-bass.png) ([SVG source](file:///Users/mariog/Work/worktree/branding/docs/_branding/assets/mambo-brand-08-palladium-bass.svg))
+**Concept Sheet:** [mambo-brand-08-palladium-bass.png](./assets/mambo-brand-08-palladium-bass.png) ([SVG source](./assets/mambo-brand-08-palladium-bass.svg))
 
 ![MAMBO Brand Direction 8 — Saul Bass Palladium Ballroom](./assets/mambo-brand-08-palladium-bass.png)
 
@@ -297,7 +297,7 @@ From 1948 to 1966, the Palladium Ballroom on Broadway was the *"Home of the Mamb
 
 *2am Supper-Club 45 RPM Vinyl × 8-Count Choreography Sequencer*
 
-**Concept Sheet:** [mambo-brand-09-midnight-on2.png](file:///Users/mariog/Work/worktree/branding/docs/_branding/assets/mambo-brand-09-midnight-on2.png) ([SVG source](file:///Users/mariog/Work/worktree/branding/docs/_branding/assets/mambo-brand-09-midnight-on2.svg))
+**Concept Sheet:** [mambo-brand-09-midnight-on2.png](./assets/mambo-brand-09-midnight-on2.png) ([SVG source](./assets/mambo-brand-09-midnight-on2.svg))
 
 ![MAMBO Brand Direction 9 — Midnight Vinyl and On-2 Beat Grid](./assets/mambo-brand-09-midnight-on2.png)
 
@@ -339,7 +339,7 @@ A sleek, late-night dark-mode identity anchored in **mambo vinyl culture and the
 
 *1950s Ballroom Footwork Manual Meets Architectural Blueprint*
 
-**Concept Sheet:** [mambo-brand-07-step-chart.png](file:///Users/mariog/Work/worktree/branding/docs/_branding/assets/mambo-brand-07-step-chart.png) ([SVG source](file:///Users/mariog/Work/worktree/branding/docs/_branding/assets/mambo-brand-07-step-chart.svg))
+**Concept Sheet:** [mambo-brand-07-step-chart.png](./assets/mambo-brand-07-step-chart.png) ([SVG source](./assets/mambo-brand-07-step-chart.svg))
 
 ![MAMBO Brand Direction 7 — The Step Chart](./assets/mambo-brand-07-step-chart.png)
 
@@ -358,7 +358,7 @@ Classic 1950s ballroom instruction diagrams are already iconic works of technica
 
 *1950s NYC Palladium Marquee Energy × Kinetic Paper-Cut Modernism*
 
-**Concept Sheet:** [mambo-brand-08-palladium-bass.png](file:///Users/mariog/Work/worktree/branding/docs/_branding/assets/mambo-brand-08-palladium-bass.png) ([SVG source](file:///Users/mariog/Work/worktree/branding/docs/_branding/assets/mambo-brand-08-palladium-bass.svg))
+**Concept Sheet:** [mambo-brand-08-palladium-bass.png](./assets/mambo-brand-08-palladium-bass.png) ([SVG source](./assets/mambo-brand-08-palladium-bass.svg))
 
 ![MAMBO Brand Direction 8 — Saul Bass Palladium Ballroom](./assets/mambo-brand-08-palladium-bass.png)
 
@@ -373,7 +373,7 @@ From 1948 to 1966, the Palladium Ballroom on Broadway was the *"Home of the Mamb
 
 *2am Supper-Club 45 RPM Vinyl × 8-Count Choreography Sequencer*
 
-**Concept Sheet:** [mambo-brand-09-midnight-on2.png](file:///Users/mariog/Work/worktree/branding/docs/_branding/assets/mambo-brand-09-midnight-on2.png) ([SVG source](file:///Users/mariog/Work/worktree/branding/docs/_branding/assets/mambo-brand-09-midnight-on2.svg))
+**Concept Sheet:** [mambo-brand-09-midnight-on2.png](./assets/mambo-brand-09-midnight-on2.png) ([SVG source](./assets/mambo-brand-09-midnight-on2.svg))
 
 ![MAMBO Brand Direction 9 — Midnight Vinyl and On-2 Beat Grid](./assets/mambo-brand-09-midnight-on2.png)
 
@@ -405,15 +405,15 @@ A sleek, late-night dark-mode identity anchored in **mambo vinyl culture and the
 
 | Remix | Core Formula | Standout Feature | Assets |
 |---|---|---|---|
-| **#10 — Blue Note 45** *(Top Remix Pick)* | Interlocking `M` centered inside a notched 45 RPM vinyl disc + off-kilter -2.5° wordmark & angled cut-paper strip | **LP Record Sleeve Release Card** (Record Sleeve Cream `#F4F1EA` with peeking black vinyl disc & angled Vermilion wedge) + full 45 RPM center-label evidence disc | [PNG](file:///Users/mariog/Work/worktree/branding/docs/_branding/assets/mambo-brand-10-blue-note-45.png) · [SVG](file:///Users/mariog/Work/worktree/branding/docs/_branding/assets/mambo-brand-10-blue-note-45.svg) |
-| **#11 — The Off-Beat Sequencer** | Leaning interlocking `M` + **"Break on 2" wordmark** (letter `A` shifted off-beat in amber) + dark 8-count choreography sequencer | **Off-kilter `BREAK ON 2` / `BREAK ON 6` stamps** over the 8-count UI grid + dark/cream **Perforated Ballroom Evidence Stub** | [PNG](file:///Users/mariog/Work/worktree/branding/docs/_branding/assets/mambo-brand-11-offbeat-sequencer.png) · [SVG](file:///Users/mariog/Work/worktree/branding/docs/_branding/assets/mambo-brand-11-offbeat-sequencer.svg) |
-| **#12 — Turntable Monolith** | Razor-clean interlocking `M` nested in a broken brass/rose 45 RPM vinyl ring + single tilted vermilion tape subtitle | **Minimalist Turntable Run Card** with sleek brass tonearm + tilted `CHAIN VERIFIED` rubber stamp + twin collectible vinyl/LP stickers | [PNG](file:///Users/mariog/Work/worktree/branding/docs/_branding/assets/mambo-brand-12-turntable-monolith.png) · [SVG](file:///Users/mariog/Work/worktree/branding/docs/_branding/assets/mambo-brand-12-turntable-monolith.svg) |
+| **#10 — Blue Note 45** *(Top Remix Pick)* | Interlocking `M` centered inside a notched 45 RPM vinyl disc + off-kilter -2.5° wordmark & angled cut-paper strip | **LP Record Sleeve Release Card** (Record Sleeve Cream `#F4F1EA` with peeking black vinyl disc & angled Vermilion wedge) + full 45 RPM center-label evidence disc | [PNG](./assets/mambo-brand-10-blue-note-45.png) · [SVG](./assets/mambo-brand-10-blue-note-45.svg) |
+| **#11 — The Off-Beat Sequencer** | Leaning interlocking `M` + **"Break on 2" wordmark** (letter `A` shifted off-beat in amber) + dark 8-count choreography sequencer | **Off-kilter `BREAK ON 2` / `BREAK ON 6` stamps** over the 8-count UI grid + dark/cream **Perforated Ballroom Evidence Stub** | [PNG](./assets/mambo-brand-11-offbeat-sequencer.png) · [SVG](./assets/mambo-brand-11-offbeat-sequencer.svg) |
+| **#12 — Turntable Monolith** | Razor-clean interlocking `M` nested in a broken brass/rose 45 RPM vinyl ring + single tilted vermilion tape subtitle | **Minimalist Turntable Run Card** with sleek brass tonearm + tilted `CHAIN VERIFIED` rubber stamp + twin collectible vinyl/LP stickers | [PNG](./assets/mambo-brand-12-turntable-monolith.png) · [SVG](./assets/mambo-brand-12-turntable-monolith.svg) |
 
 ---
 
 ## Remix #10: "Blue Note 45"
 
-**Concept Sheet:** [mambo-brand-10-blue-note-45.png](file:///Users/mariog/Work/worktree/branding/docs/_branding/assets/mambo-brand-10-blue-note-45.png) ([SVG source](file:///Users/mariog/Work/worktree/branding/docs/_branding/assets/mambo-brand-10-blue-note-45.svg))
+**Concept Sheet:** [mambo-brand-10-blue-note-45.png](./assets/mambo-brand-10-blue-note-45.png) ([SVG source](./assets/mambo-brand-10-blue-note-45.svg))
 
 ![MAMBO Remix 10 — Blue Note 45](./assets/mambo-brand-10-blue-note-45.png)
 
@@ -421,7 +421,7 @@ A sleek, late-night dark-mode identity anchored in **mambo vinyl culture and the
 
 ## Remix #11: "The Off-Beat Sequencer"
 
-**Concept Sheet:** [mambo-brand-11-offbeat-sequencer.png](file:///Users/mariog/Work/worktree/branding/docs/_branding/assets/mambo-brand-11-offbeat-sequencer.png) ([SVG source](file:///Users/mariog/Work/worktree/branding/docs/_branding/assets/mambo-brand-11-offbeat-sequencer.svg))
+**Concept Sheet:** [mambo-brand-11-offbeat-sequencer.png](./assets/mambo-brand-11-offbeat-sequencer.png) ([SVG source](./assets/mambo-brand-11-offbeat-sequencer.svg))
 
 ![MAMBO Remix 11 — The Off-Beat Sequencer](./assets/mambo-brand-11-offbeat-sequencer.png)
 
@@ -429,7 +429,7 @@ A sleek, late-night dark-mode identity anchored in **mambo vinyl culture and the
 
 ## Remix #12: "Turntable Monolith"
 
-**Concept Sheet:** [mambo-brand-12-turntable-monolith.png](file:///Users/mariog/Work/worktree/branding/docs/_branding/assets/mambo-brand-12-turntable-monolith.png) ([SVG source](file:///Users/mariog/Work/worktree/branding/docs/_branding/assets/mambo-brand-12-turntable-monolith.svg))
+**Concept Sheet:** [mambo-brand-12-turntable-monolith.png](./assets/mambo-brand-12-turntable-monolith.png) ([SVG source](./assets/mambo-brand-12-turntable-monolith.svg))
 
 ![MAMBO Remix 12 — Turntable Monolith](./assets/mambo-brand-12-turntable-monolith.png)
 
@@ -440,8 +440,8 @@ A sleek, late-night dark-mode identity anchored in **mambo vinyl culture and the
 
 *Finalized synthesis:* Faithfully reproduces **Board #1's folded-ribbon stylized `M` logo** (now in flush, infinitely scalable standalone vector SVGs) and **exact Board #1 color palette** (`#0C0E11`, `#F4F1EA`, `#F59E0B`, `#10B981`, `#E11D48`), paired with **Board #10's off-kilter cut-paper stylings** (`-2.5°` wordmark tilt, angled Photolith Amber subtitle strip, syncopated swatches, diagonal Sleeve Cream proof card, and tilted `DON'T PANIC` / `VERIFY-CHAIN` decals)—with **zero turntable/vinyl elements**.
 
-- **Brand Sheet:** [mambo-brand-13-blue-note-offkilter.png](file:///Users/mariog/Work/worktree/branding/docs/_branding/assets/mambo-brand-13-blue-note-offkilter.png) ([SVG source](file:///Users/mariog/Work/worktree/branding/docs/_branding/assets/mambo-brand-13-blue-note-offkilter.svg))
-- **Standalone Color Logo:** [mambo-logo-mark.svg](file:///Users/mariog/Work/worktree/branding/docs/_branding/assets/mambo-logo-mark.svg) ([PNG preview](file:///Users/mariog/Work/worktree/branding/docs/_branding/assets/mambo-logo-mark.png))
-- **Standalone Monochrome Logo (for light surfaces):** [mambo-logo-mark-mono.svg](file:///Users/mariog/Work/worktree/branding/docs/_branding/assets/mambo-logo-mark-mono.svg)
+- **Brand Sheet:** [mambo-brand-13-blue-note-offkilter.png](./assets/mambo-brand-13-blue-note-offkilter.png) ([SVG source](./assets/mambo-brand-13-blue-note-offkilter.svg))
+- **Standalone Color Logo:** [mambo-logo-mark.svg](./assets/mambo-logo-mark.svg) ([PNG preview](./assets/mambo-logo-mark.png))
+- **Standalone Monochrome Logo (for light surfaces):** [mambo-logo-mark-mono.svg](./assets/mambo-logo-mark-mono.svg)
 
 ![MAMBO Brand #13 — Blue Note Cleanroom Off-Kilter Edition](./assets/mambo-brand-13-blue-note-offkilter.png)

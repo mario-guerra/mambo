@@ -23,7 +23,7 @@ These diagrams are versioned review collateral, not decoration. The rules:
    regenerate the matching snapshot:
 
    ```sh
-   node /Users/mariog/Work/archify/archify/bin/archify.mjs deliver \
+   node <path-to-archify>/bin/archify.mjs deliver \
      <type> <name>.json <name>.html --quality showcase --json
    python3 apply_mambo_theme.py <name>.html
    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
