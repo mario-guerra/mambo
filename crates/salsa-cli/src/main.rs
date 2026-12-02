@@ -4445,6 +4445,7 @@ mod tests {
                 // and publication tables (the real CLI migrates them via
                 // the same registry).
                 include_str!("../../gh/migrations/0001_credential_audit.sql"),
+                include_str!("../../gh/migrations/0002_publication_target.sql"),
             ] {
                 sqlx::raw_sql(migration).execute(&migrator).await.unwrap();
             }
