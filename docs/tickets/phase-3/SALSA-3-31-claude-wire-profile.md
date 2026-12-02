@@ -31,6 +31,53 @@ today. This ticket freezes that profile the same way SALSA-2-10/2-20
 froze Codex's: capture first, then a validating, budgeting
 pass-through that fails closed on every unexpected shape.
 
+## 1a. Discovery priors (operator research, 2026-12-02 — verify by capture, do not re-derive)
+
+Documented facts from the official Claude Code docs, recorded so the
+discovery step starts from capture tests, not doc archaeology:
+
+- **Transports exist and are environment-only:** `ANTHROPIC_BASE_URL`
+  (custom endpoint), `ANTHROPIC_AUTH_TOKEN` (emits
+  `Authorization: Bearer`; `ANTHROPIC_API_KEY` emits `x-api-key` —
+  set ONLY the former and capture-verify exactly one auth header),
+  `ANTHROPIC_CUSTOM_HEADERS` (newline-separated `Name: Value` pairs).
+  The STOP condition in §2.3 is therefore not expected to fire.
+- **Recommended pin: 2.1.331 (stable channel)** — past the v2.1.227
+  header-validation floor; linux x64/arm64 binaries with per-platform
+  SHA-256 in a GPG-signed `manifest.json`
+  (`downloads.claude.ai/claude-code-releases/<version>/`). Re-fetch
+  and re-verify checksums against the signed manifest at build time.
+- **Headless shape:** `claude -p --bare --dangerously-skip-permissions
+  --output-format stream-json --verbose --no-session-persistence
+  --max-turns N`, cwd set by the spawning process (no `--cwd` flag);
+  refuses bypass mode as root (the sandbox's non-root user satisfies
+  this). `--bare` skips repo `.claude/settings.json` hooks and
+  `.mcp.json` servers — REQUIRED for a governed subprocess (without
+  it, workspace-controlled settings execute hooks: injection surface).
+  CAPTURE-VERIFY `--bare` accepts `ANTHROPIC_AUTH_TOKEN` (docs only
+  name the API key there); if not, fall back to non-bare with
+  `--setting-sources`/`CLAUDE_CONFIG_DIR` isolation and record why.
+- **Endpoints:** `POST /v1/messages?beta=true` (streaming), optional
+  `/v1/messages/count_tokens` (falls back to char estimate if absent),
+  best-effort `HEAD /api/hello` probe (may be refused harmlessly);
+  check the model-discovery behavior at capture. Some calls BYPASS the
+  base URL to Anthropic hosts (fast-mode check, WebFetch safety,
+  telemetry/feature flags): set `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`,
+  `DISABLE_TELEMETRY=1`, `DISABLE_ERROR_REPORTING=1`,
+  `DISABLE_UPDATES=1`, and rely on the plane-A egress allowlist as the
+  backstop — capture with egress restricted to the facade and assert
+  zero out-of-enumeration attempts.
+- **Facade burden (the main integration risk, bigger than Codex):**
+  the runtime requires the full Anthropic SSE event sequence
+  (including `ping`), tool_use/thinking blocks, and forwards
+  `anthropic-beta`/`anthropic-version` headers;
+  `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1` strips pre-release beta
+  fields if the facade rejects them. Budget for SSE-shape conformance
+  in the profile tests.
+- **Policy caveat:** Anthropic documents gateway use but does not
+  support routing Claude Code to non-Claude models — the routing
+  policy should pair this harness with Claude-family models.
+
 ## 2. What — capture, freeze, serve
 
 1. **Pin and capture (discovery-first, SALSA-3-09 discipline).** Pin
