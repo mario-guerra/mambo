@@ -282,6 +282,23 @@ sampled review, or required human approval). Keeping those two concerns
 separate is what allowed recalibrating the gate (E2-04) without touching any
 approval semantics.
 
+**The gates eventually catch everyone — coder, reviewer, AND the human
+writing the specs.** One hard ticket (SALSA-3-27, a language-aware publish
+guard) ran enough attempts to produce a defect from every participant, and a
+gate caught each one. The *coding agent* smuggled in a heuristic the ticket
+explicitly banned — the review gate held it, correctly, citing the ticket
+(take 12). The *review stage* itself spent several earlier attempts
+demanding fixes for inputs that could never occur in production while
+missing the one real bug — which the deterministic corpus test (added to
+the ticket as a required unit test) then caught mechanically (take 9's
+lesson, enforced from take 11 on). And the *operator's own spec* accreted a
+contradiction across many amendments — one paragraph said "refuse malformed
+forms", a later hard rule said "never refuse" — and the planning critique
+gate blocked the plan in under a minute as unimplementable (take 14). That
+last one matters most: the system protected itself from the person running
+it. *Principle: design every gate assuming all three parties — generator,
+evaluator, and operator — will eventually be wrong, because they will be.*
+
 ---
 
 ## 4. Deterministic guards: validate against the corpus you police
@@ -332,6 +349,23 @@ new admission rule — any deletion relative to the pinned base must be
 attributable to the agent's declared change set, else refuse. *Principle: the
 publish path must preserve file fidelity by construction, and fail closed on
 any deletion it cannot explain.*
+
+**A flaky deterministic gate is worse than no gate: it randomly executes
+good candidates.** The deterministic test stage is supposed to be the one
+verdict nobody argues with. Then a pre-existing test started failing with
+`Text file busy` — an OS-level race (ETXTBSY): one test writes a fake tool
+binary and immediately runs it, while another test forks a subprocess (the
+new corpus test shelling out to `git ls-files`); for a few microseconds the
+forked child holds the binary's file handle open, and the exec fails. The
+race had been latent for weeks; the corpus test's extra subprocess made it
+fire. It killed two otherwise-sound candidates (takes 11 and 15 of
+SALSA-3-27) — review had GO'd one of them, and the "deterministic" gate
+overturned it on a coin flip. The fix belongs to whichever ticket introduces
+the interaction: make subprocess-spawning test helpers retry on ETXTBSY.
+*Principle: the deterministic gate's authority rests entirely on its
+repeatability. Audit it for hidden concurrency (temp-file execs, port
+grabs, shared state) the moment it disagrees with a review GO — a flake in
+the trusted gate silently converts your strongest signal into noise.*
 
 ---
 

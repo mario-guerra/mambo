@@ -218,6 +218,20 @@ closed on the same line (live examples on `main`:
    `#[test]` function following it is still extracted.
 8. [ ] No other admission behavior changes. Declarations, deletion and
    test-path findings are untouched.
+9. [ ] **ETXTBSY-immune scan test helpers (takes 11/15 root cause).**
+   The corpus test required by criterion 3 spawns `git` subprocesses
+   inside the `gh` test binary; a forked child can briefly inherit the
+   write handle of a fake-tool binary that a concurrently running
+   `crates/gh/src/scan.rs` test has just written, making that test's
+   exec fail with `Text file busy` (os error 26). This killed the
+   deterministic test stage in takes 11 and 15 on otherwise-sound
+   candidates. Because this ticket's required test introduces the
+   interaction, this ticket fixes it: in the `scan.rs` TEST helpers
+   that write-then-execute fake tool binaries, retry the spawn on
+   ETXTBSY (bounded, e.g. up to 20 attempts with a ~10 ms sleep),
+   leaving all non-test scan behavior untouched. This is the ONLY
+   permitted change outside `admission.rs`, and it must be declared in
+   the change set.
 
 **Review materiality boundary (operator ruling after take 8).** The
 guard's input corpus is compiler-accepted source *by construction*:
