@@ -1,0 +1,166 @@
+# MAMBO-10-01 — AI video call and evaluation prototype
+
+**Sprint:** program 10 / W1 · **Priority:** P0 · **Effort:** L ·
+**Status:** PROPOSED
+
+**Depends on:** none. Touches a new greenfield repository only; no MAMBO
+factory code changes.
+
+**Spec basis:** client assignment document
+`video_call_ai_prototype.md` (received 2026-12-02) as clarified in the
+recorded meeting transcript `2026-12-02_14-58-47.md`; requested by
+Mario Guerra, 2026-12-02. Both are operator-held records retained
+outside the repository (local `.tmp/cvs/`, excluded from version
+control); their binding facts are restated in full in sections 1 and 2
+of this ticket, which is the self-contained authority for the builder.
+The assignment document is the product authority; the transcript
+resolves its ambiguities and is binding where it does so.
+
+## 1. Why
+
+The client has commissioned a working prototype: a web application
+where a user joins a live video call with an AI agent that sees them,
+hears them, watches their shared screen, converses naturally, and
+produces an evidence-based performance scorecard when the session ends.
+The client's stated evaluation target is the build process itself, not
+product polish ("we are not looking for this product... we are looking
+for how you built it", transcript seq 85-87). The deliverable is a
+repository plus an optional one-to-two-minute explainer video.
+
+Hard constraints from the interview:
+
+- AI platform is OpenAI, standard public endpoint, one provided API key
+  (transcript seq 34-41).
+- The key is valid for seven days with a 100 USD budget, all platform
+  models available (transcript seq 37, 94-97). Schedule and spend are
+  therefore both bounded.
+- The AI participant is audio-only; no avatar or synthetic face
+  (transcript seq 69-72).
+- The user must see their own camera feed and a preview of their shared
+  screen (transcript seq 73-77).
+
+## 2. Verified facts
+
+- Greenfield: no repository, code, or scaffolding exists for this
+  project as of 2026-12-02. Every claim in this ticket about required
+  behavior derives from the two spec-basis documents, not from code.
+- The assignment document defines three screens (landing, live session,
+  results), ten evaluation categories, and the report contract
+  (`video_call_ai_prototype.md` sections 3-5).
+- The assignment document's fairness rules are explicit: evaluations
+  must be evidence-based, must avoid judgments about physical
+  attractiveness, protected characteristics, personality, or inferred
+  emotions, and must flag insufficient evidence
+  (`video_call_ai_prototype.md` section 4).
+
+## 3. Required change
+
+1. Create a new repository containing a web application with exactly
+   three screens: Landing, Live Session, and Results, matching
+   `video_call_ai_prototype.md` section 5.
+2. Landing screen: a Start Session control gated on (a) camera
+   permission granted and stream active, (b) microphone permission
+   granted and stream active, (c) screen sharing active, and (d) an
+   explicit consent acknowledgment for AI analysis. The session MUST
+   NOT start while any of the four is missing.
+3. Live Session screen: the user's live camera feed, an audio-only AI
+   participant tile, a shared-screen preview, per-input status
+   indicators, a session timer, and an End Session control. If any
+   required input disconnects mid-session, the session pauses and the
+   user is prompted to reconnect or end.
+4. Realtime AI agent: bidirectional voice conversation using the
+   OpenAI Realtime API over WebRTC. Camera and shared-screen frames are
+   sampled on a fixed interval and supplied to the model as visual
+   context so the agent can ask contextual questions about what it sees
+   and hears, ask follow-ups, and maintain conversation context for the
+   whole session.
+5. Evaluation pipeline: on End Session, session evidence (conversation
+   transcript plus sampled-frame observations with timestamps) is sent
+   to an OpenAI reasoning model which produces the report defined in
+   `video_call_ai_prototype.md` section 4: overall score out of 100,
+   the ten category scores out of 10 from section 3, a session summary,
+   strengths and weaknesses, timestamped observations, and actionable
+   recommendations. The evaluation prompt MUST encode the fairness
+   rules verbatim (evidence-based only; no judgments on physical
+   attractiveness, protected characteristics, personality, or inferred
+   emotions; categories with insufficient evidence are flagged, not
+   scored).
+6. Credential handling: the provided API key is read from the
+   `OPENAI_API_KEY` environment variable on the server side only. The
+   browser receives short-lived ephemeral Realtime session credentials
+   minted by the server. The long-lived key never appears in the client
+   bundle, client-visible network responses, or the repository.
+7. Cost guardrails: a configurable per-session duration cap (default 15
+   minutes), a fixed frame-sampling interval chosen to keep a
+   10-minute session within the AC9 spend bound, and per-session token
+   or spend logging on the server so budget burn-down against the
+   100 USD ceiling is observable.
+8. A README covering setup, required environment variables, run
+   commands, and a short architecture overview suitable as the spine of
+   the explainer video.
+
+## 4. Acceptance criteria
+
+1. [ ] From a fresh clone, following only the README with only
+   `OPENAI_API_KEY` set, the app builds and serves locally.
+2. [ ] Start Session is inert until camera, microphone, and screen
+   sharing are all active and consent is acknowledged; disabling any
+   one input on the landing screen keeps the session unstartable.
+3. [ ] After session start, the AI greets the user by voice without any
+   user utterance first, and responds conversationally to user speech.
+4. [ ] During a session, the AI demonstrably references at least one
+   observable fact from the camera feed and at least one from the
+   shared screen (proves both visual streams reach the model).
+5. [ ] Disconnecting any required input mid-session pauses the session
+   and surfaces a reconnect-or-end prompt; reconnecting resumes.
+6. [ ] End Session produces a Results screen containing: an overall
+   score out of 100, all ten category scores out of 10 (or an explicit
+   insufficient-evidence flag per category), a session summary,
+   strengths and weaknesses, at least three timestamped observations,
+   and at least three actionable recommendations.
+7. [ ] The evaluation prompt contains the fairness exclusions verbatim,
+   and a category with no supporting evidence in the session record is
+   flagged rather than scored.
+8. [ ] The long-lived API key is absent from the client bundle, all
+   client-visible responses, and every file in the repository; the
+   browser authenticates to the Realtime API only with server-minted
+   ephemeral credentials.
+9. [ ] One complete 10-minute session, including its evaluation report,
+   costs at most 5 USD as measured by the server-side spend logging.
+10. [ ] Start New Session on the Results screen returns to the landing
+    screen and a second full session completes in the same server
+    process.
+
+## 5. Out of scope
+
+- User accounts, authentication, or any persistence beyond the single
+  in-memory session (no database, no stored recordings).
+- Deployment, hosting, TLS, or domain setup; local run only.
+- Any avatar, synthetic face, or video rendering for the AI participant
+  (explicitly declined by the client, transcript seq 69-72).
+- Multi-party calls, recording export, or session replay.
+- Fact-check grounding against an external repository (the SOLO
+  protocol scenario floated in transcript seq 57-66); the generic
+  contextual-interview scenario in the assignment document is the
+  deliverable. Grounded scoring is a candidate follow-up ticket.
+- Mobile layouts, accessibility audits, internationalization, and
+  visual polish beyond a clean, functional interface (client guidance:
+  prototype-level polish, transcript seq 84).
+- Model fine-tuning, provider abstraction layers, or support for any
+  AI platform other than OpenAI.
+
+## 6. Permitted new dependencies
+
+Greenfield repository; the permitted stack is exhaustive:
+
+- `next` (React, TypeScript) as the application framework, or `vite` +
+  `react` + `typescript` if the builder prefers; one of the two, not
+  both.
+- `openai` (official SDK) for server-side API calls and ephemeral
+  Realtime session minting.
+- `tailwindcss` for styling.
+- `zod` for validating the evaluation model's structured report output.
+- Transitive dependencies of the above as resolved by the package
+  manager lockfile.
+- Browser-native `getUserMedia`, `getDisplayMedia`, and WebRTC APIs for
+  all media capture and transport; no third-party video-call SDK.
