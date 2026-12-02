@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="fav-amber-bright" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFC224"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+    <linearGradient id="fav-amber-mid" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+    <linearGradient id="fav-amber-deep" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#D97706"/>
+      <stop offset="100%" stop-color="#B45309"/>
+    </linearGradient>
+    <linearGradient id="fav-amber-wall-l" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#C96A04"/>
+    </linearGradient>
+    <linearGradient id="fav-amber-wall-r" x1="100%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#E68A00"/>
+      <stop offset="100%" stop-color="#B85D00"/>
+    </linearGradient>
+  </defs>
+  <rect width="256" height="256" rx="32" fill="#0C0E11"/>
+  <g transform="translate(45.3, 51.6) scale(0.78)">
+    <g transform="translate(0, -2) scale(1.06, 0.96)">
+      <polygon points="16,34 46,16 46,190 16,174" fill="url(#fav-amber-wall-l)"/>
+      <polygon points="184,34 154,16 154,190 184,174" fill="url(#fav-amber-wall-r)"/>
+      <polygon points="46,16 100,76 100,112 46,52" fill="url(#fav-amber-bright)"/>
+      <polygon points="154,16 100,76 100,112 154,52" fill="url(#fav-amber-mid)"/>
+      <polygon points="46,153.7 62,136 78.4,154.2 46,190" fill="url(#fav-amber-deep)"/>
+      <polygon points="154,153.7 138,136 121.6,154.2 154,190" fill="url(#fav-amber-deep)"/>
+      <polygon points="62,88 100,130 100,178 62,136" fill="url(#fav-amber-bright)"/>
+      <polygon points="138,88 100,130 100,178 138,136" fill="url(#fav-amber-mid)"/>
+    </g>
+  </g>
+</svg>

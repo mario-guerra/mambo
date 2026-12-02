@@ -1,0 +1,192 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000" width="1600" height="1000">
+  <defs>
+    <style>
+      .geo-heavy { font-family: "Futura", "Avenir Next", "Helvetica Neue", sans-serif; font-weight: 800; }
+      .geo-bold  { font-family: "Futura", "Avenir Next", "Helvetica Neue", sans-serif; font-weight: 700; }
+      .sans-med  { font-family: "Avenir Next", "Helvetica Neue", sans-serif; font-weight: 500; }
+      .mono      { font-family: "Menlo", "SF Mono", "Courier New", monospace; font-weight: 500; }
+      .mono-bold { font-family: "Menlo", "SF Mono", "Courier New", monospace; font-weight: 700; }
+    </style>
+  </defs>
+
+  <!-- Warm Archival Bone Silkscreen Paper -->
+  <rect width="1600" height="1000" fill="#F5EFE6"/>
+
+  <!-- Archival Print Registration Crosshairs -->
+  <g stroke="#121212" stroke-width="1.5" opacity="0.35">
+    <line x1="20" y1="30" x2="40" y2="30"/><line x1="30" y1="20" x2="30" y2="40"/>
+    <line x1="1560" y1="30" x2="1580" y2="30"/><line x1="1570" y1="20" x2="1570" y2="40"/>
+    <line x1="20" y1="970" x2="40" y2="970"/><line x1="30" y1="960" x2="30" y2="980"/>
+    <line x1="1560" y1="970" x2="1580" y2="970"/><line x1="1570" y1="960" x2="1570" y2="980"/>
+  </g>
+
+  <!-- Crisp Editorial Dividers -->
+  <line x1="800" y1="40" x2="800" y2="960" stroke="#121212" stroke-width="1.5" opacity="0.2"/>
+  <line x1="40" y1="500" x2="1560" y2="500" stroke="#121212" stroke-width="1.5" opacity="0.2"/>
+
+  <!-- ============================================================ -->
+  <!-- QUADRANT 1 (TOP-LEFT): COUNTERPOINT RATCHET MARK & WORDMARK  -->
+  <!-- ============================================================ -->
+  <g transform="translate(64, 58)">
+    <text x="0" y="0" class="mono" font-size="13" fill="#5C554C" letter-spacing="1.5">01 // BRAND MARK — HAVANA / PAUL RAND MODERNIST PRINT</text>
+
+    <!-- Paul Rand / Felix Beltran Counterpoint Ratchet Mark (160x160) -->
+    <g transform="translate(0, 62)">
+      <!-- Upper-left Cobalt architectural stepped arc -->
+      <path d="M 80 0 A 80 80 0 0 0 0 80 L 44 80 A 36 36 0 0 1 80 44 Z" fill="#1B3B82"/>
+      <!-- Upper-right stepped ratchet tooth in Ochre Gold -->
+      <rect x="86" y="0" width="74" height="44" fill="#E6A817"/>
+      <!-- Lower-right Coral Vermilion opposing stepped arc -->
+      <path d="M 80 160 A 80 80 0 0 0 160 80 L 116 80 A 36 36 0 0 1 80 116 Z" fill="#E84A27"/>
+      <!-- Lower-left stepped locking key in Carbon Ink -->
+      <rect x="0" y="116" width="74" height="44" fill="#121212"/>
+      <!-- Center locking detent pin -->
+      <circle cx="80" cy="80" r="22" fill="#121212"/>
+      <circle cx="80" cy="80" r="8" fill="#F5EFE6"/>
+    </g>
+
+    <!-- Heavy Geometric Wordmark -->
+    <text x="192" y="160" class="geo-heavy" font-size="100" fill="#121212" letter-spacing="2">MAMBO</text>
+    <rect x="194" y="176" width="120" height="7" fill="#E84A27"/>
+    <rect x="322" y="176" width="350" height="7" fill="#1B3B82"/>
+    <text x="194" y="210" class="mono-bold" font-size="13.5" fill="#121212" letter-spacing="1">MOSTLY AUTONOMOUS · MANAGED BUILD ORCHESTRATION</text>
+
+    <!-- Philosophy Statement -->
+    <g transform="translate(0, 274)">
+      <rect x="0" y="0" width="672" height="106" fill="#121212"/>
+      <rect x="0" y="0" width="12" height="106" fill="#E84A27"/>
+      <text x="34" y="44" class="geo-bold" font-size="22" fill="#F5EFE6">TWO VOICES. ONE LOCKED RHYTHM.</text>
+      <text x="34" y="76" class="mono" font-size="13.5" fill="#D5CEC3">Builder never grades itself. Independent critique locks every beat.</text>
+    </g>
+  </g>
+
+  <!-- ============================================================ -->
+  <!-- QUADRANT 2 (TOP-RIGHT): FLAT ARCHIVAL SILKSCREEN PALETTE     -->
+  <!-- ============================================================ -->
+  <g transform="translate(864, 58)">
+    <text x="0" y="0" class="mono" font-size="13" fill="#5C554C" letter-spacing="1.5">02 // ARCHIVAL SILKSCREEN INK SYSTEM</text>
+
+    <!-- Modernist Stepped Color Blocks -->
+    <g transform="translate(0, 48)">
+      <!-- Bone -->
+      <rect x="0" y="20" width="124" height="156" fill="#F5EFE6" stroke="#121212" stroke-width="2"/>
+      <text x="0" y="202" class="mono-bold" font-size="14" fill="#121212">#F5EFE6</text>
+      <text x="0" y="220" class="sans-med" font-size="12" fill="#5C554C">Archival Bone</text>
+
+      <!-- Carbon -->
+      <rect x="137" y="0" width="124" height="176" fill="#121212"/>
+      <text x="137" y="202" class="mono-bold" font-size="14" fill="#121212">#121212</text>
+      <text x="137" y="220" class="sans-med" font-size="12" fill="#5C554C">Carbon Ink</text>
+
+      <!-- Havana Cobalt -->
+      <rect x="274" y="10" width="124" height="166" fill="#1B3B82"/>
+      <text x="274" y="202" class="mono-bold" font-size="14" fill="#121212">#1B3B82</text>
+      <text x="274" y="220" class="sans-med" font-size="12" fill="#5C554C">Havana Cobalt</text>
+
+      <!-- Coral Vermilion -->
+      <rect x="411" y="24" width="124" height="152" fill="#E84A27"/>
+      <text x="411" y="202" class="mono-bold" font-size="14" fill="#121212">#E84A27</text>
+      <text x="411" y="220" class="sans-med" font-size="12" fill="#5C554C">Coral Vermilion</text>
+
+      <!-- Ochre Gold -->
+      <rect x="548" y="38" width="124" height="138" fill="#E6A817"/>
+      <text x="548" y="202" class="mono-bold" font-size="14" fill="#121212">#E6A817</text>
+      <text x="548" y="220" class="sans-med" font-size="12" fill="#5C554C">Ochre Gold</text>
+    </g>
+
+    <!-- Print Typography Specimen -->
+    <g transform="translate(0, 304)">
+      <line x1="0" y1="0" x2="672" y2="0" stroke="#121212" stroke-width="2"/>
+      <text x="0" y="42" class="geo-heavy" font-size="30" fill="#121212">FUTURA / AVENIR GEOMETRIC</text>
+      <text x="0" y="72" class="mono" font-size="15" fill="#1B3B82">ZERO GRADIENTS · ZERO NEON · FLAT INK ON BONE PAPER</text>
+    </g>
+  </g>
+
+  <!-- ============================================================ -->
+  <!-- QUADRANT 3 (BOTTOM-LEFT): MUSEUM-POSTER RELEASE CARD         -->
+  <!-- ============================================================ -->
+  <g transform="translate(64, 544)">
+    <text x="0" y="0" class="mono" font-size="13" fill="#5C554C" letter-spacing="1.5">03 // EDITORIAL POSTER — PROOF-BY-INCIDENT CARD</text>
+
+    <!-- Poster Frame -->
+    <rect x="0" y="22" width="672" height="370" fill="#1B3B82"/>
+
+    <!-- Abstract Geometric Rhythm Field (Left half of poster) -->
+    <g transform="translate(0, 22)">
+      <!-- Bold flat geometric silkscreen shapes -->
+      <rect x="0" y="0" width="236" height="370" fill="#121212"/>
+      <circle cx="118" cy="118" r="82" fill="#E84A27"/>
+      <path d="M 118 36 A 82 82 0 0 1 200 118 L 118 118 Z" fill="#E6A817"/>
+      <rect x="36" y="224" width="164" height="28" fill="#F5EFE6"/>
+      <rect x="36" y="266" width="112" height="28" fill="#1B3B82"/>
+      <rect x="36" y="308" width="164" height="28" fill="#E84A27"/>
+    </g>
+
+    <!-- Right Editorial Proof Column -->
+    <g transform="translate(272, 62)">
+      <rect x="0" y="0" width="214" height="26" fill="#E6A817"/>
+      <text x="12" y="18" class="mono-bold" font-size="12" fill="#121212">INCIDENT LEDGER // ED. 01</text>
+
+      <text x="0" y="76" class="geo-heavy" font-size="31" fill="#F5EFE6">ASK YOUR HARNESS</text>
+      <text x="0" y="114" class="geo-heavy" font-size="31" fill="#F5EFE6">FOR ITS LEDGER.</text>
+
+      <line x1="0" y1="142" x2="364" y2="142" stroke="#F5EFE6" stroke-width="1.5" opacity="0.4"/>
+
+      <text x="0" y="176" class="mono-bold" font-size="14" fill="#E6A817">RUN 01a22a1c</text>
+      <text x="132" y="176" class="mono" font-size="14" fill="#F5EFE6">4× CRITIQUE HOLD · $0.68</text>
+
+      <text x="0" y="208" class="mono-bold" font-size="14" fill="#E6A817">RUN 01a21e49</text>
+      <text x="132" y="208" class="mono" font-size="14" fill="#F5EFE6">PR #1 SELF-BUILT · $0.92</text>
+
+      <text x="0" y="240" class="mono-bold" font-size="14" fill="#E6A817">EVENT E3-08</text>
+      <text x="132" y="240" class="mono" font-size="14" fill="#F5EFE6">CAUGHT 2-DAY SKEW VIA SQL</text>
+
+      <rect x="0" y="266" width="364" height="40" fill="#E84A27"/>
+      <text x="182" y="291" text-anchor="middle" class="mono-bold" font-size="13.5" fill="#F5EFE6">SEQ 115 · SHA256 VERIFIED CLEAN</text>
+    </g>
+  </g>
+
+  <!-- ============================================================ -->
+  <!-- QUADRANT 4 (BOTTOM-RIGHT): COLLECTIBLE STICKERS & BADGES     -->
+  <!-- ============================================================ -->
+  <g transform="translate(864, 544)">
+    <text x="0" y="0" class="mono" font-size="13" fill="#5C554C" letter-spacing="1.5">04 // PRINT ARTIFACTS — VINYL STICKER &amp; BADGE SYSTEM</text>
+
+    <!-- Circular Carbon Ink Sticker -->
+    <g transform="translate(178, 212)">
+      <circle cx="0" cy="0" r="158" fill="#121212"/>
+      <circle cx="0" cy="0" r="144" fill="none" stroke="#F5EFE6" stroke-width="2" opacity="0.35"/>
+
+      <!-- Centered Scaled Ratchet Mark -->
+      <g transform="translate(-52, -52) scale(0.65)">
+        <path d="M 80 0 A 80 80 0 0 0 0 80 L 44 80 A 36 36 0 0 1 80 44 Z" fill="#1B3B82"/>
+        <rect x="86" y="0" width="74" height="44" fill="#E6A817"/>
+        <path d="M 80 160 A 80 80 0 0 0 160 80 L 116 80 A 36 36 0 0 1 80 116 Z" fill="#E84A27"/>
+        <rect x="0" y="116" width="74" height="44" fill="#F5EFE6"/>
+        <circle cx="80" cy="80" r="22" fill="#F5EFE6"/>
+        <circle cx="80" cy="80" r="8" fill="#121212"/>
+      </g>
+
+      <text x="0" y="-88" text-anchor="middle" class="geo-heavy" font-size="28" fill="#F5EFE6" letter-spacing="4">MAMBO</text>
+      <text x="0" y="108" text-anchor="middle" class="mono-bold" font-size="14" fill="#E6A817" letter-spacing="2">VERIFY-CHAIN</text>
+    </g>
+
+    <!-- Stacked Rectangular Archival Badges (Right Side) -->
+    <g transform="translate(384, 72)">
+      <!-- Coral Badge -->
+      <rect x="0" y="0" width="288" height="86" fill="#E84A27"/>
+      <text x="18" y="36" class="geo-heavy" font-size="19" fill="#F5EFE6">MOSTLY AUTONOMOUS</text>
+      <text x="18" y="64" class="mono" font-size="12" fill="#F5EFE6">RUST CONTROL PLANE · NO UNSAFE</text>
+
+      <!-- Cobalt Badge -->
+      <rect x="0" y="104" width="288" height="86" fill="#1B3B82"/>
+      <text x="20" y="140" class="geo-heavy" font-size="22" fill="#F5EFE6">SOLO → MAMBO</text>
+      <text x="20" y="168" class="mono" font-size="12.5" fill="#E6A817">PROTOCOL TO ASSEMBLY LINE</text>
+
+      <!-- Ochre Badge -->
+      <rect x="0" y="208" width="288" height="86" fill="#E6A817"/>
+      <text x="20" y="244" class="geo-heavy" font-size="22" fill="#121212">T0 · T1 · T2 · T3</text>
+      <text x="20" y="272" class="mono-bold" font-size="12.5" fill="#121212">RISK-TIER RATCHET POLICY</text>
+    </g>
+  </g>
+</svg>

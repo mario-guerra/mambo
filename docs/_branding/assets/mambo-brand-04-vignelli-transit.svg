@@ -1,0 +1,224 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000" width="1600" height="1000">
+  <defs>
+    <style>
+      .sans-heavy { font-family: "Helvetica Neue", Helvetica, Arial, sans-serif; font-weight: 800; }
+      .sans-bold  { font-family: "Helvetica Neue", Helvetica, Arial, sans-serif; font-weight: 700; }
+      .sans-med   { font-family: "Helvetica Neue", Helvetica, Arial, sans-serif; font-weight: 500; }
+      .mono       { font-family: "Menlo", "SF Mono", "Courier New", monospace; font-weight: 500; }
+      .mono-bold  { font-family: "Menlo", "SF Mono", "Courier New", monospace; font-weight: 700; }
+    </style>
+  </defs>
+
+  <!-- Pure Swiss Gallery White Canvas -->
+  <rect width="1600" height="1000" fill="#FAFAFA"/>
+
+  <!-- Structural Hairline Grid -->
+  <line x1="800" y1="0" x2="800" y2="1000" stroke="#D8D8D8" stroke-width="1.5"/>
+  <line x1="0" y1="500" x2="1600" y2="500" stroke="#D8D8D8" stroke-width="1.5"/>
+
+  <!-- ============================================================ -->
+  <!-- QUADRANT 1 (TOP-LEFT): VIGNELLI STATION SIGN & RAIL-SWITCH LOGO -->
+  <!-- ============================================================ -->
+  <g transform="translate(64, 56)">
+    <!-- Section tag -->
+    <text x="0" y="0" class="mono" font-size="13" fill="#666666" letter-spacing="1.5">01 // PRIMARY LOCKUP — VIGNELLI SWISS TRANSIT CONTROL</text>
+
+    <!-- Iconic 1972 NYC Subway Top Black Sign Bar -->
+    <rect x="0" y="24" width="672" height="14" fill="#0A0A0A"/>
+
+    <!-- Rail-Switch Interlock Logo Mark (144x144) -->
+    <g transform="translate(0, 68)">
+      <!-- Background registration frame -->
+      <rect x="0" y="0" width="144" height="144" fill="#FFFFFF" stroke="#0A0A0A" stroke-width="2.5"/>
+      <!-- Parallel top & bottom rail lines -->
+      <line x1="16" y1="38" x2="128" y2="38" stroke="#0A0A0A" stroke-width="14" stroke-linecap="square"/>
+      <line x1="16" y1="106" x2="128" y2="106" stroke="#0A0A0A" stroke-width="14" stroke-linecap="square"/>
+      <!-- 45-degree interlocking switch crossover -->
+      <line x1="40" y1="106" x2="104" y2="38" stroke="#0A0A0A" stroke-width="14" stroke-linecap="square"/>
+      <!-- Swiss Federal Railways (SBB) Red Stop-Paddle Signal Dot at center interlock -->
+      <circle cx="72" cy="72" r="21" fill="#FAFAFA"/>
+      <circle cx="72" cy="72" r="15" fill="#D90429"/>
+    </g>
+
+    <!-- Wordmark Lockup -->
+    <text x="172" y="168" class="sans-heavy" font-size="112" fill="#0A0A0A" letter-spacing="-4">MAMBO</text>
+    <line x1="174" y1="186" x2="672" y2="186" stroke="#0A0A0A" stroke-width="2"/>
+    <text x="174" y="210" class="mono-bold" font-size="13.5" fill="#0A0A0A" letter-spacing="1.2">MOSTLY AUTONOMOUS · MANAGED BUILD ORCHESTRATION</text>
+
+    <!-- Subway Line Route Bullets -->
+    <g transform="translate(0, 260)">
+      <text x="0" y="18" class="mono" font-size="12" fill="#555555" letter-spacing="1">SYSTEM LINES</text>
+
+      <!-- P Bullet -->
+      <circle cx="150" cy="14" r="18" fill="#0052CC"/>
+      <text x="150" y="20" text-anchor="middle" class="sans-bold" font-size="19" fill="#FFFFFF">P</text>
+      <text x="178" y="19" class="sans-med" font-size="14" fill="#0A0A0A">Plan Loop</text>
+
+      <!-- C Bullet -->
+      <circle cx="282" cy="14" r="18" fill="#0A0A0A"/>
+      <text x="282" y="20" text-anchor="middle" class="sans-bold" font-size="19" fill="#FFFFFF">C</text>
+      <text x="310" y="19" class="sans-med" font-size="14" fill="#0A0A0A">Critique</text>
+
+      <!-- B Bullet -->
+      <circle cx="404" cy="14" r="18" fill="#00875A"/>
+      <text x="404" y="20" text-anchor="middle" class="sans-bold" font-size="19" fill="#FFFFFF">B</text>
+      <text x="432" y="19" class="sans-med" font-size="14" fill="#0A0A0A">Build &amp; Verify</text>
+
+      <!-- K Bullet -->
+      <circle cx="566" cy="14" r="18" fill="#D90429"/>
+      <text x="566" y="20" text-anchor="middle" class="sans-bold" font-size="19" fill="#FFFFFF">K</text>
+      <text x="594" y="19" class="sans-med" font-size="14" fill="#D90429">Kill / Hold</text>
+    </g>
+
+    <!-- Bottom tagline -->
+    <rect x="0" y="322" width="672" height="58" fill="#F0F0F0"/>
+    <text x="20" y="357" class="sans-bold" font-size="17" fill="#0A0A0A">A coding agent is a train. MAMBO is the interlocking signal system.</text>
+  </g>
+
+  <!-- ============================================================ -->
+  <!-- QUADRANT 2 (TOP-RIGHT): SWISS TRANSIT COLOR & TYPE SPEC      -->
+  <!-- ============================================================ -->
+  <g transform="translate(864, 56)">
+    <text x="0" y="0" class="mono" font-size="13" fill="#666666" letter-spacing="1.5">02 // COLOR SPECIFICATION &amp; TYPOGRAPHY</text>
+    <rect x="0" y="24" width="672" height="4" fill="#0A0A0A"/>
+
+    <!-- 5 Bold Color Columns -->
+    <g transform="translate(0, 52)">
+      <!-- Swatch 1 -->
+      <rect x="0" y="0" width="122" height="142" fill="#FAFAFA" stroke="#0A0A0A" stroke-width="1.5"/>
+      <text x="0" y="168" class="mono-bold" font-size="14" fill="#0A0A0A">#FAFAFA</text>
+      <text x="0" y="186" class="sans-med" font-size="12" fill="#555555">Porcelain</text>
+
+      <!-- Swatch 2 -->
+      <rect x="137" y="0" width="122" height="142" fill="#0A0A0A"/>
+      <text x="137" y="168" class="mono-bold" font-size="14" fill="#0A0A0A">#0A0A0A</text>
+      <text x="137" y="186" class="sans-med" font-size="12" fill="#555555">Track Black</text>
+
+      <!-- Swatch 3 -->
+      <rect x="274" y="0" width="122" height="142" fill="#D90429"/>
+      <text x="274" y="168" class="mono-bold" font-size="14" fill="#0A0A0A">#D90429</text>
+      <text x="274" y="186" class="sans-med" font-size="12" fill="#555555">Signal Red</text>
+
+      <!-- Swatch 4 -->
+      <rect x="411" y="0" width="122" height="142" fill="#0052CC"/>
+      <text x="411" y="168" class="mono-bold" font-size="14" fill="#0A0A0A">#0052CC</text>
+      <text x="411" y="186" class="sans-med" font-size="12" fill="#555555">Cobalt Line</text>
+
+      <!-- Swatch 5 -->
+      <rect x="548" y="0" width="124" height="142" fill="#00875A"/>
+      <text x="548" y="168" class="mono-bold" font-size="14" fill="#0A0A0A">#00875A</text>
+      <text x="548" y="186" class="sans-med" font-size="12" fill="#555555">Verify Green</text>
+    </g>
+
+    <!-- Typography Specimen -->
+    <g transform="translate(0, 272)">
+      <line x1="0" y1="0" x2="672" y2="0" stroke="#D8D8D8" stroke-width="1.5"/>
+      <text x="0" y="40" class="sans-heavy" font-size="34" fill="#0A0A0A" letter-spacing="-1">Helvetica Neue Bold</text>
+      <text x="410" y="38" class="mono" font-size="13" fill="#666666">DISPLAY &amp; SIGNAGE</text>
+
+      <text x="0" y="84" class="mono-bold" font-size="22" fill="#0A0A0A">sha256:4b6f6809819b  $0.92</text>
+      <text x="410" y="82" class="mono" font-size="13" fill="#666666">TABULAR EVIDENCE</text>
+    </g>
+  </g>
+
+  <!-- ============================================================ -->
+  <!-- QUADRANT 3 (BOTTOM-LEFT): VIGNELLI PIPELINE TRANSIT MAP      -->
+  <!-- ============================================================ -->
+  <g transform="translate(64, 548)">
+    <text x="0" y="0" class="mono" font-size="13" fill="#666666" letter-spacing="1.5">03 // PIPELINE SCHEMATIC — 45° TRANSIT TOPOLOGY</text>
+    <rect x="0" y="20" width="672" height="368" fill="#FFFFFF" stroke="#0A0A0A" stroke-width="2"/>
+
+    <!-- Map Title Strip -->
+    <rect x="0" y="20" width="672" height="38" fill="#0A0A0A"/>
+    <text x="20" y="45" class="sans-bold" font-size="15" fill="#FFFFFF" letter-spacing="1">MAMBO CONTROL LINE — PLANNING &amp; EXECUTION INTERLOCK</text>
+
+    <!-- Cobalt Planning Line -->
+    <path d="M 56 142 L 340 142" stroke="#0052CC" stroke-width="12" fill="none" stroke-linecap="round"/>
+    <!-- Critique -> Revise 45-degree return loop -->
+    <path d="M 248 142 L 248 92 L 228 72 L 166 72 L 146 92 L 146 142" stroke="#0052CC" stroke-width="7" fill="none" stroke-dasharray="10,6"/>
+    <text x="197" y="114" text-anchor="middle" class="mono-bold" font-size="10.5" fill="#0052CC">REVISE (MAX 3)</text>
+
+    <!-- Transfer vertical connector at Happy Gate -> Build Line -->
+    <path d="M 340 142 L 340 246 L 616 246" stroke="#00875A" stroke-width="12" fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+    <!-- Review -> Fix return loop -->
+    <path d="M 484 246 L 484 196 L 468 180 L 424 180 L 408 196 L 408 246" stroke="#00875A" stroke-width="7" fill="none" stroke-dasharray="10,6"/>
+    <text x="446" y="198" text-anchor="middle" class="mono-bold" font-size="11" fill="#00875A">FIX LOOP</text>
+
+    <!-- Fail-Closed Red Signal Branch from Critique & Publish -->
+    <path d="M 248 142 L 248 326 L 340 326" stroke="#D90429" stroke-width="8" fill="none" stroke-linejoin="round"/>
+    <path d="M 556 246 L 556 326 L 340 326" stroke="#D90429" stroke-width="8" fill="none" stroke-linejoin="round"/>
+
+    <!-- Station Dots: Cobalt Line -->
+    <circle cx="56" cy="142" r="10" fill="#FFFFFF" stroke="#0A0A0A" stroke-width="4"/>
+    <text x="56" y="176" text-anchor="middle" class="sans-bold" font-size="12" fill="#0A0A0A">INTAKE</text>
+    <text x="56" y="192" text-anchor="middle" class="mono" font-size="10" fill="#666666">lint $0.00</text>
+
+    <circle cx="146" cy="142" r="10" fill="#FFFFFF" stroke="#0A0A0A" stroke-width="4"/>
+    <text x="146" y="176" text-anchor="middle" class="sans-bold" font-size="12" fill="#0A0A0A">PLAN</text>
+
+    <circle cx="248" cy="142" r="10" fill="#FFFFFF" stroke="#0A0A0A" stroke-width="4"/>
+    <text x="278" y="128" class="sans-bold" font-size="12" fill="#0A0A0A">CRITIQUE</text>
+
+    <!-- Transfer Station: Happy Gate -->
+    <rect x="328" y="130" width="24" height="24" rx="12" fill="#FFFFFF" stroke="#0A0A0A" stroke-width="5"/>
+    <text x="364" y="147" class="sans-bold" font-size="13" fill="#0A0A0A">HAPPY GATE (GO)</text>
+
+    <!-- Station Dots: Green Build Line -->
+    <circle cx="408" cy="246" r="10" fill="#FFFFFF" stroke="#0A0A0A" stroke-width="4"/>
+    <text x="408" y="278" text-anchor="middle" class="sans-bold" font-size="12" fill="#0A0A0A">CODE</text>
+
+    <circle cx="484" cy="246" r="10" fill="#FFFFFF" stroke="#0A0A0A" stroke-width="4"/>
+    <text x="484" y="278" text-anchor="middle" class="sans-bold" font-size="12" fill="#0A0A0A">REVIEW</text>
+
+    <circle cx="556" cy="246" r="10" fill="#FFFFFF" stroke="#0A0A0A" stroke-width="4"/>
+    <text x="580" y="228" class="sans-bold" font-size="12" fill="#0A0A0A">GUARDS</text>
+
+    <circle cx="616" cy="246" r="12" fill="#00875A" stroke="#0A0A0A" stroke-width="4"/>
+    <text x="616" y="280" text-anchor="middle" class="sans-bold" font-size="12" fill="#00875A">BRANCH/PR</text>
+
+    <!-- Red Stop Terminal Box -->
+    <rect x="292" y="308" width="210" height="36" fill="#D90429"/>
+    <text x="397" y="331" text-anchor="middle" class="mono-bold" font-size="13" fill="#FFFFFF">FAIL-CLOSED / KILL --ALL</text>
+  </g>
+
+  <!-- ============================================================ -->
+  <!-- QUADRANT 4 (BOTTOM-RIGHT): SWISS TRANSIT PASS / EVIDENCE CARD -->
+  <!-- ============================================================ -->
+  <g transform="translate(864, 548)">
+    <text x="0" y="0" class="mono" font-size="13" fill="#666666" letter-spacing="1.5">04 // ARTIFACT — EVIDENCE TRANSIT PASS</text>
+
+    <!-- Pass Container -->
+    <rect x="0" y="20" width="672" height="368" fill="#FFFFFF" stroke="#0A0A0A" stroke-width="2.5"/>
+
+    <!-- Top Heavy Sign Header -->
+    <rect x="0" y="20" width="672" height="68" fill="#0A0A0A"/>
+    <text x="28" y="64" class="sans-heavy" font-size="30" fill="#FFFFFF" letter-spacing="-0.5">MAMBO LINE</text>
+    <text x="235" y="62" class="mono" font-size="14" fill="#B8B8B8">// EVIDENCE ENVELOPE</text>
+    <!-- Red SBB Clock Paddle Dot -->
+    <circle cx="628" cy="54" r="14" fill="#D90429"/>
+
+    <!-- Structured Swiss Table -->
+    <g transform="translate(28, 126)">
+      <text x="0" y="0" class="mono" font-size="13" fill="#666666">REQUEST LOT</text>
+      <text x="200" y="0" class="mono-bold" font-size="15" fill="#0A0A0A">01a21e49-819c-7b26-baaa</text>
+      <line x1="0" y1="16" x2="616" y2="16" stroke="#E2E2E2" stroke-width="1.5"/>
+
+      <text x="0" y="44" class="mono" font-size="13" fill="#666666">SEQUENCE / COST</text>
+      <text x="200" y="44" class="mono-bold" font-size="15" fill="#0A0A0A">SEQ 0115  ·  $0.92 (6.1% OF CAP)</text>
+      <line x1="0" y1="60" x2="616" y2="60" stroke="#E2E2E2" stroke-width="1.5"/>
+
+      <text x="0" y="88" class="mono" font-size="13" fill="#666666">EVALUATOR</text>
+      <text x="200" y="88" class="mono-bold" font-size="15" fill="#0A0A0A">DISJOINT MODEL SET · CRITIQUE GO</text>
+      <line x1="0" y1="104" x2="616" y2="104" stroke="#E2E2E2" stroke-width="1.5"/>
+
+      <text x="0" y="132" class="mono" font-size="13" fill="#666666">CHAIN HEAD</text>
+      <text x="200" y="132" class="mono-bold" font-size="15" fill="#0052CC">sha256:4b6f6809819b1aa39e1e</text>
+      <line x1="0" y1="148" x2="616" y2="148" stroke="#E2E2E2" stroke-width="1.5"/>
+
+      <!-- Bottom Green Status Strip -->
+      <rect x="0" y="170" width="616" height="52" fill="#00875A"/>
+      <circle cx="28" cy="196" r="7" fill="#FFFFFF"/>
+      <text x="48" y="202" class="mono-bold" font-size="15" fill="#FFFFFF" letter-spacing="1">VERIFY-CHAIN: CLEAN (115 RECORDS · INSERT-ONLY)</text>
+    </g>
+  </g>
+</svg>

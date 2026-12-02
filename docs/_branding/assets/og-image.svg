@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" width="1200" height="630">
+  <defs>
+    <style>
+      .disp-heavy { font-family: "Helvetica Neue", "Arial Narrow", "Futura", sans-serif; font-weight: 900; }
+      .sans-bold  { font-family: "Avenir Next", "Helvetica Neue", Arial, sans-serif; font-weight: 700; }
+      .mono-bold  { font-family: "Menlo", "SF Mono", "Courier New", monospace; font-weight: 700; }
+    </style>
+
+    <!-- Faithful Brand #13 Photolith Amber Folded Origami Ribbon Gradients -->
+    <linearGradient id="og-bright" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFC224"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+    <linearGradient id="og-mid" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+    <linearGradient id="og-deep" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#D97706"/>
+      <stop offset="100%" stop-color="#B45309"/>
+    </linearGradient>
+    <linearGradient id="og-wall-l" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#C96A04"/>
+    </linearGradient>
+    <linearGradient id="og-wall-r" x1="100%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#E68A00"/>
+      <stop offset="100%" stop-color="#B85D00"/>
+    </linearGradient>
+
+    <!-- Subtle 80px Structural Cleanroom Grid Pattern -->
+    <pattern id="grid80" width="80" height="80" patternUnits="userSpaceOnUse">
+      <path d="M 80 0 L 0 0 0 80" fill="none" stroke="#262C36" stroke-width="1" opacity="0.4"/>
+    </pattern>
+
+    <!-- Faithful Flush-Geometry Brand #13 Folded M (212x196) -->
+    <g id="mambo-m-amber" transform="scale(1.06, 0.96)">
+      <polygon points="16,34 46,16 46,190 16,174" fill="url(#og-wall-l)"/>
+      <polygon points="184,34 154,16 154,190 184,174" fill="url(#og-wall-r)"/>
+      <polygon points="46,16 100,76 100,112 46,52" fill="url(#og-bright)"/>
+      <polygon points="154,16 100,76 100,112 154,52" fill="url(#og-mid)"/>
+      <line x1="100" y1="76" x2="100" y2="112" stroke="#B45309" stroke-width="1.2" opacity="0.45"/>
+      <polygon points="46,153.7 62,136 78.4,154.2 46,190" fill="url(#og-deep)"/>
+      <polygon points="154,153.7 138,136 121.6,154.2 154,190" fill="url(#og-deep)"/>
+      <polygon points="62,88 100,130 100,178 62,136" fill="url(#og-bright)"/>
+      <polygon points="138,88 100,130 100,178 138,136" fill="url(#og-mid)"/>
+      <line x1="100" y1="130" x2="100" y2="178" stroke="#B45309" stroke-width="1.2" opacity="0.45"/>
+    </g>
+  </defs>
+
+  <!-- Studio Obsidian Canvas (#0C0E11) + Cleanroom Hairline Grid -->
+  <rect width="1200" height="630" fill="#0C0E11"/>
+  <rect width="1200" height="630" fill="url(#grid80)"/>
+
+  <!-- Subtle Hairline Perimeter Frame & Photolith Amber Corner Registration Crosshairs (inside safe area) -->
+  <g stroke="#F59E0B" stroke-width="1.4" opacity="0.42">
+    <line x1="48" y1="54" x2="64" y2="54"/><line x1="56" y1="46" x2="56" y2="62"/>
+    <line x1="1136" y1="54" x2="1152" y2="54"/><line x1="1144" y1="46" x2="1144" y2="62"/>
+    <line x1="48" y1="576" x2="64" y2="576"/><line x1="56" y1="568" x2="56" y2="584"/>
+    <line x1="1136" y1="576" x2="1152" y2="576"/><line x1="1144" y1="568" x2="1144" y2="584"/>
+  </g>
+
+  <!-- Top Meta Header (Strictly inside 1120x550 central safe area: x 80..1120, y 90) -->
+  <text x="80" y="92" class="mono-bold" font-size="14" fill="#8B949E" letter-spacing="1.6">RUST CONTROL PLANE · POLICY-GATED AUTONOMOUS MERGE</text>
+  <text x="1120" y="92" text-anchor="end" class="mono-bold" font-size="15" fill="#10B981" letter-spacing="1.2">● VERIFY-CHAIN: CLEAN</text>
+
+  <!-- DOMINANT CENTERPIECE: Folded-Ribbon Amber M + -2.5° MAMBO Wordmark + Angled Amber Strip -->
+  <!-- Folded-Ribbon Amber M (275x255 visual footprint, crisp at thumbnail scale) -->
+  <use href="#mambo-m-amber" transform="translate(74, 142) scale(1.32)"/>
+
+  <!-- Heavy Tight-Tracked MAMBO Wordmark at exact -2.5° -->
+  <g transform="translate(394, 304) rotate(-2.5)">
+    <text x="0" y="0" class="disp-heavy" font-size="172" fill="#F4F1EA" letter-spacing="-6">MAMBO</text>
+  </g>
+
+  <!-- Angled Photolith Amber Cut-Paper Subtitle Strip (Zero Vermilion) -->
+  <polygon points="390,348 1122,330 1117,386 395,404" fill="#F59E0B"/>
+  <text x="756" y="374" text-anchor="middle" class="mono-bold" font-size="20.5" fill="#0C0E11" letter-spacing="0.9" transform="rotate(-1.4 756 374)">MOSTLY AUTONOMOUS · MANAGED BUILD ORCHESTRATION</text>
+
+  <!-- Bottom Off-Kilter Anchor Bar with Signal Emerald Edge & Prominent mambo.build (Strictly inside safe zone y <= 552) -->
+  <polygon points="80,466 1120,458 1116,544 84,552" fill="#161A20" stroke="#262C36" stroke-width="1.5"/>
+  <polygon points="80,466 90,466 94,552 84,552" fill="#10B981"/>
+
+  <text x="116" y="499" class="sans-bold" font-size="22" fill="#F4F1EA">A coding agent is a power tool. MAMBO is the factory.</text>
+  <text x="116" y="529" class="mono-bold" font-size="14" fill="#8B949E" letter-spacing="0.6">DISJOINT CRITIQUE  ·  INSERT-ONLY EVIDENCE  ·  DON'T PANIC</text>
+
+  <!-- Prominent mambo.build Domain Badge (Right side of bar, unmistakable at thumbnail size) -->
+  <text x="1090" y="514" text-anchor="end" class="mono-bold" font-size="30" fill="#F59E0B" letter-spacing="0.5">mambo.build</text>
+</svg>
