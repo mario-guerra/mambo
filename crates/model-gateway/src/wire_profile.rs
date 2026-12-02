@@ -53,6 +53,16 @@ use crate::prompt::{ContextSegment, DynamicSegment, PromptAssembly, SchemaSegmen
 /// The pinned agent runtime this profile was frozen against.
 pub const CODEX_RUNTIME_PIN: &str = "rust-v0.171.0";
 
+/// The pinned Claude Code runtime SALSA-3-31 freezes against (operator
+/// authorization `docs/reports/phase-3/SALSA-3-31-runtime-authorization.md`
+/// §1: Claude Code 2.1.331, stable channel, the only authorized release).
+/// Phase A records its wire traffic with the dev-only capture listener
+/// (`src/bin/claude-capture.rs`); the operator capture procedure
+/// (`docs/reports/phase-3/SALSA-3-31-capture-procedure.md`) must name
+/// exactly this release, asserted by
+/// `claude_runtime_pin_agrees_with_the_capture_procedure_doc`.
+pub const CLAUDE_RUNTIME_PIN: &str = "2.1.331";
+
 /// SUPERSEDED (E2-19): the chat wire API, hard-rejected by the pinned
 /// runtime at config load. The serving wire API is [`RESPONSES_WIRE_API`].
 pub const WIRE_API: &str = "chat";
@@ -491,6 +501,20 @@ mod tests {
             .expect("fixture carries stream")
             .1;
         assert!(bound.ends_with(original_tail));
+    }
+
+    #[test]
+    fn claude_runtime_pin_agrees_with_the_capture_procedure_doc() {
+        const PROCEDURE_DOC: &str =
+            include_str!("../../../docs/reports/phase-3/SALSA-3-31-capture-procedure.md");
+        let declared = PROCEDURE_DOC
+            .lines()
+            .find_map(|line| line.strip_prefix("Pinned runtime: Claude Code "))
+            .expect("the capture procedure doc declares its pinned runtime");
+        assert_eq!(declared.trim(), CLAUDE_RUNTIME_PIN);
+        // The procedure's artifact path and fixture names carry the same pin.
+        assert!(PROCEDURE_DOC.contains(&format!("claude-code-{CLAUDE_RUNTIME_PIN}")));
+        assert!(PROCEDURE_DOC.contains(&format!("claude-{CLAUDE_RUNTIME_PIN}-req-")));
     }
 
     #[test]
