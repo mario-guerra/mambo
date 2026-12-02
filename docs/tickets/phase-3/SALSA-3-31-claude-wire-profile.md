@@ -1,7 +1,10 @@
 # SALSA-3-31 — Facade: frozen Claude Code wire profile
 
-**Sprint:** 3 (backlog) · **Priority:** P1 · **Effort:** M · **Status:** PROPOSED
-— do not dispatch before SALSA-3-27 and SALSA-3-28 are MERGED.
+**Sprint:** 3 · **Priority:** P1 · **Effort:** M · **Status:** READY —
+**LAUNCH-BLOCKING** (operator ruling 2026-12-02: the factory does not
+ship publicly without two consumed harnesses). Dispatch as soon as
+SALSA-3-27 and SALSA-3-28 are MERGED; it precedes all non-blocking
+backlog (SALSA-3-29, SALSA-3-30).
 
 **Depends on:** nothing in-flight (model-gateway only). SALSA-3-32
 depends on this ticket.

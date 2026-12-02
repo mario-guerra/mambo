@@ -1,7 +1,10 @@
 # SALSA-3-32 — Second harness: Claude Code adapter, image pin, per-stage selection
 
-**Sprint:** 3 (backlog) · **Priority:** P1 · **Effort:** L · **Status:** PROPOSED
-— do not dispatch before SALSA-3-31 is MERGED.
+**Sprint:** 3 · **Priority:** P1 · **Effort:** L · **Status:** READY —
+**LAUNCH-BLOCKING** (operator ruling 2026-12-02: the factory does not
+ship publicly without two consumed harnesses; this ticket carries the
+dogfood proof). Dispatch immediately after SALSA-3-31 is MERGED; it
+precedes all non-blocking backlog (SALSA-3-29, SALSA-3-30).
 
 **Depends on:** SALSA-3-31 (frozen Claude wire profile).
 
