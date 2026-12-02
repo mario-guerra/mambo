@@ -1775,6 +1775,9 @@ async fn approve_plan_inner(
 const PRD_APPROVAL_GATE: &str = "prd";
 /// Workflow-key suffix of the single bounded rework run a rejection buys.
 const PRD_RETRY_SUFFIX: &str = "--prd-retry-1";
+/// Workflow-key suffix of the decomposition run an approval dispatches
+/// (SALSA-3-35, ADR-0012 §Decision items 3-4).
+const DECOMPOSITION_RUN_SUFFIX: &str = "--decomposition-1";
 /// Escalation gate recorded when a second rejection exhausts the retry.
 const PRD_RATIFICATION_ESCALATION_GATE: &str = "prd-ratification";
 
@@ -1990,6 +1993,23 @@ async fn approve_prd_inner(
     assert_located_digest(&digest, asserted_digest).map_err(CommandFailure::new)?;
     println!("prd digest: {digest}");
 
+    // Everything the decomposition dispatch needs is recovered BEFORE the
+    // first write: a missing envelope, target refs, or ingress URL fails
+    // the whole command closed with nothing reserved.
+    let artifacts = ArtifactStore::new(pool.clone());
+    let latest_envelope = &history
+        .last()
+        .expect("eligibility requires a non-empty history")
+        .envelope;
+    let program = recover_program_envelope(&history, &artifacts).await?;
+    let target_refs = chain_target_refs(latest_envelope)?;
+    let ingress_url = std::env::var(PRD_INGRESS_URL_ENV).map_err(|_| {
+        CommandFailure::new(format!(
+            "{PRD_INGRESS_URL_ENV} must be set to dispatch the decomposition run"
+        ))
+    })?;
+    let prior_model_spend_usd = chain_model_spend_usd(&history);
+
     let store = approvals::Approvals::new(pool.clone());
     let approval_id = store
         .reserve(
@@ -2035,7 +2055,6 @@ async fn approve_prd_inner(
         ))
     })?;
 
-    let artifacts = ArtifactStore::new(pool.clone());
     let consumer_key = format!("program:{request_id}:prd-ratification");
     let consumed = orchestration::consumption::consume_verified(
         &store,
@@ -2052,9 +2071,22 @@ async fn approve_prd_inner(
              failed (salsa check consistency will report the gap): {error}"
         ))
     })?;
+    // The approval is fully recorded; now turn ratified intent into work.
+    // A dispatch failure here is detection territory exactly like a crash
+    // between writes: the command reports it, and a re-run of the dispatch
+    // repeats idempotently on the `{id}--decomposition-1` workflow key.
+    dispatch_decomposition(
+        &ingress_url,
+        request_id,
+        &program,
+        &target_refs,
+        &digest,
+        prior_model_spend_usd,
+    )
+    .await?;
     Ok(format!(
         "ratified prd for {request_id}; grant evidence seq {seq}; consumption narration \
-         seq {}",
+         seq {}; decomposition run {request_id}{DECOMPOSITION_RUN_SUFFIX} dispatched",
         consumed.narration.seq
     ))
 }
@@ -2151,45 +2183,8 @@ async fn reject_prd_inner(
 
     // Recover the verbatim program envelope from the chain's first
     // intake-classify stage artifact (its durable submission copy).
-    let program_ref = history
-        .iter()
-        .flat_map(|record| record.envelope.stages.iter())
-        .find(|stage| stage.name == ProgramStageName::IntakeClassify)
-        .and_then(|stage| stage.artifacts.as_ref())
-        .and_then(|artifacts| artifacts.first())
-        .cloned()
-        .ok_or_else(|| {
-            CommandFailure::new(
-                "no intake-classify stage artifact on the chain; the program envelope \
-                 cannot be recovered for the rework dispatch"
-                    .to_owned(),
-            )
-        })?;
-    let program_bytes = artifacts
-        .get(&program_ref)
-        .await
-        .map_err(|error| CommandFailure::new(format!("program envelope read failed: {error}")))?
-        .ok_or_else(|| {
-            CommandFailure::new(format!(
-                "program envelope artifact {program_ref} is missing"
-            ))
-        })?;
-    let program: ProgramRequestEnvelope =
-        serde_json::from_slice(&program_bytes.content).map_err(|error| {
-            CommandFailure::new(format!("stored program envelope is invalid: {error}"))
-        })?;
-    let target_refs = latest
-        .provenance
-        .target_refs
-        .clone()
-        .filter(|refs| !refs.is_empty())
-        .ok_or_else(|| {
-            CommandFailure::new(
-                "the chain's provenance records no target refs; the rework dispatch \
-                 cannot pin the checkout"
-                    .to_owned(),
-            )
-        })?;
+    let program = recover_program_envelope(&history, &artifacts).await?;
+    let target_refs = chain_target_refs(latest)?;
     let ingress_url = std::env::var(PRD_INGRESS_URL_ENV).map_err(|_| {
         CommandFailure::new(format!(
             "{PRD_INGRESS_URL_ENV} must be set to dispatch the rework run"
@@ -2226,6 +2221,126 @@ async fn reject_prd_inner(
 /// Restate ingress for the Gate P rework dispatch (same variable the
 /// execute verb uses).
 const PRD_INGRESS_URL_ENV: &str = "SALSA_RESTATE_INGRESS_URL";
+
+/// Recovers the verbatim program envelope from the chain's first
+/// intake-classify stage artifact (its durable submission copy); both Gate
+/// P dispatches (rework and decomposition) start from it.
+async fn recover_program_envelope(
+    history: &[ProgramRecord],
+    artifacts: &ArtifactStore,
+) -> Result<ProgramRequestEnvelope, CommandFailure> {
+    let program_ref = history
+        .iter()
+        .flat_map(|record| record.envelope.stages.iter())
+        .find(|stage| stage.name == ProgramStageName::IntakeClassify)
+        .and_then(|stage| stage.artifacts.as_ref())
+        .and_then(|artifacts| artifacts.first())
+        .cloned()
+        .ok_or_else(|| {
+            CommandFailure::new(
+                "no intake-classify stage artifact on the chain; the program envelope \
+                 cannot be recovered for the dispatch"
+                    .to_owned(),
+            )
+        })?;
+    let program_bytes = artifacts
+        .get(&program_ref)
+        .await
+        .map_err(|error| CommandFailure::new(format!("program envelope read failed: {error}")))?
+        .ok_or_else(|| {
+            CommandFailure::new(format!(
+                "program envelope artifact {program_ref} is missing"
+            ))
+        })?;
+    serde_json::from_slice(&program_bytes.content).map_err(|error| {
+        CommandFailure::new(format!("stored program envelope is invalid: {error}"))
+    })
+}
+
+/// The chain's pinned target refs, from the latest record's provenance.
+fn chain_target_refs(latest: &ProgramEvidenceEnvelope) -> Result<Vec<String>, CommandFailure> {
+    latest
+        .provenance
+        .target_refs
+        .clone()
+        .filter(|refs| !refs.is_empty())
+        .ok_or_else(|| {
+            CommandFailure::new(
+                "the chain's provenance records no target refs; the dispatch cannot pin \
+                 the checkout"
+                    .to_owned(),
+            )
+        })
+}
+
+/// Model spend already accrued on the chain: the sum of every recorded
+/// stage invocation's metered cost. Grant and narration records carry no
+/// stages, so nothing is double counted.
+fn chain_model_spend_usd(history: &[ProgramRecord]) -> f64 {
+    history
+        .iter()
+        .flat_map(|record| record.envelope.stages.iter())
+        .flat_map(|stage| stage.model_invocations.as_deref().unwrap_or_default())
+        .filter_map(|invocation| invocation.cost_usd)
+        .sum()
+}
+
+/// Dispatches the decomposition run with the durable async send form,
+/// mirroring the rework dispatch exactly. Restate keys the workflow by
+/// `{id}--decomposition-1`, so a repeat of this command after a crash is
+/// idempotent.
+async fn dispatch_decomposition(
+    ingress_url: &str,
+    request_id: &str,
+    program: &ProgramRequestEnvelope,
+    target_refs: &[String],
+    prd_ref: &str,
+    prior_model_spend_usd: f64,
+) -> Result<(), CommandFailure> {
+    let checkout_ref = std::env::var("SALSA_CHECKOUT_REF").unwrap_or_else(|_| "salsa".to_owned());
+    let context_budget_bytes = match std::env::var("SALSA_CONTEXT_BUDGET_BYTES") {
+        Ok(value) => value.parse::<usize>().map_err(|_| {
+            CommandFailure::new("SALSA_CONTEXT_BUDGET_BYTES must be a positive integer".to_owned())
+        })?,
+        Err(_) => 524_288,
+    };
+    let body = json!({
+        "request": {
+            "request": program,
+            "target_refs": target_refs,
+            "checkout_ref": checkout_ref,
+            "context_budget_bytes": context_budget_bytes,
+            "prd_ref": prd_ref,
+            "prior_model_spend_usd": prior_model_spend_usd,
+        }
+    });
+    let url = format!(
+        "{}/ProgramDecompositionWorkflow/{request_id}{DECOMPOSITION_RUN_SUFFIX}/run/send",
+        ingress_url.trim_end_matches('/')
+    );
+    let response = reqwest::Client::new()
+        .post(&url)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|error| {
+            CommandFailure::new(format!(
+                "decomposition dispatch failed: {error}; the ratification is fully \
+                 recorded; repeat the dispatch against the same workflow key \
+                 ({request_id}{DECOMPOSITION_RUN_SUFFIX}) to recover idempotently"
+            ))
+        })?;
+    let status = response.status();
+    // 409 with a recorded invocation is Restate's idempotent repeat of the
+    // same workflow key: the decomposition run already exists.
+    if !status.is_success() && status.as_u16() != 409 {
+        let body = response.text().await.unwrap_or_default();
+        return Err(CommandFailure::new(format!(
+            "decomposition ingress returned HTTP {status}: {body}"
+        )));
+    }
+    Ok(())
+}
 
 /// Dispatches the single bounded rework run with the durable async send
 /// form, mirroring intake's admission dispatch body exactly, plus the

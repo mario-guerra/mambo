@@ -7,6 +7,7 @@
 //! round-trips RFC 3339 values without introducing a second wire format.
 
 pub mod prd_lint;
+pub mod program_dag;
 pub mod ticket_lint;
 
 use chrono::{DateTime, Utc};

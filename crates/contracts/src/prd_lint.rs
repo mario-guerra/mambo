@@ -268,6 +268,36 @@ fn is_binary_criterion(line: &str) -> bool {
     line.contains("[ ]") || line.contains("[x]") || line.contains("[X]") || line.contains("MUST")
 }
 
+/// Extracts the PRD's P0 requirement lines, verbatim (SALSA-3-35): the
+/// scannable lines that open a P0 requirement block under exactly the
+/// walk `check_p0_binary_criteria` uses, so the decomposition DAG's
+/// traceability keys and this lint agree on what counts as a P0
+/// requirement.
+#[must_use]
+pub fn p0_requirements(content: &str) -> Vec<String> {
+    let source = PrdSource::parse(content);
+    let lines: Vec<&SourceLine> = source.scannable().collect();
+    let mut requirements = Vec::new();
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index];
+        if mentions_p0(line.text) && !is_section_marker_any(line.text) {
+            requirements.push(line.text.to_owned());
+            let mut cursor = index + 1;
+            while cursor < lines.len()
+                && !starts_new_requirement(lines[cursor].text)
+                && !is_section_marker_any(lines[cursor].text)
+            {
+                cursor += 1;
+            }
+            index = cursor;
+        } else {
+            index += 1;
+        }
+    }
+    requirements
+}
+
 fn check_p0_binary_criteria(source: &PrdSource, _: &LintContext) -> Vec<Finding> {
     let lines: Vec<&SourceLine> = source.scannable().collect();
     let mut findings = Vec::new();
@@ -381,6 +411,31 @@ mod tests {
     #[test]
     fn conforming_prd_passes() {
         assert_eq!(lint_prd(&conforming_prd(), 40.0), Vec::new());
+    }
+
+    #[test]
+    fn p0_requirements_extracts_block_opening_lines_verbatim() {
+        assert_eq!(
+            p0_requirements(&conforming_prd()),
+            vec!["- P0: Browse evidence chains.".to_owned()]
+        );
+    }
+
+    #[test]
+    fn p0_requirements_skips_fenced_lines_and_continuation_lines() {
+        let prd = format!(
+            "{}\n```\n- P0: fenced, not a requirement.\n```\n\
+             - P0: Export evidence chains.\n\
+             - [ ] Continuation lines MUST NOT count as separate requirements.\n",
+            conforming_prd()
+        );
+        assert_eq!(
+            p0_requirements(&prd),
+            vec![
+                "- P0: Browse evidence chains.".to_owned(),
+                "- P0: Export evidence chains.".to_owned()
+            ]
+        );
     }
 
     #[test]
