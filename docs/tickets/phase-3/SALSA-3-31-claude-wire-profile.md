@@ -77,6 +77,33 @@ discovery step starts from capture tests, not doc archaeology:
   support routing Claude Code to non-Claude models — the routing
   policy should pair this harness with Claude-family models.
 
+(amended 2026-12-02, operator ruling after take-6 execution self-block
+— see `docs/reports/phase-3/SALSA-3-31-runtime-authorization.md`,
+GRANTED, request `01a237be-777a-7342-a310-4149195f40cf`)
+
+- **Runtime authorization is GRANTED and recorded.** The approved
+  artifact is Claude Code **2.1.331** (darwin-arm64 for this ticket's
+  capture), operator-downloaded, checksum-verified against the signed
+  manifest, installed at `~/.salsa-runtimes/claude-code-2.1.331/`
+  (outside the repository; the binary is never committed). The exact
+  permitted headless invocation and the environment-only credential
+  rules are in that report §2 and are binding.
+- **Execution split (report §3, binding on every plan).** The pinned
+  runtime CANNOT execute inside stage sandboxes: they mount the
+  workspace only and the egress allowlist excludes Anthropic hosts, by
+  design. Build-stage members therefore deliver, in-repo: (a) the
+  loopback capture-listener tooling and (b) the exact, verbatim
+  operator capture procedure. The OPERATOR executes that procedure on
+  the host against the recorded runtime path; the resulting raw
+  capture fixtures are committed; read-only members consume fixtures.
+  A workload must never block awaiting a runtime it was never
+  authorized to run; absence of the runtime in-sandbox is the designed
+  condition, not a missing dependency.
+- **Planning requirement.** Plan member texts MUST carry the
+  authorization facts they need verbatim (version pin, digests,
+  invocation, execution split): take 6's workload self-blocked solely
+  because its member text omitted them while the report sat in-repo.
+
 ## 2. Required change — capture, freeze, serve
 
 1. **Pin and capture (discovery-first, SALSA-3-09 discipline).** Pin
