@@ -1,12 +1,18 @@
 //! Restate adapters for the durable planning workflow.
 
 pub mod consumption;
+pub mod decomposition;
 pub mod execution;
 pub mod program;
 pub mod workflow;
 
 use artifact_store::ArtifactStore;
 use contracts::{EvidenceEnvelope, StageContract};
+use decomposition::{
+    DecompositionMachine, DecompositionRequest, DecompositionStageExecutionRequest,
+    DecompositionStageExecutionResponse, decomposition_failed_stage,
+    decomposition_fallback_failed_stage, validate_terminal_decomposition_envelope,
+};
 use evidence::{
     EvidenceStore,
     telemetry::{RequestId, RequestReference, StageId, StageReference, Telemetry},
@@ -48,6 +54,16 @@ pub struct DurableProgramRequest {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct DurableProgramResponse {
     pub envelope: contracts::ProgramEvidenceEnvelope,
+    pub evidence_seq: i64,
+    pub evidence_hash: String,
+}
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct DurableDecompositionRequest {
+    pub request: DecompositionRequest,
+}
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct DurableDecompositionResponse {
+    pub envelope: EvidenceEnvelope,
     pub evidence_seq: i64,
     pub evidence_hash: String,
 }
@@ -102,6 +118,26 @@ impl ProgramStageService {
             .name(format!("stage:{name}"))
             .await
             .map_err(Into::into)
+    }
+
+    /// Decomposition-run twin (SALSA-3-35): one handler invocation per
+    /// decomposition stage, sharing the process-wide artifact store.
+    #[handler(name = "execute_decomposition")]
+    async fn execute_decomposition(
+        &self,
+        ctx: Context<'_>,
+        Json(request): Json<DecompositionStageExecutionRequest>,
+    ) -> HandlerResult<Json<DecompositionStageExecutionResponse>> {
+        let name = request.name.as_str().to_owned();
+        let store = self.store.clone();
+        ctx.run(move || async move {
+            Ok(Json(
+                execute_landed_decomposition_stage(request, store).await,
+            ))
+        })
+        .name(format!("stage:{name}"))
+        .await
+        .map_err(Into::into)
     }
 }
 
@@ -381,6 +417,81 @@ impl ProgramWorkflow {
     }
 }
 
+/// The durable decomposition workflow (SALSA-3-35): keyed by the program
+/// `request_id` suffixed for the single post-ratification run Gate P
+/// dispatches (`{id}--decomposition-1`), appending its terminal envelope
+/// to the same program evidence chain through the latest-idempotent
+/// program append.
+struct ProgramDecompositionWorkflow {
+    runtime: Arc<TrustedRuntimeConfig>,
+    telemetry: Arc<Option<Telemetry>>,
+}
+#[workflow(name = "ProgramDecompositionWorkflow")]
+impl ProgramDecompositionWorkflow {
+    #[handler(name = "run")]
+    async fn run(
+        &self,
+        ctx: WorkflowContext<'_>,
+        Json(request): Json<DurableDecompositionRequest>,
+    ) -> HandlerResult<Json<DurableDecompositionResponse>> {
+        let request_id = RequestId::from_bytes(*request.request.request.id.as_bytes())
+            .ok_or_else(|| TerminalError::new("request id is not UUIDv7"))?;
+        if !ctx
+            .key()
+            .starts_with(&request.request.request.id.to_string())
+        {
+            return Err(
+                TerminalError::new("workflow key must begin with the program request_id").into(),
+            );
+        }
+        let request_ref = RequestReference::new(request_id, None);
+        let telemetry = self.telemetry.as_ref().as_ref();
+        let workflow_span = telemetry.map(|value| value.workflow_span(&request_ref));
+        let mut machine = DecompositionMachine::new(request.request, &self.runtime)
+            .map_err(|error| TerminalError::new(error.to_string()))?;
+        while let Some(stage_request) = machine.stage_request() {
+            let Json(response) = ctx
+                .service_client::<ProgramStageServiceClient>()
+                .execute_decomposition(Json(stage_request))
+                .call()
+                .await?;
+            let record = match &response {
+                DecompositionStageExecutionResponse::Completed(result) => &result.record,
+                DecompositionStageExecutionResponse::Failed(failure) => &failure.record,
+            };
+            if let (Some(telemetry), Some(parent), Some(stage_id)) = (
+                telemetry.as_ref(),
+                workflow_span.as_ref(),
+                StageId::from_bytes(*record.stage_id.as_bytes()),
+            ) {
+                let _stage_span = telemetry.stage_span(
+                    parent,
+                    &request_ref,
+                    &StageReference::new(stage_id, record.name),
+                );
+            }
+            machine
+                .apply_response(response)
+                .map_err(|error| TerminalError::new(error.to_string()))?;
+        }
+        let envelope = machine
+            .finish()
+            .map_err(|error| TerminalError::new(error.to_string()))?;
+        let bytes = validate_terminal_decomposition_envelope(&envelope)
+            .map_err(|error| TerminalError::new(error.to_string()))?;
+        let Json(appended) = ctx
+            .service_client::<EvidenceAppendServiceClient>()
+            .append_program(Json(EvidenceAppendRequest { envelope: bytes }))
+            .call()
+            .await?;
+        Ok(Json(DurableDecompositionResponse {
+            envelope,
+            evidence_seq: appended.seq,
+            evidence_hash: appended.hash,
+        }))
+    }
+}
+
 async fn execute_landed_stage(
     request: StageExecutionRequest,
     store: ArtifactStore,
@@ -469,6 +580,78 @@ async fn execute_program_with_gateway<G: AccountedGatewayInvoker>(
     })?;
     let request_ref = RequestReference::new(request_id, request.risk_tier);
     program::execute_program_stage(request, gateway, None, None, &request_ref, store).await
+}
+async fn execute_landed_decomposition_stage(
+    request: DecompositionStageExecutionRequest,
+    store: ArtifactStore,
+) -> DecompositionStageExecutionResponse {
+    let deterministic = matches!(
+        request.name,
+        contracts::StageName::IntakeClassify | contracts::StageName::ContextSnapshot
+    );
+    let result = if deterministic {
+        let mut gateway = NoCallGateway;
+        execute_decomposition_with_gateway(request.clone(), &mut gateway, &store)
+            .await
+            .map_err(|error| (error.to_string(), gateway.take_accounting()))
+    } else {
+        match landed_decomposition_gateway_invoker(&request).await {
+            Ok(mut gateway) => {
+                execute_decomposition_with_gateway(request.clone(), &mut gateway, &store)
+                    .await
+                    .map_err(|error| (error.to_string(), gateway.take_accounting()))
+            }
+            Err(error) => Err((error, GatewayAccounting::default())),
+        }
+    };
+    match result {
+        Ok(result) => {
+            let _ = audit_stage_name(result.record.name.as_str());
+            DecompositionStageExecutionResponse::Completed(Box::new(result))
+        }
+        Err((detail, accounting)) => {
+            let failure = decomposition_failed_stage(&request, detail.clone(), accounting)
+                .unwrap_or_else(|_| decomposition_fallback_failed_stage(&request, detail));
+            let _ = audit_stage_name(failure.record.name.as_str());
+            DecompositionStageExecutionResponse::Failed(failure)
+        }
+    }
+}
+async fn execute_decomposition_with_gateway<G: AccountedGatewayInvoker>(
+    request: DecompositionStageExecutionRequest,
+    gateway: &mut G,
+    store: &ArtifactStore,
+) -> Result<decomposition::DecompositionStageExecutionResult, workflow::PlanningError> {
+    let request_id = RequestId::from_bytes(*request.program.id.as_bytes()).ok_or_else(|| {
+        workflow::PlanningError::Validation("request id is not UUIDv7".to_owned())
+    })?;
+    let request_ref = RequestReference::new(request_id, request.risk_tier);
+    decomposition::execute_decomposition_stage(request, gateway, None, None, &request_ref, store)
+        .await
+}
+/// Decomposition stages route by their frozen planning contract names
+/// (`architect`, `tickets`, `critique`, `revise`); the whole run shares
+/// the program request's identity for attribution.
+async fn landed_decomposition_gateway_invoker(
+    request: &DecompositionStageExecutionRequest,
+) -> Result<LandedGatewayInvoker, String> {
+    let contract_path = request
+        .invocation
+        .contract_root
+        .join(format!("{}.v0.json", request.name.as_str()));
+    let contract: StageContract =
+        serde_json::from_slice(&fs::read(&contract_path).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    let route = route_class(&contract)?;
+    landed_invoker_with_contract(
+        &request.invocation,
+        &contract,
+        route,
+        request.sequence,
+        request.prior_model_spend_usd,
+        &request.artifacts,
+    )
+    .await
 }
 async fn landed_program_gateway_invoker(
     request: &ProgramStageExecutionRequest,
@@ -615,9 +798,14 @@ async fn landed_invoker_with_contract(
             max_agent_turns: contract.budgets.max_agent_turns.unwrap_or(1),
         },
         remaining_request_usd: (ceiling - prior_model_spend_usd).max(0.0),
+        // Several logical handles may alias one digest (the pm stage maps its
+        // output to both prd.v1 and plan.v1), and the gateway refuses
+        // duplicate artifact ids in one request, so attribute unique digests.
         input_artifacts: artifacts
             .values()
             .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
             .map(|artifact_id| ContextArtifactUsage {
                 artifact_id,
                 input_tokens: 0,
@@ -739,6 +927,10 @@ pub async fn serve(address: std::net::SocketAddr, runtime: TrustedRuntimeConfig)
                 telemetry: Arc::clone(&telemetry),
             })
             .bind(ProgramWorkflow {
+                runtime: Arc::new(runtime.clone()),
+                telemetry: Arc::clone(&telemetry),
+            })
+            .bind(ProgramDecompositionWorkflow {
                 runtime: Arc::new(runtime),
                 telemetry: Arc::clone(&telemetry),
             })
