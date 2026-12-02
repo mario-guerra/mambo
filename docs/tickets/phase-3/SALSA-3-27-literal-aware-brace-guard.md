@@ -1,6 +1,6 @@
 # SALSA-3-27 — Literal-aware brace scan in the publish test-function guard
 
-**Sprint:** 3 · **Priority:** P0 · **Effort:** S · **Status:** PLANNED
+**Sprint:** 3 · **Priority:** P0 · **Effort:** S · **Status:** MERGED
 
 **Depends on:** SALSA-3-05 (the guard this ticket repairs).
 

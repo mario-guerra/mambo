@@ -1,6 +1,6 @@
 # SALSA-3-25 — Fix gated consistency test: missing gh/0002 migration in harness
 
-**Sprint:** 3 / W2 · **Priority:** P2 · **Effort:** XS · **Status:**
+**Sprint:** 3 / W2 · **Priority:** P2 · **Effort:** XS · **Status:** MERGED
 PROPOSED
 
 **Depends on:** nothing to build; **RESERVED as the SALSA-3-24 AC5

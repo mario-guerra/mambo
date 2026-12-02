@@ -1,6 +1,6 @@
 # SALSA-3-28 — Release daily-ledger reservations at stage settlement
 
-**Sprint:** 3 · **Priority:** P0 · **Effort:** S · **Status:** PLANNED
+**Sprint:** 3 · **Priority:** P0 · **Effort:** S · **Status:** MERGED
 
 **Depends on:** SALSA-3-04 (the daily ceiling this ticket repairs).
 
