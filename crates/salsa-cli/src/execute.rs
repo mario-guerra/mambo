@@ -160,6 +160,18 @@ async fn execute_inner(
     // reconciles under this durable identity instead of re-dispatching.
     println!("request id:       {execution_request_id}");
 
+    // SALSA-3-33: dispatch-time runs-index visibility before the ingress
+    // call — the run is observable (`dispatched-awaiting-evidence`) from
+    // the moment it is submitted, not from its first evidence record.
+    // Fail closed: a run that cannot be made visible is not submitted.
+    orchestration::execution::dispatch::record_dispatch(
+        pool,
+        execution_request_id,
+        context.planning_request_id,
+    )
+    .await
+    .map_err(|error| CommandFailure::new(format!("dispatch-visibility write failed: {error}")))?;
+
     submit(ingress_url, &request).await?;
     println!("disposition:      submitted to ExecutionWorkflow ingress");
     Ok(execution_request_id)

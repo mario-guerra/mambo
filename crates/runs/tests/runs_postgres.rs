@@ -533,7 +533,10 @@ async fn runs_index_classifies_orders_and_filters() {
                 Queue::Terminal,
             ] {
                 let filtered = store
-                    .list(&RunsFilter { queue: Some(queue) })
+                    .list(&RunsFilter {
+                        queue: Some(queue),
+                        orphans: false,
+                    })
                     .await
                     .expect("filtered listing");
                 assert!(
@@ -548,6 +551,7 @@ async fn runs_index_classifies_orders_and_filters() {
             let escalated = store
                 .list(&RunsFilter {
                     queue: Some(Queue::Escalated),
+                    orphans: false,
                 })
                 .await
                 .expect("escalated listing");
@@ -1434,6 +1438,317 @@ async fn query_topology_is_fixed_and_the_relay_detects_n_plus_one() {
             }
 
             pool.close().await;
+        })
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------
+// SALSA-3-33: dispatch-time visibility and the ticket-centric rollup.
+// ---------------------------------------------------------------------
+
+/// Applies the SALSA-3-33 schema generation to a scratch database: the
+/// `declared_ticket_path` intake column plus the `execution_dispatches`
+/// visibility table (index metadata only — never evidence).
+async fn apply_dispatch_generation(db: &ScratchDb) {
+    for sql in [
+        include_str!("../../intake/migrations/0002_declared_ticket_path.sql"),
+        include_str!("../../orchestration/migrations/0002_execution_dispatches.sql"),
+    ] {
+        sqlx::raw_sql(sql)
+            .execute(&db.migrate)
+            .await
+            .expect("apply the SALSA-3-33 schema generation");
+    }
+}
+
+/// Inserts a dispatch-visibility row with a pinned `dispatched_at`
+/// (the shape `orchestration::execution::dispatch::record_dispatch`
+/// writes; the write path itself is covered in
+/// `crates/orchestration/tests/dispatch_postgres.rs`).
+async fn seed_dispatch(
+    db: &ScratchDb,
+    request_id: &str,
+    planning_request_id: &str,
+    ticket_path: Option<&str>,
+    risk_tier: Option<&str>,
+    offset_seconds: f64,
+) {
+    sqlx::query(
+        "INSERT INTO execution_dispatches (request_id, planning_request_id, ticket_path, \
+         risk_tier, dispatched_at) VALUES ($1::uuid, $2::uuid, $3, $4, to_timestamp($5))",
+    )
+    .bind(request_id)
+    .bind(planning_request_id)
+    .bind(ticket_path)
+    .bind(risk_tier)
+    .bind(EPOCH_BASE + offset_seconds)
+    .execute(&db.migrate)
+    .await
+    .expect("seed: insert execution_dispatches row");
+}
+
+const TICKET: &str = "docs/tickets/phase-3/SALSA-3-33-work-item-status.md";
+const PLAN_RUN: &str = "019b0000-0000-7000-8000-000000000021";
+const EXEC_RUN_1: &str = "019b0000-0000-7000-8000-000000000022";
+const EXEC_RUN_2: &str = "019b0000-0000-7000-8000-000000000023";
+
+/// AC2: an execution run is visible in the index from the moment its
+/// dispatch row lands — queue `in-flight`, sub-status
+/// `dispatched-awaiting-evidence`, carried ticket path and tier — and the
+/// first evidence record upgrades the classification without losing the
+/// carried ticket path. The timeline stays evidence-only throughout.
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+async fn dispatch_rows_are_visible_before_evidence_and_upgrade_when_it_lands() {
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            apply_dispatch_generation(&db).await;
+            seed_dispatch(&db, EXEC_RUN_1, PLAN_RUN, Some(TICKET), Some("T2"), 60.0).await;
+
+            let store = RunsStore::new(db.writer.clone());
+            let listing = store.list(&RunsFilter::default()).await.expect("lists");
+            assert_eq!(listing.len(), 1, "the dispatch row alone creates the run");
+            let run = &listing[0];
+            assert_eq!(run.request_id, EXEC_RUN_1);
+            assert_eq!(run.queue, Queue::InFlight);
+            assert_eq!(run.sub_status, SubStatus::DispatchedAwaitingEvidence);
+            assert_eq!(run.workflow_type, "execute");
+            assert_eq!(run.ticket_path, TICKET, "ticket path carried at dispatch");
+            assert_eq!(run.risk_tier, "T2", "risk tier carried at dispatch");
+            assert_eq!(run.evidence_record_count, 0);
+            assert_eq!(run.first_activity_at, run.last_activity_at);
+
+            // `show` agrees and fabricates no timeline events: index rows
+            // are not evidence.
+            let detail = store
+                .show(EXEC_RUN_1)
+                .await
+                .expect("show succeeds")
+                .expect("dispatched run is visible");
+            assert_eq!(
+                detail.summary.sub_status,
+                SubStatus::DispatchedAwaitingEvidence
+            );
+            assert_eq!(detail.summary.ticket_path, TICKET);
+            assert!(detail.events.is_empty(), "no fabricated evidence events");
+
+            // First (terminal) evidence record upgrades the classification;
+            // the dispatch row keeps backing the ticket path for an
+            // envelope that declares none.
+            seed_evidence(
+                &db,
+                &versioned_envelope(
+                    "evidence-envelope.v2",
+                    EXEC_RUN_1,
+                    "execute",
+                    "T2",
+                    "accepted",
+                    json!({ "acceptance_basis": ["ci-green"] }),
+                    json!({}),
+                ),
+                70.0,
+            )
+            .await;
+            let listing = store.list(&RunsFilter::default()).await.expect("lists");
+            assert_eq!(listing.len(), 1, "evidence and dispatch rows merge");
+            let run = &listing[0];
+            assert_eq!(run.queue, Queue::Terminal);
+            assert_eq!(run.sub_status, SubStatus::Completed);
+            assert_eq!(run.ticket_path, TICKET, "path survives the upgrade");
+            assert_eq!(run.evidence_record_count, 1);
+        })
+    })
+    .await;
+}
+
+/// AC3: `--orphans` returns exactly the runs whose ticket path is unknown,
+/// and composes with the queue filter.
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+async fn orphans_filter_lists_only_unknown_ticket_runs() {
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            apply_dispatch_generation(&db).await;
+            // RUN_A declares a ticket; RUN_B has intake without a declared
+            // path; RUN_C is evidence-only.
+            seed_intake(&db, RUN_A, "T1", 10.0).await;
+            sqlx::query(
+                "UPDATE intake_records SET declared_ticket_path = $1 WHERE request_id = $2::uuid",
+            )
+            .bind(TICKET)
+            .bind(RUN_A)
+            .execute(&db.migrate)
+            .await
+            .expect("declare a ticket path");
+            seed_intake(&db, RUN_B, "T1", 11.0).await;
+            seed_evidence(&db, &v0_envelope(RUN_C, "pending", json!({})), 12.0).await;
+
+            let store = RunsStore::new(db.writer.clone());
+            let orphans = store
+                .list(&RunsFilter {
+                    queue: None,
+                    orphans: true,
+                })
+                .await
+                .expect("orphans listing");
+            let ids: Vec<&str> = orphans
+                .iter()
+                .map(|summary| summary.request_id.as_str())
+                .collect();
+            assert_eq!(ids, vec![RUN_C, RUN_B], "only unknown-ticket runs");
+            assert!(orphans.iter().all(|summary| summary.ticket_path == UNKNOWN));
+
+            // Composes with the queue filter: RUN_B is planning/in-flight,
+            // RUN_C (pending envelope) awaits ratification.
+            let in_flight_orphans = store
+                .list(&RunsFilter {
+                    queue: Some(Queue::InFlight),
+                    orphans: true,
+                })
+                .await
+                .expect("filtered orphans listing");
+            let ids: Vec<&str> = in_flight_orphans
+                .iter()
+                .map(|summary| summary.request_id.as_str())
+                .collect();
+            assert_eq!(ids, vec![RUN_B], "queue and orphans filters compose");
+        })
+    })
+    .await;
+}
+
+/// AC1: the ticket rollup — every run for the ticket in dispatch order
+/// with take numbers, the current run and its latest stage, cumulative
+/// ticket spend (SQL-produced), and open escalations. Selector semantics:
+/// full path and unambiguous short id resolve; an ambiguous short id is
+/// refused with candidates; an unmatched selector reports no runs.
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+async fn ticket_status_rolls_up_takes_current_spend_and_escalations() {
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            apply_dispatch_generation(&db).await;
+
+            // Planning run (take-less) with the declared ticket path.
+            seed_intake(&db, PLAN_RUN, "T2", 10.0).await;
+            sqlx::query(
+                "UPDATE intake_records SET declared_ticket_path = $1 WHERE request_id = $2::uuid",
+            )
+            .bind(TICKET)
+            .bind(PLAN_RUN)
+            .execute(&db.migrate)
+            .await
+            .expect("declare a ticket path");
+
+            // Take 1: dispatched, evidence landed, escalated at a gate.
+            seed_dispatch(&db, EXEC_RUN_1, PLAN_RUN, Some(TICKET), Some("T2"), 20.0).await;
+            seed_evidence(
+                &db,
+                &versioned_envelope(
+                    "evidence-envelope.v2",
+                    EXEC_RUN_1,
+                    "execute",
+                    "T2",
+                    "escalated",
+                    json!({ "escalation": { "gate": "merge-approval", "iterations": 2, "defects": ["review-fail"] } }),
+                    json!({}),
+                ),
+                25.0,
+            )
+            .await;
+
+            // Take 2: dispatched, awaiting evidence — the current run.
+            seed_dispatch(&db, EXEC_RUN_2, PLAN_RUN, Some(TICKET), Some("T2"), 30.0).await;
+
+            // Spend rows for this ticket plus one foreign row that must
+            // not leak into the rollup.
+            seed_attribution(&db, PLAN_RUN, STAGE_A, 100, Some(10), 50, 1.00).await;
+            seed_attribution(&db, EXEC_RUN_1, STAGE_B, 20, None, 5, 0.50).await;
+            seed_attribution(&db, "unrelated-run", STAGE_B, 999, None, 999, 9.99).await;
+
+            let store = RunsStore::new(db.writer.clone());
+            let outcome = store.ticket_status(TICKET).await.expect("rollup");
+            let status = match outcome {
+                runs::TicketStatusOutcome::Status(status) => status,
+                other => panic!("expected a rollup, got {other:?}"),
+            };
+            assert_eq!(status.ticket_path, TICKET);
+
+            let shape: Vec<(&str, Option<i64>, bool)> = status
+                .runs
+                .iter()
+                .map(|run| (run.summary.request_id.as_str(), run.take, run.current))
+                .collect();
+            assert_eq!(
+                shape,
+                vec![
+                    (PLAN_RUN, None, false),
+                    (EXEC_RUN_1, Some(1), false),
+                    (EXEC_RUN_2, Some(2), true),
+                ],
+                "dispatch order with takes over execution runs only"
+            );
+
+            let current = status.current.expect("a current run exists");
+            assert_eq!(current.request_id, EXEC_RUN_2);
+            assert_eq!(current.take, Some(2));
+            assert_eq!(current.queue, Queue::InFlight);
+            assert_eq!(current.sub_status, SubStatus::DispatchedAwaitingEvidence);
+            assert!(current.stage.is_none(), "no evidence ⇒ no stage yet");
+
+            assert_eq!(status.spend.invocations, 2, "foreign rows excluded");
+            assert!((status.spend.cost_usd - 1.50).abs() < 1e-12);
+            assert_eq!(status.spend.input_tokens, 120);
+
+            assert_eq!(status.open_escalations.len(), 1);
+            assert_eq!(status.open_escalations[0].request_id, EXEC_RUN_1);
+            assert_eq!(status.open_escalations[0].gate, "merge-approval");
+
+            // Short-id resolution hits the same ticket.
+            let by_short = store
+                .ticket_status("SALSA-3-33")
+                .await
+                .expect("short id resolves");
+            match by_short {
+                runs::TicketStatusOutcome::Status(short_status) => {
+                    assert_eq!(short_status.ticket_path, TICKET);
+                    assert_eq!(short_status.runs.len(), 3);
+                }
+                other => panic!("expected a rollup, got {other:?}"),
+            }
+
+            // Unmatched selector: clean no-runs, not an error.
+            match store.ticket_status("SALSA-9-99").await.expect("no runs") {
+                runs::TicketStatusOutcome::NoRuns { ticket } => {
+                    assert_eq!(ticket, "SALSA-9-99");
+                }
+                other => panic!("expected no runs, got {other:?}"),
+            }
+
+            // Ambiguous short id: refused with both candidate paths.
+            seed_intake(&db, RUN_A, "T1", 40.0).await;
+            sqlx::query(
+                "UPDATE intake_records SET declared_ticket_path = $1 WHERE request_id = $2::uuid",
+            )
+            .bind("docs/tickets/phase-3/SALSA-3-33b-follow-up.md")
+            .bind(RUN_A)
+            .execute(&db.migrate)
+            .await
+            .expect("declare the colliding ticket path");
+            match store.ticket_status("SALSA-3").await.expect("ambiguous") {
+                runs::TicketStatusOutcome::Ambiguous { ticket, candidates } => {
+                    assert_eq!(ticket, "SALSA-3");
+                    assert_eq!(
+                        candidates,
+                        vec![
+                            TICKET.to_owned(),
+                            "docs/tickets/phase-3/SALSA-3-33b-follow-up.md".to_owned(),
+                        ]
+                    );
+                }
+                other => panic!("expected ambiguity, got {other:?}"),
+            }
         })
     })
     .await;

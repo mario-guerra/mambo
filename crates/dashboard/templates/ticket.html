@@ -1,0 +1,88 @@
+{% extends "base.html" %}
+
+{% block title %}SALSA ticket — {{ view.ticket }}{% endblock %}
+
+{% block content %}
+<h1>Ticket: {{ view.ticket }}</h1>
+{% if !view.candidates.is_empty() %}
+<p class="empty">Ambiguous ticket id — matching tickets:</p>
+<ul class="candidates">
+  {% for candidate in view.candidates %}
+  <li><a class="mono" href="/ticket?ticket={{ candidate|urlencode_strict }}">{{ candidate }}</a></li>
+  {% endfor %}
+</ul>
+{% else %}
+{% if view.rows.is_empty() %}
+<p class="empty">No runs for this ticket.</p>
+{% else %}
+{% if let Some(current) = view.current %}
+<h2>Current run</h2>
+<dl>
+  <dt>request_id</dt>
+  <dd><a class="mono" href="/runs/{{ current.request_id|urlencode_strict }}" title="{{ current.request_id }}">{{ current.request_id_short }}</a></dd>
+  <dt>take</dt>
+  <dd>{{ current.take }}</dd>
+  <dt>queue</dt>
+  <dd><span class="badge {{ current.queue_class }}">{{ current.queue }}</span></dd>
+  <dt>sub-status</dt>
+  <dd><span class="badge badge-sub">{{ current.sub_status }}</span></dd>
+  <dt>latest stage</dt>
+  <dd>{{ current.stage_name }} <span class="badge {{ current.stage_verdict_class }}">{{ current.stage_verdict }}</span> (attempts: {{ current.stage_attempts }})</dd>
+</dl>
+{% endif %}
+<h2>Runs</h2>
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr>
+      <th>take</th>
+      <th>current</th>
+      <th>request_id</th>
+      <th>workflow</th>
+      <th>tier</th>
+      <th>queue</th>
+      <th>sub-status</th>
+      <th>first activity</th>
+      <th>last activity</th>
+      <th class="num">records</th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for run in view.rows %}
+    <tr>
+      <td>{{ run.take }}</td>
+      <td>{% if run.current %}●{% endif %}</td>
+      <td><a class="mono" href="/runs/{{ run.row.request_id|urlencode_strict }}" title="{{ run.row.request_id }}">{{ run.row.request_id_short }}</a></td>
+      <td>{{ run.row.workflow_type }}</td>
+      <td>{{ run.row.risk_tier }}</td>
+      <td><span class="badge {{ run.row.queue_class }}">{{ run.row.queue }}</span></td>
+      <td><span class="badge badge-sub">{{ run.row.sub_status }}</span></td>
+      <td><span title="{{ run.row.first_activity_at }}">{{ run.row.first_activity_age }}</span></td>
+      <td><span title="{{ run.row.last_activity_at }}">{{ run.row.last_activity_age }}</span></td>
+      <td class="num">{{ run.row.evidence_record_count }}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+</div>
+<h2>Spend</h2>
+<p>
+  cost: {{ view.spend.cost_usd }} ·
+  in: {{ view.spend.input_tokens }} ·
+  cached: {{ view.spend.cached_input_tokens }} ·
+  out: {{ view.spend.output_tokens }} ·
+  invocations: {{ view.spend.invocations }}
+</p>
+<h2>Open escalations</h2>
+{% if view.escalations.is_empty() %}
+<p class="empty">No open escalations.</p>
+{% else %}
+<ul>
+  {% for escalation in view.escalations %}
+  <li><a class="mono" href="/runs/{{ escalation.request_id|urlencode_strict }}" title="{{ escalation.request_id }}">{{ escalation.request_id_short }}</a> — gate: {{ escalation.gate }}</li>
+  {% endfor %}
+</ul>
+{% endif %}
+{% endif %}
+{% endif %}
+{% endblock %}

@@ -732,6 +732,23 @@ pub async fn drive_execution(
     let evidence_store = EvidenceStore::new(factory_pool.clone());
     let state = ExecutionStateRepo::new(factory_pool.clone());
 
+    // SALSA-3-33: dispatch-time runs-index visibility, before admission and
+    // before any evidence exists. Idempotent under the durable request id
+    // (the CLI usually wrote the row at submission already); fail closed —
+    // a run that cannot be made visible is not driven.
+    if let Err(error) = crate::execution::dispatch::record_dispatch(
+        &factory_pool,
+        request.request_id,
+        request.planning_request_id,
+    )
+    .await
+    {
+        close_pools(artifact_pool, factory_pool).await;
+        return Err(format!(
+            "execution dispatch-visibility write failed: {error}"
+        ));
+    }
+
     let registry_toml = std::fs::read(&runtime.test_commands_path).map_err(|error| {
         format!(
             "cannot read test-command registry {}: {error}",
