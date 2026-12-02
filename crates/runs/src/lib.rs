@@ -33,6 +33,7 @@ use contracts::{
     EVIDENCE_SCHEMA_VERSION, EVIDENCE_SCHEMA_VERSION_V1, EVIDENCE_SCHEMA_VERSION_V2,
     EvidenceConsumptionV2, EvidenceEnvelope, EvidenceEnvelopeV1, EvidenceEnvelopeV2,
     EvidenceRequestTypeV1, EvidenceSchemaVersionProbe, ModelInvocation, OutcomeStatus,
+    PROGRAM_EVIDENCE_SCHEMA_VERSION, ProgramEvidenceEnvelope,
 };
 use evidence::{EvidenceError, EvidenceRecord, EvidenceStore};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -118,6 +119,9 @@ pub enum SubStatus {
     /// Latest envelope is `pending` without consumptions: the planning loop
     /// converged and the record awaits ratification.
     Converged,
+    /// SALSA-3-34: a program chain's latest envelope is `pending` without
+    /// consumptions — the PRD awaits Gate P ratification.
+    AwaitingPrdRatification,
     /// E2: an accepted grant record — the operator ratified the plan and
     /// execution has not been dispatched yet.
     Ratified,
@@ -157,6 +161,7 @@ impl SubStatus {
             Self::Planning => "planning",
             Self::DispatchedAwaitingEvidence => "dispatched-awaiting-evidence",
             Self::Converged => "converged",
+            Self::AwaitingPrdRatification => "awaiting-prd-ratification",
             Self::Ratified => "ratified",
             Self::ExecutionDispatched => "execution-dispatched",
             Self::PublicationParked => "publication-parked",
@@ -197,6 +202,7 @@ impl<'de> Deserialize<'de> for SubStatus {
             "planning" => Self::Planning,
             "dispatched-awaiting-evidence" => Self::DispatchedAwaitingEvidence,
             "converged" => Self::Converged,
+            "awaiting-prd-ratification" => Self::AwaitingPrdRatification,
             "ratified" => Self::Ratified,
             "execution-dispatched" => Self::ExecutionDispatched,
             "publication-parked" => Self::PublicationParked,
@@ -401,6 +407,7 @@ enum LatestEnvelope {
     V0(Box<EvidenceEnvelope>),
     V1(Box<EvidenceEnvelopeV1>),
     V2(Box<EvidenceEnvelopeV2>),
+    Program(Box<ProgramEvidenceEnvelope>),
 }
 
 impl LatestEnvelope {
@@ -416,6 +423,9 @@ impl LatestEnvelope {
             EVIDENCE_SCHEMA_VERSION_V2 => {
                 Some(Self::V2(Box::new(serde_json::from_slice(bytes).ok()?)))
             }
+            PROGRAM_EVIDENCE_SCHEMA_VERSION => {
+                Some(Self::Program(Box::new(serde_json::from_slice(bytes).ok()?)))
+            }
             _ => None,
         }
     }
@@ -425,6 +435,7 @@ impl LatestEnvelope {
             Self::V0(envelope) => envelope.outcome.status,
             Self::V1(envelope) => envelope.outcome.status,
             Self::V2(envelope) => envelope.outcome.status,
+            Self::Program(envelope) => envelope.outcome.status,
         }
     }
 
@@ -445,7 +456,17 @@ impl LatestEnvelope {
                 .escalation
                 .as_ref()
                 .map(|escalation| escalation.gate.as_str()),
+            Self::Program(envelope) => envelope
+                .outcome
+                .escalation
+                .as_ref()
+                .map(|escalation| escalation.gate.as_str()),
         }
+    }
+
+    /// Program chains carry their own digest-bound consumption narrations.
+    const fn is_program(&self) -> bool {
+        matches!(self, Self::Program(_))
     }
 
     /// v2 consumption narration: `consumptions` present and non-empty.
@@ -453,6 +474,10 @@ impl LatestEnvelope {
         match self {
             Self::V0(_) | Self::V1(_) => false,
             Self::V2(envelope) => envelope
+                .consumptions
+                .as_ref()
+                .is_some_and(|consumptions| !consumptions.is_empty()),
+            Self::Program(envelope) => envelope
                 .consumptions
                 .as_ref()
                 .is_some_and(|consumptions| !consumptions.is_empty()),
@@ -465,6 +490,7 @@ impl LatestEnvelope {
         match self {
             Self::V0(_) | Self::V1(_) => &[],
             Self::V2(envelope) => envelope.consumptions.as_deref().unwrap_or(&[]),
+            Self::Program(envelope) => envelope.consumptions.as_deref().unwrap_or(&[]),
         }
     }
 
@@ -474,6 +500,7 @@ impl LatestEnvelope {
             Self::V0(envelope) => &envelope.outcome.measures,
             Self::V1(envelope) => &envelope.outcome.measures,
             Self::V2(envelope) => &envelope.outcome.measures,
+            Self::Program(envelope) => &envelope.outcome.measures,
         };
         measures.as_deref().unwrap_or(&[])
     }
@@ -481,7 +508,7 @@ impl LatestEnvelope {
     /// v2 disposition resolution: `outcome.disposition` present.
     fn has_disposition(&self) -> bool {
         match self {
-            Self::V0(_) | Self::V1(_) => false,
+            Self::V0(_) | Self::V1(_) | Self::Program(_) => false,
             Self::V2(envelope) => envelope.outcome.disposition.is_some(),
         }
     }
@@ -489,14 +516,20 @@ impl LatestEnvelope {
     /// v0 envelopes predate `request_type` and are plan-era by definition.
     fn request_type(&self) -> EvidenceRequestTypeV1 {
         match self {
-            Self::V0(_) => EvidenceRequestTypeV1::Plan,
+            // Program chains fall back to the plan request type for the
+            // closed v1 enum; their workflow type reports `program`.
+            Self::V0(_) | Self::Program(_) => EvidenceRequestTypeV1::Plan,
             Self::V1(envelope) => envelope.request_type,
             Self::V2(envelope) => envelope.request_type,
         }
     }
 
     fn workflow_type(&self) -> &'static str {
-        self.request_type().as_str()
+        if self.is_program() {
+            "program"
+        } else {
+            self.request_type().as_str()
+        }
     }
 
     fn risk_tier(&self) -> &'static str {
@@ -504,6 +537,7 @@ impl LatestEnvelope {
             Self::V0(envelope) => envelope.policy.risk_tier.as_str(),
             Self::V1(envelope) => envelope.policy.risk_tier.as_str(),
             Self::V2(envelope) => envelope.policy.risk_tier.as_str(),
+            Self::Program(envelope) => envelope.policy.risk_tier.as_str(),
         }
     }
 
@@ -519,6 +553,10 @@ impl LatestEnvelope {
                 .approvals
                 .as_ref()
                 .is_some_and(|approvals| !approvals.is_empty()),
+            Self::Program(envelope) => envelope
+                .approvals
+                .as_ref()
+                .is_some_and(|approvals| !approvals.is_empty()),
         }
     }
 
@@ -530,6 +568,7 @@ impl LatestEnvelope {
             Self::V0(envelope) => &envelope.schema_version,
             Self::V1(envelope) => &envelope.schema_version,
             Self::V2(envelope) => &envelope.schema_version,
+            Self::Program(envelope) => &envelope.schema_version,
         }
     }
 
@@ -561,6 +600,27 @@ impl LatestEnvelope {
                 .collect(),
             Self::V1(envelope) => stage_events_v1(&envelope.stages, &schema_version),
             Self::V2(envelope) => stage_events_v1(&envelope.stages, &schema_version),
+            Self::Program(envelope) => envelope
+                .stages
+                .iter()
+                .map(|stage| TimelineEvent::Stage {
+                    at: stage.started_at,
+                    stage_id: stage.stage_id.to_string(),
+                    name: stage.name.as_str().to_owned(),
+                    stage_kind: stage.kind.as_str().to_owned(),
+                    verdict: stage.verdict.as_str().to_owned(),
+                    verdict_kind: stage.verdict_kind.as_str().to_owned(),
+                    attempts: stage.attempts,
+                    started_at: stage.started_at,
+                    ended_at: stage.ended_at,
+                    execution_plane: stage.execution_plane.clone(),
+                    defects: stage.defects.clone().unwrap_or_default(),
+                    artifacts: stage.artifacts.clone().unwrap_or_default(),
+                    model_invocations: stage.model_invocations.clone().unwrap_or_default(),
+                    spend: None,
+                    schema_version: schema_version.clone(),
+                })
+                .collect(),
         }
     }
 
@@ -569,6 +629,7 @@ impl LatestEnvelope {
         match self {
             Self::V0(_) | Self::V1(_) => &[],
             Self::V2(envelope) => envelope.consumptions.as_deref().unwrap_or(&[]),
+            Self::Program(envelope) => envelope.consumptions.as_deref().unwrap_or(&[]),
         }
     }
 
@@ -596,13 +657,21 @@ impl LatestEnvelope {
                 .escalation
                 .as_ref()
                 .map(escalation_parts_v1),
+            Self::Program(envelope) => envelope.outcome.escalation.as_ref().map(|escalation| {
+                (
+                    escalation.gate.clone(),
+                    escalation.iterations,
+                    escalation.defects.clone(),
+                    None,
+                )
+            }),
         }
     }
 
     /// v2 `outcome.disposition` (None for v0/v1).
     fn disposition_resolution(&self) -> Option<&contracts::DispositionResolutionV2> {
         match self {
-            Self::V0(_) | Self::V1(_) => None,
+            Self::V0(_) | Self::V1(_) | Self::Program(_) => None,
             Self::V2(envelope) => envelope.outcome.disposition.as_ref(),
         }
     }
@@ -614,6 +683,7 @@ impl LatestEnvelope {
             Self::V0(envelope) => envelope.stages.iter().map(|stage| stage.ended_at).max(),
             Self::V1(envelope) => envelope.stages.iter().map(|stage| stage.ended_at).max(),
             Self::V2(envelope) => envelope.stages.iter().map(|stage| stage.ended_at).max(),
+            Self::Program(envelope) => envelope.stages.iter().map(|stage| stage.ended_at).max(),
         }
     }
 }
@@ -697,7 +767,20 @@ fn classify_envelope(bytes: &[u8], approvals: &[ApprovalRecord]) -> EnvelopeClas
         OutcomeStatus::Abandoned => (Queue::Terminal, SubStatus::Abandoned),
         OutcomeStatus::Rejected => (Queue::Terminal, SubStatus::Rejected),
         OutcomeStatus::Pending => {
-            if latest.has_consumptions() {
+            if latest.is_program() {
+                // SALSA-3-34 Gate P: a pending program record without
+                // consumptions awaits PRD ratification; a consumption
+                // narration on the chain means the grant was consumed and
+                // the ratified PRD re-entered the pipeline.
+                if latest.has_consumptions() {
+                    (Queue::InFlight, SubStatus::Ratified)
+                } else {
+                    (
+                        Queue::AwaitingRatification,
+                        SubStatus::AwaitingPrdRatification,
+                    )
+                }
+            } else if latest.has_consumptions() {
                 (Queue::InFlight, SubStatus::ExecutionDispatched)
             } else {
                 (Queue::AwaitingRatification, SubStatus::Converged)
@@ -2295,6 +2378,32 @@ mod tests {
         classify_envelope(bytes, &[])
     }
 
+    fn program_envelope(
+        status: &str,
+        outcome_extra: serde_json::Value,
+        consumptions: Option<serde_json::Value>,
+    ) -> Vec<u8> {
+        let mut outcome = json!({ "status": status });
+        if let Some(object) = outcome_extra.as_object() {
+            for (key, value) in object {
+                outcome[key] = value.clone();
+            }
+        }
+        let mut envelope = json!({
+            "schema_version": "program-evidence.v0",
+            "request_id": "01900000-0000-7000-8000-000000000001",
+            "provenance": { "workflow_version": "program.v1", "policy_version": "risk-tiers.v0" },
+            "stages": [],
+            "policy": { "risk_tier": "T2", "decisions": [] },
+            "economics": { "model_cost_usd": 0.0, "budget_utilization": 0.0 },
+            "outcome": outcome,
+        });
+        if let Some(consumptions) = consumptions {
+            envelope["consumptions"] = consumptions;
+        }
+        serde_json::to_vec(&envelope).expect("serializable fixture")
+    }
+
     fn run_row(evidence_record_count: i64, latest: Option<Vec<u8>>, has_intake: bool) -> RunRow {
         RunRow {
             request_id: "01900000-0000-7000-8000-000000000001".to_owned(),
@@ -2411,6 +2520,58 @@ mod tests {
             assert_eq!(classification.queue, Queue::AwaitingRatification);
             assert_eq!(classification.sub_status, SubStatus::Converged);
         }
+    }
+
+    #[test]
+    fn program_pending_without_consumptions_awaits_prd_ratification() {
+        // SALSA-3-34 AC6: Gate P visibility in `salsa runs`.
+        let bytes = program_envelope("pending", json!({}), None);
+        let classification = classify(&bytes);
+        assert_eq!(classification.queue, Queue::AwaitingRatification);
+        assert_eq!(
+            classification.sub_status,
+            SubStatus::AwaitingPrdRatification
+        );
+        assert_eq!(
+            classification.sub_status.label(),
+            "awaiting-prd-ratification"
+        );
+        assert_eq!(classification.workflow_type.as_deref(), Some("program"));
+        assert_eq!(classification.risk_tier.as_deref(), Some("T2"));
+    }
+
+    #[test]
+    fn program_pending_with_consumptions_is_in_flight_ratified() {
+        // Gate P grant consumed: the ratified PRD re-entered the pipeline.
+        let bytes = program_envelope(
+            "pending",
+            json!({}),
+            Some(json!([{
+                "approval_id": "01900000-0000-7000-8000-00000000000a",
+                "gate": "prd",
+                "approved_digest": format!("sha256:{}", "a".repeat(64)),
+                "consumer_key": "program:01900000-0000-7000-8000-000000000001:prd-ratification",
+                "consumed_at": "2026-12-02T16:00:00Z",
+            }])),
+        );
+        let classification = classify(&bytes);
+        assert_eq!(classification.queue, Queue::InFlight);
+        assert_eq!(classification.sub_status, SubStatus::Ratified);
+    }
+
+    #[test]
+    fn program_escalated_prd_ratification_uses_gate_verbatim() {
+        let bytes = program_envelope(
+            "escalated",
+            json!({ "escalation": { "gate": "prd-ratification", "iterations": 2, "defects": [] } }),
+            None,
+        );
+        let classification = classify(&bytes);
+        assert_eq!(classification.queue, Queue::Escalated);
+        assert_eq!(
+            classification.sub_status,
+            SubStatus::EscalationGate("prd-ratification".to_owned())
+        );
     }
 
     #[test]

@@ -7,8 +7,10 @@ use std::{collections::HashSet, error::Error as StdError, fmt};
 use contracts::{
     AcceptanceBasis, Accounting, EVIDENCE_SCHEMA_VERSION, EVIDENCE_SCHEMA_VERSION_V1,
     EVIDENCE_SCHEMA_VERSION_V2, EvidenceConsumptionV2, EvidenceEnvelope, EvidenceEnvelopeV1,
-    EvidenceEnvelopeV2, EvidenceOutcomeV1, EvidenceOutcomeV2, EvidenceRequestTypeV1,
-    EvidenceSchemaVersionProbe, ExceptionKind, OutcomeStatus, StageKind, StageVerdict, VerdictKind,
+    EvidenceEnvelopeV2, EvidenceOutcome, EvidenceOutcomeV1, EvidenceOutcomeV2,
+    EvidenceRequestTypeV1, EvidenceSchemaVersionProbe, ExceptionKind, OutcomeStatus,
+    PROGRAM_EVIDENCE_SCHEMA_VERSION, ProgramEvidenceEnvelope, ProgramStageName, ProgramStageRecord,
+    StageKind, StageName, StageRecord, StageVerdict, VerdictKind,
 };
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Row, Transaction, types::Json};
@@ -184,6 +186,41 @@ impl EvidenceStore {
             let result = (row.try_get("seq")?, row.try_get("record_hash")?);
             transaction.commit().await?;
             return Ok(result);
+        }
+        let result = append_in_transaction(&mut transaction, &request_id, envelope_bytes).await?;
+        transaction.commit().await?;
+        Ok(result)
+    }
+
+    /// Idempotently appends one envelope against the request's LATEST record
+    /// (SALSA-3-34): a replay after the database commit returns the existing
+    /// row when the request's most recent record carries the exact same
+    /// bytes; otherwise the envelope is appended. Program-layer workflows
+    /// use this because one program request legitimately accrues multiple
+    /// run-terminal records (initial run, Gate P rejection, bounded retry) —
+    /// `append_idempotent`'s one-terminal-envelope rule does not apply. The
+    /// caller must serialize writers for one request (Restate's
+    /// request-keyed workflow provides that guarantee).
+    pub async fn append_latest_idempotent(
+        &self,
+        envelope_bytes: &[u8],
+    ) -> Result<(i64, String), EvidenceError> {
+        let request_id = validate_declared_envelope(envelope_bytes)?;
+        let mut transaction = self.pool.begin().await?;
+        if let Some(row) = sqlx::query(
+            "SELECT seq, record_hash, envelope FROM evidence_records \
+             WHERE request_id = $1::uuid ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(&request_id)
+        .fetch_optional(&mut *transaction)
+        .await?
+        {
+            let existing: Vec<u8> = row.try_get("envelope")?;
+            if existing == envelope_bytes {
+                let result = (row.try_get("seq")?, row.try_get("record_hash")?);
+                transaction.commit().await?;
+                return Ok(result);
+            }
         }
         let result = append_in_transaction(&mut transaction, &request_id, envelope_bytes).await?;
         transaction.commit().await?;
@@ -387,13 +424,7 @@ impl EvidenceStore {
 
         // (5) Build, validate, and append the narration envelope with the
         // cursor values read under the still-held chain-head lock.
-        let envelope = narration_envelope(&latest.envelope, entry)?;
-        if envelope.request_id.to_string() != request_id {
-            return invalid("consumption narration request_id does not match the target request");
-        }
-        validate_v2_contract(&envelope)?;
-        let envelope_bytes = serde_json::to_vec(&envelope)
-            .map_err(|error| EvidenceError::Runtime(error.to_string()))?;
+        let envelope_bytes = narration_bytes(&latest.envelope, request_id, entry)?;
         let (seq, record_hash) = insert_chained_record(
             &mut transaction,
             last_seq,
@@ -617,6 +648,12 @@ fn validate_declared_envelope(envelope_bytes: &[u8]) -> Result<String, EvidenceE
             .0;
         validate_v2_contract(&envelope)?;
         Ok(envelope.request_id.to_string())
+    } else if probe.schema_version == PROGRAM_EVIDENCE_SCHEMA_VERSION {
+        let envelope = Json::<ProgramEvidenceEnvelope>::decode_from_bytes(envelope_bytes)
+            .map_err(|error| EvidenceError::InvalidEnvelope(error.to_string()))?
+            .0;
+        validate_program_contract(&envelope)?;
+        Ok(envelope.request_id.to_string())
     } else {
         invalid(format!(
             "unsupported declared schema_version {:?}",
@@ -626,9 +663,9 @@ fn validate_declared_envelope(envelope_bytes: &[u8]) -> Result<String, EvidenceE
 }
 
 /// Validates exact envelope bytes by their declared schema version (v0, v1,
-/// or v2) without writing, returning the request id. Read-side consumers
-/// (e.g. `salsa escalation list`) use this to fail closed on any malformed
-/// record instead of silently skipping it.
+/// v2, or program-evidence.v0) without writing, returning the request id.
+/// Read-side consumers (e.g. `salsa escalation list`) use this to fail
+/// closed on any malformed record instead of silently skipping it.
 pub fn validate_declared(envelope_bytes: &[u8]) -> Result<String, EvidenceError> {
     validate_declared_envelope(envelope_bytes)
 }
@@ -1018,6 +1055,12 @@ fn declared_consumptions(
     let probe = Json::<EvidenceSchemaVersionProbe>::decode_from_bytes(envelope_bytes)
         .map_err(|error| EvidenceError::InvalidEnvelope(error.to_string()))?
         .0;
+    if probe.schema_version == PROGRAM_EVIDENCE_SCHEMA_VERSION {
+        let envelope = Json::<ProgramEvidenceEnvelope>::decode_from_bytes(envelope_bytes)
+            .map_err(|error| EvidenceError::InvalidEnvelope(error.to_string()))?
+            .0;
+        return Ok(envelope.consumptions.unwrap_or_default());
+    }
     if probe.schema_version != EVIDENCE_SCHEMA_VERSION_V2 {
         return Ok(Vec::new());
     }
@@ -1103,6 +1146,58 @@ fn narration_envelope(
             disposition: None,
         },
     })
+}
+
+/// Builds, validates, and serializes the consumption-narration record for
+/// a request from its latest record, by declared version only (SALSA-3-34):
+/// a program-evidence.v0 chain narrates with a program envelope so program
+/// chains stay homogeneous; every other version narrates with the v2
+/// envelope exactly as before.
+fn narration_bytes(
+    latest_envelope_bytes: &[u8],
+    request_id: &str,
+    entry: &EvidenceConsumptionV2,
+) -> Result<Vec<u8>, EvidenceError> {
+    let probe = Json::<EvidenceSchemaVersionProbe>::decode_from_bytes(latest_envelope_bytes)
+        .map_err(|error| EvidenceError::InvalidEnvelope(error.to_string()))?
+        .0;
+    if probe.schema_version == PROGRAM_EVIDENCE_SCHEMA_VERSION {
+        let latest = Json::<ProgramEvidenceEnvelope>::decode_from_bytes(latest_envelope_bytes)
+            .map_err(|error| EvidenceError::InvalidEnvelope(error.to_string()))?
+            .0;
+        let envelope = ProgramEvidenceEnvelope {
+            schema_version: PROGRAM_EVIDENCE_SCHEMA_VERSION.to_owned(),
+            request_id: latest.request_id,
+            provenance: latest.provenance,
+            stages: Vec::new(),
+            compensations: None,
+            checks: None,
+            policy: latest.policy,
+            economics: latest.economics,
+            approvals: None,
+            consumptions: Some(vec![entry.clone()]),
+            decisions: None,
+            release: None,
+            outcome: EvidenceOutcome {
+                status: OutcomeStatus::Pending,
+                acceptance_basis: None,
+                measures: None,
+                escalation: None,
+            },
+        };
+        if envelope.request_id.to_string() != request_id {
+            return invalid("consumption narration request_id does not match the target request");
+        }
+        validate_program_contract(&envelope)?;
+        return serde_json::to_vec(&envelope)
+            .map_err(|error| EvidenceError::Runtime(error.to_string()));
+    }
+    let envelope = narration_envelope(latest_envelope_bytes, entry)?;
+    if envelope.request_id.to_string() != request_id {
+        return invalid("consumption narration request_id does not match the target request");
+    }
+    validate_v2_contract(&envelope)?;
+    serde_json::to_vec(&envelope).map_err(|error| EvidenceError::Runtime(error.to_string()))
 }
 
 /// A chain record hash as stored: 64 lowercase hex characters, unprefixed.
@@ -1285,6 +1380,91 @@ fn validate_contract(envelope: &EvidenceEnvelope) -> Result<(), EvidenceError> {
     Ok(())
 }
 
+/// Complete coded validation for `program-evidence.v0` (SALSA-3-34): the
+/// envelope is the v0 shape with the program stage vocabulary plus the
+/// digest-bound `approvals` and `consumptions` arrays, so validation reuses
+/// the v0 contract on a name-erased view (the v0 validator never reads
+/// stage names) and then checks the program-specific additions.
+fn validate_program_contract(envelope: &ProgramEvidenceEnvelope) -> Result<(), EvidenceError> {
+    if envelope.schema_version != PROGRAM_EVIDENCE_SCHEMA_VERSION {
+        return invalid(format!(
+            "schema_version must be {PROGRAM_EVIDENCE_SCHEMA_VERSION}"
+        ));
+    }
+    let v0_view = EvidenceEnvelope {
+        schema_version: EVIDENCE_SCHEMA_VERSION.to_owned(),
+        request_id: envelope.request_id,
+        provenance: envelope.provenance.clone(),
+        stages: envelope
+            .stages
+            .iter()
+            .cloned()
+            .map(planning_stage_view)
+            .collect(),
+        compensations: envelope.compensations.clone(),
+        checks: envelope.checks.clone(),
+        policy: envelope.policy.clone(),
+        economics: envelope.economics.clone(),
+        decisions: envelope.decisions.clone(),
+        release: envelope.release.clone(),
+        outcome: envelope.outcome.clone(),
+    };
+    validate_contract(&v0_view)?;
+
+    if let Some(approvals) = &envelope.approvals {
+        for approval in approvals {
+            if approval.gate.is_empty() {
+                return invalid("approval gate must not be empty");
+            }
+            if !is_principal(&approval.approver) {
+                return invalid("approval approver must be a canonical principal");
+            }
+            if !is_digest(&approval.approved_digest) {
+                return invalid("approval approved_digest must be a sha256 digest reference");
+            }
+        }
+    }
+    if let Some(consumptions) = &envelope.consumptions {
+        let mut approval_ids = HashSet::new();
+        for consumption in consumptions {
+            validate_consumption_entry(consumption)?;
+            if !approval_ids.insert(consumption.approval_id) {
+                return invalid("consumption approval_id must be unique within an envelope");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The name-erased v0 view of a program stage record: every field the v0
+/// validator reads carries over verbatim; the stage name is mapped onto the
+/// closest v0 vocabulary entry (never read by `validate_contract`).
+fn planning_stage_view(stage: ProgramStageRecord) -> StageRecord {
+    StageRecord {
+        stage_id: stage.stage_id,
+        name: match stage.name {
+            ProgramStageName::IntakeClassify => StageName::IntakeClassify,
+            ProgramStageName::ContextSnapshot => StageName::ContextSnapshot,
+            ProgramStageName::Critique => StageName::Critique,
+            ProgramStageName::Revise => StageName::Revise,
+            ProgramStageName::Pm => StageName::Architect,
+            ProgramStageName::PrdLint => StageName::PolicyDecision,
+        },
+        kind: stage.kind,
+        verdict_kind: stage.verdict_kind,
+        verdict: stage.verdict,
+        defects: stage.defects,
+        started_at: stage.started_at,
+        ended_at: stage.ended_at,
+        attempts: stage.attempts,
+        format_repairs: stage.format_repairs,
+        execution_plane: stage.execution_plane,
+        artifacts: stage.artifacts,
+        pre_invocation_failure: stage.pre_invocation_failure,
+        model_invocations: stage.model_invocations,
+    }
+}
+
 fn is_uri(value: &str) -> bool {
     if value.contains(char::is_whitespace) {
         return false;
@@ -1411,6 +1591,11 @@ fn declared_outcome_status(envelope_bytes: &[u8]) -> Result<OutcomeStatus, Evide
         Ok(envelope.outcome.status)
     } else if probe.schema_version == EVIDENCE_SCHEMA_VERSION_V2 {
         let envelope = Json::<EvidenceEnvelopeV2>::decode_from_bytes(envelope_bytes)
+            .map_err(|error| EvidenceError::InvalidEnvelope(error.to_string()))?
+            .0;
+        Ok(envelope.outcome.status)
+    } else if probe.schema_version == PROGRAM_EVIDENCE_SCHEMA_VERSION {
+        let envelope = Json::<ProgramEvidenceEnvelope>::decode_from_bytes(envelope_bytes)
             .map_err(|error| EvidenceError::InvalidEnvelope(error.to_string()))?
             .0;
         Ok(envelope.outcome.status)

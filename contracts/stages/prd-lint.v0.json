@@ -1,0 +1,34 @@
+{
+  "schema_version": "program-stage-contract.v0",
+  "stage_id": "01900000-0000-7000-8000-0000000000a2",
+  "request_id": "01900000-0000-7000-8000-000000000000",
+  "name": "prd-lint",
+  "kind": "deterministic",
+  "inputs": [
+    {
+      "name": "prd",
+      "artifact_ref": "prd.v1"
+    },
+    {
+      "name": "program-request",
+      "artifact_ref": "program-request.v0"
+    }
+  ],
+  "expected_outputs": [
+    "prd-lint-report.v1"
+  ],
+  "verdict_spec": {
+    "kind": "pass-fail",
+    "route_on_hold": "pm",
+    "max_loops": 2
+  },
+  "budgets": {
+    "wall_time_seconds": 60
+  },
+  "retry": {
+    "class": "none",
+    "max_attempts": 1,
+    "max_format_repairs": 0
+  },
+  "idempotency_key": "request:prd-lint:report:v1"
+}

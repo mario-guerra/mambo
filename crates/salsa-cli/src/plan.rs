@@ -20,14 +20,14 @@ use model_gateway::RoutingTable;
 use serde_json::{Value, json};
 use sqlx::Row;
 
-const INTAKE_URL_ENV: &str = "SALSA_INTAKE_URL";
-const OPERATOR_TOKEN_ENV: &str = "SALSA_OPERATOR_TOKEN";
-const OPERATOR_PRINCIPAL_ENV: &str = "SALSA_OPERATOR_PRINCIPAL";
-const REPOSITORY_SLUG_ENV: &str = "SALSA_REPOSITORY_SLUG";
-const DEFAULT_INTAKE_URL: &str = "http://127.0.0.1:3000";
+pub(crate) const INTAKE_URL_ENV: &str = "SALSA_INTAKE_URL";
+pub(crate) const OPERATOR_TOKEN_ENV: &str = "SALSA_OPERATOR_TOKEN";
+pub(crate) const OPERATOR_PRINCIPAL_ENV: &str = "SALSA_OPERATOR_PRINCIPAL";
+pub(crate) const REPOSITORY_SLUG_ENV: &str = "SALSA_REPOSITORY_SLUG";
+pub(crate) const DEFAULT_INTAKE_URL: &str = "http://127.0.0.1:3000";
 /// The harness's repository slug; overridable for renamed deployments.
-const DEFAULT_REPOSITORY_SLUG: &str = "mario-guerra/salsa";
-const WALL_TIME_SECONDS: u64 = 3600;
+pub(crate) const DEFAULT_REPOSITORY_SLUG: &str = "mario-guerra/salsa";
+pub(crate) const WALL_TIME_SECONDS: u64 = 3600;
 const POLL_INTERVAL: Duration = Duration::from_secs(30);
 /// Watch cap: the request wall-time budget plus a grace margin, after which
 /// the watch reports a timeout instead of polling forever.
@@ -147,7 +147,7 @@ fn run(
 
 /// Resolves the repository root containing the ticket and the ticket's
 /// repo-relative path; fails when the file lies outside a git repository.
-fn locate_in_repository(ticket_path: &Path) -> Result<(PathBuf, String), String> {
+pub(crate) fn locate_in_repository(ticket_path: &Path) -> Result<(PathBuf, String), String> {
     let ticket = ticket_path
         .canonicalize()
         .map_err(|error| format!("cannot resolve ticket path: {error}"))?;
@@ -168,7 +168,7 @@ fn locate_in_repository(ticket_path: &Path) -> Result<(PathBuf, String), String>
     Ok((root, relative))
 }
 
-fn planning_budget_default(repo_root: &Path) -> Result<f64, String> {
+pub(crate) fn planning_budget_default(repo_root: &Path) -> Result<f64, String> {
     let path = repo_root.join("config/routing.v2.toml");
     let table = fs::read_to_string(&path)
         .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
@@ -177,7 +177,7 @@ fn planning_budget_default(repo_root: &Path) -> Result<f64, String> {
     Ok(table.planning_budget_default_usd())
 }
 
-fn git_output(directory: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn git_output(directory: &Path, args: &[&str]) -> Result<String, String> {
     let output = Command::new("git")
         .arg("-C")
         .arg(directory)
@@ -194,7 +194,7 @@ fn git_output(directory: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-fn ticket_title(ticket_path: &Path) -> Result<String, String> {
+pub(crate) fn ticket_title(ticket_path: &Path) -> Result<String, String> {
     let contents = fs::read_to_string(ticket_path)
         .map_err(|error| format!("cannot read ticket file: {error}"))?;
     Ok(contents
@@ -228,7 +228,7 @@ fn ticket_identifier(ticket_path: &Path) -> String {
 
 /// RFC 9562 UUIDv7 from the system clock and `/dev/urandom`; no new
 /// dependencies (mirrors the harness's inline generator).
-fn uuid_v7() -> Result<String, String> {
+pub(crate) fn uuid_v7() -> Result<String, String> {
     let now = Utc::now().timestamp_millis();
     let ms = u64::try_from(now).map_err(|_| "system clock before epoch".to_owned())?;
     let mut random = [0_u8; 10];
@@ -254,14 +254,14 @@ fn uuid_v7() -> Result<String, String> {
 
 /// How a submission failed: intake's structured SALSA-3-11 ticket-lint
 /// refusal, or anything else (rendered opaquely, exactly as before).
-enum SubmitError {
+pub(crate) enum SubmitError {
     TicketLint(Vec<LintViolation>),
     Other(String),
 }
 
 /// One intake ticket-lint violation, decoded from the `kind:
 /// "ticket_lint"` refusal payload.
-struct LintViolation {
+pub(crate) struct LintViolation {
     path: String,
     line: usize,
     column: usize,
@@ -297,7 +297,11 @@ fn decode_lint_refusal(body: &str) -> Option<Vec<LintViolation>> {
     Some(decoded)
 }
 
-async fn submit(intake_url: &str, token: &str, envelope: &Value) -> Result<Value, SubmitError> {
+pub(crate) async fn submit(
+    intake_url: &str,
+    token: &str,
+    envelope: &Value,
+) -> Result<Value, SubmitError> {
     let response = reqwest::Client::new()
         .post(format!("{}/requests", intake_url.trim_end_matches('/')))
         .bearer_auth(token)

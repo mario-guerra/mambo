@@ -125,3 +125,15 @@ input_usd_per_token = 0.000002
 cached_input_usd_per_token = 0.0000002
 output_usd_per_token = 0.000008
 expected_case_usd = 0.30
+
+# Program layer (SALSA-3-34, ADR-0012). The PM stage is planning-class
+# authoring work: route it like the other authoring stages (architect,
+# revise) onto gpt-5.6-terra with the same operator-seeded estimates.
+[routes.pm]
+provider = "openai-compatible"
+model = "gpt-5.6-terra"
+min_useful_output_tokens = 128
+input_usd_per_token = 0.000004
+cached_input_usd_per_token = 0.0000004
+output_usd_per_token = 0.000016
+expected_case_usd = 0.30
