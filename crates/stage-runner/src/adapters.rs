@@ -7,7 +7,7 @@
 //! process: argv construction is pure, and supervision belongs to the
 //! execution runner.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path};
@@ -103,10 +103,17 @@ pub fn codex_exec_argv(container_name: &str, base_url: &str, instructions: &str)
 }
 
 /// Deterministic instruction assembly: verified skill text, stage identity,
-/// materialized input locations, and the exact output protocol for the
-/// stage. Carries no credentials.
+/// materialized input locations, the declarations contract when the stage's
+/// materialized diff touches guard-policed paths (SALSA-3-40), and the
+/// exact output protocol for the stage. Carries no credentials.
 #[must_use]
-pub fn build_instructions(stage_name: &str, skill: &str, input_names: &[String]) -> String {
+pub fn build_instructions(
+    stage_name: &str,
+    skill: &str,
+    input_names: &[String],
+    pinned_base: &str,
+    declaration_findings: &BTreeMap<String, BTreeSet<String>>,
+) -> String {
     let mut instructions = String::new();
     instructions.push_str(skill);
     instructions.push_str("\n\n## Stage execution context\n");
@@ -122,6 +129,13 @@ pub fn build_instructions(stage_name: &str, skill: &str, input_names: &[String])
                 "- input `{name}`: {CONTAINER_WORKSPACE}/{INPUT_DIR}/{name}\n"
             ));
         }
+    }
+    if matches!(stage_name, "code" | "fix")
+        && let Some(contract) =
+            crate::declarations::stage_input_contract(pinned_base, declaration_findings)
+    {
+        instructions.push('\n');
+        instructions.push_str(&contract);
     }
     match stage_name {
         "review" => {
@@ -458,10 +472,13 @@ mod tests {
 
     #[test]
     fn instructions_embed_skill_inputs_and_protocol() {
+        let no_findings = BTreeMap::new();
         let text = build_instructions(
             "review",
             "SKILL BODY",
             &["ticket".to_owned(), "prior-findings".to_owned()],
+            "base",
+            &no_findings,
         );
         assert!(text.starts_with("SKILL BODY"));
         assert!(text.contains("/workspace/.salsa-stage-input/ticket"));
@@ -469,7 +486,48 @@ mod tests {
         assert!(text.contains(".salsa-stage-output/review.md"));
         assert!(text.contains("review-findings.json"));
 
-        let code = build_instructions("code", "SKILL", &[]);
+        let code = build_instructions("code", "SKILL", &[], "base", &no_findings);
         assert!(code.contains("Commit your changes"));
+    }
+
+    /// SALSA-3-40 criterion 1: with a diff touching `tests/`, the code-stage
+    /// input carries the declarations contract naming the exact file path,
+    /// format, and categories; a diff touching nothing policed omits it.
+    #[test]
+    fn code_stage_instructions_carry_declarations_contract_for_policed_diffs() {
+        use crate::archive::{FileMode, TreeFile};
+        let file = |path: &str, content: &str| TreeFile {
+            path: path.to_owned(),
+            mode: FileMode::Regular,
+            content: content.as_bytes().to_vec(),
+        };
+        let base = [file("crates/a/tests/t.rs", "old"), file("src/lib.rs", "a")];
+        let result = [file("crates/a/tests/t.rs", "new"), file("src/lib.rs", "a")];
+        let findings = crate::declarations::guarded_findings(&base, &result).unwrap();
+        let text = build_instructions("code", "SKILL", &[], "pinned-base", &findings);
+        assert!(text.contains("## Publication declarations contract"));
+        assert!(text.contains(".salsa/deletion-declarations.toml"));
+        assert!(text.contains("`crates/a/tests/t.rs` [test-path]"));
+        assert!(text.contains("base = \"pinned-base\""));
+        assert!(text.contains("[[declarations]]"));
+        assert!(text.contains("justification"));
+
+        // Unpoliced diff: no contract section in any stage's instructions.
+        let clean = crate::declarations::guarded_findings(
+            &[file("src/lib.rs", "a")],
+            &[file("src/lib.rs", "b")],
+        )
+        .unwrap();
+        for stage in ["code", "fix"] {
+            let text = build_instructions(stage, "SKILL", &[], "pinned-base", &clean);
+            assert!(
+                !text.contains("Publication declarations contract"),
+                "{stage}"
+            );
+        }
+
+        // Policed findings never leak into review instructions.
+        let review = build_instructions("review", "SKILL", &[], "pinned-base", &findings);
+        assert!(!review.contains("Publication declarations contract"));
     }
 }

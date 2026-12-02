@@ -13,7 +13,7 @@
 //! (E2-15 ratified). Timeout retains the workspace for best-effort export;
 //! launch timeout exports nothing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
@@ -33,6 +33,8 @@ use sandbox::{
 use crate::adapters::{
     self, INPUT_DIR, OUTPUT_DIR, StageIdentityValues, TestCommand, facade_environment,
 };
+use crate::archive::ValidatedTree;
+use crate::declarations;
 use crate::gitops;
 use crate::{FailureTaxonomy, RunnerConfig, budget_taxonomy, load_skill};
 
@@ -712,6 +714,35 @@ fn execute(
             .record(ExecutionEvent::PatchMaterialized { head });
     }
 
+    // SALSA-3-40: early declaration validation. Before anything launches,
+    // the deterministic test stage runs the SAME guard publish admission
+    // enforces (`declarations::evaluate`, re-exported as `gh::admission`)
+    // over the materialized diff. An undeclared guarded change fails
+    // cheaply here — a FAIL test report carrying the guard's refusal text
+    // verbatim routes into the fix loop — instead of surfacing at
+    // post-acceptance publish admission.
+    if stage == ExecStage::Test
+        && let Some(refusal) = declarations_precheck(&workspace, &request.pinned_base)?
+    {
+        let message = format!(
+            "declaration pre-check refused the candidate before any test ran \
+             (publish admission would refuse it identically): {refusal}\n\
+             Author `{path}` at the repository root declaring EXACTLY the \
+             listed paths and categories, with `base` set to the pinned \
+             base, and commit it with the change.",
+            path = declarations::DECLARATIONS_PATH,
+        );
+        return persist_test_report(
+            prepared,
+            deps,
+            &workspace,
+            false,
+            None,
+            b"",
+            message.as_bytes(),
+        );
+    }
+
     // Materialize auxiliary inputs for the agent.
     if !prepared.aux_inputs.is_empty() {
         let input_dir = workspace.join(INPUT_DIR);
@@ -828,10 +859,22 @@ fn execute(
                 .as_ref()
                 .expect("probabilistic stage holds a facade lease");
             let input_names: Vec<String> = prepared.aux_inputs.keys().cloned().collect();
+            // SALSA-3-40: code/fix instructions carry the declarations
+            // contract when the materialized diff touches guard-policed
+            // paths. Advisory only — enforcement stays fail-closed at the
+            // test-stage pre-check and at publish admission — so findings
+            // computation degrades to empty on any error.
+            let declaration_findings = if matches!(stage, ExecStage::Code | ExecStage::Fix) {
+                workspace_declaration_findings(&workspace, &request.pinned_base)
+            } else {
+                BTreeMap::new()
+            };
             let instructions = adapters::build_instructions(
                 contract.name.as_str(),
                 prepared.skill.as_deref().unwrap_or_default(),
                 &input_names,
+                &request.pinned_base,
+                &declaration_findings,
             );
             adapters::codex_exec_argv(&container, &lease.base_url, &instructions)
         }
@@ -1094,6 +1137,76 @@ fn persist_review_outputs(
         artifacts: vec![review, findings],
         head: None,
         requests_served,
+    })
+}
+
+/// SALSA-3-40: the test stage's early declaration validation. Exports the
+/// pinned-base and candidate `HEAD` trees from the workspace and runs the
+/// shared publish guard (`declarations::evaluate`) over them. `Ok(Some(_))`
+/// carries the guard's refusal text verbatim; `Ok(None)` admits the
+/// candidate for test execution.
+fn declarations_precheck(
+    workspace: &Path,
+    pinned_base: &str,
+) -> Result<Option<String>, ExecutionFailure> {
+    let head = gitops::rev_parse_head(workspace).map_err(|error| {
+        ExecutionFailure::new(
+            FailureTaxonomy::Tooling,
+            format!("cannot resolve workspace HEAD: {error}"),
+        )
+    })?;
+    let base = validated_tree_at(workspace, pinned_base, "pinned-base")?;
+    let result = validated_tree_at(workspace, &head, "candidate")?;
+    Ok(declarations::evaluate(pinned_base, &base.files, &result).err())
+}
+
+/// SALSA-3-40: guard-policed findings of the materialized workspace diff,
+/// for rendering the declarations contract into code/fix instructions.
+/// Advisory only, so every error degrades to "no findings": the pre-check
+/// and publish admission remain the fail-closed enforcement points.
+fn workspace_declaration_findings(
+    workspace: &Path,
+    pinned_base: &str,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let Ok(head) = gitops::rev_parse_head(workspace) else {
+        return BTreeMap::new();
+    };
+    if head == pinned_base {
+        return BTreeMap::new();
+    }
+    let (Ok(base), Ok(result)) = (
+        validated_tree_at(workspace, pinned_base, "pinned-base"),
+        validated_tree_at(workspace, &head, "candidate"),
+    ) else {
+        return BTreeMap::new();
+    };
+    declarations::guarded_findings(&base.files, &result.files).unwrap_or_default()
+}
+
+/// One commit's tree snapshot through the same `git archive` export,
+/// canonicalization, and strict validation path result-tree capture uses.
+fn validated_tree_at(
+    workspace: &Path,
+    commit: &str,
+    what: &str,
+) -> Result<ValidatedTree, ExecutionFailure> {
+    let archive = gitops::export_archive(workspace, commit).map_err(|error| {
+        ExecutionFailure::new(
+            FailureTaxonomy::Tooling,
+            format!("{what} tree archive export failed: {error}"),
+        )
+    })?;
+    let archive = crate::archive::canonicalize_modes(&archive).map_err(|error| {
+        ExecutionFailure::new(
+            FailureTaxonomy::Substantive,
+            format!("{what} tree mode canonicalization failed: {error}"),
+        )
+    })?;
+    crate::archive::validate_archive(&archive).map_err(|error| {
+        ExecutionFailure::new(
+            FailureTaxonomy::Substantive,
+            format!("{what} tree is unpublishable: {error}"),
+        )
     })
 }
 
