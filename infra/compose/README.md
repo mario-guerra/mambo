@@ -59,7 +59,7 @@ idempotently on every start. Both mount the repository read-only at
 `planning-checkouts` volume) to the repository `HEAD` at container start;
 restart the service (`docker compose restart planning-endpoint`) to plan
 commits made after it came up. Dispatch runs with
-`salsa plan <ticket-file>`.
+`mambo plan <ticket-file>`.
 
 ## The local golden path (publish without GitHub)
 
@@ -87,7 +87,7 @@ from clone to a reviewable local branch with zero GitHub credentials.
    git -C /path/to/target/repo config uploadpack.allowTipSHA1InWant true
 
    export SALSA_LOCAL_PUBLISH_REPO=/path/to/target/repo
-   salsa publish <request-id>
+   mambo publish <request-id>
    ```
 
    All publication guards run unchanged on this path — evidence-chain
@@ -109,10 +109,10 @@ from clone to a reviewable local branch with zero GitHub credentials.
    ```
 
 6. **Merge through your normal Git workflow** (for example
-   `git merge --no-ff salsa/<request-id>`). SALSA never merges; the
-   publication branch is the hand-off point.
+   `git merge --no-ff salsa/<request-id>`). The publish verb never
+   merges; the publication branch is the hand-off point.
 
-Re-running `salsa publish` for the same request replays the durable
+Re-running `mambo publish` for the same request replays the durable
 publication facts without pushing again; a `salsa/<request-id>` branch
 that already exists with different content is a refused conflict.
 
@@ -125,7 +125,7 @@ key on the publishing host) and publishes the same verified branch as a
 draft PR with the evidence envelope as a comment:
 
 ```bash
-salsa publish <request-id> --target github
+mambo publish <request-id> --target github
 ```
 
 Credential minting, scoped tokens, and immediate revocation apply only to
@@ -220,7 +220,7 @@ the restore-drill checklist live in `docs/operations/backup-restore.md`.
 ## Operator dashboard
 
 The `dashboard` service (SALSA-3-19) is a read-only, server-rendered HTML
-view over the typed `runs` read model — the same library surface `salsa
+view over the typed `runs` read model — the same library surface `mambo
 runs` uses. Open `http://127.0.0.1:8088` for the runs index (filter with
 `?queue=in-flight|awaiting-ratification|escalated|terminal`), click a run
 for its per-request timeline and spend, and `http://127.0.0.1:8088/spend`

@@ -90,9 +90,10 @@ const AMENDMENT_OPENER: &str = "(amended ";
 pub static RULES: &[Rule] = &[
     Rule {
         id: "TKT001",
-        requirement: "Line 1 MUST be the title heading `# SALSA-<N>-<NN> — <title>` \
-                      (an em dash, and a non-empty title).",
-        remedy: "retitle line 1 to `# SALSA-N-NN — <title>`",
+        requirement: "Line 1 MUST be the title heading `# MAMBO-<N>-<NN> — <title>` \
+                      (an em dash, and a non-empty title). The historical \
+                      `SALSA-` prefix is accepted for pre-rebrand tickets.",
+        remedy: "retitle line 1 to `# MAMBO-N-NN — <title>`",
         check: check_title,
     },
     Rule {
@@ -367,14 +368,19 @@ fn check_title(source: &TicketSource) -> Vec<Finding> {
             1,
             1,
             "the first line is not a ticket title of the form \
-             `# SALSA-<N>-<NN> — <title>`"
+             `# MAMBO-<N>-<NN> — <title>` (or the historical `SALSA-` prefix)"
                 .to_owned(),
         )]
     }
 }
 
 fn title_line_is_valid(line: &str) -> bool {
-    let Some(rest) = line.strip_prefix("# SALSA-") else {
+    // `MAMBO-` is the current ticket-ID prefix; `SALSA-` is accepted for
+    // historical (pre-rebrand) tickets, which are immutable by policy.
+    let Some(rest) = line
+        .strip_prefix("# MAMBO-")
+        .or_else(|| line.strip_prefix("# SALSA-"))
+    else {
         return false;
     };
     let Some((ticket_id, title)) = rest.split_once(" — ") else {
@@ -786,6 +792,22 @@ None.
             1,
         );
         assert_eq!(lint_ticket(&content), Vec::new());
+    }
+
+    #[test]
+    fn tkt001_accepts_mambo_prefix() {
+        let content = CONFORMING.replacen(
+            "# SALSA-9-99 — Test ticket",
+            "# MAMBO-9-99 — Test ticket",
+            1,
+        );
+        assert_eq!(lint_ticket(&content), Vec::new());
+    }
+
+    #[test]
+    fn tkt001_rejects_non_numeric_mambo_ticket_id() {
+        let content = CONFORMING.replacen("# SALSA-9-99", "# MAMBO-ix-99", 1);
+        assert!(rules_fired(&content).contains(&"TKT001"));
     }
 
     #[test]

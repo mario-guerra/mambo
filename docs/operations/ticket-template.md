@@ -1,9 +1,9 @@
 # The normative ticket template
 
-This document is the contract for SALSA ticket files (SALSA-3-10). It
+This document is the contract for MAMBO ticket files (SALSA-3-10). It
 codifies the existing phase-3 ticket practice — it does not invent a
 new format. Section 2 is **normative**: every MUST/MUST NOT sentence
-there is mechanically enforced by `salsa ticket lint` under the rule id
+there is mechanically enforced by `mambo ticket lint` under the rule id
 tagged beside it, and the lint enforces **no rule that is not listed
 there**. Section 3 is guidance and is **not** mechanically checked.
 
@@ -12,7 +12,7 @@ The key words MUST, MUST NOT, and SHOULD are used as in RFC 2119.
 ## 1. Canonical skeleton
 
 ```markdown
-# SALSA-3-NN — <title>
+# MAMBO-3-NN — <title>
 
 **Sprint:** 3 / W1 · **Priority:** P0 · **Effort:** M · **Status:**
 PROPOSED
@@ -49,10 +49,11 @@ None. <Or the exhaustive list; anything unlisted is forbidden.>
 ### Title and metadata
 
 - **[TKT001]** Line 1 MUST be the title heading
-  `# SALSA-<N>-<NN> — <title>`: literal `# SALSA-`, the numeric
+  `# MAMBO-<N>-<NN> — <title>`: literal `# MAMBO-`, the numeric
   phase and ticket numbers joined by `-`, a spaced em dash (` — `),
   and a non-empty title. A trailing marker such as `*(direct)*` is
-  part of the title and is allowed.
+  part of the title and is allowed. The historical `SALSA-` prefix is
+  accepted for pre-rebrand tickets, which are immutable.
 - **[TKT002]** The prelude (everything before the first `##` heading)
   MUST contain each metadata key `**Sprint:**`, `**Priority:**`,
   `**Effort:**`, and `**Status:**` exactly once, in that order, before
@@ -118,7 +119,7 @@ None. <Or the exhaustive list; anything unlisted is forbidden.>
 ## 4. Checking a ticket
 
 ```bash
-salsa ticket lint docs/tickets/phase-3/SALSA-3-NN-<name>.md [more...]
+mambo ticket lint docs/tickets/phase-3/MAMBO-3-NN-<name>.md [more...]
 ```
 
 The command is deterministic and fully offline (no database, no

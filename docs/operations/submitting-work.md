@@ -14,7 +14,7 @@ reserved vocabulary with no workflow behind them yet.
 | Type | What it means | Status |
 |---|---|---|
 | `plan` | "Design this work": run the planning loop (architect → critique → revise → happy-gate → tickets) and produce a reviewed implementation plan. | **Live** |
-| `implement` | "Build this ticket": run the execution loop (code → review → fix → test) and produce a draft PR with evidence attached. | Phase 2 (SALSA-2-11/2-12) |
+| `implement` | "Build this ticket": run the execution loop (code → review → fix → test) and publish the verified result with evidence attached. | **Live** |
 | `review` | Evaluate existing work without mutating it. | Reserved |
 | `fix` | Targeted remediation of a known defect. | Reserved |
 | `investigate` | Produce findings, not code. | Reserved |
@@ -30,7 +30,7 @@ from it at submission time.
 
 A ticket must contain, in this order:
 
-1. **Title + status line** — `SALSA-N-NN: <title>`, priority, effort,
+1. **Title + status line** — `MAMBO-N-NN: <title>`, priority, effort,
    status (`READY` / `BLOCKED (depends on …)`).
 2. **Overview** — the problem in plain language and why it matters. A
    reviewer who reads nothing else should understand the intent.
@@ -57,35 +57,22 @@ Two rules keep tickets trustworthy:
   the first, the ticket is rewritten clean instead, so planning always
   consumes one coherent document.
 
-The phase-2 tickets under `docs/tickets/phase-2/` are the canonical
-examples of the form.
+The tickets under `docs/tickets/` are the canonical examples of the form
+(tickets authored before the MAMBO rebrand carry the historical `SALSA-`
+prefix; the linter accepts both).
 
 ## 3. How to submit
 
-### Today (interim harness)
-
-Planning runs are submitted with the dev harness:
-
 ```bash
-./crates/orchestration/scripts/plan-ticket.sh run \
-  docs/tickets/phase-2/SALSA-2-NN-<name>.md [extra context paths...]
-```
-
-The harness pins the current git commit, builds the request envelope,
-POSTs it to the intake endpoint, and tails progress. Artifacts land
-under `.tmp/plan-<ticket-id>/`.
-
-### After SALSA-2-12 (the supported interface)
-
-```bash
-salsa plan docs/tickets/phase-2/SALSA-2-NN-<name>.md
+mambo plan docs/tickets/<phase>/<TICKET>.md
 ```
 
 One verb. The CLI reads the ticket, derives the envelope (pinned ref,
-declared paths, Phase 2 budget defaults), submits it, and streams
-status. The intake and planning endpoints run as persistent services, so
-nothing needs to be started by hand. An equivalent verb dispatches
-`implement` requests once the execution loop lands.
+declared paths, budget defaults), submits it, and streams status. The
+intake and planning endpoints run as persistent services, so nothing
+needs to be started by hand. Once the converged plan is ratified,
+`mambo execute <planning-request-id>` dispatches the next eligible
+member through the execution loop.
 
 ### What submission actually does
 
@@ -107,13 +94,13 @@ UUIDv7 id — the idempotency root for everything that follows.
    before anything consumes them. You will receive a ratification brief:
    decision requested, gates verified, judgment calls the plan made,
    blast radius, spend, recommendation. Approval is recorded in the
-   evidence chain (`salsa approve plan <request-id> --approver <you>`);
-   once SALSA-2-05 lands, the approval is bound to the plan's content
-   digest — you approve a fingerprint, not a filename.
-3. **Execution produces a draft PR** (Phase 2, SALSA-2-11/2-13), opened
-   by the factory's GitHub App identity, with the evidence envelope
-   rendered as a PR comment. You review a PR, exactly as you would a
-   human teammate's.
+   evidence chain (`mambo approve plan`); the approval is bound to the
+   plan's content digest — you approve a fingerprint, not a filename.
+3. **Execution produces a verified result tree**, published as a local
+   review branch on the golden path, or as a draft PR opened by the
+   factory's GitHub App identity with the evidence envelope rendered as
+   a PR comment (`mambo publish --target github`). You review it exactly
+   as you would a human teammate's work.
 4. **Escalations come to you.** Every escalation routes to the operator
    with a plain-language disposition and recommendation prepared by the
    architect; unjudgeable residual risk defaults to reject.
@@ -138,9 +125,10 @@ UUIDv7 id — the idempotency root for everything that follows.
 Everything the factory did is reconstructable from the evidence chain:
 
 ```bash
-salsa verify-chain                      # hash-chain integrity
-salsa check consistency <request-id>    # cross-store consistency
-salsa artifact get <sha256:...> <dest>  # fetch any artifact by digest
+mambo runs show <request-id>            # one run's full timeline
+mambo verify-chain                      # hash-chain integrity
+mambo check consistency <request-id>    # cross-store consistency
+mambo artifact get <sha256:...> <dest>  # fetch any artifact by digest
 ```
 
 Every stage record carries its verdicts, defects, model spend, and
@@ -154,6 +142,5 @@ behind them yet; they are Phase 3 candidates, not promises:
 
 - **GitHub-issue intake** — label an issue and the factory picks it up.
 - **Conversational intake** — drafting a ticket interactively.
-- **Dashboard** — fleet-level visibility across requests.
 - **Multi-user identity** — per-requester authority and attribution
   beyond the single-operator model.
