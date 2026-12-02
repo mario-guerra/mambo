@@ -2,7 +2,7 @@
   "name": "mambo-website",
   "version": "0.1.0",
   "private": true,
-  "description": "mambo.build — MAMBO (Mostly Autonomous, Managed Build Orchestration) marketing site. Next.js static export for GitHub Pages. Visual/copy source of truth: docs/_branding/prototypes/prototype-04-unleashed.html",
+  "description": "mambo.build — MAMBO (Mostly Autonomous, Managed Build Orchestration) marketing site. Next.js static export for GitHub Pages. Visual/copy source of truth: docs/_branding/WEBSITE-BUILD-GUIDE.md and BRAND-LOCK.md",
   "engines": {
     "node": ">=20.9.0"
   },

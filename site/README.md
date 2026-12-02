@@ -1,10 +1,10 @@
 # MAMBO website (`mambo.build`) — initial prototype
 
 Next.js **static export** implementing the locked brand system. Style source of
-truth: `docs/_branding/WEBSITE-BUILD-GUIDE.md` + the approved style reference
-`docs/_branding/prototypes/prototype-04-unleashed.html` (tokens, typography,
-off-kilter geometry, SVG grain, semantic color locks). Information architecture
-is original — see `docs/_branding/06-website-proposal.md` §2 for the rationale.
+truth: `docs/_branding/WEBSITE-BUILD-GUIDE.md` and `docs/_branding/BRAND-LOCK.md`
+(tokens, typography, off-kilter geometry, SVG grain, semantic color locks).
+Information architecture is original — see `docs/_branding/06-website-proposal.md`
+§2 for the rationale.
 
 ## Layout
 
