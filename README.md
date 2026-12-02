@@ -56,8 +56,9 @@ durable, policy-governed workflows:
 The unit of work is a **ticket**: a structured markdown file stating what
 to build, what done means, and what is out of bounds. Risk tier, budget, and
 git pin are derived from it at submission; a deterministic offline linter
-refuses malformed work before a single model token is spent. The full
-operator guide is
+refuses malformed work before a single model token is spent. The
+[`draft-ticket` workflow](.agent/workflows/draft-ticket.md) turns an idea
+into a conforming ticket interactively; the full operator guide is
 [docs/operations/submitting-work.md](docs/operations/submitting-work.md).
 
 ```bash
@@ -248,6 +249,9 @@ requirements, decision candidates, contradictions, and failure modes distilled
 from practitioner interviews and Uber's agentic software factory). The corpus
 is intentionally untracked; ADRs cite its stable IDs (`SF-DEC-*`, `SF-Q-*`,
 `SF-CON-*`) so decisions remain traceable without publishing the sources.
+The [ADR index](docs/architecture/adr/) is the record of decisions made on
+this project; historical artifacts reference the project's pre-rebrand
+working name, explained in [docs/naming-history.md](docs/naming-history.md).
 
 MAMBO is built *by* the protocol it industrializes: its own features are
 planned, executed, dispositioned, and published through its own pipeline, with

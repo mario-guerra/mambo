@@ -53,7 +53,8 @@ None. <Or the exhaustive list; anything unlisted is forbidden.>
   phase and ticket numbers joined by `-`, a spaced em dash (` — `),
   and a non-empty title. A trailing marker such as `*(direct)*` is
   part of the title and is allowed. The historical `SALSA-` prefix is
-  accepted for pre-rebrand tickets, which are immutable.
+  accepted for pre-rebrand tickets, which are immutable recorded history
+  (see `docs/naming-history.md`); new tickets always use `MAMBO-`.
 - **[TKT002]** The prelude (everything before the first `##` heading)
   MUST contain each metadata key `**Sprint:**`, `**Priority:**`,
   `**Effort:**`, and `**Status:**` exactly once, in that order, before

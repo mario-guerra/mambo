@@ -57,9 +57,13 @@ Two rules keep tickets trustworthy:
   the first, the ticket is rewritten clean instead, so planning always
   consumes one coherent document.
 
-The tickets under `docs/tickets/` are the canonical examples of the form
-(tickets authored before the MAMBO rebrand carry the historical `SALSA-`
-prefix; the linter accepts both).
+The tickets under `docs/tickets/` are the canonical examples of the form.
+Tickets authored before the MAMBO rebrand carry the historical `SALSA-`
+prefix — immutable recorded history, not a different format; the linter
+accepts both (see `docs/naming-history.md`). New tickets use `MAMBO-N-NN`.
+To draft one interactively, use the
+[`draft-ticket` workflow](../../.agent/workflows/draft-ticket.md), which
+interviews you, verifies claims at source, and produces a lint-clean file.
 
 ## 3. How to submit
 
