@@ -33,55 +33,7 @@ and merges itself when the evidence bar clears.*
 > MAMBO ships. When doubt or risk spikes, it fails closed and wakes you with
 > a cryptographic receipt.
 
-> **Naming lineage.** This project was developed under the working name
-> **SALSA** (*Software Assembly Line with Supervised Autonomy*). Ticket IDs
-> (`SALSA-N-NN` / `SF-1-NN`), commit subjects, evidence-chain records, and the
-> current CLI binary `salsa` retain the historical name until the Phase B
-> functional rename lands (see
-> [docs/mambo-rebrand-plan.md](docs/mambo-rebrand-plan.md)). The repository
-> itself was renamed `mario-guerra/salsa` → `mario-guerra/mambo` on
-> 2026-12-02; history is immutable and stays SALSA.
-
-**Status:** Phases 0–2 are **closed** and Phase 3 hardening is **complete**:
-the factory plans its own tickets, executes them in sandboxed stages, gates
-them with adversarial review and a deterministic test arbiter, dispositions
-its own escalations under recorded human authority, and publishes with
-digest-after-verify admission — every verdict and dollar on a verified
-hash chain. Recent tickets (SALSA-3-25/-27/-28) closed end-to-end through
-the machine. The launch-blocking remainder (second harness, work-item
-status, and the ADR-0012 program layer: epic → PM stage → architecture →
-ticket DAG → dependency-aware dispatch → rollup) is in flight — partly
-being built by the factory itself.
-
-## What exists today
-
-- **12 accepted ADRs** + a versioned reference architecture with a formal
-  amendment discipline — frozen, change-controlled, every decision traceable
-  to corpus evidence ([docs/architecture/](docs/architecture/))
-- **3 versioned JSON Schema contracts** (request envelope, stage contract,
-  evidence envelope) guarded by a **64-test invariant suite** — conditionals
-  enforce things like "evaluators never grade their own work" and "a budget
-  refusal cannot be recorded as success" at the schema level ([contracts/](contracts/))
-- **Risk-tier policy** with an autonomy ratchet: approval requirements are a
-  function of tier × measured track record, with a permanent human-sampling
-  floor ([docs/policies/](docs/policies/))
-- **10 verbatim critique records** — the adversarial review trail that froze
-  Phase 0, kept as evidence, not summarized ([docs/critiques/](docs/critiques/))
-- **80+ sprint tickets across three build phases** with dependency graphs,
-  per-ticket allowlists, and binary acceptance criteria — scoped so
-  code-writing models execute tickets, not interpretations; every escalation
-  and its resolution is on the record ([docs/tickets/](docs/tickets/),
-  [docs/reports/](docs/reports/))
-- **An enterprise gap ledger**: every deliberate n=1 scope cut against the
-  enterprise-scale design, each with its scaling path
-  ([docs/enterprise-gap-ledger.md](docs/enterprise-gap-ledger.md))
-- **Rust workspace** (19 crates, toolchain-pinned, `unsafe` forbidden) — the
-  working factory: durable Restate workflows for the planning and execution
-  loops, metered model gateway with streaming transport, hash-chained
-  Postgres evidence store, policy engine, sandboxed stage runner, operator
-  dashboard, and the `salsa` operator CLI ([crates/](crates/))
-
-## Thesis
+## Why MAMBO
 
 Code is being demoted to a managed output; engineering value is moving to the
 governance layer. The SOLO Protocol proved this works for a single operator
@@ -98,6 +50,56 @@ durable, policy-governed workflows:
   human-sampling floor that feeds evaluation datasets.
 - One **control plane**, multiple **execution planes** — including a local
   macOS plane, because real workloads (iOS apps) demand it.
+
+## Using the factory
+
+The unit of work is a **ticket** — a structured markdown file stating what
+to build, what done means, and what is out of bounds. Risk tier, budget, and
+git pin are derived from it at submission; a deterministic offline linter
+refuses malformed work before a single model token is spent. The full
+operator guide is
+[docs/operations/submitting-work.md](docs/operations/submitting-work.md).
+
+```bash
+# 1. Bring up the control plane (Restate, Postgres, services) — local-first,
+#    zero GitHub required on the golden path
+docker compose -f infra/compose/docker-compose.yml up -d
+
+# 2. Author a ticket, then let the linter check it against the contract
+salsa ticket lint docs/tickets/<phase>/<TICKET>.md
+
+# 3. Plan: architect → critique → revise → happy gate, watched live
+salsa plan docs/tickets/<phase>/<TICKET>.md
+
+# 4. Ratify the converged plan (digest-bound, single-consumption approval)
+salsa approve plan
+
+# 5. Execute: code → review → fix → test in an ephemeral sandbox;
+#    member, digest, and approval identity derived from durable records
+salsa execute <planning-request-id>
+
+# 6. Publish the verified result tree as branch salsa/<request-id>
+#    (or --target github for a draft PR with its evidence envelope)
+salsa publish <execution-request-id>
+```
+
+At any point you can see exactly what the factory is doing and prove it
+hasn't lied about it:
+
+```bash
+salsa runs                    # every run: queue, sub-status, activity, spend
+salsa runs show <request-id>  # one run's full timeline: stages, verdicts, dollars
+salsa runs spend              # cost roll-ups per ticket
+salsa escalation list         # everything waiting on a human decision
+salsa verify-chain            # recompute the evidence hash chain end to end
+salsa kill <request-id>       # stop a run; the kill itself becomes evidence
+```
+
+When the factory hits doubt — a critique that won't converge, a budget
+breach, a policy denial — it **fails closed and escalates**: the run parks,
+`salsa escalation list` shows the defect, and a human disposition
+(`salsa escalation resolve … --decision accept|reject`) is recorded on the
+chain before anything moves again.
 
 ## Architecture at a glance
 
@@ -247,36 +249,6 @@ from practitioner interviews and Uber's agentic software factory). The corpus
 is intentionally untracked; ADRs cite its stable IDs (`SF-DEC-*`, `SF-Q-*`,
 `SF-CON-*`) so decisions remain traceable without publishing the sources.
 
-## Build phases
-
-1. **Phase 0 — done, frozen** — contracts, ADRs, policies, reference
-   architecture; accepted at critique round 10 with zero material findings.
-2. **Phase 1 — done** — the Planning Loop as the first durable workflow
-   (read-only, zero blast radius): architect → critique → revise → happy gate
-   → tickets, producing a versioned planning package + evidence. Exit
-   criterion met: the factory planned one of its own Phase 2 tickets
-   end-to-end with a verified evidence chain, including an escalation
-   resolved by explicit human disposition
-   ([exit report](docs/reports/phase-1/SF-1-19-exit-report.md)).
-3. **Phase 2 — done** — the Execution Loop: ticket → bounded coding agent → adversarial
-   review → fix → test → **draft PR with evidence envelope rendered as a PR
-   comment**. No auto-merge until the ratchet earns it. Exit criterion met:
-   a factory ticket executed end-to-end in the sandbox loop with
-   digest-after-verify publication.
-4. **Phase 3 — hardening complete** — kill switch, daily spend ceiling,
-   deterministic publish guards, secret/dependency scanning, dashboard,
-   runs index and timeline, backup/DR, plan-execution closure
-   (`salsa execute`: the factory consumes its own plans — see
-   [SALSA-3-24 exit note](docs/reports/phase-3/SALSA-3-24-exit-note.md)).
-   SALSA-3-25/-27/-28 closed entirely through the pipeline: plan →
-   approve → execute → disposition → publish → operator merge, every
-   verdict and dollar on the chain. Launch-blocking remainder: the
-   Claude Code harness pair (SALSA-3-31/-32), work-item status
-   (SALSA-3-33), and the program layer (ADR-0012, SALSA-3-34…3-38:
-   epic → PM stage → architecture → ticket DAG → dependency-aware
-   dispatch → rollup).
-5. **Phase 4 — queued** — MAMBO rebrand (SALSA-4-01…4-08) and launch
-   collateral.
-
-The factory is built *by* the protocol it industrializes: its own features are
-planned by its planning pipeline as soon as that pipeline exists.
+MAMBO is built *by* the protocol it industrializes: its own features are
+planned, executed, dispositioned, and published through its own pipeline —
+every verdict and dollar on the evidence chain.
