@@ -140,16 +140,24 @@ closed on the same line (live examples on `main`:
    --amend`) rather than stack commits; a two-commit result or a
    drifted base is automatically unpublishable regardless of code
    quality (see §7).
-   **Anything else — a malformed escape (`'\{'`), non-ASCII byte-char
-   content (`b'λ'`), or any form not in this enumeration — must FAIL
-   CLOSED: refuse the whole file** (cannot verify test annotations).
-   Never silently mask, never silently accept. This enumeration is
-   intentionally complete: it covers every form rustc itself accepts,
-   so everything outside it is rustc-invalid source. Range nuances
-   beyond the enumeration (e.g. `\xNN` > 0x7F in a non-byte char
-   literal, out-of-range `\u{…}` scalars) are rustc-invalid input:
-   the scanner MAY refuse them or MAY accept them — either verdict
-   satisfies this ticket (see the materiality boundary below).
+   **RECONCILED POLICY (supersedes all earlier "refuse the file"
+   wording for apostrophe forms — authoritative amendment after the
+   take-14 plan critique correctly blocked on the contradiction):**
+   the enumeration is applied PURELY LEXICALLY — no scalar-range or
+   value checking is performed: forms that match the lexical grammar
+   are consumed as literals even when rustc would reject their value
+   (`'\xFF'`, `'\u{110000}'` — harmless, their spans contain no code).
+   Anything reached from an apostrophe that does NOT lexically match —
+   malformed escapes (`'\{'`, `'\q'`), non-ASCII byte-char content
+   (`b'λ'`), multi-scalar forms, leading-underscore escapes — takes
+   ONE verdict: consume nothing (lifetime-like text). The scanner's error arm is unreachable from
+   apostrophe handling, full stop. This is provably safe: consuming
+   nothing masks nothing, so no test annotation can be hidden; all
+   such inputs are rustc-invalid source anyway (the enumeration covers
+   every form rustc accepts), and the guard's corpus is
+   compiler-accepted code by construction. Refusals in this guard come
+   ONLY from: unterminated string/raw-string/block-comment at EOF,
+   genuinely unbalanced code braces, and the attribute grammar.
 2. [ ] The `#[test]` attribute/function-signature extraction operates on
    the same literal/comment-stripped view, so attribute-shaped text
    inside strings or comments cannot be mistaken for a real test
@@ -197,8 +205,11 @@ closed on the same line (live examples on `main`:
    `#[test]` function BETWEEN two lifetime-bearing declarations
    (`fn a<'x>(v: &'x str) …`) is extracted, and its removal is
    detected; a lone label (`'outer: loop { break 'outer; }`) does not
-   mask subsequent code; a malformed escape (`'\{'`) refuses; a
-   non-ASCII byte-char literal (`b'λ'`) refuses; a labeled loop
+   mask subsequent code; a malformed escape (`'\{'`) consumes nothing
+   and masks nothing (the stray `{` counts as a code brace — reconciled
+   policy, criterion 1); a non-ASCII byte-char literal (`b'λ'`)
+   consumes nothing (its trailing quote is then lifetime-like text,
+   and a following `#[test]` function is still extracted); a labeled loop
    expression in `let` position
    (`let value = 'label: loop { break 'label 1; };`) is accepted
    with its braces counted (take 10 regression); an unterminated
@@ -214,14 +225,17 @@ both the `before` (main) and `after` (tested candidate) versions of
 every scanned file have already passed `cargo test --workspace`, so
 rustc-invalid literal forms can never reach this scanner in
 production. The behavior set enumerated in criteria 1–8 — including
-the closed literal-content rule and its fail-closed refusal of
-everything outside the enumeration — is the COMPLETE required
-behavior for this ticket. A review finding that demands lexer
-behavior beyond this enumeration is material (blocking) ONLY if it
-demonstrates a false NEGATIVE — a masked test-annotation addition or
-removal — on source that rustc accepts. Findings concerning the
-scanner's treatment of rustc-invalid input are already satisfied by
-the fail-closed refusal rule and must be classified as non-blocking.
+the closed literal-content rule and its RECONCILED consume-nothing
+verdict for everything outside the enumeration (criterion 1) — is the
+COMPLETE required behavior for this ticket. A review finding that
+demands lexer behavior beyond this enumeration is material (blocking)
+ONLY if it demonstrates a false NEGATIVE — a masked test-annotation
+addition or removal — on source that rustc accepts, OR a false
+POSITIVE (refusal) on source that rustc accepts. Findings concerning
+the scanner's acceptance of rustc-invalid input are already satisfied
+by the consume-nothing rule and must be classified as non-blocking;
+demanding that the scanner REFUSE rustc-invalid forms contradicts
+criterion 1 and is itself a defective finding.
 
 **Fix-stage conflict rule (operator ruling after take 10).** If a
 review finding demands behavior that contradicts this ticket's
