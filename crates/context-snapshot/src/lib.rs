@@ -91,7 +91,13 @@ pub struct ContextSnapshotArtifacts {
 
 #[derive(Debug)]
 pub enum SnapshotError {
-    Io(std::io::Error),
+    /// A filesystem read that names the path it failed on, so a stale or
+    /// missing checkout surfaces as an operator-readable defect instead of
+    /// a bare OS error (gap #58, evidence seq 218).
+    Io {
+        path: PathBuf,
+        error: std::io::Error,
+    },
     Walk(ignore::Error),
     Parse(String),
     MapExceedsContextBudget {
@@ -105,6 +111,14 @@ pub enum SnapshotError {
 }
 
 impl SnapshotError {
+    /// Wraps a filesystem error with the path the read targeted.
+    fn io(path: &Path, error: std::io::Error) -> Self {
+        Self::Io {
+            path: path.to_path_buf(),
+            error,
+        }
+    }
+
     #[must_use]
     pub const fn defect(&self) -> Option<&'static str> {
         match self {
@@ -117,7 +131,9 @@ impl SnapshotError {
 impl fmt::Display for SnapshotError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(error) => error.fmt(f),
+            Self::Io { path, error } => {
+                write!(f, "could not read {}: {error}", path.display())
+            }
             Self::Walk(error) => error.fmt(f),
             Self::Parse(detail) => write!(f, "tree-sitter parse failed: {detail}"),
             Self::MapExceedsContextBudget {
@@ -138,11 +154,6 @@ impl fmt::Display for SnapshotError {
 }
 
 impl Error for SnapshotError {}
-impl From<std::io::Error> for SnapshotError {
-    fn from(value: std::io::Error) -> Self {
-        Self::Io(value)
-    }
-}
 impl From<RunnerError> for SnapshotError {
     fn from(value: RunnerError) -> Self {
         Self::Runner(value)
@@ -285,15 +296,19 @@ where
                 Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
                     skipped_files.push(SkippedFile {
                         path: relative,
-                        size_bytes: fs::metadata(&path)?.len(),
+                        size_bytes: fs::metadata(&path)
+                            .map_err(|error| SnapshotError::io(&path, error))?
+                            .len(),
                     });
                 }
-                Err(error) => return Err(SnapshotError::Io(error)),
+                Err(error) => return Err(SnapshotError::io(&path, error)),
             }
         } else {
             skeleton.push(SkeletonFile {
                 path: relative,
-                size_bytes: fs::metadata(&path)?.len(),
+                size_bytes: fs::metadata(&path)
+                    .map_err(|error| SnapshotError::io(&path, error))?
+                    .len(),
                 language: None,
             });
         }
@@ -332,7 +347,8 @@ where
 
     let mut bytes = Vec::new();
     for relative in files {
-        let content = fs::read(checkout.join(&relative))?;
+        let absolute = checkout.join(&relative);
+        let content = fs::read(&absolute).map_err(|error| SnapshotError::io(&absolute, error))?;
         bytes.extend_from_slice(b"===== ");
         bytes.extend_from_slice(relative_path(Path::new(""), &relative).as_bytes());
         bytes.extend_from_slice(b" =====\n");
@@ -397,7 +413,8 @@ fn collect_target_files(
     files: &mut BTreeSet<PathBuf>,
 ) -> Result<(), SnapshotError> {
     let target = checkout.join(relative);
-    let metadata = fs::symlink_metadata(&target)?;
+    let metadata =
+        fs::symlink_metadata(&target).map_err(|error| SnapshotError::io(&target, error))?;
     if metadata.file_type().is_symlink() {
         return Ok(());
     }
@@ -409,9 +426,11 @@ fn collect_target_files(
         return Ok(());
     }
 
-    let mut children = fs::read_dir(target)?
+    let mut children = fs::read_dir(&target)
+        .map_err(|error| SnapshotError::io(&target, error))?
         .map(|entry| entry.map(|entry| entry.file_name()))
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| SnapshotError::io(&target, error))?;
     children.sort();
     for child in children {
         if child == OsStr::new(".git") {
@@ -459,8 +478,10 @@ pub fn run_context_snapshot_stage<E: StageEmitter>(
     }
     let workspace = AttemptWorkspace::materialize(config, contract)?;
     let result = (|| {
-        let request: RequestEnvelope =
-            serde_json::from_slice(&fs::read(workspace.path().join("inputs/request"))?)?;
+        let request_path = workspace.path().join("inputs/request");
+        let request: RequestEnvelope = serde_json::from_slice(
+            &fs::read(&request_path).map_err(|error| SnapshotError::io(&request_path, error))?,
+        )?;
         let mut paths = request
             .targets
             .iter()
@@ -528,8 +549,8 @@ fn collect_manifest_paths(
     dir: &Path,
     paths: &mut Vec<String>,
 ) -> Result<(), SnapshotError> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
+    for entry in fs::read_dir(dir).map_err(|error| SnapshotError::io(dir, error))? {
+        let entry = entry.map_err(|error| SnapshotError::io(dir, error))?;
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
         if path.is_dir() {
