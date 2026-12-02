@@ -228,11 +228,23 @@ is intentionally untracked; ADRs cite its stable IDs (`SF-DEC-*`, `SF-Q-*`,
    end-to-end with a verified evidence chain, including an escalation
    resolved by explicit human disposition
    ([exit report](docs/reports/phase-1/SF-1-19-exit-report.md)).
-3. **Phase 2 — in design** — the Execution Loop: ticket → bounded coding agent → adversarial
+3. **Phase 2 — done** — the Execution Loop: ticket → bounded coding agent → adversarial
    review → fix → test → **draft PR with evidence envelope rendered as a PR
-   comment**. No auto-merge until the ratchet earns it.
-4. **Phase 3** — second contrasting repo, dashboard, kill switches, metrics
-   (cost per accepted PR, acceptance rate, human-touch rate), launch collateral.
+   comment**. No auto-merge until the ratchet earns it. Exit criterion met:
+   a factory ticket executed end-to-end in the sandbox loop with
+   digest-after-verify publication.
+4. **Phase 3 — hardening complete** — kill switch, daily spend ceiling,
+   deterministic publish guards, secret/dependency scanning, dashboard,
+   runs index and timeline, backup/DR, plan-execution closure
+   (`salsa execute`: the factory consumes its own plans — see
+   [SALSA-3-24 exit note](docs/reports/phase-3/SALSA-3-24-exit-note.md)).
+   SALSA-3-25/-27/-28 closed entirely through the pipeline: plan →
+   approve → execute → disposition → publish → operator merge, every
+   verdict and dollar on the chain. Launch-blocking remainder: the
+   Claude Code harness pair (SALSA-3-31/-32) and work-item status
+   (SALSA-3-33).
+5. **Phase 4 — queued** — MAMBO rebrand (SALSA-4-01…4-08) and launch
+   collateral.
 
 The factory is built *by* the protocol it industrializes: its own features are
 planned by its planning pipeline as soon as that pipeline exists.
