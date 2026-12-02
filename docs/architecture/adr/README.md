@@ -113,3 +113,4 @@ independent review:
 | ADR-0009 | Schema migration mechanism (`salsa migrate`) |
 | ADR-0010 | Deployment topology: operator-owned, local-first, poller-first intake |
 | ADR-0011 | Merge-policy engine: evidence-gated autonomous merge |
+| ADR-0012 | Program layer: governed path from epic to sequenced work |

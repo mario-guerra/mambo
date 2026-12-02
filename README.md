@@ -241,8 +241,10 @@ is intentionally untracked; ADRs cite its stable IDs (`SF-DEC-*`, `SF-Q-*`,
    SALSA-3-25/-27/-28 closed entirely through the pipeline: plan →
    approve → execute → disposition → publish → operator merge, every
    verdict and dollar on the chain. Launch-blocking remainder: the
-   Claude Code harness pair (SALSA-3-31/-32) and work-item status
-   (SALSA-3-33).
+   Claude Code harness pair (SALSA-3-31/-32), work-item status
+   (SALSA-3-33), and the program layer (ADR-0012, SALSA-3-34…3-38:
+   epic → PM stage → architecture → ticket DAG → dependency-aware
+   dispatch → rollup).
 5. **Phase 4 — queued** — MAMBO rebrand (SALSA-4-01…4-08) and launch
    collateral.
 

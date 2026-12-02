@@ -70,6 +70,22 @@ order becomes:
    (poller-first per ADR-0010), now deliberately last so the factory
    can build its own front door autonomously.
 
+**Amendment A5 (2026-12-02, operator-ruled):** the **program layer is
+launch feature set**, per the operator's ruling: "It needs to be part
+of the launch feature set, or MAMBO is just an interesting toy that is
+not truly useful for software development." The ruling further
+requires a **PM stage ahead of the architecture stage** ("going
+straight to the architect risks building something that is not
+product-oriented. There is a pm workflow that can be leveraged" —
+`.agent/workflows/pm.md`). Scope: epic intake → PM stage (PRD) →
+architecture stage → decomposition into a lint-conformant ticket DAG →
+DAG ratification → dependency-aware dispatch → program rollup.
+Recorded as gap ledger row #53; designed by ADR-0012 (authored under
+this amendment's T3 authorization, the ADR-0011/A4 precedent, status
+Proposed pending operator ratification); carried by tickets
+SALSA-3-34 … SALSA-3-38, all launch-blocking alongside
+SALSA-3-31/3-32.
+
 **A1 extension (2026-11-29, operator-approved at W0 decomposition):**
 W0-7's skill directives require editing locked stage-skill files. The
 operator grants a T3 exception scoped to **SALSA-3-07 only**, covering
