@@ -102,10 +102,18 @@ closed on the same line (live examples on `main`:
    for `b'…'` the scalar must additionally be ASCII (≤ 0x7F);
    (b) ONE escape from the closed set `\n \r \t \0 \\ \' \"
    \xNN` (exactly two hex digits) plus, for non-byte char literals
-   only, `\u{…}` (1–6 hex digits, where underscores BETWEEN digits
-   are valid Rust — `'\u{1_F600}'` compiles — and MUST be accepted;
-   take 11's fix loop narrowed the grammar to reject them, a material
-   regression).
+   only, `\u{…}` with this EXACT content grammar (operator-verified
+   against rustc 1.100, take 13): the brace content must START with a
+   hex digit; after that, underscores may appear ANYWHERE — consecutive
+   (`'\u{1__F680}'`) and trailing (`'\u{1F680_}'`) underscores are
+   VALID Rust and MUST be accepted; only a LEADING underscore
+   (`'\u{_1F680}'`) is invalid ("invalid start of unicode escape"), and
+   per the hard rule below the verdict for it is consume-nothing, never
+   an error. 1–6 hex digits total (underscores do not count). Required
+   regression fixtures: both valid exotic forms accepted. Take 13
+   rejected them — a material false positive on compiling source; the
+   earlier "underscores between digits" phrasing was too narrow and is
+   superseded by this grammar.
 
    HARD RULE (take 12 violation): the apostrophe-handling path has
    exactly TWO permitted outcomes — consume a valid single-scalar or
@@ -118,6 +126,20 @@ closed on the same line (live examples on `main`:
    such as a one-line `fn f<'a>() -> char { ';' }` (lifetime earlier on
    the line makes the scanner meet `';'` via the non-literal path).
    Required regression: that one-line function must be accepted.
+
+   Take 13 still shipped Err branches reached from the apostrophe path
+   (malformed escape content, non-ASCII byte char). To be unambiguous:
+   malformed escape content, non-ASCII byte-char content, and every
+   other form that fails the closed grammar all take the SAME verdict —
+   consume nothing. The guard's error arm must be unreachable from
+   apostrophe handling.
+
+   COMMIT DISCIPLINE (take 13 publish-fatal defect): the candidate
+   must be EXACTLY ONE commit whose parent is the pinned base, subject
+   `SALSA-3-27: <ticket title>`. Fix stages MUST amend (`git commit
+   --amend`) rather than stack commits; a two-commit result or a
+   drifted base is automatically unpublishable regardless of code
+   quality (see §7).
    **Anything else — a malformed escape (`'\{'`), non-ASCII byte-char
    content (`b'λ'`), or any form not in this enumeration — must FAIL
    CLOSED: refuse the whole file** (cannot verify test annotations).
