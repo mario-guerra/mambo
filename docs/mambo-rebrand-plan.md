@@ -100,8 +100,11 @@ the bottom.
 
 ### B5. GitHub surfaces (operator actions + config)
 
-- **Locations:** repo **`mario-guerra/salsa`** (GitHub rename = operator
-  action; old URL redirects); GitHub App **`salsa-bot`** and committer
+- **Locations:** repo **`mario-guerra/salsa`** — **renamed to
+  `mario-guerra/mambo` by the operator 2026-12-02** (old URL redirects;
+  local remotes updated; config slugs below still read
+  `mario-guerra/salsa` and ride the redirect until this surface's ticket
+  lands); GitHub App **`salsa-bot`** and committer
   identity `salsa-bot[bot]` / `360737964+salsa-bot[bot]@users.noreply.github.com`
   (`config/github-app.v1.toml`); repo slug pinned in
   `config/test-commands.v1.toml` (`[repositories."mario-guerra/salsa"]`),

@@ -1,4 +1,25 @@
-# MAMBO — Mostly Autonomous, Managed Build Orchestration
+<div align="center">
+
+<img src="assets/brand/mambo-logo-mark.svg" width="150" alt="MAMBO — amber folded-ribbon mark">
+
+# MAMBO
+
+**MOSTLY AUTONOMOUS · MANAGED BUILD ORCHESTRATION**
+
+*A coding agent is a power tool. MAMBO is the factory that operates it —
+and merges itself when the evidence bar clears.*
+
+[![Rust](https://img.shields.io/badge/rust-pinned_toolchain-B45309?logo=rust&logoColor=white)](crates/)
+[![unsafe](https://img.shields.io/badge/%23!%5Bforbid(unsafe__code)%5D-enforced-D97706)](crates/)
+[![evidence](https://img.shields.io/badge/evidence-SHA--256_hash--chained-F59E0B)](docs/architecture/adr/ADR-0007-observability.md)
+[![deployment](https://img.shields.io/badge/deployment-local--first-2D2A26)](docs/architecture/adr/ADR-0010-deployment-topology.md)
+[![lineage](https://img.shields.io/badge/industrializes-the_SOLO_Protocol-0B7A54)](https://marioguerra.xyz/solo-protocol/)
+
+[**mambo.build**](https://mambo.build) · [Architecture](docs/architecture/) · [Field guide](docs/software-factory-field-guide.md) · [Gap ledger](docs/enterprise-gap-ledger.md)
+
+</div>
+
+---
 
 > An AI-native software assembly line that industrializes the
 > [SOLO Protocol](https://marioguerra.xyz/solo-protocol/): a governed,
@@ -7,27 +28,34 @@
 > semiconductor fabrication plant, it is built on lot traceability
 > (hash-chained evidence per request), yield economics (cost per accepted
 > outcome), and versioned process changes (audit-visible model routing) — not
-> vibes.
+> vibes. You define the merge evidence bar — scaling with **blast radius ×
+> reversibility**. When every independent check clears on the hash chain,
+> MAMBO ships. When doubt or risk spikes, it fails closed and wakes you with
+> a cryptographic receipt.
 
 > **Naming lineage.** This project was developed under the working name
 > **SALSA** (*Software Assembly Line with Supervised Autonomy*). Ticket IDs
 > (`SALSA-N-NN` / `SF-1-NN`), commit subjects, evidence-chain records, and the
 > current CLI binary `salsa` retain the historical name until the Phase B
 > functional rename lands (see
-> [docs/mambo-rebrand-plan.md](docs/mambo-rebrand-plan.md)).
+> [docs/mambo-rebrand-plan.md](docs/mambo-rebrand-plan.md)). The repository
+> itself was renamed `mario-guerra/salsa` → `mario-guerra/mambo` on
+> 2026-12-02; history is immutable and stays SALSA.
 
-**Status:** Phase 0 (architecture) is **frozen** — eight ADRs accepted after
-ten rounds of independent adversarial critique, the last with zero material
-findings. Phase 1 (the planning loop as a durable workflow) is **complete** —
-19 bounded sprint tickets executed by code-writing models under locked
-contracts, exited by a live dogfood run: the factory planned its own next
-ticket end-to-end, producing a verified hash-chained evidence trail including
-a critique escalation resolved by a recorded human disposition. Phase 2 (the
-execution loop) is **in design**.
+**Status:** Phases 0–2 are **closed** and Phase 3 hardening is **complete**:
+the factory plans its own tickets, executes them in sandboxed stages, gates
+them with adversarial review and a deterministic test arbiter, dispositions
+its own escalations under recorded human authority, and publishes with
+digest-after-verify admission — every verdict and dollar on a verified
+hash chain. Recent tickets (SALSA-3-25/-27/-28) closed end-to-end through
+the machine. The launch-blocking remainder (second harness, work-item
+status, and the ADR-0012 program layer: epic → PM stage → architecture →
+ticket DAG → dependency-aware dispatch → rollup) is in flight — partly
+being built by the factory itself.
 
 ## What exists today
 
-- **8 accepted ADRs** + a versioned reference architecture with a formal
+- **12 accepted ADRs** + a versioned reference architecture with a formal
   amendment discipline — frozen, change-controlled, every decision traceable
   to corpus evidence ([docs/architecture/](docs/architecture/))
 - **3 versioned JSON Schema contracts** (request envelope, stage contract,
@@ -39,18 +67,19 @@ execution loop) is **in design**.
   floor ([docs/policies/](docs/policies/))
 - **10 verbatim critique records** — the adversarial review trail that froze
   Phase 0, kept as evidence, not summarized ([docs/critiques/](docs/critiques/))
-- **19 executed sprint tickets** with dependency graph, per-ticket allowlists,
-  and binary acceptance criteria — scoped so code-writing models execute
-  tickets, not interpretations; every escalation and its resolution is on the
-  record ([docs/tickets/phase-1/](docs/tickets/phase-1/),
-  [docs/reports/phase-1/](docs/reports/phase-1/))
+- **80+ sprint tickets across three build phases** with dependency graphs,
+  per-ticket allowlists, and binary acceptance criteria — scoped so
+  code-writing models execute tickets, not interpretations; every escalation
+  and its resolution is on the record ([docs/tickets/](docs/tickets/),
+  [docs/reports/](docs/reports/))
 - **An enterprise gap ledger**: every deliberate n=1 scope cut against the
   enterprise-scale design, each with its scaling path
   ([docs/enterprise-gap-ledger.md](docs/enterprise-gap-ledger.md))
-- **Rust workspace** (11 crates, toolchain-pinned, `unsafe` forbidden) — the
-  working planning loop: durable Restate workflow, metered model gateway with
-  streaming transport, hash-chained Postgres evidence store, policy engine,
-  and the `salsa` operator CLI ([crates/](crates/))
+- **Rust workspace** (19 crates, toolchain-pinned, `unsafe` forbidden) — the
+  working factory: durable Restate workflows for the planning and execution
+  loops, metered model gateway with streaming transport, hash-chained
+  Postgres evidence store, policy engine, sandboxed stage runner, operator
+  dashboard, and the `salsa` operator CLI ([crates/](crates/))
 
 ## Thesis
 
@@ -204,6 +233,7 @@ outcome is computed from attribution actuals, not estimated
 | `docs/enterprise-gap-ledger.md` | Every deliberate scope cut vs. the enterprise design, with the scaling path |
 | `contracts/` | Versioned JSON Schema envelopes + the invariant test suite — the primary integration boundary |
 | `architecture-artifacts/` | Interactive Archify diagrams (JSON sources, HTML viewers, README snapshots) |
+| `assets/brand/` | MAMBO brand marks (amber folded-ribbon logo + mono variant) |
 | `.agent/` | Versioned skills library (workflow personas consumed by factory stages) |
 | `crates/` | Rust workspace: contracts, intake, policy, orchestration, stage-runner, model-gateway, gh, evidence, `salsa` CLI |
 | `AGENTS.md` | Bootstrap contract for code-writing model sessions (locked) |
