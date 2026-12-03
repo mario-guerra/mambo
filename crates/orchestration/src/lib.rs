@@ -1,5 +1,6 @@
 //! Restate adapters for the durable planning workflow.
 
+pub mod autonomy;
 mod checkout;
 pub mod consumption;
 pub mod decomposition;
@@ -342,6 +343,37 @@ impl PlanWorkflow {
             .append(Json(EvidenceAppendRequest { envelope: bytes }))
             .call()
             .await?;
+        // MAMBO-5-03 (gap #75): a converged (pending) plan reaches
+        // execution-dispatched with no client attached — the factory itself
+        // applies the risk-tiers.v0 plan-approval decision here, through
+        // the same shared machinery the CLI verbs use. T3 parks awaiting a
+        // human; a concurrently attached CLI or a manual verb converges on
+        // the same deterministic dispatch (advisory lock + deterministic
+        // request id + consumer-key CAS make duplicates no-ops).
+        if envelope.outcome.status == contracts::OutcomeStatus::Pending {
+            let repository_root = self.runtime.repository_root.clone();
+            let planning_id = envelope.request_id.to_string();
+            let Json(dispatch) = ctx
+                .run(move || async move {
+                    autonomy::drive_pending_terminal(&repository_root, &planning_id)
+                        .await
+                        .map(Json)
+                        .map_err(TerminalError::new)
+                        .map_err(Into::into)
+                })
+                .name("plan-autonomy")
+                .await?;
+            if let Some(request) = dispatch {
+                // One-way durable submission: the ExecutionWorkflow is
+                // keyed by the deterministic request id, so resubmission
+                // attaches to the running workflow instead of double-
+                // dispatching.
+                let key = request.request_id.to_string();
+                ctx.workflow_client::<ExecutionWorkflowClient>(key)
+                    .execute(Json(request))
+                    .send();
+            }
+        }
         Ok(Json(DurablePlanResponse {
             envelope,
             evidence_seq: appended.seq,

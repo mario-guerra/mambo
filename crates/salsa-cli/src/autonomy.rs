@@ -1,134 +1,30 @@
-//! Policy auto-approval of converged plans (risk-tiers.v0).
+//! Observer of policy-driven plan autonomy (risk-tiers.v0, MAMBO-5-03).
 //!
 //! The policy of record, `docs/policies/risk-tiers.md` (cited by envelopes
 //! as `risk-tiers.v0`), states that plan approval is Auto for tiers T0, T1,
 //! and T2 and human-only for T3, and that no workflow hardcodes a
-//! human-in-the-loop step. This module is the enforcement point: when the
-//! plan watch observes a converged (pending) planning terminal, the policy
-//! engine grants the digest-bound plan approval attributed to
-//! [`policy::POLICY_PRINCIPAL`] through the exact reserve-and-grant path a
-//! human approval takes (`approve_plan_inner`), dispatches execution, and
-//! chains eligible members until a disposition that needs a human:
-//! publication (an accountable operator verb), a declared member gate
-//! (SALSA-3-24), or an escalation. T3 plans park pending exactly as before,
-//! awaiting an accountable human `mambo approve plan`.
+//! human-in-the-loop step. Since MAMBO-5-03 (gap #75) the enforcement
+//! point is server-side: the planning workflow's pending terminal runs the
+//! shared driver in [`orchestration::autonomy`], which grants the
+//! digest-bound plan approval attributed to `policy::POLICY_PRINCIPAL`
+//! and dispatches each eligible member with no client attached. The watch
+//! loop here is a pure observer for T0-T2: it derives the same
+//! deterministic execution identities from durable records, renders the
+//! legible transition lines, and watches each execution to its terminal —
+//! it never grants or dispatches. T3 plans park pending exactly as
+//! before, awaiting an accountable human `mambo approve plan`.
 
 use std::process::ExitCode;
 
-use approvals::{ApprovalState, Approvals};
 use contracts::{PolicyDecisionValue, RiskTier};
 use evidence::EvidenceStore;
-use identity::IdentityPolicy;
-use orchestration::execution::closure::{self, ClosureDecision};
-use policy::{POLICY_PRINCIPAL, POLICY_VERSION, plan_approval_decision};
-use uuid::Uuid;
-
-use crate::{
-    CommandFailure, approve_plan_inner, execute, identity_check, parse_request_records, plan,
+use orchestration::{
+    autonomy::{assemble_plan_facts, current_tier, member_execution_request_id},
+    execution::closure::{self, ClosureDecision},
 };
+use policy::{POLICY_VERSION, plan_approval_decision};
 
-/// One policy step over a pending plan: the tier-driven approval decision
-/// plus, on the auto path, the resulting dispatch or parked disposition.
-pub(crate) enum AutoStep {
-    /// risk-tiers.v0 requires a human: the plan stays parked pending.
-    AwaitingHuman { tier: RiskTier },
-    /// The policy principal granted the digest-bound approval (or an
-    /// existing reserved grant was reconciled) and the next eligible member
-    /// was dispatched to the execution ingress.
-    Dispatched {
-        tier: RiskTier,
-        execution_request_id: Uuid,
-        member_id: String,
-        ticket_index: u32,
-    },
-    /// The sequencer refuses further dispatch: publication, member gate,
-    /// escalation, in-doubt, or completion. Rendered by
-    /// [`execute::render_non_eligible`].
-    Parked { decision: ClosureDecision },
-}
-
-/// The risk tier of the request's latest evidence record. Consumption
-/// narrations preserve the newest policy block, so a mid-flight raise
-/// (tiers are never lowered) is always visible here.
-pub(crate) async fn current_tier(
-    pool: &sqlx::PgPool,
-    request_id: &str,
-) -> Result<RiskTier, CommandFailure> {
-    let evidence = EvidenceStore::new(pool.clone());
-    let records = evidence
-        .get_by_request_id(request_id)
-        .await
-        .map_err(|error| CommandFailure::new(error.to_string()))?;
-    if records.is_empty() {
-        return Err(CommandFailure::not_found(format!(
-            "evidence request id not found: {request_id}"
-        )));
-    }
-    let history = parse_request_records(&records).map_err(CommandFailure::new)?;
-    let latest = history.last().expect("non-empty history has a last record");
-    Ok(latest.envelope.risk_tier())
-}
-
-/// Applies risk-tiers.v0 to one pending plan and, when the decision is
-/// Auto, performs exactly one approve-and-dispatch step through the same
-/// machinery a human-driven `mambo approve plan` and `mambo execute` use.
-///
-/// The decision reads the latest record's tier, so a raised tier governs.
-/// Idempotent across retries: an existing reserved approval bound to the
-/// same gate and plan digest is reused instead of minting a duplicate.
-pub(crate) async fn auto_step(
-    pool: &sqlx::PgPool,
-    identity: &IdentityPolicy,
-    ingress_url: Option<&str>,
-    request_id: &str,
-) -> Result<AutoStep, CommandFailure> {
-    let tier = current_tier(pool, request_id).await?;
-    if plan_approval_decision(tier) == PolicyDecisionValue::HumanApprovalRequired {
-        return Ok(AutoStep::AwaitingHuman { tier });
-    }
-
-    let context = execute::assemble_plan_facts(pool, request_id).await?;
-    let (ticket_index, member_id) = match closure::derive(&context.facts) {
-        Ok(ClosureDecision::NextMember {
-            ticket_index,
-            member_id,
-        }) => (ticket_index, member_id),
-        Ok(decision) => return Ok(AutoStep::Parked { decision }),
-        Err(refusal) => return Err(CommandFailure::new(format!("invalid lineage: {refusal}"))),
-    };
-
-    let Some(ingress_url) = ingress_url else {
-        return Err(CommandFailure::new(format!(
-            "{} must be set to dispatch execution",
-            execute::INGRESS_URL_ENV
-        )));
-    };
-
-    // Reconcile before granting: a reserved approval already bound to the
-    // dispatch gate and this plan digest (from a prior interrupted step or
-    // an earlier human grant) is consumed by the dispatch below; minting a
-    // second one would make selection ambiguous.
-    let rows = Approvals::new(pool.clone())
-        .for_request(request_id)
-        .await
-        .map_err(|error| CommandFailure::new(error.to_string()))?;
-    let already_reserved = rows.iter().any(|row| {
-        row.state == ApprovalState::Reserved
-            && row.gate == crate::PLAN_APPROVAL_GATE
-            && row.approved_digest == context.facts.plan_digest
-    });
-    if !already_reserved {
-        approve_plan_inner(pool, identity, request_id, POLICY_PRINCIPAL, false, None).await?;
-    }
-
-    let execution_request_id = execute::execute_inner(pool, ingress_url, request_id).await?;
-    Ok(AutoStep::Dispatched {
-        tier,
-        execution_request_id,
-        member_id,
-        ticket_index,
-    })
-}
+use crate::{execute, plan};
 
 /// The legible transition line for the first auto-approved dispatch.
 fn converged_auto_line(tier: RiskTier) -> String {
@@ -157,48 +53,70 @@ fn member_auto_line(tier: RiskTier, member_id: &str, ticket_index: u32) -> Strin
     )
 }
 
-/// Drives a pending plan after its watch reached the converged terminal:
-/// prints the policy transition, then on the auto path chains every
-/// eligible member to completion, watching each execution to its terminal.
-/// Stops at terminal acceptance of the whole plan, a legitimate escalation,
-/// or any disposition that policy leaves to a human (publication, member
-/// gates, T3 approval).
-pub(crate) async fn drive_pending_plan(
+/// Observes a pending plan after its watch reached the converged terminal.
+/// T3 prints the awaiting-human line and returns, exactly as before. For
+/// T0-T2 the server-side driver owns granting and dispatch; this loop
+/// derives the same deterministic execution request id the driver
+/// converges on, prints the policy transition lines, and watches each
+/// execution to its terminal. Stops at terminal acceptance of the whole
+/// plan, a legitimate escalation, or any disposition that policy leaves
+/// to a human (publication, member gates, T3 approval).
+pub(crate) async fn observe_pending_plan(
     pool: &sqlx::PgPool,
     request_id: &str,
 ) -> Result<ExitCode, String> {
-    let identity = identity_check::load_repository_policy()?;
-    let ingress_url = std::env::var(execute::INGRESS_URL_ENV).ok();
+    let tier = current_tier(pool, request_id)
+        .await
+        .map_err(|failure| failure.message)?;
+    if plan_approval_decision(tier) == PolicyDecisionValue::HumanApprovalRequired {
+        println!("{}", awaiting_human_line(tier, request_id));
+        return Ok(ExitCode::SUCCESS);
+    }
     let mut first = true;
     loop {
-        let step = auto_step(pool, &identity, ingress_url.as_deref(), request_id)
+        let context = assemble_plan_facts(pool, request_id)
             .await
             .map_err(|failure| failure.message)?;
-        let (execution_request_id, dispatched_line) = match step {
-            AutoStep::AwaitingHuman { tier } => {
-                println!("{}", awaiting_human_line(tier, request_id));
-                return Ok(ExitCode::SUCCESS);
-            }
-            AutoStep::Parked { decision } => {
-                println!("{}", execute::render_non_eligible(&decision));
-                return Ok(parked_exit_code(&decision));
-            }
-            AutoStep::Dispatched {
-                tier,
-                execution_request_id,
-                member_id,
+        let decision = closure::derive(&context.facts)
+            .map_err(|refusal| format!("invalid lineage: {refusal}"))?;
+        let execution_request_id = match decision {
+            ClosureDecision::NextMember {
                 ticket_index,
+                member_id,
             } => {
+                // The driver's deterministic identity for this member: the
+                // observer watches it without racing the server (or a
+                // manual `mambo execute`) for the dispatch itself.
+                let evidence = EvidenceStore::new(pool.clone());
+                let id = member_execution_request_id(
+                    &evidence,
+                    context.planning_request_id,
+                    ticket_index,
+                    &context.facts.plan_digest,
+                )
+                .await
+                .map_err(|failure| failure.message)?;
                 let line = if first {
                     converged_auto_line(tier)
                 } else {
                     member_auto_line(tier, &member_id, ticket_index)
                 };
-                first = false;
-                (execution_request_id, line)
+                println!("{line}");
+                id
+            }
+            // A consumed dispatch without terminal evidence: the member is
+            // mid-flight (the server drove it before this observer
+            // attached) — watch that execution to its terminal.
+            ClosureDecision::InDoubt {
+                execution_request_id,
+                ..
+            } => execution_request_id,
+            other => {
+                println!("{}", execute::render_non_eligible(&other));
+                return Ok(parked_exit_code(&other));
             }
         };
-        println!("{dispatched_line}");
+        first = false;
         let execution_id = execution_request_id.to_string();
         let (envelope, _seq) = plan::watch_terminal(pool, &execution_id).await?;
         let status = envelope["outcome"]["status"]
@@ -215,17 +133,15 @@ pub(crate) async fn drive_pending_plan(
 
 /// Exit codes for parked chain dispositions: human-owned next steps
 /// (publication, member gate) and completion are successes; escalations
-/// and in-doubt members are failures demanding attention.
+/// are failures demanding attention.
 fn parked_exit_code(decision: &ClosureDecision) -> ExitCode {
     match decision {
         ClosureDecision::Complete
         | ClosureDecision::PublicationParked { .. }
         | ClosureDecision::GateParked { .. } => ExitCode::SUCCESS,
-        ClosureDecision::EscalationParked { .. } | ClosureDecision::InDoubt { .. } => {
-            ExitCode::FAILURE
-        }
-        ClosureDecision::NextMember { .. } => {
-            unreachable!("an eligible member is dispatched, never parked")
+        ClosureDecision::EscalationParked { .. } => ExitCode::FAILURE,
+        ClosureDecision::NextMember { .. } | ClosureDecision::InDoubt { .. } => {
+            unreachable!("eligible and mid-flight members are watched, never parked")
         }
     }
 }

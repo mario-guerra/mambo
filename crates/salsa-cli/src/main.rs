@@ -21,7 +21,7 @@ use std::{
 
 use artifact_store::{ArtifactStore, ArtifactStoreError, Provenance};
 
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use clap::{Parser, Subcommand};
 use consistency::{
     AttributionRecord, SpanRecord,
@@ -36,13 +36,12 @@ use consistency::{
     },
 };
 use contracts::{
-    AcceptanceBasis, Accounting, DispositionResolutionV2, EVIDENCE_SCHEMA_VERSION,
-    EVIDENCE_SCHEMA_VERSION_V1, EVIDENCE_SCHEMA_VERSION_V2, EscalationRecord, EscalationRecordV1,
-    EvidenceApprovalV1, EvidenceEnvelope, EvidenceEnvelopeV1, EvidenceEnvelopeV2, EvidenceOutcome,
-    EvidenceOutcomeV1, EvidenceOutcomeV2, EvidenceRequestTypeV1, EvidenceSchemaVersionProbe,
-    ModelInvocation, OutcomeStatus, PROGRAM_EVIDENCE_SCHEMA_VERSION, ProgramEvidenceEnvelope,
-    ProgramRequestEnvelope, ProgramStageName, RiskTier, StageContract, StageName, StageNameV1,
-    StageRecordV1,
+    AcceptanceBasis, Accounting, DispositionResolutionV2, EVIDENCE_SCHEMA_VERSION_V1,
+    EVIDENCE_SCHEMA_VERSION_V2, EscalationRecord, EscalationRecordV1, EvidenceApprovalV1,
+    EvidenceEnvelope, EvidenceEnvelopeV1, EvidenceEnvelopeV2, EvidenceOutcome, EvidenceOutcomeV1,
+    EvidenceOutcomeV2, EvidenceRequestTypeV1, EvidenceSchemaVersionProbe, ModelInvocation,
+    OutcomeStatus, PROGRAM_EVIDENCE_SCHEMA_VERSION, ProgramEvidenceEnvelope,
+    ProgramRequestEnvelope, ProgramStageName, StageContract, StageName,
 };
 use evidence::{
     ChainBreak, ChainVerification, EvidenceError, EvidenceRecord, EvidenceStore,
@@ -1052,8 +1051,13 @@ fn evidence_command(request_id: &str, raw: bool, hash: bool, verify: bool) -> Ex
     }
 }
 
-/// The one wired approval gate: the happy gate's plan approval (SALSA-2-05).
-const PLAN_APPROVAL_GATE: &str = "happy-gate";
+// The envelope reasoning and approval/dispatch machinery moved to
+// `orchestration::autonomy` (MAMBO-5-03, gap #75) so the planning
+// workflow's pending terminal and the CLI verbs share one implementation.
+pub(crate) use orchestration::autonomy::{
+    DriverFailure, LatestEnvelope, RequestRecord, approve_plan_inner, assert_located_digest,
+    parse_request_records, plan_digest_at_or_before, validate_disposition_linkage,
+};
 
 /// A command failure with its message and process exit code.
 #[derive(Debug)]
@@ -1078,314 +1082,16 @@ impl CommandFailure {
     }
 }
 
-/// The latest evidence envelope for a request, dispatched by its declared
-/// schema version only — never by guessing.
-enum LatestEnvelope {
-    V0(Box<EvidenceEnvelope>),
-    V1(Box<EvidenceEnvelopeV1>),
-    V2(Box<EvidenceEnvelopeV2>),
-}
-
-impl LatestEnvelope {
-    fn parse(envelope_bytes: &[u8]) -> Result<Self, String> {
-        let probe: EvidenceSchemaVersionProbe = serde_json::from_slice(envelope_bytes)
-            .map_err(|error| format!("latest evidence envelope is invalid: {error}"))?;
-        if probe.schema_version == EVIDENCE_SCHEMA_VERSION {
-            let envelope: EvidenceEnvelope = serde_json::from_slice(envelope_bytes)
-                .map_err(|error| format!("latest evidence envelope is invalid: {error}"))?;
-            Ok(Self::V0(Box::new(envelope)))
-        } else if probe.schema_version == EVIDENCE_SCHEMA_VERSION_V1 {
-            let envelope: EvidenceEnvelopeV1 = serde_json::from_slice(envelope_bytes)
-                .map_err(|error| format!("latest evidence envelope is invalid: {error}"))?;
-            Ok(Self::V1(Box::new(envelope)))
-        } else if probe.schema_version == EVIDENCE_SCHEMA_VERSION_V2 {
-            let envelope: EvidenceEnvelopeV2 = serde_json::from_slice(envelope_bytes)
-                .map_err(|error| format!("latest evidence envelope is invalid: {error}"))?;
-            Ok(Self::V2(Box::new(envelope)))
+/// The shared autonomy driver reports failures transport-agnostically;
+/// the CLI maps its not-found flag to the distinct not-found exit code.
+impl From<DriverFailure> for CommandFailure {
+    fn from(failure: DriverFailure) -> Self {
+        if failure.not_found {
+            Self::not_found(failure.message)
         } else {
-            Err(format!(
-                "latest evidence envelope declares unsupported schema_version {:?}",
-                probe.schema_version
-            ))
+            Self::new(failure.message)
         }
     }
-
-    fn outcome_status(&self) -> OutcomeStatus {
-        match self {
-            Self::V0(envelope) => envelope.outcome.status,
-            Self::V1(envelope) => envelope.outcome.status,
-            Self::V2(envelope) => envelope.outcome.status,
-        }
-    }
-
-    /// The record's policy risk tier. Every schema version carries the same
-    /// `policy.risk_tier` structure, and consumption narrations preserve the
-    /// latest record's policy block, so the latest record always reflects a
-    /// mid-flight tier raise (tiers are never lowered).
-    fn risk_tier(&self) -> RiskTier {
-        match self {
-            Self::V0(envelope) => envelope.policy.risk_tier,
-            Self::V1(envelope) => envelope.policy.risk_tier,
-            Self::V2(envelope) => envelope.policy.risk_tier,
-        }
-    }
-
-    /// The v2 disposition-resolution linkage, present only on a declared-v2
-    /// accepted/rejected resolution record. v0/v1 records never carry one.
-    fn disposition(&self) -> Option<&DispositionResolutionV2> {
-        match self {
-            Self::V0(_) | Self::V1(_) => None,
-            Self::V2(envelope) => envelope.outcome.disposition.as_ref(),
-        }
-    }
-
-    /// The escalation diagnosis (gate, iterations, defects) carried by an
-    /// escalated outcome, when present.
-    fn escalation_diagnosis(&self) -> Option<(&str, u32, &[String])> {
-        match self {
-            Self::V0(envelope) => envelope
-                .outcome
-                .escalation
-                .as_ref()
-                .map(|record| (record.gate.as_str(), record.iterations, &record.defects[..])),
-            Self::V1(envelope) => envelope
-                .outcome
-                .escalation
-                .as_ref()
-                .map(|record| (record.gate.as_str(), record.iterations, &record.defects[..])),
-            Self::V2(envelope) => envelope
-                .outcome
-                .escalation
-                .as_ref()
-                .map(|record| (record.gate.as_str(), record.iterations, &record.defects[..])),
-        }
-    }
-
-    /// The top-level digest-bound approval entries (v0 has none).
-    fn approvals(&self) -> &[EvidenceApprovalV1] {
-        match self {
-            Self::V0(_) => &[],
-            Self::V1(envelope) => envelope.approvals.as_deref().unwrap_or_default(),
-            Self::V2(envelope) => envelope.approvals.as_deref().unwrap_or_default(),
-        }
-    }
-
-    /// Whether any stage of this record is plan-producing (architect or
-    /// revise) — the E2-17 boundary scan distinguishes "this record carries
-    /// no plan" (keep scanning) from "this record's plan stage is malformed"
-    /// (fail closed in `plan_digest`).
-    fn has_plan_producing_stage(&self) -> bool {
-        match self {
-            Self::V0(envelope) => envelope
-                .stages
-                .iter()
-                .any(|stage| matches!(stage.name, StageName::Architect | StageName::Revise)),
-            Self::V1(envelope) => has_plan_producing_stage_v1(&envelope.stages),
-            Self::V2(envelope) => has_plan_producing_stage_v1(&envelope.stages),
-        }
-    }
-
-    /// Locates the gated plan digest: the single `artifacts` entry of the
-    /// last plan-producing stage (`architect` or `revise`). The happy-gate
-    /// record carries the gate's own verdict output, not the plan, so it is
-    /// never used. Fails closed when no plan-producing stage exists or its
-    /// artifacts are not exactly one digest.
-    fn plan_digest(&self) -> Result<String, String> {
-        let (name, artifacts) = match self {
-            Self::V0(envelope) => envelope
-                .stages
-                .iter()
-                .rfind(|stage| matches!(stage.name, StageName::Architect | StageName::Revise))
-                .map(|stage| (stage.name.as_str(), stage.artifacts.as_deref()))
-                .ok_or_else(|| {
-                    "latest evidence envelope has no plan-producing stage (architect or revise)"
-                        .to_owned()
-                })?,
-            Self::V1(envelope) => last_plan_producing_stage_v1(&envelope.stages)?,
-            Self::V2(envelope) => last_plan_producing_stage_v1(&envelope.stages)?,
-        };
-        let artifacts = artifacts.unwrap_or_default();
-        let [digest] = artifacts else {
-            return Err(format!(
-                "plan-producing stage {name} must carry exactly one artifacts entry, found {}",
-                artifacts.len()
-            ));
-        };
-        if !approvals::is_digest(digest) {
-            return Err(format!(
-                "plan-producing stage {name} artifact is not a sha256 digest reference: {digest}"
-            ));
-        }
-        Ok(digest.clone())
-    }
-
-    /// The accountable principal of the last plan-producing stage, when
-    /// recorded (SALSA-2-06 producer-self-approval rule). v0 stage records
-    /// carry no actor, so a v0 plan has no reconstructible producer. All
-    /// identity rules bind on `actor.accountable`, never on `performer`.
-    fn plan_producer_accountable(&self) -> Option<String> {
-        match self {
-            Self::V0(_) => None,
-            Self::V1(envelope) => plan_producer_accountable_v1(&envelope.stages),
-            Self::V2(envelope) => plan_producer_accountable_v1(&envelope.stages),
-        }
-    }
-
-    /// Builds a v1 evidence envelope for the same request carrying forward
-    /// provenance, policy, and economics. v0 stage records cannot be
-    /// re-asserted in v1 (no recorded actor), so `stages` is empty: the
-    /// record narrates the approval event; the state-machine row stays
-    /// authoritative for consumption (N4/N5).
-    fn derived_v1(&self, outcome: EvidenceOutcomeV1) -> EvidenceEnvelopeV1 {
-        let (request_id, provenance, policy, economics) = match self {
-            Self::V0(envelope) => (
-                envelope.request_id,
-                envelope.provenance.clone(),
-                envelope.policy.clone(),
-                envelope.economics.clone(),
-            ),
-            Self::V1(envelope) => (
-                envelope.request_id,
-                envelope.provenance.clone(),
-                envelope.policy.clone(),
-                envelope.economics.clone(),
-            ),
-            Self::V2(envelope) => (
-                envelope.request_id,
-                envelope.provenance.clone(),
-                envelope.policy.clone(),
-                envelope.economics.clone(),
-            ),
-        };
-        EvidenceEnvelopeV1 {
-            schema_version: EVIDENCE_SCHEMA_VERSION_V1.to_owned(),
-            request_id,
-            request_type: EvidenceRequestTypeV1::Plan,
-            provenance,
-            stages: Vec::new(),
-            compensations: None,
-            checks: None,
-            policy,
-            economics,
-            decisions: None,
-            approvals: None,
-            pull_request: None,
-            release: None,
-            outcome,
-        }
-    }
-
-    /// Builds the v2 disposition-resolution envelope for the same request,
-    /// mirroring `derived_v1`: provenance, policy, and economics carry
-    /// forward; `stages` is empty (the record narrates the human disposition,
-    /// never re-asserts planning stages); the resolved escalation is
-    /// identified only by the explicit v2 linkage fields in `outcome`.
-    fn derived_v2(&self, outcome: EvidenceOutcomeV2) -> EvidenceEnvelopeV2 {
-        let base = self.derived_v1(EvidenceOutcomeV1 {
-            status: outcome.status,
-            acceptance_basis: None,
-            measures: None,
-            escalation: None,
-        });
-        EvidenceEnvelopeV2 {
-            schema_version: EVIDENCE_SCHEMA_VERSION_V2.to_owned(),
-            request_id: base.request_id,
-            request_type: base.request_type,
-            provenance: base.provenance,
-            stages: Vec::new(),
-            compensations: None,
-            checks: None,
-            policy: base.policy,
-            economics: base.economics,
-            decisions: None,
-            approvals: None,
-            consumptions: None,
-            pull_request: None,
-            release: None,
-            outcome,
-        }
-    }
-}
-
-/// Whether a v1/v2 stage list contains a plan-producing stage.
-fn has_plan_producing_stage_v1(stages: &[StageRecordV1]) -> bool {
-    stages
-        .iter()
-        .any(|stage| matches!(stage.name, StageNameV1::Architect | StageNameV1::Revise))
-}
-
-/// The last plan-producing stage of a v1/v2 stage list: its name and
-/// artifacts, or an error when none exists.
-fn last_plan_producing_stage_v1(
-    stages: &[StageRecordV1],
-) -> Result<(&str, Option<&[String]>), String> {
-    stages
-        .iter()
-        .rfind(|stage| matches!(stage.name, StageNameV1::Architect | StageNameV1::Revise))
-        .map(|stage| (stage.name.as_str(), stage.artifacts.as_deref()))
-        .ok_or_else(|| {
-            "latest evidence envelope has no plan-producing stage (architect or revise)".to_owned()
-        })
-}
-
-/// The accountable actor of the last plan-producing stage of a v1/v2 stage
-/// list, when the stage records one.
-fn plan_producer_accountable_v1(stages: &[StageRecordV1]) -> Option<String> {
-    stages
-        .iter()
-        .rfind(|stage| matches!(stage.name, StageNameV1::Architect | StageNameV1::Revise))
-        .and_then(|stage| stage.actor.as_ref())
-        .map(|actor| actor.accountable.clone())
-}
-
-/// The producer counterpart of `plan_digest_at_or_before`: the accountable
-/// actor of the plan-producing stage whose digest an escalation-resolving
-/// approval binds (same E2-17 boundary scan).
-fn plan_producer_accountable_at_or_before(
-    history: &[RequestRecord],
-    boundary_index: usize,
-) -> Option<String> {
-    history[..=boundary_index]
-        .iter()
-        .rfind(|record| record.envelope.has_plan_producing_stage())
-        .and_then(|record| record.envelope.plan_producer_accountable())
-}
-
-/// N3's `--digest` assertion for scripted use: the located digest must match
-/// the asserted one exactly; a mismatch fails closed.
-fn assert_located_digest(located: &str, asserted: Option<&str>) -> Result<(), String> {
-    match asserted {
-        Some(asserted) if asserted != located => Err(format!(
-            "located plan digest {located} does not match asserted --digest {asserted}"
-        )),
-        _ => Ok(()),
-    }
-}
-
-/// One evidence record of a single request with its envelope parsed by
-/// declared version — the unit of history-aware approval, escalation, and
-/// consistency reasoning (SALSA-2-14).
-struct RequestRecord {
-    seq: i64,
-    record_hash: String,
-    envelope: LatestEnvelope,
-}
-
-/// Parses every record of one request's ordered history by declared schema
-/// version only; any malformed or unsupported record fails the whole read.
-fn parse_request_records(records: &[EvidenceRecord]) -> Result<Vec<RequestRecord>, String> {
-    records
-        .iter()
-        .map(|record| {
-            let envelope = LatestEnvelope::parse(&record.envelope)
-                .map_err(|error| format!("evidence seq {}: {error}", record.seq))?;
-            Ok(RequestRecord {
-                seq: record.seq,
-                record_hash: record.record_hash.clone(),
-                envelope,
-            })
-        })
-        .collect()
 }
 
 /// Whether a value has the evidence-chain record-hash form: exactly 64
@@ -1395,217 +1101,6 @@ fn is_chain_record_hash(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-/// The §4.3 fail-closed linkage algorithm for the disposition-resolution
-/// record at `resolution_index` of one request's seq-ordered history,
-/// returning the index of the escalated record it resolves. The history is
-/// already scoped to a single request, which discharges the same-request
-/// step; every other mismatch — missing record, hash mismatch,
-/// non-escalated source, intervening record, malformed verdict shape — is
-/// invalid or ambiguous linkage and fails closed.
-fn validate_disposition_linkage(
-    history: &[RequestRecord],
-    resolution_index: usize,
-) -> Result<usize, String> {
-    let resolution = &history[resolution_index];
-    let Some(disposition) = resolution.envelope.disposition() else {
-        return Err(format!(
-            "evidence seq {} is not a disposition-resolution record",
-            resolution.seq
-        ));
-    };
-    // The resolution itself must be a well-formed human verdict: accepted on
-    // a human-verdict basis, or rejected without claiming one.
-    let status = resolution.envelope.outcome_status();
-    let claims_human_verdict = match &resolution.envelope {
-        LatestEnvelope::V2(envelope) => envelope
-            .outcome
-            .acceptance_basis
-            .as_ref()
-            .is_some_and(|basis| basis.contains(&AcceptanceBasis::HumanVerdict)),
-        LatestEnvelope::V0(_) | LatestEnvelope::V1(_) => false,
-    };
-    match status {
-        OutcomeStatus::Accepted if !claims_human_verdict => {
-            return Err(format!(
-                "accepted disposition resolution at seq {} does not rest on a human verdict",
-                resolution.seq
-            ));
-        }
-        OutcomeStatus::Rejected if claims_human_verdict => {
-            return Err(format!(
-                "rejected disposition resolution at seq {} claims a human-verdict acceptance",
-                resolution.seq
-            ));
-        }
-        OutcomeStatus::Accepted | OutcomeStatus::Rejected => {}
-        other => {
-            return Err(format!(
-                "disposition resolution at seq {} has outcome {}, expected accepted or rejected",
-                resolution.seq,
-                other.as_str()
-            ));
-        }
-    }
-    // (1) The resolved record must exist in this request's history.
-    let Ok(resolves_seq) = i64::try_from(disposition.resolves_evidence_seq) else {
-        return Err(format!(
-            "disposition resolution at seq {} names an out-of-range resolves_evidence_seq",
-            resolution.seq
-        ));
-    };
-    let Some(resolved_index) = history.iter().position(|record| record.seq == resolves_seq) else {
-        return Err(format!(
-            "disposition resolution at seq {} resolves seq {resolves_seq}, which is not a \
-             record of this request",
-            resolution.seq
-        ));
-    };
-    // (2) Its record hash must match the linkage exactly.
-    if history[resolved_index].record_hash != disposition.resolves_record_hash {
-        return Err(format!(
-            "disposition resolution at seq {} names record hash {} but seq {resolves_seq} has \
-             record hash {}",
-            resolution.seq, disposition.resolves_record_hash, history[resolved_index].record_hash
-        ));
-    }
-    // (4) The resolved record must be an escalation.
-    if history[resolved_index].envelope.outcome_status() != OutcomeStatus::Escalated {
-        return Err(format!(
-            "disposition resolution at seq {} resolves seq {resolves_seq}, whose outcome is {} \
-             rather than escalated",
-            resolution.seq,
-            history[resolved_index].envelope.outcome_status().as_str()
-        ));
-    }
-    // (5)+(6) It must immediately precede the resolution: any intervening
-    // record makes the disposition stale or ambiguous.
-    if resolved_index + 1 != resolution_index {
-        return Err(format!(
-            "disposition resolution at seq {} does not immediately follow the escalation at \
-             seq {resolves_seq}; the linkage is stale or ambiguous",
-            resolution.seq
-        ));
-    }
-    Ok(resolved_index)
-}
-
-/// E2-17 historical boundary: the digest an approval binds comes from the
-/// last plan-producing (`architect` or `revise`) record of this request's
-/// own history at or before the boundary — the resolved escalation for an
-/// escalation-resolving approval, the latest record for an ordinary pending
-/// grant. That record's last plan-producing stage must carry exactly one
-/// canonical digest. A digest appearing only after the boundary, or only in
-/// another request, never qualifies; no qualifying stage fails closed.
-fn plan_digest_at_or_before(
-    history: &[RequestRecord],
-    boundary_index: usize,
-) -> Result<String, String> {
-    history[..=boundary_index]
-        .iter()
-        .rfind(|record| record.envelope.has_plan_producing_stage())
-        .ok_or_else(|| {
-            "no plan-producing stage (architect or revise) exists in the request history at or \
-             before the approval boundary"
-                .to_owned()
-        })?
-        .envelope
-        .plan_digest()
-}
-
-/// Where an approval's plan digest must be located.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ApprovalPath {
-    /// The latest record is the pending plan itself.
-    Pending,
-    /// The latest record is an accepted disposition resolution; the digest
-    /// comes from the planning history at or before the resolved escalation.
-    ResolvedEscalation { escalation_index: usize },
-}
-
-/// History-aware replacement for the pre-2-14 status-only precondition: a
-/// pending plan approves as before; an escalated plan approves only through
-/// an accepted, validly linked disposition resolution plus
-/// `--resolve-escalation`; a rejected disposition stays unapprovable; every
-/// other terminal, malformed, or ambiguous state fails closed.
-fn approval_eligibility(
-    request_id: &str,
-    history: &[RequestRecord],
-    resolve_escalation: bool,
-) -> Result<ApprovalPath, String> {
-    let latest = history
-        .last()
-        .ok_or_else(|| "request has no evidence records".to_owned())?;
-    let status = latest.envelope.outcome_status();
-    if status == OutcomeStatus::Pending {
-        return Ok(ApprovalPath::Pending);
-    }
-    if status == OutcomeStatus::Escalated {
-        return Err(if resolve_escalation {
-            format!(
-                "escalated plan has no accepted disposition resolution; run: salsa escalation \
-                 resolve {request_id} --decision accept --approver <principal> \
-                 --disposition-file <path>"
-            )
-        } else {
-            format!(
-                "latest evidence outcome is {}, expected pending",
-                status.as_str()
-            )
-        });
-    }
-    if latest.envelope.disposition().is_some() {
-        let escalation_index = validate_disposition_linkage(history, history.len() - 1)?;
-        if status == OutcomeStatus::Rejected {
-            return Err(
-                "latest disposition resolution is rejected; the request is not approvable \
-                 through --resolve-escalation"
-                    .to_owned(),
-            );
-        }
-        if !resolve_escalation {
-            return Err(
-                "latest evidence record is an accepted disposition resolution; pass \
-                 --resolve-escalation to approve the resolved plan"
-                    .to_owned(),
-            );
-        }
-        return Ok(ApprovalPath::ResolvedEscalation { escalation_index });
-    }
-    let expected = if resolve_escalation {
-        "pending or an accepted disposition resolution"
-    } else {
-        "pending"
-    };
-    Err(format!(
-        "latest evidence outcome is {}, expected {expected}",
-        status.as_str()
-    ))
-}
-
-/// The v1 grant evidence record: top-level digest-bound `approvals[]` entry
-/// plus the accepted outcome on a human verdict.
-fn plan_grant_envelope(
-    latest: &LatestEnvelope,
-    approver: &str,
-    approved_digest: &str,
-    granted_at: DateTime<Utc>,
-) -> Result<Vec<u8>, String> {
-    let mut envelope = latest.derived_v1(EvidenceOutcomeV1 {
-        status: OutcomeStatus::Accepted,
-        acceptance_basis: Some(vec![AcceptanceBasis::HumanVerdict]),
-        measures: None,
-        escalation: None,
-    });
-    envelope.approvals = Some(vec![EvidenceApprovalV1 {
-        gate: PLAN_APPROVAL_GATE.to_owned(),
-        approver: approver.to_owned(),
-        approved_digest: approved_digest.to_owned(),
-        granted_at,
-    }]);
-    serde_json::to_vec(&envelope)
-        .map_err(|error| format!("grant evidence envelope could not be encoded: {error}"))
 }
 
 /// The deterministic defect line a revocation evidence record carries; the
@@ -1685,7 +1180,8 @@ fn approve_plan_command(
             resolve_escalation,
             asserted_digest,
         )
-        .await;
+        .await
+        .map_err(CommandFailure::from);
         pool.close().await;
         result
     });
@@ -1699,110 +1195,6 @@ fn approve_plan_command(
             failure.code
         }
     }
-}
-
-/// Grant flow (N3/N5): locate and display the gated plan digest, reserve the
-/// state-machine row first, then append the grant evidence record. If the
-/// process dies between the two writes, `salsa check consistency` reports
-/// the row-without-evidence gap — detection, not prevention.
-async fn approve_plan_inner(
-    pool: &sqlx::PgPool,
-    policy: &IdentityPolicy,
-    request_id: &str,
-    approver: &str,
-    resolve_escalation: bool,
-    asserted_digest: Option<&str>,
-) -> Result<i64, CommandFailure> {
-    if !approvals::is_principal(approver) {
-        return Err(CommandFailure::new(format!(
-            "approver must be a canonical principal (v1 form): {approver}"
-        )));
-    }
-    let evidence = EvidenceStore::new(pool.clone());
-    let records = evidence
-        .get_by_request_id(request_id)
-        .await
-        .map_err(|error| CommandFailure::new(error.to_string()))?;
-    if records.is_empty() {
-        return Err(CommandFailure::not_found(format!(
-            "evidence request id not found: {request_id}"
-        )));
-    }
-    let history = parse_request_records(&records).map_err(CommandFailure::new)?;
-    let path = approval_eligibility(request_id, &history, resolve_escalation)
-        .map_err(CommandFailure::new)?;
-    // N2: the chronology determines the action this grant exercises — an
-    // ordinary grant from a pending plan is `approve`; a grant through an
-    // accepted disposition resolution is `resolve-escalation`. The policy
-    // must grant it before anything else happens.
-    let action = match path {
-        ApprovalPath::Pending => Action::Approve,
-        ApprovalPath::ResolvedEscalation { .. } => Action::ResolveEscalation,
-    };
-    policy
-        .require(approver, action)
-        .map_err(|error| CommandFailure::new(error.to_string()))?;
-    let latest = &history
-        .last()
-        .expect("eligibility requires a non-empty history")
-        .envelope;
-    // E2-17: a resolved escalation binds the plan digest from the request's
-    // own history at or before the escalation — never from the disposition
-    // record's empty stage list, and never from a later or foreign record.
-    // The pending path uses the same backward scan over the whole history:
-    // a stage-less narration record (such as the consumption entry a
-    // dispatched execution appends) on top of the terminal plan must not
-    // make the plan unapprovable for a retry (SALSA-2-15 dogfood glue).
-    let digest = match path {
-        ApprovalPath::Pending => plan_digest_at_or_before(&history, history.len() - 1),
-        ApprovalPath::ResolvedEscalation { escalation_index } => {
-            plan_digest_at_or_before(&history, escalation_index)
-        }
-    }
-    .map_err(CommandFailure::new)?;
-    assert_located_digest(&digest, asserted_digest).map_err(CommandFailure::new)?;
-    // N2: the producer of the gated plan can never approve it, regardless
-    // of grants. The producer is the accountable actor of the stage that
-    // carries the located digest (v0 stages record no actor).
-    let producer = match path {
-        ApprovalPath::Pending => {
-            plan_producer_accountable_at_or_before(&history, history.len() - 1)
-        }
-        ApprovalPath::ResolvedEscalation { escalation_index } => {
-            plan_producer_accountable_at_or_before(&history, escalation_index)
-        }
-    };
-    if producer.as_deref() == Some(approver) {
-        return Err(CommandFailure::new(format!(
-            "identity denial: principal={approver} action={action} rule=producer_self_approval \
-             (the approver is the accountable producer of the gated plan)"
-        )));
-    }
-    println!("plan digest: {digest}");
-
-    let store = approvals::Approvals::new(pool.clone());
-    let approval_id = store
-        .reserve(
-            policy,
-            action,
-            request_id,
-            PLAN_APPROVAL_GATE,
-            &digest,
-            approver,
-        )
-        .await
-        .map_err(|error| CommandFailure::new(error.to_string()))?;
-    println!("approval id: {approval_id}");
-
-    let envelope =
-        plan_grant_envelope(latest, approver, &digest, Utc::now()).map_err(CommandFailure::new)?;
-    let (seq, _) = evidence.append(&envelope).await.map_err(|error| {
-        CommandFailure::new(format!(
-            "approval {approval_id} is reserved but its grant evidence append failed \
-             (salsa check consistency will report the gap): {error}"
-        ))
-    })?;
-    Ok(seq)
 }
 
 // ---------------------------------------------------------------------------
@@ -5047,16 +4439,20 @@ fn emit_consistency_error(json_output: bool, reason: &str, message: &str) {
 
 #[cfg(test)]
 mod tests {
+    use orchestration::autonomy::{
+        ApprovalPath, PLAN_APPROVAL_GATE, approval_eligibility, plan_grant_envelope,
+    };
+
     use super::{
-        ApprovalPath, ApproveCommand, ArtifactCommand, CheckCommand, Cli, Command, CoverageOutcome,
+        ApproveCommand, ArtifactCommand, CheckCommand, Cli, Command, CoverageOutcome,
         DISPOSITION_MEDIA_TYPE, EscalationCommand, EscalationDecision, ImportOutcome,
-        LatestEnvelope, PLAN_APPROVAL_GATE, PendingEscalation, PendingEscalationsOutput,
-        RequestRecord, approval_consistency_issues, approval_eligibility, approve_plan_inner,
-        approve_revoke_inner, assert_located_digest, binding_approvals, consumed_digest_cas_map,
-        coverage_report, disposition_document, disposition_history_issues, identity_check,
-        import_directory, is_artifact_hex_name, parse_request_records, pending_escalations,
-        plan_digest_at_or_before, plan_grant_envelope, pretty_json, resolve_escalation_inner,
-        revocation_defect, revocation_envelope, v1_envelopes, validate_disposition_linkage,
+        LatestEnvelope, PendingEscalation, PendingEscalationsOutput, RequestRecord,
+        approval_consistency_issues, approve_plan_inner, approve_revoke_inner,
+        assert_located_digest, binding_approvals, consumed_digest_cas_map, coverage_report,
+        disposition_document, disposition_history_issues, identity_check, import_directory,
+        is_artifact_hex_name, parse_request_records, pending_escalations, plan_digest_at_or_before,
+        pretty_json, resolve_escalation_inner, revocation_defect, revocation_envelope,
+        v1_envelopes, validate_disposition_linkage,
     };
     use super::{
         ChainVerification, execution_consistency_command, get_by_request_id_database_url,
@@ -8312,61 +7708,15 @@ actions = ["append-evidence"]
         (planning_id, plan_digest, member_ticket_digest)
     }
 
-    /// A minimal HTTP stub standing in for the Restate ingress: accepts
-    /// every request on an ephemeral loopback port (never the reserved
-    /// 9081-9092 range), counts it, and answers 200.
-    fn start_stub_ingress() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("ephemeral port");
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counter = hits.clone();
-        std::thread::spawn(move || {
-            use std::io::{Read, Write};
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { break };
-                let mut buffer = Vec::new();
-                let mut chunk = [0_u8; 4096];
-                // Read until the end of headers plus the declared body.
-                loop {
-                    match stream.read(&mut chunk) {
-                        Ok(0) => break,
-                        Ok(read) => {
-                            buffer.extend_from_slice(&chunk[..read]);
-                            let text = String::from_utf8_lossy(&buffer);
-                            if let Some(header_end) = text.find("\r\n\r\n") {
-                                let content_length = text
-                                    .lines()
-                                    .find_map(|line| {
-                                        line.to_ascii_lowercase()
-                                            .strip_prefix("content-length:")
-                                            .map(|value| value.trim().parse::<usize>())
-                                    })
-                                    .transpose()
-                                    .ok()
-                                    .flatten()
-                                    .unwrap_or(0);
-                                if buffer.len() >= header_end + 4 + content_length {
-                                    break;
-                                }
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let _ = stream.write_all(
-                    b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
-                );
-            }
-        });
-        (url, hits)
-    }
-
-    /// A converged T0 plan is approved by the policy principal through the
-    /// same digest-bound reserve + grant path a human approval takes,
-    /// execution is dispatched without any operator command, admission
-    /// consumes the auto-approval exactly like a human one, and after the
-    /// member is accepted the chain parks at publication (a human verb).
+    /// MAMBO-5-03 (gap #75) criterion 1: a converged T0 plan reaches
+    /// execution-dispatched with NO client driver — the server-side
+    /// driver (the same step the planning workflow's pending terminal
+    /// runs) grants the policy-principal approval through the exact
+    /// digest-bound reserve + grant path a human approval takes and
+    /// prepares the member dispatch purely from durable records.
+    /// Admission consumes the auto-approval exactly like a human one, and
+    /// after the member is accepted the chain parks at publication (a
+    /// human verb).
     #[test]
     #[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
     fn policy_auto_approval_dispatches_a_converged_t0_plan() {
@@ -8379,33 +7729,35 @@ actions = ["append-evidence"]
                 let (planning_id, plan_digest, member_ticket_digest) =
                     seed_autonomy_plan(&writer, "T0").await;
                 let planning = planning_id.to_string();
-                let (ingress_url, hits) = start_stub_ingress();
 
-                let step = crate::autonomy::auto_step(
+                let step = orchestration::autonomy::plan_autonomy_step(
                     &writer,
                     &repository_policy,
-                    Some(&ingress_url),
                     &planning,
                 )
                 .await
-                .expect("auto step succeeds for T0");
-                let crate::autonomy::AutoStep::Dispatched {
+                .expect("server autonomy step succeeds for T0");
+                let orchestration::autonomy::AutonomyStep::Dispatch {
                     tier,
-                    execution_request_id,
+                    request,
                     member_id,
                     ticket_index,
                 } = step
                 else {
                     panic!("expected a dispatched member");
                 };
+                let execution_request_id = request.request_id;
                 assert_eq!(tier, contracts::RiskTier::T0);
                 assert_eq!(ticket_index, 0);
                 assert_eq!(member_id, format!("{AUTONOMY_PARENT_ID}-A"));
-                assert_eq!(
-                    hits.load(std::sync::atomic::Ordering::SeqCst),
-                    1,
-                    "the ingress received exactly one submission"
-                );
+                assert_eq!(request.planning_request_id, planning_id);
+                assert_eq!(request.asserted_plan_digest, plan_digest);
+                assert_eq!(request.ticket_index, 0);
+                assert_eq!(request.parent_ticket_id, AUTONOMY_PARENT_ID);
+                assert_eq!(request.retry_of, None);
+                // The execution identity is a pure function of durable
+                // records, so any concurrent driver converges on it.
+                assert_eq!(execution_request_id.get_version_num(), 7);
 
                 // The approval row is digest-bound and attributed to the
                 // policy principal, reserved until admission consumes it.
@@ -8444,11 +7796,35 @@ actions = ["append-evidence"]
                 .unwrap();
                 assert_eq!(dispatches, 1);
 
+                // Idempotent re-drive: a second server step (a replay, or
+                // an attached CLI racing after the fact) reconciles the
+                // same reserved approval and prepares the byte-identical
+                // request — duplicate dispatch is a no-op.
+                let step = orchestration::autonomy::plan_autonomy_step(
+                    &writer,
+                    &repository_policy,
+                    &planning,
+                )
+                .await
+                .expect("second server step succeeds");
+                let orchestration::autonomy::AutonomyStep::Dispatch {
+                    request: replayed, ..
+                } = step
+                else {
+                    panic!("expected the replay to converge on the dispatch");
+                };
+                assert_eq!(
+                    serde_json::to_value(&replayed).unwrap(),
+                    serde_json::to_value(&request).unwrap(),
+                    "the replayed request is identical"
+                );
+                let rows_after = approvals_store.for_request(&planning).await.unwrap();
+                assert_eq!(rows_after.len(), 1, "still exactly one approval row");
+
                 // Admission consumes the auto-approval under the standard
                 // execution consumer key: the blessed consume_verified path,
                 // identical to a human-granted dispatch approval.
-                let consumer_key =
-                    format!("execution:{execution_request_id}:{planning}:0:{plan_digest}");
+                let consumer_key = request.consumer_key();
                 orchestration::consumption::consume_verified(
                     &approvals_store,
                     &ArtifactStore::new(writer.clone()),
@@ -8484,10 +7860,9 @@ actions = ["append-evidence"]
                     .append(&serde_json::to_vec(&accepted).unwrap())
                     .await
                     .expect("accepted execution terminal");
-                let step = crate::autonomy::auto_step(
+                let step = orchestration::autonomy::plan_autonomy_step(
                     &writer,
                     &repository_policy,
-                    Some(&ingress_url),
                     &planning,
                 )
                 .await
@@ -8495,7 +7870,7 @@ actions = ["append-evidence"]
                 assert!(
                     matches!(
                         step,
-                        crate::autonomy::AutoStep::Parked {
+                        orchestration::autonomy::AutonomyStep::Parked {
                             decision: orchestration::execution::closure::ClosureDecision
                                 ::PublicationParked { .. }
                         }
@@ -8537,13 +7912,17 @@ actions = ["append-evidence"]
                     .await
                     .expect("raised-tier record");
 
-                let step = crate::autonomy::auto_step(&writer, &repository_policy, None, &planning)
-                    .await
-                    .expect("the raised-tier decision needs no ingress");
+                let step = orchestration::autonomy::plan_autonomy_step(
+                    &writer,
+                    &repository_policy,
+                    &planning,
+                )
+                .await
+                .expect("the raised-tier decision writes nothing");
                 assert!(
                     matches!(
                         step,
-                        crate::autonomy::AutoStep::AwaitingHuman {
+                        orchestration::autonomy::AutonomyStep::AwaitingHuman {
                             tier: contracts::RiskTier::T3
                         }
                     ),
@@ -8577,17 +7956,21 @@ actions = ["append-evidence"]
                 let (planning_id, plan_digest, _member) = seed_autonomy_plan(&writer, "T3").await;
                 let planning = planning_id.to_string();
 
-                let step = crate::autonomy::auto_step(&writer, &repository_policy, None, &planning)
-                    .await
-                    .expect("the T3 decision needs no ingress");
+                let step = orchestration::autonomy::plan_autonomy_step(
+                    &writer,
+                    &repository_policy,
+                    &planning,
+                )
+                .await
+                .expect("the T3 decision writes nothing");
                 assert!(
                     matches!(
                         step,
-                        crate::autonomy::AutoStep::AwaitingHuman {
+                        orchestration::autonomy::AutonomyStep::AwaitingHuman {
                             tier: contracts::RiskTier::T3
                         }
                     ),
-                    "T3 awaits an accountable human"
+                    "T3 awaits an accountable human (criterion 2: no auto-grant)"
                 );
 
                 // Nothing was written: no approval rows, no new evidence.
@@ -8621,6 +8004,119 @@ actions = ["append-evidence"]
                 assert_eq!(rows[0].approver, "operator/mario-guerra");
                 assert_eq!(rows[0].approved_digest, plan_digest);
                 assert_eq!(rows[0].state, ApprovalState::Reserved);
+            })
+            .await;
+        });
+    }
+
+    /// MAMBO-5-03 (gap #75) criterion 3: the server-side driver and a
+    /// concurrently attached CLI racing on the same converged plan mint
+    /// exactly one approval and record exactly one dispatch. Both drivers
+    /// run the identical shared step (criterion 4: one implementation);
+    /// the per-plan advisory lock serializes the reconcile-then-grant
+    /// section and the deterministic execution request id makes the
+    /// loser's dispatch a byte-identical no-op. The approval is consumed
+    /// exactly once: the second consumption under the same consumer key
+    /// replays instead of double-spending.
+    #[test]
+    #[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
+    fn concurrent_drivers_converge_on_one_approval_and_one_dispatch() {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            with_disposable_database("autonomy_race", |writer| async move {
+                let path =
+                    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/identity.v1.toml");
+                let repository_policy =
+                    identity::IdentityPolicy::load(&path).expect("config loads");
+                let (planning_id, plan_digest, _member) = seed_autonomy_plan(&writer, "T0").await;
+                let planning = planning_id.to_string();
+
+                let (server, client) = tokio::join!(
+                    orchestration::autonomy::plan_autonomy_step(
+                        &writer,
+                        &repository_policy,
+                        &planning
+                    ),
+                    orchestration::autonomy::plan_autonomy_step(
+                        &writer,
+                        &repository_policy,
+                        &planning
+                    ),
+                );
+                let (
+                    orchestration::autonomy::AutonomyStep::Dispatch { request: first, .. },
+                    orchestration::autonomy::AutonomyStep::Dispatch {
+                        request: second, ..
+                    },
+                ) = (
+                    server.expect("server driver succeeds"),
+                    client.expect("client driver succeeds"),
+                )
+                else {
+                    panic!("both racing drivers converge on the dispatch");
+                };
+                assert_eq!(
+                    serde_json::to_value(&first).unwrap(),
+                    serde_json::to_value(&second).unwrap(),
+                    "both drivers prepare the byte-identical request"
+                );
+
+                // Exactly one approval row, attributed to the policy
+                // principal and bound to the plan digest.
+                let approvals_store = approvals::Approvals::new(writer.clone());
+                let rows = approvals_store.for_request(&planning).await.unwrap();
+                assert_eq!(rows.len(), 1, "exactly one approval was minted");
+                assert_eq!(rows[0].approver, policy::POLICY_PRINCIPAL);
+                assert_eq!(rows[0].approved_digest, plan_digest);
+                assert_eq!(rows[0].state, ApprovalState::Reserved);
+
+                // Exactly one grant evidence record (terminal + grant).
+                let evidence = EvidenceStore::new(writer.clone());
+                let records = evidence.get_by_request_id(&planning).await.unwrap();
+                assert_eq!(records.len(), 2, "exactly one grant record was appended");
+
+                // Exactly one dispatch-visibility row for the shared
+                // deterministic execution request id.
+                let (dispatches,): (i64,) = sqlx::query_as(
+                    "SELECT count(*) FROM execution_dispatches \
+                     WHERE planning_request_id = $1::uuid",
+                )
+                .bind(&planning)
+                .fetch_one(&writer)
+                .await
+                .unwrap();
+                assert_eq!(dispatches, 1, "exactly one dispatch was recorded");
+
+                // Exactly one consumption: admission's CAS consumes once
+                // and replays the identical consumer key thereafter.
+                let artifacts = ArtifactStore::new(writer.clone());
+                let consumed = orchestration::consumption::consume_verified(
+                    &approvals_store,
+                    &artifacts,
+                    &evidence,
+                    &first.approval_id,
+                    &first.consumer_key(),
+                    &plan_digest,
+                )
+                .await
+                .expect("first consumption succeeds");
+                assert!(matches!(
+                    consumed.outcome,
+                    approvals::ConsumeOutcome::Consumed
+                ));
+                let replayed = orchestration::consumption::consume_verified(
+                    &approvals_store,
+                    &artifacts,
+                    &evidence,
+                    &first.approval_id,
+                    &first.consumer_key(),
+                    &plan_digest,
+                )
+                .await
+                .expect("replayed consumption is a no-op");
+                assert!(matches!(
+                    replayed.outcome,
+                    approvals::ConsumeOutcome::Replayed
+                ));
             })
             .await;
         });

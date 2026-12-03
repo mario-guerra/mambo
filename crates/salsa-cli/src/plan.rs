@@ -516,9 +516,10 @@ async fn watch_plan_with_pool(pool: &sqlx::PgPool, request_id: &str) -> Result<E
         .as_str()
         .unwrap_or("(unknown)");
     if status == "pending" {
-        // The pending terminal is not a silent stop: the policy decides the
-        // next action (auto-approval and dispatch, or a named human verb).
-        return crate::autonomy::drive_pending_plan(pool, request_id).await;
+        // The pending terminal is not a silent stop: the server-side
+        // driver applies the policy (MAMBO-5-03); the watch observes the
+        // transitions it makes, or names the human verb a T3 plan awaits.
+        return crate::autonomy::observe_pending_plan(pool, request_id).await;
     }
     Ok(finish_watch(&envelope, request_id))
 }

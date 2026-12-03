@@ -12,6 +12,7 @@ chrono = "0.4.45"
 context-snapshot = { path = "../context-snapshot" }
 contracts = { path = "../contracts" }
 evidence = { path = "../evidence" }
+identity = { path = "../identity" }
 intake = { path = "../intake" }
 model-gateway = { path = "../model-gateway" }
 policy = { path = "../policy" }
@@ -19,6 +20,7 @@ restate-sdk = { version = "=0.13.0", default-features = false, features = ["http
 sandbox = { path = "../sandbox" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.154"
+sha2 = "0.10.9"
 sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "runtime-tokio"] }
 stage-runner = { path = "../stage-runner" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
@@ -27,7 +29,6 @@ toml = "0.8"
 uuid = { version = "1.29.3", features = ["serde", "v7"] }
 
 [dev-dependencies]
-identity = { path = "../identity" }
 stage-runner = { path = "../stage-runner", features = ["testing"] }
 tempfile = "3.23.0"
 
