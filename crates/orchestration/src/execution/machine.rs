@@ -101,6 +101,20 @@ pub struct LoopLimits {
     pub test_max_loops: u32,
 }
 
+/// Durable prior-take progress restored by a fix-stage resume (gap #73):
+/// the separated loop counters and per-stage attempt counts recovered from
+/// the escalated terminal's stage records, so resumed dispatch keys
+/// continue the original operation sequence instead of colliding with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FixResumePriors {
+    pub review_holds: u32,
+    pub test_fails: u32,
+    pub code_attempts: u32,
+    pub review_attempts: u32,
+    pub fix_attempts: u32,
+    pub test_attempts: u32,
+}
+
 /// One stage dispatch order: durable identity `(stage, attempt)` plus the
 /// exact named input digests the stage consumes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -214,6 +228,42 @@ impl ExecutionMachine {
             attempts: [0; 4],
         };
         let directive = machine.dispatch(ExecStage::Code);
+        (machine, directive)
+    }
+
+    /// Resumes the SAME take at the fix stage after an operator granted
+    /// additional review loops (gap #73). The caller passes the extended
+    /// limits (`review_max_loops` = the prior contract budget plus the
+    /// grant) and the durable priors; the first directive dispatches `fix`
+    /// with the latest held findings, and the loop then continues normally
+    /// (fix → review → … → test). A further exhaustion under the extended
+    /// budget escalates through the standard defect grammar.
+    #[must_use]
+    pub fn resume_at_fix(
+        limits: LoopLimits,
+        ticket_digest: &str,
+        test_command_digest: &str,
+        patch_digest: &str,
+        findings_digest: &str,
+        priors: FixResumePriors,
+    ) -> (Self, Directive) {
+        let mut machine = Self {
+            limits,
+            ticket_digest: ticket_digest.to_owned(),
+            test_command_digest: test_command_digest.to_owned(),
+            phase: Phase::AwaitFix,
+            patch_digest: Some(patch_digest.to_owned()),
+            findings_digest: Some(findings_digest.to_owned()),
+            review_holds: priors.review_holds,
+            test_fails: priors.test_fails,
+            attempts: [
+                priors.code_attempts,
+                priors.review_attempts,
+                priors.fix_attempts,
+                priors.test_attempts,
+            ],
+        };
+        let directive = machine.dispatch(ExecStage::Fix);
         (machine, directive)
     }
 
@@ -836,6 +886,217 @@ mod tests {
             }
             other => panic!("expected escalation, got {other:?}"),
         }
+    }
+
+    /// Gap #73: a fix-stage resume re-enters the loop at `fix` with the
+    /// durable priors restored — the dispatch continues the original
+    /// attempt sequence and consumes ticket + patch + latest findings.
+    #[test]
+    fn resume_at_fix_dispatches_fix_continuing_the_attempt_sequence() {
+        let priors = FixResumePriors {
+            review_holds: 3,
+            test_fails: 0,
+            code_attempts: 1,
+            review_attempts: 3,
+            fix_attempts: 2,
+            test_attempts: 0,
+        };
+        let extended = LoopLimits {
+            review_max_loops: 4,
+            test_max_loops: 2,
+        };
+        let (machine, directive) = ExecutionMachine::resume_at_fix(
+            extended,
+            &digest(1),
+            &digest(2),
+            &digest(0x30),
+            &digest(0x2f),
+            priors,
+        );
+        let fix = expect_dispatch(directive);
+        assert_eq!(fix.stage, ExecStage::Fix);
+        assert_eq!(fix.attempt, 3, "continues past the prior fix attempts");
+        assert_eq!(
+            fix.inputs,
+            vec![
+                NamedDigest::new("ticket", &digest(1)),
+                NamedDigest::new("patch", &digest(0x30)),
+                NamedDigest::new("findings", &digest(0x2f)),
+            ]
+        );
+        assert_eq!(machine.review_holds(), 3);
+    }
+
+    /// Gap #73: under the extended budget the loop continues normally —
+    /// fix → review (go) → test (pass) converges, with review and test
+    /// attempts continuing the prior sequence.
+    #[test]
+    fn resumed_fix_converges_under_the_extended_budget() {
+        let priors = FixResumePriors {
+            review_holds: 3,
+            test_fails: 0,
+            code_attempts: 1,
+            review_attempts: 3,
+            fix_attempts: 2,
+            test_attempts: 0,
+        };
+        let extended = LoopLimits {
+            review_max_loops: 4,
+            test_max_loops: 2,
+        };
+        let (mut machine, _) = ExecutionMachine::resume_at_fix(
+            extended,
+            &digest(1),
+            &digest(2),
+            &digest(0x30),
+            &digest(0x2f),
+            priors,
+        );
+        let review = expect_dispatch(
+            machine
+                .advance(completed(
+                    ExecStage::Fix,
+                    StageVerdict::Report,
+                    &[(PATCH_ARTIFACT, 0x40)],
+                ))
+                .unwrap(),
+        );
+        assert_eq!(review.stage, ExecStage::Review);
+        assert_eq!(review.attempt, 4);
+        let test = expect_dispatch(
+            machine
+                .advance(completed(
+                    ExecStage::Review,
+                    StageVerdict::Go,
+                    &[(REVIEW_FINDINGS_ARTIFACT, 0x41)],
+                ))
+                .unwrap(),
+        );
+        assert_eq!(test.stage, ExecStage::Test);
+        assert_eq!(test.attempt, 1);
+        assert_eq!(
+            test.inputs,
+            vec![
+                NamedDigest::new("patch", &digest(0x40)),
+                NamedDigest::new("test-command", &digest(2)),
+            ]
+        );
+        let terminal = machine
+            .advance(completed(
+                ExecStage::Test,
+                StageVerdict::Pass,
+                &[(TEST_REPORT_ARTIFACT, 0x42), (RESULT_TREE_ARTIFACT, 0x43)],
+            ))
+            .unwrap();
+        assert_eq!(
+            terminal,
+            Directive::Converged {
+                result_tree_digest: digest(0x43)
+            }
+        );
+    }
+
+    /// Gap #73: exhausting the EXTENDED budget escalates fresh through the
+    /// standard defect grammar, counting the restored prior holds.
+    #[test]
+    fn resumed_fix_exhaustion_escalates_fresh_with_the_standard_defect() {
+        let priors = FixResumePriors {
+            review_holds: 3,
+            test_fails: 0,
+            code_attempts: 1,
+            review_attempts: 3,
+            fix_attempts: 2,
+            test_attempts: 0,
+        };
+        let extended = LoopLimits {
+            review_max_loops: 4,
+            test_max_loops: 2,
+        };
+        let (mut machine, _) = ExecutionMachine::resume_at_fix(
+            extended,
+            &digest(1),
+            &digest(2),
+            &digest(0x30),
+            &digest(0x2f),
+            priors,
+        );
+        machine
+            .advance(completed(
+                ExecStage::Fix,
+                StageVerdict::Report,
+                &[(PATCH_ARTIFACT, 0x40)],
+            ))
+            .unwrap();
+        let terminal = machine
+            .advance(completed(
+                ExecStage::Review,
+                StageVerdict::Hold,
+                &[(REVIEW_FINDINGS_ARTIFACT, 0x41)],
+            ))
+            .unwrap();
+        match terminal {
+            Directive::Escalated {
+                gate,
+                iterations,
+                defects,
+            } => {
+                assert_eq!(gate, "review");
+                assert_eq!(iterations, 4);
+                assert_eq!(
+                    defects,
+                    vec![format!(
+                        "review-hold-exhaustion: review held 4 times; latest findings {}",
+                        digest(0x41)
+                    )]
+                );
+            }
+            other => panic!("expected escalation, got {other:?}"),
+        }
+    }
+
+    /// Gap #73: a two-loop grant permits a hold → fix round before
+    /// converging — the budget extension is exactly N further holds.
+    #[test]
+    fn resumed_fix_holds_again_within_a_two_loop_grant() {
+        let priors = FixResumePriors {
+            review_holds: 3,
+            test_fails: 0,
+            code_attempts: 1,
+            review_attempts: 3,
+            fix_attempts: 2,
+            test_attempts: 0,
+        };
+        let extended = LoopLimits {
+            review_max_loops: 5,
+            test_max_loops: 2,
+        };
+        let (mut machine, _) = ExecutionMachine::resume_at_fix(
+            extended,
+            &digest(1),
+            &digest(2),
+            &digest(0x30),
+            &digest(0x2f),
+            priors,
+        );
+        machine
+            .advance(completed(
+                ExecStage::Fix,
+                StageVerdict::Report,
+                &[(PATCH_ARTIFACT, 0x40)],
+            ))
+            .unwrap();
+        let fix = expect_dispatch(
+            machine
+                .advance(completed(
+                    ExecStage::Review,
+                    StageVerdict::Hold,
+                    &[(REVIEW_FINDINGS_ARTIFACT, 0x41)],
+                ))
+                .unwrap(),
+        );
+        assert_eq!(fix.stage, ExecStage::Fix);
+        assert_eq!(fix.attempt, 4);
+        assert_eq!(machine.review_holds(), 4);
     }
 
     #[test]

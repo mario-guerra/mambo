@@ -286,14 +286,71 @@ where
     B: BlobPort,
     E: EvidencePort,
 {
-    let (mut machine, mut directive) = ExecutionMachine::new(
+    let (mut machine, directive) = ExecutionMachine::new(
         config.limits,
         &admission.ticket_digest,
         &admission.test_command_digest,
     );
     let mut records: Vec<CompletedStageRecord> = Vec::new();
+    let terminal_outcome = drive_machine(
+        request.request_id,
+        &mut machine,
+        directive,
+        &mut records,
+        driver,
+        state,
+        blobs,
+    )
+    .await?;
 
-    let terminal_outcome = loop {
+    let mut binding_measures = admission.binding_measures(request.ticket_index);
+    binding_measures.extend(retry_lineage_measure(request));
+    let identity = EnvelopeIdentity {
+        request_id: request.request_id,
+        planning_request_id: request.planning_request_id,
+        workflow_version: config.workflow_version.clone(),
+        policy_version: config.policy_version.clone(),
+        target_refs: request.target_refs.clone(),
+        risk_tier: admission.risk_tier,
+        budget_usd: config.budget_usd,
+        binding_measures,
+        consumption,
+    };
+    let envelope = build_terminal_envelope(&identity, &records, &terminal_outcome);
+    let bytes = serde_json::to_vec(&envelope)
+        .map_err(|error| EngineError::Protocol(format!("envelope serialization: {error}")))?;
+    let (evidence_seq, evidence_hash) = evidence
+        .append_idempotent(request.request_id, &bytes)
+        .await
+        .map_err(EngineError::Evidence)?;
+    Ok(ExecutionTerminal {
+        outcome: terminal_outcome,
+        envelope: bytes,
+        evidence_seq,
+        evidence_hash,
+    })
+}
+
+/// Drives the routing machine from `directive` to its terminal outcome
+/// under the crash-safety protocol (E-05): dispatch row before the runner,
+/// completion + claims in one transaction, every fact re-readable from
+/// durable rows. Shared by the admitted run ([`run_execution`]) and the
+/// fix-stage resume (gap #73) so both follow identical boundaries.
+pub(crate) async fn drive_machine<D, S, B>(
+    request_id: Uuid,
+    machine: &mut ExecutionMachine,
+    mut directive: Directive,
+    records: &mut Vec<CompletedStageRecord>,
+    driver: &mut D,
+    state: &S,
+    blobs: &B,
+) -> Result<TerminalOutcome, EngineError>
+where
+    D: StageDriver,
+    S: StatePort,
+    B: BlobPort,
+{
+    loop {
         match directive {
             Directive::Dispatch(ref dispatch) => {
                 let dispatch = dispatch.clone();
@@ -305,7 +362,7 @@ where
                 let minted = Uuid::now_v7();
                 let dispatched = state
                     .insert_dispatched(
-                        request.request_id,
+                        request_id,
                         dispatch.stage.as_str(),
                         dispatch.attempt as i32,
                         minted,
@@ -332,7 +389,7 @@ where
                                 let claims = completion_claims(&dispatch, &outcome);
                                 state
                                     .complete_operation(
-                                        request.request_id,
+                                        request_id,
                                         dispatch.stage.as_str(),
                                         dispatch.attempt as i32,
                                         outcome.verdict.as_str(),
@@ -343,7 +400,7 @@ where
                                     .await?;
                                 state
                                     .completed_operation(
-                                        request.request_id,
+                                        request_id,
                                         dispatch.stage.as_str(),
                                         dispatch.attempt as i32,
                                     )
@@ -358,20 +415,20 @@ where
                             Err(failure) => {
                                 // The row stays dispatched: a replay sees
                                 // in-doubt and escalates identically.
-                                break TerminalOutcome::Escalated {
+                                return Ok(TerminalOutcome::Escalated {
                                     gate: dispatch.stage.as_str().to_owned(),
                                     iterations: dispatch.attempt,
                                     defects: vec![format!(
                                         "stage-failure ({}): {}",
                                         failure.taxonomy, failure.detail
                                     )],
-                                };
+                                });
                             }
                         }
                     }
                     DispatchState::AlreadyCompleted(operation) => operation,
                     DispatchState::InDoubt { stage_id } => {
-                        break TerminalOutcome::Escalated {
+                        return Ok(TerminalOutcome::Escalated {
                             gate: dispatch.stage.as_str().to_owned(),
                             iterations: dispatch.attempt,
                             defects: vec![format!(
@@ -380,7 +437,7 @@ where
                                 dispatch.stage.as_str(),
                                 dispatch.attempt
                             )],
-                        };
+                        });
                     }
                 };
 
@@ -415,7 +472,7 @@ where
                 if operation.disposition == CompletionDisposition::CleanupFailed {
                     // Primary work is persisted and claimed; the request
                     // still terminates escalated (E-05).
-                    break TerminalOutcome::Escalated {
+                    return Ok(TerminalOutcome::Escalated {
                         gate: dispatch.stage.as_str().to_owned(),
                         iterations: dispatch.attempt,
                         defects: vec![format!(
@@ -424,7 +481,7 @@ where
                             dispatch.stage.as_str(),
                             dispatch.attempt
                         )],
-                    };
+                    });
                 }
 
                 directive = machine.advance(MachineEvent::StageCompleted {
@@ -459,7 +516,7 @@ where
                     .map_err(EngineError::Blob)?;
                 state
                     .claim(
-                        request.request_id,
+                        request_id,
                         &format!("request:test:findings:attempt:{}", machine.test_fails()),
                         &digest,
                     )
@@ -467,48 +524,21 @@ where
                 directive = machine.advance(MachineEvent::FindingsReady { digest })?;
             }
             Directive::Converged { result_tree_digest } => {
-                break TerminalOutcome::Converged { result_tree_digest };
+                return Ok(TerminalOutcome::Converged { result_tree_digest });
             }
             Directive::Escalated {
                 gate,
                 iterations,
                 defects,
             } => {
-                break TerminalOutcome::Escalated {
+                return Ok(TerminalOutcome::Escalated {
                     gate,
                     iterations,
                     defects,
-                };
+                });
             }
         }
-    };
-
-    let mut binding_measures = admission.binding_measures(request.ticket_index);
-    binding_measures.extend(retry_lineage_measure(request));
-    let identity = EnvelopeIdentity {
-        request_id: request.request_id,
-        planning_request_id: request.planning_request_id,
-        workflow_version: config.workflow_version.clone(),
-        policy_version: config.policy_version.clone(),
-        target_refs: request.target_refs.clone(),
-        risk_tier: admission.risk_tier,
-        budget_usd: config.budget_usd,
-        binding_measures,
-        consumption,
-    };
-    let envelope = build_terminal_envelope(&identity, &records, &terminal_outcome);
-    let bytes = serde_json::to_vec(&envelope)
-        .map_err(|error| EngineError::Protocol(format!("envelope serialization: {error}")))?;
-    let (evidence_seq, evidence_hash) = evidence
-        .append_idempotent(request.request_id, &bytes)
-        .await
-        .map_err(EngineError::Evidence)?;
-    Ok(ExecutionTerminal {
-        outcome: terminal_outcome,
-        envelope: bytes,
-        evidence_seq,
-        evidence_hash,
-    })
+    }
 }
 
 // ---------------------------------------------------------------------------

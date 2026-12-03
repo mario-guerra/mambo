@@ -403,6 +403,12 @@ enum EscalationCommand {
         /// Plain-language Markdown disposition document (UTF-8, non-empty).
         #[arg(long)]
         disposition_file: String,
+        /// Extend the review-hold budget by N (1..=3) and resume the take
+        /// at the fix stage (gap #73). Valid only with `--decision accept`
+        /// on a review-gate escalation carrying a review-hold-exhaustion
+        /// defect; one grant per request.
+        #[arg(long, value_name = "N")]
+        grant_review_loops: Option<u32>,
     },
 }
 
@@ -536,8 +542,15 @@ fn main() -> ExitCode {
                     decision,
                     approver,
                     disposition_file,
+                    grant_review_loops,
                 },
-        }) => escalation_resolve_command(&request_id, decision, &approver, &disposition_file),
+        }) => escalation_resolve_command(
+            &request_id,
+            decision,
+            &approver,
+            &disposition_file,
+            grant_review_loops,
+        ),
         Some(Command::Migrate { baseline }) => migrate_command(&baseline),
         Some(Command::Artifact {
             command: ArtifactCommand::Put { file, media_type },
@@ -2718,6 +2731,7 @@ fn escalation_resolve_command(
     decision: EscalationDecision,
     approver: &str,
     disposition_file: &str,
+    grant_review_loops: Option<u32>,
 ) -> ExitCode {
     let fail = |failure: CommandFailure| {
         eprintln!(
@@ -2764,28 +2778,81 @@ fn escalation_resolve_command(
             decision,
             approver,
             &disposition_bytes,
+            grant_review_loops,
         )
         .await;
         pool.close().await;
         result
     });
     match result {
-        Ok((digest, seq, resume_submitted)) => {
+        Ok((digest, seq, resume)) => {
             println!(
                 "resolved escalation for {request_id}; decision={} disposition digest {digest}; \
                  evidence seq {seq}",
                 decision.as_str()
             );
-            if resume_submitted {
-                println!(
-                    "submitted test-stage resume for {request_id}; watch with \
-                     `salsa runs show {request_id}`"
-                );
+            match resume {
+                Some(ResumeKind::Test) => {
+                    println!(
+                        "submitted test-stage resume for {request_id}; watch with \
+                         `salsa runs show {request_id}`"
+                    );
+                }
+                Some(ResumeKind::Fix {
+                    granted_review_loops,
+                }) => {
+                    println!(
+                        "submitted fix-stage resume for {request_id} with \
+                         {granted_review_loops} additional review loop(s); watch with \
+                         `salsa runs show {request_id}`"
+                    );
+                }
+                None => {}
             }
             ExitCode::SUCCESS
         }
         Err(failure) => fail(failure),
     }
+}
+
+/// Which resume flavor an accept submitted: the SALSA-3-39 test-stage
+/// resume or the gap #73 fix-stage resume under a review-loop grant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResumeKind {
+    Test,
+    Fix { granted_review_loops: u32 },
+}
+
+/// Pure fail-closed validation of the grant flag (gap #73): it pairs only
+/// with an accept and must be in 1..=3. Runs before any store is touched.
+fn validate_grant_flag(
+    decision: EscalationDecision,
+    grant_review_loops: Option<u32>,
+) -> Result<(), CommandFailure> {
+    let Some(granted) = grant_review_loops else {
+        return Ok(());
+    };
+    if decision != EscalationDecision::Accept {
+        return Err(CommandFailure::new(
+            "--grant-review-loops is valid only with --decision accept",
+        ));
+    }
+    orchestration::execution::resume::validate_granted_review_loops(granted)
+        .map_err(CommandFailure::new)
+}
+
+/// True when any declared-v2 record in the chain carries a
+/// granted-review-loops measure — the request already consumed its
+/// one-time grant (gap #73).
+fn review_loop_grant_consumed(records: &[evidence::EvidenceRecord]) -> bool {
+    records
+        .iter()
+        .filter_map(|record| {
+            serde_json::from_slice::<EvidenceEnvelopeV2>(&record.envelope)
+                .ok()
+                .filter(|envelope| envelope.schema_version == EVIDENCE_SCHEMA_VERSION_V2)
+        })
+        .any(|envelope| orchestration::execution::resume::carries_review_loop_grant(&envelope))
 }
 
 /// Resolve flow (SALSA-2-14): observe the latest escalated record, persist
@@ -2798,9 +2865,11 @@ fn escalation_resolve_command(
 /// garbage. No retry is promised after commit: a replay finds the request
 /// no longer escalated and fails with the same stable message — except for
 /// an accept of a pre-test execution escalation (SALSA-3-39), where a
-/// replay with the byte-identical document re-submits the test-stage
-/// resume instead, so a crash between the append and the submission is
-/// recoverable. The returned flag reports whether a resume was submitted.
+/// replay with the byte-identical document re-submits the resume instead,
+/// so a crash between the append and the submission is recoverable. The
+/// returned option reports which resume flavor, if any, was submitted: a
+/// plain accept submits the test-stage resume, while an accept carrying a
+/// review-loop grant (gap #73) submits the fix-stage resume.
 async fn resolve_escalation_inner(
     pool: &sqlx::PgPool,
     policy: &IdentityPolicy,
@@ -2808,7 +2877,10 @@ async fn resolve_escalation_inner(
     decision: EscalationDecision,
     approver: &str,
     disposition_bytes: &[u8],
-) -> Result<(String, i64, bool), CommandFailure> {
+    grant_review_loops: Option<u32>,
+) -> Result<(String, i64, Option<ResumeKind>), CommandFailure> {
+    // Pure flag validation first: a malformed grant touches nothing.
+    validate_grant_flag(decision, grant_review_loops)?;
     // N2: recording a disposition exercises resolve-escalation. The check
     // precedes every read and write — a refused resolution stores no CAS
     // document and appends no evidence.
@@ -2841,6 +2913,26 @@ async fn resolve_escalation_inner(
             && resolution.artifact_digest == artifact_store::digest(disposition_bytes)
             && resumable_resolved_escalation(&records, resolution.resolves_evidence_seq)
         {
+            // The durable intent wins: a grant recorded on the resolution's
+            // measures re-submits the fix-stage resume; a bare resolution
+            // re-submits the test-stage resume. A re-run whose flag
+            // disagrees with the record fails closed.
+            let recorded_grant = match &latest {
+                LatestEnvelope::V2(envelope) => {
+                    orchestration::execution::resume::recorded_review_loop_grant(envelope)
+                }
+                _ => None,
+            };
+            if grant_review_loops.is_some() && grant_review_loops != recorded_grant {
+                return Err(CommandFailure::new(format!(
+                    "this escalation was already resolved with {}; re-run with a matching \
+                     invocation to re-submit its resume",
+                    match recorded_grant {
+                        Some(granted) => format!("--grant-review-loops {granted}"),
+                        None => "no review-loop grant".to_owned(),
+                    }
+                )));
+            }
             let ingress_url = resume_ingress_url()?;
             let request_uuid = resume_request_uuid(request_id)?;
             submit_resume(
@@ -2848,9 +2940,20 @@ async fn resolve_escalation_inner(
                 request_uuid,
                 &resolution.artifact_digest,
                 latest_record.seq,
+                recorded_grant,
             )
             .await?;
-            return Ok((resolution.artifact_digest.clone(), latest_record.seq, true));
+            let kind = match recorded_grant {
+                Some(granted) => ResumeKind::Fix {
+                    granted_review_loops: granted,
+                },
+                None => ResumeKind::Test,
+            };
+            return Ok((
+                resolution.artifact_digest.clone(),
+                latest_record.seq,
+                Some(kind),
+            ));
         }
         return Err(CommandFailure::new(format!(
             "latest evidence outcome is {}, expected escalated; nothing to resolve",
@@ -2858,12 +2961,41 @@ async fn resolve_escalation_inner(
         )));
     }
 
-    // Test-stage resume eligibility (SALSA-3-39): an accept of an escalated
-    // execute terminal at a pre-test gate resumes the deterministic test
-    // stage. Fail closed before the CAS write: the ingress must be
-    // reachable-by-configuration and a completed operation must already
-    // record a patch, otherwise the accept would strand the request with an
-    // acceptance it cannot honor — reject instead.
+    // One grant per request (gap #73): once any record carries a
+    // granted-review-loops measure, the resume workflow instance keyed by
+    // this request is spent — a further accept (plain or granted) could
+    // only submit a resume that attaches to it and never runs. Refuse both.
+    if decision == EscalationDecision::Accept && review_loop_grant_consumed(&records) {
+        return Err(CommandFailure::new(format!(
+            "request {request_id} already consumed its one-time review-loop grant; a \
+             further escalation is not resumable — reject and resubmit the ticket instead"
+        )));
+    }
+    // Grant eligibility (gap #73): the flag applies only to escalated
+    // execute terminals at the review gate carrying a review-hold-exhaustion
+    // defect. Fail closed before any write.
+    if grant_review_loops.is_some() {
+        let grantable = match &latest {
+            LatestEnvelope::V2(envelope) => {
+                orchestration::execution::resume::grantable_review_exhaustion(envelope)
+            }
+            _ => false,
+        };
+        if !grantable {
+            return Err(CommandFailure::new(
+                "--grant-review-loops applies only to escalated execute terminals at the \
+                 review gate whose defects carry the review-hold-exhaustion marker",
+            ));
+        }
+    }
+
+    // Resume eligibility: an accept of an escalated execute terminal at a
+    // pre-test gate resumes the test stage (SALSA-3-39), or the fix stage
+    // when a review-loop grant rides along (gap #73). Fail closed before
+    // the CAS write: the ingress must be reachable-by-configuration and the
+    // durable inputs the resume dispatches must already exist, otherwise
+    // the accept would strand the request with an acceptance it cannot
+    // honor — reject instead.
     let resume_gate = match (&decision, &latest) {
         (EscalationDecision::Accept, LatestEnvelope::V2(envelope)) => {
             orchestration::execution::resume::resumable_gate(envelope).map(str::to_owned)
@@ -2886,6 +3018,37 @@ async fn resolve_escalation_inner(
                      no completed operation records a patch for {request_id}; there is nothing \
                      to test — reject instead"
                 )));
+            }
+            if grant_review_loops.is_some() {
+                // The resumed fix consumes the latest held review's
+                // findings artifact — it must already be durable.
+                let LatestEnvelope::V2(envelope) = &latest else {
+                    unreachable!("grant eligibility established a v2 envelope above");
+                };
+                let attempt =
+                    orchestration::execution::resume::latest_held_review_attempt(envelope)
+                        .map_err(CommandFailure::new)?;
+                let attempt_i32 = i32::try_from(attempt).map_err(|_| {
+                    CommandFailure::new(format!("review attempt {attempt} is out of range"))
+                })?;
+                let findings = state
+                    .completed_operation(request_uuid, "review", attempt_i32)
+                    .await
+                    .map_err(|error| CommandFailure::new(error.to_string()))?
+                    .is_some_and(|operation| {
+                        operation.outputs.iter().any(|output| {
+                            output.name
+                                == orchestration::execution::resume::REVIEW_FINDINGS_ARTIFACT
+                        })
+                    });
+                if !findings {
+                    return Err(CommandFailure::new(format!(
+                        "granting review loops would resume the fix stage, but no completed \
+                         review attempt {attempt} records a findings artifact for \
+                         {request_id}; there is nothing for the resumed fix to consume — \
+                         reject instead"
+                    )));
+                }
             }
             Some((ingress_url, request_uuid))
         }
@@ -2937,7 +3100,12 @@ async fn resolve_escalation_inner(
         },
         acceptance_basis: (decision == EscalationDecision::Accept)
             .then(|| vec![AcceptanceBasis::HumanVerdict]),
-        measures: None,
+        // A review-loop grant (gap #73) is recorded durably on the
+        // resolution itself, so crash-window recovery re-submits the same
+        // flavor; plain resolutions keep byte-identical envelopes.
+        measures: grant_review_loops.map(|granted| {
+            vec![orchestration::execution::resume::granted_review_loops_measure(granted)]
+        }),
         escalation: None,
         disposition: Some(DispositionResolutionV2 {
             artifact_digest: digest.clone(),
@@ -2967,10 +3135,16 @@ async fn resolve_escalation_inner(
             other => CommandFailure::new(other.to_string()),
         })?;
     if let Some((ingress_url, request_uuid)) = resume_context {
-        submit_resume(&ingress_url, request_uuid, &digest, seq).await?;
-        return Ok((digest, seq, true));
+        submit_resume(&ingress_url, request_uuid, &digest, seq, grant_review_loops).await?;
+        let kind = match grant_review_loops {
+            Some(granted) => ResumeKind::Fix {
+                granted_review_loops: granted,
+            },
+            None => ResumeKind::Test,
+        };
+        return Ok((digest, seq, Some(kind)));
     }
-    Ok((digest, seq, false))
+    Ok((digest, seq, None))
 }
 
 /// True when the record at `resolves_evidence_seq` is a declared-v2
@@ -3015,8 +3189,9 @@ fn resume_request_uuid(request_id: &str) -> Result<Uuid, CommandFailure> {
     })
 }
 
-/// Submits the durable test-stage resume (SALSA-3-39) for an accepted
-/// pre-test escalation. The workflow is keyed by the request id, so
+/// Submits the durable resume for an accepted escalation: the test-stage
+/// resume (SALSA-3-39) or, when a review-loop grant rides along, the
+/// fix-stage resume (gap #73). The workflow is keyed by the request id, so
 /// repeated sends attach to the same instance; a failure here leaves the
 /// disposition recorded, and re-running the command with the byte-identical
 /// document re-submits.
@@ -3025,10 +3200,12 @@ async fn submit_resume(
     request_id: Uuid,
     disposition_digest: &str,
     disposition_seq: i64,
+    granted_review_loops: Option<u32>,
 ) -> Result<(), CommandFailure> {
     let request = orchestration::execution::resume::ExecutionResumeRequest {
         request_id,
         disposition_digest: disposition_digest.to_owned(),
+        granted_review_loops,
     };
     let url = format!(
         "{}/ExecutionResumeWorkflow/{}/resume/send",
@@ -3043,7 +3220,7 @@ async fn submit_resume(
         .map_err(|error| {
             CommandFailure::new(format!(
                 "the disposition is recorded at evidence seq {disposition_seq}, but the \
-                 test-stage resume submission failed: {error}; re-run this command with the \
+                 resume submission failed: {error}; re-run this command with the \
                  same document to re-submit the resume"
             ))
         })?;
@@ -7112,6 +7289,7 @@ actions = ["append-evidence"]
                     EscalationDecision::Accept,
                     "operator/approve-only",
                     document,
+                    None,
                 )
                 .await
                 .expect_err("ungranted resolution is refused");
@@ -7136,6 +7314,7 @@ actions = ["append-evidence"]
                     EscalationDecision::Accept,
                     "operator/mario",
                     document,
+                    None,
                 )
                 .await
                 .expect("granted resolution succeeds");
@@ -7203,10 +7382,35 @@ actions = ["append-evidence"]
                     decision: EscalationDecision::Accept,
                     approver,
                     disposition_file,
+                    grant_review_loops: None,
                 }
             }) if request_id == REQUEST_ID
                 && approver == "operator/mario"
                 && disposition_file == "disposition.md"
+        ));
+        let granted = Cli::try_parse_from([
+            "salsa",
+            "escalation",
+            "resolve",
+            REQUEST_ID,
+            "--decision",
+            "accept",
+            "--approver",
+            "operator/mario",
+            "--disposition-file",
+            "disposition.md",
+            "--grant-review-loops",
+            "2",
+        ])
+        .unwrap();
+        assert!(matches!(
+            granted.command,
+            Some(Command::Escalation {
+                command: EscalationCommand::Resolve {
+                    grant_review_loops: Some(2),
+                    ..
+                }
+            })
         ));
         let reject = Cli::try_parse_from([
             "salsa",
@@ -7520,16 +7724,17 @@ actions = ["append-evidence"]
 
                 // Resolve accept: CAS artifact + conditional v2 append.
                 let document = b"# Disposition\n\nAccepted: defects addressed by revision.\n";
-                let (digest, seq, resume_submitted) = resolve_escalation_inner(&writer, &test_policy(),
+                let (digest, seq, resume) = resolve_escalation_inner(&writer, &test_policy(),
                     request_id,
                     EscalationDecision::Accept,
                     "operator/mario",
                     document,
+                    None,
                 )
                 .await
                 .expect("resolution succeeds");
                 assert_eq!(seq, 2);
-                assert!(!resume_submitted, "a plan escalation never submits a resume");
+                assert!(resume.is_none(), "a plan escalation never submits a resume");
                 let stored = ArtifactStore::new(writer.clone())
                     .get(&digest)
                     .await
@@ -7549,6 +7754,7 @@ actions = ["append-evidence"]
                     EscalationDecision::Accept,
                     "operator/mario",
                     document,
+                    None,
                 )
                 .await
                 .expect_err("replay after commit fails closed");
@@ -7656,6 +7862,7 @@ actions = ["append-evidence"]
                     EscalationDecision::Reject,
                     "operator/mario",
                     b"# Disposition\n\nRejected: requires a new planning run.\n",
+                    None,
                 )
                 .await
                 .expect("rejection succeeds");
@@ -7692,6 +7899,7 @@ actions = ["append-evidence"]
                     EscalationDecision::Accept,
                     "operator/mario",
                     document,
+                    None,
                 )
                 .await
                 .expect_err("pre-existing non-operator provenance fails closed");
@@ -8416,5 +8624,101 @@ actions = ["append-evidence"]
             })
             .await;
         });
+    }
+
+    // ---------------- review-loop grant (gap #73) ----------------
+
+    #[test]
+    fn grant_flag_pairs_only_with_accept_and_a_bounded_n() {
+        use super::validate_grant_flag;
+        // No flag: both decisions pass through untouched.
+        assert!(validate_grant_flag(EscalationDecision::Accept, None).is_ok());
+        assert!(validate_grant_flag(EscalationDecision::Reject, None).is_ok());
+        // The grant pairs only with an accept.
+        for granted in 1..=3 {
+            assert!(validate_grant_flag(EscalationDecision::Accept, Some(granted)).is_ok());
+        }
+        let rejected = validate_grant_flag(EscalationDecision::Reject, Some(1)).unwrap_err();
+        assert!(
+            rejected.message.contains("--decision accept"),
+            "{}",
+            rejected.message
+        );
+        // N is bounded to 1..=3, fail-closed.
+        assert!(validate_grant_flag(EscalationDecision::Accept, Some(0)).is_err());
+        assert!(validate_grant_flag(EscalationDecision::Accept, Some(4)).is_err());
+    }
+
+    fn grant_probe_record(seq: i64, measures: Option<Vec<String>>) -> evidence::EvidenceRecord {
+        let envelope = contracts::EvidenceEnvelopeV2 {
+            schema_version: super::EVIDENCE_SCHEMA_VERSION_V2.to_owned(),
+            request_id: uuid::Uuid::now_v7(),
+            request_type: contracts::EvidenceRequestTypeV1::Execute,
+            provenance: contracts::Provenance {
+                workflow_version: "wf".to_owned(),
+                policy_version: "pol".to_owned(),
+                skill_versions: None,
+                context_sources: None,
+                target_refs: None,
+            },
+            stages: Vec::new(),
+            compensations: None,
+            checks: None,
+            policy: contracts::PolicyRecord {
+                risk_tier: contracts::RiskTier::T2,
+                tier_raised: None,
+                decisions: Vec::new(),
+                exceptions: None,
+            },
+            economics: contracts::Economics {
+                model_cost_usd: 0.0,
+                imputed_cost_usd: None,
+                execution_seconds: None,
+                human_review_seconds: None,
+                budget_utilization: 0.0,
+            },
+            decisions: None,
+            approvals: None,
+            consumptions: None,
+            pull_request: None,
+            release: None,
+            outcome: contracts::EvidenceOutcomeV2 {
+                status: OutcomeStatus::Pending,
+                acceptance_basis: None,
+                measures,
+                escalation: None,
+                disposition: None,
+            },
+        };
+        evidence::EvidenceRecord {
+            seq,
+            request_id: envelope.request_id.to_string(),
+            prev_record_hash: "0".repeat(64),
+            record_hash: "1".repeat(64),
+            envelope: serde_json::to_vec(&envelope).unwrap(),
+        }
+    }
+
+    #[test]
+    fn a_consumed_grant_is_detected_anywhere_in_the_chain() {
+        use super::review_loop_grant_consumed;
+        assert!(!review_loop_grant_consumed(&[]));
+        // Records without the measure — or that are not v2 at all — do not
+        // count as a consumed grant.
+        let plain = grant_probe_record(1, Some(vec!["resume-basis: HumanVerdict abc".to_owned()]));
+        let mut garbage = grant_probe_record(2, None);
+        garbage.envelope = b"not json".to_vec();
+        assert!(!review_loop_grant_consumed(&[
+            plain.clone(),
+            garbage.clone()
+        ]));
+        // One grant measure anywhere in the chain marks it consumed.
+        let granted = grant_probe_record(
+            3,
+            Some(vec![
+                orchestration::execution::resume::granted_review_loops_measure(2),
+            ]),
+        );
+        assert!(review_loop_grant_consumed(&[plain, garbage, granted]));
     }
 }

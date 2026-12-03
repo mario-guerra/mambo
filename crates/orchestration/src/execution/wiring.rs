@@ -40,7 +40,12 @@ use super::engine::{
 };
 use super::machine::{ExecStage, LoopLimits, NamedDigest, StageDispatch, TerminalOutcome};
 use super::persistence::ExecutionStateRepo;
-use super::resume::{ExecutionResumeRequest, ResumeFacts, resumable_gate, run_test_resume};
+use super::resume::{
+    ExecutionResumeRequest, FixResumeFacts, ResumeFacts, admitted_ticket_digest,
+    carries_review_loop_grant, cited_disposition_digest, fix_resume_priors,
+    grantable_review_exhaustion, latest_held_review_attempt, resumable_gate, run_fix_resume,
+    run_test_resume, validate_granted_review_loops,
+};
 
 /// Provenance version of the execution composition recorded in evidence.
 pub const EXECUTION_WORKFLOW_VERSION: &str = "execution-workflow.v1";
@@ -899,6 +904,73 @@ async fn resume_facts(
     evidence_store: &EvidenceStore,
     state: &ExecutionStateRepo,
 ) -> Result<(ResumeFacts, super::admission::TargetBinding), String> {
+    let (_, escalated) = accepted_resolution_target(request, evidence_store).await?;
+    let Some(gate) = resumable_gate(&escalated) else {
+        return Err(format!(
+            "the accepted escalation of request {} is not resumable: resume applies only \
+             to escalated execute terminals at a pre-test gate (code, review, fix)",
+            request.request_id
+        ));
+    };
+    let patch_digest = state
+        .latest_completed_patch(request.request_id)
+        .await
+        .map_err(|error| format!("patch recovery failed: {error}"))?
+        .ok_or_else(|| {
+            format!(
+                "request {} escalated at gate {gate} with no completed operation recording \
+                 a patch; there is no candidate to test",
+                request.request_id
+            )
+        })?;
+    let registry_toml = std::fs::read(&runtime.test_commands_path).map_err(|error| {
+        format!(
+            "cannot read test-command registry {}: {error}",
+            runtime.test_commands_path.display()
+        )
+    })?;
+    let target_refs = escalated.provenance.target_refs.clone().unwrap_or_default();
+    let target = super::admission::parse_sole_target(&target_refs)
+        .map_err(|error| format!("target binding: {error:?}"))?;
+    let test_command_bytes =
+        super::test_commands::resolve_test_command(&registry_toml, &target.repository)
+            .map_err(|error| format!("test-command resolution failed: {error}"))?;
+    let test_command_digest = store
+        .put(
+            &test_command_bytes,
+            "application/json",
+            artifact_store::Provenance::Factory,
+        )
+        .await
+        .map_err(|error| format!("test-command persistence failed: {error}"))?;
+    let attempt = super::resume::next_test_attempt(&escalated);
+    Ok((
+        ResumeFacts {
+            escalated,
+            disposition_digest: request.disposition_digest.clone(),
+            patch_digest,
+            test_command_digest,
+            attempt,
+        },
+        target,
+    ))
+}
+
+/// Locates the accepted disposition citing exactly the submitted digest
+/// and the escalated v2 execute terminal it resolves — the shared
+/// fail-closed chain walk both resume flavors start from. Returns the full
+/// parsed chain (for guards that scan every record) and the escalated
+/// terminal.
+async fn accepted_resolution_target(
+    request: &ExecutionResumeRequest,
+    evidence_store: &EvidenceStore,
+) -> Result<
+    (
+        Vec<Option<contracts::EvidenceEnvelopeV2>>,
+        contracts::EvidenceEnvelopeV2,
+    ),
+    String,
+> {
     let records = evidence_store
         .get_by_request_id(&request.request_id.to_string())
         .await
@@ -954,21 +1026,84 @@ async fn resume_facts(
              only v2 execute escalations are resumable"
         )
     })?;
-    let Some(gate) = resumable_gate(&escalated) else {
+    Ok((parsed, escalated))
+}
+
+/// Assembles the durable fix-resume facts (gap #73), fail-closed at every
+/// step beyond the shared chain walk: the escalated terminal must be a
+/// grantable review-hold exhaustion, the grant must be in bounds, no other
+/// record may already carry a grant (one grant per request — a replay of
+/// this resume's own records cites the same disposition and passes), the
+/// latest held review's completed operation row must record the findings
+/// artifact, a completed operation must record a patch, and the ticket
+/// digest and test command recover exactly like the admitted run.
+async fn fix_resume_facts(
+    request: &ExecutionResumeRequest,
+    runtime: &ExecutionRuntime,
+    config: &EngineConfig,
+    store: &ArtifactStore,
+    evidence_store: &EvidenceStore,
+    state: &ExecutionStateRepo,
+) -> Result<(FixResumeFacts, super::admission::TargetBinding), String> {
+    let granted = request
+        .granted_review_loops
+        .ok_or_else(|| "fix resume requires a granted review-loop extension".to_owned())?;
+    validate_granted_review_loops(granted)?;
+    let (parsed, escalated) = accepted_resolution_target(request, evidence_store).await?;
+    if !grantable_review_exhaustion(&escalated) {
         return Err(format!(
-            "the accepted escalation of request {} is not resumable: resume applies only \
-             to escalated execute terminals at a pre-test gate (code, review, fix)",
+            "the accepted escalation of request {} is not grantable: a review-loop grant \
+             applies only to escalated execute terminals at the review gate carrying a \
+             review-hold-exhaustion defect",
             request.request_id
         ));
-    };
+    }
+    // One grant per request: any grant-carrying record citing a DIFFERENT
+    // disposition means the one-time grant was already consumed. Records
+    // from this resume's own prior replay cite the same disposition and
+    // pass through — the appends below are idempotent.
+    let foreign_grant = parsed.iter().flatten().any(|envelope| {
+        carries_review_loop_grant(envelope)
+            && cited_disposition_digest(envelope).as_deref() != Some(&request.disposition_digest)
+    });
+    if foreign_grant {
+        return Err(format!(
+            "request {} already consumed its one-time review-loop grant; a further \
+             exhaustion is not grantable again",
+            request.request_id
+        ));
+    }
+    let ticket_digest = admitted_ticket_digest(&escalated)?;
+    let priors = fix_resume_priors(&escalated)?;
+    let review_attempt = latest_held_review_attempt(&escalated)?;
+    let review_attempt_i32 = i32::try_from(review_attempt)
+        .map_err(|_| format!("review attempt {review_attempt} is out of range"))?;
+    let findings_digest = state
+        .completed_operation(request.request_id, "review", review_attempt_i32)
+        .await
+        .map_err(|error| format!("findings recovery failed: {error}"))?
+        .and_then(|operation| {
+            operation
+                .outputs
+                .iter()
+                .find(|output| output.name == stage_runner::execution::REVIEW_FINDINGS_ARTIFACT)
+                .map(|output| output.digest.clone())
+        })
+        .ok_or_else(|| {
+            format!(
+                "request {} records no completed review attempt {review_attempt} with a \
+                 findings artifact; there is nothing for the resumed fix to consume",
+                request.request_id
+            )
+        })?;
     let patch_digest = state
         .latest_completed_patch(request.request_id)
         .await
         .map_err(|error| format!("patch recovery failed: {error}"))?
         .ok_or_else(|| {
             format!(
-                "request {} escalated at gate {gate} with no completed operation recording \
-                 a patch; there is no candidate to test",
+                "request {} escalated at gate review with no completed operation recording \
+                 a patch; there is no candidate to fix",
                 request.request_id
             )
         })?;
@@ -992,17 +1127,95 @@ async fn resume_facts(
         )
         .await
         .map_err(|error| format!("test-command persistence failed: {error}"))?;
-    let attempt = super::resume::next_test_attempt(&escalated);
     Ok((
-        ResumeFacts {
+        FixResumeFacts {
             escalated,
             disposition_digest: request.disposition_digest.clone(),
-            patch_digest,
+            granted_review_loops: granted,
+            limits: config.limits,
+            budget_usd: config.budget_usd,
+            ticket_digest,
             test_command_digest,
-            attempt,
+            patch_digest,
+            findings_digest,
+            priors,
         },
         target,
     ))
+}
+
+/// Drives one fix-stage resume (gap #73) against production collaborators:
+/// locates the accepted disposition and the grantable review-hold
+/// exhaustion it resolves, recovers every dispatch input from durable
+/// sources, and drives the resumed loop (fix → review → … → test) under
+/// the extended review budget. Safe to replay: the narration append, the
+/// operation rows, the claims, and the latest-keyed terminal append are
+/// all idempotent under the durable request identity.
+pub async fn drive_fix_resume(
+    request: &ExecutionResumeRequest,
+    telemetry: Option<&Telemetry>,
+) -> Result<ExecutionDispatchResponse, String> {
+    let runtime = ExecutionRuntime::from_env()?;
+    let config = runtime.engine_config()?;
+
+    let spans = telemetry.and_then(|telemetry| {
+        let request_id = RequestId::from_bytes(*request.request_id.as_bytes())?;
+        let request_ref = RequestReference::new(request_id, None);
+        let workflow = telemetry.workflow_span(&request_ref);
+        Some(ExecutionSpans {
+            telemetry: telemetry.clone(),
+            request_ref,
+            workflow,
+        })
+    });
+
+    let artifact_pool = sqlx::PgPool::connect(&runtime.artifact_database_url)
+        .await
+        .map_err(|error| format!("artifact database connect failed: {error}"))?;
+    let factory_pool = sqlx::PgPool::connect(&runtime.factory_writer_database_url)
+        .await
+        .map_err(|error| format!("factory database connect failed: {error}"))?;
+    let store = ArtifactStore::new(artifact_pool.clone());
+    let evidence_store = EvidenceStore::new(factory_pool.clone());
+    let state = ExecutionStateRepo::new(factory_pool.clone());
+
+    let outcome =
+        match fix_resume_facts(request, &runtime, &config, &store, &evidence_store, &state).await {
+            Ok((facts, target)) => {
+                let mut driver = RunnerStageDriver::new(
+                    runtime,
+                    store.clone(),
+                    request.request_id,
+                    target.pinned_ref,
+                    target.repository,
+                    config.budget_usd,
+                    spans,
+                );
+                run_fix_resume(&facts, &mut driver, &state, &store, &evidence_store)
+                    .await
+                    .map_err(|error| error.to_string())
+            }
+            Err(error) => Err(error),
+        };
+    let result = match outcome {
+        Ok(terminal) => {
+            let status = match &terminal.outcome {
+                TerminalOutcome::Converged { .. } => "converged",
+                TerminalOutcome::Escalated { .. } => "escalated",
+            };
+            serde_json::from_slice(&terminal.envelope)
+                .map_err(|error| format!("terminal envelope is not JSON: {error}"))
+                .map(|envelope| ExecutionDispatchResponse {
+                    status: status.to_owned(),
+                    envelope,
+                    evidence_seq: terminal.evidence_seq,
+                    evidence_hash: terminal.evidence_hash,
+                })
+        }
+        Err(error) => Err(error),
+    };
+    close_pools(artifact_pool, factory_pool).await;
+    result
 }
 
 /// Appends the fail-closed admission-refusal terminal envelope and shapes

@@ -245,12 +245,14 @@ impl ExecutionWorkflow {
     }
 }
 
-/// The durable test-stage resume workflow (SALSA-3-39): one invocation per
-/// HumanVerdict accept of a pre-test execution escalation, keyed by the
-/// request's UUIDv7 so at most one resume exists per request. The whole
-/// resume runs as one durable step for the same reason as the execution
-/// workflow: every effect behind it (narration append, operation row,
-/// claims, terminal append) is idempotent under the durable request
+/// The durable resume workflow: one invocation per HumanVerdict accept of
+/// a resumable execution escalation, keyed by the request's UUIDv7 so at
+/// most one resume exists per request. A plain accept re-dispatches the
+/// test stage (SALSA-3-39); an accept carrying a review-loop grant resumes
+/// the take at the fix stage under the extended review budget (gap #73).
+/// The whole resume runs as one durable step for the same reason as the
+/// execution workflow: every effect behind it (narration append, operation
+/// rows, claims, terminal append) is idempotent under the durable request
 /// identity, so a retry converges on byte-identical evidence.
 struct ExecutionResumeWorkflow {
     telemetry: Arc<Option<Telemetry>>,
@@ -270,8 +272,12 @@ impl ExecutionResumeWorkflow {
         }
         let telemetry = Arc::clone(&self.telemetry);
         ctx.run(move || async move {
-            execution::wiring::drive_test_resume(&request, telemetry.as_ref().as_ref())
-                .await
+            let outcome = if request.granted_review_loops.is_some() {
+                execution::wiring::drive_fix_resume(&request, telemetry.as_ref().as_ref()).await
+            } else {
+                execution::wiring::drive_test_resume(&request, telemetry.as_ref().as_ref()).await
+            };
+            outcome
                 .map(Json)
                 .map_err(TerminalError::new)
                 .map_err(Into::into)
