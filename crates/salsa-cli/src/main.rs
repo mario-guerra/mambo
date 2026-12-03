@@ -1,5 +1,6 @@
 //! Command-line entry point for SALSA.
 
+mod autonomy;
 mod execute;
 mod identity_check;
 mod kill;
@@ -40,7 +41,8 @@ use contracts::{
     EvidenceApprovalV1, EvidenceEnvelope, EvidenceEnvelopeV1, EvidenceEnvelopeV2, EvidenceOutcome,
     EvidenceOutcomeV1, EvidenceOutcomeV2, EvidenceRequestTypeV1, EvidenceSchemaVersionProbe,
     ModelInvocation, OutcomeStatus, PROGRAM_EVIDENCE_SCHEMA_VERSION, ProgramEvidenceEnvelope,
-    ProgramRequestEnvelope, ProgramStageName, StageContract, StageName, StageNameV1, StageRecordV1,
+    ProgramRequestEnvelope, ProgramStageName, RiskTier, StageContract, StageName, StageNameV1,
+    StageRecordV1,
 };
 use evidence::{
     ChainBreak, ChainVerification, EvidenceError, EvidenceRecord, EvidenceStore,
@@ -1089,6 +1091,18 @@ impl LatestEnvelope {
             Self::V0(envelope) => envelope.outcome.status,
             Self::V1(envelope) => envelope.outcome.status,
             Self::V2(envelope) => envelope.outcome.status,
+        }
+    }
+
+    /// The record's policy risk tier. Every schema version carries the same
+    /// `policy.risk_tier` structure, and consumption narrations preserve the
+    /// latest record's policy block, so the latest record always reflects a
+    /// mid-flight tier raise (tiers are never lowered).
+    fn risk_tier(&self) -> RiskTier {
+        match self {
+            Self::V0(envelope) => envelope.policy.risk_tier,
+            Self::V1(envelope) => envelope.policy.risk_tier,
+            Self::V2(envelope) => envelope.policy.risk_tier,
         }
     }
 
@@ -5213,6 +5227,36 @@ mod tests {
         .execute(&migrator)
         .await
         .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../intake/migrations/0001_intake_records.sql"
+        ))
+        .execute(&migrator)
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../intake/migrations/0002_declared_ticket_path.sql"
+        ))
+        .execute(&migrator)
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../orchestration/migrations/0002_execution_dispatches.sql"
+        ))
+        .execute(&migrator)
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../gh/migrations/0001_credential_audit.sql"
+        ))
+        .execute(&migrator)
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../gh/migrations/0002_publication_target.sql"
+        ))
+        .execute(&migrator)
+        .await
+        .unwrap();
         migrator.close().await;
         let writer = PgPool::connect_with(isolated_options(
             "SALSA_TEST_WRITER_DATABASE_URL",
@@ -7841,5 +7885,435 @@ actions = ["append-evidence"]
         // The grant record validates under the program evidence schema.
         evidence::validate_declared(&serde_json::to_vec(&envelope).unwrap())
             .expect("grant envelope is schema-valid");
+    }
+
+    // -----------------------------------------------------------------
+    // Policy auto-approval (risk-tiers.v0): T0-T2 plans are approved by
+    // the policy principal and dispatched; T3 parks awaiting a human.
+    // -----------------------------------------------------------------
+
+    /// The repository identity config of record, exactly as the CLI loads
+    /// it, must declare the policy principal with the approve grant (and
+    /// nothing more): the auto-approval path is lawful under the same
+    /// fail-closed identity policy that governs human approvers.
+    #[test]
+    fn repository_identity_config_declares_the_policy_principal() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/identity.v1.toml");
+        let repository_policy = identity::IdentityPolicy::load(&path).expect("config loads");
+        assert!(repository_policy.is_declared(policy::POLICY_PRINCIPAL));
+        assert!(repository_policy.is_granted(policy::POLICY_PRINCIPAL, identity::Action::Approve));
+        assert!(!repository_policy.is_granted(policy::POLICY_PRINCIPAL, identity::Action::Revoke));
+        assert!(!repository_policy.is_granted(
+            policy::POLICY_PRINCIPAL,
+            identity::Action::ResolveEscalation
+        ));
+    }
+
+    /// A minimal single-member decomposition satisfying the N7a grammar.
+    const AUTONOMY_PARENT_ID: &str = "SALSA-AUTO";
+
+    fn autonomy_decomposition() -> String {
+        format!(
+            "# {AUTONOMY_PARENT_ID}: autonomy fixture plan\n\npreamble shared context\n\n\
+             # {AUTONOMY_PARENT_ID}-A: only member\n\nbody of member A\n"
+        )
+    }
+
+    /// Seeds a converged (pending) planning run at `tier`: plan,
+    /// decomposition, and member ticket in CAS, the v0 planning terminal
+    /// (architect + tickets stages), and the intake row execution reads
+    /// its pinned targets from. Returns the planning id, the plan digest,
+    /// and the sole member's ticket digest.
+    async fn seed_autonomy_plan(pool: &PgPool, tier: &str) -> (uuid::Uuid, String, String) {
+        let planning_id = uuid::Uuid::now_v7();
+        let artifacts = ArtifactStore::new(pool.clone());
+        let plan_digest = artifacts
+            .put(
+                b"the converged autonomy source plan",
+                "text/markdown",
+                Provenance::Factory,
+            )
+            .await
+            .expect("seed: plan artifact");
+        let decomposition = autonomy_decomposition();
+        let decomposition_digest = artifacts
+            .put(
+                decomposition.as_bytes(),
+                "text/markdown",
+                Provenance::Factory,
+            )
+            .await
+            .expect("seed: decomposition artifact");
+        let members = orchestration::execution::tickets::members(
+            AUTONOMY_PARENT_ID,
+            decomposition.as_bytes(),
+        )
+        .expect("fixture members");
+        assert_eq!(members.len(), 1, "fixture declares one member");
+        let member_ticket_digest = artifacts
+            .put(&members[0].bytes, "text/markdown", Provenance::Factory)
+            .await
+            .expect("seed: member ticket artifact");
+
+        let stage = |name: &str, artifact: &str| {
+            json!({
+                "stage_id": uuid::Uuid::now_v7(),
+                "name": name,
+                "kind": "deterministic",
+                "verdict_kind": "report-only",
+                "verdict": "report",
+                "started_at": "2026-01-01T00:00:00Z",
+                "ended_at": "2026-01-01T00:00:01Z",
+                "attempts": 1,
+                "artifacts": [artifact],
+            })
+        };
+        let terminal = json!({
+            "schema_version": "evidence-envelope.v0",
+            "request_id": planning_id,
+            "provenance": { "workflow_version": "test", "policy_version": "test" },
+            "stages": [
+                stage("architect", &plan_digest),
+                stage("tickets", &decomposition_digest),
+            ],
+            "policy": { "risk_tier": tier, "decisions": [] },
+            "economics": { "model_cost_usd": 0.0, "budget_utilization": 0.0 },
+            "outcome": { "status": "pending" },
+        });
+        EvidenceStore::new(pool.clone())
+            .append(&serde_json::to_vec(&terminal).unwrap())
+            .await
+            .expect("seed: planning terminal");
+
+        sqlx::query(
+            "INSERT INTO intake_records (request_id, ticket_digest, requester_principal, \
+             submitted_at, risk_tier, target_refs, policy_rule, policy_decision, disposition, \
+             admitted_at) VALUES ($1::uuid, $2, $3, now(), $4, $5::jsonb, 'risk-tiers.v0', \
+             'auto-proceed', 'admitted', now())",
+        )
+        .bind(planning_id.to_string())
+        .bind(format!("sha256:{}", "c".repeat(64)))
+        .bind("operator/mario-guerra")
+        .bind(tier)
+        .bind(json!([format!("example/repo@{}", "a".repeat(40))]).to_string())
+        .execute(pool)
+        .await
+        .expect("seed: intake record");
+
+        (planning_id, plan_digest, member_ticket_digest)
+    }
+
+    /// A minimal HTTP stub standing in for the Restate ingress: accepts
+    /// every request on an ephemeral loopback port (never the reserved
+    /// 9081-9092 range), counts it, and answers 200.
+    fn start_stub_ingress() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("ephemeral port");
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = hits.clone();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buffer = Vec::new();
+                let mut chunk = [0_u8; 4096];
+                // Read until the end of headers plus the declared body.
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(read) => {
+                            buffer.extend_from_slice(&chunk[..read]);
+                            let text = String::from_utf8_lossy(&buffer);
+                            if let Some(header_end) = text.find("\r\n\r\n") {
+                                let content_length = text
+                                    .lines()
+                                    .find_map(|line| {
+                                        line.to_ascii_lowercase()
+                                            .strip_prefix("content-length:")
+                                            .map(|value| value.trim().parse::<usize>())
+                                    })
+                                    .transpose()
+                                    .ok()
+                                    .flatten()
+                                    .unwrap_or(0);
+                                if buffer.len() >= header_end + 4 + content_length {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                );
+            }
+        });
+        (url, hits)
+    }
+
+    /// A converged T0 plan is approved by the policy principal through the
+    /// same digest-bound reserve + grant path a human approval takes,
+    /// execution is dispatched without any operator command, admission
+    /// consumes the auto-approval exactly like a human one, and after the
+    /// member is accepted the chain parks at publication (a human verb).
+    #[test]
+    #[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
+    fn policy_auto_approval_dispatches_a_converged_t0_plan() {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            with_disposable_database("autonomy_t0", |writer| async move {
+                let path =
+                    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/identity.v1.toml");
+                let repository_policy =
+                    identity::IdentityPolicy::load(&path).expect("config loads");
+                let (planning_id, plan_digest, member_ticket_digest) =
+                    seed_autonomy_plan(&writer, "T0").await;
+                let planning = planning_id.to_string();
+                let (ingress_url, hits) = start_stub_ingress();
+
+                let step = crate::autonomy::auto_step(
+                    &writer,
+                    &repository_policy,
+                    Some(&ingress_url),
+                    &planning,
+                )
+                .await
+                .expect("auto step succeeds for T0");
+                let crate::autonomy::AutoStep::Dispatched {
+                    tier,
+                    execution_request_id,
+                    member_id,
+                    ticket_index,
+                } = step
+                else {
+                    panic!("expected a dispatched member");
+                };
+                assert_eq!(tier, contracts::RiskTier::T0);
+                assert_eq!(ticket_index, 0);
+                assert_eq!(member_id, format!("{AUTONOMY_PARENT_ID}-A"));
+                assert_eq!(
+                    hits.load(std::sync::atomic::Ordering::SeqCst),
+                    1,
+                    "the ingress received exactly one submission"
+                );
+
+                // The approval row is digest-bound and attributed to the
+                // policy principal, reserved until admission consumes it.
+                let approvals_store = approvals::Approvals::new(writer.clone());
+                let rows = approvals_store.for_request(&planning).await.unwrap();
+                assert_eq!(rows.len(), 1, "exactly one approval row");
+                assert_eq!(rows[0].approver, policy::POLICY_PRINCIPAL);
+                assert_eq!(rows[0].gate, PLAN_APPROVAL_GATE);
+                assert_eq!(rows[0].approved_digest, plan_digest);
+                assert_eq!(rows[0].state, ApprovalState::Reserved);
+
+                // The grant evidence record has the human-approval shape:
+                // digest-bound approvals[] entry, distinguishable only by
+                // the approver principal.
+                let evidence = EvidenceStore::new(writer.clone());
+                let records = evidence.get_by_request_id(&planning).await.unwrap();
+                assert_eq!(records.len(), 2, "terminal + grant");
+                let grant: serde_json::Value =
+                    serde_json::from_slice(&records[1].envelope).unwrap();
+                assert_eq!(grant["approvals"][0]["gate"], json!(PLAN_APPROVAL_GATE));
+                assert_eq!(
+                    grant["approvals"][0]["approver"],
+                    json!(policy::POLICY_PRINCIPAL)
+                );
+                assert_eq!(grant["approvals"][0]["approved_digest"], json!(plan_digest));
+
+                // Dispatch-time visibility row exists for the execution.
+                let (dispatches,): (i64,) = sqlx::query_as(
+                    "SELECT count(*) FROM execution_dispatches \
+                     WHERE request_id = $1::uuid AND planning_request_id = $2::uuid",
+                )
+                .bind(execution_request_id.to_string())
+                .bind(&planning)
+                .fetch_one(&writer)
+                .await
+                .unwrap();
+                assert_eq!(dispatches, 1);
+
+                // Admission consumes the auto-approval under the standard
+                // execution consumer key: the blessed consume_verified path,
+                // identical to a human-granted dispatch approval.
+                let consumer_key =
+                    format!("execution:{execution_request_id}:{planning}:0:{plan_digest}");
+                orchestration::consumption::consume_verified(
+                    &approvals_store,
+                    &ArtifactStore::new(writer.clone()),
+                    &evidence,
+                    &rows[0].approval_id,
+                    &consumer_key,
+                    &plan_digest,
+                )
+                .await
+                .expect("admission consumes the policy grant");
+                let rows = approvals_store.for_request(&planning).await.unwrap();
+                assert_eq!(rows[0].state, ApprovalState::Consumed);
+                assert_eq!(rows[0].consumer_key.as_deref(), Some(consumer_key.as_str()));
+
+                // After the member's accepted terminal, the next policy step
+                // parks at publication: an accountable operator verb, so the
+                // chain stops exactly where policy requires a human.
+                let accepted = json!({
+                    "schema_version": "evidence-envelope.v2",
+                    "request_id": execution_request_id,
+                    "request_type": "execute",
+                    "provenance": { "workflow_version": "test", "policy_version": "test" },
+                    "stages": [],
+                    "policy": { "risk_tier": "T0", "decisions": [] },
+                    "economics": { "model_cost_usd": 0.0, "budget_utilization": 0.0 },
+                    "outcome": { "status": "accepted", "acceptance_basis": ["ci-green"],
+                        "measures": [
+                            format!("admission.ticket_digest={member_ticket_digest}"),
+                            format!("result-tree.v1=sha256:{}", "d".repeat(64)),
+                        ]},
+                });
+                evidence
+                    .append(&serde_json::to_vec(&accepted).unwrap())
+                    .await
+                    .expect("accepted execution terminal");
+                let step = crate::autonomy::auto_step(
+                    &writer,
+                    &repository_policy,
+                    Some(&ingress_url),
+                    &planning,
+                )
+                .await
+                .expect("post-acceptance step succeeds");
+                assert!(
+                    matches!(
+                        step,
+                        crate::autonomy::AutoStep::Parked {
+                            decision: orchestration::execution::closure::ClosureDecision
+                                ::PublicationParked { .. }
+                        }
+                    ),
+                    "the chain parks at the human publication verb"
+                );
+            })
+            .await;
+        });
+    }
+
+    /// A tier raised mid-flight governs the approval decision: a plan that
+    /// entered at T0 but whose latest record carries T3 (tiers are never
+    /// lowered) awaits a human, not the policy principal.
+    #[test]
+    #[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
+    fn raised_tier_governs_the_auto_approval_decision() {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            with_disposable_database("autonomy_raise", |writer| async move {
+                let path =
+                    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/identity.v1.toml");
+                let repository_policy =
+                    identity::IdentityPolicy::load(&path).expect("config loads");
+                let (planning_id, _digest, _member) = seed_autonomy_plan(&writer, "T0").await;
+                let planning = planning_id.to_string();
+                // A later record raises the tier to T3; the latest record is
+                // authoritative for the decision.
+                let raised = json!({
+                    "schema_version": "evidence-envelope.v0",
+                    "request_id": planning_id,
+                    "provenance": { "workflow_version": "test", "policy_version": "test" },
+                    "stages": [],
+                    "policy": { "risk_tier": "T3", "tier_raised": true, "decisions": [] },
+                    "economics": { "model_cost_usd": 0.0, "budget_utilization": 0.0 },
+                    "outcome": { "status": "pending" },
+                });
+                EvidenceStore::new(writer.clone())
+                    .append(&serde_json::to_vec(&raised).unwrap())
+                    .await
+                    .expect("raised-tier record");
+
+                let step = crate::autonomy::auto_step(&writer, &repository_policy, None, &planning)
+                    .await
+                    .expect("the raised-tier decision needs no ingress");
+                assert!(
+                    matches!(
+                        step,
+                        crate::autonomy::AutoStep::AwaitingHuman {
+                            tier: contracts::RiskTier::T3
+                        }
+                    ),
+                    "the raised tier (T3) drives the decision"
+                );
+                assert!(
+                    approvals::Approvals::new(writer.clone())
+                        .for_request(&planning)
+                        .await
+                        .unwrap()
+                        .is_empty(),
+                    "no policy approval was minted"
+                );
+            })
+            .await;
+        });
+    }
+
+    /// A converged T3 plan keeps today's behavior exactly: the policy step
+    /// decides human approval, writes nothing, and the human grant path
+    /// still works afterwards.
+    #[test]
+    #[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
+    fn t3_plan_parks_pending_awaiting_human_approval() {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            with_disposable_database("autonomy_t3", |writer| async move {
+                let path =
+                    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/identity.v1.toml");
+                let repository_policy =
+                    identity::IdentityPolicy::load(&path).expect("config loads");
+                let (planning_id, plan_digest, _member) = seed_autonomy_plan(&writer, "T3").await;
+                let planning = planning_id.to_string();
+
+                let step = crate::autonomy::auto_step(&writer, &repository_policy, None, &planning)
+                    .await
+                    .expect("the T3 decision needs no ingress");
+                assert!(
+                    matches!(
+                        step,
+                        crate::autonomy::AutoStep::AwaitingHuman {
+                            tier: contracts::RiskTier::T3
+                        }
+                    ),
+                    "T3 awaits an accountable human"
+                );
+
+                // Nothing was written: no approval rows, no new evidence.
+                let approvals_store = approvals::Approvals::new(writer.clone());
+                assert!(
+                    approvals_store
+                        .for_request(&planning)
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+                let evidence = EvidenceStore::new(writer.clone());
+                assert_eq!(
+                    evidence.get_by_request_id(&planning).await.unwrap().len(),
+                    1
+                );
+
+                // The accountable human path is untouched.
+                approve_plan_inner(
+                    &writer,
+                    &repository_policy,
+                    &planning,
+                    "operator/mario-guerra",
+                    false,
+                    None,
+                )
+                .await
+                .expect("human approval still works for T3");
+                let rows = approvals_store.for_request(&planning).await.unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].approver, "operator/mario-guerra");
+                assert_eq!(rows[0].approved_digest, plan_digest);
+                assert_eq!(rows[0].state, ApprovalState::Reserved);
+            })
+            .await;
+        });
     }
 }

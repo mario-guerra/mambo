@@ -71,6 +71,10 @@ pub enum PrincipalKind {
     Operator,
     Service,
     Agent,
+    /// A policy engine acting as the accountable grantor for decisions the
+    /// policy of record delegates to automation (risk-tiers.v0: plan
+    /// approval is Auto for tiers T0-T2).
+    Policy,
 }
 
 impl PrincipalKind {
@@ -80,6 +84,7 @@ impl PrincipalKind {
             Self::Operator => "operator",
             Self::Service => "service",
             Self::Agent => "agent",
+            Self::Policy => "policy",
         }
     }
 
@@ -89,6 +94,7 @@ impl PrincipalKind {
             "operator" => Some(Self::Operator),
             "service" => Some(Self::Service),
             "agent" => Some(Self::Agent),
+            "policy" => Some(Self::Policy),
             _ => None,
         }
     }

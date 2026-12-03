@@ -45,6 +45,17 @@ kind = "agent"
 description = "The implementation builder agent"
 roles = ["agent"]
 
+# The risk-tiers.v0 policy engine (docs/policies/risk-tiers.md): plan
+# approval is Auto for tiers T0-T2, so converged plans in those tiers are
+# granted by this principal through the same digest-bound approval path a
+# human approval takes. It holds `approve` only; revocation and escalation
+# resolution remain accountable human verbs.
+[[principals]]
+id = "policy/risk-tiers-v0"
+kind = "policy"
+description = "The risk-tiers.v0 policy engine granting T0-T2 plan approvals"
+roles = ["policy-engine"]
+
 # Role→action grants. `open-pr` (SALSA-2-13) belongs exclusively to the
 # `publisher` role, held only by the orchestration service: publication is
 # a control-plane act performed under the GitHub App identity, and no
@@ -65,3 +76,7 @@ actions = ["append-evidence"]
 [[roles]]
 name = "publisher"
 actions = ["open-pr"]
+
+[[roles]]
+name = "policy-engine"
+actions = ["approve"]
