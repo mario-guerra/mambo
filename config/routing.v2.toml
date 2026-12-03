@@ -70,6 +70,19 @@ cached_input_usd_per_token = 0.0000002
 output_usd_per_token = 0.000008
 expected_case_usd = 0.10
 
+# Product front door (gap: GIGO intake). A short, judgment-heavy read of one
+# submitted ticket; standard tier, priced like the other terra-routed planning
+# stages with a smaller expected case (it reads less and writes less than the
+# architect).
+[routes.product]
+provider = "openai-compatible"
+model = "gpt-5.6-terra"
+min_useful_output_tokens = 128
+input_usd_per_token = 0.000004
+cached_input_usd_per_token = 0.0000004
+output_usd_per_token = 0.000016
+expected_case_usd = 0.15
+
 [routes.architect]
 provider = "openai-compatible"
 model = "gpt-5.6-terra"

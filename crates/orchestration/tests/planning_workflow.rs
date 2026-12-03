@@ -261,6 +261,15 @@ fn sequence(envelope: &EvidenceEnvelope) -> Vec<StageName> {
 }
 fn assert_topology(envelope: &EvidenceEnvelope) {
     for (index, stage) in envelope.stages.iter().enumerate() {
+        if stage.name == StageName::Architect {
+            assert_eq!(
+                (
+                    envelope.stages[index - 1].name,
+                    envelope.stages[index - 1].verdict
+                ),
+                (StageName::Product, StageVerdict::Go)
+            );
+        }
         if stage.name == StageName::HappyGate {
             assert_eq!(
                 (
@@ -293,6 +302,8 @@ async fn happy_path_classifies_accounts_and_persists_every_artifact() {
         .run(
             &db.store,
             &[
+                // product front door: GO with a brief
+                ok("```verdict\nGO\n```"),
                 ok("```verdict\nREPORT\n```"),
                 ok("```verdict\nGO\n```"),
                 ok("```verdict\nGO\n```"),
@@ -304,8 +315,8 @@ async fn happy_path_classifies_accounts_and_persists_every_artifact() {
     assert_eq!(envelope.policy.risk_tier, RiskTier::T2);
     assert_eq!(envelope.outcome.status, OutcomeStatus::Pending);
     assert!(!sequence(&envelope).contains(&StageName::Revise));
-    assert!((envelope.economics.model_cost_usd - 0.4).abs() < f64::EPSILON);
-    assert!((envelope.economics.budget_utilization - 0.02).abs() < f64::EPSILON);
+    assert!((envelope.economics.model_cost_usd - 0.5).abs() < f64::EPSILON);
+    assert!((envelope.economics.budget_utilization - 0.025).abs() < f64::EPSILON);
     let context_sources = envelope
         .provenance
         .context_sources
@@ -352,7 +363,7 @@ async fn happy_path_classifies_accounts_and_persists_every_artifact() {
 #[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
 async fn overshooting_spend_records_budget_overshoot_exception() {
     let db = DisposableStore::create().await;
-    // Four metered invocations at $0.10 against a $0.30 budget: the final
+    // Five metered invocations at $0.10 against a $0.30 budget: the final
     // call lands past the admission line, so utilization exceeds 1.0 and the
     // terminal envelope must carry the budget-overshoot exception — and still
     // validate instead of losing the evidence record.
@@ -360,6 +371,8 @@ async fn overshooting_spend_records_budget_overshoot_exception() {
         .run_with_budget(
             &db.store,
             &[
+                // product front door: GO with a brief
+                ok("```verdict\nGO\n```"),
                 ok("```verdict\nREPORT\n```"),
                 ok("```verdict\nGO\n```"),
                 ok("```verdict\nGO\n```"),
@@ -369,7 +382,7 @@ async fn overshooting_spend_records_budget_overshoot_exception() {
         )
         .await
         .expect("overshooting workflow still produces a valid envelope");
-    assert!((envelope.economics.model_cost_usd - 0.4).abs() < f64::EPSILON);
+    assert!((envelope.economics.model_cost_usd - 0.5).abs() < f64::EPSILON);
     assert!(envelope.economics.budget_utilization > 1.0);
     assert!(envelope.economics.budget_utilization <= 2.0);
     let exceptions = envelope
@@ -381,7 +394,7 @@ async fn overshooting_spend_records_budget_overshoot_exception() {
     assert_eq!(exceptions[0].kind, ExceptionKind::BudgetOvershoot);
     assert_eq!(
         exceptions[0].detail,
-        "model spend $0.40 exceeded budget $0.30 (utilization 1.3333); \
+        "model spend $0.50 exceeded budget $0.30 (utilization 1.6667); \
          final call completed past the admission check"
     );
     // The exception legalizes the envelope without masking the outcome.
@@ -397,6 +410,8 @@ async fn critique_hold_hold_go_recritiques_every_revision() {
         .run(
             &db.store,
             &[
+                // product front door: GO with a brief
+                ok("```verdict\nGO\n```"),
                 ok("```verdict\nREPORT\n```"),
                 ok("```verdict\nHOLD\n```\nDEFECT: first"),
                 ok("```verdict\nREPORT\n```"),
@@ -440,6 +455,8 @@ async fn happy_hold_reenters_through_revise_and_critique() {
         .run(
             &db.store,
             &[
+                // product front door: GO with a brief
+                ok("```verdict\nGO\n```"),
                 ok("```verdict\nREPORT\n```"),
                 ok("```verdict\nGO\n```\nDEFECT: residual"),
                 ok("```verdict\nHOLD\n```\nDEFECT: concern"),
@@ -478,6 +495,8 @@ async fn snapshot_seeds_first_review_sentinels_and_revise_stores_plan_diff() {
         .run(
             &db.store,
             &[
+                // product front door: GO with a brief
+                ok("```verdict\nGO\n```"),
                 ok("```verdict\nREPORT\n```"),
                 ok("```verdict\nHOLD\n```\nDEFECT: first"),
                 ok("```verdict\nREPORT\n```"),
@@ -537,6 +556,8 @@ async fn both_gate_exhaustions_preserve_the_exhausting_gates_own_defects() {
         .run(
             &db.store,
             &[
+                // product front door: GO with a brief
+                ok("```verdict\nGO\n```"),
                 ok("```verdict\nREPORT\n```"),
                 ok("```verdict\nHOLD\n```\nDEFECT: first"),
                 ok("```verdict\nREPORT\n```"),
@@ -559,6 +580,8 @@ async fn both_gate_exhaustions_preserve_the_exhausting_gates_own_defects() {
         .run(
             &db.store,
             &[
+                // product front door: GO with a brief
+                ok("```verdict\nGO\n```"),
                 ok("```verdict\nREPORT\n```"),
                 ok("```verdict\nGO\n```\nDEFECT: one"),
                 ok("```verdict\nHOLD\n```\nDEFECT: gate first"),
@@ -592,6 +615,8 @@ async fn happy_exhaustion_without_critique_defects_persists_synthesized_escalati
         .run(
             &db.store,
             &[
+                // product front door: GO with a brief
+                ok("```verdict\nGO\n```"),
                 ok("```verdict\nREPORT\n```"),
                 ok("```verdict\nGO\n```"),
                 ok("```verdict\nHOLD\n```"),
@@ -620,12 +645,52 @@ async fn happy_exhaustion_without_critique_defects_persists_synthesized_escalati
 
 #[tokio::test]
 #[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
+async fn product_hold_terminates_as_a_clarification_escalation() {
+    let db = DisposableStore::create().await;
+    let envelope = Fixture::new()
+        .run(
+            &db.store,
+            &[ok("The ticket names no users and no success criteria.\n\
+                 DEFECT: Who consumes the exported data, and through which surface?\n\
+                 DEFECT: What makes this ticket done: which test or file proves it?\n\
+                 ```verdict\nHOLD\n```")],
+        )
+        .await
+        .expect("clarification bounce still produces a valid envelope");
+    assert_eq!(envelope.outcome.status, OutcomeStatus::Escalated);
+    assert_eq!(
+        sequence(&envelope),
+        [
+            StageName::IntakeClassify,
+            StageName::ContextSnapshot,
+            StageName::Product
+        ]
+    );
+    let escalation = envelope.outcome.escalation.as_ref().unwrap();
+    assert_eq!(
+        (escalation.gate.as_str(), escalation.iterations),
+        ("product-clarification", 1)
+    );
+    assert_eq!(
+        escalation.defects,
+        [
+            "Who consumes the exported data, and through which surface?",
+            "What makes this ticket done: which test or file proves it?"
+        ]
+    );
+    db.teardown().await;
+}
+
+#[tokio::test]
+#[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
 async fn nonretryable_stage_failure_creates_valid_abandoned_shape() {
     let db = DisposableStore::create().await;
     let envelope = Fixture::new()
         .run(
             &db.store,
             &[
+                // product front door: GO with a brief
+                ok("```verdict\nGO\n```"),
                 ok("```verdict\nREPORT\n```"),
                 Err(InvocationFailure::Tooling(
                     "provider unavailable".to_owned(),
@@ -640,6 +705,7 @@ async fn nonretryable_stage_failure_creates_valid_abandoned_shape() {
         [
             StageName::IntakeClassify,
             StageName::ContextSnapshot,
+            StageName::Product,
             StageName::Architect,
             StageName::Critique
         ]
@@ -650,6 +716,8 @@ async fn nonretryable_stage_failure_creates_valid_abandoned_shape() {
         .run(
             &db.store,
             &[
+                // product front door: GO with a brief
+                ok("```verdict\nGO\n```"),
                 ok("```verdict\nREPORT\n```"),
                 ok("```verdict\nHOLD\n```\nDEFECT: revise"),
                 Err(InvocationFailure::Tooling("revision failed".to_owned())),

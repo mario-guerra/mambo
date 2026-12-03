@@ -186,6 +186,7 @@ pub struct ExecutionProfile {
 string_enum!(StageName {
     IntakeClassify => "intake-classify",
     ContextSnapshot => "context-snapshot",
+    Product => "product",
     Architect => "architect",
     Critique => "critique",
     Revise => "revise",

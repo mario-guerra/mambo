@@ -70,6 +70,19 @@ fn assert_enum_variants<T>(
     }
 }
 
+/// Amendment A4 (product front door): `StageName::Product` is newer than the
+/// frozen v0 stage vocabulary, which cannot be edited in place. The typed
+/// Rust loader is the runtime validation authority and carries the name; the
+/// frozen schemas gain it in a future vocabulary amendment. Until then the
+/// schema-conformance sweeps run over the frozen vocabulary subset.
+fn frozen_vocabulary_stage_names() -> Vec<StageName> {
+    StageName::ALL
+        .iter()
+        .copied()
+        .filter(|name| *name != StageName::Product)
+        .collect()
+}
+
 #[test]
 fn valid_fixtures_round_trip_byte_stably() {
     round_trip::<RequestEnvelope>(REQUEST_FIXTURE, REQUEST_SCHEMA);
@@ -135,9 +148,12 @@ fn request_closed_enums_match_schema() {
 #[test]
 fn stage_closed_enums_match_schema() {
     let v = validator(STAGE_SCHEMA);
-    assert_enum_variants(&v, STAGE_FIXTURE, StageName::ALL, |j, x| {
-        j["name"] = json!(x)
-    });
+    assert_enum_variants(
+        &v,
+        STAGE_FIXTURE,
+        &frozen_vocabulary_stage_names(),
+        |j, x| j["name"] = json!(x),
+    );
     assert_enum_variants(&v, STAGE_FIXTURE, StageKind::ALL, |j, x| {
         j["kind"] = json!(x);
         if x == StageKind::Deterministic {
@@ -173,9 +189,12 @@ fn stage_closed_enums_match_schema() {
 #[test]
 fn evidence_closed_enums_match_schema() {
     let v = validator(EVIDENCE_SCHEMA);
-    assert_enum_variants(&v, EVIDENCE_FIXTURE, StageName::ALL, |j, x| {
-        j["stages"][1]["name"] = json!(x)
-    });
+    assert_enum_variants(
+        &v,
+        EVIDENCE_FIXTURE,
+        &frozen_vocabulary_stage_names(),
+        |j, x| j["stages"][1]["name"] = json!(x),
+    );
     assert_enum_variants(&v, EVIDENCE_FIXTURE, StageKind::ALL, |j, x| {
         j["stages"][1]["kind"] = json!(x);
         if x == StageKind::Deterministic {

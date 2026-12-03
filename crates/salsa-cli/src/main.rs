@@ -4680,6 +4680,7 @@ fn embedded_contract(name: StageName) -> Option<&'static [u8]> {
         StageName::ContextSnapshot => Some(include_bytes!(
             "../../../contracts/stages/context-snapshot.v0.json"
         )),
+        StageName::Product => Some(include_bytes!("../../../contracts/stages/product.v0.json")),
         StageName::Architect => Some(include_bytes!(
             "../../../contracts/stages/architect.v0.json"
         )),

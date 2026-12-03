@@ -4,8 +4,8 @@ use context_snapshot::run_context_snapshot_stage;
 use contracts::{
     EVIDENCE_SCHEMA_VERSION, Economics, EscalationRecord, EvidenceEnvelope, EvidenceOutcome,
     ExceptionKind, OutcomeStatus, PolicyDecision, PolicyDecisionValue, PolicyException,
-    PolicyRecord, Provenance, RequestEnvelope, RiskTier, StageContract, StageKind, StageName,
-    StageRecord, StageVerdict, VerdictKind,
+    PolicyRecord, Provenance, RequestEnvelope, RiskTier, StageContract, StageInput, StageKind,
+    StageName, StageRecord, StageVerdict, VerdictKind,
 };
 use evidence::telemetry::{
     RequestId, RequestReference, SpanScope, StageId, StageReference, Telemetry,
@@ -32,6 +32,16 @@ pub const PLAN_DIFF_ARTIFACT: &str = "plan-diff.v1";
 const FIRST_REVIEW_FINDINGS: &str =
     "FIRST REVIEW: no prior gate findings exist for this plan. Perform a full review.";
 const FIRST_REVIEW_DIFF: &str = "FIRST REVIEW: no revision has occurred; the entire plan is new.";
+
+/// Escalation gate recorded when the product front door holds a submitted
+/// ticket for clarification. The frozen evidence schema has no dedicated
+/// status, so the outcome is a schema-valid `escalated` distinguished by this
+/// gate name; presentation layers derive `needs_clarification` from it.
+pub const PRODUCT_CLARIFICATION_GATE: &str = "product-clarification";
+/// Escalation gate recorded when the deterministic commit-only member lint
+/// rejects a tickets-stage output (gap #56). Presentation layers derive
+/// `unbuildable_members` from it.
+pub const COMMIT_ONLY_LINT_GATE: &str = "commit-only-lint";
 
 pub(crate) const MEDIA_TYPE_JSON: &str = "application/json";
 pub(crate) const MEDIA_TYPE_MARKDOWN: &str = "text/markdown";
@@ -119,6 +129,11 @@ pub struct StageExecutionResult {
     pub classified_risk: Option<RiskTier>,
     pub route_on_hold: Option<StageName>,
     pub max_loops: Option<u8>,
+    /// Commit-only member-lint violations found in a tickets-stage output
+    /// (gap #56). Additive and defaulted so envelopes and durable journal
+    /// entries serialized before this field exist keep deserializing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commit_only_violations: Vec<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FailedStage {
@@ -211,6 +226,7 @@ impl From<artifact_store::ArtifactStoreError> for PlanningError {
 enum Phase {
     Intake,
     Snapshot,
+    Product,
     Architect,
     Critique,
     Revise,
@@ -257,6 +273,7 @@ impl PlanningMachine {
         match self.phase {
             Phase::Intake => Some(StageName::IntakeClassify),
             Phase::Snapshot => Some(StageName::ContextSnapshot),
+            Phase::Product => Some(StageName::Product),
             Phase::Architect => Some(StageName::Architect),
             Phase::Critique => Some(StageName::Critique),
             Phase::Revise => Some(StageName::Revise),
@@ -336,11 +353,32 @@ impl PlanningMachine {
         self.stages.push(result.record);
         self.phase = match expected {
             StageName::IntakeClassify => Phase::Snapshot,
-            StageName::ContextSnapshot => Phase::Architect,
+            StageName::ContextSnapshot => Phase::Product,
+            StageName::Product => {
+                if verdict == StageVerdict::Go {
+                    Phase::Architect
+                } else {
+                    // The product front door held the submitted ticket: a
+                    // clarification bounce is a legitimate plan-time terminal
+                    // outcome, not a retry loop. The submitter amends the
+                    // ticket and resubmits. The HOLD defect lines carry the
+                    // numbered questions verbatim.
+                    self.outcome = Some(clarification_escalation(defects));
+                    Phase::Terminal
+                }
+            }
             StageName::Architect => Phase::Critique,
             StageName::Revise => Phase::Critique,
             StageName::Tickets => {
-                self.outcome = Some(pending());
+                // Gap #56: a plan containing members whose acceptance
+                // criteria cannot be satisfied by workspace commits is
+                // unbuildable; terminate at plan time instead of letting it
+                // fail at execution time after dispatch spend.
+                self.outcome = Some(if result.commit_only_violations.is_empty() {
+                    pending()
+                } else {
+                    escalated(COMMIT_ONLY_LINT_GATE, 1, result.commit_only_violations)
+                });
                 Phase::Terminal
             }
             StageName::Critique => {
@@ -554,7 +592,9 @@ pub(crate) fn compute_probabilistic_stage<G: AccountedGatewayInvoker>(
 /// purpose: a new stage must declare its media type rather than inherit one.
 fn stage_output_media_type(name: StageName) -> Result<&'static str, PlanningError> {
     match name {
-        StageName::Architect | StageName::Revise | StageName::Tickets => Ok(MEDIA_TYPE_MARKDOWN),
+        StageName::Product | StageName::Architect | StageName::Revise | StageName::Tickets => {
+            Ok(MEDIA_TYPE_MARKDOWN)
+        }
         StageName::Critique | StageName::HappyGate => Ok(MEDIA_TYPE_PLAIN),
         // No silent default: stages outside the planning loop (and the
         // deterministic stages, which have no gateway output) must declare a
@@ -665,6 +705,7 @@ pub async fn execute_stage<G: AccountedGatewayInvoker>(
     let mut artifacts = request.artifacts;
     let mut classified_risk = None;
     let mut decision = None;
+    let mut commit_only_violations = Vec::new();
     let mut emitter = CaptureEmitter::default();
     let (report, stage_artifacts, output, invocations) = match request.name {
         StageName::IntakeClassify => {
@@ -744,6 +785,16 @@ pub async fn execute_stage<G: AccountedGatewayInvoker>(
             )
         }
         _ => {
+            // The product front door's brief joins the architect's inputs
+            // dynamically: the architect contract is shared with the program
+            // decomposition run (which has no product stage), so the brief
+            // cannot be a static contract input without breaking that run.
+            if request.name == StageName::Architect {
+                contract.inputs.push(StageInput {
+                    name: "product-brief".to_owned(),
+                    artifact_ref: "product-brief.v1".to_owned(),
+                });
+            }
             substitute_inputs(&mut contract, &artifacts)?;
             let risk = request.risk_tier.ok_or_else(|| {
                 PlanningError::Validation("probabilistic stage has no classified risk".to_owned())
@@ -788,6 +839,14 @@ pub async fn execute_stage<G: AccountedGatewayInvoker>(
             })?;
             if let Some(parent) = parent_ticket.as_deref() {
                 validate_tickets_decomposition(parent, &output)?;
+            }
+            // Gap #56: deterministic commit-only member lint over the
+            // rendered decomposition. Violations ride the execution result;
+            // the planning machine turns them into the terminal
+            // `commit-only-lint` escalation.
+            if request.name == StageName::Tickets {
+                commit_only_violations =
+                    crate::member_lint::lint_decomposition(parent_ticket.as_deref(), &output);
             }
             if request.name == StageName::Revise {
                 let diff = plan_revision_diff(
@@ -854,6 +913,7 @@ pub async fn execute_stage<G: AccountedGatewayInvoker>(
         classified_risk,
         route_on_hold: contract.verdict_spec.route_on_hold,
         max_loops: contract.verdict_spec.max_loops,
+        commit_only_violations,
     })
 }
 
@@ -864,7 +924,7 @@ pub fn fallback_failed_stage(request: &StageExecutionRequest, detail: String) ->
     );
     let verdict_kind = match request.name {
         StageName::IntakeClassify | StageName::ContextSnapshot => VerdictKind::PassFail,
-        StageName::Critique | StageName::HappyGate => VerdictKind::GoHold,
+        StageName::Product | StageName::Critique | StageName::HappyGate => VerdictKind::GoHold,
         _ => VerdictKind::ReportOnly,
     };
     let now = Utc::now();
@@ -1079,6 +1139,33 @@ pub(crate) fn escalated(gate: &str, iterations: u32, defects: Vec<String>) -> Ev
         escalation: Some(EscalationRecord {
             gate: gate.to_owned(),
             iterations,
+            defects,
+        }),
+    }
+}
+/// A product-stage HOLD is a clarification bounce for the submitter. The
+/// defects are the numbered questions (one `DEFECT:` line each). A HOLD that
+/// named no questions violates the skill contract; a canonical entry records
+/// that so the schema's `minItems: 1` is satisfied by evidence of the
+/// defective bounce itself.
+pub(crate) fn clarification_escalation(questions: Vec<String>) -> EvidenceOutcome {
+    let defects = if questions.is_empty() {
+        vec![
+            "clarification-without-named-questions: the product stage held the ticket \
+             without naming specific questions; amend the ticket with explicit users, \
+             success criteria, and scope, then resubmit"
+                .to_owned(),
+        ]
+    } else {
+        questions
+    };
+    EvidenceOutcome {
+        status: OutcomeStatus::Escalated,
+        acceptance_basis: None,
+        measures: None,
+        escalation: Some(EscalationRecord {
+            gate: PRODUCT_CLARIFICATION_GATE.to_owned(),
+            iterations: 1,
             defects,
         }),
     }
@@ -1509,7 +1596,142 @@ mod tests {
             classified_risk: None,
             route_on_hold: Some(StageName::Revise),
             max_loops: Some(3),
+            commit_only_violations: Vec::new(),
         }
+    }
+
+    /// A completed stage result for `name` with the given verdict and
+    /// defects, shaped the way `execute_stage` returns it.
+    fn stage_result(
+        name: StageName,
+        verdict: StageVerdict,
+        defects: Option<Vec<String>>,
+    ) -> StageExecutionResult {
+        let at = assembled_at();
+        StageExecutionResult {
+            record: StageRecord {
+                stage_id: Uuid::parse_str("01900000-0000-7000-8000-000000000555").unwrap(),
+                name,
+                kind: StageKind::Probabilistic,
+                verdict_kind: VerdictKind::GoHold,
+                verdict,
+                defects,
+                started_at: at,
+                ended_at: at,
+                attempts: 1,
+                format_repairs: None,
+                execution_plane: None,
+                artifacts: None,
+                pre_invocation_failure: None,
+                model_invocations: None,
+            },
+            artifacts: BTreeMap::new(),
+            policy_decision: None,
+            classified_risk: None,
+            route_on_hold: None,
+            max_loops: None,
+            commit_only_violations: Vec::new(),
+        }
+    }
+
+    fn machine_at_phase(phase: Phase) -> PlanningMachine {
+        let mut machine = machine_at_final_happy_hold();
+        machine.phase = phase;
+        machine.happy_holds = 0;
+        machine
+    }
+
+    #[test]
+    fn product_go_proceeds_to_architect() {
+        let mut machine = machine_at_phase(Phase::Product);
+        machine
+            .apply(stage_result(StageName::Product, StageVerdict::Go, None))
+            .expect("product GO applies");
+        assert_eq!(machine.next_stage(), Some(StageName::Architect));
+        assert!(machine.outcome.is_none());
+    }
+
+    #[test]
+    fn product_hold_terminates_with_clarification_questions() {
+        let questions = vec![
+            "1. Which user-visible surface should expose the new export?".to_owned(),
+            "2. Is CSV the only required format, or is JSON also in scope?".to_owned(),
+        ];
+        let mut machine = machine_at_phase(Phase::Product);
+        machine
+            .apply(stage_result(
+                StageName::Product,
+                StageVerdict::Hold,
+                Some(questions.clone()),
+            ))
+            .expect("product HOLD applies");
+        assert!(machine.next_stage().is_none(), "workflow is terminal");
+        let outcome = machine.outcome.expect("terminal outcome recorded");
+        assert_eq!(outcome.status, OutcomeStatus::Escalated);
+        let escalation = outcome.escalation.expect("escalation recorded");
+        assert_eq!(
+            (escalation.gate.as_str(), escalation.iterations),
+            (super::PRODUCT_CLARIFICATION_GATE, 1)
+        );
+        assert_eq!(escalation.defects, questions);
+    }
+
+    #[test]
+    fn product_hold_without_questions_synthesizes_a_canonical_entry() {
+        let mut machine = machine_at_phase(Phase::Product);
+        machine
+            .apply(stage_result(StageName::Product, StageVerdict::Hold, None))
+            .expect("product HOLD applies");
+        let outcome = machine.outcome.expect("terminal outcome recorded");
+        let escalation = outcome.escalation.expect("escalation recorded");
+        assert_eq!(escalation.defects.len(), 1);
+        assert!(
+            escalation.defects[0].starts_with("clarification-without-named-questions:"),
+            "{:?}",
+            escalation.defects
+        );
+    }
+
+    #[test]
+    fn snapshot_completion_routes_to_the_product_stage() {
+        let mut machine = machine_at_phase(Phase::Snapshot);
+        let mut result = stage_result(StageName::ContextSnapshot, StageVerdict::Pass, None);
+        result.record.kind = StageKind::Deterministic;
+        result.record.verdict_kind = VerdictKind::PassFail;
+        machine.apply(result).expect("snapshot applies");
+        assert_eq!(machine.next_stage(), Some(StageName::Product));
+    }
+
+    #[test]
+    fn tickets_with_commit_only_violations_terminates_escalated() {
+        let violations = vec![
+            "member LIB-1-01-02: operator-held artifact required: matched \"operator-held\""
+                .to_owned(),
+        ];
+        let mut machine = machine_at_phase(Phase::Tickets);
+        let mut result = stage_result(StageName::Tickets, StageVerdict::Report, None);
+        result.record.verdict_kind = VerdictKind::ReportOnly;
+        result.commit_only_violations = violations.clone();
+        machine.apply(result).expect("tickets applies");
+        assert!(machine.next_stage().is_none(), "workflow is terminal");
+        let outcome = machine.outcome.expect("terminal outcome recorded");
+        assert_eq!(outcome.status, OutcomeStatus::Escalated);
+        let escalation = outcome.escalation.expect("escalation recorded");
+        assert_eq!(
+            (escalation.gate.as_str(), escalation.iterations),
+            (super::COMMIT_ONLY_LINT_GATE, 1)
+        );
+        assert_eq!(escalation.defects, violations);
+    }
+
+    #[test]
+    fn tickets_without_violations_stays_pending() {
+        let mut machine = machine_at_phase(Phase::Tickets);
+        let mut result = stage_result(StageName::Tickets, StageVerdict::Report, None);
+        result.record.verdict_kind = VerdictKind::ReportOnly;
+        machine.apply(result).expect("tickets applies");
+        let outcome = machine.outcome.expect("terminal outcome recorded");
+        assert_eq!(outcome.status, OutcomeStatus::Pending);
     }
 
     #[test]
@@ -1578,7 +1800,12 @@ mod tests {
 
     #[test]
     fn stage_output_media_types_are_explicit_per_stage() {
-        for stage in [StageName::Architect, StageName::Revise, StageName::Tickets] {
+        for stage in [
+            StageName::Product,
+            StageName::Architect,
+            StageName::Revise,
+            StageName::Tickets,
+        ] {
             assert_eq!(stage_output_media_type(stage).unwrap(), "text/markdown");
         }
         for stage in [StageName::Critique, StageName::HappyGate] {
