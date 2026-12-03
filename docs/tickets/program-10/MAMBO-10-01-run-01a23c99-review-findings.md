@@ -1,6 +1,7 @@
 # Review findings — run 01a23c99, member 0 of MAMBO-10-01 (baseline for MAMBO-10-02)
 
-Source: review stage (gpt-5.6-sol, go-hold verdict, 3 attempts exhausted),
+Source: review stage (reviewer model attributed on the evidence chain,
+go-hold verdict, 3 attempts exhausted),
 execution request 01a23c99-5c97-7096-9841-694890ad9be7, evidence seq 251;
 reject disposition with operator-approved salvage at seq 252 (disposition
 digest sha256:73d6bf72879eb92e80d4433bc1872951d942e2be5253c9380029cd3d6d1a0a2d).
