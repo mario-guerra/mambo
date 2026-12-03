@@ -516,6 +516,21 @@ exist in the Realtime server-event vocabulary.
 
 ## 4. Acceptance criteria
 
+Acceptance authority (operator ruling, resolves the clarification of
+run 01a23d5f): the committed, offline-verifiable acceptance authority
+for every criterion below is the mocked test suite of section 3 item 5
+plus the deterministic checks (lint, build, repository scan). For the
+inherently live criteria — AC3 (audible greeting), AC4 (live visual
+references), AC9 (real-session cost) — the pipeline verifies their
+MECHANICS offline: the greeting `response.create` fires exactly once
+at the documented point, the frame-injection payload/acknowledgment
+flow matches the pinned events, the configured caps and the pinned
+pricing snapshot drive the cost math. Live-session validation of
+those three criteria is performed by the operator after delivery and
+is NOT committed evidence: no live-call artifact, recording, or
+provider response is committed to the repository, ever (it would be
+non-deterministic, unreviewable, and a data-handling liability).
+
 1. [ ] From a fresh checkout of `products/video-call-evaluation/`,
    following only its README with only `OPENAI_API_KEY` set, the app
    builds and serves locally.
