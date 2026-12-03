@@ -165,6 +165,40 @@ exist in the Realtime server-event vocabulary.
 - `error` events are mostly recoverable; the session stays open. Every
   event has `event_id` and `type`; there is no ordering counter —
   order by arrival.
+- Visual-context injection (verified against the Realtime client-events
+  reference, 2026-12-03): camera and screen frames enter the live
+  conversation via the `conversation.item.create` client event carrying
+  a user message item whose `content[]` includes
+  `{type: "input_image", image_url: "<base64 data URI>", detail}`.
+  Realtime image constraints differ from the Responses API: PNG and
+  JPEG only, and `detail` is one of `auto | low | high` where `auto`
+  defaults to HIGH — frames MUST therefore set `detail: "low"`
+  explicitly. The server acknowledges with `conversation.item.added`
+  and `conversation.item.done`, or an `error` event. Creating an item
+  does NOT trigger inference by itself.
+- Response triggering: with the default Server VAD turn detection
+  (`create_response: true`, `interrupt_response: true`), the server
+  creates responses automatically at the end of user speech. Injected
+  frame items are consumed on the next such turn. Frames MUST NOT be
+  paired with per-frame `response.create` events; `response.create`
+  exists (including out-of-band responses with `conversation: "none"`
+  and an `input` array) but is not used in this design, so the
+  per-session response count tracks spoken turns, not frame count.
+- Bounded provider-side context (verified): the session accepts a
+  `truncation` config — `"auto"`, `"disabled"`, or
+  `{type: "retention_ratio", retention_ratio: 0.0-1.0, token_limits:
+  {post_instructions: <max tokens>}}` — under which the server itself
+  drops the oldest conversation messages once the post-instruction
+  context exceeds the limit; the reference notes truncation reduces
+  cached tokens on the next turn and retention-ratio amortizes that.
+  This is the executable context ceiling; client-side bookkeeping does
+  not shrink the server-side conversation. Targeted removal of
+  individual stale items (e.g. old frames) is also verified:
+  `conversation.item.delete {item_id}` acknowledged by
+  `conversation.item.deleted` (error if the item is unknown).
+- Per-response output cap (verified): session-level
+  `max_output_tokens` accepts an integer 1-4096 or `"inf"` and bounds
+  each assistant response inclusive of tool calls.
 
 ### 2.4 Carried-over binding facts (restated in full)
 
@@ -214,6 +248,25 @@ exist in the Realtime server-event vocabulary.
     (audio $10.00/$20.00, image $0.80) via the environment variable
     is authorized without a new ruling; the README documents the
     switch.
+- Pinned Realtime session configuration (operator ruling; these are
+  the concrete executable ceilings — each shipped as the default and
+  configurable via a documented environment variable):
+  - `truncation: {type: "retention_ratio", retention_ratio: 0.8,
+    token_limits: {post_instructions: 15000}}` — the provider-side
+    context ceiling backing the 15K-token cost-basis assumption.
+  - `max_output_tokens: 500` per assistant response.
+  - Frame injection at `detail: "low"`, PNG or JPEG, no per-frame
+    `response.create`.
+  - Client-enforced response budget: 60 responses per session; on
+    reaching it the session pauses with an on-screen notice and an
+    end-session prompt.
+  - Spend cutoff: the server-side spend accumulator auto-ends the
+    session with a notice when the estimated session spend reaches
+    $4.50 (configurable); this is the hard AC9 backstop independent
+    of all other caps.
+  - Evaluation call bounds: transcript input ≤6K text tokens, ≤48
+    frames at `detail: "low"`, `max_output_tokens` ≤4K on the
+    Responses call.
 - AC9 cost basis for one 10-minute session at the defaults (the
   README MUST reproduce this calculation with the pricing snapshot
   date; the stated input bounds MUST be enforced in code as caps, so
@@ -221,9 +274,10 @@ exist in the Realtime server-event vocabulary.
   - Assumptions: at most 5 minutes of user speech and 5 minutes of AI
     speech at ~600 audio tokens per minute each; 5-second sampling on
     two streams = at most 240 fresh frames at ≤800 tokens per frame;
-    ~40 model responses re-reading a conversation context capped
-    near 15K tokens (older frames pruned by a sliding window),
-    re-reads predominantly at the cached-input rate.
+    ~40 model responses re-reading a conversation context capped at
+    15K post-instruction tokens (enforced by the pinned `truncation`
+    session config above), re-reads predominantly at the cached-input
+    rate.
   - Fresh audio in: 3,000 × $32.00/M = $0.10. Audio out: 3,000 ×
     $64.00/M = $0.19. Fresh image in: 240 × 800 = 192,000 × $5.00/M
     = $0.96. Cached context re-reads: 40 × 15,000 = 600,000 ×
@@ -236,12 +290,21 @@ exist in the Realtime server-event vocabulary.
   - Total ≈ $1.62 per full session; with a 2x safety factor on every
     assumption ≈ $3.24, inside the $5.00 AC9 bound. The 7-day $100
     key budget covers ~60 full sessions at the estimate.
+  - Degenerate-session bound under the pinned caps: even at the full
+    response budget (60 × 500 output tokens = 30,000 × $64.00/M =
+    $1.92) with maximal frames ($0.96) and 60 cached context re-reads
+    at the 15K ceiling ($0.36), the session stays near $3.50, and the
+    $4.50 spend cutoff ends it before the AC9 bound regardless of how
+    assumptions degrade.
 - Frame sampling: default one frame per stream every 5 seconds,
-  tunable 2–15 seconds with per-session frame caps, configurable and
-  documented, AC9 calculation holding. In-context frame retention in
-  the Realtime session uses a sliding window (newest frames only) so
-  image context cannot grow unboundedly; the evaluation call sends at
-  most 48 representative frames at `detail: "low"`.
+  tunable 2–15 seconds with a hard per-session fresh-frame cap of 240
+  (sampling stops with an indicator when reached, so a shorter
+  interval cannot raise the cost basis), configurable and documented,
+  AC9 calculation holding. In-context retention is governed by the
+  pinned `truncation` session config (server-side), optionally
+  assisted by `conversation.item.delete` of stale frame items; the
+  evaluation call sends at most 48 representative frames at
+  `detail: "low"`.
 - Spend measurement: server-side estimates from logged token counts
   (the two Realtime usage sources above plus the evaluation call's
   `usage`) are sufficient; no billing-API reconciliation.
@@ -376,7 +439,18 @@ exist in the Realtime server-event vocabulary.
    A reference mock of all three screens exists at
    `.tmp/design-mock/index.html` for the operator; it is provenance
    only — this section is the binding specification.
-7. README update: the pinned models and their override environment
+7. Live visual-context path (resolves the planning-gate defects of
+   run 01a23ccf): sampled camera and screen frames are recompressed to
+   JPEG, injected with `conversation.item.create` as user message
+   items (`input_image`, `detail: "low"`), acknowledged via
+   `conversation.item.added`/`done`, and consumed by the model on the
+   next VAD-triggered turn — no per-frame `response.create`. The
+   session is minted with the pinned `truncation`,
+   `max_output_tokens`, and VAD configuration of section 2.4; the
+   response budget, frame cap, and spend cutoff are enforced in the
+   session controller. Tests cover frame injection acknowledgment,
+   the frame cap, the response budget, and the spend cutoff.
+8. README update: the pinned models and their override environment
    variables, the AC9 cost calculation from section 2.4 reproduced
    with its pricing snapshot date, the pre-approved mini fallback
    switch, configuration (sampling interval, frame caps, turn cap,
@@ -436,9 +510,10 @@ exist in the Realtime server-event vocabulary.
 15. [ ] The shipped defaults are exactly the pinned models of section
     2.4 (`gpt-realtime-2.1`, `gpt-4o-mini-transcribe`, `gpt-6.2-sol`),
     each overridable only via its documented environment variable, and
-    the AC9 cost-basis input bounds (frame counts, frame detail,
-    context sliding window, turn cap, duration cap) are enforced in
-    code, not merely documented.
+    the AC9 cost-basis input bounds (frame counts, frame detail, the
+    pinned `truncation` session config, per-response
+    `max_output_tokens`, the response budget, the spend cutoff, turn
+    cap, duration cap) are enforced in code, not merely documented.
 
 ## 5. Out of scope
 
