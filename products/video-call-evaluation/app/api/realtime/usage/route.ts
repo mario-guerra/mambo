@@ -1,0 +1,2 @@
+import { NextRequest,NextResponse } from "next/server"; import { applyUsage } from "@/src/store";
+export async function POST(request:NextRequest){try{const body=await request.json();if(JSON.stringify(body).length>20_000)throw new Error("too large");const result=applyUsage(body.sessionId,body.event);return NextResponse.json(result)}catch{return NextResponse.json({error:{code:"invalid_usage",message:"Usage event rejected",retryable:false}},{status:400})}}
