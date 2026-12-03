@@ -75,19 +75,29 @@ export default async function EvidenceRecordPage({ params }) {
           </section>
 
           <section>
-            <h2>Verify it yourself</h2>
+            <h2>What verifying this actually proves</h2>
+            <p>
+              An honest caveat first: the expected digest is printed on this same page, so a
+              match does not prove the underlying events happened. It proves something narrower
+              and more useful: the file you downloaded is byte-for-byte the record this site
+              committed to, and neither can be quietly edited later. Try it: flip one character
+              in the JSON and re-run the check. The digest moves, and the claim breaks in
+              public.
+            </p>
             <p>
               Per <a href={ADR_URL}>ADR-0007</a>, each record&apos;s hash is{' '}
               <code>SHA-256( decimal(seq) + LF + lowercase-hex(prev hash) + LF + envelope bytes )</code>.
-              Download the verbatim envelope and recompute:
+              To check your copy:
             </p>
             <pre className="verify-snippet"><code>{verifySnippet}</code></pre>
             <p>
-              If a single byte of this record were altered, the digest would change and every
-              later record in the chain would stop verifying. This page publishes one link of
-              that chain; the full chain lives in the factory&apos;s Postgres store, where the
-              writer role is denied <code>UPDATE</code>/<code>DELETE</code> at the grant level
-              and <code>mambo verify-chain</code> re-walks every link.
+              The part you cannot see from one page is the chain. This digest is an input to
+              record {record.seq + 1}&apos;s hash, which is an input to the one after that, all
+              the way to the current head. Rewriting this record means rewriting every record
+              after it, inside a Postgres store whose writer role is denied{' '}
+              <code>UPDATE</code> and <code>DELETE</code> at the grant level.{' '}
+              <code>mambo verify-chain</code> re-walks every link; this page publishes one of
+              them so you can spot-check the recipe without trusting our tooling.
             </p>
           </section>
 
