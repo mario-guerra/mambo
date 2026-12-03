@@ -1,7 +1,14 @@
 # MAMBO rebrand — Phase B migration plan
 
-**Status:** PLANNED (Phase A — documentation-level rebrand — landed with this
-document). Brand identity is locked by the operator (2026-12-01): name
+**Status:** RELEASE GATE (operator ruling 2026-12-03): no public release ships
+with two names. Every functional runtime surface below (env vars, binaries,
+crate names, service names, markers, branch prefixes) must read MAMBO before
+go-live; SALSA survives only in immutable history (ticket IDs, commit
+subjects, evidence-chain records, frozen reports). Sequencing: Phase B
+executes after the MAMBO-10-01 end-to-end victory run and after all in-flight
+lanes merge, so the rename never destabilizes the pipeline mid-demonstration.
+Phase A (documentation-level rebrand) landed with this document. Brand
+identity is locked by the operator (2026-12-01): name
 **MAMBO**, expansion *Mostly Autonomous, Managed Build Orchestration*, future
 CLI binary `mambo`, canonical domain `https://mambo.build`, lineage
 "Industrializes the SOLO Protocol". The project's working name was **SALSA**
