@@ -92,15 +92,62 @@ Produce exactly this shape; every rule below is checked by
 - At least one checkbox criterion under Acceptance criteria; Out of scope
   non-empty; at most one `(amended <date> …` block ever.
 
+## Product-ticket pre-flight (mandatory)
+
+Before any draft is presented to the user, answer every question below
+against the draft. Each item skipped has historically cost one full
+escalation cycle — a replan plus an operator round-trip. The canonical
+rule list and its derivations live in
+`docs/reports/program-10/ticket-authoring-learnings.md` §2, summarized
+in `docs/operations/ticket-template.md` §3 ("Product-ticket
+pre-flight"); those documents are the source of truth — this step
+instructs you to apply them, it does not replace them.
+
+1. **External facts verified and dated.** Every external-API fact the
+   implementation touches (event names, payload shapes, usage/billing
+   semantics, constraints) is pinned in the ticket, each marked
+   verified-against-reference with a date. The planner must never need
+   an external fact the ticket does not state.
+2. **AC reachability.** Walk every acceptance criterion against the
+   pinned facts and prohibitions and confirm a conforming
+   implementation can satisfy it. Any AC that requires an exception to
+   a pinned rule gets an explicit scoped authorization (what, where,
+   how many times, counted against which budget).
+3. **Failure polarity.** For every cap, budget, validation, or quota,
+   write the failure direction on unknown input, a failed computation,
+   or a null. Mechanisms protecting money or safety fail closed, in
+   writing — silence reads as fail-open to a code model.
+4. **Recovery completeness.** Every pause, retry, reconnect, or error
+   control gets its full state machine: what re-arms it, what clears
+   its guards, what the user can do from the degraded state. Every
+   transient failure has a pinned recovery or a pinned abort.
+5. **Concurrency authority.** Every "exactly once", "idempotent",
+   "replay-safe", or "retry" claim names the serialization mechanism
+   the implementation is authorized to use, and its scope (in-process,
+   per-session, distributed).
+6. **Acceptance authority.** Every AC names its verifier: the
+   committed offline test suite, a deterministic check, or operator
+   acceptance after delivery. Inherently live criteria are split —
+   mechanics verified offline, live validation explicitly assigned to
+   the operator — and committed live-call artifacts are forbidden.
+7. **Design language.** A ticket whose deliverable has a UI carries a
+   binding style section or references a design system; functional ACs
+   alone converge on model-default styling.
+8. **Models and budget pinned.** The exact models, their override
+   variables, the pricing snapshot with date, and the cost calculation
+   the ACs depend on — never left to the pipeline to guess.
+
 ## Workflow
 
 1. Interview (rules above). Reflect the plan back in one paragraph and get
    the user's confirmation before drafting.
 2. Verify claims at source; collect `path:line` citations.
 3. Draft the full ticket in the mechanical form.
-4. Run `mambo ticket lint <file>` (deterministic, offline). Fix every
+4. Run the **Product-ticket pre-flight** above against the draft; close
+   every gap it surfaces before the draft is shown to the user.
+5. Run `mambo ticket lint <file>` (deterministic, offline). Fix every
    diagnostic — the linter is authoritative, not advisory.
-5. Hand the user the lint-clean file plus the submission command:
+6. Hand the user the lint-clean file plus the submission command:
    `mambo plan <ticket-file>` (see `docs/operations/submitting-work.md`
    for what happens next: convergence, ratification, execution).
 

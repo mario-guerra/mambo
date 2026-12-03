@@ -6,7 +6,7 @@
   "kind": "probabilistic",
   "skill_ref": {
     "path": ".agent/workflows/tickets.md",
-    "content_hash": "sha256:10317806b4bbfb361d42a9ef56a74c842ceffe3714fbe2d21a9cbfac168723c3"
+    "content_hash": "sha256:6a2118cd6300179466dc97d4a1c157e741fc433187b18b4ede57ddcd8bad220a"
   },
   "model_route": {
     "tier": "standard",

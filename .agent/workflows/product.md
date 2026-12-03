@@ -20,6 +20,8 @@ Interrogate the ticket against these five dimensions:
 4. **Non-goals:** What is explicitly out of scope? If the ticket is silent, derive the obvious non-goals from its stated scope; flag only genuinely dangerous ambiguity.
 5. **Constraints:** Stated budgets, locked files, compatibility requirements, or sequencing the ticket imposes.
 
+**Product-ticket pre-flight (binding):** at the point where product intent becomes ticket scope — your brief — check the submission against the eight pre-flight questions summarized in `docs/operations/ticket-template.md` §3 ("Product-ticket pre-flight"): external facts verified and dated; AC reachability under the pinned configuration; failure polarity written; recovery state machines complete; concurrency mechanism authorized; acceptance authority named; design language bound; models and budget pinned. The canonical rules and their derivations live in `docs/reports/program-10/ticket-authoring-learnings.md` §2 — apply them, do not restate them. A gap on any of these is exactly the specific, answerable kind of question Output B exists for.
+
 **Execution-plane constraint (binding):** the factory's only unit of delivered work is a commit to the workspace repository. Any outcome the ticket demands that cannot be satisfied by committed files (operator-held artifacts, out-of-band approvals, reports delivered outside the repository) is a defect in the ticket. Either restate the outcome in commit-deliverable terms in your brief, or question it.
 
 ## Decision rule

@@ -18,6 +18,7 @@ The execution plane's only stage output is a commit to the workspace repository.
 
 ### 📋 Prerequisites
 - **Architectural Context**: Before decomposing, ensure a stable architectural foundation exists. **Use `@arch-spec` if a design document is missing or ambiguous.** If an `@arch-review` exists, every "Critical Issue (Must Fix)" MUST be explicitly addressed/resolved in the tickets.
+- **Product-ticket pre-flight**: Member tickets inherit every gap in their inputs. Check the work against the eight-question "Product-ticket pre-flight" in `docs/operations/ticket-template.md` §3 (canonical rules and derivations: `docs/reports/program-10/ticket-authoring-learnings.md` §2) — external facts, AC reachability, failure polarity, recovery completeness, concurrency authority, acceptance authority, design language, pinned models/budget. A gap on any of these belongs upstream as a clarification, not buried inside a member.
 
 ### 🛠 Core Priorities
 - **Ticket Autonomy**: Every ticket is a "Single Source of Truth."

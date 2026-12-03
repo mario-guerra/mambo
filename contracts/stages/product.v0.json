@@ -6,7 +6,7 @@
   "kind": "probabilistic",
   "skill_ref": {
     "path": ".agent/workflows/product.md",
-    "content_hash": "sha256:90fc9e6e1e6283446a94b68c78af3394c5239e75d23f822b07307b6bea0a5391"
+    "content_hash": "sha256:90ac56612b334f469545fcdbd1f74e4f9e1dad3fb67a742625eefdeadba5138a"
   },
   "model_route": {
     "tier": "standard",
