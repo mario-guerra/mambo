@@ -324,6 +324,16 @@ exist in the Realtime server-event vocabulary.
 - Spend measurement: server-side estimates from logged token counts
   (the two Realtime usage sources above plus the evaluation call's
   `usage`) are sufficient; no billing-API reconciliation.
+- Fail-closed usage accounting (operator ruling, resolves the review
+  exhaustion of run 01a23d3e): the usage schema accepts ONLY the
+  documented dimensions of the two verified usage shapes above —
+  unknown dimension keys are rejected at validation, never
+  accumulated. Cost estimation MUST be total: every accepted
+  dimension has a configured price. If estimation nevertheless cannot
+  price a usage record, the accumulator treats the session as having
+  REACHED the spend cutoff (pause with a notice), never as free; a
+  null, missing, or failed estimate MUST NOT evaluate to
+  cutoff-not-reached. The AC9 backstop fails closed, always.
 - Credential handling: `OPENAI_API_KEY` server-side only; browser
   authenticates to the Realtime API only with server-minted ephemeral
   credentials; the long-lived key never appears in the client bundle,
@@ -352,7 +362,16 @@ exist in the Realtime server-event vocabulary.
    acknowledgment, and only then closes the transport and navigates to
    evaluation; evaluation failures surface a retry control that reuses
    the preserved session evidence and never mints a new Realtime
-   session.
+   session. The retry control MUST be actionable: any in-flight or
+   finishing guard set by End Session or a failed evaluation attempt
+   is cleared when that attempt settles, so a subsequent retry can
+   always dispatch. Track loss recovery MUST be complete: the pause
+   overlay offers reacquisition of whichever inputs ended (invoking
+   `getUserMedia`/`getDisplayMedia` again and replacing the dead
+   track on its existing sender via `RTCRtpSender.replaceTrack`),
+   and Reconnect becomes enabled exactly when all required inputs
+   are live again — an ended track is never a dead end short of
+   ending the session.
 5. Test coverage (finding 6), using the baseline's existing vitest
    setup: unit/integration tests over the session controller and
    server routes covering — session start gating; pause on input
@@ -362,9 +381,13 @@ exist in the Realtime server-event vocabulary.
    part, incomplete status); usage accumulation from `response.done`
    and transcription `completed` events; End Session flush-before-
    teardown ordering; evaluation retry reusing preserved evidence;
-   reset and a second sequential session; frame
-   sampling/recompression bounds. Tests mock the provider seam; no
-   network calls in tests.
+   evaluation retry remaining dispatchable after a failed attempt
+   (the finishing guard clears); track-loss reacquisition followed by
+   a successful resume; usage validation rejecting an unknown
+   dimension key; an unpriceable usage record forcing the
+   spend-cutoff pause (fail-closed accounting); reset and a second
+   sequential session; frame sampling/recompression bounds. Tests
+   mock the provider seam; no network calls in tests.
 6. UI design pass — binding style section (this REPLACES the prior
    "no visual polish" guidance; visual conformance is review-held).
    The design language is "Rehearsal Dark": a dark, calm, restrained
