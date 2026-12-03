@@ -44,9 +44,14 @@ while [ "$attempt" -lt 60 ]; do
       echo "deployment $DEPLOYMENT_URI registered (HTTP $status)"
       # Stage handlers block for the full stage wall budget (up to 1h), far
       # beyond Restate's default 1m inactivity / 10m abort timeouts, which
-      # would sever the invocation mid-stage and strand the sandbox. Raise
-      # both to cover the largest wall budget plus margin.
-      for service in ExecutionWorkflow PlanningStageService PlanWorkflow; do
+      # would sever the invocation mid-stage and strand the sandbox. The
+      # timeouts are declared in the endpoint manifest (orchestration
+      # `long_running`), so they survive re-registration; this patch is the
+      # belt-and-braces fallback for older deployed binaries and must name
+      # every long-running service.
+      for service in ExecutionWorkflow ExecutionResumeWorkflow \
+        PlanningStageService PlanWorkflow \
+        ProgramWorkflow ProgramDecompositionWorkflow ProgramStageService; do
         timeout_status=$(curl -s -o /dev/null -w '%{http_code}' \
           -X PATCH "$RESTATE_ADMIN_URL/services/$service" \
           -H 'Content-Type: application/json' \

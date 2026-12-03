@@ -911,6 +911,26 @@ fn telemetry_from_env() -> Result<Option<Telemetry>, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Stage handlers block for the full stage wall budget (up to 1h), far
+/// beyond Restate's default 1m inactivity / 10m abort timeouts, which would
+/// sever the invocation mid-stage, strand the dispatched agent, and leave
+/// the operation in-doubt. Declared on every binding so the timeouts are
+/// part of the deployment manifest itself and survive re-registration —
+/// admin-API patches proved mutable state that a revision bump silently
+/// reset to defaults (the MAMBO-10-02 fix-stage in-doubt escalation,
+/// 2026-12-03).
+const SERVICE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(75 * 60);
+
+fn long_running(
+    definition: impl restate_sdk::service::IntoServiceDefinition,
+) -> restate_sdk::service::ServiceDefinition {
+    definition.into_service_definition().options(
+        restate_sdk::endpoint::ServiceOptions::new()
+            .inactivity_timeout(SERVICE_TIMEOUT)
+            .abort_timeout(SERVICE_TIMEOUT),
+    )
+}
+
 pub async fn serve(address: std::net::SocketAddr, runtime: TrustedRuntimeConfig) {
     let telemetry = Arc::new(
         telemetry_from_env()
@@ -924,27 +944,27 @@ pub async fn serve(address: std::net::SocketAddr, runtime: TrustedRuntimeConfig)
     let store = ArtifactStore::new(pool);
     HttpServer::new(
         Endpoint::builder()
-            .bind(PlanWorkflow {
+            .bind(long_running(PlanWorkflow {
                 runtime: Arc::new(runtime.clone()),
                 telemetry: Arc::clone(&telemetry),
-            })
-            .bind(ProgramWorkflow {
+            }))
+            .bind(long_running(ProgramWorkflow {
                 runtime: Arc::new(runtime.clone()),
                 telemetry: Arc::clone(&telemetry),
-            })
-            .bind(ProgramDecompositionWorkflow {
+            }))
+            .bind(long_running(ProgramDecompositionWorkflow {
                 runtime: Arc::new(runtime),
                 telemetry: Arc::clone(&telemetry),
-            })
-            .bind(PlanningStageService {
+            }))
+            .bind(long_running(PlanningStageService {
                 store: store.clone(),
-            })
-            .bind(ProgramStageService { store })
+            }))
+            .bind(long_running(ProgramStageService { store }))
             .bind(EvidenceAppendService)
-            .bind(ExecutionWorkflow {
+            .bind(long_running(ExecutionWorkflow {
                 telemetry: Arc::clone(&telemetry),
-            })
-            .bind(ExecutionResumeWorkflow { telemetry })
+            }))
+            .bind(long_running(ExecutionResumeWorkflow { telemetry }))
             .build(),
     )
     .listen_and_serve(address)
