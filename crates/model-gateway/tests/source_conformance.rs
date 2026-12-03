@@ -20,7 +20,15 @@ fn routing_models_do_not_leak_into_workspace_source() {
     let model_names: Vec<String> = table.model_identifiers().map(str::to_owned).collect();
     let root = workspace_root();
     let mut files = Vec::new();
-    collect_source_files(&root, &root.join("config"), &mut files);
+    // `site/public/evidence` publishes verbatim evidence-chain envelopes
+    // (hash-pinned, byte-exact); `site/out` is the generated static build
+    // that embeds them. Both are evidence, not source.
+    let exempt = [
+        root.join("config"),
+        root.join("site/public/evidence"),
+        root.join("site/out"),
+    ];
+    collect_source_files(&root, &exempt, &mut files);
 
     let mut leaks = Vec::new();
     for file in files {
@@ -41,14 +49,14 @@ fn routing_models_do_not_leak_into_workspace_source() {
     );
 }
 
-fn collect_source_files(directory: &Path, config: &Path, files: &mut Vec<PathBuf>) {
+fn collect_source_files(directory: &Path, exempt: &[PathBuf], files: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(directory).expect("read source directory") {
         let path = entry.expect("directory entry").path();
         if path.is_dir() {
             // `reports` holds dated historical records that quote live
             // attribution evidence verbatim; like the evidence chain itself,
             // they legitimately name the models that served past runs.
-            if path == config
+            if exempt.contains(&path)
                 || path.file_name().is_some_and(|name| {
                     matches!(
                         name.to_str(),
@@ -58,7 +66,7 @@ fn collect_source_files(directory: &Path, config: &Path, files: &mut Vec<PathBuf
             {
                 continue;
             }
-            collect_source_files(&path, config, files);
+            collect_source_files(&path, exempt, files);
         } else if path.extension().is_some_and(|extension| {
             matches!(
                 extension.to_str(),

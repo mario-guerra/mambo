@@ -39,6 +39,23 @@ questions, and nothing you print is read by a person. Your work product is
 5. **Locked files.** If a `.lockedfiles` file exists at the repository root,
    never create, modify, or delete any path matching its globs.
 
+## Self-audit before committing (acceptance-criteria sweep)
+
+The review stage samples your work; it does not enumerate every defect, and
+each requirement you miss costs a full review-and-fix round later. Before
+committing, re-read the ticket and verify, item by item:
+
+1. every acceptance criterion is implemented and demonstrably true of the
+   tree you are about to commit;
+2. every test, document, or artifact the ticket explicitly requires exists
+   and passes;
+3. every schema, API, or external contract the ticket cites is modeled as
+   its documentation specifies. Check the cited source; do not guess fields
+   or simplify away documented structure.
+
+Fix anything that fails this audit before you commit, and list the criteria
+you verified in the commit message body.
+
 ## Committing
 
 - Make one commit (or a small number of coherent commits) with a clear,

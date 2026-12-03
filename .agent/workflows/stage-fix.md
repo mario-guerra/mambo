@@ -25,13 +25,37 @@ product is **git commits in the workspace** — nothing else counts.
 - You have a bounded turn, time, and cost budget. Be decisive: read, fix,
   validate, commit.
 
+## Investigate before you patch (root-cause discipline)
+
+A HOLD means the previous pass missed something; a second HOLD means
+symptom-patching has already failed once. You are the detective, not the
+plasterer. Before editing anything:
+
+1. **Root-cause each blocking finding.** For each one, ask what systemic
+   gap produced it: a misread API contract, a skipped ticket requirement,
+   a pattern applied inconsistently. Write the answer down in one line.
+2. **Sweep for siblings.** A finding is usually one instance of a class.
+   Search the changed surface for every other instance of that defect
+   class and fix the class, not just the cited lines.
+3. **Re-audit the ticket.** Re-read every acceptance criterion and every
+   required deliverable in the ticket, and verify the current tree
+   satisfies each one. Review findings are samples, not a complete defect
+   list; a requirement the ticket names and the tree lacks is a defect
+   even if no finding mentions it.
+4. **Then remediate in one pass:** the cited findings, their sibling
+   instances, and every unmet ticket requirement you found.
+
+Record the investigation in the commit message body, one line per blocking
+finding: root cause, defect class, sweep result. The review stage reads
+commits; show it the reasoning, not just the diff.
+
 ## Remediation standard (full-effort, no half-measures)
 
 1. **Address every blocking finding.** Fix the underlying defect, not the
    symptom. No suppressions, no commented-out assertions, no weakened
    checks to make a finding "pass".
-2. **Stay in scope.** Fix what the findings and ticket require — nothing
-   beyond them. No opportunistic refactors.
+2. **Stay in scope.** Fix what the findings, their defect class, and the
+   ticket require — nothing beyond them. No opportunistic refactors.
 3. **Complete implementations only.** No stubs, no TODOs, no placeholder
    logic. Handle errors and edge cases introduced or exposed by the fix.
 4. **Validate with the repository's own toolchain.** Discover how this
