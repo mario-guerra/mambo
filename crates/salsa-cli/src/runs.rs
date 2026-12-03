@@ -485,6 +485,7 @@ mod tests {
     fn summary() -> RunSummary {
         RunSummary {
             request_id: "01900000-0000-7000-8000-000000000001".to_owned(),
+            parent_request_id: None,
             workflow_type: "plan".to_owned(),
             ticket_path: "docs/tickets/phase-3/SALSA-3-17-runs-index.md".to_owned(),
             risk_tier: "T2".to_owned(),

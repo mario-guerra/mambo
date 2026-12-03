@@ -2588,17 +2588,22 @@ fn disposition_document(path: &str) -> Result<Vec<u8>, CommandFailure> {
 /// Scans the whole evidence chain read-only — `head()` then `get_by_seq()`
 /// for every sequence, because the store deliberately has no bulk global
 /// API — and derives the requests whose latest record is an unresolved
-/// escalation. A missing sequence or malformed record fails the command;
-/// nothing is silently omitted.
+/// escalation. A missing sequence still fails the command, but a record
+/// this reader cannot decode (e.g. a newer schema generation) never aborts
+/// the whole listing: the affected request is skipped with an explicit
+/// note, and every other escalation is still reported. Returns the pending
+/// escalations plus those skip notes; nothing is silently omitted.
 async fn pending_escalations(
     evidence: &EvidenceStore,
-) -> Result<Vec<PendingEscalation>, CommandFailure> {
+) -> Result<(Vec<PendingEscalation>, Vec<String>), CommandFailure> {
     let head = evidence
         .head()
         .await
         .map_err(|error| CommandFailure::new(error.to_string()))?;
-    let mut latest_by_request: std::collections::BTreeMap<String, (i64, LatestEnvelope)> =
-        std::collections::BTreeMap::new();
+    let mut latest_by_request: std::collections::BTreeMap<
+        String,
+        (i64, Result<LatestEnvelope, String>),
+    > = std::collections::BTreeMap::new();
     for seq in 1..=head.last_seq {
         let record = evidence
             .get_by_seq(seq)
@@ -2607,16 +2612,25 @@ async fn pending_escalations(
             .ok_or_else(|| {
                 CommandFailure::new(format!("evidence seq {seq} is missing from the chain"))
             })?;
-        evidence::validate_declared(&record.envelope).map_err(|error| {
-            CommandFailure::new(format!("evidence seq {seq} is invalid: {error}"))
-        })?;
-        let envelope = LatestEnvelope::parse(&record.envelope).map_err(|error| {
-            CommandFailure::new(format!("evidence seq {seq} is invalid: {error}"))
-        })?;
+        let envelope = match evidence::validate_declared(&record.envelope) {
+            Ok(_) => LatestEnvelope::parse(&record.envelope),
+            Err(error) => Err(error.to_string()),
+        };
         latest_by_request.insert(record.request_id, (seq, envelope));
     }
     let mut pending = Vec::new();
+    let mut notes = Vec::new();
     for (request_id, (seq, envelope)) in latest_by_request {
+        let envelope = match envelope {
+            Ok(envelope) => envelope,
+            Err(error) => {
+                notes.push(format!(
+                    "request {request_id}: latest evidence record (seq {seq}) is unreadable: \
+                     {error}; skipped"
+                ));
+                continue;
+            }
+        };
         if envelope.outcome_status() != OutcomeStatus::Escalated {
             continue;
         }
@@ -2638,7 +2652,7 @@ async fn pending_escalations(
             .cmp(&b.evidence_seq)
             .then_with(|| a.request_id.cmp(&b.request_id))
     });
-    Ok(pending)
+    Ok((pending, notes))
 }
 
 fn escalation_list_command(json_output: bool) -> ExitCode {
@@ -2665,7 +2679,11 @@ fn escalation_list_command(json_output: bool) -> ExitCode {
         result
     });
     match result {
-        Ok(pending) => {
+        Ok((pending, notes)) => {
+            // Skip notes go to stderr only; the stdout JSON shape is frozen.
+            for note in &notes {
+                eprintln!("escalation list: {note}");
+            }
             if json_output {
                 println!(
                     "{}",
@@ -7485,7 +7503,8 @@ actions = ["append-evidence"]
                 evidence.append(seed.as_bytes()).await.unwrap();
 
                 // The escalation is listed as pending.
-                let pending = pending_escalations(&evidence).await.unwrap();
+                let (pending, notes) = pending_escalations(&evidence).await.unwrap();
+                assert!(notes.is_empty());
                 assert_eq!(pending.len(), 1);
                 assert_eq!(pending[0].request_id, request_id);
                 assert_eq!(pending[0].gate, "happy-gate");
@@ -7521,7 +7540,7 @@ actions = ["append-evidence"]
                 assert_eq!(stored.provenance, Provenance::OperatorAuthored);
 
                 // The request is no longer pending.
-                assert!(pending_escalations(&evidence).await.unwrap().is_empty());
+                assert!(pending_escalations(&evidence).await.unwrap().0.is_empty());
 
                 // A replay after commit fails closed with the stable stale
                 // message: the latest record is no longer escalated.
@@ -7578,6 +7597,40 @@ actions = ["append-evidence"]
 
     #[test]
     #[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
+    fn escalation_list_skips_unreadable_latest_records_with_a_note() {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            with_disposable_database("escalation_skip", |writer| async move {
+                let evidence = EvidenceStore::new(writer.clone());
+                // Request A: a readable escalated record.
+                let escalated_request = "01900000-0000-7000-8000-000000000901";
+                let seed = format!(
+                    r#"{{"schema_version":"evidence-envelope.v0","request_id":"{escalated_request}","provenance":{{"workflow_version":"test","policy_version":"test"}},"stages":[{{"stage_id":"01900000-0000-7000-8000-000000000902","name":"architect","kind":"deterministic","verdict_kind":"report-only","verdict":"report","started_at":"2026-11-20T12:00:00Z","ended_at":"2026-11-20T12:00:01Z","attempts":1,"artifacts":["{}"]}}],"policy":{{"risk_tier":"T0","decisions":[]}},"economics":{{"model_cost_usd":0.0,"budget_utilization":0.0}},"outcome":{{"status":"escalated","escalation":{{"gate":"happy-gate","iterations":2,"defects":["DEFECT: unbounded loop"]}}}}}}"#,
+                    plan_digest_fixture(0xd)
+                );
+                evidence.append(seed.as_bytes()).await.unwrap();
+                // Request B: latest record declares a schema generation
+                // this reader cannot decode (gap #63). The listing must
+                // skip it with a note, never abort.
+                let program_request = "01900000-0000-7000-8000-000000000903";
+                let program = format!(
+                    r#"{{"schema_version":"program-evidence.v0","request_id":"{program_request}","provenance":{{"workflow_version":"program.v1","policy_version":"risk-tiers.v0"}},"stages":[],"policy":{{"risk_tier":"T2","decisions":[]}},"economics":{{"model_cost_usd":0.0,"budget_utilization":0.0}},"outcome":{{"status":"pending"}}}}"#
+                );
+                evidence.append(program.as_bytes()).await.unwrap();
+
+                let (pending, notes) = pending_escalations(&evidence).await.unwrap();
+                assert_eq!(pending.len(), 1);
+                assert_eq!(pending[0].request_id, escalated_request);
+                assert_eq!(notes.len(), 1);
+                assert!(notes[0].contains(program_request));
+                assert!(notes[0].contains("(seq 2)"));
+                assert!(notes[0].ends_with("skipped"));
+            })
+            .await;
+        });
+    }
+
+    #[test]
+    #[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
     fn escalation_disposition_reject_and_preexisting_artifact_fail_closed() {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             with_disposable_database("disposition_reject", |writer| async move {
@@ -7606,7 +7659,7 @@ actions = ["append-evidence"]
                 )
                 .await
                 .expect("rejection succeeds");
-                assert!(pending_escalations(&evidence).await.unwrap().is_empty());
+                assert!(pending_escalations(&evidence).await.unwrap().0.is_empty());
                 let blocked =
                     approve_plan_inner(&writer, &test_policy(), rejected_request, "operator/mario", true, None)
                         .await

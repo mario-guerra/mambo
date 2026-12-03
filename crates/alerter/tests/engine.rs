@@ -65,6 +65,7 @@ fn broken_chain() -> ChainVerification {
 fn in_flight_run(request_id: &str) -> RunSummary {
     RunSummary {
         request_id: request_id.to_owned(),
+        parent_request_id: None,
         workflow_type: "test".to_owned(),
         ticket_path: "unknown".to_owned(),
         risk_tier: "T1".to_owned(),

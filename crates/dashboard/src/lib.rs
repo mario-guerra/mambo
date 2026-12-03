@@ -18,6 +18,7 @@
 
 mod present;
 
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,13 +26,13 @@ use std::time::Duration;
 use askama::Template;
 use axum::Router;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use chrono::{DateTime, SecondsFormat, Utc};
 use runs::{
     EscalationDisposition, Queue, RunDetail, RunSpend, RunSummary, RunsError, RunsFilter,
-    RunsStore, SpendReport, TicketStatus, TicketStatusOutcome, TimelineEvent,
+    RunsStore, SpendReport, SubStatus, TicketStatus, TicketStatusOutcome, TimelineEvent,
 };
 use serde::Deserialize;
 use sqlx::PgPool;
@@ -97,6 +98,7 @@ pub fn router(state: DashboardState) -> Router {
         .route("/health", get(health))
         .route("/", get(index))
         .route("/runs/{request_id}", get(run_detail))
+        .route("/artifacts/{digest}", get(artifact))
         .route("/spend", get(spend))
         .route("/ticket", get(ticket_status_page))
         .with_state(state)
@@ -149,11 +151,7 @@ async fn index(State(state): State<DashboardState>, Query(params): Query<IndexPa
     // (SALSA-3-22 discovery §5.4) — call count and order are unchanged.
     let now = Utc::now();
     let depths = QueueDepths::tally(&summaries);
-    let rows: Vec<RunRowView> = summaries
-        .iter()
-        .filter(|summary| filter.is_none_or(|queue| queue == summary.queue))
-        .map(|summary| RunRowView::from_summary(summary, now))
-        .collect();
+    let rows = lineage_rows(&summaries, filter, now);
     render(&IndexTemplate {
         depths,
         filter_label: filter.map_or("all", Queue::as_str),
@@ -182,13 +180,60 @@ async fn run_detail(
         Ok(None) => return not_found_page(),
         Err(error) => return database_error_page(&error),
     };
-    // Render-time `now`, captured once per request after both store
+    // Lineage: a plan submission spawns execution under new request ids;
+    // the plan page inlines every dispatched execution run (durable
+    // `execution_dispatches` rows) so the full pipeline path is one page.
+    let child_ids = match state.store.dispatched_executions(&request_id).await {
+        Ok(ids) => ids,
+        Err(error) => return database_error_page(&error),
+    };
+    let mut children = Vec::new();
+    for child_id in child_ids {
+        match state.store.show(&child_id).await {
+            // A dispatch row whose run is not in the universe yet renders
+            // nothing rather than failing the plan page.
+            Ok(Some(child)) => children.push(child),
+            Ok(None) => {}
+            Err(error) => return database_error_page(&error),
+        }
+    }
+    // Render-time `now`, captured once per request after all store
     // reads succeed (SALSA-3-22 discovery §5.4).
     let now = Utc::now();
     render(&DetailTemplate {
         depths: QueueDepths::tally(&summaries),
-        run: DetailView::from_detail(&detail, now),
+        run: DetailView::from_detail(&detail, &children, now),
     })
+}
+
+/// Artifact content by digest. The path parameter is validated against
+/// the digest shape (`sha256:` + exactly 64 lowercase hex) *before* any
+/// database access: a malformed value is a 404 that provably never
+/// touched the store. The bytes are served with the stored media type,
+/// except that markdown and plain text are both normalized to
+/// `text/plain; charset=utf-8` so browsers display them inline instead
+/// of downloading.
+async fn artifact(State(state): State<DashboardState>, Path(digest): Path<String>) -> Response {
+    if !present::is_valid_digest(&digest) {
+        return artifact_not_found("not an artifact digest\n");
+    }
+    let blob = match state.store.artifact(&digest).await {
+        Ok(Some(blob)) => blob,
+        Ok(None) => return artifact_not_found("artifact not found\n"),
+        Err(error) => return database_error_page(&error),
+    };
+    let content_type = match blob.media_type.as_str() {
+        "text/markdown" | "text/plain" => "text/plain; charset=utf-8".to_owned(),
+        other => other.to_owned(),
+    };
+    (
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
+        ],
+        blob.content,
+    )
+        .into_response()
 }
 
 /// Spend roll-up. Same sequential pairing as the detail page: `list` for
@@ -284,6 +329,12 @@ impl QueueDepths {
         }
         depths
     }
+
+    /// Whether any non-terminal run exists — the index auto-refreshes
+    /// only while something can still change.
+    fn active(&self) -> bool {
+        self.in_flight + self.awaiting_ratification > 0
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -314,6 +365,11 @@ fn cost(cost_usd: f64) -> String {
 struct RunRowView {
     request_id: String,
     request_id_short: String,
+    /// Lineage: the planning run that dispatched this execution run
+    /// (durable `execution_dispatches` row), rendered as a parent link.
+    parent: Option<LineageLink>,
+    /// Lineage: rendered indented under its parent plan row on the index.
+    child: bool,
     workflow_type: String,
     ticket_path: String,
     ticket_stem: String,
@@ -333,6 +389,11 @@ impl RunRowView {
         Self {
             request_id: summary.request_id.clone(),
             request_id_short: present::short_request_id(&summary.request_id),
+            parent: summary
+                .parent_request_id
+                .as_deref()
+                .map(LineageLink::for_request),
+            child: false,
             workflow_type: summary.workflow_type.clone(),
             ticket_path: summary.ticket_path.clone(),
             ticket_stem: present::ticket_stem(&summary.ticket_path),
@@ -345,6 +406,72 @@ impl RunRowView {
             last_activity_at: ts(&summary.last_activity_at),
             last_activity_age: present::relative_age(now, summary.last_activity_at),
             evidence_record_count: summary.evidence_record_count,
+        }
+    }
+}
+
+/// Lineage grouping for the index (durable `execution_dispatches` rows):
+/// an execution row whose plan row is in the same view renders directly
+/// under that plan row, indented, so the two never read as unrelated runs.
+/// Execution rows whose plan is filtered out stay in place and still name
+/// their plan via the row's parent link. Relative order is otherwise the
+/// library's (most recent first).
+fn lineage_rows(
+    summaries: &[RunSummary],
+    filter: Option<Queue>,
+    now: DateTime<Utc>,
+) -> Vec<RunRowView> {
+    let visible: Vec<&RunSummary> = summaries
+        .iter()
+        .filter(|summary| filter.is_none_or(|queue| queue == summary.queue))
+        .collect();
+    let present: HashSet<&str> = visible
+        .iter()
+        .map(|summary| summary.request_id.as_str())
+        .collect();
+    let mut children_of: HashMap<&str, Vec<&RunSummary>> = HashMap::new();
+    for summary in &visible {
+        if let Some(parent) = summary.parent_request_id.as_deref()
+            && present.contains(parent)
+        {
+            children_of.entry(parent).or_default().push(summary);
+        }
+    }
+    let mut rows = Vec::with_capacity(visible.len());
+    for summary in &visible {
+        let grouped_under_parent = summary
+            .parent_request_id
+            .as_deref()
+            .is_some_and(|parent| present.contains(parent));
+        if grouped_under_parent {
+            continue; // rendered under its plan row below
+        }
+        rows.push(RunRowView::from_summary(summary, now));
+        for child in children_of
+            .get(summary.request_id.as_str())
+            .into_iter()
+            .flatten()
+        {
+            let mut row = RunRowView::from_summary(child, now);
+            row.child = true;
+            rows.push(row);
+        }
+    }
+    rows
+}
+
+/// A lineage link to a related run: full id for `href`/`title`, shortened
+/// form as display text (discovery §5.3).
+struct LineageLink {
+    request_id: String,
+    request_id_short: String,
+}
+
+impl LineageLink {
+    fn for_request(request_id: &str) -> Self {
+        Self {
+            request_id: request_id.to_owned(),
+            request_id_short: present::short_request_id(request_id),
         }
     }
 }
@@ -368,10 +495,13 @@ struct EventView {
 }
 
 /// One artifact inside a stage event: display text (schema-aware
-/// shortening, discovery §5.3) plus the full original value for `title`.
+/// shortening, discovery §5.3) plus the full original value for `title`,
+/// and a `/artifacts/<digest>` link whenever the value is a well-formed
+/// digest.
 struct ArtifactView {
     display: String,
     full: String,
+    href: Option<String>,
 }
 
 /// The enhanced stage-event view: prominent name, verdict badge class,
@@ -473,7 +603,12 @@ impl EventView {
                             .map(|artifact| {
                                 let (display, full) =
                                     present::artifact_display(artifact, schema_version);
-                                ArtifactView { display, full }
+                                let href = present::artifact_href(artifact);
+                                ArtifactView {
+                                    display,
+                                    full,
+                                    href,
+                                }
                             })
                             .collect(),
                     }),
@@ -617,15 +752,31 @@ impl EventView {
 
 /// The detail page's view: the summary row, the ordered timeline, and the
 /// request spend total (library-produced aggregate rendered verbatim —
-/// never re-summed, lib.rs invariant).
+/// never re-summed, lib.rs invariant). `refresh` drives the zero-JS
+/// auto-refresh meta tag (active runs only); `stopped` is the prominent
+/// stopped/undetermined banner for terminal and escalated runs.
 struct DetailView {
     summary: RunRowView,
     events: Vec<EventView>,
     spend: SpendTotalsView,
+    refresh: bool,
+    stopped: Option<String>,
+    /// Lineage: every execution run this plan dispatched, inlined as a
+    /// clearly-joined section after the plan timeline so the full pipeline
+    /// path reads on one page.
+    children: Vec<ChildRunView>,
 }
 
 impl DetailView {
-    fn from_detail(detail: &RunDetail, now: DateTime<Utc>) -> Self {
+    fn from_detail(detail: &RunDetail, children: &[RunDetail], now: DateTime<Utc>) -> Self {
+        let children: Vec<ChildRunView> = children
+            .iter()
+            .map(|child| ChildRunView::from_detail(child, now))
+            .collect();
+        // The plan page keeps refreshing while any inlined execution run
+        // is still moving, even after the plan request itself settled.
+        let refresh =
+            queue_active(detail.summary.queue) || children.iter().any(|child| child.active);
         Self {
             summary: RunRowView::from_summary(&detail.summary, now),
             events: detail
@@ -634,7 +785,80 @@ impl DetailView {
                 .map(|event| EventView::from_event(event, now))
                 .collect(),
             spend: SpendTotalsView::from_spend(&detail.spend),
+            refresh,
+            stopped: stop_banner(detail),
+            children,
         }
+    }
+}
+
+fn queue_active(queue: Queue) -> bool {
+    matches!(queue, Queue::InFlight | Queue::AwaitingRatification)
+}
+
+/// One dispatched execution run inlined on its plan run's page: linked
+/// header with current queue/sub-status, its stopped note when terminal,
+/// and its full timeline as a joined section.
+struct ChildRunView {
+    summary: RunRowView,
+    events: Vec<EventView>,
+    stopped: Option<String>,
+    active: bool,
+}
+
+impl ChildRunView {
+    fn from_detail(detail: &RunDetail, now: DateTime<Utc>) -> Self {
+        Self {
+            summary: RunRowView::from_summary(&detail.summary, now),
+            events: detail
+                .events
+                .iter()
+                .map(|event| EventView::from_event(event, now))
+                .collect(),
+            stopped: stop_banner(detail),
+            active: queue_active(detail.summary.queue),
+        }
+    }
+}
+
+/// The stopped/undetermined banner text for a run that is no longer
+/// moving. Escalated and terminal queues both count as stopped; when the
+/// latest record is unreadable the banner says the run state cannot be
+/// determined and why, instead of letting a stale queue badge stand
+/// alone.
+fn stop_banner(detail: &RunDetail) -> Option<String> {
+    match detail.summary.queue {
+        Queue::InFlight | Queue::AwaitingRatification => None,
+        Queue::Escalated => Some(match &detail.summary.sub_status {
+            SubStatus::Unreadable => {
+                let reason = detail
+                    .events
+                    .iter()
+                    .filter_map(|event| match event {
+                        TimelineEvent::UnreadableRecord { seq, detail, .. } => Some((*seq, detail)),
+                        _ => None,
+                    })
+                    .max_by_key(|(seq, _)| *seq)
+                    .map(|(_, detail)| detail.clone());
+                match reason {
+                    Some(reason) => format!(
+                        "Run state cannot be determined: the latest evidence record is \
+                         unreadable ({reason})."
+                    ),
+                    None => "Run state cannot be determined: the latest evidence record is \
+                             unreadable."
+                        .to_owned(),
+                }
+            }
+            SubStatus::EscalationGate(gate) => {
+                format!("This run has stopped: escalated at gate {gate}.")
+            }
+            other => format!("This run has stopped: escalated ({}).", other.label()),
+        }),
+        Queue::Terminal => Some(format!(
+            "This run has stopped: {}.",
+            detail.summary.sub_status.label()
+        )),
     }
 }
 
@@ -893,6 +1117,12 @@ fn not_found_page() -> Response {
     )
 }
 
+/// Plain-text 404 for the artifact route (a short plain message, not an
+/// HTML page — the target is raw content, not a dashboard view).
+fn artifact_not_found(message: &'static str) -> Response {
+    (StatusCode::NOT_FOUND, message).into_response()
+}
+
 /// Generic 500 — the database detail goes to stderr, never to the page.
 fn internal_error_page() -> Response {
     status_page(
@@ -926,6 +1156,7 @@ mod tests {
     fn summary(request_id: &str, queue: Queue) -> RunSummary {
         RunSummary {
             request_id: request_id.to_owned(),
+            parent_request_id: None,
             workflow_type: "feature".to_owned(),
             ticket_path: "docs/tickets/phase-3/SALSA-3-19-dashboard.md".to_owned(),
             risk_tier: "tier-2".to_owned(),
@@ -1079,7 +1310,15 @@ mod tests {
 
     #[tokio::test]
     async fn mutation_methods_are_rejected_on_every_route() {
-        for path in ["/", "/health", "/runs/some-id", "/spend", "/ticket"] {
+        let digest_path = format!("/artifacts/sha256:{}", "a".repeat(64));
+        for path in [
+            "/",
+            "/health",
+            "/runs/some-id",
+            "/spend",
+            "/ticket",
+            digest_path.as_str(),
+        ] {
             for method in ["POST", "PUT", "PATCH", "DELETE"] {
                 let request = Request::builder()
                     .method(method)
@@ -1275,6 +1514,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn malformed_artifact_digest_is_a_404_before_any_database_access() {
+        for digest in [
+            "not-a-digest",
+            "sha256:short",
+            &format!("sha256:{}", "A".repeat(64)),
+            &format!("sha256:{}", "a".repeat(63)),
+        ] {
+            let (status, body) = send(
+                offline_router(),
+                Request::get(format!("/artifacts/{digest}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{digest} must be 404");
+            assert!(body.contains("not an artifact digest"));
+        }
+    }
+
+    #[tokio::test]
+    async fn well_formed_artifact_digest_reaches_the_store() {
+        // A valid digest passes validation and only then touches the
+        // (unreachable) store: the all-or-nothing 500, not a 404.
+        let (status, _) = send(
+            offline_router(),
+            Request::get(format!("/artifacts/sha256:{}", "a".repeat(64)))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
     async fn database_failures_are_all_or_nothing_500s() {
         for uri in [
             "/",
@@ -1357,7 +1630,7 @@ mod tests {
         };
         DetailTemplate {
             depths: QueueDepths::tally(std::slice::from_ref(&detail.summary)),
-            run: DetailView::from_detail(&detail, test_now()),
+            run: DetailView::from_detail(&detail, &[], test_now()),
         }
         .render()
         .expect("detail template renders")
@@ -1676,5 +1949,293 @@ mod tests {
         .render()
         .expect("spend renders");
         assert!(spend.contains("No attributed spend."));
+    }
+
+    // -- Dashboard hardening: artifact links, auto-refresh, stop banner. --
+
+    fn render_detail_for(
+        queue: Queue,
+        sub_status: runs::SubStatus,
+        events: Vec<TimelineEvent>,
+    ) -> String {
+        let mut summary = uuid_summary(queue);
+        summary.sub_status = sub_status;
+        let detail = RunDetail {
+            summary,
+            events,
+            spend: RunSpend::zero(),
+        };
+        DetailTemplate {
+            depths: QueueDepths::tally(std::slice::from_ref(&detail.summary)),
+            run: DetailView::from_detail(&detail, &[], test_now()),
+        }
+        .render()
+        .expect("detail template renders")
+    }
+
+    /// Task 2: every well-formed digest in the timeline links to the
+    /// artifact route (any schema version); free text never links.
+    #[test]
+    fn detail_artifact_digests_link_to_the_artifact_route() {
+        let full = format!("sha256:{}", "a".repeat(64));
+        let v1 = render_detail(vec![stage_event(
+            "evidence-envelope.v1",
+            Vec::new(),
+            vec![full.clone()],
+        )]);
+        assert!(v1.contains(&format!(
+            "<a href=\"/artifacts/{full}\" title=\"{full}\">sha256:aaaaaaaaaaaa</a>"
+        )));
+        let v0 = render_detail(vec![stage_event(
+            "evidence-envelope.v0",
+            Vec::new(),
+            vec![full.clone()],
+        )]);
+        assert!(v0.contains(&format!(
+            "<a href=\"/artifacts/{full}\" title=\"{full}\">{full}</a>"
+        )));
+        let free = render_detail(vec![stage_event(
+            "evidence-envelope.v0",
+            Vec::new(),
+            vec!["plan converged after 2 iterations".to_owned()],
+        )]);
+        assert!(!free.contains("/artifacts/plan"));
+        assert!(free.contains(">plan converged after 2 iterations</span></li>"));
+    }
+
+    /// Task 3: the detail page auto-refreshes only while the run can
+    /// still change; stopped runs never refresh.
+    #[test]
+    fn detail_refresh_meta_is_present_only_for_active_runs() {
+        const META: &str = "<meta http-equiv=\"refresh\" content=\"30\">";
+        for (queue, sub_status, expected) in [
+            (Queue::InFlight, runs::SubStatus::ExecutionDispatched, true),
+            (
+                Queue::AwaitingRatification,
+                runs::SubStatus::Converged,
+                true,
+            ),
+            (Queue::Terminal, runs::SubStatus::Completed, false),
+            (
+                Queue::Escalated,
+                runs::SubStatus::EscalationGate("code".to_owned()),
+                false,
+            ),
+        ] {
+            let html = render_detail_for(queue, sub_status, Vec::new());
+            assert_eq!(
+                html.contains(META),
+                expected,
+                "refresh meta for {} must be {expected}",
+                queue.as_str()
+            );
+        }
+    }
+
+    /// Task 3: the index auto-refreshes only while any non-terminal run
+    /// exists.
+    #[test]
+    fn index_refresh_meta_is_present_only_with_active_rows() {
+        const META: &str = "<meta http-equiv=\"refresh\" content=\"30\">";
+        let active = IndexTemplate {
+            depths: QueueDepths::tally(&[summary("a", Queue::InFlight)]),
+            filter_label: "all",
+            rows: Vec::new(),
+        }
+        .render()
+        .expect("index renders");
+        assert!(active.contains(META));
+        let stopped = IndexTemplate {
+            depths: QueueDepths::tally(&[
+                summary("a", Queue::Terminal),
+                summary("b", Queue::Escalated),
+            ]),
+            filter_label: "all",
+            rows: Vec::new(),
+        }
+        .render()
+        .expect("index renders");
+        assert!(!stopped.contains("http-equiv=\"refresh\""));
+    }
+
+    /// Task 4: terminal and escalated runs carry a prominent stopped
+    /// banner with the final status and gate; active runs carry none.
+    #[test]
+    fn detail_stop_banner_states_final_status_and_gate() {
+        let escalated = render_detail_for(
+            Queue::Escalated,
+            runs::SubStatus::EscalationGate("code".to_owned()),
+            Vec::new(),
+        );
+        assert!(escalated.contains("class=\"stop-banner\""));
+        assert!(escalated.contains("This run has stopped: escalated at gate code."));
+
+        let completed = render_detail_for(Queue::Terminal, runs::SubStatus::Completed, Vec::new());
+        assert!(completed.contains("This run has stopped: completed."));
+
+        let active = render_detail_for(
+            Queue::InFlight,
+            runs::SubStatus::ExecutionDispatched,
+            Vec::new(),
+        );
+        assert!(!active.contains("class=\"stop-banner\""));
+    }
+
+    /// Task 4: when the latest record is unreadable, the banner explains
+    /// that the run state cannot be determined and why.
+    #[test]
+    fn detail_unreadable_banner_explains_why_state_is_unknown() {
+        let html = render_detail_for(
+            Queue::Escalated,
+            runs::SubStatus::Unreadable,
+            vec![TimelineEvent::UnreadableRecord {
+                at: Utc.timestamp_opt(1_766_992_820, 0).unwrap(),
+                seq: 9,
+                record_hash: "e".repeat(64),
+                detail: "unsupported schema_version evidence-envelope.v9".to_owned(),
+            }],
+        );
+        assert!(html.contains("class=\"stop-banner\""));
+        assert!(html.contains(
+            "Run state cannot be determined: the latest evidence record is unreadable \
+             (unsupported schema_version evidence-envelope.v9)."
+        ));
+    }
+
+    // -- Lineage: plan and execution runs read as one pipeline. --
+
+    const PLAN_ID: &str = "0193c9e4-7f3a-7000-8000-0123456789ab";
+    const EXEC_ID: &str = "0193c9e4-7f3a-7000-8000-00000000e4ec";
+
+    /// Lineage: an execution row whose plan row is in the same view is
+    /// grouped directly under that plan row, indented; when the plan is
+    /// filtered out the execution row stays in place, un-indented.
+    #[test]
+    fn index_groups_execution_rows_under_their_plan_row() {
+        let plan = summary(PLAN_ID, Queue::Terminal);
+        let mut exec = summary(EXEC_ID, Queue::InFlight);
+        exec.parent_request_id = Some(PLAN_ID.to_owned());
+        let unrelated = summary("0193c9e4-7f3a-7000-8000-000000000bbb", Queue::InFlight);
+        // Library order is most-recent-first: exec, unrelated, plan.
+        let listing = [exec, unrelated, plan];
+
+        let rows = lineage_rows(&listing, None, test_now());
+        let ids: Vec<&str> = rows.iter().map(|row| row.request_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["0193c9e4-7f3a-7000-8000-000000000bbb", PLAN_ID, EXEC_ID],
+            "the execution row moves under its plan row"
+        );
+        assert!(
+            rows[2].child,
+            "grouped execution rows are marked as children"
+        );
+        assert!(!rows[1].child);
+
+        // Filtered to in-flight: the plan row is absent, so the execution
+        // row keeps its place and is not indented, but still names its plan.
+        let rows = lineage_rows(&listing, Some(Queue::InFlight), test_now());
+        let ids: Vec<&str> = rows.iter().map(|row| row.request_id.as_str()).collect();
+        assert_eq!(ids[0], EXEC_ID);
+        assert!(!rows[0].child);
+        assert_eq!(
+            rows[0].parent.as_ref().map(|p| p.request_id.as_str()),
+            Some(PLAN_ID)
+        );
+    }
+
+    /// Lineage: the index renders grouped execution rows indented and
+    /// labelled with a link to their plan row.
+    #[test]
+    fn index_renders_child_rows_with_a_plan_link() {
+        let plan = summary(PLAN_ID, Queue::Terminal);
+        let mut exec = summary(EXEC_ID, Queue::InFlight);
+        exec.parent_request_id = Some(PLAN_ID.to_owned());
+        let listing = [exec, plan];
+        let html = IndexTemplate {
+            depths: QueueDepths::tally(&listing),
+            filter_label: "all",
+            rows: lineage_rows(&listing, None, test_now()),
+        }
+        .render()
+        .expect("index renders");
+        assert!(html.contains("class=\"child-row\""));
+        assert!(html.contains(&format!(
+            "execution of <a class=\"mono\" href=\"/runs/{PLAN_ID}\""
+        )));
+    }
+
+    /// Lineage: an execution run's page names and links its parent plan
+    /// request.
+    #[test]
+    fn detail_links_an_execution_run_to_its_plan_run() {
+        let mut summary = summary(EXEC_ID, Queue::InFlight);
+        summary.parent_request_id = Some(PLAN_ID.to_owned());
+        let detail = RunDetail {
+            summary,
+            events: Vec::new(),
+            spend: RunSpend::zero(),
+        };
+        let html = DetailTemplate {
+            depths: QueueDepths::tally(std::slice::from_ref(&detail.summary)),
+            run: DetailView::from_detail(&detail, &[], test_now()),
+        }
+        .render()
+        .expect("detail template renders");
+        assert!(html.contains("Execution run dispatched by plan run"));
+        assert!(html.contains(&format!("href=\"/runs/{PLAN_ID}\"")));
+    }
+
+    /// Lineage: a plan run's page inlines each dispatched execution run as
+    /// a linked, clearly-joined section with its status and timeline, and
+    /// keeps refreshing while that execution run is still moving even
+    /// though the plan request itself has settled.
+    #[test]
+    fn detail_inlines_dispatched_execution_runs_on_the_plan_page() {
+        const META: &str = "<meta http-equiv=\"refresh\" content=\"30\">";
+        let plan = RunDetail {
+            summary: summary(PLAN_ID, Queue::Terminal),
+            events: Vec::new(),
+            spend: RunSpend::zero(),
+        };
+        let mut child_summary = summary(EXEC_ID, Queue::InFlight);
+        child_summary.parent_request_id = Some(PLAN_ID.to_owned());
+        let child = RunDetail {
+            summary: child_summary,
+            events: vec![stage_event("evidence-envelope.v1", Vec::new(), Vec::new())],
+            spend: RunSpend::zero(),
+        };
+        let html = DetailTemplate {
+            depths: QueueDepths::tally(std::slice::from_ref(&plan.summary)),
+            run: DetailView::from_detail(&plan, std::slice::from_ref(&child), test_now()),
+        }
+        .render()
+        .expect("detail template renders");
+        assert!(html.contains("<h2>Execution runs</h2>"));
+        assert!(html.contains(&format!("<a href=\"/runs/{EXEC_ID}\">execution run")));
+        assert!(html.contains("architect"), "child timeline is inlined");
+        assert!(
+            html.contains(META),
+            "the plan page refreshes while its execution run is active"
+        );
+
+        // A stopped execution run carries its own stopped note and stops
+        // the refresh (the plan is terminal too).
+        let mut stopped_summary = summary(EXEC_ID, Queue::Escalated);
+        stopped_summary.parent_request_id = Some(PLAN_ID.to_owned());
+        stopped_summary.sub_status = runs::SubStatus::EscalationGate("code".to_owned());
+        let stopped_child = RunDetail {
+            summary: stopped_summary,
+            events: Vec::new(),
+            spend: RunSpend::zero(),
+        };
+        let html = DetailTemplate {
+            depths: QueueDepths::tally(std::slice::from_ref(&plan.summary)),
+            run: DetailView::from_detail(&plan, std::slice::from_ref(&stopped_child), test_now()),
+        }
+        .render()
+        .expect("detail template renders");
+        assert!(html.contains("This run has stopped: escalated at gate code."));
+        assert!(!html.contains("http-equiv=\"refresh\""));
     }
 }

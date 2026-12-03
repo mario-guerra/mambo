@@ -78,10 +78,19 @@ pub(crate) fn artifact_display(value: &str, schema_version: &str) -> (String, St
     }
 }
 
-fn is_valid_digest(value: &str) -> bool {
+/// Whether a path parameter is a well-formed artifact digest
+/// (`sha256:` + exactly 64 lowercase hex), checked before any lookup.
+pub(crate) fn is_valid_digest(value: &str) -> bool {
     value.strip_prefix("sha256:").is_some_and(|hex| {
         hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     })
+}
+
+/// Link target for an artifact value: `/artifacts/<digest>` only for
+/// well-formed digests (any schema version — the route itself 404s when
+/// the store has no such row); free text and malformed digests get none.
+pub(crate) fn artifact_href(value: &str) -> Option<String> {
+    is_valid_digest(value).then(|| format!("/artifacts/{value}"))
 }
 
 /// Deterministic relative age from explicit `(now, instant)` only
@@ -238,6 +247,24 @@ mod tests {
             let (display, full) = artifact_display(value, "evidence-envelope.v2");
             assert_eq!(display, value, "must render unchanged: {value}");
             assert_eq!(full, value);
+        }
+    }
+
+    #[test]
+    fn artifact_href_links_only_well_formed_digests() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        assert_eq!(
+            artifact_href(&digest).as_deref(),
+            Some(format!("/artifacts/{digest}").as_str())
+        );
+        for value in [
+            "plan converged after 2 iterations",
+            "sha256:tooshort",
+            &format!("sha256:{}", "A".repeat(64)),
+            &"a".repeat(64),
+            "",
+        ] {
+            assert_eq!(artifact_href(value), None, "must not link: {value}");
         }
     }
 

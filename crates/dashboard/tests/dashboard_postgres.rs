@@ -132,6 +132,7 @@ async fn try_in_scratch_database(
             include_str!("../../intake/migrations/0001_intake_records.sql"),
             include_str!("../../approvals/migrations/0001_approvals.sql"),
             include_str!("../../model-gateway/migrations/0001_model_attribution.sql"),
+            include_str!("../../artifact-store/migrations/0001_artifact_store.sql"),
         ] {
             sqlx::raw_sql(sql)
                 .execute(&migrate)
@@ -562,6 +563,87 @@ async fn dashboard_pool_cannot_write_while_the_writer_pool_can() {
                 .execute(&db.writer)
                 .await
                 .expect("the plain writer pool accepts the same statement");
+        })
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------
+// Artifact serving: stored bytes by digest through the real router.
+// ---------------------------------------------------------------------
+
+/// Inserts one artifact row (test-only write through the writer role,
+/// which holds INSERT on `artifacts`).
+async fn seed_artifact(db: &ScratchDb, digest: &str, content: &[u8], media_type: &str) {
+    sqlx::query(
+        "INSERT INTO artifacts (digest, content, size_bytes, media_type, provenance) \
+         VALUES ($1, $2, $3, $4, 'factory')",
+    )
+    .bind(digest)
+    .bind(content)
+    .bind(i64::try_from(content.len()).expect("fixture size"))
+    .bind(media_type)
+    .execute(&db.writer)
+    .await
+    .expect("seed: insert artifact row");
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+async fn artifact_route_serves_stored_bytes_with_inline_text_content_type() {
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            let digest = format!("sha256:{}", "a".repeat(64));
+            let content = b"# Plan\n\nConverged after 2 iterations.\n";
+            seed_artifact(&db, &digest, content, "text/markdown").await;
+
+            let response = db
+                .dashboard_router()
+                .oneshot(
+                    Request::get(format!("/artifacts/{digest}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .expect("infallible router");
+            assert_eq!(response.status(), StatusCode::OK);
+            // Markdown is normalized to inline-displayable plain text.
+            assert_eq!(
+                response
+                    .headers()
+                    .get("content-type")
+                    .expect("content-type header"),
+                "text/plain; charset=utf-8"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get("x-content-type-options")
+                    .expect("nosniff header"),
+                "nosniff"
+            );
+            let body = to_bytes(response.into_body(), 1 << 22).await.expect("body");
+            assert_eq!(&body[..], content);
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+async fn artifact_route_answers_404_for_missing_and_malformed_digests() {
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            // Well-formed but absent digest: 404 with the plain message.
+            let absent = format!("sha256:{}", "b".repeat(64));
+            let (status, body) = get(db.dashboard_router(), &format!("/artifacts/{absent}")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert!(body.contains("artifact not found"));
+
+            // Malformed parameter: 404 before any store access.
+            let (status, body) = get(db.dashboard_router(), "/artifacts/not-a-digest").await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert!(body.contains("not an artifact digest"));
         })
     })
     .await;
