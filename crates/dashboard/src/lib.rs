@@ -757,9 +757,11 @@ impl EventView {
     }
 }
 
-/// The detail page's view: the summary row, the ordered timeline, and the
-/// request spend total (library-produced aggregate rendered verbatim —
-/// never re-summed, lib.rs invariant). `refresh` drives the zero-JS
+/// The detail page's view: the summary row, the timeline rendered
+/// newest-first (the library's chronological order reversed, so the most
+/// recent activity is always at the top of the page), and the request
+/// spend total (library-produced aggregate rendered verbatim — never
+/// re-summed, lib.rs invariant). `refresh` drives the zero-JS
 /// auto-refresh meta tag (active runs only); `stopped` is the prominent
 /// stopped/undetermined banner for terminal and escalated runs.
 struct DetailView {
@@ -789,6 +791,7 @@ impl DetailView {
             events: detail
                 .events
                 .iter()
+                .rev()
                 .map(|event| EventView::from_event(event, now))
                 .collect(),
             spend: SpendTotalsView::from_spend(&detail.spend),
@@ -820,6 +823,7 @@ impl ChildRunView {
             events: detail
                 .events
                 .iter()
+                .rev()
                 .map(|event| EventView::from_event(event, now))
                 .collect(),
             stopped: stop_banner(detail),
@@ -1771,8 +1775,9 @@ mod tests {
         assert!(!html.contains("sha256:aaaaaaaaaaaa<"));
     }
 
-    /// AC4 guard: every non-stage variant stays visible in library order
-    /// with its generic field list intact.
+    /// AC4 guard: every non-stage variant stays visible, rendered
+    /// newest-first (library chronological order reversed), with its
+    /// generic field list intact.
     #[test]
     fn detail_keeps_all_non_stage_variants_visible_in_order() {
         let at = Utc.timestamp_opt(1_766_992_820, 0).unwrap();
@@ -1835,9 +1840,9 @@ mod tests {
             "event event-unattributed-stage-spend",
         ];
         let mut last = 0;
-        for kind in kinds {
+        for kind in kinds.iter().rev() {
             let index = html.find(kind).unwrap_or_else(|| panic!("{kind} present"));
-            assert!(index > last, "{kind} appears in library order");
+            assert!(index > last, "{kind} appears newest-first");
             last = index;
         }
         // The generic field lists stay intact for non-stage variants.

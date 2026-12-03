@@ -4,6 +4,23 @@
 
 {% block content %}
 <h1>Spend</h1>
+<h2>Grand total</h2>
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th class="num">cost_usd</th><th class="num">input_tokens</th><th class="num">cached_input_tokens</th><th class="num">output_tokens</th><th class="num">invocations</th></tr>
+  </thead>
+  <tbody>
+    <tr class="spend-grand-total">
+      <td class="num">{{ report.total.cost_usd }}</td>
+      <td class="num">{{ report.total.input_tokens }}</td>
+      <td class="num">{{ report.total.cached_input_tokens }}</td>
+      <td class="num">{{ report.total.output_tokens }}</td>
+      <td class="num">{{ report.total.invocations }}</td>
+    </tr>
+  </tbody>
+</table>
+</div>
 {% if report.groups.is_empty() %}
 <p class="empty">No attributed spend.</p>
 {% else %}
@@ -37,21 +54,4 @@
 </table>
 </div>
 {% endif %}
-<h2>Grand total</h2>
-<div class="table-wrap">
-<table>
-  <thead>
-    <tr><th class="num">cost_usd</th><th class="num">input_tokens</th><th class="num">cached_input_tokens</th><th class="num">output_tokens</th><th class="num">invocations</th></tr>
-  </thead>
-  <tbody>
-    <tr class="spend-grand-total">
-      <td class="num">{{ report.total.cost_usd }}</td>
-      <td class="num">{{ report.total.input_tokens }}</td>
-      <td class="num">{{ report.total.cached_input_tokens }}</td>
-      <td class="num">{{ report.total.output_tokens }}</td>
-      <td class="num">{{ report.total.invocations }}</td>
-    </tr>
-  </tbody>
-</table>
-</div>
 {% endblock %}
