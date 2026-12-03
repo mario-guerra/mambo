@@ -483,11 +483,29 @@ body::after {
   outline-offset: 1px;
 }
 
-/* Evidence record page */
+/* Evidence record page (cream surface: re-ink the dark-section classes) */
 .evidence-page {
   background: var(--mambo-cream);
   color: var(--mambo-obsidian);
   padding: 72px 0 96px;
+}
+
+.evidence-page .sec-kicker {
+  color: var(--mambo-amber-lo);
+}
+
+.evidence-page .sec-lead {
+  color: #3A3E45;
+}
+
+.evidence-page .sec-lead strong {
+  color: var(--mambo-obsidian);
+}
+
+.evidence-page .sec-lead code,
+.evidence-page p code {
+  background: #E5E0D5;
+  color: var(--mambo-obsidian);
 }
 
 .evidence-page section {
