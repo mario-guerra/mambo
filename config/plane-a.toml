@@ -71,9 +71,13 @@ policy_template = "infra/plane-a/squid-policy.conf.tmpl"
 [stage_allowlists]
 # code: generator; needs the model gateway plus toolchain dependency hosts.
 code = ["host.docker.internal", "github.com", "crates.io", "index.crates.io", "static.crates.io", "registry.npmjs.org"]
-# review: evaluator; judges the patch already present in the workspace —
-# model gateway only.
-review = ["host.docker.internal"]
+# review: evaluator; judges the patch already present in the workspace.
+# Needs the model gateway plus the dependency hosts so it can actually run
+# the project's install/test/build commands instead of holding on
+# validation it cannot perform (execution 0cff4ed9: the reviewer's
+# `npm ci` was denied 403 by the stage proxy and the denial surfaced as a
+# blocking finding no fix stage could remediate).
+review = ["host.docker.internal", "crates.io", "index.crates.io", "static.crates.io", "registry.npmjs.org"]
 # fix: remediator; same needs as code.
 fix = ["host.docker.internal", "github.com", "crates.io", "index.crates.io", "static.crates.io", "registry.npmjs.org"]
 # test: deterministic arbiter; no model traffic, dependency hosts only.
