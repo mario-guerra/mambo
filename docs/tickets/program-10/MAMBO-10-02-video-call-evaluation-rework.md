@@ -371,7 +371,23 @@ exist in the Realtime server-event vocabulary.
    track on its existing sender via `RTCRtpSender.replaceTrack`),
    and Reconnect becomes enabled exactly when all required inputs
    are live again — an ended track is never a dead end short of
-   ending the session.
+   ending the session. Evaluation invocation serialization (operator
+   ruling, resolves the critique hold of run 01a23d57): the server
+   serializes evaluation attempts per session with an atomic
+   in-process claim taken BEFORE the provider is invoked — a
+   synchronous check-and-set on the session record, sufficient
+   because the prototype is a single server process with an
+   in-memory session store; no distributed lock is required or
+   wanted. While an attempt is in flight, a concurrent or duplicate
+   evaluation request for the same session never reaches the
+   provider: it awaits and receives the in-flight attempt's result
+   (or a 409 with the attempt's identity). A settled successful
+   evaluation is cached against the session and replayed from the
+   preserved evidence without re-invoking the provider. Only an
+   explicit user-initiated retry after a FAILED settled attempt may
+   take a new claim and invoke the provider again. Every provider
+   invocation is accounted exactly once by the claim that authorized
+   it.
 5. Test coverage (finding 6), using the baseline's existing vitest
    setup: unit/integration tests over the session controller and
    server routes covering — session start gating; pause on input
@@ -382,8 +398,10 @@ exist in the Realtime server-event vocabulary.
    and transcription `completed` events; End Session flush-before-
    teardown ordering; evaluation retry reusing preserved evidence;
    evaluation retry remaining dispatchable after a failed attempt
-   (the finishing guard clears); track-loss reacquisition followed by
-   a successful resume; usage validation rejecting an unknown
+   (the finishing guard clears); concurrent duplicate evaluation
+   requests yielding exactly one provider invocation (the atomic
+   claim) and a settled success replaying without re-invocation;
+   track-loss reacquisition followed by a successful resume; usage validation rejecting an unknown
    dimension key; an unpriceable usage record forcing the
    spend-cutoff pause (fail-closed accounting); reset and a second
    sequential session; frame sampling/recompression bounds. Tests
