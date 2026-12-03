@@ -26,7 +26,7 @@
 //!   preserved verbatim by consumers.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use chrono::{DateTime, Utc};
@@ -284,17 +284,19 @@ impl From<sqlx::Error> for RunsError {
 }
 
 /// Schema-generation capability probe: does the connected database have
-/// `intake_records.declared_ticket_path`, and (SALSA-3-33) the
-/// `execution_dispatches` table? One query answering both, checked once per
-/// [`RunsStore`] entry point — never cached across calls — so the same
-/// binary works against every schema generation.
-const CAPABILITY_SQL: &str = "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = pg_catalog.to_regclass('public.intake_records') AND attname = 'declared_ticket_path' AND attnum > 0 AND NOT attisdropped) AS has_declared_ticket_path, (pg_catalog.to_regclass('public.execution_dispatches') IS NOT NULL) AS has_execution_dispatches";
+/// `intake_records.declared_ticket_path`, (SALSA-3-33) the
+/// `execution_dispatches` table, and the `execution_operations` table? One
+/// query answering all three, checked once per [`RunsStore`] entry point —
+/// never cached across calls — so the same binary works against every
+/// schema generation.
+const CAPABILITY_SQL: &str = "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = pg_catalog.to_regclass('public.intake_records') AND attname = 'declared_ticket_path' AND attnum > 0 AND NOT attisdropped) AS has_declared_ticket_path, (pg_catalog.to_regclass('public.execution_dispatches') IS NOT NULL) AS has_execution_dispatches, (pg_catalog.to_regclass('public.execution_operations') IS NOT NULL) AS has_execution_operations";
 
 /// What the connected schema generation supports.
 #[derive(Debug, Clone, Copy)]
 struct Capabilities {
     declared_ticket_path: bool,
     execution_dispatches: bool,
+    execution_operations: bool,
 }
 
 /// Batch approval load: one query for the whole listing (never per-run),
@@ -1122,6 +1124,27 @@ fn accepted_execution_measures(envelope_bytes: &[u8]) -> Option<(String, String)
     ))
 }
 
+/// Tolerant envelope walk for the by-stage spend roll-up: the
+/// `(stage_id, name)` pairs of `stages[]`, every schema version. Bytes
+/// that fail to parse as JSON, a missing/non-array `stages`, and entries
+/// lacking either string field all yield nothing — never an error.
+fn stage_names_from_envelope(bytes: &[u8]) -> Vec<(String, String)> {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return Vec::new();
+    };
+    let Some(stages) = value.get("stages").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    stages
+        .iter()
+        .filter_map(|stage| {
+            let stage_id = stage.get("stage_id")?.as_str()?;
+            let name = stage.get("name")?.as_str()?;
+            Some((stage_id.to_owned(), name.to_owned()))
+        })
+        .collect()
+}
+
 /// Display-only projection of the normative fail-closed gate grammar
 /// (`orchestration::execution::tickets::member_gate`): exactly one
 /// `Gate: <identifier>` line at column 0, identifier non-empty with no
@@ -1246,6 +1269,7 @@ impl RunsStore {
         Ok(Capabilities {
             declared_ticket_path: row.try_get("has_declared_ticket_path")?,
             execution_dispatches: row.try_get("has_execution_dispatches")?,
+            execution_operations: row.try_get("has_execution_operations")?,
         })
     }
 
@@ -1481,12 +1505,16 @@ impl RunsStore {
         )))
     }
 
-    /// Factory-wide spend roll-up grouped by declared ticket path. Fixed
-    /// query topology {Q0 capability, Q5 grouped ticket/request totals, Q6
-    /// grand total}. Every attribution row lands in exactly one group;
-    /// rows without a durable ticket identity group under `"unknown"`,
-    /// always ordered last. All totals map directly from SQL aggregate
-    /// rows — Rust never re-sums.
+    /// Factory-wide spend roll-up grouped by declared ticket path, plus
+    /// the by-model and by-stage breakdowns. Fixed query topology {Q0
+    /// capability, Q5 grouped ticket/request totals, Q6 grand total, the
+    /// by-model roll-up, the stage-name sources (envelope scan, plus
+    /// `execution_operations` when the schema has it), the by-stage
+    /// roll-up} — fixed per capability generation, never per-row. Every
+    /// attribution row lands in exactly one group; rows without a durable
+    /// ticket identity group under `"unknown"`, always ordered last. All
+    /// totals map directly from SQL aggregate rows — Rust never re-sums;
+    /// it only builds the `stage_id` → `stage_name` label map.
     ///
     /// # Errors
     ///
@@ -1496,7 +1524,8 @@ impl RunsStore {
     pub async fn spend(&self) -> Result<SpendReport, RunsError> {
         // Q0 — capability: schemas lacking `declared_ticket_path` never
         // execute SQL naming that column.
-        let has_ticket_path = self.capabilities().await?.declared_ticket_path;
+        let capabilities = self.capabilities().await?;
+        let has_ticket_path = capabilities.declared_ticket_path;
         let groups_sql = if has_ticket_path {
             SPEND_GROUPS_PRESENT_SQL
         } else {
@@ -1522,7 +1551,76 @@ impl RunsStore {
         // reconciliation query; one row even over zero input rows.
         let total_row = sqlx::query(SPEND_TOTAL_SQL).fetch_one(&self.pool).await?;
         let total = RunSpend::decode(&total_row)?;
-        Ok(SpendReport { groups, total })
+        // By-model breakdown: one SQL aggregate per (provider, model).
+        let model_rows = sqlx::query(SPEND_MODELS_SQL).fetch_all(&self.pool).await?;
+        let mut models = Vec::with_capacity(model_rows.len());
+        for row in &model_rows {
+            models.push(ModelSpend {
+                provider: row.try_get("provider")?,
+                model: row.try_get("model")?,
+                totals: RunSpend::decode(row)?,
+            });
+        }
+        // By-stage breakdown: Rust supplies only the stage_id → stage_name
+        // label arrays; the aggregates stay in SQL.
+        let (stage_ids, stage_names): (Vec<String>, Vec<String>) =
+            self.stage_name_map(capabilities).await?.into_iter().unzip();
+        let stage_rows = sqlx::query(SPEND_STAGES_SQL)
+            .bind(&stage_ids)
+            .bind(&stage_names)
+            .fetch_all(&self.pool)
+            .await?;
+        let mut stages = Vec::with_capacity(stage_rows.len());
+        for row in &stage_rows {
+            stages.push(StageSpend {
+                stage_name: row.try_get("stage_name")?,
+                totals: RunSpend::decode(row)?,
+            });
+        }
+        Ok(SpendReport {
+            groups,
+            total,
+            models,
+            stages,
+        })
+    }
+
+    /// The `stage_id` → `stage_name` label map for the by-stage spend
+    /// roll-up, merged from two sources: `execution_operations` rows (only
+    /// when the capability probe confirmed the table exists) and a
+    /// tolerant scan of stored evidence envelopes. Deduplicated by stage
+    /// id — the first name wins — and never an error on undecodable
+    /// envelope bytes (read-side tolerance is a repository invariant).
+    async fn stage_name_map(
+        &self,
+        capabilities: Capabilities,
+    ) -> Result<Vec<(String, String)>, RunsError> {
+        let mut seen = HashSet::new();
+        let mut map = Vec::new();
+        if capabilities.execution_operations {
+            let rows = sqlx::query(STAGE_NAMES_OPERATIONS_SQL)
+                .fetch_all(&self.pool)
+                .await?;
+            for row in &rows {
+                let stage_id: String = row.try_get("stage_id")?;
+                let stage_name: String = row.try_get("stage_name")?;
+                if seen.insert(stage_id.clone()) {
+                    map.push((stage_id, stage_name));
+                }
+            }
+        }
+        let rows = sqlx::query(STAGE_NAMES_ENVELOPES_SQL)
+            .fetch_all(&self.pool)
+            .await?;
+        for row in &rows {
+            let envelope: Vec<u8> = row.try_get("envelope")?;
+            for (stage_id, stage_name) in stage_names_from_envelope(&envelope) {
+                if seen.insert(stage_id.clone()) {
+                    map.push((stage_id, stage_name));
+                }
+            }
+        }
+        Ok(map)
     }
 
     // -----------------------------------------------------------------
@@ -1737,11 +1835,17 @@ pub struct RunDetail {
 }
 
 /// The factory-wide spend roll-up: groups in frozen order (`ticket_path`
-/// ascending bytewise, `unknown` last), then the grand total.
+/// ascending bytewise, `unknown` last), then the grand total, then the
+/// by-model and by-stage breakdowns (appended fields, SALSA-3-33 additive
+/// precedent; `#[serde(default)]` keeps pre-breakdown JSON deserializable).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SpendReport {
     pub groups: Vec<SpendGroup>,
     pub total: RunSpend,
+    #[serde(default)]
+    pub models: Vec<ModelSpend>,
+    #[serde(default)]
+    pub stages: Vec<StageSpend>,
 }
 
 /// One ticket's spend: the SQL-produced ticket total plus per-request
@@ -1758,6 +1862,24 @@ pub struct SpendGroup {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RequestSpend {
     pub request_id: String,
+    pub totals: RunSpend,
+}
+
+/// One `(provider, model)` pair's factory-wide spend (cost descending,
+/// model ascending — SQL-produced order).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelSpend {
+    pub provider: String,
+    pub model: String,
+    pub totals: RunSpend,
+}
+
+/// One pipeline stage name's factory-wide spend (cost descending, name
+/// ascending — SQL-produced order). Attribution rows whose `stage_id` has
+/// no known name group under `unknown`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StageSpend {
+    pub stage_name: String,
     pub totals: RunSpend,
 }
 
@@ -1949,6 +2071,47 @@ const SPEND_TOTAL_SQL: &str = "SELECT coalesce(sum(cost_usd), 0)::float8 AS cost
      coalesce(sum(output_tokens), 0)::bigint AS output_tokens, \
      count(*)::bigint AS invocations \
      FROM model_gateway_attribution";
+
+/// Spend-by-model roll-up: `SPEND_TOTAL_SQL`'s exact aggregate expressions
+/// grouped by the attribution `(provider, model)` pair. SQL produces the
+/// ordering (cost descending, model ascending). `SELECT` only.
+const SPEND_MODELS_SQL: &str = "SELECT provider, model, \
+     coalesce(sum(cost_usd), 0)::float8 AS cost_usd, \
+     coalesce(sum(input_tokens), 0)::bigint AS input_tokens, \
+     coalesce(sum(cached_input_tokens), 0)::bigint AS cached_input_tokens, \
+     coalesce(sum(output_tokens), 0)::bigint AS output_tokens, \
+     count(*)::bigint AS invocations \
+     FROM model_gateway_attribution \
+     GROUP BY provider, model \
+     ORDER BY cost_usd DESC, model ASC";
+
+/// Spend-by-stage roll-up: `SPEND_TOTAL_SQL`'s exact aggregate expressions
+/// grouped by stage name. The `stage_id` → `stage_name` label map is bound
+/// as two parallel text arrays ([`RunsStore::stage_name_map`] builds it;
+/// ids are unique so the LEFT JOIN cannot multiply rows); attribution rows
+/// with no mapped stage id group under `unknown`. `SELECT` only.
+const SPEND_STAGES_SQL: &str = "SELECT coalesce(m.stage_name, 'unknown') AS stage_name, \
+     coalesce(sum(cost_usd), 0)::float8 AS cost_usd, \
+     coalesce(sum(input_tokens), 0)::bigint AS input_tokens, \
+     coalesce(sum(cached_input_tokens), 0)::bigint AS cached_input_tokens, \
+     coalesce(sum(output_tokens), 0)::bigint AS output_tokens, \
+     count(*)::bigint AS invocations \
+     FROM model_gateway_attribution a \
+     LEFT JOIN unnest($1::text[], $2::text[]) AS m(stage_id, stage_name) \
+     ON m.stage_id = a.stage_id \
+     GROUP BY 1 \
+     ORDER BY cost_usd DESC, stage_name ASC";
+
+/// Stage-name source A: the execution-state workflow table. Queried only
+/// after the capability probe confirmed the table exists (schemas
+/// predating SALSA-2-11's execution plane lack it). `SELECT` only.
+const STAGE_NAMES_OPERATIONS_SQL: &str =
+    "SELECT stage_id::text AS stage_id, stage_name FROM execution_operations";
+
+/// Stage-name source B: every stored evidence envelope (all schema
+/// versions carry `stages[].stage_id` and `stages[].name`). Decoded
+/// tolerantly in Rust — unreadable envelopes are skipped, never errors.
+const STAGE_NAMES_ENVELOPES_SQL: &str = "SELECT envelope FROM evidence_records";
 
 /// SALSA-3-33 — one ticket's cumulative spend: `SPEND_TOTAL_SQL`'s exact
 /// aggregate expressions restricted to the ticket's request ids
@@ -3393,6 +3556,10 @@ mod tests {
             SPEND_GROUPS_PRESENT_SQL,
             SPEND_GROUPS_ABSENT_SQL,
             SPEND_TOTAL_SQL,
+            SPEND_MODELS_SQL,
+            SPEND_STAGES_SQL,
+            STAGE_NAMES_OPERATIONS_SQL,
+            STAGE_NAMES_ENVELOPES_SQL,
             TICKET_SPEND_SQL,
             ARTIFACT_CONTENT_SQL,
             DISPATCHED_EXECUTIONS_SQL,
@@ -4083,11 +4250,62 @@ mod tests {
                 }],
             }],
             total: RunSpend::zero(),
+            models: vec![ModelSpend {
+                provider: "test-provider".to_owned(),
+                model: "test-model".to_owned(),
+                totals: RunSpend::zero(),
+            }],
+            stages: vec![StageSpend {
+                stage_name: "architect".to_owned(),
+                totals: RunSpend::zero(),
+            }],
         };
         let report_json = serde_json::to_string(&report).expect("serializable");
         assert!(report_json.starts_with("{\"groups\":[{\"ticket_path\":\"unknown\",\"totals\":"));
         assert!(report_json.contains("\"requests\":[{\"request_id\":\"r1\",\"totals\":"));
-        assert!(report_json.ends_with("\"total\":{\"cost_usd\":0.0,\"input_tokens\":0,\"cached_input_tokens\":0,\"output_tokens\":0,\"invocations\":0}}"));
+        // The frozen pre-breakdown keys keep their order; the appended
+        // breakdowns follow `total`.
+        assert!(report_json.contains("\"total\":{\"cost_usd\":0.0,\"input_tokens\":0,\"cached_input_tokens\":0,\"output_tokens\":0,\"invocations\":0},\"models\":[{\"provider\":\"test-provider\",\"model\":\"test-model\",\"totals\":"));
+        assert!(report_json.contains("\"stages\":[{\"stage_name\":\"architect\",\"totals\":"));
+        assert!(report_json.ends_with("}]}"));
+
+        // Pre-breakdown JSON (no `models`/`stages` keys) still
+        // deserializes: both default to empty.
+        let old: SpendReport = serde_json::from_str(
+            "{\"groups\":[],\"total\":{\"cost_usd\":0.0,\"input_tokens\":0,\
+             \"cached_input_tokens\":0,\"output_tokens\":0,\"invocations\":0}}",
+        )
+        .expect("pre-breakdown report deserializes");
+        assert!(old.models.is_empty());
+        assert!(old.stages.is_empty());
+    }
+
+    #[test]
+    fn stage_names_from_envelope_is_tolerant_and_extracts_pairs() {
+        // Well-formed stages yield (stage_id, name) pairs in order.
+        let envelope = serde_json::to_vec(&serde_json::json!({
+            "stages": [
+                { "stage_id": "s1", "name": "architect" },
+                { "stage_id": "s2", "name": "code" },
+                { "stage_id": "s3" },
+                { "name": "no id" },
+                { "stage_id": 7, "name": "non-string id" },
+            ],
+        }))
+        .expect("serializable fixture");
+        assert_eq!(
+            stage_names_from_envelope(&envelope),
+            vec![
+                ("s1".to_owned(), "architect".to_owned()),
+                ("s2".to_owned(), "code".to_owned()),
+            ]
+        );
+        // Undecodable bytes, non-object JSON, and a non-array `stages`
+        // all yield nothing — never a panic or an error.
+        assert!(stage_names_from_envelope(b"not json").is_empty());
+        assert!(stage_names_from_envelope(b"[1,2]").is_empty());
+        assert!(stage_names_from_envelope(br#"{"stages":"text"}"#).is_empty());
+        assert!(stage_names_from_envelope(b"{}").is_empty());
     }
 
     #[test]

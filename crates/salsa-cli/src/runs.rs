@@ -804,6 +804,8 @@ mod tests {
                 },
             ],
             total: spend(3.50),
+            models: Vec::new(),
+            stages: Vec::new(),
         };
         let lines = render_spend_plain(&report);
         assert_eq!(
@@ -829,6 +831,8 @@ mod tests {
                 output_tokens: 0,
                 invocations: 0,
             },
+            models: Vec::new(),
+            stages: Vec::new(),
         };
         assert_eq!(
             render_spend_plain(&report),

@@ -31,8 +31,9 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use chrono::{DateTime, SecondsFormat, Utc};
 use runs::{
-    EscalationDisposition, Queue, RunDetail, RunSpend, RunSummary, RunsError, RunsFilter,
-    RunsStore, SpendReport, SubStatus, TicketStatus, TicketStatusOutcome, TimelineEvent,
+    EscalationDisposition, ModelSpend, Queue, RunDetail, RunSpend, RunSummary, RunsError,
+    RunsFilter, RunsStore, SpendReport, StageSpend, SubStatus, TicketStatus, TicketStatusOutcome,
+    TimelineEvent,
 };
 use serde::Deserialize;
 use sqlx::PgPool;
@@ -909,14 +910,58 @@ struct SpendGroupView {
     requests: Vec<RequestSpendView>,
 }
 
+/// One by-model breakdown row, pre-formatted like every other spend view.
+struct ModelSpendView {
+    provider: String,
+    model: String,
+    totals: SpendTotalsView,
+}
+
+impl ModelSpendView {
+    fn from_spend(spend: &ModelSpend) -> Self {
+        Self {
+            provider: spend.provider.clone(),
+            model: spend.model.clone(),
+            totals: SpendTotalsView::from_spend(&spend.totals),
+        }
+    }
+}
+
+/// One by-stage breakdown row, pre-formatted like every other spend view.
+struct StageSpendView {
+    stage_name: String,
+    totals: SpendTotalsView,
+}
+
+impl StageSpendView {
+    fn from_spend(spend: &StageSpend) -> Self {
+        Self {
+            stage_name: spend.stage_name.clone(),
+            totals: SpendTotalsView::from_spend(&spend.totals),
+        }
+    }
+}
+
 struct SpendReportView {
     groups: Vec<SpendGroupView>,
     total: SpendTotalsView,
+    models: Vec<ModelSpendView>,
+    stages: Vec<StageSpendView>,
 }
 
 impl SpendReportView {
     fn from_report(report: &SpendReport) -> Self {
         Self {
+            models: report
+                .models
+                .iter()
+                .map(ModelSpendView::from_spend)
+                .collect(),
+            stages: report
+                .stages
+                .iter()
+                .map(StageSpendView::from_spend)
+                .collect(),
             groups: report
                 .groups
                 .iter()
@@ -1880,6 +1925,8 @@ mod tests {
                 }],
             }],
             total: totals,
+            models: Vec::new(),
+            stages: Vec::new(),
         };
         let html = SpendTemplate {
             depths: QueueDepths::tally(&[]),
@@ -1895,6 +1942,65 @@ mod tests {
         assert!(html.contains("tr class=\"spend-grand-total\""));
         assert!(html.contains(">SALSA-3-19-dashboard<"));
         assert!(html.contains("title=\"0193c9e4-7f3a-7000-8000-0123456789ab\">0193c9e4</a>"));
+    }
+
+    /// Spend breakdowns: the by-model table carries provider, model, and
+    /// the formatted totals; the by-stage table carries the stage name;
+    /// both sit between the grand total and the per-ticket table.
+    #[test]
+    fn spend_page_renders_model_and_stage_breakdowns_between_total_and_tickets() {
+        let totals = RunSpend {
+            cost_usd: 2.5,
+            input_tokens: 1_000,
+            cached_input_tokens: 10,
+            output_tokens: 200,
+            invocations: 3,
+        };
+        let report = SpendReport {
+            groups: vec![SpendGroup {
+                ticket_path: "docs/tickets/phase-3/a.md".to_owned(),
+                totals: totals.clone(),
+                requests: Vec::new(),
+            }],
+            total: totals.clone(),
+            models: vec![ModelSpend {
+                provider: "test-provider".to_owned(),
+                model: "test-model".to_owned(),
+                totals: totals.clone(),
+            }],
+            stages: vec![StageSpend {
+                stage_name: "architect".to_owned(),
+                totals,
+            }],
+        };
+        let html = SpendTemplate {
+            depths: QueueDepths::tally(&[]),
+            report: SpendReportView::from_report(&report),
+        }
+        .render()
+        .expect("spend template renders");
+        assert!(html.contains("<h2>By model</h2>"));
+        assert!(html.contains("tr class=\"spend-model\""));
+        assert!(html.contains("<td>test-provider</td>"));
+        assert!(html.contains("<td>test-model</td>"));
+        assert!(html.contains("$2.50"));
+        assert!(html.contains("1,000"));
+        assert!(html.contains("<h2>By stage</h2>"));
+        assert!(html.contains("tr class=\"spend-stage\""));
+        assert!(html.contains("<td>architect</td>"));
+        // Row (not stylesheet) positions: the inline CSS also names the
+        // pre-existing spend classes.
+        let grand = html
+            .find("tr class=\"spend-grand-total\"")
+            .expect("grand-total row");
+        let model = html.find("tr class=\"spend-model\"").expect("model row");
+        let stage = html.find("tr class=\"spend-stage\"").expect("stage row");
+        let group = html
+            .find("tr class=\"spend-group\"")
+            .expect("per-ticket group row");
+        assert!(grand < model, "by-model follows the grand total");
+        assert!(model < stage, "by-stage follows by-model");
+        assert!(stage < group, "the per-ticket table follows both");
     }
 
     /// AC6/AC7 structural guard: every page renders with the inline
@@ -1919,6 +2025,8 @@ mod tests {
             report: SpendReportView::from_report(&SpendReport {
                 groups: Vec::new(),
                 total: RunSpend::zero(),
+                models: Vec::new(),
+                stages: Vec::new(),
             }),
         }
         .render()
@@ -1956,6 +2064,8 @@ mod tests {
             report: SpendReportView::from_report(&SpendReport {
                 groups: Vec::new(),
                 total: RunSpend::zero(),
+                models: Vec::new(),
+                stages: Vec::new(),
             }),
         }
         .render()

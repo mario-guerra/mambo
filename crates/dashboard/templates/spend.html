@@ -21,6 +21,55 @@
   </tbody>
 </table>
 </div>
+<h2>By model</h2>
+{% if report.models.is_empty() %}
+<p class="empty">No attributed spend.</p>
+{% else %}
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>provider</th><th>model</th><th class="num">cost_usd</th><th class="num">input_tokens</th><th class="num">cached_input_tokens</th><th class="num">output_tokens</th><th class="num">invocations</th></tr>
+  </thead>
+  <tbody>
+    {% for model in report.models %}
+    <tr class="spend-model">
+      <td>{{ model.provider }}</td>
+      <td>{{ model.model }}</td>
+      <td class="num">{{ model.totals.cost_usd }}</td>
+      <td class="num">{{ model.totals.input_tokens }}</td>
+      <td class="num">{{ model.totals.cached_input_tokens }}</td>
+      <td class="num">{{ model.totals.output_tokens }}</td>
+      <td class="num">{{ model.totals.invocations }}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+</div>
+{% endif %}
+<h2>By stage</h2>
+{% if report.stages.is_empty() %}
+<p class="empty">No attributed spend.</p>
+{% else %}
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>stage</th><th class="num">cost_usd</th><th class="num">input_tokens</th><th class="num">cached_input_tokens</th><th class="num">output_tokens</th><th class="num">invocations</th></tr>
+  </thead>
+  <tbody>
+    {% for stage in report.stages %}
+    <tr class="spend-stage">
+      <td>{{ stage.stage_name }}</td>
+      <td class="num">{{ stage.totals.cost_usd }}</td>
+      <td class="num">{{ stage.totals.input_tokens }}</td>
+      <td class="num">{{ stage.totals.cached_input_tokens }}</td>
+      <td class="num">{{ stage.totals.output_tokens }}</td>
+      <td class="num">{{ stage.totals.invocations }}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+</div>
+{% endif %}
 {% if report.groups.is_empty() %}
 <p class="empty">No attributed spend.</p>
 {% else %}

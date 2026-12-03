@@ -1158,6 +1158,102 @@ async fn spend_groups_by_ticket_with_capability_gate_and_reconciles() {
             assert_eq!(report.total.cost_usd.to_bits(), direct_cost.to_bits());
             assert_eq!(report.total.invocations, direct_invocations);
             assert_eq!(report.total.input_tokens, direct_input);
+
+            // By-model breakdown: every seeded row shares one
+            // (provider, model) pair, so exactly one SQL-summed row.
+            assert_eq!(report.models.len(), 1);
+            assert_eq!(report.models[0].provider, "test-provider");
+            assert_eq!(report.models[0].model, "test-model");
+            assert_eq!(report.models[0].totals.invocations, 6);
+            assert!((report.models[0].totals.cost_usd - 2.05).abs() < 1e-12);
+
+            // By-stage breakdown with no stage names anywhere: every row
+            // groups under `unknown`.
+            assert_eq!(report.stages.len(), 1);
+            assert_eq!(report.stages[0].stage_name, UNKNOWN);
+            assert_eq!(report.stages[0].totals.invocations, 6);
+
+            // Envelope-sourced stage names (direct insert: the production
+            // store validates envelopes on write; the read side must
+            // tolerate any bytes). STAGE_A is named `code`, STAGE_B gets a
+            // provisional envelope alias; `free stage` stays unnamed.
+            let named = serde_json::to_vec(&json!({
+                "stages": [
+                    { "stage_id": STAGE_A, "name": "code" },
+                    { "stage_id": STAGE_B, "name": "envelope-alias" },
+                ],
+            }))
+            .expect("serializable fixture");
+            sqlx::query(
+                "INSERT INTO evidence_records (seq, request_id, prev_record_hash, record_hash, envelope, inserted_at) \
+                 VALUES ($1, $2::uuid, repeat('a', 64), repeat('b', 64), $3, to_timestamp($4))",
+            )
+            .bind(1_i64)
+            .bind(RUN_A)
+            .bind(&named)
+            .bind(EPOCH_BASE + 1.0)
+            .execute(&db.migrate)
+            .await
+            .expect("seed: insert stage-naming evidence record");
+            // An unreadable envelope must never fail `spend` — the scan
+            // skips it (read-side tolerance invariant).
+            seed_unreadable(&db, 2, RUN_B, 2.0).await;
+
+            let report = store.spend().await.expect("spend tolerates unreadable envelopes");
+            let stage_shapes: Vec<(String, i64)> = report
+                .stages
+                .iter()
+                .map(|stage| (stage.stage_name.clone(), stage.totals.invocations))
+                .collect();
+            // STAGE_A rows (1.00 + 0.10 + 0.05) under `code`, STAGE_B rows
+            // (0.50 + 0.25) under the envelope alias, `free stage` (0.15)
+            // under `unknown`; cost-descending order.
+            assert_eq!(
+                stage_shapes,
+                vec![
+                    ("code".to_owned(), 3),
+                    ("envelope-alias".to_owned(), 2),
+                    (UNKNOWN.to_owned(), 1),
+                ]
+            );
+            assert!((report.stages[0].totals.cost_usd - 1.15).abs() < 1e-12);
+            assert!((report.stages[1].totals.cost_usd - 0.75).abs() < 1e-12);
+            assert!((report.stages[2].totals.cost_usd - 0.15).abs() < 1e-12);
+
+            // Future generation: the execution-state migration adds
+            // `execution_operations`; an operations row naming STAGE_B
+            // takes precedence over the envelope alias (first name wins,
+            // operations source first).
+            sqlx::raw_sql(include_str!(
+                "../../orchestration/migrations/0001_execution_state.sql"
+            ))
+            .execute(&db.migrate)
+            .await
+            .expect("apply the execution-state migration");
+            sqlx::query(
+                "INSERT INTO execution_operations (request_id, stage_name, attempt, stage_id, input_digest_set) \
+                 VALUES ($1::uuid, 'review', 1, $2::uuid, '[]'::jsonb)",
+            )
+            .bind(RUN_B)
+            .bind(STAGE_B)
+            .execute(&db.migrate)
+            .await
+            .expect("seed: insert execution operation");
+
+            let report = store.spend().await.expect("spend succeeds");
+            let stage_shapes: Vec<(String, i64)> = report
+                .stages
+                .iter()
+                .map(|stage| (stage.stage_name.clone(), stage.totals.invocations))
+                .collect();
+            assert_eq!(
+                stage_shapes,
+                vec![
+                    ("code".to_owned(), 3),
+                    ("review".to_owned(), 2),
+                    (UNKNOWN.to_owned(), 1),
+                ]
+            );
         })
     })
     .await;
@@ -1406,7 +1502,10 @@ async fn query_topology_is_fixed_and_the_relay_detects_n_plus_one() {
             assert!(missing.is_none());
             assert_eq!(delta(&executions, before), 2);
 
-            // spend at two cardinalities: exactly {Q0, Q5, Q6}.
+            // spend at two cardinalities: exactly {Q0, Q5, Q6, the
+            // by-model roll-up, the envelope stage-name scan, the by-stage
+            // roll-up} — this scratch schema lacks `execution_operations`,
+            // so that source never executes.
             let before = executions.load(Ordering::SeqCst);
             store.spend().await.expect("spend");
             let spend_small = delta(&executions, before);
@@ -1416,7 +1515,7 @@ async fn query_topology_is_fixed_and_the_relay_detects_n_plus_one() {
             store.spend().await.expect("spend");
             let spend_large = delta(&executions, before);
             assert_eq!(spend_small, spend_large);
-            assert_eq!(spend_small, 3, "spend executes the fixed query set");
+            assert_eq!(spend_small, 6, "spend executes the fixed query set");
 
             // Negative control: a deliberate per-item loop must register as
             // linear growth — the instrument's sensitivity is asserted on
