@@ -142,7 +142,7 @@ fn run(
 
     let database_url = std::env::var(crate::DATABASE_URL_ENV)
         .map_err(|_| format!("{} must be set to watch the run", crate::DATABASE_URL_ENV))?;
-    runtime.block_on(watch(&database_url, &request_id))
+    runtime.block_on(watch_plan(&database_url, &request_id))
 }
 
 /// Resolves the repository root containing the ticket and the ticket's
@@ -368,6 +368,69 @@ pub(crate) async fn watch(database_url: &str, request_id: &str) -> Result<ExitCo
     let pool = sqlx::PgPool::connect(database_url)
         .await
         .map_err(|error| format!("database connect failed: {error}"))?;
+    let result = watch_terminal(&pool, request_id).await;
+    pool.close().await;
+    let (envelope, _seq) = result?;
+    Ok(finish_watch(&envelope, request_id))
+}
+
+/// Watches a planning request and, when it converges pending, applies the
+/// risk-tiers.v0 plan-approval decision: tiers T0-T2 are auto-approved by
+/// the policy principal and chained through execution; T3 parks awaiting
+/// an accountable human `mambo approve plan` exactly as before.
+pub(crate) async fn watch_plan(database_url: &str, request_id: &str) -> Result<ExitCode, String> {
+    let pool = sqlx::PgPool::connect(database_url)
+        .await
+        .map_err(|error| format!("database connect failed: {error}"))?;
+    let result = watch_plan_with_pool(&pool, request_id).await;
+    pool.close().await;
+    result
+}
+
+async fn watch_plan_with_pool(pool: &sqlx::PgPool, request_id: &str) -> Result<ExitCode, String> {
+    let (envelope, _seq) = watch_terminal(pool, request_id).await?;
+    let status = envelope["outcome"]["status"]
+        .as_str()
+        .unwrap_or("(unknown)");
+    if status == "pending" {
+        // The pending terminal is not a silent stop: the policy decides the
+        // next action (auto-approval and dispatch, or a named human verb).
+        return crate::autonomy::drive_pending_plan(pool, request_id).await;
+    }
+    Ok(finish_watch(&envelope, request_id))
+}
+
+/// Reports a terminal envelope exactly as the generic watch always has:
+/// pending and accepted outcomes converge (exit 0); anything else prints
+/// the failure lines and exits nonzero.
+pub(crate) fn finish_watch(envelope: &Value, request_id: &str) -> ExitCode {
+    let status = envelope["outcome"]["status"]
+        .as_str()
+        .unwrap_or("(unknown)");
+    // A converged plan terminates pending its approval gate; any
+    // escalated, rejected, or abandoned outcome is a failure exit.
+    let converged = matches!(status, "pending" | "accepted");
+    if !converged {
+        // Gap #58: the terminal line names the machine-readable
+        // status; the operator also needs the reason, stated inline.
+        for line in render_terminal_failure_lines(envelope, request_id) {
+            println!("{line}");
+        }
+    }
+    if converged {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// Polls attribution progress and the evidence store until the terminal
+/// evidence record for the request appears, printing progress and the
+/// terminal outcome line, then returns the parsed terminal envelope.
+pub(crate) async fn watch_terminal(
+    pool: &sqlx::PgPool,
+    request_id: &str,
+) -> Result<(Value, i64), String> {
     let evidence_store = EvidenceStore::new(pool.clone());
     let started = std::time::Instant::now();
     loop {
@@ -388,22 +451,7 @@ pub(crate) async fn watch(database_url: &str, request_id: &str) -> Result<ExitCo
                 "terminal outcome: status={status} gate={gate} evidence_seq={}",
                 record.seq
             );
-            pool.close().await;
-            // A converged plan terminates pending its approval gate; any
-            // escalated, rejected, or abandoned outcome is a failure exit.
-            let converged = matches!(status, "pending" | "accepted");
-            if !converged {
-                // Gap #58: the terminal line names the machine-readable
-                // status; the operator also needs the reason, stated inline.
-                for line in render_terminal_failure_lines(&envelope, request_id) {
-                    println!("{line}");
-                }
-            }
-            return Ok(if converged {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            });
+            return Ok((envelope, record.seq));
         }
         let row = sqlx::query(
             "SELECT count(*) AS calls, coalesce(sum(cost_usd), 0) AS spend_usd, \
@@ -411,7 +459,7 @@ pub(crate) async fn watch(database_url: &str, request_id: &str) -> Result<ExitCo
              FROM model_gateway_attribution WHERE request_id = $1",
         )
         .bind(request_id)
-        .fetch_one(&pool)
+        .fetch_one(pool)
         .await
         .map_err(|error| format!("attribution query failed: {error}"))?;
         let calls: i64 = row.get("calls");
@@ -423,7 +471,6 @@ pub(crate) async fn watch(database_url: &str, request_id: &str) -> Result<ExitCo
             Utc::now().format("%Y-%m-%dT%H:%M:%SZ")
         );
         if started.elapsed() > WATCH_LIMIT {
-            pool.close().await;
             return Err(format!(
                 "no terminal evidence record after {} seconds; the run may still be \
                  in flight — re-check with `salsa evidence {request_id}`",

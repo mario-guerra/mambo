@@ -47,9 +47,9 @@ pub(crate) const INGRESS_URL_ENV: &str = "SALSA_RESTATE_INGRESS_URL";
 
 /// Durable facts assembled for one converged plan, ready for the pure
 /// sequencer plus the dispatch-specific identities `execute` needs.
-struct PlanClosureContext {
+pub(crate) struct PlanClosureContext {
     planning_request_id: Uuid,
-    facts: PlanFacts,
+    pub(crate) facts: PlanFacts,
     decomposition_digest: String,
     parent_ticket_id: String,
 }
@@ -110,7 +110,7 @@ pub(crate) fn execute_command(request_id: &str, no_watch: bool) -> ExitCode {
 /// Derives the next eligible member, selects the exact pre-reserved
 /// dispatch approval, and submits one `ExecutionRequest` to the Restate
 /// ingress. Returns the minted execution request id.
-async fn execute_inner(
+pub(crate) async fn execute_inner(
     pool: &sqlx::PgPool,
     ingress_url: &str,
     request_id: &str,
@@ -211,7 +211,7 @@ async fn submit(ingress_url: &str, request: &ExecutionRequest) -> Result<(), Com
 
 /// Renders every non-eligible sequencer disposition as an actionable
 /// refusal (plan T2 §3).
-fn render_non_eligible(decision: &ClosureDecision) -> String {
+pub(crate) fn render_non_eligible(decision: &ClosureDecision) -> String {
     match decision {
         ClosureDecision::NextMember { .. } => unreachable!("eligible decision is not a refusal"),
         ClosureDecision::PublicationParked {
@@ -520,7 +520,7 @@ fn render_gate_ineligible(decision: &ClosureDecision) -> String {
 /// converged planning terminal, verified decomposition, parsed members and
 /// gates, execution lineage from consumption narrations, execution
 /// terminals, publication records, and gate-GO releases.
-async fn assemble_plan_facts(
+pub(crate) async fn assemble_plan_facts(
     pool: &sqlx::PgPool,
     request_id: &str,
 ) -> Result<PlanClosureContext, CommandFailure> {

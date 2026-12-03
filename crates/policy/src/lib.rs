@@ -11,6 +11,13 @@ use serde::{Deserialize, Serialize};
 /// The policy-of-record version attached to every decision rule.
 pub const POLICY_VERSION: &str = "risk-tiers.v0";
 
+/// The canonical principal that signs policy auto-approvals.
+///
+/// Declared in `config/identity.v1.toml` with the `approve` grant only.
+/// The name encodes the policy of record (risk-tiers.v0) in the frozen
+/// `kind/name` principal grammar, which permits hyphens but not dots.
+pub const POLICY_PRINCIPAL: &str = "policy/risk-tiers-v0";
+
 /// The planning-loop stages governed by the Phase 1 policy subset.
 pub const PLANNING_LOOP_STAGES: [StageName; 5] = [
     StageName::Architect,
@@ -121,6 +128,20 @@ fn evaluate_planning_loop(
     };
 
     Ok(decision_record(rule, at))
+}
+
+/// The plan-approval decision for a converged plan at `tier`.
+///
+/// Per `docs/policies/risk-tiers.md`, plan approval is Auto for tiers T0,
+/// T1, and T2 and human-only for T3. Callers must pass the request's
+/// current tier: tiers are never lowered mid-flight, so a raised tier
+/// (see [`TierState::raise`]) drives the decision.
+#[must_use]
+pub const fn plan_approval_decision(tier: RiskTier) -> PolicyDecisionValue {
+    match tier {
+        RiskTier::T0 | RiskTier::T1 | RiskTier::T2 => PolicyDecisionValue::AutoProceed,
+        RiskTier::T3 => PolicyDecisionValue::HumanApprovalRequired,
+    }
 }
 
 fn decision_record(rule: PolicyRule, at: DateTime<Utc>) -> PolicyDecision {
@@ -421,5 +442,52 @@ mod tests {
             let cells: Vec<_> = row.split('|').map(str::trim).collect();
             assert_eq!(cells[4], plan_approval, "plan approval drift for {tier}");
         }
+    }
+
+    #[test]
+    fn plan_approval_decision_is_auto_for_t0_t1_t2_and_human_for_t3() {
+        for tier in [RiskTier::T0, RiskTier::T1, RiskTier::T2] {
+            assert_eq!(
+                super::plan_approval_decision(tier),
+                PolicyDecisionValue::AutoProceed,
+                "{} plan approval must be Auto per risk-tiers.v0",
+                tier.as_str()
+            );
+        }
+        assert_eq!(
+            super::plan_approval_decision(RiskTier::T3),
+            PolicyDecisionValue::HumanApprovalRequired,
+            "T3 plan approval must remain human-only per risk-tiers.v0"
+        );
+    }
+
+    #[test]
+    fn plan_approval_decision_follows_a_raised_tier() {
+        // A request classified T1 and raised to T3 mid-flight must use the
+        // raised tier: the decision flips from Auto to human-only.
+        let mut state = TierState::new(RiskTier::T1);
+        assert_eq!(
+            super::plan_approval_decision(state.current()),
+            PolicyDecisionValue::AutoProceed
+        );
+        state.raise(RiskTier::T3).expect("raising is always lawful");
+        assert!(state.tier_raised());
+        assert_eq!(
+            super::plan_approval_decision(state.current()),
+            PolicyDecisionValue::HumanApprovalRequired
+        );
+        // Raises that stay within the auto band keep the auto decision.
+        let mut state = TierState::new(RiskTier::T0);
+        state.raise(RiskTier::T2).expect("raising is always lawful");
+        assert_eq!(
+            super::plan_approval_decision(state.current()),
+            PolicyDecisionValue::AutoProceed
+        );
+    }
+
+    #[test]
+    fn policy_principal_is_a_canonical_principal() {
+        assert!(identity::is_principal(super::POLICY_PRINCIPAL));
+        assert!(super::POLICY_PRINCIPAL.starts_with("policy/"));
     }
 }
