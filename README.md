@@ -69,8 +69,9 @@ docker compose -f infra/compose/docker-compose.yml up -d
 # 2. Author a ticket, then let the linter check it against the contract
 mambo ticket lint docs/tickets/<phase>/<TICKET>.md
 
-# 3. Plan: architect → critique → revise → happy gate, watched live
-mambo plan docs/tickets/<phase>/<TICKET>.md
+# 3. Submit: intake, planning, policy approval, and execution dispatch,
+#    watched live to the terminal record (`plan` remains an alias)
+mambo submit docs/tickets/<phase>/<TICKET>.md
 
 # 4. Ratify the converged plan (digest-bound, single-consumption approval)
 mambo approve plan

@@ -30,8 +30,8 @@ use orchestration::{
         ExecutionRequest,
         admission::parse_sole_target,
         closure::{
-            self, ClosureDecision, GateReleaseFact, MemberExecution, MemberFacts, MemberOutcome,
-            PlanFacts, PublicationFact, parse_execution_consumer_key,
+            self, ClosureDecision, EscalationDisposition, GateReleaseFact, MemberExecution,
+            MemberFacts, MemberOutcome, PlanFacts, PublicationFact, parse_execution_consumer_key,
         },
         tickets,
     },
@@ -54,7 +54,7 @@ pub(crate) struct PlanClosureContext {
     parent_ticket_id: String,
 }
 
-pub(crate) fn execute_command(request_id: &str, no_watch: bool) -> ExitCode {
+pub(crate) fn execute_command(request_id: &str, no_watch: bool, retry: bool) -> ExitCode {
     let database_url = match crate::database_url() {
         Ok(url) => url,
         Err(_) => {
@@ -69,6 +69,19 @@ pub(crate) fn execute_command(request_id: &str, no_watch: bool) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // The retry path can mint a policy approval, so it fails closed
+    // before any store is touched when no identity policy loads.
+    let identity = if retry {
+        match identity_check::load_repository_policy() {
+            Ok(policy) => Some(policy),
+            Err(error) => {
+                eprintln!("execute failed: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
         Err(error) => {
@@ -80,12 +93,27 @@ pub(crate) fn execute_command(request_id: &str, no_watch: bool) -> ExitCode {
         let pool = sqlx::PgPool::connect(&database_url)
             .await
             .map_err(|error| CommandFailure::new(format!("database connection failed: {error}")))?;
-        let result = execute_inner(&pool, &ingress_url, request_id).await;
+        let result = match &identity {
+            Some(identity) => execute_retry_inner(&pool, identity, &ingress_url, request_id).await,
+            None => execute_inner(&pool, &ingress_url, request_id)
+                .await
+                .map(RetryOutcome::Dispatched),
+        };
         pool.close().await;
         result
     });
     match result {
-        Ok(execution_request_id) => {
+        Ok(RetryOutcome::AwaitingHuman { tier }) => {
+            println!(
+                "re-arm parked: tier {} requires an accountable human per {}; run `salsa \
+                 approve plan {request_id} --approver <principal>`, then re-run `salsa \
+                 execute {request_id} --retry`",
+                tier.as_str(),
+                policy::POLICY_VERSION
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(RetryOutcome::Dispatched(execution_request_id)) => {
             if no_watch {
                 return ExitCode::SUCCESS;
             }
@@ -124,13 +152,39 @@ pub(crate) async fn execute_inner(
         Ok(other) => return Err(CommandFailure::new(render_non_eligible(&other))),
         Err(refusal) => return Err(CommandFailure::new(format!("invalid lineage: {refusal}"))),
     };
+    dispatch_member(
+        pool,
+        ingress_url,
+        &context,
+        ticket_index,
+        &member_id,
+        Uuid::now_v7(),
+        None,
+    )
+    .await
+}
 
+/// The shared dispatch tail of `execute` and `execute --retry`: selects
+/// the exact pre-reserved dispatch approval, validates the pinned target,
+/// records dispatch-time visibility, and submits one `ExecutionRequest`
+/// to the Restate ingress. `retry_of` threads gap #62 lineage into the
+/// request so the execution terminal carries `execution.retry_of=<id>`.
+async fn dispatch_member(
+    pool: &sqlx::PgPool,
+    ingress_url: &str,
+    context: &PlanClosureContext,
+    ticket_index: u32,
+    member_id: &str,
+    execution_request_id: Uuid,
+    retry_of: Option<Uuid>,
+) -> Result<Uuid, CommandFailure> {
+    let request_id = context.planning_request_id.to_string();
     // Exactly one reserved dispatch approval matching planning request,
     // dispatch gate, and derived plan digest — never chosen by recency
     // (plan T2 §2). The CLI itself never reserves or consumes.
     let approvals = Approvals::new(pool.clone());
     let rows = approvals
-        .for_request(request_id)
+        .for_request(&request_id)
         .await
         .map_err(|error| CommandFailure::new(error.to_string()))?;
     let approval_id =
@@ -140,7 +194,6 @@ pub(crate) async fn execute_inner(
     parse_sole_target(&target_refs)
         .map_err(|error| CommandFailure::new(format!("invalid pinned targets: {error}")))?;
 
-    let execution_request_id = Uuid::now_v7();
     let request = ExecutionRequest {
         request_id: execution_request_id,
         planning_request_id: context.planning_request_id,
@@ -150,12 +203,16 @@ pub(crate) async fn execute_inner(
         ticket_index,
         parent_ticket_id: context.parent_ticket_id.clone(),
         target_refs,
+        retry_of,
     };
     println!("planning request: {}", context.planning_request_id);
     println!("plan digest:      {}", context.facts.plan_digest);
     println!("member:           {member_id} (index {ticket_index})");
     println!("approval id:      {approval_id}");
     println!("consumer key:     {}", request.consumer_key());
+    if let Some(dead) = retry_of {
+        println!("retry of:         {dead}");
+    }
     // Printed before submission: on an uncertain outcome the operator
     // reconciles under this durable identity instead of re-dispatching.
     println!("request id:       {execution_request_id}");
@@ -175,6 +232,234 @@ pub(crate) async fn execute_inner(
     submit(ingress_url, &request).await?;
     println!("disposition:      submitted to ExecutionWorkflow ingress");
     Ok(execution_request_id)
+}
+
+/// The disposition of one `execute` / `execute --retry` invocation.
+pub(crate) enum RetryOutcome {
+    /// An execution request was submitted to the ingress.
+    Dispatched(Uuid),
+    /// risk-tiers.v0 requires a human grant before the re-arm proceeds.
+    AwaitingHuman { tier: contracts::RiskTier },
+}
+
+/// Re-arms a converged plan after an environment-rejected execution
+/// (gap #62): verifies the parked escalation carries an accountable
+/// REJECT disposition and only environment-class (Tooling stage-failure)
+/// defects, mints a fresh dispatch approval under the same risk-tiers.v0
+/// rules as initial auto-approval, and dispatches a new execution whose
+/// request id is derived deterministically from the dead execution id so
+/// a concurrent second re-arm converges on the same Restate workflow key.
+async fn execute_retry_inner(
+    pool: &sqlx::PgPool,
+    identity: &identity::IdentityPolicy,
+    ingress_url: &str,
+    request_id: &str,
+) -> Result<RetryOutcome, CommandFailure> {
+    let context = assemble_plan_facts(pool, request_id).await?;
+    let decision = closure::derive(&context.facts)
+        .map_err(|refusal| CommandFailure::new(format!("invalid lineage: {refusal}")))?;
+    let (ticket_index, member_id, dead_execution_id) =
+        rearm_target(&decision).map_err(CommandFailure::new)?;
+
+    // Requirement: only environment faults re-arm. The dead execution's
+    // terminal escalation must diagnose exclusively Tooling-class stage
+    // failures; anything else (model/content defects, in-doubt markers,
+    // admission refusals, or an absent diagnosis) refuses legibly.
+    let defects = dead_execution_defects(pool, dead_execution_id).await?;
+    environment_defect_class(dead_execution_id, &defects).map_err(CommandFailure::new)?;
+
+    // Idempotency is derived from the dead execution request id: the same
+    // dead execution always re-arms to the same v7 request id, so a second
+    // concurrent re-arm either trips this lineage guard or attaches to the
+    // identical Restate workflow key instead of double-dispatching.
+    let retry_id = retry_execution_request_id(dead_execution_id);
+    let lineage: Vec<Uuid> = context
+        .facts
+        .executions
+        .iter()
+        .map(|execution| execution.request_id)
+        .collect();
+    ensure_first_rearm(&lineage, dead_execution_id, retry_id).map_err(CommandFailure::new)?;
+
+    // Mint a fresh approval for the same plan digest under the same
+    // policy rules as initial auto-approval: reconcile-first (an existing
+    // reserved grant, including a human T3 grant, is reused), then T0-T2
+    // auto-mints as the policy principal and T3 parks awaiting a human.
+    let rows = Approvals::new(pool.clone())
+        .for_request(request_id)
+        .await
+        .map_err(|error| CommandFailure::new(error.to_string()))?;
+    let already_reserved = rows.iter().any(|row| {
+        row.state == ApprovalState::Reserved
+            && row.gate == PLAN_APPROVAL_GATE
+            && row.approved_digest == context.facts.plan_digest
+    });
+    if !already_reserved {
+        let tier = crate::autonomy::current_tier(pool, request_id).await?;
+        if policy::plan_approval_decision(tier)
+            == contracts::PolicyDecisionValue::HumanApprovalRequired
+        {
+            return Ok(RetryOutcome::AwaitingHuman { tier });
+        }
+        crate::approve_plan_inner(
+            pool,
+            identity,
+            request_id,
+            policy::POLICY_PRINCIPAL,
+            false,
+            None,
+        )
+        .await?;
+    }
+
+    let dispatched = dispatch_member(
+        pool,
+        ingress_url,
+        &context,
+        ticket_index,
+        &member_id,
+        retry_id,
+        Some(dead_execution_id),
+    )
+    .await?;
+    Ok(RetryOutcome::Dispatched(dispatched))
+}
+
+/// Maps the sequencer's disposition to the one re-armable shape: an
+/// escalation parked with an accountable REJECT disposition. Every other
+/// disposition refuses with the invariant it protects (gap #62).
+fn rearm_target(decision: &ClosureDecision) -> Result<(u32, String, Uuid), String> {
+    match decision {
+        ClosureDecision::EscalationParked {
+            ticket_index,
+            member_id,
+            execution_request_id,
+            disposition: EscalationDisposition::Rejected,
+            ..
+        } => Ok((*ticket_index, member_id.clone(), *execution_request_id)),
+        ClosureDecision::EscalationParked {
+            execution_request_id,
+            disposition: EscalationDisposition::Accepted,
+            ..
+        } => Err(format!(
+            "cannot re-arm: the escalation of execution {execution_request_id} was ACCEPTED by \
+             an accountable human; an accepted disposition stands and is never re-armed"
+        )),
+        ClosureDecision::EscalationParked {
+            execution_request_id,
+            disposition: EscalationDisposition::Unresolved,
+            ..
+        } => Err(format!(
+            "cannot re-arm: the escalation of execution {execution_request_id} has no \
+             accountable disposition; resolve it first with `salsa escalation resolve \
+             {execution_request_id} --decision reject ...`"
+        )),
+        ClosureDecision::NextMember {
+            ticket_index,
+            member_id,
+        } => Err(format!(
+            "cannot re-arm: no execution is parked on a rejected escalation; the next action \
+             is dispatching member {member_id} (index {ticket_index}) via `salsa execute` \
+             (without --retry)"
+        )),
+        other => Err(format!("cannot re-arm: {}", render_non_eligible(other))),
+    }
+}
+
+/// The defect strings of the dead execution's terminal escalation. An
+/// escalated terminal without a diagnosis refuses: the failure class
+/// cannot be established.
+async fn dead_execution_defects(
+    pool: &sqlx::PgPool,
+    dead_execution_id: Uuid,
+) -> Result<Vec<String>, CommandFailure> {
+    let evidence = EvidenceStore::new(pool.clone());
+    let records = evidence
+        .get_by_request_id(&dead_execution_id.to_string())
+        .await
+        .map_err(|error| CommandFailure::new(error.to_string()))?;
+    if records.is_empty() {
+        return Err(CommandFailure::not_found(format!(
+            "execution {dead_execution_id} has no evidence records"
+        )));
+    }
+    let history = parse_request_records(&records)
+        .map_err(|error| CommandFailure::new(format!("execution {dead_execution_id}: {error}")))?;
+    let terminal = &history
+        .first()
+        .expect("non-empty history has a first record")
+        .envelope;
+    Ok(terminal
+        .escalation_diagnosis()
+        .map(|(_, _, defects)| defects.to_vec())
+        .unwrap_or_default())
+}
+
+/// Verifies every defect of the rejected escalation is an environment
+/// (Tooling) stage failure. The engine writes defects as
+/// `stage-failure (<taxonomy>): <detail>`; the taxonomy token is compared
+/// case-insensitively because some wiring fallbacks lowercase it. Model
+/// and content defects, in-doubt markers, admission refusals, and an
+/// empty diagnosis all refuse: those failures need a new plan, not a
+/// re-dispatch.
+fn environment_defect_class(dead_execution_id: Uuid, defects: &[String]) -> Result<(), String> {
+    if defects.is_empty() {
+        return Err(format!(
+            "cannot re-arm: execution {dead_execution_id} records no escalation defects, so \
+             the failure class cannot be established; resubmit the ticket instead"
+        ));
+    }
+    for defect in defects {
+        let taxonomy = defect
+            .strip_prefix("stage-failure (")
+            .and_then(|rest| rest.split_once(')'))
+            .map(|(taxonomy, _)| taxonomy);
+        match taxonomy {
+            Some(taxonomy) if taxonomy.eq_ignore_ascii_case("tooling") => {}
+            _ => {
+                return Err(format!(
+                    "cannot re-arm: execution {dead_execution_id} defect is not an environment \
+                     (Tooling) stage failure: {defect}; re-arm applies only to environment \
+                     faults; resubmit the ticket instead"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The deterministic re-arm request id: a UUIDv7-shaped digest of the dead
+/// execution request id. One dead execution maps to exactly one retry id,
+/// so concurrent re-arms collide on the Restate workflow key instead of
+/// double-dispatching, and the lineage guard can detect a completed
+/// re-arm durably.
+fn retry_execution_request_id(dead_execution_id: Uuid) -> Uuid {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("execution-retry.v1:{dead_execution_id}"));
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    // Admission requires UUIDv7 request ids: stamp version and variant.
+    bytes[6] = (bytes[6] & 0x0f) | 0x70;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
+}
+
+/// Refuses a second re-arm of the same dead execution: once the derived
+/// retry id appears in the plan's execution lineage, the re-arm already
+/// happened and its outcome governs.
+fn ensure_first_rearm(
+    lineage: &[Uuid],
+    dead_execution_id: Uuid,
+    retry_id: Uuid,
+) -> Result<(), String> {
+    if lineage.contains(&retry_id) {
+        return Err(format!(
+            "cannot re-arm: execution {dead_execution_id} was already re-armed as execution \
+             {retry_id}; a dead execution is re-armed at most once; inspect it with `salsa \
+             evidence {retry_id}`"
+        ));
+    }
+    Ok(())
 }
 
 /// Submits the request to the durable async ingress form. Restate keys the
@@ -243,12 +528,18 @@ pub(crate) fn render_non_eligible(decision: &ClosureDecision) -> String {
             member_id,
             execution_request_id,
             gate,
-            disposition_resolved,
+            disposition,
         } => format!(
             "escalation parked: member {member_id} (index {ticket_index}, execution \
              {execution_request_id}) escalated at gate {gate} \
-             (disposition resolved: {disposition_resolved}); plan execution cannot continue \
-             past an escalated member"
+             (disposition: {}); plan execution cannot continue past an escalated member{}",
+            disposition.as_str(),
+            if *disposition == EscalationDisposition::Rejected {
+                "; an environment-class failure can be re-armed with `salsa execute \
+                 <planning-request-id> --retry`"
+            } else {
+                ""
+            }
         ),
         ClosureDecision::InDoubt {
             ticket_index,
@@ -674,16 +965,21 @@ async fn execution_outcome(
             let gate = terminal
                 .escalation_diagnosis()
                 .map_or_else(|| "(unrecorded)".to_owned(), |(gate, _, _)| gate.to_owned());
-            // A later accepted disposition-resolution record marks the
-            // escalation operator-resolved; it still parks the plan.
-            let disposition_resolved = history.iter().any(|record| {
-                record.envelope.disposition().is_some()
-                    && record.envelope.outcome_status() == contracts::OutcomeStatus::Accepted
-            });
-            Ok(Some(MemberOutcome::Escalated {
-                gate,
-                disposition_resolved,
-            }))
+            // The latest disposition-resolution record carries the
+            // accountable human decision: accepted still parks the plan;
+            // rejected marks the execution dead and re-armable (gap #62).
+            let disposition = history
+                .iter()
+                .rev()
+                .find(|record| record.envelope.disposition().is_some())
+                .map_or(EscalationDisposition::Unresolved, |record| {
+                    match record.envelope.outcome_status() {
+                        contracts::OutcomeStatus::Accepted => EscalationDisposition::Accepted,
+                        contracts::OutcomeStatus::Rejected => EscalationDisposition::Rejected,
+                        _ => EscalationDisposition::Unresolved,
+                    }
+                });
+            Ok(Some(MemberOutcome::Escalated { gate, disposition }))
         }
         other => Err(CommandFailure::new(format!(
             "execution {execution_request_id} has terminal outcome {}; plan closure cannot \
@@ -878,5 +1174,140 @@ mod tests {
             serde_json::json!([DIGEST_A, DIGEST_B])
         )]));
         assert!(tickets_stage_digest(&two).is_err());
+    }
+
+    fn dead_id() -> Uuid {
+        Uuid::parse_str("01900000-0000-7000-8000-00000000dead").unwrap()
+    }
+
+    fn parked(disposition: EscalationDisposition) -> ClosureDecision {
+        ClosureDecision::EscalationParked {
+            ticket_index: 1,
+            member_id: "SALSA-X-02".to_owned(),
+            execution_request_id: dead_id(),
+            gate: "code".to_owned(),
+            disposition,
+        }
+    }
+
+    /// Gap #62 invariants 2 and 3: only an escalation with an accountable
+    /// REJECT disposition re-arms; an accepted disposition stands forever
+    /// and an unresolved escalation demands its disposition first.
+    #[test]
+    fn rearm_requires_a_rejected_disposition() {
+        let (index, member, dead) = rearm_target(&parked(EscalationDisposition::Rejected)).unwrap();
+        assert_eq!((index, member.as_str(), dead), (1, "SALSA-X-02", dead_id()));
+
+        let accepted = rearm_target(&parked(EscalationDisposition::Accepted)).unwrap_err();
+        assert!(accepted.contains("ACCEPTED"), "{accepted}");
+        assert!(accepted.contains("never re-armed"), "{accepted}");
+
+        let unresolved = rearm_target(&parked(EscalationDisposition::Unresolved)).unwrap_err();
+        assert!(
+            unresolved.contains("no accountable disposition"),
+            "{unresolved}"
+        );
+        assert!(unresolved.contains("escalation resolve"), "{unresolved}");
+    }
+
+    /// Gap #62 invariant 1: a plan whose latest execution succeeded is
+    /// never re-armed. A successful execution leaves the sequencer at
+    /// NextMember, PublicationParked, GateParked, or Complete, and every
+    /// one of those refuses the retry verb.
+    #[test]
+    fn rearm_refuses_when_the_latest_execution_succeeded() {
+        let next = rearm_target(&ClosureDecision::NextMember {
+            ticket_index: 2,
+            member_id: "SALSA-X-03".to_owned(),
+        })
+        .unwrap_err();
+        assert!(next.contains("without --retry"), "{next}");
+
+        let published = rearm_target(&ClosureDecision::PublicationParked {
+            ticket_index: 1,
+            member_id: "SALSA-X-02".to_owned(),
+            execution_request_id: dead_id(),
+            result_tree_digest: DIGEST_A.to_owned(),
+        })
+        .unwrap_err();
+        assert!(published.contains("publication parked"), "{published}");
+
+        let complete = rearm_target(&ClosureDecision::Complete).unwrap_err();
+        assert!(complete.contains("already complete"), "{complete}");
+
+        let in_doubt = rearm_target(&ClosureDecision::InDoubt {
+            ticket_index: 1,
+            member_id: "SALSA-X-02".to_owned(),
+            execution_request_id: dead_id(),
+        })
+        .unwrap_err();
+        assert!(in_doubt.contains("in doubt"), "{in_doubt}");
+    }
+
+    /// Only environment faults re-arm: every defect must be a Tooling
+    /// stage failure (either taxonomy casing the engine and its wiring
+    /// fallbacks produce). Model/content defects, in-doubt markers,
+    /// admission refusals, a mixed set, and an empty diagnosis all refuse
+    /// and point the operator at resubmission.
+    #[test]
+    fn environment_defect_class_accepts_only_tooling_stage_failures() {
+        let dead = dead_id();
+        let tooling = "stage-failure (Tooling): sandbox image missing".to_owned();
+        assert!(environment_defect_class(dead, std::slice::from_ref(&tooling)).is_ok());
+        assert!(
+            environment_defect_class(
+                dead,
+                &["stage-failure (tooling): docker daemon unreachable".to_owned()]
+            )
+            .is_ok()
+        );
+
+        for non_environment in [
+            "stage-failure (ModelOutput): plan diverged".to_owned(),
+            "in-doubt-operation: sandbox outcome unknown".to_owned(),
+            "admission-refused: approval already consumed".to_owned(),
+            "free-text defect".to_owned(),
+        ] {
+            let error =
+                environment_defect_class(dead, std::slice::from_ref(&non_environment)).unwrap_err();
+            assert!(error.contains("resubmit the ticket"), "{error}");
+            let mixed = environment_defect_class(dead, &[tooling.clone(), non_environment.clone()])
+                .unwrap_err();
+            assert!(mixed.contains(&non_environment), "{mixed}");
+        }
+
+        let empty = environment_defect_class(dead, &[]).unwrap_err();
+        assert!(empty.contains("cannot be established"), "{empty}");
+        assert!(empty.contains("resubmit the ticket"), "{empty}");
+    }
+
+    /// Gap #62 invariant 4 (first half): the retry request id is a pure
+    /// function of the dead execution id with UUIDv7 shape, so concurrent
+    /// re-arms converge on one Restate workflow key and admission accepts
+    /// the id.
+    #[test]
+    fn retry_request_id_is_deterministic_and_v7_shaped() {
+        let first = retry_execution_request_id(dead_id());
+        let second = retry_execution_request_id(dead_id());
+        assert_eq!(first, second);
+        assert_eq!(first.get_version_num(), 7);
+        assert_ne!(first, dead_id());
+        let other = retry_execution_request_id(
+            Uuid::parse_str("01900000-0000-7000-8000-00000000beef").unwrap(),
+        );
+        assert_ne!(first, other);
+    }
+
+    /// Gap #62 invariant 4 (second half): once the derived retry id is in
+    /// the plan's execution lineage, a second re-arm of the same dead
+    /// execution refuses instead of double-dispatching.
+    #[test]
+    fn second_rearm_of_the_same_dead_execution_refuses() {
+        let dead = dead_id();
+        let retry_id = retry_execution_request_id(dead);
+        assert!(ensure_first_rearm(&[dead], dead, retry_id).is_ok());
+        let error = ensure_first_rearm(&[dead, retry_id], dead, retry_id).unwrap_err();
+        assert!(error.contains("already re-armed"), "{error}");
+        assert!(error.contains("at most once"), "{error}");
     }
 }

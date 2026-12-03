@@ -62,6 +62,13 @@ pub struct ExecutionRequest {
     /// Execution targets as `repository@pinned-ref`. Exactly one entry is
     /// admitted (FR1.8); its repository key selects the test command.
     pub target_refs: Vec<String>,
+    /// Retry lineage (gap #62): the dead execution request this dispatch
+    /// supersedes, set only by `execute --retry` after an accountable
+    /// REJECT disposition of an environment-class escalation. Recorded in
+    /// terminal evidence as the free-form outcome measure
+    /// `execution.retry_of=<dead-request-id>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_of: Option<Uuid>,
 }
 
 impl ExecutionRequest {
