@@ -125,8 +125,7 @@ exist in the Realtime server-event vocabulary.
   to `https://api.openai.com/v1/realtime/calls` with `Authorization:
   Bearer <ephemeral value>` and `Content-Type: application/sdp`; the
   response body is the SDP answer. Maximum session duration is 60
-  minutes. A current documented realtime model is `gpt-realtime-2.1`
-  (the builder chooses per the model-selection ruling below).
+  minutes. The realtime model is pinned by the ruling in section 2.4.
 - User-side transcription is OFF by default. Enable it at mint time or
   via a `session.update` client event with `session.audio.input.
   transcription: {model: "<asr model>"}` (valid models include
@@ -193,13 +192,56 @@ exist in the Realtime server-event vocabulary.
   evidence-based, avoid judgments about physical attractiveness,
   protected characteristics, personality or inferred emotions, and
   flag insufficient evidence."
-- Model selection is delegated to the builder: one current Realtime
-  model and one current reasoning-capable model, chosen to satisfy AC9
-  at published prices; the README MUST name both and show the AC9 cost
-  calculation (pricing snapshot date included).
+- Pinned models (operator ruling, 2026-12-03; prices verified against
+  developers.openai.com/api/docs/pricing on 2026-12-03, Standard tier,
+  per 1M tokens). These are the defaults the code ships with; each is
+  overridable via a documented environment variable, but the AC9
+  calculation and all guardrails are computed on these defaults:
+  - Live call: `gpt-realtime-2.1` — audio in $32.00 / out $64.00,
+    cached audio in $0.40; text in $4.00 / out $24.00; image in
+    $5.00, cached $0.50. Chosen over the mini for conversational and
+    visual-reasoning quality; the model catalog confirms image input
+    (vision) on the current lineup.
+  - User-side transcription (ASR): `gpt-4o-mini-transcribe` —
+    estimated $0.003 per audio minute.
+  - Evaluation: `gpt-6.2-sol` — in $2.00 / out $10.00. Vision
+    confirmed ("all latest models support text and image input").
+    Chosen over `gpt-6.2-astra` ($8.00/$40.00) because the evaluation
+    is a single bounded structured-output call where Sol's quality
+    tier suffices and the margin against AC9 stays wide.
+  - Pre-approved fallback: if measured 10-minute session spend
+    exceeds $3.00, switching the live model to `gpt-realtime-2.1-mini`
+    (audio $10.00/$20.00, image $0.80) via the environment variable
+    is authorized without a new ruling; the README documents the
+    switch.
+- AC9 cost basis for one 10-minute session at the defaults (the
+  README MUST reproduce this calculation with the pricing snapshot
+  date; the stated input bounds MUST be enforced in code as caps, so
+  the estimate cannot be exceeded by unbounded growth):
+  - Assumptions: at most 5 minutes of user speech and 5 minutes of AI
+    speech at ~600 audio tokens per minute each; 5-second sampling on
+    two streams = at most 240 fresh frames at ≤800 tokens per frame;
+    ~40 model responses re-reading a conversation context capped
+    near 15K tokens (older frames pruned by a sliding window),
+    re-reads predominantly at the cached-input rate.
+  - Fresh audio in: 3,000 × $32.00/M = $0.10. Audio out: 3,000 ×
+    $64.00/M = $0.19. Fresh image in: 240 × 800 = 192,000 × $5.00/M
+    = $0.96. Cached context re-reads: 40 × 15,000 = 600,000 ×
+    $0.40/M = $0.24. Realtime subtotal ≈ $1.49.
+  - ASR: 10 min × $0.003 = $0.03.
+  - Evaluation (`gpt-6.2-sol`): input ≤30K tokens (transcript ≤6K
+    text + ≤48 representative frames at `detail: "low"`, ≤500 tokens
+    per frame) × $2.00/M = $0.06; output ≤4K × $10.00/M = $0.04.
+    Subtotal $0.10.
+  - Total ≈ $1.62 per full session; with a 2x safety factor on every
+    assumption ≈ $3.24, inside the $5.00 AC9 bound. The 7-day $100
+    key budget covers ~60 full sessions at the estimate.
 - Frame sampling: default one frame per stream every 5 seconds,
   tunable 2–15 seconds with per-session frame caps, configurable and
-  documented, AC9 calculation holding.
+  documented, AC9 calculation holding. In-context frame retention in
+  the Realtime session uses a sliding window (newest frames only) so
+  image context cannot grow unboundedly; the evaluation call sends at
+  most 48 representative frames at `detail: "low"`.
 - Spend measurement: server-side estimates from logged token counts
   (the two Realtime usage sources above plus the evaluation call's
   `usage`) are sufficient; no billing-API reconciliation.
@@ -245,45 +287,101 @@ exist in the Realtime server-event vocabulary.
    sampling/recompression bounds. Tests mock the provider seam; no
    network calls in tests.
 6. UI design pass — binding style section (this REPLACES the prior
-   "no visual polish" guidance; visual conformance is review-held):
-   - Design language name: "Rehearsal Dark". Dark, calm, professional;
-     no gradients as decoration, no emoji in UI chrome, no stock
-     illustration.
-   - Tokens (exact values, exposed as CSS custom properties and wired
-     through the Tailwind config): canvas `#0B1220`; surface
-     `#141C2E`; raised surface `#1B2537`; border `#263349`; text
-     primary `#E8EDF6`; text secondary `#93A1B8`; accent (actions,
-     focus) `#4F8CFF`; live/recording `#E5484D`; success `#2BC48A`;
-     warning `#F5A524`.
-   - Typography: `Inter, ui-sans-serif, system-ui, sans-serif` (no
-     webfont dependency; system fallback acceptable); body 16px/1.5;
-     secondary 14px; headings 20/24/32px at weight 600; tabular
-     numerals for the timer and scores.
-   - Shape and spacing: 8px spacing scale; cards radius 10px, border
-     1px solid the border token; buttons radius 8px, 40px min height;
-     visible focus ring (2px accent) on every interactive element;
-     disabled state at 45% opacity with `not-allowed` cursor.
-   - Landing: single centered column (max width 560px) on canvas;
-     one card per device check (camera, microphone, screen share,
-     consent) each with a clear ready/not-ready state; Start Session
-     as the single primary (accent) action, visibly disabled until all
-     four checks pass.
-   - Live Session: camera feed as the primary tile; shared-screen
-     preview and the audio-only AI tile (with a simple voice-activity
-     indicator) as secondary tiles; per-input status chips; session
-     timer (tabular numerals); a fixed bottom control bar holding End
-     Session (live/recording color) and status; a pause overlay with
-     reconnect-or-end actions when an input drops.
-   - Results: an overall-score hero (score out of 100); a responsive
-     grid of ten category cards each showing score out of 10 or an
-     insufficient-evidence badge (warning token); summary, strengths/
-     weaknesses, timestamped observations, and recommendations as
-     clearly separated sections; Start New Session as the primary
-     action.
-7. README update: models chosen + AC9 cost calculation, configuration
-   (sampling interval, frame caps, turn cap, duration cap), run
-   commands, and a short architecture overview; document the style
-   tokens in one short section.
+   "no visual polish" guidance; visual conformance is review-held).
+   The design language is "Rehearsal Dark": a dark, calm, restrained
+   professional tool, specified exactly below. Where this section is
+   silent, choose the quieter option.
+
+   Tokens — defined ONCE as CSS custom properties and wired through
+   the Tailwind theme; no raw hex values elsewhere in the code:
+   - Canvas `#0B1220`; surface `#141C2E`; raised surface `#1B2537`.
+   - Border `#263349`; strong border (secondary buttons, emphasis)
+     `#35466B`.
+   - Text primary `#E8EDF6`; secondary `#93A1B8`; tertiary (hints,
+     metadata, section labels) `#5F6E87`.
+   - Accent `#4F8CFF`, hover `#6B9EFF`; live/recording `#E5484D`;
+     success `#2BC48A`; warning `#F5A524`. Each semantic color also
+     has a subtle fill at 12% alpha for badges and icon wells.
+   - The accent is the ONLY action color; success/live/warning appear
+     only with their semantic meaning, never as decoration.
+
+   Typography: `Inter, ui-sans-serif, system-ui, sans-serif` (system
+   fallback; no webfont dependency). Body 16px/1.5; secondary 14px;
+   captions/metadata 13px; page heading 32px, section heading 20px,
+   both weight 600 with -0.01em to -0.02em letter-spacing. Section
+   labels are 13px, weight 600, uppercase, 0.08em letter-spacing,
+   tertiary color. Timer, scores, and timestamps use tabular numerals
+   (`font-variant-numeric: tabular-nums`).
+
+   Shape, spacing, states: 8px spacing scale. Cards: radius 10px,
+   1px border, surface background — elevation is expressed with
+   borders and background steps, NOT drop shadows. Buttons: radius
+   8px, min height 40px, weight 500; primary = accent with white
+   text; secondary = transparent with strong border; destructive
+   (End Session) = live color. Status chips: pill radius, 13px text,
+   7px status dot (success/warning/live); the live dot pulses
+   (opacity, 2s). Every interactive element has a visible 2px accent
+   focus ring (offset 2px); disabled = 45% opacity + `not-allowed`
+   cursor. Transitions: 150ms ease-out on background/border-color
+   only; no other motion.
+
+   Prohibited (these are what separate a designed tool from slop):
+   gradients as decoration; glassmorphism/backdrop blur; drop
+   shadows on cards; emoji or decorative icons in UI chrome (inline
+   SVG line icons at 1.4px stroke only); center-aligned paragraph
+   text; more than one accent color; rounded-full buttons; skeleton
+   shimmer; animation beyond the pulse and 150ms transitions above.
+
+   Shared chrome: every screen has a 56px top app bar (bottom
+   border) with the product wordmark left (22px rounded accent glyph
+   + 15px/600 name) and contextual metadata or the session timer
+   right.
+
+   Landing: single centered column, max width 560px; 32px heading +
+   secondary-text subtitle; one check card per requirement (camera,
+   microphone, screen share, consent) — each a horizontal card with
+   a 36px icon well (success-subtle fill when ready), title +
+   device/detail line, and a right-aligned state ("Ready" with
+   success dot, or an accent text-button action such as "Share
+   screen"); consent is a checkbox card with the analysis
+   disclosure. Below: full-width primary Start Session button,
+   visibly disabled until all four pass, with a tertiary-text hint
+   line explaining why.
+
+   Live Session: app bar shows the pulsing live dot + elapsed timer
+   pill. Stage grid: camera feed as the dominant 16:9 tile; right
+   column (~320px) stacks the shared-screen preview tile and the AI
+   participant tile (accent voice-activity bars + "AI interviewer"
+   label with speaking/listening state). Tiles: card radius/border,
+   in-tile bottom-left label tags on a dark scrim. Bottom control
+   bar (top border, full width): input status chips left (Camera /
+   Microphone / Screen, each with its status dot), destructive End
+   Session button right. Input loss: the affected chip turns
+   warning, and a pause overlay on the stage offers
+   reconnect-or-end.
+
+   Results: header row with an overall-score ring (SVG progress ring
+   in accent on raised-surface track, 32-36px tabular score + "of
+   100") beside a one-line verdict heading and summary paragraph.
+   Uppercase section labels divide: Category scores — a 5-column
+   grid (responsive) of ten cards, each with 13px secondary label,
+   22px tabular score + "/10", and a 3px accent progress bar;
+   insufficient-evidence categories show a warning-subtle badge
+   instead of a score. Strengths & weaknesses — two side-by-side
+   panels with success/warning bullet dots. Timestamped
+   observations — a left-ruled timeline, accent tabular timestamps.
+   Recommendations — a single panel list. Footer: primary Start New
+   Session + secondary Copy Report.
+
+   A reference mock of all three screens exists at
+   `.tmp/design-mock/index.html` for the operator; it is provenance
+   only — this section is the binding specification.
+7. README update: the pinned models and their override environment
+   variables, the AC9 cost calculation from section 2.4 reproduced
+   with its pricing snapshot date, the pre-approved mini fallback
+   switch, configuration (sampling interval, frame caps, turn cap,
+   duration cap), run commands, and a short architecture overview;
+   document the style tokens in one short section.
 
 ## 4. Acceptance criteria
 
@@ -335,6 +433,12 @@ exist in the Realtime server-event vocabulary.
     disabled state, and the timer/scores use tabular numerals.
 14. [ ] `npm run lint` (type check) and `npm run build` pass from the
     product directory.
+15. [ ] The shipped defaults are exactly the pinned models of section
+    2.4 (`gpt-realtime-2.1`, `gpt-4o-mini-transcribe`, `gpt-6.2-sol`),
+    each overridable only via its documented environment variable, and
+    the AC9 cost-basis input bounds (frame counts, frame detail,
+    context sliding window, turn cap, duration cap) are enforced in
+    code, not merely documented.
 
 ## 5. Out of scope
 
