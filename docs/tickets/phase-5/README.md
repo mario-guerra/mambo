@@ -1,0 +1,24 @@
+# Phase 5 tickets — authoring-friction backlog
+
+**Status: PROPOSED (authored 2026-12-03).** Binding inputs:
+`docs/reports/program-10/ticket-authoring-learnings.md` (the
+MAMBO-10-02 eight-submission cycle record) and gap-ledger entries
+#73/#74. This phase hardens the ticket-authoring and clarification
+loops so end users do not pay the serial-escalation tax program 10
+paid.
+
+## Dispatch gate (binding for every ticket in this phase)
+
+**NONE of these tickets dispatch while program 10 has a run in
+flight.** The program-10 victory condition (one clean end-to-end
+MAMBO-10-02 run through `mambo publish`) or an explicit operator
+release ruling precedes all work here. Phase 5 is non-blocking
+backlog: it reduces authoring friction, it gates nothing program 10
+needs.
+
+## Tickets
+
+| Ticket | Summary | Gate |
+| --- | --- | --- |
+| MAMBO-5-01 | Bake the product-ticket pre-flight into the locked ticket-authoring skills | T3 operator approval (locked `.agent/workflows/*`) |
+| MAMBO-5-02 | Batch residual clarifications at revise exhaustion; answer-in-place resume for plan-gate clarification escalations (gap #74) | none beyond the phase gate |
