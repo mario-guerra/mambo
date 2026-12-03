@@ -75,30 +75,38 @@ export default async function EvidenceRecordPage({ params }) {
           </section>
 
           <section>
-            <h2>What verifying this actually proves</h2>
+            <h2>Why this page exists</h2>
             <p>
-              An honest caveat first: the expected digest is printed on this same page, so a
-              match does not prove the underlying events happened. It proves something narrower
-              and more useful: the file you downloaded is byte-for-byte the record this site
-              committed to, and neither can be quietly edited later. Try it: flip one character
-              in the JSON and re-run the check. The digest moves, and the claim breaks in
-              public.
+              This is what an audit trail for autonomous software development looks like. Every
+              action, verdict, model invocation, and dollar in MAMBO lands in a tamper-evident
+              evidence chain, so when an agent ships code with no human in the loop,
+              <em> who approved this, what did review find, and what did it cost</em> has a
+              durable answer that nobody can quietly rewrite afterward, operator included.
             </p>
             <p>
-              Per <a href={ADR_URL}>ADR-0007</a>, each record&apos;s hash is{' '}
-              <code>SHA-256( decimal(seq) + LF + lowercase-hex(prev hash) + LF + envelope bytes )</code>.
-              To check your copy:
+              The numbers cited on the homepage are not marketing copy. Each one links here, to
+              the verbatim record behind it. That discipline has teeth: an early draft of this
+              site invented its receipt numbers, and publishing the real records is exactly what
+              caught it.
             </p>
-            <pre className="verify-snippet"><code>{verifySnippet}</code></pre>
-            <p>
-              The part you cannot see from one page is the chain. This digest is an input to
-              record {record.seq + 1}&apos;s hash, which is an input to the one after that, all
-              the way to the current head. Rewriting this record means rewriting every record
-              after it, inside a Postgres store whose writer role is denied{' '}
-              <code>UPDATE</code> and <code>DELETE</code> at the grant level.{' '}
-              <code>mambo verify-chain</code> re-walks every link; this page publishes one of
-              them so you can spot-check the recipe without trusting our tooling.
-            </p>
+            <details className="verify-details">
+              <summary>For the skeptics: verify the bytes yourself</summary>
+              <p>
+                Per <a href={ADR_URL}>ADR-0007</a>, each record&apos;s hash is{' '}
+                <code>SHA-256( decimal(seq) + LF + lowercase-hex(prev hash) + LF + envelope bytes )</code>.
+                To check your copy:
+              </p>
+              <pre className="verify-snippet"><code>{verifySnippet}</code></pre>
+              <p>
+                A match proves the published file is byte-for-byte the record the chain sealed,
+                and that neither can be edited later without the digest moving. This digest is
+                also an input to record {record.seq + 1}&apos;s hash, and so on to the current
+                head, so rewriting any record means rewriting every record after it, inside a
+                Postgres store whose writer role is denied <code>UPDATE</code> and{' '}
+                <code>DELETE</code> at the grant level. <code>mambo verify-chain</code> re-walks
+                every link.
+              </p>
+            </details>
           </section>
 
           <section>
