@@ -265,6 +265,21 @@ body::after {
 /* Badge wraps only between segments — mono tokens (dates, seq) never split */
 .badge-seg { white-space: nowrap; }
 
+a.live-badge {
+  text-decoration: none;
+}
+
+a.live-badge:hover,
+a.live-badge:focus-visible {
+  background: var(--mambo-emerald);
+  color: var(--mambo-obsidian);
+}
+
+a.live-badge:hover .pulse-dot,
+a.live-badge:focus-visible .pulse-dot {
+  background: var(--mambo-obsidian);
+}
+
 .pulse-dot {
   width: 8px;
   height: 8px;

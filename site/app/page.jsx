@@ -44,7 +44,7 @@ export default function Home() {
       <main>
         {/* ============ HERO — Blue Note poster ============ */}
         <section className="poster-hero">
-          <div className="ghost-seq" aria-hidden="true">0115</div>
+          <div className="ghost-seq" aria-hidden="true">0282</div>
           <div className="poster-slash" aria-hidden="true" />
 
           <div className="wrap hero-stack">
@@ -53,12 +53,11 @@ export default function Home() {
                 MAMBO.BUILD · RUST CONTROL PLANE · #![FORBID(UNSAFE_CODE)] · INDUSTRIALIZES THE
                 SOLO PROTOCOL
               </span>
-              <span className="live-badge">
+              <a className="live-badge" href="/evidence/01a23d6e-282/">
                 <span className="pulse-dot" />
                 <span className="badge-seg">VERIFY-CHAIN: CLEAN</span>
-                <span className="badge-seg">· SEQ 115</span>
-                <span className="badge-seg">· RECORDED 2026-12-01</span>
-              </span>
+                <span className="badge-seg">· INSPECT A SEALED RECORD →</span>
+              </a>
             </div>
 
             <div className="monument-lockup">
