@@ -193,9 +193,9 @@ export default function Home() {
                 <h3 className="pipe-name">Plan &amp; adversarial critique<small>ARCHITECT → CRITIQUE → REVISE → HAPPY-GATE (CLEAN-EXIT CHECK)</small></h3>
                 <p className="pipe-detail">
                   One model writes the plan; a <strong>provably different model set</strong>{' '}
-                  attacks it. Critique loops until defects clear or the loop exhausts and
-                  escalates fail-closed—as it did four consecutive times for $0.68 on run{' '}
-                  <code>01a22a1c</code>.
+                  attacks it. Gates hold until defects clear or the loop exhausts and escalates
+                  fail-closed—as it did after four consecutive holds for $2.06 on run{' '}
+                  <a href="/evidence/01a23d66-278/"><code>01a23d66</code></a>.
                 </p>
               </div>
               <div className="pipe-row">
