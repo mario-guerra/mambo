@@ -25,6 +25,7 @@
 //!   ascending as the tie-break; the ordering is produced by SQL and
 //!   preserved verbatim by consumers.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 
@@ -224,6 +225,13 @@ impl<'de> Deserialize<'de> for SubStatus {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunSummary {
     pub request_id: String,
+    /// Lineage: the planning request that dispatched this execution run,
+    /// from the durable `execution_dispatches` row (`None` for planning
+    /// runs and when the connected schema predates dispatch rows).
+    /// Serde-skipped: the SALSA-3-18 JSON DTO shape is frozen; lineage is
+    /// an in-process reader concern (dashboard), not a wire field.
+    #[serde(skip)]
+    pub parent_request_id: Option<String>,
     pub workflow_type: String,
     pub ticket_path: String,
     pub risk_tier: String,
@@ -362,7 +370,7 @@ struct DispatchQueryLegs {
 fn dispatch_query_legs(with_dispatches: bool, universe_filter: &str) -> DispatchQueryLegs {
     if with_dispatches {
         DispatchQueryLegs {
-            fields: "d.ticket_path AS dispatch_ticket_path, d.risk_tier AS dispatch_risk_tier, (d.request_id IS NOT NULL) AS has_dispatch",
+            fields: "d.ticket_path AS dispatch_ticket_path, d.risk_tier AS dispatch_risk_tier, (d.request_id IS NOT NULL) AS has_dispatch, d.planning_request_id::text AS planning_request_id",
             universe_union: format!(
                 " UNION SELECT request_id FROM execution_dispatches{universe_filter}"
             ),
@@ -372,7 +380,7 @@ fn dispatch_query_legs(with_dispatches: bool, universe_filter: &str) -> Dispatch
         }
     } else {
         DispatchQueryLegs {
-            fields: "NULL::text AS dispatch_ticket_path, NULL::text AS dispatch_risk_tier, FALSE AS has_dispatch",
+            fields: "NULL::text AS dispatch_ticket_path, NULL::text AS dispatch_risk_tier, FALSE AS has_dispatch, NULL::text AS planning_request_id",
             universe_union: String::new(),
             join: "",
             first_activity: "COALESCE(agg.first_activity_at, i.admitted_at)",
@@ -744,17 +752,92 @@ const fn unreadable() -> EnvelopeClassification {
     }
 }
 
+/// The stage-name placeholder [`tolerate_unknown_stage_names`] substitutes:
+/// present in every schema generation's vocabulary (v0 [`StageName`], v1/v2
+/// [`contracts::StageNameV1`], program [`contracts::ProgramStageName`]) and
+/// never name-constrained by the validators (`is_execution()` is false, so
+/// it is valid under both plan and execute request types).
+const TOLERATED_STAGE_NAME_PLACEHOLDER: &str = "context-snapshot";
+
+/// Reader-side stage-name tolerance: the typed stage enums close each
+/// schema generation's vocabulary, so a record written by a newer factory
+/// (e.g. carrying the `product` stage before this reader learned it) would
+/// otherwise poison the whole record into `unreadable`. Unknown
+/// `stages[*].name` strings are rewritten to a placeholder the strict
+/// decoder accepts, and the raw names are returned keyed by the stage's
+/// lowercased `stage_id` so rendering can show them verbatim. Bytes that do
+/// not fit the probed JSON shape pass through untouched — the strict path
+/// then reports its own error.
+fn tolerate_unknown_stage_names(bytes: &[u8]) -> (Cow<'_, [u8]>, HashMap<String, String>) {
+    let untouched = (Cow::Borrowed(bytes), HashMap::new());
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return untouched;
+    };
+    let known: Vec<&str> = match value
+        .get("schema_version")
+        .and_then(serde_json::Value::as_str)
+    {
+        Some(EVIDENCE_SCHEMA_VERSION) => contracts::StageName::ALL
+            .iter()
+            .map(|name| name.as_str())
+            .collect(),
+        Some(EVIDENCE_SCHEMA_VERSION_V1 | EVIDENCE_SCHEMA_VERSION_V2) => {
+            contracts::StageNameV1::ALL
+                .iter()
+                .map(|name| name.as_str())
+                .collect()
+        }
+        Some(PROGRAM_EVIDENCE_SCHEMA_VERSION) => contracts::ProgramStageName::ALL
+            .iter()
+            .map(|name| name.as_str())
+            .collect(),
+        _ => return untouched,
+    };
+    let mut raw_names = HashMap::new();
+    if let Some(stages) = value
+        .get_mut("stages")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for stage in stages {
+            let Some(name) = stage.get("name").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            if known.contains(&name) {
+                continue;
+            }
+            let Some(stage_id) = stage.get("stage_id").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            // `Uuid::to_string` renders lowercase; key the raw name the
+            // same way so the patch-back lookup matches.
+            raw_names.insert(stage_id.to_ascii_lowercase(), name.to_owned());
+            stage["name"] = serde_json::Value::String(TOLERATED_STAGE_NAME_PLACEHOLDER.to_owned());
+        }
+    }
+    if raw_names.is_empty() {
+        return untouched;
+    }
+    match serde_json::to_vec(&value) {
+        Ok(normalized) => (Cow::Owned(normalized), raw_names),
+        Err(_) => (Cow::Borrowed(bytes), HashMap::new()),
+    }
+}
+
 /// The closed queue decision table (first match wins; ticket §5 + §7
 /// Amendment E1–E3 + the v0 escalated-without-diagnosis defensive row).
 /// Never panics; the approvals-ledger rows corroborate the grant branch but
 /// decide no verdict at this schema generation.
 fn classify_envelope(bytes: &[u8], approvals: &[ApprovalRecord]) -> EnvelopeClassification {
-    if evidence::validate_declared(bytes).is_err() {
+    // Classification reads no stage names, so the raw-name map is unused;
+    // the normalization only keeps an unknown stage name from poisoning
+    // the whole record.
+    let (bytes, _raw_stage_names) = tolerate_unknown_stage_names(bytes);
+    if evidence::validate_declared(&bytes).is_err() {
         return unreadable();
     }
     // validate_declared accepted the bytes, so this decode cannot fail;
     // fail closed to unreadable anyway rather than panic.
-    let Some(latest) = LatestEnvelope::parse(bytes) else {
+    let Some(latest) = LatestEnvelope::parse(&bytes) else {
         return unreadable();
     };
     let (queue, sub_status) = match latest.outcome_status() {
@@ -825,6 +908,7 @@ struct RunRow {
     dispatch_ticket_path: Option<String>,
     dispatch_risk_tier: Option<String>,
     has_dispatch: bool,
+    planning_request_id: Option<String>,
 }
 
 impl RunRow {
@@ -841,6 +925,7 @@ impl RunRow {
             dispatch_ticket_path: row.try_get("dispatch_ticket_path")?,
             dispatch_risk_tier: row.try_get("dispatch_risk_tier")?,
             has_dispatch: row.try_get("has_dispatch")?,
+            planning_request_id: row.try_get("planning_request_id")?,
         })
     }
 }
@@ -942,6 +1027,7 @@ fn summarize_run(row: RunRow, approvals: &[ApprovalRecord]) -> Result<RunSummary
 
     Ok(RunSummary {
         request_id: row.request_id,
+        parent_request_id: row.planning_request_id,
         workflow_type,
         ticket_path,
         risk_tier,
@@ -1541,6 +1627,64 @@ impl RunsStore {
             open_escalations,
         }))
     }
+
+    // -----------------------------------------------------------------
+    // Dashboard artifact serving: one CAS row by digest. Additive only.
+    // -----------------------------------------------------------------
+
+    /// One content-addressed artifact by its exact `sha256:<64 hex>`
+    /// digest: the stored bytes plus the stored media type, or `None` when
+    /// no row exists. Callers validate the digest shape before querying;
+    /// the store treats the value as an opaque key.
+    ///
+    /// # Errors
+    ///
+    /// [`RunsError::Database`] on connection/query failure.
+    pub async fn artifact(&self, digest: &str) -> Result<Option<ArtifactBlob>, RunsError> {
+        let row = sqlx::query(ARTIFACT_CONTENT_SQL)
+            .bind(digest)
+            .fetch_optional(&self.pool)
+            .await?;
+        row.map(|row| {
+            Ok(ArtifactBlob {
+                content: row.try_get("content")?,
+                media_type: row.try_get("media_type")?,
+            })
+        })
+        .transpose()
+    }
+
+    /// Lineage: the execution requests this planning run dispatched, from
+    /// the durable `execution_dispatches` rows, dispatch order. Empty when
+    /// none were dispatched or when the connected schema predates dispatch
+    /// rows (capability probe, same as the run universe).
+    ///
+    /// # Errors
+    ///
+    /// [`RunsError::Database`] on connection/query failure.
+    pub async fn dispatched_executions(
+        &self,
+        planning_request_id: &str,
+    ) -> Result<Vec<String>, RunsError> {
+        if !self.capabilities().await?.execution_dispatches {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query(DISPATCHED_EXECUTIONS_SQL)
+            .bind(planning_request_id)
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter()
+            .map(|row| Ok(row.try_get("request_id")?))
+            .collect()
+    }
+}
+
+/// One CAS artifact as served to a reader: the raw stored bytes plus the
+/// stored media type (`artifacts.media_type`, validated at write time).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactBlob {
+    pub content: Vec<u8>,
+    pub media_type: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -1817,6 +1961,16 @@ const TICKET_SPEND_SQL: &str = "SELECT coalesce(sum(cost_usd), 0)::float8 AS cos
      count(*)::bigint AS invocations \
      FROM model_gateway_attribution WHERE request_id = ANY($1)";
 
+/// Q8 — one CAS artifact row for dashboard serving, keyed by exact digest.
+const ARTIFACT_CONTENT_SQL: &str = "SELECT content, media_type FROM artifacts WHERE digest = $1";
+
+/// Lineage: every execution request a planning run dispatched, in dispatch
+/// order. Queried only after the capability probe confirmed the table
+/// exists (schemas predating SALSA-3-33 lack it).
+const DISPATCHED_EXECUTIONS_SQL: &str = "SELECT request_id::text AS request_id \
+     FROM execution_dispatches WHERE planning_request_id = $1::uuid \
+     ORDER BY dispatched_at ASC, request_id ASC";
+
 // ---------------------------------------------------------------------------
 // SALSA-3-33 ticket-status DTO contract + pure derivation internals. Serde
 // field order = declaration order = frozen JSON key order; do not reorder.
@@ -2050,8 +2204,16 @@ struct SpendGroupRow {
 /// A record's parse outcome for timeline derivation: dispatch by declared
 /// `schema_version` exactly as the evidence validator does.
 enum RecordParse {
-    Parsed(LatestEnvelope),
-    Unreadable { detail: String },
+    Parsed {
+        envelope: LatestEnvelope,
+        /// Raw stage names an unknown-name normalization replaced, keyed
+        /// by lowercased `stage_id` — the timeline patches them back so
+        /// the operator sees the written name verbatim.
+        raw_stage_names: HashMap<String, String>,
+    },
+    Unreadable {
+        detail: String,
+    },
 }
 
 fn parse_timeline_record(bytes: &[u8]) -> RecordParse {
@@ -2062,21 +2224,26 @@ fn parse_timeline_record(bytes: &[u8]) -> RecordParse {
         if version != EVIDENCE_SCHEMA_VERSION
             && version != EVIDENCE_SCHEMA_VERSION_V1
             && version != EVIDENCE_SCHEMA_VERSION_V2
+            && version != PROGRAM_EVIDENCE_SCHEMA_VERSION
         {
             return RecordParse::Unreadable {
                 detail: format!("unsupported schema_version {version}"),
             };
         }
     }
-    if let Err(error) = evidence::validate_declared(bytes) {
+    let (bytes, raw_stage_names) = tolerate_unknown_stage_names(bytes);
+    if let Err(error) = evidence::validate_declared(&bytes) {
         return RecordParse::Unreadable {
             detail: error.to_string(),
         };
     }
     // validate_declared accepted the bytes, so this decode cannot fail;
     // fail closed to unreadable anyway rather than panic.
-    match LatestEnvelope::parse(bytes) {
-        Some(envelope) => RecordParse::Parsed(envelope),
+    match LatestEnvelope::parse(&bytes) {
+        Some(envelope) => RecordParse::Parsed {
+            envelope,
+            raw_stage_names,
+        },
         None => RecordParse::Unreadable {
             detail: "declared schema_version failed typed decoding".to_owned(),
         },
@@ -2139,19 +2306,30 @@ fn assemble_run_detail(
 
     for record in records {
         match parse_timeline_record(&record.envelope) {
-            RecordParse::Parsed(envelope) => {
-                for event in envelope.stage_events() {
-                    if let TimelineEvent::Stage {
+            RecordParse::Parsed {
+                envelope,
+                raw_stage_names,
+            } => {
+                for mut event in envelope.stage_events() {
+                    let TimelineEvent::Stage {
                         started_at,
                         stage_id,
+                        name,
                         ..
-                    } = &event
-                    {
-                        max_record_event_at = Some(
-                            max_record_event_at.map_or(*started_at, |max| max.max(*started_at)),
-                        );
-                        stages.insert(stage_id.clone(), event);
+                    } = &mut event
+                    else {
+                        continue;
+                    };
+                    // An unknown-name normalization substituted a
+                    // placeholder; render the written name verbatim.
+                    if let Some(raw) = raw_stage_names.get(stage_id.as_str()) {
+                        raw.clone_into(name);
                     }
+                    let started_at = *started_at;
+                    let key = stage_id.clone();
+                    max_record_event_at =
+                        Some(max_record_event_at.map_or(started_at, |max| max.max(started_at)));
+                    stages.insert(key, event);
                 }
                 for entry in envelope.consumption_entries() {
                     max_record_event_at = Some(
@@ -2417,6 +2595,7 @@ mod tests {
             dispatch_ticket_path: None,
             dispatch_risk_tier: None,
             has_dispatch: false,
+            planning_request_id: None,
         }
     }
 
@@ -2805,6 +2984,7 @@ mod tests {
     fn ticket_summary(request_id: &str, workflow_type: &str, ticket_path: &str) -> RunSummary {
         RunSummary {
             request_id: request_id.to_owned(),
+            parent_request_id: None,
             workflow_type: workflow_type.to_owned(),
             ticket_path: ticket_path.to_owned(),
             risk_tier: "T2".to_owned(),
@@ -3081,6 +3261,7 @@ mod tests {
     fn run_summary_json_shape_is_frozen() {
         let summary = RunSummary {
             request_id: "01900000-0000-7000-8000-000000000001".to_owned(),
+            parent_request_id: None,
             workflow_type: "plan".to_owned(),
             ticket_path: "unknown".to_owned(),
             risk_tier: "T1".to_owned(),
@@ -3213,6 +3394,8 @@ mod tests {
             SPEND_GROUPS_ABSENT_SQL,
             SPEND_TOTAL_SQL,
             TICKET_SPEND_SQL,
+            ARTIFACT_CONTENT_SQL,
+            DISPATCHED_EXECUTIONS_SQL,
         ] {
             assert!(sql.starts_with("SELECT "));
         }
@@ -3261,6 +3444,7 @@ mod tests {
     fn summary_fixture() -> RunSummary {
         RunSummary {
             request_id: "01900000-0000-7000-8000-000000000001".to_owned(),
+            parent_request_id: None,
             workflow_type: "plan".to_owned(),
             ticket_path: UNKNOWN.to_owned(),
             risk_tier: "T1".to_owned(),
@@ -3435,6 +3619,122 @@ mod tests {
             }
             other => panic!("expected one unreadable event, got {other:?}"),
         }
+    }
+
+    // --- reader-side stage-name tolerance (operator defect: a record
+    //     carrying a stage name this reader does not know must decode,
+    //     never poison the whole record) ------------------------------
+
+    fn unknown_name_stage_json(stage_id: &str, name: &str) -> serde_json::Value {
+        json!({
+            "stage_id": stage_id,
+            "name": name,
+            "kind": "deterministic",
+            "verdict_kind": "pass-fail",
+            "verdict": "pass",
+            "started_at": "2026-12-31T10:00:00Z",
+            "ended_at": "2026-12-31T10:05:00Z",
+            "attempts": 1,
+        })
+    }
+
+    #[test]
+    fn unknown_stage_name_does_not_poison_classification() {
+        let bytes = v0_envelope_with_stages(json!([unknown_name_stage_json(
+            STAGE_A,
+            "some-future-stage"
+        )]));
+        let classification = classify(&bytes);
+        assert_eq!(classification.queue, Queue::AwaitingRatification);
+        assert_eq!(classification.sub_status, SubStatus::Converged);
+    }
+
+    #[test]
+    fn unknown_stage_name_renders_verbatim_in_the_timeline() {
+        let envelope = v0_envelope_with_stages(json!([
+            unknown_name_stage_json(STAGE_A, "some-future-stage"),
+            stage_json(STAGE_B, "2026-12-31T10:10:00Z", "2026-12-31T10:15:00Z"),
+        ]));
+        let detail = assemble(&[record(1, envelope)]);
+        assert!(
+            !detail
+                .events
+                .iter()
+                .any(|event| matches!(event, TimelineEvent::UnreadableRecord { .. })),
+            "tolerated record must not degrade to unreadable"
+        );
+        let names: Vec<&str> = detail
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                TimelineEvent::Stage { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        // The raw name is patched back verbatim; the placeholder never
+        // reaches the operator.
+        assert_eq!(names, ["some-future-stage", "architect"]);
+    }
+
+    #[test]
+    fn product_stage_records_are_readable() {
+        // The exact operator-observed defect: a record carrying the
+        // `product` stage rendered as unreadable-record.
+        let bytes = v0_envelope_with_stages(json!([unknown_name_stage_json(STAGE_A, "product")]));
+        let classification = classify(&bytes);
+        assert_ne!(classification.sub_status, SubStatus::Unreadable);
+        let detail = assemble(&[record(1, bytes)]);
+        let names: Vec<&str> = detail
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                TimelineEvent::Stage { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, ["product"]);
+    }
+
+    #[test]
+    fn unknown_stage_name_is_tolerated_under_execute_request_type() {
+        // v2 execute chain: the substituted placeholder must not trip the
+        // execution-stage-name validator rule.
+        let envelope = serde_json::to_vec(&json!({
+            "schema_version": "evidence-envelope.v2",
+            "request_id": "01900000-0000-7000-8000-000000000001",
+            "request_type": "execute",
+            "provenance": { "workflow_version": "test", "policy_version": "test" },
+            "stages": [unknown_name_stage_json(STAGE_A, "sandbox-warmup")],
+            "policy": { "risk_tier": "T2", "decisions": [] },
+            "economics": { "model_cost_usd": 0.0, "budget_utilization": 0.0 },
+            "outcome": { "status": "pending" },
+        }))
+        .expect("serializable fixture");
+        match parse_timeline_record(&envelope) {
+            RecordParse::Parsed {
+                raw_stage_names, ..
+            } => {
+                assert_eq!(
+                    raw_stage_names.get(STAGE_A).map(String::as_str),
+                    Some("sandbox-warmup")
+                );
+            }
+            RecordParse::Unreadable { detail } => panic!("must parse, got unreadable: {detail}"),
+        }
+    }
+
+    #[test]
+    fn program_records_are_readable_in_the_timeline() {
+        // The detail timeline's version allowlist includes the program
+        // generation (it validated and classified already; gap #63).
+        let detail = assemble(&[record(1, program_envelope("pending", json!({}), None))]);
+        assert!(
+            !detail
+                .events
+                .iter()
+                .any(|event| matches!(event, TimelineEvent::UnreadableRecord { .. })),
+            "program-evidence.v0 records must be readable in the timeline"
+        );
     }
 
     #[test]

@@ -116,6 +116,7 @@ mod tests {
         let at = Utc.with_ymd_and_hms(2026, 11, 30, 12, 0, 0).unwrap();
         RunSummary {
             request_id: request_id.to_owned(),
+            parent_request_id: None,
             workflow_type: "test".to_owned(),
             ticket_path: "unknown".to_owned(),
             risk_tier: "T1".to_owned(),

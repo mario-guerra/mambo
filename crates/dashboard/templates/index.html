@@ -2,6 +2,8 @@
 
 {% block title %}SALSA runs — {{ filter_label }}{% endblock %}
 
+{% block refresh %}{% if depths.active() %}<meta http-equiv="refresh" content="30">{% endif %}{% endblock %}
+
 {% block content %}
 <h1>Runs ({{ filter_label }})</h1>
 <p class="filters">
@@ -31,8 +33,8 @@
   </thead>
   <tbody>
     {% for row in rows %}
-    <tr>
-      <td><a class="mono" href="/runs/{{ row.request_id|urlencode_strict }}" title="{{ row.request_id }}">{{ row.request_id_short }}</a></td>
+    <tr{% if row.child %} class="child-row"{% endif %}>
+      <td><a class="mono" href="/runs/{{ row.request_id|urlencode_strict }}" title="{{ row.request_id }}">{{ row.request_id_short }}</a>{% if let Some(parent) = row.parent %} <span class="lineage">execution of <a class="mono" href="/runs/{{ parent.request_id|urlencode_strict }}" title="{{ parent.request_id }}">{{ parent.request_id_short }}</a></span>{% endif %}</td>
       <td>{{ row.workflow_type }}</td>
       <td><span title="{{ row.ticket_path }}">{{ row.ticket_stem }}</span></td>
       <td>{{ row.risk_tier }}</td>

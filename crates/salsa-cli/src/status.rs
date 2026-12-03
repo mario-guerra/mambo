@@ -153,6 +153,7 @@ mod tests {
     fn summary(request_id: &str, workflow_type: &str) -> RunSummary {
         RunSummary {
             request_id: request_id.to_owned(),
+            parent_request_id: None,
             workflow_type: workflow_type.to_owned(),
             ticket_path: "docs/tickets/phase-3/SALSA-3-33-work-item-status.md".to_owned(),
             risk_tier: "T2".to_owned(),
