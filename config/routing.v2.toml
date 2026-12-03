@@ -30,8 +30,15 @@ execution_usd = 15.0
 # or when gap #55's first-class reservation rows land.
 # 2026-12-03 reverted 75 -> 50: the UTC day rolled over, clearing the
 # leaked take-9 reservations from the active ledger window.
+# 2026-12-03 operator relief (gap #55 recurrence), authorized by
+# operator/mario-guerra: raised 50 -> 75. The MAMBO-10-02 fix stage of
+# run 01a23d04 died in-doubt when a deployment re-registration reset
+# Restate timeouts (gap #72, remediated), leaking its execution
+# reservation; the day's ledger hit the ceiling at $22.34 attributed +
+# $27.26 reserved and refused plan admission at the architect stage
+# (run 01a23d61 abandoned). Revert to 50 at the next UTC rollover.
 [daily_ceiling]
-usd = 50.0
+usd = 75.0
 
 # expected_case_usd values are operator-seeded starting estimates
 # (ADR-0006: recalibrated from trailing stage-economics medians once 20
