@@ -71,7 +71,11 @@ export default async function EvidenceRecordPage() {
           <section>
             <h2>Verify it yourself</h2>
             <p>
-              Per ADR-0007, each record&apos;s hash is{' '}
+              Per{' '}
+              <a href="https://github.com/mario-guerra/mambo/blob/main/docs/architecture/adr/ADR-0007-observability.md">
+                ADR-0007
+              </a>
+              , each record&apos;s hash is{' '}
               <code>SHA-256( decimal(seq) + LF + lowercase-hex(prev hash) + LF + envelope bytes )</code>.
               Download the verbatim envelope and recompute:
             </p>

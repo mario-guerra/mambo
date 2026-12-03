@@ -378,7 +378,13 @@ export default function Home() {
               <article className="poster-tile tile-full">
                 <div>
                   <div className="tile-tag" style={{ color: 'var(--mambo-amber)' }}>
-                    GRANT-LEVEL IMMUTABILITY · ADR-0007
+                    GRANT-LEVEL IMMUTABILITY ·{' '}
+                    <a
+                      href="https://github.com/mario-guerra/mambo/blob/main/docs/architecture/adr/ADR-0007-observability.md"
+                      style={{ color: 'inherit' }}
+                    >
+                      ADR-0007
+                    </a>
                   </div>
                   <h3 style={{ marginTop: 8 }}>
                     Even the factory writer physically cannot rewrite history.
