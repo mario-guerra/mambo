@@ -74,6 +74,40 @@ pub(crate) fn provision_workspace_with(
         ))
     })?;
 
+    // Fetch-on-miss (gap #59, execution path): the pinned commit may
+    // postdate the source clone's last fetch. Probe the source repository
+    // for the commit and fetch from its origin once before refusing, the
+    // same self-healing contract as context-snapshot alignment.
+    let probe_args: Vec<OsString> = vec![
+        OsString::from("-C"),
+        repository.as_os_str().to_owned(),
+        OsString::from("cat-file"),
+        OsString::from("-e"),
+        OsString::from(format!("{pinned_ref}^{{commit}}")),
+    ];
+    if run_git_step(runner, &probe_args, &path, "pinned commit probe").is_err() {
+        let fetch_args: Vec<OsString> = vec![
+            OsString::from("-C"),
+            repository.as_os_str().to_owned(),
+            OsString::from("fetch"),
+            OsString::from("--quiet"),
+            OsString::from("origin"),
+        ];
+        run_git_step(
+            runner,
+            &fetch_args,
+            &path,
+            "git fetch (pinned commit missing from source clone)",
+        )?;
+        run_git_step(runner, &probe_args, &path, "pinned commit probe").map_err(|_| {
+            SandboxError::CheckoutFailed(format!(
+                "pinned commit {pinned_ref} is not present in source repository {} even after \
+                 fetching origin; the pin source and this clone's origin disagree",
+                repository.display()
+            ))
+        })?;
+    }
+
     let clone_args: Vec<OsString> = vec![
         OsString::from("clone"),
         OsString::from("--quiet"),
@@ -206,9 +240,76 @@ mod tests {
         assert_eq!(handle.request_id(), "r1");
         assert_eq!(handle.stage_id(), "s1");
         let calls = runner.calls();
-        assert_eq!(calls.len(), 2);
-        assert!(calls[0].starts_with("git clone --quiet --no-hardlinks /src/repo"));
-        assert!(calls[1].contains("checkout --quiet --detach deadbeef"));
+        assert_eq!(calls.len(), 3);
+        assert!(calls[0].contains("cat-file -e deadbeef^{commit}"));
+        assert!(calls[1].starts_with("git clone --quiet --no-hardlinks /src/repo"));
+        assert!(calls[2].contains("checkout --quiet --detach deadbeef"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_pinned_commit_triggers_one_fetch_then_proceeds() {
+        let root = temp_root("fetchmiss");
+        let probes = std::sync::atomic::AtomicUsize::new(0);
+        let runner = FakeRunner::new(move |_, args| {
+            let line = args.join(" ");
+            if line.contains("cat-file") {
+                // First probe misses; the post-fetch probe succeeds.
+                if probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    return ExecOutput::err("fatal: Not a valid object name");
+                }
+            }
+            ExecOutput::ok("")
+        });
+        let handle = provision_workspace_with(
+            &runner,
+            &root,
+            Path::new("/src/repo"),
+            "deadbeef",
+            "r1",
+            "s1",
+        )
+        .expect("provisioned after fetch-on-miss");
+        assert_eq!(handle.path(), root.join("r1-s1"));
+        let calls = runner.calls();
+        assert_eq!(calls.len(), 5);
+        assert!(calls[0].contains("cat-file -e deadbeef^{commit}"));
+        assert!(calls[1].contains("fetch --quiet origin"));
+        assert!(calls[1].starts_with("git -C /src/repo"));
+        assert!(calls[2].contains("cat-file -e deadbeef^{commit}"));
+        assert!(calls[3].starts_with("git clone"));
+        assert!(calls[4].contains("checkout --quiet --detach deadbeef"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pinned_commit_missing_even_after_fetch_is_an_operator_readable_refusal() {
+        let root = temp_root("fetchfail");
+        let runner = FakeRunner::new(|_, args| {
+            let line = args.join(" ");
+            if line.contains("cat-file") {
+                ExecOutput::err("fatal: Not a valid object name")
+            } else {
+                ExecOutput::ok("")
+            }
+        });
+        let result = provision_workspace_with(
+            &runner,
+            &root,
+            Path::new("/src/repo"),
+            "deadbeef",
+            "r1",
+            "s1",
+        );
+        match result {
+            Err(SandboxError::CheckoutFailed(detail)) => {
+                assert!(detail.contains("deadbeef"));
+                assert!(detail.contains("/src/repo"));
+                assert!(detail.contains("even after fetching origin"));
+            }
+            other => panic!("expected CheckoutFailed, got {other:?}"),
+        }
+        assert!(!root.join("r1-s1").exists());
         let _ = fs::remove_dir_all(&root);
     }
 
