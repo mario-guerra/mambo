@@ -24,3 +24,6 @@ needs.
 | MAMBO-5-02 | Batch residual clarifications at revise exhaustion; answer-in-place resume for plan-gate clarification escalations (gap #74) | none beyond the phase gate |
 | MAMBO-5-03 | Server-side plan-autonomy driver: converged T0–T2 plans dispatch without any client process (gap #75) | none beyond the phase gate |
 | MAMBO-5-04 | Live run progress on the dashboard: stage pipeline strip, liveness indicator, stuck detection | none beyond the phase gate |
+| MAMBO-5-05 | Version-skew guard between the CLI and registered service endpoints; terminal invocation failures surface (gap #76) | none beyond the phase gate |
+| MAMBO-5-06 | Re-arm paths: quality-class `execute --retry` lane; review-loop grants consumed by use, not by arming (gaps #77, #79) | none beyond the phase gate |
+| MAMBO-5-07 | Kill-switch coverage for every dispatch path; reservation settlement on every termination path (gaps #78, #80) | none beyond the phase gate |
