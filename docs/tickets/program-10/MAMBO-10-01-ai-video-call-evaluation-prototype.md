@@ -6,15 +6,13 @@
 **Depends on:** none. Touches a new greenfield repository only; no MAMBO
 factory code changes.
 
-**Spec basis:** client assignment document
-`video_call_ai_prototype.md` (received 2026-12-02) as clarified in the
-recorded meeting transcript `2026-12-02_14-58-47.md`; requested by
-Mario Guerra, 2026-12-02. Both are operator-held records retained
-outside the repository (local `.tmp/cvs/`, excluded from version
-control); their binding facts are restated in full in sections 1 and 2
-of this ticket, which is the self-contained authority for the builder.
-The assignment document is the product authority; the transcript
-resolves its ambiguities and is binding where it does so.
+**Spec basis:** this ticket is the sole binding authority for the
+builder; every binding fact is stated in full below. The client
+assignment document `video_call_ai_prototype.md` (received 2026-12-02)
+and the recorded meeting transcript `2026-12-02_14-58-47.md` are
+provenance only: they explain where these requirements came from, are
+retained outside the repository, and impose no obligation on the
+builder. Nothing in this ticket requires consulting them.
 
 ## 1. Why
 
@@ -43,21 +41,69 @@ Hard constraints from the interview:
 
 - Greenfield: no repository, code, or scaffolding exists for this
   project as of 2026-12-02. Every claim in this ticket about required
-  behavior derives from the two spec-basis documents, not from code.
-- The assignment document defines three screens (landing, live session,
-  results), ten evaluation categories, and the report contract
-  (`video_call_ai_prototype.md` sections 3-5).
-- The assignment document's fairness rules are explicit: evaluations
-  must be evidence-based, must avoid judgments about physical
-  attractiveness, protected characteristics, personality, or inferred
-  emotions, and must flag insufficient evidence
-  (`video_call_ai_prototype.md` section 4).
+  behavior is stated here in full, not derived from code.
+- The three screens are Landing, Live Session, and Results, specified
+  item by item in section 3 below.
+- The ten evaluation categories, each scored out of 10, are:
+
+  | Category | Evaluation criteria |
+  |---|---|
+  | Presence | Participation and engagement |
+  | Dress Code | Attire suitability for the context |
+  | Body Language | Posture, gestures and observable movements |
+  | Communication | Clarity, articulation, pace and filler words |
+  | Conversation | Quality and relevance of responses |
+  | Environment | Background, lighting and distractions |
+  | Screen Content | Visible content, organization and relevance |
+  | Screen Activity | Navigation, task execution and presentation |
+  | Professionalism | Etiquette, language and preparedness |
+  | Overall Performance | Combined assessment of the session |
+
+  The evaluation draws on all relevant observable information across
+  the three input streams: audio, camera video, and shared screen.
+- The evaluation report contract is: an overall score out of 100;
+  the ten category scores out of 10 (or an explicit
+  insufficient-evidence flag per category); a session summary;
+  strengths and weaknesses; specific timestamped observations; and
+  actionable recommendations.
+- The fairness rules, which the evaluation prompt MUST contain
+  verbatim, are exactly this sentence: "Evaluations must be
+  evidence-based, avoid judgments about physical attractiveness,
+  protected characteristics, personality or inferred emotions, and
+  flag insufficient evidence."
+
+Binding implementation rulings (operator, 2026-12-03), resolving every
+open design decision so no discovery work remains:
+
+- Model selection is delegated to the builder within these bounds: one
+  current OpenAI Realtime API model for the live call and one current
+  OpenAI reasoning-capable model for the evaluation, chosen to satisfy
+  AC9 at published prices. The README MUST name both models and show
+  the AC9 cost calculation at the chosen models' published per-token
+  prices (pricing snapshot date included).
+- Frame sampling default: one frame per stream (camera and shared
+  screen) every 5 seconds. The builder may tune the interval between
+  2 and 15 seconds and cap per-session frame counts, provided the AC9
+  calculation still holds and the chosen values are configurable and
+  documented in the README.
+- Spend measurement for AC9: server-side estimates computed from
+  logged token counts (Realtime API usage events where available plus
+  the evaluation call's reported usage) are sufficient. No
+  reconciliation against the OpenAI usage dashboard or billing API is
+  required.
+- Dependency clarification: the permitted-dependency list in section 6
+  bounds runtime application dependencies. Development-time type
+  packages (`@types/*`), the TypeScript compiler, and tooling that the
+  chosen framework's standard scaffold requires are permitted without
+  further approval. Node.js LTS; the built-in Node test runner (or the
+  chosen framework's bundled test tooling) for any automated tests; no
+  additional test frameworks.
 
 ## 3. Required change
 
 1. Create a new repository containing a web application with exactly
-   three screens: Landing, Live Session, and Results, matching
-   `video_call_ai_prototype.md` section 5.
+   three screens: Landing, Live Session, and Results, as specified in
+   items 2, 3, and 5 of this section.
 2. Landing screen: a Start Session control gated on (a) camera
    permission granted and stream active, (b) microphone permission
    granted and stream active, (c) screen sharing active, and (d) an
@@ -77,8 +123,9 @@ Hard constraints from the interview:
 5. Evaluation pipeline: on End Session, session evidence (conversation
    transcript plus sampled-frame observations with timestamps) is sent
    to an OpenAI reasoning model which produces the report defined in
-   `video_call_ai_prototype.md` section 4: overall score out of 100,
-   the ten category scores out of 10 from section 3, a session summary,
+   section 2 above: overall score out of 100,
+   the ten category scores out of 10 from the section 2 table, a
+   session summary,
    strengths and weaknesses, timestamped observations, and actionable
    recommendations. The evaluation prompt MUST encode the fairness
    rules verbatim (evidence-based only; no judgments on physical
