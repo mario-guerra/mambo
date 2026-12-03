@@ -32,8 +32,8 @@ use gh::persistence::{PublicationLedger, PublicationRecord, PublicationTarget};
 use identity::IdentityPolicy;
 use orchestration::consumption::consume_verified;
 use orchestration::execution::closure::{
-    self, ClosureDecision, ClosureRefusal, GateReleaseFact, MemberExecution, MemberFacts,
-    MemberOutcome, PlanFacts, PublicationFact,
+    self, ClosureDecision, ClosureRefusal, EscalationDisposition, GateReleaseFact, MemberExecution,
+    MemberFacts, MemberOutcome, PlanFacts, PublicationFact,
 };
 use orchestration::execution::tickets;
 use serde_json::{Value, json};
@@ -519,7 +519,7 @@ async fn derive_from_database(
                         .as_str()
                         .expect("escalation gate")
                         .to_owned(),
-                    disposition_resolved: false,
+                    disposition: EscalationDisposition::Unresolved,
                 }),
                 other => panic!("unexpected execution terminal status {other:?}"),
             };

@@ -483,6 +483,8 @@ where
         }
     };
 
+    let mut binding_measures = admission.binding_measures(request.ticket_index);
+    binding_measures.extend(retry_lineage_measure(request));
     let identity = EnvelopeIdentity {
         request_id: request.request_id,
         planning_request_id: request.planning_request_id,
@@ -491,7 +493,7 @@ where
         target_refs: request.target_refs.clone(),
         risk_tier: admission.risk_tier,
         budget_usd: config.budget_usd,
-        binding_measures: admission.binding_measures(request.ticket_index),
+        binding_measures,
         consumption,
     };
     let envelope = build_terminal_envelope(&identity, &records, &terminal_outcome);
@@ -631,6 +633,16 @@ impl EvidencePort for evidence::EvidenceStore {
     }
 }
 
+/// The retry-lineage outcome measure (gap #62): a re-armed dispatch names
+/// the dead execution it supersedes in every terminal envelope it writes,
+/// so the evidence chain carries the lineage without any schema change
+/// (outcome measures are free-form strings).
+fn retry_lineage_measure(request: &ExecutionRequest) -> Option<String> {
+    request
+        .retry_of
+        .map(|dead| format!("execution.retry_of={dead}"))
+}
+
 /// Builds the escalated terminal envelope for an admission refusal (FR1):
 /// no stages ran, the gate is `admission`, and the defect names the exact
 /// failed check. Risk tier fails closed to T3 — classification cannot be
@@ -649,13 +661,17 @@ pub fn admission_failure_envelope(
         target_refs: request.target_refs.clone(),
         risk_tier: RiskTier::T3,
         budget_usd: config.budget_usd,
-        binding_measures: vec![
-            format!(
-                "admission.decomposition_digest={}",
-                request.decomposition_digest
-            ),
-            format!("admission.ticket_index={}", request.ticket_index),
-        ],
+        binding_measures: {
+            let mut measures = vec![
+                format!(
+                    "admission.decomposition_digest={}",
+                    request.decomposition_digest
+                ),
+                format!("admission.ticket_index={}", request.ticket_index),
+            ];
+            measures.extend(retry_lineage_measure(request));
+            measures
+        },
         consumption: None,
     };
     let outcome = TerminalOutcome::Escalated {
@@ -689,6 +705,7 @@ mod tests {
             ticket_index: 0,
             parent_ticket_id: "SALSA-2".to_owned(),
             target_refs: vec![format!("mario-guerra/salsa@{}", "a".repeat(40))],
+            retry_of: None,
         }
     }
 
@@ -1394,6 +1411,35 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("planning did not converge")
+        );
+    }
+
+    /// Gap #62: a re-armed dispatch names the dead execution it supersedes
+    /// in its terminal measures; a plain dispatch carries no such measure.
+    #[test]
+    fn retry_lineage_measure_lands_in_terminal_measures() {
+        let mut request = request();
+        let bytes = admission_failure_envelope(&request, &config(), "refused");
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let measures = value["outcome"]["measures"].as_array().unwrap().clone();
+        assert!(
+            !measures
+                .iter()
+                .any(|m| m.as_str().unwrap().starts_with("execution.retry_of=")),
+            "plain dispatch must not claim retry lineage: {measures:?}"
+        );
+
+        let dead = Uuid::now_v7();
+        request.retry_of = Some(dead);
+        let bytes = admission_failure_envelope(&request, &config(), "refused");
+        evidence::validate_declared(&bytes).expect("retry envelope must validate");
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let measures = value["outcome"]["measures"].as_array().unwrap();
+        assert!(
+            measures
+                .iter()
+                .any(|m| m.as_str().unwrap() == format!("execution.retry_of={dead}")),
+            "retry dispatch must record lineage: {measures:?}"
         );
     }
 }

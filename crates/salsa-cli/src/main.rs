@@ -124,6 +124,13 @@ enum Command {
         /// Submit without watching the execution to its terminal record.
         #[arg(long)]
         no_watch: bool,
+        /// Re-arm the converged plan after an environment-rejected
+        /// execution (gap #62): verifies the parked escalation carries an
+        /// accountable REJECT disposition and only Tooling-class defects,
+        /// mints a fresh approval under risk-tiers.v0, and dispatches a
+        /// new execution recording `execution.retry_of=<dead-request-id>`.
+        #[arg(long)]
+        retry: bool,
     },
     /// Run cross-store consistency checks.
     Check {
@@ -174,8 +181,11 @@ enum Command {
         #[command(subcommand)]
         command: GhCommand,
     },
-    /// Submit a ticket for planning through intake and watch the run.
-    Plan {
+    /// Submit a ticket and drive it through the full pipeline: intake,
+    /// planning, policy approval, and execution dispatch, watching to the
+    /// terminal record.
+    #[command(visible_alias = "plan")]
+    Submit {
         /// Ticket markdown file inside the target repository checkout.
         ticket_file: String,
         /// Additional repo-relative context paths to pin in the envelope.
@@ -511,7 +521,8 @@ fn main() -> ExitCode {
         Some(Command::Execute {
             request_id,
             no_watch,
-        }) => execute::execute_command(&request_id, no_watch),
+            retry,
+        }) => execute::execute_command(&request_id, no_watch, retry),
         Some(Command::Check {
             command: CheckCommand::Consistency { request_id, json },
         }) => consistency_command(&request_id, json),
@@ -554,7 +565,7 @@ fn main() -> ExitCode {
                     note,
                 },
         }) => gh_resolve_credential_command(&mint_row_id, &resolver, &note),
-        Some(Command::Plan {
+        Some(Command::Submit {
             ticket_file,
             paths,
             budget_usd,
@@ -5819,12 +5830,21 @@ mod tests {
         let execute = Cli::try_parse_from(["salsa", "execute", id]).expect("execute parses");
         assert!(matches!(
             execute.command,
-            Some(Command::Execute { request_id, no_watch: false }) if request_id == id
+            Some(Command::Execute { request_id, no_watch: false, retry: false }) if request_id == id
         ));
         let no_watch = Cli::try_parse_from(["salsa", "execute", id, "--no-watch"]).unwrap();
         assert!(matches!(
             no_watch.command,
             Some(Command::Execute { no_watch: true, .. })
+        ));
+        let retry = Cli::try_parse_from(["salsa", "execute", id, "--retry"]).unwrap();
+        assert!(matches!(
+            retry.command,
+            Some(Command::Execute {
+                retry: true,
+                no_watch: false,
+                ..
+            })
         ));
         for forbidden in [
             ["salsa", "execute", id, "--ticket-index", "1"].as_slice(),
@@ -5884,6 +5904,33 @@ mod tests {
                 Cli::try_parse_from(forbidden.iter().copied()).is_err(),
                 "override must be rejected: {forbidden:?}"
             );
+        }
+    }
+
+    /// The submission verb is `submit` (the command drives the full
+    /// pipeline, not just planning); `plan` stays as a visible alias so
+    /// existing scripts keep working, with identical arguments.
+    #[test]
+    fn parses_submit_with_plan_as_alias() {
+        for verb in ["submit", "plan"] {
+            let cli = Cli::try_parse_from([
+                "salsa",
+                verb,
+                "docs/tickets/T.md",
+                "--path",
+                "docs/a.md",
+                "--budget-usd",
+                "2.5",
+                "--no-watch",
+            ])
+            .expect("submission verb parses");
+            assert!(matches!(
+                cli.command,
+                Some(Command::Submit { ticket_file, paths, budget_usd: Some(budget), no_watch: true })
+                    if ticket_file == "docs/tickets/T.md"
+                        && paths == vec!["docs/a.md".to_owned()]
+                        && (budget - 2.5).abs() < f64::EPSILON
+            ));
         }
     }
 

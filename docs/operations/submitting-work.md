@@ -68,7 +68,7 @@ interviews you, verifies claims at source, and produces a lint-clean file.
 ## 3. How to submit
 
 ```bash
-mambo plan docs/tickets/<phase>/<TICKET>.md
+mambo submit docs/tickets/<phase>/<TICKET>.md
 ```
 
 One verb. The CLI reads the ticket, derives the envelope (pinned ref,

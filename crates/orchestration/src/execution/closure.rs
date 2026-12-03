@@ -28,18 +28,43 @@ pub struct MemberFacts {
     pub gate: Option<String>,
 }
 
+/// The accountable human disposition state of an escalated execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EscalationDisposition {
+    /// No disposition-resolution record exists yet.
+    Unresolved,
+    /// The latest disposition-resolution record accepted the escalation.
+    Accepted,
+    /// The latest disposition-resolution record rejected the escalation —
+    /// the execution is dead and may be superseded by a re-armed retry
+    /// (gap #62).
+    Rejected,
+}
+
+impl EscalationDisposition {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unresolved => "unresolved",
+            Self::Accepted => "accepted",
+            Self::Rejected => "rejected",
+        }
+    }
+}
+
 /// The durable terminal outcome of one dispatched member execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MemberOutcome {
     /// Accepted terminal with the exact accepted result-tree digest
     /// (`result-tree.v1=` terminal measure).
     Converged { result_tree_digest: String },
-    /// Escalated terminal; `disposition_resolved` is operator context only
-    /// — an escalated member always parks (re-dispatch of the same member
-    /// would be duplicate lineage under the single-lineage model).
+    /// Escalated terminal with its accountable disposition state. An
+    /// escalated member parks; only a REJECTED disposition marks the
+    /// execution dead and supersedable by a re-armed retry lineage entry
+    /// (gap #62); accepted or unresolved escalations never are.
     Escalated {
         gate: String,
-        disposition_resolved: bool,
+        disposition: EscalationDisposition,
     },
 }
 
@@ -117,13 +142,16 @@ pub enum ClosureDecision {
         result_tree_digest: String,
         expected_consumer_key: String,
     },
-    /// An escalated member blocks the plan (resolved or not).
+    /// An escalated member blocks the plan (whatever its disposition). A
+    /// `Rejected` disposition names the dead execution a re-arm
+    /// (`execute --retry`) may supersede when its defects are
+    /// environment-class.
     EscalationParked {
         ticket_index: u32,
         member_id: String,
         execution_request_id: Uuid,
         gate: String,
-        disposition_resolved: bool,
+        disposition: EscalationDisposition,
     },
     /// A dispatch consumption exists with no terminal evidence: the
     /// execution may still be running (or crashed mid-flight) — nothing
@@ -287,6 +315,20 @@ pub fn parse_execution_consumer_key(key: &str) -> Option<ParsedExecutionKey> {
     })
 }
 
+/// A dead lineage entry: an escalated terminal whose accountable
+/// disposition is REJECTED. Dead entries may be superseded by exactly one
+/// live re-arm entry for the same member (gap #62); every other entry is
+/// live.
+fn is_dead(execution: &MemberExecution) -> bool {
+    matches!(
+        execution.outcome,
+        Some(MemberOutcome::Escalated {
+            disposition: EscalationDisposition::Rejected,
+            ..
+        })
+    )
+}
+
 /// Derives exactly one next action from durable facts, failing closed on
 /// invalid or ambiguous lineage (plan T1 §2). Pure: no IO, no state.
 ///
@@ -318,15 +360,20 @@ pub fn derive(facts: &PlanFacts) -> Result<ClosureDecision, ClosureRefusal> {
         }
     }
     for member in &facts.members {
-        let lineages: Vec<&MemberExecution> = facts
+        // Dead entries (escalated with a REJECTED disposition) are
+        // legitimately superseded retry lineage (gap #62); at most one
+        // live entry may exist per member.
+        let live: Vec<&MemberExecution> = facts
             .executions
             .iter()
-            .filter(|execution| execution.ticket_index == member.ticket_index)
+            .filter(|execution| {
+                execution.ticket_index == member.ticket_index && !is_dead(execution)
+            })
             .collect();
-        if lineages.len() > 1 {
+        if live.len() > 1 {
             return Err(ClosureRefusal::DuplicateLineage {
                 ticket_index: member.ticket_index,
-                execution_request_ids: lineages.iter().map(|entry| entry.request_id).collect(),
+                execution_request_ids: live.iter().map(|entry| entry.request_id).collect(),
             });
         }
     }
@@ -338,10 +385,21 @@ pub fn derive(facts: &PlanFacts) -> Result<ClosureDecision, ClosureRefusal> {
 
     // Walk members in boundary order; the first incomplete member decides.
     for member in &facts.members {
+        // The member's governing lineage entry: the single live entry when
+        // one exists, otherwise the latest dead (reject-disposed) entry in
+        // narration order. A reject alone never advances the plan; only
+        // an explicit re-arm supersedes it.
         let execution = facts
             .executions
             .iter()
-            .find(|execution| execution.ticket_index == member.ticket_index);
+            .find(|execution| execution.ticket_index == member.ticket_index && !is_dead(execution))
+            .or_else(|| {
+                facts
+                    .executions
+                    .iter()
+                    .rev()
+                    .find(|execution| execution.ticket_index == member.ticket_index)
+            });
         let Some(execution) = execution else {
             if let Some(later) = max_lineage_index
                 && later > member.ticket_index
@@ -364,16 +422,13 @@ pub fn derive(facts: &PlanFacts) -> Result<ClosureDecision, ClosureRefusal> {
             });
         };
         let result_tree_digest = match outcome {
-            MemberOutcome::Escalated {
-                gate,
-                disposition_resolved,
-            } => {
+            MemberOutcome::Escalated { gate, disposition } => {
                 return Ok(ClosureDecision::EscalationParked {
                     ticket_index: member.ticket_index,
                     member_id: member.member_id.clone(),
                     execution_request_id: execution.request_id,
                     gate: gate.clone(),
-                    disposition_resolved: *disposition_resolved,
+                    disposition: *disposition,
                 });
             }
             MemberOutcome::Converged { result_tree_digest } => result_tree_digest,
@@ -600,20 +655,28 @@ mod tests {
         );
     }
 
+    fn escalated(index: u32, request: u8, disposition: EscalationDisposition) -> MemberExecution {
+        MemberExecution {
+            request_id: exec_id(request),
+            ticket_index: index,
+            asserted_plan_digest: PLAN_DIGEST.to_owned(),
+            outcome: Some(MemberOutcome::Escalated {
+                gate: "code".to_owned(),
+                disposition,
+            }),
+        }
+    }
+
     #[test]
-    fn escalated_member_parks_resolved_or_not() {
-        for resolved in [false, true] {
+    fn escalated_member_parks_whatever_its_disposition() {
+        for disposition in [
+            EscalationDisposition::Unresolved,
+            EscalationDisposition::Accepted,
+            EscalationDisposition::Rejected,
+        ] {
             let facts = facts(
                 members(&[None, None]),
-                vec![MemberExecution {
-                    request_id: exec_id(0),
-                    ticket_index: 0,
-                    asserted_plan_digest: PLAN_DIGEST.to_owned(),
-                    outcome: Some(MemberOutcome::Escalated {
-                        gate: "review".to_owned(),
-                        disposition_resolved: resolved,
-                    }),
-                }],
+                vec![escalated(0, 0, disposition)],
                 vec![],
                 vec![],
             );
@@ -623,11 +686,141 @@ mod tests {
                     ticket_index: 0,
                     member_id: "SALSA-T-0".to_owned(),
                     execution_request_id: exec_id(0),
-                    gate: "review".to_owned(),
-                    disposition_resolved: resolved,
-                })
+                    gate: "code".to_owned(),
+                    disposition,
+                }),
+                "a {} escalation must park, never auto-advance",
+                disposition.as_str()
             );
         }
+    }
+
+    /// Gap #62 supersession: a dead (reject-disposed) escalation plus one
+    /// live re-arm entry is NOT duplicate lineage; the live entry governs
+    /// the member through every state (in-doubt, converged, escalated).
+    #[test]
+    fn rejected_escalation_is_superseded_by_one_live_retry() {
+        // Retry in flight: the member is in-doubt on the retry's id.
+        let in_flight = facts(
+            members(&[None]),
+            vec![
+                escalated(0, 0, EscalationDisposition::Rejected),
+                MemberExecution {
+                    request_id: exec_id(9),
+                    ticket_index: 0,
+                    asserted_plan_digest: PLAN_DIGEST.to_owned(),
+                    outcome: None,
+                },
+            ],
+            vec![],
+            vec![],
+        );
+        assert_eq!(
+            derive(&in_flight),
+            Ok(ClosureDecision::InDoubt {
+                ticket_index: 0,
+                member_id: "SALSA-T-0".to_owned(),
+                execution_request_id: exec_id(9)
+            })
+        );
+        // Retry converged and published: the plan advances past the member.
+        let mut retry = converged(0, TREE_A);
+        retry.request_id = exec_id(9);
+        let advanced = facts(
+            members(&[None, None]),
+            vec![escalated(0, 0, EscalationDisposition::Rejected), retry],
+            vec![PublicationFact {
+                request_id: exec_id(9),
+                result_tree_digest: TREE_A.to_owned(),
+            }],
+            vec![],
+        );
+        assert_eq!(
+            derive(&advanced),
+            Ok(ClosureDecision::NextMember {
+                ticket_index: 1,
+                member_id: "SALSA-T-1".to_owned()
+            })
+        );
+    }
+
+    /// A chain of dead retries parks on the LATEST dead execution, the
+    /// identity the next re-arm derives its idempotency from.
+    #[test]
+    fn latest_dead_execution_governs_when_no_live_entry_exists() {
+        let facts = facts(
+            members(&[None]),
+            vec![
+                escalated(0, 0, EscalationDisposition::Rejected),
+                escalated(0, 9, EscalationDisposition::Rejected),
+            ],
+            vec![],
+            vec![],
+        );
+        assert_eq!(
+            derive(&facts),
+            Ok(ClosureDecision::EscalationParked {
+                ticket_index: 0,
+                member_id: "SALSA-T-0".to_owned(),
+                execution_request_id: exec_id(9),
+                gate: "code".to_owned(),
+                disposition: EscalationDisposition::Rejected,
+            })
+        );
+    }
+
+    /// Only REJECTED dispositions supersede: an accepted or unresolved
+    /// escalation alongside a second entry is still duplicate lineage.
+    #[test]
+    fn non_rejected_escalation_with_second_entry_is_duplicate_lineage() {
+        for disposition in [
+            EscalationDisposition::Unresolved,
+            EscalationDisposition::Accepted,
+        ] {
+            let mut second = converged(0, TREE_A);
+            second.request_id = exec_id(9);
+            let facts = facts(
+                members(&[None]),
+                vec![escalated(0, 0, disposition), second],
+                vec![],
+                vec![],
+            );
+            assert_eq!(
+                derive(&facts),
+                Err(ClosureRefusal::DuplicateLineage {
+                    ticket_index: 0,
+                    execution_request_ids: vec![exec_id(0), exec_id(9)],
+                }),
+                "a {} escalation must not be superseded",
+                disposition.as_str()
+            );
+        }
+    }
+
+    /// Two live entries refuse even when dead entries also exist.
+    #[test]
+    fn two_live_retries_of_one_dead_execution_refuse() {
+        let mut second = converged(0, TREE_A);
+        second.request_id = exec_id(9);
+        let mut third = converged(0, TREE_A);
+        third.request_id = exec_id(10);
+        let facts = facts(
+            members(&[None]),
+            vec![
+                escalated(0, 0, EscalationDisposition::Rejected),
+                second,
+                third,
+            ],
+            vec![],
+            vec![],
+        );
+        assert_eq!(
+            derive(&facts),
+            Err(ClosureRefusal::DuplicateLineage {
+                ticket_index: 0,
+                execution_request_ids: vec![exec_id(9), exec_id(10)],
+            })
+        );
     }
 
     #[test]
@@ -807,6 +1000,7 @@ mod tests {
             ticket_index: 3,
             parent_ticket_id: "SALSA-T".to_owned(),
             target_refs: vec![],
+            retry_of: None,
         };
         let parsed = parse_execution_consumer_key(&request.consumer_key()).unwrap();
         assert_eq!(parsed.execution_request_id, exec_id(7));

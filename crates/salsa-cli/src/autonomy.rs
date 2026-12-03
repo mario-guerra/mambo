@@ -50,7 +50,10 @@ pub(crate) enum AutoStep {
 /// The risk tier of the request's latest evidence record. Consumption
 /// narrations preserve the newest policy block, so a mid-flight raise
 /// (tiers are never lowered) is always visible here.
-async fn current_tier(pool: &sqlx::PgPool, request_id: &str) -> Result<RiskTier, CommandFailure> {
+pub(crate) async fn current_tier(
+    pool: &sqlx::PgPool,
+    request_id: &str,
+) -> Result<RiskTier, CommandFailure> {
     let evidence = EvidenceStore::new(pool.clone());
     let records = evidence
         .get_by_request_id(request_id)
