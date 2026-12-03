@@ -317,24 +317,29 @@ export default function Home() {
             <div className="bento-poster">
               <article className="poster-tile tile-dark">
                 <div>
-                  <div className="tile-tag" style={{ color: 'var(--mambo-vermilion)' }}>
-                    RUN 01a22a1c · ADVERSARIAL CRITIQUE GATE
-                  </div>
+                  <a className="tile-tag-link" href="/evidence/01a23d66-278/">
+                    <div className="tile-tag" style={{ color: 'var(--mambo-vermilion)' }}>
+                      RUN 01a23d66 · SEQ 278 · PLANNING GATES ↗
+                    </div>
+                  </a>
                   <div className="giant-stat" style={{ color: 'var(--mambo-vermilion)' }}>
                     4× HOLD
                   </div>
-                  <h3>Refused an ungrounded plan four consecutive times at $0.68.</h3>
+                  <h3>Refused an underspecified plan four times, then escalated at $2.06.</h3>
                 </div>
                 <p style={{ color: '#C2C8D0', marginTop: 14 }}>
-                  Submitted without its merged discovery report in context, the disjoint critique
-                  model held the plan four times in a row and escalated fail-closed. No human
-                  caught it; the pipeline did. A harness would have written the broken code.
+                  The critique gate held once and the happy gate held three times, then the run
+                  escalated fail-closed naming the exact defect: no fail-closed protocol for live
+                  usage submissions — unmetered spend waiting to happen. No human caught it; the
+                  pipeline did. A harness would have written the broken code.
                 </p>
               </article>
 
               <article className="poster-tile tile-amber">
                 <div>
-                  <div className="tile-tag">RUN 01a22a08 · THE DEEP THOUGHT FIX</div>
+                  <a className="tile-tag-link" href="/evidence/01a238d7-218/">
+                    <div className="tile-tag">RUN 01a238d7 · SEQ 218 · THE DEEP THOUGHT FIX ↗</div>
+                  </a>
                   <div className="giant-stat">$0.00</div>
                   <h3>Lint the question before paying $40 for 42.</h3>
                 </div>
@@ -347,23 +352,29 @@ export default function Home() {
 
               <article className="poster-tile tile-white">
                 <div>
-                  <div className="tile-tag" style={{ color: 'var(--mambo-emerald-ink)' }}>RUN 01a21e49 · SEQ 115</div>
-                  <div className="giant-stat" style={{ color: 'var(--mambo-emerald-ink)' }}>$0.92</div>
-                  <h3>The factory built its own CLI verb.</h3>
+                  <a className="tile-tag-link" href="/evidence/01a232c7-92/">
+                    <div className="tile-tag" style={{ color: 'var(--mambo-emerald-ink)' }}>RUN 01a232c7 · SEQ 92 ↗</div>
+                  </a>
+                  <div className="giant-stat" style={{ color: 'var(--mambo-emerald-ink)' }}>$3.04</div>
+                  <h3>The factory repaired its own admission guard.</h3>
                 </div>
                 <p style={{ marginTop: 14 }}>
-                  Planned, coded in the Plane-A sandbox (the isolated Linux build sandbox),
-                  reviewed by a disjoint model, tested green,
-                  published with rendered evidence, and revoked its scoped token cleanly (6.1% of
-                  budget).
+                  Coded in the Plane-A sandbox (the isolated Linux build sandbox), held twice by
+                  the disjoint review model, remediated twice, passed on the third review, tested
+                  green, and accepted on acceptance-test evidence.
                 </p>
               </article>
 
               <article className="poster-tile tile-split">
                 <div>
-                  <div className="tile-tag" style={{ color: 'var(--mambo-vermilion)' }}>
-                    EVENT E3-08 · DURABLE ADMISSION LEDGER
-                  </div>
+                  <a
+                    className="tile-tag-link"
+                    href="https://github.com/mario-guerra/mambo/blob/main/docs/enterprise-gap-ledger.md"
+                  >
+                    <div className="tile-tag" style={{ color: 'var(--mambo-vermilion)' }}>
+                      EVENT E3-08 · DURABLE ADMISSION LEDGER ↗
+                    </div>
+                  </a>
                   <div className="giant-stat">2 DAYS</div>
                   <h3>Evidence caught stale container deployment skew before an outage.</h3>
                 </div>

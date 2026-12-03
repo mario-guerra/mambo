@@ -454,6 +454,29 @@ body::after {
   display: block;
 }
 
+.tile-tag-link {
+  text-decoration: none;
+  color: inherit;
+  display: inline-block;
+}
+
+.tile-tag-link:hover .tile-tag,
+.tile-tag-link:focus-visible .tile-tag {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.evidence-list {
+  list-style: square;
+  padding-left: 20px;
+  max-width: 70ch;
+  line-height: 1.6;
+}
+
+.evidence-list li {
+  margin-bottom: 8px;
+}
+
 .slip-receipt-link:hover .slip-receipt,
 .slip-receipt-link:focus-visible .slip-receipt {
   outline: 2px solid var(--mambo-emerald-ink);
