@@ -440,6 +440,14 @@ body::after {
   background: #FFFFFF;
 }
 
+.slip-caption {
+  margin: 8px 0 0;
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  line-height: 1.45;
+  color: #55524A; /* muted ink on cream slip */
+}
+
 /* Emerald stamp = verified auto-merge state (semantic, not decorative) */
 .slip-stamp {
   position: absolute;

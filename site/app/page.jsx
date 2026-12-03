@@ -102,9 +102,13 @@ export default function Home() {
                   <code>mambo kill --all --yes</code> one command away.
                 </p>
                 <div className="slip-receipt">
-                  <span>LOT 01a21e49 · SEQ 115</span>
-                  <span style={{ color: 'var(--mambo-emerald-ink)' }}>$0.92 · CLEAN</span>
+                  <span>RUN 01a23d6e · EVIDENCE SEQ 282</span>
+                  <span style={{ color: 'var(--mambo-emerald-ink)' }}>$1.41 METERED · CONVERGED</span>
                 </div>
+                <p className="slip-caption">
+                  An actual record from this factory&apos;s hash-chained evidence store: run id,
+                  position in the chain, metered spend, and the verdict the pipeline earned.
+                </p>
               </aside>
             </div>
           </div>
