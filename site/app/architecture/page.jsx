@@ -1,4 +1,5 @@
-import SiteNav, { REPO_URL } from '../../components/SiteNav';
+import SiteNav from '../../components/SiteNav';
+import { REPO_URL } from '../../lib/repo-url';
 import SiteFooter from '../../components/SiteFooter';
 import { asset } from '../../lib/base-path';
 

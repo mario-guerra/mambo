@@ -38,14 +38,23 @@
 *, *::before, *::after { box-sizing: border-box; }
 html { scroll-behavior: smooth; }
 
+/* `clip` on html forbids horizontal panning/scroll entirely (iOS Safari
+   ignores body-only overflow-x in some gesture paths). */
+html { overflow-x: clip; }
+
 body {
   margin: 0;
   background: var(--mambo-obsidian);
   color: var(--mambo-cream);
   font-family: var(--font-body);
   line-height: 1.55;
-  overflow-x: hidden;
+  overflow-x: clip;
   position: relative;
+}
+
+:focus-visible {
+  outline: 2px solid var(--mambo-amber);
+  outline-offset: 2px;
 }
 
 /* Tactile print & anodized grain overlay (inline SVG feTurbulence, zero requests) */
@@ -73,8 +82,9 @@ body::after {
   font-size: 0.72rem;
   font-weight: 700;
   letter-spacing: 0.08em;
-  overflow: hidden;
+  overflow: clip; /* clip (not hidden): the wide track must never create a scroll box */
   white-space: nowrap;
+  max-width: 100%;
   border-bottom: 2px solid var(--mambo-obsidian);
 }
 
@@ -114,6 +124,7 @@ body::after {
   display: inline-flex;
   align-items: center;
   gap: 10px;
+  min-width: 0; /* long domain badges must shrink, not push the burger offscreen */
   text-decoration: none;
   color: var(--mambo-cream);
   font-family: var(--font-display);
@@ -127,6 +138,7 @@ body::after {
   font-size: 0.72rem;
   color: var(--mambo-amber);
   margin-left: 4px;
+  min-width: 0; /* allows wrapping at the <wbr> after each slash on narrow screens */
 }
 
 .nav-links {
@@ -153,11 +165,43 @@ body::after {
   transform: rotate(-1.6deg);
 }
 
+/* Mobile menu toggle — hidden above the collapse breakpoint */
+.nav-burger {
+  display: none;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  gap: 5px;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  background: transparent;
+  border: 1.5px solid var(--mambo-steel);
+  cursor: pointer;
+  transition: border-color 140ms ease;
+}
+
+.nav-burger:hover { border-color: var(--mambo-amber); }
+
+.nav-burger-bar {
+  display: block;
+  width: 20px;
+  height: 2px;
+  background: var(--mambo-cream);
+  transition: transform 160ms ease, opacity 160ms ease;
+}
+
+.nav-burger.is-open .nav-burger-bar:nth-child(1) { transform: translateY(7px) rotate(45deg); }
+.nav-burger.is-open .nav-burger-bar:nth-child(2) { opacity: 0; }
+.nav-burger.is-open .nav-burger-bar:nth-child(3) { transform: translateY(-7px) rotate(-45deg); }
+
 /* ============ Poster hero ============ */
 .poster-hero {
   position: relative;
   padding: 72px 0 84px;
-  overflow: hidden;
+  /* clip (not hidden): the ghost numeral and vermilion slash extend past the
+     right edge by design and must never create a scrollable overflow box */
+  overflow: clip;
   background-image:
     linear-gradient(to right, rgba(38, 44, 54, 0.28) 1px, transparent 1px),
     linear-gradient(to bottom, rgba(38, 44, 54, 0.28) 1px, transparent 1px);
@@ -208,14 +252,18 @@ body::after {
 /* Emerald = verified state only: this badge reports verify-chain status */
 .live-badge {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 4px 8px;
   padding: 6px 12px;
   border: 1px solid var(--mambo-emerald);
   color: var(--mambo-emerald);
   font-weight: 700;
   background: rgba(16, 185, 129, 0.08);
 }
+
+/* Badge wraps only between segments — mono tokens (dates, seq) never split */
+.badge-seg { white-space: nowrap; }
 
 .pulse-dot {
   width: 8px;
@@ -385,8 +433,9 @@ body::after {
   font-size: 0.74rem;
   font-weight: 700;
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
-  gap: 10px;
+  gap: 4px 10px;
   font-variant-numeric: tabular-nums;
   background: #FFFFFF;
 }
@@ -892,7 +941,10 @@ details.idx-row[open] .idx-plus { color: var(--mambo-amber); }
 /* ============ Footer ============ */
 .footer-poster {
   border-top: 1px solid var(--mambo-steel);
-  padding: 56px 0 72px;
+  /* top/bottom only — never clobber .wrap's horizontal padding (the rotated
+     panic block would otherwise poke past the viewport edge) */
+  padding-top: 56px;
+  padding-bottom: 72px;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -1032,7 +1084,10 @@ article.guide code {
   background: #E5E0D5;
   padding: 1px 5px;
   font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere; /* long mono tokens must wrap, not push the page wide */
 }
+
+article.guide a { overflow-wrap: anywhere; }
 
 article.guide pre {
   background: var(--mambo-obsidian-deep);
@@ -1213,7 +1268,8 @@ article.guide hr { border: none; border-top: 1px solid #D8D2C4; margin: 36px 0; 
 /* ============ Responsive collapse ============ */
 @media (max-width: 960px) {
   .hero-asymmetric, .versus-grid, .golden-poster, .tile-full, .merge-panel {
-    grid-template-columns: 1fr;
+    /* minmax(0, …): wide children (tables, code) may not stretch the column */
+    grid-template-columns: minmax(0, 1fr);
   }
   .merge-copy { border-right: none; border-bottom: 1.5px solid var(--mambo-steel); }
   .pillar-grid { grid-template-columns: 1fr; }
@@ -1222,8 +1278,65 @@ article.guide hr { border: none; border-top: 1px solid #D8D2C4; margin: 36px 0; 
   .tile-dark, .tile-amber, .tile-white, .tile-split, .tile-full { grid-column: span 12; }
   .read-card.feature, .read-card.half, .read-card.third { grid-column: span 12; }
   .read-card.wide { flex-direction: column; align-items: flex-start; gap: 0; }
-  .nav-links { display: none; }
   .idx-ans { padding-left: 12px; }
+
+  /* Inline links collapse behind the hamburger into a full-width panel */
+  .nav-burger { display: inline-flex; }
+
+  .nav-links {
+    display: none;
+    position: absolute;
+    top: 100%;
+    left: 0;
+    right: 0;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0;
+    background: rgba(12, 14, 17, 0.97);
+    backdrop-filter: blur(12px);
+    border-bottom: 2px solid var(--mambo-amber);
+    padding: 6px 0 20px;
+  }
+
+  .nav-links.is-open { display: flex; }
+
+  .nav-links a {
+    display: flex;
+    align-items: center;
+    min-height: 44px;
+    padding: 0 clamp(20px, 4vw, 48px);
+    font-size: 0.82rem;
+    color: var(--mambo-cream);
+    border-top: 1px solid rgba(38, 44, 54, 0.6);
+  }
+
+  .nav-links a:first-child { border-top: none; }
+
+  .nav-links .nav-pill {
+    align-self: flex-start;
+    margin: 16px clamp(20px, 4vw, 48px) 0;
+    padding: 12px 18px;
+    transform: rotate(-1.6deg);
+  }
+}
+
+/* Phone-width hardening: wide tables scroll inside their own box */
+@media (max-width: 720px) {
+  article.guide table,
+  .tier-table {
+    display: block;
+    overflow-x: auto;
+  }
+
+  .tier-table th, .tier-table td { padding-left: 10px; padding-right: 10px; }
+  .tier-table caption { padding-left: 10px; padding-right: 10px; }
+
+  /* 44px minimum touch target for the code-copy button */
+  .copy-cut {
+    min-width: 44px;
+    min-height: 44px;
+    padding: 10px 14px;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

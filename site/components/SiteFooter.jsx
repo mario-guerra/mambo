@@ -1,5 +1,5 @@
 import Link from 'next/link';
-import { REPO_URL } from './SiteNav';
+import { REPO_URL } from '../lib/repo-url';
 
 export default function SiteFooter({ className = '' }) {
   return (

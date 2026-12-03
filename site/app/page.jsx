@@ -1,6 +1,7 @@
 import Link from 'next/link';
 import Ticker from '../components/Ticker';
-import SiteNav, { REPO_URL } from '../components/SiteNav';
+import SiteNav from '../components/SiteNav';
+import { REPO_URL } from '../lib/repo-url';
 import SiteFooter from '../components/SiteFooter';
 import LogoMark from '../components/LogoMark';
 import CopyButton from '../components/CopyButton';
@@ -54,7 +55,9 @@ export default function Home() {
               </span>
               <span className="live-badge">
                 <span className="pulse-dot" />
-                VERIFY-CHAIN: CLEAN · SEQ 115 · RECORDED 2026-12-01
+                <span className="badge-seg">VERIFY-CHAIN: CLEAN</span>
+                <span className="badge-seg">· SEQ 115</span>
+                <span className="badge-seg">· RECORDED 2026-12-01</span>
               </span>
             </div>
 
