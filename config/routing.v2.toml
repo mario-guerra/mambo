@@ -28,8 +28,10 @@ execution_usd = 15.0
 # and leaked ~$22.50 of reservations into the 2026-12-02 UTC day, starving
 # admission at $27.37 real spend. Revert to 50 once the UTC day rolls over
 # or when gap #55's first-class reservation rows land.
+# 2026-12-03 reverted 75 -> 50: the UTC day rolled over, clearing the
+# leaked take-9 reservations from the active ledger window.
 [daily_ceiling]
-usd = 75.0
+usd = 50.0
 
 # expected_case_usd values are operator-seeded starting estimates
 # (ADR-0006: recalibrated from trailing stage-economics medians once 20
