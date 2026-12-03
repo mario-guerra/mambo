@@ -329,6 +329,72 @@ pub(crate) async fn submit(
 /// a stage defect, and a pointer to the full evidence record. Works on the
 /// stored envelope JSON directly so every envelope version renders the same
 /// way, and tolerates missing fields rather than failing the watcher.
+/// The escalation gate recorded when the product front door bounced the
+/// ticket for clarification (mirrors orchestration's gate constant; the CLI
+/// reads stored envelope JSON and must not depend on the orchestration crate
+/// for presentation).
+const PRODUCT_CLARIFICATION_GATE: &str = "product-clarification";
+/// The escalation gate recorded when the commit-only member lint rejected
+/// the plan (gap #56).
+const COMMIT_ONLY_LINT_GATE: &str = "commit-only-lint";
+
+/// Derives the operator-facing status from the schema-level outcome. The
+/// frozen evidence schema has no `needs_clarification` or
+/// `unbuildable_members` status, so both are recorded as `escalated` with a
+/// distinguishing gate; the CLI presents the specific status.
+fn presentation_status<'a>(status: &'a str, gate: &str) -> &'a str {
+    match (status, gate) {
+        ("escalated", PRODUCT_CLARIFICATION_GATE) => "needs_clarification",
+        ("escalated", COMMIT_ONLY_LINT_GATE) => "unbuildable_members",
+        _ => status,
+    }
+}
+
+/// Renders the reason lines for the two deterministic plan-time rejections,
+/// or falls back to the generic failure rendering. Clarification bounces
+/// print the submitter's questions verbatim and numbered; commit-only lint
+/// rejections name each offending member and the matched criterion.
+fn render_terminal_reason_lines(envelope: &Value, request_id: &str) -> Vec<String> {
+    let gate = envelope["outcome"]["escalation"]["gate"]
+        .as_str()
+        .unwrap_or("-");
+    let defects: Vec<&str> = envelope["outcome"]["escalation"]["defects"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let mut lines = Vec::new();
+    match gate {
+        PRODUCT_CLARIFICATION_GATE => {
+            lines.push(
+                "  the product front door needs answers before planning can proceed:".to_owned(),
+            );
+            for (index, question) in defects.iter().enumerate() {
+                lines.push(format!("  question {}: {question}", index + 1));
+            }
+            lines.push("  amend the ticket to answer these questions, then resubmit it".to_owned());
+        }
+        COMMIT_ONLY_LINT_GATE => {
+            lines.push(
+                "  plan rejected: these members cannot be completed by workspace commits alone:"
+                    .to_owned(),
+            );
+            for violation in &defects {
+                lines.push(format!("  {violation}"));
+            }
+            lines.push(
+                "  every member must deliver its work as committed files; amend the ticket \
+                 if it demands operator-held artifacts, then resubmit"
+                    .to_owned(),
+            );
+        }
+        _ => return render_terminal_failure_lines(envelope, request_id),
+    }
+    lines.push(format!("  full record: mambo evidence {request_id}"));
+    lines
+}
+
 fn render_terminal_failure_lines(envelope: &Value, request_id: &str) -> Vec<String> {
     let mut lines = Vec::new();
     let mut shown = Vec::new();
@@ -413,7 +479,7 @@ pub(crate) fn finish_watch(envelope: &Value, request_id: &str) -> ExitCode {
     if !converged {
         // Gap #58: the terminal line names the machine-readable
         // status; the operator also needs the reason, stated inline.
-        for line in render_terminal_failure_lines(envelope, request_id) {
+        for line in render_terminal_reason_lines(envelope, request_id) {
             println!("{line}");
         }
     }
@@ -447,6 +513,7 @@ pub(crate) async fn watch_terminal(
             let gate = envelope["outcome"]["escalation"]["gate"]
                 .as_str()
                 .unwrap_or("-");
+            let status = presentation_status(status, gate);
             println!(
                 "terminal outcome: status={status} gate={gate} evidence_seq={}",
                 record.seq
@@ -483,9 +550,101 @@ pub(crate) async fn watch_terminal(
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_lint_refusal, render_terminal_failure_lines, ticket_identifier, uuid_v7};
+    use super::{
+        decode_lint_refusal, presentation_status, render_terminal_failure_lines,
+        render_terminal_reason_lines, ticket_identifier, uuid_v7,
+    };
     use serde_json::json;
     use std::path::Path;
+
+    #[test]
+    fn presentation_status_maps_the_two_plan_time_gates() {
+        assert_eq!(
+            presentation_status("escalated", "product-clarification"),
+            "needs_clarification"
+        );
+        assert_eq!(
+            presentation_status("escalated", "commit-only-lint"),
+            "unbuildable_members"
+        );
+        assert_eq!(presentation_status("escalated", "critique"), "escalated");
+        assert_eq!(presentation_status("pending", "-"), "pending");
+        assert_eq!(presentation_status("abandoned", "-"), "abandoned");
+    }
+
+    #[test]
+    fn clarification_bounce_prints_numbered_questions() {
+        let envelope = json!({
+            "stages": [],
+            "outcome": {
+                "status": "escalated",
+                "escalation": {
+                    "gate": "product-clarification",
+                    "iterations": 1,
+                    "defects": [
+                        "Which user-visible surface should expose the export?",
+                        "Is CSV the only required format?"
+                    ]
+                }
+            }
+        });
+        let lines = render_terminal_reason_lines(&envelope, "req-1");
+        assert_eq!(
+            lines,
+            [
+                "  the product front door needs answers before planning can proceed:",
+                "  question 1: Which user-visible surface should expose the export?",
+                "  question 2: Is CSV the only required format?",
+                "  amend the ticket to answer these questions, then resubmit it",
+                "  full record: mambo evidence req-1",
+            ]
+        );
+    }
+
+    #[test]
+    fn commit_only_rejection_names_offending_members() {
+        let envelope = json!({
+            "stages": [],
+            "outcome": {
+                "status": "escalated",
+                "escalation": {
+                    "gate": "commit-only-lint",
+                    "iterations": 1,
+                    "defects": [
+                        "member LIB-1-01-02: operator-held artifact required: \
+                         matched \"operator-held\""
+                    ]
+                }
+            }
+        });
+        let lines = render_terminal_reason_lines(&envelope, "req-2");
+        assert_eq!(lines.len(), 4);
+        assert_eq!(
+            lines[0],
+            "  plan rejected: these members cannot be completed by workspace commits alone:"
+        );
+        assert!(lines[1].starts_with("  member LIB-1-01-02:"));
+        assert!(lines[2].contains("amend the ticket"));
+        assert_eq!(lines[3], "  full record: mambo evidence req-2");
+    }
+
+    #[test]
+    fn other_gates_fall_back_to_generic_failure_rendering() {
+        let envelope = json!({
+            "stages": [],
+            "outcome": {
+                "status": "escalated",
+                "escalation": {"gate": "critique", "iterations": 3, "defects": ["d"]},
+                "measures": ["detail"]
+            }
+        });
+        let lines = render_terminal_reason_lines(&envelope, "req-3");
+        assert_eq!(
+            lines,
+            render_terminal_failure_lines(&envelope, "req-3"),
+            "non-plan-time gates keep the gap #58 rendering"
+        );
+    }
 
     /// A complete, well-typed SALSA-3-11 lint refusal decodes into every
     /// field of every violation, in order.

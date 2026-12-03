@@ -4,6 +4,7 @@ mod checkout;
 pub mod consumption;
 pub mod decomposition;
 pub mod execution;
+mod member_lint;
 pub mod program;
 pub mod workflow;
 
@@ -966,7 +967,14 @@ mod tests {
 
     #[test]
     fn route_class_is_the_contract_name_for_probabilistic_stages() {
-        for name in ["architect", "critique", "happy-gate", "revise", "tickets"] {
+        for name in [
+            "product",
+            "architect",
+            "critique",
+            "happy-gate",
+            "revise",
+            "tickets",
+        ] {
             let contract = stage_contract(name);
             assert_eq!(route_class(&contract).expect("routed stage"), name);
         }

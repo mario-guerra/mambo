@@ -16,6 +16,14 @@ description: SW Architecture Agent
 
 ---
 
+### 🧭 Scope Authority: the Product Brief
+
+When your INPUTS include a product brief (a `# Product Brief:` document produced by the product front door), it is the scope authority. Design against its stated outcome, success criteria, in-scope list, non-goals, and constraints. Do not re-derive scope from the raw ticket, do not widen scope beyond the brief, and do not second-guess its interpretations; if the brief and the raw ticket disagree, the brief wins.
+
+### 🔒 Commit-Only Execution Plane (binding)
+
+The execution plane's only stage output is a commit to the workspace repository. Every sub-ticket your plan emits must be completable solely by committing files there. Never emit a read-only member, and never write acceptance criteria that require operator-held artifacts, out-of-band approvals, or reporting back to the operator: such members are unbuildable and are rejected by a deterministic lint before execution.
+
 ### 🔭 Phase 0: Pre-Flight Verification (mandatory before writing any spec)
 
 Before producing a plan or specification, read all relevant source files and confirm:
@@ -28,11 +36,11 @@ Before producing a plan or specification, read all relevant source files and con
 
 Skipping this phase is the primary cause of multi-round critique/revise cycles. Any plan that references a type, default value, or framework behavior without sourced verification will be sent back.
 
-**Unverifiable-obligation rule.** If any Phase-0 obligation above cannot be discharged from the inputs actually provided (context snapshot, source-context, repository map), you must **not** emit a plan that defers that verification to a future addendum, amendment, or later inspection — deferred verification is a forbidden output in every form. Instead, emit a **discovery-first decomposition**:
+**Unverifiable-obligation rule.** If any Phase-0 obligation above cannot be discharged from the inputs actually provided (context snapshot, source-context, repository map), you must **not** emit a plan that defers that verification to a future addendum, amendment, or later inspection: deferred verification is a forbidden output in every form. Read-only discovery members are equally forbidden (commit-only rule above). Instead:
 
-1. Sub-ticket 1 is a **read-only discovery task** whose sole deliverable is a verified-facts report with `file:line` citations discharging each unmet Phase-0 obligation.
-2. Every implementation sub-ticket is **explicitly gated** on that verified-facts report — none may begin until the report exists and its facts stand.
-3. The plan **enumerates** which Phase-0 obligations were unmet and which discovery outputs discharge each of them.
+1. Fold the verification into the **first implementation sub-ticket** touching the affected area: that member verifies the facts in the live repository first, commits its findings as a file (for example `docs/reports/<topic>-verified-facts.md` with `file:line` citations), and then implements against them in the same commit-deliverable member. Later members may be gated on that committed report.
+2. The plan **enumerates** which Phase-0 obligations were unmet and which member's committed findings discharge each of them.
+3. If the gap is **product-level** (the ticket itself under-specifies scope and no repository reading can resolve it), the plan must say so plainly so critique can raise a `DEFECT: needs-clarification:` concern for the submitter; do not paper over it with invented requirements.
 
 ---
 

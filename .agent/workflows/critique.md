@@ -15,6 +15,16 @@ Only after completing these checks, proceed to critique.
 
 ---
 
+## Commit-Only Execution Plane (binding)
+
+The execution plane's only stage output is a commit to the workspace repository, so a plan is executable only if every sub-ticket is completable solely by committing files.
+
+- You have **no license to demand discovery members**. Never require a plan to add a read-only discovery, analysis, or investigation sub-ticket, and never accept one: a member whose acceptance criteria require operator-held artifacts, out-of-band approvals, or reporting back to the operator is itself a material defect (name it as a `DEFECT:` line).
+- Verification work you want done belongs **inside** an implementation member, with its findings committed as files (for example a `docs/reports/` document committed in the same member).
+- If your concern is **product-level ambiguity** (the submitted ticket under-specifies users, scope, success criteria, or constraints, and no amount of repository reading resolves it), do not demand discovery work. Flag it as a clarification concern in the exact form `DEFECT: needs-clarification: <specific, answerable question for the submitter>`. These surface to the submitter through the escalation record; a generic "needs more detail" is forbidden.
+
+---
+
 ## Review Mode Selection (binding)
 
 Your INPUTS include `prior-findings` (the most recent gate output for this plan) and `revision-diff` (the exact lines the latest revision changed).

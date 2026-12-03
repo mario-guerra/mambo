@@ -19,7 +19,8 @@ pub const POLICY_VERSION: &str = "risk-tiers.v0";
 pub const POLICY_PRINCIPAL: &str = "policy/risk-tiers-v0";
 
 /// The planning-loop stages governed by the Phase 1 policy subset.
-pub const PLANNING_LOOP_STAGES: [StageName; 5] = [
+pub const PLANNING_LOOP_STAGES: [StageName; 6] = [
+    StageName::Product,
     StageName::Architect,
     StageName::Critique,
     StageName::Revise,

@@ -89,3 +89,42 @@ Changes:
 - No dual-version support: v0 planning evidence already on the chain refers
   to v1 maps by digest and remains resolvable from the CAS; new runs emit
   v2 only.
+
+## Amendment A4: product front door and the commit-only member gate
+
+Two operator-approved product fixes to the single-ticket planning run
+(T3-approved, including the locked skill edits):
+
+1. **Product stage.** `product.v0` is a new probabilistic go-hold stage that
+   runs between context snapshot and architect:
+   `intake -> snapshot -> product -> architect -> ...`. It reviews the
+   submitted ticket for product completeness (users, success criteria, scope
+   boundaries, non-goals, constraints) and either emits `product-brief.v1`
+   (GO), which the orchestrator joins to the architect's inputs dynamically
+   (the architect contract is shared with the program decomposition run,
+   which has no product stage, so the brief is not a static contract input),
+   or holds with numbered clarification questions as `DEFECT:` lines (HOLD).
+   A product HOLD is terminal by design: the run ends as a schema-valid
+   `escalated` outcome with gate `product-clarification` (presented by the
+   CLI as `needs_clarification`), and the submitter amends the ticket and
+   resubmits. There is deliberately no `route_on_hold`/`max_loops` pair.
+
+2. **Commit-only member gate (gap #56).** The tickets skill persona is now
+   the Principal Program Manager and carries a binding commit-only rule:
+   every emitted member must be completable solely by committing files to
+   the workspace repository. A deterministic lint
+   (`crates/orchestration/src/member_lint.rs`) runs over the rendered
+   members after the tickets stage and terminates the run as `escalated`
+   with gate `commit-only-lint` (presented as `unbuildable_members`) when a
+   member demands operator-held artifacts, out-of-band approvals, read-only
+   discovery work, or forbids commits. The architect and critique skills
+   lose the license to demand read-only discovery members; product-level
+   ambiguity is flagged as a `DEFECT: needs-clarification:` concern instead.
+
+Vocabulary deviation, recorded deliberately: the frozen
+`stage-contract.v0`/`evidence-envelope.v0` stage vocabularies predate the
+`product` name, and the frozen go-hold conditional requires a remediation
+route. The typed Rust loader (the runtime validation authority) carries the
+name and the terminal-HOLD shape; the crates-side schema tests document and
+scope the exemption. A future schema vocabulary amendment folds `product`
+into the frozen enums.
