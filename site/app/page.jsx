@@ -95,10 +95,11 @@ export default function Home() {
                   <span>DON&apos;T PANIC</span>
                 </div>
                 <p className="slip-quote">
-                  The entry for MAMBO was recently expanded from <code>Autonomous</code> to{' '}
-                  <strong>Mostly Autonomous</strong>—because it merges itself whenever the
-                  evidence bar clears, escalates whenever blast radius or doubt spikes, and{' '}
-                  <code>mambo kill --all --yes</code> is always one command away.
+                  The entry for MAMBO reads <strong>Mostly Autonomous</strong>, not{' '}
+                  <code>Autonomous</code>—because agents don&apos;t ship production-worthy
+                  software without guardrails and guidance. MAMBO supplies both: an evidence
+                  bar on every merge, escalation on blast radius or doubt, and{' '}
+                  <code>mambo kill --all --yes</code> one command away.
                 </p>
                 <div className="slip-receipt">
                   <span>LOT 01a21e49 · SEQ 115</span>
