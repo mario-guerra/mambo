@@ -29,3 +29,10 @@ license = "MIT"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+# Dev builds keep file:line backtraces but drop full variable/type debuginfo,
+# which dominated a 25 GB target directory. Opt back into full debuginfo per
+# invocation when a debugger session needs it:
+#   cargo build --config 'profile.dev.debug="full"'
+[profile.dev]
+debug = "line-tables-only"
