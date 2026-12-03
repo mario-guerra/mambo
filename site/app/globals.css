@@ -448,6 +448,87 @@ body::after {
   color: #55524A; /* muted ink on cream slip */
 }
 
+.slip-receipt-link {
+  text-decoration: none;
+  color: inherit;
+  display: block;
+}
+
+.slip-receipt-link:hover .slip-receipt,
+.slip-receipt-link:focus-visible .slip-receipt {
+  outline: 2px solid var(--mambo-emerald-ink);
+  outline-offset: 1px;
+}
+
+/* Evidence record page */
+.evidence-page {
+  background: var(--mambo-cream);
+  color: var(--mambo-obsidian);
+  padding: 72px 0 96px;
+}
+
+.evidence-page section {
+  margin-top: 40px;
+}
+
+.evidence-page h2 {
+  font-size: 1.1rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  margin-bottom: 12px;
+}
+
+.evidence-page p {
+  max-width: 70ch;
+  line-height: 1.6;
+  margin-bottom: 12px;
+}
+
+.evidence-meta {
+  border-collapse: collapse;
+  font-size: 0.9rem;
+  width: 100%;
+  max-width: 820px;
+}
+
+.evidence-meta th,
+.evidence-meta td {
+  border: 1.5px solid var(--mambo-obsidian);
+  padding: 8px 12px;
+  text-align: left;
+  vertical-align: top;
+}
+
+.evidence-meta th {
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  white-space: nowrap;
+  background: #E5E0D5;
+}
+
+.evidence-meta code.hash,
+.verify-snippet,
+.envelope-json {
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
+.verify-snippet,
+.envelope-json {
+  background: var(--mambo-obsidian);
+  color: var(--mambo-cream);
+  padding: 16px;
+  font-size: 0.78rem;
+  line-height: 1.55;
+  overflow-x: auto;
+  max-width: 820px;
+}
+
+.envelope-json {
+  max-height: 480px;
+  overflow-y: auto;
+}
+
 /* Emerald stamp = verified auto-merge state (semantic, not decorative) */
 .slip-stamp {
   position: absolute;

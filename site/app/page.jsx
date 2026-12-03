@@ -101,13 +101,16 @@ export default function Home() {
                   bar on every merge, escalation on blast radius or doubt, and{' '}
                   <code>mambo kill --all --yes</code> one command away.
                 </p>
-                <div className="slip-receipt">
-                  <span>RUN 01a23d6e · EVIDENCE SEQ 282</span>
-                  <span style={{ color: 'var(--mambo-emerald-ink)' }}>$1.41 METERED · CONVERGED</span>
-                </div>
+                <a className="slip-receipt-link" href="/evidence/01a23d6e-282/">
+                  <div className="slip-receipt">
+                    <span>RUN 01a23d6e · EVIDENCE SEQ 282</span>
+                    <span style={{ color: 'var(--mambo-emerald-ink)' }}>$1.41 METERED · CONVERGED</span>
+                  </div>
+                </a>
                 <p className="slip-caption">
                   An actual record from this factory&apos;s hash-chained evidence store: run id,
                   position in the chain, metered spend, and the verdict the pipeline earned.
+                  Click it to inspect the verbatim record and recompute the hash yourself.
                 </p>
               </aside>
             </div>
