@@ -101,6 +101,9 @@ fn run(
         "rollout_profile": "plan-only",
     });
 
+    // Warn-only clone preflight before any paid dispatch.
+    checkout_preflight(&repository_slug);
+
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -143,6 +146,60 @@ fn run(
     let database_url = std::env::var(crate::DATABASE_URL_ENV)
         .map_err(|_| format!("{} must be set to watch the run", crate::DATABASE_URL_ENV))?;
     runtime.block_on(watch_plan(&database_url, &request_id))
+}
+
+/// Warn-only missing-clone preflight: when the operator environment
+/// exposes `SALSA_CHECKOUT_ROOT`, verify the two operator-held clones the
+/// pipeline consumes before a paid dispatch. Planning aligns
+/// `<checkout-root>/<checkout-ref>` (orchestration's pinned-checkout
+/// alignment; the ref defaults to intake's harness value) and execution
+/// clones from the repository key's path components under the same root
+/// (sandbox workspace provisioning). A client environment without the
+/// variable makes this a no-op: the CLI never guesses server-side paths.
+/// Submission is never blocked; the authoritative checks stay in the
+/// stages.
+fn checkout_preflight(repository_slug: &str) {
+    let Ok(checkout_root) = std::env::var("SALSA_CHECKOUT_ROOT") else {
+        return;
+    };
+    let checkout_ref = std::env::var("SALSA_CHECKOUT_REF").unwrap_or_else(|_| "salsa".to_owned());
+    for warning in
+        checkout_preflight_warnings(Path::new(&checkout_root), &checkout_ref, repository_slug)
+    {
+        eprintln!("{warning}");
+    }
+}
+
+/// One warning per expected clone directory that is absent or has no
+/// `.git` entry, each naming the missing path and the seeding command.
+fn checkout_preflight_warnings(
+    checkout_root: &Path,
+    checkout_ref: &str,
+    repository_slug: &str,
+) -> Vec<String> {
+    let planning = checkout_root.join(checkout_ref);
+    let mut source = checkout_root.to_path_buf();
+    for part in repository_slug.split('/') {
+        source.push(part);
+    }
+    [
+        (
+            planning,
+            "planning checkout clone (context-snapshot alignment)",
+        ),
+        (source, "execution source clone (workspace provisioning)"),
+    ]
+    .into_iter()
+    .filter(|(path, _)| !path.join(".git").exists())
+    .map(|(path, role)| {
+        format!(
+            "warning: {role} is missing: {} has no .git entry; the run will fail after \
+             dispatch. Seed it with: git clone https://github.com/{repository_slug}.git {}",
+            path.display(),
+            path.display()
+        )
+    })
+    .collect()
 }
 
 /// Resolves the repository root containing the ticket and the ticket's
@@ -551,11 +608,53 @@ pub(crate) async fn watch_terminal(
 #[cfg(test)]
 mod tests {
     use super::{
-        decode_lint_refusal, presentation_status, render_terminal_failure_lines,
-        render_terminal_reason_lines, ticket_identifier, uuid_v7,
+        checkout_preflight_warnings, decode_lint_refusal, presentation_status,
+        render_terminal_failure_lines, render_terminal_reason_lines, ticket_identifier, uuid_v7,
     };
     use serde_json::json;
     use std::path::Path;
+
+    /// The preflight warns once per missing clone (absent directory, or a
+    /// directory without .git), naming the path and the seeding command,
+    /// and stays silent once both clones are seeded.
+    #[test]
+    fn checkout_preflight_warns_per_missing_clone_and_is_silent_when_seeded() {
+        let root = std::env::temp_dir().join(format!(
+            "salsa-plan-preflight-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let slug = "mario-guerra/salsa";
+
+        // Both clones missing: two warnings, planning first.
+        let warnings = checkout_preflight_warnings(&root, "salsa", slug);
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].contains("planning checkout clone"));
+        assert!(warnings[0].contains(&root.join("salsa").display().to_string()));
+        assert!(warnings[1].contains("execution source clone"));
+        assert!(
+            warnings[1].contains(&root.join("mario-guerra/salsa").display().to_string()),
+            "source path follows the slug's path components: {}",
+            warnings[1]
+        );
+        assert!(
+            warnings[1].contains("git clone https://github.com/mario-guerra/salsa.git"),
+            "warning names the seeding command: {}",
+            warnings[1]
+        );
+
+        // A directory without .git is still a miss.
+        std::fs::create_dir_all(root.join("salsa")).expect("planning dir");
+        let warnings = checkout_preflight_warnings(&root, "salsa", slug);
+        assert_eq!(warnings.len(), 2);
+
+        // Seeded clones silence the preflight.
+        std::fs::create_dir_all(root.join("salsa/.git")).expect("planning clone");
+        std::fs::create_dir_all(root.join("mario-guerra/salsa/.git")).expect("source clone");
+        assert!(checkout_preflight_warnings(&root, "salsa", slug).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn presentation_status_maps_the_two_plan_time_gates() {
