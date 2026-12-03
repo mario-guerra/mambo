@@ -87,14 +87,23 @@ the bottom.
   still `fab-control-plane_*` (deliberately pre-pre-rename). Restate
   *service* names are unbranded Rust handler names (`PlanWorkflow`,
   `ExecutionWorkflow`, …) — **no Restate service rename needed**.
-- **Plan:** treat like the volume precedent: renaming the compose project
-  re-keys volume lookups, and changing the Restate node name on existing
-  state is risky — either pin old names with explicit `name:` keys (as the
-  volumes already do) or accept the names as historical and only rebrand new
-  deployments. Container paths can move with env-var defaults in B2.
+- **Plan (operator ruling 2026-12-03: migrate, do not keep historical
+  names):** stateful identifiers are renamed via copy-and-verify migration
+  at a quiet point (no runs in flight). `postgres-data` (the evidence chain)
+  moves into fresh `mambo-control-plane_*` volumes via the factory's own
+  backup/restore machinery (restore a verified backup into the new volume;
+  `docs/operations/backup-restore.md`), with a raw `docker run --rm -v
+  old:/from -v new:/to alpine cp -a /from/. /to/` copy as fallback.
+  `restate-data` is not migrated: it holds only durable in-flight invocation
+  state, so a quiet-point cutover starts it fresh under the new compose
+  project and node name, then re-registers deployments. Compose project,
+  node name, and container paths rename in the same cutover; paths move with
+  env-var defaults in B2. Old volumes are deleted only after `mambo
+  verify-chain` passes green on the new stack.
 - **Blast radius:** CRITICAL for data (`postgres-data` holds the evidence
-  chain; `restate-data` holds durable execution state). Default posture:
-  keep stateful identifiers, rename only cosmetic/stateless ones.
+  chain). Mitigation: migration is copy-based (old volumes untouched until
+  the verify gate), uses the shipped backup/restore path, and doubles as the
+  factory's proof-of-restore exercise.
 
 ### B4. Postgres artifacts
 
