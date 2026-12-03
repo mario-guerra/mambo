@@ -448,19 +448,11 @@ fn prepare_launch(
     check_agreement(config, &topology)?;
 
     // The pinned sandbox image must be present under its digest reference
-    // (the local registry workflow guarantees that) and must run non-root.
-    let user = docker_step(
-        runner,
-        "image inspect",
-        &[
-            "image",
-            "inspect",
-            "--format",
-            "{{.Config.User}}",
-            config.sandbox_image(),
-        ],
-        "pinned sandbox image not present locally; run infra/plane-a/build.sh",
-    )?;
+    // and must run non-root. Pull-on-miss (gap #59, image path): a host
+    // cleanup can evict the image while the plane-A registry still holds
+    // it, so a local miss attempts exactly one `docker pull` of the same
+    // pinned reference and re-inspects before refusing.
+    let user = sandbox_image_user(runner, config.sandbox_image())?;
     let user = user.stdout.trim().to_owned();
     if user.is_empty() || user == "root" || user == "0" {
         return Err(SandboxError::InvalidConfig(format!(
@@ -1069,6 +1061,47 @@ fn run_docker(
     runner.run("docker", &to_os(parts))
 }
 
+/// Inspects the pinned sandbox image's configured user, self-healing a
+/// local miss with exactly one `docker pull` of the same digest reference
+/// before failing (the image-path mirror of the gap #59 fetch-on-miss
+/// contract). When the pull also fails, the error names both remedies in
+/// order: the pull from the registry failed, so rebuild with
+/// infra/plane-a/build.sh, carrying the pinned reference and the
+/// underlying error text.
+fn sandbox_image_user(
+    runner: &dyn CommandRunner,
+    image: &str,
+) -> Result<crate::runner::ExecOutput, SandboxError> {
+    let inspect_args = ["image", "inspect", "--format", "{{.Config.User}}", image];
+    if let Ok(output) = run_docker(runner, &inspect_args)
+        && output.success
+    {
+        return Ok(output);
+    }
+    let pull_failure = match run_docker(runner, &["pull", image]) {
+        Ok(output) if output.success => None,
+        Ok(output) => Some(tail(&output.stderr)),
+        Err(error) => Some(error.to_string()),
+    };
+    if let Some(detail) = pull_failure {
+        return Err(SandboxError::DockerCommandFailed {
+            operation: "image inspect",
+            detail: format!(
+                "pinned sandbox image {image} is not present locally and `docker pull \
+                 {image}` from the registry failed, so rebuild it with \
+                 infra/plane-a/build.sh: {detail}"
+            ),
+        });
+    }
+    docker_step(
+        runner,
+        "image inspect",
+        &inspect_args,
+        "pinned sandbox image is not inspectable even after a successful pull; run \
+         infra/plane-a/build.sh",
+    )
+}
+
 fn docker_step(
     runner: &dyn CommandRunner,
     operation: &'static str,
@@ -1435,6 +1468,115 @@ test = ["crates.io"]
                 .iter()
                 .any(|call| call.contains("network create")),
             "no stage resource may be created for a root image"
+        );
+    }
+
+    /// A locally present pinned image is used as-is: no pull runs.
+    #[test]
+    fn present_sandbox_image_is_never_pulled() {
+        let fixture = fixture("image-present");
+        let runner = FakeRunner::new(happy_responder);
+        launch_happy(&fixture, &runner);
+        assert!(
+            !runner
+                .calls()
+                .iter()
+                .any(|call| call.starts_with("docker pull")),
+            "no pull may run when the pinned image is present"
+        );
+    }
+
+    /// A local image miss self-heals with exactly one pull of the same
+    /// pinned digest reference, then launch proceeds normally.
+    #[test]
+    fn missing_sandbox_image_is_pulled_once_then_launch_proceeds() {
+        let fixture = fixture("image-pull");
+        let pinned = fixture.config.sandbox_image().to_owned();
+        let inspects = std::sync::atomic::AtomicUsize::new(0);
+        let runner = FakeRunner::new(move |line, args| {
+            if line.contains("{{.Config.User}}") {
+                if inspects.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    ExecOutput::err("No such image")
+                } else {
+                    ExecOutput::ok("sandbox\n")
+                }
+            } else if line == format!("docker pull {pinned}") {
+                ExecOutput::ok("")
+            } else {
+                happy_responder(line, args)
+            }
+        });
+        launch_happy(&fixture, &runner);
+
+        let calls = runner.calls();
+        let pull_line = format!("docker pull {}", fixture.config.sandbox_image());
+        let pulls: Vec<usize> = calls
+            .iter()
+            .enumerate()
+            .filter(|(_, call)| **call == pull_line)
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(pulls.len(), 1, "exactly one pull of the pinned reference");
+        let user_inspects: Vec<usize> = calls
+            .iter()
+            .enumerate()
+            .filter(|(_, call)| call.contains("{{.Config.User}}"))
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(user_inspects.len(), 2, "miss, pull, then re-inspect");
+        assert!(user_inspects[0] < pulls[0] && pulls[0] < user_inspects[1]);
+    }
+
+    /// When the self-heal pull also fails, the refusal names both remedies
+    /// in order (pull from the registry failed, so rebuild with
+    /// infra/plane-a/build.sh) with the pinned reference and the underlying
+    /// error text.
+    #[test]
+    fn failed_pull_of_missing_sandbox_image_names_both_remedies() {
+        let fixture = fixture("image-pull-fail");
+        let runner = FakeRunner::new(|line, args| {
+            if line.contains("{{.Config.User}}") {
+                ExecOutput::err("No such image")
+            } else if line.starts_with("docker pull") {
+                ExecOutput::err("manifest unknown")
+            } else {
+                happy_responder(line, args)
+            }
+        });
+        let result = launch_with(
+            &runner,
+            &fixture.config,
+            fixture.workspace.clone(),
+            &identity(),
+            Duration::from_secs(300),
+            &BTreeMap::new(),
+            None,
+        );
+        let Err(SandboxError::DockerCommandFailed { operation, detail }) = result else {
+            panic!("expected DockerCommandFailed");
+        };
+        assert_eq!(operation, "image inspect");
+        assert!(
+            detail.contains(fixture.config.sandbox_image()),
+            "detail names the pinned reference: {detail}"
+        );
+        assert!(
+            detail.contains("manifest unknown"),
+            "detail carries the pull error text: {detail}"
+        );
+        let pull = detail
+            .find("docker pull")
+            .expect("detail names the attempted pull");
+        let rebuild = detail
+            .find("infra/plane-a/build.sh")
+            .expect("detail names the rebuild remedy");
+        assert!(pull < rebuild, "remedies in order (pull, then rebuild)");
+        assert!(
+            !runner
+                .calls()
+                .iter()
+                .any(|call| call.contains("network create")),
+            "no stage resource may be created for a missing image"
         );
     }
 
