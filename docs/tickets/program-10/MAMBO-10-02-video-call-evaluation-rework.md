@@ -334,6 +334,24 @@ exist in the Realtime server-event vocabulary.
   REACHED the spend cutoff (pause with a notice), never as free; a
   null, missing, or failed estimate MUST NOT evaluate to
   cutoff-not-reached. The AC9 backstop fails closed, always.
+- Usage-submission transport (operator ruling, resolves the
+  happy-gate hold of run 01a23d66): because the browser talks to the
+  Realtime API directly, the server's AC9 accounting depends entirely
+  on the client's usage submissions, so that route is idempotent and
+  fail-closed. Every submission carries a deterministic idempotency
+  key (session id plus a monotonically increasing per-session
+  sequence number); the server deduplicates by key and replays the
+  original accounting result for a duplicate, so a retry can never
+  double-count. On a failed submission (network error, timeout, or
+  non-2xx response) the client retries the SAME submission — same
+  key, same payload — with short backoff, at most 2 retries. At most
+  one submission may be unconfirmed at a time; if the retry budget
+  exhausts with the submission still unconfirmed, the client treats
+  the session as having REACHED the spend cutoff and pauses the live
+  session through the existing pause overlay with a notice naming
+  unconfirmed accounting, exactly as an unpriceable usage record
+  does. Live activity never continues past one unconfirmed
+  submission; unmetered operation is not a reachable state.
 - Credential handling: `OPENAI_API_KEY` server-side only; browser
   authenticates to the Realtime API only with server-minted ephemeral
   credentials; the long-lived key never appears in the client bundle,
@@ -403,7 +421,11 @@ exist in the Realtime server-event vocabulary.
    claim) and a settled success replaying without re-invocation;
    track-loss reacquisition followed by a successful resume; usage validation rejecting an unknown
    dimension key; an unpriceable usage record forcing the
-   spend-cutoff pause (fail-closed accounting); reset and a second
+   spend-cutoff pause (fail-closed accounting); a failed usage
+   submission retried with the same idempotency key and the server
+   accounting it exactly once on duplicate delivery; a usage
+   submission unconfirmed after retry exhaustion forcing the
+   spend-cutoff pause; reset and a second
    sequential session; frame sampling/recompression bounds. Tests
    mock the provider seam; no network calls in tests.
 6. UI design pass — binding style section (this REPLACES the prior
