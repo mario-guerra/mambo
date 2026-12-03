@@ -117,6 +117,36 @@ None. <Or the exhaustive list; anything unlisted is forbidden.>
   `Permitted new dependencies` is exhaustive — anything unlisted is
   forbidden.
 
+### Product-ticket pre-flight (learned from the MAMBO-10-02 cycles)
+
+Every item below that is skipped tends to cost one full escalation
+cycle. The case record and the rules' derivations live in
+`docs/reports/program-10/ticket-authoring-learnings.md`.
+
+- **External facts**: pin every API event name, payload shape, and
+  billing/usage semantic the implementation touches, dated and
+  verified against the reference. The planner must never need an
+  external fact the ticket does not state.
+- **AC reachability**: walk each acceptance criterion against the
+  pinned facts; any AC needing an exception to a pinned rule gets an
+  explicit scoped authorization.
+- **Failure polarity**: for every cap, budget, or validation, state
+  what happens on unknown input or a failed computation. Mechanisms
+  protecting money or safety fail closed, in writing.
+- **Recovery completeness**: every retry/pause/reconnect control gets
+  its full state machine — what re-arms it, what clears its guards.
+- **Concurrency authority**: every "exactly once"/"idempotent"/
+  "replay-safe" claim names its authorized serialization mechanism
+  and scope.
+- **Acceptance authority**: every AC names its verifier (offline test
+  suite, deterministic check, or operator acceptance after delivery);
+  inherently live criteria split mechanics (offline) from live
+  validation (operator), and live-call artifacts are never committed.
+- **Design language**: product tickets carry a binding style section
+  or design-system reference.
+- **Models and budget**: exact models, override variables, pricing
+  snapshot with date, and the cost math the ACs depend on.
+
 ## 4. Checking a ticket
 
 ```bash
