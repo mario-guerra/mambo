@@ -111,6 +111,25 @@ pub(crate) fn relative_age(now: DateTime<Utc>, instant: DateTime<Utc>) -> String
     }
 }
 
+/// Compact duration for live-progress notes (MAMBO-5-04): floor
+/// semantics, no `ago` suffix (`45s`, `5m`, `1h 15m`). Negative input
+/// clamps to `0s`. Never reads the clock.
+pub(crate) fn duration_short(seconds: i64) -> String {
+    let seconds = seconds.max(0);
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else if seconds < 3600 {
+        format!("{}m", seconds / 60)
+    } else {
+        let minutes = (seconds % 3600) / 60;
+        if minutes == 0 {
+            format!("{}h", seconds / 3600)
+        } else {
+            format!("{}h {minutes}m", seconds / 3600)
+        }
+    }
+}
+
 /// Money display (discovery §5.6): `$` + grouped integer part + exactly
 /// two decimals (`$1.57`, `$1,234.50`); negative values as `-$0.12`.
 pub(crate) fn format_usd(cost_usd: f64) -> String {

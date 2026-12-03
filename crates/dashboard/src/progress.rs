@@ -1,0 +1,698 @@
+//! MAMBO-5-04 live-progress model — pure, clock-free derivation.
+//!
+//! Every function is deterministic in its arguments (explicit `now`, no
+//! I/O): the stage pipeline strip, attempt counters against the frozen
+//! contract budgets, the honest elapsed/staleness tier, and the change
+//! fingerprint the polling client compares. Two durable sources feed it:
+//! stage facts from the newest stored envelope (written at stage
+//! completion) and execution-operation rows (written at dispatch, before
+//! the stage runs), so a stage in progress is visible before its first
+//! evidence lands. The model never claims percent completion for
+//! probabilistic stages — elapsed time is labeled as elapsed time.
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use chrono::{DateTime, Utc};
+use runs::{Queue, RunSummary, StageFact, StageOperation, SubStatus};
+use serde::Serialize;
+
+use crate::present;
+
+/// The planning loop's stage order (ticket §2.3).
+const PLANNING_PIPELINE: [&str; 6] = [
+    "architect",
+    "critique",
+    "pm",
+    "tickets",
+    "happy-gate",
+    "product",
+];
+
+/// The execution loop's stage order (ticket §2.3).
+const EXECUTION_PIPELINE: [&str; 4] = ["code", "review", "fix", "test"];
+
+/// Quiet badge threshold: ten minutes without a durable signal (§2.4).
+const QUIET_AFTER_SECONDS: i64 = 600;
+
+/// Stalled badge threshold: the 75-minute stage timeout (§2.4). Also the
+/// ceiling of the elapsed time bar.
+const STALLED_AFTER_SECONDS: i64 = 4500;
+
+/// The frozen stage contracts carrying loop budgets, embedded at build
+/// time (read-only — the files themselves are never touched). Only the
+/// looping stages declare `verdict_spec.max_loops`.
+const STAGE_CONTRACTS: [(&str, &str); 4] = [
+    (
+        "critique",
+        include_str!("../../../contracts/stages/critique.v0.json"),
+    ),
+    (
+        "happy-gate",
+        include_str!("../../../contracts/stages/happy-gate.v0.json"),
+    ),
+    (
+        "review",
+        include_str!("../../../contracts/stages/review.v0.json"),
+    ),
+    (
+        "test",
+        include_str!("../../../contracts/stages/test.v0.json"),
+    ),
+];
+
+/// The contract loop budget (`verdict_spec.max_loops`) for a stage, parsed
+/// once from the embedded frozen contracts. `None` for stages without one.
+fn attempt_budget(stage: &str) -> Option<u64> {
+    static BUDGETS: OnceLock<HashMap<&'static str, u64>> = OnceLock::new();
+    BUDGETS
+        .get_or_init(|| {
+            STAGE_CONTRACTS
+                .iter()
+                .filter_map(|(name, text)| {
+                    let contract: serde_json::Value = serde_json::from_str(text).ok()?;
+                    let budget = contract.get("verdict_spec")?.get("max_loops")?.as_u64()?;
+                    Some((*name, budget))
+                })
+                .collect()
+        })
+        .get(stage)
+        .copied()
+}
+
+/// One segment of the pipeline strip, display-ready.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct SegmentView {
+    pub(crate) name: &'static str,
+    /// `done` | `active` | `held` | `escalated` | `pending` — doubles as
+    /// the CSS class suffix.
+    pub(crate) state: &'static str,
+    /// Small visible annotation: attempt counter and/or hold count.
+    pub(crate) label: String,
+    /// Full tooltip text.
+    pub(crate) title: String,
+    /// Whether this segment pulses (the in-flight frontier only).
+    pub(crate) pulse: bool,
+}
+
+/// One run's live-progress view: the strip, the honest liveness fields,
+/// and the change fingerprint. Serialized verbatim on `/progress.json`.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ProgressView {
+    pub(crate) segments: Vec<SegmentView>,
+    /// `in <stage> for <duration>` (or the awaiting-first-evidence form);
+    /// empty when the run is not in flight.
+    pub(crate) stage_note: String,
+    /// The note's constant prefix — the client re-derives the live
+    /// duration from `stage_since` and re-attaches this text.
+    pub(crate) note_prefix: String,
+    /// RFC 3339 instant the duration counts from; empty when none.
+    pub(crate) stage_since: String,
+    /// The most recent durable timestamp: evidence arrival, stage fact,
+    /// or operation-row dispatch/completion — whichever is newest.
+    pub(crate) last_signal_at: String,
+    pub(crate) last_signal_age: String,
+    /// More than ten minutes of silence (in-flight runs only).
+    pub(crate) quiet: bool,
+    /// Silence past the 75-minute stage timeout (in-flight runs only).
+    pub(crate) stalled: bool,
+    /// Elapsed-in-stage bar (detail page): labeled elapsed time against
+    /// the 75-minute ceiling — never a completion claim.
+    pub(crate) show_bar: bool,
+    pub(crate) elapsed_pct: u8,
+    pub(crate) elapsed_text: String,
+    /// Change-detection signature folded into the row fingerprint.
+    pub(crate) signature: String,
+}
+
+/// Per-stage rollup from one source (envelope facts or operation rows).
+#[derive(Debug, Default, Clone)]
+struct StageTally {
+    latest_verdict: Option<String>,
+    attempts: u64,
+    holds: u64,
+    entries: u64,
+    open_since: Option<DateTime<Utc>>,
+}
+
+/// Derives the live-progress view for one run. `None` when the workflow
+/// type has no known stage pipeline (program chains, unknown) — the strip
+/// simply does not render, the quieter choice.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn run_progress(
+    summary: &RunSummary,
+    facts: &[StageFact],
+    ops: &[StageOperation],
+    now: DateTime<Utc>,
+) -> Option<ProgressView> {
+    let pipeline: &[&str] = match summary.workflow_type.as_str() {
+        "plan" => &PLANNING_PIPELINE,
+        "execute" => &EXECUTION_PIPELINE,
+        _ => return None,
+    };
+    let in_flight = summary.queue == Queue::InFlight;
+
+    // Envelope stage facts, grouped per pipeline stage. Envelope order is
+    // chronological, so the last entry's verdict is the latest.
+    let mut fact_tallies: HashMap<&str, StageTally> = HashMap::new();
+    let mut latest_fact_ended: Option<DateTime<Utc>> = None;
+    for fact in facts {
+        latest_fact_ended = latest_fact_ended.max(Some(fact.ended_at));
+        let Some(name) = pipeline.iter().find(|stage| **stage == fact.name) else {
+            continue;
+        };
+        let tally = fact_tallies.entry(name).or_default();
+        tally.entries += 1;
+        tally.attempts = tally.attempts.max(fact.attempts).max(tally.entries);
+        if fact.verdict == "hold" {
+            tally.holds += 1;
+        }
+        tally.latest_verdict = Some(fact.verdict.clone());
+    }
+
+    // Durable operation rows (execution runs): dispatch order; an open row
+    // marks the stage currently running and when it started. Where a stage
+    // has operation rows they are the single source for it, so facts never
+    // double-count attempts or holds.
+    let mut op_tallies: HashMap<&str, StageTally> = HashMap::new();
+    let mut last_op_signal: Option<DateTime<Utc>> = None;
+    let mut open_op: Option<(&str, DateTime<Utc>)> = None;
+    for op in ops {
+        last_op_signal = last_op_signal
+            .max(Some(op.dispatched_at))
+            .max(op.completed_at);
+        let Some(name) = pipeline.iter().find(|stage| **stage == op.stage_name) else {
+            continue;
+        };
+        let tally = op_tallies.entry(name).or_default();
+        tally.entries += 1;
+        tally.attempts = tally.attempts.max(u64::try_from(op.attempt).unwrap_or(0));
+        if op.completed {
+            if let Some(verdict) = &op.stage_verdict {
+                if verdict == "hold" {
+                    tally.holds += 1;
+                }
+                tally.latest_verdict = Some(verdict.clone());
+            }
+        } else {
+            tally.open_since = Some(op.dispatched_at);
+            open_op = Some((name, op.dispatched_at));
+        }
+    }
+
+    let tally_for = |name: &str| op_tallies.get(name).or_else(|| fact_tallies.get(name));
+    let advanced = |name: &str| {
+        tally_for(name)
+            .and_then(|tally| tally.latest_verdict.as_deref())
+            .is_some_and(|verdict| matches!(verdict, "pass" | "go" | "report"))
+    };
+    // The frontier: the first pipeline stage not advanced past.
+    let frontier = pipeline.iter().position(|stage| !advanced(stage));
+
+    // No durable started-marker and no evidence yet: the honest state is
+    // "awaiting first evidence", never a claimed active stage.
+    let awaiting_first = in_flight && facts.is_empty() && ops.is_empty();
+
+    // The active segment: an open operation row wins (durable
+    // started-marker); otherwise the in-flight frontier.
+    let active: Option<usize> = if awaiting_first {
+        None
+    } else if let Some((name, _)) = open_op {
+        pipeline.iter().position(|stage| *stage == name)
+    } else if in_flight {
+        frontier
+    } else {
+        None
+    };
+
+    // Escalated runs mark the named gate's segment; when the gate names no
+    // pipeline stage, the frontier (or the last touched stage) carries it.
+    let escalated_gate = match &summary.sub_status {
+        SubStatus::EscalationGate(gate) => Some(gate.as_str()),
+        _ => None,
+    };
+    let escalated_target: Option<usize> = if summary.queue == Queue::Escalated {
+        pipeline
+            .iter()
+            .position(|stage| Some(*stage) == escalated_gate)
+            .or(frontier)
+            .or_else(|| {
+                pipeline
+                    .iter()
+                    .rposition(|stage| tally_for(stage).is_some())
+            })
+    } else {
+        None
+    };
+
+    // The honest stage note and the instant its duration counts from.
+    let (note_prefix, since): (String, Option<DateTime<Utc>>) = if awaiting_first {
+        let prefix = if summary.sub_status == SubStatus::DispatchedAwaitingEvidence {
+            "stage dispatched, awaiting first evidence —"
+        } else {
+            "awaiting first evidence —"
+        };
+        (prefix.to_owned(), Some(summary.last_activity_at))
+    } else if let Some(index) = active {
+        let stage_since = tally_for(pipeline[index])
+            .and_then(|tally| tally.open_since)
+            .unwrap_or_else(|| {
+                // No durable started-marker for this stage: fall back to
+                // the newest evidence arrival.
+                summary
+                    .last_activity_at
+                    .max(latest_fact_ended.unwrap_or(summary.last_activity_at))
+            });
+        (format!("in {} for", pipeline[index]), Some(stage_since))
+    } else {
+        (String::new(), None)
+    };
+    let stage_note = match since {
+        Some(instant) => format!(
+            "{note_prefix} {}",
+            present::duration_short((now - instant).num_seconds())
+        ),
+        None => String::new(),
+    };
+
+    // Liveness keys off the most recent durable timestamp of any kind.
+    let last_signal_at = [
+        Some(summary.last_activity_at),
+        last_op_signal,
+        latest_fact_ended,
+    ]
+    .into_iter()
+    .flatten()
+    .max()
+    .unwrap_or(summary.last_activity_at);
+    let silence = (now - last_signal_at).num_seconds();
+    let quiet = in_flight && silence > QUIET_AFTER_SECONDS;
+    let stalled = in_flight && silence > STALLED_AFTER_SECONDS;
+
+    // Elapsed-in-stage against the 75-minute ceiling — explicitly labeled
+    // as elapsed time, never completion.
+    let (show_bar, elapsed_pct, elapsed_text) = match (in_flight, since) {
+        (true, Some(instant)) => {
+            let seconds = (now - instant).num_seconds().max(0);
+            let pct = u8::try_from((seconds * 100 / STALLED_AFTER_SECONDS).min(100)).unwrap_or(100);
+            (
+                true,
+                pct,
+                format!(
+                    "elapsed {} of 75m stage ceiling",
+                    present::duration_short(seconds)
+                ),
+            )
+        }
+        _ => (false, 0_u8, String::new()),
+    };
+
+    let mut segments = Vec::with_capacity(pipeline.len());
+    for (index, name) in pipeline.iter().enumerate() {
+        let tally = tally_for(name);
+        let verdict = tally.and_then(|tally| tally.latest_verdict.clone());
+        let attempts = tally.map_or(0, |tally| tally.attempts);
+        let holds = tally.map_or(0, |tally| tally.holds);
+        let state: &'static str = if escalated_target == Some(index) {
+            "escalated"
+        } else if active == Some(index) {
+            if verdict.as_deref() == Some("hold") {
+                "held"
+            } else {
+                "active"
+            }
+        } else if verdict.as_deref() == Some("hold") {
+            "held"
+        } else if tally.is_some() {
+            "done"
+        } else {
+            "pending"
+        };
+        let pulse = in_flight && active == Some(index);
+        let budget = attempt_budget(name);
+        let mut label_parts: Vec<String> = Vec::new();
+        if let Some(budget) = budget
+            && attempts > 0
+            && (pulse || state == "held" || attempts > 1)
+        {
+            label_parts.push(format!("{attempts}/{budget}"));
+        }
+        if holds > 0 && (state == "held" || state == "escalated") {
+            label_parts.push(if holds == 1 {
+                "1 hold".to_owned()
+            } else {
+                format!("{holds} holds")
+            });
+        }
+        let mut title = format!("{name}: {state}");
+        if attempts > 0 {
+            title.push_str(&format!(", attempt {attempts}"));
+            if let Some(budget) = budget {
+                title.push_str(&format!(" of {budget}"));
+            }
+        }
+        if holds > 0 {
+            title.push_str(&format!(
+                ", {holds} hold{}",
+                if holds == 1 { "" } else { "s" }
+            ));
+        }
+        segments.push(SegmentView {
+            name,
+            state,
+            label: label_parts.join(" · "),
+            title,
+            pulse,
+        });
+    }
+
+    let signature_segments: Vec<String> = segments
+        .iter()
+        .map(|segment| format!("{}:{}:{}", segment.name, segment.state, segment.label))
+        .collect();
+    let tier = if stalled {
+        "stalled"
+    } else if quiet {
+        "quiet"
+    } else {
+        "fresh"
+    };
+    let signature = format!(
+        "{}|{}|{}|{}",
+        signature_segments.join(","),
+        tier,
+        last_signal_at.timestamp_micros(),
+        since.map_or(0, |instant| instant.timestamp_micros()),
+    );
+
+    Some(ProgressView {
+        segments,
+        stage_note,
+        note_prefix,
+        stage_since: since.map_or_else(String::new, |instant| {
+            instant.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        }),
+        last_signal_at: last_signal_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        last_signal_age: present::relative_age(now, last_signal_at),
+        quiet,
+        stalled,
+        show_bar,
+        elapsed_pct,
+        elapsed_text,
+        signature,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn at(epoch: i64) -> DateTime<Utc> {
+        Utc.timestamp_opt(epoch, 0).unwrap()
+    }
+
+    /// Fixture base instant and a summary builder for progress scenarios.
+    const BASE: i64 = 1_767_000_000;
+
+    fn summary(
+        workflow_type: &str,
+        queue: Queue,
+        sub_status: SubStatus,
+        last_activity: i64,
+    ) -> RunSummary {
+        RunSummary {
+            request_id: "01900000-0000-7000-8000-000000000001".to_owned(),
+            parent_request_id: None,
+            workflow_type: workflow_type.to_owned(),
+            ticket_path: "docs/tickets/phase-5/MAMBO-5-04.md".to_owned(),
+            risk_tier: "T2".to_owned(),
+            queue,
+            sub_status,
+            first_activity_at: at(BASE),
+            last_activity_at: at(last_activity),
+            evidence_record_count: 2,
+        }
+    }
+
+    fn fact(name: &str, verdict: &str, attempts: u64, ended: i64) -> StageFact {
+        StageFact {
+            name: name.to_owned(),
+            verdict: verdict.to_owned(),
+            attempts,
+            started_at: at(ended - 60),
+            ended_at: at(ended),
+        }
+    }
+
+    fn op(
+        stage: &str,
+        attempt: i64,
+        verdict: Option<&str>,
+        dispatched: i64,
+        completed: Option<i64>,
+    ) -> StageOperation {
+        StageOperation {
+            stage_name: stage.to_owned(),
+            attempt,
+            completed: completed.is_some(),
+            stage_verdict: verdict.map(str::to_owned),
+            dispatched_at: at(dispatched),
+            completed_at: completed.map(at),
+        }
+    }
+
+    fn seg<'a>(view: &'a ProgressView, name: &str) -> &'a SegmentView {
+        view.segments
+            .iter()
+            .find(|segment| segment.name == name)
+            .expect("segment present")
+    }
+
+    #[test]
+    fn budgets_come_from_the_frozen_contracts() {
+        assert_eq!(attempt_budget("critique"), Some(4));
+        assert_eq!(attempt_budget("happy-gate"), Some(3));
+        assert_eq!(attempt_budget("review"), Some(3));
+        assert_eq!(attempt_budget("test"), Some(2));
+        assert_eq!(attempt_budget("code"), None);
+        assert_eq!(attempt_budget("architect"), None);
+    }
+
+    #[test]
+    fn program_and_unknown_workflows_have_no_strip() {
+        for workflow in ["program", "unknown", "feature"] {
+            let summary = summary(workflow, Queue::InFlight, SubStatus::Planning, BASE);
+            assert!(run_progress(&summary, &[], &[], at(BASE + 60)).is_none());
+        }
+    }
+
+    /// Fixture 1 (§3): a planning run mid-critique with one hold — the
+    /// critique segment is amber, pulsing, counts its hold and shows the
+    /// attempt counter against the contract budget of 4.
+    #[test]
+    fn planning_run_mid_critique_with_one_hold() {
+        let summary = summary("plan", Queue::InFlight, SubStatus::Planning, BASE + 600);
+        let facts = [
+            fact("architect", "report", 1, BASE + 300),
+            fact("critique", "hold", 1, BASE + 600),
+        ];
+        let view = run_progress(&summary, &facts, &[], at(BASE + 900)).expect("plan strip");
+        assert_eq!(view.segments.len(), 6);
+        assert_eq!(seg(&view, "architect").state, "done");
+        let critique = seg(&view, "critique");
+        assert_eq!(critique.state, "held");
+        assert!(critique.pulse, "the frontier segment pulses");
+        assert_eq!(critique.label, "1/4 · 1 hold");
+        assert!(critique.title.contains("attempt 1 of 4"));
+        assert!(critique.title.contains("1 hold"));
+        for pending in ["pm", "tickets", "happy-gate", "product"] {
+            assert_eq!(seg(&view, pending).state, "pending");
+        }
+        assert_eq!(view.stage_note, "in critique for 5m");
+        assert!(!view.quiet);
+        assert!(!view.stalled);
+    }
+
+    /// Fixture 2 (§3): a converged plan — every touched segment is done,
+    /// nothing pulses, no liveness badges (the run is out of flight).
+    #[test]
+    fn converged_plan_is_calm() {
+        let summary = summary(
+            "plan",
+            Queue::AwaitingRatification,
+            SubStatus::Converged,
+            BASE + 900,
+        );
+        let facts = [
+            fact("architect", "report", 1, BASE + 100),
+            fact("critique", "go", 2, BASE + 200),
+            fact("pm", "report", 1, BASE + 300),
+            fact("tickets", "report", 1, BASE + 400),
+            fact("happy-gate", "go", 1, BASE + 500),
+            fact("product", "report", 1, BASE + 600),
+        ];
+        let view = run_progress(&summary, &facts, &[], at(BASE + 7200)).expect("plan strip");
+        assert!(view.segments.iter().all(|segment| segment.state == "done"));
+        assert!(view.segments.iter().all(|segment| !segment.pulse));
+        assert_eq!(view.stage_note, "");
+        assert!(!view.quiet, "liveness badges apply to in-flight runs only");
+        assert!(!view.stalled);
+        assert!(!view.show_bar);
+    }
+
+    /// Fixture 3 (§3): an execution run mid-review on attempt 2 of 3 — the
+    /// open operation row marks review active (pulsing) with the counter
+    /// against the contract budget, started at the row's dispatch time.
+    #[test]
+    fn execution_run_mid_review_attempt_two_of_three() {
+        let summary = summary(
+            "execute",
+            Queue::InFlight,
+            SubStatus::DispatchedAwaitingEvidence,
+            BASE + 300,
+        );
+        let facts = [fact("code", "report", 1, BASE + 300)];
+        let ops = [
+            op("code", 1, Some("report"), BASE, Some(BASE + 300)),
+            op("review", 1, Some("hold"), BASE + 310, Some(BASE + 500)),
+            op("fix", 1, Some("report"), BASE + 510, Some(BASE + 700)),
+            op("review", 2, None, BASE + 710, None),
+        ];
+        let view = run_progress(&summary, &facts, &ops, at(BASE + 1010)).expect("exec strip");
+        assert_eq!(seg(&view, "code").state, "done");
+        let review = seg(&view, "review");
+        assert!(review.state == "held" || review.state == "active");
+        assert!(review.pulse, "the running segment pulses");
+        assert!(review.label.contains("2/3"), "label: {}", review.label);
+        assert_eq!(seg(&view, "fix").state, "done");
+        assert_eq!(seg(&view, "test").state, "pending");
+        // Duration counts from the open row's dispatch, not from evidence.
+        assert_eq!(view.stage_note, "in review for 5m");
+        assert!(view.show_bar);
+        assert!(view.elapsed_text.starts_with("elapsed 5m of 75m"));
+        // The open dispatch is the newest durable signal: not quiet.
+        assert!(!view.quiet);
+    }
+
+    /// Fixture 4 (§3): an escalated run marks the named gate's segment.
+    #[test]
+    fn escalated_run_marks_the_gate_segment() {
+        let summary = summary(
+            "execute",
+            Queue::Escalated,
+            SubStatus::EscalationGate("review".to_owned()),
+            BASE + 900,
+        );
+        let facts = [
+            fact("code", "report", 1, BASE + 300),
+            fact("review", "hold", 1, BASE + 500),
+            fact("review", "hold", 2, BASE + 700),
+            fact("review", "hold", 3, BASE + 900),
+        ];
+        let view = run_progress(&summary, &facts, &[], at(BASE + 1200)).expect("exec strip");
+        let review = seg(&view, "review");
+        assert_eq!(review.state, "escalated");
+        assert!(!review.pulse, "escalated runs do not pulse");
+        assert!(review.label.contains("3 holds"), "label: {}", review.label);
+        assert_eq!(view.stage_note, "", "no in-stage claim once escalated");
+        assert!(!view.quiet);
+        assert!(!view.stalled);
+    }
+
+    /// Fixture 5 (§3): more than ten minutes of silence — quiet, not
+    /// stalled.
+    #[test]
+    fn quiet_badge_past_ten_minutes_of_silence() {
+        let summary = summary("plan", Queue::InFlight, SubStatus::Planning, BASE);
+        let facts = [fact("architect", "report", 1, BASE)];
+        let view = run_progress(&summary, &facts, &[], at(BASE + 661)).expect("plan strip");
+        assert!(view.quiet);
+        assert!(!view.stalled);
+        let fresh = run_progress(&summary, &facts, &[], at(BASE + 599)).expect("plan strip");
+        assert!(!fresh.quiet);
+    }
+
+    /// Fixture 6 (§3): silence past the 75-minute stage timeout — stalled.
+    #[test]
+    fn stalled_badge_past_seventy_five_minutes() {
+        let summary = summary("plan", Queue::InFlight, SubStatus::Planning, BASE);
+        let facts = [fact("architect", "report", 1, BASE)];
+        let view = run_progress(&summary, &facts, &[], at(BASE + 4561)).expect("plan strip");
+        assert!(view.stalled);
+        assert!(view.quiet);
+        let not_yet = run_progress(&summary, &facts, &[], at(BASE + 4499)).expect("plan strip");
+        assert!(!not_yet.stalled);
+    }
+
+    /// Refinement: a dispatched execution with zero evidence and no
+    /// durable operation rows claims no active stage — the note says so
+    /// honestly and counts from the newest durable timestamp.
+    #[test]
+    fn dispatched_without_evidence_or_operations_is_honest() {
+        let summary = summary(
+            "execute",
+            Queue::InFlight,
+            SubStatus::DispatchedAwaitingEvidence,
+            BASE,
+        );
+        let view = run_progress(&summary, &[], &[], at(BASE + 2700)).expect("exec strip");
+        assert!(
+            view.segments
+                .iter()
+                .all(|segment| segment.state == "pending")
+        );
+        assert_eq!(
+            view.stage_note,
+            "stage dispatched, awaiting first evidence — 45m"
+        );
+        assert!(view.quiet, "45 minutes of silence is quiet");
+        assert!(!view.stalled);
+    }
+
+    /// Refinement: the same dispatched run with a durable operation row is
+    /// marked active from the row's start time even with zero evidence,
+    /// and the dispatch counts as the latest signal (not quiet).
+    #[test]
+    fn dispatched_with_open_operation_row_shows_the_running_stage() {
+        let summary = summary(
+            "execute",
+            Queue::InFlight,
+            SubStatus::DispatchedAwaitingEvidence,
+            BASE,
+        );
+        let ops = [op("code", 1, None, BASE + 60, None)];
+        let view = run_progress(&summary, &[], &ops, at(BASE + 2760)).expect("exec strip");
+        let code = seg(&view, "code");
+        assert_eq!(code.state, "active");
+        assert!(code.pulse);
+        assert_eq!(view.stage_note, "in code for 45m");
+        assert!(
+            view.quiet,
+            "45m since the dispatch marker with nothing after it is quiet"
+        );
+        assert!(!view.stalled);
+        assert!(view.show_bar);
+        assert_eq!(view.elapsed_pct, 60, "45m of the 75m ceiling");
+    }
+
+    /// The fingerprint signature changes on material transitions and is
+    /// stable across pure clock advancement.
+    #[test]
+    fn signature_tracks_material_change_only() {
+        let summary = summary("plan", Queue::InFlight, SubStatus::Planning, BASE + 600);
+        let facts = [fact("architect", "report", 1, BASE + 300)];
+        let first = run_progress(&summary, &facts, &[], at(BASE + 700)).expect("strip");
+        let later = run_progress(&summary, &facts, &[], at(BASE + 760)).expect("strip");
+        assert_eq!(first.signature, later.signature, "clock-only advance");
+        let with_hold = [
+            fact("architect", "report", 1, BASE + 300),
+            fact("critique", "hold", 1, BASE + 650),
+        ];
+        let changed = run_progress(&summary, &with_hold, &[], at(BASE + 760)).expect("strip");
+        assert_ne!(first.signature, changed.signature);
+        // Crossing into quiet is a material change too (the badge appears).
+        let quiet = run_progress(&summary, &facts, &[], at(BASE + 1300)).expect("strip");
+        assert_ne!(first.signature, quiet.signature);
+    }
+}

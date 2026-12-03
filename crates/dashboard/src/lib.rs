@@ -17,6 +17,7 @@
 //! partial page.
 
 mod present;
+mod progress;
 
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
@@ -32,10 +33,12 @@ use axum::routing::get;
 use chrono::{DateTime, SecondsFormat, Utc};
 use runs::{
     EscalationDisposition, ModelSpend, Queue, RunDetail, RunSpend, RunSummary, RunsError,
-    RunsFilter, RunsStore, SpendReport, StageSpend, SubStatus, TicketStatus, TicketStatusOutcome,
-    TimelineEvent,
+    RunsFilter, RunsStore, SpendReport, StageFact, StageOperation, StageSpend, SubStatus,
+    TicketStatus, TicketStatusOutcome, TimelineEvent,
 };
 use serde::Deserialize;
+
+use progress::{ProgressView, run_progress};
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use uuid::Uuid;
@@ -102,6 +105,8 @@ pub fn router(state: DashboardState) -> Router {
         .route("/artifacts/{digest}", get(artifact))
         .route("/spend", get(spend))
         .route("/ticket", get(ticket_status_page))
+        .route("/progress.json", get(progress_json))
+        .route("/assets/live.js", get(live_js))
         .with_state(state)
 }
 
@@ -148,16 +153,134 @@ async fn index(State(state): State<DashboardState>, Query(params): Query<IndexPa
         Ok(summaries) => summaries,
         Err(error) => return database_error_page(&error),
     };
-    // Render-time `now`, captured once per request after the store read
-    // (SALSA-3-22 discovery §5.4) — call count and order are unchanged.
+    let inputs = match stage_inputs(&state.store, &summaries).await {
+        Ok(inputs) => inputs,
+        Err(error) => return database_error_page(&error),
+    };
+    // Render-time `now`, captured once per request after every store read
+    // (SALSA-3-22 discovery §5.4).
     let now = Utc::now();
+    let progress_of = progress_map(&summaries, &inputs, now);
     let depths = QueueDepths::tally(&summaries);
-    let rows = lineage_rows(&summaries, filter, now);
+    let rows = lineage_rows(&summaries, filter, now, &progress_of);
     render(&IndexTemplate {
         depths,
         filter_label: filter.map_or("all", Queue::as_str),
         rows,
     })
+}
+
+/// Stage facts (newest stored envelope) and durable operation rows for a
+/// set of runs — the live-progress inputs, both SELECT-only batched reads.
+struct StageInputs {
+    facts: HashMap<String, Vec<StageFact>>,
+    ops: HashMap<String, Vec<StageOperation>>,
+}
+
+async fn stage_inputs(
+    store: &RunsStore,
+    summaries: &[RunSummary],
+) -> Result<StageInputs, RunsError> {
+    let ids: Vec<String> = summaries
+        .iter()
+        .map(|summary| summary.request_id.clone())
+        .collect();
+    Ok(StageInputs {
+        facts: store.stage_facts(&ids).await?,
+        ops: store.stage_operations(&ids).await?,
+    })
+}
+
+/// Derives the per-run progress views (pure, clock-free given `now`).
+fn progress_map(
+    summaries: &[RunSummary],
+    inputs: &StageInputs,
+    now: DateTime<Utc>,
+) -> HashMap<String, ProgressView> {
+    let empty_facts: Vec<StageFact> = Vec::new();
+    let empty_ops: Vec<StageOperation> = Vec::new();
+    summaries
+        .iter()
+        .filter_map(|summary| {
+            let facts = inputs
+                .facts
+                .get(&summary.request_id)
+                .unwrap_or(&empty_facts);
+            let ops = inputs.ops.get(&summary.request_id).unwrap_or(&empty_ops);
+            run_progress(summary, facts, ops, now).map(|view| (summary.request_id.clone(), view))
+        })
+        .collect()
+}
+
+/// Read-only JSON poll target for the live client: the fingerprints of
+/// exactly the rows the index renders (same optional `?queue=` filter,
+/// same lineage order), so the client can detect material change without
+/// re-reading pages. SELECT-only, `no-store`.
+async fn progress_json(
+    State(state): State<DashboardState>,
+    Query(params): Query<IndexParams>,
+) -> Response {
+    let filter = match params.queue.as_deref() {
+        None => None,
+        Some(value) => match parse_queue(value) {
+            Some(queue) => Some(queue),
+            None => {
+                return (StatusCode::BAD_REQUEST, "unknown queue filter\n").into_response();
+            }
+        },
+    };
+    let summaries = match state.store.list(&RunsFilter::default()).await {
+        Ok(summaries) => summaries,
+        Err(error) => return database_error_page(&error),
+    };
+    let inputs = match stage_inputs(&state.store, &summaries).await {
+        Ok(inputs) => inputs,
+        Err(error) => return database_error_page(&error),
+    };
+    let now = Utc::now();
+    let progress_of = progress_map(&summaries, &inputs, now);
+    let rows = lineage_rows(&summaries, filter, now, &progress_of);
+    let body = serde_json::json!({
+        "generated_at": ts(&now),
+        "runs": rows
+            .iter()
+            .map(|row| {
+                serde_json::json!({
+                    "request_id": row.request_id,
+                    "fingerprint": row.fingerprint,
+                })
+            })
+            .collect::<Vec<_>>(),
+    });
+    match serde_json::to_string(&body) {
+        Ok(json) => (
+            [
+                (header::CONTENT_TYPE, "application/json"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            json,
+        )
+            .into_response(),
+        Err(error) => {
+            eprintln!("dashboard: progress serialization failed: {error}");
+            internal_error_page()
+        }
+    }
+}
+
+/// The hand-written polling client, embedded at build time and served by
+/// the dashboard itself — no package registry, no CDN, no external URL.
+async fn live_js() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        include_str!("../assets/live.js"),
+    )
+        .into_response()
 }
 
 /// Per-run timeline. Sequential paired reads, `list` first (header counts),
@@ -198,12 +321,20 @@ async fn run_detail(
             Err(error) => return database_error_page(&error),
         }
     }
+    // Live-progress inputs for this run and its inlined children only.
+    let mut page_summaries: Vec<RunSummary> = vec![detail.summary.clone()];
+    page_summaries.extend(children.iter().map(|child| child.summary.clone()));
+    let inputs = match stage_inputs(&state.store, &page_summaries).await {
+        Ok(inputs) => inputs,
+        Err(error) => return database_error_page(&error),
+    };
     // Render-time `now`, captured once per request after all store
     // reads succeed (SALSA-3-22 discovery §5.4).
     let now = Utc::now();
+    let progress_of = progress_map(&page_summaries, &inputs, now);
     render(&DetailTemplate {
         depths: QueueDepths::tally(&summaries),
-        run: DetailView::from_detail(&detail, &children, now),
+        run: DetailView::from_detail(&detail, &children, &progress_of, now),
     })
 }
 
@@ -383,6 +514,13 @@ struct RunRowView {
     last_activity_at: String,
     last_activity_age: String,
     evidence_record_count: i64,
+    /// Live stage-pipeline progress; `None` for workflows without a known
+    /// pipeline (the strip simply does not render).
+    progress: Option<ProgressView>,
+    /// Material-change fingerprint the polling client compares; durations
+    /// and ages are deliberately excluded so pure clock advance never
+    /// reads as change.
+    fingerprint: String,
 }
 
 impl RunRowView {
@@ -407,7 +545,25 @@ impl RunRowView {
             last_activity_at: ts(&summary.last_activity_at),
             last_activity_age: present::relative_age(now, summary.last_activity_at),
             evidence_record_count: summary.evidence_record_count,
+            progress: None,
+            fingerprint: format!(
+                "{}|{}|{}|{}",
+                summary.queue.as_str(),
+                summary.sub_status.label(),
+                summary.evidence_record_count,
+                summary.last_activity_at.timestamp_micros(),
+            ),
         }
+    }
+
+    /// Attaches the run's progress view and folds its signature into the
+    /// change fingerprint.
+    fn with_progress(mut self, progress: Option<ProgressView>) -> Self {
+        if let Some(view) = progress {
+            self.fingerprint = format!("{}|{}", self.fingerprint, view.signature);
+            self.progress = Some(view);
+        }
+        self
     }
 }
 
@@ -423,6 +579,7 @@ fn lineage_rows(
     summaries: &[RunSummary],
     filter: Option<Queue>,
     now: DateTime<Utc>,
+    progress_of: &HashMap<String, ProgressView>,
 ) -> Vec<RunRowView> {
     let visible: Vec<&RunSummary> = summaries
         .iter()
@@ -458,9 +615,13 @@ fn lineage_rows(
             .iter()
             .find(|candidate| candidate.request_id == leader_id)
             .expect("group leader is in the visible set");
-        rows.push(RunRowView::from_summary(leader, now));
+        rows.push(
+            RunRowView::from_summary(leader, now)
+                .with_progress(progress_of.get(leader_id).cloned()),
+        );
         for child in children_of.get(leader_id).into_iter().flatten() {
-            let mut row = RunRowView::from_summary(child, now);
+            let mut row = RunRowView::from_summary(child, now)
+                .with_progress(progress_of.get(&child.request_id).cloned());
             row.child = true;
             rows.push(row);
         }
@@ -778,17 +939,23 @@ struct DetailView {
 }
 
 impl DetailView {
-    fn from_detail(detail: &RunDetail, children: &[RunDetail], now: DateTime<Utc>) -> Self {
+    fn from_detail(
+        detail: &RunDetail,
+        children: &[RunDetail],
+        progress_of: &HashMap<String, ProgressView>,
+        now: DateTime<Utc>,
+    ) -> Self {
         let children: Vec<ChildRunView> = children
             .iter()
-            .map(|child| ChildRunView::from_detail(child, now))
+            .map(|child| ChildRunView::from_detail(child, progress_of, now))
             .collect();
         // The plan page keeps refreshing while any inlined execution run
         // is still moving, even after the plan request itself settled.
         let refresh =
             queue_active(detail.summary.queue) || children.iter().any(|child| child.active);
         Self {
-            summary: RunRowView::from_summary(&detail.summary, now),
+            summary: RunRowView::from_summary(&detail.summary, now)
+                .with_progress(progress_of.get(&detail.summary.request_id).cloned()),
             events: detail
                 .events
                 .iter()
@@ -818,9 +985,14 @@ struct ChildRunView {
 }
 
 impl ChildRunView {
-    fn from_detail(detail: &RunDetail, now: DateTime<Utc>) -> Self {
+    fn from_detail(
+        detail: &RunDetail,
+        progress_of: &HashMap<String, ProgressView>,
+        now: DateTime<Utc>,
+    ) -> Self {
         Self {
-            summary: RunRowView::from_summary(&detail.summary, now),
+            summary: RunRowView::from_summary(&detail.summary, now)
+                .with_progress(progress_of.get(&detail.summary.request_id).cloned()),
             events: detail
                 .events
                 .iter()
@@ -1373,6 +1545,8 @@ mod tests {
             "/runs/some-id",
             "/spend",
             "/ticket",
+            "/progress.json",
+            "/assets/live.js",
             digest_path.as_str(),
         ] {
             for method in ["POST", "PUT", "PATCH", "DELETE"] {
@@ -1611,6 +1785,7 @@ mod tests {
             "/runs/0193c9e4-7f3a-7000-8000-0123456789ab",
             "/spend",
             "/ticket?ticket=SALSA-3-33",
+            "/progress.json",
         ] {
             let (status, body) = send(
                 offline_router(),
@@ -1634,6 +1809,46 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// MAMBO-5-04: the polling client is embedded and served by the
+    /// dashboard itself — database-independent, same-origin, non-cacheable.
+    #[tokio::test]
+    async fn live_client_is_served_by_the_dashboard_itself() {
+        let response = offline_router()
+            .oneshot(Request::get("/assets/live.js").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let headers = response.headers().clone();
+        assert_eq!(
+            headers.get(header::CONTENT_TYPE).unwrap(),
+            "text/javascript; charset=utf-8"
+        );
+        assert_eq!(
+            headers.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+            "nosniff"
+        );
+        assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
+        let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(text.contains("/progress.json"), "polls the progress feed");
+        assert!(!text.contains("http://"), "no external URLs");
+        assert!(!text.contains("https://"), "no external URLs");
+    }
+
+    /// MAMBO-5-04: the progress feed validates `?queue=` before any
+    /// database access, exactly like the index.
+    #[tokio::test]
+    async fn progress_feed_rejects_unknown_queue_before_any_database_access() {
+        let (status, _) = send(
+            offline_router(),
+            Request::get("/progress.json?queue=bogus")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     // -- SALSA-3-22 presentation tests (rendered HTML, DB-free). --------
@@ -1686,7 +1901,7 @@ mod tests {
         };
         DetailTemplate {
             depths: QueueDepths::tally(std::slice::from_ref(&detail.summary)),
-            run: DetailView::from_detail(&detail, &[], test_now()),
+            run: DetailView::from_detail(&detail, &[], &HashMap::new(), test_now()),
         }
         .render()
         .expect("detail template renders")
@@ -2033,7 +2248,6 @@ mod tests {
         .expect("spend renders");
         for (page, html) in [("index", &index), ("detail", &detail), ("spend", &spend)] {
             assert!(html.contains("<style>"), "{page} carries the inline CSS");
-            assert!(!html.contains("<script"), "{page} has no scripts");
             assert!(
                 !html.contains("href=\"http"),
                 "{page} has no external links"
@@ -2042,6 +2256,21 @@ mod tests {
             assert!(!html.contains("url(http"), "{page} CSS fetches nothing");
             assert!(!html.contains("@import"), "{page} CSS imports nothing");
         }
+        // MAMBO-5-04: index and detail carry exactly one script — the
+        // dashboard-served polling client, a same-origin absolute path,
+        // never an external URL. Spend stays entirely script-free.
+        for (page, html) in [("index", &index), ("detail", &detail)] {
+            assert_eq!(
+                html.matches("<script").count(),
+                1,
+                "{page} has exactly one script tag"
+            );
+            assert!(
+                html.contains("<script src=\"/assets/live.js\" defer></script>"),
+                "{page} loads only the dashboard-served client"
+            );
+        }
+        assert!(!spend.contains("<script"), "spend has no scripts");
     }
 
     /// AC7: every page keeps its frozen empty-state message.
@@ -2089,7 +2318,7 @@ mod tests {
         };
         DetailTemplate {
             depths: QueueDepths::tally(std::slice::from_ref(&detail.summary)),
-            run: DetailView::from_detail(&detail, &[], test_now()),
+            run: DetailView::from_detail(&detail, &[], &HashMap::new(), test_now()),
         }
         .render()
         .expect("detail template renders")
@@ -2180,6 +2409,174 @@ mod tests {
         assert!(!stopped.contains("http-equiv=\"refresh\""));
     }
 
+    // -- MAMBO-5-04 live-progress rendering (template-level, DB-free). --
+
+    /// A planning summary with real workflow typing for progress views.
+    fn plan_summary(queue: Queue, sub_status: runs::SubStatus) -> RunSummary {
+        let mut summary = uuid_summary(queue);
+        summary.workflow_type = "plan".to_owned();
+        summary.sub_status = sub_status;
+        summary
+    }
+
+    /// The meta refresh is now the no-JS fallback: present for active
+    /// views but always inside `<noscript>`, so the polling client and
+    /// the fallback never both drive the page.
+    #[test]
+    fn refresh_meta_is_wrapped_in_noscript_on_both_pages() {
+        const WRAPPED: &str = "<noscript><meta http-equiv=\"refresh\" content=\"30\"></noscript>";
+        let index = IndexTemplate {
+            depths: QueueDepths::tally(&[summary("a", Queue::InFlight)]),
+            filter_label: "all",
+            rows: Vec::new(),
+        }
+        .render()
+        .expect("index renders");
+        assert!(index.contains(WRAPPED));
+        let detail = render_detail_for(
+            Queue::InFlight,
+            runs::SubStatus::ExecutionDispatched,
+            Vec::new(),
+        );
+        assert!(detail.contains(WRAPPED));
+    }
+
+    /// The index renders the stage strip with held/pending segments, the
+    /// attempt counter against the contract budget, the live stage note,
+    /// and the change-detection data attributes; the live client is the
+    /// one dashboard-served script.
+    #[test]
+    fn index_renders_progress_strip_note_and_change_attributes() {
+        let row = plan_summary(Queue::InFlight, runs::SubStatus::Planning);
+        let facts = vec![
+            runs::StageFact {
+                name: "architect".to_owned(),
+                verdict: "report".to_owned(),
+                attempts: 1,
+                started_at: Utc.timestamp_opt(1_766_992_810, 0).unwrap(),
+                ended_at: Utc.timestamp_opt(1_766_992_850, 0).unwrap(),
+            },
+            runs::StageFact {
+                name: "critique".to_owned(),
+                verdict: "hold".to_owned(),
+                attempts: 1,
+                started_at: Utc.timestamp_opt(1_766_992_860, 0).unwrap(),
+                ended_at: Utc.timestamp_opt(1_766_992_900, 0).unwrap(),
+            },
+        ];
+        let mut progress_of = HashMap::new();
+        progress_of.insert(
+            row.request_id.clone(),
+            run_progress(&row, &facts, &[], test_now()).expect("plan strip"),
+        );
+        let listing = vec![row];
+        let html = IndexTemplate {
+            depths: QueueDepths::tally(&listing),
+            filter_label: "all",
+            rows: lineage_rows(&listing, None, test_now(), &progress_of),
+        }
+        .render()
+        .expect("index renders");
+        assert!(html.contains("data-request-id=\"0193c9e4-7f3a-7000-8000-0123456789ab\""));
+        assert!(html.contains("data-fingerprint=\""));
+        assert!(html.contains("seg-done\""), "architect renders done");
+        assert!(
+            html.contains("seg-held seg-pulse"),
+            "the held frontier pulses"
+        );
+        assert!(html.contains("1/4"), "attempt counter against budget 4");
+        assert!(html.contains("1 hold"), "hold count is visible");
+        assert!(
+            html.contains("seg-pending\""),
+            "untouched stages are pending"
+        );
+        assert!(html.contains("in critique for 1m"), "honest stage note");
+        assert!(html.contains("data-note-prefix=\"in critique for\""));
+        assert!(html.contains("data-since=\""));
+        assert!(html.contains("id=\"live-indicator\""));
+        assert!(html.contains("data-kind=\"index\""));
+        assert!(html.contains("<script src=\"/assets/live.js\" defer></script>"));
+        assert!(
+            !html.to_lowercase().contains("% complete"),
+            "no percent-complete claims anywhere"
+        );
+    }
+
+    /// The detail page renders the elapsed bar labeled as elapsed time
+    /// against the 75-minute ceiling — never as completion — plus the
+    /// honest last-evidence/last-signal line.
+    #[test]
+    fn detail_renders_elapsed_bar_labeled_as_elapsed_time() {
+        let row = plan_summary(Queue::InFlight, runs::SubStatus::Planning);
+        let facts = vec![runs::StageFact {
+            name: "architect".to_owned(),
+            verdict: "report".to_owned(),
+            attempts: 1,
+            started_at: Utc.timestamp_opt(1_766_992_810, 0).unwrap(),
+            ended_at: Utc.timestamp_opt(1_766_992_850, 0).unwrap(),
+        }];
+        let mut progress_of = HashMap::new();
+        progress_of.insert(
+            row.request_id.clone(),
+            run_progress(&row, &facts, &[], test_now()).expect("plan strip"),
+        );
+        let detail = RunDetail {
+            summary: row,
+            events: Vec::new(),
+            spend: RunSpend::zero(),
+        };
+        let html = DetailTemplate {
+            depths: QueueDepths::tally(std::slice::from_ref(&detail.summary)),
+            run: DetailView::from_detail(&detail, &[], &progress_of, test_now()),
+        }
+        .render()
+        .expect("detail renders");
+        assert!(html.contains("class=\"elapsed-track\""));
+        assert!(html.contains("elapsed 1m of 75m stage ceiling"));
+        assert!(html.contains("last evidence 1m ago"));
+        assert!(html.contains("last durable signal 1m ago"));
+        assert!(html.contains("data-kind=\"detail\""));
+        assert!(
+            !html.to_lowercase().contains("% complete"),
+            "no percent-complete claims anywhere"
+        );
+    }
+
+    /// Quiet and stalled badges render with their exact honest wording —
+    /// quiet past ten minutes of silence, stalled past the stage timeout
+    /// (stalled replaces quiet, never both).
+    #[test]
+    fn quiet_and_stalled_badges_render_with_honest_wording() {
+        let row = plan_summary(Queue::InFlight, runs::SubStatus::Planning);
+        let render_at = |now: DateTime<Utc>| {
+            let mut progress_of = HashMap::new();
+            progress_of.insert(
+                row.request_id.clone(),
+                run_progress(&row, &[], &[], now).expect("plan strip"),
+            );
+            let listing = vec![row.clone()];
+            IndexTemplate {
+                depths: QueueDepths::tally(&listing),
+                filter_label: "all",
+                rows: lineage_rows(&listing, None, now, &progress_of),
+            }
+            .render()
+            .expect("index renders")
+        };
+        // 1_766_992_900 is the fixture's last activity.
+        let fresh = render_at(Utc.timestamp_opt(1_766_993_000, 0).unwrap());
+        assert!(!fresh.contains("badge badge-quiet"));
+        assert!(!fresh.contains("badge badge-stalled"));
+        let quiet = render_at(Utc.timestamp_opt(1_766_992_900 + 661, 0).unwrap());
+        assert!(quiet.contains("badge badge-quiet"));
+        assert!(quiet.contains("quiet — last signal 11m ago"));
+        assert!(!quiet.contains("badge badge-stalled"));
+        let stalled = render_at(Utc.timestamp_opt(1_766_992_900 + 4561, 0).unwrap());
+        assert!(stalled.contains("badge badge-stalled"));
+        assert!(stalled.contains("stalled — exceeds stage timeout"));
+        assert!(!stalled.contains("badge badge-quiet"));
+    }
+
     /// Task 4: terminal and escalated runs carry a prominent stopped
     /// banner with the final status and gate; active runs carry none.
     #[test]
@@ -2243,7 +2640,7 @@ mod tests {
         // Library order is most-recent-first: exec, unrelated, plan.
         let listing = [exec, unrelated, plan];
 
-        let rows = lineage_rows(&listing, None, test_now());
+        let rows = lineage_rows(&listing, None, test_now(), &HashMap::new());
         let ids: Vec<&str> = rows.iter().map(|row| row.request_id.as_str()).collect();
         assert_eq!(
             ids,
@@ -2260,7 +2657,7 @@ mod tests {
 
         // Filtered to in-flight: the plan row is absent, so the execution
         // row keeps its place and is not indented, but still names its plan.
-        let rows = lineage_rows(&listing, Some(Queue::InFlight), test_now());
+        let rows = lineage_rows(&listing, Some(Queue::InFlight), test_now(), &HashMap::new());
         let ids: Vec<&str> = rows.iter().map(|row| row.request_id.as_str()).collect();
         assert_eq!(ids[0], EXEC_ID);
         assert!(!rows[0].child);
@@ -2281,7 +2678,7 @@ mod tests {
         let html = IndexTemplate {
             depths: QueueDepths::tally(&listing),
             filter_label: "all",
-            rows: lineage_rows(&listing, None, test_now()),
+            rows: lineage_rows(&listing, None, test_now(), &HashMap::new()),
         }
         .render()
         .expect("index renders");
@@ -2304,7 +2701,7 @@ mod tests {
         };
         let html = DetailTemplate {
             depths: QueueDepths::tally(std::slice::from_ref(&detail.summary)),
-            run: DetailView::from_detail(&detail, &[], test_now()),
+            run: DetailView::from_detail(&detail, &[], &HashMap::new(), test_now()),
         }
         .render()
         .expect("detail template renders");
@@ -2333,7 +2730,12 @@ mod tests {
         };
         let html = DetailTemplate {
             depths: QueueDepths::tally(std::slice::from_ref(&plan.summary)),
-            run: DetailView::from_detail(&plan, std::slice::from_ref(&child), test_now()),
+            run: DetailView::from_detail(
+                &plan,
+                std::slice::from_ref(&child),
+                &HashMap::new(),
+                test_now(),
+            ),
         }
         .render()
         .expect("detail template renders");
@@ -2357,7 +2759,12 @@ mod tests {
         };
         let html = DetailTemplate {
             depths: QueueDepths::tally(std::slice::from_ref(&plan.summary)),
-            run: DetailView::from_detail(&plan, std::slice::from_ref(&stopped_child), test_now()),
+            run: DetailView::from_detail(
+                &plan,
+                std::slice::from_ref(&stopped_child),
+                &HashMap::new(),
+                test_now(),
+            ),
         }
         .render()
         .expect("detail template renders");

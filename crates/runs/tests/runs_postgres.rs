@@ -1260,6 +1260,163 @@ async fn spend_groups_by_ticket_with_capability_gate_and_reconciles() {
 }
 
 // ---------------------------------------------------------------------
+// MAMBO-5-04: live-progress reads (stage facts + operation rows).
+// ---------------------------------------------------------------------
+
+/// A stage object with an explicit pipeline name (the shared `stage_json`
+/// fixture hardcodes `architect`).
+fn named_stage(
+    name: &str,
+    stage_id: &str,
+    verdict: &str,
+    attempts: u64,
+    started_at: &str,
+    ended_at: &str,
+) -> serde_json::Value {
+    let verdict_kind = match verdict {
+        "go" | "hold" => "go-hold",
+        "report" => "report-only",
+        _ => "pass-fail",
+    };
+    json!({
+        "stage_id": stage_id,
+        "name": name,
+        "kind": "deterministic",
+        "verdict_kind": verdict_kind,
+        "verdict": verdict,
+        "started_at": started_at,
+        "ended_at": ended_at,
+        "attempts": attempts,
+    })
+}
+
+/// MAMBO-5-04: `stage_facts` decodes the newest stored envelope per run
+/// (one batched query); `stage_operations` is an empty map before the
+/// execution-state migration (capability probe, never an error) and
+/// afterwards returns typed rows in dispatch order — including the open
+/// `dispatched` row that marks a stage in progress before its first
+/// evidence lands.
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+async fn stage_facts_and_stage_operations_feed_live_progress() {
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            let store = RunsStore::new(db.writer.clone());
+
+            // Two envelopes for RUN_A: facts must come from the newest only.
+            let older = versioned_envelope(
+                "evidence-envelope.v2",
+                RUN_A,
+                "execute",
+                "T2",
+                "pending",
+                json!({}),
+                json!({ "stages": [
+                    named_stage(
+                        "code", STAGE_A, "report", 1,
+                        "2025-12-29T08:00:00Z", "2025-12-29T08:05:00Z",
+                    ),
+                ] }),
+            );
+            seed_evidence(&db, &older, 1.0).await;
+            let newer = versioned_envelope(
+                "evidence-envelope.v2",
+                RUN_A,
+                "execute",
+                "T2",
+                "pending",
+                json!({}),
+                json!({ "stages": [
+                    named_stage(
+                        "code", STAGE_A, "report", 1,
+                        "2025-12-29T08:00:00Z", "2025-12-29T08:05:00Z",
+                    ),
+                    named_stage(
+                        "review", STAGE_B, "hold", 2,
+                        "2025-12-29T08:10:00Z", "2025-12-29T08:15:00Z",
+                    ),
+                ] }),
+            );
+            seed_evidence(&db, &newer, 2.0).await;
+
+            let ids = vec![RUN_A.to_owned(), RUN_B.to_owned()];
+            let facts = store.stage_facts(&ids).await.expect("stage facts");
+            let run_a = facts.get(RUN_A).expect("facts for RUN_A");
+            assert_eq!(run_a.len(), 2, "newest envelope only: {run_a:?}");
+            assert_eq!(run_a[0].name, "code");
+            assert_eq!(run_a[0].verdict, "report");
+            assert_eq!(run_a[0].attempts, 1);
+            assert_eq!(run_a[1].name, "review");
+            assert_eq!(run_a[1].verdict, "hold");
+            assert_eq!(run_a[1].attempts, 2);
+            assert!(!facts.contains_key(RUN_B), "no evidence, no entry");
+
+            // Before the execution-state migration: capability probe says
+            // no, the result is an empty map, never an error.
+            let probe = store.stage_operations(&ids).await.expect("ops probe");
+            assert!(probe.is_empty(), "schema predates execution plane");
+
+            sqlx::raw_sql(include_str!(
+                "../../orchestration/migrations/0001_execution_state.sql"
+            ))
+            .execute(&db.migrate)
+            .await
+            .expect("apply the execution-state migration");
+            // A completed review attempt (held) and an open dispatched
+            // second attempt — the in-progress marker.
+            sqlx::query(
+                "INSERT INTO execution_operations \
+                 (request_id, stage_name, attempt, stage_id, state, input_digest_set, \
+                  stage_verdict, completion_disposition, created_at, completed_at) \
+                 VALUES ($1::uuid, 'review', 1, $2::uuid, 'completed', '[]'::jsonb, \
+                         'hold', 'completed', to_timestamp($3), to_timestamp($4))",
+            )
+            .bind(RUN_A)
+            .bind(STAGE_A)
+            .bind(EPOCH_BASE + 10.0)
+            .bind(EPOCH_BASE + 20.0)
+            .execute(&db.migrate)
+            .await
+            .expect("seed: completed operation row");
+            sqlx::query(
+                "INSERT INTO execution_operations \
+                 (request_id, stage_name, attempt, stage_id, input_digest_set, created_at) \
+                 VALUES ($1::uuid, 'review', 2, $2::uuid, '[]'::jsonb, to_timestamp($3))",
+            )
+            .bind(RUN_A)
+            .bind(STAGE_B)
+            .bind(EPOCH_BASE + 30.0)
+            .execute(&db.migrate)
+            .await
+            .expect("seed: dispatched operation row");
+
+            let ops = store
+                .stage_operations(&ids)
+                .await
+                .expect("stage operations");
+            let run_a = ops.get(RUN_A).expect("operations for RUN_A");
+            assert_eq!(run_a.len(), 2, "dispatch order: {run_a:?}");
+            assert_eq!(run_a[0].stage_name, "review");
+            assert_eq!(run_a[0].attempt, 1);
+            assert!(run_a[0].completed);
+            assert_eq!(run_a[0].stage_verdict.as_deref(), Some("hold"));
+            assert_eq!(run_a[0].dispatched_at.timestamp(), 1_766_992_810);
+            assert_eq!(
+                run_a[0].completed_at.map(|at| at.timestamp()),
+                Some(1_766_992_820)
+            );
+            assert_eq!(run_a[1].attempt, 2);
+            assert!(!run_a[1].completed, "dispatched row is open");
+            assert_eq!(run_a[1].stage_verdict, None);
+            assert_eq!(run_a[1].completed_at, None);
+            assert_eq!(run_a[1].dispatched_at.timestamp(), 1_766_992_830);
+            assert!(!ops.contains_key(RUN_B), "no rows, no entry");
+        })
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------
 // SALSA-3-18: query-topology proof — a counting TCP relay (std-only)
 // between the pool and the scratch server, with an N+1 negative control.
 // ---------------------------------------------------------------------

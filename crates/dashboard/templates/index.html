@@ -1,8 +1,15 @@
 {% extends "base.html" %}
+{%- import "progress.html" as prog -%}
 
 {% block title %}SALSA runs — {{ filter_label }}{% endblock %}
 
-{% block refresh %}{% if depths.active() %}<meta http-equiv="refresh" content="30">{% endif %}{% endblock %}
+{# The zero-JS fallback: the meta refresh applies only when the polling
+   client cannot run. #}
+{% block refresh %}{% if depths.active() %}<noscript><meta http-equiv="refresh" content="30"></noscript>{% endif %}{% endblock %}
+
+{% block live %}<span id="live-indicator" class="live-indicator" data-kind="index"><span class="live-dot"></span><span class="live-text">LIVE</span></span>{% endblock %}
+
+{% block script %}<script src="/assets/live.js" defer></script>{% endblock %}
 
 {% block content %}
 <h1>Runs ({{ filter_label }})</h1>
@@ -26,6 +33,7 @@
       <th>tier</th>
       <th>queue</th>
       <th>sub-status</th>
+      <th>progress</th>
       <th>first activity</th>
       <th>last activity</th>
       <th class="num">records</th>
@@ -33,13 +41,14 @@
   </thead>
   <tbody>
     {% for row in rows %}
-    <tr{% if row.child %} class="child-row"{% endif %}>
+    <tr data-request-id="{{ row.request_id }}" data-fingerprint="{{ row.fingerprint }}"{% if row.child %} class="child-row"{% endif %}>
       <td><a class="mono" href="/runs/{{ row.request_id|urlencode_strict }}" title="{{ row.request_id }}">{{ row.request_id_short }}</a>{% if let Some(parent) = row.parent %} <span class="lineage">execution of <a class="mono" href="/runs/{{ parent.request_id|urlencode_strict }}" title="{{ parent.request_id }}">{{ parent.request_id_short }}</a></span>{% endif %}</td>
       <td>{{ row.workflow_type }}</td>
       <td><span title="{{ row.ticket_path }}">{{ row.ticket_stem }}</span></td>
       <td>{{ row.risk_tier }}</td>
       <td><span class="badge {{ row.queue_class }}">{{ row.queue }}</span></td>
       <td><span class="badge badge-sub">{{ row.sub_status }}</span></td>
+      <td>{% if let Some(progress) = row.progress %}{% call prog::strip(progress) %}{% endcall %}{% else %}<span class="muted">-</span>{% endif %}</td>
       <td><span title="{{ row.first_activity_at }}">{{ row.first_activity_age }}</span></td>
       <td><span title="{{ row.last_activity_at }}">{{ row.last_activity_age }}</span></td>
       <td class="num">{{ row.evidence_record_count }}</td>

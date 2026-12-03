@@ -1,0 +1,15 @@
+{% macro strip(progress) %}
+<ul class="strip">
+  {% for seg in progress.segments %}
+  <li class="seg-{{ seg.state }}{% if seg.pulse %} seg-pulse{% endif %}" title="{{ seg.title }}">{{ seg.name }}{% if !seg.label.is_empty() %} · {{ seg.label }}{% endif %}</li>
+  {% endfor %}
+</ul>
+{% if !progress.stage_note.is_empty() %}
+<span class="stage-note" data-note-prefix="{{ progress.note_prefix }}" data-since="{{ progress.stage_since }}">{{ progress.stage_note }}</span>
+{% endif %}
+{% if progress.stalled %}
+<span class="badge badge-stalled">stalled — exceeds stage timeout</span>
+{% else if progress.quiet %}
+<span class="badge badge-quiet">quiet — last signal {{ progress.last_signal_age }}</span>
+{% endif %}
+{% endmacro %}

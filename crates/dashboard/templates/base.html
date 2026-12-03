@@ -55,6 +55,28 @@
   tr.spend-group th { background: #e7e7e7; }
   tr.spend-request td { background: #fff; }
   tr.spend-grand-total th, tr.spend-grand-total td { background: #f0f0f0; font-weight: 700; border-top: 2px solid #1a1a1a; }
+  ul.strip { list-style: none; display: inline-flex; flex-wrap: wrap; gap: 0.2rem; margin: 0; padding: 0; }
+  ul.strip li { font-size: 0.72rem; padding: 0.05rem 0.4rem; border-radius: 3px; border: 1px solid #ccc; background: #ededed; color: #444; white-space: nowrap; }
+  .seg-done { background: #dff2df; color: #1d5e1d; border-color: #a4d4a4; }
+  .seg-active { background: #e2ecf9; color: #1a3a6b; border-color: #a9c4e8; font-weight: 600; }
+  .seg-held { background: #fdf2d0; color: #7a5a0f; border-color: #e8cf8a; }
+  .seg-escalated { background: #fbe3e4; color: #8a1f1f; border-color: #e3a6a6; }
+  .seg-pending { background: #f6f6f6; color: #888; border-color: #ddd; }
+  .seg-pulse { animation: seg-pulse 2.4s ease-in-out infinite; }
+  @keyframes seg-pulse { 50% { opacity: 0.55; } }
+  .stage-note { display: block; color: #555; font-size: 0.8rem; margin-top: 0.15rem; }
+  .badge-quiet { background: #fdf2d0; color: #7a5a0f; border: 1px solid #e8cf8a; }
+  .badge-stalled { background: #8a1f1f; color: #fff; border: 1px solid #5f1111; }
+  .live-indicator { display: none; font-size: 0.8rem; color: #555; font-weight: 400; vertical-align: middle; }
+  .live-indicator.on { display: inline-flex; align-items: center; gap: 0.35rem; }
+  .live-dot { width: 0.5rem; height: 0.5rem; border-radius: 50%; background: #1d5e1d; animation: seg-pulse 2.4s ease-in-out infinite; }
+  .live-indicator.reconnecting { color: #7a5a0f; }
+  .live-indicator.reconnecting .live-dot { background: #c9a227; animation: none; }
+  .elapsed-track { width: 100%; max-width: 22rem; height: 0.4rem; background: #ededed; border: 1px solid #ddd; border-radius: 999px; overflow: hidden; margin-top: 0.2rem; }
+  .elapsed-fill { height: 100%; background: #a9c4e8; }
+  tr.changed, section.changed, p.changed { animation: changed-flash 1.5s ease-out 1; }
+  @keyframes changed-flash { 0% { background-color: #fdf2d0; } 100% { background-color: transparent; } }
+  @media (prefers-reduced-motion: reduce) { .seg-pulse, .live-dot, tr.changed, section.changed, p.changed { animation: none; } }
 </style>
 </head>
 <body>
@@ -62,6 +84,7 @@
   <nav>
     <a href="/">runs</a>
     <a href="/spend">spend</a>
+    {% block live %}{% endblock %}
   </nav>
   <ul class="depths">
     <li class="badge queue-in-flight">in-flight: {{ depths.in_flight }}</li>
@@ -73,5 +96,6 @@
 <main>
 {% block content %}{% endblock %}
 </main>
+{% block script %}{% endblock %}
 </body>
 </html>

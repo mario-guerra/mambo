@@ -1775,6 +1775,117 @@ impl RunsStore {
             .map(|row| Ok(row.try_get("request_id")?))
             .collect()
     }
+
+    /// MAMBO-5-04 — stage facts from each run's newest stored envelope,
+    /// one batched query for the whole listing (never per-run). Decoded
+    /// tolerantly: an unreadable envelope or an unexpected stage shape
+    /// yields no facts for that run, never an error. Runs with no evidence
+    /// are simply absent from the map.
+    ///
+    /// # Errors
+    ///
+    /// [`RunsError::Database`] on connection/query failure.
+    pub async fn stage_facts(
+        &self,
+        request_ids: &[String],
+    ) -> Result<HashMap<String, Vec<StageFact>>, RunsError> {
+        if request_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows = sqlx::query(LATEST_ENVELOPES_SQL)
+            .bind(request_ids)
+            .fetch_all(&self.pool)
+            .await?;
+        let mut facts: HashMap<String, Vec<StageFact>> = HashMap::new();
+        for row in &rows {
+            let request_id: String = row.try_get("request_id")?;
+            let envelope: Vec<u8> = row.try_get("envelope")?;
+            facts.insert(request_id, stage_facts_from_envelope(&envelope));
+        }
+        Ok(facts)
+    }
+
+    /// MAMBO-5-04 — durable per-stage operation rows for the requested
+    /// runs, grouped by run id, dispatch order. A row appears at dispatch,
+    /// before any evidence lands, so a stage in progress is visible with
+    /// its start time. Empty when the connected schema predates the
+    /// execution plane (capability probe, same as the run universe).
+    ///
+    /// # Errors
+    ///
+    /// [`RunsError::Database`] on connection/query failure;
+    /// [`RunsError::Corrupt`] on timestamps outside chrono's range.
+    pub async fn stage_operations(
+        &self,
+        request_ids: &[String],
+    ) -> Result<HashMap<String, Vec<StageOperation>>, RunsError> {
+        if request_ids.is_empty() || !self.capabilities().await?.execution_operations {
+            return Ok(HashMap::new());
+        }
+        let rows = sqlx::query(STAGE_OPERATIONS_SQL)
+            .bind(request_ids)
+            .fetch_all(&self.pool)
+            .await?;
+        let mut grouped: HashMap<String, Vec<StageOperation>> = HashMap::new();
+        for row in &rows {
+            let request_id: String = row.try_get("request_id")?;
+            let state: String = row.try_get("state")?;
+            let dispatched_at_us: i64 = row.try_get("dispatched_at_us")?;
+            let completed_at_us: Option<i64> = row.try_get("completed_at_us")?;
+            let operation = StageOperation {
+                stage_name: row.try_get("stage_name")?,
+                attempt: row.try_get("attempt")?,
+                completed: state == "completed",
+                stage_verdict: row.try_get("stage_verdict")?,
+                dispatched_at: micros_to_datetime(dispatched_at_us, "created_at", &request_id)?,
+                completed_at: completed_at_us
+                    .map(|micros| micros_to_datetime(micros, "completed_at", &request_id))
+                    .transpose()?,
+            };
+            grouped.entry(request_id).or_default().push(operation);
+        }
+        Ok(grouped)
+    }
+}
+
+/// MAMBO-5-04 tolerant stage-fact decode: a plain JSON walk over
+/// `stages[]`, independent of the strict schema validators, so every
+/// schema generation (and future ones) contributes facts. Entries missing
+/// a well-formed name, verdict, or timestamp pair are skipped.
+fn stage_facts_from_envelope(bytes: &[u8]) -> Vec<StageFact> {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return Vec::new();
+    };
+    let Some(stages) = value.get("stages").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    stages
+        .iter()
+        .filter_map(|stage| {
+            let name = stage.get("name")?.as_str()?.to_owned();
+            let verdict = stage.get("verdict")?.as_str()?.to_owned();
+            let attempts = stage
+                .get("attempts")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(1);
+            let started_at = parse_stage_timestamp(stage.get("started_at")?)?;
+            let ended_at = parse_stage_timestamp(stage.get("ended_at")?)?;
+            Some(StageFact {
+                name,
+                verdict,
+                attempts,
+                started_at,
+                ended_at,
+            })
+        })
+        .collect()
+}
+
+/// RFC 3339 → UTC, or `None` on any malformation (tolerance, not error).
+fn parse_stage_timestamp(value: &serde_json::Value) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(value.as_str()?)
+        .ok()
+        .map(|parsed| parsed.with_timezone(&Utc))
 }
 
 /// One CAS artifact as served to a reader: the raw stored bytes plus the
@@ -1783,6 +1894,30 @@ impl RunsStore {
 pub struct ArtifactBlob {
     pub content: Vec<u8>,
     pub media_type: String,
+}
+
+/// MAMBO-5-04 — one stage record fact from a run's newest stored envelope
+/// (tolerantly decoded; see [`RunsStore::stage_facts`]).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct StageFact {
+    pub name: String,
+    pub verdict: String,
+    pub attempts: u64,
+    pub started_at: DateTime<Utc>,
+    pub ended_at: DateTime<Utc>,
+}
+
+/// MAMBO-5-04 — one durable execution-operation row: written at dispatch
+/// (before the stage runs), completed one-way when the stage finishes.
+/// The read side's only pre-evidence view of a stage in progress.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct StageOperation {
+    pub stage_name: String,
+    pub attempt: i64,
+    pub completed: bool,
+    pub stage_verdict: Option<String>,
+    pub dispatched_at: DateTime<Utc>,
+    pub completed_at: Option<DateTime<Utc>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2133,6 +2268,26 @@ const ARTIFACT_CONTENT_SQL: &str = "SELECT content, media_type FROM artifacts WH
 const DISPATCHED_EXECUTIONS_SQL: &str = "SELECT request_id::text AS request_id \
      FROM execution_dispatches WHERE planning_request_id = $1::uuid \
      ORDER BY dispatched_at ASC, request_id ASC";
+
+/// MAMBO-5-04 — the newest stored envelope per requested run, one batched
+/// query for the whole listing. Decoded tolerantly in Rust (an unreadable
+/// envelope yields no stage facts, never an error). `SELECT` only.
+const LATEST_ENVELOPES_SQL: &str = "SELECT DISTINCT ON (request_id) \
+     request_id::text AS request_id, envelope \
+     FROM evidence_records WHERE request_id = ANY($1::uuid[]) \
+     ORDER BY request_id ASC, seq DESC";
+
+/// MAMBO-5-04 — durable per-stage operation rows for the requested runs.
+/// A row appears in state `dispatched` before the stage runner is invoked,
+/// so a stage in progress is visible before its first evidence lands.
+/// Queried only after the capability probe confirmed the table exists
+/// (schemas predating SALSA-2-11's execution plane lack it). `SELECT` only.
+const STAGE_OPERATIONS_SQL: &str = "SELECT request_id::text AS request_id, \
+     stage_name, attempt::bigint AS attempt, state, stage_verdict, \
+     (extract(epoch FROM created_at) * 1000000)::bigint AS dispatched_at_us, \
+     (extract(epoch FROM completed_at) * 1000000)::bigint AS completed_at_us \
+     FROM execution_operations WHERE request_id = ANY($1::uuid[]) \
+     ORDER BY created_at ASC, request_id ASC, stage_name ASC, attempt ASC";
 
 // ---------------------------------------------------------------------------
 // SALSA-3-33 ticket-status DTO contract + pure derivation internals. Serde
@@ -3563,6 +3718,8 @@ mod tests {
             TICKET_SPEND_SQL,
             ARTIFACT_CONTENT_SQL,
             DISPATCHED_EXECUTIONS_SQL,
+            LATEST_ENVELOPES_SQL,
+            STAGE_OPERATIONS_SQL,
         ] {
             assert!(sql.starts_with("SELECT "));
         }
@@ -3594,6 +3751,57 @@ mod tests {
             SPEND_GROUPS_PRESENT_SQL
                 .contains("coalesce(nullif(i.declared_ticket_path, ''), 'unknown')")
         );
+    }
+
+    // --- MAMBO-5-04: tolerant stage-fact decode -------------------------
+
+    #[test]
+    fn stage_facts_decode_tolerantly() {
+        let envelope = serde_json::json!({
+            "schema_version": "evidence/v2",
+            "stages": [
+                {
+                    "name": "critique",
+                    "verdict": "hold",
+                    "attempts": 2,
+                    "started_at": "2026-01-10T10:00:00Z",
+                    "ended_at": "2026-01-10T10:05:00Z"
+                },
+                // No attempts field: defaults to 1.
+                {
+                    "name": "architect",
+                    "verdict": "report",
+                    "started_at": "2026-01-10T09:00:00Z",
+                    "ended_at": "2026-01-10T09:30:00Z"
+                },
+                // Malformed timestamp: skipped, never an error.
+                {
+                    "name": "pm",
+                    "verdict": "report",
+                    "started_at": "not-a-time",
+                    "ended_at": "2026-01-10T11:00:00Z"
+                },
+                // Missing verdict: skipped.
+                { "name": "tickets", "started_at": "2026-01-10T11:00:00Z",
+                  "ended_at": "2026-01-10T11:01:00Z" }
+            ]
+        });
+        let bytes = serde_json::to_vec(&envelope).expect("serialize fixture");
+        let facts = stage_facts_from_envelope(&bytes);
+        assert_eq!(facts.len(), 2);
+        assert_eq!(facts[0].name, "critique");
+        assert_eq!(facts[0].verdict, "hold");
+        assert_eq!(facts[0].attempts, 2);
+        assert_eq!(facts[1].name, "architect");
+        assert_eq!(facts[1].attempts, 1);
+        assert!(facts[0].ended_at > facts[1].ended_at);
+    }
+
+    #[test]
+    fn stage_facts_from_garbage_are_empty() {
+        assert!(stage_facts_from_envelope(b"not json").is_empty());
+        assert!(stage_facts_from_envelope(b"{\"stages\": 7}").is_empty());
+        assert!(stage_facts_from_envelope(b"{}").is_empty());
     }
 
     // --- SALSA-3-18: timeline derivation, ordering, spend mapping ------
