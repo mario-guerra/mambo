@@ -53,6 +53,21 @@ committing, re-read the ticket and verify, item by item:
    its documentation specifies. Check the cited source; do not guess fields
    or simplify away documented structure.
 
+The audit is executed, not asserted. Run the project's install, build,
+lint, and test commands inside the workspace and read their output; a
+criterion counts as met only when you hold evidence from an executed
+command or a direct read of the tree you are committing. If a required
+command cannot run, say so explicitly in the commit body instead of
+claiming the criterion. An audit that merely restates the criteria as
+done is a skipped audit.
+
+Treat code already present in the workspace as unverified input, not as
+credit toward the ticket. When the ticket reworks an existing tree (for
+example a salvaged or baseline prototype), every acceptance criterion
+must be re-verified against that tree as if you had written it; the
+presence of a file that looks related to a criterion is not evidence the
+criterion holds.
+
 Fix anything that fails this audit before you commit, and list the criteria
 you verified in the commit message body.
 

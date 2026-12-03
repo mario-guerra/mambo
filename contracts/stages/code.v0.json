@@ -6,7 +6,7 @@
   "kind": "probabilistic",
   "skill_ref": {
     "path": ".agent/workflows/stage-code.md",
-    "content_hash": "sha256:7b8d70a0850e952b70f361f8a1f076636c1f0efdf7bdf27f70136d8e84fa79eb"
+    "content_hash": "sha256:45d8e32648cbce4a81579dae40a395e0efb008e660fe0ee0391a60729a324770"
   },
   "model_route": {
     "tier": "codegen",

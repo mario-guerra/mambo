@@ -70,6 +70,9 @@ commits; show it the reasoning, not just the diff.
 - Make one commit (or a small number of coherent commits) with a clear,
   imperative subject line referencing the ticket identifier and that this
   is a remediation pass.
+- If the ticket constrains the delivery's commit shape (for example,
+  exactly one commit), amend or squash so the final take satisfies it;
+  do not stack a second candidate commit on top of the first.
 - Commit only files relevant to the remediation. Never commit secrets,
   temporary files, or stage plumbing directories.
 - Verify with `git log` and `git status` that your commit exists and the
