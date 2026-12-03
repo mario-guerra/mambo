@@ -23,3 +23,4 @@ needs.
 | MAMBO-5-01 | Bake the product-ticket pre-flight into the locked ticket-authoring skills | T3 operator approval (locked `.agent/workflows/*`) |
 | MAMBO-5-02 | Batch residual clarifications at revise exhaustion; answer-in-place resume for plan-gate clarification escalations (gap #74) | none beyond the phase gate |
 | MAMBO-5-03 | Server-side plan-autonomy driver: converged T0–T2 plans dispatch without any client process (gap #75) | none beyond the phase gate |
+| MAMBO-5-04 | Live run progress on the dashboard: stage pipeline strip, liveness indicator, stuck detection | none beyond the phase gate |
