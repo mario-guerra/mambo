@@ -3,8 +3,10 @@
 **Sprint:** program 10 / W1 · **Priority:** P0 · **Effort:** L ·
 **Status:** PROPOSED
 
-**Depends on:** none. Touches a new greenfield repository only; no MAMBO
-factory code changes.
+**Depends on:** none. Touches only the new product directory
+`products/video-call-evaluation/` inside this repository; no MAMBO
+factory code changes (no file outside that directory is created,
+modified, or deleted).
 
 **Spec basis:** this ticket is the sole binding authority for the
 builder; every binding fact is stated in full below. The client
@@ -39,9 +41,10 @@ Hard constraints from the interview:
 
 ## 2. Verified facts
 
-- Greenfield: no repository, code, or scaffolding exists for this
-  project as of 2026-12-02. Every claim in this ticket about required
-  behavior is stated here in full, not derived from code.
+- Greenfield: no code or scaffolding exists for this project as of
+  2026-12-02; the directory `products/video-call-evaluation/` does not
+  exist at the pinned base commit. Every claim in this ticket about
+  required behavior is stated here in full, not derived from code.
 - The three screens are Landing, Live Session, and Results, specified
   item by item in section 3 below.
 - The ten evaluation categories, each scored out of 10, are:
@@ -75,6 +78,17 @@ Hard constraints from the interview:
 Binding implementation rulings (operator, 2026-12-03), resolving every
 open design decision so no discovery work remains:
 
+- Delivery target: the prototype is built inside this repository (the
+  repository this ticket was submitted from and pinned against), on the
+  work branch the factory creates from the pinned base commit, entirely
+  within the new top-level directory `products/video-call-evaluation/`.
+  No separate repository is created. The application MUST be fully
+  self-contained within that directory (its own `package.json`,
+  lockfile, README, and configuration; no references to files outside
+  it) so it can later be extracted to a standalone repository
+  unchanged. "No MAMBO factory code changes" means exactly: no file
+  outside `products/video-call-evaluation/` is created, modified, or
+  deleted.
 - Model selection is delegated to the builder within these bounds: one
   current OpenAI Realtime API model for the live call and one current
   OpenAI reasoning-capable model for the evaluation, chosen to satisfy
@@ -101,9 +115,10 @@ open design decision so no discovery work remains:
 
 ## 3. Required change
 
-1. Create a new repository containing a web application with exactly
-   three screens: Landing, Live Session, and Results, as specified in
-   items 2, 3, and 5 of this section.
+1. Create the new top-level directory `products/video-call-evaluation/`
+   containing a self-contained web application with exactly three
+   screens: Landing, Live Session, and Results, as specified in items
+   2, 3, and 5 of this section.
 2. Landing screen: a Start Session control gated on (a) camera
    permission granted and stream active, (b) microphone permission
    granted and stream active, (c) screen sharing active, and (d) an
@@ -148,8 +163,9 @@ open design decision so no discovery work remains:
 
 ## 4. Acceptance criteria
 
-1. [ ] From a fresh clone, following only the README with only
-   `OPENAI_API_KEY` set, the app builds and serves locally.
+1. [ ] From a fresh checkout of `products/video-call-evaluation/`,
+   following only its README with only `OPENAI_API_KEY` set, the app
+   builds and serves locally.
 2. [ ] Start Session is inert until camera, microphone, and screen
    sharing are all active and consent is acknowledged; disabling any
    one input on the landing screen keeps the session unstartable.
@@ -198,7 +214,7 @@ open design decision so no discovery work remains:
 
 ## 6. Permitted new dependencies
 
-Greenfield repository; the permitted stack is exhaustive:
+Greenfield product directory; the permitted stack is exhaustive:
 
 - `next` (React, TypeScript) as the application framework, or `vite` +
   `react` + `typescript` if the builder prefers; one of the two, not
