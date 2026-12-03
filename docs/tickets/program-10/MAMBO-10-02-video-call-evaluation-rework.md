@@ -182,8 +182,20 @@ exist in the Realtime server-event vocabulary.
   frame items are consumed on the next such turn. Frames MUST NOT be
   paired with per-frame `response.create` events; `response.create`
   exists (including out-of-band responses with `conversation: "none"`
-  and an `input` array) but is not used in this design, so the
-  per-session response count tracks spoken turns, not frame count.
+  and an `input` array) and is used in exactly ONE documented place in
+  this design — the AC3 greeting ruling below — so the per-session
+  response count tracks spoken turns plus that single greeting, never
+  frame count.
+- Greeting trigger (operator ruling, resolves the critique question of
+  run 01a23d34): Server VAD creates responses only after user speech,
+  but AC3 requires the assistant to greet first. The client is
+  therefore authorized to send EXACTLY ONE `response.create` per
+  session, after the `oai-events` data channel opens and before any
+  user speech, solely to produce AC3's unsolicited audible greeting.
+  That response counts against the 60-response budget and the spend
+  accumulator like any other. The prohibition on `response.create`
+  stands everywhere else: frame injection, reconnect, retries, media
+  recovery, End Session, evaluation, and every other flow.
 - Bounded provider-side context (verified): the session accepts a
   `truncation` config — `"auto"`, `"disabled"`, or
   `{type: "retention_ratio", retention_ratio: 0.0-1.0, token_limits:
@@ -257,9 +269,13 @@ exist in the Realtime server-event vocabulary.
   - `max_output_tokens: 500` per assistant response.
   - Frame injection at `detail: "low"`, PNG or JPEG, no per-frame
     `response.create`.
-  - Client-enforced response budget: 60 responses per session; on
-    reaching it the session pauses with an on-screen notice and an
-    end-session prompt.
+  - One `response.create` per session for the AC3 greeting (the
+    section 2.3 greeting ruling): sent once after the `oai-events`
+    data channel opens, before user speech, and never from any other
+    flow.
+  - Client-enforced response budget: 60 responses per session
+    (including the greeting response); on reaching it the session
+    pauses with an on-screen notice and an end-session prompt.
   - Spend cutoff: the server-side spend accumulator auto-ends the
     session with a notice when the estimated session spend reaches
     $4.50 (configurable); this is the hard AC9 backstop independent
