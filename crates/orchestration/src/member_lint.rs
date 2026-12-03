@@ -24,7 +24,26 @@ struct Heuristic {
     reason: &'static str,
     /// Lowercase phrases; any one occurring in the member text is a match.
     phrases: &'static [&'static str],
+    /// When true, a phrase occurrence whose same-clause continuation names a
+    /// secrecy object (see [`SECRECY_OBJECTS`]) is credential hygiene, not a
+    /// non-commit deliverable, and does not count as a match.
+    exempt_secrecy_objects: bool,
 }
+
+/// Objects whose non-committal is credential hygiene rather than a forbidden
+/// deliverable: "do not commit credentials" or "must not commit the API key"
+/// instructs the member to keep secrets out of the workspace commit it still
+/// has to make (MAMBO-10-01 planning run 01a239e9, evidence seq 232, was
+/// falsely rejected over exactly this phrasing).
+const SECRECY_OBJECTS: &[&str] = &[
+    "credential",
+    "secret",
+    "api key",
+    "key",
+    "token",
+    "password",
+    ".env",
+];
 
 /// The commit-only heuristics, each documented with the pathology it
 /// targets. Phrases are matched case-insensitively against each member's
@@ -36,6 +55,7 @@ const HEURISTICS: &[Heuristic] = &[
         // explicit operator approvals").
         reason: "operator-held artifact required",
         phrases: &["operator-held", "operator held artifact"],
+        exempt_secrecy_objects: false,
     },
     Heuristic {
         // Deliverable is a report to a human instead of a commit.
@@ -45,6 +65,7 @@ const HEURISTICS: &[Heuristic] = &[
             "report to the operator",
             "report its findings to the operator",
         ],
+        exempt_secrecy_objects: false,
     },
     Heuristic {
         // Explicitly read-only discovery/analysis members.
@@ -62,6 +83,7 @@ const HEURISTICS: &[Heuristic] = &[
             "this ticket is read-only",
             "this member is read-only",
         ],
+        exempt_secrecy_objects: false,
     },
     Heuristic {
         // Members that forbid the only output the execution plane has.
@@ -77,6 +99,7 @@ const HEURISTICS: &[Heuristic] = &[
             "do not modify the repository",
             "makes no changes to the repository",
         ],
+        exempt_secrecy_objects: true,
     },
     Heuristic {
         // Acceptance gated on approvals or inputs delivered outside the
@@ -97,6 +120,7 @@ const HEURISTICS: &[Heuristic] = &[
             "provided out-of-band",
             "delivered out-of-band",
         ],
+        exempt_secrecy_objects: false,
     },
 ];
 
@@ -106,11 +130,35 @@ fn violation(member: &str, reason: &str, phrase: &str) -> String {
     format!("member {member}: {reason}: matched \"{phrase}\"")
 }
 
+/// True when every occurrence of `phrase` in `lowered` is followed, within
+/// the same clause (up to `.`, `;`, or a newline), by a secrecy object. Such
+/// occurrences prohibit committing a secret, not committing the work.
+fn all_occurrences_secrecy_scoped(lowered: &str, phrase: &str) -> bool {
+    let mut start = 0;
+    while let Some(pos) = lowered[start..].find(phrase) {
+        let after = start + pos + phrase.len();
+        let clause_end = lowered[after..]
+            .find(['.', ';', '\n'])
+            .map_or(lowered.len(), |offset| after + offset);
+        let clause = &lowered[after..clause_end];
+        if !SECRECY_OBJECTS.iter().any(|object| clause.contains(object)) {
+            return false;
+        }
+        start = after;
+    }
+    true
+}
+
 fn scan(member: &str, text: &str, violations: &mut Vec<String>) {
     let lowered = text.to_lowercase();
     for heuristic in HEURISTICS {
         for phrase in heuristic.phrases {
             if lowered.contains(phrase) {
+                if heuristic.exempt_secrecy_objects
+                    && all_occurrences_secrecy_scoped(&lowered, phrase)
+                {
+                    continue;
+                }
                 violations.push(violation(member, heuristic.reason, phrase));
                 // One line per (member, heuristic) keeps the output legible
                 // when a phrase repeats throughout a member.
@@ -207,6 +255,36 @@ mod tests {
         assert_eq!(
             lint_decomposition(Some("LIB-1-01"), &doc),
             Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn credential_hygiene_commit_prohibitions_pass() {
+        // The exact false positive from MAMBO-10-01 planning run 01a239e9
+        // (evidence seq 232): secrecy hygiene is not a non-commit deliverable.
+        let doc = decomposition(&[
+            "Add a product-local `.gitignore` or equivalent product-contained \
+             protection for `.env.local`; do not commit credentials.",
+            "Mint ephemeral tokens server-side and must not commit the API key \
+             anywhere in the repository.",
+        ]);
+        assert_eq!(
+            lint_decomposition(Some("LIB-1-01"), &doc),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn commit_prohibition_without_secrecy_object_is_still_rejected() {
+        // A secrecy-scoped occurrence does not excuse a separate blanket one.
+        let doc = decomposition(&[
+            "Do not commit credentials. Do not commit any changes; report back \
+             to the operator.",
+        ]);
+        let violations = lint_decomposition(Some("LIB-1-01"), &doc);
+        assert!(
+            violations.iter().any(|v| v.contains("forbids commits")),
+            "{violations:?}"
         );
     }
 
