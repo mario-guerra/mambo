@@ -413,9 +413,11 @@ impl RunRowView {
 /// Lineage grouping for the index (durable `execution_dispatches` rows):
 /// an execution row whose plan row is in the same view renders directly
 /// under that plan row, indented, so the two never read as unrelated runs.
-/// Execution rows whose plan is filtered out stay in place and still name
-/// their plan via the row's parent link. Relative order is otherwise the
-/// library's (most recent first).
+/// A group is emitted at the position of its most recently active member
+/// (the listing is most-recent-first), so grouping never pushes fresh
+/// activity down the page below unrelated older runs. Execution rows whose
+/// plan is filtered out stay in place and still name their plan via the
+/// row's parent link.
 fn lineage_rows(
     summaries: &[RunSummary],
     filter: Option<Queue>,
@@ -437,21 +439,26 @@ fn lineage_rows(
             children_of.entry(parent).or_default().push(summary);
         }
     }
+    let mut emitted: HashSet<&str> = HashSet::with_capacity(visible.len());
     let mut rows = Vec::with_capacity(visible.len());
     for summary in &visible {
-        let grouped_under_parent = summary
+        // The group leader is the plan row when it is visible; the group is
+        // emitted the first time any member appears in the newest-first
+        // listing, i.e. at the newest member's position.
+        let leader_id = summary
             .parent_request_id
             .as_deref()
-            .is_some_and(|parent| present.contains(parent));
-        if grouped_under_parent {
-            continue; // rendered under its plan row below
+            .filter(|parent| present.contains(parent))
+            .unwrap_or(summary.request_id.as_str());
+        if !emitted.insert(leader_id) {
+            continue; // group already rendered at its newest member
         }
-        rows.push(RunRowView::from_summary(summary, now));
-        for child in children_of
-            .get(summary.request_id.as_str())
-            .into_iter()
-            .flatten()
-        {
+        let leader = visible
+            .iter()
+            .find(|candidate| candidate.request_id == leader_id)
+            .expect("group leader is in the visible set");
+        rows.push(RunRowView::from_summary(leader, now));
+        for child in children_of.get(leader_id).into_iter().flatten() {
             let mut row = RunRowView::from_summary(child, now);
             row.child = true;
             rows.push(row);
@@ -2108,8 +2115,10 @@ mod tests {
     const EXEC_ID: &str = "0193c9e4-7f3a-7000-8000-00000000e4ec";
 
     /// Lineage: an execution row whose plan row is in the same view is
-    /// grouped directly under that plan row, indented; when the plan is
-    /// filtered out the execution row stays in place, un-indented.
+    /// grouped directly under that plan row, indented, and the whole group
+    /// surfaces at the newest member's position so fresh activity stays at
+    /// the top; when the plan is filtered out the execution row stays in
+    /// place, un-indented.
     #[test]
     fn index_groups_execution_rows_under_their_plan_row() {
         let plan = summary(PLAN_ID, Queue::Terminal);
@@ -2123,14 +2132,16 @@ mod tests {
         let ids: Vec<&str> = rows.iter().map(|row| row.request_id.as_str()).collect();
         assert_eq!(
             ids,
-            ["0193c9e4-7f3a-7000-8000-000000000bbb", PLAN_ID, EXEC_ID],
-            "the execution row moves under its plan row"
+            [PLAN_ID, EXEC_ID, "0193c9e4-7f3a-7000-8000-000000000bbb"],
+            "the group surfaces at the newest member's (execution's) position, \
+             plan row leading, execution indented beneath it"
         );
         assert!(
-            rows[2].child,
+            rows[1].child,
             "grouped execution rows are marked as children"
         );
-        assert!(!rows[1].child);
+        assert!(!rows[0].child);
+        assert!(!rows[2].child);
 
         // Filtered to in-flight: the plan row is absent, so the execution
         // row keeps its place and is not indented, but still names its plan.
