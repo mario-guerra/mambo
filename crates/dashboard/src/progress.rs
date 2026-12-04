@@ -116,6 +116,10 @@ pub(crate) struct ProgressView {
     pub(crate) quiet: bool,
     /// Silence past the 75-minute stage timeout (in-flight runs only).
     pub(crate) stalled: bool,
+    /// An escalated run with an OPEN operation row: a disposition resumed
+    /// it and a stage is genuinely running — the row must not read as a
+    /// dead escalation.
+    pub(crate) resumed: bool,
     /// Elapsed-in-stage bar (detail page): labeled elapsed time against
     /// the 75-minute ceiling — never a completion claim.
     pub(crate) show_bar: bool,
@@ -225,13 +229,21 @@ pub(crate) fn run_progress(
         None
     };
 
+    // An escalated run with an open operation row was RESUMED by an
+    // accepted disposition: a stage is genuinely running, and the strip
+    // must read as live work, not a dead escalation.
+    let resumed = summary.queue == Queue::Escalated && open_op.is_some();
+    let live = in_flight || resumed;
+
     // Escalated runs mark the named gate's segment; when the gate names no
     // pipeline stage, the frontier (or the last touched stage) carries it.
+    // A resumed run suppresses the marker: the open stage carries the
+    // truth instead.
     let escalated_gate = match &summary.sub_status {
         SubStatus::EscalationGate(gate) => Some(gate.as_str()),
         _ => None,
     };
-    let escalated_target: Option<usize> = if summary.queue == Queue::Escalated {
+    let escalated_target: Option<usize> = if summary.queue == Queue::Escalated && !resumed {
         pipeline
             .iter()
             .position(|stage| Some(*stage) == escalated_gate)
@@ -263,7 +275,12 @@ pub(crate) fn run_progress(
                     .last_activity_at
                     .max(latest_fact_ended.unwrap_or(summary.last_activity_at))
             });
-        (format!("in {} for", pipeline[index]), Some(stage_since))
+        let prefix = if resumed {
+            format!("resumed — in {} for", pipeline[index])
+        } else {
+            format!("in {} for", pipeline[index])
+        };
+        (prefix, Some(stage_since))
     } else {
         (String::new(), None)
     };
@@ -286,12 +303,12 @@ pub(crate) fn run_progress(
     .max()
     .unwrap_or(summary.last_activity_at);
     let silence = (now - last_signal_at).num_seconds();
-    let quiet = in_flight && silence > QUIET_AFTER_SECONDS;
-    let stalled = in_flight && silence > STALLED_AFTER_SECONDS;
+    let quiet = live && silence > QUIET_AFTER_SECONDS;
+    let stalled = live && silence > STALLED_AFTER_SECONDS;
 
     // Elapsed-in-stage against the 75-minute ceiling — explicitly labeled
     // as elapsed time, never completion.
-    let (show_bar, elapsed_pct, elapsed_text) = match (in_flight, since) {
+    let (show_bar, elapsed_pct, elapsed_text) = match (live, since) {
         (true, Some(instant)) => {
             let seconds = (now - instant).num_seconds().max(0);
             let pct = u8::try_from((seconds * 100 / STALLED_AFTER_SECONDS).min(100)).unwrap_or(100);
@@ -328,7 +345,7 @@ pub(crate) fn run_progress(
         } else {
             "pending"
         };
-        let pulse = in_flight && active == Some(index);
+        let pulse = live && active == Some(index);
         let budget = attempt_budget(name);
         let mut label_parts: Vec<String> = Vec::new();
         if let Some(budget) = budget
@@ -378,11 +395,12 @@ pub(crate) fn run_progress(
         "fresh"
     };
     let signature = format!(
-        "{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}",
         signature_segments.join(","),
         tier,
         last_signal_at.timestamp_micros(),
         since.map_or(0, |instant| instant.timestamp_micros()),
+        resumed,
     );
 
     Some(ProgressView {
@@ -396,6 +414,7 @@ pub(crate) fn run_progress(
         last_signal_age: present::relative_age(now, last_signal_at),
         quiet,
         stalled,
+        resumed,
         show_bar,
         elapsed_pct,
         elapsed_text,
@@ -598,6 +617,42 @@ mod tests {
         assert_eq!(view.stage_note, "", "no in-stage claim once escalated");
         assert!(!view.quiet);
         assert!(!view.stalled);
+        assert!(!view.resumed, "no open operation row: not resumed");
+    }
+
+    /// An escalated run with an OPEN operation row was resumed by an
+    /// accepted disposition: the open stage reads as live running work
+    /// (active + pulse + note + bar), never as a dead escalation.
+    #[test]
+    fn escalated_run_with_open_operation_reads_as_resumed() {
+        let summary = summary(
+            "execute",
+            Queue::Escalated,
+            SubStatus::EscalationGate("review".to_owned()),
+            BASE + 900,
+        );
+        let facts = [
+            fact("code", "report", 1, BASE + 300),
+            fact("review", "hold", 3, BASE + 900),
+        ];
+        let ops = [op("fix", 3, None, BASE + 1000, None)];
+        let view = run_progress(&summary, &facts, &ops, at(BASE + 1120)).expect("exec strip");
+        assert!(view.resumed);
+        let fix = seg(&view, "fix");
+        assert_eq!(fix.state, "active", "the open stage is live, not escalated");
+        assert!(fix.pulse, "a resumed stage pulses");
+        assert_eq!(
+            seg(&view, "review").state,
+            "held",
+            "the gate marker yields to the running stage"
+        );
+        assert_eq!(view.stage_note, "resumed — in fix for 2m");
+        assert!(view.show_bar, "elapsed bar renders for resumed work");
+        assert!(!view.quiet);
+        // Liveness applies: a silent resumed run goes quiet like an
+        // in-flight one.
+        let silent = run_progress(&summary, &facts, &ops, at(BASE + 1000 + 700)).expect("strip");
+        assert!(silent.quiet);
     }
 
     /// Fixture 5 (§3): more than ten minutes of silence — quiet, not

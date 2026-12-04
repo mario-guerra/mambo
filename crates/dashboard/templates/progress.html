@@ -1,4 +1,7 @@
 {% macro strip(progress) %}
+{% if progress.resumed %}
+<span class="badge queue-in-flight">resumed</span>
+{% endif %}
 <ul class="strip">
   {% for seg in progress.segments %}
   <li class="seg-{{ seg.state }}{% if seg.pulse %} seg-pulse{% endif %}" title="{{ seg.title }}">{{ seg.name }}{% if !seg.label.is_empty() %} · {{ seg.label }}{% endif %}</li>
