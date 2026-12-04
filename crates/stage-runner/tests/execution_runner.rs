@@ -412,6 +412,10 @@ enum WorkloadScript {
     BadReviewAndSucceed,
     /// Exit with the given status without touching the workspace.
     Exit(i32),
+    /// Per-start exit codes, indexed by start order (SALSA-3-43): the
+    /// N-th started workload exits with the N-th code. Lets tests script
+    /// an ordered multi-command test stage where a specific command fails.
+    ExitSequence(&'static [i32]),
     /// Write an untracked file outside the runner-owned directories, then
     /// exit 0: a passing test over a tree the commit cannot represent.
     TaintAndExitZero,
@@ -470,6 +474,9 @@ impl FakeSupervisor {
 
 struct FakeChild {
     script: WorkloadScript,
+    /// Zero-based start order of this child (SALSA-3-43), indexing
+    /// `ExitSequence` scripts.
+    index: usize,
     state: Rc<RefCell<SharedWorkloadState>>,
     stdout: Option<std::thread::JoinHandle<Vec<u8>>>,
 }
@@ -505,6 +512,16 @@ impl WorkloadChild for FakeChild {
                     b"workload failed loudly".to_vec()
                 },
             }),
+            WorkloadScript::ExitSequence(codes) => {
+                let code = codes[self.index];
+                Ok(WorkloadWait::Exited {
+                    success: code == 0,
+                    exit_code: Some(code),
+                    stdout: self.join_stdout(),
+                    stderr: format!("stderr of command {} (exit {code})", self.index + 1)
+                        .into_bytes(),
+                })
+            }
             _ => Ok(WorkloadWait::Exited {
                 success: true,
                 exit_code: Some(0),
@@ -526,7 +543,11 @@ impl WorkloadSupervisor for FakeSupervisor {
         argv: &[String],
         transcript: Option<TranscriptTail>,
     ) -> Result<Box<dyn WorkloadChild>, String> {
-        self.state.borrow_mut().started_argv.push(argv.to_vec());
+        let index = {
+            let mut state = self.state.borrow_mut();
+            state.started_argv.push(argv.to_vec());
+            state.started_argv.len() - 1
+        };
         // The scripted stdout flows through the shipping tailed drain —
         // the same seam the Docker supervisor uses (SALSA-3-42).
         let stdout = Some(drain_with_tail(
@@ -616,6 +637,7 @@ impl WorkloadSupervisor for FakeSupervisor {
         }
         Ok(Box::new(FakeChild {
             script: self.script,
+            index,
             state: Rc::clone(&self.state),
             stdout,
         }))
@@ -730,7 +752,7 @@ impl Harness {
         if stage == "test" {
             inputs.insert(
                 "test-command".to_owned(),
-                cas.seed(br#"{"argv": ["cargo", "test"], "cwd": "."}"#),
+                cas.seed(br#"{"commands": [{"argv": ["cargo", "test"], "cwd": "."}]}"#),
             );
         }
 
@@ -996,7 +1018,7 @@ fn test_stage_is_deterministic_with_exit_derived_verdicts() {
         let mut harness = Harness::new("test", WorkloadScript::Exit(code));
         let report = harness.run().unwrap();
         assert_eq!(report.verdict, verdict);
-        assert_eq!(report.artifacts[0].name, "test-report.v1");
+        assert_eq!(report.artifacts[0].name, "test-report.v2");
         if verdict == StageVerdict::Pass {
             // Digest-after-verify: a passing test additionally exports
             // the canonical result tree of the tested HEAD.
@@ -1042,8 +1064,19 @@ fn test_stage_is_deterministic_with_exit_derived_verdicts() {
 
         let report_bytes = harness.cas.objects[&report.artifacts[0].digest].clone();
         let parsed: serde_json::Value = serde_json::from_slice(&report_bytes).unwrap();
-        assert_eq!(parsed["schema_version"], "test-report.v1");
-        assert_eq!(parsed["exit_code"], code);
+        assert_eq!(parsed["schema_version"], "test-report.v2");
+        assert_eq!(parsed["commands"][0]["exit_code"], code);
+        assert_eq!(
+            parsed["commands"][0]["verdict"],
+            if code == 0 { "pass" } else { "fail" }
+        );
+        if code == 0 {
+            assert_eq!(parsed["failure"], serde_json::Value::Null);
+        } else {
+            let detail = parsed["failure"].as_str().unwrap();
+            assert!(detail.contains("command 1"), "{detail}");
+            assert!(detail.contains("cargo"), "{detail}");
+        }
 
         // The report lands only after quiescence.
         let events = harness.event_names();
@@ -1051,6 +1084,124 @@ fn test_stage_is_deterministic_with_exit_derived_verdicts() {
         let persisted = events.iter().position(|name| *name == "cas_persisted");
         assert!(quiesced.unwrap() < persisted.unwrap());
     }
+}
+
+const ORDERED_TEST_COMMANDS: &[u8] = br#"{"commands": [
+    {"argv": ["cargo", "test", "--workspace"], "cwd": "crates"},
+    {"argv": ["npm", "test"], "cwd": "products/video-call-evaluation"},
+    {"argv": ["npm", "run", "build"], "cwd": "products/video-call-evaluation"}
+]}"#;
+
+/// SALSA-3-43 AC2 (fail path): with an ordered command list where the
+/// second command fails, the stage executes strictly in order, stops at
+/// the first failure, and the persisted `test-report.v2` names the
+/// failing command's identity and carries its output.
+#[test]
+fn multi_command_test_stage_stops_at_the_first_failure_with_identity() {
+    let mut harness = Harness::new("test", WorkloadScript::ExitSequence(&[0, 3, 0]));
+    let digest = harness.cas.seed(ORDERED_TEST_COMMANDS);
+    harness.inputs.insert("test-command".to_owned(), digest);
+    let report = harness.run().unwrap();
+
+    assert_eq!(report.verdict, StageVerdict::Fail);
+    assert_eq!(report.artifacts.len(), 1, "no result tree on failure");
+    assert_eq!(report.artifacts[0].name, "test-report.v2");
+
+    // Strict order with per-command cwd; the third command never started.
+    {
+        let state = harness.supervisor.state.borrow();
+        assert_eq!(state.started_argv.len(), 2, "first failure stops the run");
+        assert!(state.started_argv[0].contains(&"cargo".to_owned()));
+        assert!(state.started_argv[0].contains(&"/workspace/crates".to_owned()));
+        assert!(state.started_argv[1].contains(&"npm".to_owned()));
+        assert!(
+            state.started_argv[1].contains(&"/workspace/products/video-call-evaluation".to_owned())
+        );
+    }
+
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&harness.cas.objects[&report.artifacts[0].digest]).unwrap();
+    assert_eq!(parsed["schema_version"], "test-report.v2");
+    assert_eq!(parsed["verdict"], "fail");
+    let commands = parsed["commands"].as_array().unwrap();
+    assert_eq!(commands.len(), 2, "only executed commands are reported");
+    assert_eq!(commands[0]["verdict"], "pass");
+    assert_eq!(commands[0]["exit_code"], 0);
+    assert_eq!(commands[1]["verdict"], "fail");
+    assert_eq!(commands[1]["exit_code"], 3);
+    assert_eq!(commands[1]["argv"][0], "npm");
+    assert_eq!(commands[1]["cwd"], "products/video-call-evaluation");
+    assert!(
+        commands[1]["stderr_tail"]
+            .as_str()
+            .unwrap()
+            .contains("stderr of command 2"),
+        "failing command output is captured"
+    );
+    let detail = parsed["failure"].as_str().unwrap();
+    assert!(detail.contains("command 2"), "{detail}");
+    assert!(detail.contains("npm"), "{detail}");
+    assert!(
+        detail.contains("products/video-call-evaluation"),
+        "{detail}"
+    );
+    assert!(detail.contains("exit code 3"), "{detail}");
+    assert!(
+        detail.contains("subsequent commands did not run"),
+        "{detail}"
+    );
+
+    // The deterministic path still never touches the facade.
+    assert!(harness.facade.calls.is_empty());
+    assert!(harness.sandbox.destroyed, "cleanup still runs");
+}
+
+/// SALSA-3-43 AC2 (pass path): a pass verdict requires EVERY command in
+/// the ordered list to succeed — all of them run, in order, and the
+/// result tree is captured exactly as for the single-command stage.
+#[test]
+fn multi_command_test_stage_passes_only_when_every_command_succeeds() {
+    let mut harness = Harness::new("test", WorkloadScript::ExitSequence(&[0, 0, 0]));
+    let digest = harness.cas.seed(ORDERED_TEST_COMMANDS);
+    harness.inputs.insert("test-command".to_owned(), digest);
+    let report = harness.run().unwrap();
+
+    assert_eq!(report.verdict, StageVerdict::Pass);
+    assert_eq!(report.artifacts[0].name, "test-report.v2");
+    assert_eq!(report.artifacts[1].name, "result-tree.v1");
+    assert!(report.head.is_some(), "tested HEAD recorded on pass");
+
+    {
+        let state = harness.supervisor.state.borrow();
+        assert_eq!(state.started_argv.len(), 3, "every command ran");
+        assert!(state.started_argv[0].contains(&"cargo".to_owned()));
+        assert!(state.started_argv[2].contains(&"build".to_owned()));
+    }
+
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&harness.cas.objects[&report.artifacts[0].digest]).unwrap();
+    assert_eq!(parsed["verdict"], "pass");
+    assert_eq!(parsed["failure"], serde_json::Value::Null);
+    let commands = parsed["commands"].as_array().unwrap();
+    assert_eq!(commands.len(), 3);
+    assert!(commands.iter().all(|command| command["verdict"] == "pass"));
+
+    // One workload_exec_started per command, one test completion.
+    let events = harness.event_names();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|name| **name == "workload_exec_started")
+            .count(),
+        3
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|name| **name == "test_completed")
+            .count(),
+        1
+    );
 }
 
 /// SALSA-3-40 criteria 2 and 4 (gap #52, the SALSA-3-28 replay): a patch
@@ -1084,19 +1235,19 @@ fn test_stage_prechecks_declarations_and_refuses_undeclared_test_edits() {
 
     assert_eq!(report.verdict, StageVerdict::Fail);
     assert_eq!(report.artifacts.len(), 1);
-    assert_eq!(report.artifacts[0].name, "test-report.v1");
+    assert_eq!(report.artifacts[0].name, "test-report.v2");
     let report_bytes = harness.cas.objects[&report.artifacts[0].digest].clone();
     let parsed: serde_json::Value = serde_json::from_slice(&report_bytes).unwrap();
     assert_eq!(parsed["verdict"], "fail");
-    assert_eq!(parsed["exit_code"], serde_json::Value::Null);
-    let stderr = parsed["stderr"].as_str().unwrap();
-    assert!(stderr.contains("guard declaration mismatch"), "{stderr}");
+    assert_eq!(parsed["commands"], serde_json::json!([]), "no command ran");
+    let detail = parsed["failure"].as_str().unwrap();
+    assert!(detail.contains("guard declaration mismatch"), "{detail}");
     for (name, _) in &tests_files {
-        assert!(stderr.contains(&format!("{name} [test-path]")), "{stderr}");
+        assert!(detail.contains(&format!("{name} [test-path]")), "{detail}");
     }
     assert!(
-        stderr.contains(".salsa/deletion-declarations.toml"),
-        "{stderr}"
+        detail.contains(".salsa/deletion-declarations.toml"),
+        "{detail}"
     );
 
     // Nothing launched and no test command ran: the refusal is pre-launch.

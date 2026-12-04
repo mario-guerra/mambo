@@ -1,13 +1,15 @@
 //! Deterministic test-failure transformer (SALSA-2-11, E-SALSA-2-11-06).
 //!
 //! On test `FAIL`, orchestration derives schema-valid `review-findings.v1`
-//! bytes from the exact persisted failed `test-report.v1`. The top-level
-//! shape is exactly `{"verdict":"HOLD","findings":[...]}` — the strict
-//! findings parser stays strict; provenance lives INSIDE each finding:
+//! bytes from the exact persisted failed `test-report.v2` (SALSA-3-43:
+//! the ordered multi-command report). The top-level shape is exactly
+//! `{"verdict":"HOLD","findings":[...]}` — the strict findings parser
+//! stays strict; provenance lives INSIDE each finding:
 //! `source: "deterministic-test-transformer"`, the originating
 //! `test_report` and `patch` digests, and diagnostics extracted from the
-//! report. Test-report bytes are never relabeled, and preceding review
-//! findings are never reused as test diagnostics.
+//! failing command (the report's own `failure` detail plus that command's
+//! output tails). Test-report bytes are never relabeled, and preceding
+//! review findings are never reused as test diagnostics.
 
 use serde::Deserialize;
 
@@ -15,7 +17,7 @@ pub const TRANSFORMER_SOURCE: &str = "deterministic-test-transformer";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum TransformError {
-    /// The persisted test report is not a valid `test-report.v1` document.
+    /// The persisted test report is not a valid `test-report.v2` document.
     MalformedReport(String),
     /// The transformer only runs on failed reports.
     NotAFailure,
@@ -39,15 +41,22 @@ impl std::error::Error for TransformError {}
 #[derive(Debug, Deserialize)]
 struct TestReport {
     schema_version: String,
+    verdict: String,
+    commands: Vec<CommandReport>,
+    failure: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CommandReport {
     argv: Vec<String>,
     cwd: String,
     exit_code: Option<i32>,
     verdict: String,
-    stdout: String,
-    stderr: String,
+    stdout_tail: String,
+    stderr_tail: String,
 }
 
-/// Deterministically converts a failed `test-report.v1` into
+/// Deterministically converts a failed `test-report.v2` into
 /// `review-findings.v1` bytes consumable by the fix stage's declared
 /// `findings` input. Pure function of its inputs: identical report bytes
 /// and digests produce identical output bytes.
@@ -58,7 +67,7 @@ pub fn transform_failed_test_report(
 ) -> Result<Vec<u8>, TransformError> {
     let report: TestReport = serde_json::from_slice(report_bytes)
         .map_err(|error| TransformError::MalformedReport(error.to_string()))?;
-    if report.schema_version != "test-report.v1" {
+    if report.schema_version != "test-report.v2" {
         return Err(TransformError::MalformedReport(format!(
             "unsupported schema_version {:?}",
             report.schema_version
@@ -67,20 +76,25 @@ pub fn transform_failed_test_report(
     if report.verdict != "fail" {
         return Err(TransformError::NotAFailure);
     }
-    let exit = report
-        .exit_code
-        .map_or_else(|| "signal".to_owned(), |code| code.to_string());
+    // The failing command, when one ran (the declarations-precheck refusal
+    // path carries no runs — its diagnostics live in `failure` alone).
+    let failing = report
+        .commands
+        .iter()
+        .find(|command| command.verdict != "pass");
+    let summary = report.failure.unwrap_or_else(|| {
+        "test report carries a fail verdict without a failure detail".to_owned()
+    });
     let finding = serde_json::json!({
         "source": TRANSFORMER_SOURCE,
         "test_report": test_report_digest,
         "patch": patch_digest,
-        "summary": format!(
-            "test command {:?} in {:?} failed with exit status {exit}",
-            report.argv, report.cwd
-        ),
-        "exit_code": report.exit_code,
-        "stdout_tail": tail(&report.stdout),
-        "stderr_tail": tail(&report.stderr),
+        "summary": summary,
+        "exit_code": failing.and_then(|command| command.exit_code),
+        "argv": failing.map(|command| command.argv.clone()).unwrap_or_default(),
+        "cwd": failing.map(|command| command.cwd.clone()).unwrap_or_default(),
+        "stdout_tail": failing.map_or_else(String::new, |command| tail(&command.stdout_tail)),
+        "stderr_tail": failing.map_or_else(String::new, |command| tail(&command.stderr_tail)),
     });
     let findings = serde_json::json!({
         "verdict": "HOLD",
@@ -111,13 +125,28 @@ mod tests {
 
     fn failed_report() -> Vec<u8> {
         serde_json::to_vec(&serde_json::json!({
-            "schema_version": "test-report.v1",
-            "argv": ["cargo", "test"],
-            "cwd": "crates",
-            "exit_code": 101,
+            "schema_version": "test-report.v2",
             "verdict": "fail",
-            "stdout": "running 3 tests\ntest a ... FAILED",
-            "stderr": "error: test failed",
+            "commands": [
+                {
+                    "argv": ["cargo", "test", "--workspace"],
+                    "cwd": "crates",
+                    "exit_code": 0,
+                    "verdict": "pass",
+                    "stdout_tail": "ok. 120 passed",
+                    "stderr_tail": "",
+                },
+                {
+                    "argv": ["npm", "test"],
+                    "cwd": "products/video-call-evaluation",
+                    "exit_code": 1,
+                    "verdict": "fail",
+                    "stdout_tail": "running 3 tests\ntest a ... FAILED",
+                    "stderr_tail": "error: test failed",
+                },
+            ],
+            "failure": "command 2 ([\"npm\", \"test\"] in \"products/video-call-evaluation\") \
+                        failed with exit code 1; subsequent commands did not run",
         }))
         .unwrap()
     }
@@ -141,6 +170,13 @@ mod tests {
         assert_eq!(finding["source"], TRANSFORMER_SOURCE);
         assert_eq!(finding["test_report"], TEST_DIGEST);
         assert_eq!(finding["patch"], PATCH_DIGEST);
+        // Diagnostics come from the FAILING command, not the passing one,
+        // and the summary carries the report's own failure identity.
+        assert!(finding["summary"].as_str().unwrap().contains("command 2"));
+        assert!(finding["summary"].as_str().unwrap().contains("npm"));
+        assert_eq!(finding["exit_code"], 1);
+        assert_eq!(finding["argv"][0], "npm");
+        assert_eq!(finding["cwd"], "products/video-call-evaluation");
         assert!(
             finding["stderr_tail"]
                 .as_str()
@@ -161,13 +197,17 @@ mod tests {
     #[test]
     fn rejects_passing_reports_and_malformed_bytes() {
         let passing = serde_json::to_vec(&serde_json::json!({
-            "schema_version": "test-report.v1",
-            "argv": ["true"],
-            "cwd": ".",
-            "exit_code": 0,
+            "schema_version": "test-report.v2",
             "verdict": "pass",
-            "stdout": "",
-            "stderr": "",
+            "commands": [{
+                "argv": ["true"],
+                "cwd": ".",
+                "exit_code": 0,
+                "verdict": "pass",
+                "stdout_tail": "",
+                "stderr_tail": "",
+            }],
+            "failure": null,
         }))
         .unwrap();
         assert_eq!(

@@ -5245,7 +5245,7 @@ mod tests {
                 .unwrap();
             let report_digest = store
                 .put(
-                    br#"{"schema_version":"test-report.v1"}"#,
+                    br#"{"schema_version":"test-report.v2"}"#,
                     "application/json",
                     Provenance::Factory,
                 )
@@ -5292,7 +5292,7 @@ mod tests {
                         ExecStage::Test,
                         contracts::StageVerdict::Pass,
                         vec![
-                            NamedDigest::new("test-report.v1", &report_digest),
+                            NamedDigest::new("test-report.v2", &report_digest),
                             NamedDigest::new("result-tree.v1", &tree_digest),
                         ],
                         &ticket_digest,

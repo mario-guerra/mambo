@@ -54,7 +54,7 @@ pub struct Admission {
     pub ticket: TicketMember,
     /// CAS digest of the persisted `ticket.v1` member bytes.
     pub ticket_digest: String,
-    /// CAS digest of the persisted `test-command.v1` bytes.
+    /// CAS digest of the persisted `test-command.v2` bytes.
     pub test_command_digest: String,
     /// Verified digest of the decomposition the member was selected from.
     pub decomposition_digest: String,

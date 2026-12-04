@@ -9,7 +9,7 @@
 //! - [`tickets`] — the N7a decomposition grammar (fail-closed parser) and
 //!   the SALSA-3-24 fail-closed member gate grammar.
 //! - [`closure`] — the pure plan-closure sequencer (SALSA-3-24 T1).
-//! - [`test_commands`] — the `test-commands.v1` registry (E-04).
+//! - [`test_commands`] — the `test-commands.v2` registry (E-04, SALSA-3-43).
 //! - [`transformer`] — deterministic test-FAIL → review-findings bridge
 //!   (E-06).
 //! - [`persistence`] — durable execution-operation state and immutable

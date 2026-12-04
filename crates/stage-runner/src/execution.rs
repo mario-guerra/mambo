@@ -50,7 +50,7 @@ pub const PATCH_ARTIFACT: &str = "patch.v1";
 pub const PATCH_DIFF_ARTIFACT: &str = "patch-diff.v1";
 pub const REVIEW_ARTIFACT: &str = "review.v1";
 pub const REVIEW_FINDINGS_ARTIFACT: &str = "review-findings.v1";
-pub const TEST_REPORT_ARTIFACT: &str = "test-report.v1";
+pub const TEST_REPORT_ARTIFACT: &str = "test-report.v2";
 /// Canonical post-PASS result tree (SALSA-2-11, defect 4): a `git archive`
 /// tar of the tested `HEAD` commit, exported from the quiesced workspace
 /// before cleanup and addressed by its CAS SHA-256 — never a Git object id.
@@ -381,8 +381,29 @@ struct Prepared {
     stage: ExecStage,
     skill: Option<String>,
     bundle: Option<Vec<u8>>,
-    test_command: Option<TestCommand>,
+    /// Ordered `test-command.v2` list (SALSA-3-43): executed strictly in
+    /// order; the first non-zero exit fails the stage.
+    test_commands: Option<Vec<TestCommand>>,
     aux_inputs: BTreeMap<String, Vec<u8>>,
+}
+
+/// One executed test command's observation, in execution order
+/// (SALSA-3-43). Raw output bytes are kept until report assembly, where
+/// deterministic tails are captured in `test-report.v2`.
+struct CommandRun {
+    command: TestCommand,
+    success: bool,
+    exit_code: Option<i32>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+/// Exit observation of the single probabilistic agent workload.
+struct AgentExit {
+    success: bool,
+    exit_code: Option<i32>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -570,7 +591,7 @@ fn prepare(
         None
     };
     let mut bundle = None;
-    let mut test_command = None;
+    let mut test_commands = None;
     let mut aux_inputs = BTreeMap::new();
     for (name, digest) in &request.inputs {
         if name == "workspace" {
@@ -582,8 +603,8 @@ fn prepare(
         match name.as_str() {
             "patch" => bundle = Some(content),
             "test-command" => {
-                test_command = Some(
-                    adapters::parse_test_command(&content)
+                test_commands = Some(
+                    adapters::parse_test_commands(&content)
                         .map_err(|error| ExecutionFailure::new(FailureTaxonomy::Format, error))?,
                 );
             }
@@ -596,7 +617,7 @@ fn prepare(
         stage,
         skill,
         bundle,
-        test_command,
+        test_commands,
         aux_inputs,
     })
 }
@@ -765,15 +786,7 @@ fn execute(
              base, and commit it with the change.",
             path = declarations::DECLARATIONS_PATH,
         );
-        return persist_test_report(
-            prepared,
-            deps,
-            &workspace,
-            false,
-            None,
-            b"",
-            message.as_bytes(),
-        );
+        return persist_test_report(deps, &workspace, &[], Some(message));
     }
 
     // Materialize auxiliary inputs for the agent.
@@ -896,15 +909,75 @@ fn execute(
     // Workload: shell-free asynchronous docker exec, supervised against the
     // same deadline (never synchronously awaited at start).
     let container = deps.sandbox.container_name();
-    let argv = match stage {
-        ExecStage::Test => adapters::test_exec_argv(
-            &container,
-            prepared
-                .test_command
-                .as_ref()
-                .expect("validated test stage carries a test command"),
-        ),
-        _ => {
+
+    // Observations. Test stage (SALSA-3-43): the ordered `test-command.v2`
+    // list runs strictly in order, each command supervised against the SAME
+    // stage deadline; the first non-zero exit stops the sequence. Agent
+    // stages: the single probabilistic workload exit.
+    let mut test_runs: Vec<CommandRun> = Vec::new();
+    let mut exited: Option<AgentExit> = None;
+    let mut workload_timed_out = false;
+
+    if stage == ExecStage::Test {
+        let commands = prepared
+            .test_commands
+            .clone()
+            .expect("validated test stage carries test commands");
+        for command in commands {
+            let argv = adapters::test_exec_argv(&container, &command);
+            // The deterministic test stage never opens a transcript.
+            let mut child = deps
+                .supervisor
+                .start(&argv, None)
+                .map_err(|error| tooling(format!("workload start failed: {error}")))?;
+            deps.events.record(ExecutionEvent::WorkloadExecStarted);
+            let wait = match child.wait_until(deadline) {
+                Ok(wait) => wait,
+                Err(error) => {
+                    let _ = child.terminate();
+                    return Err(tooling(format!("workload supervision failed: {error}")));
+                }
+            };
+            match wait {
+                WorkloadWait::DeadlineExpired => {
+                    deps.events.record(ExecutionEvent::WorkloadExecTimeout);
+                    if let Err(error) = child.terminate() {
+                        lifecycle
+                            .cleanup_errors
+                            .push(format!("workload termination failed: {error}"));
+                    }
+                    deps.events.record(ExecutionEvent::WorkloadExecTerminated);
+                    workload_timed_out = true;
+                    break;
+                }
+                WorkloadWait::Exited {
+                    success,
+                    exit_code,
+                    stdout,
+                    stderr,
+                } => {
+                    let stop = !success;
+                    test_runs.push(CommandRun {
+                        command,
+                        success,
+                        exit_code,
+                        stdout,
+                        stderr,
+                    });
+                    if stop {
+                        break; // first failure stops the sequence
+                    }
+                }
+            }
+        }
+        if !workload_timed_out {
+            let all_passed = test_runs.iter().all(|run| run.success);
+            deps.events.record(ExecutionEvent::TestCompleted {
+                success: all_passed,
+            });
+        }
+    } else {
+        let argv = {
             let lease = lifecycle
                 .lease
                 .as_ref()
@@ -943,48 +1016,49 @@ fn execute(
                     &instructions,
                 ),
             }
-        }
-    };
-    let mut child = deps
-        .supervisor
-        .start(&argv, transcript_tail)
-        .map_err(|error| tooling(format!("workload start failed: {error}")))?;
-    deps.events.record(ExecutionEvent::WorkloadExecStarted);
+        };
+        let mut child = deps
+            .supervisor
+            .start(&argv, transcript_tail)
+            .map_err(|error| tooling(format!("workload start failed: {error}")))?;
+        deps.events.record(ExecutionEvent::WorkloadExecStarted);
 
-    let wait = match child.wait_until(deadline) {
-        Ok(wait) => wait,
-        Err(error) => {
-            let _ = child.terminate();
-            return Err(tooling(format!("workload supervision failed: {error}")));
-        }
-    };
-
-    let exited = match wait {
-        WorkloadWait::DeadlineExpired => {
-            deps.events.record(ExecutionEvent::WorkloadExecTimeout);
-            if let Err(error) = child.terminate() {
-                lifecycle
-                    .cleanup_errors
-                    .push(format!("workload termination failed: {error}"));
+        let wait = match child.wait_until(deadline) {
+            Ok(wait) => wait,
+            Err(error) => {
+                let _ = child.terminate();
+                return Err(tooling(format!("workload supervision failed: {error}")));
             }
-            deps.events.record(ExecutionEvent::WorkloadExecTerminated);
-            None
+        };
+
+        match wait {
+            WorkloadWait::DeadlineExpired => {
+                deps.events.record(ExecutionEvent::WorkloadExecTimeout);
+                if let Err(error) = child.terminate() {
+                    lifecycle
+                        .cleanup_errors
+                        .push(format!("workload termination failed: {error}"));
+                }
+                deps.events.record(ExecutionEvent::WorkloadExecTerminated);
+                workload_timed_out = true;
+            }
+            WorkloadWait::Exited {
+                success,
+                exit_code,
+                stdout,
+                stderr,
+            } => {
+                deps.events
+                    .record(ExecutionEvent::AgentCompleted { success });
+                exited = Some(AgentExit {
+                    success,
+                    exit_code,
+                    stdout,
+                    stderr,
+                });
+            }
         }
-        WorkloadWait::Exited {
-            success,
-            exit_code,
-            stdout,
-            stderr,
-        } => {
-            let event = if stage == ExecStage::Test {
-                ExecutionEvent::TestCompleted { success }
-            } else {
-                ExecutionEvent::AgentCompleted { success }
-            };
-            deps.events.record(event);
-            Some((success, exit_code, stdout, stderr))
-        }
-    };
+    }
 
     // SALSA-3-42: a degraded transcript capture is a span event, never a
     // stage failure (fire-and-forget posture). Read after the workload
@@ -1010,7 +1084,7 @@ fn execute(
     // The registration window ends before any export leaves the workspace.
     revoke_now(deps, lifecycle);
 
-    let timed_out = exited.is_none() || completion == StageCompletion::TimedOut;
+    let timed_out = workload_timed_out || completion == StageCompletion::TimedOut;
     if timed_out {
         let mut failure = ExecutionFailure::new(
             FailureTaxonomy::BudgetWallTimeCap,
@@ -1022,27 +1096,28 @@ fn execute(
         }
         return Err(failure);
     }
-    let (success, exit_code, stdout, stderr) =
-        exited.expect("non-timeout path carries an exit observation");
+
+    // Deterministic test verdict comes from the exit statuses: pass
+    // requires every command in the ordered list to succeed (SALSA-3-43).
+    if stage == ExecStage::Test {
+        return persist_test_report(deps, &workspace, &test_runs, None);
+    }
+    let AgentExit {
+        success,
+        exit_code,
+        stdout,
+        stderr,
+    } = exited.expect("non-timeout agent path carries an exit observation");
 
     // Operator-facing transcript of the probabilistic workload: without
     // this the agent's reasoning is unrecoverable after the workspace is
     // destroyed (the dogfood's hardest-won lesson). Logged, not persisted
     // as an artifact, pending a dedicated observability ticket.
-    if stage != ExecStage::Test {
-        eprintln!(
-            "=== workload transcript (exit {exit_code:?}) ===\n--- stdout ---\n{}\n--- stderr ---\n{}\n=== end workload transcript ===",
-            String::from_utf8_lossy(&stdout),
-            String::from_utf8_lossy(&stderr)
-        );
-    }
-
-    // Deterministic test verdict comes from the exit status.
-    if stage == ExecStage::Test {
-        return persist_test_report(
-            prepared, deps, &workspace, success, exit_code, &stdout, &stderr,
-        );
-    }
+    eprintln!(
+        "=== workload transcript (exit {exit_code:?}) ===\n--- stdout ---\n{}\n--- stderr ---\n{}\n=== end workload transcript ===",
+        String::from_utf8_lossy(&stdout),
+        String::from_utf8_lossy(&stderr)
+    );
 
     // Probabilistic agent failure: budget-stop taxonomy when the facade
     // recorded one, substantive otherwise.
@@ -1287,32 +1362,76 @@ fn validated_tree_at(
     })
 }
 
+/// Deterministic tail of a command's output stream for the
+/// `test-report.v2` artifact: last 200 lines, capped at 16 KiB.
+fn report_tail(bytes: &[u8]) -> String {
+    const MAX_LINES: usize = 200;
+    const MAX_BYTES: usize = 16 * 1024;
+    let text = String::from_utf8_lossy(bytes);
+    let mut lines: Vec<&str> = text.lines().rev().take(MAX_LINES).collect();
+    lines.reverse();
+    let tail = lines.join("\n");
+    if tail.len() <= MAX_BYTES {
+        return tail;
+    }
+    let start = tail.len() - MAX_BYTES;
+    let boundary = (start..tail.len())
+        .find(|index| tail.is_char_boundary(*index))
+        .unwrap_or(tail.len());
+    tail[boundary..].to_owned()
+}
+
+/// Persist the `test-report.v2` stage artifact (SALSA-3-43): the ordered
+/// per-command observations plus an explicit `failure` detail naming the
+/// failing command's identity (or the declarations-precheck refusal, which
+/// carries no runs). The overall verdict is `pass` only when at least one
+/// command ran and every command succeeded.
 fn persist_test_report(
-    prepared: &Prepared,
     deps: &mut ExecutionDeps<'_>,
     workspace: &Path,
-    success: bool,
-    exit_code: Option<i32>,
-    stdout: &[u8],
-    stderr: &[u8],
+    runs: &[CommandRun],
+    refusal: Option<String>,
 ) -> Result<ExecutionReport, ExecutionFailure> {
-    let command = prepared
-        .test_command
-        .as_ref()
-        .expect("validated test stage carries a test command");
+    let failure = refusal.or_else(|| {
+        runs.iter()
+            .enumerate()
+            .find(|(_, run)| !run.success)
+            .map(|(index, run)| {
+                format!(
+                    "command {} ({:?} in {:?}) failed with {}; subsequent \
+                     commands did not run",
+                    index + 1,
+                    run.command.argv,
+                    run.command.cwd,
+                    run.exit_code
+                        .map_or_else(|| "a signal".to_owned(), |code| format!("exit code {code}")),
+                )
+            })
+    });
+    let success = failure.is_none() && !runs.is_empty();
     let verdict = if success {
         StageVerdict::Pass
     } else {
         StageVerdict::Fail
     };
+    let commands: Vec<serde_json::Value> = runs
+        .iter()
+        .map(|run| {
+            serde_json::json!({
+                "argv": run.command.argv,
+                "cwd": run.command.cwd,
+                "exit_code": run.exit_code,
+                "verdict": if run.success { "pass" } else { "fail" },
+                "stdout_tail": report_tail(&run.stdout),
+                "stderr_tail": report_tail(&run.stderr),
+            })
+        })
+        .collect();
     let report_json = serde_json::json!({
-        "schema_version": "test-report.v1",
-        "argv": command.argv,
-        "cwd": command.cwd,
-        "exit_code": exit_code,
+        "schema_version": "test-report.v2",
         "verdict": if success { "pass" } else { "fail" },
-        "stdout": String::from_utf8_lossy(stdout),
-        "stderr": String::from_utf8_lossy(stderr),
+        "commands": commands,
+        "failure": failure,
     });
     let content = serde_json::to_vec(&report_json)
         .map_err(|error| ExecutionFailure::new(FailureTaxonomy::Tooling, error.to_string()))?;

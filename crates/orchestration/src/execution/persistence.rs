@@ -371,7 +371,7 @@ impl ExecutionStateRepo {
     }
 
     /// Request-scoped claim-or-replay outside a completion transaction
-    /// (used for pre-dispatch artifacts such as `test-command.v1`).
+    /// (used for pre-dispatch artifacts such as `test-command.v2`).
     pub async fn claim(
         &self,
         request_id: Uuid,

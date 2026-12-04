@@ -1162,13 +1162,18 @@ mod tests {
 
         // Seed the failed test report the transformer must consume.
         let failed_report = serde_json::to_vec(&serde_json::json!({
-            "schema_version": "test-report.v1",
-            "argv": ["cargo", "test"],
-            "cwd": "crates",
-            "exit_code": 101,
+            "schema_version": "test-report.v2",
             "verdict": "fail",
-            "stdout": "",
-            "stderr": "error: assertion failed",
+            "commands": [{
+                "argv": ["cargo", "test", "--workspace"],
+                "cwd": "crates",
+                "exit_code": 101,
+                "verdict": "fail",
+                "stdout_tail": "",
+                "stderr_tail": "error: assertion failed",
+            }],
+            "failure": "command 1 ([\"cargo\", \"test\", \"--workspace\"] in \"crates\") \
+                        failed with exit code 101; subsequent commands did not run",
         }))
         .unwrap();
         let report_digest = blobs.seed(&failed_report);

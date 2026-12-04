@@ -365,7 +365,7 @@ mod tests {
             stage(
                 ExecStage::Test,
                 StageVerdict::Pass,
-                &[("test-report.v1", 0x13), ("result-tree.v1", tree)],
+                &[("test-report.v2", 0x13), ("result-tree.v1", tree)],
             ),
         ];
         build_terminal_envelope(

@@ -87,7 +87,7 @@ impl ExecutionRuntime {
             Into::into,
         );
         let test_commands_path = std::env::var("SALSA_TEST_COMMANDS_PATH").map_or_else(
-            |_| repository_root.join("config/test-commands.v1.toml"),
+            |_| repository_root.join("config/test-commands.v2.toml"),
             Into::into,
         );
         let harness_path = std::env::var("SALSA_HARNESS_PATH").map_or_else(

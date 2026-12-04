@@ -15,11 +15,11 @@
     },
     {
       "name": "test-command",
-      "artifact_ref": "test-command.v1"
+      "artifact_ref": "test-command.v2"
     }
   ],
   "expected_outputs": [
-    "test-report.v1"
+    "test-report.v2"
   ],
   "verdict_spec": {
     "kind": "pass-fail",

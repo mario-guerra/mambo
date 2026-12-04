@@ -194,7 +194,7 @@ async fn claim_mismatch_aborts_the_whole_completion_transaction() {
             "pass",
             CompletionDisposition::Completed,
             &[OperationOutput {
-                name: "test-report.v1".to_owned(),
+                name: "test-report.v2".to_owned(),
                 digest: digest(0x44),
             }],
             &[PendingClaim {
@@ -291,7 +291,7 @@ async fn cleanup_failed_completion_replays_as_completed_not_in_doubt() {
         .await
         .unwrap();
     let outputs = [OperationOutput {
-        name: "test-report.v1".to_owned(),
+        name: "test-report.v2".to_owned(),
         digest: digest(0x88),
     }];
     let complete = || {

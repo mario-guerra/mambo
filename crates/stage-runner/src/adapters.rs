@@ -1,7 +1,7 @@
 //! Stage-specific workload adapters (SALSA-2-10).
 //!
 //! Builds shell-free `docker exec` argv for the pinned Codex runtime and for
-//! deterministic `test-command.v1` execution, assembles the explicit facade
+//! deterministic `test-command.v2` execution, assembles the explicit facade
 //! environment (the ONLY transport for the bearer token and identity values),
 //! and implements the review output protocol. Nothing here starts or awaits a
 //! process: argv construction is pure, and supervision belongs to the
@@ -281,7 +281,7 @@ pub fn build_instructions(
     instructions
 }
 
-/// A parsed, validated `test-command.v1` payload.
+/// One parsed, validated command from a `test-command.v2` payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TestCommand {
     pub argv: Vec<String>,
@@ -313,54 +313,83 @@ fn safe_relative_cwd(cwd: &str) -> bool {
             .all(|component| matches!(component, Component::Normal(_)))
 }
 
-/// Parse `test-command.v1` fail-closed (E-SALSA-2-10-01): a JSON object with
-/// exactly `argv` (non-empty array of non-empty strings, executed directly —
-/// no shell ever parses it) and `cwd` (a clean relative path beneath the
-/// workspace, `"."` for the workspace root).
-pub fn parse_test_command(bytes: &[u8]) -> Result<TestCommand, String> {
+/// Parse `test-command.v2` fail-closed (E-SALSA-2-10-01 posture, SALSA-3-43
+/// ordered multi-command): a JSON object with exactly `commands`, a
+/// non-empty ordered array of objects each carrying exactly `argv` (a
+/// non-empty array of non-empty strings, executed directly — no shell ever
+/// parses it) and `cwd` (a clean relative path beneath the workspace, `"."`
+/// for the workspace root). The superseded single-command `test-command.v1`
+/// shape (top-level `argv`/`cwd`) refuses here as an unsupported key —
+/// there is no fallback parse.
+pub fn parse_test_commands(bytes: &[u8]) -> Result<Vec<TestCommand>, String> {
     let value: serde_json::Value = serde_json::from_slice(bytes)
-        .map_err(|error| format!("test-command.v1 is not valid JSON: {error}"))?;
+        .map_err(|error| format!("test-command.v2 is not valid JSON: {error}"))?;
     let object = value
         .as_object()
-        .ok_or_else(|| "test-command.v1 must be a JSON object".to_owned())?;
+        .ok_or_else(|| "test-command.v2 must be a JSON object".to_owned())?;
     for key in object.keys() {
-        if key != "argv" && key != "cwd" {
-            return Err(format!("test-command.v1 has unsupported key {key:?}"));
+        if key != "commands" {
+            return Err(format!(
+                "test-command.v2 has unsupported key {key:?} (the single-command \
+                 test-command.v1 shape is refused, not parsed)"
+            ));
         }
     }
-    let argv_value = object
-        .get("argv")
-        .ok_or_else(|| "test-command.v1 is missing argv".to_owned())?;
-    let argv_items = argv_value
+    let items = object
+        .get("commands")
+        .ok_or_else(|| "test-command.v2 is missing commands".to_owned())?
         .as_array()
-        .ok_or_else(|| "test-command.v1 argv must be an array".to_owned())?;
-    if argv_items.is_empty() {
-        return Err("test-command.v1 argv must be non-empty".to_owned());
+        .ok_or_else(|| "test-command.v2 commands must be an array".to_owned())?;
+    if items.is_empty() {
+        return Err("test-command.v2 commands must be non-empty".to_owned());
     }
-    let mut argv = Vec::with_capacity(argv_items.len());
-    for item in argv_items {
-        let element = item
-            .as_str()
-            .ok_or_else(|| "test-command.v1 argv elements must be strings".to_owned())?;
-        if element.is_empty() {
-            return Err("test-command.v1 argv elements must be non-empty".to_owned());
+    let mut commands = Vec::with_capacity(items.len());
+    for item in items {
+        let entry = item
+            .as_object()
+            .ok_or_else(|| "test-command.v2 commands elements must be objects".to_owned())?;
+        for key in entry.keys() {
+            if key != "argv" && key != "cwd" {
+                return Err(format!(
+                    "test-command.v2 command has unsupported key {key:?}"
+                ));
+            }
         }
-        argv.push(element.to_owned());
+        let argv_items = entry
+            .get("argv")
+            .ok_or_else(|| "test-command.v2 command is missing argv".to_owned())?
+            .as_array()
+            .ok_or_else(|| "test-command.v2 command argv must be an array".to_owned())?;
+        if argv_items.is_empty() {
+            return Err("test-command.v2 command argv must be non-empty".to_owned());
+        }
+        let mut argv = Vec::with_capacity(argv_items.len());
+        for element in argv_items {
+            let element = element
+                .as_str()
+                .ok_or_else(|| "test-command.v2 argv elements must be strings".to_owned())?;
+            if element.is_empty() {
+                return Err("test-command.v2 argv elements must be non-empty".to_owned());
+            }
+            argv.push(element.to_owned());
+        }
+        let cwd = entry
+            .get("cwd")
+            .ok_or_else(|| "test-command.v2 command is missing cwd".to_owned())?
+            .as_str()
+            .ok_or_else(|| "test-command.v2 command cwd must be a string".to_owned())?;
+        if !safe_relative_cwd(cwd) {
+            return Err(format!(
+                "test-command.v2 cwd must be a clean relative path beneath the workspace, \
+                 got {cwd:?}"
+            ));
+        }
+        commands.push(TestCommand {
+            argv,
+            cwd: cwd.to_owned(),
+        });
     }
-    let cwd = object
-        .get("cwd")
-        .ok_or_else(|| "test-command.v1 is missing cwd".to_owned())?
-        .as_str()
-        .ok_or_else(|| "test-command.v1 cwd must be a string".to_owned())?;
-    if !safe_relative_cwd(cwd) {
-        return Err(format!(
-            "test-command.v1 cwd must be a clean relative path beneath the workspace, got {cwd:?}"
-        ));
-    }
-    Ok(TestCommand {
-        argv,
-        cwd: cwd.to_owned(),
-    })
+    Ok(commands)
 }
 
 /// Shell-free `docker exec` argv for a deterministic test command: direct
@@ -616,36 +645,61 @@ mod tests {
     }
 
     #[test]
-    fn test_command_parsing_fails_closed() {
-        let ok =
-            parse_test_command(br#"{"argv": ["cargo", "test", "--workspace"], "cwd": "crates"}"#)
-                .unwrap();
-        assert_eq!(ok.argv, vec!["cargo", "test", "--workspace"]);
-        assert_eq!(ok.container_cwd(), "/workspace/crates");
-        let root = parse_test_command(br#"{"argv": ["true"], "cwd": "."}"#).unwrap();
+    fn test_commands_parsing_fails_closed() {
+        let ordered = parse_test_commands(
+            br#"{"commands": [
+                {"argv": ["cargo", "test", "--workspace"], "cwd": "crates"},
+                {"argv": ["npm", "test"], "cwd": "products/video-call-evaluation"}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(ordered.len(), 2, "order and arity are preserved");
+        assert_eq!(ordered[0].argv, vec!["cargo", "test", "--workspace"]);
+        assert_eq!(ordered[0].container_cwd(), "/workspace/crates");
+        assert_eq!(ordered[1].argv, vec!["npm", "test"]);
+        let root = parse_test_commands(br#"{"commands": [{"argv": ["true"], "cwd": "."}]}"#)
+            .unwrap()
+            .remove(0);
         assert_eq!(root.container_cwd(), "/workspace");
 
         for bad in [
             &b"not json"[..],
             br#"[]"#,
-            br#"{"argv": [], "cwd": "."}"#,
-            br#"{"argv": ["x"], "cwd": "/abs"}"#,
-            br#"{"argv": ["x"], "cwd": "../up"}"#,
-            br#"{"argv": ["x"], "cwd": "a/../b"}"#,
-            br#"{"argv": ["x"], "cwd": ""}"#,
-            br#"{"argv": ["x"]}"#,
-            br#"{"argv": ["x"], "cwd": ".", "shell": true}"#,
-            br#"{"argv": [""], "cwd": "."}"#,
-            br#"{"argv": "cargo test", "cwd": "."}"#,
+            br#"{}"#,
+            br#"{"commands": []}"#,
+            br#"{"commands": {"argv": ["x"], "cwd": "."}}"#,
+            br#"{"commands": ["true"]}"#,
+            br#"{"commands": [{"argv": [], "cwd": "."}]}"#,
+            br#"{"commands": [{"argv": ["x"], "cwd": "/abs"}]}"#,
+            br#"{"commands": [{"argv": ["x"], "cwd": "../up"}]}"#,
+            br#"{"commands": [{"argv": ["x"], "cwd": "a/../b"}]}"#,
+            br#"{"commands": [{"argv": ["x"], "cwd": ""}]}"#,
+            br#"{"commands": [{"argv": ["x"]}]}"#,
+            br#"{"commands": [{"argv": ["x"], "cwd": ".", "shell": true}]}"#,
+            br#"{"commands": [{"argv": [""], "cwd": "."}]}"#,
+            br#"{"commands": [{"argv": "cargo test", "cwd": "."}]}"#,
+            br#"{"commands": [{"argv": ["ok"], "cwd": "."}, {"argv": [], "cwd": "."}]}"#,
+            br#"{"commands": [{"argv": ["x"], "cwd": "."}], "extra": 1}"#,
         ] {
-            assert!(parse_test_command(bad).is_err(), "accepted: {bad:?}");
+            assert!(parse_test_commands(bad).is_err(), "accepted: {bad:?}");
         }
     }
 
     #[test]
+    fn v1_single_command_shape_refuses_with_no_fallback() {
+        let error =
+            parse_test_commands(br#"{"argv": ["cargo", "test"], "cwd": "crates"}"#).unwrap_err();
+        assert!(error.contains("unsupported key"), "{error}");
+        assert!(error.contains("test-command.v1"), "{error}");
+    }
+
+    #[test]
     fn test_exec_argv_is_direct_with_safe_cwd() {
-        let command =
-            parse_test_command(br#"{"argv": ["npm", "test"], "cwd": "contracts/tests"}"#).unwrap();
+        let command = parse_test_commands(
+            br#"{"commands": [{"argv": ["npm", "test"], "cwd": "contracts/tests"}]}"#,
+        )
+        .unwrap()
+        .remove(0);
         let argv = test_exec_argv("salsa-plane-a-r1-s1", &command);
         assert_eq!(
             argv,

@@ -1,0 +1,45 @@
+# SALSA deterministic test-command registry v2 (SALSA-3-43; supersedes
+# the v1 single-command registry of SALSA-2-11/E-SALSA-2-11-04). The SOLE
+# source of truth for the execution test stage: exact-match key = target
+# repository (the substring before the final `@` of the execution
+# request's sole validated `target_refs` entry), value = an ORDERED list
+# of {argv, cwd} commands. Resolution is a deterministic exact-key
+# lookup — no fallbacks, no precedence chains, no convention probing;
+# absent, duplicate, or malformed entries fail closed before dispatch.
+#
+# Commands are direct argv vectors, never shell strings; `cwd` is a
+# workspace-relative directory. The stage runner executes the list
+# strictly in order: the first non-zero exit fails the stage with that
+# command's identity and output, and a `pass` verdict requires every
+# command to succeed. The resolved list serializes to `test-command.v2`
+# ({"commands":[{"argv":[...],"cwd":"..."},...]}), is validated by the
+# stage runner's strict parser, and is CAS-persisted at dispatch. No
+# model ever selects or edits a test command. This file carries no
+# secrets and no model identifiers.
+#
+# Sequencing (SALSA-3-43 §4): the `npm run test:e2e` user-boundary smoke
+# entry is appended by the operator only once the product ships the
+# script (MAMBO-10-05); shipping it earlier would fail every run closed
+# on a missing script.
+
+version = "test-commands.v2"
+
+[[repositories."mario-guerra/salsa".commands]]
+argv = ["cargo", "test", "--workspace"]
+cwd = "crates"
+
+[[repositories."mario-guerra/salsa".commands]]
+argv = ["npm", "ci"]
+cwd = "products/video-call-evaluation"
+
+[[repositories."mario-guerra/salsa".commands]]
+argv = ["npm", "test"]
+cwd = "products/video-call-evaluation"
+
+[[repositories."mario-guerra/salsa".commands]]
+argv = ["npm", "run", "lint"]
+cwd = "products/video-call-evaluation"
+
+[[repositories."mario-guerra/salsa".commands]]
+argv = ["npm", "run", "build"]
+cwd = "products/video-call-evaluation"

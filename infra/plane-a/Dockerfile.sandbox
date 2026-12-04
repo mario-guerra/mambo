@@ -188,6 +188,71 @@ RUN set -eux; \
     done; \
     postgres --version; initdb --version
 
+# Browser smoke-test harness (SALSA-3-43, user-boundary acceptance gate):
+# Playwright + headless Chromium for the product's `npm run test:e2e`
+# smoke entry (appended to the test-command registry by the operator with
+# MAMBO-10-05). Pinned by exact npm package version AND SHA-256 of both
+# registry tarballs (playwright and its sole dependency playwright-core);
+# the downloads are checksum-verified before install and a mismatch fails
+# the build. The Chromium build Playwright installs is keyed to the
+# package version, so the PRODUCT's playwright devDependency pin must
+# match PLAYWRIGHT_VERSION — a skew means the product resolves a browser
+# revision this image never installed and every e2e run fails closed
+# offline. Browsers land at the fixed PLAYWRIGHT_BROWSERS_PATH below
+# (image-level ENV reaches shell-free `docker exec` argv paths, same
+# rationale as CARGO_BUILD_JOBS) and are world-readable for the non-root
+# stage user. `playwright install-deps` is an apt install of Chromium's
+# shared-library closure: same pinning concession as the PostgreSQL block
+# (Debian serves the current bookworm point release only), recorded here
+# to the same standard. The offline launch probe at the end exercises the
+# REAL user boundary at build time — launch headless Chromium with the
+# fake-media flags the harness contract (ticket §2.6) prescribes, drive a
+# page, evaluate script — so a broken browser install fails the image
+# build instead of every runtime e2e stage. No network is touched by the
+# probe (about:blank only). Image build/pinning remains the operator step
+# via infra/plane-a/build.sh + config/plane-a.toml.
+ENV PLAYWRIGHT_BROWSERS_PATH=/usr/local/playwright-browsers
+ARG PLAYWRIGHT_VERSION=1.65.2
+ARG PLAYWRIGHT_SHA256=260eead18a57d0cfb65a2373b0cfd36a0f1ae2bdf40edbfd18c7d3db215cfe98
+ARG PLAYWRIGHT_CORE_SHA256=7430e43aaff66666975cef27e2268c670d79ad35da50215e654d9cb7be53643e
+RUN set -eux; \
+    curl -fsSLo /tmp/playwright-core.tgz \
+      "https://registry.npmjs.org/playwright-core/-/playwright-core-${PLAYWRIGHT_VERSION}.tgz"; \
+    echo "${PLAYWRIGHT_CORE_SHA256}  /tmp/playwright-core.tgz" | sha256sum -c -; \
+    curl -fsSLo /tmp/playwright.tgz \
+      "https://registry.npmjs.org/playwright/-/playwright-${PLAYWRIGHT_VERSION}.tgz"; \
+    echo "${PLAYWRIGHT_SHA256}  /tmp/playwright.tgz" | sha256sum -c -; \
+    npm install -g /tmp/playwright-core.tgz /tmp/playwright.tgz; \
+    rm -f /tmp/playwright-core.tgz /tmp/playwright.tgz; \
+    ln -sf /usr/local/node/bin/playwright /usr/local/bin/playwright; \
+    [ "$(playwright --version)" = "Version ${PLAYWRIGHT_VERSION}" ]; \
+    apt-get update; \
+    playwright install-deps chromium; \
+    rm -rf /var/lib/apt/lists/*; \
+    playwright install chromium; \
+    chmod -R a+rX "${PLAYWRIGHT_BROWSERS_PATH}"; \
+    mkdir /tmp/playwright-probe && cd /tmp/playwright-probe; \
+    printf '%s\n' \
+      'const { chromium } = require("playwright");' \
+      '(async () => {' \
+      '  const browser = await chromium.launch({' \
+      '    headless: true,' \
+      '    args: [' \
+      '      "--use-fake-device-for-media-stream",' \
+      '      "--use-fake-ui-for-media-stream"' \
+      '    ]' \
+      '  });' \
+      '  const page = await browser.newPage();' \
+      '  await page.goto("about:blank");' \
+      '  const answer = await page.evaluate("6 * 7");' \
+      '  if (answer !== 42) { throw new Error("evaluate returned " + answer); }' \
+      '  await browser.close();' \
+      '  console.log("playwright chromium offline launch probe ok");' \
+      '})().catch((error) => { console.error(error); process.exit(1); });' \
+      > probe.cjs; \
+    NODE_PATH=/usr/local/node/lib/node_modules node probe.cjs; \
+    cd / && rm -rf /tmp/playwright-probe
+
 # Non-root stage user (N1). Runtime code additionally verifies the image
 # user is non-root before launching a stage container.
 RUN useradd --create-home --uid 10001 --shell /bin/bash sandbox

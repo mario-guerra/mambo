@@ -1,29 +1,35 @@
-//! Deterministic test-command registry (SALSA-2-11, E-SALSA-2-11-04).
+//! Deterministic test-command registry v2 (SALSA-3-43; supersedes the
+//! single-command v1 registry of SALSA-2-11/E-SALSA-2-11-04).
 //!
-//! `config/test-commands.v1.toml` is the sole source of truth for the
-//! execution test command: exact-match key = target repository (the
+//! `config/test-commands.v2.toml` is the sole source of truth for the
+//! execution test stage: exact-match key = target repository (the
 //! substring before the final `@` of the sole validated `target_refs`
-//! entry), value = `{argv, cwd}`. Resolution is a deterministic
-//! exact-key lookup — no fallbacks, no precedence chains, no convention
-//! probing. Absent, duplicate, or malformed entries fail closed BEFORE
-//! dispatch. The resolved command serializes as `test-command.v1`
-//! (`{"argv":[...],"cwd":"..."}`), is validated through the runner's own
-//! strict `stage_runner::adapters::parse_test_command`, and is
-//! CAS-persisted at dispatch. No model ever selects or edits the command.
+//! entry), value = an ORDERED list of `{argv, cwd}` commands. Resolution
+//! is a deterministic exact-key lookup — no fallbacks, no precedence
+//! chains, no convention probing. Absent, duplicate, or malformed
+//! entries fail closed BEFORE dispatch, and a registry still declaring
+//! the superseded `test-commands.v1` version refuses with a version
+//! error (never a silent single-command fallback). The resolved list
+//! serializes as `test-command.v2`
+//! (`{"commands":[{"argv":[...],"cwd":"..."},...]}`), is validated
+//! through the runner's own strict
+//! `stage_runner::adapters::parse_test_commands`, and is CAS-persisted
+//! at dispatch. No model ever selects or edits a test command.
 
 use serde::Deserialize;
 
-pub const TEST_COMMANDS_VERSION: &str = "test-commands.v1";
+pub const TEST_COMMANDS_VERSION: &str = "test-commands.v2";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum TestCommandError {
     /// Malformed TOML or a shape the version does not declare.
     Malformed(String),
-    /// The registry declares a version this loader does not support.
+    /// The registry declares a version this loader does not support
+    /// (including the superseded `test-commands.v1`).
     UnsupportedVersion(String),
     /// No entry exists for the repository key (fail closed, no fallback).
     MissingRepository(String),
-    /// The resolved command failed the runner's strict validation.
+    /// The resolved command list failed the runner's strict validation.
     InvalidCommand(String),
 }
 
@@ -35,14 +41,15 @@ impl std::fmt::Display for TestCommandError {
             }
             Self::UnsupportedVersion(version) => write!(
                 formatter,
-                "test-commands registry declares unsupported version {version:?}"
+                "test-commands registry declares unsupported version {version:?} \
+                 (this loader supports only {TEST_COMMANDS_VERSION:?})"
             ),
             Self::MissingRepository(repository) => write!(
                 formatter,
                 "test-commands registry has no entry for repository {repository:?}"
             ),
             Self::InvalidCommand(detail) => {
-                write!(formatter, "resolved test command is invalid: {detail}")
+                write!(formatter, "resolved test command list is invalid: {detail}")
             }
         }
     }
@@ -61,13 +68,20 @@ struct Registry {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
+    commands: Vec<Command>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Command {
     argv: Vec<String>,
     cwd: String,
 }
 
 /// Resolves the exact repository key against the registry bytes and
-/// returns the canonical `test-command.v1` JSON bytes, already validated
-/// by `stage_runner::adapters::parse_test_command`.
+/// returns the canonical `test-command.v2` JSON bytes (the ordered
+/// command list), already validated by
+/// `stage_runner::adapters::parse_test_commands`.
 pub fn resolve_test_command(
     registry_toml: &[u8],
     repository_key: &str,
@@ -89,14 +103,22 @@ pub fn resolve_test_command(
         .clone()
         .try_into()
         .map_err(|error: toml::de::Error| TestCommandError::Malformed(error.to_string()))?;
-    let bytes = serde_json::to_vec(&serde_json::json!({
-        "argv": entry.argv,
-        "cwd": entry.cwd,
-    }))
-    .map_err(|error| TestCommandError::Malformed(error.to_string()))?;
+    let commands: Vec<serde_json::Value> = entry
+        .commands
+        .iter()
+        .map(|command| {
+            serde_json::json!({
+                "argv": command.argv,
+                "cwd": command.cwd,
+            })
+        })
+        .collect();
+    let bytes = serde_json::to_vec(&serde_json::json!({ "commands": commands }))
+        .map_err(|error| TestCommandError::Malformed(error.to_string()))?;
     // Final validation through the runner's own strict parser: the exact
     // bytes persisted to CAS are the exact bytes the runner will accept.
-    stage_runner::adapters::parse_test_command(&bytes).map_err(TestCommandError::InvalidCommand)?;
+    stage_runner::adapters::parse_test_commands(&bytes)
+        .map_err(TestCommandError::InvalidCommand)?;
     Ok(bytes)
 }
 
@@ -105,20 +127,28 @@ mod tests {
     use super::{TestCommandError, resolve_test_command};
 
     const REGISTRY: &str = r#"
-version = "test-commands.v1"
+version = "test-commands.v2"
 
-[repositories."mario-guerra/salsa"]
+[[repositories."mario-guerra/salsa".commands]]
 argv = ["cargo", "test", "--workspace"]
 cwd = "crates"
+
+[[repositories."mario-guerra/salsa".commands]]
+argv = ["npm", "test"]
+cwd = "products/video-call-evaluation"
 "#;
 
     #[test]
-    fn resolves_exact_repository_key_to_validated_bytes() {
+    fn resolves_exact_repository_key_to_validated_ordered_bytes() {
         let bytes = resolve_test_command(REGISTRY.as_bytes(), "mario-guerra/salsa").unwrap();
         let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(value["argv"][0], "cargo");
-        assert_eq!(value["cwd"], "crates");
-        stage_runner::adapters::parse_test_command(&bytes).unwrap();
+        let commands = value["commands"].as_array().unwrap();
+        assert_eq!(commands.len(), 2, "order and arity preserved");
+        assert_eq!(commands[0]["argv"][0], "cargo");
+        assert_eq!(commands[0]["cwd"], "crates");
+        assert_eq!(commands[1]["argv"][0], "npm");
+        assert_eq!(commands[1]["cwd"], "products/video-call-evaluation");
+        stage_runner::adapters::parse_test_commands(&bytes).unwrap();
     }
 
     #[test]
@@ -130,8 +160,28 @@ cwd = "crates"
     }
 
     #[test]
-    fn unsupported_version_fails_closed() {
-        let registry = REGISTRY.replace("test-commands.v1", "test-commands.v2");
+    fn v1_registry_file_refuses_with_a_version_error() {
+        // The exact superseded v1 shape: single-command entries under a
+        // v1 version marker. The loader must refuse on the version, never
+        // fall back to parsing the single-command shape.
+        let v1 = r#"
+version = "test-commands.v1"
+
+[repositories."mario-guerra/salsa"]
+argv = ["cargo", "test", "--workspace"]
+cwd = "crates"
+"#;
+        assert_eq!(
+            resolve_test_command(v1.as_bytes(), "mario-guerra/salsa"),
+            Err(TestCommandError::UnsupportedVersion(
+                "test-commands.v1".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn unknown_future_version_fails_closed() {
+        let registry = REGISTRY.replace("test-commands.v2", "test-commands.v3");
         assert!(matches!(
             resolve_test_command(registry.as_bytes(), "mario-guerra/salsa"),
             Err(TestCommandError::UnsupportedVersion(_))
@@ -140,9 +190,8 @@ cwd = "crates"
 
     #[test]
     fn duplicate_repository_keys_fail_closed_as_malformed() {
-        let registry = format!(
-            "{REGISTRY}\n[repositories.\"mario-guerra/salsa\"]\nargv = [\"true\"]\ncwd = \".\"\n"
-        );
+        let registry =
+            format!("{REGISTRY}\n[repositories.\"mario-guerra/salsa\"]\ncommands = []\n");
         assert!(matches!(
             resolve_test_command(registry.as_bytes(), "mario-guerra/salsa"),
             Err(TestCommandError::Malformed(_))
@@ -150,11 +199,25 @@ cwd = "crates"
     }
 
     #[test]
-    fn invalid_argv_fails_the_runner_validation() {
+    fn empty_command_list_fails_the_runner_validation() {
         let registry = r#"
-version = "test-commands.v1"
+version = "test-commands.v2"
 
 [repositories."mario-guerra/salsa"]
+commands = []
+"#;
+        assert!(matches!(
+            resolve_test_command(registry.as_bytes(), "mario-guerra/salsa"),
+            Err(TestCommandError::InvalidCommand(_))
+        ));
+    }
+
+    #[test]
+    fn invalid_argv_fails_the_runner_validation() {
+        let registry = r#"
+version = "test-commands.v2"
+
+[[repositories."mario-guerra/salsa".commands]]
 argv = []
 cwd = "."
 "#;
@@ -167,9 +230,9 @@ cwd = "."
     #[test]
     fn unknown_fields_fail_closed() {
         let registry = r#"
-version = "test-commands.v1"
+version = "test-commands.v2"
 
-[repositories."mario-guerra/salsa"]
+[[repositories."mario-guerra/salsa".commands]]
 argv = ["true"]
 cwd = "."
 shell = "bash -c"
@@ -178,5 +241,43 @@ shell = "bash -c"
             resolve_test_command(registry.as_bytes(), "mario-guerra/salsa"),
             Err(TestCommandError::Malformed(_))
         ));
+    }
+
+    /// AC4 (SALSA-3-43): the SHIPPED registry resolves `mario-guerra/salsa`
+    /// to exactly the five offline commands, in order. The e2e smoke entry
+    /// is intentionally absent until the product ships `test:e2e`
+    /// (MAMBO-10-05, ticket §4).
+    #[test]
+    fn shipped_registry_resolves_salsa_to_the_five_ordered_commands() {
+        let shipped = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../config/test-commands.v2.toml"
+        ))
+        .expect("shipped registry exists");
+        let bytes = resolve_test_command(&shipped, "mario-guerra/salsa").unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let commands = value["commands"].as_array().unwrap();
+        let expected: [(&[&str], &str); 5] = [
+            (&["cargo", "test", "--workspace"], "crates"),
+            (&["npm", "ci"], "products/video-call-evaluation"),
+            (&["npm", "test"], "products/video-call-evaluation"),
+            (&["npm", "run", "lint"], "products/video-call-evaluation"),
+            (&["npm", "run", "build"], "products/video-call-evaluation"),
+        ];
+        assert_eq!(commands.len(), expected.len());
+        for (command, (argv, cwd)) in commands.iter().zip(expected) {
+            let got_argv: Vec<&str> = command["argv"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item.as_str().unwrap())
+                .collect();
+            assert_eq!(got_argv, argv);
+            assert_eq!(command["cwd"], cwd);
+        }
+        assert!(
+            !serde_json::to_string(&value).unwrap().contains("test:e2e"),
+            "the e2e smoke entry ships only with MAMBO-10-05 (ticket §4)"
+        );
     }
 }

@@ -632,7 +632,7 @@ async fn run_resume(
     let store = ArtifactStore::new(pool.clone());
     let test_command_digest = store
         .put(
-            br#"{"command":["cargo","test"]}"#,
+            br#"{"commands":[{"argv":["cargo","test","--workspace"],"cwd":"crates"}]}"#,
             "application/json",
             Provenance::Factory,
         )
@@ -747,7 +747,7 @@ async fn accepted_review_escalation_resumes_test_and_publish_admits_inner() {
         DriverStageOutcome {
             verdict: StageVerdict::Pass,
             artifacts: vec![
-                NamedDigest::new("test-report.v1", &format!("sha256:{}", "3".repeat(64))),
+                NamedDigest::new("test-report.v2", &format!("sha256:{}", "3".repeat(64))),
                 NamedDigest::new("result-tree.v1", &claimed_digest),
             ],
             cleanup_failed: false,
@@ -898,7 +898,7 @@ async fn failing_resumed_test_escalates_at_test_gate_and_publish_refuses_inner()
         &disposition_digest,
         DriverStageOutcome {
             verdict: StageVerdict::Fail,
-            artifacts: vec![NamedDigest::new("test-report.v1", &report_digest)],
+            artifacts: vec![NamedDigest::new("test-report.v2", &report_digest)],
             cleanup_failed: false,
         },
     )
