@@ -10,7 +10,7 @@ function read(relativePath: string): string {
 
 describe("no OPENAI_API_KEY exposure to the browser", () => {
   it("never references OPENAI_API_KEY in browser-executed modules", () => {
-    for (const file of ["src/browser/adapters.ts", "app/page.tsx", "src/realtimeController.ts"]) {
+    for (const file of ["src/browser/adapters.ts", "app/page.tsx", "app/components/HomeView.tsx", "src/realtimeController.ts"]) {
       expect(read(file)).not.toContain("OPENAI_API_KEY");
     }
   });
