@@ -1,7 +1,7 @@
 # SALSA-3-40 — Output contracts into stage inputs; early declaration validation
 
 **Sprint:** 3 (launch-blocking) · **Priority:** P0 · **Effort:** S ·
-**Status:** PROPOSED — closes the out-of-band-merge residue, half 2.
+**Status:** MERGED (merge `1787cdd`) — closes the out-of-band-merge residue, half 2. Proven in production 2026-12-04: execution d319d597 (MAMBO-10-02-01) produced a correct `.salsa/deletion-declarations.toml` for its `style.css` deletion and published cleanly.
 
 **Depends on:** nothing unmerged — the guard (SALSA-3-05) and stage
 input assembly exist.

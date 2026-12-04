@@ -1,7 +1,7 @@
 # SALSA-3-39 — Test-stage resume for HumanVerdict accepts of pre-test escalations
 
 **Sprint:** 3 (launch-blocking) · **Priority:** P0 · **Effort:** M ·
-**Status:** PROPOSED — closes the out-of-band-merge residue, half 1.
+**Status:** MERGED (`d2ff74d`, merge `b78bbdb`) — closes the out-of-band-merge residue, half 1.
 
 **Depends on:** SALSA-3-24 (plan execution closure — MERGED); the
 escalation disposition machinery (`salsa escalation resolve`).

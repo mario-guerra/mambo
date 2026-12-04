@@ -1,6 +1,6 @@
 # SALSA-3-41 — Live stage heartbeat and operation timeline on the dashboard
 
-**Sprint:** 3 / W3 · **Priority:** P1 · **Effort:** S · **Status:** READY
+**Sprint:** 3 / W3 · **Priority:** P1 · **Effort:** S · **Status:** MERGED (`46d64af`)
 
 **Depends on:** SALSA-3-19 (dashboard), SALSA-3-22 (ergonomics),
 SALSA-3-33 (work-item status). Touches `crates/dashboard/**` only
