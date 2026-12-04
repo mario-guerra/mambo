@@ -1,6 +1,6 @@
 # SALSA-3-43 — User-boundary acceptance gate: multi-command test registry and browser smoke harness
 
-**Sprint:** 3 / W3 · **Priority:** P0 · **Effort:** M · **Status:** READY
+**Sprint:** 3 / W3 · **Priority:** P0 · **Effort:** M · **Status:** PLANNED
 
 **Depends on:** SALSA-2-11 (test-command registry), SALSA-3-32
 (dual-runtime sandbox image pipeline). Touches
