@@ -408,26 +408,44 @@ exist in the Realtime server-event vocabulary.
    it.
 5. Test coverage (finding 6), using the baseline's existing vitest
    setup: unit/integration tests over the session controller and
-   server routes covering — session start gating; pause on input
-   disconnect and reconnect-resume; duration-cap enforcement;
-   evaluation route happy path with a mocked provider returning the
-   documented raw Responses shape (message/output_text walk, refusal
-   part, incomplete status); usage accumulation from `response.done`
-   and transcription `completed` events; End Session flush-before-
-   teardown ordering; evaluation retry reusing preserved evidence;
-   evaluation retry remaining dispatchable after a failed attempt
-   (the finishing guard clears); concurrent duplicate evaluation
-   requests yielding exactly one provider invocation (the atomic
-   claim) and a settled success replaying without re-invocation;
-   track-loss reacquisition followed by a successful resume; usage validation rejecting an unknown
-   dimension key; an unpriceable usage record forcing the
-   spend-cutoff pause (fail-closed accounting); a failed usage
-   submission retried with the same idempotency key and the server
-   accounting it exactly once on duplicate delivery; a usage
-   submission unconfirmed after retry exhaustion forcing the
-   spend-cutoff pause; reset and a second
-   sequential session; frame sampling/recompression bounds. Tests
-   mock the provider seam; no network calls in tests.
+   server routes. Each enumerated case below is individually
+   REQUIRED and individually review-held: the builder verifies each
+   case before committing, and the review verdict binds to this
+   list case by case. A case is satisfied only by a test that fails
+   if its behavior regresses.
+   - T1: session start gating.
+   - T2: pause on input disconnect and reconnect-resume.
+   - T3: duration-cap enforcement.
+   - T4: evaluation route happy path with a mocked provider
+     returning the documented raw Responses shape
+     (message/output_text walk, refusal part, incomplete status).
+   - T5: usage accumulation from `response.done` and transcription
+     `completed` events.
+   - T6: End Session flush-before-teardown ordering.
+   - T7: evaluation retry reusing preserved evidence.
+   - T8: evaluation retry remaining dispatchable after a failed
+     attempt (the finishing guard clears).
+   - T9: concurrent duplicate evaluation requests yielding exactly
+     one provider invocation (the atomic claim).
+   - T10: a settled successful evaluation replaying without
+     re-invoking the provider.
+   - T11: track-loss reacquisition followed by a successful resume.
+   - T12: usage validation rejecting an unknown dimension key.
+   - T13: an unpriceable usage record forcing the spend-cutoff
+     pause (fail-closed accounting).
+   - T14: a failed usage submission retried with the same
+     idempotency key and the server accounting it exactly once on
+     duplicate delivery.
+   - T15: a usage submission unconfirmed after retry exhaustion
+     forcing the spend-cutoff pause.
+   - T16: reset and a second sequential session.
+   - T17: frame sampling/recompression bounds.
+   - T18: frame injection acknowledgment (section 3 item 7).
+   - T19: the frame cap (section 3 item 7).
+   - T20: the per-session response budget (section 3 item 7).
+   - T21: the spend cutoff pausing the live session (section 3
+     item 7).
+   Tests mock the provider seam; no network calls in tests.
 6. UI design pass — binding style section (this REPLACES the prior
    "no visual polish" guidance; visual conformance is review-held).
    The design language is "Rehearsal Dark": a dark, calm, restrained
@@ -527,8 +545,9 @@ exist in the Realtime server-event vocabulary.
    session is minted with the pinned `truncation`,
    `max_output_tokens`, and VAD configuration of section 2.4; the
    response budget, frame cap, and spend cutoff are enforced in the
-   session controller. Tests cover frame injection acknowledgment,
-   the frame cap, the response budget, and the spend cutoff.
+   session controller. Test cases T18–T21 of section 3 item 5 cover
+   frame injection acknowledgment, the frame cap, the response
+   budget, and the spend cutoff.
 8. README update: the pinned models and their override environment
    variables, the AC9 cost calculation from section 2.4 reproduced
    with its pricing snapshot date, the pre-approved mini fallback
@@ -591,8 +610,8 @@ non-deterministic, unreviewable, and a data-handling liability).
     cap enforced and user transcription enabled; End Session flushes
     before teardown; evaluation retry reuses preserved evidence.
 12. [ ] The test suite of section 3 item 5 exists, runs via
-    `npm test` with no network access, and passes; each listed
-    behavior has at least one test that fails if the behavior
+    `npm test` with no network access, and passes; each enumerated
+    case T1–T21 has at least one test that fails if its behavior
     regresses.
 13. [ ] All three screens conform to the "Rehearsal Dark" style
     section: the exact color tokens are defined once and used
