@@ -119,3 +119,31 @@ so they cannot outlive their publication — candidate SALSA-3-44;
 (c) admission should verify the pinned base passes the deterministic
 gate (or the gate should compare against base results), else refuse
 before spend — folded into SALSA-3-44.
+
+## Gap #87 — No gate exercises live third-party contracts (2026-12-04)
+
+**Observed:** Second defect escape in the same product, one seam
+deeper than gap #84. The accepted MAMBO-10-03 tree cannot start a
+session with a valid OpenAI key: the session route sends a pre-GA
+Realtime mint payload (`session.voice` at top level) that the live API
+rejects with 400 `unknown_parameter`. Every offline gate passed,
+because every offline gate MUST fake the provider seam; the browser
+E2E gate planned in SALSA-3-43 would not have caught it either (it
+fakes the same edge). Compounding it, the route swallowed the provider
+error and mapped a misconfiguration to a retryable "unavailable",
+making live diagnosis needlessly hard.
+
+**Enterprise pattern:** contract tests against live dependencies run
+out-of-band from hermetic CI — a deploy-time or setup-time smoke probe
+(one real credential mint, one real trivial call) plus honest error
+taxonomy so real-environment failures self-diagnose. Hermetic gates
+prove internal correctness; a thin live probe proves the treaty with
+the outside world still holds.
+
+**Remedy:** MAMBO-10-04 fixes the payload to the live-verified GA
+shape, makes mint failures diagnosable (server-side provider
+status/code logging, 4xx → non-retryable configuration), and ships
+`npm run probe:openai` as the operator's post-deploy acceptance step.
+Factory-side: fold "products must declare a live-probe command and the
+ticket template must require operator live-probe acceptance" into
+SALSA-3-44 alongside the base-green admission check.
