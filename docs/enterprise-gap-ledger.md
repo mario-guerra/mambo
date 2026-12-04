@@ -148,29 +148,41 @@ Factory-side: fold "products must declare a live-probe command and the
 ticket template must require operator live-probe acceptance" into
 SALSA-3-44 alongside the base-green admission check.
 
-## Gap #88 — Reviewer-harness crash misclassified as a budget defect (2026-12-04)
+## Gap #88 — Budget-dead review stages are unrecoverable and misreported (2026-12-04)
 
 **Observed:** Run 5f27e7f3 (MAMBO-10-04) was converging: review-1 HOLD
 with four minor findings, fix stage addressed them, then the second
-review attempt crashed with a reviewer-internal error
-(`codex_core::session: failed to record rollout items: thread not
-found`, agent exit 1). The defect classifier tagged the exit as
-`BudgetTurnCap`. That single label foreclosed every surgical recovery:
-`--grant-review-loops` requires the review-hold-exhaustion marker,
-`--retry` requires the literal Tooling taxonomy, and budget-class
-defects are never re-armable by design (gap #85). The only honest
-disposition left was a full reject + resubmit, discarding a $3.62 run
-whose code was fine.
+review attempt died with taxonomy `BudgetTurnCap` and a defect message
+quoting only a reviewer-internal crash (`codex_core::session: failed
+to record rollout items: thread not found`). Code inspection shows the
+label was mechanically faithful: the stage runner only assigns budget
+taxonomies when the model gateway recorded a budget stop, so review-2
+genuinely exhausted its turn cap; the gateway revoked mid-session and
+the crash was downstream fallout of revocation. Two distinct failures
+follow:
 
-**Enterprise pattern:** defect taxonomy is load-bearing — recovery
-policy dispatches on it. Classifiers must separate "the agent spent
-its budget" (a governed refusal, correctly non-re-armable) from "the
-agent's harness crashed" (an infrastructure fault, correctly
-re-armable as Tooling). Conflating them converts transient infra
-noise into mandatory rework at full cost.
+1. **Attribution:** the defect message led with the fallout stderr and
+   never stated the actual cause (turn cap, turns served, tokens). The
+   operator had to read stage-runner source to learn what happened.
+   Evidence that requires source-diving to interpret is not evidence.
+2. **Recovery:** no surgical path exists for a budget-dead review
+   stage. `--grant-review-loops` requires the review-hold-exhaustion
+   marker, `--retry` requires Tooling, and budget defects are never
+   re-armable (gap #85 — a rule written for dispatch-time refusals,
+   not for a review that ran out of turns over an already-built,
+   already-fixed tree). The only honest disposition was full reject +
+   resubmit, discarding a $3.62 run whose code was fine.
 
-**Remedy:** stage-runner defect classification should inspect the
-failure mode, not just the exit: an agent process that exits nonzero
-with a harness-internal error signature and no verdict artifact is
-Tooling, not BudgetTurnCap. Candidate factory ticket alongside
-SALSA-3-44.
+**Enterprise pattern:** budget exhaustion in a *verification* stage is
+categorically different from budget exhaustion in a *production*
+stage. The built tree is intact and content-addressed; only the
+judgment is missing. Discarding the tree buys nothing except a second
+build bill. The recovery policy should dispatch on stage role, not
+just defect class.
+
+**Remedy:** SALSA-3-45 — (a) budget-terminal defect messages lead with
+the budget stop kind and consumption figures, stderr tail demoted to
+secondary detail; (b) a bounded `--grant-review-budget` resume path:
+accept + one-time turn-cap extension, resuming at the review stage
+over the same pinned artifacts, one grant per request, evidence-
+recorded like the gap #73 loop grant.
