@@ -253,6 +253,47 @@ describe("T5 — realtime usage collection", () => {
     for (let i = 0; i < 20; i++) await Promise.resolve();
     expect(submitUsageMock.calls.length).toBe(2);
   });
+
+  it("prices the exact GA usage shapes captured live on 2026-12-04 instead of forcing cutoff on additive fields", async () => {
+    const { controller, submitUsageMock } = await readyLiveController();
+    controller.handleRealtimeEvent({
+      type: "response.done",
+      response: {
+        output: [],
+        usage: {
+          total_tokens: 60,
+          input_tokens: 0,
+          output_tokens: 60,
+          input_token_details: {
+            text_tokens: 0,
+            audio_tokens: 0,
+            image_tokens: 0,
+            cached_tokens: 0,
+            cached_tokens_details: { text_tokens: 0, audio_tokens: 0, image_tokens: 0 },
+          },
+          output_token_details: { text_tokens: 60, audio_tokens: 0, reasoning_tokens: 55 },
+        },
+      },
+    });
+    controller.handleRealtimeEvent({
+      type: "conversation.item.input_audio_transcription.completed",
+      item_id: "u1",
+      transcript: "hello",
+      usage: {
+        type: "tokens",
+        total_tokens: 56,
+        input_tokens: 39,
+        input_token_details: { text_tokens: 0, audio_tokens: 39 },
+        output_tokens: 17,
+      },
+    });
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    expect(controller.phase).toBe("live");
+    expect(submitUsageMock.calls.length).toBe(2);
+    const submitted = (call: number) => (submitUsageMock.calls[call]?.[0] as { dimensions: Record<string, number> }).dimensions;
+    expect(submitted(0)).toEqual({ input_text: 0, input_audio: 0, input_image: 0, cached_input_text: 0, output_text: 60, output_audio: 0 });
+    expect(submitted(1)).toEqual({ asr_input_audio: 39 });
+  });
 });
 
 describe("transcript assembly by item_id", () => {

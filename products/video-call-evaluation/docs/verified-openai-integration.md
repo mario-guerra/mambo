@@ -37,9 +37,16 @@ Retrieved 2026-12-03. Superseded/updated for MAMBO-10-02-01; see
   This product never assumes an undocumented top-level `sequence`,
   `usage_semantics`, `session.usage.updated`, or `session.closed` event, and
   never reads usage from any event other than `response.done.response.usage`
-  and the transcription-completed event. Strict validation:
-  [schemas.ts](../src/schemas.ts) (`realtimeResponseUsageSchema`). Ledger:
-  [store.ts](../src/store.ts).
+  and the transcription-completed event. Live capture 2026-12-04: the GA API
+  ships additive subset breakdowns beyond the documented shape —
+  `input_token_details.cached_tokens_details` and
+  `output_token_details.reasoning_tokens` on realtime usage, and
+  `input_token_details` on transcription-completed usage. These are subsets
+  of the priced counts, so validation tolerates (strips) provider-additive
+  fields while still requiring the priced fields; absent or null priced
+  counts remain unpriceable and force fail-closed cutoff. Validation:
+  [schemas.ts](../src/schemas.ts) (`realtimeResponseUsageSchema`,
+  `transcriptionCompletedUsageSchema`). Ledger: [store.ts](../src/store.ts).
 - Price dimensions and the 2026-12-03 snapshot are encoded in
   [config.ts](../src/config.ts), based on https://openai.com/api/pricing/
   retrieved 2026-12-03. Every accepted dimension maps to an explicit price;

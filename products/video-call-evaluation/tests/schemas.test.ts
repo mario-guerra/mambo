@@ -45,7 +45,7 @@ describe("strict application-owned schemas", () => {
     expect(() => usageSubmissionSchema.parse({ ...submission, extraTopLevel: true })).toThrow();
   });
 
-  it("strictly validates documented response.done.response.usage", () => {
+  it("validates response.done.response.usage priced fields and tolerates provider-additive fields", () => {
     const usage = {
       total_tokens: 10,
       input_tokens: 4,
@@ -54,13 +54,45 @@ describe("strict application-owned schemas", () => {
       output_token_details: { text_tokens: 6, audio_tokens: null },
     };
     expect(realtimeResponseUsageSchema.parse(usage)).toBeTruthy();
-    expect(() => realtimeResponseUsageSchema.parse({ ...usage, unknownField: 1 })).toThrow();
+    expect(() => realtimeResponseUsageSchema.parse({ ...usage, total_tokens: "ten" })).toThrow();
+    expect(() => realtimeResponseUsageSchema.parse({ input_tokens: 4, output_tokens: 6 })).toThrow();
   });
 
-  it("strictly validates documented transcription-completed usage", () => {
+  it("accepts the exact GA response usage shape captured live on 2026-12-04 (additive subset breakdowns)", () => {
+    const liveGaUsage = {
+      total_tokens: 60,
+      input_tokens: 0,
+      output_tokens: 60,
+      input_token_details: {
+        text_tokens: 0,
+        audio_tokens: 0,
+        image_tokens: 0,
+        cached_tokens: 0,
+        cached_tokens_details: { text_tokens: 0, audio_tokens: 0, image_tokens: 0 },
+      },
+      output_token_details: { text_tokens: 60, audio_tokens: 0, reasoning_tokens: 55 },
+    };
+    const parsed = realtimeResponseUsageSchema.parse(liveGaUsage);
+    expect(parsed.output_token_details?.text_tokens).toBe(60);
+    expect(parsed.input_token_details?.cached_tokens).toBe(0);
+  });
+
+  it("validates transcription-completed usage priced fields and tolerates provider-additive fields", () => {
     const usage = { type: "tokens", input_tokens: 5, output_tokens: 0, total_tokens: 5 };
     expect(transcriptionCompletedUsageSchema.parse(usage)).toBeTruthy();
-    expect(() => transcriptionCompletedUsageSchema.parse({ ...usage, bogus: 1 })).toThrow();
+    expect(() => transcriptionCompletedUsageSchema.parse({ ...usage, type: "bogus" })).toThrow();
+  });
+
+  it("accepts the exact GA transcription usage shape captured live on 2026-12-04", () => {
+    const liveGaUsage = {
+      type: "tokens",
+      total_tokens: 56,
+      input_tokens: 39,
+      input_token_details: { text_tokens: 0, audio_tokens: 39 },
+      output_tokens: 17,
+    };
+    const parsed = transcriptionCompletedUsageSchema.parse(liveGaUsage);
+    expect(parsed.input_tokens).toBe(39);
   });
 
   it("rejects evaluation reports with fewer than three observations or recommendations", () => {

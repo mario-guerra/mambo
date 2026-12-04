@@ -105,44 +105,48 @@ export const consumedUsageProjectionSchema = z
   .strict();
 export type ConsumedUsageProjection = z.infer<typeof consumedUsageProjectionSchema>;
 
-// Documented shape of `response.done.response.usage` from the Realtime API.
-// https://platform.openai.com/docs/guides/realtime-conversations#usage-and-token-counts
-export const realtimeResponseUsageSchema = z
-  .object({
-    total_tokens: z.number().int().nonnegative(),
-    input_tokens: z.number().int().nonnegative(),
-    output_tokens: z.number().int().nonnegative(),
-    input_token_details: z
-      .object({
-        text_tokens: z.number().int().nonnegative().nullable().optional(),
-        audio_tokens: z.number().int().nonnegative().nullable().optional(),
-        image_tokens: z.number().int().nonnegative().nullable().optional(),
-        cached_tokens: z.number().int().nonnegative().nullable().optional(),
-      })
-      .strict()
-      .optional(),
-    output_token_details: z
-      .object({
-        text_tokens: z.number().int().nonnegative().nullable().optional(),
-        audio_tokens: z.number().int().nonnegative().nullable().optional(),
-      })
-      .strict()
-      .optional(),
-  })
-  .strict();
+// Shape of `response.done.response.usage` from the Realtime API, verified
+// against the live GA endpoint on 2026-12-04 (see
+// docs/verified-openai-integration.md). This is a PROVIDER-owned payload:
+// additive fields (`output_token_details.reasoning_tokens`,
+// `input_token_details.cached_tokens_details`, and whatever ships next) are
+// subset breakdowns of the priced counts and are stripped, never rejected —
+// a `.strict()` here turned the 2026 GA additions into an instant
+// fail-closed spend cutoff. Priced fields stay validated: absent or null
+// consumed counts are unpriceable and still force cutoff downstream.
+export const realtimeResponseUsageSchema = z.object({
+  total_tokens: z.number().int().nonnegative(),
+  input_tokens: z.number().int().nonnegative(),
+  output_tokens: z.number().int().nonnegative(),
+  input_token_details: z
+    .object({
+      text_tokens: z.number().int().nonnegative().nullable().optional(),
+      audio_tokens: z.number().int().nonnegative().nullable().optional(),
+      image_tokens: z.number().int().nonnegative().nullable().optional(),
+      cached_tokens: z.number().int().nonnegative().nullable().optional(),
+    })
+    .optional(),
+  output_token_details: z
+    .object({
+      text_tokens: z.number().int().nonnegative().nullable().optional(),
+      audio_tokens: z.number().int().nonnegative().nullable().optional(),
+    })
+    .optional(),
+});
 export type RealtimeResponseUsage = z.infer<typeof realtimeResponseUsageSchema>;
 
-// Documented `conversation.item.input_audio_transcription.completed` usage
-// shape for ASR. https://platform.openai.com/docs/guides/realtime-transcription
-export const transcriptionCompletedUsageSchema = z
-  .object({
-    type: z.enum(["tokens", "duration"]),
-    seconds: z.number().nonnegative().nullable().optional(),
-    input_tokens: z.number().int().nonnegative().nullable().optional(),
-    output_tokens: z.number().int().nonnegative().nullable().optional(),
-    total_tokens: z.number().int().nonnegative().nullable().optional(),
-  })
-  .strict();
+// `conversation.item.input_audio_transcription.completed` usage shape for
+// ASR, verified against the live GA endpoint on 2026-12-04 (see
+// docs/verified-openai-integration.md). Provider-owned like the realtime
+// usage above: additive fields (`input_token_details`, and whatever ships
+// next) are stripped, never rejected. Priced fields stay validated.
+export const transcriptionCompletedUsageSchema = z.object({
+  type: z.enum(["tokens", "duration"]),
+  seconds: z.number().nonnegative().nullable().optional(),
+  input_tokens: z.number().int().nonnegative().nullable().optional(),
+  output_tokens: z.number().int().nonnegative().nullable().optional(),
+  total_tokens: z.number().int().nonnegative().nullable().optional(),
+});
 export type TranscriptionCompletedUsage = z.infer<typeof transcriptionCompletedUsageSchema>;
 
 // Consumed usage fields from the OpenAI Responses API payload returned by
