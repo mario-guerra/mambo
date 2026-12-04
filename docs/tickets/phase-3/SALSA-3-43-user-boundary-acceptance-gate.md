@@ -60,7 +60,8 @@ Two gate failures let a frozen UI ship from an accepted run:
    - `npm run build` in `products/video-call-evaluation`
    - `npm run test:e2e` in `products/video-call-evaluation` (Part B;
      include only once the product declares the script — see
-     sequencing note in §4).
+     sequencing note in §4). Note: the product E2E ticket is now
+     MAMBO-10-05 (MAMBO-10-04 was taken by the realtime mint defect).
 
 ### Part B — browser smoke harness in the sandbox image
 
@@ -108,14 +109,14 @@ Two gate failures let a frozen UI ship from an accepted run:
 ## 4. Sequencing note
 
 The `npm run test:e2e` registry entry lands only after a product ticket
-(MAMBO-10-04) ships the product's E2E suite; shipping the entry first
+(MAMBO-10-05) ships the product's E2E suite; shipping the entry first
 would fail every run closed on a missing script. This ticket delivers
 the machinery and the five offline entries; the operator adds the
-`test:e2e` line with the MAMBO-10-04 merge.
+`test:e2e` line with the MAMBO-10-05 merge.
 
 ## 5. Out of scope
 
-- The product's own E2E specs (MAMBO-10-04, product work).
+- The product's own E2E specs (MAMBO-10-05, product work).
 - The MAMBO-10-03 render-binding defect fix (separate product ticket).
 - Any change to review/fix stages, routing, budgets, or policies.
 - Parallel command execution, per-command timeouts beyond the existing
