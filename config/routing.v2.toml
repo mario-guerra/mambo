@@ -55,8 +55,15 @@ execution_usd = 30.0
 # 2026-12-04 operator revert, authorized by operator/mario-guerra:
 # MAMBO-10-02 landed (publication d319d597 merged to main); the elevated
 # ceiling has no remaining purpose, restored to the 50 steady state.
+# 2026-12-04 (later) operator adjustment, authorized by
+# operator/mario-guerra: the revert to 50 was premature for THIS UTC day
+# — the 12-04 ledger already carries MAMBO-10-02's ~$17 attributed plus
+# admission reservations, so the MAMBO-10-03 defect-fix execution
+# (e8e3f0bc) was refused at facade registration (BudgetDailyCeiling).
+# Raised to 100 for the remainder of 12-04 UTC only; revert to 50 at the
+# next UTC rollover.
 [daily_ceiling]
-usd = 50.0
+usd = 100.0
 
 # expected_case_usd values are operator-seeded starting estimates
 # (ADR-0006: recalibrated from trailing stage-economics medians once 20
