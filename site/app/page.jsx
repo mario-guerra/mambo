@@ -606,10 +606,66 @@ export default function Home() {
           </div>
         </section>
 
-        {/* ============ 07 — READING ROOM ============ */}
+        {/* ============ 07 — HOW IT SCALES ============ */}
+        <section className="dark-section" id="scaling">
+          <div className="wrap">
+            <div className="sec-kicker">07 // HOW IT SCALES — CELLS, QUEUES, FEDERATED TRUST</div>
+            <h2 className="sec-title">It scales the way a fab scales: more lines, shared process control.</h2>
+            <p className="sec-lead">
+              MAMBO scales by <strong>runs, not developers</strong> — people submit tickets,
+              consume evidence, and disposition escalations; the factory does the rest. And the
+              thesis compounds with headcount: human review attention is the one resource you
+              can&apos;t hire linearly, and it&apos;s exactly what MAMBO spends by policy instead
+              of by default.
+            </p>
+
+            <div className="pillar-grid">
+              <article className="pillar-card">
+                <div className="pillar-tag">A TEAM (2–10)</div>
+                <h3>Policy changes, not architecture.</h3>
+                <p>
+                  Principals become plural with separation of duties — above a risk tier, the
+                  submitter can&apos;t approve their own escalation. Budgets get owners from the
+                  per-call attribution store. Integration becomes a merge queue gated by the
+                  same deterministic checks that govern every run.
+                </p>
+              </article>
+              <article className="pillar-card">
+                <div className="pillar-tag">AN ORG (10–100)</div>
+                <h3>Cells, like fab lines.</h3>
+                <p>
+                  One factory instance per team: its own evidence chain, budget ledger, blast
+                  radius, and kill switch. A thin fleet plane aggregates evidence read-only and
+                  distributes policy — it can misreport, never merge. Escalations route to code
+                  owners; agent triage absorbs the mechanical 80%.
+                </p>
+              </article>
+              <article className="pillar-card">
+                <div className="pillar-tag">AN ENTERPRISE (100s+)</div>
+                <h3>The evidence chain becomes the audit substrate.</h3>
+                <p>
+                  Golden-path cell provisioning, policy inheritance that only tightens, SSO
+                  principals, chargeback for free from attribution — and a tamper-evident
+                  per-change record that lets a regulated org say yes to agentic development
+                  at all.
+                </p>
+              </article>
+            </div>
+            <p className="golden-note" style={{ marginTop: 18 }}>
+              → Full model:{' '}
+              <a href={`${REPO_URL}/blob/main/docs/architecture/scaling-model.md`}>
+                docs/architecture/scaling-model.md
+              </a>{' '}
+              — cells, queues, and federated trust, including what breaks first and in what
+              order.
+            </p>
+          </div>
+        </section>
+
+        {/* ============ 08 — READING ROOM ============ */}
         <section className="dark-section deep" id="reading-room">
           <div className="wrap">
-            <div className="sec-kicker">07 // READING ROOM — DOCS &amp; PROVENANCE</div>
+            <div className="sec-kicker">08 // READING ROOM — DOCS &amp; PROVENANCE</div>
             <h2 className="sec-title">The docs live in the repo. Start here.</h2>
             <p className="sec-lead">
               Everything below is maintained in the repository and surfaced—never forked—by this
@@ -689,10 +745,10 @@ export default function Home() {
           </div>
         </section>
 
-        {/* 08 — THE OPERATOR */}
+        {/* 09 — THE OPERATOR */}
         <section className="dark-section" id="operator" style={{ borderBottom: 'none' }}>
           <div className="wrap">
-            <div className="sec-kicker">08 // THE OPERATOR — WHO RUNS THIS FACTORY</div>
+            <div className="sec-kicker">09 // THE OPERATOR — WHO RUNS THIS FACTORY</div>
             <h2 className="sec-title">Built by one operator. On purpose.</h2>
             <div className="operator-grid">
               <div className="operator-bio">
