@@ -75,7 +75,9 @@ export default function Home() {
                   <em>and merges itself when the evidence bar clears.</em>
                 </p>
                 <p className="hero-sub">
-                  A human-per-diff bottleneck turns a software factory back into a harness. You
+                  The entire thesis: <strong>untrusted agents, governed by policy and
+                  evidence</strong>. A human-per-diff bottleneck turns a software factory back
+                  into a harness. You
                   define the merge evidence bar—scaling with{' '}
                   <strong>blast radius × reversibility</strong>. When every independent check
                   clears on the hash chain, MAMBO ships. When doubt or risk spikes, it fails
@@ -429,9 +431,11 @@ export default function Home() {
             <div className="sec-kicker">04 // WHY NOT JUST USE CLAUDE CODE OR CODEX?</div>
             <h2 className="sec-title">Like asking why you need CI when you have a compiler.</h2>
             <p className="sec-lead">
-              MAMBO does not compete with coding harnesses—it consumes them. Swap the builder
-              agent or frontier model in <code>routing.v2.toml</code> without touching the
-              governance layer.
+              MAMBO does not compete with coding harnesses—it consumes them as{' '}
+              <strong>untrusted agents, governed by policy and evidence</strong>: the same model
+              never grades its own work, and no claim merges without an independent check on the
+              hash chain. Swap the builder agent or frontier model in{' '}
+              <code>routing.v2.toml</code> without touching the governance layer.
             </p>
 
             <div className="versus-grid">

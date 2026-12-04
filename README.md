@@ -35,6 +35,13 @@ and merges itself when the evidence bar clears.*
 
 ## Why MAMBO
 
+**MAMBO's entire thesis: untrusted agents, governed by policy and evidence.**
+Every agent in the pipeline — builder, reviewer, and the operator agents that
+run it — is assumed fallible and treated accordingly: bounded authority,
+metered budgets, independent verification, and a hash-chained record of what
+it did and what it merely claimed. Trust is never granted to a model; it is
+earned by evidence, per change, every time.
+
 Code is being demoted to a managed output; engineering value is moving to the
 governance layer. The SOLO Protocol proved this works for a single operator
 running manual slash-command loops (plan → critique → revise → confidence gate
