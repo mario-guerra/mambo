@@ -52,9 +52,11 @@ execution_usd = 30.0
 # $38.58 attributed + $34.90 reserved, the reserved balance inflated by
 # reservations leaked from the operator-cancelled execution e8e02778
 # (gap #80); the leaked balance plus the rerun would not fit under 75.
-# Revert to 50 once MAMBO-10-02 lands.
+# 2026-12-04 operator revert, authorized by operator/mario-guerra:
+# MAMBO-10-02 landed (publication d319d597 merged to main); the elevated
+# ceiling has no remaining purpose, restored to the 50 steady state.
 [daily_ceiling]
-usd = 200.0
+usd = 50.0
 
 # expected_case_usd values are operator-seeded starting estimates
 # (ADR-0006: recalibrated from trailing stage-economics medians once 20
