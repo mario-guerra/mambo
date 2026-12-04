@@ -915,6 +915,16 @@ impl EventView {
                     fields,
                 }
             }
+            TimelineEvent::Resume { at, basis, pin } => Self {
+                kind: "resume",
+                at: ts(at),
+                age: present::relative_age(now, *at),
+                stage: None,
+                fields: vec![
+                    field("basis", basis.clone()),
+                    field("pin", pin.clone().unwrap_or_else(|| "-".to_owned())),
+                ],
+            },
         }
     }
 }
@@ -2019,6 +2029,29 @@ mod tests {
         assert!(html.contains("critique: unpinned dependency left-pad"));
         let full = format!("sha256:{}", "a".repeat(64));
         assert!(html.contains(&format!("title=\"{full}\">sha256:aaaaaaaaaaaa<")));
+    }
+
+    /// MAMBO-5-02: a resume timeline event renders with the `resume` kind
+    /// badge, its basis, and the fresh checkout pin (dash when absent).
+    #[test]
+    fn detail_resume_events_render_basis_and_pin() {
+        let basis = format!("HumanVerdict sha256:{}", "a".repeat(64));
+        let html = render_detail(vec![TimelineEvent::Resume {
+            at: Utc.timestamp_opt(1_766_992_810, 0).unwrap(),
+            basis: basis.clone(),
+            pin: Some("https://example.invalid/repo.git@1111".to_owned()),
+        }]);
+        assert!(html.contains("event event-resume"));
+        assert!(html.contains("badge badge-sub\">resume"));
+        assert!(html.contains(&basis));
+        assert!(html.contains("https://example.invalid/repo.git@1111"));
+
+        let html = render_detail(vec![TimelineEvent::Resume {
+            at: Utc.timestamp_opt(1_766_992_810, 0).unwrap(),
+            basis,
+            pin: None,
+        }]);
+        assert!(html.contains("event event-resume"));
     }
 
     /// AC4 guard: v0 envelopes never shorten artifacts, even digest-shaped

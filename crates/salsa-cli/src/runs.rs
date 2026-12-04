@@ -345,6 +345,14 @@ fn render_event(event: &TimelineEvent, lines: &mut Vec<String>) {
                 sanitize(stage_id),
             ));
         }
+        TimelineEvent::Resume { at, basis, pin } => {
+            lines.push(format!(
+                "event=resume at={} basis={} pin={}",
+                ts(at),
+                sanitize(basis),
+                opt_text(pin.as_deref()),
+            ));
+        }
     }
 }
 

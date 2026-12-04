@@ -6,6 +6,7 @@ pub mod consumption;
 pub mod decomposition;
 pub mod execution;
 mod member_lint;
+pub mod plan_resume;
 pub mod program;
 pub mod workflow;
 
@@ -205,6 +206,38 @@ impl EvidenceAppendService {
         .await
         .map_err(Into::into)
     }
+
+    /// A plan-gate clarification resume (gap #74) appends its resumed
+    /// terminal to a chain that by construction already holds the original
+    /// escalated terminal and the answer disposition, so `append`'s
+    /// first-record idempotency rule can never admit it. Like the program
+    /// append, the resumed terminal is idempotent against the chain's
+    /// *latest* record: a replay converges on the byte-identical envelope,
+    /// preserving crash recovery.
+    #[handler(name = "append_resume")]
+    async fn append_resume(
+        &self,
+        ctx: Context<'_>,
+        Json(request): Json<EvidenceAppendRequest>,
+    ) -> HandlerResult<Json<EvidenceAppendResponse>> {
+        ctx.run(move || async move {
+            let url = env::var("FACTORY_WRITER_DATABASE_URL")
+                .map_err(|_| TerminalError::new("FACTORY_WRITER_DATABASE_URL is not set"))?;
+            let pool = sqlx::PgPool::connect(&url).await.map_err(|error| {
+                TerminalError::new(format!("evidence database connect failed: {error}"))
+            })?;
+            let result = EvidenceStore::new(pool.clone())
+                .append_latest_idempotent(&request.envelope)
+                .await
+                .map_err(|error| TerminalError::new(error.to_string()));
+            pool.close().await;
+            let (seq, hash) = result?;
+            Ok(Json(EvidenceAppendResponse { seq, hash }))
+        })
+        .name("terminal-resume-evidence-append")
+        .await
+        .map_err(Into::into)
+    }
 }
 
 /// The durable execution workflow (SALSA-2-11): one handler invocation per
@@ -368,6 +401,118 @@ impl PlanWorkflow {
                 // keyed by the deterministic request id, so resubmission
                 // attaches to the running workflow instead of double-
                 // dispatching.
+                let key = request.request_id.to_string();
+                ctx.workflow_client::<ExecutionWorkflowClient>(key)
+                    .execute(Json(request))
+                    .send();
+            }
+        }
+        Ok(Json(DurablePlanResponse {
+            envelope,
+            evidence_seq: appended.seq,
+            evidence_hash: appended.hash,
+        }))
+    }
+}
+
+/// The durable plan-resume workflow (gap #74): one invocation per
+/// HumanVerdict accept that answers a batched clarification escalation,
+/// keyed by the planning request's UUIDv7 so at most one resume exists per
+/// request. Facts assembly (chain walk, CAS recovery, answered-findings
+/// persistence, fresh pin) runs as one durable step; the resumed machine
+/// then drives the standard stage service from the revise phase and
+/// appends the terminal through the same evidence service as a first run.
+struct PlanResumeWorkflow {
+    runtime: Arc<TrustedRuntimeConfig>,
+    telemetry: Arc<Option<Telemetry>>,
+}
+#[workflow(name = "PlanResumeWorkflow")]
+impl PlanResumeWorkflow {
+    #[handler(name = "resume")]
+    async fn resume(
+        &self,
+        ctx: WorkflowContext<'_>,
+        Json(request): Json<plan_resume::PlanResumeRequest>,
+    ) -> HandlerResult<Json<DurablePlanResponse>> {
+        if ctx.key() != request.request_id.to_string() {
+            return Err(
+                TerminalError::new("workflow key must equal the planning request_id").into(),
+            );
+        }
+        let request_id = RequestId::from_bytes(*request.request_id.as_bytes())
+            .ok_or_else(|| TerminalError::new("request id is not UUIDv7"))?;
+        let request_ref = RequestReference::new(request_id, None);
+        let telemetry = self.telemetry.as_ref().as_ref();
+        let workflow_span = telemetry.map(|value| value.workflow_span(&request_ref));
+        let runtime = Arc::clone(&self.runtime);
+        let Json(facts) = ctx
+            .run(move || async move {
+                plan_resume::plan_resume_facts_from_env(&request, &runtime)
+                    .await
+                    .map(Json)
+                    .map_err(TerminalError::new)
+                    .map_err(Into::into)
+            })
+            .name("plan-resume-facts")
+            .await?;
+        let mut machine = PlanningMachine::resume(facts.request, &self.runtime, facts.seed)
+            .map_err(|error| TerminalError::new(error.to_string()))?;
+        while let Some(stage_request) = machine.stage_request() {
+            let Json(response) = ctx
+                .service_client::<PlanningStageServiceClient>()
+                .execute(Json(stage_request))
+                .call()
+                .await?;
+            let record = match &response {
+                StageExecutionResponse::Completed(result) => &result.record,
+                StageExecutionResponse::Failed(failure) => &failure.record,
+            };
+            if let (Some(telemetry), Some(parent), Some(stage_id)) = (
+                telemetry.as_ref(),
+                workflow_span.as_ref(),
+                StageId::from_bytes(*record.stage_id.as_bytes()),
+            ) {
+                let _stage_span = telemetry.stage_span(
+                    parent,
+                    &request_ref,
+                    &StageReference::new(stage_id, record.name),
+                );
+            }
+            machine
+                .apply_response(response)
+                .map_err(|error| TerminalError::new(error.to_string()))?;
+        }
+        let envelope = machine
+            .finish()
+            .map_err(|error| TerminalError::new(error.to_string()))?;
+        let bytes = validate_terminal_envelope(&envelope)
+            .map_err(|error| TerminalError::new(error.to_string()))?;
+        // Gap #74: the resume chain by construction already holds the
+        // original escalated terminal (and the answer disposition), so the
+        // first-record idempotency of `append` can never admit the resumed
+        // terminal — it must go through latest-record semantics.
+        let Json(appended) = ctx
+            .service_client::<EvidenceAppendServiceClient>()
+            .append_resume(Json(EvidenceAppendRequest { envelope: bytes }))
+            .call()
+            .await?;
+        // MAMBO-5-03 (gap #75): a resumed plan that converges is a pending
+        // terminal like any other — the factory applies the plan-approval
+        // decision through the same shared machinery as a first run.
+        if envelope.outcome.status == contracts::OutcomeStatus::Pending {
+            let repository_root = self.runtime.repository_root.clone();
+            let planning_id = envelope.request_id.to_string();
+            let Json(dispatch) = ctx
+                .run(move || async move {
+                    autonomy::drive_pending_terminal(&repository_root, &planning_id)
+                        .await
+                        .map(Json)
+                        .map_err(TerminalError::new)
+                        .map_err(Into::into)
+                })
+                .name("plan-autonomy")
+                .await?;
+            if let Some(request) = dispatch {
                 let key = request.request_id.to_string();
                 ctx.workflow_client::<ExecutionWorkflowClient>(key)
                     .execute(Json(request))
@@ -983,6 +1128,10 @@ pub async fn serve(address: std::net::SocketAddr, runtime: TrustedRuntimeConfig)
     HttpServer::new(
         Endpoint::builder()
             .bind(long_running(PlanWorkflow {
+                runtime: Arc::new(runtime.clone()),
+                telemetry: Arc::clone(&telemetry),
+            }))
+            .bind(long_running(PlanResumeWorkflow {
                 runtime: Arc::new(runtime.clone()),
                 telemetry: Arc::clone(&telemetry),
             }))

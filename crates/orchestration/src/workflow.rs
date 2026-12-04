@@ -42,6 +42,27 @@ pub const PRODUCT_CLARIFICATION_GATE: &str = "product-clarification";
 /// rejects a tickets-stage output (gap #56). Presentation layers derive
 /// `unbuildable_members` from it.
 pub const COMMIT_ONLY_LINT_GATE: &str = "commit-only-lint";
+/// Marker the pinned critique skill uses for open questions about the
+/// request (`DEFECT: needs-clarification: <question>` for blocking ones);
+/// gap #74 extends the same marker to residual, non-blocking questions on
+/// their own lines so exhaustion can batch every open question at once.
+pub const NEEDS_CLARIFICATION_MARKER: &str = "needs-clarification:";
+/// Deterministic prefix tagging a residual (non-blocking) open question in a
+/// critique-exhaustion escalation payload. The text after the prefix is the
+/// final iteration's finding line verbatim, so every batched question stays
+/// traceable to the finding it derives from (gap #74).
+pub const RESIDUAL_CLARIFICATION_PREFIX: &str = "residual-clarification: ";
+/// Measure grammar citing the CAS digest of the request envelope on a
+/// critique-exhaustion escalation: `request-envelope: sha256:<hex>`. This is
+/// the durable key the answer-in-place resume uses to reconstruct the
+/// planning request from stored facts alone (gap #74).
+pub const REQUEST_ENVELOPE_MEASURE_PREFIX: &str = "request-envelope: ";
+
+/// The measure citing the stored request envelope's content address.
+#[must_use]
+pub fn request_envelope_measure(digest: &str) -> String {
+    format!("{REQUEST_ENVELOPE_MEASURE_PREFIX}{digest}")
+}
 
 pub(crate) const MEDIA_TYPE_JSON: &str = "application/json";
 pub(crate) const MEDIA_TYPE_MARKDOWN: &str = "text/markdown";
@@ -134,6 +155,13 @@ pub struct StageExecutionResult {
     /// entries serialized before this field exist keep deserializing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub commit_only_violations: Vec<String>,
+    /// Residual (non-blocking) open questions found in a critique-stage
+    /// output: lines carrying the `needs-clarification:` marker that are not
+    /// `DEFECT:` lines (gap #74). Additive and defaulted so envelopes and
+    /// durable journal entries serialized before this field exist keep
+    /// deserializing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub residual_clarifications: Vec<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FailedStage {
@@ -245,8 +273,41 @@ pub struct PlanningMachine {
     critique_holds: u32,
     happy_holds: u32,
     final_critique_defects: Vec<String>,
+    final_residual_clarifications: Vec<String>,
     model_spend_usd: f64,
     outcome: Option<EvidenceOutcome>,
+    resume: Option<ResumeState>,
+}
+
+/// Machine-internal resume state (gap #74): the answered-findings artifact
+/// that replaces the first-review sentinel once the fresh snapshot lands,
+/// and the narration measures the resumed terminal must carry.
+#[derive(Debug, Clone)]
+struct ResumeState {
+    answered_findings_digest: String,
+    measures: Vec<String>,
+}
+
+/// Durable facts seeding a resumed planning machine (gap #74): every field
+/// is reconstructed from stored evidence and CAS content, never from
+/// operator input, so replays converge on identical requests.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanResumeSeed {
+    /// Content address of the escalated run's final plan (`plan.v1`).
+    pub plan_digest: String,
+    /// Content address of the stored request envelope (`request-envelope.v0`).
+    pub request_envelope_digest: String,
+    /// Content address of the answered-findings document the revise stage
+    /// consumes as `gate-findings.v1`.
+    pub answered_findings_digest: String,
+    /// Risk tier the escalated terminal recorded; intake does not re-run.
+    pub risk_tier: RiskTier,
+    /// Model spend the escalated run already accrued; the resumed terminal
+    /// attributes total spend to the same request (AC5).
+    pub prior_model_spend_usd: f64,
+    /// Narration measures appended to the resumed terminal's outcome
+    /// (`resume-basis: HumanVerdict <digest>`, `resume-pin: <repo>@<sha>`).
+    pub resume_measures: Vec<String>,
 }
 impl PlanningMachine {
     pub fn new(
@@ -264,8 +325,49 @@ impl PlanningMachine {
             critique_holds: 0,
             happy_holds: 0,
             final_critique_defects: Vec::new(),
+            final_residual_clarifications: Vec::new(),
             model_spend_usd: 0.0,
             outcome: None,
+            resume: None,
+        })
+    }
+
+    /// A machine resuming the SAME planning run at the revise stage after an
+    /// operator answered a batched clarification escalation (gap #74). The
+    /// run starts at the context snapshot (fresh checkout pin), skips intake
+    /// (risk tier and prior spend are seeded from the escalated terminal),
+    /// and routes Snapshot → Revise with the answered findings standing as
+    /// the gate findings. The critique budget is fresh: a new exhaustion
+    /// under it escalates through the standard grammar.
+    pub fn resume(
+        request: PlanningRequest,
+        runtime: &TrustedRuntimeConfig,
+        seed: PlanResumeSeed,
+    ) -> Result<Self, PlanningError> {
+        let mut artifacts = BTreeMap::new();
+        artifacts.insert(
+            "request-envelope.v0".to_owned(),
+            seed.request_envelope_digest,
+        );
+        artifacts.insert("plan.v1".to_owned(), seed.plan_digest);
+        Ok(Self {
+            invocation: runtime.resolve(&request)?,
+            phase: Phase::Snapshot,
+            sequence: 0,
+            risk: Some(seed.risk_tier),
+            artifacts,
+            stages: Vec::new(),
+            decisions: Vec::new(),
+            critique_holds: 0,
+            happy_holds: 0,
+            final_critique_defects: Vec::new(),
+            final_residual_clarifications: Vec::new(),
+            model_spend_usd: seed.prior_model_spend_usd,
+            outcome: None,
+            resume: Some(ResumeState {
+                answered_findings_digest: seed.answered_findings_digest,
+                measures: seed.resume_measures,
+            }),
         })
     }
     #[must_use]
@@ -349,11 +451,26 @@ impl PlanningMachine {
         }
         let verdict = result.record.verdict;
         let defects = result.record.defects.clone().unwrap_or_default();
+        let residual_clarifications = result.residual_clarifications;
         self.add_record_spend(&result.record);
         self.stages.push(result.record);
         self.phase = match expected {
             StageName::IntakeClassify => Phase::Snapshot,
-            StageName::ContextSnapshot => Phase::Product,
+            StageName::ContextSnapshot => {
+                if let Some(resume) = &self.resume {
+                    // Gap #74: the fresh snapshot seeded the first-review
+                    // sentinel; a resumed run revises against the answered
+                    // findings instead, so the override must land after the
+                    // snapshot artifacts extend the map.
+                    self.artifacts.insert(
+                        GATE_FINDINGS_ARTIFACT.to_owned(),
+                        resume.answered_findings_digest.clone(),
+                    );
+                    Phase::Revise
+                } else {
+                    Phase::Product
+                }
+            }
             StageName::Product => {
                 if verdict == StageVerdict::Go {
                     Phase::Architect
@@ -383,16 +500,30 @@ impl PlanningMachine {
             }
             StageName::Critique => {
                 self.final_critique_defects = defects;
+                self.final_residual_clarifications = residual_clarifications;
                 if verdict == StageVerdict::Go {
                     Phase::HappyGate
                 } else {
                     self.critique_holds += 1;
                     if exhausted(expected, route_on_hold, max_loops, self.critique_holds)? {
-                        self.outcome = Some(escalated(
+                        // Gap #74: the escalation batches EVERY residual open
+                        // question from the final iteration's findings after
+                        // the blocking defects, so one operator round answers
+                        // them all. The request-envelope measure is the
+                        // durable key the answer-in-place resume needs.
+                        let mut outcome = escalated(
                             "critique",
                             self.critique_holds,
-                            self.final_critique_defects.clone(),
-                        ));
+                            batched_exhaustion_defects(
+                                self.final_critique_defects.clone(),
+                                &self.final_residual_clarifications,
+                            ),
+                        );
+                        outcome.measures = self
+                            .artifacts
+                            .get("request-envelope.v0")
+                            .map(|digest| vec![request_envelope_measure(digest)]);
+                        self.outcome = Some(outcome);
                         Phase::Terminal
                     } else {
                         Phase::Revise
@@ -488,11 +619,49 @@ impl PlanningMachine {
             },
             decisions: None,
             release: None,
-            outcome: self.outcome.expect("terminal phase has outcome"),
+            outcome: {
+                let mut outcome = self.outcome.expect("terminal phase has outcome");
+                if let Some(resume) = &self.resume {
+                    // Gap #74: the resumed terminal narrates its basis and
+                    // fresh pin as outcome measures, mirroring the
+                    // SALSA-3-39 resume-basis grammar.
+                    let mut measures = outcome.measures.take().unwrap_or_default();
+                    measures.extend(resume.measures.iter().cloned());
+                    outcome.measures = Some(measures);
+                }
+                outcome
+            },
         };
         validate_terminal_envelope(&envelope)?;
         Ok(envelope)
     }
+}
+
+/// Assembles the batched defect list for a critique clarification
+/// exhaustion (gap #74): blocking `DEFECT:` findings first, verbatim, then
+/// every residual open question tagged with the finding line it derives
+/// from under the deterministic `residual-clarification: ` prefix.
+fn batched_exhaustion_defects(blocking: Vec<String>, residuals: &[String]) -> Vec<String> {
+    let mut defects = blocking;
+    defects.extend(
+        residuals
+            .iter()
+            .map(|finding| format!("{RESIDUAL_CLARIFICATION_PREFIX}{finding}")),
+    );
+    defects
+}
+
+/// Extracts residual (non-blocking) open questions from a critique output:
+/// lines carrying the `needs-clarification:` marker that are not `DEFECT:`
+/// lines (those already travel as named defects). Lines are kept verbatim
+/// (trimmed) so each question stays attached to the finding that raised it.
+pub(crate) fn residual_clarification_findings(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.contains(NEEDS_CLARIFICATION_MARKER) && !line.starts_with("DEFECT: "))
+        .map(str::to_owned)
+        .collect()
 }
 
 pub async fn run_local<G: AccountedGatewayInvoker>(
@@ -507,6 +676,45 @@ pub async fn run_local<G: AccountedGatewayInvoker>(
     let request_ref = RequestReference::new(request_id, None);
     let workflow_span = telemetry.map(|value| value.workflow_span(&request_ref));
     let mut machine = PlanningMachine::new(request, runtime)?;
+    while let Some(stage_request) = machine.stage_request() {
+        let response = match execute_stage(
+            stage_request.clone(),
+            gateway,
+            telemetry,
+            workflow_span.as_ref(),
+            &request_ref,
+            store,
+        )
+        .await
+        {
+            Ok(result) => StageExecutionResponse::Completed(result),
+            Err(error) => StageExecutionResponse::Failed(failed_stage(
+                &stage_request,
+                error.to_string(),
+                gateway.take_accounting(),
+            )?),
+        };
+        machine.apply_response(response)?;
+    }
+    machine.finish()
+}
+
+/// `run_local` for a resumed planning run (gap #74): identical stage loop,
+/// but the machine starts from [`PlanningMachine::resume`] with durable
+/// facts instead of intake.
+pub async fn run_resume_local<G: AccountedGatewayInvoker>(
+    request: PlanningRequest,
+    seed: PlanResumeSeed,
+    runtime: &TrustedRuntimeConfig,
+    gateway: &mut G,
+    telemetry: Option<&Telemetry>,
+    store: &ArtifactStore,
+) -> Result<EvidenceEnvelope, PlanningError> {
+    let request_id = RequestId::from_bytes(*request.request.id.as_bytes())
+        .ok_or_else(|| PlanningError::Validation("request id is not UUIDv7".to_owned()))?;
+    let request_ref = RequestReference::new(request_id, None);
+    let workflow_span = telemetry.map(|value| value.workflow_span(&request_ref));
+    let mut machine = PlanningMachine::resume(request, runtime, seed)?;
     while let Some(stage_request) = machine.stage_request() {
         let response = match execute_stage(
             stage_request.clone(),
@@ -674,18 +882,37 @@ fn validate_tickets_decomposition(parent: &str, output: &str) -> Result<(), Plan
         })
 }
 
-/// Appends the deterministic N7a grammar instruction to each tickets-stage
-/// prompt while delegating accounting untouched.
-struct TicketsGrammarInvoker<'a, G> {
+/// The deterministic clarification-batching instruction appended to every
+/// critique-stage prompt (gap #74). The pinned critique skill names only the
+/// blocking `DEFECT: needs-clarification:` form; this instruction extends it
+/// at runtime (same precedent as the tickets grammar) so a HOLD enumerates
+/// EVERY residual open question and one operator round can answer them all.
+fn critique_clarification_instruction() -> String {
+    "\n\nCLARIFICATION BATCHING (deterministic; one operator round must answer every \
+     open question):\n\
+     When your verdict is HOLD, enumerate EVERY unresolved open question about the \
+     request in this response — never only the first one found.\n\
+     - A question that blocks the plan MUST be a defect line of the exact form \
+     `DEFECT: needs-clarification: <question>`.\n\
+     - Every other (residual, non-blocking) open question MUST appear on its own \
+     line of the exact form `needs-clarification: <question>`, stated together \
+     with the finding it derives from on that same line."
+        .to_owned()
+}
+
+/// Appends a deterministic instruction to each stage prompt while delegating
+/// accounting untouched (tickets grammar, SALSA-2-15; clarification
+/// batching, gap #74).
+struct PromptInstructionInvoker<'a, G> {
     inner: &'a mut G,
     instruction: String,
 }
-impl<G: GatewayInvoker> GatewayInvoker for TicketsGrammarInvoker<'_, G> {
+impl<G: GatewayInvoker> GatewayInvoker for PromptInstructionInvoker<'_, G> {
     fn invoke(&mut self, prompt: &str) -> Result<GatewayReply, InvocationFailure> {
         self.inner.invoke(&format!("{prompt}{}", self.instruction))
     }
 }
-impl<G: AccountedGatewayInvoker> AccountedGatewayInvoker for TicketsGrammarInvoker<'_, G> {
+impl<G: AccountedGatewayInvoker> AccountedGatewayInvoker for PromptInstructionInvoker<'_, G> {
     fn take_accounting(&mut self) -> GatewayAccounting {
         self.inner.take_accounting()
     }
@@ -817,10 +1044,15 @@ pub async fn execute_stage<G: AccountedGatewayInvoker>(
             } else {
                 None
             };
-            let accounted = if let Some(parent) = parent_ticket.as_deref() {
-                let mut invoker = TicketsGrammarInvoker {
+            let instruction = match request.name {
+                StageName::Tickets => parent_ticket.as_deref().map(tickets_grammar_instruction),
+                StageName::Critique => Some(critique_clarification_instruction()),
+                _ => None,
+            };
+            let accounted = if let Some(instruction) = instruction {
+                let mut invoker = PromptInstructionInvoker {
                     inner: gateway,
-                    instruction: tickets_grammar_instruction(parent),
+                    instruction,
                 };
                 compute_probabilistic_stage(&config, &contract, &mut invoker, &mut emitter)?
             } else {
@@ -897,6 +1129,14 @@ pub async fn execute_stage<G: AccountedGatewayInvoker>(
             .map(|id| t.stage_span(parent, request_ref, &StageReference::new(id, contract.name)))
     });
     let defects = output.as_deref().map(named_defects).unwrap_or_default();
+    let residual_clarifications = if request.name == StageName::Critique {
+        output
+            .as_deref()
+            .map(residual_clarification_findings)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let record = record(
         &contract,
         report,
@@ -914,6 +1154,7 @@ pub async fn execute_stage<G: AccountedGatewayInvoker>(
         route_on_hold: contract.verdict_spec.route_on_hold,
         max_loops: contract.verdict_spec.max_loops,
         commit_only_violations,
+        residual_clarifications,
     })
 }
 
@@ -1565,8 +1806,10 @@ mod tests {
             critique_holds: 0,
             happy_holds: 2,
             final_critique_defects: Vec::new(),
+            final_residual_clarifications: Vec::new(),
             model_spend_usd: 0.0,
             outcome: None,
+            resume: None,
         }
     }
 
@@ -1597,6 +1840,7 @@ mod tests {
             route_on_hold: Some(StageName::Revise),
             max_loops: Some(3),
             commit_only_violations: Vec::new(),
+            residual_clarifications: Vec::new(),
         }
     }
 
@@ -1631,6 +1875,7 @@ mod tests {
             route_on_hold: None,
             max_loops: None,
             commit_only_violations: Vec::new(),
+            residual_clarifications: Vec::new(),
         }
     }
 
@@ -1689,6 +1934,150 @@ mod tests {
             escalation.defects[0].starts_with("clarification-without-named-questions:"),
             "{:?}",
             escalation.defects
+        );
+    }
+
+    #[test]
+    fn residual_findings_keep_marker_lines_and_drop_defect_lines() {
+        let output = "FINDING: naming is unsettled. needs-clarification: which prefix wins?\n\
+            DEFECT: needs-clarification: blocking ambiguity in AC2\n\
+            ordinary narration line\n\
+            \t  FINDING: scope edge. needs-clarification: is the CLI in scope?  \n";
+        let residuals = super::residual_clarification_findings(output);
+        assert_eq!(
+            residuals,
+            vec![
+                "FINDING: naming is unsettled. needs-clarification: which prefix wins?".to_owned(),
+                "FINDING: scope edge. needs-clarification: is the CLI in scope?".to_owned(),
+            ]
+        );
+    }
+
+    /// Gap #74 AC1: the exhaustion escalation batches every residual open
+    /// question after the blocking defects, and carries the stored
+    /// request-envelope digest as a durable measure.
+    #[test]
+    fn critique_exhaustion_batches_residuals_and_carries_the_envelope_measure() {
+        let blocking =
+            vec!["DEFECT: needs-clarification: AC2 contradicts the targets list".to_owned()];
+        let residuals = vec![
+            "FINDING: naming is unsettled. needs-clarification: which prefix wins?".to_owned(),
+        ];
+        let mut machine = machine_at_phase(Phase::Critique);
+        machine.critique_holds = 3;
+        machine.artifacts.insert(
+            "request-envelope.v0".to_owned(),
+            "sha256:envelope-digest".to_owned(),
+        );
+        let mut result = stage_result(StageName::Critique, StageVerdict::Hold, Some(blocking));
+        result.route_on_hold = Some(StageName::Revise);
+        result.max_loops = Some(4);
+        result.residual_clarifications = residuals;
+        machine.apply(result).expect("exhausting critique applies");
+        assert!(machine.next_stage().is_none(), "workflow is terminal");
+        let outcome = machine.outcome.expect("terminal outcome recorded");
+        assert_eq!(outcome.status, OutcomeStatus::Escalated);
+        let escalation = outcome.escalation.expect("escalation recorded");
+        assert_eq!(
+            (escalation.gate.as_str(), escalation.iterations),
+            ("critique", 4)
+        );
+        assert_eq!(
+            escalation.defects,
+            vec![
+                "DEFECT: needs-clarification: AC2 contradicts the targets list".to_owned(),
+                "residual-clarification: FINDING: naming is unsettled. \
+                 needs-clarification: which prefix wins?"
+                    .to_owned(),
+            ]
+        );
+        assert_eq!(
+            outcome.measures,
+            Some(vec!["request-envelope: sha256:envelope-digest".to_owned()])
+        );
+    }
+
+    /// Gap #74 AC3: a resumed snapshot routes to revise (not product) with
+    /// the answered findings standing in for the first-review sentinel.
+    #[test]
+    fn resumed_snapshot_routes_to_revise_with_the_answered_findings() {
+        let mut machine = machine_at_phase(Phase::Snapshot);
+        machine
+            .artifacts
+            .insert("plan.v1".to_owned(), "sha256:prior-plan".to_owned());
+        machine.resume = Some(super::ResumeState {
+            answered_findings_digest: "sha256:answered".to_owned(),
+            measures: vec!["resume-basis: HumanVerdict sha256:disposition".to_owned()],
+        });
+        let mut result = stage_result(StageName::ContextSnapshot, StageVerdict::Pass, None);
+        result.record.kind = StageKind::Deterministic;
+        result.record.verdict_kind = VerdictKind::PassFail;
+        result.artifacts.insert(
+            "gate-findings.v1".to_owned(),
+            "sha256:first-review-sentinel".to_owned(),
+        );
+        machine.apply(result).expect("resumed snapshot applies");
+        assert_eq!(machine.next_stage(), Some(StageName::Revise));
+        assert_eq!(
+            machine
+                .artifacts
+                .get("gate-findings.v1")
+                .map(String::as_str),
+            Some("sha256:answered")
+        );
+        assert_eq!(
+            machine.artifacts.get("plan.v1").map(String::as_str),
+            Some("sha256:prior-plan")
+        );
+    }
+
+    /// Gap #74 AC5: the resumed terminal carries the resume measures and
+    /// attributes prior spend to the same request.
+    #[test]
+    fn resumed_terminal_merges_resume_measures_and_prior_spend() {
+        let mut machine = machine_at_phase(Phase::Critique);
+        machine.critique_holds = 3;
+        machine.model_spend_usd = 1.25;
+        machine.artifacts.insert(
+            "request-envelope.v0".to_owned(),
+            "sha256:envelope-digest".to_owned(),
+        );
+        machine.resume = Some(super::ResumeState {
+            answered_findings_digest: "sha256:answered".to_owned(),
+            measures: vec![
+                "resume-basis: HumanVerdict sha256:disposition".to_owned(),
+                "resume-pin: fixture/repo@feedfeedfeedfeed".to_owned(),
+            ],
+        });
+        let mut result = stage_result(
+            StageName::Critique,
+            StageVerdict::Hold,
+            Some(vec![
+                "DEFECT: needs-clarification: still ambiguous".to_owned(),
+            ]),
+        );
+        result.route_on_hold = Some(StageName::Revise);
+        result.max_loops = Some(4);
+        result.record.model_invocations = Some(vec![contracts::ModelInvocation {
+            provider: "fixture".to_owned(),
+            model: "fixture-model".to_owned(),
+            input_tokens: 10,
+            cached_input_tokens: None,
+            output_tokens: 10,
+            cost_usd: Some(0.50),
+            accounting: contracts::Accounting::GatewayMetered,
+            imputation_method: None,
+        }]);
+        machine.apply(result).expect("exhausting critique applies");
+        let envelope = machine.finish().expect("terminal envelope assembles");
+        assert!((envelope.economics.model_cost_usd - 1.75).abs() < f64::EPSILON);
+        assert_eq!(
+            envelope.outcome.measures,
+            Some(vec![
+                "request-envelope: sha256:envelope-digest".to_owned(),
+                "resume-basis: HumanVerdict sha256:disposition".to_owned(),
+                "resume-pin: fixture/repo@feedfeedfeedfeed".to_owned(),
+            ])
         );
     }
 
@@ -1908,7 +2297,7 @@ mod tests {
             }
         }
         let mut capture = Capture { prompt: None };
-        let mut invoker = super::TicketsGrammarInvoker {
+        let mut invoker = super::PromptInstructionInvoker {
             inner: &mut capture,
             instruction: super::tickets_grammar_instruction("SALSA-2-15"),
         };

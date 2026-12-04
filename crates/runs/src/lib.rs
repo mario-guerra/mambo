@@ -686,6 +686,16 @@ impl LatestEnvelope {
         }
     }
 
+    /// `outcome.measures`, normalized across versions ([] when absent).
+    fn outcome_measures(&self) -> &[String] {
+        match self {
+            Self::V0(envelope) => envelope.outcome.measures.as_deref().unwrap_or(&[]),
+            Self::V1(envelope) => envelope.outcome.measures.as_deref().unwrap_or(&[]),
+            Self::V2(envelope) => envelope.outcome.measures.as_deref().unwrap_or(&[]),
+            Self::Program(envelope) => envelope.outcome.measures.as_deref().unwrap_or(&[]),
+        }
+    }
+
     /// The maximum `ended_at` over this record's own stage records (§6.4
     /// escalation `at` rule).
     fn max_stage_ended_at(&self) -> Option<DateTime<Utc>> {
@@ -2092,6 +2102,19 @@ pub enum TimelineEvent {
         resolves_evidence_seq: u64,
         resolves_record_hash: String,
     },
+    /// A record whose outcome measures narrate a resume basis (SALSA-3-39
+    /// `resume-basis: ` grammar; gap #74 adds the optional fresh-pin
+    /// measure). Harvested from every parseable record; exact duplicates
+    /// (same basis and pin) deduplicate keeping the earliest occurrence.
+    Resume {
+        at: DateTime<Utc>,
+        /// The basis text after the `resume-basis: ` prefix
+        /// (e.g. `HumanVerdict sha256:...`).
+        basis: String,
+        /// The fresh checkout pin after the `resume-pin: ` prefix
+        /// (`<repo>@<sha>`), when the same record narrates one.
+        pin: Option<String>,
+    },
     /// A chain record that failed version dispatch or typed validation.
     UnreadableRecord {
         at: DateTime<Utc>,
@@ -2596,8 +2619,16 @@ fn event_order_key(event: &TimelineEvent) -> (DateTime<Utc>, u8, EventOrderId) {
         TimelineEvent::UnattributedStageSpend { at, stage_id, .. } => {
             (*at, 6, EventOrderId::Text(stage_id.clone()))
         }
+        TimelineEvent::Resume { at, basis, .. } => (*at, 7, EventOrderId::Text(basis.clone())),
     }
 }
+
+/// The SALSA-3-39 resume-basis measure prefix (mirrors orchestration's
+/// grammar constant; runs reads stored envelope JSON and must not depend
+/// on the orchestration crate).
+const RESUME_BASIS_PREFIX: &str = "resume-basis: ";
+/// The gap #74 fresh-checkout-pin measure prefix (same mirroring rule).
+const RESUME_PIN_PREFIX: &str = "resume-pin: ";
 
 /// Assembles the timeline and spend mapping from already-fetched inputs.
 /// Pure: every rule here (stage merge/replacement, unreadable degradation,
@@ -2615,6 +2646,7 @@ fn assemble_run_detail(
     // (append-history semantics); empty `stages: []` removes nothing.
     let mut stages: HashMap<String, TimelineEvent> = HashMap::new();
     let mut consumptions: Vec<EvidenceConsumptionV2> = Vec::new();
+    let mut resumes: Vec<TimelineEvent> = Vec::new();
     let mut unreadables: Vec<TimelineEvent> = Vec::new();
     let mut latest_parsed: Option<LatestEnvelope> = None;
     // Running maximum `at` among record-derived events (stage started_at,
@@ -2657,6 +2689,41 @@ fn assemble_run_detail(
                     // Exact duplicates (all five fields equal) deduplicate.
                     if !consumptions.contains(entry) {
                         consumptions.push(entry.clone());
+                    }
+                }
+                // Resume harvest (SALSA-3-39 / gap #74): any record whose
+                // outcome measures narrate a resume basis contributes one
+                // event per basis measure; the same record's pin measure
+                // (when present) rides along. Resumed runs narrate the same
+                // measures on both narration and terminal records — exact
+                // duplicates (basis + pin) keep the earliest occurrence.
+                let measures = envelope.outcome_measures();
+                let pin = measures
+                    .iter()
+                    .find_map(|measure| measure.strip_prefix(RESUME_PIN_PREFIX))
+                    .map(str::to_owned);
+                for basis in measures
+                    .iter()
+                    .filter_map(|measure| measure.strip_prefix(RESUME_BASIS_PREFIX))
+                {
+                    let duplicate = resumes.iter().any(|event| {
+                        matches!(
+                            event,
+                            TimelineEvent::Resume {
+                                basis: seen_basis,
+                                pin: seen_pin,
+                                ..
+                            } if seen_basis == basis && *seen_pin == pin
+                        )
+                    });
+                    if !duplicate {
+                        resumes.push(TimelineEvent::Resume {
+                            at: envelope
+                                .max_stage_ended_at()
+                                .unwrap_or(summary.last_activity_at),
+                            basis: basis.to_owned(),
+                            pin: pin.clone(),
+                        });
                     }
                 }
                 latest_parsed = Some(envelope);
@@ -2739,6 +2806,7 @@ fn assemble_run_detail(
         }
     }
 
+    events.extend(resumes);
     events.extend(unreadables);
     events.sort_by_key(event_order_key);
 
@@ -4330,6 +4398,119 @@ mod tests {
                 format!("stage:{STAGE_A}"),
                 "approval:01900000-0000-7000-8000-00000000000a".to_owned(),
             ]
+        );
+    }
+
+    /// MAMBO-5-02: resume measures (`resume-basis: ` / `resume-pin: `)
+    /// harvest into one timeline event per distinct basis+pin pair, the
+    /// duplicate narration on the terminal record deduplicates keeping the
+    /// earliest occurrence, and `at` follows the record's own max stage
+    /// `ended_at`.
+    #[test]
+    fn resume_measures_harvest_with_pin_and_dedupe() {
+        let basis = format!("HumanVerdict sha256:{}", "a".repeat(64));
+        let envelope_with_measures = |stages: serde_json::Value, measures: serde_json::Value| {
+            serde_json::to_vec(&json!({
+                "schema_version": "evidence-envelope.v0",
+                "request_id": "01900000-0000-7000-8000-000000000001",
+                "provenance": { "workflow_version": "test", "policy_version": "test" },
+                "stages": stages,
+                "policy": { "risk_tier": "T1", "decisions": [] },
+                "economics": { "model_cost_usd": 0.0, "budget_utilization": 0.0 },
+                "outcome": { "status": "pending", "measures": measures },
+            }))
+            .expect("serializable fixture")
+        };
+        let measures = json!([
+            format!("resume-basis: {basis}"),
+            "resume-pin: https://example.invalid/repo.git@1111111111111111111111111111111111111111",
+        ]);
+        let first = envelope_with_measures(
+            json!([stage_json(
+                STAGE_A,
+                "2026-12-31T10:00:00Z",
+                "2026-12-31T10:05:00Z"
+            )]),
+            measures.clone(),
+        );
+        let second = envelope_with_measures(
+            json!([stage_json(
+                STAGE_B,
+                "2026-12-31T11:00:00Z",
+                "2026-12-31T11:05:00Z"
+            )]),
+            measures,
+        );
+        let detail = assemble(&[record(1, first), record(2, second)]);
+        let resumes: Vec<_> = detail
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                TimelineEvent::Resume { at, basis, pin } => Some((*at, basis.clone(), pin.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(resumes.len(), 1, "duplicate narration deduplicates");
+        let (at, harvested_basis, pin) = &resumes[0];
+        assert_eq!(harvested_basis, &basis);
+        assert_eq!(
+            pin.as_deref(),
+            Some("https://example.invalid/repo.git@1111111111111111111111111111111111111111")
+        );
+        assert_eq!(
+            *at,
+            DateTime::parse_from_rfc3339("2026-12-31T10:05:00Z")
+                .expect("valid")
+                .with_timezone(&Utc),
+            "at follows the earliest record's max stage ended_at"
+        );
+    }
+
+    /// MAMBO-5-02: records without resume measures contribute no resume
+    /// event, and a basis measure without a pin harvests with `pin: None`.
+    #[test]
+    fn resume_harvest_without_pin_and_absent_measures() {
+        let plain = v0_envelope_with_stages(json!([stage_json(
+            STAGE_A,
+            "2026-12-31T10:00:00Z",
+            "2026-12-31T10:05:00Z"
+        )]));
+        let detail = assemble(&[record(1, plain)]);
+        assert!(
+            !detail
+                .events
+                .iter()
+                .any(|event| matches!(event, TimelineEvent::Resume { .. })),
+            "no resume measures, no resume event"
+        );
+
+        let basis_only = serde_json::to_vec(&json!({
+            "schema_version": "evidence-envelope.v0",
+            "request_id": "01900000-0000-7000-8000-000000000001",
+            "provenance": { "workflow_version": "test", "policy_version": "test" },
+            "stages": [],
+            "policy": { "risk_tier": "T1", "decisions": [] },
+            "economics": { "model_cost_usd": 0.0, "budget_utilization": 0.0 },
+            "outcome": {
+                "status": "pending",
+                "measures": [format!("resume-basis: HumanVerdict sha256:{}", "b".repeat(64))],
+            },
+        }))
+        .expect("serializable fixture");
+        let detail = assemble(&[record(1, basis_only)]);
+        let resume = detail
+            .events
+            .iter()
+            .find_map(|event| match event {
+                TimelineEvent::Resume { at, pin, .. } => Some((*at, pin.clone())),
+                _ => None,
+            })
+            .expect("resume event");
+        assert_eq!(resume.1, None);
+        assert_eq!(
+            resume.0,
+            summary_fixture().last_activity_at,
+            "a record without stages falls back to last_activity_at"
         );
     }
 

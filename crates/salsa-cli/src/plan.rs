@@ -394,6 +394,12 @@ const PRODUCT_CLARIFICATION_GATE: &str = "product-clarification";
 /// The escalation gate recorded when the commit-only member lint rejected
 /// the plan (gap #56).
 const COMMIT_ONLY_LINT_GATE: &str = "commit-only-lint";
+/// The escalation gate recorded when the critique/revise loop exhausted its
+/// budget (gap #74 batches every residual open question into its payload).
+const CRITIQUE_GATE: &str = "critique";
+/// The marker a stage-contract prompt requires on every open question
+/// (mirrors orchestration's marker constant; see the gate-constant note).
+const NEEDS_CLARIFICATION_MARKER: &str = "needs-clarification:";
 
 /// Derives the operator-facing status from the schema-level outcome. The
 /// frozen evidence schema has no `needs_clarification` or
@@ -431,6 +437,29 @@ fn render_terminal_reason_lines(envelope: &Value, request_id: &str) -> Vec<Strin
                 lines.push(format!("  question {}: {question}", index + 1));
             }
             lines.push("  amend the ticket to answer these questions, then resubmit it".to_owned());
+        }
+        CRITIQUE_GATE
+            if defects
+                .iter()
+                .any(|defect| defect.contains(NEEDS_CLARIFICATION_MARKER)) =>
+        {
+            lines.push(
+                "  the critique gate exhausted its revisions with open questions; one \
+                 operator round answers them all (blocking first):"
+                    .to_owned(),
+            );
+            for (index, question) in defects.iter().enumerate() {
+                lines.push(format!("  question {}: {question}", index + 1));
+            }
+            lines.push(
+                "  commit the ticket amendment answering these questions, then resume this \
+                 same run in place:"
+                    .to_owned(),
+            );
+            lines.push(format!(
+                "  mambo escalation resolve {request_id} --decision accept --approver \
+                 <principal> --disposition-file <answers.md> --answer-clarifications"
+            ));
         }
         COMMIT_ONLY_LINT_GATE => {
             lines.push(
@@ -726,6 +755,38 @@ mod tests {
         assert!(lines[1].starts_with("  member LIB-1-01-02:"));
         assert!(lines[2].contains("amend the ticket"));
         assert_eq!(lines[3], "  full record: mambo evidence req-2");
+    }
+
+    /// Gap #74: a critique exhaustion carrying needs-clarification defects
+    /// renders every batched question and points at the answer-in-place
+    /// resume; a plain critique exhaustion keeps the generic rendering
+    /// (covered by `other_gates_fall_back_to_generic_failure_rendering`).
+    #[test]
+    fn critique_clarification_exhaustion_prints_batched_questions_and_the_answer_path() {
+        let envelope = json!({
+            "stages": [],
+            "outcome": {
+                "status": "escalated",
+                "escalation": {
+                    "gate": "critique",
+                    "iterations": 4,
+                    "defects": [
+                        "DEFECT: needs-clarification: AC2 contradicts the targets list",
+                        "residual-clarification: FINDING: naming is unsettled. \
+                         needs-clarification: which prefix wins?"
+                    ]
+                }
+            }
+        });
+        let lines = render_terminal_reason_lines(&envelope, "req-4");
+        assert_eq!(lines.len(), 6);
+        assert!(lines[0].contains("answers them all"));
+        assert!(lines[1].starts_with("  question 1: DEFECT: needs-clarification:"));
+        assert!(lines[2].starts_with("  question 2: residual-clarification:"));
+        assert!(lines[3].contains("resume this same run in place"));
+        assert!(lines[4].contains("mambo escalation resolve req-4"));
+        assert!(lines[4].contains("--answer-clarifications"));
+        assert_eq!(lines[5], "  full record: mambo evidence req-4");
     }
 
     #[test]

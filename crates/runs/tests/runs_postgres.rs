@@ -837,6 +837,7 @@ async fn show_builds_the_timeline_merges_stages_and_attaches_spend() {
                     TimelineEvent::UnattributedStageSpend { stage_id, .. } => {
                         format!("unattributed:{stage_id}")
                     }
+                    TimelineEvent::Resume { basis, .. } => format!("resume:{basis}"),
                 })
                 .collect();
             assert_eq!(

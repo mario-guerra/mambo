@@ -75,6 +75,60 @@ pub(crate) fn align_pinned_checkout(
     Ok(())
 }
 
+/// Re-pins a prior `<repo>@<sha>` target ref at the CURRENT head of the
+/// checkout clone's origin — the product repository intake pins from — for
+/// the answer-in-place plan resume (gap #74): the operator may have amended
+/// the ticket or landed commits since the escalation, so the resumed run
+/// revises against a fresh pin instead of the stale one. `ls-remote origin
+/// HEAD` asks the origin itself, so no local ref in the clone can go stale
+/// under this read.
+pub(crate) fn fresh_head_target_ref(
+    pinned_checkout: &Path,
+    prior_target_ref: &str,
+) -> Result<String, String> {
+    let (repo, _) = prior_target_ref.rsplit_once('@').ok_or_else(|| {
+        format!(
+            "fresh-pin derivation failed: prior target_refs entry `{prior_target_ref}` is \
+             not of the form <repo>@<40-hex-sha>"
+        )
+    })?;
+    if !pinned_checkout.join(".git").exists() {
+        return Err(format!(
+            "fresh-pin derivation refused: {} has no .git entry, so it is not the git \
+             clone this resume is allowed to read",
+            pinned_checkout.display()
+        ));
+    }
+    let output = run_git(
+        pinned_checkout,
+        "read the origin HEAD",
+        &["ls-remote", "origin", "HEAD"],
+    )?;
+    if !output.status.success() {
+        return Err(format!(
+            "fresh-pin derivation failed: `git ls-remote origin HEAD` in {} exited with \
+             {}: {}",
+            pinned_checkout.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let sha = stdout
+        .split_whitespace()
+        .next()
+        .filter(|sha| sha.len() == 40 && sha.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .ok_or_else(|| {
+            format!(
+                "fresh-pin derivation failed: `git ls-remote origin HEAD` in {} returned \
+                 no 40-hex commit sha ({})",
+                pinned_checkout.display(),
+                stdout.trim()
+            )
+        })?;
+    Ok(format!("{repo}@{sha}"))
+}
+
 /// Extracts the pinned 40-hex commit sha from the primary (first)
 /// `target_refs` entry, rejecting anything that is not `<repo>@<40-hex-sha>`.
 fn pinned_sha(target_refs: &[String]) -> Result<&str, String> {
@@ -129,7 +183,7 @@ fn run_git(pinned_checkout: &Path, operation: &str, args: &[&str]) -> Result<Out
 
 #[cfg(test)]
 mod tests {
-    use super::align_pinned_checkout;
+    use super::{align_pinned_checkout, fresh_head_target_ref};
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -274,6 +328,31 @@ mod tests {
         let error = align_pinned_checkout(&plain, &refs(&sha)).expect_err("not a clone");
         assert!(error.contains("has no .git entry"), "{error}");
         assert!(error.contains(&plain.display().to_string()), "{error}");
+    }
+
+    /// The fresh pin tracks the ORIGIN's head, not the clone's: a commit
+    /// landed on origin after the clone last fetched is still what the
+    /// resume pins (gap #74).
+    #[test]
+    fn fresh_pin_reads_the_origin_head_not_the_stale_clone() {
+        let (origin, clone, first) = origin_and_clone();
+        let second = commit_file(&origin, "lib.rs", "pub fn v2() {}\n", "v2");
+        let prior = format!("fixture/repo@{first}");
+        let fresh = fresh_head_target_ref(&clone, &prior).expect("fresh pin derives");
+        assert_eq!(fresh, format!("fixture/repo@{second}"));
+    }
+
+    /// A prior ref without `@sha` and a non-clone directory are both
+    /// refused with the offending input named.
+    #[test]
+    fn fresh_pin_refuses_malformed_input_and_non_clones() {
+        let (_origin, clone, first) = origin_and_clone();
+        let no_sha = fresh_head_target_ref(&clone, "fixture/repo").expect_err("missing @sha");
+        assert!(no_sha.contains("fixture/repo"), "{no_sha}");
+        let plain = unique_dir("fresh-plain");
+        let not_clone = fresh_head_target_ref(&plain, &format!("fixture/repo@{first}"))
+            .expect_err("not a clone");
+        assert!(not_clone.contains("has no .git entry"), "{not_clone}");
     }
 
     /// target_refs entries that do not carry a 40-hex sha are rejected with

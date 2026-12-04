@@ -408,6 +408,14 @@ enum EscalationCommand {
         /// defect; one grant per request.
         #[arg(long, value_name = "N")]
         grant_review_loops: Option<u32>,
+        /// Treat the disposition document as the operator's answers to a
+        /// batched clarification escalation (gap #74) and resume the SAME
+        /// planning run at the revise stage against a fresh checkout pin.
+        /// Valid only with `--decision accept` on an escalated plan
+        /// terminal at the critique gate whose defects carry the
+        /// needs-clarification marker; one answer round per request.
+        #[arg(long)]
+        answer_clarifications: bool,
     },
 }
 
@@ -542,6 +550,7 @@ fn main() -> ExitCode {
                     approver,
                     disposition_file,
                     grant_review_loops,
+                    answer_clarifications,
                 },
         }) => escalation_resolve_command(
             &request_id,
@@ -549,6 +558,7 @@ fn main() -> ExitCode {
             &approver,
             &disposition_file,
             grant_review_loops,
+            answer_clarifications,
         ),
         Some(Command::Migrate { baseline }) => migrate_command(&baseline),
         Some(Command::Artifact {
@@ -2124,6 +2134,7 @@ fn escalation_resolve_command(
     approver: &str,
     disposition_file: &str,
     grant_review_loops: Option<u32>,
+    answer_clarifications: bool,
 ) -> ExitCode {
     let fail = |failure: CommandFailure| {
         eprintln!(
@@ -2171,6 +2182,7 @@ fn escalation_resolve_command(
             approver,
             &disposition_bytes,
             grant_review_loops,
+            answer_clarifications,
         )
         .await;
         pool.close().await;
@@ -2199,6 +2211,13 @@ fn escalation_resolve_command(
                          `salsa runs show {request_id}`"
                     );
                 }
+                Some(ResumeKind::PlanRevise) => {
+                    println!(
+                        "submitted answer-in-place planning resume for {request_id}; the run \
+                         re-enters at the revise stage against a fresh checkout pin; watch \
+                         with `salsa runs show {request_id}`"
+                    );
+                }
                 None => {}
             }
             ExitCode::SUCCESS
@@ -2208,11 +2227,13 @@ fn escalation_resolve_command(
 }
 
 /// Which resume flavor an accept submitted: the SALSA-3-39 test-stage
-/// resume or the gap #73 fix-stage resume under a review-loop grant.
+/// resume, the gap #73 fix-stage resume under a review-loop grant, or the
+/// gap #74 answer-in-place planning resume at the revise stage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResumeKind {
     Test,
     Fix { granted_review_loops: u32 },
+    PlanRevise,
 }
 
 /// Pure fail-closed validation of the grant flag (gap #73): it pairs only
@@ -2231,6 +2252,44 @@ fn validate_grant_flag(
     }
     orchestration::execution::resume::validate_granted_review_loops(granted)
         .map_err(CommandFailure::new)
+}
+
+/// Pure fail-closed validation of the answer flag (gap #74): it pairs only
+/// with an accept and never rides with a review-loop grant (the flavors
+/// resume different workflows). Runs before any store is touched.
+fn validate_answer_flag(
+    decision: EscalationDecision,
+    grant_review_loops: Option<u32>,
+    answer_clarifications: bool,
+) -> Result<(), CommandFailure> {
+    if !answer_clarifications {
+        return Ok(());
+    }
+    if decision != EscalationDecision::Accept {
+        return Err(CommandFailure::new(
+            "--answer-clarifications is valid only with --decision accept",
+        ));
+    }
+    if grant_review_loops.is_some() {
+        return Err(CommandFailure::new(
+            "--answer-clarifications and --grant-review-loops are mutually exclusive",
+        ));
+    }
+    Ok(())
+}
+
+/// True when any declared-v2 record in the chain carries a
+/// clarification-answers measure — the request already consumed its
+/// one-time answer-in-place resume (gap #74).
+fn clarification_answers_consumed(records: &[evidence::EvidenceRecord]) -> bool {
+    records
+        .iter()
+        .filter_map(|record| {
+            serde_json::from_slice::<EvidenceEnvelopeV2>(&record.envelope)
+                .ok()
+                .filter(|envelope| envelope.schema_version == EVIDENCE_SCHEMA_VERSION_V2)
+        })
+        .any(|envelope| orchestration::plan_resume::carries_clarification_answers(&envelope))
 }
 
 /// True when any declared-v2 record in the chain carries a
@@ -2262,6 +2321,7 @@ fn review_loop_grant_consumed(records: &[evidence::EvidenceRecord]) -> bool {
 /// returned option reports which resume flavor, if any, was submitted: a
 /// plain accept submits the test-stage resume, while an accept carrying a
 /// review-loop grant (gap #73) submits the fix-stage resume.
+#[allow(clippy::too_many_arguments)]
 async fn resolve_escalation_inner(
     pool: &sqlx::PgPool,
     policy: &IdentityPolicy,
@@ -2270,9 +2330,12 @@ async fn resolve_escalation_inner(
     approver: &str,
     disposition_bytes: &[u8],
     grant_review_loops: Option<u32>,
+    answer_clarifications: bool,
 ) -> Result<(String, i64, Option<ResumeKind>), CommandFailure> {
-    // Pure flag validation first: a malformed grant touches nothing.
+    // Pure flag validation first: a malformed grant or answer flag touches
+    // nothing.
     validate_grant_flag(decision, grant_review_loops)?;
+    validate_answer_flag(decision, grant_review_loops, answer_clarifications)?;
     // N2: recording a disposition exercises resolve-escalation. The check
     // precedes every read and write — a refused resolution stores no CAS
     // document and appends no evidence.
@@ -2309,6 +2372,13 @@ async fn resolve_escalation_inner(
             // measures re-submits the fix-stage resume; a bare resolution
             // re-submits the test-stage resume. A re-run whose flag
             // disagrees with the record fails closed.
+            if answer_clarifications {
+                return Err(CommandFailure::new(
+                    "this escalation was resolved as an execution resume; \
+                     --answer-clarifications does not apply — re-run with a matching \
+                     invocation to re-submit its resume",
+                ));
+            }
             let recorded_grant = match &latest {
                 LatestEnvelope::V2(envelope) => {
                     orchestration::execution::resume::recorded_review_loop_grant(envelope)
@@ -2347,6 +2417,54 @@ async fn resolve_escalation_inner(
                 Some(kind),
             ));
         }
+        // Crash-window recovery for the gap #74 answer-in-place resume: an
+        // accepted resolution citing exactly this document, recorded with
+        // the clarification-answers measure and resolving a plan-gate
+        // clarification escalation, re-submits the planning resume (the
+        // workflow is keyed by request id, so a duplicate send attaches).
+        // A re-run whose answer flag disagrees with the record fails
+        // closed; a plain accepted plan resolution keeps the stable
+        // refusal below.
+        if decision == EscalationDecision::Accept
+            && status == OutcomeStatus::Accepted
+            && let Some(resolution) = latest.disposition()
+            && resolution.artifact_digest == artifact_store::digest(disposition_bytes)
+            && clarification_resolved_escalation(&records, resolution.resolves_evidence_seq)
+        {
+            let recorded_answers = match &latest {
+                LatestEnvelope::V2(envelope) => {
+                    orchestration::plan_resume::recorded_clarification_answers(envelope).is_some()
+                }
+                _ => false,
+            };
+            if answer_clarifications != recorded_answers {
+                return Err(CommandFailure::new(format!(
+                    "this escalation was already resolved {}; re-run with a matching \
+                     invocation to re-submit its resume",
+                    if recorded_answers {
+                        "with --answer-clarifications"
+                    } else {
+                        "without --answer-clarifications"
+                    }
+                )));
+            }
+            if recorded_answers {
+                let ingress_url = plan_resume_ingress_url()?;
+                let request_uuid = resume_request_uuid(request_id)?;
+                submit_plan_resume(
+                    &ingress_url,
+                    request_uuid,
+                    &resolution.artifact_digest,
+                    latest_record.seq,
+                )
+                .await?;
+                return Ok((
+                    resolution.artifact_digest.clone(),
+                    latest_record.seq,
+                    Some(ResumeKind::PlanRevise),
+                ));
+            }
+        }
         return Err(CommandFailure::new(format!(
             "latest evidence outcome is {}, expected escalated; nothing to resolve",
             status.as_str()
@@ -2363,6 +2481,53 @@ async fn resolve_escalation_inner(
              further escalation is not resumable — reject and resubmit the ticket instead"
         )));
     }
+    // One answer round per request (gap #74): once any record carries a
+    // clarification-answers measure, the planning resume workflow instance
+    // keyed by this request is spent — a further answered accept could only
+    // submit a resume that attaches to it and never runs. Refuse it.
+    if answer_clarifications && clarification_answers_consumed(&records) {
+        return Err(CommandFailure::new(format!(
+            "request {request_id} already consumed its one-time answer-in-place resume; a \
+             further escalation is not answerable in place — reject and resubmit the \
+             ticket instead"
+        )));
+    }
+    // Answer eligibility (gap #74): the flag applies only to escalated plan
+    // terminals at the critique gate whose defects carry the
+    // needs-clarification marker, and every durable fact the resume
+    // reconstructs from must already exist. Fail closed before any write:
+    // an accept that cannot submit its resume must not record a disposition.
+    let plan_resume_context = if answer_clarifications {
+        let LatestEnvelope::V0(envelope) = &latest else {
+            return Err(CommandFailure::new(
+                "--answer-clarifications applies only to escalated plan terminals at the \
+                 critique gate whose defects carry the needs-clarification marker",
+            ));
+        };
+        if !orchestration::plan_resume::plan_clarification_escalation(envelope) {
+            return Err(CommandFailure::new(
+                "--answer-clarifications applies only to escalated plan terminals at the \
+                 critique gate whose defects carry the needs-clarification marker",
+            ));
+        }
+        for durable_key in [
+            orchestration::plan_resume::request_envelope_digest(envelope),
+            orchestration::plan_resume::prior_plan_digest(envelope),
+            orchestration::plan_resume::final_critique_output_digest(envelope),
+        ] {
+            if let Err(error) = durable_key {
+                return Err(CommandFailure::new(format!(
+                    "this escalation cannot resume in place ({error}); reject and resubmit \
+                     the ticket instead"
+                )));
+            }
+        }
+        let ingress_url = plan_resume_ingress_url()?;
+        let request_uuid = resume_request_uuid(request_id)?;
+        Some((ingress_url, request_uuid))
+    } else {
+        None
+    };
     // Grant eligibility (gap #73): the flag applies only to escalated
     // execute terminals at the review gate carrying a review-hold-exhaustion
     // defect. Fail closed before any write.
@@ -2492,12 +2657,19 @@ async fn resolve_escalation_inner(
         },
         acceptance_basis: (decision == EscalationDecision::Accept)
             .then(|| vec![AcceptanceBasis::HumanVerdict]),
-        // A review-loop grant (gap #73) is recorded durably on the
-        // resolution itself, so crash-window recovery re-submits the same
-        // flavor; plain resolutions keep byte-identical envelopes.
-        measures: grant_review_loops.map(|granted| {
-            vec![orchestration::execution::resume::granted_review_loops_measure(granted)]
-        }),
+        // A review-loop grant (gap #73) or an answer round (gap #74) is
+        // recorded durably on the resolution itself, so crash-window
+        // recovery re-submits the same flavor; plain resolutions keep
+        // byte-identical envelopes.
+        measures: if answer_clarifications {
+            Some(vec![
+                orchestration::plan_resume::clarification_answers_measure(&digest),
+            ])
+        } else {
+            grant_review_loops.map(|granted| {
+                vec![orchestration::execution::resume::granted_review_loops_measure(granted)]
+            })
+        },
         escalation: None,
         disposition: Some(DispositionResolutionV2 {
             artifact_digest: digest.clone(),
@@ -2536,6 +2708,10 @@ async fn resolve_escalation_inner(
         };
         return Ok((digest, seq, Some(kind)));
     }
+    if let Some((ingress_url, request_uuid)) = plan_resume_context {
+        submit_plan_resume(&ingress_url, request_uuid, &digest, seq).await?;
+        return Ok((digest, seq, Some(ResumeKind::PlanRevise)));
+    }
     Ok((digest, seq, None))
 }
 
@@ -2557,6 +2733,83 @@ fn resumable_resolved_escalation(
         .is_some_and(|envelope| {
             orchestration::execution::resume::resumable_gate(&envelope).is_some()
         })
+}
+
+/// True when the record at `resolves_evidence_seq` is a declared-v0
+/// escalated plan terminal at the critique gate carrying the
+/// needs-clarification marker — the crash-window recovery predicate for
+/// re-submitting an answer-in-place planning resume (gap #74).
+fn clarification_resolved_escalation(
+    records: &[evidence::EvidenceRecord],
+    resolves_evidence_seq: u64,
+) -> bool {
+    records
+        .iter()
+        .find(|record| u64::try_from(record.seq) == Ok(resolves_evidence_seq))
+        .and_then(|record| {
+            serde_json::from_slice::<contracts::EvidenceEnvelope>(&record.envelope)
+                .ok()
+                .filter(|envelope| envelope.schema_version == contracts::EVIDENCE_SCHEMA_VERSION)
+        })
+        .is_some_and(|envelope| {
+            orchestration::plan_resume::plan_clarification_escalation(&envelope)
+        })
+}
+
+/// The ingress URL an answer-in-place planning resume requires, resolved
+/// fail-closed before any write (gap #74 counterpart of
+/// [`resume_ingress_url`]).
+fn plan_resume_ingress_url() -> Result<String, CommandFailure> {
+    std::env::var(execute::INGRESS_URL_ENV).map_err(|_| {
+        CommandFailure::new(format!(
+            "accepting with --answer-clarifications resumes the planning run, which requires \
+             {} to be set; set it or reject instead",
+            execute::INGRESS_URL_ENV
+        ))
+    })
+}
+
+/// Submits the durable answer-in-place planning resume (gap #74). The
+/// workflow is keyed by the request id, so repeated sends attach to the
+/// same instance; a failure here leaves the disposition recorded, and
+/// re-running the command with the byte-identical document re-submits.
+async fn submit_plan_resume(
+    ingress_url: &str,
+    request_id: Uuid,
+    disposition_digest: &str,
+    disposition_seq: i64,
+) -> Result<(), CommandFailure> {
+    let request = orchestration::plan_resume::PlanResumeRequest {
+        request_id,
+        disposition_digest: disposition_digest.to_owned(),
+    };
+    let url = format!(
+        "{}/PlanResumeWorkflow/{}/resume/send",
+        ingress_url.trim_end_matches('/'),
+        request_id
+    );
+    let response = reqwest::Client::new()
+        .post(&url)
+        .json(&request)
+        .send()
+        .await
+        .map_err(|error| {
+            CommandFailure::new(format!(
+                "the disposition is recorded at evidence seq {disposition_seq}, but the \
+                 resume submission failed: {error}; re-run this command with the \
+                 same document to re-submit the resume"
+            ))
+        })?;
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        return Err(CommandFailure::new(format!(
+            "the disposition is recorded at evidence seq {disposition_seq}, but the resume \
+             ingress returned HTTP {status}: {body}; re-run this command with the same \
+             document to re-submit the resume"
+        )));
+    }
+    Ok(())
 }
 
 /// The ingress URL a test-stage resume requires, resolved fail-closed
@@ -6686,6 +6939,7 @@ actions = ["append-evidence"]
                     "operator/approve-only",
                     document,
                     None,
+                    false,
                 )
                 .await
                 .expect_err("ungranted resolution is refused");
@@ -6711,6 +6965,7 @@ actions = ["append-evidence"]
                     "operator/mario",
                     document,
                     None,
+                    false,
                 )
                 .await
                 .expect("granted resolution succeeds");
@@ -6779,6 +7034,7 @@ actions = ["append-evidence"]
                     approver,
                     disposition_file,
                     grant_review_loops: None,
+                    answer_clarifications: false,
                 }
             }) if request_id == REQUEST_ID
                 && approver == "operator/mario"
@@ -7126,6 +7382,7 @@ actions = ["append-evidence"]
                     "operator/mario",
                     document,
                     None,
+                    false,
                 )
                 .await
                 .expect("resolution succeeds");
@@ -7151,6 +7408,7 @@ actions = ["append-evidence"]
                     "operator/mario",
                     document,
                     None,
+                    false,
                 )
                 .await
                 .expect_err("replay after commit fails closed");
@@ -7259,6 +7517,7 @@ actions = ["append-evidence"]
                     "operator/mario",
                     b"# Disposition\n\nRejected: requires a new planning run.\n",
                     None,
+                    false,
                 )
                 .await
                 .expect("rejection succeeds");
@@ -7296,6 +7555,7 @@ actions = ["append-evidence"]
                     "operator/mario",
                     document,
                     None,
+                    false,
                 )
                 .await
                 .expect_err("pre-existing non-operator provenance fails closed");
@@ -8216,5 +8476,113 @@ actions = ["append-evidence"]
             ]),
         );
         assert!(review_loop_grant_consumed(&[plain, garbage, granted]));
+    }
+
+    // ---------------- answer-in-place resume (gap #74) ----------------
+
+    #[test]
+    fn answer_flag_pairs_only_with_accept_and_never_with_a_grant() {
+        use super::validate_answer_flag;
+        // No flag: everything passes through untouched.
+        assert!(validate_answer_flag(EscalationDecision::Accept, None, false).is_ok());
+        assert!(validate_answer_flag(EscalationDecision::Reject, Some(1), false).is_ok());
+        assert!(validate_answer_flag(EscalationDecision::Accept, None, true).is_ok());
+        let rejected = validate_answer_flag(EscalationDecision::Reject, None, true).unwrap_err();
+        assert!(
+            rejected.message.contains("--decision accept"),
+            "{}",
+            rejected.message
+        );
+        let mixed = validate_answer_flag(EscalationDecision::Accept, Some(2), true).unwrap_err();
+        assert!(
+            mixed.message.contains("mutually exclusive"),
+            "{}",
+            mixed.message
+        );
+    }
+
+    #[test]
+    fn consumed_clarification_answers_are_detected_anywhere_in_the_chain() {
+        use super::clarification_answers_consumed;
+        assert!(!clarification_answers_consumed(&[]));
+        let plain = grant_probe_record(1, Some(vec!["resume-basis: HumanVerdict abc".to_owned()]));
+        let mut garbage = grant_probe_record(2, None);
+        garbage.envelope = b"not json".to_vec();
+        assert!(!clarification_answers_consumed(&[
+            plain.clone(),
+            garbage.clone()
+        ]));
+        let answered = grant_probe_record(
+            3,
+            Some(vec![
+                orchestration::plan_resume::clarification_answers_measure("sha256:abc"),
+            ]),
+        );
+        assert!(clarification_answers_consumed(&[plain, garbage, answered]));
+    }
+
+    /// Gap #74 crash-window predicate: only a declared-v0 escalated plan
+    /// terminal at the critique gate carrying the needs-clarification
+    /// marker is recoverable.
+    #[test]
+    fn clarification_resolved_escalation_requires_a_v0_clarification_terminal() {
+        use super::clarification_resolved_escalation;
+        let clarification = seeded_v0_record(
+            7,
+            "escalated",
+            Some(json!({
+                "gate": "critique",
+                "iterations": 4,
+                "defects": ["DEFECT: needs-clarification: AC2 is ambiguous"]
+            })),
+        );
+        assert!(clarification_resolved_escalation(
+            std::slice::from_ref(&clarification),
+            7
+        ));
+        // Wrong seq, plain critique exhaustion, and non-v0 records refuse.
+        assert!(!clarification_resolved_escalation(&[clarification], 8));
+        let plain = seeded_v0_record(
+            7,
+            "escalated",
+            Some(json!({
+                "gate": "critique",
+                "iterations": 4,
+                "defects": ["DEFECT: the plan omits rollback"]
+            })),
+        );
+        assert!(!clarification_resolved_escalation(&[plain], 7));
+        let v2 = grant_probe_record(7, None);
+        assert!(!clarification_resolved_escalation(&[v2], 7));
+    }
+
+    /// A declared-v0 evidence record with the given outcome status and
+    /// optional escalation block, shaped the way the planning workflow
+    /// stores terminals.
+    fn seeded_v0_record(
+        seq: i64,
+        status: &str,
+        escalation: Option<serde_json::Value>,
+    ) -> evidence::EvidenceRecord {
+        let mut outcome = json!({"status": status});
+        if let Some(escalation) = escalation {
+            outcome["escalation"] = escalation;
+        }
+        let envelope = json!({
+            "schema_version": "evidence-envelope.v0",
+            "request_id": "01900000-0000-7000-8000-000000000901",
+            "provenance": {"workflow_version": "wf", "policy_version": "pol"},
+            "stages": [],
+            "policy": {"risk_tier": "T1", "decisions": []},
+            "economics": {"model_cost_usd": 1.0, "budget_utilization": 0.05},
+            "outcome": outcome
+        });
+        evidence::EvidenceRecord {
+            seq,
+            request_id: "01900000-0000-7000-8000-000000000901".to_owned(),
+            prev_record_hash: "0".repeat(64),
+            record_hash: "1".repeat(64),
+            envelope: serde_json::to_vec(&envelope).unwrap(),
+        }
     }
 }
