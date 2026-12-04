@@ -71,6 +71,29 @@ pub const WIRE_API: &str = "chat";
 /// serving profile is [`RESPONSES_PROFILE_ID`].
 pub const PROFILE_ID: &str = "codex-rust-v0.171.0-chat-sse-v1";
 
+/// The serving Claude wire API (SALSA-3-31 Phase B): the Anthropic
+/// Messages API, the only API the pinned Claude Code runtime speaks.
+pub const CLAUDE_MESSAGES_WIRE_API: &str = "messages";
+
+/// Stable identifier for the frozen Claude Messages profile, carried on
+/// observability events (`WireProfileSelected`). Frozen from the committed
+/// operator capture (`tests/fixtures/claude-2.1.331-req-001.*`).
+pub const CLAUDE_MESSAGES_PROFILE_ID: &str = "claude-2.1.331-messages-sse-v1";
+
+/// Endpoint enumeration of the frozen Claude Messages profile: the pinned
+/// runtime POSTs exactly `{base_url}/v1/messages?beta=true` (captured meta
+/// fixture). The facade serves [`CLAUDE_MESSAGES_PATH`] and accepts only an
+/// absent query or exactly [`CLAUDE_MESSAGES_QUERY`]; any other query — and
+/// any other path (`/v1/messages/count_tokens`, `/api/hello`, …) — is
+/// outside the enumeration and an unsupported shape.
+pub const CLAUDE_MESSAGES_PATH: &str = "/v1/messages";
+pub const CLAUDE_MESSAGES_QUERY: &str = "beta=true";
+
+/// The `anthropic-version` value the pinned runtime emitted in the capture;
+/// the facade forwards the agent's value upstream and falls back to this
+/// captured one when the header is absent.
+pub const CLAUDE_ANTHROPIC_VERSION: &str = "2023-06-01";
+
 /// The serving Codex wire API (SALSA-2-20): the OpenAI responses API, the
 /// only `wire_api` value the pinned runtime accepts.
 pub const RESPONSES_WIRE_API: &str = "responses";
@@ -361,6 +384,147 @@ pub(crate) fn parse_responses_request(body: &str) -> Result<ParsedResponsesReque
     Ok(ParsedResponsesRequest { model_span })
 }
 
+/// Top-level request keys the frozen Claude Messages profile accepts —
+/// exactly the set the pinned runtime emitted in the committed capture
+/// fixture (`claude-2.1.331-req-001.body.json`), never derived from
+/// documentation. Anything else is an unsupported shape and fails closed.
+/// `system`, `tools`, `metadata`, `thinking`, `context_management`, and
+/// `output_config` are forwarded verbatim — a headless agent acts through
+/// its tool declarations.
+const CLAUDE_MESSAGES_ALLOWED_TOP_LEVEL_KEYS: &[&str] = &[
+    "model",
+    "messages",
+    "system",
+    "tools",
+    "metadata",
+    "max_tokens",
+    "thinking",
+    "context_management",
+    "output_config",
+    "stream",
+];
+
+/// Per-message keys and roles of the frozen Claude Messages profile. The
+/// captured request carries `user` messages; `assistant` is the role the
+/// conformant reply stream assigns (`message_start`), which the stateless
+/// runtime replays in multi-turn history. Anthropic system text rides in
+/// top-level `system`, never as a message role.
+const CLAUDE_ALLOWED_MESSAGE_KEYS: &[&str] = &["role", "content"];
+const CLAUDE_ALLOWED_ROLES: &[&str] = &["user", "assistant"];
+
+/// A facade request accepted by the frozen Claude Messages profile. Like
+/// [`ParsedResponsesRequest`], it holds the byte span of the top-level
+/// `model` value so the provider-bound body is produced by splicing ONLY
+/// the routed model into the otherwise verbatim agent request — the agent
+/// never chooses the model. `max_output_tokens` is the captured required
+/// `max_tokens` value, used for budget admission (the clamp itself is not
+/// enforceable on a verbatim pass-through; the refusal before the call is).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedMessagesRequest {
+    model_span: (usize, usize),
+    pub max_output_tokens: u64,
+}
+
+impl ParsedMessagesRequest {
+    /// The exact provider-bound serialized bytes: the validated agent body
+    /// with the client-asserted `model` value replaced by the routed model
+    /// and every other byte unchanged.
+    pub(crate) fn provider_bound_body(&self, body: &str, routed_model: &str) -> String {
+        let (start, end) = self.model_span;
+        format!(
+            "{}{}{}",
+            &body[..start],
+            crate::provider::encode_json_string(routed_model),
+            &body[end..]
+        )
+    }
+}
+
+/// Parse and validate an Anthropic Messages request body against the frozen
+/// Claude Messages profile (SALSA-3-31 Phase B), fail closed: the exact
+/// captured key set is the allowlist; `stream` must be `true` (never
+/// silently downgraded); `messages` must be a non-empty array of
+/// `{role, content}` objects with `role ∈ {user, assistant}`; `max_tokens`
+/// must be a positive integer (the captured runtime always sends one); the
+/// client-asserted `model` must be a string and is ignored and replaced by
+/// the routed model. Every violation is rejected before any provider or
+/// session invocation; the returned reason never contains message content.
+pub(crate) fn parse_messages_request(body: &str) -> Result<ParsedMessagesRequest, String> {
+    let value = json::parse(body).map_err(|error| format!("malformed JSON: {error}"))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| "request must be a JSON object".to_owned())?;
+
+    for key in object.keys() {
+        if !CLAUDE_MESSAGES_ALLOWED_TOP_LEVEL_KEYS.contains(&key.as_str()) {
+            return Err(format!("unsupported request field {key:?}"));
+        }
+    }
+
+    // The frozen profile always streams; a non-streaming request is an
+    // unsupported wire mode, never silently downgraded.
+    match object.get("stream").and_then(Value::as_bool) {
+        Some(true) => {}
+        _ => return Err("unsupported wire mode: the frozen profile requires stream=true".into()),
+    }
+
+    let messages = object
+        .get("messages")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "messages must be an array".to_owned())?;
+    if messages.is_empty() {
+        return Err("messages must not be empty".into());
+    }
+    for message in messages {
+        let fields = message
+            .as_object()
+            .ok_or_else(|| "each message must be an object".to_owned())?;
+        for key in fields.keys() {
+            if !CLAUDE_ALLOWED_MESSAGE_KEYS.contains(&key.as_str()) {
+                return Err(format!("unsupported message field {key:?}"));
+            }
+        }
+        let role = fields
+            .get("role")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "message role must be a string".to_owned())?;
+        if !CLAUDE_ALLOWED_ROLES.contains(&role) {
+            return Err(format!("unsupported message role {role:?}"));
+        }
+        if fields.get("content").is_none() {
+            return Err("message content is required".into());
+        }
+    }
+
+    if let Some(tools) = object.get("tools")
+        && tools.as_array().is_none()
+    {
+        return Err("tools must be an array when present".into());
+    }
+
+    let max_output_tokens = object
+        .get("max_tokens")
+        .and_then(Value::as_u64)
+        .filter(|tokens| *tokens > 0)
+        .ok_or_else(|| "max_tokens must be a positive integer".to_owned())?;
+
+    if object.get("model").and_then(Value::as_str).is_none() {
+        return Err("model must be a string".into());
+    }
+
+    // Byte spans over the raw body for the model splice; duplicated
+    // top-level keys fail closed here (an ambiguous splice target).
+    let spans = json::top_level_value_spans(body)?;
+    let model_span = spans
+        .get("model")
+        .copied()
+        .ok_or_else(|| "model must be a string".to_owned())?;
+    Ok(ParsedMessagesRequest {
+        model_span,
+        max_output_tokens,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -369,6 +533,14 @@ mod tests {
     /// `{base_url}/responses` (captured live, E2-19 post-ruling probe).
     const CAPTURED_RESPONSES_REQUEST: &str =
         include_str!("../tests/fixtures/codex-0.171.0-responses-request.json");
+
+    /// The exact request body and redacted metadata the pinned Claude Code
+    /// runtime POSTed to `{base_url}/v1/messages?beta=true` (operator
+    /// capture, SALSA-3-31 Phase A).
+    const CAPTURED_MESSAGES_REQUEST: &str =
+        include_str!("../tests/fixtures/claude-2.1.331-req-001.body.json");
+    const CAPTURED_MESSAGES_META: &str =
+        include_str!("../tests/fixtures/claude-2.1.331-req-001.meta.txt");
 
     fn request(extra: &str) -> String {
         format!(
@@ -630,6 +802,208 @@ mod tests {
             format!("{{\"model\":\"m\",\"stream\":true,\"store\":false,\"input\":[\"{marker}\"]}}"),
         ] {
             let reason = parse_responses_request(&body).unwrap_err();
+            assert!(!reason.contains(marker), "reason echoed content: {reason}");
+        }
+    }
+
+    /// A minimal conforming Claude Messages body (placeholder model name;
+    /// real model names exist only under `config/`).
+    fn messages_request(extra: &str) -> String {
+        format!(
+            "{{\"model\":\"agent-asserted-model\",\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"hi\"}}]}}],\"max_tokens\":1024,\"stream\":true{extra}}}"
+        )
+    }
+
+    #[test]
+    fn accepts_the_captured_claude_messages_request_unchanged() {
+        let parsed = parse_messages_request(CAPTURED_MESSAGES_REQUEST)
+            .expect("the captured 2.1.331 fixture conforms to the frozen profile");
+        assert_eq!(parsed.max_output_tokens, 32_000);
+        // The model splice replaces ONLY the client-asserted model value:
+        // every other byte of the capture is forwarded verbatim.
+        let bound = parsed.provider_bound_body(CAPTURED_MESSAGES_REQUEST, "routed-model");
+        assert!(bound.starts_with("{\"model\":\"routed-model\",\"messages\":"));
+        let original_tail = CAPTURED_MESSAGES_REQUEST
+            .split_once(",\"messages\":")
+            .expect("fixture carries messages")
+            .1;
+        assert!(bound.ends_with(original_tail));
+    }
+
+    /// The captured meta fixture proves the frozen endpoint enumeration and
+    /// the environment-only credential/identity transport (AC6): the
+    /// runtime emitted exactly one credential header (`authorization`,
+    /// i.e. `ANTHROPIC_AUTH_TOKEN` → `Bearer`, redacted in the fixture),
+    /// no `x-api-key`, and all three identity headers.
+    #[test]
+    fn claude_fixture_meta_proves_the_enumeration_and_env_only_transport() {
+        assert_eq!(
+            CLAUDE_MESSAGES_PROFILE_ID,
+            format!("claude-{CLAUDE_RUNTIME_PIN}-messages-sse-v1")
+        );
+        assert!(CAPTURED_MESSAGES_META.starts_with(&format!(
+            "method: POST\npath: {CLAUDE_MESSAGES_PATH}\nquery: {CLAUDE_MESSAGES_QUERY}\n"
+        )));
+        assert!(CAPTURED_MESSAGES_META.contains("authorization: [REDACTED]\n"));
+        assert!(!CAPTURED_MESSAGES_META.contains("x-api-key"));
+        assert!(!CAPTURED_MESSAGES_META.contains("Bearer "));
+        assert!(CAPTURED_MESSAGES_META.contains(CLAUDE_ANTHROPIC_VERSION));
+        for header in [REQUEST_ID_HEADER, STAGE_ID_HEADER, STAGE_NAME_HEADER] {
+            assert!(
+                CAPTURED_MESSAGES_META.contains(&format!("{header}: ")),
+                "identity header {header} must be present in the capture"
+            );
+        }
+    }
+
+    /// AC5: deliberately perturbed variants of the committed fixture are
+    /// refused — extra top-level key, wrong role, non-streaming.
+    #[test]
+    fn perturbed_claude_fixtures_are_refused() {
+        let extra_key =
+            CAPTURED_MESSAGES_REQUEST.replacen("{\"model\":", "{\"logit_bias\":{},\"model\":", 1);
+        assert!(
+            parse_messages_request(&extra_key)
+                .unwrap_err()
+                .contains("unsupported request field")
+        );
+        let wrong_role = CAPTURED_MESSAGES_REQUEST.replacen(
+            "\"messages\":[{\"role\":\"user\"",
+            "\"messages\":[{\"role\":\"tool\"",
+            1,
+        );
+        assert!(
+            parse_messages_request(&wrong_role)
+                .unwrap_err()
+                .contains("unsupported message role")
+        );
+        let non_streaming =
+            CAPTURED_MESSAGES_REQUEST.replacen("\"stream\":true", "\"stream\":false", 1);
+        assert!(
+            parse_messages_request(&non_streaming)
+                .unwrap_err()
+                .contains("stream=true")
+        );
+    }
+
+    #[test]
+    fn accepts_the_minimal_conforming_messages_shape_with_all_captured_keys() {
+        parse_messages_request(&messages_request("")).expect("minimal conforming request");
+        let full = messages_request(
+            ",\"system\":[{\"type\":\"text\",\"text\":\"sys\"}],\"tools\":[{\"name\":\"Bash\"}],\"metadata\":{\"user_id\":\"u\"},\"thinking\":{\"type\":\"adaptive\"},\"context_management\":{\"edits\":[]},\"output_config\":{\"effort\":\"high\"}",
+        );
+        parse_messages_request(&full).expect("every captured top-level key is accepted");
+        // Assistant turns come back in multi-turn history.
+        let multi_turn = messages_request("").replacen(
+            "\"messages\":[",
+            "\"messages\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"prior\"}]},",
+            1,
+        );
+        parse_messages_request(&multi_turn).expect("assistant history is accepted");
+    }
+
+    #[test]
+    fn rejects_non_streaming_and_malformed_messages_requests() {
+        let absent_stream = messages_request("").replacen(",\"stream\":true", "", 1);
+        assert!(
+            parse_messages_request(&absent_stream)
+                .unwrap_err()
+                .contains("stream=true")
+        );
+        assert!(
+            parse_messages_request("not json")
+                .unwrap_err()
+                .contains("malformed JSON")
+        );
+        assert!(
+            parse_messages_request("[]")
+                .unwrap_err()
+                .contains("JSON object")
+        );
+        let empty = messages_request("").replacen(
+            "\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}]",
+            "\"messages\":[]",
+            1,
+        );
+        assert_eq!(
+            parse_messages_request(&empty).unwrap_err(),
+            "messages must not be empty"
+        );
+        let scalar_message = messages_request("").replacen(
+            "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}",
+            "1",
+            1,
+        );
+        assert_eq!(
+            parse_messages_request(&scalar_message).unwrap_err(),
+            "each message must be an object"
+        );
+        let extra_message_key = messages_request("").replacen(
+            "{\"role\":\"user\",",
+            "{\"role\":\"user\",\"tool_calls\":[],",
+            1,
+        );
+        assert!(
+            parse_messages_request(&extra_message_key)
+                .unwrap_err()
+                .contains("unsupported message field")
+        );
+        let non_array_tools = messages_request(",\"tools\":\"x\"");
+        assert!(
+            parse_messages_request(&non_array_tools)
+                .unwrap_err()
+                .contains("tools must be an array")
+        );
+    }
+
+    #[test]
+    fn rejects_bad_max_tokens_and_ambiguous_model_shapes() {
+        let zero = messages_request("").replacen("\"max_tokens\":1024", "\"max_tokens\":0", 1);
+        assert!(
+            parse_messages_request(&zero)
+                .unwrap_err()
+                .contains("max_tokens")
+        );
+        let absent = messages_request("").replacen(",\"max_tokens\":1024", "", 1);
+        assert!(
+            parse_messages_request(&absent)
+                .unwrap_err()
+                .contains("max_tokens")
+        );
+        let non_string_model =
+            messages_request("").replacen("\"model\":\"agent-asserted-model\"", "\"model\":7", 1);
+        assert_eq!(
+            parse_messages_request(&non_string_model).unwrap_err(),
+            "model must be a string"
+        );
+        // A duplicated model key is an ambiguous splice target: fail closed.
+        let duplicated = messages_request("").replacen(
+            "{\"model\":\"agent-asserted-model\",",
+            "{\"model\":\"a\",\"model\":\"agent-asserted-model\",",
+            1,
+        );
+        assert!(
+            parse_messages_request(&duplicated)
+                .unwrap_err()
+                .contains("duplicate request field")
+        );
+    }
+
+    #[test]
+    fn messages_validation_reasons_never_echo_message_content() {
+        let marker = "SECRET-CONTENT-MARKER";
+        for body in [
+            format!(
+                "{{\"model\":\"m\",\"messages\":[{{\"role\":\"user\",\"content\":\"{marker}\"}}],\"max_tokens\":8,\"stream\":false}}"
+            ),
+            format!(
+                "{{\"model\":\"m\",\"messages\":\"{marker}\",\"max_tokens\":8,\"stream\":true}}"
+            ),
+            format!(
+                "{{\"model\":\"m\",\"messages\":[\"{marker}\"],\"max_tokens\":8,\"stream\":true}}"
+            ),
+        ] {
+            let reason = parse_messages_request(&body).unwrap_err();
             assert!(!reason.contains(marker), "reason echoed content: {reason}");
         }
     }

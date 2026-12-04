@@ -15,9 +15,10 @@ use std::{
 };
 
 use model_gateway::{
-    AttributionRow, AttributionStore, DailySpendLedger, FacadeError, FacadeEvent, FacadeHandle,
-    FacadeIdentity, Gateway, GatewayError, InMemoryDailySpendLedger, LedgerFuture, NoopSpanSink,
-    OpenAiCompatibleClient, ReserveOutcome, RoutingTable, StageBudget, StoreFuture, wire_profile,
+    AnthropicMessagesClient, AttributionRow, AttributionStore, DailySpendLedger, FacadeError,
+    FacadeEvent, FacadeHandle, FacadeIdentity, Gateway, GatewayError, InMemoryDailySpendLedger,
+    LedgerFuture, NoopSpanSink, OpenAiCompatibleClient, ReserveOutcome, RoutingTable, StageBudget,
+    StoreFuture, wire_profile,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -56,6 +57,8 @@ enum Behavior {
     Respond,
     /// Serve a canned responses-API SSE stream (SALSA-2-20).
     RespondResponsesSse,
+    /// Serve a canned Anthropic Messages SSE stream (SALSA-3-31 Phase B).
+    RespondMessagesSse,
     /// Accept, then close without writing — a transport-class failure.
     DropConnection,
     /// Serve HTTP 500 — a non-retryable server failure.
@@ -81,6 +84,25 @@ event: response.output_item.done\n\
 data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"stub says hi\"}]}}\n\n\
 event: response.completed\n\
 data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_stub\",\"usage\":{\"input_tokens\":200,\"input_tokens_details\":{\"cached_tokens\":50},\"output_tokens\":40,\"output_tokens_details\":{\"reasoning_tokens\":0},\"total_tokens\":240}}}\n\n";
+
+/// The Anthropic Messages SSE sequence a conformant reply carries (the
+/// exact event order the SALSA-3-31 capture listener hand-authored):
+/// `message_start` holds the authoritative input/cache usage, the final
+/// `message_delta` the authoritative cumulative output usage.
+const MESSAGES_SSE_BODY: &str = "event: message_start\n\
+data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_stub\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"stub-model\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":150,\"cache_creation_input_tokens\":10,\"cache_read_input_tokens\":40,\"output_tokens\":1}}}\n\n\
+event: content_block_start\n\
+data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n\
+event: ping\n\
+data: {\"type\":\"ping\"}\n\n\
+event: content_block_delta\n\
+data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"stub says hi\"}}\n\n\
+event: content_block_stop\n\
+data: {\"type\":\"content_block_stop\",\"index\":0}\n\n\
+event: message_delta\n\
+data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":40}}\n\n\
+event: message_stop\n\
+data: {\"type\":\"message_stop\"}\n\n";
 
 struct MockProvider {
     base_url: String,
@@ -163,6 +185,10 @@ async fn mock_provider(behaviors: Vec<Behavior>) -> MockProvider {
                     "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{RESPONSES_SSE_BODY}",
                     RESPONSES_SSE_BODY.len()
                 ),
+                Behavior::RespondMessagesSse => format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{MESSAGES_SSE_BODY}",
+                    MESSAGES_SSE_BODY.len()
+                ),
                 Behavior::ServerError => {
                     "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
                         .to_owned()
@@ -199,6 +225,35 @@ async fn harness(behaviors: Vec<Behavior>) -> Harness {
         store.clone(),
         Arc::new(NoopSpanSink),
         Arc::new(InMemoryDailySpendLedger::default()),
+    );
+    let facade = FacadeHandle::bind(gateway, "127.0.0.1:0".parse().expect("loopback addr"))
+        .await
+        .expect("facade binds loopback");
+    Harness {
+        facade,
+        store,
+        provider,
+        client: reqwest::Client::new(),
+    }
+}
+
+/// Like [`harness`], with the mock provider ALSO wired as the Anthropic
+/// Messages upstream (SALSA-3-31 Phase B). A distinct credential stands in
+/// for the separate `SALSA_ANTHROPIC_*` resource/key pair.
+async fn claude_harness(behaviors: Vec<Behavior>) -> Harness {
+    let provider = mock_provider(behaviors).await;
+    let store = Arc::new(MemoryStore::default());
+    let gateway = Gateway::new(
+        routing(),
+        OpenAiCompatibleClient::new(provider.base_url.clone(), "internal-key", TIMEOUT)
+            .expect("provider client"),
+        store.clone(),
+        Arc::new(NoopSpanSink),
+        Arc::new(InMemoryDailySpendLedger::default()),
+    )
+    .with_anthropic_provider(
+        AnthropicMessagesClient::new(provider.base_url.clone(), "anthropic-key", TIMEOUT)
+            .expect("anthropic client"),
     );
     let facade = FacadeHandle::bind(gateway, "127.0.0.1:0".parse().expect("loopback addr"))
         .await
@@ -248,6 +303,36 @@ fn responses_body() -> String {
 
 fn responses_url(facade: &FacadeHandle) -> String {
     format!("http://{}/v1/responses", facade.local_addr())
+}
+
+/// The committed operator capture (Claude Code 2.1.331), used VERBATIM as
+/// the conforming Messages request body (SALSA-3-31 AC5).
+fn messages_body() -> String {
+    include_str!("fixtures/claude-2.1.331-req-001.body.json").to_owned()
+}
+
+/// The frozen endpoint enumeration: the pinned runtime POSTs
+/// `/v1/messages?beta=true` (the exact captured form).
+fn messages_url(facade: &FacadeHandle) -> String {
+    format!("http://{}/v1/messages?beta=true", facade.local_addr())
+}
+
+/// A fully conforming Messages-route request for the given registration,
+/// carrying the pinned runtime's protocol-selector header.
+fn conforming_messages(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+    identity: &FacadeIdentity,
+) -> reqwest::RequestBuilder {
+    client
+        .post(url)
+        .bearer_auth(token)
+        .header("x-salsa-request-id", &identity.request_id)
+        .header("x-salsa-stage-id", &identity.stage_id)
+        .header("x-salsa-stage-name", &identity.stage_name)
+        .header("anthropic-version", "2023-06-01")
+        .body(messages_body())
 }
 
 /// A fully conforming responses-route request for the given registration.
@@ -1153,4 +1238,271 @@ async fn settlement_failures_are_drained_after_revoke_and_shutdown() {
     for registration_id in [&second.registration_id, &third.registration_id] {
         assert!(shutdown_events.iter().any(|event| matches!(event, FacadeEvent::SettlementFailed { registration_id: failed_registration_id } if failed_registration_id == registration_id)));
     }
+}
+
+/// SALSA-3-31 AC4/AC5/AC7 (hermetic leg): the Messages route serves the
+/// COMMITTED capture fixture verbatim — relaying the upstream Messages SSE
+/// bytes untouched, splicing ONLY the routed model into the provider-bound
+/// body, estimating input tokens over those exact bytes, and recording a
+/// Codex-schema attribution row from the `message_start`/`message_delta`
+/// usage events.
+#[tokio::test]
+async fn messages_route_serves_the_committed_fixture_and_accounts_sse_usage() {
+    let harness = claude_harness(vec![Behavior::RespondMessagesSse]).await;
+    let registration = harness
+        .facade
+        .register(identity(), budget(8), 15.0, 1)
+        .await
+        .expect("registration admits");
+    let url = messages_url(&harness.facade);
+    let identity = identity();
+
+    let response = conforming_messages(&harness.client, &url, &registration.token, &identity)
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("text/event-stream")
+    );
+    // Verbatim relay: the agent receives exactly the upstream SSE bytes.
+    let body = response.text().await.expect("sse body");
+    assert_eq!(body, MESSAGES_SSE_BODY);
+
+    // The provider-bound body is the captured request with ONLY the model
+    // swapped: the runtime-asserted model never reaches the provider, and
+    // every other captured byte is forwarded verbatim.
+    let bodies = harness.provider.bodies.lock().expect("bodies").clone();
+    assert_eq!(bodies.len(), 1);
+    assert!(!bodies[0].contains("claude-sonnet-4-6"));
+    let captured_tail = messages_body()
+        .split_once(",\"messages\":")
+        .expect("fixture carries messages")
+        .1
+        .to_owned();
+    assert!(bodies[0].ends_with(&captured_tail));
+
+    // E2-15 parity: the tokenizer event is len().div_ceil(4) over the EXACT
+    // provider-bound serialized bytes the provider received, and the frozen
+    // Claude profile id was recorded for the served request.
+    let expected = u64::try_from(bodies[0].len().div_ceil(4)).expect("token fit");
+    let events = harness.facade.events();
+    assert!(events.iter().any(|event| matches!(
+        event,
+        FacadeEvent::TokenizerCounted { actual_input_tokens, .. }
+            if *actual_input_tokens == expected
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        FacadeEvent::WireProfileSelected { profile, .. }
+            if *profile == "claude-2.1.331-messages-sse-v1"
+    )));
+
+    // AC7: authoritative usage comes from the Messages usage events —
+    // total input folds the cache fields in, the cache-read portion is the
+    // cached share, and the row is schema-identical to Codex-served rows.
+    let rows = harness.store.0.lock().expect("rows").clone();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].request_id, "req-1");
+    assert_eq!(rows[0].stage_id, "stage-1");
+    assert_eq!(rows[0].invocation.input_tokens, 200);
+    assert_eq!(rows[0].invocation.cached_input_tokens, Some(40));
+    assert_eq!(rows[0].invocation.output_tokens, 40);
+    assert_eq!(
+        rows[0].invocation.accounting,
+        contracts::Accounting::GatewayMetered
+    );
+    assert!(rows[0].invocation.cost_usd.expect("metered cost") > 0.0);
+
+    let report = harness
+        .facade
+        .revoke(&registration.registration_id)
+        .await
+        .expect("revocation report");
+    assert_eq!(report.requests_served, 1);
+    assert_eq!(report.budget_stop, None);
+    harness.facade.shutdown().await;
+}
+
+/// SALSA-3-31 AC4/AC5: the Messages route fails closed — bad bearer (401),
+/// bad identity (403), perturbed fixture variants and a non-enumerated
+/// endpoint query (400) — all strictly before any upstream or session
+/// invocation.
+#[tokio::test]
+async fn messages_route_gates_fail_closed_before_any_upstream_call() {
+    let harness = claude_harness(Vec::new()).await;
+    let registration = harness
+        .facade
+        .register(identity(), budget(8), 15.0, 1)
+        .await
+        .expect("registration admits");
+    let url = messages_url(&harness.facade);
+    let identity = identity();
+
+    // Missing bearer token, then a token that was never minted.
+    let response = harness
+        .client
+        .post(&url)
+        .body(messages_body())
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(response.status(), 401);
+    let response = conforming_messages(&harness.client, &url, &"0".repeat(64), &identity)
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(response.status(), 401);
+
+    // Identity header mismatch and absence.
+    let response = conforming_messages(&harness.client, &url, &registration.token, &identity)
+        .header("x-salsa-stage-id", "someone-else")
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(response.status(), 403);
+    let response = harness
+        .client
+        .post(&url)
+        .bearer_auth(&registration.token)
+        .body(messages_body())
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(response.status(), 403);
+
+    // AC5 over the wire: deliberately perturbed variants of the committed
+    // fixture — extra top-level key, wrong role, non-streaming — plus
+    // malformed JSON are refused.
+    for bad in [
+        messages_body().replacen("{\"model\":", "{\"logit_bias\":{},\"model\":", 1),
+        messages_body().replacen(
+            "\"messages\":[{\"role\":\"user\"",
+            "\"messages\":[{\"role\":\"tool\"",
+            1,
+        ),
+        messages_body().replacen("\"stream\":true", "\"stream\":false", 1),
+        "not json".to_owned(),
+    ] {
+        let response = conforming_messages(&harness.client, &url, &registration.token, &identity)
+            .body(bad)
+            .send()
+            .await
+            .expect("send");
+        assert_eq!(response.status(), 400);
+    }
+
+    // The endpoint enumeration admits only the captured query shape.
+    let bad_query = format!(
+        "http://{}/v1/messages?beta=false",
+        harness.facade.local_addr()
+    );
+    let response = conforming_messages(&harness.client, &bad_query, &registration.token, &identity)
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(response.status(), 400);
+    let no_query = format!("http://{}/v1/messages", harness.facade.local_addr());
+    let response = conforming_messages(&harness.client, &no_query, &registration.token, &identity)
+        .send()
+        .await
+        .expect("send");
+    // No scripted behaviors: a request passing all gates would 502, proving
+    // the bare-path form is admitted by the enumeration.
+    assert_eq!(response.status(), 502);
+
+    // The provider was never contacted and no attribution row exists.
+    assert_eq!(harness.provider.hits.load(Ordering::SeqCst), 0);
+    assert!(harness.store.0.lock().expect("rows").is_empty());
+    harness.facade.shutdown().await;
+}
+
+/// A gateway WITHOUT the Anthropic upstream fails the Messages route closed
+/// (502) — the Codex-only wiring is unchanged and cannot accidentally serve
+/// the Claude profile.
+#[tokio::test]
+async fn messages_route_without_anthropic_upstream_is_502() {
+    let harness = harness(Vec::new()).await;
+    let registration = harness
+        .facade
+        .register(identity(), budget(8), 15.0, 1)
+        .await
+        .expect("registration admits");
+    let url = messages_url(&harness.facade);
+    let identity = identity();
+
+    let response = conforming_messages(&harness.client, &url, &registration.token, &identity)
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(response.status(), 502);
+    assert_eq!(harness.provider.hits.load(Ordering::SeqCst), 0);
+    assert!(harness.store.0.lock().expect("rows").is_empty());
+    harness.facade.shutdown().await;
+}
+
+/// SALSA-3-31 item 6: budget admission parity — when the deterministic
+/// estimate over the provider-bound bytes exceeds the remaining stage
+/// budget, the Messages route refuses with 429 BEFORE any upstream call,
+/// and the stop surfaces in the revocation report.
+#[tokio::test]
+async fn messages_route_budget_stop_is_429_before_any_upstream_call() {
+    let harness = claude_harness(Vec::new()).await;
+    let route = routing().route("code").expect("code route").clone();
+    let stage_budget = StageBudget {
+        cost_usd: route.expected_case_usd,
+        wall_time_seconds: 60,
+        max_agent_turns: 8,
+    };
+    let registration = harness
+        .facade
+        .register(identity(), stage_budget, 15.0, 1)
+        .await
+        .expect("registration admits");
+    let url = messages_url(&harness.facade);
+    let identity = identity();
+
+    // Pad the captured user text until the deterministic estimate over the
+    // provider-bound bytes costs more than the whole stage budget.
+    let oversized_tokens =
+        (route.expected_case_usd / route.price.input_usd_per_token).ceil() as usize + 1024;
+    let padding = "x".repeat(oversized_tokens * 4);
+    let body = messages_body().replacen(
+        "\"text\":\"Reply with exactly the words CAPTURE OK and nothing else.\"",
+        &format!("\"text\":\"{padding}\""),
+        1,
+    );
+
+    let response = conforming_messages(&harness.client, &url, &registration.token, &identity)
+        .body(body)
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(response.status(), 429);
+    assert!(
+        response
+            .text()
+            .await
+            .expect("refusal body")
+            .contains("FirstCallInputCostExceedsRemaining")
+    );
+    // No upstream call, no attribution row: the refusal happened first.
+    assert_eq!(harness.provider.hits.load(Ordering::SeqCst), 0);
+    assert!(harness.store.0.lock().expect("rows").is_empty());
+
+    let report = harness
+        .facade
+        .revoke(&registration.registration_id)
+        .await
+        .expect("revocation report");
+    assert_eq!(report.requests_served, 0);
+    assert_eq!(
+        report.budget_stop,
+        Some(model_gateway::BudgetStop::FirstCallInputCostExceedsRemaining)
+    );
+    harness.facade.shutdown().await;
 }

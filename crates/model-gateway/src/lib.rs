@@ -36,7 +36,9 @@ pub use ledger::{
     ReserveOutcome,
 };
 pub use prompt::{ContextSegment, DynamicSegment, PromptAssembly, SchemaSegment, StaticSegment};
-pub use provider::{OpenAiCompatibleClient, ProviderError, ProviderResponse, ProviderUsage};
+pub use provider::{
+    AnthropicMessagesClient, OpenAiCompatibleClient, ProviderError, ProviderResponse, ProviderUsage,
+};
 pub use routing::{PriceCard, Route, RoutingError, RoutingTable};
 
 use attribution::SharedStore;
@@ -115,6 +117,27 @@ pub(crate) struct ResponsesPassthrough {
     pub max_output_tokens: u64,
 }
 
+/// A frozen Claude Messages pass-through invocation (SALSA-3-31 Phase B),
+/// mirroring [`ResponsesPassthrough`]: the provider-bound body is the
+/// agent's validated request with ONLY the top-level `model` value replaced
+/// by the routed model; `actual_input_tokens` is the deterministic
+/// `len().div_ceil(4)` estimate over exactly those bytes;
+/// `max_output_tokens` is the captured `max_tokens` value. The agent's
+/// `anthropic-version`/`anthropic-beta` header values are forwarded
+/// verbatim to the upstream (they are protocol selectors the captured
+/// runtime requires, not credentials or identity).
+#[derive(Debug, Clone)]
+pub(crate) struct MessagesPassthrough {
+    pub request_id: String,
+    pub stage_id: String,
+    pub route_class: String,
+    pub provider_bound_body: String,
+    pub actual_input_tokens: u64,
+    pub max_output_tokens: u64,
+    pub anthropic_version: String,
+    pub anthropic_beta: Option<String>,
+}
+
 /// A response can only be constructed by `Gateway::invoke` after attribution
 /// and span recording both succeed.
 #[derive(Debug, Clone, PartialEq)]
@@ -180,6 +203,10 @@ impl From<ProviderError> for GatewayError {
 pub struct Gateway {
     routing: RoutingTable,
     provider: OpenAiCompatibleClient,
+    /// Optional Anthropic Messages upstream (SALSA-3-31 Phase B). Absent by
+    /// default: the facade's `/v1/messages` route fails closed (502) until
+    /// a runner wires this provider explicitly.
+    anthropic: Option<AnthropicMessagesClient>,
     store: SharedStore,
     spans: Arc<dyn SpanSink>,
     ledger: Arc<dyn DailySpendLedger>,
@@ -196,10 +223,20 @@ impl Gateway {
         Self {
             routing,
             provider,
+            anthropic: None,
             store: SharedStore(store),
             spans,
             ledger,
         }
+    }
+
+    /// Attach the Anthropic Messages upstream serving the frozen Claude
+    /// profile (SALSA-3-31 Phase B). Separate from `new` so existing Codex
+    /// wiring is byte-for-byte unchanged.
+    #[must_use]
+    pub fn with_anthropic_provider(mut self, anthropic: AnthropicMessagesClient) -> Self {
+        self.anthropic = Some(anthropic);
+        self
     }
 
     /// Admits one stage session: per-request budget admission first (no
@@ -404,6 +441,74 @@ impl Gateway {
 
         Ok((relay, attribution))
     }
+
+    /// SALSA-3-31 Phase B: one permitted Claude Messages pass-through call —
+    /// upstream relay, cost calculation, durable attribution, and span
+    /// recording — mirroring `relay_responses_permitted`. Returns only
+    /// after attribution and span recording both succeed. The attribution
+    /// row is schema-identical to Codex-served rows: gateway-metered usage
+    /// against the routed provider/model with the stage identity.
+    async fn relay_messages_permitted(
+        &self,
+        passthrough: &MessagesPassthrough,
+    ) -> Result<(provider::MessagesRelay, AttributionRow), GatewayError> {
+        let anthropic = self.anthropic.as_ref().ok_or_else(|| {
+            GatewayError::Provider(ProviderError::Transport(
+                "anthropic messages provider is not configured".to_owned(),
+            ))
+        })?;
+        let route = self.routing.route(&passthrough.route_class)?;
+        let relay = anthropic
+            .relay_messages(
+                &passthrough.provider_bound_body,
+                &passthrough.anthropic_version,
+                passthrough.anthropic_beta.as_deref(),
+            )
+            .await?;
+        let cost_usd = calculate_cost(route.price, &relay.usage)?;
+        let attribution = AttributionRow {
+            request_id: passthrough.request_id.clone(),
+            stage_id: passthrough.stage_id.clone(),
+            invocation: ModelInvocation {
+                provider: route.provider.clone(),
+                model: route.model.clone(),
+                input_tokens: relay.usage.input_tokens,
+                cached_input_tokens: relay.usage.cached_input_tokens,
+                output_tokens: relay.usage.output_tokens,
+                cost_usd: Some(cost_usd),
+                accounting: Accounting::GatewayMetered,
+                imputation_method: None,
+            },
+            routing_table_version: self.routing.version().to_owned(),
+            recorded_at: SystemTime::now(),
+            input_artifacts: Vec::new(),
+        };
+        self.store.0.write(&attribution).await?;
+
+        let cached = relay.usage.cached_input_tokens.unwrap_or(0);
+        let cache_hit_rate = if relay.usage.input_tokens == 0 {
+            0.0
+        } else {
+            cached as f64 / relay.usage.input_tokens as f64
+        };
+        self.spans
+            .record(&InvocationSpan {
+                request_id: passthrough.request_id.clone(),
+                stage_id: passthrough.stage_id.clone(),
+                operation_name: "messages",
+                provider: route.provider.clone(),
+                model: route.model.clone(),
+                input_tokens: relay.usage.input_tokens,
+                output_tokens: relay.usage.output_tokens,
+                cached_input_tokens: relay.usage.cached_input_tokens,
+                cache_hit_rate,
+                routing_table_version: self.routing.version().to_owned(),
+                event: None,
+            })
+            .await?;
+
+        Ok((relay, attribution))
+    }
 }
 
 #[derive(Clone)]
@@ -593,6 +698,74 @@ impl GatewaySession {
         let mut attempt: u32 = 1;
         loop {
             match self.gateway.relay_responses_permitted(&passthrough).await {
+                Ok((relay, attribution)) => {
+                    let cost = attribution
+                        .invocation
+                        .cost_usd
+                        .expect("gateway-metered attribution has a cost");
+                    budget.record_attributed_spend(cost);
+                    let release = budget.take_ledger_release(cost);
+                    self.gateway.ledger.reconcile(cost, release).await?;
+                    return Ok(relay);
+                }
+                Err(GatewayError::Provider(error))
+                    if attempt < max_attempts
+                        && matches!(
+                            error,
+                            ProviderError::Transport(_) | ProviderError::Timeout
+                        ) =>
+                {
+                    attempt += 1;
+                    on_transport_retry(attempt);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// SALSA-3-31 Phase B: budget-gated verbatim Claude Messages relay,
+    /// mirroring `relay_responses_with_transport_retry` — exactly one
+    /// budget admission decision per agent turn (429 before any upstream
+    /// byte on refusal), with retries confined to transport-class failures
+    /// of the single permitted call.
+    pub(crate) async fn relay_messages_with_transport_retry(
+        &self,
+        passthrough: MessagesPassthrough,
+        max_attempts: u32,
+        mut on_transport_retry: impl FnMut(u32) + Send,
+    ) -> Result<provider::MessagesRelay, GatewayError> {
+        for (name, value) in [
+            ("request_id", passthrough.request_id.as_str()),
+            ("stage_id", passthrough.stage_id.as_str()),
+            ("route_class", passthrough.route_class.as_str()),
+        ] {
+            if value.trim().is_empty() {
+                return Err(GatewayError::InvalidRequest(format!(
+                    "{name} must not be empty"
+                )));
+            }
+        }
+        if passthrough.route_class != self.route_class {
+            return Err(GatewayError::InvalidRequest(
+                "request route_class does not match the admitted session".to_owned(),
+            ));
+        }
+        let route = self.gateway.routing.route(&passthrough.route_class)?;
+        let mut budget = self.budget.lock().await;
+        // The decision's output clamp is not enforceable on a verbatim
+        // pass-through; the refusal (429 before any upstream call) is.
+        let _decision = budget
+            .check_call(
+                route,
+                passthrough.actual_input_tokens,
+                passthrough.max_output_tokens,
+                Instant::now(),
+            )
+            .map_err(GatewayError::Budget)?;
+        let max_attempts = max_attempts.max(1);
+        let mut attempt: u32 = 1;
+        loop {
+            match self.gateway.relay_messages_permitted(&passthrough).await {
                 Ok((relay, attribution)) => {
                     let cost = attribution
                         .invocation

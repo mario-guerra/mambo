@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::Router;
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use sha2::{Digest, Sha256};
@@ -43,9 +43,14 @@ use uuid::Uuid;
 use crate::budget::{BudgetStop, StageBudget};
 use crate::provider;
 use crate::wire_profile::{
-    self, REQUEST_ID_HEADER, RESPONSES_PROFILE_ID, STAGE_ID_HEADER, STAGE_NAME_HEADER,
+    self, CLAUDE_ANTHROPIC_VERSION, CLAUDE_MESSAGES_PATH, CLAUDE_MESSAGES_PROFILE_ID,
+    CLAUDE_MESSAGES_QUERY, REQUEST_ID_HEADER, RESPONSES_PROFILE_ID, STAGE_ID_HEADER,
+    STAGE_NAME_HEADER,
 };
-use crate::{Gateway, GatewayError, GatewayRequest, GatewaySession, ResponsesPassthrough};
+use crate::{
+    Gateway, GatewayError, GatewayRequest, GatewaySession, MessagesPassthrough,
+    ResponsesPassthrough,
+};
 
 /// Pinned default facade port (loopback only; containers reach it as
 /// `host.docker.internal:<port>` via Docker Desktop host-loopback
@@ -184,6 +189,11 @@ impl FacadeHandle {
             // pinned runtime derives `{base_url}/responses` from its
             // configured base URL.
             .route("/v1/responses", post(responses))
+            // Serving route: the frozen Claude Messages profile
+            // (SALSA-3-31 Phase B); the pinned Claude runtime derives
+            // `{ANTHROPIC_BASE_URL}/v1/messages?beta=true` from its base
+            // URL.
+            .route(CLAUDE_MESSAGES_PATH, post(messages))
             // SUPERSEDED chat route (E2-19), kept per the SALSA-2-20 ticket.
             .route("/v1/chat/completions", post(chat_completions))
             .with_state(Arc::clone(&state));
@@ -454,6 +464,206 @@ async fn responses(
     let retry_registration_id = registration_id.clone();
     let outcome = session
         .relay_responses_with_transport_retry(passthrough, retry_attempts, move |attempt| {
+            retry_state.record(FacadeEvent::TransportRetry {
+                registration_id: retry_registration_id.clone(),
+                attempt,
+            });
+        })
+        .await;
+
+    match outcome {
+        Ok(relay) => {
+            {
+                let mut registrations = state
+                    .registrations
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(registration) = registrations.get_mut(&registration_id) {
+                    registration.requests_served += 1;
+                }
+            }
+            relay_sse(relay.sse_body)
+        }
+        Err(GatewayError::Budget(stop)) => {
+            {
+                let mut registrations = state
+                    .registrations
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(registration) = registrations.get_mut(&registration_id) {
+                    registration.budget_stop = Some(stop.clone());
+                }
+            }
+            plain(
+                StatusCode::TOO_MANY_REQUESTS,
+                &format!("budget enforcement stopped invocation: {stop:?}"),
+            )
+        }
+        Err(GatewayError::InvalidRequest(reason)) => plain(StatusCode::BAD_REQUEST, &reason),
+        Err(error) => plain(StatusCode::BAD_GATEWAY, &error.to_string()),
+    }
+}
+
+/// `POST /v1/messages` — the frozen Claude Messages profile (SALSA-3-31
+/// Phase B): a validating, budgeting pass-through mirroring [`responses`].
+/// Gate order: bearer token (401) → identity headers (403) → frozen wire
+/// parse, including the endpoint-enumeration query (400) → budget
+/// admission (429) → upstream invocation (errors map to 502, including an
+/// unconfigured Anthropic upstream). The validated agent body is forwarded
+/// with ONLY the routed model spliced in, and the upstream SSE bytes are
+/// relayed back verbatim; actual usage comes from the
+/// `message_start`/`message_delta` usage events. The pinned runtime's
+/// extra metadata headers (`x-app`, `x-stainless-*`, `anthropic-beta`, …)
+/// are ignored or forwarded, never rejected.
+async fn messages(
+    State(state): State<Arc<FacadeState>>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    // 1. Bearer token gate (401): unknown and revoked tokens are the same
+    // fail-closed outcome. Digest comparison is constant-time per entry.
+    let Some(token) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .filter(|token| !token.is_empty())
+    else {
+        return plain(StatusCode::UNAUTHORIZED, "missing bearer token");
+    };
+    let presented: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+    let matched = {
+        let registrations = state
+            .registrations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut matched: Option<String> = None;
+        for (registration_id, registration) in registrations.iter() {
+            if bool::from(registration.token_digest.ct_eq(&presented)) {
+                matched = Some(registration_id.clone());
+            }
+        }
+        matched
+    };
+    let Some(registration_id) = matched else {
+        return plain(StatusCode::UNAUTHORIZED, "token is not registered");
+    };
+
+    // 2. Identity gate (403): all three headers must be present and exactly
+    // equal to the frozen registration identity.
+    let (identity, session, retry_attempts) = {
+        let registrations = state
+            .registrations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(registration) = registrations.get(&registration_id) else {
+            return plain(StatusCode::UNAUTHORIZED, "token is not registered");
+        };
+        (
+            registration.identity.clone(),
+            registration.session.clone(),
+            registration.transport_retry_max_attempts,
+        )
+    };
+    for (name, expected) in [
+        (REQUEST_ID_HEADER, &identity.request_id),
+        (STAGE_ID_HEADER, &identity.stage_id),
+        (STAGE_NAME_HEADER, &identity.stage_name),
+    ] {
+        // Exactly one value, exactly equal: duplicated identity headers are
+        // an ambiguous shape and fail closed like a mismatch.
+        let mut values = headers.get_all(name).iter();
+        match (
+            values.next().and_then(|value| value.to_str().ok()),
+            values.next(),
+        ) {
+            (Some(value), None) if value == expected => {}
+            _ => {
+                return plain(
+                    StatusCode::FORBIDDEN,
+                    "stage identity is absent, duplicated, or does not match the registration",
+                );
+            }
+        }
+    }
+
+    // 3. Frozen wire profile gate (400): the endpoint enumeration admits
+    // only the captured query shape (`?beta=true`, or none), then the
+    // fail-closed Messages parse. Reasons never contain message content.
+    match uri.query() {
+        None => {}
+        Some(query) if query == CLAUDE_MESSAGES_QUERY => {}
+        Some(_) => {
+            return plain(
+                StatusCode::BAD_REQUEST,
+                "unsupported endpoint query: the frozen profile enumerates only beta=true",
+            );
+        }
+    }
+    let parsed = match wire_profile::parse_messages_request(&body) {
+        Ok(parsed) => parsed,
+        Err(reason) => return plain(StatusCode::BAD_REQUEST, &reason),
+    };
+    state.record(FacadeEvent::WireProfileSelected {
+        registration_id: registration_id.clone(),
+        profile: CLAUDE_MESSAGES_PROFILE_ID,
+    });
+
+    // The `anthropic-version`/`anthropic-beta` protocol selectors are
+    // forwarded verbatim upstream (they are not credentials or identity);
+    // the captured pin's version is the fallback.
+    let anthropic_version = headers
+        .get("anthropic-version")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or(CLAUDE_ANTHROPIC_VERSION)
+        .to_owned();
+    let anthropic_beta = headers
+        .get("anthropic-beta")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+
+    // 4. Upstream capability gate (502): a gateway without the Anthropic
+    // Messages provider cannot serve this profile — fail before the budget
+    // decision rather than retry a permanent condition.
+    if state.gateway.anthropic.is_none() {
+        return plain(
+            StatusCode::BAD_GATEWAY,
+            "anthropic messages provider is not configured",
+        );
+    }
+
+    // 5. Model splice (the agent never chooses the model) and token
+    // accounting over the EXACT provider-bound serialized request bytes
+    // with the deterministic in-process estimation rule (E2-15).
+    let route = match state.gateway.routing.route(&identity.stage_name) {
+        Ok(route) => route,
+        Err(error) => return plain(StatusCode::BAD_GATEWAY, &error.to_string()),
+    };
+    let provider_bound_body = parsed.provider_bound_body(&body, &route.model);
+    let actual_input_tokens =
+        u64::try_from(provider_bound_body.len().div_ceil(4)).unwrap_or(u64::MAX);
+    state.record(FacadeEvent::TokenizerCounted {
+        registration_id: registration_id.clone(),
+        actual_input_tokens,
+    });
+
+    // 6. The one admitted session: one budget decision per facade request;
+    // transport-class retries reuse it, strictly before the first relayed
+    // byte (the upstream stream is fully buffered before relay).
+    let passthrough = MessagesPassthrough {
+        request_id: identity.request_id.clone(),
+        stage_id: identity.stage_id.clone(),
+        route_class: identity.stage_name.clone(),
+        provider_bound_body,
+        actual_input_tokens,
+        max_output_tokens: parsed.max_output_tokens,
+        anthropic_version,
+        anthropic_beta,
+    };
+    let retry_state = Arc::clone(&state);
+    let retry_registration_id = registration_id.clone();
+    let outcome = session
+        .relay_messages_with_transport_retry(passthrough, retry_attempts, move |attempt| {
             retry_state.record(FacadeEvent::TransportRetry {
                 registration_id: retry_registration_id.clone(),
                 attempt,

@@ -7,6 +7,12 @@ use crate::{json, prompt::PromptAssembly};
 const BASE_URL_ENV: &str = "SALSA_MODEL_GATEWAY_BASE_URL";
 const API_KEY_ENV: &str = "SALSA_MODEL_GATEWAY_API_KEY";
 
+/// SALSA-3-31 Phase B: the Anthropic-native Messages deployment is a
+/// DIFFERENT upstream resource/credential pair from the OpenAI-compatible
+/// one, configured environment-only like it.
+const ANTHROPIC_BASE_URL_ENV: &str = "SALSA_ANTHROPIC_BASE_URL";
+const ANTHROPIC_API_KEY_ENV: &str = "SALSA_ANTHROPIC_API_KEY";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderUsage {
     pub input_tokens: u64,
@@ -51,6 +57,99 @@ impl std::error::Error for ProviderError {}
 pub(crate) struct ResponsesRelay {
     pub sse_body: String,
     pub usage: ProviderUsage,
+}
+
+/// A buffered verbatim relay of an upstream Anthropic Messages SSE stream
+/// (SALSA-3-31 Phase B): the exact bytes to forward to the agent, plus the
+/// actual usage extracted from the `message_start`/`message_delta` events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MessagesRelay {
+    pub sse_body: String,
+    pub usage: ProviderUsage,
+}
+
+/// Provider client for the Anthropic-native Messages API (SALSA-3-31 Phase
+/// B): a buffered verbatim SSE relay mirroring
+/// [`OpenAiCompatibleClient::relay_responses`]. Its upstream is a separate
+/// resource/credential pair (`SALSA_ANTHROPIC_*`) from the
+/// OpenAI-compatible client's; the bearer token travels only via the
+/// standard `Authorization` header (the same convention the captured
+/// runtime used), never in a URL or body.
+#[derive(Debug, Clone)]
+pub struct AnthropicMessagesClient {
+    client: Client,
+    messages_endpoint: String,
+    api_key: String,
+}
+
+impl AnthropicMessagesClient {
+    pub fn from_env(timeout: Duration) -> Result<Self, ProviderError> {
+        let base_url = env::var(ANTHROPIC_BASE_URL_ENV).map_err(|_| {
+            ProviderError::Transport(format!("{ANTHROPIC_BASE_URL_ENV} is not set"))
+        })?;
+        let api_key = env::var(ANTHROPIC_API_KEY_ENV)
+            .map_err(|_| ProviderError::Transport(format!("{ANTHROPIC_API_KEY_ENV} is not set")))?;
+        Self::new(base_url, api_key, timeout)
+    }
+
+    pub fn new(
+        base_url: impl Into<String>,
+        api_key: impl Into<String>,
+        timeout: Duration,
+    ) -> Result<Self, ProviderError> {
+        let client = Client::builder()
+            .timeout(timeout)
+            .build()
+            .map_err(map_reqwest_error)?;
+        let base_url = base_url.into();
+        let base = base_url.trim_end_matches('/');
+        Ok(Self {
+            client,
+            // The frozen endpoint enumeration (wire_profile): the pinned
+            // runtime POSTs `/v1/messages?beta=true` and the relay preserves
+            // that exact captured form upstream.
+            messages_endpoint: format!(
+                "{base}{}?{}",
+                crate::wire_profile::CLAUDE_MESSAGES_PATH,
+                crate::wire_profile::CLAUDE_MESSAGES_QUERY
+            ),
+            api_key: api_key.into(),
+        })
+    }
+
+    /// SALSA-3-31 pass-through: POST the exact provider-bound bytes to the
+    /// upstream `/v1/messages?beta=true` endpoint, forwarding the agent's
+    /// `anthropic-version` and (when present) `anthropic-beta` headers,
+    /// buffer the streamed SSE response fully (so transport-class retries
+    /// always happen before the first byte is relayed to the agent), and
+    /// extract actual usage from the `message_start`/`message_delta` events.
+    pub(crate) async fn relay_messages(
+        &self,
+        provider_bound_body: &str,
+        anthropic_version: &str,
+        anthropic_beta: Option<&str>,
+    ) -> Result<MessagesRelay, ProviderError> {
+        let mut request = self
+            .client
+            .post(&self.messages_endpoint)
+            .bearer_auth(&self.api_key)
+            .header("content-type", "application/json")
+            .header("accept", "text/event-stream")
+            .header("anthropic-version", anthropic_version);
+        if let Some(beta) = anthropic_beta {
+            request = request.header("anthropic-beta", beta);
+        }
+        let response = request
+            .body(provider_bound_body.to_owned())
+            .send()
+            .await
+            .map_err(map_reqwest_error)?;
+        let status = response.status();
+        let body = response.text().await.map_err(map_reqwest_error)?;
+        let sse_body = success_body(status, body)?;
+        let usage = parse_messages_stream_usage(&sse_body)?;
+        Ok(MessagesRelay { sse_body, usage })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -277,6 +376,76 @@ fn parse_responses_stream_usage(body: &str) -> Result<ProviderUsage, ProviderErr
     ))
 }
 
+/// Extract actual usage from an Anthropic Messages SSE stream (SALSA-3-31
+/// Phase B): `message_start` carries `message.usage` with the authoritative
+/// `input_tokens` plus optional `cache_creation_input_tokens` and
+/// `cache_read_input_tokens`; the final `message_delta` carries the
+/// authoritative cumulative `usage.output_tokens`. Mapped into the
+/// gateway-wide [`ProviderUsage`] semantics (`cached_input_tokens ⊆
+/// input_tokens`): total input is `input + cache_creation + cache_read`,
+/// and the cached portion is `cache_read` (cache-creation tokens are billed
+/// at the full input rate — a conservative mapping). Non-usage events are
+/// relayed verbatim without interpretation, so payloads that are not
+/// single-line JSON are skipped rather than rejected; a stream missing
+/// either usage event fails closed.
+fn parse_messages_stream_usage(body: &str) -> Result<ProviderUsage, ProviderError> {
+    let mut start_usage: Option<(u64, u64, Option<u64>)> = None;
+    let mut final_output_tokens: Option<u64> = None;
+    for payload in body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data:").map(str::trim))
+        .filter(|payload| !payload.is_empty())
+    {
+        let Ok(event) = json::parse(payload) else {
+            continue;
+        };
+        match event.get("type").and_then(json::Value::as_str) {
+            Some("message_start") => {
+                let usage = event
+                    .get("message")
+                    .and_then(|message| message.get("usage"))
+                    .ok_or_else(|| {
+                        ProviderError::InvalidResponse("message_start must carry usage".to_owned())
+                    })?;
+                let input_tokens = required_u64(usage, "input_tokens")?;
+                let cache_creation = optional_u64(usage, "cache_creation_input_tokens")?;
+                let cache_read = optional_u64(usage, "cache_read_input_tokens")?;
+                start_usage = Some((input_tokens, cache_creation.unwrap_or(0), cache_read));
+            }
+            Some("message_delta") => {
+                if let Some(usage) = event.get("usage") {
+                    final_output_tokens = Some(required_u64(usage, "output_tokens")?);
+                }
+            }
+            _ => {}
+        }
+    }
+    let (input_tokens, cache_creation, cache_read) = start_usage.ok_or_else(|| {
+        ProviderError::InvalidResponse("message_start usage is required".to_owned())
+    })?;
+    let output_tokens = final_output_tokens.ok_or_else(|| {
+        ProviderError::InvalidResponse("message_delta usage is required".to_owned())
+    })?;
+    Ok(ProviderUsage {
+        input_tokens: input_tokens
+            .saturating_add(cache_creation)
+            .saturating_add(cache_read.unwrap_or(0)),
+        cached_input_tokens: cache_read,
+        output_tokens,
+    })
+}
+
+fn optional_u64(value: &json::Value, key: &str) -> Result<Option<u64>, ProviderError> {
+    value
+        .get(key)
+        .map(|field| {
+            field
+                .as_u64()
+                .ok_or_else(|| ProviderError::InvalidResponse(format!("{key} must be a u64")))
+        })
+        .transpose()
+}
+
 fn parse_response(body: &str) -> Result<ProviderResponse, ProviderError> {
     let root = json::parse(body).map_err(ProviderError::InvalidResponse)?;
     let choices = root
@@ -468,6 +637,54 @@ mod tests {
         let cached_exceeds_input = "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"input_tokens_details\":{\"cached_tokens\":2},\"output_tokens\":0}}}\n\n";
         assert!(matches!(
             parse_responses_stream_usage(cached_exceeds_input),
+            Err(ProviderError::InvalidResponse(_))
+        ));
+    }
+
+    #[test]
+    fn messages_usage_comes_from_message_start_and_the_final_message_delta() {
+        // The hand-authored conformant reply shape (claude-capture).
+        let stream = "event: message_start\n\
+             data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"role\":\"assistant\",\"usage\":{\"input_tokens\":64,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":1}}}\n\n\
+             event: ping\n\
+             data: {\"type\":\"ping\"}\n\n\
+             event: content_block_delta\n\
+             data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"CAPTURE OK\"}}\n\n\
+             event: message_delta\n\
+             data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n\
+             event: message_stop\n\
+             data: {\"type\":\"message_stop\"}\n\n";
+        let usage = parse_messages_stream_usage(stream).expect("usage extracted");
+        assert_eq!(usage.input_tokens, 64);
+        assert_eq!(usage.cached_input_tokens, Some(0));
+        assert_eq!(usage.output_tokens, 5);
+
+        // Cache fields fold into the gateway-wide total/cached semantics.
+        let cached = "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"cache_creation_input_tokens\":10,\"cache_read_input_tokens\":30,\"output_tokens\":1}}}\n\n\
+             data: {\"type\":\"message_delta\",\"delta\":{},\"usage\":{\"output_tokens\":40}}\n\n";
+        let usage = parse_messages_stream_usage(cached).expect("usage extracted");
+        assert_eq!(usage.input_tokens, 140);
+        assert_eq!(usage.cached_input_tokens, Some(30));
+        assert_eq!(usage.output_tokens, 40);
+    }
+
+    #[test]
+    fn messages_streams_without_authoritative_usage_fail_closed() {
+        let no_start = "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n";
+        assert!(matches!(
+            parse_messages_stream_usage(no_start),
+            Err(ProviderError::InvalidResponse(_))
+        ));
+        let start_without_usage =
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\"}}\n\n";
+        assert!(matches!(
+            parse_messages_stream_usage(start_without_usage),
+            Err(ProviderError::InvalidResponse(_))
+        ));
+        let no_delta_usage = "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":64,\"output_tokens\":1}}}\n\n\
+             data: {\"type\":\"message_stop\"}\n\n";
+        assert!(matches!(
+            parse_messages_stream_usage(no_delta_usage),
             Err(ProviderError::InvalidResponse(_))
         ));
     }
