@@ -28,3 +28,4 @@ needs.
 | MAMBO-5-06 | Re-arm paths: quality-class `execute --retry` lane; review-loop grants consumed by use, not by arming (gaps #77, #79) | none beyond the phase gate |
 | MAMBO-5-07 | Kill-switch coverage for every dispatch path; reservation settlement on every termination path (gaps #78, #80) | none beyond the phase gate |
 | MAMBO-5-08 | Operator MCP server: read-only pipeline access (status, escalations with re-arm eligibility, evidence, transcripts, costs) for operator agents | none beyond the phase gate |
+| MAMBO-5-09 | Operator MCP write verbs: full CLI parity (submit, dispatch, retry, resolve, publish, kill) under tiered policy, mandatory rationale, and confirm tokens | none beyond the phase gate |
