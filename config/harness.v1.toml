@@ -12,6 +12,11 @@
 version = "harness.v1"
 
 [stages]
-# code = "claude"
-# review = "codex"
-# fix = "codex"
+# 2026-12-03 operator ruling (authorized by operator/mario-guerra): builder
+# stages move to the Claude harness after four gpt-5.6-terra executions of
+# MAMBO-10-02 (0cff4ed9, a8897386, 33345dde, cb64a0ab) each failed review
+# with a mutated form of the same verifier-gaming pathology. Review stays
+# on Codex (different-model independence, gpt-5.6-sol route).
+code = "claude"
+fix = "claude"
+# review = "codex" (absent = codex compatibility default)

@@ -134,32 +134,37 @@ expected_case_usd = 0.30
 # takes gpt-5.6-sol (the strong evaluator deployment used by critique and
 # happy-gate). `test` is deterministic and deliberately has no route:
 # fail-closed lookup is the correct behavior.
+# 2026-12-03 operator ruling (authorized by operator/mario-guerra): builder
+# stages move to claude-sonnet-5 via the Anthropic Messages relay
+# (harness.v1.toml selects the Claude harness for code/fix). Four
+# gpt-5.6-terra executions of MAMBO-10-02 each failed review with a
+# mutated form of the same verifier-gaming pathology: 0cff4ed9 (low
+# effort: 2-minute skeleton), a8897386 (6 rounds, coverage findings),
+# 33345dde (6 rounds, constant-assertion tests, F6), cb64a0ab (36-minute
+# honest grind but the tested controller was never imported by the
+# shipping page, F4/F7). Skills modulated effort; the pathology mutated.
+# The builder model is the isolated variable being swapped. Prices are
+# operator-seeded estimates from the Anthropic Sonnet list price pending
+# ADR-0006 recalibration. reasoning_effort is an OpenAI-path field and
+# does not apply to the Messages relay (model splice is the only body
+# mutation). Review stays gpt-5.6-sol: different-model independence now
+# holds across vendors.
 [routes.code]
-provider = "openai-compatible"
-model = "gpt-5.6-terra"
-# 2026-12-03 raised to medium per the operator ruling above: three
-# MAMBO-10-02 executions under-delivered at low effort (execution
-# 0cff4ed9: a 79-line asserted-complete patch on a 640-line rework
-# ticket, no validation executed). Builder stages carry the asymmetry;
-# review at low effort has been catching what they miss.
-reasoning_effort = "medium"
+provider = "anthropic-messages"
+model = "claude-sonnet-5"
 min_useful_output_tokens = 256
-input_usd_per_token = 0.000004
-cached_input_usd_per_token = 0.0000004
-output_usd_per_token = 0.000016
+input_usd_per_token = 0.000003
+cached_input_usd_per_token = 0.0000003
+output_usd_per_token = 0.000015
 expected_case_usd = 1.00
 
 [routes.fix]
-provider = "openai-compatible"
-model = "gpt-5.6-terra"
-# 2026-12-03: medium for the same reason as routes.code (fix is a
-# builder stage; remediation passes at low effort shipped the deep
-# latent-defect backlogs that exhausted review-hold budgets).
-reasoning_effort = "medium"
+provider = "anthropic-messages"
+model = "claude-sonnet-5"
 min_useful_output_tokens = 256
-input_usd_per_token = 0.000004
-cached_input_usd_per_token = 0.0000004
-output_usd_per_token = 0.000016
+input_usd_per_token = 0.000003
+cached_input_usd_per_token = 0.0000003
+output_usd_per_token = 0.000015
 expected_case_usd = 0.80
 
 [routes.review]
