@@ -44,6 +44,25 @@ repository's own conventions. Prioritize:
 Every finding must cite concrete evidence: file, location, and why it is
 wrong. Do not speculate and do not pad the report with style nitpicks.
 
+## Coverage obligation (exhaustive, not sufficient-to-HOLD)
+
+Each defect you leave unreported costs a full fix-and-review round later.
+A review is complete only when both of the following hold:
+
+1. **Acceptance-criteria coverage table.** The prose review covers EVERY
+   acceptance criterion in the ticket with an explicit verdict — met,
+   unmet, or not assessable in this workspace — and one line of evidence
+   per criterion (a file and location, or the result of a command you
+   executed). Do not collapse criteria into categories; sweep them
+   one by one.
+2. **Exhaustive blocking findings.** Report every material defect you can
+   identify in the changed surface in this pass. Never stop enumerating
+   because the verdict is already HOLD, and never carry a known defect
+   silently into the next round. Where a defect is one instance of a
+   class, name the class and list every instance you found. Every
+   criterion marked unmet in the coverage table must have a corresponding
+   finding.
+
 ## Verdict rubric (materiality)
 
 - **HOLD** only for material defects: incorrect behavior, missing or broken

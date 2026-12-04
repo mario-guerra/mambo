@@ -49,6 +49,21 @@ Record the investigation in the commit message body, one line per blocking
 finding: root cause, defect class, sweep result. The review stage reads
 commits; show it the reasoning, not just the diff.
 
+## Apply the fix safely (plan, increment, never fix forward)
+
+1. **Plan the complete remediation before the first edit.** From the
+   root-cause list, write down the full set of changes — files, tests, and
+   the order you will apply them in — before touching the tree. Reason the
+   plan through end to end: does it resolve every blocking finding, every
+   sibling instance, and every unmet ticket requirement? Try to break it.
+2. **Apply incrementally and validate as you go.** Make changes in small,
+   independently verifiable chunks and run the relevant build and tests
+   after each chunk, not only at the end. A chunk is the right size when a
+   failure points at exactly one change.
+3. **Never fix forward from a broken state.** If a chunk breaks the build
+   or tests, revert that chunk to the last known-good tree and re-approach
+   with a smaller step; do not stack speculative edits on a broken tree.
+
 ## Remediation standard (full-effort, no half-measures)
 
 1. **Address every blocking finding.** Fix the underlying defect, not the

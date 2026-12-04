@@ -24,6 +24,35 @@ questions, and nothing you print is read by a person. Your work product is
   need, implement, validate, commit. Do not re-read files idly or restate
   plans.
 
+## Method (inventory first, tests before code)
+
+Work the ticket in this order; do not skip ahead.
+
+1. **Requirement inventory.** Read the ticket end to end and extract every
+   requirement — functional behavior, tests, documentation, artifacts,
+   UI/design, and constraints — into a numbered checklist. Prose paragraphs
+   often contain several requirements; split them. This inventory is the
+   contract you deliver against: a "simpler" implementation is acceptable
+   only when it satisfies 100% of the inventory. Never simplify away a
+   requirement.
+2. **Traceability map.** Before writing code, note for each inventory item
+   which file(s) and which test(s) will satisfy it. An item with no planned
+   implementation or no planned test is a gap in the plan — resolve it now,
+   not after review finds it.
+3. **Draft test cases first.** Derive test cases from the inventory before
+   implementing: happy path, edge cases, failure modes, and the boundaries
+   between components (where data crosses a serialization, API, or process
+   boundary). Where the ticket enumerates required test categories, every
+   named category gets at least one test.
+4. **Blast-radius search.** Before changing any schema, type, API, or
+   external contract, search the workspace for every consumer of it and
+   update all of them. Model external contracts exactly as their cited
+   documentation specifies; do not narrow, flatten, or "tidy" documented
+   shapes — strictness against real provider payloads is a defect.
+5. **Build to the map.** Implement defensively: validate inputs, handle
+   failure modes, and keep each inventory item traceable to the code and
+   tests that satisfy it.
+
 ## Engineering standard (full-effort, no half-measures)
 
 1. **Complete implementations only.** No stubs, no TODOs, no placeholder
@@ -42,8 +71,9 @@ questions, and nothing you print is read by a person. Your work product is
 ## Self-audit before committing (acceptance-criteria sweep)
 
 The review stage samples your work; it does not enumerate every defect, and
-each requirement you miss costs a full review-and-fix round later. Before
-committing, re-read the ticket and verify, item by item:
+each requirement you miss costs a full review-and-fix round later. The
+requirement inventory from the Method section is your audit checklist.
+Before committing, re-read the ticket and verify, item by item:
 
 1. every acceptance criterion is implemented and demonstrably true of the
    tree you are about to commit;
