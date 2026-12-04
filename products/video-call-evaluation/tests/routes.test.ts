@@ -29,6 +29,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 describe("/api/realtime/session", () => {
@@ -50,6 +51,113 @@ describe("/api/realtime/session", () => {
     const POST = sessionPOST;
     const response = await POST();
     expect(response.status).toBe(503);
+  });
+
+  // The exact GA mint payload verified live on 2026-12-04 (MAMBO-10-04
+  // fact 3): audio nesting for voice/transcription/turn detection,
+  // truncation and max_output_tokens at the session top level.
+  const gaSession = (model: string) => ({
+    type: "realtime",
+    model,
+    audio: {
+      input: {
+        transcription: { model: "gpt-4o-mini-transcribe" },
+        turn_detection: { type: "server_vad" },
+      },
+      output: { voice: "verse" },
+    },
+    truncation: { type: "retention_ratio", retention_ratio: 0.8 },
+    max_output_tokens: 500,
+  });
+
+  const providerError = (status: number, code = "some_error", param: string | null = null) =>
+    new Response(JSON.stringify({ error: { type: "invalid_request_error", code, param, message: "boom" } }), { status });
+
+  const mintedOk = () => new Response(JSON.stringify({ value: "ek_test_credential", expires_at: 123 }), { status: 200 });
+
+  const sentBody = (spy: ReturnType<typeof vi.fn>, call: number): unknown =>
+    JSON.parse((spy.mock.calls[call]?.[1] as RequestInit).body as string);
+
+  it("serializes the exact GA mint body for the primary mint", async () => {
+    const fetchSpy = vi.fn(async () => mintedOk());
+    vi.stubGlobal("fetch", fetchSpy);
+    const response = await sessionPOST();
+    expect(response.status).toBe(200);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(sentBody(fetchSpy, 0)).toEqual({ session: gaSession("gpt-realtime-2.1") });
+  });
+
+  it("serializes the exact GA mint body for the 5xx fallback mint", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const fetchSpy = vi
+      .fn()
+      .mockResolvedValueOnce(providerError(500, "server_error"))
+      .mockResolvedValueOnce(mintedOk());
+    vi.stubGlobal("fetch", fetchSpy);
+    const response = await sessionPOST();
+    const body = await response.json();
+    expect(response.status).toBe(200);
+    expect(body.model).toBe("gpt-realtime-2.1-mini");
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(sentBody(fetchSpy, 1)).toEqual({ session: gaSession("gpt-realtime-2.1-mini") });
+  });
+
+  it.each([400, 401])("provider %d is a non-retryable configuration error (503) with no fallback attempt", async (status) => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const fetchSpy = vi.fn(async () => providerError(status, status === 401 ? "invalid_api_key" : "unknown_parameter"));
+    vi.stubGlobal("fetch", fetchSpy);
+    const response = await sessionPOST();
+    const body = await response.json();
+    expect(response.status).toBe(503);
+    expect(body.error.code).toBe("configuration");
+    expect(body.error.retryable).toBe(false);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("provider 5xx triggers exactly one fallback mint; a second failure is retryable realtime_unavailable", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const fetchSpy = vi.fn(async () => providerError(503, "server_error"));
+    vi.stubGlobal("fetch", fetchSpy);
+    const response = await sessionPOST();
+    const body = await response.json();
+    expect(response.status).toBe(502);
+    expect(body.error.code).toBe("realtime_unavailable");
+    expect(body.error.retryable).toBe(true);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("a non-4xx, non-5xx provider status is retryable realtime_unavailable with no fallback attempt", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const fetchSpy = vi.fn(async () => new Response("moved", { status: 308 }));
+    vi.stubGlobal("fetch", fetchSpy);
+    const response = await sessionPOST();
+    const body = await response.json();
+    expect(response.status).toBe(502);
+    expect(body.error.code).toBe("realtime_unavailable");
+    expect(body.error.retryable).toBe(true);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("network rejection is retryable realtime_unavailable", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => Promise.reject(new TypeError("fetch failed"))));
+    const response = await sessionPOST();
+    const body = await response.json();
+    expect(response.status).toBe(502);
+    expect(body.error.code).toBe("realtime_unavailable");
+    expect(body.error.retryable).toBe(true);
+  });
+
+  it("logs provider status and error.code server-side without leaking any credential material", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.stubGlobal("fetch", vi.fn(async () => providerError(401, "invalid_api_key")));
+    const response = await sessionPOST();
+    expect(response.status).toBe(503);
+    const logged = errorSpy.mock.calls.map((call) => call.join(" ")).join("\n");
+    expect(logged).toContain("status=401");
+    expect(logged).toContain("invalid_api_key");
+    expect(logged).not.toContain("test-key");
+    expect(logged).not.toContain("ek_");
+    expect(logged).not.toContain("sk-");
   });
 
   it("F4 — rejects an undocumented nested client_secret.value credential shape (502), never falling back to it", async () => {

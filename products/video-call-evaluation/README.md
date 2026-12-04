@@ -27,6 +27,22 @@ executed module (`src/browser/adapters.ts`, `src/realtimeController.ts`,
 `app/page.tsx`). The browser only ever holds the short-lived ephemeral
 credential minted by `/api/realtime/session`.
 
+### Live provider probe (post-deploy acceptance)
+
+The offline suite stubs the OpenAI seam by design, so after any deploy or
+key change run the live probe as the acceptance step for the provider seam:
+
+```bash
+npm run probe:openai         # one real mint against the GA Realtime API
+```
+
+It reads `OPENAI_API_KEY` from the environment (or `.env` if present),
+performs a single mint with the exact GA session payload the session route
+sends, prints the minted model, session id, credential prefix (first 5
+characters only) and expiry on success, or the HTTP status and provider
+error classification on failure, and exits non-zero on failure. No offline
+test command invokes it or the network.
+
 ## Architecture and in-memory-only session lifecycle
 
 - **Browser controller** (`src/realtimeController.ts`): a DOM/WebRTC-free

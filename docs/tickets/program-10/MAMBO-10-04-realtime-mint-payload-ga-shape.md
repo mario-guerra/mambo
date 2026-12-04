@@ -1,7 +1,8 @@
 # MAMBO-10-04 — Realtime mint uses the GA session shape; provider failures become diagnosable
 
 **Sprint:** program 10 / W1 · **Priority:** P0 · **Effort:** S ·
-**Status:** PROPOSED
+**Status:** MERGED (landed manually by the operator on 2026-12-04 after
+five factory takes failed to converge; convergence post-mortem pending)
 
 **Depends on:** the landed MAMBO-10-03 tree (publication 2d91fda2,
 merge `9f49e33`). Touches only `products/video-call-evaluation/`; no

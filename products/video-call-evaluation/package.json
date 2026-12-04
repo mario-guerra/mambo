@@ -7,7 +7,8 @@
     "build": "next build",
     "start": "next start",
     "test": "vitest run",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "probe:openai": "node --env-file-if-exists=.env scripts/probe-openai.mjs"
   },
   "dependencies": {
     "next": "15.1.6",
