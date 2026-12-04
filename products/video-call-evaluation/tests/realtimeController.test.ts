@@ -467,3 +467,65 @@ describe("prohibited realtime event assumptions", () => {
     }
   });
 });
+
+describe("MAMBO-10-03 — centralized notification advances a read-only snapshot version", () => {
+  it("starts at a deterministic initial snapshot version", () => {
+    const { adapters } = makeFakeAdapters();
+    const controller = new RealtimeSessionController(adapters);
+    expect(controller.stateVersion()).toBe(0);
+  });
+
+  it("advances the snapshot version by exactly one for each of two successive notification-producing operations", () => {
+    const { adapters } = makeFakeAdapters();
+    const controller = new RealtimeSessionController(adapters);
+
+    const initial = controller.stateVersion();
+    controller.setConsent(true);
+    const afterFirst = controller.stateVersion();
+    expect(afterFirst).toBe(initial + 1);
+
+    controller.setConsent(false);
+    const afterSecond = controller.stateVersion();
+    expect(afterSecond).toBe(afterFirst + 1);
+    expect(afterSecond).not.toBe(afterFirst);
+  });
+
+  it("advances the snapshot version on a consent mutation specifically", () => {
+    const { adapters } = makeFakeAdapters();
+    const controller = new RealtimeSessionController(adapters);
+    const before = controller.stateVersion();
+    controller.setConsent(true);
+    expect(controller.stateVersion()).toBe(before + 1);
+  });
+
+  it("notifies subscribed listeners only after the snapshot version has already advanced, so listeners observe the incremented version rather than the preceding one", () => {
+    const { adapters } = makeFakeAdapters();
+    const controller = new RealtimeSessionController(adapters);
+    const observedVersions: number[] = [];
+    controller.subscribe(() => {
+      observedVersions.push(controller.stateVersion());
+    });
+
+    const before = controller.stateVersion();
+    controller.setConsent(true);
+
+    expect(observedVersions).toEqual([before + 1]);
+  });
+
+  it("advances the snapshot version across the phase transitions driven by starting a session", async () => {
+    const { adapters } = makeFakeAdapters();
+    const controller = new RealtimeSessionController(adapters);
+
+    controller.inputs = { camera: true, microphone: true, screen: true, consent: true };
+    const before = controller.stateVersion();
+    await controller.startSession();
+    // startSession drives the controller through at least "connecting" and
+    // "awaiting_greeting", each a distinct phase assignment; the version
+    // must have advanced by at least the number of phase transitions
+    // observed, proving the phase setter itself routes through the
+    // centralized path rather than notifying listeners without a version
+    // bump.
+    expect(controller.stateVersion()).toBeGreaterThanOrEqual(before + 2);
+    expect(controller.phase).toBe("awaiting_greeting");
+  });
+});

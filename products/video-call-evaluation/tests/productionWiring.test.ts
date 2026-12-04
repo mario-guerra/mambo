@@ -17,13 +17,13 @@ function read(relativePath: string): string {
  */
 describe("F3 — production UI enforces the duration cap and configured frame interval", () => {
   it("ends the session automatically once the duration-cap tick signal fires", () => {
-    const page = read("app/page.tsx");
+    const page = read("app/components/HomeView.tsx");
     expect(page).toContain("controller.tickClock(1)");
     expect(page).toMatch(/capReached[\s\S]{0,80}controller\.endSession\(\)/);
   });
 
   it("gates production frame sampling by the configured frame interval instead of sampling every tick", () => {
-    const page = read("app/page.tsx");
+    const page = read("app/components/HomeView.tsx");
     expect(page).toContain("controller.frameIntervalSeconds");
     // The frame sampling call must be conditioned on the interval counter,
     // not unconditionally invoked on every one-second tick.
@@ -33,12 +33,12 @@ describe("F3 — production UI enforces the duration cap and configured frame in
 
 describe("F8 — live camera and screen streams are rendered, not hidden placeholders", () => {
   it("does not render the camera/screen video elements as hidden placeholders in page.tsx", () => {
-    const page = read("app/page.tsx");
+    const page = read("app/components/HomeView.tsx");
     expect(page).not.toMatch(/<video[^>]*className="hidden"/);
   });
 
   it("binds the controller's live MediaStream objects to the rendered video elements", () => {
-    const page = read("app/page.tsx");
+    const page = read("app/components/HomeView.tsx");
     expect(page).toContain("controller.getCameraStream()");
     expect(page).toContain("controller.getScreenStream()");
     expect(page).toMatch(/cameraVideoRef\.current\.srcObject/);

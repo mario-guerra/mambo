@@ -92,6 +92,14 @@ export type RequiredInputs = { camera: boolean; microphone: boolean; screen: boo
 export class RealtimeSessionController {
   private _phase: ControllerPhase = "landing";
   private listeners = new Set<() => void>();
+  /**
+   * Monotonically increasing snapshot version. Every centralized
+   * notification (`notifyChange`) increments this exactly once, before
+   * listeners are invoked, so React's `useSyncExternalStore` snapshot
+   * comparison observes a change for every rendered-state mutation --
+   * not only the subset of mutations that happen to also change `phase`.
+   */
+  private _stateVersion = 0;
   inputs: RequiredInputs = { camera: false, microphone: false, screen: false, consent: false };
 
   get phase(): ControllerPhase {
@@ -100,7 +108,12 @@ export class RealtimeSessionController {
 
   set phase(value: ControllerPhase) {
     this._phase = value;
-    for (const listener of this.listeners) listener();
+    this.notifyChange();
+  }
+
+  /** Read-only monotonically increasing snapshot version; advances exactly once per `notifyChange()` call. */
+  stateVersion(): number {
+    return this._stateVersion;
   }
 
   subscribe(listener: () => void): () => void {
@@ -108,7 +121,15 @@ export class RealtimeSessionController {
     return () => this.listeners.delete(listener);
   }
 
+  /**
+   * The single centralized notification path. Every rendered-state mutation
+   * (phase, consent, media readiness, transcript, usage/spend, evaluation
+   * results, error-banner state, …) must route through this method rather
+   * than invoking `listeners` directly, so one notification always yields
+   * exactly one version advance.
+   */
   notifyChange(): void {
+    this._stateVersion += 1;
     for (const listener of this.listeners) listener();
   }
 
