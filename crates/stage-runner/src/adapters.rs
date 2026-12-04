@@ -29,6 +29,40 @@ pub const REVIEW_FINDINGS_JSON: &str = "review-findings.json";
 /// Workspace mount point inside the Plane A stage container.
 pub const CONTAINER_WORKSPACE: &str = "/workspace";
 
+/// The headless agent runtime a probabilistic stage launches (SALSA-3-32,
+/// ADR-0003/ADR-0006: harnesses are selected per stage by the routing
+/// policy). The default is Codex so every configuration that predates the
+/// harness field behaves bit-identically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Harness {
+    #[default]
+    Codex,
+    Claude,
+}
+
+impl Harness {
+    /// Stable harness identifier as configuration declares it.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+        }
+    }
+
+    /// Parses a configured harness id, fail closed: anything but the two
+    /// known identifiers is refused.
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "codex" => Ok(Self::Codex),
+            "claude" => Ok(Self::Claude),
+            other => Err(format!(
+                "unknown harness {other:?}: expected \"codex\" or \"claude\""
+            )),
+        }
+    }
+}
+
 /// Identity values bound to a facade registration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StageIdentityValues {
@@ -93,6 +127,96 @@ pub fn codex_exec_argv(container_name: &str, base_url: &str, instructions: &str)
     for override_value in wire_profile::codex_config_overrides(base_url) {
         argv.push("-c".to_owned());
         argv.push(override_value);
+    }
+    // End-of-options separator: skill text may begin with `-` (for example
+    // the `---` of YAML frontmatter), which the agent CLI would otherwise
+    // parse as a flag instead of the prompt positional.
+    argv.push("--".to_owned());
+    argv.push(instructions.to_owned());
+    argv
+}
+
+/// The explicit environment for a Claude-harness stage, under the variable
+/// names frozen by SALSA-3-31: the bearer token, the facade base URL
+/// (env-only — the pinned runtime has no base-URL flag), the three identity
+/// headers via `ANTHROPIC_CUSTOM_HEADERS`, and the kill switches that
+/// suppress every call bypassing the facade. As with Codex, the token
+/// travels ONLY here; it never appears in argv, configuration, logs, or
+/// events.
+#[must_use]
+pub fn claude_facade_environment(
+    base_url: &str,
+    token: &str,
+    identity: &StageIdentityValues,
+) -> BTreeMap<OsString, OsString> {
+    // The lease base URL carries the Codex-shaped `/v1` suffix; the Claude
+    // runtime derives `{base}/v1/messages?beta=true` itself, so the suffix
+    // must come off (frozen profile: wire_profile::CLAUDE_MESSAGES_PATH).
+    let origin = base_url
+        .strip_suffix("/v1")
+        .unwrap_or(base_url)
+        .trim_end_matches('/');
+    let mut environment = BTreeMap::from([
+        (
+            OsString::from(wire_profile::CLAUDE_BASE_URL_ENV),
+            OsString::from(origin),
+        ),
+        (
+            OsString::from(wire_profile::CLAUDE_TOKEN_ENV),
+            OsString::from(token),
+        ),
+        (
+            OsString::from(wire_profile::CLAUDE_CUSTOM_HEADERS_ENV),
+            OsString::from(wire_profile::claude_custom_headers(
+                &identity.request_id,
+                &identity.stage_id,
+                &identity.stage_name,
+            )),
+        ),
+    ]);
+    for name in wire_profile::CLAUDE_KILL_SWITCH_ENVS {
+        environment.insert(OsString::from(*name), OsString::from("1"));
+    }
+    environment
+}
+
+/// Shell-free `docker exec` argv invoking the pinned Claude Code runtime in
+/// headless print mode inside the stage container — the exact permitted
+/// invocation from the SALSA-3-31 capture procedure. The working directory
+/// is set by `docker exec -w` (the runtime takes no cwd flag); permission
+/// prompts are bypassed because the stage container IS the sandbox (the
+/// same rationale as the Codex adapter); transport and credentials travel
+/// ONLY through the explicit environment ([`claude_facade_environment`]);
+/// instructions are a single argv element behind an end-of-options
+/// separator.
+#[must_use]
+pub fn claude_exec_argv(
+    container_name: &str,
+    max_turns: Option<u64>,
+    instructions: &str,
+) -> Vec<String> {
+    let mut argv = vec![
+        "docker".to_owned(),
+        "exec".to_owned(),
+        "-w".to_owned(),
+        CONTAINER_WORKSPACE.to_owned(),
+        container_name.to_owned(),
+        "claude".to_owned(),
+        "-p".to_owned(),
+        "--bare".to_owned(),
+        // The stage container IS the sandbox (pinned image, scoped lease
+        // credential, egress proxy allowlist, destroyed after quiesce);
+        // without this flag headless mode stops at permission prompts and
+        // the stage can never produce a commit.
+        "--dangerously-skip-permissions".to_owned(),
+        "--output-format".to_owned(),
+        "stream-json".to_owned(),
+        "--verbose".to_owned(),
+        "--no-session-persistence".to_owned(),
+    ];
+    if let Some(turns) = max_turns.filter(|turns| *turns > 0) {
+        argv.push("--max-turns".to_owned());
+        argv.push(turns.to_string());
     }
     // End-of-options separator: skill text may begin with `-` (for example
     // the `---` of YAML frontmatter), which the agent CLI would otherwise
@@ -387,6 +511,108 @@ mod tests {
             Some(&OsString::from("code"))
         );
         assert!(argv.iter().all(|arg| !arg.contains("secret-token-value")));
+    }
+
+    #[test]
+    fn claude_argv_is_shell_free_and_never_carries_the_token() {
+        let argv = claude_exec_argv("salsa-plane-a-r1-s1", Some(40), "do the work");
+        // Workdir travels on `docker exec -w` (the runtime takes no cwd
+        // flag), unlike Codex's own `--cd`.
+        assert_eq!(
+            &argv[..6],
+            &[
+                "docker".to_owned(),
+                "exec".to_owned(),
+                "-w".to_owned(),
+                "/workspace".to_owned(),
+                "salsa-plane-a-r1-s1".to_owned(),
+                "claude".to_owned(),
+            ]
+        );
+        // The exact permitted headless invocation (SALSA-3-31 capture
+        // procedure, binding).
+        for flag in [
+            "-p",
+            "--bare",
+            "--dangerously-skip-permissions",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--no-session-persistence",
+        ] {
+            assert!(argv.contains(&flag.to_owned()), "missing {flag}");
+        }
+        let turns_at = argv.iter().position(|a| a == "--max-turns").unwrap();
+        assert_eq!(argv[turns_at + 1], "40");
+        // Instructions ride behind the end-of-options separator, exactly
+        // like the Codex adapter.
+        assert_eq!(argv.last().unwrap(), "do the work");
+        assert_eq!(&argv[argv.len() - 2], "--");
+        // No base URL, token, or header value ever enters argv: Claude
+        // transport is environment-only.
+        assert!(
+            argv.iter().all(|arg| !arg.contains("http")
+                && !arg.contains("Bearer")
+                && !arg.contains("token"))
+        );
+        // Absent or zero budget: the flag is omitted entirely.
+        let unbounded = claude_exec_argv("c", None, "x");
+        assert!(!unbounded.contains(&"--max-turns".to_owned()));
+        let zero = claude_exec_argv("c", Some(0), "x");
+        assert!(!zero.contains(&"--max-turns".to_owned()));
+    }
+
+    #[test]
+    fn claude_environment_carries_facade_url_token_headers_and_kill_switches() {
+        let identity = StageIdentityValues {
+            request_id: "r1".to_owned(),
+            stage_id: "s1".to_owned(),
+            stage_name: "code".to_owned(),
+        };
+        let env = claude_facade_environment(
+            "http://host.docker.internal:43117/v1",
+            "secret-token-value",
+            &identity,
+        );
+        // The facade base URL reaches the runtime WITHOUT the `/v1` suffix:
+        // the pinned runtime derives `/v1/messages?beta=true` itself.
+        assert_eq!(
+            env.get(&OsString::from("ANTHROPIC_BASE_URL")),
+            Some(&OsString::from("http://host.docker.internal:43117"))
+        );
+        assert_eq!(
+            env.get(&OsString::from("ANTHROPIC_AUTH_TOKEN")),
+            Some(&OsString::from("secret-token-value"))
+        );
+        assert_eq!(
+            env.get(&OsString::from("ANTHROPIC_CUSTOM_HEADERS")),
+            Some(&OsString::from(
+                "x-salsa-request-id: r1\nx-salsa-stage-id: s1\nx-salsa-stage-name: code"
+            ))
+        );
+        for kill_switch in [
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+            "DISABLE_TELEMETRY",
+            "DISABLE_ERROR_REPORTING",
+            "DISABLE_UPDATES",
+        ] {
+            assert_eq!(
+                env.get(&OsString::from(kill_switch)),
+                Some(&OsString::from("1")),
+                "missing kill switch {kill_switch}"
+            );
+        }
+    }
+
+    #[test]
+    fn harness_ids_parse_fail_closed() {
+        assert_eq!(Harness::parse("codex").unwrap(), Harness::Codex);
+        assert_eq!(Harness::parse("claude").unwrap(), Harness::Claude);
+        assert_eq!(Harness::default(), Harness::Codex);
+        assert_eq!(Harness::Claude.id(), "claude");
+        for bad in ["", "Claude", "codex ", "gemini"] {
+            assert!(Harness::parse(bad).is_err(), "accepted {bad:?}");
+        }
     }
 
     #[test]

@@ -37,7 +37,8 @@ pub use ledger::{
 };
 pub use prompt::{ContextSegment, DynamicSegment, PromptAssembly, SchemaSegment, StaticSegment};
 pub use provider::{
-    AnthropicMessagesClient, OpenAiCompatibleClient, ProviderError, ProviderResponse, ProviderUsage,
+    ANTHROPIC_API_KEY_ENV, ANTHROPIC_BASE_URL_ENV, AnthropicMessagesClient, OpenAiCompatibleClient,
+    ProviderError, ProviderResponse, ProviderUsage,
 };
 pub use routing::{PriceCard, Route, RoutingError, RoutingTable};
 

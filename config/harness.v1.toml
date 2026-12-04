@@ -1,0 +1,17 @@
+# Per-stage harness registry (SALSA-3-32, ADR-0003/ADR-0006).
+#
+# Declares which headless agent runtime each probabilistic execution stage
+# launches. Keys are probabilistic stage names (code, review, fix); values
+# are harness identifiers: "codex" (pinned Codex CLI 0.46.0) or "claude"
+# (pinned Claude Code 2.1.331). A stage absent from [stages] launches
+# Codex — the compatibility default; every run before this file existed is
+# bit-identical to an empty [stages] table. Unknown stages or harness
+# values are refused at load, before any provisioning. The deterministic
+# test stage launches no agent and may not appear here.
+
+version = "harness.v1"
+
+[stages]
+# code = "claude"
+# review = "codex"
+# fix = "codex"

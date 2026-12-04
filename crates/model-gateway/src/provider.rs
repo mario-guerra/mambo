@@ -10,8 +10,8 @@ const API_KEY_ENV: &str = "SALSA_MODEL_GATEWAY_API_KEY";
 /// SALSA-3-31 Phase B: the Anthropic-native Messages deployment is a
 /// DIFFERENT upstream resource/credential pair from the OpenAI-compatible
 /// one, configured environment-only like it.
-const ANTHROPIC_BASE_URL_ENV: &str = "SALSA_ANTHROPIC_BASE_URL";
-const ANTHROPIC_API_KEY_ENV: &str = "SALSA_ANTHROPIC_API_KEY";
+pub const ANTHROPIC_BASE_URL_ENV: &str = "SALSA_ANTHROPIC_BASE_URL";
+pub const ANTHROPIC_API_KEY_ENV: &str = "SALSA_ANTHROPIC_API_KEY";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderUsage {

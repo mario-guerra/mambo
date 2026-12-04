@@ -605,6 +605,7 @@ struct Harness {
     inputs: BTreeMap<String, String>,
     skill_root: tempfile::TempDir,
     gateway_sandbox_host: Option<String>,
+    harness: stage_runner::adapters::Harness,
 }
 
 impl Harness {
@@ -663,6 +664,7 @@ impl Harness {
             inputs,
             skill_root,
             gateway_sandbox_host: Some("host.docker.internal".to_owned()),
+            harness: stage_runner::adapters::Harness::default(),
         }
     }
 
@@ -673,6 +675,7 @@ impl Harness {
             inputs: self.inputs.clone(),
             remaining_request_usd: 10.0,
             gateway_sandbox_host: self.gateway_sandbox_host.clone(),
+            harness: self.harness,
         };
         let mut deps = ExecutionDeps {
             repository_root: self.skill_root.path(),
@@ -701,6 +704,58 @@ fn failure(error: ExecutionError) -> stage_runner::execution::ExecutionFailure {
 // Tests
 // ---------------------------------------------------------------------------
 
+/// SALSA-3-32: a stage configured for the Claude harness launches the
+/// pinned Claude invocation with env-only transport — same lifecycle,
+/// same facade lease, same instruction assembly; only the launch differs.
+#[test]
+fn claude_harness_swaps_the_launch_without_touching_the_lifecycle() {
+    let mut harness = Harness::new("code", WorkloadScript::CommitAndSucceed);
+    harness.harness = stage_runner::adapters::Harness::Claude;
+    let report = harness.run().unwrap();
+    assert_eq!(report.verdict, StageVerdict::Report);
+    assert_eq!(report.artifacts[0].name, "patch.v1");
+
+    // The selected harness is observable, and the lifecycle is unchanged.
+    let events = harness.event_names();
+    assert!(events.contains(&"harness_selected"));
+    assert!(harness.events.0.iter().any(
+        |event| matches!(event, ExecutionEvent::HarnessSelected { harness } if harness == "claude")
+    ));
+
+    // Claude transport is env-only: the facade base URL (no /v1 suffix),
+    // the token, identity headers, and the kill switches — never argv.
+    let environment = harness.sandbox.launch_environment.clone().unwrap();
+    assert_eq!(
+        environment.get(&OsString::from("ANTHROPIC_BASE_URL")),
+        Some(&OsString::from("http://host.docker.internal:43117"))
+    );
+    assert_eq!(
+        environment.get(&OsString::from("ANTHROPIC_AUTH_TOKEN")),
+        Some(&OsString::from("fake-bearer-token-value"))
+    );
+    assert!(environment.contains_key(&OsString::from("ANTHROPIC_CUSTOM_HEADERS")));
+    assert_eq!(
+        environment.get(&OsString::from("DISABLE_TELEMETRY")),
+        Some(&OsString::from("1"))
+    );
+    let state = harness.supervisor.state.borrow();
+    let argv = &state.started_argv[0];
+    assert!(argv.contains(&"claude".to_owned()));
+    assert!(argv.contains(&"--no-session-persistence".to_owned()));
+    assert!(!argv.contains(&"codex".to_owned()));
+    // Turn budget from the contract rides the permitted flag.
+    assert!(argv.contains(&"--max-turns".to_owned()));
+    assert!(
+        argv.iter()
+            .all(|arg| !arg.contains("fake-bearer-token-value") && !arg.contains("http"))
+    );
+    // Instruction parity: the prompt is the same verbatim assembly the
+    // Codex adapter receives, behind the end-of-options separator.
+    let instructions = argv.last().unwrap();
+    assert!(instructions.contains("# Skill for code"));
+    assert_eq!(&argv[argv.len() - 2], "--");
+}
+
 #[test]
 fn code_happy_path_shares_one_deadline_and_orders_the_lifecycle() {
     let mut harness = Harness::new("code", WorkloadScript::CommitAndSucceed);
@@ -727,6 +782,7 @@ fn code_happy_path_shares_one_deadline_and_orders_the_lifecycle() {
             "facade_registered",
             "sandbox_launch_started",
             "sandbox_launched",
+            "harness_selected",
             "workload_exec_started",
             "agent_completed",
             "sandbox_quiesced",

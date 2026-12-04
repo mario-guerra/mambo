@@ -172,6 +172,11 @@ pub struct EngineConfig {
     pub workflow_version: String,
     pub policy_version: String,
     pub budget_usd: f64,
+    /// SALSA-3-32: the configured harness per probabilistic stage as
+    /// free-form outcome measures (`harness.<stage>=<harness_id>`),
+    /// resolved by the wiring from the harness registry. Recorded in the
+    /// terminal envelope without any schema change.
+    pub harness_measures: Vec<String>,
 }
 
 /// The appended terminal evidence.
@@ -305,6 +310,7 @@ where
 
     let mut binding_measures = admission.binding_measures(request.ticket_index);
     binding_measures.extend(retry_lineage_measure(request));
+    binding_measures.extend(config.harness_measures.iter().cloned());
     let identity = EnvelopeIdentity {
         request_id: request.request_id,
         planning_request_id: request.planning_request_id,
@@ -767,6 +773,11 @@ mod tests {
             workflow_version: "execution-workflow.v1".to_owned(),
             policy_version: "policy.v1".to_owned(),
             budget_usd: 15.0,
+            harness_measures: vec![
+                "harness.code=claude".to_owned(),
+                "harness.review=codex".to_owned(),
+                "harness.fix=codex".to_owned(),
+            ],
         }
     }
 
@@ -1127,6 +1138,19 @@ mod tests {
             "execution.planning_request_id={}",
             request.planning_request_id
         )));
+        // SALSA-3-32: the configured harness per probabilistic stage lands
+        // in the terminal measures through the schema-conformant free-form
+        // channel.
+        for expected in [
+            "harness.code=claude",
+            "harness.review=codex",
+            "harness.fix=codex",
+        ] {
+            assert!(
+                measures.contains(&expected.to_owned()),
+                "terminal measures must record the configured harness: {measures:?}"
+            );
+        }
     }
 
     #[tokio::test]

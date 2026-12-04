@@ -23,6 +23,7 @@ pub mod admission;
 pub mod closure;
 pub mod dispatch;
 pub mod engine;
+pub mod harness;
 pub mod lineage;
 pub mod machine;
 pub mod persistence;

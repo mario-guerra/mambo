@@ -53,6 +53,37 @@ RUN set -eux; \
     /usr/local/bin/codex --version; \
     test -x /usr/local/bin/codex-code-mode-host
 
+# Second agent runtime (SALSA-3-32, ADR-0003 swappable-harness seam):
+# Claude Code, pinned by exact release version AND per-architecture
+# SHA-256 of the official standalone binary, matching CLAUDE_RUNTIME_PIN
+# in crates/model-gateway/src/wire_profile.rs (the frozen
+# claude-2.1.331-messages-sse-v1 wire profile is captured from exactly
+# this build). Checksums come from the GPG-signed release manifest
+# (https://downloads.claude.ai/claude-code-releases/2.1.331/manifest.json);
+# the download is checksum-verified before install and a mismatch fails
+# the build. The artifact is a raw glibc binary (not a tarball); the base
+# image is bookworm, so the non-musl build is correct. Installed beside
+# Codex with the same 0755 non-root discipline; the Codex install above
+# is untouched.
+ARG CLAUDE_VERSION=2.1.331
+ARG CLAUDE_SHA256_ARM64=3e5afea76cf6ed53f42076d8b175c4ee3d9ab34cd9b90452da115d21ad0d5d31
+ARG CLAUDE_SHA256_AMD64=4c00839cf46beb2b38ec310105f2d538f7f9321fe46c636299b74bcab94626b1
+RUN set -eux; \
+    case "${TARGETARCH}" in \
+      arm64) claude_arch="arm64"; claude_sha="${CLAUDE_SHA256_ARM64}" ;; \
+      amd64) claude_arch="x64"; claude_sha="${CLAUDE_SHA256_AMD64}" ;; \
+      *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSLo /tmp/claude \
+      "https://downloads.claude.ai/claude-code-releases/${CLAUDE_VERSION}/linux-${claude_arch}/claude"; \
+    echo "${claude_sha}  /tmp/claude" | sha256sum -c -; \
+    mv /tmp/claude /usr/local/bin/claude; \
+    chmod 0755 /usr/local/bin/claude; \
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_TELEMETRY=1 \
+      DISABLE_ERROR_REPORTING=1 DISABLE_UPDATES=1 \
+      /usr/local/bin/claude --version; \
+    /usr/local/bin/codex --version
+
 # Rust DoD toolchain (Phase-2 dogfood): stage agents run `cargo fmt
 # --check`, `cargo clippy`, and `cargo test` inside the container with no
 # egress to static.rust-lang.org. The base image ships the minimal rustup

@@ -173,6 +173,12 @@ pub enum ExecutionEvent {
     SandboxLaunchTimeout,
     SandboxLaunchCleanupCompleted,
     WorkloadExecStarted,
+    /// Which headless harness the probabilistic workload launched with
+    /// (SALSA-3-32): a stable identifier (`codex`/`claude`), observability
+    /// only.
+    HarnessSelected {
+        harness: String,
+    },
     AgentCompleted {
         success: bool,
     },
@@ -230,6 +236,7 @@ impl ExecutionEvent {
             Self::SandboxLaunchTimeout => "sandbox_launch_timeout",
             Self::SandboxLaunchCleanupCompleted => "sandbox_launch_cleanup_completed",
             Self::WorkloadExecStarted => "workload_exec_started",
+            Self::HarnessSelected { .. } => "harness_selected",
             Self::AgentCompleted { .. } => "agent_completed",
             Self::TestCompleted { .. } => "test_completed",
             Self::WorkloadExecTimeout => "workload_exec_timeout",
@@ -266,6 +273,11 @@ pub struct ExecutionRequest<'a> {
     /// stages — a missing value fails closed before any provisioning —
     /// and unused by the deterministic test stage.
     pub gateway_sandbox_host: Option<String>,
+    /// The headless agent runtime for probabilistic stages (SALSA-3-32),
+    /// resolved by the caller from the committed harness registry. The
+    /// deterministic test stage ignores it. Defaults to Codex: a request
+    /// that never sets it behaves bit-identically to pre-harness runs.
+    pub harness: adapters::Harness,
 }
 
 /// Collaborators the runner drives. All interaction goes through these
@@ -814,8 +826,11 @@ fn execute(
     let environment = lifecycle
         .lease
         .as_ref()
-        .map_or_else(BTreeMap::new, |lease| {
-            facade_environment(&lease.token, &identity)
+        .map_or_else(BTreeMap::new, |lease| match request.harness {
+            adapters::Harness::Codex => facade_environment(&lease.token, &identity),
+            adapters::Harness::Claude => {
+                adapters::claude_facade_environment(&lease.base_url, &lease.token, &identity)
+            }
         });
 
     // THE deadline: established exactly once, immediately before launch.
@@ -876,7 +891,22 @@ fn execute(
                 &request.pinned_base,
                 &declaration_findings,
             );
-            adapters::codex_exec_argv(&container, &lease.base_url, &instructions)
+            deps.events.record(ExecutionEvent::HarnessSelected {
+                harness: request.harness.id().to_owned(),
+            });
+            // Same instructions, same review protocol, same facade lease:
+            // the harness changes only how the agent process launches
+            // (ADR-0003 seam).
+            match request.harness {
+                adapters::Harness::Codex => {
+                    adapters::codex_exec_argv(&container, &lease.base_url, &instructions)
+                }
+                adapters::Harness::Claude => adapters::claude_exec_argv(
+                    &container,
+                    contract.budgets.max_agent_turns,
+                    &instructions,
+                ),
+            }
         }
     };
     let mut child = deps

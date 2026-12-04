@@ -117,6 +117,41 @@ pub const REQUEST_ID_HEADER: &str = "x-salsa-request-id";
 pub const STAGE_ID_HEADER: &str = "x-salsa-stage-id";
 pub const STAGE_NAME_HEADER: &str = "x-salsa-stage-name";
 
+/// Environment variables the pinned Claude Code runtime reads its facade
+/// transport from (SALSA-3-31 capture procedure / operator authorization
+/// §2: configuration travels EXCLUSIVELY via these variables — never argv,
+/// never a configuration file). `CLAUDE_BASE_URL_ENV` carries the facade
+/// origin WITHOUT a `/v1` suffix: the runtime derives
+/// `{base}/v1/messages?beta=true` itself ([`CLAUDE_MESSAGES_PATH`]).
+pub const CLAUDE_BASE_URL_ENV: &str = "ANTHROPIC_BASE_URL";
+/// Bearer credential variable for the pinned Claude runtime (the Claude
+/// counterpart of [`TOKEN_ENV`]); the facade sees it as `Bearer <token>`.
+pub const CLAUDE_TOKEN_ENV: &str = "ANTHROPIC_AUTH_TOKEN";
+/// Newline-separated `name: value` identity headers the runtime forwards
+/// verbatim ([`REQUEST_ID_HEADER`], [`STAGE_ID_HEADER`],
+/// [`STAGE_NAME_HEADER`]).
+pub const CLAUDE_CUSTOM_HEADERS_ENV: &str = "ANTHROPIC_CUSTOM_HEADERS";
+/// Kill-switch variables (each set to `"1"`) suppressing every runtime
+/// call that would bypass the facade base URL: nonessential traffic,
+/// telemetry, error reporting, and auto-updates (capture procedure,
+/// binding).
+pub const CLAUDE_KILL_SWITCH_ENVS: &[&str] = &[
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+    "DISABLE_TELEMETRY",
+    "DISABLE_ERROR_REPORTING",
+    "DISABLE_UPDATES",
+];
+
+/// The three identity headers in the exact newline-separated `name: value`
+/// shape the pinned Claude runtime forwards from
+/// [`CLAUDE_CUSTOM_HEADERS_ENV`], matching the committed capture.
+#[must_use]
+pub fn claude_custom_headers(request_id: &str, stage_id: &str, stage_name: &str) -> String {
+    format!(
+        "{REQUEST_ID_HEADER}: {request_id}\n{STAGE_ID_HEADER}: {stage_id}\n{STAGE_NAME_HEADER}: {stage_name}"
+    )
+}
+
 /// Default output-token cap when the request does not carry one; matches
 /// the in-process caller precedent (`orchestration`).
 pub const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 16_384;

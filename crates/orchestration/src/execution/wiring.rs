@@ -21,8 +21,9 @@ use evidence::telemetry::{
     StageId, StageReference, Telemetry,
 };
 use model_gateway::{
-    FacadeHandle, Gateway, GatewaySpanEvent, InvocationSpan, OpenAiCompatibleClient,
-    PostgresAttributionStore, PostgresDailySpendLedger, RoutingTable, SpanFuture, SpanSink,
+    ANTHROPIC_API_KEY_ENV, ANTHROPIC_BASE_URL_ENV, AnthropicMessagesClient, FacadeHandle, Gateway,
+    GatewaySpanEvent, InvocationSpan, OpenAiCompatibleClient, PostgresAttributionStore,
+    PostgresDailySpendLedger, RoutingTable, SpanFuture, SpanSink,
 };
 use sandbox::load_config;
 use stage_runner::execution::{
@@ -61,6 +62,7 @@ pub struct ExecutionRuntime {
     pub checkout_root: PathBuf,
     pub routing_table_path: PathBuf,
     pub test_commands_path: PathBuf,
+    pub harness_path: PathBuf,
     pub plane_a_config_path: PathBuf,
     pub workspace_root: PathBuf,
     pub facade_bind: std::net::SocketAddr,
@@ -87,6 +89,10 @@ impl ExecutionRuntime {
             |_| repository_root.join("config/test-commands.v1.toml"),
             Into::into,
         );
+        let harness_path = std::env::var("SALSA_HARNESS_PATH").map_or_else(
+            |_| repository_root.join("config/harness.v1.toml"),
+            Into::into,
+        );
         let plane_a_config_path = std::env::var("SALSA_PLANE_A_CONFIG_PATH")
             .map_or_else(|_| repository_root.join("config/plane-a.toml"), Into::into);
         let workspace_root = std::env::var("SALSA_EXECUTION_WORKSPACE_ROOT")
@@ -101,6 +107,7 @@ impl ExecutionRuntime {
             checkout_root,
             routing_table_path,
             test_commands_path,
+            harness_path,
             plane_a_config_path,
             workspace_root,
             facade_bind,
@@ -108,6 +115,28 @@ impl ExecutionRuntime {
             factory_writer_database_url: required("FACTORY_WRITER_DATABASE_URL")?,
             attribution_database_url: required("SALSA_ATTRIBUTION_DATABASE_URL")?,
         })
+    }
+
+    /// The committed per-stage harness registry (SALSA-3-32), fail closed:
+    /// a malformed or unknown declaration refuses the stage before any
+    /// provisioning. An absent file is the empty registry — every stage
+    /// launches Codex, bit-compatible with pre-harness configurations.
+    pub fn harness_registry(&self) -> Result<super::harness::HarnessRegistry, String> {
+        match std::fs::read(&self.harness_path) {
+            Ok(bytes) => super::harness::HarnessRegistry::load(&bytes).map_err(|error| {
+                format!(
+                    "harness registry {} failed to load: {error}",
+                    self.harness_path.display()
+                )
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(super::harness::HarnessRegistry::default())
+            }
+            Err(error) => Err(format!(
+                "cannot read harness registry {}: {error}",
+                self.harness_path.display()
+            )),
+        }
     }
 
     fn load_contract(&self, stage: &str) -> Result<StageContract, String> {
@@ -149,6 +178,7 @@ impl ExecutionRuntime {
             workflow_version: EXECUTION_WORKFLOW_VERSION.to_owned(),
             policy_version: EXECUTION_POLICY_VERSION.to_owned(),
             budget_usd: routing.execution_budget_default_usd(),
+            harness_measures: self.harness_registry()?.measures(),
         })
     }
 
@@ -266,6 +296,9 @@ fn event_attributes(event: &ExecutionEvent) -> Vec<(&'static str, AttributeValue
             ("name", AttributeValue::Text(name.clone())),
             ("digest", AttributeValue::Text(digest.clone())),
         ],
+        ExecutionEvent::HarnessSelected { harness } => {
+            vec![("harness", AttributeValue::Text(harness.clone()))]
+        }
         ExecutionEvent::FacadeWireProfileSelected { profile } => {
             vec![("profile", AttributeValue::Text(profile.clone()))]
         }
@@ -429,6 +462,21 @@ impl RunnerStageDriver {
             span_sink,
             std::sync::Arc::new(PostgresDailySpendLedger::new(ledger_client)),
         );
+        // SALSA-3-32: when the Anthropic upstream env pair is configured,
+        // attach the Messages provider so Claude-harness stages can relay.
+        // Absent env constructs the gateway exactly as before — codex-only
+        // deployments are bit-compatible.
+        let gateway = if std::env::var(ANTHROPIC_BASE_URL_ENV).is_ok()
+            && std::env::var(ANTHROPIC_API_KEY_ENV).is_ok()
+        {
+            let anthropic = AnthropicMessagesClient::from_env(std::time::Duration::from_secs(
+                wall_time_seconds,
+            ))
+            .map_err(|error| tooling(error.to_string()))?;
+            gateway.with_anthropic_provider(anthropic)
+        } else {
+            gateway
+        };
         FacadeHandle::bind(gateway, self.runtime.facade_bind)
             .await
             .map_err(|error| tooling(format!("facade bind failed: {error}")))
@@ -454,6 +502,15 @@ impl RunnerStageDriver {
         };
         let sandbox_config = load_config(&self.runtime.plane_a_config_path)
             .map_err(|error| tooling(format!("plane-a config failed: {error}")))?;
+        // SALSA-3-32: the committed registry selects the headless harness
+        // for this stage; a malformed declaration fails closed here,
+        // before any provisioning. Re-read per dispatch like the routing
+        // table — both are trusted committed configuration.
+        let harness = self
+            .runtime
+            .harness_registry()
+            .map_err(tooling)?
+            .resolve(stage_name);
         // SALSA-2-21: the container-visible gateway hostname rides the
         // request; a probabilistic stage without one fails closed inside
         // the runner before any provisioning.
@@ -479,6 +536,7 @@ impl RunnerStageDriver {
             inputs,
             remaining_request_usd: (self.budget_usd - self.spent_usd).max(0.0),
             gateway_sandbox_host,
+            harness,
         };
         let mut deps = ExecutionDeps {
             repository_root: &self.runtime.repository_root,
@@ -1297,6 +1355,9 @@ mod tests {
             ExecutionEvent::SandboxLaunchTimeout,
             ExecutionEvent::SandboxLaunchCleanupCompleted,
             ExecutionEvent::WorkloadExecStarted,
+            ExecutionEvent::HarnessSelected {
+                harness: "claude".to_owned(),
+            },
             ExecutionEvent::AgentCompleted { success: true },
             ExecutionEvent::TestCompleted { success: false },
             ExecutionEvent::WorkloadExecTimeout,
