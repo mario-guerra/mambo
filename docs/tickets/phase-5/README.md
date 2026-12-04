@@ -27,3 +27,4 @@ needs.
 | MAMBO-5-05 | Version-skew guard between the CLI and registered service endpoints; terminal invocation failures surface (gap #76) | none beyond the phase gate |
 | MAMBO-5-06 | Re-arm paths: quality-class `execute --retry` lane; review-loop grants consumed by use, not by arming (gaps #77, #79) | none beyond the phase gate |
 | MAMBO-5-07 | Kill-switch coverage for every dispatch path; reservation settlement on every termination path (gaps #78, #80) | none beyond the phase gate |
+| MAMBO-5-08 | Operator MCP server: read-only pipeline access (status, escalations with re-arm eligibility, evidence, transcripts, costs) for operator agents | none beyond the phase gate |
