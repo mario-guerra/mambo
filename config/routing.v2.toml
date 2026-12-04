@@ -62,8 +62,15 @@ execution_usd = 30.0
 # (e8e3f0bc) was refused at facade registration (BudgetDailyCeiling).
 # Raised to 100 for the remainder of 12-04 UTC only; revert to 50 at the
 # next UTC rollover.
+# 2026-12-04 (later still) operator relief, authorized by
+# operator/mario-guerra: raised 100 -> 200. The 12-04 ledger reached
+# $75.71 attributed (four MAMBO-10-04 takes, three killed by reviewer
+# infrastructure deaths, plus SALSA-3-43), and the granted fix-stage
+# resume of take 4 (e2a4eb60) was refused at facade registration
+# (BudgetDailyCeiling) — attributed spend plus the stage reservation
+# crossed 100. Revert to 50 at the next UTC rollover.
 [daily_ceiling]
-usd = 100.0
+usd = 200.0
 
 # expected_case_usd values are operator-seeded starting estimates
 # (ADR-0006: recalibrated from trailing stage-economics medians once 20
