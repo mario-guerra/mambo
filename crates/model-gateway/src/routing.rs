@@ -427,7 +427,7 @@ mod tests {
         let table: RoutingTable = SHIPPED_TABLE.parse().expect("shipped table parses");
         assert_eq!(table.version(), "routing.v2");
         assert!((table.planning_budget_default_usd() - 5.0).abs() < f64::EPSILON);
-        assert!((table.execution_budget_default_usd() - 15.0).abs() < f64::EPSILON);
+        assert!((table.execution_budget_default_usd() - 30.0).abs() < f64::EPSILON);
     }
 
     #[test]
