@@ -9,7 +9,16 @@ safety_factor = 2.0
 # consumes execution_usd. Versioned with the routing policy.
 [request_budget_defaults]
 planning_usd = 5.0
-execution_usd = 15.0
+# 2026-12-04 raised 15 -> 30, authorized by operator/mario-guerra:
+# execution d319d597 (first claude-sonnet-5 builder run on MAMBO-10-02)
+# converged honestly (review findings 9 blocking -> 6 blocking, zero
+# verifier-gaming findings) but exhausted the $15 budget at review
+# round 3 admission ($14.69 spent). The Claude harness profile is
+# longer-session/cheaper-call than the Codex profile the original
+# value was seeded for; 30 funds a full code + 3 review/fix rounds at
+# observed burn. Recalibrate with ADR-0006 stage economics once 20
+# Claude-harness stages exist.
+execution_usd = 30.0
 
 # SALSA-3-04: factory-wide daily spend ceiling (USD per UTC calendar day,
 # reservations + attributed spend across every request). Admission refuses
