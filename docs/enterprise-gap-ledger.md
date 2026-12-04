@@ -180,6 +180,15 @@ judgment is missing. Discarding the tree buys nothing except a second
 build bill. The recovery policy should dispatch on stage role, not
 just defect class.
 
+**Second occurrence (same day):** resumed run 7f10111f died
+identically at review attempt 4 — the reviewer exhausted its retry
+limit against provider rate limiting (429 Too Many Requests), burned
+its turn budget retrying, and was terminal-classified BudgetTurnCap
+with the review-loop grant already consumed. Two different root causes
+(harness crash, provider throttling), one shared failure: a
+verification-stage infrastructure death forecloses every surgical
+recovery and discards an intact tree.
+
 **Remedy:** SALSA-3-45 — (a) budget-terminal defect messages lead with
 the budget stop kind and consumption figures, stderr tail demoted to
 secondary detail; (b) a bounded `--grant-review-budget` resume path:
