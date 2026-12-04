@@ -187,8 +187,10 @@ const LINE_DISPLAY_CHARS: usize = 400;
 /// One display line within an entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TranscriptLine {
-    /// CSS class: `text` (assistant prose), `tool` (tool-use summary),
-    /// `meta` (recognized non-content event), or `raw` (unparseable).
+    /// CSS class: `text` (assistant prose), `think` (reasoning),
+    /// `tool` (tool-use summary), `result` (command/tool outcome),
+    /// `error` (failed outcome), `meta` (recognized non-content
+    /// event), or `raw` (unparseable).
     pub(crate) kind: &'static str,
     pub(crate) text: String,
 }
@@ -258,7 +260,7 @@ pub(crate) fn classify_line(line: &str) -> TranscriptEntry {
     }
     let mut lines = Vec::new();
     // Claude Code stream-json: assistant messages carry a content array
-    // of text and tool_use items.
+    // of text, thinking, and tool_use items.
     if value.get("type").and_then(serde_json::Value::as_str) == Some("assistant") {
         let content = value
             .pointer("/message/content")
@@ -268,6 +270,11 @@ pub(crate) fn classify_line(line: &str) -> TranscriptEntry {
                 Some("text") => {
                     if let Some(text) = item.get("text").and_then(serde_json::Value::as_str) {
                         text_lines("text", text, &mut lines);
+                    }
+                }
+                Some("thinking") => {
+                    if let Some(text) = item.get("thinking").and_then(serde_json::Value::as_str) {
+                        text_lines("think", text, &mut lines);
                     }
                 }
                 Some("tool_use") => {
@@ -282,12 +289,63 @@ pub(crate) fn classify_line(line: &str) -> TranscriptEntry {
             }
         }
     }
+    // Claude Code stream-json: user messages carry tool results.
+    if value.get("type").and_then(serde_json::Value::as_str) == Some("user") {
+        let content = value
+            .pointer("/message/content")
+            .and_then(serde_json::Value::as_array);
+        for item in content.into_iter().flatten() {
+            if item.get("type").and_then(serde_json::Value::as_str) != Some("tool_result") {
+                continue;
+            }
+            let is_error = item
+                .get("is_error")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let body = tool_result_text(item);
+            let first = body.lines().find(|line| !line.trim().is_empty());
+            lines.push(TranscriptLine {
+                kind: if is_error { "error" } else { "result" },
+                text: clip(&format!("→ {}", first.unwrap_or("(no output)"))),
+            });
+        }
+    }
+    // Claude Code stream-json: the terminal result record of a session.
+    if value.get("type").and_then(serde_json::Value::as_str) == Some("result") {
+        let subtype = value
+            .get("subtype")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("done");
+        let mut summary = format!("session result: {subtype}");
+        if let Some(turns) = value.get("num_turns").and_then(serde_json::Value::as_i64) {
+            summary.push_str(&format!(" · {turns} turns"));
+        }
+        if let Some(cost) = value
+            .get("total_cost_usd")
+            .and_then(serde_json::Value::as_f64)
+        {
+            summary.push_str(&format!(" · ${cost:.2}"));
+        }
+        lines.push(TranscriptLine {
+            kind: if subtype == "success" {
+                "result"
+            } else {
+                "error"
+            },
+            text: clip(&summary),
+        });
+    }
     // Codex CLI JSONL: events under a `msg` object with a `type` tag.
     if let Some(message) = value.get("msg").filter(|message| message.is_object()) {
         match message.get("type").and_then(serde_json::Value::as_str) {
             Some("agent_message") => {
                 if let Some(text) = message.get("message").and_then(serde_json::Value::as_str) {
                     text_lines("text", text, &mut lines);
+                }
+            }
+            Some("agent_reasoning") => {
+                if let Some(text) = message.get("text").and_then(serde_json::Value::as_str) {
+                    text_lines("think", text, &mut lines);
                 }
             }
             Some("exec_command_begin") => {
@@ -305,6 +363,18 @@ pub(crate) fn classify_line(line: &str) -> TranscriptEntry {
                     "exec",
                     &serde_json::json!({ "command": command }),
                 ));
+            }
+            Some("exec_command_end") => {
+                let exit = message.get("exit_code").and_then(serde_json::Value::as_i64);
+                let (kind, text) = match exit {
+                    Some(0) => ("result", "→ exit 0".to_owned()),
+                    Some(code) => ("error", format!("→ exit {code}")),
+                    None => ("result", "→ exited".to_owned()),
+                };
+                lines.push(TranscriptLine {
+                    kind,
+                    text: clip(&text),
+                });
             }
             _ => {}
         }
@@ -332,17 +402,144 @@ pub(crate) fn classify_line(line: &str) -> TranscriptEntry {
     }
 }
 
-/// Renders the tail window into display entries, newest source line
+/// The first non-empty textual body of a Claude `tool_result` item:
+/// either a plain string or an array of text content items.
+fn tool_result_text(item: &serde_json::Value) -> String {
+    match item.get("content") {
+        Some(serde_json::Value::String(text)) => text.clone(),
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .filter_map(|entry| entry.get("text").and_then(serde_json::Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// One numbered display entry: `line_no` is CHRONOLOGICAL within the
+/// window (1 = oldest shown line), stable across refreshes while the
+/// window start is unchanged, so the newest-first page reads
+/// "highest number on top".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NumberedEntry {
+    pub(crate) line_no: usize,
+    pub(crate) lines: Vec<TranscriptLine>,
+    pub(crate) raw_json: Option<String>,
+}
+
+impl NumberedEntry {
+    /// The entry's dominant kind (its first line), used as the card's
+    /// accent class.
+    pub(crate) fn kind_class(&self) -> &'static str {
+        self.lines.first().map_or("raw", |line| line.kind)
+    }
+}
+
+/// A collapsed run of consecutive non-content session events (harness
+/// bookkeeping: init, token counts, UI invalidations). Rendered as one
+/// muted disclosure row instead of one card per event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MetaGroup {
+    pub(crate) count: usize,
+    pub(crate) first_no: usize,
+    pub(crate) last_no: usize,
+    /// e.g. `system ×12, token_count ×3` in chronological first-seen
+    /// order.
+    pub(crate) summary: String,
+    /// The grouped raw lines, chronological.
+    pub(crate) raws: Vec<String>,
+}
+
+/// One rendered block: exactly one of `entry` or `meta_group`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TranscriptBlock {
+    pub(crate) entry: Option<NumberedEntry>,
+    pub(crate) meta_group: Option<MetaGroup>,
+}
+
+fn flush_meta_group(
+    blocks: &mut Vec<TranscriptBlock>,
+    pending: &mut Vec<(usize, TranscriptEntry)>,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    // `pending` was accumulated newest-first; present chronologically.
+    pending.reverse();
+    let first_no = pending.first().map_or(0, |(no, _)| *no);
+    let last_no = pending.last().map_or(0, |(no, _)| *no);
+    let mut labels: Vec<(String, usize)> = Vec::new();
+    let mut raws = Vec::new();
+    for (_, entry) in pending.iter() {
+        let label = entry
+            .lines
+            .first()
+            .map_or_else(|| "json".to_owned(), |line| line.text.clone());
+        match labels.iter_mut().find(|(seen, _)| *seen == label) {
+            Some((_, count)) => *count += 1,
+            None => labels.push((label, 1)),
+        }
+        if let Some(raw) = &entry.raw_json {
+            raws.push(raw.clone());
+        }
+    }
+    let summary = labels
+        .iter()
+        .map(|(label, count)| {
+            if *count == 1 {
+                label.clone()
+            } else {
+                format!("{label} ×{count}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    blocks.push(TranscriptBlock {
+        entry: None,
+        meta_group: Some(MetaGroup {
+            count: pending.len(),
+            first_no,
+            last_no,
+            summary,
+            raws,
+        }),
+    });
+    pending.clear();
+}
+
+/// Renders the tail window into display blocks, newest source line
 /// first (tail-first, ticket §2.5): the operator sees the latest
 /// activity without scrolling, and each refresh keeps it on top.
-pub(crate) fn tail_entries(chunks: &[(i64, String)]) -> Vec<TranscriptEntry> {
-    chunks
+/// Consecutive non-content session events collapse into one muted
+/// group row; every other line becomes a numbered card.
+pub(crate) fn tail_blocks(chunks: &[(i64, String)]) -> Vec<TranscriptBlock> {
+    let classified: Vec<TranscriptEntry> = chunks
         .iter()
         .flat_map(|(_, content)| content.lines())
         .filter(|line| !line.trim().is_empty())
         .map(classify_line)
-        .rev()
-        .collect()
+        .collect();
+    let mut blocks = Vec::new();
+    let mut pending: Vec<(usize, TranscriptEntry)> = Vec::new();
+    for (index, entry) in classified.into_iter().enumerate().rev() {
+        let line_no = index + 1;
+        let is_meta = !entry.lines.is_empty() && entry.lines.iter().all(|line| line.kind == "meta");
+        if is_meta {
+            pending.push((line_no, entry));
+            continue;
+        }
+        flush_meta_group(&mut blocks, &mut pending);
+        blocks.push(TranscriptBlock {
+            entry: Some(NumberedEntry {
+                line_no,
+                lines: entry.lines,
+                raw_json: entry.raw_json,
+            }),
+            meta_group: None,
+        });
+    }
+    flush_meta_group(&mut blocks, &mut pending);
+    blocks
 }
 
 #[cfg(test)]
@@ -420,17 +617,85 @@ mod tests {
     }
 
     #[test]
-    fn tail_entries_render_newest_line_first() {
+    fn tail_blocks_render_newest_line_first_with_chronological_numbers() {
         let chunks = vec![
             (0_i64, "first\nsecond".to_owned()),
             (1_i64, "third".to_owned()),
         ];
-        let entries = tail_entries(&chunks);
-        let texts: Vec<&str> = entries
+        let blocks = tail_blocks(&chunks);
+        let rendered: Vec<(usize, &str)> = blocks
             .iter()
-            .map(|entry| entry.lines[0].text.as_str())
+            .filter_map(|block| block.entry.as_ref())
+            .map(|entry| (entry.line_no, entry.lines[0].text.as_str()))
             .collect();
-        assert_eq!(texts, ["third", "second", "first"], "tail-first");
+        assert_eq!(
+            rendered,
+            [(3, "third"), (2, "second"), (1, "first")],
+            "newest on top, numbered chronologically"
+        );
+    }
+
+    #[test]
+    fn consecutive_meta_events_collapse_into_one_group() {
+        let content = [
+            r#"{"type":"system","subtype":"init"}"#,
+            r#"{"type":"system","subtype":"init"}"#,
+            r#"{"id":"1","msg":{"type":"token_count"}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Working."}]}}"#,
+        ]
+        .join("\n");
+        let blocks = tail_blocks(&[(0_i64, content)]);
+        assert_eq!(blocks.len(), 2, "one card + one collapsed group");
+        let entry = blocks[0].entry.as_ref().expect("newest is the text card");
+        assert_eq!(entry.line_no, 4);
+        assert_eq!(entry.lines[0].text, "Working.");
+        let group = blocks[1].meta_group.as_ref().expect("metas grouped");
+        assert_eq!(group.count, 3);
+        assert_eq!((group.first_no, group.last_no), (1, 3));
+        assert_eq!(group.summary, "system ×2, token_count");
+        assert_eq!(group.raws.len(), 3, "raw lines stay reachable");
+    }
+
+    #[test]
+    fn claude_thinking_and_tool_results_summarize() {
+        let think = classify_line(
+            r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"Weighing options."}]}}"#,
+        );
+        assert_eq!(think.lines[0].kind, "think");
+        assert_eq!(think.lines[0].text, "Weighing options.");
+        let ok = classify_line(
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"all 12 tests passed\nmore detail"}]}}"#,
+        );
+        assert_eq!(ok.lines[0].kind, "result");
+        assert_eq!(ok.lines[0].text, "→ all 12 tests passed");
+        let err = classify_line(
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","is_error":true,"content":[{"type":"text","text":"command not found"}]}]}}"#,
+        );
+        assert_eq!(err.lines[0].kind, "error");
+        assert_eq!(err.lines[0].text, "→ command not found");
+    }
+
+    #[test]
+    fn claude_session_result_and_codex_exec_end_summarize() {
+        let result = classify_line(
+            r#"{"type":"result","subtype":"success","num_turns":73,"total_cost_usd":2.53}"#,
+        );
+        assert_eq!(result.lines[0].kind, "result");
+        assert_eq!(
+            result.lines[0].text,
+            "session result: success · 73 turns · $2.53"
+        );
+        let reasoning = classify_line(
+            r#"{"id":"1","msg":{"type":"agent_reasoning","text":"Check the seam."}}"#,
+        );
+        assert_eq!(reasoning.lines[0].kind, "think");
+        let ok = classify_line(r#"{"id":"2","msg":{"type":"exec_command_end","exit_code":0}}"#);
+        assert_eq!(ok.lines[0].kind, "result");
+        assert_eq!(ok.lines[0].text, "→ exit 0");
+        let failed =
+            classify_line(r#"{"id":"3","msg":{"type":"exec_command_end","exit_code":101}}"#);
+        assert_eq!(failed.lines[0].kind, "error");
+        assert_eq!(failed.lines[0].text, "→ exit 101");
     }
 
     #[test]

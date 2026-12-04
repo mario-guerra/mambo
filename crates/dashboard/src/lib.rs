@@ -44,7 +44,7 @@ use heartbeat::{HeartbeatView, StageHeartbeat};
 use progress::{ProgressView, run_progress};
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use transcript::{TranscriptEntry, TranscriptLink};
+use transcript::{TranscriptBlock, TranscriptLink};
 use uuid::Uuid;
 
 /// Default bind address — loopback only (ticket §6: never exposed beyond
@@ -412,7 +412,7 @@ async fn stage_transcript(
         Ok(None) => return not_found_page(),
         Err(error) => return database_error_page(&RunsError::Database(error)),
     };
-    let entries = transcript::tail_entries(&tail.chunks);
+    let blocks = transcript::tail_blocks(&tail.chunks);
     render(&TranscriptTemplate {
         depths: QueueDepths::tally(&summaries),
         view: TranscriptPageView {
@@ -424,7 +424,7 @@ async fn stage_transcript(
             open: tail.open,
             shown_chunks: i64::try_from(tail.chunks.len()).unwrap_or(i64::MAX),
             total_chunks: tail.total_chunks,
-            entries,
+            blocks,
         },
     })
 }
@@ -1578,7 +1578,7 @@ struct TranscriptPageView {
     open: bool,
     shown_chunks: i64,
     total_chunks: i64,
-    entries: Vec<TranscriptEntry>,
+    blocks: Vec<TranscriptBlock>,
 }
 
 #[derive(Template)]

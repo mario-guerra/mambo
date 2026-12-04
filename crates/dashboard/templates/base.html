@@ -76,6 +76,25 @@
   .live-indicator.reconnecting .live-dot { background: #c9a227; animation: none; }
   .elapsed-track { width: 100%; max-width: 22rem; height: 0.4rem; background: #ededed; border: 1px solid #ddd; border-radius: 999px; overflow: hidden; margin-top: 0.2rem; }
   .elapsed-fill { height: 100%; background: #a9c4e8; }
+  div.transcript { display: flex; flex-direction: column; gap: 0.45rem; margin-top: 0.8rem; max-width: 72rem; }
+  .t-entry { position: relative; background: #fff; border: 1px solid #ddd; border-left: 4px solid #ccc; border-radius: 6px; padding: 0.45rem 2.8rem 0.45rem 0.75rem; }
+  .t-entry .line-no { position: absolute; top: 0.4rem; right: 0.6rem; color: #aaa; font-size: 0.72rem; }
+  .t-entry.k-text { border-left-color: #1a3a6b; }
+  .t-entry.k-think { border-left-color: #b9a7d8; background: #fcfbfe; }
+  .t-entry.k-tool { border-left-color: #c9a227; background: #fffdf4; }
+  .t-entry.k-result { border-left-color: #a4d4a4; }
+  .t-entry.k-error { border-left-color: #8a1f1f; background: #fff7f7; }
+  .t-entry p { margin: 0.15rem 0; overflow-wrap: anywhere; }
+  p.t-text { color: #1a1a1a; }
+  p.t-think { color: #777; font-style: italic; font-size: 0.88rem; }
+  p.t-tool { color: #5a4a10; font-size: 0.85rem; }
+  p.t-result { color: #1d5e1d; font-size: 0.85rem; }
+  p.t-error { color: #8a1f1f; font-size: 0.85rem; font-weight: 600; }
+  p.t-meta, p.t-raw { color: #888; font-size: 0.8rem; }
+  details.t-raw-json summary { color: #999; font-size: 0.72rem; cursor: pointer; }
+  details.t-raw-json pre, details.meta-group pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #f6f6f6; border: 1px solid #eee; border-radius: 4px; padding: 0.4rem; font-size: 0.72rem; margin: 0.25rem 0; }
+  details.meta-group { color: #999; font-size: 0.78rem; padding: 0.05rem 0.5rem; }
+  details.meta-group summary { cursor: pointer; }
   tr.changed, section.changed, p.changed { animation: changed-flash 1.5s ease-out 1; }
   @keyframes changed-flash { 0% { background-color: #fdf2d0; } 100% { background-color: transparent; } }
   @media (prefers-reduced-motion: reduce) { .seg-pulse, .live-dot, tr.changed, section.changed, p.changed { animation: none; } }

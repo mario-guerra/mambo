@@ -10,22 +10,33 @@
 <h1>Agent transcript — {{ view.stage_name }} <span class="badge badge-sub">attempt {{ view.attempt }}</span>
 {% if view.open %}<span class="badge queue-in-flight">live</span>{% else %}<span class="badge queue-terminal">closed</span>{% endif %}</h1>
 <p class="lineage">run <a class="mono" href="/runs/{{ view.request_id|urlencode_strict }}" title="{{ view.request_id }}">{{ view.request_id_short }}</a> · stage <span class="mono">{{ view.stage_id }}</span></p>
-<p class="muted">Newest lines first — showing the most recent {{ view.shown_chunks }} of {{ view.total_chunks }} chunk(s).
+<p class="muted">Newest activity on top — line numbers count from the start of the window ({{ view.shown_chunks }} of {{ view.total_chunks }} chunk(s) shown).
 {% if view.open %}Refreshes every 10 seconds while the stage is open.{% else %}The stage is closed; this page no longer refreshes.{% endif %}</p>
-{% if view.entries.is_empty() %}
+{% if view.blocks.is_empty() %}
 <p class="empty">No transcript lines yet.</p>
 {% else %}
-<ol class="transcript">
-  {% for entry in view.entries %}
-  <li>
+<div class="transcript">
+  {% for block in view.blocks %}
+  {% if let Some(entry) = block.entry %}
+  <article class="t-entry k-{{ entry.kind_class() }}">
+    <span class="line-no mono">#{{ entry.line_no }}</span>
     {% for line in entry.lines %}
-    <p class="t-{{ line.kind }}{% if line.kind != "text" %} mono{% endif %}">{{ line.text }}</p>
+    <p class="t-{{ line.kind }}{% if line.kind == "tool" || line.kind == "raw" %} mono{% endif %}">{{ line.text }}</p>
     {% endfor %}
     {% if let Some(raw) = entry.raw_json %}
     <details class="t-raw-json"><summary>raw JSON</summary><pre class="mono">{{ raw }}</pre></details>
     {% endif %}
-  </li>
+  </article>
+  {% endif %}
+  {% if let Some(group) = block.meta_group %}
+  <details class="meta-group">
+    <summary>{{ group.count }} session event(s) · {{ group.summary }} <span class="mono">#{{ group.first_no }}–#{{ group.last_no }}</span></summary>
+    {% for raw in group.raws %}
+    <pre class="mono">{{ raw }}</pre>
+    {% endfor %}
+  </details>
+  {% endif %}
   {% endfor %}
-</ol>
+</div>
 {% endif %}
 {% endblock %}
