@@ -704,7 +704,7 @@ export default function Home() {
                   MAMBO industrializes his{' '}
                   <a href="https://marioguerra.xyz/solo-protocol/">SOLO Protocol</a>: one
                   operator, a supervised factory, and evidence for every claim. If you want a
-                  platform like this for your team — or want to argue about the architecture —
+                  platform like this for your team - or want to argue about the architecture -
                   get in touch.
                 </p>
               </div>
@@ -715,7 +715,7 @@ export default function Home() {
                   <a href="https://linkedin.com/in/mario-guerra">LINKEDIN ↗</a>
                   <a href="https://github.com/mario-guerra">GITHUB ↗</a>
                   <a href="https://x.com/_marioguerra_">X ↗</a>
-                  <a href="https://marioguerra.xyz">BLOG ↗</a>
+                  <a href="https://marioguerra.xyz/blog/">BLOG ↗</a>
                 </div>
               </div>
             </div>
