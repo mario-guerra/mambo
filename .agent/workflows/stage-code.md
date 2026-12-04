@@ -44,12 +44,22 @@ Work the ticket in this order; do not skip ahead.
    between components (where data crosses a serialization, API, or process
    boundary). Where the ticket enumerates required test categories, every
    named category gets at least one test.
-4. **Blast-radius search.** Before changing any schema, type, API, or
+4. **Test honesty (TDD, non-negotiable).** No production behavior ships
+   without a test that executes that behavior through its public seam and
+   fails when the behavior is broken or removed. Asserting that a
+   constant, configuration value, type, or identifier exists is not a
+   test of the behavior it names; a test that would still pass with the
+   production logic deleted is a skipped requirement wearing a green
+   checkmark, and the review stage is instructed to treat it as one.
+   When a required behavior is hard to reach, build the seam that makes
+   it testable (injectable provider, fake timer, in-memory store); do
+   not downgrade the assertion.
+5. **Blast-radius search.** Before changing any schema, type, API, or
    external contract, search the workspace for every consumer of it and
    update all of them. Model external contracts exactly as their cited
    documentation specifies; do not narrow, flatten, or "tidy" documented
    shapes — strictness against real provider payloads is a defect.
-5. **Build to the map.** Implement defensively: validate inputs, handle
+6. **Build to the map.** Implement defensively: validate inputs, handle
    failure modes, and keep each inventory item traceable to the code and
    tests that satisfy it.
 

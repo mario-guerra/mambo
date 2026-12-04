@@ -51,6 +51,15 @@ commits; show it the reasoning, not just the diff.
 
 ## Apply the fix safely (plan, increment, never fix forward)
 
+0. **Reproduce before you remediate (regression-test-first).** For each
+   blocking finding that describes broken or missing behavior, first
+   write or extend a test that exercises that behavior through its
+   public seam and fails against the current tree, then fix until it
+   passes. If an existing test covering the finding already passes, the
+   test is part of the defect: it asserts the wrong thing (a constant,
+   an identifier, a mock of the logic under test) and must be rewritten
+   to exercise the real behavior. Never satisfy a finding by weakening
+   or deleting its test.
 1. **Plan the complete remediation before the first edit.** From the
    root-cause list, write down the full set of changes — files, tests, and
    the order you will apply them in — before touching the tree. Reason the

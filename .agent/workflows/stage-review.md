@@ -37,7 +37,12 @@ repository's own conventions. Prioritize:
 3. **Security.** Injection, credential leakage, unsafe input handling,
    weakened validation.
 4. **Debt honesty.** Stubs, TODOs, dead code, "happy path only" logic,
-   tests that assert nothing.
+   tests that assert nothing. A test that would still pass with the
+   production logic deleted — one that asserts constants, configuration
+   values, types, or identifiers instead of exercising the behavior
+   through its public seam — is an unmet test requirement, not
+   coverage; flag it as a blocking finding against the requirement it
+   claims to satisfy.
 5. **Locked-file compliance.** If `.lockedfiles` exists at the repository
    root, flag any change to a matching path as a blocking finding.
 
