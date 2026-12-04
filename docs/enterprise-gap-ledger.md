@@ -147,3 +147,30 @@ status/code logging, 4xx → non-retryable configuration), and ships
 Factory-side: fold "products must declare a live-probe command and the
 ticket template must require operator live-probe acceptance" into
 SALSA-3-44 alongside the base-green admission check.
+
+## Gap #88 — Reviewer-harness crash misclassified as a budget defect (2026-12-04)
+
+**Observed:** Run 5f27e7f3 (MAMBO-10-04) was converging: review-1 HOLD
+with four minor findings, fix stage addressed them, then the second
+review attempt crashed with a reviewer-internal error
+(`codex_core::session: failed to record rollout items: thread not
+found`, agent exit 1). The defect classifier tagged the exit as
+`BudgetTurnCap`. That single label foreclosed every surgical recovery:
+`--grant-review-loops` requires the review-hold-exhaustion marker,
+`--retry` requires the literal Tooling taxonomy, and budget-class
+defects are never re-armable by design (gap #85). The only honest
+disposition left was a full reject + resubmit, discarding a $3.62 run
+whose code was fine.
+
+**Enterprise pattern:** defect taxonomy is load-bearing — recovery
+policy dispatches on it. Classifiers must separate "the agent spent
+its budget" (a governed refusal, correctly non-re-armable) from "the
+agent's harness crashed" (an infrastructure fault, correctly
+re-armable as Tooling). Conflating them converts transient infra
+noise into mandatory rework at full cost.
+
+**Remedy:** stage-runner defect classification should inspect the
+failure mode, not just the exit: an agent process that exits nonzero
+with a harness-internal error signature and no verdict artifact is
+Tooling, not BudgetTurnCap. Candidate factory ticket alongside
+SALSA-3-44.
