@@ -603,7 +603,7 @@ export default function Home() {
         </section>
 
         {/* ============ 07 — READING ROOM ============ */}
-        <section className="dark-section deep" id="reading-room" style={{ borderBottom: 'none' }}>
+        <section className="dark-section deep" id="reading-room">
           <div className="wrap">
             <div className="sec-kicker">07 // READING ROOM — DOCS &amp; PROVENANCE</div>
             <h2 className="sec-title">The docs live in the repo. Start here.</h2>
@@ -681,6 +681,43 @@ export default function Home() {
                 </div>
                 <span className="read-meta">VIEW THE DIAGRAMS →</span>
               </Link>
+            </div>
+          </div>
+        </section>
+
+        {/* 08 — THE OPERATOR */}
+        <section className="dark-section" id="operator" style={{ borderBottom: 'none' }}>
+          <div className="wrap">
+            <div className="sec-kicker">08 // THE OPERATOR — WHO RUNS THIS FACTORY</div>
+            <h2 className="sec-title">Built by one operator. On purpose.</h2>
+            <div className="operator-grid">
+              <div className="operator-bio">
+                <p className="sec-lead" style={{ marginBottom: 18 }}>
+                  MAMBO is designed, built, and operated by <strong>Mario Guerra</strong> —
+                  eighteen years shipping products, APIs, and AI systems. At Microsoft he led{' '}
+                  <a href="https://typespec.io">TypeSpec</a>, the open-source API definition
+                  language now behind nearly all Azure SDK generation. Before that he ran
+                  Hexagon DSP tools engineering at Qualcomm. Today he architects AI products
+                  in production and builds platforms like this one.
+                </p>
+                <p className="sec-lead" style={{ marginBottom: 0 }}>
+                  MAMBO industrializes his{' '}
+                  <a href="https://marioguerra.xyz/solo-protocol/">SOLO Protocol</a>: one
+                  operator, a supervised factory, and evidence for every claim. If you want a
+                  platform like this for your team — or want to argue about the architecture —
+                  get in touch.
+                </p>
+              </div>
+              <div className="operator-panel">
+                <div className="operator-id">OPERATOR ID MG-77X · STATUS: ACTIVE</div>
+                <div className="operator-links">
+                  <a href="https://marioguerra.xyz/contact/">CONTACT ↗</a>
+                  <a href="https://linkedin.com/in/mario-guerra">LINKEDIN ↗</a>
+                  <a href="https://github.com/mario-guerra">GITHUB ↗</a>
+                  <a href="https://x.com/_marioguerra_">X ↗</a>
+                  <a href="https://marioguerra.xyz">BLOG ↗</a>
+                </div>
+              </div>
             </div>
           </div>
         </section>

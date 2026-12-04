@@ -11,7 +11,9 @@ export default function SiteFooter({ className = '' }) {
           Autonomous, Managed Build Orchestration
           <br />
           Built in Rust (<code>#![forbid(unsafe_code)]</code>) · Industrializes the{' '}
-          <a href="https://marioguerra.xyz/solo-protocol/">SOLO Protocol</a>
+          <a href="https://marioguerra.xyz/solo-protocol/">SOLO Protocol</a> · Built by{' '}
+          <a href="https://marioguerra.xyz">Mario Guerra</a> (
+          <a href="https://marioguerra.xyz/contact/">contact</a>)
           <br />
           <Link href="/docs/field-guide/" style={{ color: 'var(--mambo-amber)', textDecoration: 'none' }}>
             Field Guide

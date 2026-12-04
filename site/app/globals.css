@@ -1514,3 +1514,57 @@ article.guide hr { border: none; border-top: 1px solid #D8D2C4; margin: 36px 0; 
   .ticker-track, .pulse-dot { animation: none; }
   html { scroll-behavior: auto; }
 }
+
+/* 08 — The Operator */
+.operator-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
+  gap: 40px;
+  align-items: start;
+}
+
+.operator-panel {
+  border: 1.5px solid var(--mambo-steel);
+  background: var(--mambo-slate);
+  padding: 28px;
+}
+
+.operator-id {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  color: var(--mambo-amber);
+  text-transform: uppercase;
+  margin-bottom: 20px;
+}
+
+.operator-links {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.operator-links a {
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: var(--mambo-cream);
+  text-decoration: none;
+  border: 1.5px solid var(--mambo-steel);
+  padding: 10px 14px;
+  transition: border-color 140ms ease, color 140ms ease;
+}
+
+.operator-links a:hover {
+  border-color: var(--mambo-amber);
+  color: var(--mambo-amber);
+}
+
+.operator-bio a { color: var(--mambo-amber); text-decoration: none; }
+.operator-bio a:hover { text-decoration: underline; }
+
+@media (max-width: 860px) {
+  .operator-grid { grid-template-columns: 1fr; gap: 28px; }
+}
