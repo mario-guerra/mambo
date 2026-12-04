@@ -29,7 +29,7 @@ compose_file = "infra/plane-a/docker-compose.yml"
 # registry.
 # 2026-12-03 re-pinned: SALSA-3-32 dual-runtime image (Codex CLI 0.46.0 +
 # Claude Code 2.1.331, both checksum-pinned in Dockerfile.sandbox).
-reference = "127.0.0.1:5010/salsa/plane-a-sandbox@sha256:1865b4313625cae2a0bedf47488af5f3b7ad2060064ef5078989c1d70f2c3a89"
+reference = "127.0.0.1:5010/salsa/plane-a-sandbox@sha256:4799633ccc36d5ac8abe63c97d09cf45d54bc87ee7d6d7ba5bcb28d4f029d7da"
 
 [proxy]
 # ubuntu/squid 6.6-24.04 (mature, widely deployed forward proxy), pinned
