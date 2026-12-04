@@ -3,8 +3,8 @@
 {%- import "heartbeat.html" as heart -%}
 
 {# SALSA-3-41 per-stage operation timeline: durable execution_operations
-   rows in dispatch order — provisioning/launch visibility between stage
-   dispatch and the first model call. Renders nothing when empty. #}
+   rows, newest dispatch first — provisioning/launch visibility between
+   stage dispatch and the first model call. Renders nothing when empty. #}
 {% macro operations(ops) %}
 {% if !ops.is_empty() %}
 <ol class="timeline">

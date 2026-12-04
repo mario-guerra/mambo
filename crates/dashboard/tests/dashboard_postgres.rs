@@ -802,7 +802,7 @@ async fn detail_renders_the_operation_timeline_from_execution_operations() {
             assert!(page.contains("<h2>Operations</h2>"), "{page}");
             let architect = position(&page, "architect");
             let builder = position(&page, "builder");
-            assert!(architect < builder, "dispatch order");
+            assert!(builder < architect, "newest dispatch first");
             assert!(page.contains("attempt 1"), "{page}");
             assert!(page.contains("verdict-pass\">pass"), "{page}");
             assert!(page.contains("verdict-neutral\">in progress"), "{page}");

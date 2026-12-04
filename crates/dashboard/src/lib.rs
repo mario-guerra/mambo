@@ -1082,10 +1082,10 @@ struct DetailView {
     /// clearly-joined section after the plan timeline so the full pipeline
     /// path reads on one page.
     children: Vec<ChildRunView>,
-    /// SALSA-3-41: durable `execution_operations` rows for this run in
-    /// dispatch order — provisioning/launch visibility between dispatch
-    /// and the first model call (AC4). Empty renders nothing: runs
-    /// without operations keep the existing layout unchanged.
+    /// SALSA-3-41: durable `execution_operations` rows for this run,
+    /// newest dispatch first — provisioning/launch visibility between
+    /// dispatch and the first model call (AC4). Empty renders nothing:
+    /// runs without operations keep the existing layout unchanged.
     operations: Vec<OperationView>,
     /// SALSA-3-42: one link per probabilistic stage with persisted
     /// transcript chunks. Empty renders nothing.
@@ -1193,9 +1193,12 @@ impl TranscriptLinkView {
     }
 }
 
+/// Newest dispatch first, matching the event timeline and transcript
+/// pages: the latest activity is always on top.
 fn operation_views(ops: Option<&Vec<StageOperation>>, now: DateTime<Utc>) -> Vec<OperationView> {
     ops.into_iter()
         .flatten()
+        .rev()
         .map(|op| OperationView::from_operation(op, now))
         .collect()
 }
@@ -3277,8 +3280,8 @@ mod tests {
 
     /// AC1/AC4: the detail page renders the open stage's heartbeat line
     /// (model, calls, spend, tokens, age) and the per-stage operation
-    /// timeline (name, attempt, outcome, relative ages) in dispatch
-    /// order, with an open operation honestly `in progress`.
+    /// timeline (name, attempt, outcome, relative ages) newest dispatch
+    /// first, with an open operation honestly `in progress`.
     #[test]
     fn detail_renders_heartbeat_line_and_operation_timeline() {
         let now = test_now();
@@ -3330,7 +3333,10 @@ mod tests {
         assert!(html.contains("<h2>Operations</h2>"));
         let architect = html.find("architect").expect("architect operation");
         let builder = html.find("builder").expect("builder operation");
-        assert!(architect < builder, "operations render in dispatch order");
+        assert!(
+            builder < architect,
+            "operations render newest dispatch first"
+        );
         assert!(html.contains("attempt 1"));
         assert!(html.contains("verdict-pass\">pass"));
         assert!(
