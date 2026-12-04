@@ -1,0 +1,610 @@
+import { config, normalizeInterval } from "./config";
+import { TranscriptAssembler } from "./transcript";
+import { UsageQueue, type UsageDimensions } from "./usageQueue";
+import { FrameSampler, type FrameSource, type CapturedFrame } from "./frameSampler";
+import { realtimeResponseUsageSchema, transcriptionCompletedUsageSchema } from "./schemas";
+
+export type MediaTrackLike = {
+  kind: "audio" | "video";
+  enabled: boolean;
+  readyState: "live" | "ended";
+  stop: () => void;
+  onended: (() => void) | null;
+};
+
+export type MediaStreamLike = {
+  getTracks: () => MediaTrackLike[];
+  getAudioTracks: () => MediaTrackLike[];
+  getVideoTracks: () => MediaTrackLike[];
+};
+
+export type RtpSenderLike = { track: MediaTrackLike | null; replaceTrack: (track: MediaTrackLike | null) => Promise<void> };
+
+export type DataChannelLike = {
+  readyState: "connecting" | "open" | "closed";
+  onopen: (() => void) | null;
+  onmessage: ((event: { data: string }) => void) | null;
+  send: (data: string) => void;
+};
+
+export type PeerConnectionLike = {
+  addTrack: (track: MediaTrackLike, stream: MediaStreamLike) => RtpSenderLike;
+  createDataChannel: (label: string) => DataChannelLike;
+  createOffer: () => Promise<{ sdp: string; type: string }>;
+  setLocalDescription: (desc: { sdp: string; type: string }) => Promise<void>;
+  setRemoteDescription: (desc: { sdp: string; type: string }) => Promise<void>;
+  close: () => void;
+};
+
+export type SdpExchangeResult = { sdp: string; type: string };
+
+export type ControllerAdapters = {
+  getUserMedia: (constraints: { video?: boolean; audio?: boolean }) => Promise<MediaStreamLike>;
+  getDisplayMedia: (constraints: { video?: boolean }) => Promise<MediaStreamLike>;
+  createPeerConnection: () => PeerConnectionLike;
+  mintSession: () => Promise<{
+    sessionId: string;
+    credential: string;
+    model: string;
+    asrModel: string;
+    frameSamplingIntervalSeconds: number;
+  }>;
+  exchangeSdp: (credential: string, offer: { sdp: string; type: string }) => Promise<SdpExchangeResult>;
+  submitUsage: UsageQueueAdaptersSubmit;
+  flushEvidence: (payload: {
+    sessionId: string;
+    evidence: { transcript: unknown[]; frames: unknown[] };
+  }) => Promise<{ ok: boolean; replay?: boolean }>;
+  requestEvaluation: (payload: { sessionId: string; retry: boolean }) => Promise<{ ok: boolean; status: number; body: unknown }>;
+  captureJpeg: (source: FrameSource) => { jpegBase64: string; width: number; height: number } | undefined;
+  now: () => number;
+  generateId: () => string;
+  delay: (ms: number) => Promise<void>;
+};
+
+type UsageQueueAdaptersSubmit = import("./usageQueue").UsageQueueAdapters["submit"];
+
+export type ControllerPhase =
+  | "landing"
+  | "connecting"
+  | "awaiting_greeting"
+  | "live"
+  | "paused_input_loss"
+  | "paused_cutoff"
+  | "paused_budget"
+  | "paused_frame_cap"
+  | "ending"
+  | "fail_closed_transcription_timeout"
+  | "fail_closed_usage_unconfirmed"
+  | "evaluating"
+  | "results"
+  | "error";
+
+export type RequiredInputs = { camera: boolean; microphone: boolean; screen: boolean; consent: boolean };
+
+/**
+ * Browser-side Realtime session controller. All DOM/WebRTC/media/network
+ * access is routed through injected adapters so the full lifecycle --
+ * gating, greeting-before-audio, transcript assembly, usage accounting,
+ * guardrails, End Session sequencing, and input-loss recovery -- can be
+ * exercised deterministically offline.
+ */
+export class RealtimeSessionController {
+  private _phase: ControllerPhase = "landing";
+  private listeners = new Set<() => void>();
+  inputs: RequiredInputs = { camera: false, microphone: false, screen: false, consent: false };
+
+  get phase(): ControllerPhase {
+    return this._phase;
+  }
+
+  set phase(value: ControllerPhase) {
+    this._phase = value;
+    for (const listener of this.listeners) listener();
+  }
+
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  notifyChange(): void {
+    for (const listener of this.listeners) listener();
+  }
+
+  sessionId?: string;
+  private pc?: PeerConnectionLike;
+  private dataChannel?: DataChannelLike;
+  private micSender?: RtpSenderLike;
+  private cameraSender?: RtpSenderLike;
+  private screenSender?: RtpSenderLike;
+  private cameraStream?: MediaStreamLike;
+  private screenStream?: MediaStreamLike;
+  private greetingSent = false;
+  private greetingDispatchSucceeded = false;
+
+  readonly transcript = new TranscriptAssembler();
+  private usageQueue?: UsageQueue;
+  private frameSampler?: FrameSampler;
+
+  private elapsedSeconds = 0;
+  private secondsSinceLastFrameSample = 0;
+  frameIntervalSeconds: number = config.frameSamplingIntervalSeconds;
+  private responseCount = 0;
+  private inFlightResponseId: string | undefined;
+  private finishing = false;
+  private lastFailure: { message: string; attemptId?: string } | undefined;
+  lastReport: unknown;
+
+  constructor(private readonly adapters: ControllerAdapters) {}
+
+  canStart(): boolean {
+    return this.inputs.camera && this.inputs.microphone && this.inputs.screen && this.inputs.consent;
+  }
+
+  setConsent(consent: boolean): void {
+    this.inputs.consent = consent;
+    this.notifyChange();
+  }
+
+  async acquireCameraAndMicrophone(): Promise<void> {
+    const stream = await this.adapters.getUserMedia({ video: true, audio: true });
+    this.cameraStream = stream;
+    this.watchTracks(stream, ["camera", "microphone"]);
+    this.inputs.camera = true;
+    this.inputs.microphone = true;
+    this.notifyChange();
+  }
+
+  /** Returns the live camera/microphone MediaStream for rendering in the UI's camera tile. */
+  getCameraStream(): MediaStreamLike | undefined {
+    return this.cameraStream;
+  }
+
+  /** Returns the live screen-share MediaStream for rendering in the UI's screen tile. */
+  getScreenStream(): MediaStreamLike | undefined {
+    return this.screenStream;
+  }
+
+  async acquireScreen(): Promise<void> {
+    const stream = await this.adapters.getDisplayMedia({ video: true });
+    this.screenStream = stream;
+    this.watchTracks(stream, ["screen"]);
+    this.inputs.screen = true;
+    this.notifyChange();
+  }
+
+  private watchTracks(stream: MediaStreamLike, kinds: Array<"camera" | "microphone" | "screen">): void {
+    for (const track of stream.getTracks()) {
+      const kind = track.kind === "audio" ? "microphone" : kinds.find((k) => k !== "microphone") ?? "camera";
+      track.onended = () => this.handleInputLoss(kind);
+    }
+  }
+
+  private handleInputLoss(kind: "camera" | "microphone" | "screen"): void {
+    this.inputs[kind] = false;
+    this.pauseLiveActivity("paused_input_loss");
+    this.notifyChange();
+  }
+
+  /**
+   * Shared live-activity pause used by every guardrail/pause trigger
+   * (input loss, response budget, frame cap, spend cutoff, unconfirmed
+   * accounting): gates the microphone sender so no further user audio
+   * reaches Server VAD, and cancels any in-flight response so response
+   * activity actually stops rather than merely changing the reported
+   * phase. A no-op outside the `live` phase.
+   */
+  private pauseLiveActivity(nextPhase: ControllerPhase): void {
+    if (this.phase !== "live") return;
+    if (this.micSender?.track) this.micSender.track.enabled = false;
+    if (this.inFlightResponseId) {
+      this.sendDataChannelMessage({ type: "response.cancel" });
+    }
+    this.phase = nextPhase;
+  }
+
+  /**
+   * Reacquires a lost required input via getUserMedia/getDisplayMedia and
+   * replaces the corresponding RTCRtpSender's track (camera, microphone, and
+   * screen senders are each replaced through RTCRtpSender.replaceTrack) so a
+   * resumed session never continues sending an ended track. Resume is
+   * permitted only once every required input is live again.
+   */
+  async reacquireInput(kind: "camera" | "microphone" | "screen"): Promise<void> {
+    if (kind === "screen") {
+      const stream = await this.adapters.getDisplayMedia({ video: true });
+      this.screenStream = stream;
+      this.watchTracks(stream, ["screen"]);
+      this.inputs.screen = true;
+      if (this.screenSender) {
+        const screenTrack = stream.getVideoTracks()[0];
+        if (screenTrack) await this.screenSender.replaceTrack(screenTrack);
+      }
+    } else {
+      const stream = await this.adapters.getUserMedia({ video: true, audio: true });
+      this.cameraStream = stream;
+      this.watchTracks(stream, ["camera", "microphone"]);
+      this.inputs.camera = true;
+      this.inputs.microphone = true;
+      if (this.micSender) {
+        const micTrack = stream.getAudioTracks()[0];
+        if (micTrack) await this.micSender.replaceTrack(micTrack);
+      }
+      if (this.cameraSender) {
+        const cameraTrack = stream.getVideoTracks()[0];
+        if (cameraTrack) await this.cameraSender.replaceTrack(cameraTrack);
+      }
+    }
+    if (this.canStart() && this.phase === "paused_input_loss") this.phase = "live";
+    this.notifyChange();
+  }
+
+  /**
+   * Starts the Realtime session: mints the ephemeral credential server-side,
+   * establishes WebRTC with only that credential, and gates the microphone
+   * until the data channel opens and the sole greeting dispatch succeeds.
+   */
+  async startSession(): Promise<void> {
+    if (!this.canStart()) throw new Error("Start Session requires live camera, microphone, screen, and consent");
+    this.phase = "connecting";
+
+    const minted = await this.adapters.mintSession();
+    this.sessionId = minted.sessionId;
+    this.frameIntervalSeconds = normalizeInterval(minted.frameSamplingIntervalSeconds);
+
+    this.usageQueue = new UsageQueue(minted.sessionId, {
+      submit: this.adapters.submitUsage,
+      delay: this.adapters.delay,
+    });
+    this.frameSampler = new FrameSampler({
+      captureJpeg: this.adapters.captureJpeg,
+      sendConversationItem: (item) => this.sendDataChannelMessage(item),
+      now: this.adapters.now,
+      generateId: this.adapters.generateId,
+    });
+
+    const pc = this.adapters.createPeerConnection();
+    this.pc = pc;
+
+    const cameraVideo = this.cameraStream?.getVideoTracks()[0];
+    const micAudio = this.cameraStream?.getAudioTracks()[0];
+    const screenVideo = this.screenStream?.getVideoTracks()[0];
+    if (cameraVideo && this.cameraStream) this.cameraSender = pc.addTrack(cameraVideo, this.cameraStream);
+    if (screenVideo && this.screenStream) this.screenSender = pc.addTrack(screenVideo, this.screenStream);
+    if (micAudio && this.cameraStream) {
+      this.micSender = pc.addTrack(micAudio, this.cameraStream);
+      micAudio.enabled = false; // gated until greeting dispatch succeeds
+    }
+
+    const channel = pc.createDataChannel("oai-events");
+    this.dataChannel = channel;
+    this.phase = "awaiting_greeting";
+    channel.onopen = () => {
+      void this.onDataChannelOpen();
+    };
+    channel.onmessage = (event) => this.handleRawEvent(event.data);
+
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    const answer = await this.adapters.exchangeSdp(minted.credential, offer);
+    await pc.setRemoteDescription(answer);
+  }
+
+  private sendDataChannelMessage(payload: Record<string, unknown>): void {
+    this.dataChannel?.send(JSON.stringify(payload));
+  }
+
+  /**
+   * Sends exactly one greeting `response.create` once the data channel
+   * opens, enabling the microphone sender only after dispatch succeeds. If
+   * dispatch fails the session remains paused/fail-closed; this path is
+   * never re-entered from recovery, sampling, evaluation, retry, reconnect,
+   * or End Session.
+   */
+  private async onDataChannelOpen(): Promise<void> {
+    if (this.greetingSent) return;
+    this.greetingSent = true;
+    try {
+      this.sendDataChannelMessage({ type: "response.create" });
+      this.greetingDispatchSucceeded = true;
+      // The response budget (including the greeting) is counted once each
+      // response actually completes via `response.done`, not at dispatch
+      // time, so the greeting is never counted twice.
+      if (this.micSender?.track) this.micSender.track.enabled = true;
+      this.phase = "live";
+    } catch {
+      this.greetingDispatchSucceeded = false;
+      this.phase = "error";
+    }
+  }
+
+  greetingSucceeded(): boolean {
+    return this.greetingDispatchSucceeded;
+  }
+
+  micEnabled(): boolean {
+    return this.micSender?.track?.enabled ?? false;
+  }
+
+  /** Advances the elapsed-time guardrail; triggers automatic End Session at the duration cap. */
+  tickClock(seconds: number): boolean {
+    if (this.phase !== "live") return false;
+    this.elapsedSeconds += seconds;
+    if (this.elapsedSeconds >= config.sessionDurationCapSeconds) return true;
+    return false;
+  }
+
+  sampleFrames(sources: FrameSource[] = ["camera", "screen"]): void {
+    if (this.phase !== "live" || !this.frameSampler) return;
+    this.frameSampler.sampleTick(sources);
+    if (this.frameSampler.isStopped() && this.phase === "live") this.pauseLiveActivity("paused_frame_cap");
+  }
+
+  acknowledgedFrames(): CapturedFrame[] {
+    return this.frameSampler?.acknowledgedFrames() ?? [];
+  }
+
+  evaluationFrames(): CapturedFrame[] {
+    return this.frameSampler?.selectEvaluationFrames() ?? [];
+  }
+
+  /** Handles a single parsed Realtime server event. */
+  handleRealtimeEvent(event: Record<string, unknown>): void {
+    const type = event.type as string;
+    switch (type) {
+      case "conversation.item.input_audio_transcription.delta": {
+        // Register before merging: an item must be registered before its
+        // first delta is applied, or that first delta is silently dropped.
+        this.transcript.registerUserTranscription(event.item_id as string, this.adapters.now());
+        this.transcript.mergeUserDelta(event.item_id as string, (event.delta as string) ?? "");
+        break;
+      }
+      case "conversation.item.input_audio_transcription.completed": {
+        // A completion can be the first and only event for an item (no
+        // deltas preceded it); register it before completing so
+        // completion-only items are never silently discarded.
+        this.transcript.registerUserTranscription(event.item_id as string, this.adapters.now());
+        this.transcript.completeUserTranscription(event.item_id as string, (event.transcript as string) ?? "", this.adapters.now());
+        // Only the documented transcription-completed ASR usage shape is
+        // collected; an absent `usage` field is itself anomalous for a
+        // completed transcription and must force cutoff, never be silently
+        // skipped (see collectAsrUsage / projectAsrUsage).
+        this.collectAsrUsage(event.usage);
+        break;
+      }
+      case "conversation.item.input_audio_transcription.failed": {
+        this.transcript.failUserTranscription(event.item_id as string);
+        break;
+      }
+      case "response.audio_transcript.delta": {
+        this.transcript.registerAssistantItem(event.item_id as string, this.adapters.now());
+        this.transcript.mergeAssistantDelta(event.item_id as string, (event.delta as string) ?? "");
+        break;
+      }
+      case "response.audio_transcript.done": {
+        this.transcript.completeAssistantItem(event.item_id as string, (event.transcript as string) ?? "");
+        break;
+      }
+      case "response.created": {
+        const response = event.response as Record<string, unknown> | undefined;
+        const responseId = response?.id as string | undefined;
+        if (responseId) this.inFlightResponseId = responseId;
+        break;
+      }
+      case "response.done": {
+        this.handleResponseDone(event);
+        break;
+      }
+      case "conversation.item.added":
+      case "conversation.item.done": {
+        const itemId = (event.item as Record<string, unknown> | undefined)?.id as string | undefined;
+        if (itemId) this.frameSampler?.acknowledge(itemId);
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  private handleRawEvent(data: string): void {
+    try {
+      this.handleRealtimeEvent(JSON.parse(data));
+    } catch {
+      // malformed event frames are ignored; they never fabricate state.
+    }
+  }
+
+  private handleResponseDone(event: Record<string, unknown>): void {
+    const response = event.response as Record<string, unknown> | undefined;
+    this.inFlightResponseId = undefined;
+    this.responseCount += 1;
+    if (this.responseCount >= config.responseBudget && this.phase === "live") this.pauseLiveActivity("paused_budget");
+
+    const outputs = (response?.output as Array<Record<string, unknown>> | undefined) ?? [];
+    const reconciled: Array<{ itemId: string; text: string; timestampMs: number }> = [];
+    for (const item of outputs) {
+      if (item.type !== "message") continue;
+      const content = (item.content as Array<Record<string, unknown>> | undefined) ?? [];
+      const text = content
+        .filter((part) => part.type === "audio" || part.type === "text")
+        .map((part) => (part.transcript as string) ?? (part.text as string) ?? "")
+        .join("");
+      if (text) reconciled.push({ itemId: item.id as string, text, timestampMs: this.adapters.now() });
+    }
+    if (reconciled.length) this.transcript.reconcileFromResponseDone(reconciled);
+
+    // Only the documented `response.done.response.usage` shape is collected.
+    // An entirely absent `usage` field is itself anomalous for a completed
+    // response and must force cutoff, never be silently skipped (see
+    // collectResponseUsage / projectRealtimeUsage).
+    this.collectResponseUsage(response?.usage);
+  }
+
+  private collectResponseUsage(usage: unknown): void {
+    const dimensions = this.projectRealtimeUsage(usage);
+    this.accountUsage(dimensions);
+  }
+
+  private collectAsrUsage(usage: unknown): void {
+    const dimensions = this.projectAsrUsage(usage);
+    this.accountUsage(dimensions);
+  }
+
+  /**
+   * Strictly validates `response.done.response.usage` against the
+   * documented schema before projecting it to priced dimensions. Absent,
+   * malformed, or null-valued fields are unpriceable and never defaulted
+   * to zero; they yield `null`, which forces fail-closed cutoff.
+   */
+  private projectRealtimeUsage(usage: unknown): UsageDimensions | null {
+    const parsed = realtimeResponseUsageSchema.safeParse(usage);
+    if (!parsed.success) return null;
+    const { input_token_details: inputDetails, output_token_details: outputDetails } = parsed.data;
+    const text = inputDetails?.text_tokens;
+    const audio = inputDetails?.audio_tokens;
+    const image = inputDetails?.image_tokens;
+    const cached = inputDetails?.cached_tokens;
+    const outText = outputDetails?.text_tokens;
+    const outAudio = outputDetails?.audio_tokens;
+    if ([text, audio, image, cached, outText, outAudio].some((v) => v === null)) return null;
+    const dimensions: UsageDimensions = {};
+    if (typeof text === "number") dimensions.input_text = text;
+    if (typeof audio === "number") dimensions.input_audio = audio;
+    if (typeof image === "number") dimensions.input_image = image;
+    if (typeof cached === "number") dimensions.cached_input_text = cached;
+    if (typeof outText === "number") dimensions.output_text = outText;
+    if (typeof outAudio === "number") dimensions.output_audio = outAudio;
+    return Object.keys(dimensions).length ? dimensions : null;
+  }
+
+  /**
+   * Strictly validates completed-transcription ASR usage against the
+   * documented schema. Absent, malformed, or null `input_tokens` is
+   * unpriceable and forces fail-closed cutoff rather than being skipped or
+   * defaulted to zero.
+   */
+  private projectAsrUsage(usage: unknown): UsageDimensions | null {
+    const parsed = transcriptionCompletedUsageSchema.safeParse(usage);
+    if (!parsed.success) return null;
+    if (typeof parsed.data.input_tokens !== "number") return null;
+    return { asr_input_audio: parsed.data.input_tokens };
+  }
+
+  private accountUsage(dimensions: UsageDimensions | null): void {
+    if (!this.usageQueue) return;
+    if (dimensions === null) {
+      // Unpriceable/missing/null usage must never count as below cutoff:
+      // fail closed immediately rather than silently treating it as zero.
+      this.usageQueue.enqueue({});
+      this.forceCutoff();
+      return;
+    }
+    this.usageQueue.enqueue(dimensions);
+  }
+
+  private forceCutoff(): void {
+    this.pauseLiveActivity("paused_cutoff");
+  }
+
+  usageState() {
+    return {
+      queueState: this.usageQueue?.getState() ?? "idle",
+      cutoffReached: this.usageQueue?.isCutoffReached() ?? false,
+    };
+  }
+
+  checkCutoff(): void {
+    if (this.usageQueue?.isCutoffReached() && this.phase === "live") this.pauseLiveActivity("paused_cutoff");
+    if (this.usageQueue?.getState() === "unconfirmed" && this.phase === "live") this.pauseLiveActivity("paused_cutoff");
+  }
+
+  /**
+   * Ends the session in the exact dependency order required: stop new
+   * activity, cancel/settle any in-flight response, settle pending
+   * transcriptions, drain usage, flush evidence, tear down, then evaluate.
+   */
+  async endSession(): Promise<void> {
+    if (this.finishing) return;
+    this.finishing = true;
+    try {
+      this.phase = "ending";
+      if (this.micSender?.track) this.micSender.track.enabled = false;
+
+      if (this.inFlightResponseId) {
+        this.sendDataChannelMessage({ type: "response.cancel" });
+        const settled = await this.waitForCondition(() => this.inFlightResponseId === undefined, config.transcriptionSettlementTimeoutMs);
+        if (!settled) {
+          this.phase = "fail_closed_transcription_timeout";
+          return;
+        }
+      }
+
+      const pendingSettled = await this.waitForCondition(
+        () => this.transcript.pendingUserItemIds().length === 0,
+        config.transcriptionSettlementTimeoutMs,
+      );
+      if (!pendingSettled) {
+        this.phase = "fail_closed_transcription_timeout";
+        return;
+      }
+
+      const drainResult = await this.usageQueue?.drain();
+      if (drainResult === "failed") {
+        this.phase = "fail_closed_usage_unconfirmed";
+        return;
+      }
+
+      const flushResult = await this.adapters.flushEvidence({
+        sessionId: this.sessionId!,
+        evidence: { transcript: this.transcript.turns(), frames: this.evaluationFrames() },
+      });
+      if (!flushResult.ok) {
+        this.phase = "error";
+        return;
+      }
+
+      this.pc?.close();
+      this.phase = "evaluating";
+      await this.runEvaluation(false);
+    } finally {
+      this.finishing = false;
+    }
+  }
+
+  private async waitForCondition(predicate: () => boolean, timeoutMs: number): Promise<boolean> {
+    const deadline = this.adapters.now() + timeoutMs;
+    while (!predicate()) {
+      if (this.adapters.now() >= deadline) return false;
+      await this.adapters.delay(10);
+    }
+    return true;
+  }
+
+  async retryEvaluation(): Promise<void> {
+    await this.runEvaluation(true);
+  }
+
+  private async runEvaluation(retry: boolean): Promise<void> {
+    this.phase = "evaluating";
+    const result = await this.adapters.requestEvaluation({ sessionId: this.sessionId!, retry });
+    if (result.ok) {
+      this.lastReport = (result.body as { report?: unknown }).report;
+      this.lastFailure = undefined;
+      this.phase = "results";
+    } else {
+      const body = result.body as { error?: { message?: string; attemptId?: string } };
+      this.lastFailure = { message: body.error?.message ?? "Evaluation failed", attemptId: body.error?.attemptId };
+      this.phase = "error";
+    }
+    this.finishing = false;
+  }
+
+  getFailure() {
+    return this.lastFailure;
+  }
+
+  isFinishing(): boolean {
+    return this.finishing;
+  }
+}

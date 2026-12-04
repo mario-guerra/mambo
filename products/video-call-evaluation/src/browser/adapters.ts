@@ -1,0 +1,80 @@
+"use client";
+import type { ControllerAdapters, MediaStreamLike, PeerConnectionLike } from "@/src/realtimeController";
+import type { FrameSource } from "@/src/frameSampler";
+
+/**
+ * Real browser implementations of the controller's adapter seams. Never
+ * imported by Vitest (node environment); only used client-side by page.tsx.
+ * The long-lived provider API key is never referenced here -- only the
+ * server-minted ephemeral credential is used for WebRTC.
+ */
+export function createBrowserAdapters(elements: {
+  cameraVideo: () => HTMLVideoElement | null;
+  screenVideo: () => HTMLVideoElement | null;
+}): ControllerAdapters {
+  const canvas = typeof document !== "undefined" ? document.createElement("canvas") : undefined;
+
+  return {
+    getUserMedia: (constraints) => navigator.mediaDevices.getUserMedia(constraints) as unknown as Promise<MediaStreamLike>,
+    getDisplayMedia: (constraints) => navigator.mediaDevices.getDisplayMedia(constraints) as unknown as Promise<MediaStreamLike>,
+    createPeerConnection: () => new RTCPeerConnection({ iceServers: [] }) as unknown as PeerConnectionLike,
+    mintSession: async () => {
+      const response = await fetch("/api/realtime/session", { method: "POST" });
+      if (!response.ok) throw new Error("Could not start realtime session");
+      return response.json();
+    },
+    exchangeSdp: async (credential, offer) => {
+      const response = await fetch("https://api.openai.com/v1/realtime/calls", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${credential}`, "Content-Type": "application/sdp" },
+        body: offer.sdp,
+      });
+      if (!response.ok) throw new Error("SDP exchange failed");
+      const sdp = await response.text();
+      return { sdp, type: "answer" };
+    },
+    submitUsage: async (payload) => {
+      const response = await fetch("/api/realtime/usage", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const body = await response.json().catch(() => undefined);
+      return { ok: response.ok, status: response.status, body };
+    },
+    flushEvidence: async (payload) => {
+      const response = await fetch("/api/realtime/evidence", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!response.ok) return { ok: false };
+      const body = await response.json();
+      return { ok: true, replay: body.replay };
+    },
+    requestEvaluation: async (payload) => {
+      const response = await fetch("/api/evaluate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const body = await response.json().catch(() => undefined);
+      return { ok: response.ok, status: response.status, body };
+    },
+    captureJpeg: (source: FrameSource) => {
+      const video = source === "camera" ? elements.cameraVideo() : elements.screenVideo();
+      if (!video || !canvas || video.videoWidth === 0) return undefined;
+      canvas.width = Math.min(video.videoWidth, 640);
+      canvas.height = Math.min(video.videoHeight, 360);
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return undefined;
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      const dataUrl = canvas.toDataURL("image/jpeg", 0.7);
+      const jpegBase64 = dataUrl.split(",")[1] ?? "";
+      return { jpegBase64, width: canvas.width, height: canvas.height };
+    },
+    now: () => Date.now(),
+    generateId: () => crypto.randomUUID(),
+    delay: (ms: number) => new Promise((resolve) => setTimeout(resolve, ms)),
+  };
+}
