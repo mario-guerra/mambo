@@ -1,0 +1,196 @@
+import { z } from "zod";
+import { PRICED_USAGE_DIMENSIONS, config } from "./config";
+
+/**
+ * Strict, unknown-key-rejecting Zod schemas for every application-owned
+ * input described by MAMBO-10-02-01. Provider Responses payloads are
+ * intentionally validated with a separate, forward-compatible (non-strict)
+ * schema set in src/responsesParser.ts.
+ */
+
+export const CATEGORIES = [
+  "Presence",
+  "Dress Code",
+  "Body Language",
+  "Communication",
+  "Conversation",
+  "Environment",
+  "Screen Content",
+  "Screen Activity",
+  "Professionalism",
+  "Overall Performance",
+] as const;
+
+export type Category = (typeof CATEGORIES)[number];
+
+export const evidenceIdSchema = z.string().min(1).max(200);
+export const timestampMsSchema = z.number().int().nonnegative();
+
+export const transcriptTurnSchema = z
+  .object({
+    id: evidenceIdSchema,
+    timestampMs: timestampMsSchema,
+    source: z.enum(["participant", "assistant"]),
+    text: z.string().min(1).max(10_000),
+  })
+  .strict();
+export type TranscriptTurn = z.infer<typeof transcriptTurnSchema>;
+
+export const frameMetadataSchema = z
+  .object({
+    id: evidenceIdSchema,
+    timestampMs: timestampMsSchema,
+    source: z.enum(["camera", "screen"]),
+    jpegBase64: z.string().min(1),
+    width: z.number().int().positive().max(config.imageMaxWidth),
+    height: z.number().int().positive().max(config.imageMaxHeight),
+  })
+  .strict();
+export type FrameMetadata = z.infer<typeof frameMetadataSchema>;
+
+export const evidenceEnvelopeSchema = z
+  .object({
+    sessionId: z.string().uuid(),
+    transcript: z.array(transcriptTurnSchema).max(config.transcriptTurnCap),
+    frames: z.array(frameMetadataSchema).max(config.evaluationFrameCap),
+  })
+  .strict();
+export type EvidenceEnvelope = z.infer<typeof evidenceEnvelopeSchema>;
+
+export const evidenceFlushRequestSchema = z
+  .object({
+    sessionId: z.string().uuid(),
+    evidence: evidenceEnvelopeSchema.omit({ sessionId: true }),
+  })
+  .strict();
+
+export const usageDimensionsSchema = z
+  .record(z.enum(PRICED_USAGE_DIMENSIONS), z.number().finite().nonnegative())
+  .refine((value) => Object.keys(value).length > 0, "at least one dimension is required");
+
+export const usageIdempotencyKeySchema = z
+  .object({
+    sessionId: z.string().uuid(),
+    sequence: z.number().int().nonnegative(),
+  })
+  .strict();
+
+export const usageSubmissionSchema = z
+  .object({
+    sessionId: z.string().uuid(),
+    idempotencyKey: usageIdempotencyKeySchema,
+    dimensions: usageDimensionsSchema,
+  })
+  .strict()
+  .refine((value) => value.sessionId === value.idempotencyKey.sessionId, {
+    message: "idempotency key session must match submission session",
+  });
+export type UsageSubmission = z.infer<typeof usageSubmissionSchema>;
+
+export const usageResponseSchema = z
+  .object({
+    accepted: z.boolean(),
+    replay: z.boolean(),
+    cost: z.number().nullable(),
+    cutoffReached: z.boolean(),
+  })
+  .strict();
+export type UsageResponse = z.infer<typeof usageResponseSchema>;
+
+export const consumedUsageProjectionSchema = z
+  .object({
+    dimensions: usageDimensionsSchema,
+    unpriceable: z.boolean(),
+  })
+  .strict();
+export type ConsumedUsageProjection = z.infer<typeof consumedUsageProjectionSchema>;
+
+// Documented shape of `response.done.response.usage` from the Realtime API.
+// https://platform.openai.com/docs/guides/realtime-conversations#usage-and-token-counts
+export const realtimeResponseUsageSchema = z
+  .object({
+    total_tokens: z.number().int().nonnegative(),
+    input_tokens: z.number().int().nonnegative(),
+    output_tokens: z.number().int().nonnegative(),
+    input_token_details: z
+      .object({
+        text_tokens: z.number().int().nonnegative().nullable().optional(),
+        audio_tokens: z.number().int().nonnegative().nullable().optional(),
+        image_tokens: z.number().int().nonnegative().nullable().optional(),
+        cached_tokens: z.number().int().nonnegative().nullable().optional(),
+      })
+      .strict()
+      .optional(),
+    output_token_details: z
+      .object({
+        text_tokens: z.number().int().nonnegative().nullable().optional(),
+        audio_tokens: z.number().int().nonnegative().nullable().optional(),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict();
+export type RealtimeResponseUsage = z.infer<typeof realtimeResponseUsageSchema>;
+
+// Documented `conversation.item.input_audio_transcription.completed` usage
+// shape for ASR. https://platform.openai.com/docs/guides/realtime-transcription
+export const transcriptionCompletedUsageSchema = z
+  .object({
+    type: z.enum(["tokens", "duration"]),
+    seconds: z.number().nonnegative().nullable().optional(),
+    input_tokens: z.number().int().nonnegative().nullable().optional(),
+    output_tokens: z.number().int().nonnegative().nullable().optional(),
+    total_tokens: z.number().int().nonnegative().nullable().optional(),
+  })
+  .strict();
+export type TranscriptionCompletedUsage = z.infer<typeof transcriptionCompletedUsageSchema>;
+
+// Consumed usage fields from the OpenAI Responses API payload returned by
+// /v1/responses. Unrelated/forward-compatible fields on the payload are
+// explicitly permitted (passthrough); only the two consumed token counts are
+// validated, and a missing/null/non-numeric count is never defaulted to zero
+// -- it is treated as unpriceable by the caller.
+export const responsesProviderUsageSchema = z
+  .object({
+    input_tokens: z.number().int().nonnegative().nullable().optional(),
+    output_tokens: z.number().int().nonnegative().nullable().optional(),
+  })
+  .passthrough();
+export type ResponsesProviderUsage = z.infer<typeof responsesProviderUsageSchema>;
+
+export const evaluationRequestSchema = z
+  .object({
+    sessionId: z.string().uuid(),
+    retry: z.boolean().optional().default(false),
+  })
+  .strict();
+export type EvaluationRequest = z.infer<typeof evaluationRequestSchema>;
+
+export const categoryReportSchema = z
+  .object({
+    name: z.enum(CATEGORIES),
+    status: z.enum(["scored", "insufficient_evidence"]),
+    score: z.number().min(0).max(10).optional(),
+    citations: z.array(evidenceIdSchema),
+  })
+  .strict();
+
+export const observationSchema = z
+  .object({
+    timestampMs: timestampMsSchema,
+    citation: evidenceIdSchema,
+    text: z.string().min(1),
+  })
+  .strict();
+
+export const reportSchema = z
+  .object({
+    summary: z.string().min(1),
+    strengths: z.array(z.string()),
+    weaknesses: z.array(z.string()),
+    categories: z.array(categoryReportSchema),
+    observations: z.array(observationSchema).min(3),
+    recommendations: z.array(z.string().min(1)).min(3),
+  })
+  .strict();
+export type Report = z.infer<typeof reportSchema>;

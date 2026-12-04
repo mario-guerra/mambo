@@ -1,12 +1,203 @@
 "use client";
-import { useEffect,useRef,useState } from "react";
-import { canStart, config } from "@/src/contracts";
-type Phase="landing"|"connecting"|"live"|"paused"|"evaluating"|"results"|"error";
-export default function Home(){const [phase,setPhase]=useState<Phase>("landing"),[consent,setConsent]=useState(false),[status,setStatus]=useState({camera:false,microphone:false,display:false}),[seconds,setSeconds]=useState(0),[message,setMessage]=useState("");const camera=useRef<MediaStream | undefined>(undefined), display=useRef<MediaStream | undefined>(undefined); const startable=canStart(status.camera,status.microphone,status.display,consent);
-const watch=(stream:MediaStream, kind:"camera"|"microphone"|"display")=>stream.getTracks().forEach(t=>t.onended=()=>{setStatus(s=>({...s,[kind]:false}));if(phase==="live")setPhase("paused")});
-async function media(){try{const c=await navigator.mediaDevices.getUserMedia({video:true,audio:true});camera.current=c;watch(c,"camera");watch(c,"microphone");setStatus(s=>({...s,camera:true,microphone:true}));}catch{setMessage("Camera and microphone permission is required.")}}
-async function share(){try{const d=await navigator.mediaDevices.getDisplayMedia({video:true});display.current=d;watch(d,"display");setStatus(s=>({...s,display:true}));}catch{setMessage("Screen sharing is required.")}}
-useEffect(()=>{if(phase!=="live")return;const timer=setInterval(()=>setSeconds(s=>s+1),1000);return()=>clearInterval(timer)},[phase]);
-function reset(){camera.current?.getTracks().forEach(t=>t.stop());display.current?.getTracks().forEach(t=>t.stop());setStatus({camera:false,microphone:false,display:false});setSeconds(0);setConsent(false);setPhase("landing")}
-if(phase==="results")return <main><h1>Session results</h1><p>Evaluation is available after server validation.</p><p className="score">Overall score · — / 100</p><button onClick={reset}>Start New Session</button></main>;
-return <main><header><h1>Practice room</h1><span>{phase==="live"?`${seconds}s active`:phase}</span></header><section><h2>{phase==="landing"?"Prepare your session":"Live session"}</h2><div className="status"><p>Camera {status.camera?"ready":"missing"}</p><p>Microphone {status.microphone?"ready":"missing"}</p><p>Screen {status.display?"ready":"missing"}</p></div>{phase==="landing"&&<><button onClick={media}>Enable camera & microphone</button><button onClick={share}>Share screen</button><label><input type="checkbox" checked={consent} onChange={e=>setConsent(e.target.checked)}/> I consent to live evaluation.</label><button disabled={!startable} onClick={()=>setPhase("live")}>Start Session</button><p>{!startable&&"Start requires camera, microphone, screen sharing, and consent."}</p></>}{phase==="live"&&<><p>AI participation is audio-only. Frames sample every {config.frameSamplingIntervalSeconds} seconds.</p><button onClick={()=>setPhase("evaluating")}>End Session</button></>}{phase==="paused"&&<><p>Paused because a required input was lost. Active time and evidence collection are frozen.</p><button disabled={!startable} onClick={()=>setPhase("live")}>Reconnect</button><button onClick={()=>setPhase("evaluating")}>End Session</button></>}{phase==="evaluating"&&<><p>Evaluating bounded evidence…</p><button onClick={()=>setPhase("results")}>View Results</button></>}{message&&<p role="alert">{message}</p>}</section></main>}
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { RealtimeSessionController } from "@/src/realtimeController";
+import { createBrowserAdapters } from "@/src/browser/adapters";
+import { AppBar } from "@/app/components/AppBar";
+import { Landing } from "@/app/components/Landing";
+import { LiveSession } from "@/app/components/LiveSession";
+import { Results } from "@/app/components/Results";
+import type { Report } from "@/src/schemas";
+
+export default function Home() {
+  const cameraVideoRef = useRef<HTMLVideoElement | null>(null);
+  const screenVideoRef = useRef<HTMLVideoElement | null>(null);
+  const [message, setMessage] = useState("");
+  const [seconds, setSeconds] = useState(0);
+
+  const controllerRef = useRef<RealtimeSessionController | undefined>(undefined);
+  if (!controllerRef.current) {
+    controllerRef.current = new RealtimeSessionController(
+      createBrowserAdapters({
+        cameraVideo: () => cameraVideoRef.current,
+        screenVideo: () => screenVideoRef.current,
+      }),
+    );
+  }
+  const controller = controllerRef.current;
+
+  useSyncExternalStore(
+    (onChange) => controller.subscribe(onChange),
+    () => controller.phase,
+    () => controller.phase,
+  );
+
+  // Keep the rendered camera/screen <video> tiles bound to the controller's
+  // live MediaStream objects whenever they change (initial acquisition or
+  // input-loss reacquisition), so the session UI shows the real feeds
+  // instead of placeholder chrome.
+  useEffect(() => {
+    const cameraStream = controller.getCameraStream() as unknown as MediaStream | undefined;
+    if (cameraVideoRef.current) cameraVideoRef.current.srcObject = cameraStream ?? null;
+  }, [controller, controller.inputs.camera, controller.phase]);
+
+  useEffect(() => {
+    const screenStream = controller.getScreenStream() as unknown as MediaStream | undefined;
+    if (screenVideoRef.current) screenVideoRef.current.srcObject = screenStream ?? null;
+  }, [controller, controller.inputs.screen, controller.phase]);
+
+  const secondsSinceLastFrameSampleRef = useRef(0);
+
+  useEffect(() => {
+    if (controller.phase !== "live") return;
+    secondsSinceLastFrameSampleRef.current = 0;
+    const timer = setInterval(() => {
+      setSeconds((s) => s + 1);
+      const capReached = controller.tickClock(1);
+      controller.checkCutoff();
+      if (capReached) {
+        void controller.endSession();
+        return;
+      }
+      secondsSinceLastFrameSampleRef.current += 1;
+      if (secondsSinceLastFrameSampleRef.current >= controller.frameIntervalSeconds) {
+        secondsSinceLastFrameSampleRef.current = 0;
+        controller.sampleFrames();
+      }
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [controller, controller.phase]);
+
+  async function enableCameraMic() {
+    try {
+      await controller.acquireCameraAndMicrophone();
+      setMessage("");
+    } catch {
+      setMessage("Camera and microphone permission is required.");
+    }
+  }
+
+  async function shareScreen() {
+    try {
+      await controller.acquireScreen();
+      setMessage("");
+    } catch {
+      setMessage("Screen sharing is required.");
+    }
+  }
+
+  async function start() {
+    try {
+      setSeconds(0);
+      await controller.startSession();
+    } catch {
+      setMessage("Could not start the realtime session.");
+    }
+  }
+
+  async function endSession() {
+    await controller.endSession();
+  }
+
+  async function reconnect(kind: "camera" | "microphone" | "screen") {
+    try {
+      await controller.reacquireInput(kind);
+    } catch {
+      setMessage(`Could not reacquire ${kind}.`);
+    }
+  }
+
+  function copyReport() {
+    const report = controller.lastReport as Report | undefined;
+    if (report) void navigator.clipboard?.writeText(JSON.stringify(report, null, 2));
+  }
+
+  function startNew() {
+    window.location.reload();
+  }
+
+  const statusLabel =
+    {
+      landing: "Preparing",
+      connecting: "Connecting",
+      awaiting_greeting: "Connecting",
+      live: "Live",
+      paused_input_loss: "Paused · input lost",
+      paused_cutoff: "Paused · spend cutoff",
+      paused_budget: "Paused · response budget reached",
+      paused_frame_cap: "Paused · frame cap reached",
+      ending: "Ending session",
+      fail_closed_transcription_timeout: "Fail-closed · settlement timeout",
+      fail_closed_usage_unconfirmed: "Fail-closed · usage unconfirmed",
+      evaluating: "Evaluating",
+      results: "Results",
+      error: "Error",
+    }[controller.phase] ?? controller.phase;
+
+  return (
+    <main>
+      <AppBar status={statusLabel} seconds={controller.phase === "live" || controller.phase.startsWith("paused") ? seconds : undefined} />
+
+      {controller.phase === "landing" && (
+        <Landing
+          camera={controller.inputs.camera}
+          microphone={controller.inputs.microphone}
+          screen={controller.inputs.screen}
+          consent={controller.inputs.consent}
+          startable={controller.canStart()}
+          message={message}
+          onEnableCameraMic={enableCameraMic}
+          onShareScreen={shareScreen}
+          onConsentChange={(checked) => controller.setConsent(checked)}
+          onStart={start}
+        />
+      )}
+
+      {(controller.phase === "live" ||
+        controller.phase === "paused_input_loss" ||
+        controller.phase === "paused_cutoff" ||
+        controller.phase === "paused_budget" ||
+        controller.phase === "paused_frame_cap" ||
+        controller.phase === "connecting" ||
+        controller.phase === "awaiting_greeting") && (
+        <LiveSession
+          phase={controller.phase}
+          inputs={controller.inputs}
+          onEndSession={endSession}
+          onReconnect={reconnect}
+          cameraVideoRef={cameraVideoRef}
+          screenVideoRef={screenVideoRef}
+        />
+      )}
+
+      {(controller.phase === "results" || controller.phase === "error") && (
+        <Results
+          report={controller.lastReport as Report | undefined}
+          onCopy={copyReport}
+          onStartNew={startNew}
+          onRetry={() => void controller.retryEvaluation()}
+          failure={controller.getFailure()}
+        />
+      )}
+
+      {controller.phase === "ending" && (
+        <section className="max-w-3xl mx-auto p-4">
+          <p>Ending session: settling transcription and confirming usage before evaluation…</p>
+        </section>
+      )}
+
+      {controller.phase === "fail_closed_transcription_timeout" && (
+        <section className="max-w-3xl mx-auto p-4">
+          <p className="text-danger">
+            Transcription settlement timed out. The session remains in a fail-closed state; evidence was not flushed.
+          </p>
+        </section>
+      )}
+
+      {controller.phase === "fail_closed_usage_unconfirmed" && (
+        <section className="max-w-3xl mx-auto p-4">
+          <p className="text-danger">Usage accounting could not be confirmed. The session remains fail-closed.</p>
+        </section>
+      )}
+    </main>
+  );
+}

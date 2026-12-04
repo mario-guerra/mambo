@@ -1,16 +1,71 @@
-import { z } from "zod";
-export const CATEGORIES = ["Presence","Dress Code","Body Language","Communication","Conversation","Environment","Screen Content","Screen Activity","Professionalism","Overall Performance"] as const;
-export type Category = typeof CATEGORIES[number];
-export const FAIRNESS_PROMPT = "Evaluations must be evidence-based, avoid judgments about physical attractiveness, protected characteristics, personality or inferred emotions, and flag insufficient evidence.";
-export const config = Object.freeze({ sessionDurationCapSeconds: 900, frameSamplingIntervalSeconds: 5, maxFramesPerStream: 120, imageMaxWidth: 640, imageMaxHeight: 360, jpegQuality: 0.7, maxEncodedFrameBytes: 45_000, maxTranscriptTurns: 200, maxEvaluationRequestBytes: 10_800_000, realtimeModel: "gpt-realtime", evaluationModel: "gpt-4.1-mini", pricingSnapshotDate: "2026-12-03", rates: { "input_text": 0.4, "cached_input_text": 0.1, "output_text": 1.6, "input_image": 1.0, "input_audio": 32, "output_audio": 64 } });
-export type Source = "camera" | "screen" | "participant" | "assistant";
-export type Evidence = { id:string; timestampMs:number; source:Source; text?:string; jpegBase64?:string; width?:number; height?:number };
-export const normalizeInterval = (value:number) => Number.isInteger(value) && value >= 2 && value <= 15 ? value : config.frameSamplingIntervalSeconds;
-export const canStart = (camera:boolean, microphone:boolean, display:boolean, consent:boolean) => camera && microphone && display && consent;
-export const uniqueEvidence = (items:Evidence[]) => { const ids = new Set<string>(); for (const item of items) { if (!item.id || ids.has(item.id)) throw new Error("Duplicate or missing evidence identifier"); ids.add(item.id); } return items; };
-export const usageSchema = z.object({ eventId:z.string().max(200), sequence:z.number().int().nonnegative(), cumulative:z.boolean(), dimensions:z.record(z.number().nonnegative()).refine(v => Object.keys(v).length > 0) }).strict();
-export const reportSchema = z.object({ summary:z.string(), strengths:z.array(z.string()), weaknesses:z.array(z.string()), categories:z.array(z.object({ name:z.enum(CATEGORIES), score:z.number().min(0).max(10).optional(), status:z.enum(["scored","insufficient_evidence"]), citations:z.array(z.string()) })), observations:z.array(z.object({ timestampMs:z.number(), citation:z.string(), text:z.string() })), recommendations:z.array(z.string()) });
-export type Report = z.infer<typeof reportSchema>;
-export function validateReport(input:unknown, evidence:Evidence[]):Report { const report=reportSchema.parse(input); const ids=new Map(evidence.map(x=>[x.id,x])); if (report.categories.length !== 10 || new Set(report.categories.map(x=>x.name)).size !== 10) throw new Error("Report must contain exactly ten unique categories"); for(const category of report.categories) { if(category.status === "scored" && (!category.score || !category.citations.length)) throw new Error("Scored category lacks evidence"); if(category.status === "insufficient_evidence" && category.score !== undefined) throw new Error("Insufficient category has score"); for(const id of category.citations) if(!ids.has(id)) throw new Error("Unknown citation"); } if(report.observations.length<3 || report.recommendations.length<3) throw new Error("Report lacks minimum observations or recommendations"); for(const observation of report.observations) { const cited=ids.get(observation.citation); if(!cited || cited.timestampMs !== observation.timestampMs) throw new Error("Invalid observation citation or timestamp"); } return report; }
-export function estimateCost(dimensions:Record<string,number>) { let total=0; for(const [dimension, units] of Object.entries(dimensions)) { const rate=config.rates[dimension as keyof typeof config.rates]; if(rate === undefined) return null; total += units / 1_000_000 * rate; } return Number(total.toFixed(6)); }
-export function evaluationPrompt(evidence:Evidence[]) { return `${FAIRNESS_PROMPT}\nCategories: ${CATEGORIES.join(", ")}\nEvidence:\n${evidence.map(e=>`${e.id} | ${e.timestampMs} | ${e.source}${e.text ? ` | ${e.text}` : ""}`).join("\n")}`; }
+import { config, estimateCost, canStart, normalizeInterval } from "./config";
+import { CATEGORIES, reportSchema, type Report } from "./schemas";
+import type { EvidenceEnvelope } from "./schemas";
+
+export { config, estimateCost, canStart, normalizeInterval, CATEGORIES };
+export type { Report };
+
+export const FAIRNESS_PROMPT =
+  "Evaluations must be evidence-based, avoid judgments about physical attractiveness, protected characteristics, personality or inferred emotions, and flag insufficient evidence.";
+
+export function uniqueEvidence<T extends { id: string }>(items: T[]): T[] {
+  const ids = new Set<string>();
+  for (const item of items) {
+    if (!item.id || ids.has(item.id)) throw new Error("Duplicate or missing evidence identifier");
+    ids.add(item.id);
+  }
+  return items;
+}
+
+export function evaluationPrompt(evidence: EvidenceEnvelope): string {
+  const transcriptLines = evidence.transcript
+    .map((t) => `${t.id} | ${t.timestampMs} | ${t.source} | ${t.text}`)
+    .join("\n");
+  const frameLines = evidence.frames.map((f) => `${f.id} | ${f.timestampMs} | ${f.source}`).join("\n");
+  return [
+    FAIRNESS_PROMPT,
+    `Categories (exactly these ten, every category must appear exactly once): ${CATEGORIES.join(", ")}`,
+    "Require at least three timestamped evidence-supported observations and at least three concrete actionable recommendations.",
+    "If bounded evidence cannot support those minima, explicitly fail by marking affected categories insufficient_evidence and explain in the summary.",
+    "Transcript:",
+    transcriptLines || "(no transcript evidence)",
+    "Frames (attached separately as input_image content, referenced here by id):",
+    frameLines || "(no frame evidence)",
+  ].join("\n");
+}
+
+/**
+ * Validates a parsed provider report against the structured evaluation
+ * report schema, then enforces the cross-field invariants this product
+ * requires: exactly ten unique categories, consistent scored/
+ * insufficient-evidence shape, citations that resolve to real evidence, and
+ * observation timestamps that match their cited evidence.
+ */
+export function validateReport(input: unknown, evidence: EvidenceEnvelope): Report {
+  const report = reportSchema.parse(input);
+  const byId = new Map<string, { timestampMs: number }>();
+  for (const turn of evidence.transcript) byId.set(turn.id, turn);
+  for (const frame of evidence.frames) byId.set(frame.id, frame);
+
+  if (report.categories.length !== CATEGORIES.length || new Set(report.categories.map((c) => c.name)).size !== CATEGORIES.length) {
+    throw new Error("Report must contain exactly ten unique categories");
+  }
+  for (const category of report.categories) {
+    if (category.status === "scored" && (category.score === undefined || category.citations.length === 0)) {
+      throw new Error("Scored category lacks evidence");
+    }
+    if (category.status === "insufficient_evidence" && category.score !== undefined) {
+      throw new Error("Insufficient-evidence category must not carry a score");
+    }
+    for (const id of category.citations) if (!byId.has(id)) throw new Error("Unknown citation");
+  }
+  if (report.observations.length < 3) throw new Error("Report lacks minimum observations");
+  if (report.recommendations.length < 3) throw new Error("Report lacks minimum recommendations");
+  for (const observation of report.observations) {
+    const cited = byId.get(observation.citation);
+    if (!cited || cited.timestampMs !== observation.timestampMs) {
+      throw new Error("Invalid observation citation or timestamp");
+    }
+  }
+  return report;
+}

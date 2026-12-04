@@ -1,0 +1,6 @@
+base = "668fb149ee906f916134aff4b73b262c89d677a8"
+
+[[declarations]]
+path = "products/video-call-evaluation/app/style.css"
+categories = ["deletion"]
+justification = "Replaced by the Rehearsal Dark design-token system (app/globals.css with canonical CSS custom properties referenced by Tailwind), per MAMBO-10-02-01 section 3; the legacy placeholder stylesheet is superseded and no longer referenced by any route or component."

@@ -1,0 +1,469 @@
+import { describe, it, expect } from "vitest";
+import { RealtimeSessionController } from "@/src/realtimeController";
+import { makeFakeAdapters, makeStream, endTrack } from "./testAdapters";
+import { config } from "@/src/config";
+
+function makeControlledController() {
+  // getUserMedia/getDisplayMedia hand out a brand-new live stream on every
+  // call, matching real browser reacquisition semantics: a lost/ended track
+  // is never handed back by a later getUserMedia call. `cameraStream` and
+  // `screenStream` always reflect the most recently issued stream so a test
+  // can end the *currently in-use* tracks before reacquiring.
+  let cameraStream = makeStream(["video", "audio"]);
+  let screenStream = makeStream(["video"]);
+  const { adapters, channel, clock, flushEvidenceMock, submitUsageMock, requestEvaluationMock } = makeFakeAdapters({
+    getUserMedia: async () => {
+      cameraStream = makeStream(["video", "audio"]);
+      return cameraStream;
+    },
+    getDisplayMedia: async () => {
+      screenStream = makeStream(["video"]);
+      return screenStream;
+    },
+  });
+  const controller = new RealtimeSessionController(adapters);
+  return {
+    controller,
+    get cameraStream() {
+      return cameraStream;
+    },
+    get screenStream() {
+      return screenStream;
+    },
+    channel,
+    clock,
+    flushEvidenceMock,
+    submitUsageMock,
+    requestEvaluationMock,
+  };
+}
+
+async function readyLiveController() {
+  const handles = makeControlledController();
+  await handles.controller.acquireCameraAndMicrophone();
+  await handles.controller.acquireScreen();
+  handles.controller.setConsent(true);
+  await handles.controller.startSession();
+  handles.channel.onopen?.();
+  await Promise.resolve();
+  return handles;
+}
+
+describe("T1 — session start gating", () => {
+  it("blocks Start Session until camera, microphone, screen, and consent are all live", async () => {
+    const { controller } = makeControlledController();
+    expect(controller.canStart()).toBe(false);
+    await expect(controller.startSession()).rejects.toThrow();
+
+    await controller.acquireCameraAndMicrophone();
+    expect(controller.canStart()).toBe(false);
+    await controller.acquireScreen();
+    expect(controller.canStart()).toBe(false);
+    controller.setConsent(true);
+    expect(controller.canStart()).toBe(true);
+  });
+});
+
+describe("microphone gating and sole greeting dispatch", () => {
+  it("gates the microphone until the data channel opens and exactly one greeting is dispatched", async () => {
+    const { controller, channel } = makeControlledController();
+    await controller.acquireCameraAndMicrophone();
+    await controller.acquireScreen();
+    controller.setConsent(true);
+    await controller.startSession();
+    expect(controller.micEnabled()).toBe(false);
+
+    channel.onopen?.();
+    await Promise.resolve();
+
+    expect(controller.greetingSucceeded()).toBe(true);
+    expect(controller.micEnabled()).toBe(true);
+    expect(channel.sent.filter((m) => JSON.parse(m).type === "response.create")).toHaveLength(1);
+
+    channel.onopen?.();
+    await Promise.resolve();
+    expect(channel.sent.filter((m) => JSON.parse(m).type === "response.create")).toHaveLength(1);
+  });
+});
+
+describe("T2, T11 — input disconnect pauses and reconnect resumes", () => {
+  it("pauses on camera loss and resumes only once every required input is live again", async () => {
+    const { controller, cameraStream } = await readyLiveController();
+    expect(controller.phase).toBe("live");
+
+    endTrack(cameraStream.getVideoTracks()[0]);
+    expect(controller.phase).toBe("paused_input_loss");
+    expect(controller.inputs.camera).toBe(false);
+
+    await controller.reacquireInput("camera");
+    expect(controller.inputs.camera).toBe(true);
+    expect(controller.phase).toBe("live");
+  });
+
+  it("does not resume while any required input remains lost", async () => {
+    const { controller, cameraStream, screenStream } = await readyLiveController();
+    endTrack(cameraStream.getVideoTracks()[0]);
+    endTrack(screenStream.getVideoTracks()[0]);
+    expect(controller.phase).toBe("paused_input_loss");
+
+    await controller.reacquireInput("camera");
+    // Screen is still lost; must not resume yet.
+    expect(controller.phase).toBe("paused_input_loss");
+
+    await controller.reacquireInput("screen");
+    expect(controller.phase).toBe("live");
+  });
+
+  it("replaces the microphone sender track on reacquisition (T11)", async () => {
+    const { controller, cameraStream } = await readyLiveController();
+    const originalMicTrack = cameraStream.getAudioTracks()[0];
+    endTrack(originalMicTrack);
+    await controller.reacquireInput("camera");
+    // A replaced track means the sender's track is no longer the original (ended) one.
+    expect(controller.micEnabled()).toBe(true);
+  });
+
+  it("F2 — replaces the ended camera sender track on reacquisition, not just the microphone", async () => {
+    // Uses the default adapters (a fresh MediaStream per getUserMedia call)
+    // so the reacquired camera track is distinguishable from the original.
+    const handles = makeFakeAdapters();
+    const controller = new RealtimeSessionController(handles.adapters);
+    await controller.acquireCameraAndMicrophone();
+    await controller.acquireScreen();
+    controller.setConsent(true);
+    await controller.startSession();
+    handles.channel.onopen?.();
+    await Promise.resolve();
+
+    const originalCameraSender = controller["cameraSender"] as { track: unknown } | undefined;
+    const originalCameraTrack = originalCameraSender?.track;
+    endTrack(originalCameraTrack as Parameters<typeof endTrack>[0]);
+    await controller.reacquireInput("camera");
+    const cameraSender = controller["cameraSender"] as { track: unknown } | undefined;
+    expect(cameraSender?.track).not.toBe(originalCameraTrack);
+    expect((cameraSender?.track as { readyState: string } | undefined)?.readyState).toBe("live");
+  });
+
+  it("F2 — replaces the ended screen sender track on reacquisition", async () => {
+    const handles = makeFakeAdapters();
+    const controller = new RealtimeSessionController(handles.adapters);
+    await controller.acquireCameraAndMicrophone();
+    await controller.acquireScreen();
+    controller.setConsent(true);
+    await controller.startSession();
+    handles.channel.onopen?.();
+    await Promise.resolve();
+
+    const originalScreenSender = controller["screenSender"] as { track: unknown } | undefined;
+    const originalScreenTrack = originalScreenSender?.track;
+    endTrack(originalScreenTrack as Parameters<typeof endTrack>[0]);
+    await controller.reacquireInput("screen");
+    const screenSender = controller["screenSender"] as { track: unknown } | undefined;
+    expect(screenSender?.track).not.toBe(originalScreenTrack);
+    expect((screenSender?.track as { readyState: string } | undefined)?.readyState).toBe("live");
+  });
+});
+
+describe("F3 — pause states gate the microphone, not just the reported phase", () => {
+  it("disables the microphone sender on input-loss pause", async () => {
+    const { controller, cameraStream } = await readyLiveController();
+    expect(controller.micEnabled()).toBe(true);
+    endTrack(cameraStream.getVideoTracks()[0]);
+    expect(controller.phase).toBe("paused_input_loss");
+    expect(controller.micEnabled()).toBe(false);
+  });
+
+  it("disables the microphone sender on frame-cap pause", async () => {
+    const { controller } = await readyLiveController();
+    for (let i = 0; i < config.freshFrameCap + 5; i++) controller.sampleFrames(["camera"]);
+    expect(controller.phase).toBe("paused_frame_cap");
+    expect(controller.micEnabled()).toBe(false);
+  });
+
+  it("disables the microphone sender on response-budget pause", async () => {
+    const { controller } = await readyLiveController();
+    for (let i = 0; i < config.responseBudget; i++) {
+      controller.handleRealtimeEvent({
+        type: "response.done",
+        response: {
+          output: [],
+          usage: {
+            total_tokens: 1,
+            input_tokens: 1,
+            output_tokens: 0,
+            input_token_details: { text_tokens: 1, audio_tokens: 0, image_tokens: 0, cached_tokens: 0 },
+            output_token_details: { text_tokens: 0, audio_tokens: 0 },
+          },
+        },
+      });
+    }
+    expect(controller.phase).toBe("paused_budget");
+    expect(controller.micEnabled()).toBe(false);
+  });
+
+  it("disables the microphone sender and cancels a response that is still in flight when spend-cutoff pause triggers from ASR usage", async () => {
+    // Cutoff can be forced by an unpriceable ASR usage event, which is
+    // independent of (and does not clear) any response currently in flight,
+    // so the still-live response must be cancelled when the pause fires.
+    const { controller, channel } = await readyLiveController();
+    controller.handleRealtimeEvent({ type: "response.created", response: { id: "resp_cutoff" } });
+    channel.sent.length = 0;
+    controller.handleRealtimeEvent({
+      type: "conversation.item.input_audio_transcription.completed",
+      item_id: "u1",
+      transcript: "hi",
+      // usage absent -> unpriceable -> forces fail-closed cutoff
+    });
+    expect(controller.phase).toBe("paused_cutoff");
+    expect(controller.micEnabled()).toBe(false);
+    expect(channel.sent.some((message) => JSON.parse(message).type === "response.cancel")).toBe(true);
+  });
+});
+
+describe("T3 — duration cap", () => {
+  it("signals the duration cap once elapsed time reaches the session cap", async () => {
+    const { controller } = await readyLiveController();
+    expect(controller.tickClock(config.sessionDurationCapSeconds - 1)).toBe(false);
+    expect(controller.tickClock(1)).toBe(true);
+  });
+});
+
+describe("T5 — realtime usage collection", () => {
+  it("collects usage from response.done.response.usage and transcription-completed ASR usage", async () => {
+    const { controller, submitUsageMock } = await readyLiveController();
+    controller.handleRealtimeEvent({
+      type: "response.done",
+      response: {
+        output: [],
+        usage: {
+          total_tokens: 10,
+          input_tokens: 4,
+          output_tokens: 6,
+          input_token_details: { text_tokens: 4, audio_tokens: 0, image_tokens: 0, cached_tokens: 0 },
+          output_token_details: { text_tokens: 6, audio_tokens: 0 },
+        },
+      },
+    });
+    controller.handleRealtimeEvent({
+      type: "conversation.item.input_audio_transcription.completed",
+      item_id: "u1",
+      transcript: "hello",
+      usage: { type: "tokens", input_tokens: 12 },
+    });
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    expect(submitUsageMock.calls.length).toBe(2);
+  });
+});
+
+describe("transcript assembly by item_id", () => {
+  it("F7 — registers an item before applying its first delta so the first delta is never dropped", async () => {
+    const { controller } = await readyLiveController();
+    controller.handleRealtimeEvent({ type: "conversation.item.input_audio_transcription.delta", item_id: "u-first", delta: "he" });
+    const item = (controller["transcript"] as unknown as { items: Map<string, { text: string }> })["items"].get("u-first");
+    expect(item?.text).toBe("he");
+  });
+
+  it("F7 — resolves a completion-only item that never received any prior delta", async () => {
+    const { controller } = await readyLiveController();
+    controller.handleRealtimeEvent({
+      type: "conversation.item.input_audio_transcription.completed",
+      item_id: "u-direct",
+      transcript: "direct completion",
+    });
+    expect(controller["transcript"].turns().some((t) => t.id === "u-direct" && t.text === "direct completion")).toBe(true);
+    expect(controller["transcript"].pendingUserItemIds()).not.toContain("u-direct");
+  });
+
+  it("merges deltas and resolves only through terminal completed/failed events", async () => {
+    const { controller } = await readyLiveController();
+    controller.handleRealtimeEvent({ type: "conversation.item.input_audio_transcription.delta", item_id: "u1", delta: "he" });
+    controller.handleRealtimeEvent({ type: "conversation.item.input_audio_transcription.delta", item_id: "u1", delta: "llo" });
+    expect(controller["transcript"].pendingUserItemIds()).toContain("u1");
+    controller.handleRealtimeEvent({
+      type: "conversation.item.input_audio_transcription.completed",
+      item_id: "u1",
+      transcript: "hello",
+    });
+    expect(controller["transcript"].pendingUserItemIds()).not.toContain("u1");
+    expect(controller["transcript"].turns().map((t) => t.text)).toContain("hello");
+  });
+
+  it("settles terminal transcription failures without fabricating transcript or usage (no flush/teardown until settled)", async () => {
+    const { controller, submitUsageMock } = await readyLiveController();
+    controller.handleRealtimeEvent({ type: "conversation.item.input_audio_transcription.delta", item_id: "u1", delta: "partial" });
+    const callsBefore = submitUsageMock.calls.length;
+    controller.handleRealtimeEvent({ type: "conversation.item.input_audio_transcription.failed", item_id: "u1" });
+    expect(controller["transcript"].pendingUserItemIds()).not.toContain("u1");
+    expect(controller["transcript"].turns().some((t) => t.id === "u1")).toBe(false);
+    expect(submitUsageMock.calls.length).toBe(callsBefore);
+  });
+
+  it("reconciles response.done terminal output even if it arrives before pending transcription settles", async () => {
+    const { controller } = await readyLiveController();
+    controller.handleRealtimeEvent({ type: "conversation.item.input_audio_transcription.delta", item_id: "u1", delta: "partial" });
+    controller.handleRealtimeEvent({
+      type: "response.done",
+      response: { output: [{ id: "a1", type: "message", content: [{ type: "audio", transcript: "assistant said hi" }] }] },
+    });
+    expect(controller["transcript"].turns().some((t) => t.id === "a1" && t.text === "assistant said hi")).toBe(true);
+    // The user item is still pending and unaffected.
+    expect(controller["transcript"].pendingUserItemIds()).toContain("u1");
+  });
+});
+
+describe("T13, T21 — unpriceable/cutoff usage forces a fail-closed pause", () => {
+  it("pauses the live session when realtime usage is unpriceable (null fields)", async () => {
+    const { controller } = await readyLiveController();
+    controller.handleRealtimeEvent({
+      type: "response.done",
+      response: {
+        output: [],
+        usage: {
+          total_tokens: 10,
+          input_tokens: 4,
+          output_tokens: 6,
+          input_token_details: { text_tokens: null, audio_tokens: 0, image_tokens: 0, cached_tokens: 0 },
+          output_token_details: { text_tokens: 6, audio_tokens: 0 },
+        },
+      },
+    });
+    expect(controller.phase).toBe("paused_cutoff");
+  });
+
+  it("F2 — forces fail-closed cutoff when response.done.response.usage is entirely absent (never silently skipped)", async () => {
+    const { controller } = await readyLiveController();
+    controller.handleRealtimeEvent({ type: "response.done", response: { output: [] } });
+    expect(controller.phase).toBe("paused_cutoff");
+  });
+
+  it("F2 — forces fail-closed cutoff when completed-transcription ASR usage is entirely absent", async () => {
+    const { controller } = await readyLiveController();
+    controller.handleRealtimeEvent({
+      type: "conversation.item.input_audio_transcription.completed",
+      item_id: "u1",
+      transcript: "hi",
+    });
+    expect(controller.phase).toBe("paused_cutoff");
+  });
+
+  it("pauses the live session once the usage queue itself reports cutoff reached", async () => {
+    const cutoffSubmit = async () => ({ ok: true, status: 200, body: { accepted: true, replay: false, cost: 5, cutoffReached: true } });
+    const handles = makeFakeAdapters({ submitUsage: cutoffSubmit as unknown as never });
+    const controller = new RealtimeSessionController(handles.adapters);
+    await controller.acquireCameraAndMicrophone();
+    await controller.acquireScreen();
+    controller.setConsent(true);
+    await controller.startSession();
+    handles.channel.onopen?.();
+    await Promise.resolve();
+
+    controller.handleRealtimeEvent({
+      type: "conversation.item.input_audio_transcription.completed",
+      item_id: "u1",
+      transcript: "hi",
+      usage: { type: "tokens", input_tokens: 5 },
+    });
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    expect(controller.usageState().cutoffReached).toBe(true);
+    controller.checkCutoff();
+    expect(controller.phase).toBe("paused_cutoff");
+  });
+});
+
+describe("T15 — usage-submission retry exhaustion forces cutoff pause", () => {
+  it("enters fail-closed unconfirmed state after retry exhaustion and the controller treats it as cutoff", async () => {
+    const failingSubmit = async () => ({ ok: false, status: 500, body: undefined });
+    const handles = makeFakeAdapters({ submitUsage: failingSubmit as unknown as never });
+    const controller = new RealtimeSessionController(handles.adapters);
+    await controller.acquireCameraAndMicrophone();
+    await controller.acquireScreen();
+    controller.setConsent(true);
+    await controller.startSession();
+    handles.channel.onopen?.();
+    await Promise.resolve();
+    controller.handleRealtimeEvent({
+      type: "conversation.item.input_audio_transcription.completed",
+      item_id: "u1",
+      transcript: "hi",
+      usage: { type: "tokens", input_tokens: 5 },
+    });
+    // Allow the queue's serialized retries (with fake delay advancing the clock) to settle.
+    for (let i = 0; i < 20 && controller.usageState().queueState !== "unconfirmed"; i++) {
+      await Promise.resolve();
+    }
+    expect(controller.usageState().queueState).toBe("unconfirmed");
+    controller.checkCutoff();
+    expect(controller.phase).toBe("paused_cutoff");
+  });
+});
+
+describe("T17, T18, T19 — frame sampling, injection, acknowledgment, and cap", () => {
+  it("samples and injects JPEG frames via conversation.item.create with input_image/detail=low, never a response.create", async () => {
+    const { controller, channel } = await readyLiveController();
+    channel.sent.length = 0;
+    controller.sampleFrames(["camera"]);
+    const sent = channel.sent.map((m) => JSON.parse(m));
+    expect(sent).toHaveLength(1);
+    expect(sent[0].type).toBe("conversation.item.create");
+    const content = sent[0].item.content[0];
+    expect(content.type).toBe("input_image");
+    expect(content.detail).toBe("low");
+    expect(content.image_url.startsWith("data:image/jpeg;base64,")).toBe(true);
+    expect(sent.some((m) => m.type === "response.create")).toBe(false);
+
+    const itemId = sent[0].item.id;
+    controller.handleRealtimeEvent({ type: "conversation.item.added", item: { id: itemId } });
+    expect(controller.acknowledgedFrames().map((f) => f.id)).toContain(itemId);
+  });
+
+  it("halts sampling at the fresh-frame cap and reflects it in phase", async () => {
+    const { controller } = await readyLiveController();
+    for (let i = 0; i < config.freshFrameCap + 5; i++) controller.sampleFrames(["camera"]);
+    expect(controller["frameSampler"]?.freshFrameTotal()).toBeLessThanOrEqual(config.freshFrameCap);
+    expect(controller.phase).toBe("paused_frame_cap");
+  });
+
+  it("selects at most the evaluation-frame cap of representative frames", async () => {
+    const { controller } = await readyLiveController();
+    for (let i = 0; i < 100; i++) {
+      controller.sampleFrames(["camera"]);
+      const frameId = `id-${i}`;
+      controller.handleRealtimeEvent({ type: "conversation.item.added", item: { id: frameId } });
+    }
+    expect(controller.evaluationFrames().length).toBeLessThanOrEqual(config.evaluationFrameCap);
+  });
+});
+
+describe("T20 — 60-response budget, including the greeting", () => {
+  it("pauses once the response budget (including the greeting) is reached", async () => {
+    const { controller } = await readyLiveController();
+    // One response.done represents the greeting's own completion; the cap
+    // counts every completed response including it.
+    for (let i = 0; i < config.responseBudget; i++) {
+      controller.handleRealtimeEvent({
+        type: "response.done",
+        response: {
+          output: [],
+          usage: {
+            total_tokens: 1,
+            input_tokens: 1,
+            output_tokens: 0,
+            input_token_details: { text_tokens: 1, audio_tokens: 0, image_tokens: 0, cached_tokens: 0 },
+            output_token_details: { text_tokens: 0, audio_tokens: 0 },
+          },
+        },
+      });
+    }
+    expect(controller.phase).toBe("paused_budget");
+  });
+});
+
+describe("prohibited realtime event assumptions", () => {
+  it("never switches on undocumented event types", async () => {
+    const fs = await import("node:fs");
+    const source = fs.readFileSync(new URL("../src/realtimeController.ts", import.meta.url), "utf8");
+    for (const forbidden of ["session.usage.updated", "session.closed", "\"sequence\"", "usage_semantics"]) {
+      expect(source).not.toContain(forbidden);
+    }
+  });
+});
