@@ -1,6 +1,6 @@
 # SALSA-3-42 — Live agent transcript window (streamed, redacted, bounded)
 
-**Sprint:** 3 / W3 · **Priority:** P2 · **Effort:** M · **Status:** READY
+**Sprint:** 3 / W3 · **Priority:** P2 · **Effort:** M · **Status:** BUILDING
 
 **Depends on:** SALSA-3-41 (heartbeat; lands the live-rendering
 surface this ticket extends), SALSA-3-32 (both harnesses emit

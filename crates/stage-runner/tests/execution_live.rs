@@ -50,6 +50,7 @@ use stage_runner::execution::{
     WorkloadSupervisor, run_execution_stage,
 };
 use stage_runner::sha256_artifact_ref;
+use stage_runner::transcript::{NoTranscripts, TranscriptTail};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -394,7 +395,11 @@ struct SubstitutingSupervisor {
 }
 
 impl WorkloadSupervisor for SubstitutingSupervisor {
-    fn start(&mut self, argv: &[String]) -> Result<Box<dyn WorkloadChild>, String> {
+    fn start(
+        &mut self,
+        argv: &[String],
+        transcript: Option<TranscriptTail>,
+    ) -> Result<Box<dyn WorkloadChild>, String> {
         self.observed.borrow_mut().push(argv.to_vec());
         // The runner must have built the compatibility-approved invocation.
         assert_eq!(argv[0], "docker");
@@ -423,7 +428,7 @@ impl WorkloadSupervisor for SubstitutingSupervisor {
                 "600".to_owned(),
             ],
         };
-        self.inner.start(&substituted)
+        self.inner.start(&substituted, transcript)
     }
 }
 
@@ -577,6 +582,7 @@ fn live_code_stage_reaches_facade_and_exports_a_verified_bundle() {
         observed: Rc::clone(&observed),
     };
     let mut events = Events::default();
+    let mut transcripts = NoTranscripts;
 
     let report = {
         let request = ExecutionRequest {
@@ -597,6 +603,7 @@ fn live_code_stage_reaches_facade_and_exports_a_verified_bundle() {
             sandbox: &mut sandbox,
             supervisor: &mut supervisor,
             events: &mut events,
+            transcripts: &mut transcripts,
         };
         run_execution_stage(&request, &mut deps).expect("live code stage succeeds")
     };
@@ -688,6 +695,7 @@ fn live_timeout_is_bounded_by_one_deadline_and_cleans_up() {
         observed: Rc::clone(&observed),
     };
     let mut events = Events::default();
+    let mut transcripts = NoTranscripts;
 
     let ticket_digest = sha256_artifact_ref(b"ticket: live timeout");
     let started = Instant::now();
@@ -707,6 +715,7 @@ fn live_timeout_is_bounded_by_one_deadline_and_cleans_up() {
             sandbox: &mut sandbox,
             supervisor: &mut supervisor,
             events: &mut events,
+            transcripts: &mut transcripts,
         };
         run_execution_stage(&request, &mut deps).expect_err("hung workload must time out")
     };

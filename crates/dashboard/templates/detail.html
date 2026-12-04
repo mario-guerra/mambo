@@ -20,6 +20,20 @@
 {% endif %}
 {% endmacro %}
 
+{# SALSA-3-42: one link per probabilistic stage with persisted transcript
+   chunks — the live tail window. Renders nothing when empty. #}
+{% macro transcripts(links) %}
+{% if !links.is_empty() %}
+<ul class="transcripts">
+  {% for link in links %}
+  <li><a href="/runs/{{ link.request_id|urlencode_strict }}/stages/{{ link.stage_id|urlencode_strict }}/transcript">{{ link.stage_name }} <span class="mono">attempt {{ link.attempt }}</span> transcript</a>
+    {% if link.open %}<span class="badge queue-in-flight">live</span>{% else %}<span class="badge queue-terminal">closed</span>{% endif %}
+    <span class="muted">{{ link.chunks }} chunk(s)</span></li>
+  {% endfor %}
+</ul>
+{% endif %}
+{% endmacro %}
+
 {% macro timeline(events) %}
 {% if events.is_empty() %}
 <p class="empty">No timeline events.</p>
@@ -137,6 +151,11 @@
 {% call operations(run.operations.as_slice()) %}{% endcall %}
 {% endif %}
 
+{% if !run.transcripts.is_empty() %}
+<h2>Agent transcripts</h2>
+{% call transcripts(run.transcripts.as_slice()) %}{% endcall %}
+{% endif %}
+
 <h2>Timeline</h2>
 {% call timeline(run.events.as_slice()) %}{% endcall %}
 
@@ -162,6 +181,7 @@
   <p class="stop-banner">{{ stopped }}</p>
   {% endif %}
   {% call operations(child.operations.as_slice()) %}{% endcall %}
+  {% call transcripts(child.transcripts.as_slice()) %}{% endcall %}
   {% call timeline(child.events.as_slice()) %}{% endcall %}
 </section>
 {% endfor %}

@@ -47,6 +47,7 @@ use super::resume::{
     grantable_review_exhaustion, latest_held_review_attempt, resumable_gate, run_fix_resume,
     run_test_resume, validate_granted_review_loops,
 };
+use super::transcripts::PostgresTranscripts;
 
 /// Provenance version of the execution composition recorded in evidence.
 pub const EXECUTION_WORKFLOW_VERSION: &str = "execution-workflow.v1";
@@ -324,6 +325,10 @@ fn event_attributes(event: &ExecutionEvent) -> Vec<(&'static str, AttributeValue
             }
             attributes
         }
+        // SALSA-3-42: a persistence diagnostic, never transcript content.
+        ExecutionEvent::TranscriptWriteDegraded { detail } => {
+            vec![("detail", AttributeValue::Text(detail.clone()))]
+        }
         _ => Vec::new(),
     }
 }
@@ -529,6 +534,14 @@ impl RunnerStageDriver {
             store: self.store.clone(),
         };
         let mut supervisor = DockerExecSupervisor;
+        // SALSA-3-42: the live transcript store (probabilistic stages
+        // open a per-stage sink; the deterministic test stage never
+        // does). Same factory database as attribution; capture failures
+        // only ever degrade to the pre-transcript behavior.
+        let mut transcripts = PostgresTranscripts::new(
+            tokio::runtime::Handle::current(),
+            self.runtime.attribution_database_url.clone(),
+        );
         let mut events = ExecutionEventSink { span: stage_span };
         let request = RunnerStageRequest {
             contract,
@@ -545,6 +558,7 @@ impl RunnerStageDriver {
             sandbox: &mut sandbox,
             supervisor: &mut supervisor,
             events: &mut events,
+            transcripts: &mut transcripts,
         };
         let result = tokio::task::block_in_place(|| run_execution_stage(&request, &mut deps));
         match result {

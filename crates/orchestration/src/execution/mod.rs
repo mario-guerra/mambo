@@ -30,6 +30,7 @@ pub mod persistence;
 pub mod resume;
 pub mod test_commands;
 pub mod tickets;
+pub mod transcripts;
 pub mod transformer;
 pub mod wiring;
 

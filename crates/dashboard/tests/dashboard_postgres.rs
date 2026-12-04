@@ -817,3 +817,163 @@ async fn detail_renders_the_operation_timeline_from_execution_operations() {
     })
     .await;
 }
+
+/// SALSA-3-42 AC5: the transcript route renders tail-first bounded
+/// output for a fixture transcript — assistant text as text, tool use
+/// summarized one per line, raw JSON behind `<details>`, unparseable
+/// lines raw — auto-refreshes only while the stage is open, and is
+/// reachable from the run detail page.
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+async fn transcript_page_renders_the_tail_and_is_linked_from_the_detail_page() {
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            seed_universe(&db).await;
+            // The scratch schema gains the orchestration tables the same
+            // way the operation-timeline test does.
+            for sql in [
+                include_str!("../../orchestration/migrations/0001_execution_state.sql"),
+                include_str!("../../orchestration/migrations/0003_stage_transcripts.sql"),
+            ] {
+                sqlx::raw_sql(sql)
+                    .execute(&db.migrate)
+                    .await
+                    .expect("apply the orchestration migrations");
+            }
+            sqlx::query(
+                "INSERT INTO execution_operations \
+                 (request_id, stage_name, attempt, stage_id, input_digest_set, created_at) \
+                 VALUES ($1::uuid, 'code', 1, $2::uuid, '[]'::jsonb, to_timestamp($3))",
+            )
+            .bind(RUN_IN_FLIGHT)
+            .bind(STAGE_OPEN)
+            .bind(EPOCH_BASE + 60.0)
+            .execute(&db.migrate)
+            .await
+            .expect("seed: open operation row");
+            // The fixture tail: every line class from §2.5 — assistant
+            // text, a tool_use line, a Codex event, and an unparseable
+            // raw line — written through the writer role's INSERT grant
+            // (the stage runner's own path).
+            let chunks = [
+                r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Reading the ticket."}]}}"#,
+                r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"cargo test\ncargo fmt"}}]}}"#,
+                "plain unparseable progress line",
+                r#"{"id":"9","msg":{"type":"agent_message","message":"Newest assistant line."}}"#,
+            ];
+            for (seq, content) in chunks.iter().enumerate() {
+                sqlx::query(
+                    "INSERT INTO stage_transcripts (request_id, stage_id, seq, content) \
+                     VALUES ($1, $2, $3, $4)",
+                )
+                .bind(RUN_IN_FLIGHT)
+                .bind(STAGE_OPEN)
+                .bind(i64::try_from(seq).unwrap())
+                .bind(content)
+                .execute(&db.writer)
+                .await
+                .expect("seed: transcript chunk");
+            }
+
+            // Reachable from the run detail page, marked live while open.
+            let (status, detail) =
+                get(db.dashboard_router(), &format!("/runs/{RUN_IN_FLIGHT}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(detail.contains("<h2>Agent transcripts</h2>"), "{detail}");
+            let href = format!("/runs/{RUN_IN_FLIGHT}/stages/{STAGE_OPEN}/transcript");
+            assert!(detail.contains(&href), "{detail}");
+            assert!(detail.contains("4 chunk(s)"), "{detail}");
+
+            // The tail page: newest line first, every class rendered.
+            let (status, page) = get(db.dashboard_router(), &href).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(
+                page.contains(r#"<meta http-equiv="refresh""#),
+                "auto-refresh while the stage is open: {page}"
+            );
+            assert!(page.contains("Newest assistant line."), "{page}");
+            // One line per tool use: the summary stops at the first input
+            // line (the full raw JSON stays behind <details>).
+            assert!(
+                page.contains("Bash: cargo test</p>"),
+                "tool summary: {page}"
+            );
+            assert!(
+                page.contains("plain unparseable progress line"),
+                "unparseable lines render raw: {page}"
+            );
+            assert!(page.contains("Reading the ticket."), "{page}");
+            assert!(page.contains("<details"), "raw JSON behind details: {page}");
+            let newest = position(&page, "Newest assistant line.");
+            let raw = position(&page, "plain unparseable progress line");
+            let oldest = position(&page, "Reading the ticket.");
+            assert!(newest < raw && raw < oldest, "tail-first ordering");
+
+            // Closing the stage stops the auto-refresh.
+            sqlx::query(
+                "UPDATE execution_operations SET state = 'completed', \
+                 completed_at = to_timestamp($1), stage_verdict = 'pass', \
+                 completion_disposition = 'completed' \
+                 WHERE request_id = $2::uuid AND stage_id = $3::uuid",
+            )
+            .bind(EPOCH_BASE + 90.0)
+            .bind(RUN_IN_FLIGHT)
+            .bind(STAGE_OPEN)
+            .execute(&db.migrate)
+            .await
+            .expect("seed: close the stage");
+            let (status, closed) = get(db.dashboard_router(), &href).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(
+                !closed.contains(r#"<meta http-equiv="refresh""#),
+                "no auto-refresh once the stage closed: {closed}"
+            );
+            assert!(closed.contains("closed"), "{closed}");
+
+            // Unknown pairs and malformed ids are 404s.
+            let (status, _) = get(
+                db.dashboard_router(),
+                &format!("/runs/{RUN_IN_FLIGHT}/stages/{STAGE_IMPLEMENT}/transcript"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            let (status, _) = get(
+                db.dashboard_router(),
+                &format!("/runs/{RUN_IN_FLIGHT}/stages/not-a-uuid/transcript"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+
+            // A run without transcript rows keeps the existing layout.
+            let (status, bare) = get(db.dashboard_router(), &format!("/runs/{RUN_TERMINAL}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(!bare.contains("Agent transcripts"), "{bare}");
+        })
+    })
+    .await;
+}
+
+/// SALSA-3-42: a schema without the transcript tables (every other test
+/// in this file) renders the detail page unchanged and 404s the
+/// transcript route — the capability probe takes the empty path instead
+/// of erroring.
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+async fn transcript_surface_degrades_cleanly_without_the_tables() {
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            seed_universe(&db).await;
+            let (status, detail) =
+                get(db.dashboard_router(), &format!("/runs/{RUN_IN_FLIGHT}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(!detail.contains("Agent transcripts"), "{detail}");
+            let (status, _) = get(
+                db.dashboard_router(),
+                &format!("/runs/{RUN_IN_FLIGHT}/stages/{STAGE_OPEN}/transcript"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        })
+    })
+    .await;
+}

@@ -5,6 +5,7 @@ pub mod archive;
 pub mod declarations;
 pub mod execution;
 pub mod gitops;
+pub mod transcript;
 
 use contracts::{StageContract, StageKind, StageVerdict, VerdictKind};
 use regex::Regex;

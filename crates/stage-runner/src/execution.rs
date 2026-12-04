@@ -36,6 +36,7 @@ use crate::adapters::{
 use crate::archive::ValidatedTree;
 use crate::declarations;
 use crate::gitops;
+use crate::transcript::{TranscriptRedactor, TranscriptStore, TranscriptTail, drain_with_tail};
 use crate::{FailureTaxonomy, RunnerConfig, budget_taxonomy, load_skill};
 
 /// Media types for execution-stage artifacts.
@@ -155,8 +156,16 @@ pub trait WorkloadChild {
 
 /// Starts shell-free asynchronous workloads: the child handle is returned
 /// to the lifecycle supervisor, never synchronously awaited at start.
+/// `transcript` (SALSA-3-42) tails the child's stdout into the stage
+/// transcript stream while the raw bytes stay byte-identical for the
+/// evidence path; `None` (deterministic stages, no transcript store)
+/// preserves the pre-transcript behavior exactly.
 pub trait WorkloadSupervisor {
-    fn start(&mut self, argv: &[String]) -> Result<Box<dyn WorkloadChild>, String>;
+    fn start(
+        &mut self,
+        argv: &[String],
+        transcript: Option<TranscriptTail>,
+    ) -> Result<Box<dyn WorkloadChild>, String>;
 }
 
 /// Non-sensitive lifecycle events, in emission order. No tokens, no
@@ -220,6 +229,13 @@ pub enum ExecutionEvent {
         /// a status, never content.
         budget_stop: Option<String>,
     },
+    /// SALSA-3-42: live transcript capture degraded (sink open or write
+    /// failure). Observability only — the stage proceeded unaffected and
+    /// the evidence-path workload transcript is unchanged. The detail is
+    /// a persistence diagnostic, never transcript content or credentials.
+    TranscriptWriteDegraded {
+        detail: String,
+    },
     SandboxDestroyed,
 }
 
@@ -249,6 +265,7 @@ impl ExecutionEvent {
             Self::FacadeTransportRetry { .. } => "provider_transport_retry",
             Self::FacadeSettlementFailed { .. } => "settlement_failed",
             Self::FacadeRevoked { .. } => "facade_revoked",
+            Self::TranscriptWriteDegraded { .. } => "transcript_write_degraded",
             Self::SandboxDestroyed => "sandbox_destroyed",
         }
     }
@@ -289,6 +306,10 @@ pub struct ExecutionDeps<'a> {
     pub sandbox: &'a mut dyn StageSandbox,
     pub supervisor: &'a mut dyn WorkloadSupervisor,
     pub events: &'a mut dyn EventSink,
+    /// SALSA-3-42: per-stage transcript sinks for the live tail. The
+    /// no-capture [`crate::transcript::NoTranscripts`] preserves the
+    /// pre-transcript behavior bit-identically.
+    pub transcripts: &'a mut dyn TranscriptStore,
 }
 
 /// A persisted stage output: contract output name and the SHA-256 reference
@@ -833,6 +854,21 @@ fn execute(
             }
         });
 
+    // SALSA-3-42: live transcript tail for probabilistic stages only.
+    // Opening is best-effort (a store that cannot open yields `None` and
+    // the stage proceeds exactly as before); every chunk is redacted with
+    // the full credential set the runner knows — the facade token plus
+    // every credential-class value in the stage environment.
+    let transcript_tail = if stage.is_probabilistic() {
+        deps.transcripts.open(&identity).map(|sink| {
+            let token = lifecycle.lease.as_ref().map(|lease| lease.token.as_str());
+            TranscriptTail::new(sink, TranscriptRedactor::for_stage(&environment, token))
+        })
+    } else {
+        None
+    };
+    let transcript_degradation = transcript_tail.as_ref().map(TranscriptTail::degradation);
+
     // THE deadline: established exactly once, immediately before launch.
     let deadline = Instant::now() + Duration::from_secs(contract.budgets.wall_time_seconds);
 
@@ -911,7 +947,7 @@ fn execute(
     };
     let mut child = deps
         .supervisor
-        .start(&argv)
+        .start(&argv, transcript_tail)
         .map_err(|error| tooling(format!("workload start failed: {error}")))?;
     deps.events.record(ExecutionEvent::WorkloadExecStarted);
 
@@ -949,6 +985,17 @@ fn execute(
             Some((success, exit_code, stdout, stderr))
         }
     };
+
+    // SALSA-3-42: a degraded transcript capture is a span event, never a
+    // stage failure (fire-and-forget posture). Read after the workload
+    // observation — the exited path has joined the drain, so the latch is
+    // final; the timeout path reads best-effort.
+    if let Some(handle) = transcript_degradation
+        && let Some(detail) = handle.lock().ok().and_then(|slot| slot.clone())
+    {
+        deps.events
+            .record(ExecutionEvent::TranscriptWriteDegraded { detail });
+    }
 
     // Quiescence against the same deadline: runtime removed, workspace
     // retained. No artifact is read or written before this succeeds.
@@ -1532,7 +1579,11 @@ impl WorkloadChild for DockerExecChild {
 }
 
 impl WorkloadSupervisor for DockerExecSupervisor {
-    fn start(&mut self, argv: &[String]) -> Result<Box<dyn WorkloadChild>, String> {
+    fn start(
+        &mut self,
+        argv: &[String],
+        transcript: Option<TranscriptTail>,
+    ) -> Result<Box<dyn WorkloadChild>, String> {
         let (program, arguments) = argv
             .split_first()
             .ok_or_else(|| "workload argv must not be empty".to_owned())?;
@@ -1543,7 +1594,13 @@ impl WorkloadSupervisor for DockerExecSupervisor {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|error| format!("cannot start workload: {error}"))?;
-        let stdout = child.stdout.take().map(drain);
+        // SALSA-3-42: the stdout drain tees redacted line chunks into the
+        // transcript sink while still returning the raw bytes unchanged.
+        // stderr capture is out of scope and keeps the plain drain.
+        let stdout = child
+            .stdout
+            .take()
+            .map(|pipe| drain_with_tail(pipe, transcript));
         let stderr = child.stderr.take().map(drain);
         Ok(Box::new(DockerExecChild {
             child,

@@ -19,6 +19,7 @@
 mod heartbeat;
 mod present;
 mod progress;
+mod transcript;
 
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
@@ -43,6 +44,7 @@ use heartbeat::{HeartbeatView, StageHeartbeat};
 use progress::{ProgressView, run_progress};
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use transcript::{TranscriptEntry, TranscriptLink};
 use uuid::Uuid;
 
 /// Default bind address — loopback only (ticket §6: never exposed beyond
@@ -109,6 +111,10 @@ pub fn router(state: DashboardState) -> Router {
         .route("/health", get(health))
         .route("/", get(index))
         .route("/runs/{request_id}", get(run_detail))
+        .route(
+            "/runs/{request_id}/stages/{stage_id}/transcript",
+            get(stage_transcript),
+        )
         .route("/artifacts/{digest}", get(artifact))
         .route("/spend", get(spend))
         .route("/ticket", get(ticket_status_page))
@@ -361,17 +367,65 @@ async fn run_detail(
             Ok(heartbeats) => heartbeats,
             Err(error) => return database_error_page(&RunsError::Database(error)),
         };
+    // SALSA-3-42: one batched, capability-gated transcript-links read
+    // over the same page run ids — each probabilistic stage with
+    // persisted transcript chunks links to its tail view (AC5).
+    let page_ids: Vec<String> = page_summaries
+        .iter()
+        .map(|summary| summary.request_id.clone())
+        .collect();
+    let transcripts = match transcript::transcript_links(&state.pool, &page_ids).await {
+        Ok(links) => links,
+        Err(error) => return database_error_page(&RunsError::Database(error)),
+    };
     // Render-time `now`, captured once per request after all store
     // reads succeed (SALSA-3-22 discovery §5.4).
     let now = Utc::now();
     let progress_of = progress_map(&page_summaries, &inputs, now);
     render(&DetailTemplate {
         depths: QueueDepths::tally(&summaries),
-        run: DetailView::from_detail(&detail, &children, &progress_of, now).with_live(
-            &inputs,
-            &heartbeats,
-            now,
-        ),
+        run: DetailView::from_detail(&detail, &children, &progress_of, now)
+            .with_live(&inputs, &heartbeats, now)
+            .with_transcripts(&transcripts),
+    })
+}
+
+/// SALSA-3-42: the live transcript tail of one probabilistic stage —
+/// the most recent chunks (newest line first), tool use summarized one
+/// per line, raw JSON behind `<details>`, auto-refreshing only while
+/// the stage is open. Both path parameters are validated as UUIDs
+/// before any database access; an unknown pair (or a schema without the
+/// transcript surface) is a 404.
+async fn stage_transcript(
+    State(state): State<DashboardState>,
+    Path((request_id, stage_id)): Path<(String, String)>,
+) -> Response {
+    if Uuid::parse_str(&request_id).is_err() || Uuid::parse_str(&stage_id).is_err() {
+        return not_found_page();
+    }
+    let summaries = match state.store.list(&RunsFilter::default()).await {
+        Ok(summaries) => summaries,
+        Err(error) => return database_error_page(&error),
+    };
+    let tail = match transcript::transcript_tail(&state.pool, &request_id, &stage_id).await {
+        Ok(Some(tail)) => tail,
+        Ok(None) => return not_found_page(),
+        Err(error) => return database_error_page(&RunsError::Database(error)),
+    };
+    let entries = transcript::tail_entries(&tail.chunks);
+    render(&TranscriptTemplate {
+        depths: QueueDepths::tally(&summaries),
+        view: TranscriptPageView {
+            request_id_short: present::short_request_id(&request_id),
+            request_id,
+            stage_id,
+            stage_name: tail.stage_name,
+            attempt: tail.attempt,
+            open: tail.open,
+            shown_chunks: i64::try_from(tail.chunks.len()).unwrap_or(i64::MAX),
+            total_chunks: tail.total_chunks,
+            entries,
+        },
     })
 }
 
@@ -1033,6 +1087,9 @@ struct DetailView {
     /// and the first model call (AC4). Empty renders nothing: runs
     /// without operations keep the existing layout unchanged.
     operations: Vec<OperationView>,
+    /// SALSA-3-42: one link per probabilistic stage with persisted
+    /// transcript chunks. Empty renders nothing.
+    transcripts: Vec<TranscriptLinkView>,
 }
 
 impl DetailView {
@@ -1064,6 +1121,7 @@ impl DetailView {
             stopped: stop_banner(detail),
             children,
             operations: Vec::new(),
+            transcripts: Vec::new(),
         }
     }
 
@@ -1083,6 +1141,55 @@ impl DetailView {
             child.operations = operation_views(inputs.ops.get(&child.summary.request_id), now);
         }
         self
+    }
+
+    /// SALSA-3-42: attaches the transcript links for the run and each
+    /// inlined child (one batched read, AC5). Runs without transcript
+    /// rows keep the existing layout unchanged.
+    fn with_transcripts(mut self, links: &HashMap<String, Vec<TranscriptLink>>) -> Self {
+        self.transcripts = transcript_link_views(&self.summary.request_id, links);
+        for child in &mut self.children {
+            child.transcripts = transcript_link_views(&child.summary.request_id, links);
+        }
+        self
+    }
+}
+
+fn transcript_link_views(
+    request_id: &str,
+    links: &HashMap<String, Vec<TranscriptLink>>,
+) -> Vec<TranscriptLinkView> {
+    links
+        .get(request_id)
+        .into_iter()
+        .flatten()
+        .map(|link| TranscriptLinkView::from_link(request_id, link))
+        .collect()
+}
+
+/// SALSA-3-42 — one agent-transcript link on the detail page: the
+/// stage's name and attempt, live/closed state, and chunk count. The
+/// template builds the href with `|urlencode_strict` (the established
+/// link discipline).
+struct TranscriptLinkView {
+    request_id: String,
+    stage_id: String,
+    stage_name: String,
+    attempt: i64,
+    open: bool,
+    chunks: i64,
+}
+
+impl TranscriptLinkView {
+    fn from_link(request_id: &str, link: &TranscriptLink) -> Self {
+        Self {
+            request_id: request_id.to_owned(),
+            stage_id: link.stage_id.clone(),
+            stage_name: link.stage_name.clone(),
+            attempt: link.attempt,
+            open: link.open,
+            chunks: link.chunks,
+        }
     }
 }
 
@@ -1152,6 +1259,8 @@ struct ChildRunView {
     active: bool,
     /// SALSA-3-41: the child's own operation timeline rows (AC4).
     operations: Vec<OperationView>,
+    /// SALSA-3-42: the child's own transcript links.
+    transcripts: Vec<TranscriptLinkView>,
 }
 
 impl ChildRunView {
@@ -1172,6 +1281,7 @@ impl ChildRunView {
             stopped: stop_banner(detail),
             active: queue_active(detail.summary.queue),
             operations: Vec::new(),
+            transcripts: Vec::new(),
         }
     }
 }
@@ -1456,6 +1566,26 @@ struct IndexTemplate {
 struct DetailTemplate {
     depths: QueueDepths,
     run: DetailView,
+}
+
+/// SALSA-3-42 — the transcript tail page's data.
+struct TranscriptPageView {
+    request_id_short: String,
+    request_id: String,
+    stage_id: String,
+    stage_name: String,
+    attempt: i64,
+    open: bool,
+    shown_chunks: i64,
+    total_chunks: i64,
+    entries: Vec<TranscriptEntry>,
+}
+
+#[derive(Template)]
+#[template(path = "transcript.html")]
+struct TranscriptTemplate {
+    depths: QueueDepths,
+    view: TranscriptPageView,
 }
 
 #[derive(Template)]

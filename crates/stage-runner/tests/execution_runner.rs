@@ -7,9 +7,11 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fs;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use contracts::{StageContract, StageVerdict};
@@ -22,6 +24,10 @@ use stage_runner::execution::{
     WorkloadSupervisor, WorkloadWait, run_execution_stage,
 };
 use stage_runner::sha256_artifact_ref;
+use stage_runner::transcript::{
+    REDACTION_MASK, TRANSCRIPT_CAP_BYTES, TRUNCATION_MARKER, TranscriptSink, TranscriptStore,
+    TranscriptTail, drain_with_tail,
+};
 
 // ---------------------------------------------------------------------------
 // Git fixtures
@@ -426,16 +432,28 @@ struct SharedWorkloadState {
     started_argv: Vec<Vec<String>>,
     wait_deadline: Option<Instant>,
     terminated: bool,
+    /// The raw bytes the shipping tailed drain returned (the evidence
+    /// path), recorded for byte-identity assertions (SALSA-3-42).
+    drained_stdout: Option<Vec<u8>>,
 }
 
 struct FakeSupervisor {
     script: WorkloadScript,
     workspace: Rc<RefCell<Option<PathBuf>>>,
     state: Rc<RefCell<SharedWorkloadState>>,
+    /// Scripted agent stdout, routed through the shipping
+    /// `drain_with_tail` path exactly as the Docker supervisor routes the
+    /// real pipe (SALSA-3-42): the live transcript tees from it and the
+    /// joined raw bytes become the workload stdout.
+    agent_stdout: Vec<u8>,
 }
 
 impl FakeSupervisor {
     fn new(script: WorkloadScript, workspace: Rc<RefCell<Option<PathBuf>>>) -> Self {
+        let agent_stdout = match script {
+            WorkloadScript::Exit(_) => b"workload stdout".to_vec(),
+            _ => Vec::new(),
+        };
         Self {
             script,
             workspace,
@@ -443,7 +461,9 @@ impl FakeSupervisor {
                 started_argv: Vec::new(),
                 wait_deadline: None,
                 terminated: false,
+                drained_stdout: None,
             })),
+            agent_stdout,
         }
     }
 }
@@ -451,6 +471,19 @@ impl FakeSupervisor {
 struct FakeChild {
     script: WorkloadScript,
     state: Rc<RefCell<SharedWorkloadState>>,
+    stdout: Option<std::thread::JoinHandle<Vec<u8>>>,
+}
+
+impl FakeChild {
+    fn join_stdout(&mut self) -> Vec<u8> {
+        let bytes = self
+            .stdout
+            .take()
+            .map(|handle| handle.join().expect("stdout drain"))
+            .unwrap_or_default();
+        self.state.borrow_mut().drained_stdout = Some(bytes.clone());
+        bytes
+    }
 }
 
 impl WorkloadChild for FakeChild {
@@ -463,7 +496,9 @@ impl WorkloadChild for FakeChild {
             WorkloadScript::Exit(code) => Ok(WorkloadWait::Exited {
                 success: code == 0,
                 exit_code: Some(code),
-                stdout: b"workload stdout".to_vec(),
+                // The raw bytes come back from the shipping tailed drain,
+                // proving the evidence path is byte-identical (SALSA-3-42).
+                stdout: self.join_stdout(),
                 stderr: if code == 0 {
                     Vec::new()
                 } else {
@@ -473,7 +508,7 @@ impl WorkloadChild for FakeChild {
             _ => Ok(WorkloadWait::Exited {
                 success: true,
                 exit_code: Some(0),
-                stdout: Vec::new(),
+                stdout: self.join_stdout(),
                 stderr: Vec::new(),
             }),
         }
@@ -486,8 +521,18 @@ impl WorkloadChild for FakeChild {
 }
 
 impl WorkloadSupervisor for FakeSupervisor {
-    fn start(&mut self, argv: &[String]) -> Result<Box<dyn WorkloadChild>, String> {
+    fn start(
+        &mut self,
+        argv: &[String],
+        transcript: Option<TranscriptTail>,
+    ) -> Result<Box<dyn WorkloadChild>, String> {
         self.state.borrow_mut().started_argv.push(argv.to_vec());
+        // The scripted stdout flows through the shipping tailed drain —
+        // the same seam the Docker supervisor uses (SALSA-3-42).
+        let stdout = Some(drain_with_tail(
+            Cursor::new(self.agent_stdout.clone()),
+            transcript,
+        ));
         let workspace = self.workspace.borrow().clone().expect("workspace exists");
         match self.script {
             WorkloadScript::CommitAndSucceed | WorkloadScript::CommitAndHang => {
@@ -572,7 +617,45 @@ impl WorkloadSupervisor for FakeSupervisor {
         Ok(Box::new(FakeChild {
             script: self.script,
             state: Rc::clone(&self.state),
+            stdout,
         }))
+    }
+}
+
+/// SALSA-3-42: in-memory transcript store recording every appended chunk,
+/// optionally failing each write to prove the fire-and-forget posture.
+#[derive(Default)]
+struct RecordingTranscripts {
+    chunks: Arc<Mutex<Vec<(i64, String)>>>,
+    fail_appends: bool,
+    opened_stages: Vec<String>,
+}
+
+impl TranscriptStore for RecordingTranscripts {
+    fn open(
+        &mut self,
+        identity: &stage_runner::adapters::StageIdentityValues,
+    ) -> Option<Box<dyn TranscriptSink>> {
+        self.opened_stages.push(identity.stage_name.clone());
+        Some(Box::new(RecordingSink {
+            chunks: Arc::clone(&self.chunks),
+            fail_appends: self.fail_appends,
+        }))
+    }
+}
+
+struct RecordingSink {
+    chunks: Arc<Mutex<Vec<(i64, String)>>>,
+    fail_appends: bool,
+}
+
+impl TranscriptSink for RecordingSink {
+    fn append(&mut self, seq: i64, content: &str) -> Result<(), String> {
+        if self.fail_appends {
+            return Err("injected transcript write failure".to_owned());
+        }
+        self.chunks.lock().unwrap().push((seq, content.to_owned()));
+        Ok(())
     }
 }
 
@@ -602,6 +685,7 @@ struct Harness {
     sandbox: FakeSandbox,
     supervisor: FakeSupervisor,
     events: Events,
+    transcripts: RecordingTranscripts,
     inputs: BTreeMap<String, String>,
     skill_root: tempfile::TempDir,
     gateway_sandbox_host: Option<String>,
@@ -661,6 +745,7 @@ impl Harness {
             sandbox,
             supervisor,
             events: Events::default(),
+            transcripts: RecordingTranscripts::default(),
             inputs,
             skill_root,
             gateway_sandbox_host: Some("host.docker.internal".to_owned()),
@@ -684,6 +769,7 @@ impl Harness {
             sandbox: &mut self.sandbox,
             supervisor: &mut self.supervisor,
             events: &mut self.events,
+            transcripts: &mut self.transcripts,
         };
         run_execution_stage(&request, &mut deps)
     }
@@ -1458,4 +1544,128 @@ fn drained_facade_events_surface_in_order_before_facade_revoked() {
                 actual_input_tokens: 321,
             })
     );
+}
+
+// ---------------------------------------------------------------------------
+// SALSA-3-42: live transcript capture through the shipping stage lifecycle
+// ---------------------------------------------------------------------------
+
+/// AC2 through the full runner: a probabilistic stage streams its agent
+/// stdout into the transcript store with every credential redacted — the
+/// facade bearer token never persists, the mask does — while the raw
+/// evidence-path bytes stay byte-identical.
+#[test]
+fn probabilistic_stage_streams_redacted_transcript_chunks() {
+    let mut harness = Harness::new("code", WorkloadScript::CommitAndSucceed);
+    let stdout: Vec<u8> = (0..80)
+        .map(|n| format!("line {n}: auth fake-bearer-token-value used\n"))
+        .collect::<String>()
+        .into_bytes();
+    harness.supervisor.agent_stdout = stdout.clone();
+
+    let report = harness.run().unwrap();
+    assert_eq!(report.verdict, StageVerdict::Report);
+
+    // Only the probabilistic stage opened a sink.
+    assert_eq!(harness.transcripts.opened_stages, vec!["code".to_owned()]);
+
+    let chunks = harness.transcripts.chunks.lock().unwrap().clone();
+    assert!(!chunks.is_empty(), "transcript chunks persisted");
+    // Monotonic, gapless sequence from zero.
+    for (index, (seq, _)) in chunks.iter().enumerate() {
+        assert_eq!(*seq, i64::try_from(index).unwrap());
+    }
+    let joined = chunks
+        .iter()
+        .map(|(_, content)| content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !joined.contains("fake-bearer-token-value"),
+        "the facade token must never persist"
+    );
+    assert!(joined.contains(REDACTION_MASK), "redaction mask persisted");
+    assert!(
+        joined.contains("line 79:"),
+        "the tail reaches the last line"
+    );
+
+    // The evidence path saw the raw, unredacted bytes unchanged.
+    assert_eq!(
+        harness.supervisor.state.borrow().drained_stdout,
+        Some(stdout)
+    );
+    assert!(!harness.event_names().contains(&"transcript_write_degraded"));
+}
+
+/// AC3: a workload louder than the 8 MiB cap gets truncated with an
+/// explicit terminal marker; the stage itself and the raw evidence bytes
+/// are unaffected.
+#[test]
+fn transcript_cap_truncates_with_marker_and_stage_is_unaffected() {
+    let mut harness = Harness::new("code", WorkloadScript::CommitAndSucceed);
+    let line = format!("{}\n", "x".repeat(199));
+    let stdout: Vec<u8> = line
+        .repeat(TRANSCRIPT_CAP_BYTES / line.len() + 64)
+        .into_bytes();
+    assert!(stdout.len() > TRANSCRIPT_CAP_BYTES, "fixture exceeds cap");
+    harness.supervisor.agent_stdout = stdout.clone();
+
+    let report = harness.run().unwrap();
+    assert_eq!(report.verdict, StageVerdict::Report);
+
+    let chunks = harness.transcripts.chunks.lock().unwrap().clone();
+    let (_, terminal) = chunks.last().expect("chunks persisted");
+    assert_eq!(terminal, TRUNCATION_MARKER, "explicit truncation marker");
+    let persisted: usize = chunks[..chunks.len() - 1]
+        .iter()
+        .map(|(_, content)| content.len() + 1)
+        .sum();
+    assert!(
+        persisted <= TRANSCRIPT_CAP_BYTES,
+        "persisted transcript bytes stay within the cap"
+    );
+    // Truncation is a bound, not a failure: no degradation event, and the
+    // evidence path still carries every raw byte.
+    assert!(!harness.event_names().contains(&"transcript_write_degraded"));
+    assert_eq!(
+        harness.supervisor.state.borrow().drained_stdout,
+        Some(stdout)
+    );
+}
+
+/// AC4: every transcript write failing does not fail, block, or alter the
+/// stage — the run completes normally, the degradation is a span event,
+/// and the evidence-path bytes are untouched.
+#[test]
+fn transcript_write_failures_never_fail_the_stage() {
+    let mut harness = Harness::new("code", WorkloadScript::CommitAndSucceed);
+    harness.transcripts.fail_appends = true;
+    let stdout = b"agent progress line one\nagent progress line two\n".to_vec();
+    harness.supervisor.agent_stdout = stdout.clone();
+
+    let report = harness.run().unwrap();
+    assert_eq!(report.verdict, StageVerdict::Report, "stage unaffected");
+
+    assert!(harness.transcripts.chunks.lock().unwrap().is_empty());
+    assert!(
+        harness.event_names().contains(&"transcript_write_degraded"),
+        "degradation surfaces as an observability event"
+    );
+    assert_eq!(
+        harness.supervisor.state.borrow().drained_stdout,
+        Some(stdout),
+        "evidence path is byte-identical despite persistence failure"
+    );
+}
+
+/// Deterministic stages never open a transcript sink: capture is scoped
+/// to probabilistic stages by contract.
+#[test]
+fn deterministic_test_stage_never_opens_a_transcript() {
+    let mut harness = Harness::new("test", WorkloadScript::Exit(0));
+    let report = harness.run().unwrap();
+    assert_eq!(report.verdict, StageVerdict::Pass);
+    assert!(harness.transcripts.opened_stages.is_empty());
+    assert!(harness.transcripts.chunks.lock().unwrap().is_empty());
 }
