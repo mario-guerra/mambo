@@ -394,7 +394,8 @@ mod tests {
             "auth tok-anthropic-abcdef accepted\n",
             "psql://user:hunter2-postgres@db connected\n",
             "lease facade-token-xyz987 registered for stage code\n",
-            "curl -H 'Authorization: Bearer never-in-the-environment'\n",
+            // Fake fixture exercising the redactor under test.
+            "curl -H 'Authorization: Bearer never-in-the-environment'\n", // gitleaks:allow
         );
         let raw = tail_through(input.as_bytes(), sink.clone(), redactor);
         // The evidence path keeps the raw bytes untouched.
