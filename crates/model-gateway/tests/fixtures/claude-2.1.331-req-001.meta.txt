@@ -1,0 +1,29 @@
+method: POST
+path: /v1/messages
+query: beta=true
+responded: 200
+
+accept: application/json
+authorization: [REDACTED]
+content-type: application/json
+user-agent: claude-cli/2.1.331 (external, sdk-cli)
+x-claude-code-session-id: 40c484bb-8212-4114-91fe-3d039a59a553
+x-stainless-arch: arm64
+x-stainless-lang: js
+x-stainless-os: MacOS
+x-stainless-package-version: 0.128.0
+x-stainless-retry-count: 0
+x-stainless-runtime: node
+x-stainless-runtime-version: v26.12.1
+x-stainless-timeout: 600
+anthropic-beta: claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27,thinking-token-count-2026-05-13,effort-2025-11-24,thinking-display-updates-2026-08-18
+anthropic-dangerous-direct-browser-access: true
+anthropic-version: 2023-06-01
+x-app: cli
+x-salsa-request-id: 01a237be-0000-7000-8000-000000000001
+x-salsa-stage-id: 01a237be-0000-7000-8000-000000000002
+x-salsa-stage-name: capture-probe
+connection: keep-alive
+host: 127.0.0.1:4010
+accept-encoding: gzip, deflate, br, zstd
+content-length: 4291
