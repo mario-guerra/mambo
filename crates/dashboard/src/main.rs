@@ -9,8 +9,6 @@
 use std::net::{IpAddr, SocketAddr};
 use std::process::ExitCode;
 
-use runs::RunsStore;
-
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -49,7 +47,7 @@ fn run() -> Result<(), String> {
         // precedent) — never echo the URL itself.
         let pool = dashboard::read_only_pool(&database_url)
             .map_err(|error| format!("database URL rejected: {error}"))?;
-        dashboard::DashboardState::new(RunsStore::new(pool))
+        dashboard::DashboardState::new(pool)
     };
 
     eprintln!("dashboard: listening on http://{address}");

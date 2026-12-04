@@ -1,0 +1,6 @@
+{# SALSA-3-41 heartbeat line: the liveness badge (state + relative
+   last-call age, existing severity colors) and an optional pre-formatted
+   summary (`text` is the caller's choice of index or detail line). #}
+{% macro line(beat, text) %}
+<span class="badge {{ beat.badge_class }}"{% if !beat.last_call_at.is_empty() %} title="{{ beat.last_call_at }}"{% endif %}>{{ beat.badge_label }}</span>{% if !text.is_empty() %} <span class="muted">{{ text }}</span>{% endif %}
+{% endmacro %}

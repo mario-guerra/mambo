@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {%- import "progress.html" as prog -%}
+{%- import "heartbeat.html" as heart -%}
 
 {% block title %}SALSA runs — {{ filter_label }}{% endblock %}
 
@@ -48,7 +49,7 @@
       <td>{{ row.risk_tier }}</td>
       <td><span class="badge {{ row.queue_class }}">{{ row.queue }}</span></td>
       <td><span class="badge badge-sub">{{ row.sub_status }}</span></td>
-      <td>{% if let Some(progress) = row.progress %}{% call prog::strip(progress) %}{% endcall %}{% else %}<span class="muted">-</span>{% endif %}</td>
+      <td>{% if let Some(progress) = row.progress %}{% call prog::strip(progress) %}{% endcall %}{% else %}<span class="muted">-</span>{% endif %}{% if let Some(beat) = row.heartbeat %}<span class="heartbeat">{% call heart::line(beat, beat.line) %}{% endcall %}</span>{% endif %}</td>
       <td><span title="{{ row.first_activity_at }}">{{ row.first_activity_age }}</span></td>
       <td><span title="{{ row.last_activity_at }}">{{ row.last_activity_age }}</span></td>
       <td class="num">{{ row.evidence_record_count }}</td>

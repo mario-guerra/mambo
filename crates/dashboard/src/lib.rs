@@ -16,6 +16,7 @@
 //! all-or-nothing: either read failing yields a generic 500, never a
 //! partial page.
 
+mod heartbeat;
 mod present;
 mod progress;
 
@@ -38,6 +39,7 @@ use runs::{
 };
 use serde::Deserialize;
 
+use heartbeat::{HeartbeatView, StageHeartbeat};
 use progress::{ProgressView, run_progress};
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -78,17 +80,22 @@ pub fn read_only_pool(database_url: &str) -> Result<PgPool, sqlx::Error> {
 // State and router.
 // ---------------------------------------------------------------------------
 
-/// Shared handler state: the typed read model, nothing else.
+/// Shared handler state: the typed read model plus the same read-only
+/// pool for the SALSA-3-41 attribution-heartbeat read (one pool, one
+/// `default_transaction_read_only = on` session posture — the store and
+/// the heartbeat read share it by construction).
 #[derive(Clone)]
 pub struct DashboardState {
     store: Arc<RunsStore>,
+    pool: PgPool,
 }
 
 impl DashboardState {
     #[must_use]
-    pub fn new(store: RunsStore) -> Self {
+    pub fn new(pool: PgPool) -> Self {
         Self {
-            store: Arc::new(store),
+            store: Arc::new(RunsStore::new(pool.clone())),
+            pool,
         }
     }
 }
@@ -157,12 +164,20 @@ async fn index(State(state): State<DashboardState>, Query(params): Query<IndexPa
         Ok(inputs) => inputs,
         Err(error) => return database_error_page(&error),
     };
+    // SALSA-3-41: one batched heartbeat read over exactly the rendered
+    // non-terminal run ids, same read-only pool (AC2).
+    let heartbeats =
+        match heartbeat::stage_heartbeats(&state.pool, &heartbeat_ids(&summaries, filter)).await {
+            Ok(heartbeats) => heartbeats,
+            Err(error) => return database_error_page(&RunsError::Database(error)),
+        };
     // Render-time `now`, captured once per request after every store read
     // (SALSA-3-22 discovery §5.4).
     let now = Utc::now();
     let progress_of = progress_map(&summaries, &inputs, now);
     let depths = QueueDepths::tally(&summaries);
-    let rows = lineage_rows(&summaries, filter, now, &progress_of);
+    let mut rows = lineage_rows(&summaries, filter, now, &progress_of);
+    attach_heartbeats(&mut rows, &heartbeats, now);
     render(&IndexTemplate {
         depths,
         filter_label: filter.map_or("all", Queue::as_str),
@@ -237,9 +252,18 @@ async fn progress_json(
         Ok(inputs) => inputs,
         Err(error) => return database_error_page(&error),
     };
+    // SALSA-3-41: the poll target folds the same heartbeat signal into
+    // the same fingerprints the pages render, so a new attribution row
+    // is a material change the live client repaints on (AC5).
+    let heartbeats =
+        match heartbeat::stage_heartbeats(&state.pool, &heartbeat_ids(&summaries, filter)).await {
+            Ok(heartbeats) => heartbeats,
+            Err(error) => return database_error_page(&RunsError::Database(error)),
+        };
     let now = Utc::now();
     let progress_of = progress_map(&summaries, &inputs, now);
-    let rows = lineage_rows(&summaries, filter, now, &progress_of);
+    let mut rows = lineage_rows(&summaries, filter, now, &progress_of);
+    attach_heartbeats(&mut rows, &heartbeats, now);
     let body = serde_json::json!({
         "generated_at": ts(&now),
         "runs": rows
@@ -328,13 +352,26 @@ async fn run_detail(
         Ok(inputs) => inputs,
         Err(error) => return database_error_page(&error),
     };
+    // SALSA-3-41: one batched heartbeat read over this page's
+    // non-terminal run ids (the run and its inlined children), same
+    // read-only pool (AC2).
+    let heartbeats =
+        match heartbeat::stage_heartbeats(&state.pool, &heartbeat_ids(&page_summaries, None)).await
+        {
+            Ok(heartbeats) => heartbeats,
+            Err(error) => return database_error_page(&RunsError::Database(error)),
+        };
     // Render-time `now`, captured once per request after all store
     // reads succeed (SALSA-3-22 discovery §5.4).
     let now = Utc::now();
     let progress_of = progress_map(&page_summaries, &inputs, now);
     render(&DetailTemplate {
         depths: QueueDepths::tally(&summaries),
-        run: DetailView::from_detail(&detail, &children, &progress_of, now),
+        run: DetailView::from_detail(&detail, &children, &progress_of, now).with_live(
+            &inputs,
+            &heartbeats,
+            now,
+        ),
     })
 }
 
@@ -416,6 +453,46 @@ async fn ticket_status_page(
         depths: QueueDepths::tally(&summaries),
         view: TicketStatusView::from_outcome(&outcome, now),
     })
+}
+
+// ---------------------------------------------------------------------------
+// SALSA-3-41 heartbeat wiring: the read set and the row attachment.
+// ---------------------------------------------------------------------------
+
+/// The heartbeat read set (AC2): exactly the run ids the page renders —
+/// the same `?queue=` filter the rows apply — minus terminal runs, whose
+/// spend is already final in their durable rows.
+fn heartbeat_ids(summaries: &[RunSummary], filter: Option<Queue>) -> Vec<String> {
+    summaries
+        .iter()
+        .filter(|summary| {
+            filter.is_none_or(|queue| queue == summary.queue) && summary.queue != Queue::Terminal
+        })
+        .map(|summary| summary.request_id.clone())
+        .collect()
+}
+
+/// Attaches the heartbeat view to every in-flight row (the only queue
+/// with an open stage, AC3) and folds its signature into the row
+/// fingerprint (AC5). An in-flight row with zero attribution rollups
+/// renders the honest `starting` state. Non-in-flight rows are left
+/// untouched — terminal runs render nothing new.
+fn attach_heartbeats(
+    rows: &mut [RunRowView],
+    heartbeats: &HashMap<String, Vec<StageHeartbeat>>,
+    now: DateTime<Utc>,
+) {
+    for row in rows.iter_mut() {
+        if row.queue != Queue::InFlight.as_str() {
+            continue;
+        }
+        let groups = heartbeats
+            .get(&row.request_id)
+            .map_or(&[] as &[StageHeartbeat], Vec::as_slice);
+        let view = heartbeat::heartbeat_view(groups, now);
+        row.fingerprint = format!("{}|{}", row.fingerprint, view.signature);
+        row.heartbeat = Some(view);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -517,6 +594,10 @@ struct RunRowView {
     /// Live stage-pipeline progress; `None` for workflows without a known
     /// pipeline (the strip simply does not render).
     progress: Option<ProgressView>,
+    /// SALSA-3-41 attribution heartbeat; `Some` for in-flight runs only
+    /// (the only queue with an open stage), attached after construction
+    /// by [`attach_heartbeats`].
+    heartbeat: Option<HeartbeatView>,
     /// Material-change fingerprint the polling client compares; durations
     /// and ages are deliberately excluded so pure clock advance never
     /// reads as change.
@@ -546,6 +627,7 @@ impl RunRowView {
             last_activity_age: present::relative_age(now, summary.last_activity_at),
             evidence_record_count: summary.evidence_record_count,
             progress: None,
+            heartbeat: None,
             fingerprint: format!(
                 "{}|{}|{}|{}",
                 summary.queue.as_str(),
@@ -946,6 +1028,11 @@ struct DetailView {
     /// clearly-joined section after the plan timeline so the full pipeline
     /// path reads on one page.
     children: Vec<ChildRunView>,
+    /// SALSA-3-41: durable `execution_operations` rows for this run in
+    /// dispatch order — provisioning/launch visibility between dispatch
+    /// and the first model call (AC4). Empty renders nothing: runs
+    /// without operations keep the existing layout unchanged.
+    operations: Vec<OperationView>,
 }
 
 impl DetailView {
@@ -976,6 +1063,77 @@ impl DetailView {
             refresh,
             stopped: stop_banner(detail),
             children,
+            operations: Vec::new(),
+        }
+    }
+
+    /// SALSA-3-41: attaches the live signals — the attribution heartbeat
+    /// for the run's and each inlined child's open stage (fingerprint
+    /// folded, AC5) and the durable operation timeline rows (AC4).
+    fn with_live(
+        mut self,
+        inputs: &StageInputs,
+        heartbeats: &HashMap<String, Vec<StageHeartbeat>>,
+        now: DateTime<Utc>,
+    ) -> Self {
+        attach_heartbeats(std::slice::from_mut(&mut self.summary), heartbeats, now);
+        self.operations = operation_views(inputs.ops.get(&self.summary.request_id), now);
+        for child in &mut self.children {
+            attach_heartbeats(std::slice::from_mut(&mut child.summary), heartbeats, now);
+            child.operations = operation_views(inputs.ops.get(&child.summary.request_id), now);
+        }
+        self
+    }
+}
+
+fn operation_views(ops: Option<&Vec<StageOperation>>, now: DateTime<Utc>) -> Vec<OperationView> {
+    ops.into_iter()
+        .flatten()
+        .map(|op| OperationView::from_operation(op, now))
+        .collect()
+}
+
+/// SALSA-3-41 — one durable `execution_operations` row on the detail
+/// page's per-stage operation timeline: stage name, attempt, dispatch
+/// and completion instants (relative age as display text, RFC 3339 in
+/// `title`), and the recorded outcome. An open row renders honestly as
+/// `in progress`.
+struct OperationView {
+    stage_name: String,
+    attempt: i64,
+    outcome: String,
+    outcome_class: &'static str,
+    dispatched_at: String,
+    dispatched_age: String,
+    /// RFC 3339 completion instant; `-` while the operation is open.
+    completed_at: String,
+    /// Relative completion age; empty while the operation is open (the
+    /// template renders the completion fragment only when present).
+    completed_age: String,
+}
+
+impl OperationView {
+    fn from_operation(op: &StageOperation, now: DateTime<Utc>) -> Self {
+        let outcome = match (&op.stage_verdict, op.completed) {
+            (Some(verdict), _) => verdict.clone(),
+            (None, true) => "completed".to_owned(),
+            (None, false) => "in progress".to_owned(),
+        };
+        let outcome_class = match &op.stage_verdict {
+            Some(verdict) => present::verdict_class(verdict),
+            None => "verdict-neutral",
+        };
+        Self {
+            stage_name: op.stage_name.clone(),
+            attempt: op.attempt,
+            outcome,
+            outcome_class,
+            dispatched_at: ts(&op.dispatched_at),
+            dispatched_age: present::relative_age(now, op.dispatched_at),
+            completed_at: opt_ts(op.completed_at.as_ref()),
+            completed_age: op
+                .completed_at
+                .map_or_else(String::new, |at| present::relative_age(now, at)),
         }
     }
 }
@@ -992,6 +1150,8 @@ struct ChildRunView {
     events: Vec<EventView>,
     stopped: Option<String>,
     active: bool,
+    /// SALSA-3-41: the child's own operation timeline rows (AC4).
+    operations: Vec<OperationView>,
 }
 
 impl ChildRunView {
@@ -1011,6 +1171,7 @@ impl ChildRunView {
                 .collect(),
             stopped: stop_banner(detail),
             active: queue_active(detail.summary.queue),
+            operations: Vec::new(),
         }
     }
 }
@@ -1536,7 +1697,7 @@ mod tests {
     fn offline_router() -> Router {
         let pool = read_only_pool("postgres://factory_boot_probe@127.0.0.1:1/void")
             .expect("parseable URL");
-        router(DashboardState::new(RunsStore::new(pool)))
+        router(DashboardState::new(pool))
     }
 
     async fn send(router: Router, request: Request<Body>) -> (StatusCode, String) {
@@ -2803,5 +2964,335 @@ mod tests {
         .expect("detail template renders");
         assert!(html.contains("This run has stopped: escalated at gate code."));
         assert!(!html.contains("http-equiv=\"refresh\""));
+    }
+
+    // -- SALSA-3-41: live stage heartbeat and operation timeline. --
+
+    fn test_beat(stage_id: &str, calls: i64, cost_usd: f64, last: DateTime<Utc>) -> StageHeartbeat {
+        StageHeartbeat {
+            stage_id: stage_id.to_owned(),
+            model: "test-model".to_owned(),
+            calls,
+            cost_usd,
+            input_tokens: 1500,
+            output_tokens: 300,
+            last_recorded_at: last,
+        }
+    }
+
+    fn test_op(
+        stage: &str,
+        verdict: Option<&str>,
+        dispatched: DateTime<Utc>,
+        completed: Option<DateTime<Utc>>,
+    ) -> StageOperation {
+        StageOperation {
+            stage_name: stage.to_owned(),
+            attempt: 1,
+            completed: completed.is_some(),
+            stage_verdict: verdict.map(str::to_owned),
+            dispatched_at: dispatched,
+            completed_at: completed,
+        }
+    }
+
+    /// AC2: the heartbeat read set is exactly the rendered rows — the
+    /// same queue filter the page applies — minus terminal runs.
+    #[test]
+    fn heartbeat_read_set_is_the_rendered_non_terminal_runs() {
+        let summaries = vec![
+            summary("term", Queue::Terminal),
+            summary("flight", Queue::InFlight),
+            summary("waiting", Queue::AwaitingRatification),
+            summary("esc", Queue::Escalated),
+        ];
+        assert_eq!(
+            heartbeat_ids(&summaries, None),
+            ["flight", "waiting", "esc"]
+        );
+        assert_eq!(heartbeat_ids(&summaries, Some(Queue::InFlight)), ["flight"]);
+        assert!(heartbeat_ids(&summaries, Some(Queue::Terminal)).is_empty());
+        assert!(heartbeat_ids(&[], None).is_empty());
+    }
+
+    /// AC1: an in-flight index row renders the heartbeat — call count,
+    /// spend, and relative last-call age — while terminal rows are
+    /// untouched; the signature folds into the row fingerprint.
+    #[test]
+    fn index_renders_heartbeat_calls_spend_and_age_for_in_flight_rows() {
+        let now = test_now();
+        let flight = summary("flight", Queue::InFlight);
+        let term = summary("term", Queue::Terminal);
+        let mut rows = vec![
+            RunRowView::from_summary(&flight, now),
+            RunRowView::from_summary(&term, now),
+        ];
+        let heartbeats = HashMap::from([(
+            "flight".to_owned(),
+            vec![test_beat(
+                "stage-open",
+                2,
+                1.75,
+                now - chrono::Duration::seconds(12),
+            )],
+        )]);
+        let fingerprint_before = rows[0].fingerprint.clone();
+        attach_heartbeats(&mut rows, &heartbeats, now);
+        assert!(
+            rows[0].fingerprint.starts_with(&fingerprint_before),
+            "existing fingerprint inputs are preserved"
+        );
+        assert_ne!(
+            rows[0].fingerprint, fingerprint_before,
+            "the heartbeat signature folds into the fingerprint"
+        );
+        assert!(
+            rows[1].heartbeat.is_none(),
+            "terminal rows render exactly as before"
+        );
+        let html = IndexTemplate {
+            depths: QueueDepths::tally(&[flight, term]),
+            filter_label: "all",
+            rows,
+        }
+        .render()
+        .expect("index template renders");
+        assert!(html.contains("active 12s ago"), "badge with relative age");
+        assert!(html.contains("2 calls · $1.75"), "call count and spend");
+        assert_eq!(
+            html.matches("class=\"heartbeat\"").count(),
+            1,
+            "only the in-flight row grew a heartbeat cell"
+        );
+    }
+
+    /// AC3: zero attribution rows for an in-flight run is the honest
+    /// `starting` state, not a stall.
+    #[test]
+    fn in_flight_run_with_no_attribution_renders_starting_badge() {
+        let now = test_now();
+        let flight = summary("flight", Queue::InFlight);
+        let mut rows = vec![RunRowView::from_summary(&flight, now)];
+        attach_heartbeats(&mut rows, &HashMap::new(), now);
+        let view = rows[0].heartbeat.as_ref().expect("starting view attached");
+        assert_eq!(view.badge_label, "starting");
+        assert_eq!(view.badge_class, "verdict-neutral");
+        let html = IndexTemplate {
+            depths: QueueDepths::tally(std::slice::from_ref(&flight)),
+            filter_label: "all",
+            rows,
+        }
+        .render()
+        .expect("index template renders");
+        assert!(html.contains(">starting</span>"));
+    }
+
+    /// AC3: a stalled open stage renders amber through the existing
+    /// severity color system.
+    #[test]
+    fn stalled_in_flight_row_renders_amber_badge() {
+        let now = test_now();
+        let flight = summary("flight", Queue::InFlight);
+        let mut rows = vec![RunRowView::from_summary(&flight, now)];
+        let heartbeats = HashMap::from([(
+            "flight".to_owned(),
+            vec![test_beat(
+                "stage-open",
+                106,
+                4.81,
+                now - chrono::Duration::seconds(1020),
+            )],
+        )]);
+        attach_heartbeats(&mut rows, &heartbeats, now);
+        let html = IndexTemplate {
+            depths: QueueDepths::tally(std::slice::from_ref(&flight)),
+            filter_label: "all",
+            rows,
+        }
+        .render()
+        .expect("index template renders");
+        assert!(
+            html.contains("badge verdict-hold\""),
+            "amber severity class"
+        );
+        assert!(html.contains(">stalled 17m ago</span>"));
+    }
+
+    /// AC5 at the wiring level: the same run with one more attribution
+    /// row produces a different row fingerprint.
+    #[test]
+    fn fingerprint_treats_a_new_attribution_row_as_material() {
+        let now = test_now();
+        let flight = summary("flight", Queue::InFlight);
+        let mut before = vec![RunRowView::from_summary(&flight, now)];
+        let mut after = vec![RunRowView::from_summary(&flight, now)];
+        attach_heartbeats(
+            &mut before,
+            &HashMap::from([(
+                "flight".to_owned(),
+                vec![test_beat("s", 2, 1.75, now - chrono::Duration::seconds(40))],
+            )]),
+            now,
+        );
+        attach_heartbeats(
+            &mut after,
+            &HashMap::from([(
+                "flight".to_owned(),
+                vec![test_beat("s", 3, 1.95, now - chrono::Duration::seconds(10))],
+            )]),
+            now,
+        );
+        assert_ne!(before[0].fingerprint, after[0].fingerprint);
+    }
+
+    /// AC1/AC4: the detail page renders the open stage's heartbeat line
+    /// (model, calls, spend, tokens, age) and the per-stage operation
+    /// timeline (name, attempt, outcome, relative ages) in dispatch
+    /// order, with an open operation honestly `in progress`.
+    #[test]
+    fn detail_renders_heartbeat_line_and_operation_timeline() {
+        let now = test_now();
+        let detail = RunDetail {
+            summary: uuid_summary(Queue::InFlight),
+            events: Vec::new(),
+            spend: RunSpend::zero(),
+        };
+        let id = detail.summary.request_id.clone();
+        let inputs = StageInputs {
+            facts: HashMap::new(),
+            ops: HashMap::from([(
+                id.clone(),
+                vec![
+                    test_op(
+                        "architect",
+                        Some("pass"),
+                        now - chrono::Duration::seconds(180),
+                        Some(now - chrono::Duration::seconds(150)),
+                    ),
+                    test_op("builder", None, now - chrono::Duration::seconds(140), None),
+                ],
+            )]),
+        };
+        let heartbeats = HashMap::from([(
+            id,
+            vec![test_beat(
+                "stage-open",
+                2,
+                1.75,
+                now - chrono::Duration::seconds(12),
+            )],
+        )]);
+        let html = DetailTemplate {
+            depths: QueueDepths::tally(std::slice::from_ref(&detail.summary)),
+            run: DetailView::from_detail(&detail, &[], &HashMap::new(), now).with_live(
+                &inputs,
+                &heartbeats,
+                now,
+            ),
+        }
+        .render()
+        .expect("detail template renders");
+        assert!(
+            html.contains("model test-model · 2 calls · $1.75 · 1,500 in / 300 out tokens"),
+            "heartbeat detail line, got: {html}"
+        );
+        assert!(html.contains("active 12s ago"));
+        assert!(html.contains("<h2>Operations</h2>"));
+        let architect = html.find("architect").expect("architect operation");
+        let builder = html.find("builder").expect("builder operation");
+        assert!(architect < builder, "operations render in dispatch order");
+        assert!(html.contains("attempt 1"));
+        assert!(html.contains("verdict-pass\">pass"));
+        assert!(
+            html.contains("verdict-neutral\">in progress"),
+            "an open operation reads as in progress"
+        );
+        assert!(html.contains("dispatched <span"));
+        assert!(html.contains("completed <span"));
+    }
+
+    /// AC4: a run with no durable operation rows keeps the existing
+    /// detail layout — no Operations section at all.
+    #[test]
+    fn detail_without_operations_renders_no_operations_section() {
+        let now = test_now();
+        let detail = RunDetail {
+            summary: uuid_summary(Queue::InFlight),
+            events: Vec::new(),
+            spend: RunSpend::zero(),
+        };
+        let inputs = StageInputs {
+            facts: HashMap::new(),
+            ops: HashMap::new(),
+        };
+        let html = DetailTemplate {
+            depths: QueueDepths::tally(std::slice::from_ref(&detail.summary)),
+            run: DetailView::from_detail(&detail, &[], &HashMap::new(), now).with_live(
+                &inputs,
+                &HashMap::new(),
+                now,
+            ),
+        }
+        .render()
+        .expect("detail template renders");
+        assert!(!html.contains("<h2>Operations</h2>"));
+        assert!(!html.contains("event-operation"));
+    }
+
+    /// Lineage: an inlined in-flight execution run carries its own
+    /// heartbeat and operation rows on the plan page, while the terminal
+    /// plan run itself renders no heartbeat.
+    #[test]
+    fn detail_inlined_children_carry_their_own_heartbeat_and_operations() {
+        let now = test_now();
+        let plan = RunDetail {
+            summary: summary(PLAN_ID, Queue::Terminal),
+            events: Vec::new(),
+            spend: RunSpend::zero(),
+        };
+        let mut child_summary = summary(EXEC_ID, Queue::InFlight);
+        child_summary.parent_request_id = Some(PLAN_ID.to_owned());
+        let child = RunDetail {
+            summary: child_summary,
+            events: Vec::new(),
+            spend: RunSpend::zero(),
+        };
+        let inputs = StageInputs {
+            facts: HashMap::new(),
+            ops: HashMap::from([(
+                EXEC_ID.to_owned(),
+                vec![test_op(
+                    "builder",
+                    None,
+                    now - chrono::Duration::seconds(90),
+                    None,
+                )],
+            )]),
+        };
+        let heartbeats = HashMap::from([(
+            EXEC_ID.to_owned(),
+            vec![test_beat(
+                "stage-open",
+                1,
+                0.05,
+                now - chrono::Duration::seconds(5),
+            )],
+        )]);
+        let html = DetailTemplate {
+            depths: QueueDepths::tally(std::slice::from_ref(&plan.summary)),
+            run: DetailView::from_detail(&plan, std::slice::from_ref(&child), &HashMap::new(), now)
+                .with_live(&inputs, &heartbeats, now),
+        }
+        .render()
+        .expect("detail template renders");
+        assert!(html.contains("model test-model · 1 call · $0.05"));
+        assert!(html.contains("active 5s ago"));
+        assert!(html.contains("event-operation"));
+        assert!(html.contains("builder"));
+        assert_eq!(
+            html.matches("class=\"heartbeat\"").count(),
+            1,
+            "only the in-flight child renders a heartbeat line"
+        );
     }
 }

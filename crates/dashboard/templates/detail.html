@@ -1,5 +1,24 @@
 {% extends "base.html" %}
 {%- import "progress.html" as prog -%}
+{%- import "heartbeat.html" as heart -%}
+
+{# SALSA-3-41 per-stage operation timeline: durable execution_operations
+   rows in dispatch order — provisioning/launch visibility between stage
+   dispatch and the first model call. Renders nothing when empty. #}
+{% macro operations(ops) %}
+{% if !ops.is_empty() %}
+<ol class="timeline">
+  {% for op in ops %}
+  <li>
+  <section class="event event-operation">
+    <h3>{{ op.stage_name }} <span class="badge badge-sub">attempt {{ op.attempt }}</span> <span class="badge {{ op.outcome_class }}">{{ op.outcome }}</span></h3>
+    <p class="muted">dispatched <span title="{{ op.dispatched_at }}">{{ op.dispatched_age }}</span>{% if !op.completed_age.is_empty() %} · completed <span title="{{ op.completed_at }}">{{ op.completed_age }}</span>{% endif %}</p>
+  </section>
+  </li>
+  {% endfor %}
+</ol>
+{% endif %}
+{% endmacro %}
 
 {% macro timeline(events) %}
 {% if events.is_empty() %}
@@ -75,6 +94,9 @@
   <p class="muted">last evidence {{ run.summary.last_activity_age }} · last durable signal {{ progress.last_signal_age }}</p>
 </section>
 {% endif %}
+{% if let Some(beat) = run.summary.heartbeat %}
+<p class="heartbeat">{% call heart::line(beat, beat.detail_line) %}{% endcall %}</p>
+{% endif %}
 {% if let Some(parent) = run.summary.parent %}
 <p class="lineage">Execution run dispatched by plan run <a class="mono" href="/runs/{{ parent.request_id|urlencode_strict }}" title="{{ parent.request_id }}">{{ parent.request_id_short }}</a>.</p>
 {% endif %}
@@ -110,6 +132,11 @@
 </table>
 </div>
 
+{% if !run.operations.is_empty() %}
+<h2>Operations</h2>
+{% call operations(run.operations.as_slice()) %}{% endcall %}
+{% endif %}
+
 <h2>Timeline</h2>
 {% call timeline(run.events.as_slice()) %}{% endcall %}
 
@@ -128,9 +155,13 @@
     {% call prog::strip(progress) %}{% endcall %}
   </div>
   {% endif %}
+  {% if let Some(beat) = child.summary.heartbeat %}
+  <p class="heartbeat">{% call heart::line(beat, beat.detail_line) %}{% endcall %}</p>
+  {% endif %}
   {% if let Some(stopped) = child.stopped %}
   <p class="stop-banner">{{ stopped }}</p>
   {% endif %}
+  {% call operations(child.operations.as_slice()) %}{% endcall %}
   {% call timeline(child.events.as_slice()) %}{% endcall %}
 </section>
 {% endfor %}

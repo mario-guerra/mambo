@@ -100,7 +100,7 @@ impl ScratchDb {
     /// production read-only pool (the exact pool `main` builds).
     fn dashboard_router(&self) -> Router {
         let pool = read_only_pool(&self.writer_url).expect("parseable scratch writer URL");
-        router(DashboardState::new(RunsStore::new(pool)))
+        router(DashboardState::new(pool))
     }
 }
 
@@ -644,6 +644,175 @@ async fn artifact_route_answers_404_for_missing_and_malformed_digests() {
             let (status, body) = get(db.dashboard_router(), "/artifacts/not-a-digest").await;
             assert_eq!(status, StatusCode::NOT_FOUND);
             assert!(body.contains("not an artifact digest"));
+        })
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------
+// SALSA-3-41: live stage heartbeat and operation timeline against real
+// attribution and execution-operation rows.
+// ---------------------------------------------------------------------
+
+/// A second in-flight run so the heartbeat read is exercised as one
+/// batched query across multiple open runs on a single page render.
+const RUN_IN_FLIGHT2: &str = "44444444-4444-7444-8444-444444444444";
+const STAGE_OPEN: &str = "019b0000-0000-7000-8000-0000000000d2";
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+async fn heartbeat_renders_from_attribution_rows_for_open_runs_only() {
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            seed_universe(&db).await;
+            // Second open run with two attributed calls (recorded now).
+            seed_intake(&db, RUN_IN_FLIGHT2, "T2", 40.0).await;
+            seed_attribution(&db, RUN_IN_FLIGHT2, STAGE_OPEN, 1000, 200, 1.25).await;
+            seed_attribution(&db, RUN_IN_FLIGHT2, STAGE_OPEN, 500, 100, 0.50).await;
+
+            let (status, page) = get(db.dashboard_router(), "/").await;
+            assert_eq!(status, StatusCode::OK);
+            // The run with attribution: call count, spend, active badge.
+            assert!(page.contains("2 calls · $1.75"), "{page}");
+            assert!(page.contains(">active just now</span>"), "{page}");
+            // The open run with zero attribution rows is `starting`.
+            assert!(page.contains(">starting</span>"), "{page}");
+            // Exactly the two in-flight rows grew a heartbeat: the
+            // terminal run keeps its final rendering even though it has
+            // attribution rows, and the awaiting run renders none.
+            assert_eq!(page.matches("class=\"heartbeat\"").count(), 2, "{page}");
+
+            // Detail page: the open stage's heartbeat line with model,
+            // calls, spend, and tokens.
+            let (status, detail) =
+                get(db.dashboard_router(), &format!("/runs/{RUN_IN_FLIGHT2}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(
+                detail.contains("model test-model · 2 calls · $1.75 · 1,500 in / 300 out tokens"),
+                "{detail}"
+            );
+            assert!(detail.contains(">active just now</span>"), "{detail}");
+
+            // Terminal detail page renders no heartbeat line at all.
+            let (status, terminal) =
+                get(db.dashboard_router(), &format!("/runs/{RUN_TERMINAL}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(!terminal.contains("class=\"heartbeat\""), "{terminal}");
+        })
+    })
+    .await;
+}
+
+/// AC5: a new attribution row for a rendered in-flight run is a material
+/// change — the `/progress.json` fingerprint for that run differs before
+/// and after the insert, while an untouched run's fingerprint does not.
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+async fn progress_fingerprint_changes_when_an_attribution_row_lands() {
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            seed_universe(&db).await;
+
+            let fingerprints = |body: String| -> std::collections::HashMap<String, String> {
+                let json: serde_json::Value =
+                    serde_json::from_str(&body).expect("progress.json parses");
+                json["runs"]
+                    .as_array()
+                    .expect("runs array")
+                    .iter()
+                    .map(|run| {
+                        (
+                            run["request_id"].as_str().expect("id").to_owned(),
+                            run["fingerprint"].as_str().expect("fingerprint").to_owned(),
+                        )
+                    })
+                    .collect()
+            };
+
+            let (status, body) = get(db.dashboard_router(), "/progress.json").await;
+            assert_eq!(status, StatusCode::OK);
+            let before = fingerprints(body);
+
+            seed_attribution(&db, RUN_IN_FLIGHT, STAGE_OPEN, 10, 5, 0.01).await;
+
+            let (status, body) = get(db.dashboard_router(), "/progress.json").await;
+            assert_eq!(status, StatusCode::OK);
+            let after = fingerprints(body);
+
+            assert_ne!(
+                before[RUN_IN_FLIGHT], after[RUN_IN_FLIGHT],
+                "the first attributed call must change the run's fingerprint"
+            );
+            assert_eq!(
+                before[RUN_TERMINAL], after[RUN_TERMINAL],
+                "an untouched terminal run's fingerprint is stable"
+            );
+        })
+    })
+    .await;
+}
+
+/// AC4: durable `execution_operations` rows render as a per-stage
+/// operation timeline on the detail page — name, attempt, outcome, and
+/// relative ages — with an open operation honestly `in progress`; a run
+/// without operation rows keeps the existing layout.
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+async fn detail_renders_the_operation_timeline_from_execution_operations() {
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            seed_universe(&db).await;
+            // The scratch schema gains the orchestration table the same
+            // way crates/runs/tests/runs_postgres.rs does.
+            sqlx::raw_sql(include_str!(
+                "../../orchestration/migrations/0001_execution_state.sql"
+            ))
+            .execute(&db.migrate)
+            .await
+            .expect("apply the execution-state migration");
+            sqlx::query(
+                "INSERT INTO execution_operations \
+                 (request_id, stage_name, attempt, stage_id, state, input_digest_set, \
+                  stage_verdict, completion_disposition, created_at, completed_at) \
+                 VALUES ($1::uuid, 'architect', 1, $2::uuid, 'completed', '[]'::jsonb, \
+                         'pass', 'completed', to_timestamp($3), to_timestamp($4))",
+            )
+            .bind(RUN_IN_FLIGHT)
+            .bind(STAGE_IMPLEMENT)
+            .bind(EPOCH_BASE + 40.0)
+            .bind(EPOCH_BASE + 50.0)
+            .execute(&db.migrate)
+            .await
+            .expect("seed: completed operation row");
+            sqlx::query(
+                "INSERT INTO execution_operations \
+                 (request_id, stage_name, attempt, stage_id, input_digest_set, created_at) \
+                 VALUES ($1::uuid, 'builder', 1, $2::uuid, '[]'::jsonb, to_timestamp($3))",
+            )
+            .bind(RUN_IN_FLIGHT)
+            .bind(STAGE_OPEN)
+            .bind(EPOCH_BASE + 60.0)
+            .execute(&db.migrate)
+            .await
+            .expect("seed: dispatched operation row");
+
+            let (status, page) =
+                get(db.dashboard_router(), &format!("/runs/{RUN_IN_FLIGHT}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(page.contains("<h2>Operations</h2>"), "{page}");
+            let architect = position(&page, "architect");
+            let builder = position(&page, "builder");
+            assert!(architect < builder, "dispatch order");
+            assert!(page.contains("attempt 1"), "{page}");
+            assert!(page.contains("verdict-pass\">pass"), "{page}");
+            assert!(page.contains("verdict-neutral\">in progress"), "{page}");
+            assert!(page.contains("dispatched <span"), "{page}");
+            assert!(page.contains("completed <span"), "{page}");
+
+            // A run with no operation rows renders no Operations section.
+            let (status, bare) = get(db.dashboard_router(), &format!("/runs/{RUN_TERMINAL}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(!bare.contains("<h2>Operations</h2>"), "{bare}");
         })
     })
     .await;
