@@ -38,17 +38,31 @@ export function Results({
   onCopy: () => void;
   onStartNew: () => void;
   onRetry: () => void;
-  failure?: { message: string };
+  failure?: { message: string; code?: string; retryable?: boolean };
 }) {
   if (!report) {
+    // Spend cutoff is rendered as an explicit, distinct explanation: no
+    // further billable work (including a retry) is ever admitted once the
+    // session has reached its fail-closed cutoff. Every other evaluation
+    // failure offers manual Retry Evaluation only when the server marked
+    // it retryable (e.g. a timeout or transient provider error, not a
+    // cutoff or an invalid, discarded report).
+    const isCutoff = failure?.code === "spend_cutoff";
+    const canRetry = !isCutoff && failure?.retryable !== false;
     return (
       <section className="max-w-3xl mx-auto p-4 flex flex-col gap-3">
-        <h1 className="text-2xl font-semibold">Evaluation unavailable</h1>
-        <p className="text-danger">{failure?.message ?? "Evaluation could not be completed."}</p>
+        <h1 className="text-2xl font-semibold">{isCutoff ? "Spend cutoff reached" : "Evaluation unavailable"}</h1>
+        <p className="text-danger">
+          {isCutoff
+            ? "This session has reached its spend cutoff. No further billable work, including evaluation or retry, is admitted for this session."
+            : (failure?.message ?? "Evaluation could not be completed.")}
+        </p>
         <div className="flex gap-2">
-          <button className="rounded-md bg-accent text-accent-contrast px-3 py-2" onClick={onRetry}>
-            Retry Evaluation
-          </button>
+          {canRetry && (
+            <button className="rounded-md bg-accent text-accent-contrast px-3 py-2" onClick={onRetry}>
+              Retry Evaluation
+            </button>
+          )}
           <button className="rounded-md border border-border px-3 py-2" onClick={onStartNew}>
             Start New Session
           </button>

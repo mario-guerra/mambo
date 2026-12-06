@@ -2,12 +2,17 @@ import { config } from "./config";
 
 export type UsageDimensions = Record<string, number>;
 
+export type UsageSource = "realtime_response" | "transcription";
+
 export type UsageSubmitOutcome = { accepted: boolean; replay: boolean; cost: number | null; cutoffReached: boolean };
 
 export type UsageQueueAdapters = {
   submit: (payload: {
     sessionId: string;
+    capability: string;
     idempotencyKey: { sessionId: string; sequence: number };
+    operationId: string;
+    source: UsageSource;
     dimensions: UsageDimensions;
   }) => Promise<{ ok: boolean; status: number; body?: UsageSubmitOutcome }>;
   delay: (ms: number) => Promise<void>;
@@ -16,6 +21,8 @@ export type UsageQueueAdapters = {
 type QueueEntry = {
   sessionId: string;
   sequence: number;
+  operationId: string;
+  source: UsageSource;
   dimensions: UsageDimensions;
 };
 
@@ -36,7 +43,11 @@ export class UsageQueue {
   private cutoffReached = false;
   private processing = false;
 
-  constructor(private readonly sessionId: string, private readonly adapters: UsageQueueAdapters) {}
+  constructor(
+    private readonly sessionId: string,
+    private readonly capability: string,
+    private readonly adapters: UsageQueueAdapters,
+  ) {}
 
   getState(): UsageQueueState {
     return this.state;
@@ -50,10 +61,16 @@ export class UsageQueue {
     return this.sequence++;
   }
 
-  /** Enqueues a usage submission and returns its assigned sequence number. */
-  enqueue(dimensions: UsageDimensions): number {
+  /**
+   * Enqueues a usage submission and returns its assigned sequence number.
+   * `operationId` identifies the Realtime connection (reservation) this
+   * usage belongs to -- captured at enqueue time, so a later reconnect
+   * never changes which connection's reservation an already-queued
+   * submission settles.
+   */
+  enqueue(dimensions: UsageDimensions, operationId: string, source: UsageSource): number {
     const sequence = this.nextSequence();
-    this.queue.push({ sessionId: this.sessionId, sequence, dimensions });
+    this.queue.push({ sessionId: this.sessionId, sequence, operationId, source, dimensions });
     void this.pump();
     return sequence;
   }
@@ -86,7 +103,10 @@ export class UsageQueue {
       try {
         response = await this.adapters.submit({
           sessionId: entry.sessionId,
+          capability: this.capability,
           idempotencyKey: { sessionId: entry.sessionId, sequence: entry.sequence },
+          operationId: entry.operationId,
+          source: entry.source,
           dimensions: entry.dimensions,
         });
       } catch {
