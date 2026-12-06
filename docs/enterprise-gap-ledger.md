@@ -448,3 +448,47 @@ transcript window if one exists, (b) stage verdict + disposition from
 `execution_operations`, (c) the stage's output artifacts rendered
 inline (review.md as markdown, findings as a table). SELECT-only,
 no classification changes.
+
+## Gap #97 — First-pass yield is ~8%: the factory ships through rework (2026-12-06)
+
+**Discovered:** operator, watching a 7-finding review HOLD: "there is a
+lot of post-coding coding happening, which is not good."
+
+**Measured (all execution history to date):** of 39 takes reaching
+review, the first review verdict was `go` 3 times (~8%) and `hold` 33
+times; 72 fix-stage attempts ran against 41 completed code stages
+(1.75 rework passes per first pass). The budget structure endorses
+this: fix ($40) is funded at double code ($20) — the factory plans for
+rework instead of first-pass quality.
+
+**Diagnosis (in causal order):**
+1. **The coder never sees the grading rubric.** The reviewer applies a
+   conformance standard (fail-closed posture, typed states, settlement
+   identity, bounds) that the code stage's instructions never state.
+   The coder is graded against criteria it was never given.
+2. **No mandated self-audit.** The code stage yields when the agent
+   believes it is done; nothing requires an AC-by-AC self-verification
+   pass before handoff, so dropped spec clauses ride to review.
+3. **Oversized tickets.** Findings scale with AC surface (rule 14);
+   a ticket sized for a team was dispatched to one pipeline.
+4. **Conformance lives in prose, not checks.** Most blocking findings
+   are mechanically checkable clauses that could run in-stage.
+
+**Enterprise lesson:** an adversarial independent review gate makes
+rework *visible*; it does not make it *cheap*. Shift-left is the only
+lever that reduces cost: the standard the gate applies must be in the
+builder's hands before the first token, and first-pass yield (first
+review verdict = go) must be a tracked KPI, or the pipeline silently
+becomes a rework loop with good audit trails.
+
+**Remedies (prioritized):**
+1. Share the review rubric with the code stage and require a closing
+   AC-by-AC self-audit before yield (instruction-level, no contract
+   change).
+2. Re-express acceptance criteria as machine-checkable assertions where
+   possible; the coder runs them in-stage.
+3. Right-size tickets at authoring (rule 14, enforced via the gap #90
+   complexity classifier when built).
+4. Rebalance budgets toward the first pass (fund self-verification
+   turns in code; fix shrinks to genuinely residual work).
+5. Surface first-pass yield on the dashboard as a standing KPI.
