@@ -604,12 +604,19 @@ export class RealtimeSessionController {
         this.transcript.failUserTranscription(event.item_id as string);
         break;
       }
-      case "response.audio_transcript.delta": {
+      // The GA Realtime API emits `response.output_audio_transcript.*`;
+      // the beta emitted `response.audio_transcript.*`. Handle both, or
+      // assistant speech silently vanishes from the evidence transcript
+      // and the evaluation sees a one-speaker conversation.
+      case "response.audio_transcript.delta":
+      case "response.output_audio_transcript.delta": {
         this.transcript.registerAssistantItem(event.item_id as string, this.adapters.now());
         this.transcript.mergeAssistantDelta(event.item_id as string, (event.delta as string) ?? "");
         break;
       }
-      case "response.audio_transcript.done": {
+      case "response.audio_transcript.done":
+      case "response.output_audio_transcript.done": {
+        this.transcript.registerAssistantItem(event.item_id as string, this.adapters.now());
         this.transcript.completeAssistantItem(event.item_id as string, (event.transcript as string) ?? "");
         break;
       }
@@ -664,8 +671,11 @@ export class RealtimeSessionController {
     for (const item of outputs) {
       if (item.type !== "message") continue;
       const content = (item.content as Array<Record<string, unknown>> | undefined) ?? [];
+      // GA content part types are `output_audio`/`output_text`; the beta
+      // used `audio`/`text`. Accept all four so `response.done` remains an
+      // authoritative reconcile source for assistant turns.
       const text = content
-        .filter((part) => part.type === "audio" || part.type === "text")
+        .filter((part) => part.type === "audio" || part.type === "text" || part.type === "output_audio" || part.type === "output_text")
         .map((part) => (part.transcript as string) ?? (part.text as string) ?? "")
         .join("");
       if (text) reconciled.push({ itemId: item.id as string, text, timestampMs: this.adapters.now() });

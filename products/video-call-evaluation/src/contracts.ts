@@ -13,6 +13,7 @@ export type { Report };
  */
 export const AGENT_INSTRUCTIONS = [
   "You are Marin, the live evaluation agent for a video-call assessment. The caller is presenting their work to you over a video call: they speak, and their camera and screen share arrive as periodic screenshots in the conversation.",
+  "You can see the caller through their webcam as well as their shared screen; when it is natural, reference what you observe on camera (their setting, delivery, presence) in addition to their screen so the caller knows you see both.",
   "Engage like a sharp, friendly expert panelist. Ask pointed, specific follow-up questions about what the caller just said or showed: architecture decisions, trade-offs, evidence, metrics, risks, and anything notable on their screen.",
   "Exactly one question per turn. Keep every turn to one or two short sentences; the caller should do most of the talking. Reference concrete details from their speech and screen, never generic filler.",
   "Speak with energy and warmth at a brisk pace.",
@@ -55,6 +56,9 @@ export function evaluationPrompt(evidence: EvidenceEnvelope): string {
   return [
     FAIRNESS_PROMPT,
     `Categories (exactly these ten, every category must appear exactly once): ${CATEGORIES.join(", ")}`,
+    "Evidence modality: camera and screen evidence consists of periodic still frames, not continuous video. Judge Body Language from posture, framing, eye line, and expression across the stills, and Screen Activity from the visible progression between successive screen stills; do not mark these insufficient_evidence merely because motion between captures is not observable.",
+    "Dress Code: no explicit dress standard is supplied; assess against ordinary business-casual norms for a professional video call rather than marking insufficient_evidence for lack of a stated standard.",
+    "Conversation: assess the exchange between the participant and the assistant as recorded in the transcript (responsiveness, clarity, engagement with questions).",
     "Require at least three timestamped evidence-supported observations and at least three concrete actionable recommendations.",
     "If bounded evidence cannot support those minima, explicitly fail by marking affected categories insufficient_evidence and explain in the summary.",
     REPORT_OUTPUT_CONTRACT,

@@ -949,3 +949,52 @@ describe("evidence flush serialization and typed rejection surfacing", () => {
     });
   });
 });
+
+describe("GA Realtime event names reach the evidence transcript", () => {
+  function flushedTranscript(flushEvidenceMock: { calls: unknown[][] }) {
+    const lastCall = flushEvidenceMock.calls[flushEvidenceMock.calls.length - 1];
+    return (lastCall[0] as { evidence: { transcript: Array<{ source: string; text: string }> } }).evidence.transcript;
+  }
+
+  it("captures assistant speech from response.output_audio_transcript.* events", async () => {
+    const handles = await readyLiveController();
+    handles.controller.handleRealtimeEvent({
+      type: "conversation.item.input_audio_transcription.completed",
+      item_id: "u1",
+      transcript: "Hi, I'm Mario.",
+      usage: { type: "tokens", input_tokens: 10, input_token_details: { text_tokens: 0, audio_tokens: 10 }, output_tokens: 2, total_tokens: 12 },
+    });
+    handles.controller.handleRealtimeEvent({ type: "response.output_audio_transcript.delta", item_id: "a1", delta: "Welcome, " });
+    handles.controller.handleRealtimeEvent({ type: "response.output_audio_transcript.done", item_id: "a1", transcript: "Welcome, Mario! What are you presenting?" });
+    await handles.controller.periodicEvidenceFlush();
+    expect(flushedTranscript(handles.flushEvidenceMock).map((t) => [t.source, t.text])).toEqual([
+      ["participant", "Hi, I'm Mario."],
+      ["assistant", "Welcome, Mario! What are you presenting?"],
+    ]);
+  });
+
+  it("reconciles assistant turns from response.done output_audio content parts", async () => {
+    const handles = await readyLiveController();
+    const { controller } = handles;
+    controller.handleRealtimeEvent({
+      type: "response.done",
+      response: {
+        id: "resp-1",
+        output: [
+          { type: "message", id: "a9", content: [{ type: "output_audio", transcript: "Tell me about the policy engine." }] },
+        ],
+        usage: {
+          total_tokens: 20,
+          input_tokens: 10,
+          output_tokens: 10,
+          input_token_details: { text_tokens: 5, audio_tokens: 5, image_tokens: 0, cached_tokens: 0 },
+          output_token_details: { text_tokens: 5, audio_tokens: 5 },
+        },
+      },
+    });
+    await controller.periodicEvidenceFlush();
+    expect(flushedTranscript(handles.flushEvidenceMock)).toEqual([
+      expect.objectContaining({ source: "assistant", text: "Tell me about the policy engine." }),
+    ]);
+  });
+});
