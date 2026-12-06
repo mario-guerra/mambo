@@ -415,3 +415,36 @@ and one stream's EOF no longer latches the tail shut while the sibling
 is still open. Benefits all harnesses. Deploys at the next safe endpoint
 restart (never mid-take: the stage supervisor runs in-process, so a
 restart kills the live agent pipe — gap #71).
+
+## Gap #96 — Completed pipeline stages are not inspectable from the dashboard (2026-12-06)
+
+**Discovered:** operator, watching a live fix stage: "I'd like to see
+what the test and review stages documented so I can actually know what
+is being fixed." The execution-pipeline chips (Builder → Tester →
+Reviewer → Fixer) are presentation-only badges; the transcript page is
+keyed to the newest live stage, and there is no navigation to a
+completed stage's record.
+
+**The data already exists, unrendered:** `stage_transcripts` keyed by
+stage_id holds every completed probabilistic stage's live window;
+`execution_operations` holds per-stage verdict, attempt, state, and the
+output artifact digest set; `artifacts` holds the reviewer's full prose
+(`review.v1`) and structured findings (`review-findings.v1`). The
+operator had to be told the review verdict by the architect running SQL
+by hand — the definition of a dashboard gap.
+
+**Enterprise lesson:** a pipeline view that only renders "where the work
+is now" answers the dispatcher's question but not the operator's. The
+operator's question during a fix stage is always backward-looking: what
+did the gates find? Every completed stage chip must be a link to that
+stage's transcript, verdict, and artifacts, with honest per-stage
+affordances (deterministic stages have no agent transcript by design;
+reviewer transcripts are empty until the gap #95 tee deploys, but the
+review artifacts carry the full findings).
+
+**Remedy (queued with the #92/#94 dashboard-observability family):**
+stage chips become links; a per-stage detail view renders (a) the stage
+transcript window if one exists, (b) stage verdict + disposition from
+`execution_operations`, (c) the stage's output artifacts rendered
+inline (review.md as markdown, findings as a table). SELECT-only,
+no classification changes.
