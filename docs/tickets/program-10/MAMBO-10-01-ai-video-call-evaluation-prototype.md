@@ -124,9 +124,18 @@ open design decision so no discovery work remains:
   https://openai.com/api/pricing/ retrieved 2026-12-03; that snapshot
   pins, in USD per 1,000,000 tokens: realtime text input 0.40, cached
   text input 0.10, text output 1.60, audio input 32, audio output 64,
-  image input 1.00, and transcription input 6. The README MUST name
-  all three models and show the AC9 cost calculation at exactly these
-  prices with this snapshot date.
+  image input 1.00, and transcription input 6. The evaluation call
+  (`gpt-6.2-sol` via the Responses API) is priced from the same
+  snapshot at text input 0.40 and text output 1.60 USD per 1,000,000
+  tokens; no cached-input rate applies because the evaluation is a
+  single uncached request. The evaluation token budget is pinned:
+  output is capped at 4,000 tokens (sent as the request's output
+  token cap), and input is bounded by the evidence contract — the
+  conversation transcript evidence is capped at 6,000 UTF-8 bytes and
+  at most 48 sampled frames are attached as `input_image` content at
+  low detail. The README MUST name all three models and show the AC9
+  cost calculation at exactly these prices with this snapshot date,
+  including the worst-case evaluation cost at these caps.
 - Frame sampling default: one frame per stream (camera and shared
   screen) every 5 seconds. The builder may tune the interval between
   2 and 15 seconds and cap per-session frame counts, provided the AC9
@@ -137,6 +146,52 @@ open design decision so no discovery work remains:
   the evaluation call's reported usage) are sufficient. No
   reconciliation against the OpenAI usage dashboard or billing API is
   required.
+- Credential-expiry behavior (operator ruling, 2026-12-06): the
+  ephemeral credential authorizes connection establishment only. The
+  application MUST treat it as single-use: it is consumed by the SDP
+  exchange that starts the call and MUST NOT be persisted, reused, or
+  proactively renewed mid-session; no renewal is scheduled at the
+  600-second boundary while the connection is healthy. This ticket
+  relies on no session-survival guarantee past credential expiry: if
+  the provider terminates the call or the connection drops at any
+  time — including at or after the 600-second boundary — the session
+  enters the same paused state as any mid-session input loss
+  (section 3 item 3 and AC5) with the reconnect-or-end prompt.
+  Reconnect mints a fresh ephemeral credential server-side,
+  establishes a new provider call, and supplies the application's
+  retained conversation transcript as context for continuity. A mint
+  or reconnect failure returns the user to the same paused prompt
+  with retry available; it never ends the session silently and never
+  falls open.
+- Evaluation-failure recovery (operator ruling, 2026-12-06): End
+  Session stops all media capture and retains the session evidence
+  (transcript and sampled-frame observations) in memory for the life
+  of the session record. If the evaluation request fails, times out
+  (request timeout pinned at 60 seconds), or returns a payload that
+  fails report validation, the Results screen MUST present an
+  explicit failed-evaluation state showing the failure category, a
+  Retry Evaluation control, and a Start New Session control. Retry
+  re-invokes the evaluation from the retained in-memory evidence;
+  each retry is a new accounted attempt priced like any provider
+  invocation and is permitted only while the session's spend cutoff
+  has not been reached. Start New Session returns to Landing and
+  discards the retained evidence. Retries are manual only — no
+  automatic retry — and no partial or unvalidated report is ever
+  rendered (report validation fails closed).
+- Usage-measurement events (verified 2026-12-04): server-side spend
+  logging consumes the usage carried on realtime `response.done`
+  events and `conversation.item.input_audio_transcription.completed`
+  events, plus the evaluation response's reported usage. These
+  payloads are provider-owned and subject to the additive-fields
+  tolerance rule above.
+- Concurrency authority (operator ruling, 2026-12-06): all
+  exactly-once and replay-safety claims are serialized in-process,
+  per session, inside the single server process's in-memory session
+  record. Client usage submissions carry an idempotency key (session
+  id plus a monotonic per-session sequence) and are confirmed
+  individually; evaluation attempts are keyed by a per-attempt
+  identity so retries never double-count. No distributed or
+  cross-process mechanism is authorized or required.
 - Acceptance authority (operator ruling, 2026-12-06): every acceptance
   criterion names its verifier. AC1, AC2, AC7, AC8, and AC10 are
   verified by the committed offline test suite and deterministic
