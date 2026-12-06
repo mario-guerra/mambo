@@ -17,6 +17,22 @@ export function uniqueEvidence<T extends { id: string }>(items: T[]): T[] {
   return items;
 }
 
+/**
+ * The exact machine-readable output contract the evaluation model must
+ * follow; mirrors `reportSchema` (strict: unknown keys are rejected).
+ */
+export const REPORT_OUTPUT_CONTRACT = [
+  "Output contract: respond with a single JSON object and nothing else — no markdown fences, no prose before or after.",
+  "The JSON object must have exactly these keys and no others:",
+  '- "summary": non-empty string.',
+  '- "strengths": array of strings.',
+  '- "weaknesses": array of strings.',
+  '- "categories": array of exactly ten objects, one per listed category, each {"name": <category>, "status": "scored" or "insufficient_evidence", "score": number 0-10 (present only when status is "scored"), "citations": array of evidence ids}. A scored category must cite at least one evidence id; an insufficient_evidence category must omit "score".',
+  '- "observations": array of at least three objects, each {"timestampMs": <the timestampMs of the cited evidence item>, "citation": <evidence id>, "text": non-empty string}.',
+  '- "recommendations": array of at least three non-empty strings.',
+  "Every citation must be an id copied verbatim from the transcript or frame evidence below; never invent ids.",
+].join("\n");
+
 export function evaluationPrompt(evidence: EvidenceEnvelope): string {
   const transcriptLines = evidence.transcript
     .map((t) => `${t.id} | ${t.timestampMs} | ${t.source} | ${t.text}`)
@@ -27,11 +43,24 @@ export function evaluationPrompt(evidence: EvidenceEnvelope): string {
     `Categories (exactly these ten, every category must appear exactly once): ${CATEGORIES.join(", ")}`,
     "Require at least three timestamped evidence-supported observations and at least three concrete actionable recommendations.",
     "If bounded evidence cannot support those minima, explicitly fail by marking affected categories insufficient_evidence and explain in the summary.",
+    REPORT_OUTPUT_CONTRACT,
     "Transcript:",
     transcriptLines || "(no transcript evidence)",
     "Frames (attached separately as input_image content, referenced here by id):",
     frameLines || "(no frame evidence)",
   ].join("\n");
+}
+
+/**
+ * Extracts the report JSON text from the model's output_text. The contract
+ * demands bare JSON, but a model that wraps its object in a markdown code
+ * fence is tolerated rather than failed: the fence is stripped and the
+ * inner text parsed. Anything else still fails JSON.parse at the caller.
+ */
+export function extractReportJsonText(text: string): string {
+  const trimmed = text.trim();
+  const fenced = /^```(?:json)?\s*\n?([\s\S]*?)\n?\s*```$/.exec(trimmed);
+  return fenced ? fenced[1].trim() : trimmed;
 }
 
 /**

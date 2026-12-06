@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { RealtimeSessionController } from "@/src/realtimeController";
+import { RealtimeSessionController, type PeerConnectionLike } from "@/src/realtimeController";
 import { makeFakeAdapters, makeStream, endTrack } from "./testAdapters";
 import { config } from "@/src/config";
 
@@ -810,5 +810,40 @@ describe("Start New Session", () => {
     expect(controller.inputs).toEqual({ camera: false, microphone: false, screen: false, consent: false });
     expect(closeSessionMock.calls.length).toBe(1);
     expect((closeSessionMock.calls[0][0] as { sessionId: string }).sessionId).toBe(sessionIdBeforeReset);
+  });
+});
+
+describe("remote agent audio playback", () => {
+  it("routes remote audio tracks to the playback sink and ignores non-audio tracks", async () => {
+    const played: string[] = [];
+    const pcs: PeerConnectionLike[] = [];
+    const { adapters } = makeFakeAdapters({
+      playRemoteAudio: (track) => played.push(track.kind),
+    });
+    const baseCreate = adapters.createPeerConnection;
+    adapters.createPeerConnection = () => {
+      const pc = baseCreate();
+      pcs.push(pc);
+      return pc;
+    };
+    const controller = new RealtimeSessionController(adapters);
+    await controller.acquireCameraAndMicrophone();
+    await controller.acquireScreen();
+    controller.setConsent(true);
+    await controller.startSession();
+
+    // The controller must have wired the remote-track handler before the
+    // SDP exchange so the agent's audio has a sink from the first frame.
+    expect(pcs).toHaveLength(1);
+    expect(pcs[0].ontrack).toBeTypeOf("function");
+
+    const remote = makeStream(["audio"]);
+    const audioTrack = remote.getAudioTracks()[0];
+    pcs[0].ontrack?.({ track: audioTrack, streams: [remote] });
+    expect(played).toEqual(["audio"]);
+
+    const video = makeStream(["video"]).getVideoTracks()[0];
+    pcs[0].ontrack?.({ track: video, streams: [] });
+    expect(played).toEqual(["audio"]);
   });
 });

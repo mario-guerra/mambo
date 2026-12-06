@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { FAIRNESS_PROMPT, CATEGORIES, validateReport, evaluationPrompt } from "@/src/contracts";
+import { FAIRNESS_PROMPT, CATEGORIES, validateReport, evaluationPrompt, REPORT_OUTPUT_CONTRACT, extractReportJsonText } from "@/src/contracts";
 import type { EvidenceEnvelope, Category } from "@/src/schemas";
 
 type CategoryReport = { name: Category; status: "scored" | "insufficient_evidence"; score?: number; citations: string[] };
@@ -49,6 +49,28 @@ describe("evaluation prompt and report contracts", () => {
 
   it("includes the fairness prompt verbatim in the constructed evaluation prompt", () => {
     expect(evaluationPrompt(evidence)).toContain(FAIRNESS_PROMPT);
+  });
+
+  it("tells the model the exact JSON report shape it must return", () => {
+    const prompt = evaluationPrompt(evidence);
+    expect(prompt).toContain(REPORT_OUTPUT_CONTRACT);
+    // json_object output mode requires the word JSON in the input, and the
+    // contract must name every reportSchema key so the strict schema can
+    // validate what comes back.
+    expect(prompt).toContain("single JSON object");
+    for (const key of ["summary", "strengths", "weaknesses", "categories", "observations", "recommendations"]) {
+      expect(REPORT_OUTPUT_CONTRACT).toContain(`"${key}"`);
+    }
+    expect(REPORT_OUTPUT_CONTRACT).toContain("insufficient_evidence");
+  });
+
+  it("extracts report JSON from bare and fenced output but leaves prose to fail parsing", () => {
+    expect(extractReportJsonText('{"a":1}')).toBe('{"a":1}');
+    expect(extractReportJsonText(' {"a":1} ')).toBe('{"a":1}');
+    expect(extractReportJsonText('```json\n{"a":1}\n```')).toBe('{"a":1}');
+    expect(extractReportJsonText('```\n{"a":1}\n```')).toBe('{"a":1}');
+    const prose = 'Here is the report: {"a":1}';
+    expect(() => JSON.parse(extractReportJsonText(prose))).toThrow();
   });
 
   it("has exactly ten categories", () => {

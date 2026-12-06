@@ -16,11 +16,36 @@ export function createBrowserAdapters(elements: {
   // Provider SDP exchange endpoint; the session mint overrides it with the
   // server's configured (possibly regional) provider host.
   let sdpUrl = "https://api.openai.com/v1/realtime/calls";
+  // Hidden playback sink for the agent's remote audio track. Kept in the
+  // DOM and reused across reconnects; playback starts from the Start
+  // Session click's user activation, satisfying autoplay policy.
+  let remoteAudioElement: HTMLAudioElement | undefined;
 
   return {
     getUserMedia: (constraints) => navigator.mediaDevices.getUserMedia(constraints) as unknown as Promise<MediaStreamLike>,
     getDisplayMedia: (constraints) => navigator.mediaDevices.getDisplayMedia(constraints) as unknown as Promise<MediaStreamLike>,
     createPeerConnection: () => new RTCPeerConnection({ iceServers: [] }) as unknown as PeerConnectionLike,
+    playRemoteAudio: (track, streams) => {
+      if (typeof document === "undefined") return;
+      if (!remoteAudioElement) {
+        remoteAudioElement = document.createElement("audio");
+        remoteAudioElement.autoplay = true;
+        remoteAudioElement.style.display = "none";
+        document.body.appendChild(remoteAudioElement);
+      }
+      const stream =
+        (streams[0] as unknown as MediaStream | undefined) ??
+        new MediaStream([track as unknown as MediaStreamTrack]);
+      remoteAudioElement.srcObject = stream;
+      void remoteAudioElement.play().catch(() => {
+        // Autoplay rejection: retry on the next user gesture.
+        const resume = () => {
+          void remoteAudioElement?.play();
+          document.removeEventListener("click", resume);
+        };
+        document.addEventListener("click", resume);
+      });
+    },
     mintSession: async (existing) => {
       const response = await fetch("/api/realtime/session", {
         method: "POST",

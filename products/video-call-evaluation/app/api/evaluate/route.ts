@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { config, estimateEvaluationReservationUsd } from "@/src/config";
 import { evaluationRequestSchema, responsesProviderUsageSchema } from "@/src/schemas";
-import { evaluationPrompt, validateReport } from "@/src/contracts";
+import { evaluationPrompt, extractReportJsonText, validateReport } from "@/src/contracts";
 import { boundTranscriptForEvaluation } from "@/src/evidence";
 import { parseResponsesOutputText, type EvaluationFailureReason } from "@/src/responsesParser";
 import {
@@ -116,6 +116,10 @@ export async function POST(request: NextRequest) {
         model: config.evaluationModel,
         input: [{ role: "user", content }],
         max_output_tokens: config.evaluationOutputTokenCap,
+        // Provider-enforced JSON output; the prompt's output contract
+        // (REPORT_OUTPUT_CONTRACT) describes the exact report shape and
+        // validateReport still gates every cross-field invariant.
+        text: { format: { type: "json_object" } },
       }),
       signal: abortController.signal,
     });
@@ -158,7 +162,7 @@ export async function POST(request: NextRequest) {
 
     let reportJson: unknown;
     try {
-      reportJson = JSON.parse(parsed.text);
+      reportJson = JSON.parse(extractReportJsonText(parsed.text));
     } catch {
       settleEvaluationFailure(sessionId, attemptId, "invalid_json");
       return NextResponse.json(failure("Evaluation output was not valid JSON", "invalid_json", attemptId), { status: 502 });

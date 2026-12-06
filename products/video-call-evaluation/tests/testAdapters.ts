@@ -52,6 +52,7 @@ export function makePeerConnection(channel: DataChannelLike): PeerConnectionLike
       };
       return sender;
     },
+    ontrack: null,
     createDataChannel: () => channel,
     createOffer: async () => ({ sdp: "offer-sdp", type: "offer" }),
     setLocalDescription: async () => {},
@@ -112,6 +113,7 @@ export function makeFakeAdapters(
     flushEvidence: flushEvidenceMock as unknown as ControllerAdapters["flushEvidence"],
     requestEvaluation: requestEvaluationMock as unknown as ControllerAdapters["requestEvaluation"],
     closeSession: closeSessionMock as unknown as ControllerAdapters["closeSession"],
+    playRemoteAudio: () => {},
     captureJpeg: () => ({ jpegBase64: "/9j/" + "A".repeat(50), width: 640, height: 360 }),
     now: () => clock.now,
     generateId: () => `id-${idCounter++}`,

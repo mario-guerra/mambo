@@ -34,6 +34,10 @@ export type DataChannelLike = {
 
 export type PeerConnectionLike = {
   addTrack: (track: MediaTrackLike, stream: MediaStreamLike) => RtpSenderLike;
+  /** Fires when the provider adds a remote track to the call; the agent's
+   * spoken audio arrives here and must be attached to an audio sink or the
+   * session is silent. */
+  ontrack: ((event: { track: MediaTrackLike; streams: MediaStreamLike[] }) => void) | null;
   createDataChannel: (label: string) => DataChannelLike;
   createOffer: () => Promise<{ sdp: string; type: string }>;
   setLocalDescription: (desc: { sdp: string; type: string }) => Promise<void>;
@@ -91,6 +95,10 @@ export type ControllerAdapters = {
   }) => Promise<{ ok: boolean; status: number; body: unknown }>;
   /** Start New Session: clears server-held state for this session. */
   closeSession: (payload: { sessionId: string; capability: string }) => Promise<void>;
+  /** Attaches the provider's remote audio track to a playback sink so the
+   * agent is audible. Called on every remote audio track (initial call and
+   * each reconnect's fresh peer connection). */
+  playRemoteAudio: (track: MediaTrackLike, streams: MediaStreamLike[]) => void;
   captureJpeg: (source: FrameSource) => { jpegBase64: string; width: number; height: number } | undefined;
   now: () => number;
   generateId: () => string;
@@ -355,6 +363,12 @@ export class RealtimeSessionController {
     this.greetingDispatchSucceeded = false;
     const pc = this.adapters.createPeerConnection();
     this.pc = pc;
+
+    // The agent's spoken audio arrives as a remote track; without a
+    // playback sink the session is silent even though the call is healthy.
+    pc.ontrack = (event) => {
+      if (event.track.kind === "audio") this.adapters.playRemoteAudio(event.track, event.streams);
+    };
 
     const cameraVideo = this.cameraStream?.getVideoTracks()[0];
     const micAudio = this.cameraStream?.getAudioTracks()[0];
