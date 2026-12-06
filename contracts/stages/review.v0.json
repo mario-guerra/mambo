@@ -46,7 +46,7 @@
   "budgets": {
     "wall_time_seconds": 2700,
     "cost_usd": 10.0,
-    "max_agent_turns": 150
+    "max_agent_turns": 10000
   },
   "retry": {
     "class": "transport-only",

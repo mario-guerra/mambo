@@ -212,3 +212,70 @@ stage's scope; (b) a REJECT disposition on a stage-failure escalation
 is irreversible and parks the entire converged plan, so dispositions on
 budget-dead verification stages should default to holding for operator
 analysis of the recovery matrix before any terminal record is written.
+
+## Gap #89 — Turn caps are a workload-shape proxy that kills healthy stages (2026-12-06)
+
+**Observed:** three MAMBO-10-01 takes died in one day at three
+different stages' `max_agent_turns` caps while doing legitimate,
+non-looping work: review at 60 turns (6a2374cb), code at exactly 150
+turns mid-build (dfef497d, `error_max_turns` at $6.88 against a $15
+budget), fix at 121 turns mid-edit (bc2498a4, $4.86 against a $12
+budget). In every case the dollar budget — the metric that actually
+measures spend — had ample headroom; the turn cap fired first because
+turns scale with workload surface area (files touched), not with cost
+or risk. Each death vaporized an intact workspace.
+
+**Operator ruling (2026-12-06):** turns are telemetry, not a
+threshold. Dollar cost and wall-clock are the enforcement budgets; a
+runaway loop burns tokens and is caught by `cost_usd` regardless.
+Turn counts remain tracked (transcript result events, billing
+attribution) for observability and post-mortems.
+
+**Remedy applied:** the frozen stage-contract schema requires
+`max_agent_turns` on probabilistic stages, so the field is set to a
+non-binding sentinel (10000) across all stage contracts rather than
+removed. Enforcement now rests on `cost_usd` and `wall_time_seconds`.
+
+## Gap #90 — Single-ticket greenfield products overload every stage (2026-12-06)
+
+**Observed:** MAMBO-10-01 plans decompose into exactly one member that
+builds an entire Next.js product (capture, realtime session, spend
+accounting, evaluation, UI, tests) in a single code stage. Every
+downstream stage inherits product-scale surface: the reviewer reads
+the whole tree, the fix stage re-navigates the whole tree per hold.
+This is what made the gap #89 turn caps bind and makes each
+build-review-fix cycle maximally expensive to lose.
+
+**Operator ruling (2026-12-06):** work of this size should be run as a
+program — a team of member pipelines (scaffold/config, capture layer,
+realtime session + spend accounting, evaluation pipeline, UI shell),
+each with a bounded build-review-fix cycle — not as a single ticket.
+The program machinery (ProgramWorkflow, ProgramDecompositionWorkflow)
+already exists; the gap is guidance: nothing at intake or planning
+steers an oversized ticket toward program decomposition.
+
+**Remedy:** finish MAMBO-10-01 as-is (re-ticketing mid-flight costs
+more than it saves); future greenfield product work enters as a
+program. Candidate enforcement: a plan-time heuristic flagging
+single-member decompositions above a size threshold for operator
+confirmation.
+
+## Gap #91 — Budget exhaustion vaporizes intact work instead of checkpointing (2026-12-06)
+
+**Observed:** every budget death this week discarded a healthy
+workspace: dfef497d died mid-build with a near-complete tree,
+bc2498a4's fix stage died mid-edit with review findings partially
+addressed. The work existed on disk at death; nothing preserved it, so
+each recovery re-billed a from-scratch rebuild of work the factory had
+already paid for.
+
+**Operator ruling (2026-12-06):** budget exhaustion should checkpoint,
+not vaporize. A stage that hits a budget stop should leave a resumable
+state rather than exit 1 with an empty workspace claim.
+
+**Remedy (design, not yet built):** on budget stop the harness commits
+work-in-progress to the take branch as an explicitly-marked checkpoint
+commit (never the stage's attested output), and the escalation carries
+the checkpoint ref so an accept-with-budget-grant disposition can
+resume the stage over the checkpoint instead of restarting the take.
+Complements the SALSA-3-45 verification-stage resume path.
