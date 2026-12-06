@@ -586,4 +586,16 @@ describe("Start New Session (T16)", () => {
     expect(getFinalizedEvidence(second.sessionId)).toBeUndefined();
     expect(getEvaluationState(second.sessionId).status).toBe("none");
   });
+
+  it("shares session state across separate module instances (Next.js per-route bundles)", async () => {
+    // Next.js compiles each API route into its own module graph, so the
+    // session route and the usage route each get their own instance of this
+    // module. The store must anchor its state on globalThis or a session
+    // minted by one route is unknown to every other route, driving the
+    // client fail-closed on its first usage submission.
+    const { sessionId, capability } = createSession();
+    const otherInstance = (await import("../src/store?store-singleton-regression")) as typeof import("../src/store");
+    expect(otherInstance.sessionExists(sessionId)).toBe(true);
+    expect(otherInstance.capabilityMatches(sessionId, capability)).toBe(true);
+  });
 });

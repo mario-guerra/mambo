@@ -44,7 +44,19 @@ type SessionRecord = {
   evaluationUsageAccounted: Set<string>;
 };
 
-const sessions = new Map<string, SessionRecord>();
+/**
+ * The session store MUST be a process-wide singleton. Next.js compiles each
+ * API route into its own module graph (always in `next dev`, and without
+ * guarantee in production builds), so a plain module-level `Map` would give
+ * every route handler a private, empty copy: a session minted by the
+ * session route would be "unknown" to the usage and evidence routes, and
+ * the client's fail-closed accounting would pause the session immediately.
+ * Anchoring the map on `globalThis` makes every module instance share the
+ * one per-process store. Test isolation is unaffected: suites exercise one
+ * module graph and reset state through the store's own API.
+ */
+const globalScope = globalThis as { __videoCallEvaluationSessions?: Map<string, SessionRecord> };
+const sessions: Map<string, SessionRecord> = (globalScope.__videoCallEvaluationSessions ??= new Map());
 
 export type CreatedSession = { sessionId: string; capability: string };
 
