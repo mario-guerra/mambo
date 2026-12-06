@@ -94,6 +94,7 @@ export function makeFakeAdapters(
   const mintSessionMock = makeAsyncMock(async () => ({
     sessionId: "11111111-1111-4111-8111-111111111111",
     capability: "99999999-9999-4999-8999-999999999999",
+    connectionId: `realtime:connection-${idCounter++}`,
     credential: `ephemeral-${idCounter++}`,
     model: "gpt-realtime-2.1",
     asrModel: "gpt-4o-mini-transcribe",

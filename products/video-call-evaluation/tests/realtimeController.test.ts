@@ -617,6 +617,7 @@ describe("explicit reconnect-or-end behavior (AC: fresh credential per reconnect
             return {
               sessionId: "11111111-1111-4111-8111-111111111111",
               capability: "99999999-9999-4999-8999-999999999999",
+              connectionId: "realtime:connection-first",
               credential: "first",
               model: "gpt-realtime-2.1",
               asrModel: "gpt-4o-mini-transcribe",
@@ -667,6 +668,43 @@ describe("periodic mid-session evidence submission (monotonic sequencing)", () =
     const { controller, flushEvidenceMock } = makeControlledController();
     await controller.periodicEvidenceFlush();
     expect(flushEvidenceMock.calls.length).toBe(0);
+  });
+
+  it("pauses with a typed reason when the server rejects a periodic evidence submission, instead of silently ignoring the failure", async () => {
+    const handles = makeFakeAdapters({
+      flushEvidence: async () => ({ ok: false }),
+    });
+    const controller = new RealtimeSessionController(handles.adapters);
+    await controller.acquireCameraAndMicrophone();
+    await controller.acquireScreen();
+    controller.setConsent(true);
+    await controller.startSession();
+    handles.channel.onopen?.();
+    await Promise.resolve();
+    expect(controller.phase).toBe("live");
+
+    await controller.periodicEvidenceFlush();
+    expect(controller.phase).toBe("paused_evidence_rejected");
+    expect(controller.micEnabled()).toBe(false);
+  });
+});
+
+describe("duration exhaustion is a typed pause reason, not an auto-End-Session trigger", () => {
+  it("pauses with paused_duration and never auto-initiates End Session or evaluation", async () => {
+    const { controller, requestEvaluationMock } = await readyLiveController();
+    expect(controller.micEnabled()).toBe(true);
+    controller.handleDurationExhausted();
+    expect(controller.phase).toBe("paused_duration");
+    expect(controller.micEnabled()).toBe(false);
+    expect(requestEvaluationMock.calls.length).toBe(0);
+  });
+
+  it("an explicit End Session from the duration-paused state still proceeds to evaluation", async () => {
+    const { controller, requestEvaluationMock } = await readyLiveController();
+    controller.handleDurationExhausted();
+    expect(controller.phase).toBe("paused_duration");
+    await controller.endSession();
+    expect(requestEvaluationMock.calls.length).toBe(1);
   });
 });
 

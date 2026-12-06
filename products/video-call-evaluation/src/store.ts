@@ -1,6 +1,7 @@
 import "server-only";
 import { randomUUID } from "node:crypto";
 import { estimateCost, config } from "./config";
+import { utf8ByteLength } from "./evidence";
 import type { EvidenceEnvelope, UsageSubmission, Report } from "./schemas";
 
 /**
@@ -99,7 +100,27 @@ export type EvidenceFlushResult =
   | { status: "replayed"; sequence: number }
   | { status: "stale" }
   | { status: "conflict" }
+  | { status: "oversized" }
   | { status: "not_active" };
+
+/**
+ * A later accepted envelope is only ever a strict *extension* of the
+ * previously accepted one: every previously accepted transcript turn and
+ * frame must reappear, unmodified, at the same index. This enforces
+ * "append only accepted bounded evidence to server-held state" -- a higher
+ * sequence number may add evidence, but may never rewrite or drop
+ * evidence the server has already accepted.
+ */
+function isExtensionOf(prior: EvidenceEnvelope, next: EvidenceEnvelope): boolean {
+  if (prior.transcript.length > next.transcript.length || prior.frames.length > next.frames.length) return false;
+  for (let i = 0; i < prior.transcript.length; i++) {
+    if (JSON.stringify(prior.transcript[i]) !== JSON.stringify(next.transcript[i])) return false;
+  }
+  for (let i = 0; i < prior.frames.length; i++) {
+    if (JSON.stringify(prior.frames[i]) !== JSON.stringify(next.frames[i])) return false;
+  }
+  return true;
+}
 
 /**
  * Accepts one monotonically-sequenced, cumulative, authoritative evidence
@@ -111,6 +132,13 @@ export type EvidenceFlushResult =
  * re-mutating state. `final: true` atomically transitions the session to
  * `finalized`; once finalized, only an exact replay of the finalizing
  * envelope/sequence is acknowledged -- anything else is a conflict.
+ *
+ * Two additional authoritative bounds are enforced at ingestion (not only
+ * at evaluation time): the submitted envelope's aggregate transcript text
+ * must not exceed the 6000 UTF-8 byte evaluation cap (`oversized`), and the
+ * envelope must be a strict append-only extension of whatever evidence is
+ * already retained (`conflict`) -- a higher sequence can never rewrite or
+ * drop previously accepted evidence.
  */
 export function submitEvidence(sessionId: string, sequence: number, envelope: EvidenceEnvelope, final: boolean): EvidenceFlushResult {
   const session = getOrThrow(sessionId);
@@ -122,6 +150,13 @@ export function submitEvidence(sessionId: string, sequence: number, envelope: Ev
   }
   if (isExactReplay) return { status: "replayed", sequence };
   if (sequence <= session.evidenceLastSequence) return { status: "stale" };
+
+  const transcriptBytes = envelope.transcript.reduce((sum, turn) => sum + utf8ByteLength(turn.text), 0);
+  if (transcriptBytes > config.evaluationTranscriptByteCap) return { status: "oversized" };
+
+  if (session.evidence !== undefined && !isExtensionOf(session.evidence, envelope)) {
+    return { status: "conflict" };
+  }
 
   session.evidence = envelope;
   session.evidenceLastSequence = sequence;
@@ -141,6 +176,14 @@ export function getFinalizedEvidence(sessionId: string): EvidenceEnvelope | unde
  * - Conflicting duplicates (same sequence, different payload) are rejected.
  * - New sequences account exactly once, atomically, against the session
  *   totals; unpriceable totals set a permanent fail-closed cutoff.
+ *
+ * Confirmed, priceable usage also settles the reservation matching the
+ * submission's `operationId` (the Realtime connection that produced this
+ * usage), exactly once: releasing it here moves that dollar amount from
+ * "reserved estimate" to "accounted total" so the session's admission math
+ * never double-counts it. Unpriceable usage (`cost === null`) deliberately
+ * never settles the reservation -- uncertain exposure is retained, never
+ * prematurely released.
  */
 export function applyUsage(sessionId: string, submission: UsageSubmission): UsageResult {
   const session = getOrThrow(sessionId);
@@ -172,7 +215,26 @@ export function applyUsage(sessionId: string, submission: UsageSubmission): Usag
   const result: UsageResult = { accepted: true, replay: false, cost, cutoffReached };
   session.usage.bySequence.set(sequence, { payloadHash, result });
   session.usage.lastConfirmedSequence = sequence;
+
+  if (cost !== null) {
+    session.reservations.delete(submission.operationId);
+  }
+
   return result;
+}
+
+/**
+ * Marks a session's spend as permanently unpriceable when an authenticated
+ * usage submission's priced quantities are missing, null, malformed,
+ * negative, non-finite, or otherwise unpriceable (i.e. the submission
+ * failed `usageDimensionsSchema` validation after the session was already
+ * identified and authenticated). Absent/malformed usage must never be
+ * treated as zero cost; this forces the session fail-closed (future cutoff
+ * checks report unavailable cost) and deliberately never releases any
+ * reservation -- uncertain exposure is retained, not freed.
+ */
+export function markUsageUnpriceable(sessionId: string): void {
+  getOrThrow(sessionId).usage.costAvailable = false;
 }
 
 function accountedCost(session: SessionRecord): number | null {
@@ -230,6 +292,13 @@ export function isCutoffReached(sessionId: string): boolean {
  * connection for this session is released first (a new connection always
  * supersedes the prior one -- the prior credential is never reused), so
  * only one connection reservation is ever outstanding per session.
+ *
+ * By the time a reconnect reaches this point, any usage already confirmed
+ * for the prior connection has already settled (deleted) that reservation
+ * in `applyUsage`; what remains here, if anything, represents only the
+ * unspent conservative estimate for a connection that produced no
+ * confirmed billable usage at all -- a known zero-cost terminal outcome,
+ * safe to release.
  */
 export function reserveRealtimeConnection(sessionId: string, amountUsd: number): ReservationOutcome {
   const session = getOrThrow(sessionId);

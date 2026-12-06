@@ -27,6 +27,8 @@ export function LiveSession({
     paused_cutoff: "Spend cutoff reached",
     paused_budget: "Response budget reached",
     paused_frame_cap: "Frame cap reached",
+    paused_duration: "Session duration limit reached",
+    paused_evidence_rejected: "Evidence could not be confirmed by the server",
     paused_disconnected: "The provider connection was lost",
     paused_reconnect_failed: "Reconnect failed",
   };

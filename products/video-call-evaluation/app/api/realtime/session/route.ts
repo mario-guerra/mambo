@@ -181,6 +181,11 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({
       sessionId,
       capability,
+      // The reserved operation identity for this Realtime connection. The
+      // browser must include it as `operationId` on every usage submission
+      // produced by this connection, so `applyUsage` can settle (release)
+      // the matching reservation as real usage is confirmed.
+      connectionId: reservation.operationId,
       credential,
       model: mintedModel,
       asrModel: config.asrModel,

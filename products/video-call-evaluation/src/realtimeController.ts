@@ -1,6 +1,6 @@
 import { config, normalizeInterval } from "./config";
 import { TranscriptAssembler } from "./transcript";
-import { UsageQueue, type UsageDimensions } from "./usageQueue";
+import { UsageQueue, type UsageDimensions, type UsageSource } from "./usageQueue";
 import { FrameSampler, type FrameSource, type CapturedFrame } from "./frameSampler";
 import { realtimeResponseUsageSchema, transcriptionCompletedUsageSchema } from "./schemas";
 
@@ -46,6 +46,10 @@ export type SdpExchangeResult = { sdp: string; type: string };
 export type MintedSession = {
   sessionId: string;
   capability: string;
+  /** The reserved operation identity for this Realtime connection; every
+   * usage submission this connection produces must carry it as
+   * `operationId` so the server can settle the matching reservation. */
+  connectionId: string;
   credential: string;
   model: string;
   asrModel: string;
@@ -97,6 +101,8 @@ export type ControllerPhase =
   | "paused_cutoff"
   | "paused_budget"
   | "paused_frame_cap"
+  | "paused_duration"
+  | "paused_evidence_rejected"
   | "paused_disconnected"
   | "paused_reconnect_failed"
   | "ending"
@@ -161,6 +167,8 @@ export class RealtimeSessionController {
 
   sessionId?: string;
   private capability?: string;
+  /** Operation identity of the current Realtime connection's reservation (see `MintedSession.connectionId`). */
+  private connectionId?: string;
   private evidenceSequence = 0;
   private pc?: PeerConnectionLike;
   private dataChannel?: DataChannelLike;
@@ -182,7 +190,7 @@ export class RealtimeSessionController {
   private responseCount = 0;
   private inFlightResponseId: string | undefined;
   private finishing = false;
-  private lastFailure: { message: string; attemptId?: string } | undefined;
+  private lastFailure: { message: string; attemptId?: string; code?: string; retryable?: boolean } | undefined;
   lastReport: unknown;
 
   constructor(private readonly adapters: ControllerAdapters) {}
@@ -301,6 +309,7 @@ export class RealtimeSessionController {
     const minted = await this.adapters.mintSession();
     this.sessionId = minted.sessionId;
     this.capability = minted.capability;
+    this.connectionId = minted.connectionId;
     this.frameIntervalSeconds = normalizeInterval(minted.frameSamplingIntervalSeconds);
 
     this.usageQueue = new UsageQueue(minted.sessionId, minted.capability, {
@@ -398,6 +407,7 @@ export class RealtimeSessionController {
     this.phase = "connecting";
     try {
       const minted = await this.adapters.mintSession({ sessionId: this.sessionId, capability: this.capability });
+      this.connectionId = minted.connectionId;
       this.frameIntervalSeconds = normalizeInterval(minted.frameSamplingIntervalSeconds);
       await this.establishCall(minted.credential);
     } catch {
@@ -441,12 +451,25 @@ export class RealtimeSessionController {
     return this.micSender?.track?.enabled ?? false;
   }
 
-  /** Advances the elapsed-time guardrail; triggers automatic End Session at the duration cap. */
+  /** Advances the elapsed-time guardrail; the caller must call `handleDurationExhausted()` when this returns true. */
   tickClock(seconds: number): boolean {
     if (this.phase !== "live") return false;
     this.elapsedSeconds += seconds;
     if (this.elapsedSeconds >= config.sessionDurationCapSeconds) return true;
     return false;
+  }
+
+  /**
+   * Duration exhaustion is a typed pause reason like any other guardrail
+   * (budget, frame cap, cutoff): it stops new live activity (microphone,
+   * in-flight response) immediately, but it does not itself end the
+   * session or initiate evaluation -- a paused session must never
+   * initiate evaluation on its own. The operator ends the session
+   * explicitly (End Session) from the paused state, exactly like every
+   * other pause reason.
+   */
+  handleDurationExhausted(): void {
+    this.pauseLiveActivity("paused_duration");
   }
 
   sampleFrames(sources: FrameSource[] = ["camera", "screen"]): void {
@@ -557,12 +580,12 @@ export class RealtimeSessionController {
 
   private collectResponseUsage(usage: unknown): void {
     const dimensions = this.projectRealtimeUsage(usage);
-    this.accountUsage(dimensions);
+    this.accountUsage(dimensions, "realtime_response");
   }
 
   private collectAsrUsage(usage: unknown): void {
     const dimensions = this.projectAsrUsage(usage);
-    this.accountUsage(dimensions);
+    this.accountUsage(dimensions, "transcription");
   }
 
   /**
@@ -605,16 +628,19 @@ export class RealtimeSessionController {
     return { asr_input_audio: parsed.data.input_tokens };
   }
 
-  private accountUsage(dimensions: UsageDimensions | null): void {
-    if (!this.usageQueue) return;
+  private accountUsage(dimensions: UsageDimensions | null, source: UsageSource): void {
+    if (!this.usageQueue || !this.connectionId) return;
     if (dimensions === null) {
       // Unpriceable/missing/null usage must never count as below cutoff:
       // fail closed immediately rather than silently treating it as zero.
-      this.usageQueue.enqueue({});
+      // The server rejects an empty `dimensions` payload as unpriceable and
+      // forces the session fail-closed on receipt (see
+      // app/api/realtime/usage/route.ts).
+      this.usageQueue.enqueue({}, this.connectionId, source);
       this.forceCutoff();
       return;
     }
-    this.usageQueue.enqueue(dimensions);
+    this.usageQueue.enqueue(dimensions, this.connectionId, source);
   }
 
   private forceCutoff(): void {
@@ -647,12 +673,18 @@ export class RealtimeSessionController {
    * sampling so the server holds an up-to-date bounded evidence snapshot
    * throughout the live session rather than only at End Session. A no-op
    * outside `live` (paused/ending/landing sessions do not submit further
-   * evidence); failures are ignored here (the authoritative, blocking
-   * submission is the final End Session flush).
+   * evidence). The server's acknowledgement is the sole authority over
+   * retained evidence bounds: an ingestion failure (rejected sequence,
+   * conflict, oversized aggregate transcript, or transport failure) means
+   * the server no longer has an up-to-date, trustworthy snapshot, so
+   * continuing to accumulate further unacknowledged evidence is pointless
+   * and risks an End Session flush that only surfaces the same rejection
+   * much later. Pause immediately with a typed reason instead.
    */
   async periodicEvidenceFlush(): Promise<void> {
     if (this.phase !== "live") return;
-    await this.flushEvidenceSnapshot(false);
+    const result = await this.flushEvidenceSnapshot(false);
+    if (!result.ok) this.pauseLiveActivity("paused_evidence_rejected");
   }
 
   usageState() {
@@ -738,8 +770,13 @@ export class RealtimeSessionController {
       this.lastFailure = undefined;
       this.phase = "results";
     } else {
-      const body = result.body as { error?: { message?: string; attemptId?: string } };
-      this.lastFailure = { message: body.error?.message ?? "Evaluation failed", attemptId: body.error?.attemptId };
+      const body = result.body as { error?: { message?: string; attemptId?: string; code?: string; retryable?: boolean } };
+      this.lastFailure = {
+        message: body.error?.message ?? "Evaluation failed",
+        attemptId: body.error?.attemptId,
+        code: body.error?.code,
+        retryable: body.error?.retryable,
+      };
       this.phase = "error";
     }
     this.finishing = false;
@@ -777,6 +814,7 @@ export class RealtimeSessionController {
     this.screenStream = undefined;
     this.sessionId = undefined;
     this.capability = undefined;
+    this.connectionId = undefined;
     this.greetingSent = false;
     this.greetingDispatchSucceeded = false;
     this.usageQueue = undefined;

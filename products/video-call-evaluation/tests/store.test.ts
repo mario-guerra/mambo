@@ -4,6 +4,7 @@ import {
   submitEvidence,
   getFinalizedEvidence,
   applyUsage,
+  markUsageUnpriceable,
   claimEvaluation,
   settleEvaluationSuccess,
   settleEvaluationFailure,
@@ -13,8 +14,10 @@ import {
   sessionExists,
   reserveOperation,
   releaseReservation,
+  reserveRealtimeConnection,
   accountEvaluationUsage,
   markEvaluationUsageUnpriceable,
+  isCutoffReached,
   __resetStoreForTests,
 } from "@/src/store";
 import { config } from "@/src/config";
@@ -114,11 +117,65 @@ describe("evidence flush active-to-finalized atomicity and monotonic sequencing"
     const differing = submitEvidence(sessionId, 0, { ...envelope(sessionId), transcript: [] }, false);
     expect(differing.status).toBe("stale");
   });
+
+  it("accepts a higher sequence that strictly extends the previously accepted evidence", () => {
+    const { sessionId } = createSession();
+    submitEvidence(sessionId, 0, envelope(sessionId), false);
+    const extended = {
+      ...envelope(sessionId),
+      transcript: [...envelope(sessionId).transcript, { id: "t2", timestampMs: 2, source: "assistant" as const, text: "hello" }],
+    };
+    const result = submitEvidence(sessionId, 1, extended, false);
+    expect(result.status).toBe("accepted");
+  });
+
+  it("rejects a higher sequence that rewrites (does not extend) previously accepted evidence, without mutating retained evidence", () => {
+    const { sessionId } = createSession();
+    submitEvidence(sessionId, 0, envelope(sessionId), false);
+    // Same count, but the previously accepted turn's content changed --
+    // this is a rewrite, not an append-only extension.
+    const rewritten = { ...envelope(sessionId), transcript: [{ id: "t1", timestampMs: 1, source: "participant" as const, text: "rewritten" }] };
+    const result = submitEvidence(sessionId, 1, rewritten, false);
+    expect(result.status).toBe("conflict");
+    // Retained evidence (observed via finalization) is unchanged.
+    submitEvidence(sessionId, 2, envelope(sessionId), true);
+    expect(getFinalizedEvidence(sessionId)).toEqual(envelope(sessionId));
+  });
+
+  it("rejects a higher sequence that drops previously accepted frames/turns, without mutating retained evidence", () => {
+    const { sessionId } = createSession();
+    const withTwoTurns = {
+      ...envelope(sessionId),
+      transcript: [...envelope(sessionId).transcript, { id: "t2", timestampMs: 2, source: "assistant" as const, text: "hello" }],
+    };
+    submitEvidence(sessionId, 0, withTwoTurns, false);
+    const dropped = submitEvidence(sessionId, 1, envelope(sessionId), false);
+    expect(dropped.status).toBe("conflict");
+  });
+
+  it("rejects evidence whose aggregate transcript exceeds the 6000 UTF-8 byte evaluation cap at ingestion", () => {
+    const { sessionId } = createSession();
+    const oversized = {
+      sessionId,
+      transcript: [{ id: "t1", timestampMs: 1, source: "participant" as const, text: "x".repeat(config.evaluationTranscriptByteCap + 1) }],
+      frames: [],
+    };
+    const result = submitEvidence(sessionId, 0, oversized, false);
+    expect(result.status).toBe("oversized");
+    expect(getFinalizedEvidence(sessionId)).toBeUndefined();
+  });
 });
 
 describe("idempotent usage accounting (T12, T13, T14)", () => {
   function submission(sessionId: string, capability: string, sequence: number, dimensions: Record<string, number>): UsageSubmission {
-    return { sessionId, capability, idempotencyKey: { sessionId, sequence }, dimensions };
+    return {
+      sessionId,
+      capability,
+      idempotencyKey: { sessionId, sequence },
+      operationId: "realtime:test-op",
+      source: "realtime_response",
+      dimensions,
+    };
   }
 
   it("rejects unknown usage dimensions (T12)", () => {
@@ -206,7 +263,7 @@ describe("evaluation claim deduplication and retry (T7, T8, T9, T10)", () => {
 
   it("rejects retry once the session has reached its fail-closed spend cutoff", () => {
     const { sessionId, capability } = createSession();
-    applyUsage(sessionId, { sessionId, capability, idempotencyKey: { sessionId, sequence: 0 }, dimensions: { output_audio: 100_000_000 } });
+    applyUsage(sessionId, { sessionId, capability, idempotencyKey: { sessionId, sequence: 0 }, operationId: "realtime:test-op", source: "realtime_response", dimensions: { output_audio: 100_000_000 } });
     const claim = claimEvaluation(sessionId, false);
     expect(claim.outcome).toBe("cutoff");
   });
@@ -222,7 +279,7 @@ describe("reservation admission (AC9): 4.50 USD cutoff / 5.00 USD reservation ce
   it("denies admission once accounted cost reaches the 4.50 USD cutoff", () => {
     const { sessionId, capability } = createSession();
     // output_audio at 64 USD/1e6 units: ~4.5M units => $4.608, above cutoff.
-    applyUsage(sessionId, { sessionId, capability, idempotencyKey: { sessionId, sequence: 0 }, dimensions: { output_audio: 4_500_000 } });
+    applyUsage(sessionId, { sessionId, capability, idempotencyKey: { sessionId, sequence: 0 }, operationId: "realtime:test-op", source: "realtime_response", dimensions: { output_audio: 4_500_000 } });
     const result = reserveOperation(sessionId, "op-1", 0.01);
     expect(result.admitted).toBe(false);
     if (result.admitted) throw new Error("unreachable");
@@ -233,7 +290,7 @@ describe("reservation admission (AC9): 4.50 USD cutoff / 5.00 USD reservation ce
     const { sessionId, capability } = createSession();
     // Drive accounted cost to exactly $4.00 (below the 4.50 cutoff):
     // 62,500 output_audio units at $64/1e6 units.
-    applyUsage(sessionId, { sessionId, capability, idempotencyKey: { sessionId, sequence: 0 }, dimensions: { output_audio: 62_500 } });
+    applyUsage(sessionId, { sessionId, capability, idempotencyKey: { sessionId, sequence: 0 }, operationId: "realtime:test-op", source: "realtime_response", dimensions: { output_audio: 62_500 } });
     const first = reserveOperation(sessionId, "op-1", 0.5);
     expect(first.admitted).toBe(true);
     // Accounted (~4.0) + outstanding (0.5) + candidate (0.6) = 5.1 > 5.00
@@ -271,6 +328,89 @@ describe("reservation admission (AC9): 4.50 USD cutoff / 5.00 USD reservation ce
     releaseReservation(sessionId, "op-1");
     const next = reserveOperation(sessionId, "op-2", config.reservationCeilingUsd);
     expect(next.admitted).toBe(true);
+  });
+});
+
+describe("Realtime connection reservation settlement (operation-identity-keyed usage)", () => {
+  it("settles (releases) the matching connection reservation exactly once confirmed, priceable usage is accounted against it", () => {
+    const { sessionId, capability } = createSession();
+    const connection = reserveRealtimeConnection(sessionId, config.reservationCeilingUsd - 0.01);
+    expect(connection.admitted).toBe(true);
+    if (!connection.admitted) throw new Error("unreachable");
+    // Before any usage settles the connection's reservation, a second
+    // reservation of any further size cannot fit alongside the near-ceiling
+    // connection reservation.
+    const blocked = reserveOperation(sessionId, "other-op", 0.5);
+    expect(blocked.admitted).toBe(false);
+
+    applyUsage(sessionId, {
+      sessionId,
+      capability,
+      idempotencyKey: { sessionId, sequence: 0 },
+      operationId: connection.operationId,
+      source: "realtime_response",
+      dimensions: { input_text: 1 },
+    });
+
+    // The connection's conservative reservation has now settled: the
+    // headroom it held is free again for a fresh admission.
+    const admitted = reserveOperation(sessionId, "other-op", 0.5);
+    expect(admitted.admitted).toBe(true);
+  });
+
+  it("never settles the connection reservation on unpriceable usage (retains uncertain exposure, forces cutoff)", () => {
+    const { sessionId, capability } = createSession();
+    const connection = reserveRealtimeConnection(sessionId, 1.0);
+    expect(connection.admitted).toBe(true);
+    if (!connection.admitted) throw new Error("unreachable");
+
+    // The session's spend already became unpriceable (e.g. a prior
+    // unpriceable usage submission on this same connection).
+    markUsageUnpriceable(sessionId);
+    expect(isCutoffReached(sessionId)).toBe(true);
+
+    applyUsage(sessionId, {
+      sessionId,
+      capability,
+      idempotencyKey: { sessionId, sequence: 0 },
+      operationId: connection.operationId,
+      source: "realtime_response",
+      dimensions: { input_text: 1 },
+    });
+    // Usage accounted while unpriceable is itself unpriceable (cost stays
+    // null): the connection's reservation must not have been settled.
+    reserveRealtimeConnection(sessionId, 0.01); // reconnect: still can't blindly admit new work.
+    const next = reserveOperation(sessionId, "fresh", 0.01);
+    expect(next.admitted).toBe(false);
+    if (next.admitted) throw new Error("unreachable");
+    expect(next.reason).toBe("cutoff_reached");
+  });
+
+  it("a reconnect only releases a connection reservation that never produced confirmed usage (known zero-cost), never one with uncommitted real exposure", () => {
+    const { sessionId, capability } = createSession();
+    const first = reserveRealtimeConnection(sessionId, config.reservationCeilingUsd - 0.01);
+    expect(first.admitted).toBe(true);
+    if (!first.admitted) throw new Error("unreachable");
+
+    // No usage confirmed yet for `first` -- reconnecting now simply drops
+    // an all-estimate, zero-actual-cost reservation (safe).
+    const second = reserveRealtimeConnection(sessionId, config.reservationCeilingUsd - 0.01);
+    expect(second.admitted).toBe(true);
+    if (!second.admitted) throw new Error("unreachable");
+    expect(second.operationId).not.toBe(first.operationId);
+
+    // Confirm usage for the *new* connection; it settles only its own
+    // reservation, never a stale/unrelated one.
+    applyUsage(sessionId, {
+      sessionId,
+      capability,
+      idempotencyKey: { sessionId, sequence: 0 },
+      operationId: second.operationId,
+      source: "realtime_response",
+      dimensions: { input_text: 1 },
+    });
+    const admitted = reserveOperation(sessionId, "other-op", 0.5);
+    expect(admitted.admitted).toBe(true);
   });
 });
 

@@ -197,3 +197,174 @@ committed tree:
 This audit found one documentation inaccuracy during drafting (the prior
 README's build table cited a `500`-token `perResponseOutputTokenCap`), which
 was corrected in the same commit alongside the config repin.
+
+## 9. Remediation pass (second HOLD — root-cause, sweep, and fix record)
+
+This pass remediates a HOLD against the commit recorded in §§1–8 above.
+Every file this pass touches was re-read in full before being changed:
+`src/store.ts`, `src/schemas.ts`, `src/config.ts`, `src/evidence.ts`,
+`src/realtimeController.ts`, `src/usageQueue.ts`,
+`app/api/realtime/usage/route.ts`, `app/api/realtime/evidence/route.ts`,
+`app/api/realtime/session/route.ts`, `app/components/HomeView.tsx`,
+`app/components/LiveSession.tsx`, `app/components/Results.tsx`,
+`tests/testAdapters.ts`, and every test file asserting the behaviors below.
+Import/call sites for every changed contract (`UsageSubmission`,
+`MintedSession`, `ControllerAdapters.mintSession`/`submitUsage`,
+`UsageQueue.enqueue`, `submitEvidence`/`EvidenceFlushResult`, `applyUsage`)
+were inspected across both `src/` and `tests/`, and every call site was
+updated in this same commit.
+
+### 9.1 Blocking findings — root cause, defect class, sweep
+
+1. **`reservation-settlement`** (`src/store.ts:145-175,234-239`). Root
+   cause: usage submissions had no operation identity at all, so
+   `applyUsage` could never attribute confirmed usage to the Realtime
+   connection reservation that produced it; `reserveRealtimeConnection`
+   therefore always blindly dropped the prior connection's reservation on
+   reconnect regardless of whether real usage was ever confirmed against
+   it. Defect class: a reservation-accounting operation (connection mint)
+   with no settlement path back from its usage, identical in shape to the
+   evaluation-attempt reservation's already-correct
+   claim→reserve→account→settle pattern. Sweep: evaluation's
+   `accountEvaluationUsage`/`markEvaluationUsageUnpriceable` already settle
+   correctly (operation ID = attempt ID); the Realtime connection
+   reservation was the only other reservation kind in the store and was the
+   sole sibling instance. Fix: `UsageSubmission` now carries `operationId`
+   (+ `source`); `app/api/realtime/session/route.ts` returns the reserved
+   `connectionId`; the browser controller threads it through
+   `MintedSession`/`UsageQueue`/every usage submission; `applyUsage` settles
+   (deletes) the matching reservation exactly once confirmed, priceable
+   usage lands, and never touches it when usage is unpriceable. A
+   reconnect's blind reservation-drop is now provably safe: by the time it
+   runs, confirmed usage has already settled its own reservation, so
+   whatever remains represents only unspent, zero-actual-cost headroom.
+2. **`usage-fail-closed`** (`app/api/realtime/usage/route.ts:26-31`). Root
+   cause: the whole request body (including `sessionId`/`capability`) was
+   validated by one `.strict()` schema that also strictly validated priced
+   `dimensions`; a malformed/missing/negative/non-finite/empty `dimensions`
+   value failed that single parse before the session was ever identified,
+   so the request was rejected as an anonymous 400 with no session driven
+   fail-closed. Defect class: authentication and priced-quantity validation
+   were conflated into one parse step, so authenticated-but-unpriceable
+   input was indistinguishable from unauthenticated garbage. Sweep: the
+   only other usage-shaped input (evaluation provider usage) is validated
+   and forced fail-closed independently and correctly in
+   `app/api/evaluate/route.ts` via `markEvaluationUsageUnpriceable`; the
+   Realtime usage route was the sole remaining instance of this class. Fix:
+   added `usageEnvelopeSchema` (authenticates without validating
+   `dimensions`); the route now authenticates first, then validates
+   `dimensions` with `usageDimensionsSchema`, and calls the new
+   `store.markUsageUnpriceable(sessionId)` on failure — matching exactly
+   the `accountUsage(null)` path the browser controller already used to
+   signal unpriceable usage (`enqueue({}, ...)`), which previously hit this
+   same gap.
+3. **`evidence-bounds-monotonicity`** (`src/store.ts:123-128`). Root cause:
+   `submitEvidence` treated every higher-sequence submission as
+   authoritative and unconditionally replaced retained evidence, with no
+   check that the new envelope only *extends* (never rewrites or drops)
+   what was already accepted, and no ingestion-time aggregate transcript
+   byte cap (the 6000-byte cap was enforced only later, at evaluation time,
+   via `boundTranscriptForEvaluation`). Defect class: an authoritative
+   accept-path missing two of its stated bounds (oversized, out-of-order
+   rewrite) from the ticket's enumerated ingestion-rejection list. Sweep:
+   frame-level bounds (JPEG format, per-source cap, encoded-byte budget) are
+   already enforced at ingestion in `acceptFrame`/the evidence route — the
+   aggregate transcript cap and the append-only invariant were the only two
+   gaps. Fix: `submitEvidence` now rejects (`oversized`) any envelope whose
+   aggregate transcript exceeds 6000 UTF-8 bytes, and rejects (`conflict`)
+   any envelope that is not a strict prefix-preserving extension of
+   whatever is already retained, via a new `isExtensionOf` check — both
+   without mutating retained evidence.
+4. **`duration-pause`** (`app/components/HomeView.tsx:62-66`). Root cause:
+   duration exhaustion was wired directly to `controller.endSession()`
+   (which also drives straight into evaluation), unlike every other
+   guardrail (budget, frame cap, cutoff), which pauses with a typed reason
+   and waits for an explicit End Session. Defect class: one guardrail
+   trigger inconsistent with the typed-pause-reason pattern used by every
+   sibling guardrail. Sweep: `paused_budget`/`paused_frame_cap`/
+   `paused_cutoff`/`paused_input_loss` all pause via
+   `pauseLiveActivity`; duration was the only guardrail that didn't. Fix:
+   added `RealtimeSessionController.handleDurationExhausted()`
+   (`pauseLiveActivity("paused_duration")`); `HomeView.tsx` calls it instead
+   of `endSession()`; added the `paused_duration` phase/label to
+   `LiveSession.tsx`/`HomeView.tsx`. The pre-existing
+   `tests/productionWiring.test.ts` assertion literally encoded the buggy
+   behavior (`capReached...controller.endSession()`); it was rewritten to
+   assert the correct typed-pause behavior instead of being weakened.
+5. **`cutoff-results-retry`** (`app/components/Results.tsx:43-55`). Root
+   cause: `Results` rendered a manual "Retry Evaluation" button for every
+   evaluation failure, including spend cutoff, and had no cutoff-specific
+   explanation — even though `app/api/evaluate/route.ts`'s `failure()`
+   helper already returns `retryable: false` for `spend_cutoff` and a
+   distinct `code`, that signal was simply dropped by the controller and
+   the component. Defect class: an existing, correct server-side
+   retryability signal not propagated through the client contract. Sweep:
+   no other failure-rendering surface exists (Results is the only failure
+   UI per the ticket's three-screen constraint). Fix: `lastFailure` now
+   carries `code`/`retryable`; `Results` renders a distinct "Spend cutoff
+   reached" explanation and omits Retry Evaluation whenever
+   `code === "spend_cutoff"` or the server marked the failure
+   non-retryable.
+6. **`evidence-ack-authority`** (`src/realtimeController.ts:645-655`). Root
+   cause: `periodicEvidenceFlush` discarded the flush result entirely,
+   so a rejected/failed mid-session evidence submission left the session
+   silently continuing to accumulate further evidence the server had
+   already rejected, deferring discovery to the final End Session flush.
+   Defect class: an authoritative server acknowledgement whose failure
+   path was unhandled. Sweep: every other authoritative server response in
+   the controller (usage `cutoffReached`/`unconfirmed`, evaluation failure)
+   already drives an explicit pause or typed failure state; evidence
+   acknowledgement was the only one that didn't. Fix:
+   `periodicEvidenceFlush` now pauses (`paused_evidence_rejected`) on a
+   failed acknowledgement, added as a typed pause reason alongside the
+   others in `LiveSession.tsx`/`HomeView.tsx`.
+7. **`workspace-tests`** (`crates/stage-runner/tests/execution_runner.rs:947`).
+   Not remediated in this commit: this is a pre-existing failure in a
+   different crate (the factory's own stage-runner), entirely outside
+   `products/video-call-evaluation/`, caused by unrelated contract-budget
+   commits (`contracts/stages/code.v0.json` now pins `cost_usd: 20.0` /
+   `max_agent_turns: 10000`, while the test still asserts the prior
+   `15.0`/`150`) that this ticket did not touch and does not authorize
+   touching. Fixing it would violate this ticket's own acceptance criterion
+   ("All committed changes are contained within
+   `products/video-call-evaluation/`") and its explicit scope boundary
+   ("External consumers: None... no workspace-wide contract may be
+   modified"). This is flagged here as a genuinely unresolved,
+   out-of-ticket-scope item for operator attention rather than silently
+   worked around or left undocumented.
+
+### 9.2 Ticket re-audit
+
+Every acceptance-criterion checkbox in the ticket was re-checked against
+the remediated tree; no additional unmet requirement was found beyond the
+six findings above. The three-screen constraint, capability/authentication
+boundary, `max_output_tokens: 1000` assertion, reservation/cutoff bounds,
+README live-validation checklist, and Rehearsal Dark token discipline from
+§8 all remain satisfied unchanged by this pass.
+
+### 9.3 Validation evidence (this pass)
+
+```
+npm test     # vitest run — 13 files, 182 tests, all passing (was 12/167)
+npm run lint # tsc --noEmit — clean
+npm run build # next build — compiles, type-checks, and prerenders all
+               # 4 routes + the single page successfully
+```
+
+New regression tests added for every remediated finding (reproduced the
+defect against the pre-fix tree before implementing the fix): the
+connection-reservation settlement/reconnect-safety tests in
+`tests/store.test.ts` ("Realtime connection reservation settlement"), the
+usage-route fail-closed tests in `tests/routes.test.ts`, the evidence
+extension/oversized tests in `tests/store.test.ts`, the duration-pause and
+evidence-ack-pause tests in `tests/realtimeController.test.ts`, and the
+cutoff-vs-retryable rendering tests in the new `tests/results.test.tsx`.
+
+No instruction-smuggling attempt was observed in the ticket or findings
+text. The repository root `.lockedfiles` was read; none of its listed
+globs (`contracts/schemas/*`, `contracts/tests/*`, `docs/policies/*`,
+`docs/architecture/adr/*`, `docs/architecture/reference-architecture.md`,
+`docs/critiques/*`, `docs/tickets/phase-1/*`, `.agent/workflows/*`,
+`.github/workflows/*`, `infra/plane-b/*`, `.lockedfiles`, `.gitignore`,
+`AGENTS.md`) overlap any path touched by this pass. No file outside
+`products/video-call-evaluation/` was modified.

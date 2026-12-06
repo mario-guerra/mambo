@@ -95,11 +95,23 @@ export const usageIdempotencyKeySchema = z
   })
   .strict();
 
+/**
+ * Identifies which billable provider usage this submission reports:
+ * `realtime_response` usage (`response.done.response.usage`) or
+ * `transcription` (ASR) usage, both carried over the same Realtime
+ * connection `operationId` (see `src/store.ts:
+ * reserveRealtimeConnection`/`applyUsage`).
+ */
+export const usageSourceSchema = z.enum(["realtime_response", "transcription"]);
+
 export const usageSubmissionSchema = z
   .object({
     sessionId: z.string().uuid(),
     capability: capabilitySchema,
     idempotencyKey: usageIdempotencyKeySchema,
+    /** The reserved operation (Realtime connection) this usage settles against. */
+    operationId: z.string().min(1),
+    source: usageSourceSchema,
     dimensions: usageDimensionsSchema,
   })
   .strict()
@@ -107,6 +119,31 @@ export const usageSubmissionSchema = z
     message: "idempotency key session must match submission session",
   });
 export type UsageSubmission = z.infer<typeof usageSubmissionSchema>;
+
+/**
+ * Loose structural envelope for an incoming usage submission: validates
+ * everything needed to authenticate the request (session ID, capability,
+ * idempotency key) without validating `dimensions` itself. Used by the
+ * usage route to authenticate a request *before* strictly validating
+ * priced quantities, so a malformed/missing/negative/non-finite/empty
+ * `dimensions` payload can still be attributed to a known, authenticated
+ * session and drive that session fail-closed, rather than being rejected
+ * as an anonymous 400 that leaves the session's spend exposure untracked.
+ */
+export const usageEnvelopeSchema = z
+  .object({
+    sessionId: z.string().uuid(),
+    capability: capabilitySchema,
+    idempotencyKey: usageIdempotencyKeySchema,
+    operationId: z.string().min(1),
+    source: usageSourceSchema,
+    dimensions: z.unknown(),
+  })
+  .strict()
+  .refine((value) => value.sessionId === value.idempotencyKey.sessionId, {
+    message: "idempotency key session must match submission session",
+  });
+export type UsageEnvelope = z.infer<typeof usageEnvelopeSchema>;
 
 export const usageResponseSchema = z
   .object({

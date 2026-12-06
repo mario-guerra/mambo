@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, vi, afterEach } from "vitest";
 import { NextRequest } from "next/server";
-import { __resetStoreForTests, createSession, submitEvidence, reserveOperation } from "@/src/store";
+import { __resetStoreForTests, createSession, submitEvidence, reserveOperation, isCutoffReached } from "@/src/store";
 import { POST as sessionPOST, DELETE as sessionDELETE } from "@/app/api/realtime/session/route";
 import { POST as evidencePOST } from "@/app/api/realtime/evidence/route";
 import { POST as usagePOST } from "@/app/api/realtime/usage/route";
@@ -390,6 +390,8 @@ describe("/api/realtime/usage", () => {
       sessionId,
       capability,
       idempotencyKey: { sessionId, sequence: 0 },
+      operationId: "realtime:test-op",
+      source: "realtime_response" as const,
       dimensions: { input_text: 1 },
     });
     const response = await usagePOST(request);
@@ -405,6 +407,8 @@ describe("/api/realtime/usage", () => {
       sessionId,
       capability,
       idempotencyKey: { sessionId, sequence: 0 },
+      operationId: "realtime:test-op",
+      source: "realtime_response" as const,
       dimensions: { not_a_dimension: 1 },
     });
     const response = await usagePOST(request);
@@ -417,6 +421,8 @@ describe("/api/realtime/usage", () => {
       sessionId: id,
       capability: "44444444-4444-4444-8444-444444444444",
       idempotencyKey: { sessionId: id, sequence: 0 },
+      operationId: "realtime:test-op",
+      source: "realtime_response" as const,
       dimensions: { input_text: 1 },
     });
     const response = await usagePOST(request);
@@ -429,10 +435,45 @@ describe("/api/realtime/usage", () => {
       sessionId,
       capability: "44444444-4444-4444-8444-444444444444",
       idempotencyKey: { sessionId, sequence: 0 },
+      operationId: "realtime:test-op",
+      source: "realtime_response" as const,
       dimensions: { input_text: 1 },
     });
     const response = await usagePOST(request);
     expect(response.status).toBe(401);
+  });
+
+  it("drives an authenticated session fail-closed on empty/missing priced usage instead of leaving its exposure untracked", async () => {
+    const { sessionId, capability } = newSession();
+    expect(isCutoffReached(sessionId)).toBe(false);
+    const request = jsonRequest("http://localhost/api/realtime/usage", {
+      sessionId,
+      capability,
+      idempotencyKey: { sessionId, sequence: 0 },
+      operationId: "realtime:test-op",
+      source: "realtime_response" as const,
+      dimensions: {}, // the client sends this for unpriceable/missing provider usage.
+    });
+    const response = await usagePOST(request);
+    expect(response.status).toBe(400);
+    // The authenticated session is now permanently fail-closed, even
+    // though the malformed payload itself was rejected.
+    expect(isCutoffReached(sessionId)).toBe(true);
+  });
+
+  it("drives an authenticated session fail-closed on negative/non-finite priced usage", async () => {
+    const { sessionId, capability } = newSession();
+    const request = jsonRequest("http://localhost/api/realtime/usage", {
+      sessionId,
+      capability,
+      idempotencyKey: { sessionId, sequence: 0 },
+      operationId: "realtime:test-op",
+      source: "realtime_response" as const,
+      dimensions: { input_text: -1 },
+    });
+    const response = await usagePOST(request);
+    expect(response.status).toBe(400);
+    expect(isCutoffReached(sessionId)).toBe(true);
   });
 });
 
@@ -567,6 +608,8 @@ describe("/api/evaluate", () => {
         sessionId,
         capability,
         idempotencyKey: { sessionId, sequence: 0 },
+        operationId: "realtime:test-op",
+        source: "realtime_response" as const,
         dimensions: { input_text: 0 },
       }),
     );
@@ -595,6 +638,8 @@ describe("/api/evaluate", () => {
         sessionId,
         capability,
         idempotencyKey: { sessionId, sequence: 0 },
+        operationId: "realtime:test-op",
+        source: "realtime_response" as const,
         dimensions: { input_text: 1 },
       }),
     );
@@ -614,6 +659,8 @@ describe("/api/evaluate", () => {
         sessionId,
         capability,
         idempotencyKey: { sessionId, sequence: 0 },
+        operationId: "realtime:test-op",
+        source: "realtime_response" as const,
         dimensions: { output_audio: 62_500 },
       }),
     );

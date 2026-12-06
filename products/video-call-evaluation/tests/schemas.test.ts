@@ -40,6 +40,8 @@ describe("strict application-owned schemas", () => {
       sessionId,
       capability,
       idempotencyKey: { sessionId, sequence: 0 },
+      operationId: "realtime:op-1",
+      source: "realtime_response" as const,
       dimensions: { input_text: 10 },
     };
     expect(usageSubmissionSchema.parse(submission)).toBeTruthy();

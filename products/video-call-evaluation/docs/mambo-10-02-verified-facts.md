@@ -539,3 +539,26 @@ implementation and are superseded; see
   USD ceiling (`config.reservationCeilingUsd`). The existing cutoff-field
   semantics (`spendCutoffUsd`, unpriceable-usage fail-closed behavior) are
   retained unchanged.
+
+## MAMBO-10-01-01 remediation addendum (second HOLD fix pass)
+
+Three facts recorded above for the usage-ingestion route/store are updated
+by this remediation pass (see `docs/verified-facts.md` for the full
+root-cause/sweep record):
+
+- **Usage submissions now carry `operationId`/`source`.** Every usage
+  submission to `/api/realtime/usage` identifies the Realtime connection
+  reservation it belongs to (`operationId`) and its origin (`source:
+  "realtime_response" | "transcription"`). `src/store.ts: applyUsage` uses
+  `operationId` to settle (release) the matching connection reservation
+  exactly once confirmed, priceable usage is accounted against it.
+- **Malformed/missing/negative/non-finite/empty priced usage now drives the
+  authenticated session fail-closed**, not merely a 400 response: the route
+  authenticates (session/capability) against a loose envelope schema
+  *before* strictly validating `dimensions`, so a rejected payload is still
+  attributed to a known session via `markUsageUnpriceable`.
+- **Evidence ingestion now enforces two additional authoritative bounds at
+  ingestion** (previously only enforced at evaluation time): the 6000
+  UTF-8 byte aggregate transcript cap (`oversized`), and append-only
+  extension of previously accepted evidence (`conflict` on any rewrite/
+  drop), per `src/store.ts: submitEvidence`/`isExtensionOf`.

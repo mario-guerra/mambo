@@ -62,7 +62,10 @@ export function HomeView() {
       const capReached = controller.tickClock(1);
       controller.checkCutoff();
       if (capReached) {
-        void controller.endSession();
+        // Duration exhaustion pauses immediately with a typed reason; it
+        // never auto-ends the session or auto-initiates evaluation. The
+        // operator ends the session explicitly from the paused state.
+        controller.handleDurationExhausted();
         return;
       }
       secondsSinceLastFrameSampleRef.current += 1;
@@ -139,6 +142,8 @@ export function HomeView() {
       paused_cutoff: "Paused · spend cutoff",
       paused_budget: "Paused · response budget reached",
       paused_frame_cap: "Paused · frame cap reached",
+      paused_duration: "Paused · session duration limit reached",
+      paused_evidence_rejected: "Paused · evidence could not be confirmed",
       paused_disconnected: "Paused · provider disconnected",
       paused_reconnect_failed: "Paused · reconnect failed",
       ending: "Ending session",
@@ -173,6 +178,8 @@ export function HomeView() {
         controller.phase === "paused_cutoff" ||
         controller.phase === "paused_budget" ||
         controller.phase === "paused_frame_cap" ||
+        controller.phase === "paused_duration" ||
+        controller.phase === "paused_evidence_rejected" ||
         controller.phase === "paused_disconnected" ||
         controller.phase === "paused_reconnect_failed" ||
         controller.phase === "connecting" ||

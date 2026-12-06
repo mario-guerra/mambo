@@ -67,13 +67,31 @@ export async function POST(request: NextRequest) {
   const result = submitEvidence(sessionId, sequence, { sessionId, ...evidence }, final);
   if (result.status === "conflict") {
     return NextResponse.json(
-      { error: { code: "evidence_conflict", message: "Evidence has already been finalized with different content", retryable: false } },
+      {
+        error: {
+          code: "evidence_conflict",
+          message: "Evidence submission conflicts with previously accepted evidence (already finalized, or not a valid append-only extension)",
+          retryable: false,
+        },
+      },
       { status: 409 },
     );
   }
   if (result.status === "stale") {
     return NextResponse.json(
       { error: { code: "stale_sequence", message: "Evidence sequence is not newer than the last accepted sequence", retryable: false } },
+      { status: 409 },
+    );
+  }
+  if (result.status === "oversized") {
+    return NextResponse.json(
+      {
+        error: {
+          code: "oversized_evidence",
+          message: "Aggregate transcript evidence exceeds the 6000 UTF-8 byte evaluation cap",
+          retryable: false,
+        },
+      },
       { status: 409 },
     );
   }
