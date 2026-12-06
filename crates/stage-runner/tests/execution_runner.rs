@@ -948,8 +948,8 @@ fn code_happy_path_shares_one_deadline_and_orders_the_lifecycle() {
         &harness.facade.calls[0],
         FacadeCall::Register { stage_name, budget, remaining_request_usd, transport_retry_max_attempts }
             if stage_name == "code"
-                && budget.max_agent_turns == 150
-                && (budget.cost_usd - 15.0).abs() < f64::EPSILON
+                && budget.max_agent_turns == 10000
+                && (budget.cost_usd - 20.0).abs() < f64::EPSILON
                 && (*remaining_request_usd - 10.0).abs() < f64::EPSILON
                 && *transport_retry_max_attempts == 2
     ));

@@ -154,7 +154,12 @@ impl TranscriptRedactor {
 
 /// Everything the drain needs to tail one stage attempt: the per-stage
 /// sink, the redactor, and the shared degradation slot the runner reads
-/// after the workload to surface a span event.
+/// after the workload to surface a span event. Cloning shares the same
+/// state, so multiple pipes (stdout and stderr) interleave through one
+/// seq sequence under one byte budget — the Codex harness writes its
+/// activity log to stderr, so stderr capture is what makes review-stage
+/// transcripts visible at all (gap #95).
+#[derive(Clone)]
 pub struct TranscriptTail {
     state: Arc<Mutex<TailState>>,
     degradation: Arc<Mutex<Option<String>>>,
@@ -318,9 +323,12 @@ pub fn drain_with_tail(
                 Err(_) => break,
             }
         }
+        // Flush pending lines at this stream's EOF, but do NOT latch
+        // `stopped`: a cloned tail may still be draining the sibling pipe
+        // (stdout EOF must not silence stderr capture). The latch remains
+        // reserved for sink failure and cap truncation.
         if let Ok(mut state) = state.lock() {
             state.flush();
-            state.stopped = true;
         }
         done.store(true, Ordering::Relaxed);
         buffer
@@ -621,5 +629,44 @@ mod tests {
         );
         let once = redactor.redact("Bearer tok");
         assert_eq!(redactor.redact(&once), once, "idempotent on masked text");
+    }
+
+    /// Gap #95 — two pipes (stdout and stderr) draining through clones of
+    /// one tail interleave into a single monotonic seq sequence, and the
+    /// first stream's EOF does not silence the still-open sibling.
+    #[test]
+    fn cloned_tail_interleaves_two_streams_without_eof_silencing() {
+        let sink = Recorder::default();
+        let tail = TranscriptTail::new(Box::new(sink.clone()), TranscriptRedactor::new(Vec::new()));
+        let stderr_tail = tail.clone();
+        // stdout closes immediately (the Codex harness is near-silent on
+        // stdout); stderr delivers its lines only after that EOF.
+        let out = drain_with_tail(std::io::Cursor::new(b"out-line\n".to_vec()), Some(tail));
+        out.join().expect("stdout drain completes");
+        let err_input: String = (0..3).map(|i| format!("err-line-{i}\n")).collect();
+        let err = drain_with_tail(
+            std::io::Cursor::new(err_input.into_bytes()),
+            Some(stderr_tail),
+        );
+        err.join().expect("stderr drain completes");
+        let chunks = chunks_of(&sink);
+        let seqs: Vec<i64> = chunks.iter().map(|(seq, _)| *seq).collect();
+        assert_eq!(
+            seqs,
+            (0..seqs.len() as i64).collect::<Vec<_>>(),
+            "one monotonic seq sequence across both streams"
+        );
+        let joined: String = chunks
+            .iter()
+            .map(|(_, content)| content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("out-line"), "stdout line persisted");
+        for i in 0..3 {
+            assert!(
+                joined.contains(&format!("err-line-{i}")),
+                "stderr line {i} persisted after the stdout EOF"
+            );
+        }
     }
 }

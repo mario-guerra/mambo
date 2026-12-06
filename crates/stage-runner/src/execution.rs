@@ -16,7 +16,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -1640,14 +1639,6 @@ struct DockerExecChild {
     stderr: Option<std::thread::JoinHandle<Vec<u8>>>,
 }
 
-fn drain(mut source: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
-    std::thread::spawn(move || {
-        let mut buffer = Vec::new();
-        let _ = source.read_to_end(&mut buffer);
-        buffer
-    })
-}
-
 impl DockerExecChild {
     fn collect_output(&mut self) -> (Vec<u8>, Vec<u8>) {
         let stdout = self
@@ -1713,14 +1704,20 @@ impl WorkloadSupervisor for DockerExecSupervisor {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|error| format!("cannot start workload: {error}"))?;
-        // SALSA-3-42: the stdout drain tees redacted line chunks into the
-        // transcript sink while still returning the raw bytes unchanged.
-        // stderr capture is out of scope and keeps the plain drain.
+        // SALSA-3-42/gap #95: both pipes tee redacted line chunks into the
+        // same transcript tail (shared seq, shared byte budget) while the
+        // raw bytes stay untouched for the evidence path. stderr matters:
+        // the Codex harness writes its activity log there, so without it
+        // review-stage transcripts are empty.
+        let stderr_tail = transcript.clone();
         let stdout = child
             .stdout
             .take()
             .map(|pipe| drain_with_tail(pipe, transcript));
-        let stderr = child.stderr.take().map(drain);
+        let stderr = child
+            .stderr
+            .take()
+            .map(|pipe| drain_with_tail(pipe, stderr_tail));
         Ok(Box::new(DockerExecChild {
             child,
             stdout,

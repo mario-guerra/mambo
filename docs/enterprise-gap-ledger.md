@@ -383,3 +383,35 @@ converged terminal after the escalation and disposition records, so
 ratification of a resumed run failed with "planning terminal has no
 tickets stage". Both sites now select the latest record carrying a
 tickets stage; regression test covers the resumed lineage.
+
+## Gap #95 — Review-stage transcripts are empty: the tee captured stdout only (2026-12-06)
+
+**Discovered:** operator asked "why can't I see transcripts from the
+reviewer?" Every review stage across every take shows exactly one
+zero-byte transcript row, while code and fix stages stream hundreds of
+chunks.
+
+**Mechanism:** the live transcript window (SALSA-3-42) tees the agent's
+stdout pipe into `stage_transcripts`; stderr kept a plain drain
+("out of scope"). Code and fix run on the Claude harness, which streams
+turn-by-turn JSON on stdout. Review runs on the Codex harness (the
+2026-12-03 different-model-independence ruling), and Codex CLI writes
+its activity log to stderr with stdout essentially silent. Result: the
+one stage whose independence matters most was the one stage with no
+live visibility. The reviewer's conclusions were never lost — the full
+prose persists post-stage as the `review.v1` artifact — but during the
+stage the operator saw nothing.
+
+**Enterprise lesson:** observability plumbing must be validated per
+harness, not per pipeline. A capture path that works for one vendor's
+CLI conventions silently drops another's; every harness admitted to the
+registry needs a "produces visible transcript" check, or the operator
+learns about the blind spot only when they go looking.
+
+**Remedy (implemented same day):** both pipes now tee through one shared
+transcript tail — cloned handles interleave stdout and stderr into a
+single monotonic seq sequence under the same redaction and byte budget,
+and one stream's EOF no longer latches the tail shut while the sibling
+is still open. Benefits all harnesses. Deploys at the next safe endpoint
+restart (never mid-take: the stage supervisor runs in-process, so a
+restart kills the live agent pipe — gap #71).
