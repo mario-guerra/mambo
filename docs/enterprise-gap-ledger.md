@@ -260,6 +260,42 @@ program. Candidate enforcement: a plan-time heuristic flagging
 single-member decompositions above a size threshold for operator
 confirmation.
 
+**Remedy refinement (operator ruling, 2026-12-06):** an intake-time
+ticket-shape classifier deciding single pipeline vs. program fleet,
+built in two passes: (1) a deterministic heuristic first (greenfield
+path + absent product directory + acceptance-criteria count is nearly
+a regex and gets most of the value free); (2) a local classifier
+(operator's token_opt work, /Users/mariog/Work/token_opt) replacing
+the heuristic once labeled run history exists — MAMBO-10-01's takes
+are the first labeled "should have been a fleet" example. The
+classifier recommends; a deterministic threshold or the operator
+decides; the decision is evidence-recorded like any gate verdict. A
+sibling classification step may route stages to models by task
+complexity, recorded through the contract's existing model_route
+resolution, never applied ad hoc. Sequenced after MAMBO-10-01 lands
+and the planning-transcript capture (gap #92) ships.
+
+## Gap #92 — Planning plane is invisible at runtime; execution streams, planning doesn't (2026-12-06)
+
+**Observed:** the dashboard shows step-by-step transcripts for
+execution stages but nothing for planning stages. The asymmetry is
+architectural: execution stages run as harness processes under the
+stage-runner supervisor, which streams stdout into
+`stage_transcripts`; planning stages run in-process via synchronous
+gateway calls (`LandedGatewayInvoker`), so no stream exists and
+nothing reaches the table. Planning's permanent record is its
+artifacts (ADR-0002: transcripts are observability, not evidence) —
+deliberate for evidence, accidental for observability. The operator
+watched four planning runs die today with no live view of what any
+stage was doing.
+
+**Remedy (committed, first task after MAMBO-10-01 lands):** tee every
+gateway request/response pair at the invoker boundary into
+`stage_transcripts` keyed by (request_id, stage_id). The dashboard's
+existing transcript UI, role badges, and pipeline strip then render
+planning stages with zero template work. Transcript capture remains
+observability; artifacts remain the evidence.
+
 ## Gap #91 — Budget exhaustion vaporizes intact work instead of checkpointing (2026-12-06)
 
 **Observed:** every budget death this week discarded a healthy
