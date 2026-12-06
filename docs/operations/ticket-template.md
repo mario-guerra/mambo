@@ -166,6 +166,23 @@ them.
   maximum additionally pins the enforced numeric cutoff, the headroom
   and the caps that bound in-flight overrun within it, which priced
   dimensions count (including retries), and the behavior at cutoff.
+- **Brownfield baseline**: when the product directory already exists,
+  say so, name the authoritative baseline (pinned commit, and the
+  product tree digest when precision matters), and assign where
+  current-state claims are verified — planning stages do not see the
+  product tree, so claims about existing source either ride the
+  ticket as dated verified facts or are delegated to the implementing
+  member as a mandatory verify-at-checkout first step, with
+  divergence a blocking defect.
+- **Right-sizing**: a ticket whose implementation plausibly exceeds
+  one stage contract's budget envelope (e.g. a whole-product build in
+  one member) is split into a program of member tickets before
+  submission; mid-take budget deaths cost the full build price.
+- **Clarification answers are ticket text**: answers to escalated
+  clarifications are held to every rule above — each fact mined from
+  the ticket, the landed implementation, or dated references, never
+  derived fresh. An invented constraint in an answer contradicts the
+  ticket and dies at the happy-gate.
 
 ## 4. Checking a ticket
 

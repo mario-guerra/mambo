@@ -48,6 +48,28 @@ loop, section 4). Every answer for holds 2 and 4 was copied verbatim
 from the landed implementation — when a prior build exists, mine it
 for the authoritative values instead of re-deriving them.
 
+## 1c. The MAMBO-10-01 afternoon record (2026-12-06, continued)
+
+| # | Run/take | Gate | What the gate caught | Root cause class |
+|---|----------|------|----------------------|------------------|
+| 7 | 01a24c56 | happy-gate | Operator clarification answers invented a "mandatory 600 s teardown" the ticket never ruled; the gate caught the contradiction | Invented fact in an operator answer |
+| 8 | 01a24c63 | commit-only-lint | False positive on "do not commit a report-only or partial implementation" | Platform fault (lint over-match) |
+| 9 | bc2498a4 | fix (killed) | Harness `error_max_turns` at 121 turns mid-edit | Platform policy (turn cap as threshold) |
+| 10 | 040ac5d1 | fix (killed) | Gateway `MidStageInputCostExceedsRemaining` at $15.56 of $20 | Contract budget vs ticket size |
+| 11 | 01a24ce7 | commit-only-lint | False positive on artifact-hygiene clause ("do not commit … recordings, transcripts") | Platform fault (lint over-match) |
+| 12 | 01a24cee | critique | Phase-0 source verification impossible: the plan asserts facts about existing `products/video-call-evaluation/` source the planning stages cannot see | Brownfield baseline unstated |
+
+Cycle 12 resolved via the first live `--answer-clarifications` use on
+a critique terminal: the answer pinned the product tree digest as the
+authoritative snapshot and delegated assumption verification to the
+execution checkout as a mandatory first step. The run resumed at
+revise and converged without a replan. Cycle 7 is the operator-side
+mirror of rule 1: answers to clarifications are ticket text and are
+held to the same standard — every fact mined from the ticket, the
+landed implementation, or dated provider references, never derived
+fresh under time pressure. Cycles 9–10 were not authoring defects but
+exposed a sizing truth recorded as rule 14.
+
 ## 2. The authoring rules (candidate skill content)
 
 Each rule is phrased as the pre-flight question an author (or the
@@ -131,6 +153,23 @@ ticket-drafting skill) must answer before submission.
     pinned numbers with an unruled intersection still cost a hold.
     (10-01 fresh-run hold 2.)
 
+13. **Brownfield baseline.** When the product directory already exists,
+    the ticket states so, names the authoritative baseline (the pinned
+    commit; the product tree digest when precision matters), and
+    assigns where source-level verification of current-state claims
+    happens: planning stages see the ticket and factory context, not
+    the product tree, so any claim about existing source must either
+    ride the ticket as a dated verified fact or be delegated to the
+    implementing member as a mandatory verify-at-checkout first step
+    with divergence as a blocking defect. Left unstated, the critique
+    gate holds on unverifiable Phase-0 claims. (Afternoon cycle 12.)
+14. **Right-sizing.** A ticket whose implementation plausibly exceeds
+    one stage contract's budget envelope (a whole-product greenfield
+    build in one member) is split into a program of member tickets
+    before submission. Budget deaths mid-take cost the full build
+    price; splitting is strictly cheaper. (Afternoon cycles 9–10;
+    gap #90 records the platform-side classifier remedy.)
+
 The 10-01 fresh run also demonstrated the payoff of the inverse move:
 two rulings pinned preemptively (usage-measurement event names,
 concurrency authority) were never challenged across any hold. Each
@@ -159,6 +198,19 @@ self-audit before first submission is strictly cheaper.
   dies at sandbox launch. `mambo execute --retry` (gap #62) re-arms
   cleanly after `infra/plane-a/build.sh`, which reproduced the exact
   pinned digest from cache — but image retention has no guard.
+- #56 lint v3 (2026-12-06 afternoon): the commit-only lint killed two
+  runs on scoped-hygiene prose; rewritten to flag only blanket
+  prohibitions (empty or totality-object continuations).
+- #89/#91 (2026-12-06 rulings): turn counts are telemetry, never
+  thresholds (contracts carry a non-binding sentinel); budget
+  exhaustion must checkpoint work, not vaporize it.
+- #93: budget-class take deaths cannot re-arm the converged plan
+  (`--retry` is Tooling-only), forcing full resubmits that re-bill
+  planning and completed builds.
+- #94: queue states are evidence-chain jargon; `awaiting-ratification`
+  does not tell the operator an action is owed. Plus a same-day fix:
+  plan-terminal selection assumed the first evidence record, which an
+  answer-clarifications resume violates (fixed, regression-tested).
 
 ## 4. The serial-clarification cost shape
 
@@ -186,3 +238,10 @@ needs-clarification marker; hold 5 was a hard critique rejection and
 did not qualify, so reject + amend + replan remains the only path for
 critique verdicts and for all product-clarification holds. Extending
 answer-in-place to the product gate is the remaining candidate.
+
+Afternoon update (2026-12-06): `--answer-clarifications` had its first
+live success on a qualifying critique terminal (run 01a24cee, cycle
+12): answered in place, resumed at revise, converged in one pass, and
+the resumed plan dispatched to execution after the plan-terminal
+selection fix. The lever works as designed when the defect carries the
+needs-clarification marker.
