@@ -98,6 +98,7 @@
   <span class="badge {{ run.summary.queue_class }}">{{ run.summary.queue }}</span>
   <span class="badge badge-sub">{{ run.summary.sub_status }}</span>
 </p>
+<p class="run-action">{% call prog::banner(run.summary.banner) %}{% endcall %}</p>
 {% if let Some(progress) = run.summary.progress %}
 <section class="run-progress">
   {% call prog::strip(progress) %}{% endcall %}
@@ -169,6 +170,7 @@
     <span class="badge {{ child.summary.queue_class }}">{{ child.summary.queue }}</span>
     <span class="badge badge-sub">{{ child.summary.sub_status }}</span>
   </h3>
+  <p class="run-action">{% call prog::banner(child.summary.banner) %}{% endcall %}</p>
   {% if let Some(progress) = child.summary.progress %}
   <div class="run-progress">
     {% call prog::strip(progress) %}{% endcall %}

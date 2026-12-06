@@ -41,7 +41,7 @@ use runs::{
 use serde::Deserialize;
 
 use heartbeat::{HeartbeatView, StageHeartbeat};
-use progress::{ProgressView, run_progress};
+use progress::{ActionBanner, ProgressView, action_banner, run_progress};
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use transcript::{TranscriptBlock, TranscriptLink};
@@ -278,6 +278,7 @@ async fn progress_json(
                 serde_json::json!({
                     "request_id": row.request_id,
                     "fingerprint": row.fingerprint,
+                    "banner": row.banner,
                 })
             })
             .collect::<Vec<_>>(),
@@ -658,6 +659,10 @@ struct RunRowView {
     /// (the only queue with an open stage), attached after construction
     /// by [`attach_heartbeats`].
     heartbeat: Option<HeartbeatView>,
+    /// 2026-12-06 amendment (gap #94): exactly one plain-language action
+    /// banner per run — working / waiting on operator / ended — derived
+    /// from the frozen queue/sub-status classification, presentation only.
+    banner: ActionBanner,
     /// Material-change fingerprint the polling client compares; durations
     /// and ages are deliberately excluded so pure clock advance never
     /// reads as change.
@@ -688,6 +693,7 @@ impl RunRowView {
             evidence_record_count: summary.evidence_record_count,
             progress: None,
             heartbeat: None,
+            banner: action_banner(summary, None),
             fingerprint: format!(
                 "{}|{}|{}|{}",
                 summary.queue.as_str(),
@@ -698,10 +704,12 @@ impl RunRowView {
         }
     }
 
-    /// Attaches the run's progress view and folds its signature into the
-    /// change fingerprint.
-    fn with_progress(mut self, progress: Option<ProgressView>) -> Self {
+    /// Attaches the run's progress view, folds its signature into the
+    /// change fingerprint, and lets the view refine the action banner
+    /// (active-stage naming, resumed escalations — presentation only).
+    fn with_progress(mut self, summary: &RunSummary, progress: Option<ProgressView>) -> Self {
         if let Some(view) = progress {
+            self.banner = action_banner(summary, Some(&view));
             self.fingerprint = format!("{}|{}", self.fingerprint, view.signature);
             self.progress = Some(view);
         }
@@ -759,11 +767,11 @@ fn lineage_rows(
             .expect("group leader is in the visible set");
         rows.push(
             RunRowView::from_summary(leader, now)
-                .with_progress(progress_of.get(leader_id).cloned()),
+                .with_progress(leader, progress_of.get(leader_id).cloned()),
         );
         for child in children_of.get(leader_id).into_iter().flatten() {
             let mut row = RunRowView::from_summary(child, now)
-                .with_progress(progress_of.get(&child.request_id).cloned());
+                .with_progress(child, progress_of.get(&child.request_id).cloned());
             row.child = true;
             rows.push(row);
         }
@@ -1114,8 +1122,10 @@ impl DetailView {
         let refresh =
             queue_active(detail.summary.queue) || children.iter().any(|child| child.active);
         Self {
-            summary: RunRowView::from_summary(&detail.summary, now)
-                .with_progress(progress_of.get(&detail.summary.request_id).cloned()),
+            summary: RunRowView::from_summary(&detail.summary, now).with_progress(
+                &detail.summary,
+                progress_of.get(&detail.summary.request_id).cloned(),
+            ),
             events: detail
                 .events
                 .iter()
@@ -1289,8 +1299,10 @@ impl ChildRunView {
         now: DateTime<Utc>,
     ) -> Self {
         Self {
-            summary: RunRowView::from_summary(&detail.summary, now)
-                .with_progress(progress_of.get(&detail.summary.request_id).cloned()),
+            summary: RunRowView::from_summary(&detail.summary, now).with_progress(
+                &detail.summary,
+                progress_of.get(&detail.summary.request_id).cloned(),
+            ),
             events: detail
                 .events
                 .iter()
@@ -2953,6 +2965,163 @@ mod tests {
         assert!(stalled.contains("badge badge-stalled"));
         assert!(stalled.contains("stalled — exceeds stage timeout"));
         assert!(!stalled.contains("badge badge-quiet"));
+    }
+
+    // -- 2026-12-06 amendment (gap #94): action banners (AC7). --
+
+    /// Exactly one action banner per run card, of the correct family, for
+    /// every queue/sub-status combination the AC2 fixtures exercise; the
+    /// ratification and escalation banners carry the run's real request
+    /// id in the concrete next command.
+    #[test]
+    fn index_rows_render_exactly_one_action_banner_of_the_correct_family() {
+        let id = "0193c9e4-7f3a-7000-8000-0123456789ab";
+        for (queue, sub_status, family, fragment) in [
+            (
+                Queue::InFlight,
+                runs::SubStatus::Planning,
+                "action-working",
+                "system working".to_owned(),
+            ),
+            (
+                Queue::InFlight,
+                runs::SubStatus::DispatchedAwaitingEvidence,
+                "action-working",
+                "no action needed".to_owned(),
+            ),
+            (
+                Queue::AwaitingRatification,
+                runs::SubStatus::Converged,
+                "action-waiting",
+                format!("<code class=\"mono\">mambo execute {id}</code>"),
+            ),
+            (
+                Queue::Escalated,
+                runs::SubStatus::EscalationGate("review".to_owned()),
+                "action-waiting",
+                format!("<code class=\"mono\">mambo escalation resolve {id} ...</code>"),
+            ),
+            (
+                Queue::Terminal,
+                runs::SubStatus::Completed,
+                "action-ended",
+                "ended — completed".to_owned(),
+            ),
+            (
+                Queue::Terminal,
+                runs::SubStatus::Rejected,
+                "action-ended",
+                "ended — rejected".to_owned(),
+            ),
+            (
+                Queue::Terminal,
+                runs::SubStatus::Abandoned,
+                "action-ended",
+                "ended — abandoned".to_owned(),
+            ),
+        ] {
+            let row = plan_summary(queue, sub_status.clone());
+            let mut progress_of = HashMap::new();
+            if let Some(view) = run_progress(&row, &[], &[], test_now()) {
+                progress_of.insert(row.request_id.clone(), view);
+            }
+            let listing = vec![row];
+            let html = IndexTemplate {
+                depths: QueueDepths::tally(&listing),
+                filter_label: "all",
+                rows: lineage_rows(&listing, None, test_now(), &progress_of),
+            }
+            .render()
+            .expect("index renders");
+            assert_eq!(
+                html.matches("class=\"action-banner").count(),
+                1,
+                "exactly one action banner for {}/{}",
+                queue.as_str(),
+                sub_status.label()
+            );
+            assert!(
+                html.contains(&format!("action-banner {family}")),
+                "family {family} for {}/{}: {html}",
+                queue.as_str(),
+                sub_status.label()
+            );
+            assert!(
+                html.contains(&fragment),
+                "banner fragment {fragment:?} for {}/{}",
+                queue.as_str(),
+                sub_status.label()
+            );
+        }
+    }
+
+    /// The escalation banner names the gate; the working banner names the
+    /// active stage the strip knows.
+    #[test]
+    fn action_banner_names_the_gate_and_the_active_stage() {
+        let escalated = plan_summary(
+            Queue::Escalated,
+            runs::SubStatus::EscalationGate("critique".to_owned()),
+        );
+        let listing = vec![escalated];
+        let html = IndexTemplate {
+            depths: QueueDepths::tally(&listing),
+            filter_label: "all",
+            rows: lineage_rows(&listing, None, test_now(), &HashMap::new()),
+        }
+        .render()
+        .expect("index renders");
+        assert!(html.contains(
+            "waiting on operator — escalated at gate critique; review defects and resolve:"
+        ));
+
+        let working = plan_summary(Queue::InFlight, runs::SubStatus::Planning);
+        let facts = vec![runs::StageFact {
+            name: "architect".to_owned(),
+            verdict: "report".to_owned(),
+            attempts: 1,
+            started_at: Utc.timestamp_opt(1_766_992_810, 0).unwrap(),
+            ended_at: Utc.timestamp_opt(1_766_992_850, 0).unwrap(),
+        }];
+        let mut progress_of = HashMap::new();
+        progress_of.insert(
+            working.request_id.clone(),
+            run_progress(&working, &facts, &[], test_now()).expect("plan strip"),
+        );
+        let listing = vec![working];
+        let html = IndexTemplate {
+            depths: QueueDepths::tally(&listing),
+            filter_label: "all",
+            rows: lineage_rows(&listing, None, test_now(), &progress_of),
+        }
+        .render()
+        .expect("index renders");
+        assert!(
+            html.contains("system working — in critique; no action needed"),
+            "working banner names the frontier stage: {html}"
+        );
+    }
+
+    /// The run detail renders exactly one action banner for the run, in
+    /// the same family logic as the index rows.
+    #[test]
+    fn detail_renders_exactly_one_action_banner() {
+        let converged = render_detail_for(
+            Queue::AwaitingRatification,
+            runs::SubStatus::Converged,
+            Vec::new(),
+        );
+        assert_eq!(converged.matches("class=\"action-banner").count(), 1);
+        assert!(converged.contains("waiting on operator — plan converged; ratify and dispatch:"));
+        assert!(
+            converged.contains("mambo execute 0193c9e4-7f3a-7000-8000-0123456789ab"),
+            "the real request id is in the command"
+        );
+
+        let ended = render_detail_for(Queue::Terminal, runs::SubStatus::Completed, Vec::new());
+        assert_eq!(ended.matches("class=\"action-banner").count(), 1);
+        assert!(ended.contains("action-banner action-ended"));
+        assert!(ended.contains("ended — completed"));
     }
 
     /// Task 4: terminal and escalated runs carry a prominent stopped

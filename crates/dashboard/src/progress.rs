@@ -422,6 +422,124 @@ pub(crate) fn run_progress(
     })
 }
 
+/// 2026-12-06 amendment (gap #94): exactly one plain-language action
+/// banner per run, derived from the frozen queue/sub-status
+/// classification — presentation only, queue semantics untouched. Three
+/// visually distinct families: the automation is working, the operator
+/// owes an action (with the concrete next command carrying the real
+/// request id), or the run has ended.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ActionBanner {
+    /// `working` | `waiting` | `ended` — doubles as the CSS class suffix.
+    pub(crate) family: &'static str,
+    /// The plain-language sentence.
+    pub(crate) text: String,
+    /// The concrete operator command carrying the real request id; empty
+    /// when no command is owed.
+    pub(crate) command: String,
+}
+
+/// Derives the run's single action banner. The optional progress view
+/// contributes presentation detail only: the pulsing stage's name for the
+/// working sentence, and the `resumed` signal (an escalated run whose
+/// accepted disposition re-opened a stage is genuinely working — telling
+/// the operator to resolve an escalation they already resolved would be
+/// wrong guidance).
+pub(crate) fn action_banner(summary: &RunSummary, progress: Option<&ProgressView>) -> ActionBanner {
+    let active_stage = progress.and_then(|view| {
+        view.segments
+            .iter()
+            .find(|segment| segment.pulse)
+            .map(|segment| segment.name)
+    });
+    let resumed = progress.is_some_and(|view| view.resumed);
+    let request_id = summary.request_id.as_str();
+    match summary.queue {
+        Queue::InFlight => match &summary.sub_status {
+            // Parked sub-statuses halt plan progression on an operator
+            // verb: honest guidance is the waiting family, not "working".
+            SubStatus::PublicationParked => ActionBanner {
+                family: "waiting",
+                text: "waiting on operator — execution accepted; plan progression parked on \
+                       publication"
+                    .to_owned(),
+                command: String::new(),
+            },
+            SubStatus::GateParked(label) => ActionBanner {
+                family: "waiting",
+                text: format!(
+                    "waiting on operator — parked at gate {} awaiting release",
+                    label.strip_prefix("gate-parked:").unwrap_or(label)
+                ),
+                command: String::new(),
+            },
+            sub_status => working_banner(sub_status, active_stage, resumed),
+        },
+        Queue::Escalated if resumed => working_banner(&summary.sub_status, active_stage, resumed),
+        Queue::AwaitingRatification => ActionBanner {
+            family: "waiting",
+            text: match summary.sub_status {
+                SubStatus::AwaitingPrdRatification => {
+                    "waiting on operator — PRD converged; ratify and dispatch:"
+                }
+                _ => "waiting on operator — plan converged; ratify and dispatch:",
+            }
+            .to_owned(),
+            command: format!("mambo execute {request_id}"),
+        },
+        Queue::Escalated => ActionBanner {
+            family: "waiting",
+            text: match &summary.sub_status {
+                SubStatus::EscalationGate(gate) => format!(
+                    "waiting on operator — escalated at gate {gate}; review defects and resolve:"
+                ),
+                SubStatus::Unreadable => "waiting on operator — the latest evidence record is \
+                                          unreadable; review and resolve:"
+                    .to_owned(),
+                other => format!(
+                    "waiting on operator — escalated ({}); review defects and resolve:",
+                    other.label()
+                ),
+            },
+            command: format!("mambo escalation resolve {request_id} ..."),
+        },
+        Queue::Terminal => ActionBanner {
+            family: "ended",
+            text: format!("ended — {}", summary.sub_status.label()),
+            command: String::new(),
+        },
+    }
+}
+
+/// The working-family sentence names what is running: the pulsing stage
+/// when the strip knows one, otherwise the sub-status phase in plain
+/// words.
+fn working_banner(
+    sub_status: &SubStatus,
+    active_stage: Option<&'static str>,
+    resumed: bool,
+) -> ActionBanner {
+    let naming = match active_stage {
+        Some(stage) if resumed => format!("resumed, in {stage}"),
+        Some(stage) => format!("in {stage}"),
+        None => match sub_status {
+            SubStatus::Planning => "planning".to_owned(),
+            SubStatus::DispatchedAwaitingEvidence => {
+                "dispatched, awaiting first evidence".to_owned()
+            }
+            SubStatus::Ratified => "plan ratified, dispatching execution".to_owned(),
+            SubStatus::ExecutionDispatched => "execution dispatched".to_owned(),
+            SubStatus::ResolutionAccepted => "escalation resolved, resuming".to_owned(),
+            other => other.label().to_owned(),
+        },
+    };
+    ActionBanner {
+        family: "working",
+        text: format!("system working — {naming}; no action needed"),
+        command: String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -749,5 +867,163 @@ mod tests {
         // Crossing into quiet is a material change too (the badge appears).
         let quiet = run_progress(&summary, &facts, &[], at(BASE + 1300)).expect("strip");
         assert_ne!(first.signature, quiet.signature);
+    }
+
+    // -- 2026-12-06 amendment (gap #94): action banners (AC7). --
+
+    const REQUEST_ID: &str = "01900000-0000-7000-8000-000000000001";
+
+    /// AC2 fixture 1 — a planning run mid-critique is working, naming the
+    /// pulsing stage; no command is owed.
+    #[test]
+    fn banner_in_flight_planning_names_the_active_stage() {
+        let summary = summary("plan", Queue::InFlight, SubStatus::Planning, BASE + 600);
+        let facts = [
+            fact("architect", "report", 1, BASE + 300),
+            fact("critique", "hold", 1, BASE + 600),
+        ];
+        let view = run_progress(&summary, &facts, &[], at(BASE + 900)).expect("plan strip");
+        let banner = action_banner(&summary, Some(&view));
+        assert_eq!(banner.family, "working");
+        assert_eq!(
+            banner.text,
+            "system working — in critique; no action needed"
+        );
+        assert!(banner.command.is_empty());
+        // Without a strip (no known pipeline) the phase names the work.
+        let bare = action_banner(&summary, None);
+        assert_eq!(bare.family, "working");
+        assert_eq!(bare.text, "system working — planning; no action needed");
+    }
+
+    /// AC2 fixture 2 — a converged plan waits on the operator with the
+    /// concrete ratify-and-dispatch command carrying the real request id.
+    #[test]
+    fn banner_awaiting_ratification_carries_the_execute_command() {
+        let summary = summary(
+            "plan",
+            Queue::AwaitingRatification,
+            SubStatus::Converged,
+            BASE + 900,
+        );
+        let banner = action_banner(&summary, None);
+        assert_eq!(banner.family, "waiting");
+        assert_eq!(
+            banner.text,
+            "waiting on operator — plan converged; ratify and dispatch:"
+        );
+        assert_eq!(banner.command, format!("mambo execute {REQUEST_ID}"));
+    }
+
+    /// AC2 fixture 3 — an execution run mid-review is working, naming the
+    /// open stage from the durable operation row.
+    #[test]
+    fn banner_execution_mid_review_is_working() {
+        let summary = summary(
+            "execute",
+            Queue::InFlight,
+            SubStatus::DispatchedAwaitingEvidence,
+            BASE + 300,
+        );
+        let ops = [
+            op("code", 1, Some("report"), BASE, Some(BASE + 300)),
+            op("review", 2, None, BASE + 710, None),
+        ];
+        let view = run_progress(&summary, &[], &ops, at(BASE + 1010)).expect("exec strip");
+        let banner = action_banner(&summary, Some(&view));
+        assert_eq!(banner.family, "working");
+        assert_eq!(banner.text, "system working — in review; no action needed");
+        assert!(banner.command.is_empty());
+    }
+
+    /// AC2 fixture 4 — an escalated run waits on the operator with the
+    /// gate named and the concrete resolve command carrying the real
+    /// request id.
+    #[test]
+    fn banner_escalated_names_gate_and_carries_the_resolve_command() {
+        let summary = summary(
+            "execute",
+            Queue::Escalated,
+            SubStatus::EscalationGate("review".to_owned()),
+            BASE + 900,
+        );
+        let banner = action_banner(&summary, None);
+        assert_eq!(banner.family, "waiting");
+        assert_eq!(
+            banner.text,
+            "waiting on operator — escalated at gate review; review defects and resolve:"
+        );
+        assert_eq!(
+            banner.command,
+            format!("mambo escalation resolve {REQUEST_ID} ...")
+        );
+    }
+
+    /// Terminal runs end with the recorded outcome word.
+    #[test]
+    fn banner_terminal_states_the_recorded_outcome() {
+        for sub_status in [
+            SubStatus::Completed,
+            SubStatus::Rejected,
+            SubStatus::Abandoned,
+        ] {
+            let label = sub_status.label().to_owned();
+            let summary = summary("plan", Queue::Terminal, sub_status, BASE + 900);
+            let banner = action_banner(&summary, None);
+            assert_eq!(banner.family, "ended");
+            assert_eq!(banner.text, format!("ended — {label}"));
+            assert!(banner.command.is_empty());
+        }
+    }
+
+    /// An escalated run RESUMED by an accepted disposition reads as
+    /// working — the operator already resolved it; repeating the resolve
+    /// command would be wrong guidance.
+    #[test]
+    fn banner_resumed_escalation_reads_as_working() {
+        let summary = summary(
+            "execute",
+            Queue::Escalated,
+            SubStatus::EscalationGate("review".to_owned()),
+            BASE + 900,
+        );
+        let facts = [fact("review", "hold", 3, BASE + 900)];
+        let ops = [op("fix", 3, None, BASE + 1000, None)];
+        let view = run_progress(&summary, &facts, &ops, at(BASE + 1120)).expect("exec strip");
+        assert!(view.resumed);
+        let banner = action_banner(&summary, Some(&view));
+        assert_eq!(banner.family, "working");
+        assert_eq!(
+            banner.text,
+            "system working — resumed, in fix; no action needed"
+        );
+        assert!(banner.command.is_empty());
+    }
+
+    /// In-flight sub-statuses parked on an operator verb are honest:
+    /// waiting on operator, never "working".
+    #[test]
+    fn banner_parked_sub_statuses_wait_on_the_operator() {
+        let parked = summary(
+            "plan",
+            Queue::InFlight,
+            SubStatus::PublicationParked,
+            BASE + 900,
+        );
+        let banner = action_banner(&parked, None);
+        assert_eq!(banner.family, "waiting");
+        assert!(banner.text.contains("parked on publication"));
+        let gated = summary(
+            "plan",
+            Queue::InFlight,
+            SubStatus::GateParked("gate-parked:merge-window".to_owned()),
+            BASE + 900,
+        );
+        let banner = action_banner(&gated, None);
+        assert_eq!(banner.family, "waiting");
+        assert_eq!(
+            banner.text,
+            "waiting on operator — parked at gate merge-window awaiting release"
+        );
     }
 }

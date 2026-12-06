@@ -1,3 +1,10 @@
+{# 2026-12-06 amendment (gap #94): exactly one plain-language action
+   banner per run — working / waiting on operator / ended — derived from
+   the frozen queue/sub-status classification, presentation only. #}
+{% macro banner(b) %}
+<span class="action-banner action-{{ b.family }}">{{ b.text }}{% if !b.command.is_empty() %} <code class="mono">{{ b.command }}</code>{% endif %}</span>
+{% endmacro %}
+
 {% macro strip(progress) %}
 {% if progress.resumed %}
 <span class="badge queue-in-flight">resumed</span>
