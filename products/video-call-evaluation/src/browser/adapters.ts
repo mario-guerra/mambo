@@ -1,6 +1,36 @@
 "use client";
 import type { ControllerAdapters, MediaStreamLike, PeerConnectionLike } from "@/src/realtimeController";
 import type { FrameSource } from "@/src/frameSampler";
+import { config } from "@/src/config";
+
+/**
+ * Aspect-preserving fit of a video's natural dimensions within the frame
+ * evidence bounds (imageMaxWidth x imageMaxHeight). Never upscales. The
+ * previous independent width/height clamp squashed non-16:9 sources (a
+ * 16:10 laptop screen, a portrait camera) and distorted what the model saw.
+ */
+export function fitWithinFrameBounds(videoWidth: number, videoHeight: number): { width: number; height: number } {
+  const scale = Math.min(config.imageMaxWidth / videoWidth, config.imageMaxHeight / videoHeight, 1);
+  return {
+    width: Math.max(1, Math.round(videoWidth * scale)),
+    height: Math.max(1, Math.round(videoHeight * scale)),
+  };
+}
+
+/** Exact decoded byte length of a canonical base64 string (toDataURL output). */
+export function decodedBase64Bytes(base64: string): number {
+  const padding = base64.endsWith("==") ? 2 : base64.endsWith("=") ? 1 : 0;
+  return (base64.length / 4) * 3 - padding;
+}
+
+/**
+ * JPEG quality ladder for fitting a frame under the server's
+ * maxEncodedFrameBytes acceptance cap. Text-dense screen content at q0.7
+ * routinely exceeds the cap; the server permanently rejects every
+ * subsequent cumulative evidence flush containing an oversized frame
+ * (append-only retention), so the cap MUST be enforced at capture time.
+ */
+const JPEG_QUALITY_LADDER = [0.7, 0.55, 0.4, 0.28, 0.18];
 
 /**
  * Real browser implementations of the controller's adapter seams. Never
@@ -107,14 +137,22 @@ export function createBrowserAdapters(elements: {
     captureJpeg: (source: FrameSource) => {
       const video = source === "camera" ? elements.cameraVideo() : elements.screenVideo();
       if (!video || !canvas || video.videoWidth === 0) return undefined;
-      canvas.width = Math.min(video.videoWidth, 640);
-      canvas.height = Math.min(video.videoHeight, 360);
+      const { width, height } = fitWithinFrameBounds(video.videoWidth, video.videoHeight);
+      canvas.width = width;
+      canvas.height = height;
       const ctx = canvas.getContext("2d");
       if (!ctx) return undefined;
-      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-      const dataUrl = canvas.toDataURL("image/jpeg", 0.7);
-      const jpegBase64 = dataUrl.split(",")[1] ?? "";
-      return { jpegBase64, width: canvas.width, height: canvas.height };
+      ctx.drawImage(video, 0, 0, width, height);
+      // Step down quality until the decoded JPEG fits the server's
+      // per-frame acceptance cap; skip the frame entirely if it cannot fit
+      // (an oversized frame would poison every later cumulative flush).
+      for (const quality of JPEG_QUALITY_LADDER) {
+        const jpegBase64 = canvas.toDataURL("image/jpeg", quality).split(",")[1] ?? "";
+        if (jpegBase64.length > 0 && decodedBase64Bytes(jpegBase64) <= config.maxEncodedFrameBytes) {
+          return { jpegBase64, width, height };
+        }
+      }
+      return undefined;
     },
     now: () => Date.now(),
     // Frame evidence ids double as Realtime conversation item ids, which the
