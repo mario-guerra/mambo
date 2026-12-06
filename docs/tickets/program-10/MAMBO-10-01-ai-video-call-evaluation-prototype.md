@@ -204,8 +204,15 @@ open design decision so no discovery work remains:
   README's "Live validation" checklist — which the README MUST
   contain, with one numbered step per live criterion naming the
   expected observable outcome — against a locally served build with
-  a real `OPENAI_API_KEY`. Committed live-call artifacts (recordings,
-  real transcripts, captured provider payloads, real usage logs) are
+  a real `OPENAI_API_KEY`. The committed deliverable for this ticket
+  is exactly: the application, its offline test coverage, and the
+  README live-validation checklist. The live execution of that
+  checklist is operator post-commit validation: it is required for
+  the operator's final acceptance of the delivered product but occurs
+  outside the pipeline and is NOT a merge-gating criterion — the
+  factory's gates verify only the offline-verifiable halves of every
+  criterion. Committed live-call artifacts (recordings, real
+  transcripts, captured provider payloads, real usage logs) are
   forbidden in the repository; operator acceptance is recorded in the
   run's evidence, never as committed files.
 - Design language (binding, operator ruling, 2026-12-06): "Rehearsal
@@ -279,6 +286,14 @@ open design decision so no discovery work remains:
    the explainer video.
 
 ## 4. Acceptance criteria
+
+Verification scope (per the acceptance-authority ruling in section 2):
+criteria 1, 2, 7, 8, and 10, and the offline-verifiable mechanics of
+criteria 3, 4, 5, 6, and 9, are verified by the committed offline test
+suite and deterministic checks, and those verifications gate the
+factory pipeline. The live halves of criteria 3, 4, 5, 6, and 9 are
+operator post-commit validation via the README "Live validation"
+checklist and do not gate the pipeline.
 
 1. [ ] From a fresh checkout of `products/video-call-evaluation/`,
    following only its README with only `OPENAI_API_KEY` set, the app
