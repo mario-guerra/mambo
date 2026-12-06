@@ -112,8 +112,21 @@ export class FrameSampler {
     return [...this.acknowledged.values()];
   }
 
+  /**
+   * Strips the internal `captureIndex` bookkeeping field before a frame
+   * crosses the evidence seam. The server's frame schema is strict
+   * (`frameMetadataSchema`), so leaking any extra key rejects the entire
+   * evidence flush with 400 `unrecognized_keys` -- and because retained
+   * evidence is cumulative, every later flush too. Structural typing does
+   * not catch this (IndexedFrame is assignable to CapturedFrame), so the
+   * narrowing must be explicit.
+   */
+  private static toCapturedFrame({ captureIndex: _captureIndex, ...frame }: IndexedFrame): CapturedFrame {
+    return frame;
+  }
+
   acknowledgedFrames(): CapturedFrame[] {
-    return this.acknowledgedIndexedFrames();
+    return this.acknowledgedIndexedFrames().map(FrameSampler.toCapturedFrame);
   }
 
   /**
@@ -146,6 +159,6 @@ export class FrameSampler {
       if (this.committedSelection.length >= config.evaluationFrameCap) break;
       this.committedSelection.push(frame);
     }
-    return [...this.committedSelection];
+    return this.committedSelection.map(FrameSampler.toCapturedFrame);
   }
 }

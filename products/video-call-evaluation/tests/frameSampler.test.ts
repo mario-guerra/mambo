@@ -101,3 +101,25 @@ describe("F3 (second-pass) — frame evaluation selection is a strict append-onl
     }
   });
 });
+
+describe("flushed frames conform to the server's strict evidence schema", () => {
+  it("emits frames that parse under frameMetadataSchema with no internal bookkeeping keys", async () => {
+    // Regression: selectEvaluationFrames leaked the internal captureIndex
+    // field; the strict server schema rejected every evidence flush
+    // containing a frame with 400 unrecognized_keys, pausing live sessions
+    // as paused_evidence_rejected. Structural typing cannot catch extra
+    // properties, so the seam is pinned by the real schema.
+    const { frameMetadataSchema } = await import("@/src/schemas");
+    const h = makeSampler();
+    for (let i = 0; i < 6; i++) h.tick(i % 2 === 0 ? "camera" : "screen");
+    h.ackAll();
+    const evaluation = h.sampler.selectEvaluationFrames();
+    const acknowledged = h.sampler.acknowledgedFrames();
+    expect(evaluation.length).toBeGreaterThan(0);
+    expect(acknowledged.length).toBeGreaterThan(0);
+    for (const frame of [...evaluation, ...acknowledged]) {
+      const parsed = frameMetadataSchema.safeParse(frame);
+      expect(parsed.success, JSON.stringify(parsed.success ? undefined : parsed.error.issues)).toBe(true);
+    }
+  });
+});
