@@ -75,6 +75,26 @@ model, honest staleness, and updates a human can actually see.
    the sake of motion. Where this section is silent, choose the
    quieter option.
 
+(amended 2026-12-06 — operator-guidance action banners, gap #94: run
+01a24cee sat in `awaiting-ratification` with the operator unable to
+tell whether automation was running or an action was owed.)
+
+7. **Action banner:** every run card and the run detail render
+   exactly one plain-language banner derived from the existing
+   queue/sub-status classification, presentation only (queue
+   semantics stay frozen, no classification or evidence change):
+   - in-flight states: "system working — no action needed", naming
+     the active stage;
+   - `awaiting-ratification`: "waiting on operator — plan converged;
+     ratify and dispatch: `mambo execute <request-id>`" with the real
+     request id rendered;
+   - `escalated`: "waiting on operator — review defects and resolve:
+     `mambo escalation resolve <request-id> ...`" with the gate named;
+   - terminal states: "ended — <outcome>" with the recorded outcome
+     word (completed, rejected, abandoned).
+   The three banner families are visually distinct (working / waiting
+   on operator / ended) using existing design tokens only.
+
 **Blast radius:** MEDIUM-LOW — dashboard crate, templates, one new
 static JS asset, possibly additive `runs` query surface. No
 orchestration, CLI, or schema changes. **Rollback:** revert + rebuild
@@ -106,6 +126,11 @@ the dashboard container; no stored data or migration.
    -- -D warnings`, `cargo test --workspace` green from `crates/`,
    plus the runs Postgres integration suite
    (`cargo test -p runs --test runs_postgres -- --ignored`).
+7. [ ] Every queue/sub-status combination exercised by the AC2
+   fixtures renders exactly one action banner of the correct family
+   (working / waiting on operator / ended), with the ratification and
+   escalation banners carrying the run's real request id — covered by
+   the same template/unit tests.
 
 ## 4. Out of scope
 
