@@ -199,6 +199,23 @@ open design decision so no discovery work remains:
   discards the retained evidence. Retries are manual only — no
   automatic retry — and no partial or unvalidated report is ever
   rendered (report validation fails closed).
+- Microphone transport and speech correlation (verified live,
+  operator, 2026-12-06): the WebRTC call established by the
+  `POST /v1/realtime/calls` SDP exchange carries the user's
+  microphone as a standard WebRTC audio track on the peer connection.
+  The provider's server-side voice-activity detection consumes that
+  track and generates assistant audio responses; the operator
+  verified this live on 2026-12-06 in a running session where the
+  assistant responded to spoken user input. End-to-end correlation is
+  observable on the data channel: each user utterance produces a
+  `conversation.item.input_audio_transcription.completed` event
+  carrying the user-speech transcript, followed by a `response.done`
+  event carrying the assistant reply and its usage. This is the
+  pinned, provider-supported executable path for AC3; microphone
+  transmission and bidirectional voice conversation are unconditional
+  requirements, and no implementation branch may defer this wire
+  contract or substitute a verification-findings commit for a
+  working implementation.
 - Usage-measurement events (verified 2026-12-04): server-side spend
   logging consumes the usage carried on realtime `response.done`
   events and `conversation.item.input_audio_transcription.completed`
