@@ -1,8 +1,9 @@
-# Program 10 — ticket-authoring learnings from the MAMBO-10-02 escalation cycles
+# Program 10 — ticket-authoring learnings from the MAMBO-10-02 and 10-01 escalation cycles
 
 **Status:** living document, updated as cycles complete. **Basis:** the
-MAMBO-10-02 submission history (eight submissions, 2026-12-03), every
-escalation dispositioned on the evidence chain. **Purpose:** distill
+MAMBO-10-02 submission history (eight submissions, 2026-12-03) and the
+MAMBO-10-01 fresh-run submission history (six submissions, 2026-12-06),
+every escalation dispositioned on the evidence chain. **Purpose:** distill
 each escalation into a generalizable authoring rule so the rules can be
 baked into the ticket-authoring skill and template guidance, and so an
 end user authoring a product ticket does not rediscover this friction
@@ -24,6 +25,28 @@ Five of seven cycles were authoring gaps; two were platform faults with
 their own ledger entries (#71, #72, #55 recurrence). Every authoring
 gap was the same shape: the ticket implied a behavior without pinning
 it, and a gate refused to let a model invent the missing decision.
+
+## 1b. The MAMBO-10-01 fresh-run record (2026-12-06)
+
+The original 10-01 ticket passed planning on 2026-12-03, hours before
+the pre-flight hardening landed. Resubmitting it from scratch against
+the hardened gates replayed the whole curriculum in one day:
+
+| # | Run | Gate | What the gate caught | Root cause class |
+|---|-----|------|----------------------|------------------|
+| 1 | 01a24be9 | product-clarification | Models/pricing undated, mint contract unpinned, acceptance authority unnamed, design language vague (rules 8, 1, 6, 7) | Pre-hardening ticket vs hardened gate |
+| 2 | 01a24bf7 | product-clarification | Evaluation-model pricing and token budget; 600 s credential vs 15 min session boundary; evaluation-failure recovery | Budget completeness, limit interaction, recovery |
+| 3 | 01a24bfc | product-clarification | Are the live ACs merge-gating, or post-commit operator validation? | Unstated deliverable boundary |
+| 4 | 01a24bfd | product-clarification | Exact enforced spend cutoff and the behavior at cutoff | Budget enforcement math |
+| 5 | 01a24bff | critique | Plan permitted the builder to stop with a verification-findings commit if no mic correlation path existed | Unpinned wire contract invited an escape hatch |
+| 6 | cecd4349 | code (tooling) | Pinned sandbox image absent from the daemon, loopback registry down | Platform fault (image retention) |
+
+Run 01a24c05 then converged and executed. Holds 1–4 shrank 4 → 3 → 1 →
+1 defects: the product gate converges when every hold is answered in
+ticket text, and it batches its defects (unlike the critique revise
+loop, section 4). Every answer for holds 2 and 4 was copied verbatim
+from the landed implementation — when a prior build exists, mine it
+for the authoritative values instead of re-deriving them.
 
 ## 2. The authoring rules (candidate skill content)
 
@@ -79,6 +102,40 @@ ticket-drafting skill) must answer before submission.
    the ACs depend on. "Operator will choose later" guarantees a
    clarification escalation. (Learned before cycle 1, baked into
    section 2.4.)
+9. **Budget enforcement math.** A cost-maximum AC is not pinned until
+   the ticket states the enforced numeric cutoff, the headroom between
+   cutoff and maximum with the bound that makes the headroom
+   sufficient (per-response and per-attempt output caps), which priced
+   dimensions count against it (including every retry), and the
+   required behavior when the cutoff is reached mid-flow. "Maximum
+   $5" alone is a question, not a pin. (10-01 fresh-run hold 4.)
+10. **Deliverable boundary.** Beyond naming each AC's verifier
+    (rule 6), state in one sentence what the committed deliverable
+    is — e.g. the application, its offline test coverage, and the
+    README live-validation checklist — and that live execution of the
+    checklist is post-commit operator acceptance, never a merge-gating
+    criterion. The gate asks whenever the boundary is implied rather
+    than written. (10-01 fresh-run hold 3.)
+11. **Wire contracts are unconditional.** Every transport path an AC
+    depends on (e.g. microphone audio over the WebRTC call) is pinned
+    as a dated, live-verified fact together with its observable
+    correlation events, and the ticket states the requirement is
+    unconditional. Left open, the planner invents a conditional
+    "verify, then stop and report findings" branch and treats a known
+    AC failure as completion — which the critique gate then rejects.
+    (10-01 fresh-run hold 5.)
+12. **Limit interactions.** Whenever two pinned limits can interact
+    (a 600 s credential TTL inside a 15 min session cap), rule the
+    behavior at the boundary explicitly: which limit wins, what state
+    the user lands in, and what re-arms the flow. Two individually
+    pinned numbers with an unruled intersection still cost a hold.
+    (10-01 fresh-run hold 2.)
+
+The 10-01 fresh run also demonstrated the payoff of the inverse move:
+two rulings pinned preemptively (usage-measurement event names,
+concurrency authority) were never challenged across any hold. Each
+reactive answer costs a full planning run; the complete rule-by-rule
+self-audit before first submission is strictly cheaper.
 
 ## 3. Platform learnings (tracked in the enterprise gap ledger)
 
@@ -96,6 +153,12 @@ ticket-drafting skill) must answer before submission.
   (remediation in progress: operator-granted fix-stage resume).
 - Candidate (this document, section 4): plan-stage gates surface one
   question per exhaustion; each answer costs a full replan.
+- Candidate (2026-12-06): the pinned plane-a sandbox image can vanish
+  from the local daemon (prune, engine crash) while the loopback
+  registry is torn down by design; the first execution after the loss
+  dies at sandbox launch. `mambo execute --retry` (gap #62) re-arms
+  cleanly after `infra/plane-a/build.sh`, which reproduced the exact
+  pinned digest from cache — but image retention has no guard.
 
 ## 4. The serial-clarification cost shape
 
@@ -113,3 +176,13 @@ collapse this cost:
    against the amended ticket, instead of requiring reject + replan.
 
 Both belong in a platform ticket; neither blocks 10-02.
+
+Status after the 10-01 fresh run (2026-12-06): the product gate
+batches its defects (holds 1 and 2 carried four and three defects),
+so remediation 1 is effectively delivered for product-clarification
+holds. Remediation 2 landed as `--answer-clarifications` (gap #74)
+but applies only to critique-gate terminals whose defects carry the
+needs-clarification marker; hold 5 was a hard critique rejection and
+did not qualify, so reject + amend + replan remains the only path for
+critique verdicts and for all product-clarification holds. Extending
+answer-in-place to the product gate is the remaining candidate.

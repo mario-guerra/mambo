@@ -117,16 +117,25 @@ None. <Or the exhaustive list; anything unlisted is forbidden.>
   `Permitted new dependencies` is exhaustive — anything unlisted is
   forbidden.
 
-### Product-ticket pre-flight (learned from the MAMBO-10-02 cycles)
+### Product-ticket pre-flight (learned from the MAMBO-10-02 and 10-01 cycles)
 
 Every item below that is skipped tends to cost one full escalation
 cycle. The case record and the rules' derivations live in
-`docs/reports/program-10/ticket-authoring-learnings.md`.
+`docs/reports/program-10/ticket-authoring-learnings.md`. When a prior
+implementation of the product exists, mine it for the authoritative
+values (enforced cutoffs, caps, event names) instead of re-deriving
+them.
 
 - **External facts**: pin every API event name, payload shape, and
   billing/usage semantic the implementation touches, dated and
   verified against the reference. The planner must never need an
   external fact the ticket does not state.
+- **Wire contracts**: every transport path an AC depends on (e.g.
+  microphone audio over the call) is pinned as a dated, live-verified
+  fact with its observable correlation events, and stated as
+  unconditional — otherwise the plan grows a conditional "verify,
+  then stop and report" branch that treats an AC failure as
+  completion.
 - **AC reachability**: walk each acceptance criterion against the
   pinned facts; any AC needing an exception to a pinned rule gets an
   explicit scoped authorization.
@@ -135,6 +144,10 @@ cycle. The case record and the rules' derivations live in
   protecting money or safety fail closed, in writing.
 - **Recovery completeness**: every retry/pause/reconnect control gets
   its full state machine — what re-arms it, what clears its guards.
+- **Limit interactions**: whenever two pinned limits can interact
+  (a credential TTL inside a session duration cap), rule the behavior
+  at the boundary: which limit wins, what state the user lands in,
+  what re-arms the flow.
 - **Concurrency authority**: every "exactly once"/"idempotent"/
   "replay-safe" claim names its authorized serialization mechanism
   and scope.
@@ -142,10 +155,17 @@ cycle. The case record and the rules' derivations live in
   suite, deterministic check, or operator acceptance after delivery);
   inherently live criteria split mechanics (offline) from live
   validation (operator), and live-call artifacts are never committed.
+  State the deliverable boundary in one sentence: what the committed
+  deliverable is (application, offline tests, live-validation
+  checklist) and that live execution is post-commit operator
+  acceptance, never merge-gating.
 - **Design language**: product tickets carry a binding style section
   or design-system reference.
 - **Models and budget**: exact models, override variables, pricing
-  snapshot with date, and the cost math the ACs depend on.
+  snapshot with date, and the cost math the ACs depend on. A cost
+  maximum additionally pins the enforced numeric cutoff, the headroom
+  and the caps that bound in-flight overrun within it, which priced
+  dimensions count (including retries), and the behavior at cutoff.
 
 ## 4. Checking a ticket
 
