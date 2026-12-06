@@ -279,3 +279,12 @@ commit (never the stage's attested output), and the escalation carries
 the checkpoint ref so an accept-with-budget-grant disposition can
 resume the stage over the checkpoint instead of restarting the take.
 Complements the SALSA-3-45 verification-stage resume path.
+
+**Gap #91 second occurrence (2026-12-06, take 040ac5d1):** with the fix
+turn cap already raised to 250, the fix stage instead exhausted its
+dollar budget — gateway-refused at $15.56 of $20
+(`MidStageInputCostExceedsRemaining`, 233 turns) mid-way through a
+whole-product review hold, discarding the intact tree again. The
+enforcement metric was correct per the gap #89 ruling; the loss of the
+workspace is the gap. Fix budget raised $20 → $40 to land MAMBO-10-01;
+the checkpoint-on-budget-stop design remains the real remedy.
