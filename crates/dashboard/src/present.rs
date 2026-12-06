@@ -34,6 +34,41 @@ pub(crate) fn verdict_class(verdict: &str) -> &'static str {
     }
 }
 
+/// Human role for a pipeline stage name: who is doing the work and
+/// which pipeline family it belongs to, so an operator can tell at a
+/// glance whether the planner, builder, reviewer, or fixer is active.
+/// Unknown stage names fall through to the raw name with a neutral
+/// class — the dashboard never hides a stage it cannot label.
+pub(crate) fn stage_role(stage_name: &str) -> (String, &'static str) {
+    let (label, class) = match stage_name {
+        "intake-classify" => ("Intake", "role-plan"),
+        "context-snapshot" => ("Context snapshot", "role-plan"),
+        "pm" => ("PM", "role-plan"),
+        "prd-lint" => ("PRD lint", "role-gate"),
+        "product" => ("Product gate", "role-gate"),
+        "architect" => ("Planner", "role-plan"),
+        "critique" => ("Critic", "role-gate"),
+        "revise" => ("Planner (revise)", "role-plan"),
+        "happy-gate" => ("Happy gate", "role-gate"),
+        "tickets" => ("Ticketing", "role-plan"),
+        "code" => ("Builder", "role-build"),
+        "test" => ("Tester", "role-verify"),
+        "review" => ("Reviewer", "role-verify"),
+        "fix" => ("Fixer", "role-build"),
+        other => return (other.to_owned(), "role-neutral"),
+    };
+    (label.to_owned(), class)
+}
+
+/// The execution pipeline order for the transcript page's position
+/// strip. `None` for stages outside the execution pipeline (planning
+/// stages have no persisted transcripts today).
+pub(crate) fn execution_pipeline_position(stage_name: &str) -> Option<usize> {
+    ["code", "test", "review", "fix"]
+        .iter()
+        .position(|stage| *stage == stage_name)
+}
+
 /// Display shortening for request ids: the first 8 characters, only
 /// when the value is longer than 8 chars and those 8 are ASCII hex
 /// digits (case-insensitive). The byte check guarantees the slice is
@@ -323,6 +358,28 @@ mod tests {
         assert_eq!(format_usd(1234.5), "$1,234.50");
         assert_eq!(format_usd(1_000_000.0), "$1,000,000.00");
         assert_eq!(format_usd(-0.12), "-$0.12");
+    }
+
+    #[test]
+    fn stage_role_labels_every_pipeline_stage_and_passes_unknowns_through() {
+        assert_eq!(stage_role("code"), ("Builder".to_owned(), "role-build"));
+        assert_eq!(stage_role("review"), ("Reviewer".to_owned(), "role-verify"));
+        assert_eq!(stage_role("fix"), ("Fixer".to_owned(), "role-build"));
+        assert_eq!(stage_role("test"), ("Tester".to_owned(), "role-verify"));
+        assert_eq!(stage_role("architect"), ("Planner".to_owned(), "role-plan"));
+        assert_eq!(stage_role("critique"), ("Critic".to_owned(), "role-gate"));
+        // Unknown stages keep their raw name — never hidden or mislabeled.
+        assert_eq!(stage_role("stage"), ("stage".to_owned(), "role-neutral"));
+    }
+
+    #[test]
+    fn execution_pipeline_position_orders_execution_stages_only() {
+        assert_eq!(execution_pipeline_position("code"), Some(0));
+        assert_eq!(execution_pipeline_position("test"), Some(1));
+        assert_eq!(execution_pipeline_position("review"), Some(2));
+        assert_eq!(execution_pipeline_position("fix"), Some(3));
+        assert_eq!(execution_pipeline_position("architect"), None);
+        assert_eq!(execution_pipeline_position("stage"), None);
     }
 
     #[test]

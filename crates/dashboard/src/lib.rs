@@ -415,16 +415,22 @@ async fn stage_transcript(
     let blocks = transcript::tail_blocks(&tail.chunks);
     render(&TranscriptTemplate {
         depths: QueueDepths::tally(&summaries),
-        view: TranscriptPageView {
-            request_id_short: present::short_request_id(&request_id),
-            request_id,
-            stage_id,
-            stage_name: tail.stage_name,
-            attempt: tail.attempt,
-            open: tail.open,
-            shown_chunks: i64::try_from(tail.chunks.len()).unwrap_or(i64::MAX),
-            total_chunks: tail.total_chunks,
-            blocks,
+        view: {
+            let (role_label, role_class) = present::stage_role(&tail.stage_name);
+            TranscriptPageView {
+                request_id_short: present::short_request_id(&request_id),
+                request_id,
+                stage_id,
+                role_label,
+                role_class,
+                pipeline: pipeline_strip(&tail.stage_name),
+                stage_name: tail.stage_name,
+                attempt: tail.attempt,
+                open: tail.open,
+                shown_chunks: i64::try_from(tail.chunks.len()).unwrap_or(i64::MAX),
+                total_chunks: tail.total_chunks,
+                blocks,
+            }
         },
     })
 }
@@ -1175,6 +1181,8 @@ struct TranscriptLinkView {
     request_id: String,
     stage_id: String,
     stage_name: String,
+    role_label: String,
+    role_class: &'static str,
     attempt: i64,
     open: bool,
     chunks: i64,
@@ -1182,10 +1190,13 @@ struct TranscriptLinkView {
 
 impl TranscriptLinkView {
     fn from_link(request_id: &str, link: &TranscriptLink) -> Self {
+        let (role_label, role_class) = present::stage_role(&link.stage_name);
         Self {
             request_id: request_id.to_owned(),
             stage_id: link.stage_id.clone(),
             stage_name: link.stage_name.clone(),
+            role_label,
+            role_class,
             attempt: link.attempt,
             open: link.open,
             chunks: link.chunks,
@@ -1210,6 +1221,8 @@ fn operation_views(ops: Option<&Vec<StageOperation>>, now: DateTime<Utc>) -> Vec
 /// `in progress`.
 struct OperationView {
     stage_name: String,
+    role_label: String,
+    role_class: &'static str,
     attempt: i64,
     outcome: String,
     outcome_class: &'static str,
@@ -1233,8 +1246,11 @@ impl OperationView {
             Some(verdict) => present::verdict_class(verdict),
             None => "verdict-neutral",
         };
+        let (role_label, role_class) = present::stage_role(&op.stage_name);
         Self {
             stage_name: op.stage_name.clone(),
+            role_label,
+            role_class,
             attempt: op.attempt,
             outcome,
             outcome_class,
@@ -1577,11 +1593,46 @@ struct TranscriptPageView {
     request_id: String,
     stage_id: String,
     stage_name: String,
+    role_label: String,
+    role_class: &'static str,
+    /// The execution pipeline strip: every stage in dispatch order with
+    /// its role label and whether it is the stage being viewed. Empty
+    /// for stages outside the execution pipeline.
+    pipeline: Vec<PipelineStageView>,
     attempt: i64,
     open: bool,
     shown_chunks: i64,
     total_chunks: i64,
     blocks: Vec<TranscriptBlock>,
+}
+
+/// One cell of the transcript page's pipeline position strip.
+struct PipelineStageView {
+    stage_name: &'static str,
+    role_label: String,
+    role_class: &'static str,
+    current: bool,
+}
+
+/// The execution pipeline strip for `stage_name`: all four execution
+/// stages in dispatch order with the viewed stage marked, or empty when
+/// the stage is not part of the execution pipeline.
+fn pipeline_strip(stage_name: &str) -> Vec<PipelineStageView> {
+    if present::execution_pipeline_position(stage_name).is_none() {
+        return Vec::new();
+    }
+    ["code", "test", "review", "fix"]
+        .into_iter()
+        .map(|stage| {
+            let (role_label, role_class) = present::stage_role(stage);
+            PipelineStageView {
+                stage_name: stage,
+                role_label,
+                role_class,
+                current: stage == stage_name,
+            }
+        })
+        .collect()
 }
 
 #[derive(Template)]
