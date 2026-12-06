@@ -195,3 +195,20 @@ secondary detail; (b) a bounded `--grant-review-budget` resume path:
 accept + one-time turn-cap extension, resuming at the review stage
 over the same pinned artifacts, one grant per request, evidence-
 recorded like the gap #73 loop grant.
+
+**Third occurrence (2026-12-06, execution 6a2374cb):** the from-scratch
+MAMBO-10-01 rebuild succeeded through code ($8.11, 138 turns, 131
+passing tests) and then died at review: the reviewer exhausted the
+60-turn review contract cap at 109,515 tokens reviewing an entire
+scaffolded product, not an incremental diff. Both re-arm levers refused
+(non-Tooling defect; no review-hold marker) and the recorded REJECT
+permanently parked the converged plan — the only path forward was a
+full resubmit that re-bills planning and the build. Two lessons beyond
+the SALSA-3-45 remedy: (a) verification budgets sized for incremental
+diffs are structurally wrong for greenfield tickets whose review scope
+is the whole product — the review contract budget was raised (turns
+60→150, wall 1800s→2700s, cost $6→$10) to restore parity with the code
+stage's scope; (b) a REJECT disposition on a stage-failure escalation
+is irreversible and parks the entire converged plan, so dispositions on
+budget-dead verification stages should default to holding for operator
+analysis of the recovery matrix before any terminal record is written.
