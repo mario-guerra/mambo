@@ -324,3 +324,29 @@ whole-product review hold, discarding the intact tree again. The
 enforcement metric was correct per the gap #89 ruling; the loss of the
 workspace is the gap. Fix budget raised $20 → $40 to land MAMBO-10-01;
 the checkpoint-on-budget-stop design remains the real remedy.
+
+## Gap #93 — No budget-death re-arm: converged plans re-bill planning and builds (2026-12-06)
+
+**Observed:** `mambo execute --retry` re-arms a converged plan after a
+dead take with zero re-planning, but only for exclusively
+Tooling-class defects (gap #62's environment-fault rule). Every one of
+today's take deaths was budget-class (turn caps, then
+`MidStageInputCostExceedsRemaining`), so each rejection parked its
+converged plan and forced a full resubmit: ~$1/4min of redundant
+planning plus an $8-10 rebuild of a tree that had already built and
+reviewed. Four cycles of this in one day. The durable-workflow layer
+(Restate) resumes runs across process restarts fine; the gap is purely
+the disposition-time eligibility rule.
+
+**Operator position (2026-12-06):** starting from planning on each
+resubmit is inefficient and unacceptable as steady state.
+
+**Remedy (queued; build immediately if the in-flight take dies on
+budget again):** extend the re-arm eligibility so an accountable
+REJECT whose defects are exclusively budget-class qualifies for
+`--retry` after the operator raises the exhausted contract budget —
+evidence-records the raise alongside `execution.retry_of`, mints the
+fresh approval, dispatches a new take from the same converged plan.
+With gap #91 checkpointing, the new take also skips the rebuild.
+Post-10-01 queue order: gap #92 transcript capture, this, gap #90
+classifier.
