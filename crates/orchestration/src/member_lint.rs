@@ -24,38 +24,39 @@ struct Heuristic {
     reason: &'static str,
     /// Lowercase phrases; any one occurring in the member text is a match.
     phrases: &'static [&'static str],
-    /// When true, a phrase occurrence whose same-clause continuation names a
-    /// secrecy object (see [`SECRECY_OBJECTS`]) is credential hygiene, not a
-    /// non-commit deliverable, and does not count as a match.
-    exempt_secrecy_objects: bool,
+    /// When true, a phrase occurrence only counts as a match when it is a
+    /// blanket prohibition: no same-clause object, or a totality object (see
+    /// [`TOTALITY_OBJECTS`]). A prohibition with any specific object forbids
+    /// committing *that thing* — credential hygiene ("do not commit the API
+    /// key", run 01a239e9 seq 232), deliverable completeness ("do not commit
+    /// a report-only or partial implementation", run 01a24c63 seq 408),
+    /// artifact hygiene ("do not commit external validation outputs,
+    /// recordings, transcripts", run 01a24ce7 seq 420) — while the member
+    /// still makes its workspace commit. Three false rejections of good
+    /// plans established that specific-object prohibitions are never
+    /// evidence of a non-commit deliverable.
+    blanket_prohibition_only: bool,
 }
 
-/// Objects whose non-committal is credential hygiene rather than a forbidden
-/// deliverable: "do not commit credentials" or "must not commit the API key"
-/// instructs the member to keep secrets out of the workspace commit it still
-/// has to make (MAMBO-10-01 planning run 01a239e9, evidence seq 232, was
-/// falsely rejected over exactly this phrasing).
-const SECRECY_OBJECTS: &[&str] = &[
-    "credential",
-    "secret",
-    "api key",
-    "key",
-    "token",
-    "password",
-    ".env",
-];
-
-/// Objects whose non-committal demands a complete deliverable rather than
-/// forbidding the commit: "do not commit a report-only or partial
-/// implementation" instructs the member to commit the full implementation
-/// (MAMBO-10-01 planning run 01a24c63, evidence seq 408, was falsely
-/// rejected over exactly this phrasing).
-const PARTIALITY_OBJECTS: &[&str] = &[
-    "report-only",
-    "partial",
-    "incomplete",
-    "placeholder",
-    "unfinished",
+/// Objects that make a commit prohibition blanket rather than specific:
+/// "do not commit anything", "must not commit any changes". These forbid
+/// the only output the execution plane has.
+const TOTALITY_OBJECTS: &[&str] = &[
+    "anything",
+    "any changes",
+    "any change",
+    "any code",
+    "any files",
+    "any file",
+    "any work",
+    "any commits",
+    "changes",
+    "code",
+    "files",
+    "work",
+    "to the repo",
+    "to the repository",
+    "to git",
 ];
 
 /// The commit-only heuristics, each documented with the pathology it
@@ -68,7 +69,7 @@ const HEURISTICS: &[Heuristic] = &[
         // explicit operator approvals").
         reason: "operator-held artifact required",
         phrases: &["operator-held", "operator held artifact"],
-        exempt_secrecy_objects: false,
+        blanket_prohibition_only: false,
     },
     Heuristic {
         // Deliverable is a report to a human instead of a commit.
@@ -78,7 +79,7 @@ const HEURISTICS: &[Heuristic] = &[
             "report to the operator",
             "report its findings to the operator",
         ],
-        exempt_secrecy_objects: false,
+        blanket_prohibition_only: false,
     },
     Heuristic {
         // Explicitly read-only discovery/analysis members.
@@ -96,15 +97,21 @@ const HEURISTICS: &[Heuristic] = &[
             "this ticket is read-only",
             "this member is read-only",
         ],
-        exempt_secrecy_objects: false,
+        blanket_prohibition_only: false,
     },
     Heuristic {
-        // Members that forbid the only output the execution plane has.
+        // Object-taking prohibitions: these forbid the execution plane's
+        // only output when blanket, but name a specific artifact when
+        // scoped, so they require the blanket check.
+        reason: "forbids commits",
+        phrases: &["without committing", "must not commit", "do not commit"],
+        blanket_prohibition_only: true,
+    },
+    Heuristic {
+        // Inherently blanket statements that the member produces no commit;
+        // these carry their own totality and need no continuation check.
         reason: "forbids commits",
         phrases: &[
-            "without committing",
-            "must not commit",
-            "do not commit",
             "no commits are",
             "nothing is committed",
             "no files are created or modified",
@@ -112,7 +119,7 @@ const HEURISTICS: &[Heuristic] = &[
             "do not modify the repository",
             "makes no changes to the repository",
         ],
-        exempt_secrecy_objects: true,
+        blanket_prohibition_only: false,
     },
     Heuristic {
         // Acceptance gated on approvals or inputs delivered outside the
@@ -133,7 +140,7 @@ const HEURISTICS: &[Heuristic] = &[
             "provided out-of-band",
             "delivered out-of-band",
         ],
-        exempt_secrecy_objects: false,
+        blanket_prohibition_only: false,
     },
 ];
 
@@ -143,28 +150,30 @@ fn violation(member: &str, reason: &str, phrase: &str) -> String {
     format!("member {member}: {reason}: matched \"{phrase}\"")
 }
 
-/// True when every occurrence of `phrase` in `lowered` is followed, within
-/// the same clause (up to `.`, `;`, or a newline), by a secrecy object or a
-/// partiality object. Such occurrences prohibit committing a secret or a
-/// degraded deliverable, not committing the work.
-fn all_occurrences_exempt_scoped(lowered: &str, phrase: &str) -> bool {
+/// True when at least one occurrence of `phrase` in `lowered` is a blanket
+/// prohibition: its same-clause continuation (up to `.`, `;`, or a newline)
+/// is empty or names a totality object. A continuation naming anything else
+/// prohibits committing that specific thing, not committing the work.
+fn any_occurrence_blanket(lowered: &str, phrase: &str) -> bool {
     let mut start = 0;
     while let Some(pos) = lowered[start..].find(phrase) {
         let after = start + pos + phrase.len();
         let clause_end = lowered[after..]
             .find(['.', ';', '\n'])
             .map_or(lowered.len(), |offset| after + offset);
-        let clause = &lowered[after..clause_end];
-        let exempt = SECRECY_OBJECTS
-            .iter()
-            .chain(PARTIALITY_OBJECTS)
-            .any(|object| clause.contains(object));
-        if !exempt {
-            return false;
+        let clause = lowered[after..clause_end]
+            .trim_start_matches([' ', ':', ','])
+            .trim_end();
+        if clause.is_empty()
+            || TOTALITY_OBJECTS
+                .iter()
+                .any(|object| clause.starts_with(object))
+        {
+            return true;
         }
         start = after;
     }
-    true
+    false
 }
 
 fn scan(member: &str, text: &str, violations: &mut Vec<String>) {
@@ -172,9 +181,7 @@ fn scan(member: &str, text: &str, violations: &mut Vec<String>) {
     for heuristic in HEURISTICS {
         for phrase in heuristic.phrases {
             if lowered.contains(phrase) {
-                if heuristic.exempt_secrecy_objects
-                    && all_occurrences_exempt_scoped(&lowered, phrase)
-                {
+                if heuristic.blanket_prohibition_only && !any_occurrence_blanket(&lowered, phrase) {
                     continue;
                 }
                 violations.push(violation(member, heuristic.reason, phrase));
@@ -317,6 +324,32 @@ mod tests {
         assert_eq!(
             lint_decomposition(Some("LIB-1-01"), &doc),
             Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn artifact_hygiene_commit_prohibition_is_exempt() {
+        // Forbidding specific artifacts from the commit is hygiene, not a
+        // non-commit deliverable (planning run 01a24ce7, seq 420).
+        let doc = decomposition(&[
+            "Keep README live-validation instructions procedural only; do \
+             not commit external validation outputs, recordings, \
+             transcripts, provider captures, or usage logs.",
+        ]);
+        assert_eq!(
+            lint_decomposition(Some("LIB-1-01"), &doc),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn bare_commit_prohibition_is_rejected() {
+        // A prohibition with no object is blanket.
+        let doc = decomposition(&["Analyze the module layout. Do not commit."]);
+        let violations = lint_decomposition(Some("LIB-1-01"), &doc);
+        assert!(
+            violations.iter().any(|v| v.contains("forbids commits")),
+            "{violations:?}"
         );
     }
 
