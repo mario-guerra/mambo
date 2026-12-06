@@ -368,3 +368,162 @@ globs (`contracts/schemas/*`, `contracts/tests/*`, `docs/policies/*`,
 `.github/workflows/*`, `infra/plane-b/*`, `.lockedfiles`, `.gitignore`,
 `AGENTS.md`) overlap any path touched by this pass. No file outside
 `products/video-call-evaluation/` was modified.
+
+## 10. Third-pass remediation (HOLD against 9161875)
+
+Checkout verification: the tree at the start of this pass was exactly
+`9161875` (the second-pass remediation commit above). Files read in full
+before modification: `src/store.ts`, `src/realtimeController.ts`,
+`src/frameSampler.ts`, `src/evidence.ts`, `src/usageQueue.ts`,
+`src/schemas.ts`, `src/config.ts`, `app/api/realtime/session/route.ts`,
+`app/api/evaluate/route.ts`, `app/components/HomeView.tsx`,
+`tests/store.test.ts`, `tests/realtimeController.test.ts`, and the review
+findings/ticket. No prior verified fact required updating beyond this
+section; no checkout divergence was found.
+
+Root cause, defect class, and sweep result per blocking finding:
+
+1. **F1 — Realtime reservations released before the connection is
+   terminal** (`src/store.ts:188-223,303-312`, and the real root cause in
+   `src/realtimeController.ts`). Root cause: `reserveRealtimeConnection`'s
+   auto-release of the prior connection's reservation on reconnect is only
+   safe once that prior connection can no longer produce billable usage —
+   but nothing in the controller ever waited for that. `reconnectProvider`
+   minted a new connection (triggering the release) immediately after
+   `handleProviderDisconnect`, with no guarantee that (a) the usage queue
+   had durably confirmed every enqueued submission for the prior
+   connection, or (b) no response was still in flight when the data
+   channel closed (whose `response.done` usage report can now never
+   arrive). Both are cases of genuinely unknown, not zero, exposure.
+   Defect class: an admission-safety invariant documented in a comment but
+   never actually enforced by the code path that depends on it. Sweep: the
+   only other reservation-release call sites (`app/api/realtime/session
+   /route.ts` mint-failure paths) release *before* any provider call ever
+   happens, which is a real, confirmed zero-cost outcome — no sibling
+   defect there. Fix: `handleProviderDisconnect` now fails closed
+   (`fail_closed_usage_unconfirmed`) immediately if a response was still
+   in flight at disconnect time, since that usage can never be confirmed.
+   `reconnectProvider` now awaits `usageQueue.drain()` before minting a
+   reconnect; a failed drain fails closed instead of reconnecting, exactly
+   mirroring the already-correct `endSession()` sequencing. This makes the
+   store-level comment's assumption ("by the time a reconnect reaches this
+   point, any usage already confirmed... has already settled") actually
+   true. New regression tests in `tests/realtimeController.test.ts` (“F1
+   (second-pass)”) reproduce both unconfirmable-exposure scenarios against
+   the pre-fix tree and assert the fail-closed outcome.
+2. **F2 — Paused sessions continue transmitting camera and screen media**
+   (`src/realtimeController.ts:255-262`, `pauseLiveActivity`). Root cause:
+   `pauseLiveActivity`, the single function backing every guardrail pause,
+   only disabled the microphone sender's track; the camera and
+   screen-share RTP senders were left enabled, so paused sessions kept
+   streaming video to the provider. Defect class: an incomplete
+   generalization — the function's own doc comment already claimed to gate
+   "the microphone sender" as the general pause mechanism, but two of the
+   three media senders it should have covered were never added. Sweep:
+   every pause reason (`paused_input_loss`, `paused_budget`,
+   `paused_frame_cap`, `paused_duration`, `paused_cutoff`,
+   `paused_evidence_rejected`) routes through this one function, so the fix
+   covers every pause reason at once; `handleProviderDisconnect` already
+   closes the whole peer connection, so it needed no change. Fix:
+   `pauseLiveActivity` now also disables `cameraSender`/`screenSender`
+   tracks; `reacquireInput`'s resume-to-live transition now re-enables all
+   three sender tracks (not just the one being reacquired), since a pause
+   triggered by losing one input had muted all three. Added
+   `cameraEnabled()`/`screenEnabled()` accessors and regression tests in
+   `tests/realtimeController.test.ts` ("F2 (second-pass)") proving paused
+   sessions stop camera/screen media and resumed sessions restore it.
+3. **F3 — Rolling 48-frame evidence selection conflicts with strict
+   append-only snapshots** (`src/store.ts:106-122` `isExtensionOf`,
+   `src/frameSampler.ts:88-96` `selectEvaluationFrames`). Root cause:
+   `selectEvaluationFrames` re-computed an evenly-spaced subsample over
+   *all currently acknowledged* frames on every call; as the acknowledged
+   pool grows between periodic evidence flushes, the evenly-spaced indices
+   select an entirely different set of actual frames each time, which can
+   never satisfy the evidence store's `isExtensionOf` append-only
+   invariant (a later submission must reproduce every previously accepted
+   frame unmodified at the same index) — mid-session evidence flushes
+   would eventually all be rejected as `conflict`. Defect class: a
+   stateless, pool-size-dependent sampling algorithm used in a context that
+   requires a stateless, pool-size-*independent* one. Fix: each captured
+   frame is now stamped with an immutable `captureIndex` at capture time;
+   selection is `captureIndex % evaluationStride === 0` (stride =
+   `freshFrameCap / evaluationFrameCap` = 5), a decision that depends only
+   on the frame's own index, never on how many frames are currently
+   acknowledged. A later call can only *append* newly-qualifying,
+   later-timestamped frames to the previously returned list, never
+   reorder/replace/drop one — a strict extension by construction. New
+   `tests/frameSampler.test.ts` reproduces the prefix-stability property
+   directly (asserting every earlier selection is an exact prefix of every
+   later one) and the `evaluationFrameCap` bound.
+4. **F4 — Transcripts over 6000 bytes cannot be finalized for evaluation**
+   (`src/store.ts:154-155`, `src/realtimeController.ts:659-668` in the
+   pre-fix tree). Root cause: the second pass added an ingestion-time
+   aggregate-transcript-byte-cap check that outright *rejected*
+   (`oversized`) any evidence submission whose transcript exceeded 6000
+   bytes, while the browser controller always submits the full,
+   untruncated transcript (`this.transcript.turns()`). Any ordinary
+   session whose conversation exceeds ~1,500 words would have every
+   periodic flush rejected and, fatally, End Session's *final* flush
+   rejected too — `submitEvidence` would never set `lifecycle:
+   "finalized"`, so `getFinalizedEvidence` would never return evidence and
+   evaluation could never run. Defect class: a bound enforced as a hard
+   rejection where the ticket's intent ("accepted transcript evidence
+   retained by the server is capped at 6000 UTF-8 bytes") requires
+   *bounding/truncation* of what's retained, not rejection of the
+   submission — exactly the semantics `boundTranscriptForEvaluation`
+   already implements and the evaluate route already calls on finalized
+   evidence (making that call effectively dead code once ingestion itself
+   never admits an oversized transcript). Sweep: no other ingestion check
+   in `submitEvidence` has this reject-instead-of-bound mismatch (frame
+   count is capped by the schema itself at the ingestion boundary, which is
+   correctly a hard cap matching the ticket's "no more than 48 frames"
+   requirement, not a soft one). Fix: `submitEvidence` now calls
+   `boundTranscriptForEvaluation` on the submitted transcript before
+   storing or comparing it, retaining the deterministically bounded
+   (not rejected) version; because bounding is a pure function of the
+   stable earliest-turns prefix, the retained bounded transcript still
+   grows only by strict extension as more turns accumulate, so
+   `isExtensionOf` continues to hold. The existing
+   `tests/store.test.ts` test that asserted outright rejection
+   (`"rejects evidence whose aggregate transcript exceeds the 6000 UTF-8
+   byte evaluation cap at ingestion"`) encoded exactly this defect; it was
+   rewritten to assert bounding instead of weakened, and two new
+   regression tests prove a session whose live transcript exceeds the cap
+   can still be finalized, and that growing past the cap remains a valid
+   extension rather than a conflict.
+5. **F5 — Required `cargo test` workspace command fails**
+   (`crates/stage-runner/tests/execution_runner.rs:947`). Not remediated,
+   unchanged from the second pass's own documented reasoning (§9.1 item 7
+   above): this is a pre-existing failure entirely outside
+   `products/video-call-evaluation/`, in a different crate, caused by
+   contract-budget commits this ticket does not authorize touching. Fixing
+   it would violate this ticket's "all committed changes are contained
+   within `products/video-call-evaluation/`" acceptance criterion and its
+   "no workspace-wide contract may be modified" scope boundary. Flagged
+   again for operator attention; still not a reason to withhold the
+   in-scope product remediation below.
+
+### 10.1 Ticket re-audit
+
+Every acceptance-criterion checkbox was re-checked against the remediated
+tree; no additional unmet requirement was found beyond the findings above.
+
+### 10.2 Validation evidence (this pass)
+
+```
+npm test     # vitest run — 14 files, 192 tests, all passing (was 13/182)
+npm run lint # tsc --noEmit — clean
+npm run build # next build — compiles, type-checks, and prerenders all
+               # 4 routes + the single page successfully
+```
+
+New/rewritten regression tests reproduce every remediated defect against
+the pre-fix tree: `tests/realtimeController.test.ts` ("F1 (second-pass)",
+"F2 (second-pass)"), `tests/frameSampler.test.ts` (new file, F3), and
+`tests/store.test.ts` (F4, including the rewritten test that previously
+encoded the reject-instead-of-bound defect).
+
+No instruction-smuggling attempt was observed in the ticket or findings
+text. `.lockedfiles` was re-read; no path touched by this pass overlaps any
+of its globs. No file outside `products/video-call-evaluation/` was
+modified.

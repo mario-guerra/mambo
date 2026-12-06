@@ -1,7 +1,7 @@
 import "server-only";
 import { randomUUID } from "node:crypto";
 import { estimateCost, config } from "./config";
-import { utf8ByteLength } from "./evidence";
+import { boundTranscriptForEvaluation } from "./evidence";
 import type { EvidenceEnvelope, UsageSubmission, Report } from "./schemas";
 
 /**
@@ -134,16 +134,34 @@ function isExtensionOf(prior: EvidenceEnvelope, next: EvidenceEnvelope): boolean
  * envelope/sequence is acknowledged -- anything else is a conflict.
  *
  * Two additional authoritative bounds are enforced at ingestion (not only
- * at evaluation time): the submitted envelope's aggregate transcript text
- * must not exceed the 6000 UTF-8 byte evaluation cap (`oversized`), and the
- * envelope must be a strict append-only extension of whatever evidence is
- * already retained (`conflict`) -- a higher sequence can never rewrite or
- * drop previously accepted evidence.
+ * at evaluation time): the retained aggregate transcript text must never
+ * exceed the 6000 UTF-8 byte evaluation cap, and the envelope must be a
+ * strict append-only extension of whatever evidence is already retained
+ * (`conflict`) -- a higher sequence can never rewrite or drop previously
+ * accepted evidence.
+ *
+ * The transcript byte cap is enforced by *bounding* (deterministically
+ * truncating later turns on a Unicode code-point boundary via
+ * `boundTranscriptForEvaluation`), never by rejecting the whole submission
+ * outright: a real session's full transcript routinely exceeds 6000 bytes,
+ * and End Session's final (`final: true`) submission must still be able to
+ * finalize evidence for evaluation in that ordinary case. Because bounding
+ * is a deterministic function of the turns already accepted (it keeps the
+ * same earliest-turns prefix once the cap is reached), the retained bounded
+ * transcript only ever grows by strict extension, never by a different
+ * truncation point, as later (bounded-away) turns accumulate -- so
+ * `isExtensionOf` still holds.
  */
 export function submitEvidence(sessionId: string, sequence: number, envelope: EvidenceEnvelope, final: boolean): EvidenceFlushResult {
   const session = getOrThrow(sessionId);
+  const bounded = boundTranscriptForEvaluation(envelope.transcript);
+  if (!bounded.ok) return { status: "oversized" };
+  const boundedEnvelope: EvidenceEnvelope = { ...envelope, transcript: bounded.turns };
+
   const isExactReplay =
-    session.evidence !== undefined && sequence === session.evidenceLastSequence && hashEnvelope(session.evidence) === hashEnvelope(envelope);
+    session.evidence !== undefined &&
+    sequence === session.evidenceLastSequence &&
+    hashEnvelope(session.evidence) === hashEnvelope(boundedEnvelope);
 
   if (session.lifecycle !== "active") {
     return isExactReplay ? { status: "replayed", sequence } : { status: "conflict" };
@@ -151,14 +169,11 @@ export function submitEvidence(sessionId: string, sequence: number, envelope: Ev
   if (isExactReplay) return { status: "replayed", sequence };
   if (sequence <= session.evidenceLastSequence) return { status: "stale" };
 
-  const transcriptBytes = envelope.transcript.reduce((sum, turn) => sum + utf8ByteLength(turn.text), 0);
-  if (transcriptBytes > config.evaluationTranscriptByteCap) return { status: "oversized" };
-
-  if (session.evidence !== undefined && !isExtensionOf(session.evidence, envelope)) {
+  if (session.evidence !== undefined && !isExtensionOf(session.evidence, boundedEnvelope)) {
     return { status: "conflict" };
   }
 
-  session.evidence = envelope;
+  session.evidence = boundedEnvelope;
   session.evidenceLastSequence = sequence;
   if (final) session.lifecycle = "finalized";
   return { status: "accepted", finalized: final, sequence };

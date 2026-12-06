@@ -222,6 +222,43 @@ describe("F3 — pause states gate the microphone, not just the reported phase",
   });
 });
 
+describe("F2 (second-pass) — paused sessions stop transmitting camera and screen media, not only audio", () => {
+  it("disables the camera and screen-share senders, not only the microphone, on every pause reason", async () => {
+    const { controller, cameraStream } = await readyLiveController();
+    expect(controller.cameraEnabled()).toBe(true);
+    expect(controller.screenEnabled()).toBe(true);
+    endTrack(cameraStream.getVideoTracks()[0]);
+    expect(controller.phase).toBe("paused_input_loss");
+    // Camera/screen media must stop reaching the provider the instant the
+    // session pauses, exactly like the microphone already did.
+    expect(controller.cameraEnabled()).toBe(false);
+    expect(controller.screenEnabled()).toBe(false);
+  });
+
+  it("disables the camera and screen-share senders on frame-cap pause", async () => {
+    const { controller } = await readyLiveController();
+    for (let i = 0; i < config.freshFrameCap + 5; i++) controller.sampleFrames(["camera"]);
+    expect(controller.phase).toBe("paused_frame_cap");
+    expect(controller.cameraEnabled()).toBe(false);
+    expect(controller.screenEnabled()).toBe(false);
+  });
+
+  it("re-enables every sender's track (mic, camera, screen) once a paused session resumes live activity", async () => {
+    const { controller, cameraStream } = await readyLiveController();
+    endTrack(cameraStream.getVideoTracks()[0]);
+    expect(controller.phase).toBe("paused_input_loss");
+    expect(controller.micEnabled()).toBe(false);
+    expect(controller.cameraEnabled()).toBe(false);
+    expect(controller.screenEnabled()).toBe(false);
+
+    await controller.reacquireInput("camera");
+    expect(controller.phase).toBe("live");
+    expect(controller.micEnabled()).toBe(true);
+    expect(controller.cameraEnabled()).toBe(true);
+    expect(controller.screenEnabled()).toBe(true);
+  });
+});
+
 describe("T3 — duration cap", () => {
   it("signals the duration cap once elapsed time reaches the session cap", async () => {
     const { controller } = await readyLiveController();
@@ -641,6 +678,61 @@ describe("explicit reconnect-or-end behavior (AC: fresh credential per reconnect
     expect(controller.phase).toBe("paused_disconnected");
     await controller.reconnectProvider();
     expect(controller.phase).toBe("paused_reconnect_failed");
+  });
+});
+
+describe("F1 (second-pass) — a Realtime connection's reservation is never released before it is truly terminal", () => {
+  it("fails closed instead of reconnecting when the prior connection's enqueued usage cannot be confirmed drained", async () => {
+    // Every usage submission fails (network/HTTP failure), so the queue can
+    // never confirm the usage enqueued for the pre-disconnect connection.
+    const handles = makeFakeAdapters({
+      submitUsage: (async () => ({ ok: false, status: 500 })) as unknown as ReturnType<typeof makeFakeAdapters>["adapters"]["submitUsage"],
+    });
+    const controller = new RealtimeSessionController(handles.adapters);
+    await controller.acquireCameraAndMicrophone();
+    await controller.acquireScreen();
+    controller.setConsent(true);
+    await controller.startSession();
+    handles.channel.onopen?.();
+    await Promise.resolve();
+
+    // A completed response enqueues real, priceable usage onto the queue.
+    controller.handleRealtimeEvent({
+      type: "response.done",
+      response: {
+        output: [],
+        usage: {
+          total_tokens: 10,
+          input_tokens: 4,
+          output_tokens: 6,
+          input_token_details: { text_tokens: 4, audio_tokens: 0, image_tokens: 0, cached_tokens: 0 },
+          output_token_details: { text_tokens: 6, audio_tokens: 0 },
+        },
+      },
+    });
+
+    handles.channel.onclose?.();
+    expect(controller.phase).toBe("paused_disconnected");
+
+    const mintCallsBeforeReconnect = handles.mintSessionMock.calls.length;
+    await controller.reconnectProvider();
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+
+    // The reservation for the prior (still-unconfirmed) connection must
+    // never be released by a reconnect mint: no further mint attempt was
+    // made, and the session is fail-closed rather than silently resuming
+    // with the stale connection's true cost unknown.
+    expect(controller.phase).toBe("fail_closed_usage_unconfirmed");
+    expect(handles.mintSessionMock.calls.length).toBe(mintCallsBeforeReconnect);
+  });
+
+  it("treats a response still in flight at disconnect as permanently unconfirmable cost, never offering a reconnect", async () => {
+    const { controller, channel } = await readyLiveController();
+    // response.created without a matching response.done: this response's
+    // usage can now never be reported once the data channel is gone.
+    controller.handleRealtimeEvent({ type: "response.created", response: { id: "resp_in_flight" } });
+    channel.onclose?.();
+    expect(controller.phase).toBe("fail_closed_usage_unconfirmed");
   });
 });
 

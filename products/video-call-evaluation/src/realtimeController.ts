@@ -247,14 +247,16 @@ export class RealtimeSessionController {
   /**
    * Shared live-activity pause used by every guardrail/pause trigger
    * (input loss, response budget, frame cap, spend cutoff, unconfirmed
-   * accounting): gates the microphone sender so no further user audio
-   * reaches Server VAD, and cancels any in-flight response so response
-   * activity actually stops rather than merely changing the reported
-   * phase. A no-op outside the `live` phase.
+   * accounting): gates the microphone, camera, and screen-share senders so
+   * no further audio or video media reaches the provider, and cancels any
+   * in-flight response so response activity actually stops rather than
+   * merely changing the reported phase. A no-op outside the `live` phase.
    */
   private pauseLiveActivity(nextPhase: ControllerPhase): void {
     if (this.phase !== "live") return;
     if (this.micSender?.track) this.micSender.track.enabled = false;
+    if (this.cameraSender?.track) this.cameraSender.track.enabled = false;
+    if (this.screenSender?.track) this.screenSender.track.enabled = false;
     if (this.inFlightResponseId) {
       this.sendDataChannelMessage({ type: "response.cancel" });
     }
@@ -293,7 +295,15 @@ export class RealtimeSessionController {
         if (cameraTrack) await this.cameraSender.replaceTrack(cameraTrack);
       }
     }
-    if (this.canStart() && this.phase === "paused_input_loss") this.phase = "live";
+    if (this.canStart() && this.phase === "paused_input_loss") {
+      // Resuming live activity: re-enable every sender's track, including
+      // ones not replaced by this particular reacquisition, so a prior
+      // pause never leaves an unrelated track permanently muted.
+      if (this.micSender?.track) this.micSender.track.enabled = true;
+      if (this.cameraSender?.track) this.cameraSender.track.enabled = true;
+      if (this.screenSender?.track) this.screenSender.track.enabled = true;
+      this.phase = "live";
+    }
     this.notifyChange();
   }
 
@@ -371,6 +381,15 @@ export class RealtimeSessionController {
    * reason that exposes explicit reconnect-or-end controls. A no-op during
    * the controller's own intentional teardown (End Session) or once the
    * session has already left a connected phase.
+   *
+   * A response that was still in flight when the channel closed can never
+   * produce its `response.done` usage report now (no further data-channel
+   * messages are possible) -- that operation's true cost is permanently
+   * unconfirmable, not zero. Per the reservation-retention requirement
+   * ("preserve reservations until the corresponding provider operation can
+   * no longer produce billable usage"), this is treated the same as any
+   * other unconfirmable-usage outcome: fail-closed, with the connection's
+   * reservation left intact (never released) and no reconnect permitted.
    */
   private handleProviderDisconnect(): void {
     if (this.finishing) return;
@@ -389,6 +408,10 @@ export class RealtimeSessionController {
     if (unrecoverablePhases.includes(this.phase)) return;
     if (this.micSender?.track) this.micSender.track.enabled = false;
     this.pc?.close();
+    if (this.inFlightResponseId !== undefined) {
+      this.phase = "fail_closed_usage_unconfirmed";
+      return;
+    }
     this.phase = "paused_disconnected";
   }
 
@@ -400,11 +423,28 @@ export class RealtimeSessionController {
    * its accepted evidence/usage) is untouched -- only the WebRTC call is
    * rebuilt. Never invoked automatically; only an explicit user action
    * (or an explicit automated retry path under test) calls this.
+   *
+   * Before minting a new connection (which supersedes and releases the
+   * prior connection's reservation server-side, see
+   * `store.reserveRealtimeConnection`), the prior connection's usage queue
+   * must be fully drained and confirmed -- otherwise any usage already
+   * enqueued but not yet durably accepted by the server would have its
+   * reservation released while its true cost is still unknown. If the
+   * drain cannot confirm (retry exhaustion / submission failure), the
+   * prior connection's cost is unconfirmable and the session fails closed
+   * rather than reconnecting with a silently-released reservation.
    */
   async reconnectProvider(): Promise<void> {
     if (this.phase !== "paused_disconnected" && this.phase !== "paused_reconnect_failed") return;
     if (!this.sessionId || !this.capability) return;
     this.phase = "connecting";
+    if (this.usageQueue) {
+      const drainResult = await this.usageQueue.drain();
+      if (drainResult === "failed") {
+        this.phase = "fail_closed_usage_unconfirmed";
+        return;
+      }
+    }
     try {
       const minted = await this.adapters.mintSession({ sessionId: this.sessionId, capability: this.capability });
       this.connectionId = minted.connectionId;
@@ -449,6 +489,14 @@ export class RealtimeSessionController {
 
   micEnabled(): boolean {
     return this.micSender?.track?.enabled ?? false;
+  }
+
+  cameraEnabled(): boolean {
+    return this.cameraSender?.track?.enabled ?? false;
+  }
+
+  screenEnabled(): boolean {
+    return this.screenSender?.track?.enabled ?? false;
   }
 
   /** Advances the elapsed-time guardrail; the caller must call `handleDurationExhausted()` when this returns true. */

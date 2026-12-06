@@ -153,7 +153,7 @@ describe("evidence flush active-to-finalized atomicity and monotonic sequencing"
     expect(dropped.status).toBe("conflict");
   });
 
-  it("rejects evidence whose aggregate transcript exceeds the 6000 UTF-8 byte evaluation cap at ingestion", () => {
+  it("bounds (truncates), rather than rejects, an aggregate transcript exceeding the 6000 UTF-8 byte evaluation cap at ingestion", () => {
     const { sessionId } = createSession();
     const oversized = {
       sessionId,
@@ -161,8 +161,57 @@ describe("evidence flush active-to-finalized atomicity and monotonic sequencing"
       frames: [],
     };
     const result = submitEvidence(sessionId, 0, oversized, false);
-    expect(result.status).toBe("oversized");
-    expect(getFinalizedEvidence(sessionId)).toBeUndefined();
+    // A real session's transcript routinely exceeds the cap; ingestion must
+    // bound it to the retained byte cap rather than refusing the whole
+    // submission -- an outright rejection would leave End Session unable to
+    // ever finalize evidence for an ordinary, longer-than-6000-byte
+    // conversation.
+    expect(result.status).toBe("accepted");
+    submitEvidence(sessionId, 1, oversized, true);
+    const finalized = getFinalizedEvidence(sessionId);
+    expect(finalized).toBeDefined();
+    const bytes = finalized!.transcript.reduce((sum, turn) => sum + Buffer.byteLength(turn.text, "utf8"), 0);
+    expect(bytes).toBeLessThanOrEqual(config.evaluationTranscriptByteCap);
+  });
+
+  it("a session whose live transcript exceeds the 6000-byte cap can still be finalized (End Session never permanently rejects long conversations)", () => {
+    const { sessionId } = createSession();
+    // Many small turns whose aggregate well exceeds the cap, as a real
+    // multi-minute conversation would produce.
+    const manyTurns: Array<{ id: string; timestampMs: number; source: "participant" | "assistant"; text: string }> = Array.from(
+      { length: 50 },
+      (_, i) => ({
+        id: `t${i}`,
+        timestampMs: i,
+        source: i % 2 === 0 ? "participant" : "assistant",
+        text: "word ".repeat(40), // 200 bytes/turn * 50 turns = 10,000 bytes
+      }),
+    );
+    const large = { sessionId, transcript: manyTurns, frames: [] };
+    const result = submitEvidence(sessionId, 0, large, true);
+    expect(result.status).toBe("accepted");
+    expect(getFinalizedEvidence(sessionId)).toBeDefined();
+  });
+
+  it("keeps the same bounded transcript prefix as an append-only extension once the cap is reached (periodic flushes never conflict)", () => {
+    const { sessionId } = createSession();
+    const turn = (i: number) => ({
+      id: `t${i}`,
+      timestampMs: i,
+      source: "participant" as const,
+      text: "word ".repeat(40), // 200 bytes/turn
+    });
+    const first10 = Array.from({ length: 10 }, (_, i) => turn(i));
+    const firstSubmit = { sessionId, transcript: first10, frames: [] };
+    expect(submitEvidence(sessionId, 0, firstSubmit, false).status).toBe("accepted");
+
+    // Growing to 50 turns (10,000 raw bytes) must still be accepted as an
+    // extension of the already-bounded retained transcript, not rejected as
+    // a conflict/rewrite.
+    const all50 = Array.from({ length: 50 }, (_, i) => turn(i));
+    const secondSubmit = { sessionId, transcript: all50, frames: [] };
+    expect(submitEvidence(sessionId, 1, secondSubmit, true).status).toBe("accepted");
+    expect(getFinalizedEvidence(sessionId)).toBeDefined();
   });
 });
 

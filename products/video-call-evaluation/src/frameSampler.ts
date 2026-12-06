@@ -11,6 +11,8 @@ export type CapturedFrame = {
   height: number;
 };
 
+type IndexedFrame = CapturedFrame & { captureIndex: number };
+
 export type FrameSamplerAdapters = {
   captureJpeg: (source: FrameSource) => { jpegBase64: string; width: number; height: number } | undefined;
   sendConversationItem: (item: Record<string, unknown>) => void;
@@ -27,9 +29,24 @@ export type FrameSamplerAdapters = {
  */
 export class FrameSampler {
   private freshFrameCount = 0;
-  private acknowledged = new Map<string, CapturedFrame>();
-  private pending = new Map<string, CapturedFrame>();
+  private acknowledged = new Map<string, IndexedFrame>();
+  private pending = new Map<string, IndexedFrame>();
   private stopped = false;
+  /**
+   * Fixed stride (fresh-frame cap / evaluation-frame cap, e.g. 240/48 = 5)
+   * used to decide, once and for all at capture time, whether a given
+   * frame is one of the (up to) `evaluationFrameCap` representative frames
+   * attached to evaluation. Because the decision depends only on a frame's
+   * own immutable capture index -- never on how many frames are currently
+   * acknowledged -- a frame that qualifies today still qualifies, at the
+   * same relative position, after more frames are captured and
+   * acknowledged later. This keeps `selectEvaluationFrames()` a strict
+   * append-only extension of every previous call, matching the evidence
+   * store's append-only ingestion invariant (`isExtensionOf` in
+   * `store.ts`), instead of re-choosing an entirely different evenly-spaced
+   * subset out of a growing pool on every periodic flush.
+   */
+  private readonly evaluationStride = Math.max(1, Math.ceil(config.freshFrameCap / config.evaluationFrameCap));
 
   constructor(private readonly adapters: FrameSamplerAdapters) {}
 
@@ -52,7 +69,8 @@ export class FrameSampler {
       const captured = this.adapters.captureJpeg(source);
       if (!captured) continue;
       const id = this.adapters.generateId();
-      const frame: CapturedFrame = { id, source, timestampMs: this.adapters.now(), ...captured };
+      const captureIndex = this.freshFrameCount;
+      const frame: IndexedFrame = { id, source, timestampMs: this.adapters.now(), captureIndex, ...captured };
       this.freshFrameCount++;
       this.pending.set(id, frame);
       this.adapters.sendConversationItem({
@@ -81,19 +99,29 @@ export class FrameSampler {
     this.acknowledged.set(itemId, frame);
   }
 
-  acknowledgedFrames(): CapturedFrame[] {
+  private acknowledgedIndexedFrames(): IndexedFrame[] {
     return [...this.acknowledged.values()];
   }
 
-  /** Selects at most `evaluationFrameCap` representative frames, evenly spaced. */
+  acknowledgedFrames(): CapturedFrame[] {
+    return this.acknowledgedIndexedFrames();
+  }
+
+  /**
+   * Selects at most `evaluationFrameCap` representative frames, evenly
+   * spaced across the session by capture index rather than by how many
+   * frames happen to be acknowledged right now. A frame qualifies exactly
+   * once, forever, based on its own `captureIndex` (`captureIndex %
+   * evaluationStride === 0`); later calls can only append newly-qualifying,
+   * later-timestamped frames to the end of the previously returned list --
+   * never reorder, replace, or drop an already-returned frame. This keeps
+   * every periodic submission a strict extension of the last, satisfying
+   * the evidence store's append-only ingestion invariant.
+   */
   selectEvaluationFrames(): CapturedFrame[] {
-    const frames = this.acknowledgedFrames().sort((a, b) => a.timestampMs - b.timestampMs);
-    if (frames.length <= config.evaluationFrameCap) return frames;
-    const step = frames.length / config.evaluationFrameCap;
-    const selected: CapturedFrame[] = [];
-    for (let i = 0; i < config.evaluationFrameCap; i++) {
-      selected.push(frames[Math.floor(i * step)]);
-    }
-    return selected;
+    const qualifying = this.acknowledgedIndexedFrames()
+      .filter((frame) => frame.captureIndex % this.evaluationStride === 0)
+      .sort((a, b) => a.timestampMs - b.timestampMs);
+    return qualifying.slice(0, config.evaluationFrameCap);
   }
 }
