@@ -323,16 +323,26 @@ pub async fn assemble_plan_facts(
         )));
     }
     let history = parse_request_records(&records).map_err(DriverFailure::new)?;
-    // The planning terminal is the first record (`append_idempotent`
-    // invariant); narrations and grants follow with empty stage lists, so
-    // the backward digest scan over the whole history locates the same
-    // plan-producing stage the approval bound.
+    // The plan-producing terminal is the LATEST record carrying a `tickets`
+    // stage: for a straight-through run that is the first record
+    // (`append_idempotent` invariant), but an answer-clarifications resume
+    // (gap #74) appends the converged terminal after the escalation and
+    // disposition records. Narrations and grants follow with empty stage
+    // lists, so the backward digest scan over the whole history locates the
+    // same plan-producing stage the approval bound.
     let plan_digest =
         plan_digest_at_or_before(&history, history.len() - 1).map_err(DriverFailure::new)?;
-    let terminal = &history
-        .first()
-        .expect("non-empty history has a first record")
-        .envelope;
+    let terminal = history
+        .iter()
+        .rev()
+        .map(|record| &record.envelope)
+        .find(|envelope| envelope.has_tickets_stage())
+        .unwrap_or(
+            &history
+                .first()
+                .expect("non-empty history has a first record")
+                .envelope,
+        );
     let decomposition_digest = tickets_stage_digest(terminal).map_err(DriverFailure::new)?;
 
     let artifacts = ArtifactStore::new(pool.clone());

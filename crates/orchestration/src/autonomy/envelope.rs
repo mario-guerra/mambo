@@ -120,6 +120,23 @@ impl LatestEnvelope {
         }
     }
 
+    /// Whether this record carries a `tickets` stage — the mark of the
+    /// plan-producing terminal that published a verified decomposition.
+    /// For a straight-through run that is the request's first record
+    /// (`append_idempotent` invariant); an answer-clarifications resume
+    /// (gap #74) appends the converged terminal after the escalation and
+    /// disposition records, so callers must scan, not assume position.
+    pub fn has_tickets_stage(&self) -> bool {
+        match self {
+            Self::V0(envelope) => envelope
+                .stages
+                .iter()
+                .any(|stage| matches!(stage.name, StageName::Tickets)),
+            Self::V1(envelope) => has_tickets_stage_v1(&envelope.stages),
+            Self::V2(envelope) => has_tickets_stage_v1(&envelope.stages),
+        }
+    }
+
     /// Locates the gated plan digest: the single `artifacts` entry of the
     /// last plan-producing stage (`architect` or `revise`). The happy-gate
     /// record carries the gate's own verdict output, not the plan, so it is
@@ -247,6 +264,13 @@ fn has_plan_producing_stage_v1(stages: &[StageRecordV1]) -> bool {
     stages
         .iter()
         .any(|stage| matches!(stage.name, StageNameV1::Architect | StageNameV1::Revise))
+}
+
+/// Whether a v1/v2 stage list carries a `tickets` stage.
+fn has_tickets_stage_v1(stages: &[StageRecordV1]) -> bool {
+    stages
+        .iter()
+        .any(|stage| matches!(stage.name, StageNameV1::Tickets))
 }
 
 /// The last plan-producing stage of a v1/v2 stage list: its name and

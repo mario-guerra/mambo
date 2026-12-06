@@ -350,3 +350,36 @@ fresh approval, dispatches a new take from the same converged plan.
 With gap #91 checkpointing, the new take also skips the rebuild.
 Post-10-01 queue order: gap #92 transcript capture, this, gap #90
 classifier.
+
+## Gap #94 — Dashboard states are chain jargon, not operator guidance (2026-12-06)
+
+**Observed:** run 01a24cee sat in `awaiting-ratification` for ~20 minutes
+because the label does not say the one thing that matters: this state is
+WAITING ON A HUMAN. The operator could not tell from the dashboard
+whether automation was in flight, the run was stopped, or an action was
+owed, nor what that action would be. Queue names (`in-flight`,
+`awaiting-ratification`, `escalated`, `terminal`) and sub-statuses
+(`converged`, `resolution-accepted`) describe evidence-chain
+classifications, which is correct for audit but useless for operations.
+
+**Operator position (2026-12-06):** genuinely frustrating even for the
+system's builder; unusable for anyone less familiar.
+
+**Remedy (queued with gap #92 as one dashboard-observability pass):**
+an action-oriented presentation layer over the existing queue
+classification. Every run shows exactly one of three plain-language
+banners: (a) "system working — no action needed" with the active stage;
+(b) "waiting on operator" with the specific next step rendered inline
+(awaiting-ratification: "plan converged; ratify and dispatch with
+`mambo execute <request-id>`"; escalated: "review defects and resolve
+with `mambo escalation resolve ...`"); (c) "ended" with outcome and
+reason. No classification change, no evidence change — presentation
+only, so the audit semantics stay frozen.
+
+**Related defect fixed same day:** `mambo execute` and execution
+admission both assumed the planning terminal is the request's FIRST
+evidence record; an answer-clarifications resume (gap #74) appends the
+converged terminal after the escalation and disposition records, so
+ratification of a resumed run failed with "planning terminal has no
+tickets stage". Both sites now select the latest record carrying a
+tickets stage; regression test covers the resumed lineage.

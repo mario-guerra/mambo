@@ -230,6 +230,28 @@ fn is_full_commit_id(value: &str) -> bool {
 /// asserted plan digest and the decomposition digest among its stage
 /// artifact digests. Returns the planning run's risk tier (the
 /// classification authority for the execution envelope).
+/// Selects the plan-producing terminal from a planning request's ordered
+/// evidence history: the latest record whose envelope carries a `tickets`
+/// stage. Falls back to the first record when none does, so
+/// [`validate_planning_terminal`] reports the original specific failure
+/// (escalated, not converged, missing digests) instead of a bare absence.
+fn plan_terminal_record(records: &[evidence::EvidenceRecord]) -> Option<&evidence::EvidenceRecord> {
+    records
+        .iter()
+        .rev()
+        .find(|record| {
+            serde_json::from_slice::<EvidenceEnvelope>(&record.envelope)
+                .map(|envelope| {
+                    envelope
+                        .stages
+                        .iter()
+                        .any(|stage| matches!(stage.name, contracts::StageName::Tickets))
+                })
+                .unwrap_or(false)
+        })
+        .or_else(|| records.first())
+}
+
 pub fn validate_planning_terminal(
     request: &ExecutionRequest,
     envelope_bytes: &[u8],
@@ -303,13 +325,16 @@ pub async fn admit(
     .map_err(AdmissionError::Consumption)?;
 
     // (2) Planning lineage: converged terminal evidence binding BOTH
-    // digests. The terminal envelope is the planning request's first
-    // record (append_idempotent invariant).
+    // digests. The plan-producing terminal is the LATEST record carrying a
+    // `tickets` stage: for a straight-through run that is the first record
+    // (append_idempotent invariant), but an answer-clarifications resume
+    // (gap #74) appends the converged terminal after the escalation and
+    // disposition records.
     let records = evidence
         .get_by_request_id(&request.planning_request_id.to_string())
         .await
         .map_err(AdmissionError::Evidence)?;
-    let terminal = records.first().ok_or_else(|| {
+    let terminal = plan_terminal_record(&records).ok_or_else(|| {
         AdmissionError::PlanningLineage(format!(
             "planning request {} has no terminal evidence",
             request.planning_request_id
@@ -397,6 +422,15 @@ mod tests {
         status: contracts::OutcomeStatus,
         artifacts: Vec<String>,
     ) -> Vec<u8> {
+        terminal_envelope_with_stage(request_id, status, artifacts, StageName::Tickets)
+    }
+
+    fn terminal_envelope_with_stage(
+        request_id: Uuid,
+        status: contracts::OutcomeStatus,
+        artifacts: Vec<String>,
+        stage_name: StageName,
+    ) -> Vec<u8> {
         let now = chrono::Utc::now();
         let envelope = EvidenceEnvelope {
             schema_version: "evidence-envelope.v0".to_owned(),
@@ -410,7 +444,7 @@ mod tests {
             },
             stages: vec![StageRecord {
                 stage_id: Uuid::now_v7(),
-                name: StageName::Tickets,
+                name: stage_name,
                 kind: StageKind::Probabilistic,
                 verdict_kind: VerdictKind::ReportOnly,
                 verdict: StageVerdict::Report,
@@ -571,5 +605,68 @@ mod tests {
             validate_planning_terminal(&request, &foreign),
             Err(AdmissionError::PlanningLineage(_))
         ));
+    }
+
+    fn record(seq: i64, envelope: Vec<u8>) -> evidence::EvidenceRecord {
+        evidence::EvidenceRecord {
+            seq,
+            request_id: "planning".to_owned(),
+            prev_record_hash: String::new(),
+            record_hash: format!("hash-{seq}"),
+            envelope,
+        }
+    }
+
+    /// Gap #74 resume lineage: the converged terminal with the `tickets`
+    /// stage is appended AFTER the escalation and disposition records, so
+    /// selection must scan backward instead of assuming the first record.
+    #[test]
+    fn plan_terminal_selects_latest_tickets_record() {
+        let planning = Uuid::now_v7();
+        let escalated = terminal_envelope_with_stage(
+            planning,
+            contracts::OutcomeStatus::Escalated,
+            vec![],
+            StageName::Revise,
+        );
+        // Disposition-resolution records are v2 envelopes; a non-v0 body
+        // must be skipped, not treated as the terminal.
+        let disposition = b"{\"schema_version\":\"evidence-envelope.v2\"}".to_vec();
+        let converged = terminal_envelope(
+            planning,
+            contracts::OutcomeStatus::Pending,
+            vec![PLAN_DIGEST.to_owned(), DECOMP_DIGEST.to_owned()],
+        );
+        let records = vec![
+            record(1, escalated),
+            record(2, disposition),
+            record(3, converged),
+        ];
+        assert_eq!(plan_terminal_record(&records).unwrap().seq, 3);
+
+        // Straight-through run: the first record is the terminal.
+        let only = vec![record(
+            1,
+            terminal_envelope(
+                planning,
+                contracts::OutcomeStatus::Pending,
+                vec![PLAN_DIGEST.to_owned(), DECOMP_DIGEST.to_owned()],
+            ),
+        )];
+        assert_eq!(plan_terminal_record(&only).unwrap().seq, 1);
+
+        // No tickets stage anywhere: fall back to the first record so the
+        // validator reports the specific lineage failure.
+        let no_tickets = vec![record(
+            1,
+            terminal_envelope_with_stage(
+                planning,
+                contracts::OutcomeStatus::Escalated,
+                vec![],
+                StageName::Revise,
+            ),
+        )];
+        assert_eq!(plan_terminal_record(&no_tickets).unwrap().seq, 1);
+        assert!(plan_terminal_record(&[]).is_none());
     }
 }
