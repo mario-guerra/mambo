@@ -175,7 +175,21 @@ export function submitEvidence(sessionId: string, sequence: number, envelope: Ev
 
   session.evidence = boundedEnvelope;
   session.evidenceLastSequence = sequence;
-  if (final) session.lifecycle = "finalized";
+  if (final) {
+    session.lifecycle = "finalized";
+    // End Session is a terminal operation boundary for the Realtime
+    // connection: the client's End Session sequencing drains and confirms
+    // all usage *before* this finalizing flush, and a finalized session
+    // never admits further live activity, so the connection can no longer
+    // produce billable usage. Free the residual (unspent) connection
+    // reservation here -- and only here or at the other explicit terminal
+    // boundaries (reconnect supersession, Start New Session deletion) --
+    // never mid-connection on individual usage events.
+    if (session.activeConnectionReservationId) {
+      session.reservations.delete(session.activeConnectionReservationId);
+      session.activeConnectionReservationId = undefined;
+    }
+  }
   return { status: "accepted", finalized: final, sequence };
 }
 
@@ -192,13 +206,20 @@ export function getFinalizedEvidence(sessionId: string): EvidenceEnvelope | unde
  * - New sequences account exactly once, atomically, against the session
  *   totals; unpriceable totals set a permanent fail-closed cutoff.
  *
- * Confirmed, priceable usage also settles the reservation matching the
- * submission's `operationId` (the Realtime connection that produced this
- * usage), exactly once: releasing it here moves that dollar amount from
- * "reserved estimate" to "accounted total" so the session's admission math
- * never double-counts it. Unpriceable usage (`cost === null`) deliberately
- * never settles the reservation -- uncertain exposure is retained, never
- * prematurely released.
+ * Confirmed, priceable usage also settles *incrementally* against the
+ * reservation matching the submission's `operationId` (the Realtime
+ * connection that produced this usage): the submission's accounted cost is
+ * deducted from the outstanding reserved amount (never below zero), moving
+ * exactly that dollar amount from "reserved estimate" to "accounted total"
+ * so the session's admission math never double-counts it. The reservation
+ * itself is deliberately NOT released here: a live connection emits
+ * multiple independent usage submissions (response + transcription) over
+ * its lifetime, so its residual reserved exposure must be retained until
+ * an explicit terminal operation boundary (End Session evidence
+ * finalization, reconnect supersession, or Start New Session deletion --
+ * see `releaseRealtimeConnection` / `submitEvidence` / `deleteSession`).
+ * Unpriceable usage (`cost === null`) deliberately never settles anything
+ * -- uncertain exposure is retained, never prematurely released.
  */
 export function applyUsage(sessionId: string, submission: UsageSubmission): UsageResult {
   const session = getOrThrow(sessionId);
@@ -216,6 +237,8 @@ export function applyUsage(sessionId: string, submission: UsageSubmission): Usag
     throw Object.assign(new Error("Non-monotonic usage sequence"), { code: "conflict" as const });
   }
 
+  const costBefore = session.usage.costAvailable ? estimateCost(session.usage.totals) : null;
+
   for (const [dimension, units] of Object.entries(submission.dimensions)) {
     if (!(dimension in config.rates)) {
       throw Object.assign(new Error(`Unknown usage dimension: ${dimension}`), { code: "unknown_dimension" as const });
@@ -232,7 +255,17 @@ export function applyUsage(sessionId: string, submission: UsageSubmission): Usag
   session.usage.lastConfirmedSequence = sequence;
 
   if (cost !== null) {
-    session.reservations.delete(submission.operationId);
+    const reserved = session.reservations.get(submission.operationId);
+    if (reserved !== undefined) {
+      // Incremental settlement: deduct exactly this submission's accounted
+      // cost from the outstanding reservation (floored at zero), keeping
+      // accounted-cost + outstanding-reservation from double-counting while
+      // retaining the residual uncertain future exposure of the still-live
+      // connection. The reservation entry itself survives until an explicit
+      // terminal operation boundary.
+      const settledNow = Math.max(0, cost - (costBefore ?? 0));
+      session.reservations.set(submission.operationId, Math.max(0, Number((reserved - settledNow).toFixed(6))));
+    }
   }
 
   return result;
@@ -308,12 +341,13 @@ export function isCutoffReached(sessionId: string): boolean {
  * supersedes the prior one -- the prior credential is never reused), so
  * only one connection reservation is ever outstanding per session.
  *
- * By the time a reconnect reaches this point, any usage already confirmed
- * for the prior connection has already settled (deleted) that reservation
- * in `applyUsage`; what remains here, if anything, represents only the
- * unspent conservative estimate for a connection that produced no
- * confirmed billable usage at all -- a known zero-cost terminal outcome,
- * safe to release.
+ * Reconnect supersession is a terminal operation boundary for the prior
+ * connection: the client drains and confirms the prior connection's usage
+ * queue before minting (see `realtimeController.reconnectProvider`), and
+ * every confirmed submission has already settled incrementally against the
+ * prior reservation in `applyUsage`. What remains here is only the
+ * residual unspent conservative estimate for a now-terminated connection
+ * whose confirmed cost is fully accounted -- safe to release.
  */
 export function reserveRealtimeConnection(sessionId: string, amountUsd: number): ReservationOutcome {
   const session = getOrThrow(sessionId);
@@ -328,9 +362,12 @@ export function reserveRealtimeConnection(sessionId: string, amountUsd: number):
 }
 
 /**
- * Releases the currently reserved Realtime connection, if any, once that
- * connection can no longer produce billable usage (End Session evidence
- * finalization, or Start New Session cleanup).
+ * Releases the residual reservation of the currently reserved Realtime
+ * connection, if any, once that connection has reached a terminal boundary
+ * and can no longer produce billable usage (End Session evidence
+ * finalization -- also applied automatically by `submitEvidence` with
+ * `final: true` -- a failed mint that never reached the provider, or Start
+ * New Session cleanup). Never called mid-connection on usage events.
  */
 export function releaseRealtimeConnection(sessionId: string): void {
   const session = getOrThrow(sessionId);

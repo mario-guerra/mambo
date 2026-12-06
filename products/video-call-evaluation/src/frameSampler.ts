@@ -47,6 +47,15 @@ export class FrameSampler {
    * subset out of a growing pool on every periodic flush.
    */
   private readonly evaluationStride = Math.max(1, Math.ceil(config.freshFrameCap / config.evaluationFrameCap));
+  /**
+   * The committed evaluation selection: every frame ever returned by
+   * `selectEvaluationFrames()`, in the exact order it was returned. Once a
+   * selection has been returned (and therefore potentially flushed to the
+   * server, which retains accepted evidence append-only), it is immutable:
+   * later calls may only append to it, never reorder, replace, or drop an
+   * entry.
+   */
+  private committedSelection: IndexedFrame[] = [];
 
   constructor(private readonly adapters: FrameSamplerAdapters) {}
 
@@ -112,16 +121,31 @@ export class FrameSampler {
    * spaced across the session by capture index rather than by how many
    * frames happen to be acknowledged right now. A frame qualifies exactly
    * once, forever, based on its own `captureIndex` (`captureIndex %
-   * evaluationStride === 0`); later calls can only append newly-qualifying,
-   * later-timestamped frames to the end of the previously returned list --
-   * never reorder, replace, or drop an already-returned frame. This keeps
-   * every periodic submission a strict extension of the last, satisfying
-   * the evidence store's append-only ingestion invariant.
+   * evaluationStride === 0`).
+   *
+   * Acknowledgements can arrive out of capture order, and every returned
+   * selection may be flushed immediately to the evidence store, which
+   * accepts only strict append-only extensions of previously accepted
+   * evidence (`isExtensionOf` in `store.ts`). So each call *commits* the
+   * selection it returns: subsequent calls may only APPEND qualifying
+   * frames whose capture index is strictly greater than the last committed
+   * frame's -- a late acknowledgement of an earlier-captured frame is
+   * permanently withheld rather than prepended or inserted, because the
+   * committed prefix (potentially already accepted by the server at fixed
+   * indices) must never be rewritten. Newly appended frames are ordered by
+   * capture index, so the committed list stays capture-ordered (and, with
+   * a monotonic clock, timestamp-ordered) end to end.
    */
   selectEvaluationFrames(): CapturedFrame[] {
-    const qualifying = this.acknowledgedIndexedFrames()
-      .filter((frame) => frame.captureIndex % this.evaluationStride === 0)
-      .sort((a, b) => a.timestampMs - b.timestampMs);
-    return qualifying.slice(0, config.evaluationFrameCap);
+    const lastCommittedIndex =
+      this.committedSelection.length > 0 ? this.committedSelection[this.committedSelection.length - 1].captureIndex : -1;
+    const additions = this.acknowledgedIndexedFrames()
+      .filter((frame) => frame.captureIndex % this.evaluationStride === 0 && frame.captureIndex > lastCommittedIndex)
+      .sort((a, b) => a.captureIndex - b.captureIndex);
+    for (const frame of additions) {
+      if (this.committedSelection.length >= config.evaluationFrameCap) break;
+      this.committedSelection.push(frame);
+    }
+    return [...this.committedSelection];
   }
 }

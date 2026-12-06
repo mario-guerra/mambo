@@ -15,6 +15,7 @@ import {
   reserveOperation,
   releaseReservation,
   reserveRealtimeConnection,
+  releaseRealtimeConnection,
   accountEvaluationUsage,
   markEvaluationUsageUnpriceable,
   isCutoffReached,
@@ -381,14 +382,14 @@ describe("reservation admission (AC9): 4.50 USD cutoff / 5.00 USD reservation ce
 });
 
 describe("Realtime connection reservation settlement (operation-identity-keyed usage)", () => {
-  it("settles (releases) the matching connection reservation exactly once confirmed, priceable usage is accounted against it", () => {
+  it("settles confirmed, priceable usage incrementally against the connection reservation without releasing it mid-connection", () => {
     const { sessionId, capability } = createSession();
     const connection = reserveRealtimeConnection(sessionId, config.reservationCeilingUsd - 0.01);
     expect(connection.admitted).toBe(true);
     if (!connection.admitted) throw new Error("unreachable");
-    // Before any usage settles the connection's reservation, a second
-    // reservation of any further size cannot fit alongside the near-ceiling
-    // connection reservation.
+    // Before any usage settles against the connection's reservation, a
+    // second reservation of any further size cannot fit alongside the
+    // near-ceiling connection reservation.
     const blocked = reserveOperation(sessionId, "other-op", 0.5);
     expect(blocked.admitted).toBe(false);
 
@@ -401,8 +402,14 @@ describe("Realtime connection reservation settlement (operation-identity-keyed u
       dimensions: { input_text: 1 },
     });
 
-    // The connection's conservative reservation has now settled: the
-    // headroom it held is free again for a fresh admission.
+    // The connection is still live and can emit further billable usage:
+    // its residual reservation must remain outstanding (only the tiny
+    // accounted cost settled against it), so the probe is still blocked.
+    const stillBlocked = reserveOperation(sessionId, "other-op", 0.5);
+    expect(stillBlocked.admitted).toBe(false);
+
+    // Only an explicit terminal boundary frees the residual headroom.
+    releaseRealtimeConnection(sessionId);
     const admitted = reserveOperation(sessionId, "other-op", 0.5);
     expect(admitted.admitted).toBe(true);
   });
@@ -435,21 +442,22 @@ describe("Realtime connection reservation settlement (operation-identity-keyed u
     expect(next.reason).toBe("cutoff_reached");
   });
 
-  it("a reconnect only releases a connection reservation that never produced confirmed usage (known zero-cost), never one with uncommitted real exposure", () => {
+  it("a reconnect supersedes (releases) only the prior connection's residual reservation; the new connection's reservation is retained through its own lifetime", () => {
     const { sessionId, capability } = createSession();
     const first = reserveRealtimeConnection(sessionId, config.reservationCeilingUsd - 0.01);
     expect(first.admitted).toBe(true);
     if (!first.admitted) throw new Error("unreachable");
 
     // No usage confirmed yet for `first` -- reconnecting now simply drops
-    // an all-estimate, zero-actual-cost reservation (safe).
+    // an all-estimate, zero-actual-cost residual (terminal supersession).
     const second = reserveRealtimeConnection(sessionId, config.reservationCeilingUsd - 0.01);
     expect(second.admitted).toBe(true);
     if (!second.admitted) throw new Error("unreachable");
     expect(second.operationId).not.toBe(first.operationId);
 
-    // Confirm usage for the *new* connection; it settles only its own
-    // reservation, never a stale/unrelated one.
+    // Confirm usage for the *new* connection; it settles incrementally
+    // against only its own reservation, which stays outstanding because the
+    // new connection is still live and can emit further billable usage.
     applyUsage(sessionId, {
       sessionId,
       capability,
@@ -458,8 +466,101 @@ describe("Realtime connection reservation settlement (operation-identity-keyed u
       source: "realtime_response",
       dimensions: { input_text: 1 },
     });
+    const blocked = reserveOperation(sessionId, "other-op", 0.5);
+    expect(blocked.admitted).toBe(false);
+
+    // The new connection's residual frees only at its own terminal boundary.
+    releaseRealtimeConnection(sessionId);
     const admitted = reserveOperation(sessionId, "other-op", 0.5);
     expect(admitted.admitted).toBe(true);
+  });
+
+  it("retains the connection reservation across multiple independent usage submissions (response + transcription), settling each incrementally", () => {
+    const { sessionId, capability } = createSession();
+    const connection = reserveRealtimeConnection(sessionId, 4.0);
+    expect(connection.admitted).toBe(true);
+    if (!connection.admitted) throw new Error("unreachable");
+
+    // First usage submission (response usage): $1.00 accounted.
+    const first = applyUsage(sessionId, {
+      sessionId,
+      capability,
+      idempotencyKey: { sessionId, sequence: 0 },
+      operationId: connection.operationId,
+      source: "realtime_response",
+      dimensions: { output_text: 625_000 }, // 625k * $1.6/1M = $1.00
+    });
+    expect(first.cost).toBe(1.0);
+    // Accounted $1.00 + residual reservation $3.00 = $4.00 outstanding
+    // exposure: a $1.10 probe breaches the $5.00 ceiling, a $1.00 probe
+    // fits exactly. (Without retention, the deleted reservation would
+    // admit the $1.10 probe.)
+    expect(reserveOperation(sessionId, "probe-a", 1.1).admitted).toBe(false);
+    expect(reserveOperation(sessionId, "probe-b", 1.0).admitted).toBe(true);
+    releaseReservation(sessionId, "probe-b");
+
+    // Second, independent usage submission from the SAME live connection
+    // (transcription): $0.60 more. It must still find the reservation
+    // outstanding and settle against it.
+    const secondUsage = applyUsage(sessionId, {
+      sessionId,
+      capability,
+      idempotencyKey: { sessionId, sequence: 1 },
+      operationId: connection.operationId,
+      source: "transcription",
+      dimensions: { asr_input_audio: 100_000 }, // 100k * $6/1M = $0.60
+    });
+    expect(secondUsage.cost).toBe(1.6);
+    // Accounted $1.60 + residual $2.40 = $4.00 still: incremental
+    // settlement never double-counts and never shrinks the bound early.
+    expect(reserveOperation(sessionId, "probe-c", 1.1).admitted).toBe(false);
+    expect(reserveOperation(sessionId, "probe-d", 1.0).admitted).toBe(true);
+  });
+
+  it("frees the residual connection reservation at End Session evidence finalization (terminal boundary), not on usage events or periodic flushes", () => {
+    const { sessionId, capability } = createSession();
+    const connection = reserveRealtimeConnection(sessionId, 4.0);
+    expect(connection.admitted).toBe(true);
+    if (!connection.admitted) throw new Error("unreachable");
+
+    applyUsage(sessionId, {
+      sessionId,
+      capability,
+      idempotencyKey: { sessionId, sequence: 0 },
+      operationId: connection.operationId,
+      source: "realtime_response",
+      dimensions: { output_text: 625_000 }, // $1.00 accounted; residual $3.00
+    });
+    // $1.00 + $3.00 + $3.50 = $7.50 > $5.00: blocked while the connection lives.
+    expect(reserveOperation(sessionId, "probe-early", 3.5).admitted).toBe(false);
+
+    // A periodic (non-final) evidence flush is NOT a terminal boundary.
+    expect(submitEvidence(sessionId, 0, envelope(sessionId), false).status).toBe("accepted");
+    expect(reserveOperation(sessionId, "probe-mid", 3.5).admitted).toBe(false);
+
+    // The finalizing End Session flush is the terminal boundary: the
+    // connection can no longer produce billable usage, the residual frees,
+    // and the headroom becomes available (e.g. for the evaluation attempt).
+    expect(submitEvidence(sessionId, 1, envelope(sessionId), true).status).toBe("accepted");
+    expect(reserveOperation(sessionId, "probe-late", 3.5).admitted).toBe(true); // $1.00 + $3.50 = $4.50
+  });
+
+  it("floors incremental settlement at zero when confirmed usage exceeds the conservative estimate", () => {
+    const { sessionId, capability } = createSession();
+    const connection = reserveRealtimeConnection(sessionId, 0.5);
+    expect(connection.admitted).toBe(true);
+    if (!connection.admitted) throw new Error("unreachable");
+    applyUsage(sessionId, {
+      sessionId,
+      capability,
+      idempotencyKey: { sessionId, sequence: 0 },
+      operationId: connection.operationId,
+      source: "realtime_response",
+      dimensions: { output_text: 625_000 }, // $1.00 confirmed > $0.50 reserved
+    });
+    // Outstanding reservation is 0 (never negative): accounted cost alone
+    // bounds admission ($1.00 + $4.00 = $5.00 fits exactly).
+    expect(reserveOperation(sessionId, "probe", 4.0).admitted).toBe(true);
   });
 });
 

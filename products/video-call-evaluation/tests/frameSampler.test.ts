@@ -55,6 +55,39 @@ describe("F3 (second-pass) — frame evaluation selection is a strict append-onl
     expect(h.sampler.selectEvaluationFrames().length).toBeLessThanOrEqual(config.evaluationFrameCap);
   });
 
+  it("a late acknowledgement of an earlier-captured frame only ever APPENDS: it never prepends to or rewrites a previously flushed selection", () => {
+    const h = makeSampler();
+    // Capture 16 frames; with stride freshFrameCap/evaluationFrameCap = 5,
+    // the qualifying capture indices are 0, 5, 10, 15.
+    for (let i = 0; i < 16; i++) h.tick("camera");
+
+    // Acknowledgements arrive out of capture order: a LATER-captured
+    // qualifying frame (index 5) is acknowledged first, and a selection is
+    // taken (periodic flush -- the server accepts it at index 0, fixed).
+    h.sampler.acknowledge("frame-5");
+    const firstSelection = h.sampler.selectEvaluationFrames();
+    expect(firstSelection.map((f) => f.id)).toEqual(["frame-5"]);
+
+    // Now the EARLIER-captured qualifying frame (index 0) is acknowledged
+    // late. The next selection must preserve the committed prefix at the
+    // same indices -- the late frame is withheld, never prepended.
+    h.sampler.acknowledge("frame-0");
+    const secondSelection = h.sampler.selectEvaluationFrames();
+    expect(secondSelection.map((f) => f.id)).toEqual(["frame-5"]);
+
+    // Later-captured qualifying frames still append after the committed
+    // prefix, in capture order, even when their acks arrive out of order.
+    h.sampler.acknowledge("frame-15");
+    h.sampler.acknowledge("frame-10");
+    const thirdSelection = h.sampler.selectEvaluationFrames();
+    expect(thirdSelection.map((f) => f.id)).toEqual(["frame-5", "frame-10", "frame-15"]);
+    // Every selection is a strict prefix-preserving (append-only) extension
+    // of the previous one.
+    for (let i = 0; i < secondSelection.length; i++) {
+      expect(thirdSelection[i].id).toBe(secondSelection[i].id);
+    }
+  });
+
   it("acknowledging frames out of capture order still yields a timestamp-ordered, stable selection", () => {
     const h = makeSampler();
     for (let i = 0; i < 20; i++) h.tick("camera");

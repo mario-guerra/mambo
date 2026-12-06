@@ -48,7 +48,10 @@ export type MintedSession = {
   capability: string;
   /** The reserved operation identity for this Realtime connection; every
    * usage submission this connection produces must carry it as
-   * `operationId` so the server can settle the matching reservation. */
+   * `operationId` so the server can settle it incrementally against the
+   * matching reservation. The reservation itself is only released at a
+   * terminal boundary (End Session finalization, reconnect supersession,
+   * Start New Session), never on an individual usage event. */
   connectionId: string;
   credential: string;
   model: string;
@@ -424,12 +427,13 @@ export class RealtimeSessionController {
    * rebuilt. Never invoked automatically; only an explicit user action
    * (or an explicit automated retry path under test) calls this.
    *
-   * Before minting a new connection (which supersedes and releases the
-   * prior connection's reservation server-side, see
-   * `store.reserveRealtimeConnection`), the prior connection's usage queue
-   * must be fully drained and confirmed -- otherwise any usage already
-   * enqueued but not yet durably accepted by the server would have its
-   * reservation released while its true cost is still unknown. If the
+   * Before minting a new connection (which supersedes the prior connection
+   * and releases its residual reservation server-side, see
+   * `store.reserveRealtimeConnection` -- a terminal boundary for the prior
+   * connection), the prior connection's usage queue must be fully drained
+   * and confirmed -- otherwise any usage already enqueued but not yet
+   * durably accepted by the server would have its residual reservation
+   * released while its true cost is still unknown. If the
    * drain cannot confirm (retry exhaustion / submission failure), the
    * prior connection's cost is unconfirmable and the session fails closed
    * rather than reconnecting with a silently-released reservation.
