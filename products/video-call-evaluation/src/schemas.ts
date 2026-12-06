@@ -35,12 +35,15 @@ export const timestampMsSchema = z.number().int().nonnegative();
  */
 export const capabilitySchema = z.string().uuid();
 
+/** Hard per-turn text cap; the client bounds committed turns to this at the evidence seam. */
+export const TRANSCRIPT_TURN_TEXT_MAX_CHARS = 10_000;
+
 export const transcriptTurnSchema = z
   .object({
     id: evidenceIdSchema,
     timestampMs: timestampMsSchema,
     source: z.enum(["participant", "assistant"]),
-    text: z.string().min(1).max(10_000),
+    text: z.string().min(1).max(TRANSCRIPT_TURN_TEXT_MAX_CHARS),
   })
   .strict();
 export type TranscriptTurn = z.infer<typeof transcriptTurnSchema>;

@@ -114,7 +114,13 @@ export function createBrowserAdapters(elements: {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      if (!response.ok) return { ok: false };
+      if (!response.ok) {
+        // Surface the server's typed rejection so the pause UI can say why.
+        const body = (await response.json().catch(() => undefined)) as
+          | { error?: { code?: string; message?: string } }
+          | undefined;
+        return { ok: false, status: response.status, code: body?.error?.code, message: body?.error?.message };
+      }
       const body = await response.json();
       return { ok: true, replay: body.replay };
     },

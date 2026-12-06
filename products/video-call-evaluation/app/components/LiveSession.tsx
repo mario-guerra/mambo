@@ -10,10 +10,13 @@ export function LiveSession({
   onReconnectProvider,
   cameraVideoRef,
   screenVideoRef,
+  evidenceRejection,
 }: {
   phase: string;
   inputs: { camera: boolean; microphone: boolean; screen: boolean };
   cutoffReached: boolean;
+  /** Server's typed evidence rejection, shown with the evidence pause badge. */
+  evidenceRejection?: { status?: number; code?: string; message?: string };
   onEndSession: () => void;
   onReconnect: (kind: "camera" | "microphone" | "screen") => void;
   onReconnectProvider: () => void;
@@ -90,6 +93,15 @@ export function LiveSession({
         {phase in pauseReasonLabel && !lossOverlay && !disconnectedOverlay && (
           <span className="text-sm px-2 py-1 rounded-sm border border-warning text-warning" role="status">
             {pauseReasonLabel[phase]}
+            {phase === "paused_evidence_rejected" && evidenceRejection
+              ? ` (${[
+                  evidenceRejection.status !== undefined ? `HTTP ${evidenceRejection.status}` : undefined,
+                  evidenceRejection.code,
+                  evidenceRejection.message,
+                ]
+                  .filter(Boolean)
+                  .join(": ")})`
+              : ""}
           </span>
         )}
       </div>

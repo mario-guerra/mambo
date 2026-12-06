@@ -1,5 +1,20 @@
 import { config } from "./config";
+import { TRANSCRIPT_TURN_TEXT_MAX_CHARS } from "./schemas";
 import type { TranscriptTurn } from "./schemas";
+
+/**
+ * Bounds one turn's text to the server schema's hard per-turn character
+ * cap without splitting a surrogate pair. A single over-cap turn would
+ * otherwise invalidate the whole evidence flush (schema 400) and, because
+ * snapshots are cumulative, every later flush too.
+ */
+function capTurnText(text: string): string {
+  if (text.length <= TRANSCRIPT_TURN_TEXT_MAX_CHARS) return text;
+  let capped = text.slice(0, TRANSCRIPT_TURN_TEXT_MAX_CHARS);
+  const last = capped.charCodeAt(capped.length - 1);
+  if (last >= 0xd800 && last <= 0xdbff) capped = capped.slice(0, -1);
+  return capped;
+}
 
 type PendingStatus = "pending" | "completed" | "failed";
 
@@ -166,7 +181,7 @@ export class TranscriptAssembler {
       if (item.status === "pending") break;
       this.committedThroughRegistration = item.registration;
       if (item.status === "completed" && item.text.length > 0 && this.committed.length < config.transcriptTurnCap) {
-        this.committed.push({ id: item.itemId, timestampMs: item.timestampMs, source: item.source, text: item.text });
+        this.committed.push({ id: item.itemId, timestampMs: item.timestampMs, source: item.source, text: capTurnText(item.text) });
       }
     }
     return [...this.committed];

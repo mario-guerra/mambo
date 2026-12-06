@@ -67,6 +67,14 @@ export type MintedSession = {
   frameSamplingIntervalSeconds: number;
 };
 
+/**
+ * Result of one evidence flush. On rejection the adapter surfaces the
+ * server's typed rejection (HTTP status plus the error body's code/message)
+ * so the pause UI and console can say exactly why evidence was refused
+ * instead of a blind "could not be confirmed".
+ */
+export type EvidenceFlushOutcome = { ok: boolean; replay?: boolean; status?: number; code?: string; message?: string };
+
 export type ControllerAdapters = {
   getUserMedia: (constraints: { video?: boolean; audio?: boolean }) => Promise<MediaStreamLike>;
   getDisplayMedia: (constraints: { video?: boolean }) => Promise<MediaStreamLike>;
@@ -87,7 +95,7 @@ export type ControllerAdapters = {
     sequence: number;
     final: boolean;
     evidence: { transcript: unknown[]; frames: unknown[] };
-  }) => Promise<{ ok: boolean; replay?: boolean }>;
+  }) => Promise<EvidenceFlushOutcome>;
   requestEvaluation: (payload: {
     sessionId: string;
     capability: string;
@@ -185,6 +193,18 @@ export class RealtimeSessionController {
   /** Operation identity of the current Realtime connection's reservation (see `MintedSession.connectionId`). */
   private connectionId?: string;
   private evidenceSequence = 0;
+  /**
+   * Serializes evidence flushes: periodic flushes are fire-and-forget from
+   * a setInterval, so without a guard two can overlap whenever the server
+   * is slow (dev recompiles, load) and their sequences can arrive out of
+   * order -- the server then rejects the earlier one as stale and the
+   * session pauses spuriously. While a flush is in flight, periodic ticks
+   * skip (the next tick carries a strictly newer cumulative snapshot) and
+   * the final End Session flush waits.
+   */
+  private evidenceFlushInFlight = false;
+  /** Last server evidence rejection, surfaced in the pause UI for diagnosis. */
+  private lastEvidenceRejection?: { status?: number; code?: string; message?: string };
   private pc?: PeerConnectionLike;
   private dataChannel?: DataChannelLike;
   private micSender?: RtpSenderLike;
@@ -737,16 +757,40 @@ export class RealtimeSessionController {
    * session active while giving the server an up-to-date bounded evidence
    * snapshot throughout the live session.
    */
-  private async flushEvidenceSnapshot(final: boolean): Promise<{ ok: boolean; replay?: boolean }> {
+  private async flushEvidenceSnapshot(final: boolean): Promise<EvidenceFlushOutcome> {
     if (!this.sessionId || !this.capability) return { ok: false };
-    const sequence = this.evidenceSequence++;
-    return this.adapters.flushEvidence({
-      sessionId: this.sessionId,
-      capability: this.capability,
-      sequence,
-      final,
-      evidence: { transcript: this.transcript.committedTurns(), frames: this.evaluationFrames() },
-    });
+    if (final) {
+      // The final flush must not race an in-flight periodic flush: wait for
+      // it to settle so sequences are assigned and delivered in order.
+      const settled = await this.waitForCondition(() => !this.evidenceFlushInFlight, config.transcriptionSettlementTimeoutMs);
+      if (!settled) return { ok: false };
+    }
+    this.evidenceFlushInFlight = true;
+    try {
+      const sequence = this.evidenceSequence++;
+      const result = await this.adapters.flushEvidence({
+        sessionId: this.sessionId,
+        capability: this.capability,
+        sequence,
+        final,
+        evidence: { transcript: this.transcript.committedTurns(), frames: this.evaluationFrames() },
+      });
+      if (!result.ok) {
+        this.lastEvidenceRejection = { status: result.status, code: result.code, message: result.message };
+        // Typed rejection fields only; never payloads or credentials.
+        console.error(
+          `evidence flush rejected: sequence=${sequence} final=${final} status=${String(result.status)} code=${String(result.code)} message=${String(result.message)}`,
+        );
+      }
+      return result;
+    } finally {
+      this.evidenceFlushInFlight = false;
+    }
+  }
+
+  /** Last server evidence rejection (status/code/message), for the pause UI. */
+  evidenceRejection(): { status?: number; code?: string; message?: string } | undefined {
+    return this.lastEvidenceRejection;
   }
 
   /**
@@ -764,8 +808,11 @@ export class RealtimeSessionController {
    */
   async periodicEvidenceFlush(): Promise<void> {
     if (this.phase !== "live") return;
+    // Skip the tick while a flush is in flight: snapshots are cumulative,
+    // so the next tick's flush carries everything this one would have.
+    if (this.evidenceFlushInFlight) return;
     const result = await this.flushEvidenceSnapshot(false);
-    if (!result.ok) this.pauseLiveActivity("paused_evidence_rejected");
+    if (!result.ok && this.phase === "live") this.pauseLiveActivity("paused_evidence_rejected");
   }
 
   usageState() {

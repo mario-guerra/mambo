@@ -62,3 +62,18 @@ describe("TranscriptAssembler.committedTurns append-only evidence view", () => {
     expect(t.committedTurns()).toEqual([]);
   });
 });
+
+describe("per-turn text cap at the evidence seam", () => {
+  it("bounds an over-cap turn to the schema limit without splitting a surrogate pair", async () => {
+    const { transcriptTurnSchema, TRANSCRIPT_TURN_TEXT_MAX_CHARS } = await import("@/src/schemas");
+    const t = new TranscriptAssembler();
+    t.registerAssistantItem("a1", 1000);
+    // Pad so an astral (2-unit) emoji straddles the cap boundary.
+    t.completeAssistantItem("a1", "x".repeat(TRANSCRIPT_TURN_TEXT_MAX_CHARS - 1) + "\u{1F600}".repeat(50));
+    const [turn] = t.committedTurns();
+    expect(turn.text.length).toBeLessThanOrEqual(TRANSCRIPT_TURN_TEXT_MAX_CHARS);
+    expect(transcriptTurnSchema.safeParse(turn).success).toBe(true);
+    // no lone surrogate at the cut
+    expect(turn.text.charCodeAt(turn.text.length - 1)).toBeLessThan(0xd800);
+  });
+});

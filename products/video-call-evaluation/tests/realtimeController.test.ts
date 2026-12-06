@@ -847,3 +847,105 @@ describe("remote agent audio playback", () => {
     expect(played).toEqual(["audio"]);
   });
 });
+
+describe("evidence flush serialization and typed rejection surfacing", () => {
+  function deferredFlush() {
+    const pending: Array<(v: { ok: boolean }) => void> = [];
+    const flushEvidence = (() => {
+      const calls: unknown[][] = [];
+      const fn = (...args: unknown[]) => {
+        calls.push(args);
+        return new Promise<{ ok: boolean }>((resolve) => pending.push(resolve));
+      };
+      fn.calls = calls;
+      return fn as typeof fn & { calls: unknown[][] };
+    })();
+    return { flushEvidence, pending };
+  }
+
+  it("skips a periodic flush while one is in flight instead of racing sequences", async () => {
+    const handles = makeControlledController();
+    const { flushEvidence, pending } = deferredFlush();
+    (handles.controller as unknown as { adapters: { flushEvidence: unknown } })["adapters"].flushEvidence = flushEvidence;
+    await handles.controller.acquireCameraAndMicrophone();
+    await handles.controller.acquireScreen();
+    handles.controller.setConsent(true);
+    await handles.controller.startSession();
+    handles.channel.onopen?.();
+    await Promise.resolve();
+
+    const first = handles.controller.periodicEvidenceFlush();
+    const second = handles.controller.periodicEvidenceFlush();
+    await second; // must return immediately: no second adapter call, no pause
+    expect(flushEvidence.calls.length).toBe(1);
+    expect(handles.controller.phase).toBe("live");
+
+    pending[0]({ ok: true });
+    await first;
+    expect(handles.controller.phase).toBe("live");
+
+    // next tick flushes again with the next sequence
+    const third = handles.controller.periodicEvidenceFlush();
+    expect(flushEvidence.calls.length).toBe(2);
+    const seqOf = (call: unknown[]) => (call[0] as { sequence: number }).sequence;
+    expect(seqOf(flushEvidence.calls[1])).toBeGreaterThan(seqOf(flushEvidence.calls[0]));
+    pending[1]({ ok: true });
+    await third;
+  });
+
+  it("End Session's final flush waits for an in-flight periodic flush so sequences stay ordered", async () => {
+    const handles = makeControlledController();
+    const { flushEvidence, pending } = deferredFlush();
+    (handles.controller as unknown as { adapters: { flushEvidence: unknown } })["adapters"].flushEvidence = flushEvidence;
+    await handles.controller.acquireCameraAndMicrophone();
+    await handles.controller.acquireScreen();
+    handles.controller.setConsent(true);
+    await handles.controller.startSession();
+    handles.channel.onopen?.();
+    await Promise.resolve();
+
+    void handles.controller.periodicEvidenceFlush();
+    expect(flushEvidence.calls.length).toBe(1);
+
+    const ending = handles.controller.endSession();
+    // let endSession reach the final-flush wait, then settle the periodic one
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(flushEvidence.calls.length).toBe(1); // final flush has NOT been sent yet
+    pending[0]({ ok: true });
+    // allow the wait loop to observe the cleared in-flight flag
+    for (let i = 0; i < 10 && flushEvidence.calls.length < 2; i++) await Promise.resolve();
+    expect(flushEvidence.calls.length).toBe(2);
+    const payload = (call: unknown[]) => call[0] as { sequence: number; final: boolean };
+    expect(payload(flushEvidence.calls[0]).final).toBe(false);
+    expect(payload(flushEvidence.calls[1]).final).toBe(true);
+    expect(payload(flushEvidence.calls[1]).sequence).toBeGreaterThan(payload(flushEvidence.calls[0]).sequence);
+    pending[1]({ ok: true });
+    await ending;
+    expect(handles.controller.phase).toBe("results");
+  });
+
+  it("records the server's typed rejection for the pause UI when a flush is refused", async () => {
+    const handles = makeControlledController();
+    (handles.controller as unknown as { adapters: { flushEvidence: unknown } })["adapters"].flushEvidence = async () => ({
+      ok: false,
+      status: 400,
+      code: "invalid_evidence",
+      message: "Frame evidence rejected: image",
+    });
+    await handles.controller.acquireCameraAndMicrophone();
+    await handles.controller.acquireScreen();
+    handles.controller.setConsent(true);
+    await handles.controller.startSession();
+    handles.channel.onopen?.();
+    await Promise.resolve();
+
+    await handles.controller.periodicEvidenceFlush();
+    expect(handles.controller.phase).toBe("paused_evidence_rejected");
+    expect(handles.controller.evidenceRejection()).toEqual({
+      status: 400,
+      code: "invalid_evidence",
+      message: "Frame evidence rejected: image",
+    });
+  });
+});

@@ -193,6 +193,7 @@ export function HomeView() {
           onReconnectProvider={reconnectProvider}
           cameraVideoRef={cameraVideoRef}
           screenVideoRef={screenVideoRef}
+          evidenceRejection={controller.evidenceRejection()}
         />
       )}
 
