@@ -167,6 +167,52 @@ open design decision so no discovery work remains:
   is never treated as zero cost. An evaluation attempt in flight when
   the cutoff is crossed completes and its usage is accounted, but no
   subsequent attempt may start.
+- Live-spend bounds and reservations (operator ruling, 2026-12-06):
+  a "bounded live interval" is one continuous realtime connection
+  segment, ended by the AC5 pause flow when the configurable
+  per-session duration cap (section 3 item 7, default 15 minutes) is
+  reached. The ephemeral credential's 600-second validity governs
+  connection establishment only and never forces a teardown; the
+  credential-expiry ruling below is unchanged. Per-dimension maxima
+  at the pinned rates: (a) realtime audio input is tokenized at the
+  pricing snapshot's temporal density of 600 audio tokens per minute
+  of 24 kHz pcm16 (10 tokens/second), so microphone accrual per
+  interval is at most cap_seconds x 10 audio tokens (9,000 tokens =
+  0.288 USD at the default cap); (b) input transcription consumes
+  only server-VAD-committed session audio and is bounded by the same
+  density at the pinned 6 USD per million tokens (0.054 USD at the
+  default cap); (c) every camera or shared-screen frame is submitted
+  as `input_image` content with `detail` fixed to `low` after
+  client-side downscale to at most 1024x1024, which the provider
+  bills at the flat low-detail base of 85 image tokens per frame
+  regardless of source resolution; per-interval frame count is
+  bounded by the configured sampling interval and stream count (360
+  frames = 30,600 image tokens = 0.0306 USD at the defaults); (d) the
+  1,000-token assistant response cap is enforced by the GA realtime
+  session field `max_output_tokens` set to 1000 at session
+  configuration and asserted against the `session.created` or
+  `session.updated` echo — if the echo does not carry 1000 the
+  application MUST tear down before any response is generated
+  (fail-closed), the application never issues a `response.create`
+  override, and the provider serializes responses (at most one active
+  response per session), so in-flight output exposure is exactly one
+  response of at most 1,000 output tokens. Reservation admission
+  rule: with A the accounted cost from usage events at pinned rates
+  and O the sum of outstanding reservations, a billable operation may
+  start only if A is below the 4.50 USD cutoff and A + O + R_op is at
+  most 5.00 USD. Reservations are computed at session start from the
+  configured caps: R_response = worst-case uncached context rebill
+  (cap_seconds x 10 audio tokens, plus all permitted frame tokens,
+  plus at most 4,000 text tokens, at pinned input rates) plus 1,000
+  all-audio output tokens; R_transcription = the transcription
+  interval ceiling; R_evaluation = the capped evaluation input plus
+  output (about 0.01 USD). At the defaults these are at most 0.40,
+  0.06, and 0.01 USD, so O never exceeds the 0.50 USD headroom; and
+  because admission binds directly on the 5.00 USD total, no
+  permitted configuration of the duration cap or sampling interval
+  can break AC9's maximum. Measured usage events remain the sole
+  accounting authority; reservations only gate admission, and the
+  fail-closed rule above governs any divergence.
 - Credential-expiry behavior (operator ruling, 2026-12-06): the
   ephemeral credential authorizes connection establishment only. The
   application MUST treat it as single-use: it is consumed by the SDP
