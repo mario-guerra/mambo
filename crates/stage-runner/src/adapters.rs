@@ -29,6 +29,31 @@ pub const REVIEW_FINDINGS_JSON: &str = "review-findings.json";
 /// Workspace mount point inside the Plane A stage container.
 pub const CONTAINER_WORKSPACE: &str = "/workspace";
 
+/// Canonical conformance rubric (MAMBO-5-11, gap #97 shift-left): the
+/// grading standard the review stage applies, extracted verbatim from the
+/// review skill's "Review standard" section so the builder holds the
+/// reviewer's rubric before the first token. One source, three consumers:
+/// the code, fix, and review instruction builders all embed this exact
+/// block. Instruction text only — stage contracts, budgets, verdict
+/// semantics, and the review stage's independence are untouched.
+pub const CONFORMANCE_RUBRIC: &str = "\
+The change is graded against the ticket's acceptance criteria and the\n\
+repository's own conventions, prioritizing:\n\
+1. **Correctness.** Logic errors, unhandled failure modes, broken edge\n\
+   cases, concurrency hazards, regressions to existing behavior.\n\
+2. **Ticket fidelity.** Missing acceptance criteria, silently narrowed\n\
+   scope, out-of-scope changes smuggled in.\n\
+3. **Security.** Injection, credential leakage, unsafe input handling,\n\
+   weakened validation.\n\
+4. **Debt honesty.** Stubs, TODOs, dead code, \"happy path only\" logic,\n\
+   tests that assert nothing. A test that would still pass with the\n\
+   production logic deleted — one that asserts constants, configuration\n\
+   values, types, or identifiers instead of exercising the behavior\n\
+   through its public seam — is an unmet test requirement, not coverage.\n\
+5. **Locked-file compliance.** If `.lockedfiles` exists at the repository\n\
+   root, any change to a matching path is a blocking defect.\n\
+Every judgement cites concrete evidence: file, location, and why.\n";
+
 /// The headless agent runtime a probabilistic stage launches (SALSA-3-32,
 /// ADR-0003/ADR-0006: harnesses are selected per stage by the routing
 /// policy). The default is Codex so every configuration that predates the
@@ -228,8 +253,10 @@ pub fn claude_exec_argv(
 
 /// Deterministic instruction assembly: verified skill text, stage identity,
 /// materialized input locations, the declarations contract when the stage's
-/// materialized diff touches guard-policed paths (SALSA-3-40), and the
-/// exact output protocol for the stage. Carries no credentials.
+/// materialized diff touches guard-policed paths (SALSA-3-40), the shared
+/// conformance rubric with the mandated self-audit for builder stages
+/// (MAMBO-5-11), and the exact output protocol for the stage. Carries no
+/// credentials.
 #[must_use]
 pub fn build_instructions(
     stage_name: &str,
@@ -261,6 +288,32 @@ pub fn build_instructions(
         instructions.push('\n');
         instructions.push_str(&contract);
     }
+    // MAMBO-5-11 shift-left: one canonical rubric, three consumers. The
+    // builder stages see the exact standard they will be graded against;
+    // the review stage applies the same text unchanged.
+    match stage_name {
+        "code" | "fix" => {
+            instructions.push_str("\n## You will be reviewed against:\n");
+            instructions.push_str(CONFORMANCE_RUBRIC);
+        }
+        "review" => {
+            instructions.push_str(
+                "\n## Conformance rubric (apply unchanged)\n\
+                 This is the same rubric embedded in the code and fix stage \
+                 instructions; grade against it as-is.\n",
+            );
+            instructions.push_str(CONFORMANCE_RUBRIC);
+        }
+        _ => {}
+    }
+    if stage_name == "fix" {
+        instructions.push_str(
+            "\n## Finding brief (required)\nAddress each handed review finding \
+             by its id. Your closing output must map each finding id \u{2192} \
+             what changed \u{2192} how it was verified. Do not skip or merge \
+             findings: every handed finding gets its own line in the map.\n",
+        );
+    }
     match stage_name {
         "review" => {
             instructions.push_str(&format!(
@@ -277,6 +330,17 @@ pub fn build_instructions(
                  completed commits beyond the pinned base are the stage output.\n",
             );
         }
+    }
+    if matches!(stage_name, "code" | "fix") {
+        instructions.push_str(
+            "\n## Mandatory final step: acceptance-criteria self-audit\n\
+             Before yielding, re-read every acceptance criterion in the ticket \
+             and every rubric line above, and verify each one against the \
+             actual diff you are committing — not your intention. Fix whatever \
+             fails. Your closing output must state each acceptance criterion \
+             with met/unmet and one line of evidence per criterion. State \
+             unmet-and-unfixable items explicitly; never drop them silently.\n",
+        );
     }
     instructions
 }
@@ -809,5 +873,87 @@ mod tests {
         // Policed findings never leak into review instructions.
         let review = build_instructions("review", "SKILL", &[], "pinned-base", &findings);
         assert!(!review.contains("Publication declarations contract"));
+    }
+
+    /// MAMBO-5-11 criterion 1: one canonical rubric, three consumers. The
+    /// code, fix, and review instructions all embed the identical rubric
+    /// block (guarding drift), under the builder-facing heading for
+    /// code/fix and the apply-unchanged framing for review.
+    #[test]
+    fn rubric_block_is_identical_across_code_fix_and_review_instructions() {
+        let no_findings = BTreeMap::new();
+        let code = build_instructions("code", "SKILL", &[], "base", &no_findings);
+        let fix = build_instructions("fix", "SKILL", &[], "base", &no_findings);
+        let review = build_instructions("review", "SKILL", &[], "base", &no_findings);
+        for (stage, text) in [("code", &code), ("fix", &fix), ("review", &review)] {
+            assert!(
+                text.contains(CONFORMANCE_RUBRIC),
+                "{stage} instructions must embed the canonical rubric verbatim"
+            );
+        }
+        // Builder stages are told this is the grading standard; the review
+        // stage applies the same text unchanged.
+        assert!(code.contains("## You will be reviewed against:"));
+        assert!(fix.contains("## You will be reviewed against:"));
+        assert!(review.contains("## Conformance rubric (apply unchanged)"));
+        assert!(!review.contains("## You will be reviewed against:"));
+        // The rubric reflects the review standard, not invented criteria.
+        assert!(CONFORMANCE_RUBRIC.contains("**Correctness.**"));
+        assert!(CONFORMANCE_RUBRIC.contains("**Ticket fidelity.**"));
+        assert!(CONFORMANCE_RUBRIC.contains("**Security.**"));
+        assert!(CONFORMANCE_RUBRIC.contains("**Debt honesty.**"));
+        assert!(CONFORMANCE_RUBRIC.contains("**Locked-file compliance.**"));
+    }
+
+    /// MAMBO-5-11 criterion 2: code and fix instructions END with the
+    /// mandated AC-by-AC self-audit, including the met/unmet closing-output
+    /// requirement; the review stage never receives the builder self-audit.
+    #[test]
+    fn code_and_fix_instructions_end_with_the_mandated_self_audit() {
+        let no_findings = BTreeMap::new();
+        let audit_heading = "## Mandatory final step: acceptance-criteria self-audit";
+        for stage in ["code", "fix"] {
+            let text = build_instructions(stage, "SKILL", &[], "base", &no_findings);
+            let audit_at = text.find(audit_heading).unwrap_or_else(|| {
+                panic!("{stage} instructions must carry the mandated self-audit")
+            });
+            // The self-audit is the required FINAL step: nothing follows it.
+            let closing = &text[audit_at..];
+            assert!(!closing.contains("## Output protocol"), "{stage}");
+            assert!(
+                closing.contains("every acceptance criterion in the ticket"),
+                "{stage}"
+            );
+            assert!(closing.contains("every rubric line above"), "{stage}");
+            assert!(
+                closing.contains("state each acceptance criterion with met/unmet"),
+                "{stage}"
+            );
+            assert!(closing.contains("one line of evidence"), "{stage}");
+            assert!(
+                closing.contains("State unmet-and-unfixable items explicitly"),
+                "{stage}"
+            );
+        }
+        let review = build_instructions("review", "SKILL", &[], "base", &no_findings);
+        assert!(!review.contains(audit_heading));
+    }
+
+    /// MAMBO-5-11 criterion 3: fix instructions require the finding-id →
+    /// change → verification map; code and review instructions do not carry
+    /// the fix-only finding brief.
+    #[test]
+    fn fix_instructions_require_the_finding_id_map() {
+        let no_findings = BTreeMap::new();
+        let fix = build_instructions("fix", "SKILL", &[], "base", &no_findings);
+        assert!(fix.contains("## Finding brief (required)"));
+        assert!(fix.contains("by its id"));
+        assert!(
+            fix.contains("map each finding id \u{2192} what changed \u{2192} how it was verified")
+        );
+        for stage in ["code", "review"] {
+            let text = build_instructions(stage, "SKILL", &[], "base", &no_findings);
+            assert!(!text.contains("## Finding brief (required)"), "{stage}");
+        }
     }
 }
