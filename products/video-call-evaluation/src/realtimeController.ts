@@ -609,6 +609,17 @@ export class RealtimeSessionController {
         if (itemId) this.frameSampler?.acknowledge(itemId);
         break;
       }
+      case "error": {
+        // Provider-rejected client events (e.g. an invalid conversation
+        // item) were previously swallowed here, which hid a total frame
+        // delivery failure. Keep the session running but never hide the
+        // rejection. No credentials or payloads: the typed error fields only.
+        const err = event.error as Record<string, unknown> | undefined;
+        console.error(
+          `realtime provider error: code=${String(err?.code)} param=${String(err?.param)} message=${String(err?.message)}`,
+        );
+        break;
+      }
       default:
         break;
     }

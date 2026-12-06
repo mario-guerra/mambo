@@ -117,7 +117,11 @@ export function createBrowserAdapters(elements: {
       return { jpegBase64, width: canvas.width, height: canvas.height };
     },
     now: () => Date.now(),
-    generateId: () => crypto.randomUUID(),
+    // Frame evidence ids double as Realtime conversation item ids, which the
+    // provider caps at 32 characters (verified live 2026-12-06: a 36-char
+    // UUID is rejected with string_above_max_length and the frame is never
+    // added). A dash-free UUID is exactly 32 hex chars.
+    generateId: () => crypto.randomUUID().replaceAll("-", ""),
     delay: (ms: number) => new Promise((resolve) => setTimeout(resolve, ms)),
   };
 }

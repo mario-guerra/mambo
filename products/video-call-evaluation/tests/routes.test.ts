@@ -5,6 +5,7 @@ import { POST as sessionPOST, DELETE as sessionDELETE } from "@/app/api/realtime
 import { POST as evidencePOST } from "@/app/api/realtime/evidence/route";
 import { POST as usagePOST } from "@/app/api/realtime/usage/route";
 import { POST as evaluatePOST } from "@/app/api/evaluate/route";
+import { AGENT_INSTRUCTIONS } from "@/src/contracts";
 
 const newSession = () => createSession();
 
@@ -63,12 +64,13 @@ describe("/api/realtime/session", () => {
   const gaSession = (model: string) => ({
     type: "realtime",
     model,
+    instructions: AGENT_INSTRUCTIONS,
     audio: {
       input: {
         transcription: { model: "gpt-4o-mini-transcribe" },
         turn_detection: { type: "server_vad" },
       },
-      output: { voice: "verse" },
+      output: { voice: "marin", speed: 1.15 },
     },
     truncation: { type: "retention_ratio", retention_ratio: 0.8 },
     max_output_tokens: 1000,

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { config, estimateRealtimeConnectionReservationUsd } from "@/src/config";
+import { AGENT_INSTRUCTIONS } from "@/src/contracts";
 import { sessionMintRequestSchema } from "@/src/schemas";
 import { createSession, capabilityMatches, sessionExists, reserveRealtimeConnection, releaseRealtimeConnection, deleteSession } from "@/src/store";
 import { sessionCloseRequestSchema } from "@/src/schemas";
@@ -12,19 +13,22 @@ const SDP_URL = `https://${config.providerApiHost}/v1/realtime/calls`;
 /**
  * GA session payload for POST /v1/realtime/client_secrets, verified live
  * on 2026-12-04 (see docs/mambo-10-04 ticket, fact 3): voice, transcription
- * and turn detection live under `audio`; `truncation` and
- * `max_output_tokens` stay at the session top level.
+ * and turn detection live under `audio`; `truncation`, `instructions`, and
+ * `max_output_tokens` stay at the session top level. Voice `marin` with
+ * `speed: 1.15` and session instructions verified live on 2026-12-06
+ * (mint 200, all three echoed back).
  */
 function sessionConfig(model: string) {
   return {
     type: "realtime" as const,
     model,
+    instructions: AGENT_INSTRUCTIONS,
     audio: {
       input: {
         transcription: { model: config.asrModel },
         turn_detection: { type: "server_vad" },
       },
-      output: { voice: "verse" },
+      output: { voice: "marin", speed: 1.15 },
     },
     truncation: { type: "retention_ratio", retention_ratio: config.contextTruncationRetentionRatio },
     max_output_tokens: config.perResponseOutputTokenCap,
