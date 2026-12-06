@@ -193,9 +193,87 @@ pub(crate) struct TranscriptLine {
     /// CSS class: `text` (assistant prose), `think` (reasoning),
     /// `tool` (tool-use summary), `result` (command/tool outcome),
     /// `error` (failed outcome), `meta` (recognized non-content
-    /// event), or `raw` (unparseable).
+    /// event), `milestone` (session verdict), or `raw` (unparseable).
     pub(crate) kind: &'static str,
     pub(crate) text: String,
+}
+
+impl TranscriptLine {
+    /// Pre-escaped inline HTML for the line: HTML-escapes everything,
+    /// then renders `` `code` `` spans and `**bold**` runs — just
+    /// enough that agent narration (summaries, file names, headings)
+    /// reads as written instead of as literal markdown.
+    pub(crate) fn html(&self) -> String {
+        let segments: Vec<&str> = self.text.split('`').collect();
+        // An odd segment count means every backtick is paired.
+        let all_paired = segments.len() % 2 == 1;
+        let mut out = String::new();
+        for (index, segment) in segments.iter().enumerate() {
+            let inside_code = index % 2 == 1;
+            if inside_code && (all_paired || index + 1 < segments.len()) {
+                out.push_str("<code>");
+                out.push_str(&escape_html(segment));
+                out.push_str("</code>");
+            } else {
+                if inside_code {
+                    // Unpaired trailing backtick stays literal.
+                    out.push('`');
+                }
+                out.push_str(&bold_spans(&escape_html(segment)));
+            }
+        }
+        out
+    }
+
+    /// Markdown-style list lines get hanging-bullet presentation.
+    pub(crate) fn is_bullet(&self) -> bool {
+        let trimmed = self.text.trim_start();
+        (self.kind == "text" || self.kind == "think")
+            && (trimmed.starts_with("- ") || trimmed.starts_with("* "))
+    }
+}
+
+fn escape_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Replaces paired `**…**` runs in already-escaped text with
+/// `<strong>` elements; unpaired markers stay literal.
+fn bold_spans(escaped: &str) -> String {
+    let mut out = String::with_capacity(escaped.len());
+    let mut rest = escaped;
+    loop {
+        let Some(start) = rest.find("**") else {
+            out.push_str(rest);
+            return out;
+        };
+        let after = &rest[start + 2..];
+        let Some(length) = after.find("**") else {
+            out.push_str(rest);
+            return out;
+        };
+        if length == 0 {
+            out.push_str(&rest[..start + 2]);
+            rest = after;
+            continue;
+        }
+        out.push_str(&rest[..start]);
+        out.push_str("<strong>");
+        out.push_str(&after[..length]);
+        out.push_str("</strong>");
+        rest = &after[length + 2..];
+    }
 }
 
 /// One source transcript line: its display lines plus — when the line
@@ -351,8 +429,10 @@ pub(crate) fn classify_line(line: &str) -> TranscriptEntry {
             summary.push_str(&format!(" · ${cost:.2}"));
         }
         lines.push(TranscriptLine {
+            // The session verdict is the one record an operator must
+            // not scroll past: it gets milestone prominence.
             kind: if subtype == "success" {
-                "result"
+                "milestone"
             } else {
                 "error"
             },
@@ -641,6 +721,34 @@ mod tests {
     }
 
     #[test]
+    fn inline_markdown_renders_escaped_bold_code_and_bullets() {
+        let line = TranscriptLine {
+            kind: "text",
+            text: "**Summary:** all `cargo test` <green> & **done**".to_owned(),
+        };
+        assert_eq!(
+            line.html(),
+            "<strong>Summary:</strong> all <code>cargo test</code> \
+             &lt;green&gt; &amp; <strong>done</strong>"
+        );
+        let unpaired = TranscriptLine {
+            kind: "text",
+            text: "odd `tick and **half bold".to_owned(),
+        };
+        assert_eq!(unpaired.html(), "odd `tick and **half bold");
+        let bullet = TranscriptLine {
+            kind: "text",
+            text: "- 131 passing offline tests".to_owned(),
+        };
+        assert!(bullet.is_bullet());
+        let prose = TranscriptLine {
+            kind: "tool",
+            text: "- not a bullet in tool lines".to_owned(),
+        };
+        assert!(!prose.is_bullet());
+    }
+
+    #[test]
     fn multi_line_tool_results_surface_their_full_readable_output() {
         let entry = classify_line(
             r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"✓ Compiled successfully\n  Linting ...\n  Collecting page data ..."}]}}"#,
@@ -734,7 +842,7 @@ mod tests {
         let result = classify_line(
             r#"{"type":"result","subtype":"success","num_turns":73,"total_cost_usd":2.53}"#,
         );
-        assert_eq!(result.lines[0].kind, "result");
+        assert_eq!(result.lines[0].kind, "milestone");
         assert_eq!(
             result.lines[0].text,
             "session result: success · 73 turns · $2.53"

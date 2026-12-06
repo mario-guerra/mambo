@@ -21,7 +21,7 @@
   <article class="t-entry k-{{ entry.kind_class() }}">
     <span class="line-no mono">#{{ entry.line_no }}</span>
     {% for line in entry.lines %}
-    <p class="t-{{ line.kind }}{% if line.kind == "tool" || line.kind == "raw" %} mono{% endif %}">{{ line.text }}</p>
+    <p class="t-{{ line.kind }}{% if line.kind == "tool" || line.kind == "raw" %} mono{% endif %}{% if line.is_bullet() %} t-li{% endif %}">{{ line.html()|safe }}</p>
     {% endfor %}
     {% if let Some(output) = entry.output %}
     <details class="t-output"><summary>full output</summary><pre class="mono">{{ output }}</pre></details>
