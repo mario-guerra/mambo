@@ -24,11 +24,23 @@ type TranscriptItem = {
 export class TranscriptAssembler {
   private items = new Map<string, TranscriptItem>();
   private registrationCounter = 0;
+  /**
+   * The committed evidence transcript: every turn ever returned by
+   * `committedTurns()`, frozen at commit time. Once a turn has been
+   * returned (and therefore potentially flushed to the evidence store,
+   * which accepts only strict append-only extensions of previously
+   * accepted evidence -- `isExtensionOf` in `store.ts`), it is immutable:
+   * later calls may only append, never reorder, rewrite, or drop it.
+   */
+  private committed: TranscriptTurn[] = [];
+  private committedThroughRegistration = -1;
 
   /** Clears all retained transcript state (Start New Session). */
   reset(): void {
     this.items.clear();
     this.registrationCounter = 0;
+    this.committed = [];
+    this.committedThroughRegistration = -1;
   }
 
   registerUserTranscription(itemId: string, timestampMs: number): void {
@@ -126,6 +138,38 @@ export class TranscriptAssembler {
       .sort((a, b) => a.registration - b.registration)
       .slice(0, config.transcriptTurnCap)
       .map((item) => ({ id: item.itemId, timestampMs: item.timestampMs, source: item.source, text: item.text }));
+  }
+
+  /**
+   * The flush-safe transcript view for evidence submission. Items complete
+   * out of registration order in a live session (a user turn's async ASR
+   * transcription routinely completes *after* the assistant's reply to it),
+   * and `reconcileFromResponseDone` may overwrite an already-completed
+   * assistant turn's text. Either would rewrite an index the server already
+   * accepted, which the evidence store rejects as a `conflict` (its
+   * append-only `isExtensionOf` invariant) and the controller surfaces as
+   * `paused_evidence_rejected`.
+   *
+   * So each call *commits* a stable prefix: it advances, in registration
+   * order, only through items that have reached a terminal status
+   * (completed or failed) and stops at the first still-pending item. A
+   * committed turn is copied at commit time and never re-read, so later
+   * text mutation cannot alter flushed evidence; failed and empty-text
+   * items are consumed without emitting a turn. New registrations always
+   * receive a higher registration number, so the committed list only ever
+   * grows by strict extension.
+   */
+  committedTurns(): TranscriptTurn[] {
+    const ordered = [...this.items.values()].sort((a, b) => a.registration - b.registration);
+    for (const item of ordered) {
+      if (item.registration <= this.committedThroughRegistration) continue;
+      if (item.status === "pending") break;
+      this.committedThroughRegistration = item.registration;
+      if (item.status === "completed" && item.text.length > 0 && this.committed.length < config.transcriptTurnCap) {
+        this.committed.push({ id: item.itemId, timestampMs: item.timestampMs, source: item.source, text: item.text });
+      }
+    }
+    return [...this.committed];
   }
 
   size(): number {

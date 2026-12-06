@@ -745,7 +745,7 @@ export class RealtimeSessionController {
       capability: this.capability,
       sequence,
       final,
-      evidence: { transcript: this.transcript.turns(), frames: this.evaluationFrames() },
+      evidence: { transcript: this.transcript.committedTurns(), frames: this.evaluationFrames() },
     });
   }
 
