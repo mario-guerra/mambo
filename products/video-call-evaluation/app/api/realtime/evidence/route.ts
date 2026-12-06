@@ -1,16 +1,21 @@
 import { NextRequest, NextResponse } from "next/server";
 import { evidenceFlushRequestSchema } from "@/src/schemas";
-import { sessionExists, finalizeEvidence } from "@/src/store";
+import { sessionExists, capabilityMatches, submitEvidence } from "@/src/store";
 import { acceptFrame } from "@/src/evidence";
 
 /**
- * Finalizes a session's bounded, server-owned evidence exactly once.
- * Authenticates the request by requiring the body's sessionId to match a
- * known in-memory session, strictly validates the final evidence envelope
- * (including per-frame JPEG format and encoded-byte-budget enforcement via
- * acceptFrame), atomically transitions only active sessions to finalized,
- * persists accepted evidence before acknowledging, and acknowledges only
- * exact replays after finalization without ever replacing stored evidence.
+ * Accepts one monotonically-sequenced, cumulative, authoritative evidence
+ * snapshot for an authenticated, capability-matched session. Authenticates
+ * the request by requiring a known session ID and its exact unguessable
+ * capability (rejecting unknown-session, missing, malformed, mismatched, or
+ * cross-session capabilities without mutating retained state), strictly
+ * validates the envelope (including per-frame JPEG format and encoded-byte
+ * budget enforcement via `acceptFrame`), enforces monotonic sequencing
+ * (duplicate/stale/out-of-order submissions are rejected without mutation),
+ * appends only accepted bounded evidence to server-held state, and
+ * atomically finalizes the session's evidence when `final: true` (End
+ * Session). Exact replays of an already-accepted sequence/envelope, even
+ * after finalization, are acknowledged without replacing stored evidence.
  */
 export async function POST(request: NextRequest) {
   let parsed;
@@ -30,11 +35,17 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const { sessionId, evidence } = parsed.data;
+  const { sessionId, capability, sequence, final, evidence } = parsed.data;
   if (!sessionExists(sessionId)) {
     return NextResponse.json(
       { error: { code: "unknown_session", message: "Unknown session", retryable: false } },
       { status: 404 },
+    );
+  }
+  if (!capabilityMatches(sessionId, capability)) {
+    return NextResponse.json(
+      { error: { code: "unauthorized", message: "Capability does not match this session", retryable: false } },
+      { status: 401 },
     );
   }
 
@@ -53,13 +64,25 @@ export async function POST(request: NextRequest) {
     usedBytes += acceptance.bytes;
   }
 
-  const result = finalizeEvidence(sessionId, { sessionId, ...evidence });
+  const result = submitEvidence(sessionId, sequence, { sessionId, ...evidence }, final);
   if (result.status === "conflict") {
     return NextResponse.json(
       { error: { code: "evidence_conflict", message: "Evidence has already been finalized with different content", retryable: false } },
       { status: 409 },
     );
   }
+  if (result.status === "stale") {
+    return NextResponse.json(
+      { error: { code: "stale_sequence", message: "Evidence sequence is not newer than the last accepted sequence", retryable: false } },
+      { status: 409 },
+    );
+  }
+  if (result.status === "not_active") {
+    return NextResponse.json(
+      { error: { code: "not_active", message: "Session is no longer active", retryable: false } },
+      { status: 409 },
+    );
+  }
 
-  return NextResponse.json({ acknowledged: true, replay: result.status === "replayed" });
+  return NextResponse.json({ acknowledged: true, replay: result.status === "replayed", sequence: result.sequence, finalized: final });
 }

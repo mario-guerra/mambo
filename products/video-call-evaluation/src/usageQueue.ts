@@ -7,6 +7,7 @@ export type UsageSubmitOutcome = { accepted: boolean; replay: boolean; cost: num
 export type UsageQueueAdapters = {
   submit: (payload: {
     sessionId: string;
+    capability: string;
     idempotencyKey: { sessionId: string; sequence: number };
     dimensions: UsageDimensions;
   }) => Promise<{ ok: boolean; status: number; body?: UsageSubmitOutcome }>;
@@ -36,7 +37,11 @@ export class UsageQueue {
   private cutoffReached = false;
   private processing = false;
 
-  constructor(private readonly sessionId: string, private readonly adapters: UsageQueueAdapters) {}
+  constructor(
+    private readonly sessionId: string,
+    private readonly capability: string,
+    private readonly adapters: UsageQueueAdapters,
+  ) {}
 
   getState(): UsageQueueState {
     return this.state;
@@ -86,6 +91,7 @@ export class UsageQueue {
       try {
         response = await this.adapters.submit({
           sessionId: entry.sessionId,
+          capability: this.capability,
           idempotencyKey: { sessionId: entry.sessionId, sequence: entry.sequence },
           dimensions: entry.dimensions,
         });

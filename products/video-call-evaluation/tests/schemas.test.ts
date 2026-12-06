@@ -1,16 +1,19 @@
 import { describe, it, expect } from "vitest";
 import {
   evidenceEnvelopeSchema,
+  evidenceFlushRequestSchema,
   transcriptTurnSchema,
   frameMetadataSchema,
   usageSubmissionSchema,
   realtimeResponseUsageSchema,
   transcriptionCompletedUsageSchema,
   reportSchema,
+  capabilitySchema,
   CATEGORIES,
 } from "@/src/schemas";
 
 const sessionId = "11111111-1111-4111-8111-111111111111";
+const capability = "22222222-2222-4222-8222-222222222222";
 
 describe("strict application-owned schemas", () => {
   it("rejects unknown keys on transcript turns", () => {
@@ -35,6 +38,7 @@ describe("strict application-owned schemas", () => {
   it("rejects unknown usage dimensions and unknown keys on usage submissions", () => {
     const submission = {
       sessionId,
+      capability,
       idempotencyKey: { sessionId, sequence: 0 },
       dimensions: { input_text: 10 },
     };
@@ -115,5 +119,21 @@ describe("strict application-owned schemas", () => {
         recommendations: ["one", "two", "three"],
       }),
     ).toBeTruthy();
+  });
+
+  it("requires an unguessable capability token on evidence submission requests", () => {
+    expect(() => capabilitySchema.parse("not-a-uuid")).toThrow();
+    expect(capabilitySchema.parse(capability)).toBe(capability);
+
+    const flush = {
+      sessionId,
+      capability,
+      sequence: 0,
+      final: true,
+      evidence: { transcript: [], frames: [] },
+    };
+    expect(evidenceFlushRequestSchema.parse(flush)).toBeTruthy();
+    expect(() => evidenceFlushRequestSchema.parse({ ...flush, capability: undefined })).toThrow();
+    expect(() => evidenceFlushRequestSchema.parse({ ...flush, sequence: -1 })).toThrow();
   });
 });

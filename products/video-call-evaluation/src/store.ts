@@ -23,40 +23,69 @@ type EvaluationState =
 
 type SessionRecord = {
   id: string;
+  /** Server-issued, unguessable capability required on every mutating request. */
+  capability: string;
   createdAt: number;
   lifecycle: Lifecycle;
   evidence?: EvidenceEnvelope;
+  evidenceLastSequence: number;
+  /** Operation identity of the currently reserved Realtime connection, if any. */
+  activeConnectionReservationId?: string;
   usage: {
     bySequence: Map<number, UsageRecord>;
     lastConfirmedSequence: number;
     totals: Record<string, number>;
     costAvailable: boolean;
   };
+  /** operationId -> reserved USD amount, for admission accounting only (never summed into totals). */
+  reservations: Map<string, number>;
   evaluation: EvaluationState;
   evaluationUsageAccounted: Set<string>;
 };
 
 const sessions = new Map<string, SessionRecord>();
 
-export function createSession(): string {
+export type CreatedSession = { sessionId: string; capability: string };
+
+export function createSession(): CreatedSession {
   const id = randomUUID();
+  const capability = randomUUID();
   sessions.set(id, {
     id,
+    capability,
     createdAt: Date.now(),
     lifecycle: "active",
+    evidenceLastSequence: -1,
     usage: { bySequence: new Map(), lastConfirmedSequence: -1, totals: {}, costAvailable: true },
+    reservations: new Map(),
     evaluation: { status: "none" },
     evaluationUsageAccounted: new Set(),
   });
-  return id;
+  return { sessionId: id, capability };
 }
 
 export const sessionExists = (id: string) => sessions.has(id);
+
+/**
+ * Authenticates a session-mutating request: the capability must be present
+ * and match exactly the capability issued for that session. Never throws;
+ * callers must check the result before performing any mutation so an
+ * unauthorized or cross-session request never mutates retained state.
+ */
+export function capabilityMatches(sessionId: string, capability: unknown): boolean {
+  const session = sessions.get(sessionId);
+  return !!session && typeof capability === "string" && capability === session.capability;
+}
 
 function getOrThrow(id: string): SessionRecord {
   const session = sessions.get(id);
   if (!session) throw new Error("Unknown session");
   return session;
+}
+
+/** Clears all retained in-memory state for a session (Start New Session). */
+export function deleteSession(sessionId: string): void {
+  sessions.delete(sessionId);
 }
 
 function hashEnvelope(envelope: EvidenceEnvelope): string {
@@ -66,30 +95,38 @@ function hashEnvelope(envelope: EvidenceEnvelope): string {
 }
 
 export type EvidenceFlushResult =
-  | { status: "finalized" }
-  | { status: "replayed" }
+  | { status: "accepted"; finalized: boolean; sequence: number }
+  | { status: "replayed"; sequence: number }
+  | { status: "stale" }
   | { status: "conflict" }
   | { status: "not_active" };
 
 /**
- * Atomically transitions an active session to finalized, persisting the
- * accepted server-owned evidence before returning. Exact replays of an
- * already-finalized envelope are acknowledged without replacing the stored
- * evidence. Non-exact post-finalization submissions are rejected.
+ * Accepts one monotonically-sequenced, cumulative, authoritative evidence
+ * snapshot for an active session (periodic mid-session submission, or the
+ * final End Session submission). A sequence that is not strictly greater
+ * than the last accepted sequence is rejected as stale/duplicate without
+ * mutating retained evidence, except for an exact replay of the
+ * already-accepted sequence/envelope pair, which is acknowledged without
+ * re-mutating state. `final: true` atomically transitions the session to
+ * `finalized`; once finalized, only an exact replay of the finalizing
+ * envelope/sequence is acknowledged -- anything else is a conflict.
  */
-export function finalizeEvidence(sessionId: string, envelope: EvidenceEnvelope): EvidenceFlushResult {
+export function submitEvidence(sessionId: string, sequence: number, envelope: EvidenceEnvelope, final: boolean): EvidenceFlushResult {
   const session = getOrThrow(sessionId);
-  if (session.lifecycle === "active") {
-    session.evidence = envelope;
-    session.lifecycle = "finalized";
-    return { status: "finalized" };
+  const isExactReplay =
+    session.evidence !== undefined && sequence === session.evidenceLastSequence && hashEnvelope(session.evidence) === hashEnvelope(envelope);
+
+  if (session.lifecycle !== "active") {
+    return isExactReplay ? { status: "replayed", sequence } : { status: "conflict" };
   }
-  // Already finalized: only an exact replay of the stored evidence is
-  // acknowledged; anything else is a conflicting duplicate.
-  if (session.evidence && hashEnvelope(session.evidence) === hashEnvelope(envelope)) {
-    return { status: "replayed" };
-  }
-  return { status: "conflict" };
+  if (isExactReplay) return { status: "replayed", sequence };
+  if (sequence <= session.evidenceLastSequence) return { status: "stale" };
+
+  session.evidence = envelope;
+  session.evidenceLastSequence = sequence;
+  if (final) session.lifecycle = "finalized";
+  return { status: "accepted", finalized: final, sequence };
 }
 
 export function getFinalizedEvidence(sessionId: string): EvidenceEnvelope | undefined {
@@ -138,18 +175,102 @@ export function applyUsage(sessionId: string, submission: UsageSubmission): Usag
   return result;
 }
 
+function accountedCost(session: SessionRecord): number | null {
+  return session.usage.costAvailable ? estimateCost(session.usage.totals) : null;
+}
+
+function outstandingReservedUsd(session: SessionRecord): number {
+  let total = 0;
+  for (const amount of session.reservations.values()) total += amount;
+  return total;
+}
+
+export type ReservationOutcome =
+  | { admitted: true; operationId: string }
+  | { admitted: false; reason: "cutoff_reached" | "reservation_bound_exceeded" };
+
+/**
+ * Admits one billable operation (keyed to `operationId`, e.g. an evaluation
+ * attempt id or a Realtime connection id) only when accounted cost is below
+ * the fail-closed cutoff and accounted cost plus every outstanding
+ * reservation plus this candidate reservation does not exceed the
+ * reservation ceiling. Never admits new work once cost has become
+ * unpriceable (fail-closed cutoff): uncertain exposure is retained, never
+ * treated as zero.
+ */
+export function reserveOperation(sessionId: string, operationId: string, amountUsd: number): ReservationOutcome {
+  const session = getOrThrow(sessionId);
+  const cost = accountedCost(session);
+  if (cost === null || cost >= config.spendCutoffUsd) return { admitted: false, reason: "cutoff_reached" };
+  const candidateTotal = cost + outstandingReservedUsd(session) + amountUsd;
+  if (candidateTotal > config.reservationCeilingUsd) return { admitted: false, reason: "reservation_bound_exceeded" };
+  session.reservations.set(operationId, amountUsd);
+  return { admitted: true, operationId };
+}
+
+/**
+ * Releases a reservation for a known zero-cost (or already independently
+ * accounted) terminal outcome, e.g. a mint that never reached the provider,
+ * or a Realtime connection that has fully closed. Never summed into
+ * totals; this only frees the reservation's admission headroom.
+ */
+export function releaseReservation(sessionId: string, operationId: string): void {
+  getOrThrow(sessionId).reservations.delete(operationId);
+}
+
+export function isCutoffReached(sessionId: string): boolean {
+  const session = getOrThrow(sessionId);
+  const cost = accountedCost(session);
+  return cost === null || cost >= config.spendCutoffUsd;
+}
+
+/**
+ * Reserves one Realtime connection operation (initial Start Session mint,
+ * or one explicit reconnect mint) for a session. Any previously reserved
+ * connection for this session is released first (a new connection always
+ * supersedes the prior one -- the prior credential is never reused), so
+ * only one connection reservation is ever outstanding per session.
+ */
+export function reserveRealtimeConnection(sessionId: string, amountUsd: number): ReservationOutcome {
+  const session = getOrThrow(sessionId);
+  if (session.activeConnectionReservationId) {
+    session.reservations.delete(session.activeConnectionReservationId);
+    session.activeConnectionReservationId = undefined;
+  }
+  const operationId = `realtime:${randomUUID()}`;
+  const result = reserveOperation(sessionId, operationId, amountUsd);
+  if (result.admitted) session.activeConnectionReservationId = operationId;
+  return result;
+}
+
+/**
+ * Releases the currently reserved Realtime connection, if any, once that
+ * connection can no longer produce billable usage (End Session evidence
+ * finalization, or Start New Session cleanup).
+ */
+export function releaseRealtimeConnection(sessionId: string): void {
+  const session = getOrThrow(sessionId);
+  if (session.activeConnectionReservationId) {
+    session.reservations.delete(session.activeConnectionReservationId);
+    session.activeConnectionReservationId = undefined;
+  }
+}
+
 export type EvaluationClaim =
   | { outcome: "claimed"; attemptId: string }
   | { outcome: "in_flight"; attemptId: string }
   | { outcome: "cached_success"; report: Report }
-  | { outcome: "retry_allowed"; attemptId: string };
+  | { outcome: "retry_allowed"; attemptId: string }
+  | { outcome: "cutoff" };
 
 /**
  * Atomically claims an evaluation attempt, preventing duplicate concurrent
  * provider invocations for the same session. Concurrent duplicate callers
  * observe `in_flight`. A cached success is replayed without another provider
  * call. A settled failure permits exactly one new attempt when `retry` is
- * explicitly requested.
+ * explicitly requested -- unless the session has reached its fail-closed
+ * spend cutoff, in which case every future attempt (first or retry) is
+ * rejected outright.
  */
 export function claimEvaluation(sessionId: string, retry: boolean): EvaluationClaim {
   const session = getOrThrow(sessionId);
@@ -157,6 +278,9 @@ export function claimEvaluation(sessionId: string, retry: boolean): EvaluationCl
   if (state.status === "claimed") return { outcome: "in_flight", attemptId: state.attemptId };
   if (state.status === "succeeded") return { outcome: "cached_success", report: state.report };
   if (state.status === "failed" && !retry) return { outcome: "in_flight", attemptId: state.attemptId };
+  if (accountedCost(session) === null || (accountedCost(session) as number) >= config.spendCutoffUsd) {
+    return { outcome: "cutoff" };
+  }
 
   const attemptId = randomUUID();
   session.evaluation = { status: "claimed", attemptId };
@@ -189,11 +313,15 @@ export function __resetStoreForTests(): void {
 /**
  * Accounts the priced usage of a single authorized evaluation provider
  * invocation exactly once, keyed by the evaluation attempt identity so
- * retries and replays never double-count.
+ * retries and replays never double-count, then atomically releases the
+ * matching reservation (known settlement).
  */
 export function accountEvaluationUsage(sessionId: string, attemptId: string, dimensions: Record<string, number>): void {
   const session = getOrThrow(sessionId);
-  if (session.evaluationUsageAccounted.has(attemptId)) return;
+  if (session.evaluationUsageAccounted.has(attemptId)) {
+    session.reservations.delete(attemptId);
+    return;
+  }
   session.evaluationUsageAccounted.add(attemptId);
   for (const [dimension, units] of Object.entries(dimensions)) {
     if (!(dimension in config.rates)) continue;
@@ -202,6 +330,7 @@ export function accountEvaluationUsage(sessionId: string, attemptId: string, dim
   if (session.usage.costAvailable && estimateCost(session.usage.totals) === null) {
     session.usage.costAvailable = false;
   }
+  session.reservations.delete(attemptId);
 }
 
 /**
@@ -209,7 +338,9 @@ export function accountEvaluationUsage(sessionId: string, attemptId: string, dim
  * evaluation provider invocation returns missing, null, or otherwise
  * unpriceable usage. Absent/null/unpriceable usage must never be treated as
  * zero cost; this forces the session fail-closed (future cutoff checks
- * report unavailable cost) exactly once per attempt.
+ * report unavailable cost) exactly once per attempt, and the matching
+ * reservation is deliberately *not* released: uncertain exposure is
+ * retained rather than prematurely freed.
  */
 export function markEvaluationUsageUnpriceable(sessionId: string, attemptId: string): void {
   const session = getOrThrow(sessionId);

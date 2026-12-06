@@ -1,12 +1,12 @@
 import { describe, it, expect, beforeEach, vi, afterEach } from "vitest";
 import { NextRequest } from "next/server";
-import { __resetStoreForTests, createSession, finalizeEvidence } from "@/src/store";
-import { POST as sessionPOST } from "@/app/api/realtime/session/route";
+import { __resetStoreForTests, createSession, submitEvidence, reserveOperation } from "@/src/store";
+import { POST as sessionPOST, DELETE as sessionDELETE } from "@/app/api/realtime/session/route";
 import { POST as evidencePOST } from "@/app/api/realtime/evidence/route";
 import { POST as usagePOST } from "@/app/api/realtime/usage/route";
 import { POST as evaluatePOST } from "@/app/api/evaluate/route";
 
-const sessionId = () => createSession();
+const newSession = () => createSession();
 
 /** Builds base64 that decodes to a well-formed JPEG (SOI..EOI) of the given decoded byte length. */
 function fakeJpegBase64(decodedBytes: number): string {
@@ -18,8 +18,12 @@ function fakeJpegBase64(decodedBytes: number): string {
   return buf.toString("base64");
 }
 
-function jsonRequest(url: string, body: unknown) {
-  return new NextRequest(url, { method: "POST", body: JSON.stringify(body), headers: { "Content-Type": "application/json" } });
+function jsonRequest(url: string, body: unknown, method: "POST" | "DELETE" = "POST") {
+  return new NextRequest(url, { method, body: JSON.stringify(body), headers: { "Content-Type": "application/json" } });
+}
+
+function emptyPostRequest(url: string) {
+  return new NextRequest(url, { method: "POST" });
 }
 
 beforeEach(() => {
@@ -33,23 +37,23 @@ afterEach(() => {
 });
 
 describe("/api/realtime/session", () => {
-  it("never exposes OPENAI_API_KEY to the returned payload and returns only the ephemeral credential", async () => {
+  it("creates a new session with an unguessable capability and never exposes OPENAI_API_KEY", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async () => new Response(JSON.stringify({ value: "ephemeral-secret", expires_at: 123 }), { status: 200 })),
     );
-    const POST = sessionPOST;
-    const response = await POST();
+    const response = await sessionPOST(emptyPostRequest("http://localhost/api/realtime/session"));
     const body = await response.json();
     expect(body.credential).toBe("ephemeral-secret");
     expect(JSON.stringify(body)).not.toContain("test-key");
     expect(body.sessionId).toBeTruthy();
+    expect(body.capability).toBeTruthy();
+    expect(body.capability).not.toBe(body.sessionId);
   });
 
   it("fails closed (503) when OPENAI_API_KEY is not configured", async () => {
     delete process.env.OPENAI_API_KEY;
-    const POST = sessionPOST;
-    const response = await POST();
+    const response = await sessionPOST(emptyPostRequest("http://localhost/api/realtime/session"));
     expect(response.status).toBe(503);
   });
 
@@ -67,7 +71,7 @@ describe("/api/realtime/session", () => {
       output: { voice: "verse" },
     },
     truncation: { type: "retention_ratio", retention_ratio: 0.8 },
-    max_output_tokens: 500,
+    max_output_tokens: 1000,
   });
 
   const providerError = (status: number, code = "some_error", param: string | null = null) =>
@@ -78,10 +82,10 @@ describe("/api/realtime/session", () => {
   const sentBody = (spy: ReturnType<typeof vi.fn>, call: number): unknown =>
     JSON.parse((spy.mock.calls[call]?.[1] as RequestInit).body as string);
 
-  it("serializes the exact GA mint body for the primary mint", async () => {
+  it("serializes the exact GA mint body for the primary mint, asserting max_output_tokens: 1000", async () => {
     const fetchSpy = vi.fn(async () => mintedOk());
     vi.stubGlobal("fetch", fetchSpy);
-    const response = await sessionPOST();
+    const response = await sessionPOST(emptyPostRequest("http://localhost/api/realtime/session"));
     expect(response.status).toBe(200);
     expect(fetchSpy).toHaveBeenCalledTimes(1);
     expect(sentBody(fetchSpy, 0)).toEqual({ session: gaSession("gpt-realtime-2.1") });
@@ -94,7 +98,7 @@ describe("/api/realtime/session", () => {
       .mockResolvedValueOnce(providerError(500, "server_error"))
       .mockResolvedValueOnce(mintedOk());
     vi.stubGlobal("fetch", fetchSpy);
-    const response = await sessionPOST();
+    const response = await sessionPOST(emptyPostRequest("http://localhost/api/realtime/session"));
     const body = await response.json();
     expect(response.status).toBe(200);
     expect(body.model).toBe("gpt-realtime-2.1-mini");
@@ -106,7 +110,7 @@ describe("/api/realtime/session", () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     const fetchSpy = vi.fn(async () => providerError(status, status === 401 ? "invalid_api_key" : "unknown_parameter"));
     vi.stubGlobal("fetch", fetchSpy);
-    const response = await sessionPOST();
+    const response = await sessionPOST(emptyPostRequest("http://localhost/api/realtime/session"));
     const body = await response.json();
     expect(response.status).toBe(503);
     expect(body.error.code).toBe("configuration");
@@ -118,7 +122,7 @@ describe("/api/realtime/session", () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     const fetchSpy = vi.fn(async () => providerError(503, "server_error"));
     vi.stubGlobal("fetch", fetchSpy);
-    const response = await sessionPOST();
+    const response = await sessionPOST(emptyPostRequest("http://localhost/api/realtime/session"));
     const body = await response.json();
     expect(response.status).toBe(502);
     expect(body.error.code).toBe("realtime_unavailable");
@@ -130,7 +134,7 @@ describe("/api/realtime/session", () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     const fetchSpy = vi.fn(async () => new Response("moved", { status: 308 }));
     vi.stubGlobal("fetch", fetchSpy);
-    const response = await sessionPOST();
+    const response = await sessionPOST(emptyPostRequest("http://localhost/api/realtime/session"));
     const body = await response.json();
     expect(response.status).toBe(502);
     expect(body.error.code).toBe("realtime_unavailable");
@@ -140,7 +144,7 @@ describe("/api/realtime/session", () => {
 
   it("network rejection is retryable realtime_unavailable", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => Promise.reject(new TypeError("fetch failed"))));
-    const response = await sessionPOST();
+    const response = await sessionPOST(emptyPostRequest("http://localhost/api/realtime/session"));
     const body = await response.json();
     expect(response.status).toBe(502);
     expect(body.error.code).toBe("realtime_unavailable");
@@ -150,7 +154,7 @@ describe("/api/realtime/session", () => {
   it("logs provider status and error.code server-side without leaking any credential material", async () => {
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     vi.stubGlobal("fetch", vi.fn(async () => providerError(401, "invalid_api_key")));
-    const response = await sessionPOST();
+    const response = await sessionPOST(emptyPostRequest("http://localhost/api/realtime/session"));
     expect(response.status).toBe(503);
     const logged = errorSpy.mock.calls.map((call) => call.join(" ")).join("\n");
     expect(logged).toContain("status=401");
@@ -165,103 +169,230 @@ describe("/api/realtime/session", () => {
       "fetch",
       vi.fn(async () => new Response(JSON.stringify({ client_secret: { value: "nested-secret" }, expires_at: 123 }), { status: 200 })),
     );
-    const POST = sessionPOST;
-    const response = await POST();
+    const response = await sessionPOST(emptyPostRequest("http://localhost/api/realtime/session"));
     expect(response.status).toBe(502);
     expect(JSON.stringify(await response.json())).not.toContain("nested-secret");
+  });
+
+  it("mints a fresh credential for an explicit reconnect of an existing session, never creating a new session", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify({ value: "first-secret", expires_at: 1 }), { status: 200 })),
+    );
+    const first = await sessionPOST(emptyPostRequest("http://localhost/api/realtime/session"));
+    const firstBody = await first.json();
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify({ value: "second-secret", expires_at: 2 }), { status: 200 })),
+    );
+    const reconnect = await sessionPOST(
+      jsonRequest("http://localhost/api/realtime/session", { sessionId: firstBody.sessionId, capability: firstBody.capability }),
+    );
+    const reconnectBody = await reconnect.json();
+    expect(reconnect.status).toBe(200);
+    expect(reconnectBody.sessionId).toBe(firstBody.sessionId);
+    expect(reconnectBody.capability).toBe(firstBody.capability);
+    expect(reconnectBody.credential).toBe("second-secret");
+    expect(reconnectBody.credential).not.toBe(firstBody.credential);
+  });
+
+  it("rejects a reconnect with a mismatched capability (401) without minting", async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+    const { sessionId } = newSession();
+    const response = await sessionPOST(
+      jsonRequest("http://localhost/api/realtime/session", { sessionId, capability: "11111111-1111-4111-8111-111111111111" }),
+    );
+    expect(response.status).toBe(401);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("Start New Session clears retained state so the same sessionId/capability is no longer authorized", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ value: "secret", expires_at: 1 }), { status: 200 })));
+    const minted = await (await sessionPOST(emptyPostRequest("http://localhost/api/realtime/session"))).json();
+    const clearResponse = await sessionDELETE(
+      jsonRequest("http://localhost/api/realtime/session", { sessionId: minted.sessionId, capability: minted.capability }, "DELETE"),
+    );
+    expect(clearResponse.status).toBe(200);
+    const reconnectAttempt = await sessionPOST(
+      jsonRequest("http://localhost/api/realtime/session", { sessionId: minted.sessionId, capability: minted.capability }),
+    );
+    expect(reconnectAttempt.status).toBe(401);
   });
 });
 
 describe("/api/realtime/evidence", () => {
-  it("finalizes evidence for a known active session", async () => {
-    const POST = evidencePOST;
-    const id = sessionId();
+  it("accepts and finalizes evidence for a known, authenticated, active session", async () => {
+    const { sessionId, capability } = newSession();
     const request = jsonRequest("http://localhost/api/realtime/evidence", {
-      sessionId: id,
+      sessionId,
+      capability,
+      sequence: 0,
+      final: true,
       evidence: { transcript: [{ id: "t1", timestampMs: 1, source: "participant", text: "hi" }], frames: [] },
     });
-    const response = await POST(request);
+    const response = await evidencePOST(request);
     const body = await response.json();
     expect(response.status).toBe(200);
     expect(body.acknowledged).toBe(true);
   });
 
+  it("accepts a periodic mid-session submission (final: false), then a later finalizing submission", async () => {
+    const { sessionId, capability } = newSession();
+    const first = await evidencePOST(
+      jsonRequest("http://localhost/api/realtime/evidence", {
+        sessionId,
+        capability,
+        sequence: 0,
+        final: false,
+        evidence: { transcript: [{ id: "t1", timestampMs: 1, source: "participant", text: "hi" }], frames: [] },
+      }),
+    );
+    expect((await first.json()).finalized).toBe(false);
+    const second = await evidencePOST(
+      jsonRequest("http://localhost/api/realtime/evidence", {
+        sessionId,
+        capability,
+        sequence: 1,
+        final: true,
+        evidence: {
+          transcript: [
+            { id: "t1", timestampMs: 1, source: "participant", text: "hi" },
+            { id: "t2", timestampMs: 2, source: "assistant", text: "hello" },
+          ],
+          frames: [],
+        },
+      }),
+    );
+    expect((await second.json()).finalized).toBe(true);
+  });
+
+  it("rejects a stale/out-of-order evidence sequence (409) without mutating retained evidence", async () => {
+    const { sessionId, capability } = newSession();
+    await evidencePOST(
+      jsonRequest("http://localhost/api/realtime/evidence", {
+        sessionId,
+        capability,
+        sequence: 2,
+        final: false,
+        evidence: { transcript: [{ id: "t1", timestampMs: 1, source: "participant", text: "hi" }], frames: [] },
+      }),
+    );
+    const stale = await evidencePOST(
+      jsonRequest("http://localhost/api/realtime/evidence", {
+        sessionId,
+        capability,
+        sequence: 1,
+        final: false,
+        evidence: { transcript: [], frames: [] },
+      }),
+    );
+    expect(stale.status).toBe(409);
+  });
+
   it("rejects unknown sessions", async () => {
-    const POST = evidencePOST;
     const request = jsonRequest("http://localhost/api/realtime/evidence", {
       sessionId: "22222222-2222-4222-8222-222222222222",
+      capability: "33333333-3333-4333-8333-333333333333",
+      sequence: 0,
+      final: false,
       evidence: { transcript: [], frames: [] },
     });
-    const response = await POST(request);
+    const response = await evidencePOST(request);
     expect(response.status).toBe(404);
   });
 
-  it("rejects malformed/unknown-key evidence", async () => {
-    const POST = evidencePOST;
-    const id = sessionId();
+  it("rejects a mismatched capability (401) without mutating retained evidence", async () => {
+    const { sessionId } = newSession();
     const request = jsonRequest("http://localhost/api/realtime/evidence", {
-      sessionId: id,
+      sessionId,
+      capability: "33333333-3333-4333-8333-333333333333",
+      sequence: 0,
+      final: false,
+      evidence: { transcript: [], frames: [] },
+    });
+    const response = await evidencePOST(request);
+    expect(response.status).toBe(401);
+  });
+
+  it("rejects malformed/unknown-key evidence", async () => {
+    const { sessionId, capability } = newSession();
+    const request = jsonRequest("http://localhost/api/realtime/evidence", {
+      sessionId,
+      capability,
+      sequence: 0,
+      final: false,
       evidence: { transcript: [], frames: [], unexpectedKey: true },
     });
-    const response = await POST(request);
+    const response = await evidencePOST(request);
     expect(response.status).toBe(400);
   });
 
   it("F4 — rejects a frame with a non-JPEG payload instead of finalizing it", async () => {
-    const POST = evidencePOST;
-    const id = sessionId();
+    const { sessionId, capability } = newSession();
     const request = jsonRequest("http://localhost/api/realtime/evidence", {
-      sessionId: id,
+      sessionId,
+      capability,
+      sequence: 0,
+      final: true,
       evidence: {
         transcript: [],
         frames: [{ id: "f1", timestampMs: 1, source: "camera", jpegBase64: "notjpeg", width: 640, height: 360 }],
       },
     });
-    const response = await POST(request);
+    const response = await evidencePOST(request);
     expect(response.status).toBe(400);
   });
 
   it("F4 — rejects a frame that exceeds the encoded-byte budget instead of finalizing it", async () => {
-    const POST = evidencePOST;
-    const id = sessionId();
+    const { sessionId, capability } = newSession();
     const request = jsonRequest("http://localhost/api/realtime/evidence", {
-      sessionId: id,
+      sessionId,
+      capability,
+      sequence: 0,
+      final: true,
       evidence: {
         transcript: [],
         frames: [{ id: "f1", timestampMs: 1, source: "camera", jpegBase64: fakeJpegBase64(100_000), width: 640, height: 360 }],
       },
     });
-    const response = await POST(request);
+    const response = await evidencePOST(request);
     expect(response.status).toBe(400);
   });
 
   it("rejects a conflicting replay after finalization (409)", async () => {
-    const POST = evidencePOST;
-    const id = sessionId();
+    const { sessionId, capability } = newSession();
     const first = jsonRequest("http://localhost/api/realtime/evidence", {
-      sessionId: id,
+      sessionId,
+      capability,
+      sequence: 0,
+      final: true,
       evidence: { transcript: [{ id: "t1", timestampMs: 1, source: "participant", text: "hi" }], frames: [] },
     });
-    await POST(first);
+    await evidencePOST(first);
     const conflicting = jsonRequest("http://localhost/api/realtime/evidence", {
-      sessionId: id,
+      sessionId,
+      capability,
+      sequence: 0,
+      final: true,
       evidence: { transcript: [{ id: "t2", timestampMs: 2, source: "participant", text: "bye" }], frames: [] },
     });
-    const response = await POST(conflicting);
+    const response = await evidencePOST(conflicting);
     expect(response.status).toBe(409);
   });
 });
 
 describe("/api/realtime/usage", () => {
   it("accounts a new monotonic-sequence submission exactly once", async () => {
-    const POST = usagePOST;
-    const id = sessionId();
+    const { sessionId, capability } = newSession();
     const request = jsonRequest("http://localhost/api/realtime/usage", {
-      sessionId: id,
-      idempotencyKey: { sessionId: id, sequence: 0 },
+      sessionId,
+      capability,
+      idempotencyKey: { sessionId, sequence: 0 },
       dimensions: { input_text: 1 },
     });
-    const response = await POST(request);
+    const response = await usagePOST(request);
     const body = await response.json();
     expect(response.status).toBe(200);
     expect(body.accepted).toBe(true);
@@ -269,107 +400,124 @@ describe("/api/realtime/usage", () => {
   });
 
   it("rejects unknown usage dimensions (T12)", async () => {
-    const POST = usagePOST;
-    const id = sessionId();
+    const { sessionId, capability } = newSession();
     const request = jsonRequest("http://localhost/api/realtime/usage", {
-      sessionId: id,
-      idempotencyKey: { sessionId: id, sequence: 0 },
+      sessionId,
+      capability,
+      idempotencyKey: { sessionId, sequence: 0 },
       dimensions: { not_a_dimension: 1 },
     });
-    const response = await POST(request);
+    const response = await usagePOST(request);
     expect(response.status).toBe(400);
   });
 
   it("rejects unknown sessions", async () => {
-    const POST = usagePOST;
     const id = "33333333-3333-4333-8333-333333333333";
     const request = jsonRequest("http://localhost/api/realtime/usage", {
       sessionId: id,
+      capability: "44444444-4444-4444-8444-444444444444",
       idempotencyKey: { sessionId: id, sequence: 0 },
       dimensions: { input_text: 1 },
     });
-    const response = await POST(request);
+    const response = await usagePOST(request);
     expect(response.status).toBe(404);
+  });
+
+  it("rejects a mismatched capability (401)", async () => {
+    const { sessionId } = newSession();
+    const request = jsonRequest("http://localhost/api/realtime/usage", {
+      sessionId,
+      capability: "44444444-4444-4444-8444-444444444444",
+      idempotencyKey: { sessionId, sequence: 0 },
+      dimensions: { input_text: 1 },
+    });
+    const response = await usagePOST(request);
+    expect(response.status).toBe(401);
   });
 });
 
 describe("/api/evaluate", () => {
+  const categoryReports = () =>
+    [
+      "Presence",
+      "Dress Code",
+      "Body Language",
+      "Communication",
+      "Conversation",
+      "Environment",
+      "Screen Content",
+      "Screen Activity",
+      "Professionalism",
+      "Overall Performance",
+    ].map((name) => ({ name, status: "insufficient_evidence", citations: [] }));
+
+  const validReportPayload = () => ({
+    status: "completed",
+    output: [
+      {
+        type: "message",
+        content: [
+          {
+            type: "output_text",
+            text: JSON.stringify({
+              summary: "ok",
+              strengths: [],
+              weaknesses: [],
+              categories: categoryReports(),
+              observations: [
+                { timestampMs: 0, citation: "x", text: "a" },
+                { timestampMs: 0, citation: "x", text: "b" },
+                { timestampMs: 0, citation: "x", text: "c" },
+              ],
+              recommendations: ["a", "b", "c"],
+            }),
+          },
+        ],
+      },
+    ],
+  });
+
   it("validates the request and requires server-owned evidence before any provider call", async () => {
     const fetchSpy = vi.fn();
     vi.stubGlobal("fetch", fetchSpy);
-    const POST = evaluatePOST;
-    const id = sessionId();
-    const response = await POST(jsonRequest("http://localhost/api/evaluate", { sessionId: id }));
+    const { sessionId, capability } = newSession();
+    const response = await evaluatePOST(jsonRequest("http://localhost/api/evaluate", { sessionId, capability }));
     expect(response.status).toBe(409);
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  it("prohibits client-supplied replacement evidence (request schema has no evidence field)", async () => {
-    const POST = evaluatePOST;
-    const id = sessionId();
-    finalizeEvidence(id, { sessionId: id, transcript: [], frames: [] });
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () =>
-        new Response(
-          JSON.stringify({
-            status: "completed",
-            output: [
-              {
-                type: "message",
-                content: [
-                  {
-                    type: "output_text",
-                    text: JSON.stringify({
-                      summary: "ok",
-                      strengths: [],
-                      weaknesses: [],
-                      categories: [
-                        "Presence",
-                        "Dress Code",
-                        "Body Language",
-                        "Communication",
-                        "Conversation",
-                        "Environment",
-                        "Screen Content",
-                        "Screen Activity",
-                        "Professionalism",
-                        "Overall Performance",
-                      ].map((name) => ({ name, status: "insufficient_evidence", citations: [] })),
-                      observations: [
-                        { timestampMs: 0, citation: "x", text: "a" },
-                        { timestampMs: 0, citation: "x", text: "b" },
-                        { timestampMs: 0, citation: "x", text: "c" },
-                      ],
-                      recommendations: ["a", "b", "c"],
-                    }),
-                  },
-                ],
-              },
-            ],
-          }),
-          { status: 200 },
-        ),
-      ),
+  it("rejects a mismatched capability (401) before any provider call", async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+    const { sessionId } = newSession();
+    const response = await evaluatePOST(
+      jsonRequest("http://localhost/api/evaluate", { sessionId, capability: "44444444-4444-4444-8444-444444444444" }),
     );
-    const requestBody = { sessionId: id, evidence: [{ id: "replacement", timestampMs: 1, source: "camera" }] };
-    const response = await POST(jsonRequest("http://localhost/api/evaluate", requestBody));
+    expect(response.status).toBe(401);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("prohibits client-supplied replacement evidence (request schema has no evidence field)", async () => {
+    const { sessionId, capability } = newSession();
+    submitEvidence(sessionId, 0, { sessionId, transcript: [], frames: [] }, true);
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(validReportPayload()), { status: 200 })));
+    const requestBody = { sessionId, capability, evidence: [{ id: "replacement", timestampMs: 1, source: "camera" }] };
+    const response = await evaluatePOST(jsonRequest("http://localhost/api/evaluate", requestBody));
     // The replacement "evidence" field is simply ignored by the strict request schema.
     expect(response.status).toBe(400);
   });
 
   it("returns 409 with attempt identity for a concurrent duplicate caller (T9)", async () => {
-    const id = sessionId();
-    finalizeEvidence(id, { sessionId: id, transcript: [], frames: [] });
+    const { sessionId, capability } = newSession();
+    submitEvidence(sessionId, 0, { sessionId, transcript: [], frames: [] }, true);
     let resolveFetch: ((value: Response) => void) | undefined;
     vi.stubGlobal(
       "fetch",
       vi.fn(() => new Promise<Response>((resolve) => (resolveFetch = resolve))),
     );
-    const POST = evaluatePOST;
-    const firstPromise = POST(jsonRequest("http://localhost/api/evaluate", { sessionId: id }));
+    const firstPromise = evaluatePOST(jsonRequest("http://localhost/api/evaluate", { sessionId, capability }));
     await new Promise((r) => setTimeout(r, 0));
-    const second = await POST(jsonRequest("http://localhost/api/evaluate", { sessionId: id }));
+    const second = await evaluatePOST(jsonRequest("http://localhost/api/evaluate", { sessionId, capability }));
     expect(second.status).toBe(409);
     const secondBody = await second.json();
     expect(secondBody.error.attemptId).toBeTruthy();
@@ -378,8 +526,8 @@ describe("/api/evaluate", () => {
   });
 
   it("F6 — treats a non-2xx HTTP response as an explicit provider failure even when the payload looks superficially valid", async () => {
-    const id = sessionId();
-    finalizeEvidence(id, { sessionId: id, transcript: [], frames: [] });
+    const { sessionId, capability } = newSession();
+    submitEvidence(sessionId, 0, { sessionId, transcript: [], frames: [] }, true);
     vi.stubGlobal(
       "fetch",
       vi.fn(
@@ -393,15 +541,15 @@ describe("/api/evaluate", () => {
           ),
       ),
     );
-    const response = await evaluatePOST(jsonRequest("http://localhost/api/evaluate", { sessionId: id }));
+    const response = await evaluatePOST(jsonRequest("http://localhost/api/evaluate", { sessionId, capability }));
     expect(response.status).toBe(502);
     const body = await response.json();
     expect(body.error.code).toBe("provider_error");
   });
 
   it("F5 — accounts usage for a failed evaluation invocation instead of discarding it", async () => {
-    const id = sessionId();
-    finalizeEvidence(id, { sessionId: id, transcript: [], frames: [] });
+    const { sessionId, capability } = newSession();
+    submitEvidence(sessionId, 0, { sessionId, transcript: [], frames: [] }, true);
     vi.stubGlobal(
       "fetch",
       vi.fn(
@@ -411,13 +559,14 @@ describe("/api/evaluate", () => {
           }),
       ),
     );
-    const response = await evaluatePOST(jsonRequest("http://localhost/api/evaluate", { sessionId: id }));
+    const response = await evaluatePOST(jsonRequest("http://localhost/api/evaluate", { sessionId, capability }));
     expect(response.status).toBe(502);
 
     const usageResponse = await usagePOST(
       jsonRequest("http://localhost/api/realtime/usage", {
-        sessionId: id,
-        idempotencyKey: { sessionId: id, sequence: 0 },
+        sessionId,
+        capability,
+        idempotencyKey: { sessionId, sequence: 0 },
         dimensions: { input_text: 0 },
       }),
     );
@@ -430,69 +579,73 @@ describe("/api/evaluate", () => {
   });
 
   it("F5 — fails closed instead of defaulting to zero cost when a successful evaluation invocation returns no usage", async () => {
-    const id = sessionId();
-    finalizeEvidence(id, {
-      sessionId: id,
-      transcript: [{ id: "x", timestampMs: 0, source: "participant", text: "hi" }],
-      frames: [],
-    });
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(
-        async () =>
-          new Response(
-            JSON.stringify({
-              status: "completed",
-              output: [
-                {
-                  type: "message",
-                  content: [
-                    {
-                      type: "output_text",
-                      text: JSON.stringify({
-                        summary: "ok",
-                        strengths: [],
-                        weaknesses: [],
-                        categories: [
-                          "Presence",
-                          "Dress Code",
-                          "Body Language",
-                          "Communication",
-                          "Conversation",
-                          "Environment",
-                          "Screen Content",
-                          "Screen Activity",
-                          "Professionalism",
-                          "Overall Performance",
-                        ].map((name) => ({ name, status: "insufficient_evidence", citations: [] })),
-                        observations: [
-                          { timestampMs: 0, citation: "x", text: "a" },
-                          { timestampMs: 0, citation: "x", text: "b" },
-                          { timestampMs: 0, citation: "x", text: "c" },
-                        ],
-                        recommendations: ["a", "b", "c"],
-                      }),
-                    },
-                  ],
-                },
-              ],
-              // No `usage` field at all.
-            }),
-            { status: 200 },
-          ),
-      ),
+    const { sessionId, capability } = newSession();
+    submitEvidence(
+      sessionId,
+      0,
+      { sessionId, transcript: [{ id: "x", timestampMs: 0, source: "participant", text: "hi" }], frames: [] },
+      true,
     );
-    const response = await evaluatePOST(jsonRequest("http://localhost/api/evaluate", { sessionId: id }));
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(validReportPayload()), { status: 200 })));
+    const response = await evaluatePOST(jsonRequest("http://localhost/api/evaluate", { sessionId, capability }));
     expect(response.status).toBe(200);
 
     const usageResponse = await usagePOST(
       jsonRequest("http://localhost/api/realtime/usage", {
-        sessionId: id,
-        idempotencyKey: { sessionId: id, sequence: 0 },
+        sessionId,
+        capability,
+        idempotencyKey: { sessionId, sequence: 0 },
         dimensions: { input_text: 1 },
       }),
     );
     const usageBody = await usageResponse.json();
     expect(usageBody.cutoffReached).toBe(true);
+  });
+
+  it("rejects an evaluation that would breach the reservation ceiling before any provider call", async () => {
+    const { sessionId, capability } = newSession();
+    submitEvidence(sessionId, 0, { sessionId, transcript: [], frames: [] }, true);
+    // Accounted cost stays at $4.00 (below the 4.50 cutoff), but an
+    // outstanding reservation (e.g. a Realtime connection) already holds
+    // most of the remaining headroom to the 5.00 ceiling, so the
+    // evaluation's own reservation cannot fit.
+    await usagePOST(
+      jsonRequest("http://localhost/api/realtime/usage", {
+        sessionId,
+        capability,
+        idempotencyKey: { sessionId, sequence: 0 },
+        dimensions: { output_audio: 62_500 },
+      }),
+    );
+    reserveOperation(sessionId, "realtime:outstanding", 0.999);
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+    const response = await evaluatePOST(jsonRequest("http://localhost/api/evaluate", { sessionId, capability }));
+    expect(response.status).toBe(409);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    const body = await response.json();
+    expect(body.error.code).toBe("spend_cutoff");
+  });
+
+  it("evaluation timeout at 60 seconds preserves evidence and produces a typed, retryable failure", async () => {
+    vi.useFakeTimers();
+    const { sessionId, capability } = newSession();
+    submitEvidence(sessionId, 0, { sessionId, transcript: [], frames: [] }, true);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((_: string, init?: RequestInit) => {
+        return new Promise<Response>((_resolve, reject) => {
+          const signal = init?.signal as AbortSignal | undefined;
+          signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+        });
+      }),
+    );
+    const responsePromise = evaluatePOST(jsonRequest("http://localhost/api/evaluate", { sessionId, capability }));
+    await vi.advanceTimersByTimeAsync(60_000);
+    const response = await responsePromise;
+    expect(response.status).toBe(504);
+    const body = await response.json();
+    expect(body.error.code).toBe("timeout");
+    vi.useRealTimers();
   });
 });

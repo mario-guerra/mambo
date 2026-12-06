@@ -26,6 +26,15 @@ export type Category = (typeof CATEGORIES)[number];
 export const evidenceIdSchema = z.string().min(1).max(200);
 export const timestampMsSchema = z.number().int().nonnegative();
 
+/**
+ * Server-issued, unguessable per-session capability. Every session-mutating
+ * request (evidence, usage, evaluation, reconnect mint) must present the
+ * exact capability returned for that session's `sessionId`; a mismatched,
+ * missing, or cross-session capability is rejected without mutating any
+ * retained state.
+ */
+export const capabilitySchema = z.string().uuid();
+
 export const transcriptTurnSchema = z
   .object({
     id: evidenceIdSchema,
@@ -60,6 +69,17 @@ export type EvidenceEnvelope = z.infer<typeof evidenceEnvelopeSchema>;
 export const evidenceFlushRequestSchema = z
   .object({
     sessionId: z.string().uuid(),
+    capability: capabilitySchema,
+    // Monotonically increasing per-session evidence sequence. Each accepted
+    // submission is an authoritative, cumulative snapshot of all evidence
+    // retained so far; a sequence that is not strictly greater than the
+    // last accepted sequence is rejected (duplicate/stale/out-of-order)
+    // without mutating retained evidence. `final: true` marks the
+    // submission (always sent by End Session) that finalizes the session's
+    // evidence for evaluation; earlier submissions (periodic, mid-session)
+    // use `final: false` and keep the session active.
+    sequence: z.number().int().nonnegative(),
+    final: z.boolean(),
     evidence: evidenceEnvelopeSchema.omit({ sessionId: true }),
   })
   .strict();
@@ -78,6 +98,7 @@ export const usageIdempotencyKeySchema = z
 export const usageSubmissionSchema = z
   .object({
     sessionId: z.string().uuid(),
+    capability: capabilitySchema,
     idempotencyKey: usageIdempotencyKeySchema,
     dimensions: usageDimensionsSchema,
   })
@@ -165,10 +186,37 @@ export type ResponsesProviderUsage = z.infer<typeof responsesProviderUsageSchema
 export const evaluationRequestSchema = z
   .object({
     sessionId: z.string().uuid(),
+    capability: capabilitySchema,
     retry: z.boolean().optional().default(false),
   })
   .strict();
 export type EvaluationRequest = z.infer<typeof evaluationRequestSchema>;
+
+/**
+ * Session-mint request body. Omitted (or `undefined`) for a brand-new
+ * Start Session mint, which creates a new in-memory session and capability.
+ * Present for an explicit reconnect: `sessionId`/`capability` must match an
+ * existing active session, in which case only a fresh ephemeral credential
+ * is minted for that same session (evidence, usage, and transcript
+ * continuity are preserved; the prior credential is never reused).
+ */
+export const sessionMintRequestSchema = z
+  .object({
+    sessionId: z.string().uuid(),
+    capability: capabilitySchema,
+  })
+  .strict()
+  .optional();
+export type SessionMintRequest = z.infer<typeof sessionMintRequestSchema>;
+
+/** Start New Session cleanup request body: clears a session's retained state. */
+export const sessionCloseRequestSchema = z
+  .object({
+    sessionId: z.string().uuid(),
+    capability: capabilitySchema,
+  })
+  .strict();
+export type SessionCloseRequest = z.infer<typeof sessionCloseRequestSchema>;
 
 export const categoryReportSchema = z
   .object({

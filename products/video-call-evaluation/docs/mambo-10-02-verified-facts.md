@@ -508,3 +508,34 @@ publication — before any test even runs — unless the committed tree
 contains this exact file declaring the `app/style.css` deletion. It
 declares nothing else, grants no additional scope, and is not itself a
 product-behavior change; see the F1 entry above for the full reasoning.
+
+## Addendum (MAMBO-10-01-01): facts superseded by the capability/reservation implementation
+
+The following facts recorded above describe the pre-MAMBO-10-01-01
+implementation and are superseded; see
+`docs/verified-facts.md` for the authoritative current record:
+
+- **Evidence flush is no longer a single-shot "finalize".**
+  `src/store.ts: finalizeEvidence` was replaced by `submitEvidence(sessionId,
+  sequence, envelope, final)`, which enforces a monotonically increasing,
+  per-session evidence sequence and accepts an authoritative cumulative
+  snapshot on every accepted submission (periodic mid-session submissions
+  with `final: false`, and one finalizing submission with `final: true` at
+  End Session). `getFinalizedEvidence` is unchanged in meaning.
+- **Every session-mutating route now requires a capability.** Sessions are
+  no longer identified by `sessionId` alone; `createSession()` now returns
+  `{sessionId, capability}`, and `/api/realtime/evidence`,
+  `/api/realtime/usage`, and `/api/evaluate` all reject a request whose
+  `capability` does not match the session's issued capability (401),
+  before any mutation.
+- **The Realtime per-response output-token cap is now `1000`, not `500`.**
+  `config.perResponseOutputTokenCap` was repinned per the MAMBO-10-01-01
+  ticket's explicit `max_output_tokens: 1000` requirement; the GA mint
+  payload and the client-side assertion both reflect the new value.
+- **Spend accounting is now reservation-backed, not cutoff-only.**
+  `src/store.ts` adds `reserveOperation`/`releaseReservation` admission on
+  top of the existing `4.50` USD cutoff, bounding accounted cost plus
+  outstanding reservations plus the candidate reservation to a new `5.00`
+  USD ceiling (`config.reservationCeilingUsd`). The existing cutoff-field
+  semantics (`spendCutoffUsd`, unpriceable-usage fail-closed behavior) are
+  retained unchanged.

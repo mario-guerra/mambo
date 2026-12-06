@@ -85,7 +85,11 @@ export const config = Object.freeze({
   // Provider context and output bounds.
   contextTruncationRetentionRatio: 0.8,
   postInstructionsCharBudget: 15_000,
-  perResponseOutputTokenCap: 500,
+  // Pinned per the ticket's required Realtime session configuration; the
+  // Realtime session is configured with this value and the client asserts
+  // it before accepting provider output (see
+  // src/realtimeController.ts: assertRealtimeOutputCap).
+  perResponseOutputTokenCap: 1_000,
   responseBudget: 60, // includes the mandatory greeting response
   transcriptTurnCap: 200,
 
@@ -104,10 +108,18 @@ export const config = Object.freeze({
   evaluationTranscriptByteCap: 6_000,
   sessionDurationCapSeconds: 15 * 60,
   evaluationOutputTokenCap: 4_000,
+  evaluationTimeoutMs: 60_000,
   maxEvaluationRequestBytes: 10_800_000,
 
-  // Accounting.
+  // Accounting. `spendCutoffUsd` is the fail-closed admission ceiling: no
+  // new billable work (a Realtime connection mint, an evaluation attempt)
+  // is admitted once accounted cost reaches it. `reservationCeilingUsd` is
+  // the hard outer bound: accounted cost plus every outstanding reservation
+  // plus the candidate reservation for the operation being admitted must
+  // never exceed it, bounding the live exposure of already-admitted but
+  // not-yet-settled work.
   spendCutoffUsd: 4.5,
+  reservationCeilingUsd: 5.0,
   pricingSnapshotDate: "2026-12-03",
   rates: DEFAULT_RATES,
 
@@ -138,4 +150,31 @@ export function estimateCost(dimensions: Record<string, number>): number | null 
     total += (units / 1_000_000) * rate;
   }
   return Number(total.toFixed(6));
+}
+
+/**
+ * Conservative worst-case reservation amount for one evaluation provider
+ * invocation: the full evaluation output-token cap priced at the
+ * `output_text` rate plus the evaluation frame cap priced at the
+ * `input_image` rate. Reserved before the Responses call is made and
+ * settled (or released) exactly once per evaluation attempt.
+ */
+export function estimateEvaluationReservationUsd(): number {
+  const outputCost = (config.evaluationOutputTokenCap / 1_000_000) * config.rates.output_text;
+  const frameCost = (config.evaluationFrameCap / 1_000_000) * config.rates.input_image;
+  return Number((outputCost + frameCost).toFixed(6));
+}
+
+/**
+ * Conservative worst-case reservation amount for one Realtime provider
+ * connection: the full response budget (including the greeting), each
+ * priced at the per-response output-token cap and the most expensive
+ * per-token output dimension (`output_audio`). Reserved for the lifetime of
+ * one explicit Realtime connection (initial Start Session mint, or one
+ * explicit reconnect mint) and released once that connection can no longer
+ * produce billable usage.
+ */
+export function estimateRealtimeConnectionReservationUsd(): number {
+  const worstCaseOutputTokens = config.responseBudget * config.perResponseOutputTokenCap;
+  return Number(((worstCaseOutputTokens / 1_000_000) * config.rates.output_audio).toFixed(6));
 }

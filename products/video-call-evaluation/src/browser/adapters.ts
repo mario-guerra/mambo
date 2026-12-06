@@ -18,8 +18,12 @@ export function createBrowserAdapters(elements: {
     getUserMedia: (constraints) => navigator.mediaDevices.getUserMedia(constraints) as unknown as Promise<MediaStreamLike>,
     getDisplayMedia: (constraints) => navigator.mediaDevices.getDisplayMedia(constraints) as unknown as Promise<MediaStreamLike>,
     createPeerConnection: () => new RTCPeerConnection({ iceServers: [] }) as unknown as PeerConnectionLike,
-    mintSession: async () => {
-      const response = await fetch("/api/realtime/session", { method: "POST" });
+    mintSession: async (existing) => {
+      const response = await fetch("/api/realtime/session", {
+        method: "POST",
+        headers: existing ? { "Content-Type": "application/json" } : undefined,
+        body: existing ? JSON.stringify(existing) : undefined,
+      });
       if (!response.ok) throw new Error("Could not start realtime session");
       return response.json();
     },
@@ -60,6 +64,13 @@ export function createBrowserAdapters(elements: {
       });
       const body = await response.json().catch(() => undefined);
       return { ok: response.ok, status: response.status, body };
+    },
+    closeSession: async (payload) => {
+      await fetch("/api/realtime/session", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
     },
     captureJpeg: (source: FrameSource) => {
       const video = source === "camera" ? elements.cameraVideo() : elements.screenVideo();

@@ -24,6 +24,11 @@ export type DataChannelLike = {
   readyState: "connecting" | "open" | "closed";
   onopen: (() => void) | null;
   onmessage: ((event: { data: string }) => void) | null;
+  /** Fires when the Realtime data channel closes, including an unexpected
+   * provider-side disconnect. Never fired by the controller's own
+   * intentional teardown (End Session), which ignores it via a finishing
+   * guard. */
+  onclose: (() => void) | null;
   send: (data: string) => void;
 };
 
@@ -38,24 +43,43 @@ export type PeerConnectionLike = {
 
 export type SdpExchangeResult = { sdp: string; type: string };
 
+export type MintedSession = {
+  sessionId: string;
+  capability: string;
+  credential: string;
+  model: string;
+  asrModel: string;
+  frameSamplingIntervalSeconds: number;
+};
+
 export type ControllerAdapters = {
   getUserMedia: (constraints: { video?: boolean; audio?: boolean }) => Promise<MediaStreamLike>;
   getDisplayMedia: (constraints: { video?: boolean }) => Promise<MediaStreamLike>;
   createPeerConnection: () => PeerConnectionLike;
-  mintSession: () => Promise<{
-    sessionId: string;
-    credential: string;
-    model: string;
-    asrModel: string;
-    frameSamplingIntervalSeconds: number;
-  }>;
+  /**
+   * Mints a Realtime ephemeral credential. With no argument, mints for a
+   * brand-new session (Start Session). With `{sessionId, capability}` (an
+   * explicit reconnect), mints only a fresh credential for that existing
+   * session -- evidence, usage, and transcript state are preserved
+   * server-side, and the prior credential is never reused.
+   */
+  mintSession: (existing?: { sessionId: string; capability: string }) => Promise<MintedSession>;
   exchangeSdp: (credential: string, offer: { sdp: string; type: string }) => Promise<SdpExchangeResult>;
   submitUsage: UsageQueueAdaptersSubmit;
   flushEvidence: (payload: {
     sessionId: string;
+    capability: string;
+    sequence: number;
+    final: boolean;
     evidence: { transcript: unknown[]; frames: unknown[] };
   }) => Promise<{ ok: boolean; replay?: boolean }>;
-  requestEvaluation: (payload: { sessionId: string; retry: boolean }) => Promise<{ ok: boolean; status: number; body: unknown }>;
+  requestEvaluation: (payload: {
+    sessionId: string;
+    capability: string;
+    retry: boolean;
+  }) => Promise<{ ok: boolean; status: number; body: unknown }>;
+  /** Start New Session: clears server-held state for this session. */
+  closeSession: (payload: { sessionId: string; capability: string }) => Promise<void>;
   captureJpeg: (source: FrameSource) => { jpegBase64: string; width: number; height: number } | undefined;
   now: () => number;
   generateId: () => string;
@@ -73,6 +97,8 @@ export type ControllerPhase =
   | "paused_cutoff"
   | "paused_budget"
   | "paused_frame_cap"
+  | "paused_disconnected"
+  | "paused_reconnect_failed"
   | "ending"
   | "fail_closed_transcription_timeout"
   | "fail_closed_usage_unconfirmed"
@@ -134,6 +160,8 @@ export class RealtimeSessionController {
   }
 
   sessionId?: string;
+  private capability?: string;
+  private evidenceSequence = 0;
   private pc?: PeerConnectionLike;
   private dataChannel?: DataChannelLike;
   private micSender?: RtpSenderLike;
@@ -272,9 +300,10 @@ export class RealtimeSessionController {
 
     const minted = await this.adapters.mintSession();
     this.sessionId = minted.sessionId;
+    this.capability = minted.capability;
     this.frameIntervalSeconds = normalizeInterval(minted.frameSamplingIntervalSeconds);
 
-    this.usageQueue = new UsageQueue(minted.sessionId, {
+    this.usageQueue = new UsageQueue(minted.sessionId, minted.capability, {
       submit: this.adapters.submitUsage,
       delay: this.adapters.delay,
     });
@@ -285,6 +314,19 @@ export class RealtimeSessionController {
       generateId: this.adapters.generateId,
     });
 
+    await this.establishCall(minted.credential);
+  }
+
+  /**
+   * Builds a fresh RTCPeerConnection + data channel against the given
+   * ephemeral credential, re-attaching the already-acquired camera,
+   * microphone, and screen tracks. Used by both the initial Start Session
+   * and every explicit reconnect, so a reconnect never reuses the prior
+   * credential, peer connection, or data channel.
+   */
+  private async establishCall(credential: string): Promise<void> {
+    this.greetingSent = false;
+    this.greetingDispatchSucceeded = false;
     const pc = this.adapters.createPeerConnection();
     this.pc = pc;
 
@@ -305,11 +347,62 @@ export class RealtimeSessionController {
       void this.onDataChannelOpen();
     };
     channel.onmessage = (event) => this.handleRawEvent(event.data);
+    channel.onclose = () => this.handleProviderDisconnect();
 
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
-    const answer = await this.adapters.exchangeSdp(minted.credential, offer);
+    const answer = await this.adapters.exchangeSdp(credential, offer);
     await pc.setRemoteDescription(answer);
+  }
+
+  /**
+   * Handles an unexpected Realtime data-channel closure (provider
+   * disconnect) while the session is otherwise active: stops capture of new
+   * activity, closes the now-dead peer connection, and pauses with a typed
+   * reason that exposes explicit reconnect-or-end controls. A no-op during
+   * the controller's own intentional teardown (End Session) or once the
+   * session has already left a connected phase.
+   */
+  private handleProviderDisconnect(): void {
+    if (this.finishing) return;
+    const unrecoverablePhases: ControllerPhase[] = [
+      "landing",
+      "paused_disconnected",
+      "paused_reconnect_failed",
+      "paused_cutoff",
+      "ending",
+      "fail_closed_transcription_timeout",
+      "fail_closed_usage_unconfirmed",
+      "evaluating",
+      "results",
+      "error",
+    ];
+    if (unrecoverablePhases.includes(this.phase)) return;
+    if (this.micSender?.track) this.micSender.track.enabled = false;
+    this.pc?.close();
+    this.phase = "paused_disconnected";
+  }
+
+  /**
+   * Explicit reconnect: mints a fresh ephemeral credential for the *same*
+   * server-held session (never reusing the prior credential), establishes a
+   * brand-new RTCPeerConnection/data channel, and resumes live activity.
+   * Transcript continuity is preserved because the server-side session (and
+   * its accepted evidence/usage) is untouched -- only the WebRTC call is
+   * rebuilt. Never invoked automatically; only an explicit user action
+   * (or an explicit automated retry path under test) calls this.
+   */
+  async reconnectProvider(): Promise<void> {
+    if (this.phase !== "paused_disconnected" && this.phase !== "paused_reconnect_failed") return;
+    if (!this.sessionId || !this.capability) return;
+    this.phase = "connecting";
+    try {
+      const minted = await this.adapters.mintSession({ sessionId: this.sessionId, capability: this.capability });
+      this.frameIntervalSeconds = normalizeInterval(minted.frameSamplingIntervalSeconds);
+      await this.establishCall(minted.credential);
+    } catch {
+      this.phase = "paused_reconnect_failed";
+    }
   }
 
   private sendDataChannelMessage(payload: Record<string, unknown>): void {
@@ -528,6 +621,40 @@ export class RealtimeSessionController {
     this.pauseLiveActivity("paused_cutoff");
   }
 
+  /**
+   * Submits the current cumulative, authoritative evidence snapshot
+   * (transcript + bounded evaluation frames) through the authenticated
+   * evidence-ingestion route with a monotonically increasing sequence
+   * number. `final: true` (End Session) finalizes the session's evidence
+   * for evaluation; `final: false` (periodic, mid-session) keeps the
+   * session active while giving the server an up-to-date bounded evidence
+   * snapshot throughout the live session.
+   */
+  private async flushEvidenceSnapshot(final: boolean): Promise<{ ok: boolean; replay?: boolean }> {
+    if (!this.sessionId || !this.capability) return { ok: false };
+    const sequence = this.evidenceSequence++;
+    return this.adapters.flushEvidence({
+      sessionId: this.sessionId,
+      capability: this.capability,
+      sequence,
+      final,
+      evidence: { transcript: this.transcript.turns(), frames: this.evaluationFrames() },
+    });
+  }
+
+  /**
+   * Periodic mid-session evidence submission, called alongside frame
+   * sampling so the server holds an up-to-date bounded evidence snapshot
+   * throughout the live session rather than only at End Session. A no-op
+   * outside `live` (paused/ending/landing sessions do not submit further
+   * evidence); failures are ignored here (the authoritative, blocking
+   * submission is the final End Session flush).
+   */
+  async periodicEvidenceFlush(): Promise<void> {
+    if (this.phase !== "live") return;
+    await this.flushEvidenceSnapshot(false);
+  }
+
   usageState() {
     return {
       queueState: this.usageQueue?.getState() ?? "idle",
@@ -576,10 +703,7 @@ export class RealtimeSessionController {
         return;
       }
 
-      const flushResult = await this.adapters.flushEvidence({
-        sessionId: this.sessionId!,
-        evidence: { transcript: this.transcript.turns(), frames: this.evaluationFrames() },
-      });
+      const flushResult = await this.flushEvidenceSnapshot(true);
       if (!flushResult.ok) {
         this.phase = "error";
         return;
@@ -608,7 +732,7 @@ export class RealtimeSessionController {
 
   private async runEvaluation(retry: boolean): Promise<void> {
     this.phase = "evaluating";
-    const result = await this.adapters.requestEvaluation({ sessionId: this.sessionId!, retry });
+    const result = await this.adapters.requestEvaluation({ sessionId: this.sessionId!, capability: this.capability!, retry });
     if (result.ok) {
       this.lastReport = (result.body as { report?: unknown }).report;
       this.lastFailure = undefined;
@@ -627,5 +751,46 @@ export class RealtimeSessionController {
 
   isFinishing(): boolean {
     return this.finishing;
+  }
+
+  /**
+   * Start New Session: clears server-held state for this session (evidence,
+   * usage, reservations, evaluation state) and resets all client-side
+   * session-scoped state, returning the controller to a clean `landing`
+   * phase. Safe to call from `results` or `error`.
+   */
+  async startNewSession(): Promise<void> {
+    if (this.sessionId && this.capability) {
+      try {
+        await this.adapters.closeSession({ sessionId: this.sessionId, capability: this.capability });
+      } catch {
+        // Best-effort server cleanup; the client still resets regardless.
+      }
+    }
+    this.pc?.close();
+    this.pc = undefined;
+    this.dataChannel = undefined;
+    this.micSender = undefined;
+    this.cameraSender = undefined;
+    this.screenSender = undefined;
+    this.cameraStream = undefined;
+    this.screenStream = undefined;
+    this.sessionId = undefined;
+    this.capability = undefined;
+    this.greetingSent = false;
+    this.greetingDispatchSucceeded = false;
+    this.usageQueue = undefined;
+    this.frameSampler = undefined;
+    this.elapsedSeconds = 0;
+    this.secondsSinceLastFrameSample = 0;
+    this.responseCount = 0;
+    this.inFlightResponseId = undefined;
+    this.finishing = false;
+    this.evidenceSequence = 0;
+    this.lastFailure = undefined;
+    this.lastReport = undefined;
+    this.inputs = { camera: false, microphone: false, screen: false, consent: false };
+    this.transcript.reset();
+    this.phase = "landing";
   }
 }

@@ -1,23 +1,30 @@
 import { NextRequest, NextResponse } from "next/server";
-import { config } from "@/src/config";
+import { config, estimateEvaluationReservationUsd } from "@/src/config";
 import { evaluationRequestSchema, responsesProviderUsageSchema } from "@/src/schemas";
 import { evaluationPrompt, validateReport } from "@/src/contracts";
 import { boundTranscriptForEvaluation } from "@/src/evidence";
 import { parseResponsesOutputText, type EvaluationFailureReason } from "@/src/responsesParser";
 import {
   sessionExists,
+  capabilityMatches,
   getFinalizedEvidence,
   claimEvaluation,
-  settleEvaluationSuccess,
   settleEvaluationFailure,
+  settleEvaluationSuccess,
   accountEvaluationUsage,
   markEvaluationUsageUnpriceable,
+  reserveOperation,
+  releaseReservation,
 } from "@/src/store";
 
 type FailureBody = { error: { code: string; message: string; retryable: boolean; attemptId?: string } };
 
-function failure(message: string, reason: EvaluationFailureReason | "no_evidence" | "invalid_request", attemptId?: string): FailureBody {
-  return { error: { code: reason, message, retryable: true, attemptId } };
+function failure(
+  message: string,
+  reason: EvaluationFailureReason | "no_evidence" | "invalid_request",
+  attemptId?: string,
+): FailureBody {
+  return { error: { code: reason, message, retryable: reason !== "spend_cutoff", attemptId } };
 }
 
 /**
@@ -43,9 +50,12 @@ export async function POST(request: NextRequest) {
     return NextResponse.json(failure("Evaluation request failed validation", "invalid_request"), { status: 400 });
   }
 
-  const { sessionId, retry } = parsedRequest.data;
+  const { sessionId, capability, retry } = parsedRequest.data;
   if (!sessionExists(sessionId)) {
     return NextResponse.json(failure("Unknown session", "invalid_request"), { status: 404 });
+  }
+  if (!capabilityMatches(sessionId, capability)) {
+    return NextResponse.json(failure("Capability does not match this session", "invalid_request"), { status: 401 });
   }
 
   const evidence = getFinalizedEvidence(sessionId);
@@ -60,12 +70,25 @@ export async function POST(request: NextRequest) {
   if (claim.outcome === "cached_success") {
     return NextResponse.json({ report: claim.report, replay: true });
   }
+  if (claim.outcome === "cutoff") {
+    return NextResponse.json(failure("Session has reached its spend cutoff; evaluation is not admitted", "spend_cutoff"), { status: 409 });
+  }
 
   const attemptId = claim.attemptId;
+
+  // Reserve the evaluation operation before any provider invocation. A
+  // denied reservation means admission would breach the 4.50 USD cutoff or
+  // the 5.00 USD reservation ceiling; the provider is never called.
+  const reservation = reserveOperation(sessionId, attemptId, estimateEvaluationReservationUsd());
+  if (!reservation.admitted) {
+    settleEvaluationFailure(sessionId, attemptId, "spend_cutoff");
+    return NextResponse.json(failure("Evaluation is not admitted under the current spend bounds", "spend_cutoff", attemptId), { status: 409 });
+  }
 
   const bounded = boundTranscriptForEvaluation(evidence.transcript);
   if (!bounded.ok) {
     settleEvaluationFailure(sessionId, attemptId, "oversized_evidence");
+    releaseReservation(sessionId, attemptId);
     return NextResponse.json(failure("Evidence transcript exceeds the evaluation byte cap", "invalid_request", attemptId), { status: 409 });
   }
   const boundedEvidence = { ...evidence, transcript: bounded.turns };
@@ -73,8 +96,12 @@ export async function POST(request: NextRequest) {
   const apiKey = process.env.OPENAI_API_KEY;
   if (!apiKey) {
     settleEvaluationFailure(sessionId, attemptId, "provider_unavailable");
+    releaseReservation(sessionId, attemptId); // the provider was never invoked: known zero cost.
     return NextResponse.json(failure("Evaluation provider is not configured", "provider_error", attemptId), { status: 502 });
   }
+
+  const abortController = new AbortController();
+  const timeout = setTimeout(() => abortController.abort(), config.evaluationTimeoutMs);
 
   try {
     const content: Array<Record<string, unknown>> = [{ type: "input_text", text: evaluationPrompt(boundedEvidence) }];
@@ -90,6 +117,7 @@ export async function POST(request: NextRequest) {
         input: [{ role: "user", content }],
         max_output_tokens: config.evaluationOutputTokenCap,
       }),
+      signal: abortController.signal,
     });
 
     const providerPayload = await response.json().catch(() => ({ error: { message: "Malformed provider payload" } }));
@@ -140,8 +168,20 @@ export async function POST(request: NextRequest) {
 
     settleEvaluationSuccess(sessionId, attemptId, report);
     return NextResponse.json({ report, replay: false });
-  } catch {
+  } catch (error) {
+    // Idempotent per attempt: if usage was already accounted/marked above
+    // (e.g. validateReport threw on a received payload) this is a no-op.
+    // Otherwise usage is genuinely unknown -- never defaulted to zero --
+    // which forces fail-closed cutoff rather than prematurely releasing
+    // the reservation, since the provider may still have incurred cost.
+    markEvaluationUsageUnpriceable(sessionId, attemptId);
+    if ((error as { name?: string }).name === "AbortError") {
+      settleEvaluationFailure(sessionId, attemptId, "timeout");
+      return NextResponse.json(failure("Evaluation timed out after 60 seconds", "timeout", attemptId), { status: 504 });
+    }
     settleEvaluationFailure(sessionId, attemptId, "invalid_report");
     return NextResponse.json(failure("Evaluation report failed validation", "invalid_report", attemptId), { status: 502 });
+  } finally {
+    clearTimeout(timeout);
   }
 }

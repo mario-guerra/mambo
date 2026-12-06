@@ -32,6 +32,7 @@ export function makeDataChannel(): DataChannelLike & { sent: string[] } {
     readyState: "connecting" as "connecting" | "open" | "closed",
     onopen: null as (() => void) | null,
     onmessage: null as ((event: { data: string }) => void) | null,
+    onclose: null as (() => void) | null,
     sent: [] as string[],
     send(data: string) {
       channel.sent.push(data);
@@ -66,6 +67,8 @@ export type FakeAdapterHandles = {
   flushEvidenceMock: ReturnType<typeof makeAsyncMock>;
   requestEvaluationMock: ReturnType<typeof makeAsyncMock>;
   submitUsageMock: ReturnType<typeof makeAsyncMock>;
+  mintSessionMock: ReturnType<typeof makeAsyncMock>;
+  closeSessionMock: ReturnType<typeof makeAsyncMock>;
 };
 
 function makeAsyncMock<T>(impl: (...args: unknown[]) => Promise<T>) {
@@ -88,22 +91,26 @@ export function makeFakeAdapters(
   const submitUsageMock = makeAsyncMock(async () => ({ ok: true, status: 200, body: { accepted: true, replay: false, cost: 0.01, cutoffReached: false } }));
   const flushEvidenceMock = makeAsyncMock(async () => ({ ok: true, replay: false }));
   const requestEvaluationMock = makeAsyncMock(async () => ({ ok: true, status: 200, body: { report: { summary: "ok" }, replay: false } }));
+  const mintSessionMock = makeAsyncMock(async () => ({
+    sessionId: "11111111-1111-4111-8111-111111111111",
+    capability: "99999999-9999-4999-8999-999999999999",
+    credential: `ephemeral-${idCounter++}`,
+    model: "gpt-realtime-2.1",
+    asrModel: "gpt-4o-mini-transcribe",
+    frameSamplingIntervalSeconds: 5,
+  }));
+  const closeSessionMock = makeAsyncMock(async () => undefined);
 
   const adapters: ControllerAdapters = {
     getUserMedia: async () => makeStream(["video", "audio"]),
     getDisplayMedia: async () => makeStream(["video"]),
     createPeerConnection: () => makePeerConnection(channel),
-    mintSession: async () => ({
-      sessionId: "11111111-1111-4111-8111-111111111111",
-      credential: "ephemeral",
-      model: "gpt-realtime-2.1",
-      asrModel: "gpt-4o-mini-transcribe",
-      frameSamplingIntervalSeconds: 5,
-    }),
+    mintSession: mintSessionMock as unknown as ControllerAdapters["mintSession"],
     exchangeSdp: async () => ({ sdp: "answer-sdp", type: "answer" }),
     submitUsage: submitUsageMock as unknown as ControllerAdapters["submitUsage"],
     flushEvidence: flushEvidenceMock as unknown as ControllerAdapters["flushEvidence"],
     requestEvaluation: requestEvaluationMock as unknown as ControllerAdapters["requestEvaluation"],
+    closeSession: closeSessionMock as unknown as ControllerAdapters["closeSession"],
     captureJpeg: () => ({ jpegBase64: "/9j/" + "A".repeat(50), width: 640, height: 360 }),
     now: () => clock.now,
     generateId: () => `id-${idCounter++}`,
@@ -113,5 +120,5 @@ export function makeFakeAdapters(
     ...overrides,
   };
 
-  return { adapters, channel, clock, flushEvidenceMock, submitUsageMock, requestEvaluationMock };
+  return { adapters, channel, clock, flushEvidenceMock, submitUsageMock, requestEvaluationMock, mintSessionMock, closeSessionMock };
 }

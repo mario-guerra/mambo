@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { usageSubmissionSchema } from "@/src/schemas";
-import { applyUsage, sessionExists } from "@/src/store";
+import { applyUsage, sessionExists, capabilityMatches } from "@/src/store";
 
 /**
  * Idempotent usage accounting keyed by deterministic session-ID plus
@@ -35,6 +35,12 @@ export async function POST(request: NextRequest) {
     return NextResponse.json(
       { error: { code: "unknown_session", message: "Unknown session", retryable: false } },
       { status: 404 },
+    );
+  }
+  if (!capabilityMatches(parsed.data.sessionId, parsed.data.capability)) {
+    return NextResponse.json(
+      { error: { code: "unauthorized", message: "Capability does not match this session", retryable: false } },
+      { status: 401 },
     );
   }
 

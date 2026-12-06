@@ -29,6 +29,19 @@ describe("no OPENAI_API_KEY exposure to the browser", () => {
   });
 });
 
+describe("no committed live artifacts, API keys, or real secrets", () => {
+  it("the product .gitignore excludes every .env variant", () => {
+    const gitignore = read(".gitignore");
+    expect(gitignore).toMatch(/^\.env$/m);
+    expect(gitignore).toMatch(/^\.env\.local$/m);
+  });
+
+  it("the committed .env.example never contains a real key value", () => {
+    const example = read(".env.example");
+    expect(example).toMatch(/OPENAI_API_KEY=\s*$/m);
+  });
+});
+
 describe("no raw top-level Responses output_text parsing", () => {
   it("the evaluate route and parser only read output_text via output[] -> message -> content", () => {
     const route = read("app/api/evaluate/route.ts");

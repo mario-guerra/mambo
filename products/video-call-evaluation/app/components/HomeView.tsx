@@ -69,6 +69,7 @@ export function HomeView() {
       if (secondsSinceLastFrameSampleRef.current >= controller.frameIntervalSeconds) {
         secondsSinceLastFrameSampleRef.current = 0;
         controller.sampleFrames();
+        void controller.periodicEvidenceFlush();
       }
     }, 1000);
     return () => clearInterval(timer);
@@ -113,13 +114,19 @@ export function HomeView() {
     }
   }
 
+  async function reconnectProvider() {
+    await controller.reconnectProvider();
+  }
+
   function copyReport() {
     const report = controller.lastReport as Report | undefined;
     if (report) void navigator.clipboard?.writeText(JSON.stringify(report, null, 2));
   }
 
-  function startNew() {
-    window.location.reload();
+  async function startNew() {
+    await controller.startNewSession();
+    setSeconds(0);
+    setMessage("");
   }
 
   const statusLabel =
@@ -132,6 +139,8 @@ export function HomeView() {
       paused_cutoff: "Paused · spend cutoff",
       paused_budget: "Paused · response budget reached",
       paused_frame_cap: "Paused · frame cap reached",
+      paused_disconnected: "Paused · provider disconnected",
+      paused_reconnect_failed: "Paused · reconnect failed",
       ending: "Ending session",
       fail_closed_transcription_timeout: "Fail-closed · settlement timeout",
       fail_closed_usage_unconfirmed: "Fail-closed · usage unconfirmed",
@@ -164,13 +173,17 @@ export function HomeView() {
         controller.phase === "paused_cutoff" ||
         controller.phase === "paused_budget" ||
         controller.phase === "paused_frame_cap" ||
+        controller.phase === "paused_disconnected" ||
+        controller.phase === "paused_reconnect_failed" ||
         controller.phase === "connecting" ||
         controller.phase === "awaiting_greeting") && (
         <LiveSession
           phase={controller.phase}
           inputs={controller.inputs}
+          cutoffReached={controller.usageState().cutoffReached}
           onEndSession={endSession}
           onReconnect={reconnect}
+          onReconnectProvider={reconnectProvider}
           cameraVideoRef={cameraVideoRef}
           screenVideoRef={screenVideoRef}
         />

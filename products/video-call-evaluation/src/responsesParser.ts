@@ -57,13 +57,17 @@ export type ResponsesPayload = z.infer<typeof responsesPayloadSchema>;
 
 export type EvaluationFailureReason =
   | "provider_error"
+  | "provider_unavailable"
   | "refusal"
   | "incomplete"
   | "truncated"
   | "not_completed"
   | "no_output_text"
   | "invalid_json"
-  | "invalid_report";
+  | "invalid_report"
+  | "oversized_evidence"
+  | "timeout"
+  | "spend_cutoff";
 
 export type ParsedResponses =
   | { ok: true; text: string }
