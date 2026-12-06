@@ -16,10 +16,14 @@ function read(relativePath: string): string {
  * underlying controller/adapters cannot observe.
  */
 describe("F3 — production UI enforces the duration cap and configured frame interval", () => {
-  it("ends the session automatically once the duration-cap tick signal fires", () => {
+  it("pauses with a typed duration reason once the duration-cap tick signal fires, instead of auto-ending the session", () => {
     const page = read("app/components/HomeView.tsx");
     expect(page).toContain("controller.tickClock(1)");
-    expect(page).toMatch(/capReached[\s\S]{0,80}controller\.endSession\(\)/);
+    // Duration exhaustion is a typed pause reason like every other
+    // guardrail (budget, frame cap, cutoff): it must never auto-invoke End
+    // Session or auto-initiate evaluation on its own.
+    expect(page).toMatch(/capReached[\s\S]{0,300}controller\.handleDurationExhausted\(\)/);
+    expect(page).not.toMatch(/capReached[\s\S]{0,300}controller\.endSession\(\)/);
   });
 
   it("gates production frame sampling by the configured frame interval instead of sampling every tick", () => {

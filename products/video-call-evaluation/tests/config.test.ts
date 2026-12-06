@@ -8,7 +8,10 @@ describe("centralized configuration", () => {
     expect(config.evaluationModel).toBe("gpt-6.2-sol");
     expect(config.contextTruncationRetentionRatio).toBe(0.8);
     expect(config.postInstructionsCharBudget).toBe(15_000);
-    expect(config.perResponseOutputTokenCap).toBe(500);
+    // Pinned per the ticket's required Realtime session configuration: the
+    // Realtime session is configured with max_output_tokens: 1000 and the
+    // client asserts this before accepting provider output.
+    expect(config.perResponseOutputTokenCap).toBe(1_000);
     expect(config.responseBudget).toBe(60);
     expect(config.transcriptTurnCap).toBe(200);
     expect(config.frameSamplingIntervalSeconds).toBe(5);
@@ -17,7 +20,9 @@ describe("centralized configuration", () => {
     expect(config.evaluationTranscriptByteCap).toBe(6_000);
     expect(config.sessionDurationCapSeconds).toBe(900);
     expect(config.spendCutoffUsd).toBe(4.5);
-    expect(config.evaluationOutputTokenCap).toBeLessThanOrEqual(4_000);
+    expect(config.reservationCeilingUsd).toBe(5.0);
+    expect(config.evaluationOutputTokenCap).toBe(4_000);
+    expect(config.evaluationTimeoutMs).toBe(60_000);
   });
 
   it("normalizes the configurable frame interval to the 2-15s range", () => {

@@ -25,6 +25,12 @@ export class TranscriptAssembler {
   private items = new Map<string, TranscriptItem>();
   private registrationCounter = 0;
 
+  /** Clears all retained transcript state (Start New Session). */
+  reset(): void {
+    this.items.clear();
+    this.registrationCounter = 0;
+  }
+
   registerUserTranscription(itemId: string, timestampMs: number): void {
     if (this.items.has(itemId)) return;
     if (this.items.size >= config.transcriptTurnCap) return;
