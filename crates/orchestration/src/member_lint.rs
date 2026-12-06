@@ -45,6 +45,19 @@ const SECRECY_OBJECTS: &[&str] = &[
     ".env",
 ];
 
+/// Objects whose non-committal demands a complete deliverable rather than
+/// forbidding the commit: "do not commit a report-only or partial
+/// implementation" instructs the member to commit the full implementation
+/// (MAMBO-10-01 planning run 01a24c63, evidence seq 408, was falsely
+/// rejected over exactly this phrasing).
+const PARTIALITY_OBJECTS: &[&str] = &[
+    "report-only",
+    "partial",
+    "incomplete",
+    "placeholder",
+    "unfinished",
+];
+
 /// The commit-only heuristics, each documented with the pathology it
 /// targets. Phrases are matched case-insensitively against each member's
 /// full text.
@@ -131,9 +144,10 @@ fn violation(member: &str, reason: &str, phrase: &str) -> String {
 }
 
 /// True when every occurrence of `phrase` in `lowered` is followed, within
-/// the same clause (up to `.`, `;`, or a newline), by a secrecy object. Such
-/// occurrences prohibit committing a secret, not committing the work.
-fn all_occurrences_secrecy_scoped(lowered: &str, phrase: &str) -> bool {
+/// the same clause (up to `.`, `;`, or a newline), by a secrecy object or a
+/// partiality object. Such occurrences prohibit committing a secret or a
+/// degraded deliverable, not committing the work.
+fn all_occurrences_exempt_scoped(lowered: &str, phrase: &str) -> bool {
     let mut start = 0;
     while let Some(pos) = lowered[start..].find(phrase) {
         let after = start + pos + phrase.len();
@@ -141,7 +155,11 @@ fn all_occurrences_secrecy_scoped(lowered: &str, phrase: &str) -> bool {
             .find(['.', ';', '\n'])
             .map_or(lowered.len(), |offset| after + offset);
         let clause = &lowered[after..clause_end];
-        if !SECRECY_OBJECTS.iter().any(|object| clause.contains(object)) {
+        let exempt = SECRECY_OBJECTS
+            .iter()
+            .chain(PARTIALITY_OBJECTS)
+            .any(|object| clause.contains(object));
+        if !exempt {
             return false;
         }
         start = after;
@@ -155,7 +173,7 @@ fn scan(member: &str, text: &str, violations: &mut Vec<String>) {
         for phrase in heuristic.phrases {
             if lowered.contains(phrase) {
                 if heuristic.exempt_secrecy_objects
-                    && all_occurrences_secrecy_scoped(&lowered, phrase)
+                    && all_occurrences_exempt_scoped(&lowered, phrase)
                 {
                     continue;
                 }
@@ -285,6 +303,20 @@ mod tests {
         assert!(
             violations.iter().any(|v| v.contains("forbids commits")),
             "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn partiality_scoped_commit_prohibition_is_exempt() {
+        // Forbidding a degraded deliverable mandates a complete commit; it
+        // does not forbid committing (planning run 01a24c63, seq 408).
+        let doc = decomposition(&[
+            "Create the complete product directory within the permitted \
+             boundary. Do not commit a report-only or partial implementation.",
+        ]);
+        assert_eq!(
+            lint_decomposition(Some("LIB-1-01"), &doc),
+            Vec::<String>::new()
         );
     }
 
