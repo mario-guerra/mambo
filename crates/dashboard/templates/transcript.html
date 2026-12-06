@@ -23,6 +23,9 @@
     {% for line in entry.lines %}
     <p class="t-{{ line.kind }}{% if line.kind == "tool" || line.kind == "raw" %} mono{% endif %}">{{ line.text }}</p>
     {% endfor %}
+    {% if let Some(output) = entry.output %}
+    <details class="t-output"><summary>full output</summary><pre class="mono">{{ output }}</pre></details>
+    {% endif %}
     {% if let Some(raw) = entry.raw_json %}
     <details class="t-raw-json"><summary>raw JSON</summary><pre class="mono">{{ raw }}</pre></details>
     {% endif %}

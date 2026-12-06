@@ -184,6 +184,9 @@ pub(crate) async fn transcript_tail(
 /// already redacted and bounded upstream.
 const LINE_DISPLAY_CHARS: usize = 400;
 
+/// Display cap for a full-output disclosure — presentation only.
+const OUTPUT_DISPLAY_CHARS: usize = 20_000;
+
 /// One display line within an entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TranscriptLine {
@@ -196,11 +199,14 @@ pub(crate) struct TranscriptLine {
 }
 
 /// One source transcript line: its display lines plus — when the line
-/// parsed as JSON — the original raw line behind a `<details>` element.
+/// parsed as JSON — the pretty-printed source behind a `<details>`
+/// element, and, for multi-line tool results, the full readable output
+/// body behind its own `<details>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TranscriptEntry {
     pub(crate) lines: Vec<TranscriptLine>,
     pub(crate) raw_json: Option<String>,
+    pub(crate) output: Option<String>,
 }
 
 fn clip(text: &str) -> String {
@@ -208,6 +214,15 @@ fn clip(text: &str) -> String {
         text.to_owned()
     } else {
         let clipped: String = text.chars().take(LINE_DISPLAY_CHARS).collect();
+        format!("{clipped}…")
+    }
+}
+
+fn clip_output(text: &str) -> String {
+    if text.chars().count() <= OUTPUT_DISPLAY_CHARS {
+        text.to_owned()
+    } else {
+        let clipped: String = text.chars().take(OUTPUT_DISPLAY_CHARS).collect();
         format!("{clipped}…")
     }
 }
@@ -247,6 +262,7 @@ pub(crate) fn classify_line(line: &str) -> TranscriptEntry {
                 text: clip(line),
             }],
             raw_json: None,
+            output: None,
         };
     };
     if !value.is_object() {
@@ -256,9 +272,11 @@ pub(crate) fn classify_line(line: &str) -> TranscriptEntry {
                 text: clip(line),
             }],
             raw_json: None,
+            output: None,
         };
     }
     let mut lines = Vec::new();
+    let mut output_blocks: Vec<String> = Vec::new();
     // Claude Code stream-json: assistant messages carry a content array
     // of text, thinking, and tool_use items.
     if value.get("type").and_then(serde_json::Value::as_str) == Some("assistant") {
@@ -308,6 +326,12 @@ pub(crate) fn classify_line(line: &str) -> TranscriptEntry {
                 kind: if is_error { "error" } else { "result" },
                 text: clip(&format!("→ {}", first.unwrap_or("(no output)"))),
             });
+            // Multi-line results get their full readable body behind a
+            // disclosure, so operators never dig output out of escaped
+            // JSON strings.
+            if body.lines().filter(|line| !line.trim().is_empty()).count() > 1 {
+                output_blocks.push(clip_output(body.trim_end()));
+            }
         }
     }
     // Claude Code stream-json: the terminal result record of a session.
@@ -398,7 +422,14 @@ pub(crate) fn classify_line(line: &str) -> TranscriptEntry {
     }
     TranscriptEntry {
         lines,
-        raw_json: Some(line.to_owned()),
+        // Pretty-print the source JSON for the disclosure; the
+        // minified wire line is unreadable.
+        raw_json: Some(serde_json::to_string_pretty(&value).unwrap_or_else(|_| line.to_owned())),
+        output: if output_blocks.is_empty() {
+            None
+        } else {
+            Some(output_blocks.join("\n\n"))
+        },
     }
 }
 
@@ -425,6 +456,7 @@ pub(crate) struct NumberedEntry {
     pub(crate) line_no: usize,
     pub(crate) lines: Vec<TranscriptLine>,
     pub(crate) raw_json: Option<String>,
+    pub(crate) output: Option<String>,
 }
 
 impl NumberedEntry {
@@ -534,6 +566,7 @@ pub(crate) fn tail_blocks(chunks: &[(i64, String)]) -> Vec<TranscriptBlock> {
                 line_no,
                 lines: entry.lines,
                 raw_json: entry.raw_json,
+                output: entry.output,
             }),
             meta_group: None,
         });
@@ -596,13 +629,34 @@ mod tests {
     }
 
     #[test]
-    fn unrecognized_json_is_a_labeled_meta_line_with_raw_behind_details() {
+    fn unrecognized_json_is_a_labeled_meta_line_with_pretty_raw_behind_details() {
         let entry = classify_line(r#"{"type":"system","subtype":"init"}"#);
         assert_eq!(entry.lines[0].kind, "meta");
         assert_eq!(entry.lines[0].text, "system");
+        let raw = entry.raw_json.expect("raw JSON stays reachable");
+        assert!(
+            raw.contains('\n') && raw.contains("  \"type\": \"system\""),
+            "raw JSON is pretty-printed: {raw}"
+        );
+    }
+
+    #[test]
+    fn multi_line_tool_results_surface_their_full_readable_output() {
+        let entry = classify_line(
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"✓ Compiled successfully\n  Linting ...\n  Collecting page data ..."}]}}"#,
+        );
+        assert_eq!(entry.lines[0].text, "→ ✓ Compiled successfully");
         assert_eq!(
-            entry.raw_json.as_deref(),
-            Some(r#"{"type":"system","subtype":"init"}"#)
+            entry.output.as_deref(),
+            Some("✓ Compiled successfully\n  Linting ...\n  Collecting page data ..."),
+            "full body readable with real newlines"
+        );
+        let single = classify_line(
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"ok"}]}}"#,
+        );
+        assert_eq!(
+            single.output, None,
+            "single-line results need no disclosure"
         );
     }
 
