@@ -146,6 +146,27 @@ open design decision so no discovery work remains:
   the evaluation call's reported usage) are sufficient. No
   reconciliation against the OpenAI usage dashboard or billing API is
   required.
+- Spend cutoff (operator ruling, 2026-12-06): the enforced
+  per-session spend cutoff is 4.50 USD, computed server-side from the
+  accumulated accounted usage across every priced dimension at the
+  pinned rates — realtime audio/text/image input and output,
+  transcription, and every evaluation attempt including manual
+  retries. The 0.50 USD headroom under AC9's 5.00 USD maximum absorbs
+  in-flight overrun, which is bounded by the per-response output
+  token cap and the evaluation output token cap, so the session total
+  cannot exceed 5.00 USD. When accounted cost reaches or exceeds the
+  cutoff during a live call, the application MUST immediately pause
+  the session exactly as in the AC5 pause flow (stop capture, close
+  the provider connection, surface a visible "spend cutoff" pause
+  reason); no further billable provider call of any kind — realtime
+  reconnect, evaluation, or evaluation retry — is permitted for that
+  session, the retained evidence remains viewable, and the Results
+  screen states that the cutoff was reached. If any usage report is
+  missing, null, or unpriceable, cost is treated as unavailable and
+  the cutoff is treated as reached (fail-closed); unpriceable usage
+  is never treated as zero cost. An evaluation attempt in flight when
+  the cutoff is crossed completes and its usage is accounted, but no
+  subsequent attempt may start.
 - Credential-expiry behavior (operator ruling, 2026-12-06): the
   ephemeral credential authorizes connection establishment only. The
   application MUST treat it as single-use: it is consumed by the SDP
