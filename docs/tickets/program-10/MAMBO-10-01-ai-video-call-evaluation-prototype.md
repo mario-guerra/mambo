@@ -74,6 +74,29 @@ Hard constraints from the interview:
   evidence-based, avoid judgments about physical attractiveness,
   protected characteristics, personality or inferred emotions, and
   flag insufficient evidence."
+- Ephemeral credential minting (verified live against the GA API on
+  2026-12-04, re-verified 2026-12-06): the server mints browser
+  credentials with `POST https://api.openai.com/v1/realtime/client_secrets`
+  (`Authorization: Bearer` the server-side `OPENAI_API_KEY`), sending a
+  `session` object of `type: "realtime"` naming the pinned realtime
+  model. The response carries a top-level `value` — the short-lived
+  `ek_…` ephemeral secret — plus `expires_at` (unix seconds; observed
+  lifetime exactly 600 seconds with the default mint payload) and the
+  echoed `session`. Reference:
+  https://platform.openai.com/docs/api-reference/realtime-sessions/create-client-secret
+  (GA Realtime API, retrieved 2026-12-04). The browser then opens
+  WebRTC with `POST https://api.openai.com/v1/realtime/calls`,
+  `Authorization: Bearer ek_…`, `Content-Type: application/sdp` (SDP
+  offer in the body; 201 response carries the SDP answer; verified
+  live 2026-12-04). The ephemeral secret is the only credential the
+  browser ever holds.
+- Provider usage payloads are provider-owned: the GA API adds additive
+  fields over time (verified 2026-12-04: `response.done` usage carries
+  `cached_tokens_details` and `reasoning_tokens` subfields absent from
+  older documentation). Validation of provider-owned payloads MUST
+  tolerate unknown additive fields while still failing closed on
+  absent, null, or malformed priced fields; strict/closed schemas are
+  forbidden on payloads this product does not own.
 
 Binding implementation rulings (operator, 2026-12-03), resolving every
 open design decision so no discovery work remains:
@@ -89,12 +112,21 @@ open design decision so no discovery work remains:
   unchanged. "No MAMBO factory code changes" means exactly: no file
   outside `products/video-call-evaluation/` is created, modified, or
   deleted.
-- Model selection is delegated to the builder within these bounds: one
-  current OpenAI Realtime API model for the live call and one current
-  OpenAI reasoning-capable model for the evaluation, chosen to satisfy
-  AC9 at published prices. The README MUST name both models and show
-  the AC9 cost calculation at the chosen models' published per-token
-  prices (pricing snapshot date included).
+- Models and pricing are pinned (operator ruling, 2026-12-06,
+  superseding the earlier delegation): the live call uses realtime
+  model `gpt-realtime-2.1` (approved fallback
+  `gpt-realtime-2.1-mini`), input transcription uses
+  `gpt-4o-mini-transcribe`, and the evaluation uses `gpt-6.2-sol`.
+  Each is overridable only via the environment variables
+  `REALTIME_MODEL`, `ASR_MODEL`, and `EVALUATION_MODEL`, which MUST
+  reject values other than the pinned model (and, for
+  `REALTIME_MODEL`, its approved fallback). The AC9 pricing source is
+  https://openai.com/api/pricing/ retrieved 2026-12-03; that snapshot
+  pins, in USD per 1,000,000 tokens: realtime text input 0.40, cached
+  text input 0.10, text output 1.60, audio input 32, audio output 64,
+  image input 1.00, and transcription input 6. The README MUST name
+  all three models and show the AC9 cost calculation at exactly these
+  prices with this snapshot date.
 - Frame sampling default: one frame per stream (camera and shared
   screen) every 5 seconds. The builder may tune the interval between
   2 and 15 seconds and cap per-session frame counts, provided the AC9
@@ -105,6 +137,36 @@ open design decision so no discovery work remains:
   the evaluation call's reported usage) are sufficient. No
   reconciliation against the OpenAI usage dashboard or billing API is
   required.
+- Acceptance authority (operator ruling, 2026-12-06): every acceptance
+  criterion names its verifier. AC1, AC2, AC7, AC8, and AC10 are
+  verified by the committed offline test suite and deterministic
+  checks, with every provider seam faked offline. The inherently live
+  criteria AC3, AC4, AC5, AC6, and AC9 are split: their mechanics
+  (state transitions, render contract, spend accounting, report
+  shape) are verified by the committed offline suite, and their live
+  validation is explicitly assigned to the operator, Mario Guerra
+  (`operator/mario-guerra`), who accepts them by executing the
+  README's "Live validation" checklist — which the README MUST
+  contain, with one numbered step per live criterion naming the
+  expected observable outcome — against a locally served build with
+  a real `OPENAI_API_KEY`. Committed live-call artifacts (recordings,
+  real transcripts, captured provider payloads, real usage logs) are
+  forbidden in the repository; operator acceptance is recorded in the
+  run's evidence, never as committed files.
+- Design language (binding, operator ruling, 2026-12-06): "Rehearsal
+  Dark". Every color is defined exactly once as a CSS custom property
+  in a single global stylesheet and referenced only through the
+  styling layer; no raw UI hex value appears anywhere else. Tokens:
+  background `#0a1018`, surface `#11192a`, raised surface `#17233a`,
+  border `#2a3a52`, text `#e7edf6`, muted text `#8da0bd`,
+  accent/success `#4fd1a5` (on-accent contrast `#072017`), danger
+  `#e0665f`, warning `#d8a94c`. Typography: Inter with a system-ui
+  sans fallback; IBM Plex Mono with a ui-monospace fallback; tabular
+  numerals for timers and scores. An 8px spacing rhythm; radii of
+  4/8/12px; 120ms ease transitions; visible focus rings and explicit
+  disabled states on all interactive controls. No decorative
+  gradients, no glass or backdrop blur, and no component library —
+  Tailwind utilities over the token set only.
 - Dependency clarification: the permitted-dependency list in section 6
   bounds runtime application dependencies. Development-time type
   packages (`@types/*`), the TypeScript compiler, and tooling that the
@@ -207,8 +269,9 @@ open design decision so no discovery work remains:
   contextual-interview scenario in the assignment document is the
   deliverable. Grounded scoring is a candidate follow-up ticket.
 - Mobile layouts, accessibility audits, internationalization, and
-  visual polish beyond a clean, functional interface (client guidance:
-  prototype-level polish, transcript seq 84).
+  visual polish beyond the binding "Rehearsal Dark" design-language
+  ruling in section 2 (client guidance: prototype-level polish,
+  transcript seq 84).
 - Model fine-tuning, provider abstraction layers, or support for any
   AI platform other than OpenAI.
 
