@@ -167,6 +167,15 @@ open design decision so no discovery work remains:
   is never treated as zero cost. An evaluation attempt in flight when
   the cutoff is crossed completes and its usage is accounted, but no
   subsequent attempt may start.
+- Spend ceiling removal (operator ruling, 2026-12-06, supersedes the
+  fixed bounds above): the operator (operator/mario-guerra) directed
+  that the per-session spend ceiling be removed from their deployment.
+  The 4.50/5.00 USD values remain the code defaults, but both are now
+  operator-configurable via `SPEND_CUTOFF_USD` and
+  `RESERVATION_CEILING_USD`; the operator's deployment sets both to
+  100000 USD (effectively uncapped). The accounting, reservation, and
+  fail-closed unpriceable-usage machinery is retained unchanged as
+  telemetry and correctness guards — only the dollar bounds moved.
 - Live-spend bounds and reservations (operator ruling, 2026-12-06):
   a "bounded live interval" is one continuous realtime connection
   segment, ended by the AC5 pause flow when the configurable

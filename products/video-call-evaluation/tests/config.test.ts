@@ -66,3 +66,20 @@ describe("provider API host override", () => {
     await expect(import("@/src/config?provider-host-invalid")).rejects.toThrow(/OPENAI_API_HOST/);
   });
 });
+
+describe("operator-configurable spend bounds", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("lets the operator raise or effectively disable the session spend ceiling", async () => {
+    vi.stubEnv("SPEND_CUTOFF_USD", "100000");
+    vi.stubEnv("RESERVATION_CEILING_USD", "100000");
+    const fresh = await import("@/src/config?spend-bounds-override");
+    expect(fresh.config.spendCutoffUsd).toBe(100000);
+    expect(fresh.config.reservationCeilingUsd).toBe(100000);
+  });
+
+  it("rejects non-positive spend bounds at startup", async () => {
+    vi.stubEnv("SPEND_CUTOFF_USD", "0");
+    await expect(import("@/src/config?spend-bounds-invalid")).rejects.toThrow(/SPEND_CUTOFF_USD/);
+  });
+});

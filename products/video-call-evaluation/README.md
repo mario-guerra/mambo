@@ -100,6 +100,8 @@ test command invokes it or the network.
 | Evaluation model | `gpt-6.2-sol` | `EVALUATION_MODEL` | `gpt-6.2-sol` |
 | Frame sampling interval | `5` seconds | `FRAME_SAMPLING_INTERVAL_SECONDS` | integer `2`–`15` |
 | OpenAI API host | `api.openai.com` | `OPENAI_API_HOST` | `api.openai.com` or a regional host matching `<region>.api.openai.com` |
+| Session spend cutoff | `4.50` USD | `SPEND_CUTOFF_USD` | any positive number |
+| Reservation ceiling | `5.00` USD | `RESERVATION_CEILING_USD` | any positive number |
 
 Invalid override values fail configuration load at process start (see
 `src/config.ts`). No other limit is environment-overridable.
@@ -153,8 +155,13 @@ a fail-closed cutoff instead (`src/store.ts: applyUsage`,
 `src/realtimeController.ts: projectRealtimeUsage` /
 `projectAsrUsage`).
 
-The fail-closed spend cutoff is **US $4.50**
-(`config.spendCutoffUsd`). Once accumulated priced usage reaches or exceeds
+The fail-closed spend cutoff defaults to **US $4.50**
+(`config.spendCutoffUsd`) and is operator-overridable via
+`SPEND_CUTOFF_USD`; the reservation ceiling below defaults to **US $5.00**
+and is overridable via `RESERVATION_CEILING_USD` (operator ruling,
+2026-12-06: a deployment may raise the bounds or set them high enough to
+effectively disable the ceiling; unpriceable-usage fail-closed semantics
+are unaffected). Once accumulated priced usage reaches or exceeds
 the cutoff, or usage becomes unpriceable, or the client-side serialized
 usage queue exhausts its retries without confirmation
 (`src/usageQueue.ts`), the controller pauses the live session

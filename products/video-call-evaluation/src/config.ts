@@ -63,12 +63,23 @@ const providerHostSchema = z
   })
   .default("api.openai.com");
 
+/**
+ * Operator-configurable spend bounds (operator ruling, 2026-12-06): the
+ * original 4.50/5.00 USD session bounds from MAMBO-10-01 AC9 remain the
+ * defaults, but the operator may raise or effectively disable them per
+ * deployment. Fail-closed unpriceable-usage semantics are unaffected:
+ * unknown cost still forces cutoff regardless of these bounds.
+ */
+const usdBoundSchema = (defaultUsd: number) => z.coerce.number().positive().finite().default(defaultUsd);
+
 const envSchema = z.object({
   REALTIME_MODEL: modelOverrideSchema(REALTIME_MODEL_PIN, REALTIME_MODEL_FALLBACK),
   ASR_MODEL: modelOverrideSchema(ASR_MODEL_PIN),
   EVALUATION_MODEL: modelOverrideSchema(EVALUATION_MODEL_PIN),
   FRAME_SAMPLING_INTERVAL_SECONDS: frameIntervalSchema,
   OPENAI_API_HOST: providerHostSchema,
+  SPEND_CUTOFF_USD: usdBoundSchema(4.5),
+  RESERVATION_CEILING_USD: usdBoundSchema(5.0),
 });
 
 function loadEnv() {
@@ -78,6 +89,8 @@ function loadEnv() {
     EVALUATION_MODEL: process.env.EVALUATION_MODEL,
     FRAME_SAMPLING_INTERVAL_SECONDS: process.env.FRAME_SAMPLING_INTERVAL_SECONDS,
     OPENAI_API_HOST: process.env.OPENAI_API_HOST,
+    SPEND_CUTOFF_USD: process.env.SPEND_CUTOFF_USD,
+    RESERVATION_CEILING_USD: process.env.RESERVATION_CEILING_USD,
   });
   if (!parsed.success) {
     throw new Error(
@@ -139,8 +152,11 @@ export const config = Object.freeze({
   // plus the candidate reservation for the operation being admitted must
   // never exceed it, bounding the live exposure of already-admitted but
   // not-yet-settled work.
-  spendCutoffUsd: 4.5,
-  reservationCeilingUsd: 5.0,
+  // Defaults are the MAMBO-10-01 AC9 values; both are operator-overridable
+  // via SPEND_CUTOFF_USD / RESERVATION_CEILING_USD (operator ruling,
+  // 2026-12-06, removing the fixed per-session ceiling).
+  spendCutoffUsd: env.SPEND_CUTOFF_USD,
+  reservationCeilingUsd: env.RESERVATION_CEILING_USD,
   pricingSnapshotDate: "2026-12-03",
   rates: DEFAULT_RATES,
 
