@@ -49,11 +49,26 @@ const modelOverrideSchema = (pinned: string, fallback?: string) =>
 
 const frameIntervalSchema = z.coerce.number().int().min(2).max(15).default(5);
 
+/**
+ * OpenAI API hostname. Region-pinned API keys are rejected by the global
+ * `api.openai.com` host with an "incorrect regional hostname" error and must
+ * call their regional host (e.g. `us.api.openai.com`). Only the documented
+ * host shape is accepted; anything else throws at startup (fail-closed, the
+ * key never travels to an arbitrary host).
+ */
+const providerHostSchema = z
+  .string()
+  .regex(/^([a-z0-9-]+\.)?api\.openai\.com$/, {
+    message: "must be api.openai.com or a regional host like us.api.openai.com",
+  })
+  .default("api.openai.com");
+
 const envSchema = z.object({
   REALTIME_MODEL: modelOverrideSchema(REALTIME_MODEL_PIN, REALTIME_MODEL_FALLBACK),
   ASR_MODEL: modelOverrideSchema(ASR_MODEL_PIN),
   EVALUATION_MODEL: modelOverrideSchema(EVALUATION_MODEL_PIN),
   FRAME_SAMPLING_INTERVAL_SECONDS: frameIntervalSchema,
+  OPENAI_API_HOST: providerHostSchema,
 });
 
 function loadEnv() {
@@ -62,6 +77,7 @@ function loadEnv() {
     ASR_MODEL: process.env.ASR_MODEL,
     EVALUATION_MODEL: process.env.EVALUATION_MODEL,
     FRAME_SAMPLING_INTERVAL_SECONDS: process.env.FRAME_SAMPLING_INTERVAL_SECONDS,
+    OPENAI_API_HOST: process.env.OPENAI_API_HOST,
   });
   if (!parsed.success) {
     throw new Error(
@@ -81,6 +97,11 @@ export const config = Object.freeze({
   realtimeModelFallback: REALTIME_MODEL_FALLBACK,
   asrModel: env.ASR_MODEL,
   evaluationModel: env.EVALUATION_MODEL,
+
+  // OpenAI API hostname; region-pinned keys must set OPENAI_API_HOST to
+  // their regional host (e.g. us.api.openai.com). Server-side only; the
+  // browser receives the derived SDP exchange URL from the session mint.
+  providerApiHost: env.OPENAI_API_HOST,
 
   // Provider context and output bounds.
   contextTruncationRetentionRatio: 0.8,

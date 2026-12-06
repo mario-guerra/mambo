@@ -13,6 +13,9 @@ export function createBrowserAdapters(elements: {
   screenVideo: () => HTMLVideoElement | null;
 }): ControllerAdapters {
   const canvas = typeof document !== "undefined" ? document.createElement("canvas") : undefined;
+  // Provider SDP exchange endpoint; the session mint overrides it with the
+  // server's configured (possibly regional) provider host.
+  let sdpUrl = "https://api.openai.com/v1/realtime/calls";
 
   return {
     getUserMedia: (constraints) => navigator.mediaDevices.getUserMedia(constraints) as unknown as Promise<MediaStreamLike>,
@@ -25,10 +28,14 @@ export function createBrowserAdapters(elements: {
         body: existing ? JSON.stringify(existing) : undefined,
       });
       if (!response.ok) throw new Error("Could not start realtime session");
-      return response.json();
+      const minted = (await response.json()) as import("../realtimeController").MintedSession;
+      // Region-pinned keys mint credentials only their regional host accepts;
+      // the server names the matching SDP exchange endpoint on the mint.
+      if (minted.sdpUrl) sdpUrl = minted.sdpUrl;
+      return minted;
     },
     exchangeSdp: async (credential, offer) => {
-      const response = await fetch("https://api.openai.com/v1/realtime/calls", {
+      const response = await fetch(sdpUrl, {
         method: "POST",
         headers: { Authorization: `Bearer ${credential}`, "Content-Type": "application/sdp" },
         body: offer.sdp,

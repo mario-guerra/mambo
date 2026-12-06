@@ -12,7 +12,10 @@
 // This script is the post-deploy acceptance step for the provider seam.
 // It is NOT wired into any offline test command.
 
-const MINT_URL = "https://api.openai.com/v1/realtime/client_secrets";
+// Region-pinned keys must probe their regional host (OPENAI_API_HOST,
+// e.g. us.api.openai.com), mirroring src/config.ts.
+const HOST = process.env.OPENAI_API_HOST ?? "api.openai.com";
+const MINT_URL = `https://${HOST}/v1/realtime/client_secrets`;
 
 // Mirrors the pinned values in src/config.ts and the session route's GA
 // payload (verified live 2026-12-04).

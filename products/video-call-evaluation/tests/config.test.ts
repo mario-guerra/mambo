@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
 import { config, normalizeInterval, canStart, estimateCost } from "@/src/config";
 
 describe("centralized configuration", () => {
@@ -45,5 +45,24 @@ describe("centralized configuration", () => {
     expect(estimateCost({ unknown_dimension: 1 })).toBeNull();
     expect(estimateCost({ input_text: Number.NaN })).toBeNull();
     expect(estimateCost({ input_text: -1 })).toBeNull();
+  });
+});
+
+describe("provider API host override", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("defaults to the global host", () => {
+    expect(config.providerApiHost).toBe("api.openai.com");
+  });
+
+  it("accepts a regional host for region-pinned keys", async () => {
+    vi.stubEnv("OPENAI_API_HOST", "us.api.openai.com");
+    const fresh = await import("@/src/config?provider-host-regional");
+    expect(fresh.config.providerApiHost).toBe("us.api.openai.com");
+  });
+
+  it("rejects non-OpenAI hosts at startup so the key cannot be exfiltrated", async () => {
+    vi.stubEnv("OPENAI_API_HOST", "evil.example.com");
+    await expect(import("@/src/config?provider-host-invalid")).rejects.toThrow(/OPENAI_API_HOST/);
   });
 });

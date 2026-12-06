@@ -4,7 +4,10 @@ import { sessionMintRequestSchema } from "@/src/schemas";
 import { createSession, capabilityMatches, sessionExists, reserveRealtimeConnection, releaseRealtimeConnection, deleteSession } from "@/src/store";
 import { sessionCloseRequestSchema } from "@/src/schemas";
 
-const MINT_URL = "https://api.openai.com/v1/realtime/client_secrets";
+const MINT_URL = `https://${config.providerApiHost}/v1/realtime/client_secrets`;
+
+/** Browser-side WebRTC SDP exchange endpoint on the same provider host. */
+const SDP_URL = `https://${config.providerApiHost}/v1/realtime/calls`;
 
 /**
  * GA session payload for POST /v1/realtime/client_secrets, verified live
@@ -189,6 +192,9 @@ export async function POST(request: NextRequest) {
       credential,
       model: mintedModel,
       asrModel: config.asrModel,
+      // The provider endpoint the browser must POST its WebRTC offer to;
+      // region-pinned keys mint credentials only their regional host accepts.
+      sdpUrl: SDP_URL,
       frameSamplingIntervalSeconds: config.frameSamplingIntervalSeconds,
       expiresAt: provider.expires_at,
     });

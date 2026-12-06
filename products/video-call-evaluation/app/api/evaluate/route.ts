@@ -109,7 +109,7 @@ export async function POST(request: NextRequest) {
       content.push({ type: "input_image", image_url: `data:image/jpeg;base64,${frame.jpegBase64}`, detail: "low" });
     }
 
-    const response = await fetch("https://api.openai.com/v1/responses", {
+    const response = await fetch(`https://${config.providerApiHost}/v1/responses`, {
       method: "POST",
       headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
       body: JSON.stringify({

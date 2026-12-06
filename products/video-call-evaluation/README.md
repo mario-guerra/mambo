@@ -99,9 +99,18 @@ test command invokes it or the network.
 | ASR model | `gpt-4o-mini-transcribe` | `ASR_MODEL` | `gpt-4o-mini-transcribe` |
 | Evaluation model | `gpt-6.2-sol` | `EVALUATION_MODEL` | `gpt-6.2-sol` |
 | Frame sampling interval | `5` seconds | `FRAME_SAMPLING_INTERVAL_SECONDS` | integer `2`–`15` |
+| OpenAI API host | `api.openai.com` | `OPENAI_API_HOST` | `api.openai.com` or a regional host matching `<region>.api.openai.com` |
 
 Invalid override values fail configuration load at process start (see
 `src/config.ts`). No other limit is environment-overridable.
+
+**Region-pinned API keys:** OpenAI keys with pinned data residency are
+rejected by the global `api.openai.com` host with an "incorrect regional
+hostname" provider error. Set `OPENAI_API_HOST` to the regional host the
+error names (for example `us.api.openai.com`). The server uses it for the
+credential mint and the evaluation call, and hands the browser the matching
+WebRTC SDP exchange URL on the session mint; the host shape is validated at
+startup so the API key never travels to an arbitrary hostname.
 
 **Approved `gpt-realtime-2.1-mini` fallback condition:** the session route
 (`app/api/realtime/session/route.ts`) retries the client-secret mint with

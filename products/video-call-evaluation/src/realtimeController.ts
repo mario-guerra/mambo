@@ -56,6 +56,10 @@ export type MintedSession = {
   credential: string;
   model: string;
   asrModel: string;
+  /** Provider WebRTC SDP exchange endpoint for this credential; the server
+   * derives it from its configured provider host so region-pinned keys
+   * exchange SDP against the same regional host that minted them. */
+  sdpUrl?: string;
   frameSamplingIntervalSeconds: number;
 };
 
