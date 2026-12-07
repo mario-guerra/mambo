@@ -145,7 +145,7 @@ pub fn parse_bundle_header(bytes: &[u8]) -> Result<BundleHeader, GitOpsError> {
     })
 }
 
-fn run_git(workspace: &Path, args: &[&str]) -> Result<Vec<u8>, GitOpsError> {
+pub(crate) fn run_git(workspace: &Path, args: &[&str]) -> Result<Vec<u8>, GitOpsError> {
     let output = Command::new("git")
         .arg("-C")
         .arg(workspace)
@@ -182,6 +182,34 @@ pub fn rev_parse_head(workspace: &Path) -> Result<String, GitOpsError> {
         Err(GitOpsError::Git {
             operation: "rev-parse".to_owned(),
             detail: format!("unexpected HEAD value: {head}"),
+        })
+    }
+}
+
+/// Detached checkout of an arbitrary commit, with one fetch-on-miss retry
+/// against `origin` (MAMBO-6-04): a budget-stop checkpoint commit may have
+/// landed in the source repository after this workspace was cloned. The
+/// resulting `HEAD` must equal the requested commit.
+pub fn checkout_detached(workspace: &Path, commit: &str) -> Result<(), GitOpsError> {
+    if !is_full_commit_id(commit) {
+        return Err(GitOpsError::Git {
+            operation: "checkout".to_owned(),
+            detail: format!("not a full commit id: {commit}"),
+        });
+    }
+    let probe = format!("{commit}^{{commit}}");
+    if run_git(workspace, &["cat-file", "-e", &probe]).is_err() {
+        run_git(workspace, &["fetch", "--quiet", "origin"])?;
+        run_git(workspace, &["cat-file", "-e", &probe])?;
+    }
+    run_git(workspace, &["checkout", "--quiet", "--detach", commit])?;
+    let actual = rev_parse_head(workspace)?;
+    if actual == commit {
+        Ok(())
+    } else {
+        Err(GitOpsError::HeadMismatch {
+            expected: commit.to_owned(),
+            actual,
         })
     }
 }

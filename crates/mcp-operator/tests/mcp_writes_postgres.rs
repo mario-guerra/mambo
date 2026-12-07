@@ -1639,6 +1639,117 @@ async fn budget_class_rearm_requires_a_verified_budget_raise() {
 }
 
 // ---------------------------------------------------------------------
+// MAMBO-6-04 AC2+AC3 plumbing: when the dead take's budget-class defect
+// carries the runner's checkpoint note, the verified budget re-arm
+// dispatch carries the checkpoint in its retry measures (so the engine
+// binds it into terminal evidence and the driver resumes the code stage
+// over it), and the narration names the resume.
+// ---------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+async fn budget_rearm_carries_the_dead_takes_checkpoint_into_the_dispatch() {
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            let work = workdir("budget_rearm_checkpoint");
+            let contract_dir = work.join("stages");
+            std::fs::create_dir_all(&contract_dir).unwrap();
+            let ingress = StubIngress::start();
+            let mut config = write_config(&db, &work, AGENT);
+            config.ingress_url = Some(ingress.url.clone());
+            config.stage_contract_root = Some(contract_dir.clone());
+            let identity_policy =
+                identity::IdentityPolicy::load(&config.identity_policy_path).unwrap();
+            let operator = write_operator(&db, config);
+
+            // The dead take: code died on a budget stop with WIP preserved
+            // as a checkpoint (the runner's note rides the defect detail).
+            let checkpoint_sha = "0123456789abcdef0123456789abcdef01234567";
+            let plan = seed_plan(&db.writer).await;
+            let dead_execution = seed_parked_execution_with_economics(
+                &db.writer,
+                &identity_policy,
+                &plan,
+                "code",
+                json!([format!(
+                    "stage-failure (BudgetTurnCap): agent exited with 1: stopped; \
+                     budget-stop checkpoint {checkpoint_sha} on branch checkpoint/dead-take"
+                )]),
+                10.0,
+                1.0,
+            )
+            .await;
+            call_ok(
+                &operator,
+                "resolve_escalation",
+                json!({
+                    "request_id": dead_execution.to_string(),
+                    "decision": "reject",
+                    "rationale_markdown": GOOD_RATIONALE,
+                }),
+            )
+            .await;
+
+            // With a verified raise ($10.00 -> $20.00) the retry
+            // dispatches, and the checkpoint rides the measures beside
+            // the raise facts.
+            write_stage_contract(&contract_dir, "code", 20.0);
+            let retried = call_ok(
+                &operator,
+                "retry_execution",
+                json!({ "planning_request_id": plan.planning_id.to_string() }),
+            )
+            .await;
+            assert_eq!(retried["status"], "dispatched", "{retried}");
+            let narration: Vec<String> = retried["narration"]
+                .as_array()
+                .expect("narration array")
+                .iter()
+                .map(|line| line.as_str().unwrap_or_default().to_owned())
+                .collect();
+            assert!(
+                narration.iter().any(|line| line.contains(&format!(
+                    "checkpoint:       resume over {checkpoint_sha} \
+                     (branch checkpoint/dead-take)"
+                ))),
+                "{narration:?}"
+            );
+            let bodies = ingress.request_bodies();
+            assert_eq!(bodies.len(), 1, "{bodies:?}");
+            let request: Value =
+                serde_json::from_str(&bodies[0]).expect("submitted ExecutionRequest JSON");
+            let measures: Vec<&str> = request["retry_measures"]
+                .as_array()
+                .expect("retry_measures recorded in the dispatched request")
+                .iter()
+                .map(|measure| measure.as_str().unwrap_or_default())
+                .collect();
+            assert_eq!(
+                measures,
+                vec![
+                    "execution.budget_rearm.stage=code",
+                    "execution.budget_rearm.old_ceiling_usd=10.00",
+                    "execution.budget_rearm.spend_at_death_usd=10.00",
+                    "execution.budget_rearm.new_ceiling_usd=20.00",
+                    &format!("execution.budget_rearm.checkpoint={checkpoint_sha}") as &str,
+                    "execution.budget_rearm.checkpoint_branch=checkpoint/dead-take",
+                ],
+                "the checkpoint rides the request beside the raise facts"
+            );
+            // The wiring-side parse selects exactly this checkpoint for
+            // the retried code stage's resume.
+            let parsed: Vec<String> = measures.iter().map(|m| (*m).to_owned()).collect();
+            assert_eq!(
+                orchestration::execution::rearm_resume_checkpoint(&parsed),
+                Some(checkpoint_sha.to_owned())
+            );
+            drop_workdir(&work);
+        })
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------
 // AC5 (+AC1 for publish/resolve): non-dry-run publish without the
 // confirm token refuses; with the token it succeeds exactly once against
 // a real local target; the consumed token cannot be replayed; and the

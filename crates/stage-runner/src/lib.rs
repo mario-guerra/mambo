@@ -2,6 +2,7 @@
 //! runner (SALSA-2-10): agent-in-workspace, git-bundle export.
 pub mod adapters;
 pub mod archive;
+pub mod checkpoint;
 pub mod declarations;
 pub mod execution;
 pub mod gitops;

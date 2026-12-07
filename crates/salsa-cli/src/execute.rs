@@ -30,7 +30,8 @@ use orchestration::{
     },
     consumption::consume_verified,
     execution::{
-        ExecutionRequest,
+        ExecutionRequest, RETRY_MEASURE_CHECKPOINT, RETRY_MEASURE_CHECKPOINT_BRANCH,
+        checkpoint::{CheckpointRef, parse_checkpoint_note},
         closure::{self, ClosureDecision, EscalationDisposition},
         resume::REVIEW_HOLD_EXHAUSTION_MARKER,
     },
@@ -328,7 +329,30 @@ pub async fn execute_retry_inner(
             "budget raise:     stage {} ceiling ${:.2} -> ${:.2} (spend at death ${:.2})",
             raise.stage, raise.old_ceiling_usd, raise.new_ceiling_usd, raise.spend_usd
         ));
-        raise.measures()
+        let mut measures = raise.measures();
+        // MAMBO-6-04: the dead take's budget-stop checkpoint (preserved by
+        // the stage runner, carried in the escalation defect detail) rides
+        // the same free-form measures; the retried code stage resumes over
+        // it instead of rebuilding from the fresh base.
+        match budget_checkpoint_from_defects(&defects) {
+            Some(checkpoint) => {
+                narrate(format!(
+                    "checkpoint:       resume over {} (branch {})",
+                    checkpoint.sha, checkpoint.branch
+                ));
+                measures.push(format!("{RETRY_MEASURE_CHECKPOINT}={}", checkpoint.sha));
+                measures.push(format!(
+                    "{RETRY_MEASURE_CHECKPOINT_BRANCH}={}",
+                    checkpoint.branch
+                ));
+            }
+            None => narrate(
+                "checkpoint:       none recorded by the dead take; \
+                 the retry rebuilds from the fresh base"
+                    .to_owned(),
+            ),
+        }
+        measures
     } else {
         Vec::new()
     };
@@ -614,6 +638,19 @@ fn budget_class_defect(defect: &str) -> bool {
         .strip_prefix("stage-failure (")
         .and_then(|rest| rest.split_once(')'))
         .is_some_and(|(taxonomy, _)| taxonomy.to_ascii_lowercase().starts_with("budget"))
+}
+
+/// MAMBO-6-04: the budget-stop checkpoint the dead take's stage runner
+/// preserved, parsed from its budget-class escalation defects (the runner
+/// appends the [`parse_checkpoint_note`] grammar to the stage-failure
+/// detail). `None` — a fresh-base retry — when no defect carries a
+/// well-formed note, including the explicit clean-workspace
+/// `no budget-stop checkpoint` disposition.
+fn budget_checkpoint_from_defects(defects: &[String]) -> Option<CheckpointRef> {
+    defects
+        .iter()
+        .filter(|defect| budget_class_defect(defect))
+        .find_map(|defect| parse_checkpoint_note(defect))
 }
 
 /// The dead take's budget position, read from its terminal envelope's
@@ -1097,6 +1134,46 @@ mod tests {
             gate: "code".to_owned(),
             disposition,
         }
+    }
+
+    /// MAMBO-6-04 AC2→AC3 plumbing: a budget-class defect carrying the
+    /// runner's checkpoint note yields the checkpoint ref; clean-workspace
+    /// dispositions, malformed notes, and non-budget defects yield the
+    /// fresh-base `None`.
+    #[test]
+    fn budget_checkpoint_parses_only_wellformed_budget_defect_notes() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let branch = "checkpoint/01900000-0000-7000-8000-00000000dead";
+        let defects = vec![format!(
+            "stage-failure (BudgetTurnCap): agent exited with 1: boom; \
+             budget-stop checkpoint {sha} on branch {branch}"
+        )];
+        let found = budget_checkpoint_from_defects(&defects).expect("checkpoint parsed");
+        assert_eq!(found.sha, sha);
+        assert_eq!(found.branch, branch);
+
+        // Clean-workspace disposition: explicit no-checkpoint note.
+        let clean = vec![
+            "stage-failure (BudgetMidStageRefused): agent exited with 1: stop; \
+             no budget-stop checkpoint: the workspace held no work-in-progress \
+             beyond the stage baseline"
+                .to_owned(),
+        ];
+        assert_eq!(budget_checkpoint_from_defects(&clean), None);
+
+        // A note on a non-budget defect never selects a checkpoint.
+        let non_budget = vec![format!(
+            "stage-failure (Substantive): review refused; \
+             budget-stop checkpoint {sha} on branch {branch}"
+        )];
+        assert_eq!(budget_checkpoint_from_defects(&non_budget), None);
+
+        // Malformed sha parses as no checkpoint.
+        let malformed = vec![
+            "stage-failure (BudgetTurnCap): x; budget-stop checkpoint deadbeef on branch b"
+                .to_owned(),
+        ];
+        assert_eq!(budget_checkpoint_from_defects(&malformed), None);
     }
 
     /// Gap #62 invariants 2 and 3: only an escalation with an accountable

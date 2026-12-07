@@ -36,6 +36,39 @@ pub mod wiring;
 
 use uuid::Uuid;
 
+/// MAMBO-6-04: the budget-stop checkpoint grammar (note format + parse)
+/// shared between the stage runner (which writes checkpoint notes into
+/// stage-failure details) and the re-arming CLI (which parses them back
+/// out of escalation defects).
+pub use stage_runner::checkpoint;
+
+/// MAMBO-6-04: free-form retry measure carrying the dead take's
+/// budget-stop checkpoint commit a budget re-arm retry resumes over, as
+/// `execution.budget_rearm.checkpoint=<40-hex sha>`.
+pub const RETRY_MEASURE_CHECKPOINT: &str = "execution.budget_rearm.checkpoint";
+
+/// MAMBO-6-04: free-form retry measure naming the source-repository branch
+/// bearing the checkpoint commit (informational; resume fetches by sha).
+pub const RETRY_MEASURE_CHECKPOINT_BRANCH: &str = "execution.budget_rearm.checkpoint_branch";
+
+/// The checkpoint commit a budget re-arm dispatch asks the retried code
+/// stage to resume over, parsed from the request's free-form retry
+/// measures. Fail-closed: anything but exactly one well-formed
+/// `execution.budget_rearm.checkpoint=<40-hex>` entry yields `None` (and
+/// the retry rebuilds from the fresh base — never a dispatch failure).
+#[must_use]
+pub fn rearm_resume_checkpoint(retry_measures: &[String]) -> Option<String> {
+    let mut values = retry_measures
+        .iter()
+        .filter_map(|measure| measure.strip_prefix(RETRY_MEASURE_CHECKPOINT))
+        .filter_map(|rest| rest.strip_prefix('='));
+    let sha = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    (sha.len() == 40 && sha.bytes().all(|byte| byte.is_ascii_hexdigit())).then(|| sha.to_owned())
+}
+
 /// The durable execution request (E-SALSA-2-11-03). Everything admission
 /// needs is carried explicitly; no field is ever inferred from mutable
 /// state. `request_id` is the execution workflow's own identity (the
@@ -104,4 +137,41 @@ pub fn is_sha256_digest(value: &str) -> bool {
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     })
+}
+
+#[cfg(test)]
+mod checkpoint_measure_tests {
+    use super::*;
+
+    const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    #[test]
+    fn rearm_resume_checkpoint_parses_exactly_one_wellformed_measure() {
+        let measures = vec![
+            "execution.budget_rearm.stage=code".to_owned(),
+            format!("{RETRY_MEASURE_CHECKPOINT}={SHA}"),
+            format!("{RETRY_MEASURE_CHECKPOINT_BRANCH}=checkpoint/abc"),
+        ];
+        assert_eq!(rearm_resume_checkpoint(&measures), Some(SHA.to_owned()));
+    }
+
+    #[test]
+    fn rearm_resume_checkpoint_fails_closed_on_malformed_or_ambiguous_input() {
+        // Absent, short sha, non-hex, duplicated, and branch-only inputs
+        // all resolve to a fresh-base retry — never a dispatch failure.
+        let cases: Vec<Vec<String>> = vec![
+            vec![],
+            vec![format!("{RETRY_MEASURE_CHECKPOINT}=deadbeef")],
+            vec![format!("{RETRY_MEASURE_CHECKPOINT}={}", "z".repeat(40))],
+            vec![
+                format!("{RETRY_MEASURE_CHECKPOINT}={SHA}"),
+                format!("{RETRY_MEASURE_CHECKPOINT}={SHA}"),
+            ],
+            vec![format!("{RETRY_MEASURE_CHECKPOINT_BRANCH}=checkpoint/abc")],
+            vec![RETRY_MEASURE_CHECKPOINT.to_owned()],
+        ];
+        for measures in cases {
+            assert_eq!(rearm_resume_checkpoint(&measures), None, "{measures:?}");
+        }
+    }
 }

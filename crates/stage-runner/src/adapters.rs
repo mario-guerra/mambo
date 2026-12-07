@@ -252,11 +252,12 @@ pub fn claude_exec_argv(
 }
 
 /// Deterministic instruction assembly: verified skill text, stage identity,
-/// materialized input locations, the declarations contract when the stage's
-/// materialized diff touches guard-policed paths (SALSA-3-40), the shared
-/// conformance rubric with the mandated self-audit for builder stages
-/// (MAMBO-5-11), and the exact output protocol for the stage. Carries no
-/// credentials.
+/// materialized input locations, the resume-over-checkpoint note when a
+/// budget re-arm retry resumes over the dead take's work-in-progress
+/// (MAMBO-6-04), the declarations contract when the stage's materialized
+/// diff touches guard-policed paths (SALSA-3-40), the shared conformance
+/// rubric with the mandated self-audit for builder stages (MAMBO-5-11),
+/// and the exact output protocol for the stage. Carries no credentials.
 #[must_use]
 pub fn build_instructions(
     stage_name: &str,
@@ -264,6 +265,7 @@ pub fn build_instructions(
     input_names: &[String],
     pinned_base: &str,
     declaration_findings: &BTreeMap<String, BTreeSet<String>>,
+    resumed_checkpoint: Option<&str>,
 ) -> String {
     let mut instructions = String::new();
     instructions.push_str(skill);
@@ -280,6 +282,20 @@ pub fn build_instructions(
                 "- input `{name}`: {CONTAINER_WORKSPACE}/{INPUT_DIR}/{name}\n"
             ));
         }
+    }
+    // MAMBO-6-04: a budget re-arm retry resumes over the dead take's
+    // checkpointed work-in-progress. The goal is unchanged; only the
+    // starting tree differs from a fresh take.
+    if let Some(checkpoint) = resumed_checkpoint {
+        instructions.push_str(&format!(
+            "\n## Resuming over your own prior work-in-progress\n\
+             The previous take of this stage was stopped by a budget limit \
+             and its work-in-progress was preserved as checkpoint commit \
+             `{checkpoint}`. The workspace is already checked out at that \
+             checkpoint: it contains your own prior partial work. The \
+             original goal is unchanged — continue from the current tree \
+             instead of starting over, and commit further work on top.\n"
+        ));
     }
     if matches!(stage_name, "code" | "fix")
         && let Some(contract) =
@@ -823,6 +839,7 @@ mod tests {
             &["ticket".to_owned(), "prior-findings".to_owned()],
             "base",
             &no_findings,
+            None,
         );
         assert!(text.starts_with("SKILL BODY"));
         assert!(text.contains("/workspace/.salsa-stage-input/ticket"));
@@ -830,8 +847,24 @@ mod tests {
         assert!(text.contains(".salsa-stage-output/review.md"));
         assert!(text.contains("review-findings.json"));
 
-        let code = build_instructions("code", "SKILL", &[], "base", &no_findings);
+        let code = build_instructions("code", "SKILL", &[], "base", &no_findings, None);
         assert!(code.contains("Commit your changes"));
+    }
+
+    /// MAMBO-6-04: a resumed code stage is told, in its prompt inputs, that
+    /// it resumes over its own prior work-in-progress with the goal
+    /// unchanged; a fresh take carries no such section.
+    #[test]
+    fn resumed_code_stage_instructions_carry_the_checkpoint_note() {
+        let no_findings = BTreeMap::new();
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let resumed = build_instructions("code", "SKILL", &[], "base", &no_findings, Some(sha));
+        assert!(resumed.contains("## Resuming over your own prior work-in-progress"));
+        assert!(resumed.contains(sha));
+        assert!(resumed.contains("original goal is unchanged"));
+
+        let fresh = build_instructions("code", "SKILL", &[], "base", &no_findings, None);
+        assert!(!fresh.contains("Resuming over"));
     }
 
     /// SALSA-3-40 criterion 1: with a diff touching `tests/`, the code-stage
@@ -848,7 +881,7 @@ mod tests {
         let base = [file("crates/a/tests/t.rs", "old"), file("src/lib.rs", "a")];
         let result = [file("crates/a/tests/t.rs", "new"), file("src/lib.rs", "a")];
         let findings = crate::declarations::guarded_findings(&base, &result).unwrap();
-        let text = build_instructions("code", "SKILL", &[], "pinned-base", &findings);
+        let text = build_instructions("code", "SKILL", &[], "pinned-base", &findings, None);
         assert!(text.contains("## Publication declarations contract"));
         assert!(text.contains(".salsa/deletion-declarations.toml"));
         assert!(text.contains("`crates/a/tests/t.rs` [test-path]"));
@@ -863,7 +896,7 @@ mod tests {
         )
         .unwrap();
         for stage in ["code", "fix"] {
-            let text = build_instructions(stage, "SKILL", &[], "pinned-base", &clean);
+            let text = build_instructions(stage, "SKILL", &[], "pinned-base", &clean, None);
             assert!(
                 !text.contains("Publication declarations contract"),
                 "{stage}"
@@ -871,7 +904,7 @@ mod tests {
         }
 
         // Policed findings never leak into review instructions.
-        let review = build_instructions("review", "SKILL", &[], "pinned-base", &findings);
+        let review = build_instructions("review", "SKILL", &[], "pinned-base", &findings, None);
         assert!(!review.contains("Publication declarations contract"));
     }
 
@@ -882,9 +915,9 @@ mod tests {
     #[test]
     fn rubric_block_is_identical_across_code_fix_and_review_instructions() {
         let no_findings = BTreeMap::new();
-        let code = build_instructions("code", "SKILL", &[], "base", &no_findings);
-        let fix = build_instructions("fix", "SKILL", &[], "base", &no_findings);
-        let review = build_instructions("review", "SKILL", &[], "base", &no_findings);
+        let code = build_instructions("code", "SKILL", &[], "base", &no_findings, None);
+        let fix = build_instructions("fix", "SKILL", &[], "base", &no_findings, None);
+        let review = build_instructions("review", "SKILL", &[], "base", &no_findings, None);
         for (stage, text) in [("code", &code), ("fix", &fix), ("review", &review)] {
             assert!(
                 text.contains(CONFORMANCE_RUBRIC),
@@ -913,7 +946,7 @@ mod tests {
         let no_findings = BTreeMap::new();
         let audit_heading = "## Mandatory final step: acceptance-criteria self-audit";
         for stage in ["code", "fix"] {
-            let text = build_instructions(stage, "SKILL", &[], "base", &no_findings);
+            let text = build_instructions(stage, "SKILL", &[], "base", &no_findings, None);
             let audit_at = text.find(audit_heading).unwrap_or_else(|| {
                 panic!("{stage} instructions must carry the mandated self-audit")
             });
@@ -935,7 +968,7 @@ mod tests {
                 "{stage}"
             );
         }
-        let review = build_instructions("review", "SKILL", &[], "base", &no_findings);
+        let review = build_instructions("review", "SKILL", &[], "base", &no_findings, None);
         assert!(!review.contains(audit_heading));
     }
 
@@ -945,14 +978,14 @@ mod tests {
     #[test]
     fn fix_instructions_require_the_finding_id_map() {
         let no_findings = BTreeMap::new();
-        let fix = build_instructions("fix", "SKILL", &[], "base", &no_findings);
+        let fix = build_instructions("fix", "SKILL", &[], "base", &no_findings, None);
         assert!(fix.contains("## Finding brief (required)"));
         assert!(fix.contains("by its id"));
         assert!(
             fix.contains("map each finding id \u{2192} what changed \u{2192} how it was verified")
         );
         for stage in ["code", "review"] {
-            let text = build_instructions(stage, "SKILL", &[], "base", &no_findings);
+            let text = build_instructions(stage, "SKILL", &[], "base", &no_findings, None);
             assert!(!text.contains("## Finding brief (required)"), "{stage}");
         }
     }

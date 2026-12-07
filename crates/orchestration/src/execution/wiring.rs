@@ -33,7 +33,6 @@ use stage_runner::execution::{
 };
 use uuid::Uuid;
 
-use super::ExecutionRequest;
 use super::admission::{AdmissionError, admit};
 use super::engine::{
     DriverFailure, DriverStageOutcome, EngineConfig, StageAccounting, StageDriver,
@@ -49,6 +48,7 @@ use super::resume::{
     validate_granted_review_loops,
 };
 use super::transcripts::PostgresTranscripts;
+use super::{ExecutionRequest, rearm_resume_checkpoint};
 
 /// Provenance version of the execution composition recorded in evidence.
 pub const EXECUTION_WORKFLOW_VERSION: &str = "execution-workflow.v1";
@@ -330,6 +330,18 @@ fn event_attributes(event: &ExecutionEvent) -> Vec<(&'static str, AttributeValue
         ExecutionEvent::TranscriptWriteDegraded { detail } => {
             vec![("detail", AttributeValue::Text(detail.clone()))]
         }
+        // MAMBO-6-04: checkpoint identifiers and the operator-visible
+        // fresh-base fallback diagnostic — never workspace content.
+        ExecutionEvent::CheckpointCommitted { sha, branch } => vec![
+            ("sha", AttributeValue::Text(sha.clone())),
+            ("branch", AttributeValue::Text(branch.clone())),
+        ],
+        ExecutionEvent::CheckpointResumed { head } => {
+            vec![("head", AttributeValue::Text(head.clone()))]
+        }
+        ExecutionEvent::CheckpointResumeFallback { detail } => {
+            vec![("detail", AttributeValue::Text(detail.clone()))]
+        }
         _ => Vec::new(),
     }
 }
@@ -399,10 +411,17 @@ pub struct RunnerStageDriver {
     budget_usd: f64,
     spent_usd: f64,
     spans: Option<ExecutionSpans>,
+    /// MAMBO-6-04: the dead take's budget-stop checkpoint commit a budget
+    /// re-arm retry resumes its code stage over. `None` everywhere else.
+    resume_checkpoint: Option<String>,
 }
 
 impl RunnerStageDriver {
     #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "construction over already-validated dispatch state"
+    )]
     pub fn new(
         runtime: ExecutionRuntime,
         store: ArtifactStore,
@@ -411,6 +430,7 @@ impl RunnerStageDriver {
         repository: String,
         budget_usd: f64,
         spans: Option<ExecutionSpans>,
+        resume_checkpoint: Option<String>,
     ) -> Self {
         Self {
             runtime,
@@ -421,6 +441,7 @@ impl RunnerStageDriver {
             budget_usd,
             spent_usd: 0.0,
             spans,
+            resume_checkpoint,
         }
     }
 
@@ -551,6 +572,14 @@ impl RunnerStageDriver {
             remaining_request_usd: (self.budget_usd - self.spent_usd).max(0.0),
             gateway_sandbox_host,
             harness,
+            // MAMBO-6-04: only the code stage of a budget re-arm retry
+            // resumes over the dead take's checkpoint; every other stage
+            // of the retried take materializes its inputs exactly as a
+            // fresh take would.
+            resume_checkpoint: self
+                .resume_checkpoint
+                .clone()
+                .filter(|_| stage_name == "code"),
         };
         let mut deps = ExecutionDeps {
             repository_root: &self.runtime.repository_root,
@@ -842,6 +871,10 @@ pub async fn drive_execution(
             return refusal;
         }
         Ok((admission, consumption)) => {
+            // MAMBO-6-04: a budget re-arm retry carries the dead take's
+            // checkpoint in its free-form retry measures; the driver
+            // resumes the code stage over it.
+            let resume_checkpoint = rearm_resume_checkpoint(&request.retry_measures);
             let mut driver = RunnerStageDriver::new(
                 runtime,
                 store.clone(),
@@ -850,6 +883,7 @@ pub async fn drive_execution(
                 admission.target.repository.clone(),
                 config.budget_usd,
                 spans,
+                resume_checkpoint,
             );
             run_execution(
                 request,
@@ -935,6 +969,7 @@ pub async fn drive_test_resume(
                 target.repository,
                 config.budget_usd,
                 spans,
+                None,
             );
             run_test_resume(&facts, &mut driver, &state, &evidence_store)
                 .await
@@ -1291,6 +1326,7 @@ pub async fn drive_fix_resume(
                     target.repository,
                     config.budget_usd,
                     spans,
+                    None,
                 );
                 run_fix_resume(&facts, &mut driver, &state, &store, &evidence_store)
                     .await
@@ -1423,6 +1459,16 @@ mod tests {
             ExecutionEvent::FacadeRevoked {
                 requests_served: 4,
                 budget_stop: Some("TurnCapExceeded".to_owned()),
+            },
+            ExecutionEvent::CheckpointCommitted {
+                sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+                branch: "checkpoint/0199c0de".to_owned(),
+            },
+            ExecutionEvent::CheckpointResumed {
+                head: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            },
+            ExecutionEvent::CheckpointResumeFallback {
+                detail: "checkpoint unavailable".to_owned(),
             },
             ExecutionEvent::SandboxDestroyed,
         ];

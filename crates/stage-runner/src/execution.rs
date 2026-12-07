@@ -33,6 +33,7 @@ use crate::adapters::{
     self, INPUT_DIR, OUTPUT_DIR, StageIdentityValues, TestCommand, facade_environment,
 };
 use crate::archive::ValidatedTree;
+use crate::checkpoint;
 use crate::declarations;
 use crate::gitops;
 use crate::transcript::{TranscriptRedactor, TranscriptStore, TranscriptTail, drain_with_tail};
@@ -235,6 +236,24 @@ pub enum ExecutionEvent {
     TranscriptWriteDegraded {
         detail: String,
     },
+    /// MAMBO-6-04: a budget stop preserved the workspace work-in-progress
+    /// as a marked checkpoint commit pushed to a branch in the source
+    /// repository. Identifiers only — never workspace content.
+    CheckpointCommitted {
+        sha: String,
+        branch: String,
+    },
+    /// MAMBO-6-04: the code stage of a budget re-arm retry checked out a
+    /// prior budget-stop checkpoint and resumes over it.
+    CheckpointResumed {
+        head: String,
+    },
+    /// MAMBO-6-04: a requested checkpoint resume could not materialize the
+    /// checkpoint; the stage fell back to the fresh pinned base. The
+    /// detail is a git diagnostic, never workspace content.
+    CheckpointResumeFallback {
+        detail: String,
+    },
     SandboxDestroyed,
 }
 
@@ -265,6 +284,9 @@ impl ExecutionEvent {
             Self::FacadeSettlementFailed { .. } => "settlement_failed",
             Self::FacadeRevoked { .. } => "facade_revoked",
             Self::TranscriptWriteDegraded { .. } => "transcript_write_degraded",
+            Self::CheckpointCommitted { .. } => "checkpoint_committed",
+            Self::CheckpointResumed { .. } => "checkpoint_resumed",
+            Self::CheckpointResumeFallback { .. } => "checkpoint_resume_fallback",
             Self::SandboxDestroyed => "sandbox_destroyed",
         }
     }
@@ -294,6 +316,11 @@ pub struct ExecutionRequest<'a> {
     /// deterministic test stage ignores it. Defaults to Codex: a request
     /// that never sets it behaves bit-identically to pre-harness runs.
     pub harness: adapters::Harness,
+    /// MAMBO-6-04: a budget-stop checkpoint commit (full commit id) the
+    /// code stage of a budget re-arm retry resumes over. Only valid for
+    /// the code stage. An unreachable checkpoint falls back to the fresh
+    /// pinned base with an operator-visible note — never a stage failure.
+    pub resume_checkpoint: Option<String>,
 }
 
 /// Collaborators the runner drives. All interaction goes through these
@@ -481,6 +508,22 @@ fn validate(request: &ExecutionRequest<'_>) -> Result<ExecStage, ExecutionFailur
             "pinned base is not a full commit id: {}",
             request.pinned_base
         )));
+    }
+    // MAMBO-6-04: checkpoint resume is a code-stage concern only — the
+    // retried take's fix/review/test stages materialize their patch
+    // bundles exactly as before.
+    if let Some(resume) = request.resume_checkpoint.as_deref() {
+        if !is_full_commit_id(resume) {
+            return Err(tooling(format!(
+                "resume checkpoint is not a full commit id: {resume}"
+            )));
+        }
+        if stage != ExecStage::Code {
+            return Err(tooling(format!(
+                "resume checkpoint applies only to the code stage, not {}",
+                contract.name.as_str()
+            )));
+        }
     }
     if stage.is_probabilistic() {
         if contract.skill_ref.is_none() {
@@ -735,6 +778,46 @@ fn stderr_tail(stderr: &[u8]) -> String {
         .join(" | ")
 }
 
+/// MAMBO-6-04: preserve a budget-stopped stage's work-in-progress as a
+/// marked checkpoint commit pushed to `checkpoint/<request-id>` in the
+/// source repository, and render the escalation-detail suffix carrying the
+/// disposition. Best-effort: a checkpoint failure degrades to a note and
+/// never displaces the primary budget failure. Callers run this AFTER any
+/// best-effort salvage export, so no artifact derives from the checkpoint.
+fn budget_stop_note(
+    workspace: &Path,
+    contract: &StageContract,
+    baseline: &str,
+    reason: &str,
+    events: &mut dyn EventSink,
+) -> String {
+    let branch = checkpoint::checkpoint_branch(&contract.request_id.to_string());
+    match checkpoint::preserve(
+        workspace,
+        contract.name.as_str(),
+        &branch,
+        baseline,
+        reason,
+        &[INPUT_DIR, OUTPUT_DIR],
+    ) {
+        Ok(Some(saved)) => {
+            events.record(ExecutionEvent::CheckpointCommitted {
+                sha: saved.sha.clone(),
+                branch: saved.branch.clone(),
+            });
+            format!(
+                "; {}",
+                checkpoint::checkpoint_note(&saved.sha, &saved.branch)
+            )
+        }
+        Ok(None) => format!("; {}", checkpoint::NO_CHECKPOINT_NOTE),
+        Err(error) => {
+            eprintln!("budget-stop checkpoint failed: {error}");
+            format!("; budget-stop checkpoint failed: {error}")
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "single auditable lifecycle sequence; splitting would scatter the ordered protocol"
@@ -759,12 +842,44 @@ fn execute(
     lifecycle.provisioned = true;
     deps.events.record(ExecutionEvent::WorkspaceProvisioned);
 
-    // Patch materialization happens BEFORE workload launch.
+    // Patch materialization happens BEFORE workload launch. The head after
+    // materialization is the stage baseline a budget-stop checkpoint
+    // measures work-in-progress against (MAMBO-6-04): the pinned base for
+    // the code stage, the materialized patch head for the others.
+    let mut checkpoint_baseline = request.pinned_base.clone();
     if let Some(bundle) = prepared.bundle.as_deref() {
         let head = gitops::materialize_patch(&workspace, &request.pinned_base, bundle)
             .map_err(|error| tooling(format!("patch materialization failed: {error}")))?;
+        checkpoint_baseline.clone_from(&head);
         deps.events
             .record(ExecutionEvent::PatchMaterialized { head });
+    }
+
+    // MAMBO-6-04: a budget re-arm retry resumes the code stage over the
+    // dead take's budget-stop checkpoint. Fail-open to the fresh base: a
+    // missing or unreachable checkpoint is an operator-visible fallback
+    // note, never a stage failure. The checkpoint baseline deliberately
+    // stays the pinned base, so a repeat budget stop re-checkpoints the
+    // carried-forward work under this take's own branch.
+    let mut resumed_checkpoint: Option<String> = None;
+    if let Some(resume) = request.resume_checkpoint.as_deref() {
+        match gitops::checkout_detached(&workspace, resume) {
+            Ok(()) => {
+                deps.events.record(ExecutionEvent::CheckpointResumed {
+                    head: resume.to_owned(),
+                });
+                resumed_checkpoint = Some(resume.to_owned());
+            }
+            Err(error) => {
+                let detail = format!(
+                    "budget-stop checkpoint {resume} is unavailable ({error}); \
+                     resuming from the fresh pinned base"
+                );
+                eprintln!("checkpoint resume fallback: {detail}");
+                deps.events
+                    .record(ExecutionEvent::CheckpointResumeFallback { detail });
+            }
+        }
     }
 
     // SALSA-3-40: early declaration validation. Before anything launches,
@@ -998,6 +1113,7 @@ fn execute(
                 &input_names,
                 &request.pinned_base,
                 &declaration_findings,
+                resumed_checkpoint.as_deref(),
             );
             deps.events.record(ExecutionEvent::HarnessSelected {
                 harness: request.harness.id().to_owned(),
@@ -1089,9 +1205,20 @@ fn execute(
             FailureTaxonomy::BudgetWallTimeCap,
             "stage deadline expired during workload execution",
         );
-        // Authorized best-effort export from the retained workspace.
+        // Authorized best-effort export from the retained workspace —
+        // BEFORE the checkpoint commit, so no exported artifact ever
+        // derives from a checkpoint commit (MAMBO-6-04 §2.1).
         if matches!(stage, ExecStage::Code | ExecStage::Fix) {
             failure.exported = best_effort_export(&workspace, &request.pinned_base, deps);
+        }
+        if stage.is_probabilistic() {
+            failure.detail.push_str(&budget_stop_note(
+                &workspace,
+                contract,
+                &checkpoint_baseline,
+                "BudgetWallTimeCap",
+                deps.events,
+            ));
         }
         return Err(failure);
     }
@@ -1125,15 +1252,26 @@ fn execute(
             .revocation
             .as_ref()
             .and_then(|stop| stop.budget_stop.clone());
+        let stopped_on_budget = budget_stop.is_some();
         let taxonomy = budget_stop.map_or(FailureTaxonomy::Substantive, budget_taxonomy);
-        return Err(ExecutionFailure::new(
-            taxonomy,
-            format!(
-                "agent exited with {}: {}",
-                exit_code.map_or_else(|| "signal".to_owned(), |code| code.to_string()),
-                stderr_tail(&stderr)
-            ),
-        ));
+        let mut detail = format!(
+            "agent exited with {}: {}",
+            exit_code.map_or_else(|| "signal".to_owned(), |code| code.to_string()),
+            stderr_tail(&stderr)
+        );
+        // MAMBO-6-04: a budget stop preserves the workspace WIP as a
+        // marked checkpoint commit; the escalation detail carries the
+        // checkpoint ref (or says there was nothing to preserve).
+        if stopped_on_budget {
+            detail.push_str(&budget_stop_note(
+                &workspace,
+                contract,
+                &checkpoint_baseline,
+                &format!("{taxonomy:?}"),
+                deps.events,
+            ));
+        }
+        return Err(ExecutionFailure::new(taxonomy, detail));
     }
 
     let requests_served = lifecycle

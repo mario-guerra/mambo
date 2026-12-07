@@ -18,6 +18,7 @@ use contracts::{StageContract, StageVerdict};
 use model_gateway::{BudgetStop, FacadeEvent, StageBudget};
 use sandbox::{GatewayEndpoint, SandboxError, StageCompletion};
 use stage_runner::FailureTaxonomy;
+use stage_runner::checkpoint::{self, parse_checkpoint_note};
 use stage_runner::execution::{
     EventSink, ExecutionCas, ExecutionDeps, ExecutionError, ExecutionEvent, ExecutionRequest,
     FacadeAccess, FacadeLease, FacadeRegisterError, FacadeStop, StageSandbox, WorkloadChild,
@@ -72,6 +73,22 @@ fn head_of(dir: &Path) -> String {
         .args(["rev-parse", "HEAD"])
         .output()
         .unwrap();
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+/// Trimmed stdout of a git invocation that must succeed.
+fn git_out(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .expect("spawn git");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
@@ -419,6 +436,9 @@ enum WorkloadScript {
     /// Write an untracked file outside the runner-owned directories, then
     /// exit 0: a passing test over a tree the commit cannot represent.
     TaintAndExitZero,
+    /// Write an uncommitted work-in-progress file, then exit 1: the shape
+    /// of an agent cut down mid-flight by a budget stop (MAMBO-6-04).
+    TaintAndFail,
     /// Commit a group-writable (0664) file and an executable (0755) file,
     /// then exit 0: capture must canonicalize to a publishable tree
     /// (SALSA-3-14, the SALSA-3-06 mode-664 defect shape).
@@ -512,6 +532,12 @@ impl WorkloadChild for FakeChild {
                     b"workload failed loudly".to_vec()
                 },
             }),
+            WorkloadScript::TaintAndFail => Ok(WorkloadWait::Exited {
+                success: false,
+                exit_code: Some(1),
+                stdout: self.join_stdout(),
+                stderr: b"stopped by budget mid-flight".to_vec(),
+            }),
             WorkloadScript::ExitSequence(codes) => {
                 let code = codes[self.index];
                 Ok(WorkloadWait::Exited {
@@ -581,6 +607,9 @@ impl WorkloadSupervisor for FakeSupervisor {
             }
             WorkloadScript::TaintAndExitZero => {
                 fs::write(workspace.join("stray.txt"), "untracked\n").unwrap();
+            }
+            WorkloadScript::TaintAndFail => {
+                fs::write(workspace.join("wip.txt"), "half-finished work\n").unwrap();
             }
             WorkloadScript::CommitModeVariantsAndExitZero => {
                 fs::write(workspace.join("notes.md"), "group writable\n").unwrap();
@@ -712,6 +741,7 @@ struct Harness {
     skill_root: tempfile::TempDir,
     gateway_sandbox_host: Option<String>,
     harness: stage_runner::adapters::Harness,
+    resume_checkpoint: Option<String>,
 }
 
 impl Harness {
@@ -772,6 +802,7 @@ impl Harness {
             skill_root,
             gateway_sandbox_host: Some("host.docker.internal".to_owned()),
             harness: stage_runner::adapters::Harness::default(),
+            resume_checkpoint: None,
         }
     }
 
@@ -783,6 +814,7 @@ impl Harness {
             remaining_request_usd: 10.0,
             gateway_sandbox_host: self.gateway_sandbox_host.clone(),
             harness: self.harness,
+            resume_checkpoint: self.resume_checkpoint.clone(),
         };
         let mut deps = ExecutionDeps {
             repository_root: self.skill_root.path(),
@@ -1819,4 +1851,297 @@ fn deterministic_test_stage_never_opens_a_transcript() {
     assert_eq!(report.verdict, StageVerdict::Pass);
     assert!(harness.transcripts.opened_stages.is_empty());
     assert!(harness.transcripts.chunks.lock().unwrap().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// MAMBO-6-04: budget-stop checkpoints and resume-over-checkpoint
+// ---------------------------------------------------------------------------
+
+/// MAMBO-6-04 AC1 + AC2: a budget stop over a dirty workspace leaves one
+/// explicitly-marked checkpoint commit on a `checkpoint/<request-id>`
+/// branch in the source repository — never on `main` — the escalation
+/// detail carries the checkpoint sha and branch in the parseable note
+/// grammar, and no artifact or CAS record derives from the checkpoint.
+#[test]
+fn budget_stop_with_dirty_workspace_leaves_a_marked_checkpoint() {
+    let mut harness = Harness::new("code", WorkloadScript::TaintAndFail);
+    harness.facade.stop = FacadeStop {
+        requests_served: 7,
+        budget_stop: Some(BudgetStop::TurnCapExceeded),
+    };
+    let error = failure(harness.run().unwrap_err());
+    assert_eq!(error.taxonomy, FailureTaxonomy::BudgetTurnCap);
+
+    // AC2: the escalation detail carries the machine-parseable note.
+    let found = parse_checkpoint_note(&error.detail).expect("detail carries the checkpoint note");
+    let expected_branch = checkpoint::checkpoint_branch(&harness.contract.request_id.to_string());
+    assert_eq!(found.branch, expected_branch);
+
+    // AC1: the branch tip in the SOURCE repository is the checkpoint, and
+    // its subject carries the unambiguous marker prefix.
+    let repo = &harness.fixture.repo;
+    let tip = git_out(
+        repo,
+        &["rev-parse", &format!("refs/heads/{expected_branch}")],
+    );
+    assert_eq!(tip, found.sha);
+    let subject = git_out(repo, &["log", "-1", "--format=%s", &found.sha]);
+    assert!(
+        subject.starts_with("checkpoint(code): budget stop"),
+        "marked subject: {subject}"
+    );
+    let wip = git_out(repo, &["show", &format!("{}:wip.txt", found.sha)]);
+    assert_eq!(wip, "half-finished work");
+
+    // Never on main: the default branch is untouched.
+    assert_eq!(
+        git_out(repo, &["rev-parse", "refs/heads/main"]),
+        harness.fixture.base
+    );
+
+    // No artifact, verdict, or evidence record derives from the
+    // checkpoint: nothing was exported and nothing reached the CAS.
+    assert!(error.exported.is_empty(), "no export from a budget exit");
+    assert!(harness.cas.media_types.is_empty(), "no CAS writes");
+    assert!(harness.event_names().contains(&"checkpoint_committed"));
+    assert!(harness.sandbox.destroyed, "cleanup unchanged");
+}
+
+/// MAMBO-6-04 AC5: a clean-workspace budget stop produces no checkpoint
+/// commit, no checkpoint branch, and the escalation says so explicitly.
+#[test]
+fn clean_workspace_budget_stop_checkpoints_nothing_and_says_so() {
+    let mut harness = Harness::new("code", WorkloadScript::Exit(1));
+    harness.facade.stop = FacadeStop {
+        requests_served: 2,
+        budget_stop: Some(BudgetStop::MidStageInputCostExceedsRemaining),
+    };
+    let error = failure(harness.run().unwrap_err());
+    assert_eq!(error.taxonomy, FailureTaxonomy::BudgetMidStageRefused);
+    assert!(
+        error.detail.contains(checkpoint::NO_CHECKPOINT_NOTE),
+        "escalation states the no-checkpoint disposition: {}",
+        error.detail
+    );
+    assert_eq!(parse_checkpoint_note(&error.detail), None);
+    assert_eq!(
+        git_out(&harness.fixture.repo, &["branch", "--list", "checkpoint/*"]),
+        "",
+        "no checkpoint branch appears in the source repository"
+    );
+    assert!(!harness.event_names().contains(&"checkpoint_committed"));
+}
+
+/// The same disposition holds for a non-budget failure: a substantive
+/// agent exit must never checkpoint (the take is impeached, not stopped
+/// by budget), so no note and no branch appear.
+#[test]
+fn substantive_failures_never_checkpoint() {
+    let mut harness = Harness::new("code", WorkloadScript::TaintAndFail);
+    let error = failure(harness.run().unwrap_err());
+    assert_eq!(error.taxonomy, FailureTaxonomy::Substantive);
+    assert!(!error.detail.contains("checkpoint"), "{}", error.detail);
+    assert_eq!(
+        git_out(&harness.fixture.repo, &["branch", "--list", "checkpoint/*"]),
+        ""
+    );
+}
+
+/// A wall-clock budget timeout checkpoints committed-but-unexported work
+/// AFTER the best-effort salvage export, so the salvage bundle never
+/// contains the checkpoint commit (MAMBO-6-04 §2.1: nothing attested
+/// derives from a checkpoint).
+#[test]
+fn wall_time_budget_stop_checkpoints_after_the_salvage_export() {
+    let mut harness = Harness::new("code", WorkloadScript::CommitAndHang);
+    harness.sandbox.quiesce_behavior = QuiesceBehavior::TimedOut;
+    let error = failure(harness.run().unwrap_err());
+    assert_eq!(error.taxonomy, FailureTaxonomy::BudgetWallTimeCap);
+
+    // Salvage export still happens and carries ONLY the agent commit.
+    assert_eq!(error.exported.len(), 1, "best-effort bundle export");
+    let bundle = harness.cas.objects[&error.exported[0].digest].clone();
+    let header = stage_runner::gitops::parse_bundle_header(&bundle).unwrap();
+    let salvage_head = header.head().unwrap();
+    let found = parse_checkpoint_note(&error.detail).expect("timeout detail carries the note");
+    assert_ne!(
+        found.sha, salvage_head,
+        "the checkpoint commit sits on top of the salvaged head, never inside it"
+    );
+    let subject = git_out(
+        &harness.fixture.repo,
+        &["log", "-1", "--format=%s", &found.sha],
+    );
+    assert!(subject.starts_with("checkpoint(code): budget stop"));
+    // The checkpoint's parent is the salvaged agent commit: committed
+    // work is carried forward even when the worktree itself was clean.
+    let parent = git_out(
+        &harness.fixture.repo,
+        &["rev-parse", &format!("{}^", found.sha)],
+    );
+    assert_eq!(parent, salvage_head);
+}
+
+/// MAMBO-6-04 AC3: the code stage of a budget re-arm retry materializes
+/// its workspace over the dead take's checkpoint — the prior WIP file is
+/// present and rides into the exported patch — and the agent instructions
+/// state the resume with the original goal unchanged.
+#[test]
+fn budget_rearm_retry_resumes_the_code_stage_over_the_checkpoint() {
+    // First take: budget-dies with uncommitted WIP; checkpoint preserved.
+    let mut first = Harness::new("code", WorkloadScript::TaintAndFail);
+    first.facade.stop = FacadeStop {
+        requests_served: 3,
+        budget_stop: Some(BudgetStop::TurnCapExceeded),
+    };
+    let error = failure(first.run().unwrap_err());
+    let found = parse_checkpoint_note(&error.detail).expect("checkpoint recorded");
+
+    // Retried take over the same source repository, told to resume.
+    let fixture = first.fixture;
+    let mut second = Harness::with_fixture("code", WorkloadScript::CommitAndSucceed, fixture, None);
+    second.resume_checkpoint = Some(found.sha.clone());
+    let report = second.run().unwrap();
+    assert_eq!(report.verdict, StageVerdict::Report);
+    assert!(second.event_names().contains(&"checkpoint_resumed"));
+
+    // The stage is told, in its prompt inputs, that it resumes over its
+    // own prior work-in-progress (the instructions ride the exec argv).
+    let argv = second.supervisor.state.borrow().started_argv[0].join(" ");
+    assert!(argv.contains("Resuming over your own prior work-in-progress"));
+    assert!(argv.contains(&found.sha));
+    assert!(argv.contains("original goal is unchanged"));
+
+    // The exported patch bundle rides over the checkpoint: materializing
+    // it onto a fresh pinned-base clone yields the sentinel WIP file, the
+    // marked checkpoint commit in history, and the new agent commit.
+    let patch = report
+        .artifacts
+        .iter()
+        .find(|artifact| artifact.name == "patch.v1")
+        .expect("patch exported");
+    let bundle = second.cas.objects[&patch.digest].clone();
+    let verify = second.fixture.root.join("resume-verify");
+    let output = Command::new("git")
+        .args([
+            "clone",
+            "--quiet",
+            second.fixture.repo.to_str().unwrap(),
+            verify.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    git_in(
+        &verify,
+        &["checkout", "--quiet", "--detach", &second.fixture.base],
+    );
+    let head =
+        stage_runner::gitops::materialize_patch(&verify, &second.fixture.base, &bundle).unwrap();
+    assert_eq!(head, report.head.clone().unwrap());
+    assert_eq!(
+        git_out(&verify, &["show", "HEAD:wip.txt"]),
+        "half-finished work",
+        "the dead take's WIP survives into the resumed take's output"
+    );
+    let log = git_out(
+        &verify,
+        &[
+            "log",
+            "--format=%s",
+            &format!("{}..HEAD", second.fixture.base),
+        ],
+    );
+    assert!(log.contains("checkpoint(code): budget stop"));
+    assert!(log.contains("agent commit"));
+}
+
+/// MAMBO-6-04 AC4: a missing or unreachable checkpoint falls back to
+/// today's fresh-base behavior with an operator-visible fallback event;
+/// the stage itself succeeds untouched and gets no resume note.
+#[test]
+fn unreachable_checkpoint_falls_back_to_the_fresh_base_visibly() {
+    let mut harness = Harness::new("code", WorkloadScript::CommitAndSucceed);
+    harness.resume_checkpoint = Some("a".repeat(40));
+    let report = harness.run().unwrap();
+    assert_eq!(report.verdict, StageVerdict::Report);
+
+    let events = harness.event_names();
+    assert!(events.contains(&"checkpoint_resume_fallback"));
+    assert!(!events.contains(&"checkpoint_resumed"));
+    assert!(
+        harness.events.0.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CheckpointResumeFallback { detail }
+                if detail.contains("resuming from the fresh pinned base")
+        )),
+        "fallback carries an operator-legible diagnostic"
+    );
+    let argv = harness.supervisor.state.borrow().started_argv[0].join(" ");
+    assert!(
+        !argv.contains("Resuming over"),
+        "no resume note on fallback"
+    );
+}
+
+/// A resume checkpoint on any stage but code fails closed at validation,
+/// before any lifecycle work.
+#[test]
+fn resume_checkpoint_applies_only_to_the_code_stage() {
+    let mut harness = Harness::new("review", WorkloadScript::ReviewAndSucceed);
+    harness.resume_checkpoint = Some("a".repeat(40));
+    let error = failure(harness.run().unwrap_err());
+    assert_eq!(error.taxonomy, FailureTaxonomy::Tooling);
+    assert!(error.detail.contains("only to the code stage"));
+    assert!(harness.event_names().is_empty(), "no lifecycle started");
+
+    let mut harness = Harness::new("code", WorkloadScript::CommitAndSucceed);
+    harness.resume_checkpoint = Some("not-a-sha".to_owned());
+    let error = failure(harness.run().unwrap_err());
+    assert_eq!(error.taxonomy, FailureTaxonomy::Tooling);
+    assert!(error.detail.contains("not a full commit id"));
+}
+
+/// MAMBO-6-04 AC6: a source repository bearing a checkpoint branch is a
+/// plain repository to every other subsystem. The deterministic test
+/// stage — whose result tree is the publication input — produces
+/// byte-identical artifacts before and after a real budget-stop
+/// checkpoint lands in the source repository.
+#[test]
+fn checkpoint_bearing_branches_are_plain_branches_to_other_subsystems() {
+    let fixture = fixture();
+    let patch = patch_bundle(&fixture);
+
+    // Baseline: test stage over the pristine source repository.
+    let mut before = Harness::with_fixture(
+        "test",
+        WorkloadScript::Exit(0),
+        fixture,
+        Some(patch.clone()),
+    );
+    let report_before = before.run().unwrap();
+    assert_eq!(report_before.verdict, StageVerdict::Pass);
+
+    // Land a REAL checkpoint via the production path: a code take dies on
+    // budget with WIP, checkpointing onto a branch in the same repo.
+    let fixture = before.fixture;
+    let mut dying = Harness::with_fixture("code", WorkloadScript::TaintAndFail, fixture, None);
+    dying.facade.stop = FacadeStop {
+        requests_served: 1,
+        budget_stop: Some(BudgetStop::TurnCapExceeded),
+    };
+    let error = failure(dying.run().unwrap_err());
+    parse_checkpoint_note(&error.detail).expect("checkpoint landed");
+
+    // Same test stage, same patch, checkpoint branch now present: every
+    // artifact digest is byte-identical.
+    let fixture = dying.fixture;
+    let mut after = Harness::with_fixture("test", WorkloadScript::Exit(0), fixture, Some(patch));
+    let report_after = after.run().unwrap();
+    assert_eq!(report_after.verdict, StageVerdict::Pass);
+    assert_eq!(
+        report_before.artifacts, report_after.artifacts,
+        "publication inputs are byte-identical over a checkpoint-bearing repository"
+    );
+    assert_eq!(report_before.head, report_after.head);
 }
