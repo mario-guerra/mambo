@@ -32,6 +32,7 @@ use orchestration::{
     execution::{
         ExecutionRequest,
         closure::{self, ClosureDecision, EscalationDisposition},
+        resume::REVIEW_HOLD_EXHAUSTION_MARKER,
     },
 };
 use uuid::Uuid;
@@ -204,13 +205,17 @@ pub(crate) enum RetryOutcome {
     AwaitingHuman { tier: contracts::RiskTier },
 }
 
-/// Re-arms a converged plan after an environment-rejected execution
-/// (gap #62): verifies the parked escalation carries an accountable
-/// REJECT disposition and only environment-class (Tooling stage-failure)
-/// defects, mints a fresh dispatch approval under the same risk-tiers.v0
-/// rules as initial auto-approval, and dispatches a new execution whose
-/// request id is derived deterministically from the dead execution id so
-/// a concurrent second re-arm converges on the same Restate workflow key.
+/// Re-arms a converged plan after a rejected execution whose defects
+/// impeach the environment (gap #62) or the code take (gap #77) — never
+/// the plan: verifies the parked escalation carries an accountable REJECT
+/// disposition and only re-armable defects, mints a fresh dispatch
+/// approval under the same risk-tiers.v0 rules as initial auto-approval,
+/// and dispatches a new execution whose request id is derived
+/// deterministically from the dead execution id so a concurrent second
+/// re-arm converges on the same Restate workflow key. Both lanes dispatch
+/// the identical fresh request: a quality re-arm is a new code take
+/// against the same converged plan with a FULL review-hold budget, not a
+/// continuation of the dead one.
 async fn execute_retry_inner(
     pool: &sqlx::PgPool,
     identity: &identity::IdentityPolicy,
@@ -223,12 +228,20 @@ async fn execute_retry_inner(
     let (ticket_index, member_id, dead_execution_id) =
         rearm_target(&decision).map_err(CommandFailure::new)?;
 
-    // Requirement: only environment faults re-arm. The dead execution's
-    // terminal escalation must diagnose exclusively Tooling-class stage
-    // failures; anything else (model/content defects, in-doubt markers,
-    // admission refusals, or an absent diagnosis) refuses legibly.
+    // Requirement: only environment or quality faults re-arm — tooling
+    // failures impeach the environment, quality failures impeach the code
+    // take, and neither impeaches the converged plan. Anything else
+    // (in-doubt markers, admission refusals, unrecognized taxonomy tokens,
+    // or an absent diagnosis) refuses legibly.
     let defects = dead_execution_defects(pool, dead_execution_id).await?;
-    environment_defect_class(dead_execution_id, &defects).map_err(CommandFailure::new)?;
+    let lane = rearm_defect_class(dead_execution_id, &defects).map_err(CommandFailure::new)?;
+    println!(
+        "re-arm lane:      {}",
+        match lane {
+            RearmLane::Environment => "environment (Tooling stage failure)",
+            RearmLane::Quality => "quality (fresh code take, full review-hold budget)",
+        }
+    );
 
     // Idempotency is derived from the dead execution request id: the same
     // dead execution always re-arms to the same v7 request id, so a second
@@ -357,37 +370,93 @@ async fn dead_execution_defects(
         .unwrap_or_default())
 }
 
-/// Verifies every defect of the rejected escalation is an environment
-/// (Tooling) stage failure. The engine writes defects as
-/// `stage-failure (<taxonomy>): <detail>`; the taxonomy token is compared
-/// case-insensitively because some wiring fallbacks lowercase it. Model
-/// and content defects, in-doubt markers, admission refusals, and an
-/// empty diagnosis all refuse: those failures need a new plan, not a
-/// re-dispatch.
-fn environment_defect_class(dead_execution_id: Uuid, defects: &[String]) -> Result<(), String> {
+/// The re-armable lane a dead execution's defects select (gap #77): what
+/// a failure impeaches decides the lane, and neither lane impeaches the
+/// converged plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RearmLane {
+    /// Every defect is an environment (Tooling) stage failure (gap #62).
+    Environment,
+    /// Every defect is re-armable and at least one impeaches the code
+    /// take: a Substantive/Format stage failure or a review-hold
+    /// exhaustion. The re-arm is a fresh take with a FULL review-hold
+    /// budget — a new execution request, never a continuation.
+    Quality,
+}
+
+/// The three-way, fail-closed defect classification (gap #77). The engine
+/// writes stage failures as `stage-failure (<taxonomy>): <detail>` with
+/// the runner's taxonomy Debug token; tokens are compared
+/// case-insensitively because some wiring fallbacks lowercase them.
+/// Exhaustive over one defect set with an explicit refusing default:
+/// - `Tooling` → environment lane (exactly as today);
+/// - `Substantive`/`Format` and `review-hold-exhaustion:` defects →
+///   quality lane;
+/// - in-doubt markers, admission refusals, an absent diagnosis, any
+///   unrecognized taxonomy token, and free-text defects each refuse with
+///   their own message — an unclassifiable defect re-arms nothing.
+///
+/// A mixed environment+quality set re-arms via the quality lane (every
+/// defect is individually re-armable and a fresh take also re-enters the
+/// environment); any single non-re-armable defect refuses the whole set.
+fn rearm_defect_class(dead_execution_id: Uuid, defects: &[String]) -> Result<RearmLane, String> {
     if defects.is_empty() {
         return Err(format!(
             "cannot re-arm: execution {dead_execution_id} records no escalation defects, so \
              the failure class cannot be established; resubmit the ticket instead"
         ));
     }
+    let mut lane = RearmLane::Environment;
     for defect in defects {
-        let taxonomy = defect
+        if defect.starts_with(REVIEW_HOLD_EXHAUSTION_MARKER) {
+            lane = RearmLane::Quality;
+            continue;
+        }
+        if let Some(taxonomy) = defect
             .strip_prefix("stage-failure (")
             .and_then(|rest| rest.split_once(')'))
-            .map(|(taxonomy, _)| taxonomy);
-        match taxonomy {
-            Some(taxonomy) if taxonomy.eq_ignore_ascii_case("tooling") => {}
-            _ => {
-                return Err(format!(
-                    "cannot re-arm: execution {dead_execution_id} defect is not an environment \
-                     (Tooling) stage failure: {defect}; re-arm applies only to environment \
-                     faults; resubmit the ticket instead"
-                ));
+            .map(|(taxonomy, _)| taxonomy)
+        {
+            if taxonomy.eq_ignore_ascii_case("tooling") {
+                continue;
             }
+            if taxonomy.eq_ignore_ascii_case("substantive")
+                || taxonomy.eq_ignore_ascii_case("format")
+            {
+                lane = RearmLane::Quality;
+                continue;
+            }
+            // The explicit refusing default: an unrecognized taxonomy
+            // token re-arms nothing.
+            return Err(format!(
+                "cannot re-arm: execution {dead_execution_id} defect carries taxonomy \
+                 {taxonomy}, which is neither environment (Tooling) nor quality \
+                 (Substantive/Format) class: {defect}; an unrecognized taxonomy re-arms \
+                 nothing; resubmit the ticket instead"
+            ));
         }
+        if defect.starts_with("in-doubt-operation:") {
+            return Err(format!(
+                "cannot re-arm: execution {dead_execution_id} defect leaves an operation in \
+                 doubt: {defect}; nothing may be re-armed until the in-doubt operation is \
+                 reconciled; resubmit the ticket instead"
+            ));
+        }
+        if defect.starts_with("admission-refused:") {
+            return Err(format!(
+                "cannot re-arm: execution {dead_execution_id} was refused at admission: \
+                 {defect}; an admission refusal impeaches the request, not the environment \
+                 or the take; resubmit the ticket instead"
+            ));
+        }
+        return Err(format!(
+            "cannot re-arm: execution {dead_execution_id} defect is neither an environment \
+             (Tooling) nor a quality (Substantive/Format/review-hold-exhaustion) failure: \
+             {defect}; re-arm applies only to environment and quality faults; resubmit the \
+             ticket instead"
+        ));
     }
-    Ok(())
+    Ok(lane)
 }
 
 /// The deterministic re-arm request id: a UUIDv7-shaped digest of the dead
@@ -497,8 +566,8 @@ pub(crate) fn render_non_eligible(decision: &ClosureDecision) -> String {
              (disposition: {}); plan execution cannot continue past an escalated member{}",
             disposition.as_str(),
             if *disposition == EscalationDisposition::Rejected {
-                "; an environment-class failure can be re-armed with `salsa execute \
-                 <planning-request-id> --retry`"
+                "; an environment- or quality-class failure can be re-armed with `salsa \
+                 execute <planning-request-id> --retry`"
             } else {
                 ""
             }
@@ -775,41 +844,126 @@ mod tests {
         assert!(in_doubt.contains("in doubt"), "{in_doubt}");
     }
 
-    /// Only environment faults re-arm: every defect must be a Tooling
-    /// stage failure (either taxonomy casing the engine and its wiring
-    /// fallbacks produce). Model/content defects, in-doubt markers,
-    /// admission refusals, a mixed set, and an empty diagnosis all refuse
-    /// and point the operator at resubmission.
+    /// Gap #62: pure environment faults keep today's lane — every defect a
+    /// Tooling stage failure (either taxonomy casing the engine and its
+    /// wiring fallbacks produce) classifies as [`RearmLane::Environment`].
     #[test]
-    fn environment_defect_class_accepts_only_tooling_stage_failures() {
+    fn tooling_defects_classify_as_the_environment_lane() {
+        let dead = dead_id();
+        assert_eq!(
+            rearm_defect_class(
+                dead,
+                &["stage-failure (Tooling): sandbox image missing".to_owned()]
+            ),
+            Ok(RearmLane::Environment)
+        );
+        assert_eq!(
+            rearm_defect_class(
+                dead,
+                &[
+                    "stage-failure (tooling): docker daemon unreachable".to_owned(),
+                    "stage-failure (Tooling): registry timeout".to_owned(),
+                ]
+            ),
+            Ok(RearmLane::Environment)
+        );
+    }
+
+    /// Gap #77 (AC2, quality half): Substantive and Format stage failures
+    /// and the review-hold-exhaustion marker classify as the quality lane,
+    /// in any casing; a mixed tooling+quality set is still fully
+    /// re-armable and takes the quality lane.
+    #[test]
+    fn quality_defects_classify_as_the_quality_lane() {
+        let dead = dead_id();
+        for quality in [
+            "stage-failure (Substantive): acceptance criterion unmet".to_owned(),
+            "stage-failure (substantive): acceptance criterion unmet".to_owned(),
+            "stage-failure (Format): diff did not apply".to_owned(),
+            "stage-failure (format): diff did not apply".to_owned(),
+            "review-hold-exhaustion: review loops exhausted at attempt 3".to_owned(),
+        ] {
+            assert_eq!(
+                rearm_defect_class(dead, std::slice::from_ref(&quality)),
+                Ok(RearmLane::Quality),
+                "{quality}"
+            );
+            assert_eq!(
+                rearm_defect_class(
+                    dead,
+                    &[
+                        "stage-failure (Tooling): sandbox image missing".to_owned(),
+                        quality.clone(),
+                    ]
+                ),
+                Ok(RearmLane::Quality),
+                "mixed with {quality}"
+            );
+        }
+    }
+
+    /// Gap #77 (AC2, fail-closed half): everything outside the two lanes
+    /// refuses with a distinct, category-naming message — in-doubt
+    /// markers, admission refusals, free text, an unrecognized taxonomy
+    /// token (the explicit refusing default), and an empty diagnosis. One
+    /// such defect poisons an otherwise re-armable set.
+    #[test]
+    fn non_rearmable_defects_refuse_with_distinct_messages() {
         let dead = dead_id();
         let tooling = "stage-failure (Tooling): sandbox image missing".to_owned();
-        assert!(environment_defect_class(dead, std::slice::from_ref(&tooling)).is_ok());
-        assert!(
-            environment_defect_class(
-                dead,
-                &["stage-failure (tooling): docker daemon unreachable".to_owned()]
-            )
-            .is_ok()
-        );
 
-        for non_environment in [
-            "stage-failure (ModelOutput): plan diverged".to_owned(),
-            "in-doubt-operation: sandbox outcome unknown".to_owned(),
-            "admission-refused: approval already consumed".to_owned(),
-            "free-text defect".to_owned(),
+        for (defect, marker) in [
+            (
+                "in-doubt-operation: sandbox outcome unknown".to_owned(),
+                "in doubt",
+            ),
+            (
+                "admission-refused: approval already consumed".to_owned(),
+                "refused at admission",
+            ),
+            (
+                "stage-failure (ModelOutput): plan diverged".to_owned(),
+                "unrecognized taxonomy",
+            ),
+            (
+                "stage-failure (BudgetDailyCeiling): daily ceiling".to_owned(),
+                "unrecognized taxonomy",
+            ),
+            ("free-text defect".to_owned(), "neither an environment"),
         ] {
-            let error =
-                environment_defect_class(dead, std::slice::from_ref(&non_environment)).unwrap_err();
+            let error = rearm_defect_class(dead, std::slice::from_ref(&defect)).unwrap_err();
+            assert!(error.contains(marker), "{marker}: {error}");
             assert!(error.contains("resubmit the ticket"), "{error}");
-            let mixed = environment_defect_class(dead, &[tooling.clone(), non_environment.clone()])
-                .unwrap_err();
-            assert!(mixed.contains(&non_environment), "{mixed}");
+            let mixed = rearm_defect_class(dead, &[tooling.clone(), defect.clone()]).unwrap_err();
+            assert!(mixed.contains(&defect), "{mixed}");
         }
 
-        let empty = environment_defect_class(dead, &[]).unwrap_err();
+        let empty = rearm_defect_class(dead, &[]).unwrap_err();
         assert!(empty.contains("cannot be established"), "{empty}");
         assert!(empty.contains("resubmit the ticket"), "{empty}");
+    }
+
+    /// Gap #77 (AC1): a quality-classified rejection re-arms through the
+    /// SAME pure pipeline as the environment lane — eligibility via
+    /// [`rearm_target`], the deterministic retry identity, and the
+    /// at-most-once lineage guard — and never touches planning: the only
+    /// submission URL in this module is the `ExecutionWorkflow` ingress
+    /// (see `submit`), so no planning re-run can occur (gap #62
+    /// precedent).
+    #[test]
+    fn quality_rearm_shares_the_environment_rearm_machinery() {
+        let (_, _, dead) = rearm_target(&parked(EscalationDisposition::Rejected)).unwrap();
+        let lane = rearm_defect_class(
+            dead,
+            &["stage-failure (Substantive): acceptance criterion unmet".to_owned()],
+        )
+        .unwrap();
+        assert_eq!(lane, RearmLane::Quality);
+        let retry_id = retry_execution_request_id(dead);
+        assert_ne!(retry_id, dead);
+        assert!(ensure_first_rearm(&[dead], dead, retry_id).is_ok());
+        let second = ensure_first_rearm(&[dead, retry_id], dead, retry_id).unwrap_err();
+        assert!(second.contains("already re-armed"), "{second}");
     }
 
     /// Gap #62 invariant 4 (first half): the retry request id is a pure

@@ -2211,6 +2211,16 @@ fn escalation_resolve_command(
                          `salsa runs show {request_id}`"
                     );
                 }
+                Some(ResumeKind::Rearm {
+                    granted_review_loops,
+                }) => {
+                    println!(
+                        "re-submitted the recorded review-loop grant of \
+                         {granted_review_loops} loop(s) for {request_id}; the grant was \
+                         never exercised — the prior resume died before its first model \
+                         invocation; watch with `salsa runs show {request_id}`"
+                    );
+                }
                 Some(ResumeKind::PlanRevise) => {
                     println!(
                         "submitted answer-in-place planning resume for {request_id}; the run \
@@ -2227,12 +2237,14 @@ fn escalation_resolve_command(
 }
 
 /// Which resume flavor an accept submitted: the SALSA-3-39 test-stage
-/// resume, the gap #73 fix-stage resume under a review-loop grant, or the
-/// gap #74 answer-in-place planning resume at the revise stage.
+/// resume, the gap #73 fix-stage resume under a review-loop grant, the
+/// gap #79 re-arm of a recorded never-exercised grant, or the gap #74
+/// answer-in-place planning resume at the revise stage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResumeKind {
     Test,
     Fix { granted_review_loops: u32 },
+    Rearm { granted_review_loops: u32 },
     PlanRevise,
 }
 
@@ -2292,18 +2304,24 @@ fn clarification_answers_consumed(records: &[evidence::EvidenceRecord]) -> bool 
         .any(|envelope| orchestration::plan_resume::carries_clarification_answers(&envelope))
 }
 
-/// True when any declared-v2 record in the chain carries a
-/// granted-review-loops measure — the request already consumed its
-/// one-time grant (gap #73).
+/// True when the chain's one-time review-loop grant (gap #73) is spent.
+/// Exercised-aware (gap #79): a grant whose latest grant-carrying terminal
+/// escalated with a recorded exercise count of ZERO was never used and
+/// does not count as consumed — accepting that follow-up escalation
+/// re-submits the recorded grant. Fail-closed: a grant-carrying record
+/// without the exercised measure (every pre-existing record), a converged
+/// or exercised terminal, or a grant with no terminal yet all count as
+/// consumed, exactly as today.
 fn review_loop_grant_consumed(records: &[evidence::EvidenceRecord]) -> bool {
-    records
+    let parsed: Vec<EvidenceEnvelopeV2> = records
         .iter()
         .filter_map(|record| {
             serde_json::from_slice::<EvidenceEnvelopeV2>(&record.envelope)
                 .ok()
                 .filter(|envelope| envelope.schema_version == EVIDENCE_SCHEMA_VERSION_V2)
         })
-        .any(|envelope| orchestration::execution::resume::carries_review_loop_grant(&envelope))
+        .collect();
+    orchestration::execution::resume::review_loop_grant_spent(parsed.iter(), None)
 }
 
 /// Resolve flow (SALSA-2-14): observe the latest escalated record, persist
@@ -2397,19 +2415,36 @@ async fn resolve_escalation_inner(
             }
             let ingress_url = resume_ingress_url()?;
             let request_uuid = resume_request_uuid(request_id)?;
+            // A re-arm resolution (gap #79) resolves a never-exercised
+            // grant terminal: its resume runs under the deterministic
+            // re-arm key — the instance under the bare request-id key
+            // already completed with that dead terminal.
+            let rearm = rearm_resolved_escalation(&records, resolution.resolves_evidence_seq);
+            let workflow_key = if rearm {
+                orchestration::execution::resume::rearm_resume_workflow_key(
+                    request_uuid,
+                    &resolution.artifact_digest,
+                )
+            } else {
+                request_uuid.to_string()
+            };
             submit_resume(
                 &ingress_url,
+                &workflow_key,
                 request_uuid,
                 &resolution.artifact_digest,
                 latest_record.seq,
                 recorded_grant,
             )
             .await?;
-            let kind = match recorded_grant {
-                Some(granted) => ResumeKind::Fix {
+            let kind = match (recorded_grant, rearm) {
+                (Some(granted), true) => ResumeKind::Rearm {
                     granted_review_loops: granted,
                 },
-                None => ResumeKind::Test,
+                (Some(granted), false) => ResumeKind::Fix {
+                    granted_review_loops: granted,
+                },
+                (None, _) => ResumeKind::Test,
             };
             return Ok((
                 resolution.artifact_digest.clone(),
@@ -2471,16 +2506,42 @@ async fn resolve_escalation_inner(
         )));
     }
 
-    // One grant per request (gap #73): once any record carries a
-    // granted-review-loops measure, the resume workflow instance keyed by
-    // this request is spent — a further accept (plain or granted) could
-    // only submit a resume that attaches to it and never runs. Refuse both.
+    // One grant per request (gap #73), consumed by USE (gap #79): once the
+    // grant was exercised — or its exercise is uncertain — a further accept
+    // (plain or granted) is refused with today's exact message. A grant
+    // whose terminal records ZERO exercised loops passes through and is
+    // re-armed below.
     if decision == EscalationDecision::Accept && review_loop_grant_consumed(&records) {
         return Err(CommandFailure::new(format!(
             "request {request_id} already consumed its one-time review-loop grant; a \
              further escalation is not resumable — reject and resubmit the ticket instead"
         )));
     }
+    // Re-arm of a never-exercised grant (gap #79): the escalated terminal
+    // carries the grant measure and a zero exercise count, so accepting it
+    // re-submits the RECORDED grant — no fresh flag is required (this is
+    // not a new grant, so the review-hold-exhaustion eligibility gate for
+    // new grants does not apply), and a flag that disagrees with the
+    // record fails closed, mirroring the recorded-grant replay discipline.
+    let rearm_grant = match (&decision, &latest) {
+        (EscalationDecision::Accept, LatestEnvelope::V2(envelope))
+            if orchestration::execution::resume::never_exercised_grant_terminal(envelope) =>
+        {
+            orchestration::execution::resume::recorded_review_loop_grant(envelope)
+        }
+        _ => None,
+    };
+    if let Some(recorded) = rearm_grant
+        && let Some(flagged) = grant_review_loops
+        && flagged != recorded
+    {
+        return Err(CommandFailure::new(format!(
+            "this escalation re-arms its recorded, never-exercised review-loop grant of \
+             {recorded} loop(s); --grant-review-loops {flagged} does not match — omit the \
+             flag or pass the recorded value"
+        )));
+    }
+    let effective_grant = rearm_grant.or(grant_review_loops);
     // One answer round per request (gap #74): once any record carries a
     // clarification-answers measure, the planning resume workflow instance
     // keyed by this request is spent — a further answered accept could only
@@ -2528,10 +2589,11 @@ async fn resolve_escalation_inner(
     } else {
         None
     };
-    // Grant eligibility (gap #73): the flag applies only to escalated
+    // Grant eligibility (gap #73): a NEW grant applies only to escalated
     // execute terminals at the review gate carrying a review-hold-exhaustion
-    // defect. Fail closed before any write.
-    if grant_review_loops.is_some() {
+    // defect. Fail closed before any write. A re-arm (gap #79) is not a new
+    // grant — its eligibility is the never-exercised terminal itself.
+    if grant_review_loops.is_some() && rearm_grant.is_none() {
         let grantable = match &latest {
             LatestEnvelope::V2(envelope) => {
                 orchestration::execution::resume::grantable_review_exhaustion(envelope)
@@ -2576,7 +2638,7 @@ async fn resolve_escalation_inner(
                      to test — reject instead"
                 )));
             }
-            if grant_review_loops.is_some() {
+            if effective_grant.is_some() {
                 // The resumed fix consumes the latest held review's
                 // findings artifact — it must already be durable.
                 let LatestEnvelope::V2(envelope) = &latest else {
@@ -2657,16 +2719,16 @@ async fn resolve_escalation_inner(
         },
         acceptance_basis: (decision == EscalationDecision::Accept)
             .then(|| vec![AcceptanceBasis::HumanVerdict]),
-        // A review-loop grant (gap #73) or an answer round (gap #74) is
-        // recorded durably on the resolution itself, so crash-window
-        // recovery re-submits the same flavor; plain resolutions keep
-        // byte-identical envelopes.
+        // A review-loop grant (gap #73), a re-armed recorded grant
+        // (gap #79), or an answer round (gap #74) is recorded durably on
+        // the resolution itself, so crash-window recovery re-submits the
+        // same flavor; plain resolutions keep byte-identical envelopes.
         measures: if answer_clarifications {
             Some(vec![
                 orchestration::plan_resume::clarification_answers_measure(&digest),
             ])
         } else {
-            grant_review_loops.map(|granted| {
+            effective_grant.map(|granted| {
                 vec![orchestration::execution::resume::granted_review_loops_measure(granted)]
             })
         },
@@ -2699,12 +2761,31 @@ async fn resolve_escalation_inner(
             other => CommandFailure::new(other.to_string()),
         })?;
     if let Some((ingress_url, request_uuid)) = resume_context {
-        submit_resume(&ingress_url, request_uuid, &digest, seq, grant_review_loops).await?;
-        let kind = match grant_review_loops {
-            Some(granted) => ResumeKind::Fix {
+        // A re-arm resume runs under its deterministic re-arm key: the
+        // instance under the bare request-id key already completed with
+        // the dead terminal this accept resolves (gap #79).
+        let workflow_key = if rearm_grant.is_some() {
+            orchestration::execution::resume::rearm_resume_workflow_key(request_uuid, &digest)
+        } else {
+            request_uuid.to_string()
+        };
+        submit_resume(
+            &ingress_url,
+            &workflow_key,
+            request_uuid,
+            &digest,
+            seq,
+            effective_grant,
+        )
+        .await?;
+        let kind = match (rearm_grant, effective_grant) {
+            (Some(granted), _) => ResumeKind::Rearm {
                 granted_review_loops: granted,
             },
-            None => ResumeKind::Test,
+            (None, Some(granted)) => ResumeKind::Fix {
+                granted_review_loops: granted,
+            },
+            (None, None) => ResumeKind::Test,
         };
         return Ok((digest, seq, Some(kind)));
     }
@@ -2732,6 +2813,28 @@ fn resumable_resolved_escalation(
         })
         .is_some_and(|envelope| {
             orchestration::execution::resume::resumable_gate(&envelope).is_some()
+        })
+}
+
+/// True when the record at `resolves_evidence_seq` is a declared-v2
+/// escalated execute terminal carrying a NEVER-EXERCISED review-loop grant
+/// — the crash-window recovery predicate that routes the re-submission to
+/// the deterministic re-arm workflow key (gap #79) instead of the bare
+/// request-id key, whose instance already completed with that terminal.
+fn rearm_resolved_escalation(
+    records: &[evidence::EvidenceRecord],
+    resolves_evidence_seq: u64,
+) -> bool {
+    records
+        .iter()
+        .find(|record| u64::try_from(record.seq) == Ok(resolves_evidence_seq))
+        .and_then(|record| {
+            serde_json::from_slice::<EvidenceEnvelopeV2>(&record.envelope)
+                .ok()
+                .filter(|envelope| envelope.schema_version == EVIDENCE_SCHEMA_VERSION_V2)
+        })
+        .is_some_and(|envelope| {
+            orchestration::execution::resume::never_exercised_grant_terminal(&envelope)
         })
 }
 
@@ -2836,12 +2939,14 @@ fn resume_request_uuid(request_id: &str) -> Result<Uuid, CommandFailure> {
 
 /// Submits the durable resume for an accepted escalation: the test-stage
 /// resume (SALSA-3-39) or, when a review-loop grant rides along, the
-/// fix-stage resume (gap #73). The workflow is keyed by the request id, so
-/// repeated sends attach to the same instance; a failure here leaves the
-/// disposition recorded, and re-running the command with the byte-identical
-/// document re-submits.
+/// fix-stage resume (gap #73). The workflow key is the request id — or,
+/// for a re-armed never-exercised grant (gap #79), the deterministic
+/// re-arm key — so repeated sends attach to the same instance; a failure
+/// here leaves the disposition recorded, and re-running the command with
+/// the byte-identical document re-submits.
 async fn submit_resume(
     ingress_url: &str,
+    workflow_key: &str,
     request_id: Uuid,
     disposition_digest: &str,
     disposition_seq: i64,
@@ -2855,7 +2960,7 @@ async fn submit_resume(
     let url = format!(
         "{}/ExecutionResumeWorkflow/{}/resume/send",
         ingress_url.trim_end_matches('/'),
-        request_id
+        workflow_key
     );
     let response = reqwest::Client::new()
         .post(&url)
@@ -8476,6 +8581,121 @@ actions = ["append-evidence"]
             ]),
         );
         assert!(review_loop_grant_consumed(&[plain, garbage, granted]));
+    }
+
+    /// A grant-carrying escalated terminal probe at `gate` with the given
+    /// outcome measures — the shape the exercised-aware consumption rule
+    /// (gap #79) reads.
+    fn grant_terminal_probe(
+        seq: i64,
+        status: OutcomeStatus,
+        gate: &str,
+        measures: Vec<String>,
+    ) -> evidence::EvidenceRecord {
+        let mut record = grant_probe_record(seq, Some(measures));
+        let mut envelope: contracts::EvidenceEnvelopeV2 =
+            serde_json::from_slice(&record.envelope).unwrap();
+        envelope.outcome.status = status;
+        if status == OutcomeStatus::Escalated {
+            envelope.outcome.escalation = Some(contracts::EscalationRecordV1 {
+                gate: gate.to_owned(),
+                iterations: 1,
+                defects: vec!["stage-failure (BudgetDailyCeiling): ceiling".to_owned()],
+                disposition: None,
+            });
+        }
+        record.envelope = serde_json::to_vec(&envelope).unwrap();
+        record
+    }
+
+    /// Gap #79: consumption is decided by USE. A grant whose terminal
+    /// escalated with a recorded exercise count of ZERO is not consumed —
+    /// the follow-up accept re-arms it — while an exercised, converged, or
+    /// legacy (measure-less) terminal, and a grant with no terminal at
+    /// all, each count as consumed, fail-closed.
+    #[test]
+    fn grant_consumption_is_decided_by_exercise_not_by_arming() {
+        use super::review_loop_grant_consumed;
+        let granted = orchestration::execution::resume::granted_review_loops_measure(1);
+        let arming = grant_probe_record(1, Some(vec![granted.clone()]));
+
+        // Never exercised: the resumed run died before any model call.
+        let never_exercised = grant_terminal_probe(
+            2,
+            OutcomeStatus::Escalated,
+            "fix",
+            vec![
+                granted.clone(),
+                orchestration::execution::resume::exercised_review_loops_measure(0),
+            ],
+        );
+        assert!(!review_loop_grant_consumed(&[
+            arming.clone(),
+            never_exercised.clone()
+        ]));
+
+        // Exercised once: spent.
+        let exercised = grant_terminal_probe(
+            3,
+            OutcomeStatus::Escalated,
+            "review",
+            vec![
+                granted.clone(),
+                orchestration::execution::resume::exercised_review_loops_measure(1),
+            ],
+        );
+        assert!(review_loop_grant_consumed(&[arming.clone(), exercised]));
+
+        // Legacy terminal without the measure: consumed, fail-closed.
+        let legacy =
+            grant_terminal_probe(4, OutcomeStatus::Escalated, "review", vec![granted.clone()]);
+        assert!(review_loop_grant_consumed(&[arming.clone(), legacy]));
+
+        // Converged terminal: the grant did its job.
+        let converged = grant_terminal_probe(5, OutcomeStatus::Accepted, "", vec![granted.clone()]);
+        assert!(review_loop_grant_consumed(&[arming.clone(), converged]));
+
+        // The LATEST grant terminal governs: a re-armed grant that later
+        // converged is spent even though an earlier terminal never ran.
+        let converged_after = grant_terminal_probe(6, OutcomeStatus::Accepted, "", vec![granted]);
+        assert!(review_loop_grant_consumed(&[
+            arming.clone(),
+            never_exercised,
+            converged_after
+        ]));
+
+        // A grant armed with no terminal yet is in flight: consumed.
+        assert!(review_loop_grant_consumed(&[arming]));
+    }
+
+    /// Gap #79: the crash-window predicate routes a re-submission to the
+    /// re-arm workflow key only when the resolved record is a declared-v2
+    /// never-exercised grant terminal.
+    #[test]
+    fn crash_window_rearm_detection_reads_the_resolved_record() {
+        use super::rearm_resolved_escalation;
+        let never_exercised = grant_terminal_probe(
+            7,
+            OutcomeStatus::Escalated,
+            "fix",
+            vec![
+                orchestration::execution::resume::granted_review_loops_measure(1),
+                orchestration::execution::resume::exercised_review_loops_measure(0),
+            ],
+        );
+        let exhausted = grant_terminal_probe(
+            8,
+            OutcomeStatus::Escalated,
+            "review",
+            vec![
+                orchestration::execution::resume::granted_review_loops_measure(1),
+                orchestration::execution::resume::exercised_review_loops_measure(1),
+            ],
+        );
+        let records = [never_exercised, exhausted];
+        assert!(rearm_resolved_escalation(&records, 7));
+        assert!(!rearm_resolved_escalation(&records, 8));
+        assert!(!rearm_resolved_escalation(&records, 9), "absent record");
     }
 
     // ---------------- answer-in-place resume (gap #74) ----------------

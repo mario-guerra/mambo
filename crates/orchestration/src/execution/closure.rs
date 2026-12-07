@@ -145,7 +145,7 @@ pub enum ClosureDecision {
     /// An escalated member blocks the plan (whatever its disposition). A
     /// `Rejected` disposition names the dead execution a re-arm
     /// (`execute --retry`) may supersede when its defects are
-    /// environment-class.
+    /// environment-class (gap #62) or quality-class (gap #77).
     EscalationParked {
         ticket_index: u32,
         member_id: String,

@@ -43,9 +43,10 @@ use super::machine::{ExecStage, LoopLimits, NamedDigest, StageDispatch, Terminal
 use super::persistence::ExecutionStateRepo;
 use super::resume::{
     ExecutionResumeRequest, FixResumeFacts, ResumeFacts, admitted_ticket_digest,
-    carries_review_loop_grant, cited_disposition_digest, fix_resume_priors,
-    grantable_review_exhaustion, latest_held_review_attempt, resumable_gate, run_fix_resume,
-    run_test_resume, validate_granted_review_loops,
+    dead_rearm_generations, fix_resume_priors, grantable_review_exhaustion,
+    latest_held_review_attempt, never_exercised_grant_terminal, recorded_review_loop_grant,
+    resumable_gate, review_loop_grant_spent, run_fix_resume, run_test_resume,
+    validate_granted_review_loops,
 };
 use super::transcripts::PostgresTranscripts;
 
@@ -1103,12 +1104,17 @@ async fn accepted_resolution_target(
 
 /// Assembles the durable fix-resume facts (gap #73), fail-closed at every
 /// step beyond the shared chain walk: the escalated terminal must be a
-/// grantable review-hold exhaustion, the grant must be in bounds, no other
-/// record may already carry a grant (one grant per request — a replay of
-/// this resume's own records cites the same disposition and passes), the
-/// latest held review's completed operation row must record the findings
-/// artifact, a completed operation must record a patch, and the ticket
-/// digest and test command recover exactly like the admitted run.
+/// grantable review-hold exhaustion — or, for a re-arm (gap #79), a
+/// resumable terminal carrying a NEVER-EXERCISED grant whose recorded N
+/// equals the submitted one — the grant must be in bounds, the
+/// exercised-aware one-grant rule must hold (a grant is spent once any
+/// granted loop ran or its fate is uncertain; a replay of this resume's
+/// own records cites the same disposition and passes), the latest held
+/// review's completed operation row must record the findings artifact, a
+/// completed operation must record a patch, and the ticket digest and
+/// test command recover exactly like the admitted run. A re-arm bumps the
+/// fix attempt numbering past each dead generation's dispatched-but-never-
+/// completed row so the fresh dispatch never reads as in-doubt.
 async fn fix_resume_facts(
     request: &ExecutionResumeRequest,
     runtime: &ExecutionRuntime,
@@ -1122,7 +1128,26 @@ async fn fix_resume_facts(
         .ok_or_else(|| "fix resume requires a granted review-loop extension".to_owned())?;
     validate_granted_review_loops(granted)?;
     let (parsed, escalated) = accepted_resolution_target(request, evidence_store).await?;
-    if !grantable_review_exhaustion(&escalated) {
+    // A re-arm (gap #79) resumes from the DEAD terminal of a prior resume
+    // whose grant was never exercised; its recorded grant is the only
+    // grant there is, so the submitted one must equal it exactly.
+    if never_exercised_grant_terminal(&escalated) {
+        let recorded = recorded_review_loop_grant(&escalated).ok_or_else(|| {
+            format!(
+                "request {} carries a never-exercised grant terminal whose recorded grant \
+                 does not parse",
+                request.request_id
+            )
+        })?;
+        if granted != recorded {
+            return Err(format!(
+                "request {} re-arms its recorded, never-exercised review-loop grant of \
+                 {recorded}; the resume request carries {granted} — a re-arm never changes \
+                 the grant",
+                request.request_id
+            ));
+        }
+    } else if !grantable_review_exhaustion(&escalated) {
         return Err(format!(
             "the accepted escalation of request {} is not grantable: a review-loop grant \
              applies only to escalated execute terminals at the review gate carrying a \
@@ -1130,15 +1155,12 @@ async fn fix_resume_facts(
             request.request_id
         ));
     }
-    // One grant per request: any grant-carrying record citing a DIFFERENT
-    // disposition means the one-time grant was already consumed. Records
-    // from this resume's own prior replay cite the same disposition and
-    // pass through — the appends below are idempotent.
-    let foreign_grant = parsed.iter().flatten().any(|envelope| {
-        carries_review_loop_grant(envelope)
-            && cited_disposition_digest(envelope).as_deref() != Some(&request.disposition_digest)
-    });
-    if foreign_grant {
+    // One grant per request, consumed by USE (gap #79): the grant is spent
+    // once any grant-carrying terminal citing a different disposition
+    // exercised a loop (or its exercise is uncertain — no measure, no
+    // terminal yet). Records from this resume's own replay cite the same
+    // disposition and pass through — the appends below are idempotent.
+    if review_loop_grant_spent(parsed.iter().flatten(), Some(&request.disposition_digest)) {
         return Err(format!(
             "request {} already consumed its one-time review-loop grant; a further \
              exhaustion is not grantable again",
@@ -1146,7 +1168,14 @@ async fn fix_resume_facts(
         ));
     }
     let ticket_digest = admitted_ticket_digest(&escalated)?;
-    let priors = fix_resume_priors(&escalated)?;
+    let mut priors = fix_resume_priors(&escalated)?;
+    // Each dead (never-exercised) generation's sole fix dispatch left a
+    // dispatched-without-completion row at its attempt number; start the
+    // re-armed numbering past them so the fresh dispatch is not in-doubt.
+    priors.fix_attempts = priors.fix_attempts.saturating_add(dead_rearm_generations(
+        parsed.iter().flatten(),
+        &request.disposition_digest,
+    ));
     let review_attempt = latest_held_review_attempt(&escalated)?;
     let review_attempt_i32 = i32::try_from(review_attempt)
         .map_err(|_| format!("review attempt {review_attempt} is out of range"))?;

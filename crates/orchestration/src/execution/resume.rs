@@ -42,6 +42,23 @@
 //!   disposition, and the CLI refuses any further accept once a grant was
 //!   consumed. A fresh exhaustion under the extended budget escalates
 //!   through the standard defect grammar and is NOT grantable again.
+//!
+//! Grants are consumed by USE, not by arming (gap #79): the escalated
+//! terminal of a grant-carrying resumed run records how many granted
+//! loops actually reached a probabilistic invocation
+//! ([`exercised_review_loops_measure`], derived purely from durable stage
+//! records and the terminal outcome). A grant whose terminal records ZERO
+//! exercised loops — provable because every defect names a pre-invocation
+//! refusal ([`pre_invocation_defect`]) — was never used: accepting that
+//! follow-up escalation re-submits the RECORDED grant to a fresh,
+//! deterministically keyed resume instance ([`rearm_resume_workflow_key`])
+//! without requiring a new flag. Fail-closed boundaries:
+//! - Any terminal whose exercise count is uncertain (no measure — every
+//!   pre-existing record — an in-doubt dispatch, or a non-pre-invocation
+//!   failure) counts as consumed, exactly as before this measure existed.
+//! - Once any granted loop ran, the grant is spent
+//!   ([`review_loop_grant_spent`]); a re-arm re-submits the SAME recorded
+//!   N — it never increases [`MAX_GRANTED_REVIEW_LOOPS`] and never stacks.
 
 use contracts::{
     AcceptanceBasis, EscalationRecordV1, EvidenceEnvelopeV2, EvidenceOutcomeV2,
@@ -206,6 +223,203 @@ pub fn cited_disposition_digest(envelope: &EvidenceEnvelopeV2) -> Option<String>
         .as_ref()?
         .iter()
         .find_map(|measure| measure.strip_prefix(RESUME_BASIS_PREFIX).map(str::to_owned))
+}
+
+/// The exact exercised-loops measure grammar (gap #79):
+/// `exercised-review-loops: <N>` — recorded on the escalated terminal of a
+/// grant-carrying resumed run, stating how many granted loops actually
+/// reached a probabilistic invocation. Additive: it rides the same
+/// outcome-measures channel as the grant itself, no schema change.
+pub const EXERCISED_REVIEW_LOOPS_PREFIX: &str = "exercised-review-loops: ";
+
+/// The exercised-review-loops measure recording actual grant use.
+#[must_use]
+pub fn exercised_review_loops_measure(exercised: u32) -> String {
+    format!("{EXERCISED_REVIEW_LOOPS_PREFIX}{exercised}")
+}
+
+/// The exercised-loops count durably recorded on an envelope's outcome
+/// measures, when one parses. `None` for every pre-existing record — the
+/// consumers below treat that absence as consumed, fail-closed.
+#[must_use]
+pub fn recorded_exercised_review_loops(envelope: &EvidenceEnvelopeV2) -> Option<u32> {
+    envelope
+        .outcome
+        .measures
+        .as_ref()?
+        .iter()
+        .find_map(|measure| {
+            measure
+                .strip_prefix(EXERCISED_REVIEW_LOOPS_PREFIX)?
+                .parse()
+                .ok()
+        })
+}
+
+/// The engine's stage-failure defect prefix:
+/// `stage-failure (<taxonomy>): <detail>`.
+const STAGE_FAILURE_PREFIX: &str = "stage-failure (";
+
+/// Failure taxonomies that provably die BEFORE the first probabilistic
+/// invocation — the stage runner's source of truth maps exactly these to
+/// [`stage_runner::TaxonomyAction::FailBeforeInvocation`] (asserted by a
+/// unit test so this list cannot drift from the taxonomy table).
+const PRE_INVOCATION_TAXONOMIES: [stage_runner::FailureTaxonomy; 2] = [
+    stage_runner::FailureTaxonomy::BudgetAdmissionRefused,
+    stage_runner::FailureTaxonomy::BudgetDailyCeiling,
+];
+
+/// True when a defect names a stage failure whose taxonomy provably died
+/// before any model invocation (`TaxonomyAction::FailBeforeInvocation`:
+/// the per-request budget or the daily ceiling refused admission at
+/// facade registration). Compared case-insensitively against the Debug
+/// tokens the engine renders. Fail-closed: anything else — in-doubt
+/// markers, Tooling failures, free text — is NOT provably pre-invocation.
+#[must_use]
+pub fn pre_invocation_defect(defect: &str) -> bool {
+    let Some(rest) = defect.strip_prefix(STAGE_FAILURE_PREFIX) else {
+        return false;
+    };
+    let Some((token, _)) = rest.split_once(')') else {
+        return false;
+    };
+    PRE_INVOCATION_TAXONOMIES
+        .iter()
+        .any(|class| token.eq_ignore_ascii_case(&format!("{class:?}")))
+}
+
+/// Granted loops the resumed run actually exercised, derived purely from
+/// durable facts (the resumed stage records plus the terminal outcome) so
+/// replays converge on identical bytes. Every completed fix record
+/// reached its probabilistic invocation. The trailing (record-less) fix
+/// dispatch of an escalation at the `fix` gate counts as exercised UNLESS
+/// every defect is provably pre-invocation ([`pre_invocation_defect`]) —
+/// in-doubt rows and mid-stage failures may have invoked the model, so
+/// they count as exercised, fail-closed. Capped at the grant.
+fn exercised_review_loops(
+    granted: u32,
+    stages: &[CompletedStageRecord],
+    outcome: &TerminalOutcome,
+) -> u32 {
+    let completed_fixes = u32::try_from(
+        stages
+            .iter()
+            .filter(|stage| stage.stage == ExecStage::Fix)
+            .count(),
+    )
+    .unwrap_or(u32::MAX);
+    let trailing = match outcome {
+        TerminalOutcome::Escalated { gate, defects, .. } if gate == "fix" => {
+            if !defects.is_empty() && defects.iter().all(|defect| pre_invocation_defect(defect)) {
+                0
+            } else {
+                1
+            }
+        }
+        _ => 0,
+    };
+    completed_fixes.saturating_add(trailing).min(granted)
+}
+
+/// True when the envelope is a grant-carrying resumed EXECUTE terminal —
+/// an escalated or accepted outcome with no disposition (resolution
+/// records resolve, narrations are pending; neither is a terminal).
+#[must_use]
+pub fn review_loop_grant_terminal(envelope: &EvidenceEnvelopeV2) -> bool {
+    envelope.request_type == EvidenceRequestTypeV1::Execute
+        && envelope.outcome.disposition.is_none()
+        && matches!(
+            envelope.outcome.status,
+            OutcomeStatus::Escalated | OutcomeStatus::Accepted
+        )
+        && carries_review_loop_grant(envelope)
+}
+
+/// The gap #79 consumption rule for ONE grant-carrying terminal: the grant
+/// is consumed unless the terminal escalated with a recorded exercise
+/// count of zero. Fail-closed: a converged terminal used its grant, a
+/// terminal without the measure (every pre-existing record) counts as
+/// consumed, and any recorded exercise above zero is spent.
+#[must_use]
+pub fn grant_consumed_by_terminal(envelope: &EvidenceEnvelopeV2) -> bool {
+    !(envelope.outcome.status == OutcomeStatus::Escalated
+        && recorded_exercised_review_loops(envelope) == Some(0))
+}
+
+/// True when the envelope is an escalated execute terminal at a resumable
+/// gate carrying a NEVER-EXERCISED grant (recorded exercise count zero) —
+/// the one shape whose accept re-submits the recorded grant (gap #79).
+#[must_use]
+pub fn never_exercised_grant_terminal(envelope: &EvidenceEnvelopeV2) -> bool {
+    resumable_gate(envelope).is_some()
+        && review_loop_grant_terminal(envelope)
+        && !grant_consumed_by_terminal(envelope)
+}
+
+/// Exercised-aware one-grant-per-request rule (gap #79) over the parsed
+/// declared-v2 chain, in record order. The grant is spent when any
+/// grant-carrying record exists AND the latest grant-carrying terminal is
+/// consumed per [`grant_consumed_by_terminal`] — or no such terminal
+/// exists at all (a grant armed with no terminal yet is in flight:
+/// fail-closed). `ignore_disposition` excludes records citing the
+/// caller's own disposition, so a resume replay never reads its own
+/// appends as a foreign grant.
+pub fn review_loop_grant_spent<'a>(
+    envelopes: impl Iterator<Item = &'a EvidenceEnvelopeV2>,
+    ignore_disposition: Option<&str>,
+) -> bool {
+    let mut any_grant = false;
+    let mut latest_terminal: Option<&EvidenceEnvelopeV2> = None;
+    for envelope in envelopes {
+        if !carries_review_loop_grant(envelope) {
+            continue;
+        }
+        if let Some(ignored) = ignore_disposition
+            && cited_disposition_digest(envelope).as_deref() == Some(ignored)
+        {
+            continue;
+        }
+        any_grant = true;
+        if review_loop_grant_terminal(envelope) {
+            latest_terminal = Some(envelope);
+        }
+    }
+    if !any_grant {
+        return false;
+    }
+    latest_terminal.is_none_or(grant_consumed_by_terminal)
+}
+
+/// How many prior resume generations died without exercising their grant:
+/// the count of never-exercised grant terminals citing a disposition
+/// OTHER than the current one. Each such generation's sole fix dispatch
+/// left a dispatched-without-completion row at its attempt number (the
+/// escalated terminal proves the dispatch happened and the zero exercise
+/// count proves no model ran), so the re-armed resume starts its fix
+/// numbering past them. Excluding the current disposition keeps replays
+/// of the re-arm itself stable after its own terminal lands.
+pub fn dead_rearm_generations<'a>(
+    envelopes: impl Iterator<Item = &'a EvidenceEnvelopeV2>,
+    current_disposition: &str,
+) -> u32 {
+    let count = envelopes
+        .filter(|envelope| {
+            never_exercised_grant_terminal(envelope)
+                && cited_disposition_digest(envelope).as_deref() != Some(current_disposition)
+        })
+        .count();
+    u32::try_from(count).unwrap_or(u32::MAX)
+}
+
+/// The Restate workflow key of a re-armed (never-exercised grant) resume.
+/// The original resume instance — keyed by the bare request id — already
+/// ran to its dead terminal, so a re-submission under that key would
+/// attach and never run. Deriving the key from the request id plus the
+/// NEW accepted disposition digest mints exactly one fresh instance per
+/// re-arm accept while keeping crash-window re-submissions idempotent.
+#[must_use]
+pub fn rearm_resume_workflow_key(request_id: Uuid, disposition_digest: &str) -> String {
+    format!("{request_id}:rearm:{disposition_digest}")
 }
 
 /// The admission binding measure prefix carrying the admitted ticket
@@ -510,6 +724,12 @@ pub fn fix_resume_narration_envelope(
 /// deterministic test passed, so no human verdict stands in for a stage —
 /// the grant itself is narrated by the resume-basis and
 /// granted-review-loops measures.
+///
+/// An ESCALATED terminal additionally records the exercised-loops measure
+/// (gap #79): how many granted loops actually reached a probabilistic
+/// invocation, derived from the same durable stage records and outcome
+/// this envelope is built from — still a pure function of chain bytes and
+/// durable rows.
 #[must_use]
 pub fn fix_resumed_terminal_envelope(
     escalated: &EvidenceEnvelopeV2,
@@ -566,6 +786,17 @@ pub fn fix_resumed_terminal_envelope(
             });
     }
     let mut measures = escalated.outcome.measures.clone().unwrap_or_default();
+    // A re-armed resume (gap #79) bases itself on a DEAD resumed terminal
+    // whose measures already carry that generation's resume bookkeeping;
+    // drop it so each terminal cites exactly one resume basis, one grant,
+    // and one exercise count. A first-generation basis (the original
+    // escalated terminal) carries none of these — the retain is a no-op
+    // there, so pre-existing chains replay to identical bytes.
+    measures.retain(|measure| {
+        !measure.starts_with(RESUME_BASIS_PREFIX)
+            && !measure.starts_with(GRANTED_REVIEW_LOOPS_PREFIX)
+            && !measure.starts_with(EXERCISED_REVIEW_LOOPS_PREFIX)
+    });
     measures.push(resume_basis_measure(disposition_digest));
     measures.push(granted_review_loops_measure(granted));
     envelope.outcome = match outcome {
@@ -586,7 +817,16 @@ pub fn fix_resumed_terminal_envelope(
         } => EvidenceOutcomeV2 {
             status: OutcomeStatus::Escalated,
             acceptance_basis: None,
-            measures: Some(measures),
+            measures: {
+                // Grants are consumed by use (gap #79): the escalated
+                // terminal states how many granted loops actually reached
+                // a probabilistic invocation, so the resolve path can tell
+                // a spent grant from one that never ran.
+                measures.push(exercised_review_loops_measure(exercised_review_loops(
+                    granted, stages, outcome,
+                )));
+                Some(measures)
+            },
             escalation: Some(EscalationRecordV1 {
                 gate: gate.clone(),
                 iterations: (*iterations).max(1),
@@ -1914,6 +2154,13 @@ mod tests {
         assert!(carries_review_loop_grant(&envelope));
         assert_eq!(recorded_review_loop_grant(&envelope), Some(1));
         assert_eq!(cited_disposition_digest(&envelope), Some(digest_of(0xd0)));
+        // Gap #79: the granted loop ran (the fix reached its invocation),
+        // so the terminal records one exercised loop and the grant is
+        // consumed by USE — this exhaustion is not re-armable.
+        assert_eq!(recorded_exercised_review_loops(&envelope), Some(1));
+        assert!(grant_consumed_by_terminal(&envelope));
+        assert!(!never_exercised_grant_terminal(&envelope));
+        assert!(review_loop_grant_spent(std::iter::once(&envelope), None));
     }
 
     #[tokio::test]
@@ -1946,5 +2193,284 @@ mod tests {
         assert!(idle_driver.log.is_empty(), "replay must not redispatch");
         assert_eq!(first.envelope, replay.envelope);
         assert_eq!(evidence_port.narrations.lock().unwrap().len(), 1);
+    }
+
+    // ---------------- grants consumed by use (gap #79) ----------------
+
+    /// The exercised-loops measure grammar is frozen and round-trips; the
+    /// re-arm workflow key grammar is likewise frozen.
+    #[test]
+    fn exercised_measure_and_rearm_key_grammars_are_exact() {
+        assert_eq!(
+            exercised_review_loops_measure(0),
+            "exercised-review-loops: 0"
+        );
+        let mut envelope = escalated_fixture("fix");
+        envelope.outcome.measures = Some(vec![
+            "unrelated".to_owned(),
+            exercised_review_loops_measure(2),
+        ]);
+        assert_eq!(recorded_exercised_review_loops(&envelope), Some(2));
+        envelope.outcome.measures = None;
+        assert_eq!(recorded_exercised_review_loops(&envelope), None);
+
+        let request_id = Uuid::parse_str("01920000-0000-7000-8000-000000000001").unwrap();
+        assert_eq!(
+            rearm_resume_workflow_key(request_id, "sha256:ab"),
+            "01920000-0000-7000-8000-000000000001:rearm:sha256:ab"
+        );
+    }
+
+    /// The pre-invocation defect predicate matches exactly the taxonomies
+    /// the stage runner maps to `FailBeforeInvocation` — asserted against
+    /// the taxonomy table itself so the list cannot drift — in either
+    /// casing, and nothing else: everything ambiguous counts as possibly
+    /// invoked, fail-closed.
+    #[test]
+    fn pre_invocation_defects_mirror_the_taxonomy_table() {
+        use stage_runner::{FailureTaxonomy, TaxonomyAction, taxonomy_action};
+        let all = [
+            FailureTaxonomy::Transport,
+            FailureTaxonomy::Format,
+            FailureTaxonomy::Substantive,
+            FailureTaxonomy::BudgetAdmissionRefused,
+            FailureTaxonomy::BudgetFirstCallRefused,
+            FailureTaxonomy::BudgetMidStageRefused,
+            FailureTaxonomy::BudgetClampTruncation,
+            FailureTaxonomy::BudgetTurnCap,
+            FailureTaxonomy::BudgetWallTimeCap,
+            FailureTaxonomy::BudgetDailyCeiling,
+            FailureTaxonomy::Tooling,
+            FailureTaxonomy::SecurityEvent,
+        ];
+        for class in all {
+            let defect = format!("stage-failure ({class:?}): detail");
+            assert_eq!(
+                pre_invocation_defect(&defect),
+                taxonomy_action(class) == TaxonomyAction::FailBeforeInvocation,
+                "{defect}"
+            );
+        }
+        assert!(pre_invocation_defect(
+            "stage-failure (budgetdailyceiling): lowercase token"
+        ));
+        for not_provable in [
+            "in-doubt-operation: outcome unknown",
+            "review-hold-exhaustion: held 4 times",
+            "free text",
+            "stage-failure (malformed",
+        ] {
+            assert!(!pre_invocation_defect(not_provable), "{not_provable}");
+        }
+    }
+
+    /// The consumption rule over single terminals: converged used its
+    /// grant; escalated with a recorded zero exercise count did not; any
+    /// positive count did; a terminal WITHOUT the measure (every record
+    /// written before this ticket) counts as consumed, fail-closed.
+    #[test]
+    fn grant_consumption_is_exercised_aware_and_fails_closed_on_legacy_records() {
+        let mut terminal = exhaustion_fixture();
+        terminal.outcome.measures = Some(vec![
+            resume_basis_measure(&digest_of(0xd0)),
+            granted_review_loops_measure(1),
+            exercised_review_loops_measure(0),
+        ]);
+        assert!(review_loop_grant_terminal(&terminal));
+        assert!(!grant_consumed_by_terminal(&terminal));
+        assert!(never_exercised_grant_terminal(&terminal));
+        assert!(!review_loop_grant_spent(std::iter::once(&terminal), None));
+
+        // Legacy shape: grant measure, no exercised measure.
+        let mut legacy = terminal.clone();
+        legacy.outcome.measures = Some(vec![
+            resume_basis_measure(&digest_of(0xd0)),
+            granted_review_loops_measure(1),
+        ]);
+        assert!(grant_consumed_by_terminal(&legacy));
+        assert!(!never_exercised_grant_terminal(&legacy));
+        assert!(review_loop_grant_spent(std::iter::once(&legacy), None));
+
+        // Any positive exercise count is spent.
+        let mut exercised = terminal.clone();
+        exercised.outcome.measures.as_mut().unwrap().pop();
+        exercised
+            .outcome
+            .measures
+            .as_mut()
+            .unwrap()
+            .push(exercised_review_loops_measure(1));
+        assert!(grant_consumed_by_terminal(&exercised));
+
+        // A grant armed with no terminal yet (resolution record only) is
+        // in flight: spent, fail-closed.
+        let mut resolution = escalated_fixture("review");
+        resolution.outcome.status = OutcomeStatus::Pending;
+        resolution.outcome.escalation = None;
+        resolution.outcome.measures = Some(vec![granted_review_loops_measure(1)]);
+        assert!(!review_loop_grant_terminal(&resolution));
+        assert!(review_loop_grant_spent(std::iter::once(&resolution), None));
+
+        // The caller's own disposition is excluded, so a resume replay
+        // never reads its own grant resolution as foreign.
+        let mut own = escalated_fixture("review");
+        own.outcome.status = OutcomeStatus::Pending;
+        own.outcome.escalation = None;
+        own.outcome.measures = Some(vec![
+            resume_basis_measure(&digest_of(0xd0)),
+            granted_review_loops_measure(1),
+        ]);
+        assert!(!review_loop_grant_spent(
+            std::iter::once(&own),
+            Some(&digest_of(0xd0))
+        ));
+        assert!(review_loop_grant_spent(
+            std::iter::once(&own),
+            Some(&digest_of(0xd1))
+        ));
+
+        // Dead-generation counting: never-exercised terminals citing OTHER
+        // dispositions count; the current one does not.
+        assert_eq!(
+            dead_rearm_generations(std::iter::once(&terminal), &digest_of(0xd1)),
+            1
+        );
+        assert_eq!(
+            dead_rearm_generations(std::iter::once(&terminal), &digest_of(0xd0)),
+            0
+        );
+    }
+
+    /// Gap #79 end to end at the engine: generation 1 of a granted resume
+    /// dies before its first model invocation (the daily ceiling refuses
+    /// the fix dispatch), so its terminal records ZERO exercised loops and
+    /// the grant is NOT consumed; generation 2 re-submits the RECORDED
+    /// grant under a new disposition with the dead generation's fix
+    /// dispatch skipped, and the granted loop then runs to convergence —
+    /// consuming the grant. Without the dead-generation bump, generation 2
+    /// would collide with the dead dispatch row and park in doubt.
+    #[tokio::test]
+    async fn rearmed_grant_runs_after_a_pre_invocation_death() {
+        let state = FakeState::default();
+        let blobs = FakeBlobs::default();
+
+        // Generation 1: the fix dispatch dies at admission.
+        let facts_gen1 = fix_facts(1);
+        let evidence_gen1 = FakeEvidence::default();
+        let mut driver_gen1 = ScriptedDriver::new(vec![Err(DriverFailure {
+            taxonomy: "BudgetDailyCeiling".to_owned(),
+            detail: "factory daily spend ceiling exhausted".to_owned(),
+        })]);
+        let dead = run_fix_resume(
+            &facts_gen1,
+            &mut driver_gen1,
+            &state,
+            &blobs,
+            &evidence_gen1,
+        )
+        .await
+        .unwrap();
+        let TerminalOutcome::Escalated { gate, defects, .. } = &dead.outcome else {
+            panic!("expected escalation, got {:?}", dead.outcome);
+        };
+        assert_eq!(gate, "fix");
+        assert!(
+            defects[0].starts_with("stage-failure (BudgetDailyCeiling):"),
+            "{defects:?}"
+        );
+        let dead_envelope: EvidenceEnvelopeV2 = serde_json::from_slice(&dead.envelope).unwrap();
+        assert_eq!(recorded_exercised_review_loops(&dead_envelope), Some(0));
+        assert_eq!(recorded_review_loop_grant(&dead_envelope), Some(1));
+        assert!(never_exercised_grant_terminal(&dead_envelope));
+        assert!(
+            !review_loop_grant_spent(std::iter::once(&dead_envelope), None),
+            "a never-exercised grant is not consumed"
+        );
+
+        // Without the dead-generation bump the re-arm would re-dispatch
+        // fix at the dead generation's attempt number and park in doubt.
+        let gen2_disposition = digest_of(0xd1);
+        let stale_priors = fix_resume_priors(&dead_envelope).unwrap();
+        let mut stale_facts = fix_facts(1);
+        stale_facts.escalated = dead_envelope.clone();
+        stale_facts.disposition_digest = gen2_disposition.clone();
+        stale_facts.priors = stale_priors;
+        let evidence_stale = FakeEvidence::default();
+        let mut idle_driver = ScriptedDriver::new(vec![]);
+        let in_doubt = run_fix_resume(
+            &stale_facts,
+            &mut idle_driver,
+            &state,
+            &blobs,
+            &evidence_stale,
+        )
+        .await
+        .unwrap();
+        let TerminalOutcome::Escalated { defects, .. } = &in_doubt.outcome else {
+            panic!("expected in-doubt escalation, got {:?}", in_doubt.outcome);
+        };
+        assert!(defects[0].starts_with("in-doubt-operation:"), "{defects:?}");
+        assert!(idle_driver.log.is_empty());
+
+        // Generation 2 proper: priors bumped past the dead generation
+        // (exactly what `fix_resume_facts` derives via
+        // `dead_rearm_generations`), full grant re-submitted.
+        let mut facts_gen2 = fix_facts(1);
+        facts_gen2.escalated = dead_envelope.clone();
+        facts_gen2.disposition_digest = gen2_disposition.clone();
+        facts_gen2.priors = stale_priors;
+        facts_gen2.priors.fix_attempts =
+            facts_gen2
+                .priors
+                .fix_attempts
+                .saturating_add(dead_rearm_generations(
+                    std::iter::once(&dead_envelope),
+                    &gen2_disposition,
+                ));
+        let evidence_gen2 = FakeEvidence::default();
+        let mut driver_gen2 = ScriptedDriver::new(vec![
+            ok_outcome(StageVerdict::Report, &[(PATCH_ARTIFACT, 0x50)]),
+            ok_outcome(StageVerdict::Go, &[(REVIEW_FINDINGS_ARTIFACT, 0x51)]),
+            ok_outcome(
+                StageVerdict::Pass,
+                &[(TEST_REPORT_ARTIFACT, 0x13), (RESULT_TREE_ARTIFACT, 0x14)],
+            ),
+        ]);
+        let terminal = run_fix_resume(
+            &facts_gen2,
+            &mut driver_gen2,
+            &state,
+            &blobs,
+            &evidence_gen2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            terminal.outcome,
+            TerminalOutcome::Converged {
+                result_tree_digest: digest_of(0x14)
+            }
+        );
+        // The dead generation dispatched fix attempt 3; the re-arm skips
+        // past it and the granted review loop runs at attempt 4.
+        assert_eq!(
+            driver_gen2.log,
+            vec![
+                (ExecStage::Fix, 4),
+                (ExecStage::Review, 4),
+                (ExecStage::Test, 1)
+            ]
+        );
+        let converged: EvidenceEnvelopeV2 = serde_json::from_slice(&terminal.envelope).unwrap();
+        // One resume basis, one grant, no stale exercise count: the dead
+        // generation's bookkeeping was stripped before the fresh basis.
+        assert_eq!(cited_disposition_digest(&converged), Some(gen2_disposition));
+        assert_eq!(recorded_review_loop_grant(&converged), Some(1));
+        assert_eq!(recorded_exercised_review_loops(&converged), None);
+        // The chain is now spent: the latest grant terminal converged.
+        assert!(review_loop_grant_spent(
+            [&dead_envelope, &converged].into_iter(),
+            None
+        ));
     }
 }

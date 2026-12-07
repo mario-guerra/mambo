@@ -284,6 +284,12 @@ impl ExecutionWorkflow {
 /// most one resume exists per request. A plain accept re-dispatches the
 /// test stage (SALSA-3-39); an accept carrying a review-loop grant resumes
 /// the take at the fix stage under the extended review budget (gap #73).
+/// One exception to the one-instance rule (gap #79): re-arming a recorded,
+/// NEVER-EXERCISED grant keys a fresh instance deterministically derived
+/// from the request id plus the new accepted disposition digest
+/// ([`execution::resume::rearm_resume_workflow_key`]) — the original
+/// instance already completed with the dead terminal, so a send under the
+/// bare key would attach and never run.
 /// The whole resume runs as one durable step for the same reason as the
 /// execution workflow: every effect behind it (narration append, operation
 /// rows, claims, terminal append) is idempotent under the durable request
@@ -299,10 +305,17 @@ impl ExecutionResumeWorkflow {
         ctx: WorkflowContext<'_>,
         Json(request): Json<execution::resume::ExecutionResumeRequest>,
     ) -> HandlerResult<Json<execution::wiring::ExecutionDispatchResponse>> {
-        if ctx.key() != request.request_id.to_string() {
-            return Err(
-                TerminalError::new("workflow key must equal the execution request_id").into(),
-            );
+        if ctx.key() != request.request_id.to_string()
+            && ctx.key()
+                != execution::resume::rearm_resume_workflow_key(
+                    request.request_id,
+                    &request.disposition_digest,
+                )
+        {
+            return Err(TerminalError::new(
+                "workflow key must equal the execution request_id or its re-arm resume key",
+            )
+            .into());
         }
         let telemetry = Arc::clone(&self.telemetry);
         ctx.run(move || async move {
