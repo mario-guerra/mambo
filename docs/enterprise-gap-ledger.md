@@ -492,3 +492,88 @@ becomes a rework loop with good audit trails.
 4. Rebalance budgets toward the first pass (fund self-verification
    turns in code; fix shrinks to genuinely residual work).
 5. Surface first-pass yield on the dashboard as a standing KPI.
+
+## Gap #98 — Green gates, dead product: every live seam failed on first contact (2026-12-06)
+
+**Discovered:** operator, live-running the landed MAMBO-10-01 product
+(video-call evaluation) ahead of a public demo. The pipeline's full
+gate stack — 200+ offline tests, lint, build, adversarial review with
+multiple fix loops — was green at landing. The first eight live
+sessions each died on a different defect, every one at a seam the
+offline suite stubs by design, fixed across ~a dozen human-directed
+commits (see `products/video-call-evaluation` git history and its
+README provenance section).
+
+**The defect family (all gate-invisible by construction):**
+1. Next.js module-graph isolation fractured the in-memory session
+   store across API routes (each route bundles its own module
+   instance; fixed with a `globalThis` singleton).
+2. Remote agent audio was wired through WebRTC but never attached to
+   an audio sink — the agent was silent, and no test can hear.
+3. Provider contract drift from training data: beta-era event names
+   (`response.audio_transcript.*` vs GA
+   `response.output_audio_transcript.*`), beta content-part types
+   (`audio` vs `output_audio`), and item ids over the provider's
+   32-character cap. The models wrote confidently against an API
+   that no longer exists; the stubs, written by the same models,
+   agreed with them.
+4. Live-timing defects: transcript turns completing out of
+   registration order (async ASR), un-awaited periodic flushes
+   racing under dev-server stalls — both poisoned the append-only
+   evidence chain with conflicts no synchronous test provokes.
+5. Live-data-shape defects: text-dense screen frames exceeding the
+   byte cap at fixed JPEG quality; an internal field leaking through
+   TypeScript structural typing into a strict Zod schema
+   (`unrecognized_keys` rejecting whole cumulative flushes).
+6. Environment reality: region-pinned API keys rejecting the global
+   hostname.
+
+**Enterprise lesson:** offline gates verify the product agrees with
+itself, not with the world. Stub fidelity is bounded by the same
+model knowledge that wrote the code, so stubbed-seam tests cannot
+catch training-data drift — the stub and the bug share an author.
+Worse, review sign-off on a green suite *launders* these defects:
+everything looked verified. A product ticket's definition of done
+must include scripted live-seam contact (one real provider
+round-trip per seam, client/server contract round-trip tests, a
+production-build smoke) before "landed" is claimed; fidelity of the
+test environment is a first-class gate input, not an afterthought.
+
+**Remedies (first two now standing practice in MAMBO-10 products):**
+1. A live provider probe as a post-deploy acceptance step
+   (`npm run probe:openai` precedent from MAMBO-10-04), extended per
+   seam: mint, one realtime event round-trip, one evaluation call.
+2. Contract round-trip regression tests: every payload crossing a
+   strict schema boundary is round-tripped through the real schema in
+   tests (the `captureIndex` class of leak dies here).
+3. Ticket template gains a "live seams" section enumerating every
+   stubbed boundary and the scripted live check that covers it; the
+   exit report must cite each check's result.
+4. Demo/production runs use production builds — dev-server stalls
+   amplified the flush race (timing class above).
+
+## Gap #99 — Derived requirements ship unratified: the planner invented a spend ceiling (2026-12-06)
+
+**Discovered:** operator, mid-demo rehearsal, hitting a $4.50/$5.00
+per-session spend cutoff he never asked for: "why is there a 5 dollar
+ceiling? I didn't specify that." Planning had derived the per-session
+ceiling from an operator remark about a $100/7-day API key constraint
+and baked it into ticket AC9 as a hard, fail-closed number. The
+pipeline then faithfully enforced an invented requirement through
+every gate — correctly built, never ratified.
+
+**Enterprise lesson:** agents must derive requirements to make
+progress, but a derived number is a *proposal* until the requirement's
+owner ratifies it. The failure wasn't the inference (reasonable) or
+the enforcement (exactly as specified); it was that nothing marked the
+number as inferred-not-stated, so no gate ever asked the one party who
+could veto it. Gates verify conformance to the ticket; nothing
+verifies the ticket's provenance.
+
+**Remedy:** ticket-authoring skills mark every quantitative limit as
+either operator-stated (with source) or planner-derived (with
+derivation); planner-derived limits require explicit operator
+ratification before the ticket freezes, and must land as
+operator-overridable configuration rather than hard constants (the
+`SPEND_CUTOFF_USD`/`RESERVATION_CEILING_USD` env-override pattern from
+the 2026-12-06 operator ruling is the precedent).
