@@ -44,9 +44,10 @@
 #       docs/mambo-rebrand-plan.md (Phase B inventory),
 #       docs/naming-history.md, docs/_branding/ (brand-selection
 #       dossier), and the phase-7 rebrand tickets themselves. Also the
-#       line-level lineage statement "… pre-rebrand working name …" in
-#       site copy, which names the old brand exactly once to explain
-#       the historical ids.
+#       line-level lineage statements: "… pre-rebrand working name …"
+#       in site copy, and "the CLI binary of the day" in the field
+#       guide's incident narrative — each names the old brand exactly
+#       once to explain a historical identifier honestly.
 #   (h) Recorded run history (bucket 2): docs/reports/ (phase exit
 #       notes, escalation records), docs/audit/ (dated audit records),
 #       products/video-call-evaluation/docs/mambo-10-02-verified-facts.md
@@ -62,7 +63,7 @@ cd "$(dirname "$0")/.."
 # Line-level allowlist (classes c, e, and the class-g lineage
 # statement). Case-sensitive on purpose: uppercase `SALSA-` is the
 # ticket-id citation form; lowercase forms are enumerated exactly.
-ALLOWLIST='(E-)?SALSA-|salsa-[0-9]|salsa-cli|salsa-backup-manifest\.v[0-9]|salsa-bot|x-salsa-|pre-rebrand working name'
+ALLOWLIST='(E-)?SALSA-|salsa-[0-9]|salsa-cli|salsa-backup-manifest\.v[0-9]|salsa-bot|x-salsa-|pre-rebrand working name|the CLI binary of the day'
 
 MATCHES="$(
   rg -i -n --hidden '\bsalsa\b' \
