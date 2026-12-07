@@ -496,7 +496,10 @@ fn ensure_first_rearm(
 /// Submits the request to the durable async ingress form. Restate keys the
 /// workflow by the request id, so resubmitting the identical body is
 /// idempotent; the handler rejects any body/key mismatch (discovery §3).
+/// MAMBO-5-05: the version-skew guard runs first — `ExecutionRequest` is a
+/// versioned ingress shape, and a wire-newer CLI refuses fail-closed.
 async fn submit(ingress_url: &str, request: &ExecutionRequest) -> Result<(), CommandFailure> {
+    crate::skew::preflight(ingress_url).await?;
     let url = format!(
         "{}/ExecutionWorkflow/{}/execute/send",
         ingress_url.trim_end_matches('/'),

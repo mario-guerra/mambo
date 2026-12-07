@@ -306,6 +306,10 @@ async fn run_one_cycle(config: &Config, pool: &PgPool, engine: &mut Engine) -> V
         // The real filesystem check against the configured manifest path
         // (each test controls the fixture file or its absence).
         backup: checks::backup::run(&config.backup_manifest_path, Utc::now()),
+        // No Restate instance participates in the Postgres suite; the
+        // failed-invocation check is covered by its unit fixtures and the
+        // engine tri-state regression.
+        invocations: Ok(vec![]),
     };
     let assembled = checks::assemble(config, input);
     let sink = LocalJsonlSink::new(config.alerts_path.clone());

@@ -23,10 +23,12 @@ pub const ENV_SPEND_WARN_FRACTION: &str = "SALSA_ALERTER_SPEND_WARN_FRACTION";
 pub const ENV_CONFIG_ROOT: &str = "SALSA_ALERTER_CONFIG_ROOT";
 pub const ENV_BACKUP_MANIFEST_PATH: &str = "SALSA_ALERTER_BACKUP_MANIFEST_PATH";
 pub const ENV_BACKUP_MAX_AGE_SECS: &str = "SALSA_ALERTER_BACKUP_MAX_AGE_SECS";
+pub const ENV_RESTATE_ADMIN_URL: &str = "SALSA_ALERTER_RESTATE_ADMIN_URL";
 
 const DEFAULT_ALERTS_PATH: &str = "/var/lib/salsa/alerts/alerts.jsonl";
 const DEFAULT_STATE_PATH: &str = "/var/lib/salsa/alerts/state.jsonl";
 const DEFAULT_BACKUP_MANIFEST_PATH: &str = "/var/lib/salsa/backups/manifest.jsonl";
+const DEFAULT_RESTATE_ADMIN_URL: &str = "http://127.0.0.1:9070";
 const READY_MARKER_NAME: &str = "alerter-ready";
 
 /// Exactly one notification backend is instantiated per process.
@@ -76,6 +78,7 @@ pub struct Config {
     pub config_root: PathBuf,
     pub backup_manifest_path: PathBuf,
     pub backup_max_age_secs: u64,
+    pub restate_admin_url: String,
 }
 
 impl Config {
@@ -187,6 +190,18 @@ impl Config {
             )));
         }
 
+        // MAMBO-5-05: the failed-invocation check reads Restate
+        // introspection over the admin API.
+        let restate_admin_url = get(ENV_RESTATE_ADMIN_URL)
+            .unwrap_or(DEFAULT_RESTATE_ADMIN_URL)
+            .to_owned();
+        if !(restate_admin_url.starts_with("http://") || restate_admin_url.starts_with("https://"))
+        {
+            return Err(ConfigError(format!(
+                "{ENV_RESTATE_ADMIN_URL} must be an http(s) URL"
+            )));
+        }
+
         Ok(Self {
             database_url,
             channel,
@@ -204,6 +219,7 @@ impl Config {
                 get(ENV_BACKUP_MANIFEST_PATH).unwrap_or(DEFAULT_BACKUP_MANIFEST_PATH),
             ),
             backup_max_age_secs,
+            restate_admin_url,
         })
     }
 
@@ -278,6 +294,7 @@ mod tests {
             PathBuf::from(DEFAULT_BACKUP_MANIFEST_PATH)
         );
         assert_eq!(config.backup_max_age_secs, 86_400);
+        assert_eq!(config.restate_admin_url, DEFAULT_RESTATE_ADMIN_URL);
         assert_eq!(
             config.ready_marker_path(),
             PathBuf::from("/var/lib/salsa/alerts/alerter-ready")
@@ -350,6 +367,21 @@ mod tests {
         vars.insert(ENV_BACKUP_MAX_AGE_SECS.to_owned(), "0".to_owned());
         let error = Config::from_vars(&vars).unwrap_err();
         assert!(error.to_string().contains(ENV_BACKUP_MAX_AGE_SECS));
+    }
+
+    #[test]
+    fn restate_admin_url_is_overridable_and_must_be_http() {
+        let mut vars = base_vars();
+        vars.insert(
+            ENV_RESTATE_ADMIN_URL.to_owned(),
+            "http://restate:9070".to_owned(),
+        );
+        let config = Config::from_vars(&vars).unwrap();
+        assert_eq!(config.restate_admin_url, "http://restate:9070");
+
+        vars.insert(ENV_RESTATE_ADMIN_URL.to_owned(), "restate:9070".to_owned());
+        let error = Config::from_vars(&vars).unwrap_err();
+        assert!(error.to_string().contains(ENV_RESTATE_ADMIN_URL));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Restate adapters for the durable planning workflow.
 
 pub mod autonomy;
+pub mod build_identity;
 mod checkout;
 pub mod consumption;
 pub mod decomposition;
@@ -1165,6 +1166,10 @@ pub async fn serve(address: std::net::SocketAddr, runtime: TrustedRuntimeConfig)
                 telemetry: Arc::clone(&telemetry),
             }))
             .bind(long_running(ExecutionResumeWorkflow { telemetry }))
+            // MAMBO-5-05 (gap #76): the read-only build-identity handler.
+            // Registered with the same deployment as every workflow above,
+            // so the serving build is interrogable, never inferred.
+            .bind(build_identity::EndpointIdentity)
             .build(),
     )
     .listen_and_serve(address)

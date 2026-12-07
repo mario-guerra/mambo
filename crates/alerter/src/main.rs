@@ -123,6 +123,13 @@ async fn run_loop(
         );
     }
 
+    // MAMBO-5-05: the failed-invocation check queries Restate
+    // introspection over HTTP; one client is reused across cycles.
+    let http_client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|error| format!("http client setup failed: {error}"))?;
+
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(config.interval_secs));
     interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut sigterm =
@@ -135,7 +142,7 @@ async fn run_loop(
         tokio::select! {
             _ = interval.tick() => {
                 cycle += 1;
-                run_cycle(cycle, config, pool, channel, &mut engine, &secrets).await;
+                run_cycle(cycle, config, pool, &http_client, channel, &mut engine, &secrets).await;
             }
             _ = sigterm.recv() => return Ok(()),
             _ = sigint.recv() => return Ok(()),
@@ -143,26 +150,29 @@ async fn run_loop(
     }
 }
 
-/// One scheduled cycle: run the four independent checks, assemble
+/// One scheduled cycle: run the five independent checks, assemble
 /// observations, drive the durable state machine and delivery, and emit
 /// exactly one secret-redacted structured JSON log line.
 async fn run_cycle(
     cycle: u64,
     config: &Config,
     pool: &PgPool,
+    http_client: &reqwest::Client,
     channel: &dyn AlertChannel,
     engine: &mut Engine,
     secrets: &[&str],
 ) {
     let now = Utc::now();
     let routing_table_path = config.routing_table_path();
-    // The four checks are independent (§12.2); running the database
-    // checks concurrently bounds the cycle by the slowest check, not the
-    // sum. The backup check is filesystem-only (SALSA-3-23 §9).
-    let (chain, queue, spend) = tokio::join!(
+    // The five checks are independent (§12.2); running the remote checks
+    // concurrently bounds the cycle by the slowest check, not the sum.
+    // The backup check is filesystem-only (SALSA-3-23 §9); the
+    // failed-invocation check reads Restate introspection (MAMBO-5-05).
+    let (chain, queue, spend, invocations) = tokio::join!(
         checks::chain::run(pool),
         checks::queue::run(pool),
         checks::spend::run(pool, &routing_table_path),
+        checks::invocations::run(http_client, &config.restate_admin_url),
     );
     let backup = checks::backup::run(&config.backup_manifest_path, now);
     let input = CycleInput {
@@ -170,6 +180,7 @@ async fn run_cycle(
         queue: queue.map_err(|error| redact(&error, secrets)),
         spend: spend.map_err(|error| redact(&error, secrets)),
         backup: backup.map_err(|error| redact(&error, secrets)),
+        invocations: invocations.map_err(|error| redact(&error, secrets)),
     };
     let assembled = checks::assemble(config, input);
     let report = engine.process(now, assembled.observations, channel).await;
@@ -185,6 +196,7 @@ async fn run_cycle(
             "queue": assembled.queue_status.as_str(),
             "spend": assembled.spend_status.as_str(),
             "backup": assembled.backup_status.as_str(),
+            "invocations": assembled.invocations_status.as_str(),
         },
         "transitions": report.transitions,
         "channel": channel.kind().as_str(),

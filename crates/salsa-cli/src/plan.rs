@@ -108,6 +108,22 @@ fn run(
         .enable_all()
         .build()
         .map_err(|error| error.to_string())?;
+    // MAMBO-5-05: version-skew guard — the admitted envelope dispatches the
+    // PlanWorkflow on the serving endpoint, so a wire-newer CLI refuses
+    // fail-closed before intake admission; an unverifiable serving build
+    // refuses with its own distinct message.
+    let guard_ingress_url = std::env::var(crate::execute::INGRESS_URL_ENV).map_err(|_| {
+        format!(
+            "version-skew guard could not run: {} must be set so the CLI can read the \
+             serving endpoint's build identity before submitting; set it (the compose \
+             ingress is http://127.0.0.1:8080) or run the endpoint restart procedure in \
+             infra/compose/README.md",
+            crate::execute::INGRESS_URL_ENV
+        )
+    })?;
+    runtime
+        .block_on(crate::skew::preflight(&guard_ingress_url))
+        .map_err(|failure| failure.message)?;
     let admission = match runtime.block_on(submit(&intake_url, &token, &envelope)) {
         Ok(admission) => admission,
         // SALSA-3-11: intake's structured ticket-lint refusal renders every

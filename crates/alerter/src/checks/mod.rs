@@ -1,5 +1,6 @@
-//! The four scheduled checks (discovery §12.2; the backup check added by
-//! SALSA-3-23) and the per-cycle assembly of condition observations.
+//! The five scheduled checks (discovery §12.2; the backup check added by
+//! SALSA-3-23, the failed-invocation check by MAMBO-5-05) and the
+//! per-cycle assembly of condition observations.
 //! Each check is independent: one failing check raises its
 //! `check_failed:<check>` condition while the others still run,
 //! underlying conditions keep their last known state on unknown/error,
@@ -7,6 +8,7 @@
 
 pub mod backup;
 pub mod chain;
+pub mod invocations;
 pub mod queue;
 pub mod spend;
 
@@ -15,7 +17,8 @@ use serde_json::json;
 use crate::config::Config;
 use crate::event::{AlertEvent, Check};
 use crate::event::{
-    CHECK_FAILED_BACKUP, CHECK_FAILED_CHAIN, CHECK_FAILED_QUEUE, CHECK_FAILED_SPEND,
+    CHECK_FAILED_BACKUP, CHECK_FAILED_CHAIN, CHECK_FAILED_INVOCATIONS, CHECK_FAILED_QUEUE,
+    CHECK_FAILED_SPEND,
 };
 use crate::state::Observation;
 
@@ -38,7 +41,7 @@ impl CheckStatus {
     }
 }
 
-/// The four raw check results of one cycle. Error strings MUST be
+/// The five raw check results of one cycle. Error strings MUST be
 /// pre-redacted by the caller before they enter this structure — they are
 /// embedded verbatim in `check_failed:*` payloads and the cycle log.
 #[derive(Debug)]
@@ -47,6 +50,7 @@ pub struct CycleInput {
     pub queue: Result<Vec<runs::RunSummary>, String>,
     pub spend: Result<spend::SpendReading, String>,
     pub backup: Result<backup::BackupReading, String>,
+    pub invocations: Result<Vec<invocations::FailedInvocation>, String>,
 }
 
 /// One cycle's assembled observations plus per-check statuses.
@@ -57,6 +61,7 @@ pub struct CycleObservations {
     pub queue_status: CheckStatus,
     pub spend_status: CheckStatus,
     pub backup_status: CheckStatus,
+    pub invocations_status: CheckStatus,
 }
 
 fn push_check(
@@ -113,12 +118,14 @@ const fn underlying_keys(check: Check) -> &'static [&'static str] {
             crate::event::BACKUP_STALE,
             crate::event::BACKUP_VERIFICATION_FAILED,
         ],
+        Check::Invocations => &[crate::event::INVOCATION_FAILED],
     }
 }
 
-/// Derives every condition observation of one cycle from the four raw
+/// Derives every condition observation of one cycle from the five raw
 /// check results (chain, then queue, then spend — discovery §12.2 order —
-/// then backup, appended by SALSA-3-23).
+/// then backup, appended by SALSA-3-23, then invocations, appended by
+/// MAMBO-5-05).
 #[must_use]
 pub fn assemble(config: &Config, input: CycleInput) -> CycleObservations {
     let mut observations = Vec::new();
@@ -159,6 +166,15 @@ pub fn assemble(config: &Config, input: CycleInput) -> CycleObservations {
             .as_ref()
             .map(|reading| backup::conditions(reading, config.backup_max_age_secs)),
     );
+    let invocations_status = push_check(
+        &mut observations,
+        Check::Invocations,
+        CHECK_FAILED_INVOCATIONS,
+        input
+            .invocations
+            .as_ref()
+            .map(|failed| vec![invocations::condition(failed)]),
+    );
 
     CycleObservations {
         observations,
@@ -166,6 +182,7 @@ pub fn assemble(config: &Config, input: CycleInput) -> CycleObservations {
         queue_status,
         spend_status,
         backup_status,
+        invocations_status,
     }
 }
 

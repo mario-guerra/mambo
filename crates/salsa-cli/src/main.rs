@@ -7,7 +7,9 @@ mod kill;
 mod migrate;
 mod plan;
 mod program;
+mod resume_watch;
 mod runs;
+mod skew;
 mod status;
 mod ticket;
 mod version;
@@ -2414,6 +2416,8 @@ async fn resolve_escalation_inner(
                 )));
             }
             let ingress_url = resume_ingress_url()?;
+            // MAMBO-5-05: skew guard before the versioned re-submission.
+            skew::preflight(&ingress_url).await?;
             let request_uuid = resume_request_uuid(request_id)?;
             // A re-arm resolution (gap #79) resolves a never-exercised
             // grant terminal: its resume runs under the deterministic
@@ -2485,6 +2489,8 @@ async fn resolve_escalation_inner(
             }
             if recorded_answers {
                 let ingress_url = plan_resume_ingress_url()?;
+                // MAMBO-5-05: skew guard before the versioned re-submission.
+                skew::preflight(&ingress_url).await?;
                 let request_uuid = resume_request_uuid(request_id)?;
                 submit_plan_resume(
                     &ingress_url,
@@ -2584,6 +2590,11 @@ async fn resolve_escalation_inner(
             }
         }
         let ingress_url = plan_resume_ingress_url()?;
+        // MAMBO-5-05: the version-skew guard runs before the CAS write,
+        // alongside the reachable-by-configuration ingress rule — an accept
+        // whose resume a stale endpoint would refuse must not record a
+        // disposition.
+        skew::preflight(&ingress_url).await?;
         let request_uuid = resume_request_uuid(request_id)?;
         Some((ingress_url, request_uuid))
     } else {
@@ -2624,6 +2635,11 @@ async fn resolve_escalation_inner(
     let resume_context = match &resume_gate {
         Some(gate) => {
             let ingress_url = resume_ingress_url()?;
+            // MAMBO-5-05: the version-skew guard runs before the CAS
+            // write, alongside the reachable-by-configuration ingress rule
+            // — an accept whose resume a stale endpoint would refuse must
+            // not record a disposition.
+            skew::preflight(&ingress_url).await?;
             let request_uuid = resume_request_uuid(request_id)?;
             let state =
                 orchestration::execution::persistence::ExecutionStateRepo::new(pool.clone());
@@ -2981,6 +2997,31 @@ async fn submit_resume(
             "the disposition is recorded at evidence seq {disposition_seq}, but the resume \
              ingress returned HTTP {status}: {body}; re-run this command with the same \
              document to re-submit the resume"
+        )));
+    }
+    // MAMBO-5-05 (gap #76): ingress acceptance of a fire-and-forget `/send`
+    // is not success. Poll the invocation through Restate introspection for
+    // a short bounded window and report a terminal failure legibly instead
+    // of narrating success; a still-running invocation keeps today's watch
+    // narration. The durable disposition record is unaffected either way.
+    let source = resume_watch::HttpIntrospectionSource::from_env()
+        .map_err(|error| eprintln!("resume outcome watch unavailable: {error}"))
+        .ok();
+    if let Some(source) = source
+        && let Some(failure) = resume_watch::watch_for_terminal_failure(
+            &source,
+            request_id,
+            resume_watch::WATCH_WINDOW,
+            resume_watch::POLL_INTERVAL,
+        )
+        .await
+    {
+        return Err(CommandFailure::new(format!(
+            "the disposition is recorded at evidence seq {disposition_seq} and the resume \
+             was accepted by ingress, but invocation {} failed terminally: {}; the serving \
+             endpoint is likely stale — run the endpoint restart procedure in \
+             infra/compose/README.md, then inspect the invocation before re-submitting",
+            failure.invocation_id, failure.error
         )));
     }
     Ok(())

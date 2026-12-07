@@ -90,6 +90,11 @@ services:
     build:
       context: ../..
       dockerfile: infra/compose/Dockerfile.planning-endpoint
+      # MAMBO-5-05: the context has no .git, so the build identity SHA is
+      # passed explicitly — build with
+      # `SALSA_BUILD_GIT_SHA=$(git rev-parse HEAD) docker compose build`.
+      args:
+        SALSA_BUILD_GIT_SHA: ${SALSA_BUILD_GIT_SHA:-}
     environment:
       SALSA_MODEL_GATEWAY_BASE_URL: ${SALSA_MODEL_GATEWAY_BASE_URL:?set SALSA_MODEL_GATEWAY_BASE_URL in .env}
       SALSA_MODEL_GATEWAY_API_KEY: ${SALSA_MODEL_GATEWAY_API_KEY:?set SALSA_MODEL_GATEWAY_API_KEY in .env}
@@ -188,6 +193,8 @@ services:
       SALSA_ALERTER_SPEND_WARN_FRACTION: ${SALSA_ALERTER_SPEND_WARN_FRACTION:-}
       SALSA_ALERTER_BACKUP_MANIFEST_PATH: ${SALSA_ALERTER_BACKUP_MANIFEST_PATH:-}
       SALSA_ALERTER_BACKUP_MAX_AGE_SECS: ${SALSA_ALERTER_BACKUP_MAX_AGE_SECS:-}
+      # MAMBO-5-05: the failed-invocation check reads Restate introspection.
+      SALSA_ALERTER_RESTATE_ADMIN_URL: http://restate:9070
     volumes:
       - ../..:/srv/repo:ro
       - alerter-alerts:/var/lib/salsa/alerts

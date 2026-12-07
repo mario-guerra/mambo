@@ -58,6 +58,13 @@ while [ "$attempt" -lt 60 ]; do
           -d '{"inactivity_timeout":"75m","abort_timeout":"75m"}' || true)
         echo "service $service timeouts raised (HTTP $timeout_status)"
       done
+      # MAMBO-5-05: log the serving build identity so operators can verify
+      # which binary is actually registered (best-effort; the identity
+      # handler is read-only and keyless).
+      identity=$(curl -s -X POST \
+        "${SALSA_RESTATE_INGRESS_URL:-http://restate:8080}/EndpointIdentity/identity" \
+        -H 'Content-Type: application/json' || true)
+      echo "serving build identity: ${identity:-unavailable}"
       # Healthcheck marker: the service is healthy only once registered.
       touch /tmp/deployment-registered
       registered=yes

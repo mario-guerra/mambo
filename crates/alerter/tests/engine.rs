@@ -15,8 +15,8 @@ use alerter::checks::{self, CheckStatus, CycleInput};
 use alerter::config::Config;
 use alerter::event::{
     AlertEvent, BACKUP_STALE, CHAIN_BROKEN, CHECK_FAILED_BACKUP, CHECK_FAILED_CHAIN,
-    CHECK_FAILED_QUEUE, CHECK_FAILED_SPEND, Check, DAILY_SPEND_WARNING, EventKind,
-    QUEUE_IN_FLIGHT_DEPTH,
+    CHECK_FAILED_INVOCATIONS, CHECK_FAILED_QUEUE, CHECK_FAILED_SPEND, Check, DAILY_SPEND_WARNING,
+    EventKind, INVOCATION_FAILED, QUEUE_IN_FLIGHT_DEPTH,
 };
 use alerter::state::{Engine, JournalRecord, Observation, replay};
 use chrono::{DateTime, TimeZone, Utc};
@@ -101,6 +101,7 @@ fn healthy_backup() -> Result<backup::BackupReading, String> {
 fn healthy_input() -> CycleInput {
     CycleInput {
         chain: Ok(clean_chain()),
+        invocations: Ok(vec![]),
         queue: Ok(Vec::new()),
         spend: Ok(healthy_spend()),
         backup: healthy_backup(),
@@ -326,6 +327,7 @@ async fn delivery_aggregation_covers_success_failure_and_partial() {
         &config,
         CycleInput {
             chain: Ok(broken_chain()),
+            invocations: Ok(vec![]),
             queue: Ok((0..11).map(|i| in_flight_run(&format!("r{i}"))).collect()),
             spend: Ok(healthy_spend()),
             backup: healthy_backup(),
@@ -344,6 +346,7 @@ async fn delivery_aggregation_covers_success_failure_and_partial() {
         &config,
         CycleInput {
             chain: Ok(broken_chain()),
+            invocations: Ok(vec![]),
             queue: Ok((0..11).map(|i| in_flight_run(&format!("r{i}"))).collect()),
             spend: Ok(healthy_spend()),
             backup: healthy_backup(),
@@ -364,6 +367,7 @@ async fn delivery_aggregation_covers_success_failure_and_partial() {
         &config,
         CycleInput {
             chain: Ok(broken_chain()),
+            invocations: Ok(vec![]),
             queue: Ok((0..11).map(|i| in_flight_run(&format!("r{i}"))).collect()),
             spend: Ok(healthy_spend()),
             backup: healthy_backup(),
@@ -461,12 +465,14 @@ async fn tri_state_regression_chain() {
         CHECK_FAILED_CHAIN,
         || CycleInput {
             chain: Ok(broken_chain()),
+            invocations: Ok(vec![]),
             queue: Ok(Vec::new()),
             spend: Ok(healthy_spend()),
             backup: healthy_backup(),
         },
         || CycleInput {
             chain: Err("chain verification failed: <redacted>".to_owned()),
+            invocations: Ok(vec![]),
             queue: Ok(Vec::new()),
             spend: Ok(healthy_spend()),
             backup: healthy_backup(),
@@ -484,12 +490,14 @@ async fn tri_state_regression_queue() {
         CHECK_FAILED_QUEUE,
         || CycleInput {
             chain: Ok(clean_chain()),
+            invocations: Ok(vec![]),
             queue: Ok((0..11).map(|i| in_flight_run(&format!("r{i}"))).collect()),
             spend: Ok(healthy_spend()),
             backup: healthy_backup(),
         },
         || CycleInput {
             chain: Ok(clean_chain()),
+            invocations: Ok(vec![]),
             queue: Err("runs listing failed: <redacted>".to_owned()),
             spend: Ok(healthy_spend()),
             backup: healthy_backup(),
@@ -507,6 +515,7 @@ async fn tri_state_regression_spend() {
         CHECK_FAILED_SPEND,
         || CycleInput {
             chain: Ok(clean_chain()),
+            invocations: Ok(vec![]),
             queue: Ok(Vec::new()),
             spend: Ok(SpendReading {
                 spent_usd: 49.0,
@@ -517,6 +526,7 @@ async fn tri_state_regression_spend() {
         },
         || CycleInput {
             chain: Ok(clean_chain()),
+            invocations: Ok(vec![]),
             queue: Ok(Vec::new()),
             spend: Err("daily-spend query failed: <redacted>".to_owned()),
             backup: healthy_backup(),
@@ -534,6 +544,7 @@ async fn tri_state_regression_backup() {
         CHECK_FAILED_BACKUP,
         || CycleInput {
             chain: Ok(clean_chain()),
+            invocations: Ok(vec![]),
             queue: Ok(Vec::new()),
             spend: Ok(healthy_spend()),
             backup: Ok(backup::BackupReading {
@@ -549,9 +560,44 @@ async fn tri_state_regression_backup() {
         },
         || CycleInput {
             chain: Ok(clean_chain()),
+            invocations: Ok(vec![]),
             queue: Ok(Vec::new()),
             spend: Ok(healthy_spend()),
             backup: Err("backup manifest unreadable: <redacted>".to_owned()),
+        },
+        healthy_input,
+    )
+    .await;
+}
+
+/// MAMBO-5-05: a terminal failed invocation on a factory workflow
+/// service fires `invocation_failed`, an unreachable admin API fires
+/// `check_failed:invocations` without recovering the underlying
+/// condition, and an empty introspection result recovers exactly once.
+#[tokio::test]
+async fn tri_state_regression_invocations() {
+    tri_state_sequence(
+        "tri-invocations",
+        INVOCATION_FAILED,
+        CHECK_FAILED_INVOCATIONS,
+        || CycleInput {
+            chain: Ok(clean_chain()),
+            invocations: Ok(vec![checks::invocations::FailedInvocation {
+                id: "inv-dead".to_owned(),
+                service: "ExecutionResumeWorkflow".to_owned(),
+                service_key: Some("01900000-0000-7000-8000-000000000001".to_owned()),
+                error: Some("[400] unknown field granted_review_loops".to_owned()),
+            }]),
+            queue: Ok(Vec::new()),
+            spend: Ok(healthy_spend()),
+            backup: healthy_backup(),
+        },
+        || CycleInput {
+            chain: Ok(clean_chain()),
+            invocations: Err("Restate admin query failed: <redacted>".to_owned()),
+            queue: Ok(Vec::new()),
+            spend: Ok(healthy_spend()),
+            backup: healthy_backup(),
         },
         healthy_input,
     )
@@ -578,6 +624,7 @@ async fn backup_staleness_fires_dedups_and_recovers_from_a_real_manifest() {
     };
     let input_at = |now| CycleInput {
         chain: Ok(clean_chain()),
+        invocations: Ok(vec![]),
         queue: Ok(Vec::new()),
         spend: Ok(healthy_spend()),
         backup: checks::backup::run(&manifest_path, now),
@@ -644,6 +691,7 @@ fn assemble_reports_statuses_and_embeds_redacted_errors() {
         &config,
         CycleInput {
             chain: Ok(broken_chain()),
+            invocations: Ok(vec![]),
             queue: Err("runs listing failed: <redacted>".to_owned()),
             spend: Ok(healthy_spend()),
             backup: healthy_backup(),

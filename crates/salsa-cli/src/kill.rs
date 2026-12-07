@@ -46,8 +46,8 @@ use crate::{DATABASE_URL_ENV, NOT_FOUND_EXIT_CODE, identity_check::load_reposito
 const OPERATOR_PRINCIPAL_ENV: &str = "SALSA_OPERATOR_PRINCIPAL";
 /// Restate admin API base; `infra/compose/docker-compose.yml` binds the
 /// pinned `restatedev/restate:1.8.1` admin port host-side at 127.0.0.1:9070.
-const RESTATE_ADMIN_URL_ENV: &str = "SALSA_RESTATE_ADMIN_URL";
-const DEFAULT_RESTATE_ADMIN_URL: &str = "http://127.0.0.1:9070";
+pub(crate) const RESTATE_ADMIN_URL_ENV: &str = "SALSA_RESTATE_ADMIN_URL";
+pub(crate) const DEFAULT_RESTATE_ADMIN_URL: &str = "http://127.0.0.1:9070";
 /// Bounded admin-API timeout (existing CLI HTTP use sets explicit bounds;
 /// every admin call is small and local).
 const ADMIN_HTTP_TIMEOUT: Duration = Duration::from_secs(10);

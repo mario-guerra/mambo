@@ -61,6 +61,63 @@ restart the service (`docker compose restart planning-endpoint`) to plan
 commits made after it came up. Dispatch runs with
 `mambo plan <ticket-file>`.
 
+## Endpoint restart procedure (version-skew recovery)
+
+This is the single authoritative procedure for bringing every registered
+service endpoint up to the current source tree (MAMBO-5-05). Run it when
+the CLI's version-skew guard refuses a submission, when an alert reports a
+terminal failed invocation, or after pulling commits that change any wire
+shape. The guard refuses because the serving binary is older than the CLI
+on the wire-compatibility revision; restarting without rebuilding does not
+clear it.
+
+1. **Rebuild the binaries from the current checkout.** The container build
+   context excludes `.git`, so the commit SHA must be passed explicitly:
+
+   ```bash
+   cd crates && cargo build --release && cd ..
+   SALSA_BUILD_GIT_SHA=$(git rev-parse HEAD) \
+     docker compose -f infra/compose/docker-compose.yml build planning-endpoint
+   ```
+
+2. **Enumerate every registered deployment** so no stale endpoint survives
+   the restart. The compose `planning-endpoint` is one; any host-process
+   endpoints (e.g. an execution endpoint started from a shell) are listed
+   alongside it:
+
+   ```bash
+   curl -s http://127.0.0.1:9070/deployments | jq '.deployments[].uri'
+   ```
+
+3. **Restart each deployment with the rebuilt binary.** For the compose
+   service:
+
+   ```bash
+   docker compose -f infra/compose/docker-compose.yml up -d planning-endpoint
+   ```
+
+   For every host-process deployment from step 2: stop the old process and
+   start the freshly built binary in its place. Re-registration is
+   idempotent (an unchanged URI re-registers without error).
+
+4. **Verify the serving build identity before declaring the restart
+   complete.** The identity handler is read-only; compare `build_sha` with
+   the SHA you built in step 1:
+
+   ```bash
+   curl -s -X POST http://127.0.0.1:8080/EndpointIdentity/identity \
+     -H 'Content-Type: application/json' | jq .
+   git rev-parse HEAD
+   ```
+
+   The restart is complete only when `build_sha` equals `git rev-parse
+   HEAD` (a container built without `SALSA_BUILD_GIT_SHA` reports
+   `unknown`, which never verifies — rebuild with the arg) and
+   `wire_compat_revision` is at least the CLI's (the CLI prints both in
+   its refusal message). The planning-endpoint entrypoint also logs the
+   serving identity after registration (`docker compose logs
+   planning-endpoint`).
+
 ## The local golden path (publish without GitHub)
 
 Local is the default publication target (ADR-0010): a single operator gets

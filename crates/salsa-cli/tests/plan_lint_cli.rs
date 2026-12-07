@@ -41,7 +41,7 @@ fn mock_intake(
                             .strip_prefix("content-length:")
                             .map(|v| v.trim().parse().expect("content length"))
                     })
-                    .expect("Content-Length header");
+                    .unwrap_or(0);
                 buffer.drain(..end + 4);
                 break (request_line, content_length);
             }
@@ -62,6 +62,21 @@ fn mock_intake(
         request_line
     });
     (url, handle)
+}
+
+/// A one-shot stub ingress whose `EndpointIdentity/identity` handler
+/// answers with a revision equal to this test binary's compiled-in
+/// wire-compat revision, so the MAMBO-5-05 skew guard passes and the plan
+/// submission proceeds to the mock intake under test.
+fn mock_identity_ingress() -> (String, thread::JoinHandle<String>) {
+    let body: &'static str = Box::leak(
+        format!(
+            r#"{{"build_sha":"stub","wire_compat_revision":{}}}"#,
+            orchestration::build_identity::WIRE_COMPAT_REVISION
+        )
+        .into_boxed_str(),
+    );
+    mock_intake("HTTP/1.1 200 OK", body)
 }
 
 /// A git repository containing one committed ticket file; returns the
@@ -94,15 +109,25 @@ fn ticket_in_repository(test: &str) -> PathBuf {
 }
 
 fn run_plan(ticket: &Path, intake_url: &str) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_salsa"))
+    // The skew guard (MAMBO-5-05) runs before the intake submission; a
+    // revision-equal stub identity lets it proceed.
+    let (ingress_url, identity_handle) = mock_identity_ingress();
+    let output = Command::new(env!("CARGO_BIN_EXE_salsa"))
         .arg("plan")
         .arg(ticket)
         .args(["--budget-usd", "1.0", "--no-watch"])
         .env("SALSA_INTAKE_URL", intake_url)
+        .env("SALSA_RESTATE_INGRESS_URL", &ingress_url)
         .env("SALSA_OPERATOR_PRINCIPAL", "operator")
         .env("SALSA_OPERATOR_TOKEN", "secret")
         .output()
-        .expect("run salsa plan")
+        .expect("run salsa plan");
+    let identity_request = identity_handle.join().expect("identity stub thread");
+    assert!(
+        identity_request.starts_with("POST /EndpointIdentity/identity "),
+        "{identity_request}"
+    );
+    output
 }
 
 #[test]

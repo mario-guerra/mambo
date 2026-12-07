@@ -6,6 +6,12 @@ COPY crates /workspace/crates
 COPY contracts/schemas /workspace/contracts/schemas
 COPY contracts/stages /workspace/contracts/stages
 
+# MAMBO-5-05: the build context has no .git, so the endpoint build identity
+# SHA must arrive as a build arg (compose passes SALSA_BUILD_GIT_SHA through;
+# an empty value falls back to "unknown" in the orchestration build script).
+ARG SALSA_BUILD_GIT_SHA=
+ENV SALSA_BUILD_GIT_SHA=${SALSA_BUILD_GIT_SHA}
+
 WORKDIR /workspace/crates
 RUN cargo build --release --package orchestration --bin planning-endpoint
 

@@ -43,8 +43,9 @@ use uuid::Uuid;
 const APPROVER: &str = "operator/mario-guerra";
 const DISPATCH_GATE: &str = "happy-gate";
 const MEMBER_GATE: &str = "merge-window";
-/// An unreachable ingress: dispatch submission must fail with the
-/// uncertain-outcome reconciliation guidance, never silently.
+/// An unreachable ingress: no flow below that uses it may reach a
+/// submission (a flow that did would refuse at the MAMBO-5-05 skew
+/// preflight, fail-closed, never silently).
 const DEAD_INGRESS: &str = "http://127.0.0.1:9";
 
 // ---------------------------------------------------------------------
@@ -172,12 +173,72 @@ fn repository_policy() -> IdentityPolicy {
 
 /// Spawns the real `salsa` binary — a fresh process, i.e. a restart.
 fn salsa(scratch: &Scratch, args: &[&str]) -> Output {
+    salsa_with_ingress(scratch, args, DEAD_INGRESS)
+}
+
+/// Spawns the real `salsa` binary against an explicit ingress URL.
+fn salsa_with_ingress(scratch: &Scratch, args: &[&str], ingress_url: &str) -> Output {
     Command::new(env!("CARGO_BIN_EXE_salsa"))
         .args(args)
         .env("FACTORY_WRITER_DATABASE_URL", &scratch.writer_url)
-        .env("SALSA_RESTATE_INGRESS_URL", DEAD_INGRESS)
+        .env("SALSA_RESTATE_INGRESS_URL", ingress_url)
         .output()
         .expect("spawn salsa")
+}
+
+/// A two-shot stub ingress for the uncertain-submission path: the first
+/// request — the MAMBO-5-05 identity preflight — succeeds with a revision
+/// equal to this test binary's, and the second — the execute submission
+/// itself — is severed without a response, forcing the uncertain-outcome
+/// reconciliation guidance.
+fn identity_then_severed_ingress() -> (String, std::thread::JoinHandle<()>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stub ingress");
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let read_headers = |stream: &mut std::net::TcpStream| {
+        let mut buffer = [0u8; 8192];
+        let mut collected = Vec::new();
+        while !collected.windows(4).any(|window| window == b"\r\n\r\n") {
+            match stream.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => collected.extend_from_slice(&buffer[..read]),
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&collected)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept identity preflight");
+        let line = read_headers(&mut stream);
+        assert!(
+            line.starts_with("POST /EndpointIdentity/identity"),
+            "first request is the skew preflight: {line}"
+        );
+        let body = format!(
+            r#"{{"build_sha":"stub","wire_compat_revision":{}}}"#,
+            orchestration::build_identity::WIRE_COMPAT_REVISION
+        );
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+             content-length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).ok();
+        drop(stream);
+        // Second connection: the submission, severed before any response.
+        let (mut stream, _) = listener.accept().expect("accept submission");
+        let line = read_headers(&mut stream);
+        assert!(
+            line.contains("/ExecutionWorkflow/"),
+            "second request is the execute submission: {line}"
+        );
+        drop(stream);
+    });
+    (url, handle)
 }
 
 fn stdout_of(output: &Output) -> String {
@@ -603,17 +664,20 @@ fn restart_safe_progression_publication_and_gate_barriers() {
     );
 
     // Step 1 — a reserved dispatch approval makes `salsa execute` eligible;
-    // the dead ingress forces the uncertain-submission path: the durable
-    // request identity is printed BEFORE submission and the refusal carries
-    // the reconciliation guidance (never re-dispatch blindly).
+    // an ingress that passes the skew preflight and then severs the
+    // submission forces the uncertain-submission path: the durable request
+    // identity is printed BEFORE submission and the refusal carries the
+    // reconciliation guidance (never re-dispatch blindly).
     let approval_0 = runtime.block_on(async {
         let pool = fresh_pool(&scratch).await;
         let id = reserve_dispatch(&pool, &fixture).await;
         pool.close().await;
         id
     });
-    let output = salsa(&scratch, &["execute", &planning.to_string()]);
-    assert_eq!(output.status.code(), Some(1), "dead ingress fails");
+    let (severed_url, severed_handle) = identity_then_severed_ingress();
+    let output = salsa_with_ingress(&scratch, &["execute", &planning.to_string()], &severed_url);
+    severed_handle.join().expect("severed ingress stub thread");
+    assert_eq!(output.status.code(), Some(1), "severed submission fails");
     let stdout = stdout_of(&output);
     assert!(
         stdout.contains("(index 0)"),
