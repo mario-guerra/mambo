@@ -1089,6 +1089,86 @@ async fn transcript_page_renders_the_tail_and_is_linked_from_the_detail_page() {
     .await;
 }
 
+/// MAMBO-6-01: planning-plane transcript rows — written by the gateway
+/// tee with no `execution_operations` row at all — surface through the
+/// existing transcript UI: the unified run page lists the link and the
+/// per-stage transcript drill-down renders the labeled request/response
+/// rows, open (still refreshing) since no operation row can close them.
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+async fn planning_stage_transcripts_render_without_an_operation_row() {
+    const STAGE_PLANNING: &str = "019b0000-0000-7000-8000-0000000000d9";
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            seed_universe(&db).await;
+            for sql in [
+                include_str!("../../orchestration/migrations/0001_execution_state.sql"),
+                include_str!("../../orchestration/migrations/0003_stage_transcripts.sql"),
+            ] {
+                sqlx::raw_sql(sql)
+                    .execute(&db.migrate)
+                    .await
+                    .expect("apply the orchestration migrations");
+            }
+            // The planning tee's row shape: labeled request/response
+            // blocks in monotonic seq order, keyed by the planning
+            // stage's UUID — deliberately no execution_operations row.
+            let chunks = [
+                "[architect gateway request 1]\nDraft the plan for src/lib.rs",
+                "[architect gateway response 1]\nHere is the plan outline.",
+            ];
+            for (seq, content) in chunks.iter().enumerate() {
+                sqlx::query(
+                    "INSERT INTO stage_transcripts (request_id, stage_id, seq, content) \
+                     VALUES ($1, $2, $3, $4)",
+                )
+                .bind(RUN_IN_FLIGHT)
+                .bind(STAGE_PLANNING)
+                .bind(i64::try_from(seq).unwrap())
+                .bind(*content)
+                .execute(&db.writer)
+                .await
+                .expect("seed: planning transcript chunk");
+            }
+
+            // The unified run page lists the planning transcript link.
+            let (status, detail) =
+                get(db.dashboard_router(), &format!("/runs/{RUN_IN_FLIGHT}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(detail.contains("<h2>Agent transcripts</h2>"), "{detail}");
+            let href = format!("/runs/{RUN_IN_FLIGHT}/stages/{STAGE_PLANNING}/transcript");
+            assert!(detail.contains(&href), "{detail}");
+            assert!(detail.contains("2 chunk(s)"), "{detail}");
+
+            // The drill-down renders both rows, labeled per direction,
+            // and keeps refreshing (no operation row can close it).
+            let (status, page) = get(db.dashboard_router(), &href).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(
+                page.contains("[architect gateway request 1]"),
+                "the request row renders labeled: {page}"
+            );
+            assert!(
+                page.contains("Draft the plan for src/lib.rs"),
+                "the request body renders: {page}"
+            );
+            assert!(
+                page.contains("[architect gateway response 1]"),
+                "the response row renders labeled: {page}"
+            );
+            assert!(
+                page.contains("Here is the plan outline."),
+                "the response body renders: {page}"
+            );
+            assert!(
+                page.contains(r#"<meta http-equiv="refresh""#),
+                "a planning transcript keeps the live window open: {page}"
+            );
+        })
+    })
+    .await;
+}
+
 /// SALSA-3-42: a schema without the transcript tables (every other test
 /// in this file) renders the detail page unchanged and 404s the
 /// transcript route — the capability probe takes the empty path instead

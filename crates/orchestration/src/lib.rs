@@ -8,6 +8,7 @@ pub mod decomposition;
 pub mod execution;
 mod member_lint;
 pub mod plan_resume;
+pub mod planning_transcripts;
 pub mod program;
 pub mod workflow;
 
@@ -27,6 +28,7 @@ use model_gateway::{
     NoopSpanSink, OpenAiCompatibleClient, PostgresAttributionStore, PostgresDailySpendLedger,
     PromptAssembly, RoutingTable, SchemaSegment, StageBudget, StaticSegment,
 };
+use planning_transcripts::{PlanningTranscriptTee, TranscribingGateway};
 use program::{
     ProgramMachine, ProgramRequest, ProgramStageExecutionRequest, ProgramStageExecutionResponse,
     program_failed_stage, program_fallback_failed_stage, validate_terminal_program_envelope,
@@ -35,6 +37,7 @@ use restate_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
 use stage_runner::{
     AccountedGatewayInvoker, GatewayAccounting, GatewayInvoker, GatewayReply, InvocationFailure,
+    adapters::StageIdentityValues,
 };
 use std::{collections::BTreeMap, env, fs, str::FromStr, sync::Arc, time::Duration};
 use workflow::{
@@ -833,7 +836,7 @@ async fn execute_decomposition_with_gateway<G: AccountedGatewayInvoker>(
 /// the program request's identity for attribution.
 async fn landed_decomposition_gateway_invoker(
     request: &DecompositionStageExecutionRequest,
-) -> Result<LandedGatewayInvoker, String> {
+) -> Result<TranscribingGateway<LandedGatewayInvoker>, String> {
     let contract_path = request
         .invocation
         .contract_root
@@ -854,7 +857,7 @@ async fn landed_decomposition_gateway_invoker(
 }
 async fn landed_program_gateway_invoker(
     request: &ProgramStageExecutionRequest,
-) -> Result<LandedGatewayInvoker, String> {
+) -> Result<TranscribingGateway<LandedGatewayInvoker>, String> {
     let (contract, route) = match request.name {
         // The pm stage routes by its own program route class; its contract
         // is the versioned program stage contract (name-erased for the
@@ -919,7 +922,7 @@ fn audit_stage_name(name: &str) -> Result<(), String> {
 
 async fn landed_gateway_invoker(
     request: &StageExecutionRequest,
-) -> Result<LandedGatewayInvoker, String> {
+) -> Result<TranscribingGateway<LandedGatewayInvoker>, String> {
     let contract_path = request
         .invocation
         .contract_root
@@ -940,7 +943,10 @@ async fn landed_gateway_invoker(
 }
 /// Shared landed-invoker construction: routing table, provider, attribution
 /// and daily-ledger connections, and per-stage budget arithmetic — used by
-/// both the planning and program stage services.
+/// both the planning and program stage services. The returned invoker is
+/// wrapped in the MAMBO-6-01 gateway tee: every request/response pair it
+/// carries lands in `stage_transcripts` keyed by the same
+/// `(request_id, stage_id)` the attribution rows use.
 async fn landed_invoker_with_contract(
     invocation: &workflow::ResolvedPlanningInvocation,
     contract: &StageContract,
@@ -948,7 +954,7 @@ async fn landed_invoker_with_contract(
     sequence: u32,
     prior_model_spend_usd: f64,
     artifacts: &BTreeMap<String, String>,
-) -> Result<LandedGatewayInvoker, String> {
+) -> Result<TranscribingGateway<LandedGatewayInvoker>, String> {
     let routing_path = env::var("SALSA_ROUTING_TABLE_PATH").map_or_else(
         |_| invocation.repository_root.join("config/routing.v2.toml"),
         Into::into,
@@ -985,11 +991,25 @@ async fn landed_invoker_with_contract(
         Arc::new(PostgresDailySpendLedger::new(ledger_client)),
     );
     let ceiling = invocation.request.request.budgets.cost_usd;
-    Ok(LandedGatewayInvoker {
+    let request_id = invocation.request.request.id.to_string();
+    let stage_id = execution_stage_id(contract.stage_id, sequence).to_string();
+    // MAMBO-6-01: the planning-plane transcript tee shares the factory
+    // database the attribution writes target; it opens its own sink
+    // lazily on the first gateway call and only ever degrades capture.
+    let tee = PlanningTranscriptTee::from_process_env(
+        tokio::runtime::Handle::current(),
+        database_url,
+        StageIdentityValues {
+            request_id: request_id.clone(),
+            stage_id: stage_id.clone(),
+            stage_name: route_class.clone(),
+        },
+    );
+    let invoker = LandedGatewayInvoker {
         gateway,
         handle: tokio::runtime::Handle::current(),
-        request_id: invocation.request.request.id.to_string(),
-        stage_id: execution_stage_id(contract.stage_id, sequence).to_string(),
+        request_id,
+        stage_id,
         route_class,
         budget: StageBudget {
             cost_usd: contract.budgets.cost_usd.unwrap_or(ceiling),
@@ -1012,7 +1032,8 @@ async fn landed_invoker_with_contract(
             .collect(),
         stage_spend_usd: 0.0,
         accounting: GatewayAccounting::default(),
-    })
+    };
+    Ok(TranscribingGateway::new(invoker, tee))
 }
 // Routing v2: probabilistic stages route by contract name, one table route
 // per stage. A stage name missing from the table fails closed at route

@@ -192,6 +192,25 @@ impl TranscriptTail {
     pub fn degradation(&self) -> Arc<Mutex<Option<String>>> {
         self.degradation.clone()
     }
+
+    /// Appends one multi-line block as its own chunk row (MAMBO-6-01, the
+    /// planning-plane gateway tee): every line passes the exact redaction
+    /// and per-stage byte budget a streamed line passes, and the block is
+    /// flushed immediately — so a gateway request and its response land as
+    /// separate rows in monotonic `seq` order. Any pending streamed lines
+    /// are flushed first so blocks never interleave with them. All the
+    /// streaming invariants hold: sink failures latch the degradation slot
+    /// and never propagate, and the cap writes one terminal truncation
+    /// marker.
+    pub fn append_block(&self, block: &str) {
+        if let Ok(mut state) = self.state.lock() {
+            state.flush();
+            for line in block.lines() {
+                state.push_line(line.as_bytes());
+            }
+            state.flush();
+        }
+    }
 }
 
 /// The mutable tail: pending redacted lines, cadence bookkeeping, the
@@ -668,5 +687,72 @@ mod tests {
                 "stderr line {i} persisted after the stdout EOF"
             );
         }
+    }
+
+    /// MAMBO-6-01 — `append_block` lands each block as its own chunk row
+    /// in monotonic `seq` order, redacted exactly like streamed lines.
+    #[test]
+    fn append_block_writes_one_redacted_row_per_block_in_seq_order() {
+        let sink = Recorder::default();
+        let tail = TranscriptTail::new(
+            Box::new(sink.clone()),
+            TranscriptRedactor::new(vec!["s3cr3t-token".to_owned()]),
+        );
+        tail.append_block("[gateway request 1]\nprompt with s3cr3t-token inside");
+        tail.append_block("[gateway response 1]\nmodel output");
+        let chunks = chunks_of(&sink);
+        assert_eq!(chunks.len(), 2, "one row per block");
+        assert_eq!(
+            chunks.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
+            vec![0, 1],
+            "monotonic seq from zero"
+        );
+        assert_eq!(
+            chunks[0].1,
+            format!("[gateway request 1]\nprompt with {REDACTION_MASK} inside"),
+            "block lines pass the streamed-line redaction"
+        );
+        assert_eq!(chunks[1].1, "[gateway response 1]\nmodel output");
+    }
+
+    /// MAMBO-6-01 — blocks share the streamed byte budget: once the cap
+    /// is hit the one truncation marker lands and later blocks are
+    /// dropped; a failing sink latches degradation and never panics.
+    #[test]
+    fn append_block_honors_the_cap_and_degrades_on_sink_failure() {
+        let sink = Recorder::default();
+        let tail = TranscriptTail::new(Box::new(sink.clone()), TranscriptRedactor::new(Vec::new()));
+        tail.append_block(&"x".repeat(TRANSCRIPT_CAP_BYTES));
+        tail.append_block("after the cap");
+        let chunks = chunks_of(&sink);
+        assert_eq!(
+            chunks.last().map(|(_, content)| content.as_str()),
+            Some(TRUNCATION_MARKER),
+            "the terminal truncation marker is the last persisted row"
+        );
+        assert!(
+            !chunks.iter().any(|(_, content)| content == "after the cap"),
+            "nothing persists past the cap"
+        );
+
+        let failing = Recorder {
+            fail: true,
+            ..Recorder::default()
+        };
+        let tail = TranscriptTail::new(
+            Box::new(failing.clone()),
+            TranscriptRedactor::new(Vec::new()),
+        );
+        let degradation = tail.degradation();
+        tail.append_block("[gateway request 1]\nprompt");
+        assert!(chunks_of(&failing).is_empty(), "nothing was persisted");
+        assert!(
+            degradation
+                .lock()
+                .expect("degradation lock")
+                .as_deref()
+                .is_some_and(|detail| detail.contains("write failed")),
+            "the first failure latched the degradation slot"
+        );
     }
 }
