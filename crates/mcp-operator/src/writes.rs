@@ -368,16 +368,40 @@ impl Operator {
         match salsa_cli::plan::submit(&env.intake_url, &env.token, &envelope).await {
             Ok(admission) => {
                 let reason = format!("submitted {relative} as planning request {request_id}");
-                Ok(governed
-                    .accept(
-                        json!({
-                            "planning_request_id": request_id,
-                            "ticket_path": relative,
-                            "admission": admission,
-                        }),
-                        &reason,
-                    )
-                    .await)
+                let mut response = json!({
+                    "planning_request_id": request_id,
+                    "ticket_path": relative,
+                    "admission": admission,
+                });
+                // MAMBO-6-07: advisory ticket-shape classification —
+                // computed strictly after admission through the same
+                // shared module as CLI `mambo submit`, so both surfaces
+                // render byte-identical lines. Any failure here is
+                // reported in the response, never an admission error.
+                match salsa_cli::shape::assess_ticket(&repo_root, &absolute) {
+                    Ok(advisory) => {
+                        let recorded = salsa_cli::shape::record_measures(
+                            &surface.writer,
+                            &request_id,
+                            &surface.principal.id,
+                            &advisory,
+                        )
+                        .await;
+                        if let Err(error) = &recorded {
+                            eprintln!("warning: ticket-shape measures not recorded: {error}");
+                        }
+                        response["ticket_shape"] = json!({
+                            "recommendation": advisory.recommendation(),
+                            "advisory": advisory.lines(),
+                            "measures": advisory.measures(),
+                            "measures_recorded": recorded.is_ok(),
+                        });
+                    }
+                    Err(error) => {
+                        eprintln!("warning: ticket-shape advisory unavailable: {error}");
+                    }
+                }
+                Ok(governed.accept(response, &reason).await)
             }
             Err(salsa_cli::plan::SubmitError::TicketLint(violations)) => {
                 let rendered: Vec<String> = violations

@@ -1954,3 +1954,129 @@ async fn index_renders_first_pass_yield_from_first_review_verdicts() {
     })
     .await;
 }
+
+// ---------------------------------------------------------------------
+// MAMBO-6-07: the run detail page renders the advisory ticket-shape
+// classification submission recorded as request measures — read-only,
+// capability-gated, absent when nothing was recorded.
+// ---------------------------------------------------------------------
+
+/// Applies the factory-owned `request_measures` table (migration
+/// `salsa-cli/0002_request_measures.sql`) to the scratch schema.
+async fn apply_request_measures_migration(db: &ScratchDb) {
+    sqlx::raw_sql(include_str!(
+        "../../salsa-cli/migrations/0002_request_measures.sql"
+    ))
+    .execute(&db.migrate)
+    .await
+    .expect("apply the request_measures migration");
+}
+
+/// Inserts one recorded measure for a run, exactly as submission does.
+async fn seed_measure(db: &ScratchDb, request_id: &str, measure: &str) {
+    sqlx::query(
+        "INSERT INTO request_measures (request_id, measure, recorded_by) \
+         VALUES ($1::uuid, $2, $3)",
+    )
+    .bind(request_id)
+    .bind(measure)
+    .bind("operator/overseer")
+    .execute(&db.writer)
+    .await
+    .expect("seed a request measure");
+}
+
+/// With recorded shape measures, the detail page renders the advisory
+/// recommendation and its fired signals read-only; a run in the same
+/// schema without measures renders no advisory section.
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+async fn detail_renders_the_recorded_ticket_shape_advisory() {
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            seed_universe(&db).await;
+            apply_request_measures_migration(&db).await;
+            seed_measure(
+                &db,
+                RUN_TERMINAL,
+                "intake.ticket_shape.recommendation=program-fleet",
+            )
+            .await;
+            seed_measure(
+                &db,
+                RUN_TERMINAL,
+                "intake.ticket_shape.signals=acceptance-criteria-count:10,greenfield-product:products/widget",
+            )
+            .await;
+
+            let (status, detail) =
+                get(db.dashboard_router(), &format!("/runs/{RUN_TERMINAL}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(detail.contains("Ticket shape (advisory)"), "{detail}");
+            assert!(detail.contains("program-fleet"), "{detail}");
+            assert!(detail.contains("acceptance-criteria-count:10"), "{detail}");
+            assert!(
+                detail.contains("greenfield-product:products/widget"),
+                "{detail}"
+            );
+            assert!(
+                detail.contains("the operator decides, admission was not affected"),
+                "the advisory renders as advice, not a decision: {detail}"
+            );
+
+            // A run without recorded measures renders no advisory even
+            // with the table present.
+            let (status, other) =
+                get(db.dashboard_router(), &format!("/runs/{RUN_IN_FLIGHT}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(!other.contains("Ticket shape"), "{other}");
+        })
+    })
+    .await;
+}
+
+/// The `signals=none` sentinel of an unremarkable single-pipeline run
+/// renders the recommendation with no signal rows.
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+async fn detail_renders_a_single_pipeline_advisory_without_signal_rows() {
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            seed_universe(&db).await;
+            apply_request_measures_migration(&db).await;
+            seed_measure(
+                &db,
+                RUN_TERMINAL,
+                "intake.ticket_shape.recommendation=single-pipeline",
+            )
+            .await;
+            seed_measure(&db, RUN_TERMINAL, "intake.ticket_shape.signals=none").await;
+
+            let (status, detail) =
+                get(db.dashboard_router(), &format!("/runs/{RUN_TERMINAL}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(detail.contains("Ticket shape (advisory)"), "{detail}");
+            assert!(detail.contains("single-pipeline"), "{detail}");
+            assert!(!detail.contains("shape-signals"), "{detail}");
+        })
+    })
+    .await;
+}
+
+/// A schema without the `request_measures` table (every other test in
+/// this file) renders the detail page unchanged — the capability probe
+/// takes the empty path instead of erroring.
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+async fn ticket_shape_surface_degrades_cleanly_without_the_table() {
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            seed_universe(&db).await;
+            let (status, detail) =
+                get(db.dashboard_router(), &format!("/runs/{RUN_TERMINAL}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(!detail.contains("Ticket shape"), "{detail}");
+        })
+    })
+    .await;
+}

@@ -70,6 +70,10 @@ const REGISTRY: &[EmbeddedMigration] = &[
         identity: "salsa-cli/0001_operator_actions.sql",
         sql: include_str!("../migrations/0001_operator_actions.sql"),
     },
+    EmbeddedMigration {
+        identity: "salsa-cli/0002_request_measures.sql",
+        sql: include_str!("../migrations/0002_request_measures.sql"),
+    },
 ];
 
 /// One factory-managed table whose owner is not the role `salsa migrate`

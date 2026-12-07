@@ -157,6 +157,7 @@ async fn try_in_scratch_database(
             include_str!("../../intake/migrations/0001_intake_records.sql"),
             include_str!("../../intake/migrations/0002_declared_ticket_path.sql"),
             include_str!("../../salsa-cli/migrations/0001_operator_actions.sql"),
+            include_str!("../../salsa-cli/migrations/0002_request_measures.sql"),
         ] {
             sqlx::raw_sql(sql)
                 .execute(&migrate)
@@ -1996,6 +1997,161 @@ async fn kill_run_demands_rationale_and_tier_and_records_every_attempt() {
                 "{kill_rows:?}"
             );
             assert_eq!(kill_rows[2].0, AGENT);
+            drop_workdir(&work);
+        })
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------
+// MAMBO-6-07: after a successful admission, `submit_work` surfaces the
+// advisory ticket-shape classification through the exact shared module
+// CLI `mambo submit` prints from, and records it as request measures —
+// without altering the admission facts.
+// ---------------------------------------------------------------------
+
+/// A minimal committed checkout for a real submission: the ticket plus
+/// the routing table `prepare_submission` reads its default planning
+/// budget from, committed at HEAD (the `ensure_committed` gate).
+fn scratch_checkout(root: &Path, ticket_relative: &str, ticket_body: &str) -> PathBuf {
+    let checkout = root.join("checkout");
+    std::fs::create_dir_all(checkout.join("config")).unwrap();
+    std::fs::copy(
+        repo_root().join("config/routing.v2.toml"),
+        checkout.join("config/routing.v2.toml"),
+    )
+    .unwrap();
+    let ticket = checkout.join(ticket_relative);
+    std::fs::create_dir_all(ticket.parent().unwrap()).unwrap();
+    std::fs::write(&ticket, ticket_body).unwrap();
+    git(&checkout, &["init", "-q"]);
+    git(&checkout, &["add", "-A"]);
+    git(&checkout, &["commit", "-q", "-m", "seed"]);
+    checkout.canonicalize().unwrap()
+}
+
+/// One-shot mock intake (the alerter channel-listener precedent): reads
+/// one full POST, then answers 202 with the given admission JSON.
+fn one_shot_intake(admission_body: &'static str) -> (String, std::thread::JoinHandle<()>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let read = stream.read(&mut chunk).unwrap();
+            if read == 0 {
+                break;
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+            let Some(header_end) = buffer
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+                .map(|at| at + 4)
+            else {
+                continue;
+            };
+            let headers = String::from_utf8_lossy(&buffer[..header_end]).to_ascii_lowercase();
+            let content_length: usize = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse().ok())
+                .unwrap_or(0);
+            if buffer.len() >= header_end + content_length {
+                break;
+            }
+        }
+        let response = format!(
+            "HTTP/1.1 202 Accepted\r\ncontent-type: application/json\r\n\
+             content-length: {}\r\nconnection: close\r\n\r\n{admission_body}",
+            admission_body.len()
+        );
+        stream.write_all(response.as_bytes()).unwrap();
+    });
+    (url, handle)
+}
+
+/// A ticket whose shape trips the greenfield-product signal alone: it
+/// targets a `products/<name>` root the scratch checkout lacks, so the
+/// shared classifier recommends `program-fleet`.
+const FLEET_TICKET: &str = "# FLEET-1-01 — build the widget product\n\n\
+                            Build everything under `products/widget/` from nothing.\n";
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+async fn submit_work_surfaces_the_ticket_shape_advisory_and_records_measures() {
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            let work = workdir("submit_shape");
+            let ticket_relative = "docs/tickets/fixture/FLEET-1-01-build-widget.md";
+            let checkout = scratch_checkout(&work, ticket_relative, FLEET_TICKET);
+            let (intake_url, intake) =
+                one_shot_intake(r#"{"invocation_id":"inv-0607","risk_tier":"T0"}"#);
+            let mut config = write_config(&db, &work, HUMAN);
+            config.checkout_root = Some(checkout.clone());
+            config.intake_token = Some("test-intake-token".to_owned());
+            config.intake_url = intake_url;
+            let operator = write_operator(&db, config);
+
+            let response = call_ok(
+                &operator,
+                "submit_work",
+                json!({ "ticket_path": ticket_relative }),
+            )
+            .await;
+            intake.join().unwrap();
+
+            // The admission facts are unchanged by the advisory.
+            assert_eq!(response["ticket_path"], json!(ticket_relative));
+            assert_eq!(response["admission"]["invocation_id"], json!("inv-0607"));
+            assert_eq!(response["admission"]["risk_tier"], json!("T0"));
+            let request_id = response["planning_request_id"]
+                .as_str()
+                .expect("a planning request id")
+                .to_owned();
+
+            // Parity: the MCP response carries byte-identical advisory
+            // lines to what CLI `mambo submit` prints — both render the
+            // one shared module's output for the same ticket and repo.
+            let advisory =
+                salsa_cli::shape::assess_ticket(&checkout, &checkout.join(ticket_relative))
+                    .expect("the shared advisory computes");
+            assert_eq!(advisory.recommendation(), "program-fleet");
+            assert_eq!(
+                response["ticket_shape"]["recommendation"],
+                json!(advisory.recommendation())
+            );
+            assert_eq!(
+                response["ticket_shape"]["advisory"],
+                json!(advisory.lines())
+            );
+            assert_eq!(
+                response["ticket_shape"]["measures"],
+                json!(advisory.measures())
+            );
+            assert_eq!(response["ticket_shape"]["measures_recorded"], json!(true));
+
+            // The measures landed on the request in `request_measures`.
+            let rows: Vec<(String, String)> = sqlx::query_as(
+                "SELECT measure, recorded_by FROM request_measures \
+                 WHERE request_id = $1::uuid ORDER BY recorded_at, measure",
+            )
+            .bind(&request_id)
+            .fetch_all(&db.writer)
+            .await
+            .expect("read back request measures");
+            let measures: Vec<String> = rows.iter().map(|(measure, _)| measure.clone()).collect();
+            assert_eq!(measures, advisory.measures());
+            assert_eq!(
+                measures,
+                vec![
+                    "intake.ticket_shape.recommendation=program-fleet".to_owned(),
+                    "intake.ticket_shape.signals=greenfield-product:products/widget".to_owned(),
+                ]
+            );
+            assert!(rows.iter().all(|(_, recorded_by)| recorded_by == HUMAN));
+
             drop_workdir(&work);
         })
     })

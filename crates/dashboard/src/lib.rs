@@ -20,6 +20,7 @@ mod heartbeat;
 mod kpi;
 mod present;
 mod progress;
+mod shape;
 mod stage;
 /// SALSA-3-42 transcript read path. Public (MAMBO-5-08): the operator MCP
 /// server serves transcript tails through these exact functions — one
@@ -414,6 +415,13 @@ async fn run_detail(
         Ok(links) => links,
         Err(error) => return database_error_page(&RunsError::Database(error)),
     };
+    // MAMBO-6-07: one capability-gated read of the advisory ticket-shape
+    // measures submission recorded for this run — rendered read-only; a
+    // schema without the table or a run without measures renders nothing.
+    let shape = match shape::ticket_shape(&state.pool, &request_id).await {
+        Ok(shape) => shape,
+        Err(error) => return database_error_page(&RunsError::Database(error)),
+    };
     // MAMBO-5-10: one batched, capability-gated attempt-rollup read over
     // the same page run ids — the dispatch-ordered stage attempt history
     // with per-attempt cost (AC4) and the banner's next-step note (AC5).
@@ -433,7 +441,8 @@ async fn run_detail(
     let mut run = DetailView::from_detail(&detail, &children, &progress_of, facts, now)
         .with_live(&heartbeats, now)
         .with_attempts(&attempts, now)
-        .with_transcripts(&transcripts);
+        .with_transcripts(&transcripts)
+        .with_shape(shape);
     run.summary.orphan = orphan;
     render(&DetailTemplate {
         depths: QueueDepths::tally(&summaries),
@@ -1415,6 +1424,11 @@ struct DetailView {
     /// SALSA-3-42: one link per probabilistic stage with persisted
     /// transcript chunks. Empty renders nothing.
     transcripts: Vec<TranscriptLinkView>,
+    /// MAMBO-6-07: the advisory ticket-shape recommendation submission
+    /// recorded as request measures, rendered read-only. `None` (no
+    /// recorded measures, or a schema without the table) renders
+    /// nothing: the existing layout is unchanged.
+    shape: Option<shape::ShapeAdvisoryView>,
 }
 
 impl DetailView {
@@ -1550,6 +1564,7 @@ impl DetailView {
             pipeline_spend,
             attempts: Vec::new(),
             transcripts: Vec::new(),
+            shape: None,
         }
     }
 
@@ -1601,6 +1616,13 @@ impl DetailView {
         for child in &mut self.children {
             child.transcripts = transcript_link_views(&child.summary.request_id, links);
         }
+        self
+    }
+
+    /// MAMBO-6-07: attaches the recorded ticket-shape advisory (one
+    /// capability-gated read). `None` renders nothing.
+    fn with_shape(mut self, shape: Option<shape::ShapeAdvisoryView>) -> Self {
+        self.shape = shape;
         self
     }
 }

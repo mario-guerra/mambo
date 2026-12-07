@@ -218,6 +218,33 @@ fn run(
         "risk tier:     {}",
         admission["risk_tier"].as_str().unwrap_or("(unknown)")
     );
+    // MAMBO-6-07: advisory ticket-shape classification, computed and
+    // recorded strictly after admission so it can never block, delay,
+    // or re-route the submission. Every failure is a warning.
+    match crate::shape::assess_ticket(&repo_root, ticket_path) {
+        Ok(advisory) => {
+            for line in advisory.lines() {
+                println!("{line}");
+            }
+            match std::env::var(crate::DATABASE_URL_ENV) {
+                Ok(database_url) => {
+                    if let Err(error) = runtime.block_on(crate::shape::record_measures_at(
+                        &database_url,
+                        &request_id,
+                        &env.principal,
+                        &advisory,
+                    )) {
+                        eprintln!("warning: ticket-shape measures not recorded: {error}");
+                    }
+                }
+                Err(_) => eprintln!(
+                    "warning: ticket-shape measures not recorded: {} is not set",
+                    crate::DATABASE_URL_ENV
+                ),
+            }
+        }
+        Err(error) => eprintln!("warning: ticket-shape advisory unavailable: {error}"),
+    }
     if no_watch {
         return Ok(ExitCode::SUCCESS);
     }

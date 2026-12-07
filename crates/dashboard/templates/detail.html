@@ -152,6 +152,21 @@
 </table>
 </div>
 
+{% if let Some(shape) = run.shape %}
+{# MAMBO-6-07: the advisory ticket-shape classification submission
+   recorded — read-only; the classifier recommends, the operator
+   decides, and admission was not affected. #}
+<h2>Ticket shape (advisory)</h2>
+<p class="ticket-shape"><span class="badge">{{ shape.recommendation }}</span> — intake-time recommendation; the operator decides, admission was not affected.</p>
+{% if !shape.signals.is_empty() %}
+<ul class="shape-signals">
+  {% for signal in shape.signals %}
+  <li class="mono">{{ signal }}</li>
+  {% endfor %}
+</ul>
+{% endif %}
+{% endif %}
+
 <h2>Spend</h2>
 {% if let Some(pipeline) = run.pipeline_spend %}
 {# MAMBO-5-12 (AC4): pipeline spend — per-plane split plus the pipeline

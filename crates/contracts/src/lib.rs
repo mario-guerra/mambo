@@ -9,6 +9,7 @@
 pub mod prd_lint;
 pub mod program_dag;
 pub mod ticket_lint;
+pub mod ticket_shape;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};

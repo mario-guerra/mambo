@@ -16,6 +16,7 @@ pub mod plan;
 mod program;
 mod resume_watch;
 mod runs;
+pub mod shape;
 mod skew;
 mod status;
 mod ticket;

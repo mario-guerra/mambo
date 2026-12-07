@@ -82,6 +82,11 @@ fn mock_identity_ingress() -> (String, thread::JoinHandle<String>) {
 /// A git repository containing one committed ticket file; returns the
 /// ticket's absolute path.
 fn ticket_in_repository(test: &str) -> PathBuf {
+    ticket_with_content(test, "# SALSA-9-99 — Test ticket\n\nBody.\n")
+}
+
+/// [`ticket_in_repository`] with caller-chosen ticket content.
+fn ticket_with_content(test: &str, content: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("docs/tickets")).expect("create fixture repo");
@@ -102,7 +107,7 @@ fn ticket_in_repository(test: &str) -> PathBuf {
     git(&["config", "user.name", "Plan Test"]);
     git(&["config", "user.email", "plan-test@example.invalid"]);
     let ticket = dir.join("docs/tickets/SALSA-9-99-test.md");
-    fs::write(&ticket, "# SALSA-9-99 — Test ticket\n\nBody.\n").expect("write ticket");
+    fs::write(&ticket, content).expect("write ticket");
     git(&["add", "."]);
     git(&["commit", "-qm", "fixture"]);
     ticket
@@ -120,6 +125,9 @@ fn run_plan(ticket: &Path, intake_url: &str) -> Output {
         .env("SALSA_RESTATE_INGRESS_URL", &ingress_url)
         .env("SALSA_OPERATOR_PRINCIPAL", "operator")
         .env("SALSA_OPERATOR_TOKEN", "secret")
+        // MAMBO-6-07: deterministic advisory recording path — without a
+        // writer database the CLI warns and still succeeds.
+        .env_remove("FACTORY_WRITER_DATABASE_URL")
         .output()
         .expect("run salsa plan");
     let identity_request = identity_handle.join().expect("identity stub thread");
@@ -178,4 +186,59 @@ fn non_lint_422_bodies_keep_the_opaque_rendering() {
         "pre-existing opaque rendering preserved: {stderr}"
     );
     assert!(!stderr.contains("normative template lint"), "{stderr}");
+}
+
+/// MAMBO-6-07: a successful submission prints the advisory ticket-shape
+/// recommendation and its fired signals directly after the admission
+/// facts, and an unavailable measures database only warns — the
+/// submission still exits 0 (the advisory never blocks, delays, or
+/// re-routes admission).
+#[test]
+fn successful_submission_prints_the_advisory_shape_after_the_admission_facts() {
+    let (url, handle) = mock_intake(
+        "HTTP/1.1 202 Accepted",
+        r#"{"invocation_id":"inv-0607","risk_tier":"T0"}"#,
+    );
+    let ticket = ticket_with_content(
+        "shape-advisory",
+        "# SALSA-9-99 — Test ticket\n\nBuild everything under `products/widget/` from \
+         nothing.\n",
+    );
+    let output = run_plan(&ticket, &url);
+
+    let request_line = handle.join().expect("mock intake thread");
+    assert!(
+        request_line.starts_with("POST /requests "),
+        "{request_line}"
+    );
+    assert!(
+        output.status.success(),
+        "the advisory never fails a submission: {output:?}"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines.len(),
+        5,
+        "admission facts then the advisory: {stdout}"
+    );
+    assert!(lines[0].starts_with("request id:    "), "{stdout}");
+    assert_eq!(lines[1], "invocation id: inv-0607");
+    assert_eq!(lines[2], "risk tier:     T0");
+    assert_eq!(
+        lines[3],
+        "ticket shape:  program-fleet (advisory: the operator decides; admission was not \
+         affected)"
+    );
+    assert!(
+        lines[4].starts_with("  shape signal: greenfield-product:products/widget — "),
+        "{stdout}"
+    );
+    // Recording is observability, not admission: without a writer
+    // database URL the CLI warns on stderr and the exit code stays 0.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("warning: ticket-shape measures not recorded"),
+        "{stderr}"
+    );
 }
