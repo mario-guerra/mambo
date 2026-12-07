@@ -7,6 +7,55 @@ credentials, the browser runs WebRTC directly against OpenAI, and bounded
 evidence (transcript + a capped set of JPEG frames) is finalized server-side
 and evaluated exactly once per attempt.
 
+## Provenance: built by MAMBO
+
+> **This product was mostly built by [MAMBO](../../README.md), the AI
+> software factory in this repository**, executing ticket `MAMBO-10-01`
+> with mid-tier coding models under the factory's gates (offline test
+> suite, lint, build, adversarial review). It is both a product and a
+> live data point on what a governed agent pipeline can and cannot do
+> today.
+
+**What the factory produced autonomously.** The architecture you'll find
+below — capability-authenticated routes, reservation-backed fail-closed
+spend accounting, strict Zod contracts at every boundary, an append-only
+evidence store with monotonic sequencing, a DOM-free adapter-injected
+session controller, and an offline suite of 200+ tests — was designed,
+implemented, and verified by factory runs with every gate green at
+landing. No human wrote this code.
+
+**Where it fell short, honestly.** The first live run against the real
+provider failed, and roughly a dozen human-directed fix commits followed
+(see `git log` for this directory). Every one of them was at a seam the
+offline gates stub by design:
+
+- Next.js gives each API route its own module graph, so the in-memory
+  store silently fractured across routes (fixed with a `globalThis`
+  singleton).
+- Remote agent audio was wired to WebRTC but never attached to an
+  audio sink — the agent was silent.
+- The models wrote against beta-era Realtime API shapes: stale event
+  names (`response.audio_transcript.*` vs the GA
+  `response.output_audio_transcript.*`), stale content types, and item
+  ids over the provider's 32-character cap. Gates can't catch training
+  data that has drifted from the live API.
+- Live-only evidence failures: transcript turns completing out of
+  registration order, text-dense screen frames exceeding the byte cap,
+  an internal field leaking through TypeScript structural typing into a
+  strict schema, and un-awaited periodic flushes racing each other.
+- The planner derived a per-session spend ceiling from a budget remark
+  that the operator never ratified, which paused a live demo.
+
+**What we learned.** Green offline gates are necessary but nowhere near
+sufficient: every stubbed seam needs a scripted live smoke before the
+product is called done. Strict schemas plus structural typing leak
+silently and need round-trip contract tests. Derived requirements need
+explicit operator sign-off, not inference. And the factory's own
+disciplines — typed failures, bounded invariants, evidence-first design —
+are what made each live defect cheap to localize and fix in minutes
+rather than days. Those lessons are fed back into the factory's gap
+ledger and gate design.
+
 ## Setup, run, test, lint, build
 
 Use a current Node.js LTS. From this directory (`products/video-call-evaluation/`):

@@ -264,3 +264,10 @@ working name, explained in [docs/naming-history.md](docs/naming-history.md).
 MAMBO is built *by* the protocol it industrializes: its own features are
 planned, executed, dispositioned, and published through its own pipeline, with
 every verdict and dollar on the evidence chain.
+
+## License and contributing
+
+MAMBO is released under the [MIT License](LICENSE). Contributions are
+welcome — see the [contributing guide](CONTRIBUTING.md) for ground rules,
+the locked-files policy, and the definition-of-done gates every change
+must pass.
