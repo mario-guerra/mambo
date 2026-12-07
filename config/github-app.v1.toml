@@ -7,7 +7,9 @@
 # readable by other users.
 #
 # Registered 2026-11-25: GitHub App "salsa-bot" installed on the target
-# repository with contents:RW + pull_requests:RW. Loaded fail-closed by
+# repository with contents:RW + pull_requests:RW. Renamed by the operator
+# to "mambo-publisher" on 2026-12-07 (MAMBO-7 rebrand): same App, same
+# client id and installation; only the slug and noreply email changed. Loaded fail-closed by
 # `crates/gh`: unknown fields, missing fields, empty values, a non-https
 # API base URL, or malformed repository/bot identities refuse the whole
 # config.
@@ -29,5 +31,5 @@ api_base_url = "https://api.github.com"
 # Config-pinned bot identity (ticket N9.3): commits and comment adoption
 # use exactly these values. GitHub Apps act as `<app-slug>[bot]` with the
 # users.noreply address `<user-id>+<app-slug>[bot]@users.noreply.github.com`.
-bot_name = "salsa-bot[bot]"
-bot_email = "360737964+salsa-bot[bot]@users.noreply.github.com"
+bot_name = "mambo-publisher[bot]"
+bot_email = "360737964+mambo-publisher[bot]@users.noreply.github.com"
