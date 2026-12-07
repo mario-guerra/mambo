@@ -646,6 +646,7 @@ pub async fn prepare_member_dispatch(
     ticket_index: u32,
     execution_request_id: Uuid,
     retry_of: Option<Uuid>,
+    retry_measures: Vec<String>,
 ) -> Result<ExecutionRequest, DriverFailure> {
     let request_id = context.planning_request_id.to_string();
     // Exactly one reserved dispatch approval matching planning request,
@@ -674,6 +675,7 @@ pub async fn prepare_member_dispatch(
         parent_ticket_id: context.parent_ticket_id.clone(),
         target_refs,
         retry_of,
+        retry_measures,
     };
 
     // MAMBO-5-07 (gap #78): the kill switch resolves its target through a
@@ -807,8 +809,15 @@ async fn plan_autonomy_step_locked(
         &context.facts.plan_digest,
     )
     .await?;
-    let request =
-        prepare_member_dispatch(pool, &context, ticket_index, execution_request_id, None).await?;
+    let request = prepare_member_dispatch(
+        pool,
+        &context,
+        ticket_index,
+        execution_request_id,
+        None,
+        Vec::new(),
+    )
+    .await?;
     Ok(AutonomyStep::Dispatch {
         tier,
         request,

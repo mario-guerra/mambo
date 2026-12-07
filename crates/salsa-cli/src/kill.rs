@@ -1829,6 +1829,7 @@ mod tests {
             parent_ticket_id: "MAMBO-5".to_owned(),
             target_refs: vec!["mario-guerra/mambo@deadbeef".to_owned()],
             retry_of: None,
+            retry_measures: Vec::new(),
         }
     }
 

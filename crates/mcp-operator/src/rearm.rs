@@ -1,8 +1,8 @@
 //! MAMBO-5-08 §2.3 — the re-arm eligibility decision tree, as code.
 //!
-//! The operational folklore this encodes (gaps #62 and #85, SALSA-3-39)
-//! lives in exactly two places that cannot drift apart: this module and
-//! the `get_escalation` tool description in [`crate::catalog`]. The
+//! The operational folklore this encodes (gaps #62, #85, and #93,
+//! SALSA-3-39) lives in exactly two places that cannot drift apart: this
+//! module and the `get_escalation` tool description in [`crate::catalog`]. The
 //! taxonomy parse mirrors `salsa-cli`'s re-arm guard
 //! (`environment_defect_class` in `crates/salsa-cli/src/execute.rs`):
 //! the engine writes defects as `stage-failure (<taxonomy>): <detail>`
@@ -43,8 +43,11 @@ fn is_tooling(taxonomy: &str) -> bool {
 }
 
 /// Whether a taxonomy token names a budget stop (`BudgetAdmissionRefused`,
-/// `BudgetTurnCap`, `BudgetDailyCeiling`, …). Budget refusals are never
-/// re-armable (gap #85): a spend ceiling is policy, not a transient fault.
+/// `BudgetTurnCap`, `BudgetDailyCeiling`, …). An EXCLUSIVELY budget-class
+/// defect set re-arms once the exhausted stage's budget is verifiably
+/// raised (gap #93); a budget stop MIXED with non-budget defects is still
+/// never re-armable (gap #85): there a spend ceiling is policy, not a
+/// transient fault.
 fn is_budget(taxonomy: &str) -> bool {
     taxonomy.to_ascii_lowercase().starts_with("budget")
 }
@@ -58,10 +61,15 @@ fn is_budget(taxonomy: &str) -> bool {
 /// 1. **retry** — defects exist and every one is the literal `Tooling`
 ///    taxonomy (gap #62). Anything mixed refuses: model/content defects
 ///    need a new plan, not a re-dispatch.
-/// 2. **resubmit-only** — any defect is a budget stop (gap #85).
-/// 3. **accept-resume** — the gate is pre-test (`code`/`review`/`fix`)
+/// 2. **retry** — defects exist and every one is a budget stop (gap #93):
+///    after an accountable REJECT, `--retry` re-arms the plan once the
+///    exhausted stage's contract budget is verifiably raised — the retry
+///    dispatch itself enforces the raise and refuses otherwise.
+/// 3. **resubmit-only** — a budget stop mixed with non-budget defects
+///    (gap #85): the non-budget half needs a new plan, not a raise.
+/// 4. **accept-resume** — the gate is pre-test (`code`/`review`/`fix`)
 ///    and a completed patch operation exists (SALSA-3-39).
-/// 4. **none** — nothing applies; the run needs a human disposition and
+/// 5. **none** — nothing applies; the run needs a human disposition and
 ///    a resubmission decision.
 #[must_use]
 pub fn decide(gate: &str, defects: &[String], completed_patch: bool) -> RearmEligibility {
@@ -76,6 +84,20 @@ pub fn decide(gate: &str, defects: &[String], completed_patch: bool) -> RearmEli
             reason: "every defect is a stage-failure (Tooling) environment fault; after an \
                      accountable REJECT disposition, `salsa execute <planning-id> --retry` \
                      re-arms the plan (gap #62)"
+                .to_owned(),
+        };
+    }
+    if !defects.is_empty()
+        && taxonomies
+            .iter()
+            .all(|taxonomy| taxonomy.is_some_and(is_budget))
+    {
+        return RearmEligibility {
+            action: "retry",
+            reason: "every defect is a budget-class stop; after an accountable REJECT \
+                     disposition, raise the exhausted stage's budget in its stage contract, \
+                     then `salsa execute <planning-id> --retry` re-arms the plan — the retry \
+                     verifies the raise and refuses without it (gap #93)"
                 .to_owned(),
         };
     }
@@ -147,8 +169,12 @@ mod tests {
         assert_eq!(verdict.action, "retry");
     }
 
+    /// Gap #93: an EXCLUSIVELY budget-class defect set is retry-eligible —
+    /// the reason names the raise precondition that the dispatch itself
+    /// enforces. Takes precedence over accept-resume even with a patch:
+    /// the plan survives a budget death whole.
     #[test]
-    fn budget_refusals_are_resubmit_only_even_with_a_patch() {
+    fn exclusively_budget_defects_are_retry_after_a_raise() {
         let verdict = decide(
             "review",
             &[s(
@@ -156,12 +182,13 @@ mod tests {
             )],
             true,
         );
-        assert_eq!(verdict.action, "resubmit-only");
-        assert!(verdict.reason.contains("gap #85"), "{}", verdict.reason);
+        assert_eq!(verdict.action, "retry");
+        assert!(verdict.reason.contains("gap #93"), "{}", verdict.reason);
+        assert!(verdict.reason.contains("raise"), "{}", verdict.reason);
     }
 
     #[test]
-    fn daily_ceiling_refusals_are_budget_class() {
+    fn daily_ceiling_defects_take_the_budget_retry_lane() {
         let verdict = decide(
             "code",
             &[s(
@@ -169,7 +196,29 @@ mod tests {
             )],
             false,
         );
+        assert_eq!(verdict.action, "retry");
+        assert!(verdict.reason.contains("gap #93"), "{}", verdict.reason);
+    }
+
+    /// Gap #85 survives for MIXED sets: a budget stop alongside any
+    /// non-budget defect keeps today's resubmit-only verdict with the
+    /// pre-existing reason bytes.
+    #[test]
+    fn mixed_budget_and_non_budget_defects_stay_resubmit_only() {
+        let verdict = decide(
+            "code",
+            &[
+                s("stage-failure (BudgetTurnCap): turn cap reached"),
+                s("stage-failure (ModelOutput): malformed verdict"),
+            ],
+            true,
+        );
         assert_eq!(verdict.action, "resubmit-only");
+        assert_eq!(
+            verdict.reason,
+            "a budget refusal is never re-armable (gap #85): spend ceilings are policy, not \
+             transient faults; resolve with REJECT and resubmit the ticket"
+        );
     }
 
     #[test]

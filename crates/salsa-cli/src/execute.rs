@@ -42,6 +42,28 @@ use crate::{CommandFailure, DATABASE_URL_ENV, identity_check, parse_request_reco
 /// The Restate ingress URL every dispatch submits through.
 pub const INGRESS_URL_ENV: &str = "SALSA_RESTATE_INGRESS_URL";
 
+/// The stage-contract directory (the server driver's existing
+/// `SALSA_STAGE_CONTRACT_ROOT` convention). The budget-class re-arm
+/// (gap #93) reads the CURRENT exhausted-stage ceiling from
+/// `<root>/<stage>.v0.json`; when the variable is unset the CLI falls
+/// back to `contracts/stages` under the repository root.
+pub const STAGE_CONTRACT_ROOT_ENV: &str = "SALSA_STAGE_CONTRACT_ROOT";
+
+/// The stage-contract directory of record for this process: the explicit
+/// environment override, else `contracts/stages` under the enclosing git
+/// repository. `None` when neither resolves — the budget re-arm lane then
+/// refuses legibly; every other lane never needs it.
+#[must_use]
+pub fn stage_contract_root() -> Option<std::path::PathBuf> {
+    if let Ok(root) = std::env::var(STAGE_CONTRACT_ROOT_ENV) {
+        return Some(std::path::PathBuf::from(root));
+    }
+    let cwd = std::env::current_dir().ok()?;
+    identity_check::repository_root(&cwd)
+        .ok()
+        .map(|root| root.join("contracts/stages"))
+}
+
 /// Where dispatch narration lines go: the CLI prints them to stdout; the
 /// MCP operator server collects them into the tool result, because its
 /// stdout carries the MCP protocol stream and must stay silent.
@@ -89,7 +111,16 @@ pub(crate) fn execute_command(request_id: &str, no_watch: bool, retry: bool) -> 
         let mut narrate = |line: String| println!("{line}");
         let result = match &identity {
             Some(identity) => {
-                execute_retry_inner(&pool, identity, &ingress_url, request_id, &mut narrate).await
+                let contract_root = stage_contract_root();
+                execute_retry_inner(
+                    &pool,
+                    identity,
+                    &ingress_url,
+                    request_id,
+                    contract_root.as_deref(),
+                    &mut narrate,
+                )
+                .await
             }
             None => execute_inner(&pool, &ingress_url, request_id, &mut narrate)
                 .await
@@ -168,6 +199,7 @@ pub async fn execute_inner(
         &member_id,
         execution_request_id,
         None,
+        Vec::new(),
         narrate,
     )
     .await
@@ -178,7 +210,8 @@ pub async fn execute_inner(
 /// validation, dispatch-time visibility), then this submits it to the
 /// Restate ingress and narrates each durable identity. `retry_of`
 /// threads gap #62 lineage into the request so the execution terminal
-/// carries `execution.retry_of=<id>`.
+/// carries `execution.retry_of=<id>`; `retry_measures` threads the
+/// gap #93 budget-raise facts in beside it as free-form measures.
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_member(
     pool: &sqlx::PgPool,
@@ -188,11 +221,18 @@ async fn dispatch_member(
     member_id: &str,
     execution_request_id: Uuid,
     retry_of: Option<Uuid>,
+    retry_measures: Vec<String>,
     narrate: NarrationSink<'_>,
 ) -> Result<Uuid, CommandFailure> {
-    let request =
-        prepare_member_dispatch(pool, context, ticket_index, execution_request_id, retry_of)
-            .await?;
+    let request = prepare_member_dispatch(
+        pool,
+        context,
+        ticket_index,
+        execution_request_id,
+        retry_of,
+        retry_measures,
+    )
+    .await?;
     narrate(format!("planning request: {}", context.planning_request_id));
     narrate(format!("plan digest:      {}", context.facts.plan_digest));
     narrate(format!(
@@ -213,6 +253,7 @@ async fn dispatch_member(
 }
 
 /// The disposition of one `execute` / `execute --retry` invocation.
+#[derive(Debug)]
 pub enum RetryOutcome {
     /// An execution request was submitted to the ingress.
     Dispatched(Uuid),
@@ -224,21 +265,26 @@ pub enum RetryOutcome {
 }
 
 /// Re-arms a converged plan after a rejected execution whose defects
-/// impeach the environment (gap #62) or the code take (gap #77) — never
-/// the plan: verifies the parked escalation carries an accountable REJECT
-/// disposition and only re-armable defects, mints a fresh dispatch
-/// approval under the same risk-tiers.v0 rules as initial auto-approval,
-/// and dispatches a new execution whose request id is derived
-/// deterministically from the dead execution id so a concurrent second
-/// re-arm converges on the same Restate workflow key. Both lanes dispatch
-/// the identical fresh request: a quality re-arm is a new code take
-/// against the same converged plan with a FULL review-hold budget, not a
-/// continuation of the dead one.
+/// impeach the environment (gap #62), the code take (gap #77), or an
+/// exhausted stage budget (gap #93) — never the plan: verifies the parked
+/// escalation carries an accountable REJECT disposition and only
+/// re-armable defects, mints a fresh dispatch approval under the same
+/// risk-tiers.v0 rules as initial auto-approval, and dispatches a new
+/// execution whose request id is derived deterministically from the dead
+/// execution id so a concurrent second re-arm converges on the same
+/// Restate workflow key. Every lane dispatches the identical fresh
+/// request: a quality re-arm is a new code take against the same
+/// converged plan with a FULL review-hold budget, not a continuation of
+/// the dead one; a budget re-arm additionally requires the exhausted
+/// stage's CURRENT contract ceiling to exceed the figure the dead take
+/// exhausted, and records the verified raise facts beside the
+/// `execution.retry_of` lineage.
 pub async fn execute_retry_inner(
     pool: &sqlx::PgPool,
     identity: &identity::IdentityPolicy,
     ingress_url: &str,
     request_id: &str,
+    stage_contract_root: Option<&std::path::Path>,
     narrate: NarrationSink<'_>,
 ) -> Result<RetryOutcome, CommandFailure> {
     let context = assemble_plan_facts(pool, request_id).await?;
@@ -247,20 +293,45 @@ pub async fn execute_retry_inner(
     let (ticket_index, member_id, dead_execution_id) =
         rearm_target(&decision).map_err(CommandFailure::new)?;
 
-    // Requirement: only environment or quality faults re-arm — tooling
-    // failures impeach the environment, quality failures impeach the code
-    // take, and neither impeaches the converged plan. Anything else
-    // (in-doubt markers, admission refusals, unrecognized taxonomy tokens,
-    // or an absent diagnosis) refuses legibly.
-    let defects = dead_execution_defects(pool, dead_execution_id).await?;
+    // Requirement: only environment, quality, or budget faults re-arm —
+    // tooling failures impeach the environment, quality failures impeach
+    // the code take, budget stops impeach an exhausted ceiling, and none
+    // impeaches the converged plan. Anything else (in-doubt markers,
+    // admission refusals, unrecognized taxonomy tokens, or an absent
+    // diagnosis) refuses legibly.
+    let diagnosis = dead_execution_diagnosis(pool, dead_execution_id).await?;
+    let (gate, defects) = match diagnosis {
+        Some((gate, defects)) => (Some(gate), defects),
+        None => (None, Vec::new()),
+    };
     let lane = rearm_defect_class(dead_execution_id, &defects).map_err(CommandFailure::new)?;
     narrate(format!(
         "re-arm lane:      {}",
         match lane {
             RearmLane::Environment => "environment (Tooling stage failure)",
             RearmLane::Quality => "quality (fresh code take, full review-hold budget)",
+            RearmLane::Budget => "budget (fresh take, gated on a verified stage-budget raise)",
         }
     ));
+
+    // Budget-raise precondition (gap #93): the retry must not march into
+    // the same wall. The dead terminal's envelope carries the spend; the
+    // CURRENT stage contract carries the ceiling; the verified facts are
+    // narrated here and recorded in the evidence beside the
+    // `execution.retry_of` lineage via the request's free-form measures.
+    let retry_measures = if lane == RearmLane::Budget {
+        let gate = gate.expect("a budget-class lane always has a diagnosed gate");
+        let position = dead_execution_budget_position(pool, dead_execution_id).await?;
+        let raise = verify_budget_raise(dead_execution_id, &gate, position, stage_contract_root)
+            .map_err(CommandFailure::new)?;
+        narrate(format!(
+            "budget raise:     stage {} ceiling ${:.2} -> ${:.2} (spend at death ${:.2})",
+            raise.stage, raise.old_ceiling_usd, raise.new_ceiling_usd, raise.spend_usd
+        ));
+        raise.measures()
+    } else {
+        Vec::new()
+    };
 
     // Idempotency is derived from the dead execution request id: the same
     // dead execution always re-arms to the same v7 request id, so a second
@@ -314,6 +385,7 @@ pub async fn execute_retry_inner(
         &member_id,
         retry_id,
         Some(dead_execution_id),
+        retry_measures,
         narrate,
     )
     .await?;
@@ -394,19 +466,6 @@ fn rearm_target(decision: &ClosureDecision) -> Result<(u32, String, Uuid), Strin
     }
 }
 
-/// The defect strings of the dead execution's terminal escalation. An
-/// escalated terminal without a diagnosis refuses: the failure class
-/// cannot be established.
-async fn dead_execution_defects(
-    pool: &sqlx::PgPool,
-    dead_execution_id: Uuid,
-) -> Result<Vec<String>, CommandFailure> {
-    Ok(dead_execution_diagnosis(pool, dead_execution_id)
-        .await?
-        .map(|(_, defects)| defects)
-        .unwrap_or_default())
-}
-
 /// The `(gate, defects)` diagnosis of the dead execution's terminal
 /// escalation, read from its durable evidence — the exact record the
 /// `--retry` taxonomy reasons over, shared with the MCP server's
@@ -449,9 +508,16 @@ enum RearmLane {
     /// exhaustion. The re-arm is a fresh take with a FULL review-hold
     /// budget — a new execution request, never a continuation.
     Quality,
+    /// Every defect is a budget-class stop (gap #93): the recorded
+    /// taxonomy token is one of the engine's `Budget*` termination
+    /// reasons (turn cap, mid-stage cost refusal, wall-clock cap, …) —
+    /// never a prose match. Eligible only after a verified raise of the
+    /// exhausted stage's contract budget; mixed budget+non-budget sets
+    /// refuse exactly as before this lane existed.
+    Budget,
 }
 
-/// The three-way, fail-closed defect classification (gap #77). The engine
+/// The fail-closed defect classification (gap #77, gap #93). The engine
 /// writes stage failures as `stage-failure (<taxonomy>): <detail>` with
 /// the runner's taxonomy Debug token; tokens are compared
 /// case-insensitively because some wiring fallbacks lowercase them.
@@ -466,12 +532,23 @@ enum RearmLane {
 /// A mixed environment+quality set re-arms via the quality lane (every
 /// defect is individually re-armable and a fresh take also re-enters the
 /// environment); any single non-re-armable defect refuses the whole set.
+///
+/// Gap #93 amendment: a defect set that is EXCLUSIVELY budget-class —
+/// every taxonomy token is one of the engine's recorded `Budget*`
+/// termination reasons — selects the budget lane, whose re-arm is gated
+/// downstream on a verified raise of the exhausted stage budget. A mixed
+/// set (budget + anything accountable that is not budget) falls through
+/// to the pre-existing loop and refuses with exactly the message it
+/// produced before this lane existed.
 fn rearm_defect_class(dead_execution_id: Uuid, defects: &[String]) -> Result<RearmLane, String> {
     if defects.is_empty() {
         return Err(format!(
             "cannot re-arm: execution {dead_execution_id} records no escalation defects, so \
              the failure class cannot be established; resubmit the ticket instead"
         ));
+    }
+    if defects.iter().all(|defect| budget_class_defect(defect)) {
+        return Ok(RearmLane::Budget);
     }
     let mut lane = RearmLane::Environment;
     for defect in defects {
@@ -524,6 +601,168 @@ fn rearm_defect_class(dead_execution_id: Uuid, defects: &[String]) -> Result<Rea
         ));
     }
     Ok(lane)
+}
+
+/// Whether one defect string records a budget-class termination reason:
+/// the engine grammar `stage-failure (<taxonomy>): <detail>` with a
+/// taxonomy token starting `Budget` (the runner's `BudgetTurnCap`,
+/// `BudgetMidStageRefused` — today's `MidStageInputCostExceedsRemaining`
+/// stop — `BudgetWallTimeCap`, and kin). Case-insensitive because some
+/// wiring fallbacks lowercase the token; never a match on defect prose.
+fn budget_class_defect(defect: &str) -> bool {
+    defect
+        .strip_prefix("stage-failure (")
+        .and_then(|rest| rest.split_once(')'))
+        .is_some_and(|(taxonomy, _)| taxonomy.to_ascii_lowercase().starts_with("budget"))
+}
+
+/// The dead take's budget position, read from its terminal envelope's
+/// economics facts: `(spend at death, ceiling at death)`. The envelope
+/// records `budget_utilization = spend / ceiling`, so the ceiling the
+/// take ran under is recovered as `spend / utilization`; when the
+/// envelope records zero utilization the spend itself is the only
+/// durable figure and stands in for the ceiling.
+async fn dead_execution_budget_position(
+    pool: &sqlx::PgPool,
+    dead_execution_id: Uuid,
+) -> Result<BudgetPosition, CommandFailure> {
+    let evidence = EvidenceStore::new(pool.clone());
+    let records = evidence
+        .get_by_request_id(&dead_execution_id.to_string())
+        .await
+        .map_err(|error| CommandFailure::new(error.to_string()))?;
+    let history = parse_request_records(&records)
+        .map_err(|error| CommandFailure::new(format!("execution {dead_execution_id}: {error}")))?;
+    let economics = history
+        .first()
+        .ok_or_else(|| {
+            CommandFailure::not_found(format!(
+                "execution {dead_execution_id} has no evidence records"
+            ))
+        })?
+        .envelope
+        .economics();
+    let spend_usd = economics.model_cost_usd;
+    let old_ceiling_usd = if economics.budget_utilization > 0.0 {
+        economics.model_cost_usd / economics.budget_utilization
+    } else {
+        spend_usd
+    };
+    Ok(BudgetPosition {
+        spend_usd,
+        old_ceiling_usd,
+    })
+}
+
+/// The dead take's durable budget facts at death.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BudgetPosition {
+    /// Model spend recorded on the terminal envelope.
+    spend_usd: f64,
+    /// The ceiling the take ran under, recovered from the envelope.
+    old_ceiling_usd: f64,
+}
+
+/// One verified budget raise (gap #93): the exhausted stage, the figures
+/// the comparison reasoned over, and the measure lines that record them
+/// in the evidence beside `execution.retry_of`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BudgetRaise {
+    /// The exhausted stage (the dead take's escalation gate).
+    pub stage: String,
+    /// The ceiling the dead take ran under, from its terminal envelope.
+    pub old_ceiling_usd: f64,
+    /// Model spend at death, from the terminal envelope's economics.
+    pub spend_usd: f64,
+    /// The CURRENT `cost_usd` ceiling in the stage contract file.
+    pub new_ceiling_usd: f64,
+}
+
+impl BudgetRaise {
+    /// The raise facts as free-form evidence measures, the exact grammar
+    /// family of `execution.retry_of=<id>` — no schema change.
+    #[must_use]
+    pub fn measures(&self) -> Vec<String> {
+        vec![
+            format!("execution.budget_rearm.stage={}", self.stage),
+            format!(
+                "execution.budget_rearm.old_ceiling_usd={:.2}",
+                self.old_ceiling_usd
+            ),
+            format!(
+                "execution.budget_rearm.spend_at_death_usd={:.2}",
+                self.spend_usd
+            ),
+            format!(
+                "execution.budget_rearm.new_ceiling_usd={:.2}",
+                self.new_ceiling_usd
+            ),
+        ]
+    }
+}
+
+/// The gap #93 raise precondition, fail closed: the CURRENT stage
+/// contract's `cost_usd` for the exhausted stage must exceed the figure
+/// the dead take exhausted (the larger of its spend at death and the
+/// ceiling it ran under) — otherwise the retry would march into the same
+/// wall, and the refusal names the stage, the exhausted figure, and the
+/// exact file to edit.
+fn verify_budget_raise(
+    dead_execution_id: Uuid,
+    gate: &str,
+    position: BudgetPosition,
+    stage_contract_root: Option<&std::path::Path>,
+) -> Result<BudgetRaise, String> {
+    let contract_file = format!("contracts/stages/{gate}.v0.json");
+    let Some(root) = stage_contract_root else {
+        return Err(format!(
+            "cannot re-arm: execution {dead_execution_id} died on a budget stop at stage \
+             {gate}, and the raise precondition cannot be verified because no stage-contract \
+             directory is resolvable; set {STAGE_CONTRACT_ROOT_ENV} to the contracts/stages \
+             directory and re-run"
+        ));
+    };
+    let path = root.join(format!("{gate}.v0.json"));
+    let bytes = std::fs::read(&path).map_err(|error| {
+        format!(
+            "cannot re-arm: execution {dead_execution_id} died on a budget stop at stage \
+             {gate}, and the current stage contract {} is not readable: {error}",
+            path.display()
+        )
+    })?;
+    let contract: contracts::StageContract = serde_json::from_slice(&bytes).map_err(|error| {
+        format!(
+            "cannot re-arm: execution {dead_execution_id} died on a budget stop at stage \
+             {gate}, and the current stage contract {} is invalid: {error}",
+            path.display()
+        )
+    })?;
+    let exhausted_usd = position.spend_usd.max(position.old_ceiling_usd);
+    let Some(new_ceiling_usd) = contract.budgets.cost_usd else {
+        return Err(format!(
+            "cannot re-arm: execution {dead_execution_id} died on a budget stop at stage \
+             {gate} after exhausting ${exhausted_usd:.2}, and {contract_file} declares no \
+             cost_usd budget to compare against; set cost_usd above ${exhausted_usd:.2} in \
+             {contract_file}, then re-run `salsa execute <planning-request-id> --retry`"
+        ));
+    };
+    if new_ceiling_usd <= exhausted_usd {
+        return Err(format!(
+            "cannot re-arm: execution {dead_execution_id} died on a budget stop at stage \
+             {gate} after exhausting ${exhausted_usd:.2} (spend at death \
+             ${:.2}, ceiling at death ${:.2}), and the current cost_usd \
+             ${new_ceiling_usd:.2} in {contract_file} does not exceed that figure; raise \
+             cost_usd above ${exhausted_usd:.2} in {contract_file}, then re-run `salsa \
+             execute <planning-request-id> --retry`",
+            position.spend_usd, position.old_ceiling_usd
+        ));
+    }
+    Ok(BudgetRaise {
+        stage: gate.to_owned(),
+        old_ceiling_usd: position.old_ceiling_usd,
+        spend_usd: position.spend_usd,
+        new_ceiling_usd,
+    })
 }
 
 /// The deterministic re-arm request id: a UUIDv7-shaped digest of the dead
@@ -636,8 +875,8 @@ pub(crate) fn render_non_eligible(decision: &ClosureDecision) -> String {
              (disposition: {}); plan execution cannot continue past an escalated member{}",
             disposition.as_str(),
             if *disposition == EscalationDisposition::Rejected {
-                "; an environment- or quality-class failure can be re-armed with `salsa \
-                 execute <planning-request-id> --retry`"
+                "; an environment-, quality-, or budget-class failure can be re-armed with \
+                 `salsa execute <planning-request-id> --retry`"
             } else {
                 ""
             }
@@ -995,10 +1234,6 @@ mod tests {
                 "stage-failure (ModelOutput): plan diverged".to_owned(),
                 "unrecognized taxonomy",
             ),
-            (
-                "stage-failure (BudgetDailyCeiling): daily ceiling".to_owned(),
-                "unrecognized taxonomy",
-            ),
             ("free-text defect".to_owned(), "neither an environment"),
         ] {
             let error = rearm_defect_class(dead, std::slice::from_ref(&defect)).unwrap_err();
@@ -1064,5 +1299,141 @@ mod tests {
         let error = ensure_first_rearm(&[dead, retry_id], dead, retry_id).unwrap_err();
         assert!(error.contains("already re-armed"), "{error}");
         assert!(error.contains("at most once"), "{error}");
+    }
+
+    /// Gap #93 (classifier honesty): a defect set that is EXCLUSIVELY
+    /// budget-class — every recorded taxonomy token is one of the
+    /// engine's `Budget*` termination reasons, in any casing — selects
+    /// the budget lane. The detection reads the recorded token, never the
+    /// defect prose: prose mentioning a budget does not qualify.
+    #[test]
+    fn exclusively_budget_defects_select_the_budget_lane() {
+        let dead = dead_id();
+        for budget in [
+            "stage-failure (BudgetTurnCap): review exhausted its turn cap",
+            "stage-failure (BudgetMidStageRefused): input cost exceeds remaining",
+            "stage-failure (BudgetWallTimeCap): wall clock stop",
+            "stage-failure (budgetdailyceiling): lowercase wiring fallback",
+        ] {
+            assert_eq!(
+                rearm_defect_class(dead, &[budget.to_owned()]),
+                Ok(RearmLane::Budget),
+                "{budget}"
+            );
+        }
+        assert_eq!(
+            rearm_defect_class(
+                dead,
+                &[
+                    "stage-failure (BudgetTurnCap): turn cap".to_owned(),
+                    "stage-failure (BudgetWallTimeCap): wall clock".to_owned(),
+                ]
+            ),
+            Ok(RearmLane::Budget)
+        );
+        // Prose is not a termination reason: a free-text defect that talks
+        // about budgets stays non-re-armable.
+        let prose = rearm_defect_class(
+            dead,
+            &["the run exceeded its budget and should be retried".to_owned()],
+        )
+        .unwrap_err();
+        assert!(prose.contains("resubmit the ticket"), "{prose}");
+    }
+
+    /// Gap #93 (mixed-class half): budget + accountable non-budget stays
+    /// ineligible with EXACTLY the refusal bytes this set produced before
+    /// the budget lane existed — the budget token falls through to the
+    /// pre-existing unrecognized-taxonomy default.
+    #[test]
+    fn mixed_budget_sets_refuse_with_the_preexisting_message() {
+        let dead = dead_id();
+        let budget = "stage-failure (BudgetTurnCap): review exhausted its turn cap".to_owned();
+        for other in [
+            "stage-failure (Tooling): sandbox image missing".to_owned(),
+            "stage-failure (Substantive): acceptance criterion unmet".to_owned(),
+        ] {
+            let error = rearm_defect_class(dead, &[other.clone(), budget.clone()]).unwrap_err();
+            assert_eq!(
+                error,
+                format!(
+                    "cannot re-arm: execution {dead} defect carries taxonomy BudgetTurnCap, \
+                     which is neither environment (Tooling) nor quality (Substantive/Format) \
+                     class: {budget}; an unrecognized taxonomy re-arms nothing; resubmit the \
+                     ticket instead"
+                ),
+                "mixed with {other}"
+            );
+        }
+    }
+
+    /// Gap #93 (raise precondition): the verification reads the CURRENT
+    /// stage contract file — a ceiling at or below the exhausted figure
+    /// refuses naming the stage, the figure, and the file to edit; a
+    /// raised ceiling verifies and renders the three raise facts as
+    /// free-form evidence measures beside `execution.retry_of`.
+    #[test]
+    fn budget_raise_is_verified_against_the_current_stage_contract() {
+        let dead = dead_id();
+        let position = BudgetPosition {
+            spend_usd: 19.75,
+            old_ceiling_usd: 20.0,
+        };
+        let root = std::env::temp_dir().join(format!(
+            "salsa-budget-rearm-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("contract root");
+        let contract = |cost: f64| {
+            format!(
+                r#"{{"schema_version":"stage-contract.v0",
+                     "stage_id":"01900000-0000-7000-8000-000000000008",
+                     "request_id":"01900000-0000-7000-8000-000000000000",
+                     "name":"review","kind":"probabilistic",
+                     "skill_ref":{{"path":".agent/workflows/stage-review.md",
+                                   "content_hash":"sha256:{zeros}"}},
+                     "model_route":{{"tier":"standard","independence":"none"}},
+                     "inputs":[],"expected_outputs":[],
+                     "verdict_spec":{{"kind":"pass-fail"}},
+                     "budgets":{{"wall_time_seconds":3600,"cost_usd":{cost}}},
+                     "retry":{{"class":"transport-only","max_attempts":2,
+                               "max_format_repairs":1}},
+                     "idempotency_key":"request:review:verdict:v1",
+                     "tool_allowlist":[]}}"#,
+                zeros = "0".repeat(64),
+            )
+        };
+
+        // No resolvable contract directory: fail closed, name the knob.
+        let unset = verify_budget_raise(dead, "review", position, None).unwrap_err();
+        assert!(unset.contains(STAGE_CONTRACT_ROOT_ENV), "{unset}");
+
+        // Ceiling not raised (equal to the exhausted figure): refuse,
+        // naming stage, figure, and the file to edit.
+        std::fs::write(root.join("review.v0.json"), contract(20.0)).unwrap();
+        let refused = verify_budget_raise(dead, "review", position, Some(&root)).unwrap_err();
+        assert!(refused.contains("stage review"), "{refused}");
+        assert!(refused.contains("$20.00"), "{refused}");
+        assert!(
+            refused.contains("contracts/stages/review.v0.json"),
+            "{refused}"
+        );
+        assert!(refused.contains("--retry"), "{refused}");
+
+        // Raised ceiling: verified, and the three raise facts render as
+        // the exact free-form measures the dispatch binds into evidence.
+        std::fs::write(root.join("review.v0.json"), contract(40.0)).unwrap();
+        let raise = verify_budget_raise(dead, "review", position, Some(&root)).unwrap();
+        assert_eq!(
+            raise.measures(),
+            vec![
+                "execution.budget_rearm.stage=review".to_owned(),
+                "execution.budget_rearm.old_ceiling_usd=20.00".to_owned(),
+                "execution.budget_rearm.spend_at_death_usd=19.75".to_owned(),
+                "execution.budget_rearm.new_ceiling_usd=40.00".to_owned(),
+            ]
+        );
     }
 }

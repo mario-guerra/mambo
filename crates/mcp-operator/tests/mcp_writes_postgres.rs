@@ -289,6 +289,7 @@ fn write_config(db: &ScratchDb, dir: &Path, principal: &str) -> WriteConfig {
         intake_token: None,
         repository_slug: "example/repo".to_owned(),
         local_publish_repository: None,
+        stage_contract_root: None,
     }
 }
 
@@ -346,6 +347,20 @@ async fn seed_escalated_evidence(pool: &PgPool, gate: &str, defects: Value) -> U
 }
 
 async fn append_escalated_terminal(pool: &PgPool, execution_id: Uuid, gate: &str, defects: Value) {
+    append_escalated_terminal_with_economics(pool, execution_id, gate, defects, 0.0, 0.0).await;
+}
+
+/// The same escalated v2 terminal with explicit economics facts — the
+/// budget-class re-arm (gap #93) reads the spend at death and the
+/// recorded utilization from here.
+async fn append_escalated_terminal_with_economics(
+    pool: &PgPool,
+    execution_id: Uuid,
+    gate: &str,
+    defects: Value,
+    model_cost_usd: f64,
+    budget_utilization: f64,
+) {
     let envelope = json!({
         "schema_version": "evidence-envelope.v2",
         "request_id": execution_id,
@@ -353,7 +368,8 @@ async fn append_escalated_terminal(pool: &PgPool, execution_id: Uuid, gate: &str
         "provenance": { "workflow_version": "test", "policy_version": "test" },
         "stages": [],
         "policy": { "risk_tier": "T2", "decisions": [] },
-        "economics": { "model_cost_usd": 0.0, "budget_utilization": 0.0 },
+        "economics": { "model_cost_usd": model_cost_usd,
+                       "budget_utilization": budget_utilization },
         "outcome": { "status": "escalated", "escalation": {
             "gate": gate, "iterations": 1, "defects": defects,
         }},
@@ -475,6 +491,22 @@ async fn seed_parked_execution(
     gate: &str,
     defects: Value,
 ) -> Uuid {
+    seed_parked_execution_with_economics(pool, identity_policy, fixture, gate, defects, 0.0, 0.0)
+        .await
+}
+
+/// [`seed_parked_execution`] with explicit terminal economics, for the
+/// budget-class re-arm fixtures (gap #93).
+#[allow(clippy::too_many_arguments)]
+async fn seed_parked_execution_with_economics(
+    pool: &PgPool,
+    identity_policy: &identity::IdentityPolicy,
+    fixture: &PlanFixture,
+    gate: &str,
+    defects: Value,
+    model_cost_usd: f64,
+    budget_utilization: f64,
+) -> Uuid {
     let approval_id = Approvals::new(pool.clone())
         .reserve(
             identity_policy,
@@ -501,7 +533,15 @@ async fn seed_parked_execution(
     )
     .await
     .expect("admission consumption");
-    append_escalated_terminal(pool, execution_id, gate, defects).await;
+    append_escalated_terminal_with_economics(
+        pool,
+        execution_id,
+        gate,
+        defects,
+        model_cost_usd,
+        budget_utilization,
+    )
+    .await;
     execution_id
 }
 
@@ -513,6 +553,7 @@ async fn seed_parked_execution(
 struct StubIngress {
     url: String,
     requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    bodies: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -525,13 +566,20 @@ impl StubIngress {
             .expect("nonblocking listener");
         let url = format!("http://{}", listener.local_addr().unwrap());
         let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let thread_requests = std::sync::Arc::clone(&requests);
+        let thread_bodies = std::sync::Arc::clone(&bodies);
         let thread_shutdown = std::sync::Arc::clone(&shutdown);
         let handle = std::thread::spawn(move || {
             while !thread_shutdown.load(std::sync::atomic::Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        // On macOS the accepted socket inherits the
+                        // listener's non-blocking flag: restore blocking
+                        // reads so an early read cannot see WouldBlock,
+                        // answer an unread request, and reset the client.
+                        stream.set_nonblocking(false).ok();
                         stream
                             .set_read_timeout(Some(std::time::Duration::from_secs(2)))
                             .ok();
@@ -565,6 +613,36 @@ impl StubIngress {
                         } else {
                             if !line.is_empty() {
                                 thread_requests.lock().unwrap().push(line);
+                                // The submission body (the serialized
+                                // ExecutionRequest): read to the declared
+                                // content-length so the gap #93 raise
+                                // measures can be asserted at the wire.
+                                let header_end = collected
+                                    .windows(4)
+                                    .position(|window| window == b"\r\n\r\n")
+                                    .map_or(collected.len(), |at| at + 4);
+                                let declared = text
+                                    .lines()
+                                    .find_map(|header| {
+                                        header
+                                            .to_ascii_lowercase()
+                                            .strip_prefix("content-length:")
+                                            .map(|value| value.trim().parse::<usize>())
+                                    })
+                                    .and_then(Result::ok)
+                                    .unwrap_or(0);
+                                let mut body = collected[header_end..].to_vec();
+                                while body.len() < declared {
+                                    match stream.read(&mut buffer) {
+                                        Ok(0) => break,
+                                        Ok(read) => body.extend_from_slice(&buffer[..read]),
+                                        Err(_) => break,
+                                    }
+                                }
+                                thread_bodies
+                                    .lock()
+                                    .unwrap()
+                                    .push(String::from_utf8_lossy(&body).into_owned());
                             }
                             stream
                                 .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
@@ -581,6 +659,7 @@ impl StubIngress {
         Self {
             url,
             requests,
+            bodies,
             shutdown,
             handle: Some(handle),
         }
@@ -588,6 +667,10 @@ impl StubIngress {
 
     fn request_lines(&self) -> Vec<String> {
         self.requests.lock().unwrap().clone()
+    }
+
+    fn request_bodies(&self) -> Vec<String> {
+        self.bodies.lock().unwrap().clone()
     }
 }
 
@@ -1257,9 +1340,11 @@ async fn resolve_escalation_rationale_governance_and_cli_parity() {
 }
 
 // ---------------------------------------------------------------------
-// AC2: retry_execution refuses a budget-refusal fixture with the gap #85
-// reason and resubmit guidance; accepts a literal Tooling fixture and
-// dispatches the re-arm through the shared driver.
+// AC2: retry_execution refuses a mixed budget+non-budget fixture with
+// the gap #85 reason and resubmit guidance (MAMBO-6-03 AC3: the existing
+// message, byte-for-byte); accepts a literal Tooling fixture and
+// dispatches the re-arm through the shared driver (MAMBO-6-03 AC4: the
+// Tooling lane is untouched).
 // ---------------------------------------------------------------------
 
 #[tokio::test]
@@ -1275,15 +1360,21 @@ async fn retry_execution_enforces_server_side_rearm_eligibility() {
                 identity::IdentityPolicy::load(&config.identity_policy_path).unwrap();
             let operator = write_operator(&db, config);
 
-            // Budget refusal: the closure parks on a dead execution whose
-            // diagnosis is a budget stop — refuse with gap #85 guidance.
+            // Mixed budget + non-budget defects: the closure parks on a
+            // dead execution whose diagnosis carries a budget stop AND an
+            // accountable non-budget defect — refuse with gap #85
+            // guidance (an exclusively-budget set now takes the gap #93
+            // lane instead; see budget_class_rearm_requires_a_verified_budget_raise).
             let budget_plan = seed_plan(&db.writer).await;
             seed_parked_execution(
                 &db.writer,
                 &identity_policy,
                 &budget_plan,
                 "review",
-                json!(["stage-failure (BudgetTurnCap): review exhausted its turn cap"]),
+                json!([
+                    "stage-failure (BudgetTurnCap): review exhausted its turn cap",
+                    "stage-failure (ModelOutput): malformed verdict",
+                ]),
             )
             .await;
             let refusal = refusal_of(
@@ -1293,7 +1384,7 @@ async fn retry_execution_enforces_server_side_rearm_eligibility() {
                     json!({ "planning_request_id": budget_plan.planning_id.to_string() }),
                 )
                 .await,
-                "budget-refusal fixture",
+                "mixed budget-refusal fixture",
             );
             assert!(refusal.contains("not eligible to re-arm"), "{refusal}");
             assert!(refusal.contains("gap #85"), "{refusal}");
@@ -1353,6 +1444,193 @@ async fn retry_execution_enforces_server_side_rearm_eligibility() {
             assert_eq!(retry_rows.len(), 2, "{retry_rows:?}");
             assert_eq!(retry_rows[0].3, "refused");
             assert!(retry_rows[0].4.contains("gap #85"), "{}", retry_rows[0].4);
+            assert_eq!(retry_rows[1].3, "accepted");
+            drop_workdir(&work);
+        })
+    })
+    .await;
+}
+
+/// The given stage's shipped contract, copied into `dir` with its
+/// `budgets.cost_usd` replaced — the budget-raise fixtures (gap #93)
+/// edit this copy exactly as an operator edits
+/// `contracts/stages/<stage>.v0.json`, never the repository's values.
+fn write_stage_contract(dir: &Path, stage: &str, cost_usd: f64) {
+    let source = repo_root().join(format!("contracts/stages/{stage}.v0.json"));
+    let mut contract: Value =
+        serde_json::from_slice(&std::fs::read(&source).expect("shipped stage contract"))
+            .expect("parseable stage contract");
+    contract["budgets"]["cost_usd"] = json!(cost_usd);
+    std::fs::write(
+        dir.join(format!("{stage}.v0.json")),
+        serde_json::to_vec_pretty(&contract).expect("serializable contract"),
+    )
+    .expect("write fixture stage contract");
+}
+
+// ---------------------------------------------------------------------
+// MAMBO-6-03 (gap #93): an exclusively budget-class REJECT re-arms via
+// retry_execution ONLY once the exhausted stage's contract budget is
+// verifiably raised — without the raise the refusal names the stage, the
+// exhausted figure, and the contract file, byte-identical to the CLI
+// (AC2/AC5); with the raise the dispatch goes out with the raise facts
+// recorded beside execution.retry_of in the submitted request (AC1).
+// ---------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+async fn budget_class_rearm_requires_a_verified_budget_raise() {
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            let work = workdir("budget_rearm");
+            let contract_dir = work.join("stages");
+            std::fs::create_dir_all(&contract_dir).unwrap();
+            let ingress = StubIngress::start();
+            let mut config = write_config(&db, &work, AGENT);
+            config.ingress_url = Some(ingress.url.clone());
+            config.stage_contract_root = Some(contract_dir.clone());
+            let identity_policy =
+                identity::IdentityPolicy::load(&config.identity_policy_path).unwrap();
+            let operator = write_operator(&db, config);
+
+            // The dead take: review died exclusively on a budget stop
+            // after spending $20.00 of a $20.00 ceiling (utilization 1.0),
+            // and the operator records the accountable REJECT.
+            let plan = seed_plan(&db.writer).await;
+            let dead_execution = seed_parked_execution_with_economics(
+                &db.writer,
+                &identity_policy,
+                &plan,
+                "review",
+                json!(["stage-failure (BudgetTurnCap): review exhausted its turn cap"]),
+                20.0,
+                1.0,
+            )
+            .await;
+            call_ok(
+                &operator,
+                "resolve_escalation",
+                json!({
+                    "request_id": dead_execution.to_string(),
+                    "decision": "reject",
+                    "rationale_markdown": GOOD_RATIONALE,
+                }),
+            )
+            .await;
+
+            // AC2: WITHOUT a raise (ceiling still $20.00) the retry is
+            // refused, naming the stage, the exhausted figure, and the
+            // contract file to edit.
+            write_stage_contract(&contract_dir, "review", 20.0);
+            let refusal = refusal_of(
+                call(
+                    &operator,
+                    "retry_execution",
+                    json!({ "planning_request_id": plan.planning_id.to_string() }),
+                )
+                .await,
+                "budget re-arm without a raise",
+            );
+            assert!(refusal.contains("stage review"), "{refusal}");
+            assert!(refusal.contains("$20.00"), "{refusal}");
+            assert!(
+                refusal.contains("contracts/stages/review.v0.json"),
+                "{refusal}"
+            );
+
+            // AC5: the MCP refusal is byte-identical to the CLI's — the
+            // same shared execute_retry_inner produced both.
+            let cli_refusal = salsa_cli::execute::execute_retry_inner(
+                &db.writer,
+                &identity_policy,
+                &ingress.url,
+                &plan.planning_id.to_string(),
+                Some(&contract_dir),
+                &mut |_| {},
+            )
+            .await
+            .expect_err("the CLI refuses the un-raised budget identically");
+            assert_eq!(refusal, cli_refusal.message());
+
+            // AC1: raise the ceiling to $40.00 and the retry dispatches:
+            // fresh approval, new take, narrated raise facts, and the
+            // raise measures recorded beside execution.retry_of in the
+            // submitted execution request.
+            write_stage_contract(&contract_dir, "review", 40.0);
+            let retried = call_ok(
+                &operator,
+                "retry_execution",
+                json!({ "planning_request_id": plan.planning_id.to_string() }),
+            )
+            .await;
+            assert_eq!(retried["status"], "dispatched", "{retried}");
+            assert_eq!(retried["rearm_eligibility"]["action"], "retry");
+            let reason = retried["rearm_eligibility"]["reason"]
+                .as_str()
+                .expect("reason");
+            assert!(reason.contains("gap #93"), "{reason}");
+            let narration: Vec<String> = retried["narration"]
+                .as_array()
+                .expect("narration array")
+                .iter()
+                .map(|line| line.as_str().unwrap_or_default().to_owned())
+                .collect();
+            assert!(
+                narration.iter().any(|line| line.contains(
+                    "budget raise:     stage review ceiling $20.00 -> $40.00 \
+                     (spend at death $20.00)"
+                )),
+                "{narration:?}"
+            );
+            let execution_request_id = retried["execution_request_id"]
+                .as_str()
+                .expect("dispatched execution id");
+            let lines = ingress.request_lines();
+            assert_eq!(lines.len(), 1, "exactly one dispatch submission: {lines:?}");
+            assert!(
+                lines[0].contains(execution_request_id),
+                "the submission names the re-armed execution: {lines:?}"
+            );
+            let bodies = ingress.request_bodies();
+            assert_eq!(bodies.len(), 1, "{bodies:?}");
+            let request: Value =
+                serde_json::from_str(&bodies[0]).expect("submitted ExecutionRequest JSON");
+            let measures: Vec<&str> = request["retry_measures"]
+                .as_array()
+                .expect("retry_measures recorded in the dispatched request")
+                .iter()
+                .map(|measure| measure.as_str().unwrap_or_default())
+                .collect();
+            assert_eq!(
+                measures,
+                vec![
+                    "execution.budget_rearm.stage=review",
+                    "execution.budget_rearm.old_ceiling_usd=20.00",
+                    "execution.budget_rearm.spend_at_death_usd=20.00",
+                    "execution.budget_rearm.new_ceiling_usd=40.00",
+                ],
+                "the raise facts ride the request into the terminal evidence"
+            );
+            assert_eq!(
+                request["retry_of"].as_str(),
+                Some(dead_execution.to_string().as_str()),
+                "the raise facts sit beside the execution.retry_of lineage"
+            );
+
+            // Both attempts are in the audit: refused without the raise,
+            // accepted with it.
+            let rows = audit_rows(&db).await;
+            let retry_rows: Vec<_> = rows
+                .iter()
+                .filter(|(_, verb, ..)| verb == "retry_execution")
+                .collect();
+            assert_eq!(retry_rows.len(), 2, "{retry_rows:?}");
+            assert_eq!(retry_rows[0].3, "refused");
+            assert!(
+                retry_rows[0].4.contains("contracts/stages/review.v0.json"),
+                "{}",
+                retry_rows[0].4
+            );
             assert_eq!(retry_rows[1].3, "accepted");
             drop_workdir(&work);
         })

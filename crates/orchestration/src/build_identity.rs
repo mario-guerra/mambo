@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 /// Additive `#[serde(default)]` fields still require a bump: an older
 /// serving build would silently drop the new field's semantics (gap #73)
 /// or refuse it under `deny_unknown_fields` (gap #76).
-pub const WIRE_COMPAT_REVISION: u32 = 1;
+pub const WIRE_COMPAT_REVISION: u32 = 2;
 
 /// The git SHA this crate was compiled from, injected by the build script
 /// at compile time. `unknown` when the build ran outside a git checkout

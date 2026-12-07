@@ -74,6 +74,17 @@ impl LatestEnvelope {
         }
     }
 
+    /// The record's economics block. Every schema version carries the same
+    /// required `economics` structure; the budget-class re-arm (gap #93)
+    /// reads the spend at death and the recorded utilization from here.
+    pub fn economics(&self) -> &contracts::Economics {
+        match self {
+            Self::V0(envelope) => &envelope.economics,
+            Self::V1(envelope) => &envelope.economics,
+            Self::V2(envelope) => &envelope.economics,
+        }
+    }
+
     /// The escalation diagnosis (gate, iterations, defects) carried by an
     /// escalated outcome, when present.
     pub fn escalation_diagnosis(&self) -> Option<(&str, u32, &[String])> {

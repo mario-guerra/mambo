@@ -310,6 +310,7 @@ where
 
     let mut binding_measures = admission.binding_measures(request.ticket_index);
     binding_measures.extend(retry_lineage_measure(request));
+    binding_measures.extend(request.retry_measures.iter().cloned());
     binding_measures.extend(config.harness_measures.iter().cloned());
     let identity = EnvelopeIdentity {
         request_id: request.request_id,
@@ -672,7 +673,9 @@ impl EvidencePort for evidence::EvidenceStore {
 /// The retry-lineage outcome measure (gap #62): a re-armed dispatch names
 /// the dead execution it supersedes in every terminal envelope it writes,
 /// so the evidence chain carries the lineage without any schema change
-/// (outcome measures are free-form strings).
+/// (outcome measures are free-form strings). A budget-class re-arm
+/// (gap #93) additionally carries its verified raise facts in
+/// `request.retry_measures`, bound by the callers right beside this one.
 fn retry_lineage_measure(request: &ExecutionRequest) -> Option<String> {
     request
         .retry_of
@@ -706,6 +709,7 @@ pub fn admission_failure_envelope(
                 format!("admission.ticket_index={}", request.ticket_index),
             ];
             measures.extend(retry_lineage_measure(request));
+            measures.extend(request.retry_measures.iter().cloned());
             measures
         },
         consumption: None,
@@ -742,6 +746,7 @@ mod tests {
             parent_ticket_id: "SALSA-2".to_owned(),
             target_refs: vec![format!("mario-guerra/salsa@{}", "a".repeat(40))],
             retry_of: None,
+            retry_measures: Vec::new(),
         }
     }
 
@@ -1500,5 +1505,37 @@ mod tests {
                 .any(|m| m.as_str().unwrap() == format!("execution.retry_of={dead}")),
             "retry dispatch must record lineage: {measures:?}"
         );
+    }
+
+    /// Gap #93: a budget-class re-arm's verified raise facts ride the
+    /// request as free-form measures and land in the terminal evidence
+    /// right beside the `execution.retry_of` lineage — no schema change.
+    #[test]
+    fn budget_raise_measures_land_alongside_the_retry_lineage() {
+        let mut request = request();
+        let dead = Uuid::now_v7();
+        request.retry_of = Some(dead);
+        request.retry_measures = vec![
+            "execution.budget_rearm.stage=review".to_owned(),
+            "execution.budget_rearm.old_ceiling_usd=20.00".to_owned(),
+            "execution.budget_rearm.spend_at_death_usd=19.75".to_owned(),
+            "execution.budget_rearm.new_ceiling_usd=40.00".to_owned(),
+        ];
+        let bytes = admission_failure_envelope(&request, &config(), "refused");
+        evidence::validate_declared(&bytes).expect("budget re-arm envelope must validate");
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let measures: Vec<&str> = value["outcome"]["measures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m.as_str().unwrap())
+            .collect();
+        assert!(measures.contains(&format!("execution.retry_of={dead}").as_str()));
+        for expected in &request.retry_measures {
+            assert!(
+                measures.contains(&expected.as_str()),
+                "raise fact {expected} must land in terminal measures: {measures:?}"
+            );
+        }
     }
 }

@@ -682,19 +682,21 @@ async fn rearm_eligibility_computes_the_three_disposition_paths() {
             assert!(reason.contains("gap #62"), "{reason}");
             assert!(reason.contains("Tooling"), "{reason}");
 
-            // A budget refusal → resubmit-only (gap #85), even though the
-            // gate is pre-test.
+            // An exclusively budget-class set → retry after a verified
+            // stage-budget raise (gap #93), even though the gate is
+            // pre-test; the dispatch itself enforces the raise.
             let budget = call_ok(
                 &operator,
                 "get_escalation",
                 json!({ "request_id": RUN_ESC_BUDGET }),
             )
             .await;
-            assert_eq!(budget["rearm_eligibility"]["action"], "resubmit-only");
+            assert_eq!(budget["rearm_eligibility"]["action"], "retry");
             let reason = budget["rearm_eligibility"]["reason"]
                 .as_str()
                 .expect("reason");
-            assert!(reason.contains("gap #85"), "{reason}");
+            assert!(reason.contains("gap #93"), "{reason}");
+            assert!(reason.contains("raise"), "{reason}");
             assert_eq!(budget["completed_patch_exists"], false);
 
             // Pre-test gate + completed patch → accept-resume (SALSA-3-39);

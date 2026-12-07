@@ -220,6 +220,11 @@ impl StubIngress {
             while !thread_shutdown.load(std::sync::atomic::Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        // On macOS the accepted socket inherits the
+                        // listener's non-blocking flag: restore blocking
+                        // reads so an early read cannot see WouldBlock,
+                        // answer an unread request, and reset the client.
+                        stream.set_nonblocking(false).ok();
                         stream
                             .set_read_timeout(Some(std::time::Duration::from_secs(2)))
                             .ok();

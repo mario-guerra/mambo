@@ -225,6 +225,7 @@ fn execution_request(request_id: Uuid, planning_request_id: Uuid) -> ExecutionRe
         parent_ticket_id: "MAMBO-5".to_string(),
         target_refs: vec![format!("mambo@{}", "d".repeat(40))],
         retry_of: None,
+        retry_measures: Vec::new(),
     }
 }
 

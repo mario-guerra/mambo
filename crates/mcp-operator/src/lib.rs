@@ -231,6 +231,7 @@ impl Operator {
             repository_slug: std::env::var(salsa_cli::plan::REPOSITORY_SLUG_ENV)
                 .unwrap_or_else(|_| salsa_cli::plan::DEFAULT_REPOSITORY_SLUG.to_owned()),
             local_publish_repository: std::env::var(LOCAL_PUBLISH_REPO_ENV).ok(),
+            stage_contract_root: salsa_cli::execute::stage_contract_root(),
         };
         Self::new(pool, routing, vec![url]).with_writes(config, writer)
     }
@@ -328,12 +329,15 @@ fn redact_with(text: &str, secrets: &[String]) -> String {
 pub const GET_ESCALATION_DESCRIPTION: &str = "One escalation's full diagnosis for a run: the \
 gate, iteration count, defect strings with their failure taxonomy, the human disposition when \
 one exists, and the computed rearm_eligibility with a one-line reason. The decision tree: \
-`retry` only when every defect is the literal Tooling taxonomy — an environment fault, where \
-REJECT then `salsa execute --retry` re-arms the plan (gap #62); `resubmit-only` when any \
-defect is a Budget* refusal — spend ceilings are policy and never re-armable (gap #85); \
-`accept-resume` when the gate is pre-test (code/review/fix) and a completed candidate patch \
-exists — ACCEPT resumes at the deterministic test stage over the recorded patch (SALSA-3-39); \
-otherwise `none`. Typed not-found when the run or its escalation does not exist.";
+`retry` when every defect is the literal Tooling taxonomy — an environment fault, where \
+REJECT then `salsa execute --retry` re-arms the plan (gap #62) — or when every defect is a \
+Budget* stop, where REJECT, a raised stage budget in `contracts/stages/<stage>.v0.json`, then \
+`--retry` re-arms the plan and the dispatch verifies the raise (gap #93); `resubmit-only` \
+when a Budget* refusal is mixed with non-budget defects — there spend ceilings are policy and \
+never re-armable (gap #85); `accept-resume` when the gate is pre-test (code/review/fix) and a \
+completed candidate patch exists — ACCEPT resumes at the deterministic test stage over the \
+recorded patch (SALSA-3-39); otherwise `none`. Typed not-found when the run or its \
+escalation does not exist.";
 
 /// The schema fragment every write verb shares for the optional
 /// single-use confirm token (MAMBO-5-09 §2.10). The value is compared
@@ -564,10 +568,13 @@ pub fn catalog() -> Vec<Tool> {
             false,
             "Re-arms a converged plan after a dead execution (gap #62), exactly as `mambo \
              execute --retry` — with eligibility enforced server-side by the SAME decision \
-             function behind get_escalation's rearm_eligibility: only the literal Tooling \
-             taxonomy re-arms. A budget refusal names the gap #85 resubmission path; a \
-             pre-test gate with a completed patch names the SALSA-3-39 accept-resume path. \
-             Governed and audit-recorded.",
+             function behind get_escalation's rearm_eligibility: the literal Tooling taxonomy \
+             re-arms, and an exclusively Budget* defect set re-arms once the exhausted \
+             stage's budget is verifiably raised in its stage contract (gap #93) — without \
+             the raise the dispatch refuses, naming the stage, the exhausted figure, and the \
+             file to edit. A budget refusal mixed with non-budget defects names the gap #85 \
+             resubmission path; a pre-test gate with a completed patch names the SALSA-3-39 \
+             accept-resume path. Governed and audit-recorded.",
             object_schema(
                 json!({
                     "planning_request_id": { "type": "string",
@@ -822,11 +829,13 @@ mod tests {
         for marker in [
             "gap #62",
             "gap #85",
+            "gap #93",
             "SALSA-3-39",
             "retry",
             "resubmit-only",
             "accept-resume",
             "Tooling",
+            "Budget*",
         ] {
             assert!(
                 GET_ESCALATION_DESCRIPTION.contains(marker),

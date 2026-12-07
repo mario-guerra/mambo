@@ -64,13 +64,21 @@ pub struct ExecutionRequest {
     /// Execution targets as `repository@pinned-ref`. Exactly one entry is
     /// admitted (FR1.8); its repository key selects the test command.
     pub target_refs: Vec<String>,
-    /// Retry lineage (gaps #62/#77): the dead execution request this
+    /// Retry lineage (gaps #62/#77/#93): the dead execution request this
     /// dispatch supersedes, set only by `execute --retry` after an
-    /// accountable REJECT disposition of an environment- or quality-class
-    /// escalation. Recorded in terminal evidence as the free-form outcome
-    /// measure `execution.retry_of=<dead-request-id>`.
+    /// accountable REJECT disposition of an environment-, quality-, or
+    /// budget-class escalation. Recorded in terminal evidence as the
+    /// free-form outcome measure `execution.retry_of=<dead-request-id>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_of: Option<Uuid>,
+    /// Budget-class re-arm raise facts (gap #93): free-form outcome
+    /// measures the re-arming caller verified at disposition time (old
+    /// ceiling, spend at death, new ceiling). The engine binds them into
+    /// every terminal envelope it writes, alongside `execution.retry_of`,
+    /// using the existing free-form measure grammar — no schema change.
+    /// Empty on every non-budget dispatch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retry_measures: Vec<String>,
 }
 
 impl ExecutionRequest {

@@ -1001,6 +1001,7 @@ mod tests {
             parent_ticket_id: "SALSA-T".to_owned(),
             target_refs: vec![],
             retry_of: None,
+            retry_measures: Vec::new(),
         };
         let parsed = parse_execution_consumer_key(&request.consumer_key()).unwrap();
         assert_eq!(parsed.execution_request_id, exec_id(7));

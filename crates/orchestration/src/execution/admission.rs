@@ -414,6 +414,7 @@ mod tests {
             parent_ticket_id: "SALSA-2".to_owned(),
             target_refs: vec![format!("mario-guerra/salsa@{PINNED}")],
             retry_of: None,
+            retry_measures: Vec::new(),
         }
     }
 

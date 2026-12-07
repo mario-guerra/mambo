@@ -57,6 +57,10 @@ pub struct WriteConfig {
     pub repository_slug: String,
     /// The raw local publication target path, when configured.
     pub local_publish_repository: Option<String>,
+    /// The `contracts/stages` directory the budget-raise precondition
+    /// (gap #93) verifies against; absent, the budget re-arm refuses
+    /// with the CLI's own fail-closed message.
+    pub stage_contract_root: Option<PathBuf>,
 }
 
 /// The armed write surface: typed principal, writer pool, and the
@@ -501,6 +505,7 @@ impl Operator {
             &identity_policy,
             &ingress_url,
             request_id,
+            surface.config.stage_contract_root.as_deref(),
             &mut |line| narration.push(line),
         )
         .await;
