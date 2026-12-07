@@ -1039,7 +1039,7 @@ async fn shutdown_settles_every_remaining_daily_reservation() {
 struct RecordingSettlementLedger {
     inner: InMemoryDailySpendLedger,
     reconciliations: Mutex<Vec<(f64, f64)>>,
-    fail_reconciliation: bool,
+    settlements: Mutex<Vec<f64>>,
 }
 
 impl RecordingSettlementLedger {
@@ -1047,7 +1047,7 @@ impl RecordingSettlementLedger {
         Self {
             inner: InMemoryDailySpendLedger::default(),
             reconciliations: Mutex::new(Vec::new()),
-            fail_reconciliation: false,
+            settlements: Mutex::new(Vec::new()),
         }
     }
 
@@ -1061,34 +1061,63 @@ impl RecordingSettlementLedger {
             .expect("reconciliations")
             .clone()
     }
+
+    fn settlements(&self) -> Vec<f64> {
+        self.settlements.lock().expect("settlements").clone()
+    }
 }
 
 impl DailySpendLedger for RecordingSettlementLedger {
-    fn reserve(&self, charge_usd: f64, ceiling_usd: f64) -> LedgerFuture<'_, ReserveOutcome> {
-        self.inner.reserve(charge_usd, ceiling_usd)
+    fn reserve<'a>(
+        &'a self,
+        reservation_id: &'a str,
+        request_id: &'a str,
+        charge_usd: f64,
+        ceiling_usd: f64,
+    ) -> LedgerFuture<'a, ReserveOutcome> {
+        self.inner
+            .reserve(reservation_id, request_id, charge_usd, ceiling_usd)
     }
 
-    fn reconcile(&self, attributed_usd: f64, release_usd: f64) -> LedgerFuture<'_, ()> {
+    fn reconcile<'a>(
+        &'a self,
+        reservation_id: &'a str,
+        attributed_usd: f64,
+        release_usd: f64,
+    ) -> LedgerFuture<'a, ()> {
         self.reconciliations
             .lock()
             .expect("reconciliations")
             .push((attributed_usd, release_usd));
+        self.inner
+            .reconcile(reservation_id, attributed_usd, release_usd)
+    }
+
+    fn settle<'a>(&'a self, reservation_id: &'a str) -> LedgerFuture<'a, f64> {
         Box::pin(async move {
-            if self.fail_reconciliation {
-                Err(GatewayError::Ledger("offline".to_owned()))
-            } else {
-                self.inner.reconcile(attributed_usd, release_usd).await
-            }
+            let released = self.inner.settle(reservation_id).await?;
+            self.settlements.lock().expect("settlements").push(released);
+            Ok(released)
         })
+    }
+
+    fn settle_request<'a>(&'a self, request_id: &'a str) -> LedgerFuture<'a, f64> {
+        self.inner.settle_request(request_id)
     }
 }
 
 struct FailingSettlementLedger {
-    reconcile_calls: AtomicUsize,
+    settle_calls: AtomicUsize,
 }
 
 impl DailySpendLedger for FailingSettlementLedger {
-    fn reserve(&self, _charge_usd: f64, _ceiling_usd: f64) -> LedgerFuture<'_, ReserveOutcome> {
+    fn reserve<'a>(
+        &'a self,
+        _reservation_id: &'a str,
+        _request_id: &'a str,
+        _charge_usd: f64,
+        _ceiling_usd: f64,
+    ) -> LedgerFuture<'a, ReserveOutcome> {
         Box::pin(async {
             Ok(ReserveOutcome::Admitted {
                 utc_day: "2026-01-01".to_owned(),
@@ -1096,8 +1125,21 @@ impl DailySpendLedger for FailingSettlementLedger {
         })
     }
 
-    fn reconcile(&self, _attributed_usd: f64, _release_usd: f64) -> LedgerFuture<'_, ()> {
-        self.reconcile_calls.fetch_add(1, Ordering::SeqCst);
+    fn reconcile<'a>(
+        &'a self,
+        _reservation_id: &'a str,
+        _attributed_usd: f64,
+        _release_usd: f64,
+    ) -> LedgerFuture<'a, ()> {
+        Box::pin(async { Err(GatewayError::Ledger("offline".to_owned())) })
+    }
+
+    fn settle<'a>(&'a self, _reservation_id: &'a str) -> LedgerFuture<'a, f64> {
+        self.settle_calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Err(GatewayError::Ledger("offline".to_owned())) })
+    }
+
+    fn settle_request<'a>(&'a self, _request_id: &'a str) -> LedgerFuture<'a, f64> {
         Box::pin(async { Err(GatewayError::Ledger("offline".to_owned())) })
     }
 }
@@ -1142,9 +1184,13 @@ async fn revoke_settles_only_the_remaining_reservation_after_attribution() {
         .await
         .expect("revoke completes");
     assert_eq!(ledger.today(), (0.0, attributed_before_revoke));
-    let reconciliations = ledger.reconciliations();
-    assert_eq!(reconciliations.len(), 2);
-    assert_eq!(reconciliations[1], (0.0, remaining_before_revoke));
+    // MAMBO-5-07: settlement closes the reservation row by id and releases
+    // exactly the durable remainder — the invoke-time reconcile stays the
+    // only reconciliation.
+    assert_eq!(ledger.reconciliations().len(), 1);
+    let settlements = ledger.settlements();
+    assert_eq!(settlements.len(), 1);
+    assert!((settlements[0] - remaining_before_revoke).abs() < 1e-9);
     let _ = facade.shutdown().await;
 }
 
@@ -1190,13 +1236,15 @@ async fn revoke_after_complete_attribution_skips_settlement_reconciliation() {
         .await
         .expect("revoke completes");
     assert_eq!(ledger.reconciliations(), reconciliations_before_revoke);
+    // A fully attributed session has nothing left to close: no settlement.
+    assert!(ledger.settlements().is_empty());
     let _ = facade.shutdown().await;
 }
 
 #[tokio::test]
 async fn settlement_failures_are_drained_after_revoke_and_shutdown() {
     let ledger = Arc::new(FailingSettlementLedger {
-        reconcile_calls: AtomicUsize::new(0),
+        settle_calls: AtomicUsize::new(0),
     });
     let gateway = Gateway::new(
         routing(),
@@ -1234,7 +1282,7 @@ async fn settlement_failures_are_drained_after_revoke_and_shutdown() {
         .expect("third registration");
 
     let shutdown_events = facade.shutdown().await;
-    assert_eq!(ledger.reconcile_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(ledger.settle_calls.load(Ordering::SeqCst), 3);
     for registration_id in [&second.registration_id, &third.registration_id] {
         assert!(shutdown_events.iter().any(|event| matches!(event, FacadeEvent::SettlementFailed { registration_id: failed_registration_id } if failed_registration_id == registration_id)));
     }

@@ -32,8 +32,8 @@ pub use facade::{
     FacadeRegistration, RevocationReport,
 };
 pub use ledger::{
-    DailySpendLedger, InMemoryDailySpendLedger, LedgerFuture, PostgresDailySpendLedger,
-    ReserveOutcome,
+    DEFAULT_RESERVATION_LEASE_TTL, DailySpendLedger, InMemoryDailySpendLedger, LedgerFuture,
+    PostgresDailySpendLedger, ReserveOutcome,
 };
 pub use prompt::{ContextSegment, DynamicSegment, PromptAssembly, SchemaSegment, StaticSegment};
 pub use provider::{
@@ -265,9 +265,19 @@ impl Gateway {
         )
         .map_err(GatewayError::Budget)?;
         let charge_usd = route.expected_case_usd * self.routing.safety_factor();
+        // MAMBO-5-07: the reservation carries identity — a fresh id plus
+        // the owning request id — so out-of-process terminations (kill,
+        // crash) can settle or reap exactly this slice of the day
+        // aggregate later.
+        let reservation_id = uuid::Uuid::new_v4().to_string();
         let outcome = self
             .ledger
-            .reserve(charge_usd, self.routing.daily_ceiling_usd())
+            .reserve(
+                &reservation_id,
+                request_id,
+                charge_usd,
+                self.routing.daily_ceiling_usd(),
+            )
             .await?;
         if let ReserveOutcome::CeilingReached { utc_day } = outcome {
             self.spans
@@ -290,6 +300,7 @@ impl Gateway {
         Ok(GatewaySession {
             gateway: self.clone(),
             route_class,
+            reservation_id,
             budget: Arc::new(tokio::sync::Mutex::new(budget)),
         })
     }
@@ -516,6 +527,9 @@ impl Gateway {
 pub struct GatewaySession {
     gateway: Gateway,
     route_class: String,
+    /// Identity of the session's standing daily-ledger reservation row
+    /// (MAMBO-5-07); settlement and kill-path teardown close it by id.
+    reservation_id: String,
     budget: Arc<tokio::sync::Mutex<BudgetSession>>,
 }
 
@@ -526,9 +540,15 @@ impl GatewaySession {
             budget.take_remaining_ledger_reserve()
         };
         if remainder == 0.0 {
+            // Fully attributed (or already settled in-process): the row's
+            // durable remainder was drained by the same reconcile calls
+            // that drained the in-memory reserve — nothing left to close.
             return Ok(());
         }
-        self.gateway.ledger.reconcile(0.0, remainder).await
+        // The durable row's remainder is authoritative; `settle` closes it
+        // and releases it through the GREATEST-guarded reconcile path.
+        self.gateway.ledger.settle(&self.reservation_id).await?;
+        Ok(())
     }
 
     pub async fn invoke(
@@ -568,7 +588,10 @@ impl GatewaySession {
                     .expect("gateway-metered attribution has a cost");
                 budget.record_attributed_spend(cost);
                 let release = budget.take_ledger_release(cost);
-                self.gateway.ledger.reconcile(cost, release).await?;
+                self.gateway
+                    .ledger
+                    .reconcile(&self.reservation_id, cost, release)
+                    .await?;
                 if truncation {
                     Err(GatewayError::Budget(BudgetStop::ClampTruncation))
                 } else {
@@ -628,7 +651,10 @@ impl GatewaySession {
                         .expect("gateway-metered attribution has a cost");
                     budget.record_attributed_spend(cost);
                     let release = budget.take_ledger_release(cost);
-                    self.gateway.ledger.reconcile(cost, release).await?;
+                    self.gateway
+                        .ledger
+                        .reconcile(&self.reservation_id, cost, release)
+                        .await?;
                     return if truncation {
                         Err(GatewayError::Budget(BudgetStop::ClampTruncation))
                     } else {
@@ -706,7 +732,10 @@ impl GatewaySession {
                         .expect("gateway-metered attribution has a cost");
                     budget.record_attributed_spend(cost);
                     let release = budget.take_ledger_release(cost);
-                    self.gateway.ledger.reconcile(cost, release).await?;
+                    self.gateway
+                        .ledger
+                        .reconcile(&self.reservation_id, cost, release)
+                        .await?;
                     return Ok(relay);
                 }
                 Err(GatewayError::Provider(error))
@@ -774,7 +803,10 @@ impl GatewaySession {
                         .expect("gateway-metered attribution has a cost");
                     budget.record_attributed_spend(cost);
                     let release = budget.take_ledger_release(cost);
-                    self.gateway.ledger.reconcile(cost, release).await?;
+                    self.gateway
+                        .ledger
+                        .reconcile(&self.reservation_id, cost, release)
+                        .await?;
                     return Ok(relay);
                 }
                 Err(GatewayError::Provider(error))

@@ -33,6 +33,8 @@ use contracts::{
 };
 use evidence::EvidenceStore;
 use identity::Action;
+use model_gateway::{DailySpendLedger, PostgresDailySpendLedger};
+use orchestration::execution::ExecutionRequest;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -163,11 +165,13 @@ pub(crate) enum RequestKillReport {
     /// Every correlated invocation was already terminal: a successful
     /// no-op; nothing fenced, nothing stopped, nothing appended.
     AlreadyTerminal { invocations: usize },
-    /// An active kill was attempted; evidence carries the append result.
+    /// An active kill was attempted; evidence carries the append result
+    /// and settlement carries the released reservation amount (gap #80).
     Killed {
         fences: Vec<FenceAttempt>,
         cleanup: ContainerCleanup,
         outcome: AggregateOutcome,
+        settlement: Result<f64, String>,
         evidence: Result<(i64, String), String>,
     },
 }
@@ -214,12 +218,29 @@ pub(crate) fn aggregate_outcome(
 /// ledger — never from intake memory.
 #[derive(Debug, Clone)]
 pub(crate) struct RequestContext {
+    /// The planning `request-envelope.v0` — for an execution kill
+    /// (MAMBO-5-07, gap #78) this is the parent planning request's
+    /// envelope, the budget and risk authority the execution ran under.
     pub envelope: RequestEnvelope,
-    /// CAS digest of the stored request envelope (`sha256:…`); the
-    /// `approved_digest` the operator approval binds to.
+    /// CAS digest of the resolved target envelope (`sha256:…`); the
+    /// `approved_digest` the operator approval binds to. For an execution
+    /// kill this is the persisted `ExecutionRequest`'s own digest.
     pub envelope_digest: String,
     /// Completed model spend recorded for the request.
     pub model_spend_usd: f64,
+    /// Present when the resolved target is a persisted `ExecutionRequest`:
+    /// the execution-specific identity the kill evidence must carry.
+    pub execution: Option<ExecutionKillContext>,
+}
+
+/// Execution-side kill identity (MAMBO-5-07, gap #78), decoded strictly
+/// from the `ExecutionRequest` the dispatch tail persisted to the CAS.
+#[derive(Debug, Clone)]
+pub(crate) struct ExecutionKillContext {
+    /// Execution targets, already `repository@pinned-ref` strings. The
+    /// parent plan's identity lives in `RequestContext::envelope`, which
+    /// resolution fails closed on when it is missing or ambiguous.
+    pub target_refs: Vec<String>,
 }
 
 pub(crate) trait ContextPort {
@@ -248,6 +269,13 @@ pub(crate) trait EvidencePort {
     fn append(&self, envelope_bytes: &[u8]) -> Result<(i64, String), String>;
 }
 
+pub(crate) trait SettlementPort {
+    /// Releases every open reservation row owned by the request into the
+    /// day aggregate (MAMBO-5-07, gap #80) through the production ledger's
+    /// GREATEST-guarded reconcile; returns the released USD amount.
+    fn settle(&self, request_id: Uuid) -> Result<f64, String>;
+}
+
 // ---------------------------------------------------------------------------
 // Coordinator — SALSA-3-03-06 ordering
 // ---------------------------------------------------------------------------
@@ -262,6 +290,7 @@ pub(crate) fn kill_one(
     restate: &dyn RestatePort,
     containers: &dyn ContainerPort,
     evidence: &dyn EvidencePort,
+    settlement: &dyn SettlementPort,
 ) -> Result<RequestKillReport, String> {
     // 1. Resolve the durable request context (fail-closed unknown).
     let Some(request_context) = context.resolve(request_id)? else {
@@ -309,7 +338,13 @@ pub(crate) fn kill_one(
                 .collect(),
         ),
     };
-    // 7. Construct and append the terminal kill evidence record.
+    // 7. Settle the request's open reservations as part of teardown
+    //    (MAMBO-5-07, gap #80): the emergency stop returns its budget the
+    //    moment the cord is pulled instead of waiting for the lease TTL.
+    //    Only an attempted kill settles — refusal paths above never touch
+    //    the ledger.
+    let settlement_result = settlement.settle(request_id);
+    // 8. Construct and append the terminal kill evidence record.
     let outcome = aggregate_outcome(&fences, &cleanup);
     let evidence_result =
         build_kill_envelope(&request_context, request_id, principal, &fences, &cleanup)
@@ -318,6 +353,7 @@ pub(crate) fn kill_one(
         fences,
         cleanup,
         outcome,
+        settlement: settlement_result,
         evidence: evidence_result,
     })
 }
@@ -421,9 +457,33 @@ pub(crate) fn build_kill_envelope(
     }
 
     let request = &context.envelope;
-    let (workflow_version, policy_version) = match request.request_type {
-        RequestType::Plan => (PLAN_WORKFLOW_VERSION, PLAN_POLICY_VERSION),
-        _ => (EXECUTION_WORKFLOW_VERSION, EXECUTION_POLICY_VERSION),
+    // For an execution kill (MAMBO-5-07, gap #78) the envelope above is
+    // the parent planning request — the budget and risk authority — while
+    // identity, provenance versions, and targets come from the resolved
+    // `ExecutionRequest` itself.
+    let (request_type, workflow_version, policy_version, target_refs) = match &context.execution {
+        Some(execution) => (
+            EvidenceRequestTypeV1::Execute,
+            EXECUTION_WORKFLOW_VERSION,
+            EXECUTION_POLICY_VERSION,
+            execution.target_refs.clone(),
+        ),
+        None => {
+            let (workflow_version, policy_version) = match request.request_type {
+                RequestType::Plan => (PLAN_WORKFLOW_VERSION, PLAN_POLICY_VERSION),
+                _ => (EXECUTION_WORKFLOW_VERSION, EXECUTION_POLICY_VERSION),
+            };
+            (
+                evidence_request_type(request.request_type),
+                workflow_version,
+                policy_version,
+                request
+                    .targets
+                    .iter()
+                    .map(|target| format!("{}@{}", target.repo, target.git_ref))
+                    .collect(),
+            )
+        }
     };
     let budget = request.budgets.cost_usd;
     let raw_utilization = if budget == 0.0 {
@@ -448,19 +508,13 @@ pub(crate) fn build_kill_envelope(
     let envelope = EvidenceEnvelopeV2 {
         schema_version: EVIDENCE_SCHEMA_VERSION_V2.to_owned(),
         request_id,
-        request_type: evidence_request_type(request.request_type),
+        request_type,
         provenance: Provenance {
             workflow_version: workflow_version.to_owned(),
             policy_version: policy_version.to_owned(),
             skill_versions: None,
             context_sources: None,
-            target_refs: Some(
-                request
-                    .targets
-                    .iter()
-                    .map(|target| format!("{}@{}", target.repo, target.git_ref))
-                    .collect(),
-            ),
+            target_refs: Some(target_refs),
         },
         stages: Vec::new(),
         compensations: Some(compensations),
@@ -789,15 +843,13 @@ impl<'rt> PostgresContextPort<'rt> {
     pub(crate) fn new(runtime: &'rt tokio::runtime::Runtime, pool: sqlx::PgPool) -> Self {
         Self { runtime, pool }
     }
-}
 
-impl ContextPort for PostgresContextPort<'_> {
-    fn resolve(&self, request_id: Uuid) -> Result<Option<RequestContext>, String> {
+    /// Byte-exact candidate scan: envelopes are stored as compact
+    /// `serde_json::to_vec` output, so a `"key":"<uuid>"` needle is exact;
+    /// candidates are then strictly decoded by the caller.
+    fn candidate_rows(&self, needle: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
         use sqlx::Row;
-        // The envelope is stored as compact `serde_json::to_vec` output, so
-        // the id needle below is byte-exact; candidates are then strictly
-        // decoded and matched on schema_version and id.
-        let needle = format!("\"id\":\"{request_id}\"").into_bytes();
+        let needle = needle.as_bytes().to_vec();
         let rows = self
             .runtime
             .block_on(
@@ -809,40 +861,123 @@ impl ContextPort for PostgresContextPort<'_> {
                 .fetch_all(&self.pool),
             )
             .map_err(|error| format!("CAS request-envelope lookup failed: {error}"))?;
-        let mut matches = Vec::new();
-        for row in rows {
-            let digest: String = row
-                .try_get("digest")
-                .map_err(|error| format!("CAS row lacks digest: {error}"))?;
-            let content: Vec<u8> = row
-                .try_get("content")
-                .map_err(|error| format!("CAS row lacks content: {error}"))?;
-            if let Ok(envelope) = serde_json::from_slice::<RequestEnvelope>(&content)
-                && envelope.schema_version == REQUEST_SCHEMA_VERSION
-                && envelope.id == request_id
-            {
-                matches.push((digest, envelope));
-            }
-        }
-        match matches.len() {
+        rows.into_iter()
+            .map(|row| {
+                let digest: String = row
+                    .try_get("digest")
+                    .map_err(|error| format!("CAS row lacks digest: {error}"))?;
+                let content: Vec<u8> = row
+                    .try_get("content")
+                    .map_err(|error| format!("CAS row lacks content: {error}"))?;
+                Ok((digest, content))
+            })
+            .collect()
+    }
+
+    /// Strictly decoded planning envelopes matching the exact id.
+    fn planning_matches(&self, request_id: Uuid) -> Result<Vec<(String, RequestEnvelope)>, String> {
+        Ok(self
+            .candidate_rows(&format!("\"id\":\"{request_id}\""))?
+            .into_iter()
+            .filter_map(|(digest, content)| {
+                decode_planning_envelope(&content, request_id).map(|envelope| (digest, envelope))
+            })
+            .collect())
+    }
+
+    fn model_spend(&self, request_id: Uuid) -> Result<f64, String> {
+        self.runtime
+            .block_on(
+                sqlx::query_scalar(
+                    "SELECT coalesce(sum(cost_usd), 0)::float8 \
+                     FROM model_gateway_attribution WHERE request_id = $1",
+                )
+                .bind(request_id.to_string())
+                .fetch_one(&self.pool),
+            )
+            .map_err(|error| format!("attribution spend lookup failed: {error}"))
+    }
+}
+
+/// Strict planning-envelope decode: frozen schema version and exact id, or
+/// no match at all — never a guess.
+pub(crate) fn decode_planning_envelope(
+    content: &[u8],
+    request_id: Uuid,
+) -> Option<RequestEnvelope> {
+    serde_json::from_slice::<RequestEnvelope>(content)
+        .ok()
+        .filter(|envelope| {
+            envelope.schema_version == REQUEST_SCHEMA_VERSION && envelope.id == request_id
+        })
+}
+
+/// Strict execution-request decode (MAMBO-5-07, gap #78): the persisted
+/// `ExecutionRequest` denies unknown fields, and only an exact
+/// `request_id` match counts — never a guess.
+pub(crate) fn decode_execution_request(
+    content: &[u8],
+    request_id: Uuid,
+) -> Option<ExecutionRequest> {
+    serde_json::from_slice::<ExecutionRequest>(content)
+        .ok()
+        .filter(|request| request.request_id == request_id)
+}
+
+impl ContextPort for PostgresContextPort<'_> {
+    fn resolve(&self, request_id: Uuid) -> Result<Option<RequestContext>, String> {
+        // Two disjoint byte-exact needles: a planning envelope carries
+        // `"id":"<uuid>"`, a persisted execution request
+        // `"request_id":"<uuid>"` (the preceding `_` keeps the planning
+        // needle from matching inside `request_id`/`planning_request_id`).
+        let mut planning = self.planning_matches(request_id)?;
+        let mut executions: Vec<(String, ExecutionRequest)> = self
+            .candidate_rows(&format!("\"request_id\":\"{request_id}\""))?
+            .into_iter()
+            .filter_map(|(digest, content)| {
+                decode_execution_request(&content, request_id).map(|request| (digest, request))
+            })
+            .collect();
+        match planning.len() + executions.len() {
             0 => Ok(None),
-            1 => {
-                let (envelope_digest, envelope) = matches.remove(0);
-                let spend: f64 = self
-                    .runtime
-                    .block_on(
-                        sqlx::query_scalar(
-                            "SELECT coalesce(sum(cost_usd), 0)::float8 \
-                             FROM model_gateway_attribution WHERE request_id = $1",
-                        )
-                        .bind(request_id.to_string())
-                        .fetch_one(&self.pool),
-                    )
-                    .map_err(|error| format!("attribution spend lookup failed: {error}"))?;
+            1 if executions.is_empty() => {
+                let (envelope_digest, envelope) = planning.remove(0);
                 Ok(Some(RequestContext {
                     envelope,
                     envelope_digest,
-                    model_spend_usd: spend,
+                    model_spend_usd: self.model_spend(request_id)?,
+                    execution: None,
+                }))
+            }
+            1 => {
+                let (envelope_digest, request) = executions.remove(0);
+                // The parent planning envelope is the budget and risk
+                // authority; a missing or ambiguous parent fails closed.
+                let mut parents = self.planning_matches(request.planning_request_id)?;
+                let envelope = match parents.len() {
+                    1 => parents.remove(0).1,
+                    0 => {
+                        return Err(format!(
+                            "execution request {request_id} names planning request {}, but no \
+                             durable request envelope exists for it; refusing to act",
+                            request.planning_request_id
+                        ));
+                    }
+                    count => {
+                        return Err(format!(
+                            "CAS lookup is ambiguous: {count} distinct request envelopes claim \
+                             id {}; refusing to act",
+                            request.planning_request_id
+                        ));
+                    }
+                };
+                Ok(Some(RequestContext {
+                    envelope,
+                    envelope_digest,
+                    model_spend_usd: self.model_spend(request_id)?,
+                    execution: Some(ExecutionKillContext {
+                        target_refs: request.target_refs,
+                    }),
                 }))
             }
             count => Err(format!(
@@ -872,6 +1007,48 @@ impl EvidencePort for ChainEvidencePort<'_> {
         self.runtime
             .block_on(self.store.append(envelope_bytes))
             .map_err(|error| error.to_string())
+    }
+}
+
+/// Kill-path reservation settlement (MAMBO-5-07, gap #80): releases the
+/// killed request's open reservation rows through the production gateway
+/// ledger — `settle_request` reconciles each remainder into the day
+/// aggregate under the existing GREATEST over-release guard, so the
+/// settlement SQL has exactly one implementation.
+pub(crate) struct LedgerSettlementPort<'rt> {
+    runtime: &'rt tokio::runtime::Runtime,
+    ledger: PostgresDailySpendLedger,
+}
+
+impl<'rt> LedgerSettlementPort<'rt> {
+    pub(crate) fn new(
+        runtime: &'rt tokio::runtime::Runtime,
+        database_url: &str,
+    ) -> Result<Self, String> {
+        let client = runtime
+            .block_on(async {
+                let (client, connection) =
+                    tokio_postgres::connect(database_url, tokio_postgres::NoTls).await?;
+                tokio::spawn(async move {
+                    // Pool-less single connection: a transport failure
+                    // surfaces as the next query's error.
+                    let _ = connection.await;
+                });
+                Ok::<_, tokio_postgres::Error>(client)
+            })
+            .map_err(|error| format!("settlement database connection failed: {error}"))?;
+        Ok(Self {
+            runtime,
+            ledger: PostgresDailySpendLedger::new(client),
+        })
+    }
+}
+
+impl SettlementPort for LedgerSettlementPort<'_> {
+    fn settle(&self, request_id: Uuid) -> Result<f64, String> {
+        self.runtime
+            .block_on(self.ledger.settle_request(&request_id.to_string()))
+            .map_err(|error| format!("reservation settlement failed: {error}"))
     }
 }
 
@@ -953,9 +1130,23 @@ pub(crate) fn kill_command(request_id: Option<&str>, all: bool, yes: bool) -> Ex
     let context = PostgresContextPort::new(&runtime, pool.clone());
     let containers = DockerContainerPort;
     let evidence = ChainEvidencePort::new(&runtime, pool.clone());
+    let settlement = match LedgerSettlementPort::new(&runtime, &database_url) {
+        Ok(port) => port,
+        Err(error) => {
+            eprintln!("kill failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let code = if all {
-        kill_all_requests(&principal, &context, &restate, &containers, &evidence)
+        kill_all_requests(
+            &principal,
+            &context,
+            &restate,
+            &containers,
+            &evidence,
+            &settlement,
+        )
     } else {
         // Single-request mode: clap guarantees the id is present.
         let Some(raw) = request_id else {
@@ -970,6 +1161,7 @@ pub(crate) fn kill_command(request_id: Option<&str>, all: bool, yes: bool) -> Ex
                 &restate,
                 &containers,
                 &evidence,
+                &settlement,
             ),
             Err(error) => {
                 eprintln!("kill refused: {error}");
@@ -997,9 +1189,10 @@ fn kill_single(
     restate: &dyn RestatePort,
     containers: &dyn ContainerPort,
     evidence: &dyn EvidencePort,
+    settlement: &dyn SettlementPort,
 ) -> ExitCode {
     match kill_one(
-        request_id, principal, context, restate, containers, evidence,
+        request_id, principal, context, restate, containers, evidence, settlement,
     ) {
         Ok(report) => render_report(request_id, &report),
         Err(error) => {
@@ -1015,6 +1208,7 @@ fn kill_all_requests(
     restate: &dyn RestatePort,
     containers: &dyn ContainerPort,
     evidence: &dyn EvidencePort,
+    settlement: &dyn SettlementPort,
 ) -> ExitCode {
     let rows = match restate.non_terminal_invocations() {
         Ok(rows) => rows,
@@ -1050,7 +1244,7 @@ fn kill_all_requests(
     );
     for request_id in request_ids {
         let code = kill_single(
-            request_id, principal, context, restate, containers, evidence,
+            request_id, principal, context, restate, containers, evidence, settlement,
         );
         if code != ExitCode::SUCCESS {
             failures += 1;
@@ -1093,6 +1287,7 @@ fn render_report(request_id: Uuid, report: &RequestKillReport) -> ExitCode {
             fences,
             cleanup,
             outcome,
+            settlement,
             evidence,
         } => {
             for fence in fences {
@@ -1132,6 +1327,22 @@ fn render_report(request_id: Uuid, report: &RequestKillReport) -> ExitCode {
                     }
                 }
             }
+            let settlement_failed = match settlement {
+                Ok(released) => {
+                    println!(
+                        "reservations: released ${released:.4} of open reservation capacity \
+                         back to the daily ledger"
+                    );
+                    false
+                }
+                Err(error) => {
+                    eprintln!(
+                        "RESERVATION SETTLEMENT FAILED for request {request_id}: {error}; \
+                         any leaked reservation is released after its lease TTL expires"
+                    );
+                    true
+                }
+            };
             match evidence {
                 Ok((seq, record_hash)) => println!(
                     "evidence: kill record appended at seq {seq} (record_hash {record_hash})"
@@ -1146,6 +1357,13 @@ fn render_report(request_id: Uuid, report: &RequestKillReport) -> ExitCode {
                 }
             }
             match outcome {
+                AggregateOutcome::Compensated if settlement_failed => {
+                    eprintln!(
+                        "request {request_id}: killed, but reservation settlement failed — \
+                         same-day admission capacity is not yet returned"
+                    );
+                    ExitCode::FAILURE
+                }
                 AggregateOutcome::Compensated => {
                     println!("request {request_id}: killed (fully compensated)");
                     ExitCode::SUCCESS
@@ -1352,6 +1570,34 @@ mod tests {
         }
     }
 
+    struct FakeSettlement {
+        result: Result<f64, String>,
+        settled: RefCell<Vec<Uuid>>,
+    }
+
+    impl FakeSettlement {
+        fn released(amount: f64) -> Self {
+            Self {
+                result: Ok(amount),
+                settled: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn failing(detail: &str) -> Self {
+            Self {
+                result: Err(detail.to_owned()),
+                settled: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl SettlementPort for FakeSettlement {
+        fn settle(&self, request_id: Uuid) -> Result<f64, String> {
+            self.settled.borrow_mut().push(request_id);
+            self.result.clone()
+        }
+    }
+
     struct FakeEvidence {
         fail: bool,
         appended: RefCell<Vec<Vec<u8>>>,
@@ -1400,6 +1646,35 @@ mod tests {
             envelope: request_envelope(request_id),
             envelope_digest: format!("sha256:{}", "7a".repeat(32)),
             model_spend_usd: spend,
+            execution: None,
+        }
+    }
+
+    fn execution_request(request_id: Uuid, planning_request_id: Uuid) -> ExecutionRequest {
+        ExecutionRequest {
+            request_id,
+            planning_request_id,
+            approval_id: Uuid::now_v7().to_string(),
+            asserted_plan_digest: format!("sha256:{}", "a".repeat(64)),
+            decomposition_digest: format!("sha256:{}", "b".repeat(64)),
+            ticket_index: 0,
+            parent_ticket_id: "MAMBO-5".to_owned(),
+            target_refs: vec!["mario-guerra/mambo@deadbeef".to_owned()],
+            retry_of: None,
+        }
+    }
+
+    /// Context shape of a resolved execution kill: the parent planning
+    /// envelope as authority, the execution envelope's own digest.
+    fn execution_context(request_id: Uuid, planning_request_id: Uuid) -> RequestContext {
+        let request = execution_request(request_id, planning_request_id);
+        RequestContext {
+            envelope: request_envelope(planning_request_id),
+            envelope_digest: format!("sha256:{}", "9b".repeat(32)),
+            model_spend_usd: 2.5,
+            execution: Some(ExecutionKillContext {
+                target_refs: request.target_refs,
+            }),
         }
     }
 
@@ -1419,6 +1694,7 @@ mod tests {
         let restate = FakeRestate::default();
         let containers = FakeContainers::empty();
         let evidence = FakeEvidence::new();
+        let settlement = FakeSettlement::released(0.0);
         let report = kill_one(
             request_id,
             "operator/mario-guerra",
@@ -1426,12 +1702,14 @@ mod tests {
             &restate,
             &containers,
             &evidence,
+            &settlement,
         )
         .expect("coordinator runs");
         assert!(matches!(report, RequestKillReport::Unknown));
         assert!(restate.cancelled.borrow().is_empty());
         assert!(containers.stopped.borrow().is_empty());
         assert!(evidence.appended.borrow().is_empty());
+        assert!(settlement.settled.borrow().is_empty());
     }
 
     #[test]
@@ -1440,6 +1718,7 @@ mod tests {
         let restate = FakeRestate::default();
         let containers = FakeContainers::empty();
         let evidence = FakeEvidence::new();
+        let settlement = FakeSettlement::released(0.0);
         let report = kill_one(
             request_id,
             "operator/mario-guerra",
@@ -1449,12 +1728,14 @@ mod tests {
             &restate,
             &containers,
             &evidence,
+            &settlement,
         )
         .expect("coordinator runs");
         assert!(matches!(report, RequestKillReport::CorrelationFailure));
         assert!(restate.cancelled.borrow().is_empty());
         assert!(containers.stopped.borrow().is_empty());
         assert!(evidence.appended.borrow().is_empty());
+        assert!(settlement.settled.borrow().is_empty());
     }
 
     #[test]
@@ -1466,6 +1747,7 @@ mod tests {
         };
         let containers = FakeContainers::empty();
         let evidence = FakeEvidence::new();
+        let settlement = FakeSettlement::released(0.0);
         let report = kill_one(
             request_id,
             "operator/mario-guerra",
@@ -1475,6 +1757,7 @@ mod tests {
             &restate,
             &containers,
             &evidence,
+            &settlement,
         )
         .expect("coordinator runs");
         assert!(matches!(
@@ -1484,6 +1767,10 @@ mod tests {
         assert!(restate.cancelled.borrow().is_empty());
         assert!(containers.stopped.borrow().is_empty());
         assert!(evidence.appended.borrow().is_empty());
+        assert!(
+            settlement.settled.borrow().is_empty(),
+            "a terminal no-op never touches the ledger"
+        );
     }
 
     #[test]
@@ -1507,6 +1794,7 @@ mod tests {
             stopped: RefCell::new(Vec::new()),
         };
         let evidence = FakeEvidence::new();
+        let settlement = FakeSettlement::released(3.75);
         let report = kill_one(
             request_id,
             "operator/mario-guerra",
@@ -1516,6 +1804,7 @@ mod tests {
             &restate,
             &containers,
             &evidence,
+            &settlement,
         )
         .expect("coordinator runs");
         // Only the two active invocations are fenced; the terminal one is not.
@@ -1546,13 +1835,22 @@ mod tests {
         assert!((record["economics"]["model_cost_usd"].as_f64().unwrap() - 1.25).abs() < 1e-9);
         match report {
             RequestKillReport::Killed {
-                outcome, evidence, ..
+                outcome,
+                evidence,
+                settlement: settled,
+                ..
             } => {
                 assert_eq!(outcome, AggregateOutcome::Compensated);
                 assert!(evidence.is_ok());
+                assert_eq!(settled, Ok(3.75), "teardown settles the reservations");
             }
             other => panic!("expected Killed, got {other:?}"),
         }
+        assert_eq!(
+            *settlement.settled.borrow(),
+            vec![request_id],
+            "settlement is keyed by the killed request id"
+        );
     }
 
     #[test]
@@ -1577,6 +1875,7 @@ mod tests {
             stopped: RefCell::new(Vec::new()),
         };
         let evidence = FakeEvidence::new();
+        let settlement = FakeSettlement::released(0.0);
         let report = kill_one(
             request_id,
             "operator/mario-guerra",
@@ -1586,6 +1885,7 @@ mod tests {
             &restate,
             &containers,
             &evidence,
+            &settlement,
         )
         .expect("coordinator runs");
         assert_eq!(*containers.stopped.borrow(), vec!["c1", "c2"]);
@@ -1609,6 +1909,7 @@ mod tests {
             fail: true,
             appended: RefCell::new(Vec::new()),
         };
+        let settlement = FakeSettlement::released(0.0);
         let report = kill_one(
             request_id,
             "operator/mario-guerra",
@@ -1618,6 +1919,7 @@ mod tests {
             &restate,
             &containers,
             &evidence,
+            &settlement,
         )
         .expect("coordinator runs");
         match report {
@@ -1626,6 +1928,140 @@ mod tests {
             }
             other => panic!("expected Killed, got {other:?}"),
         }
+    }
+
+    /// MAMBO-5-07 gap #80: settlement failure is carried in the report —
+    /// the kill itself proceeded, and the leaked reservation falls back to
+    /// lease-TTL reaping.
+    #[test]
+    fn settlement_failure_is_carried_in_the_report() {
+        let request_id = Uuid::now_v7();
+        let restate = FakeRestate {
+            rows: vec![row("inv-1", "running", None)],
+            ..FakeRestate::default()
+        };
+        let containers = FakeContainers::empty();
+        let evidence = FakeEvidence::new();
+        let settlement = FakeSettlement::failing("ledger unreachable");
+        let report = kill_one(
+            request_id,
+            "operator/mario-guerra",
+            &FakeContext {
+                context: Some(context(request_id, 0.0)),
+            },
+            &restate,
+            &containers,
+            &evidence,
+            &settlement,
+        )
+        .expect("coordinator runs");
+        match report {
+            RequestKillReport::Killed {
+                settlement,
+                evidence,
+                ..
+            } => {
+                assert_eq!(settlement, Err("ledger unreachable".to_owned()));
+                assert!(evidence.is_ok(), "evidence is still appended");
+            }
+            other => panic!("expected Killed, got {other:?}"),
+        }
+    }
+
+    /// MAMBO-5-07 gap #78: an execution kill carries the execution-side
+    /// identity — `request_type: execute`, execution provenance versions,
+    /// the execution's own target refs, the execution envelope's digest in
+    /// the operator approval — while budgets come from the parent plan.
+    #[test]
+    fn execution_kill_cites_the_execution_digest_and_settles() {
+        let request_id = Uuid::now_v7();
+        let planning_request_id = Uuid::now_v7();
+        let restate = FakeRestate {
+            rows: vec![row("inv-1", "running", None)],
+            ..FakeRestate::default()
+        };
+        let containers = FakeContainers::empty();
+        let evidence = FakeEvidence::new();
+        let settlement = FakeSettlement::released(12.5);
+        let report = kill_one(
+            request_id,
+            "operator/mario-guerra",
+            &FakeContext {
+                context: Some(execution_context(request_id, planning_request_id)),
+            },
+            &restate,
+            &containers,
+            &evidence,
+            &settlement,
+        )
+        .expect("coordinator runs");
+        let appended = evidence.appended.borrow();
+        assert_eq!(appended.len(), 1);
+        let declared = evidence::validate_declared(&appended[0]).expect("frozen validator accepts");
+        assert_eq!(declared, request_id.to_string());
+        let record: Value = serde_json::from_slice(&appended[0]).expect("valid JSON");
+        assert_eq!(record["request_type"], "execute");
+        assert_eq!(record["request_id"], request_id.to_string());
+        assert_eq!(
+            record["provenance"]["workflow_version"],
+            EXECUTION_WORKFLOW_VERSION
+        );
+        assert_eq!(
+            record["provenance"]["policy_version"],
+            EXECUTION_POLICY_VERSION
+        );
+        assert_eq!(
+            record["provenance"]["target_refs"],
+            json!(["mario-guerra/mambo@deadbeef"]),
+            "targets come from the execution request, not the plan"
+        );
+        assert_eq!(
+            record["approvals"][0]["approved_digest"],
+            format!("sha256:{}", "9b".repeat(32)),
+            "the approval binds to the resolved execution envelope's digest"
+        );
+        // Budget authority is the parent plan envelope (20.0 in the
+        // fixture); spend 2.5 ⇒ utilization 0.125.
+        assert!((record["economics"]["budget_utilization"].as_f64().unwrap() - 0.125).abs() < 1e-9);
+        assert_eq!(*settlement.settled.borrow(), vec![request_id]);
+        match report {
+            RequestKillReport::Killed { settlement, .. } => {
+                assert_eq!(settlement, Ok(12.5));
+            }
+            other => panic!("expected Killed, got {other:?}"),
+        }
+    }
+
+    /// MAMBO-5-07 gap #78: strict decoding of persisted execution
+    /// requests — exact id only, unknown fields refused, and the dispatch
+    /// tail's serialization round-trips (what `prepare_member_dispatch`
+    /// persists is what `mambo kill` resolves).
+    #[test]
+    fn execution_request_decoding_is_strict_and_exact() {
+        let request_id = Uuid::now_v7();
+        let request = execution_request(request_id, Uuid::now_v7());
+        let bytes = serde_json::to_vec(&request).expect("serializes");
+        assert_eq!(
+            decode_execution_request(&bytes, request_id).as_ref(),
+            Some(&request),
+            "the persisted bytes resolve by exact request id"
+        );
+        assert!(
+            decode_execution_request(&bytes, Uuid::now_v7()).is_none(),
+            "a different id never matches"
+        );
+        let mut widened: Value =
+            serde_json::from_value(serde_json::to_value(&request).unwrap()).expect("valid JSON");
+        widened["surprise"] = json!("field");
+        let widened_bytes = serde_json::to_vec(&widened).expect("serializes");
+        assert!(
+            decode_execution_request(&widened_bytes, request_id).is_none(),
+            "unknown fields are refused (deny_unknown_fields)"
+        );
+        assert!(
+            decode_planning_envelope(&bytes, request_id).is_none(),
+            "an execution request is never mistaken for a planning envelope"
+        );
     }
 
     // -- evidence construction against the frozen contract ------------------
@@ -1800,6 +2236,134 @@ mod tests {
             Duration::from_millis(200),
         );
         assert!(timeout.is_err_and(|error| error.contains("timed out")));
+    }
+
+    // -- integration: CAS resolution against a disposable database ----------
+
+    /// MAMBO-5-07 gap #78, end to end: what the dispatch tail persists
+    /// (`persist_request_envelope`) is exactly what kill resolution finds —
+    /// a dispatched-but-not-yet-terminal execution resolves with the
+    /// execution envelope's own digest and its parent plan; refusal
+    /// semantics (unknown, ambiguous, missing parent) are preserved.
+    #[test]
+    #[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+    fn execution_requests_resolve_through_the_cas_with_refusals_preserved() {
+        use std::str::FromStr as _;
+
+        use sqlx::postgres::PgConnectOptions;
+
+        fn isolated(environment: &str, database: &str) -> PgConnectOptions {
+            let url = std::env::var(environment).expect("explicit disposable test database URL");
+            PgConnectOptions::from_str(&url).unwrap().database(database)
+        }
+
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let database = format!(
+            "salsa_kill_{}_{}",
+            std::process::id(),
+            Uuid::now_v7().simple()
+        );
+        let (maintenance, writer) = runtime.block_on(async {
+            let maintenance =
+                sqlx::PgPool::connect_with(isolated("SALSA_TEST_ADMIN_DATABASE_URL", "postgres"))
+                    .await
+                    .unwrap();
+            sqlx::raw_sql(&format!("CREATE DATABASE {database} OWNER factory_migrate"))
+                .execute(&maintenance)
+                .await
+                .unwrap();
+            let migrator =
+                sqlx::PgPool::connect_with(isolated("SALSA_TEST_MIGRATE_DATABASE_URL", &database))
+                    .await
+                    .unwrap();
+            for sql in [
+                include_str!("../../artifact-store/migrations/0001_artifact_store.sql"),
+                include_str!("../../artifact-store/migrations/0002_operator_provenance.sql"),
+                include_str!("../../model-gateway/migrations/0001_model_attribution.sql"),
+            ] {
+                sqlx::raw_sql(sql).execute(&migrator).await.unwrap();
+            }
+            migrator.close().await;
+            let writer =
+                sqlx::PgPool::connect_with(isolated("SALSA_TEST_WRITER_DATABASE_URL", &database))
+                    .await
+                    .unwrap();
+            (maintenance, writer)
+        });
+
+        let planning_request_id = Uuid::now_v7();
+        let execution_request_id = Uuid::now_v7();
+        let request = execution_request(execution_request_id, planning_request_id);
+        // The planning envelope the way `intake-classify` persists it; the
+        // execution request through the real dispatch-tail write.
+        let planning_digest = runtime
+            .block_on(artifact_store::ArtifactStore::new(writer.clone()).put(
+                &serde_json::to_vec(&request_envelope(planning_request_id)).unwrap(),
+                "application/json",
+                artifact_store::Provenance::Factory,
+            ))
+            .expect("planning envelope persists");
+        let execution_digest = runtime
+            .block_on(
+                orchestration::execution::dispatch::persist_request_envelope(&writer, &request),
+            )
+            .expect("dispatch tail persists the execution request");
+
+        let port = PostgresContextPort::new(&runtime, writer.clone());
+        // The dispatched-but-not-yet-terminal execution resolves.
+        let resolved = port
+            .resolve(execution_request_id)
+            .expect("resolution runs")
+            .expect("the execution is resolvable");
+        assert_eq!(resolved.envelope_digest, execution_digest);
+        assert_eq!(resolved.envelope.id, planning_request_id);
+        let execution = resolved.execution.expect("execution context");
+        assert_eq!(execution.target_refs, request.target_refs);
+        // The planning request still resolves exactly as before.
+        let plan = port
+            .resolve(planning_request_id)
+            .expect("resolution runs")
+            .expect("the plan is resolvable");
+        assert_eq!(plan.envelope_digest, planning_digest);
+        assert!(plan.execution.is_none());
+        // Unknown ids still refuse with no durable envelope.
+        assert!(
+            port.resolve(Uuid::now_v7())
+                .expect("resolution runs")
+                .is_none()
+        );
+        // A second distinct envelope claiming the same execution id is an
+        // ambiguity refusal.
+        let mut duplicate = request.clone();
+        duplicate.approval_id = Uuid::now_v7().to_string();
+        runtime
+            .block_on(
+                orchestration::execution::dispatch::persist_request_envelope(&writer, &duplicate),
+            )
+            .expect("duplicate persists");
+        let ambiguous = port.resolve(execution_request_id).expect_err("refuses");
+        assert!(ambiguous.contains("CAS lookup is ambiguous"), "{ambiguous}");
+        // An execution whose parent planning envelope is missing refuses.
+        let orphan = execution_request(Uuid::now_v7(), Uuid::now_v7());
+        runtime
+            .block_on(
+                orchestration::execution::dispatch::persist_request_envelope(&writer, &orphan),
+            )
+            .expect("orphan persists");
+        let refusal = port.resolve(orphan.request_id).expect_err("refuses");
+        assert!(
+            refusal.contains("no durable request envelope exists for it"),
+            "{refusal}"
+        );
+
+        runtime.block_on(async move {
+            writer.close().await;
+            sqlx::raw_sql(&format!("DROP DATABASE {database} WITH (FORCE)"))
+                .execute(&maintenance)
+                .await
+                .unwrap();
+            maintenance.close().await;
+        });
     }
 
     // -- integration: query/cancel shapes against a fake admin server -------

@@ -49,7 +49,7 @@ use crate::execution::{
         self, ClosureDecision, EscalationDisposition, GateReleaseFact, MemberExecution,
         MemberFacts, MemberOutcome, PlanFacts, PublicationFact, parse_execution_consumer_key,
     },
-    dispatch::record_dispatch,
+    dispatch::{persist_request_envelope, record_dispatch},
     tickets,
 };
 
@@ -675,6 +675,15 @@ pub async fn prepare_member_dispatch(
         target_refs,
         retry_of,
     };
+
+    // MAMBO-5-07 (gap #78): the kill switch resolves its target through a
+    // durable envelope in the CAS, so the prepared request is persisted
+    // before ingress submission. Every dispatch path — server driver,
+    // `salsa execute`, `salsa execute --retry` — shares this tail. Fail
+    // closed: a request that cannot be made durable is not submitted.
+    persist_request_envelope(pool, &request)
+        .await
+        .map_err(DriverFailure::new)?;
 
     // SALSA-3-33: dispatch-time runs-index visibility before the ingress
     // call — the run is observable (`dispatched-awaiting-evidence`) from

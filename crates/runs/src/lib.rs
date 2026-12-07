@@ -138,6 +138,10 @@ pub enum SubStatus {
     /// prerendered label `gate-parked:<gate>` verbatim (EscalationGate
     /// style), so the serde round-trip is lossless.
     GateParked(String),
+    /// MAMBO-5-07 (gap #78): the dispatched member's execution terminated
+    /// abandoned (`mambo kill`'s terminal record), so the parent plan is
+    /// blocked on a human decision — escalated, never in-flight forever.
+    ExecutionKilled,
     /// E2: an accepted disposition-resolution record — the operator resolved
     /// an escalation and the run re-enters the pipeline.
     ResolutionAccepted,
@@ -167,6 +171,7 @@ impl SubStatus {
             Self::ExecutionDispatched => "execution-dispatched",
             Self::PublicationParked => "publication-parked",
             Self::GateParked(label) => label,
+            Self::ExecutionKilled => "execution-killed",
             Self::ResolutionAccepted => "resolution-accepted",
             Self::EscalationGate(gate) => gate,
             Self::Unreadable => "unreadable",
@@ -208,6 +213,7 @@ impl<'de> Deserialize<'de> for SubStatus {
             "execution-dispatched" => Self::ExecutionDispatched,
             "publication-parked" => Self::PublicationParked,
             value if value.starts_with("gate-parked:") => Self::GateParked(value.to_owned()),
+            "execution-killed" => Self::ExecutionKilled,
             "resolution-accepted" => Self::ResolutionAccepted,
             "unreadable" => Self::Unreadable,
             UNKNOWN => Self::Unknown,
@@ -1057,10 +1063,13 @@ fn summarize_run(row: RunRow, approvals: &[ApprovalRecord]) -> Result<RunSummary
 // is refined to `publication-parked` or `gate-parked:<gate>` by reading the
 // dispatched member's terminal evidence, the publication ledger
 // (exact-match on request id + result-tree digest), and the member ticket's
-// gate declaration. The refinement never changes the queue, never writes,
-// and degrades to the unrefined sub-status when any input is missing — the
-// normative progression decisions stay in
-// `orchestration::execution::closure`.
+// gate declaration. The refinement never writes and degrades to the
+// unrefined sub-status when any input is missing — the normative
+// progression decisions stay in `orchestration::execution::closure`. One
+// deliberate exception moves the queue (MAMBO-5-07, gap #78): a dispatched
+// member whose terminal evidence is an abandoned execute record (a kill)
+// closes the parent to `escalated / execution-killed`, from durable
+// records only — otherwise the parent would show in-flight indefinitely.
 // ---------------------------------------------------------------------
 
 /// The two request identities bound into an execution consumer key.
@@ -1107,6 +1116,17 @@ fn dispatched_execution_id(envelope_bytes: &[u8], planning_request_id: &str) -> 
     envelope.consumptions().iter().rev().find_map(|entry| {
         let key = parse_execution_key(&entry.consumer_key)?;
         (key.planning_request_id == planning_request_id).then_some(key.execution_request_id)
+    })
+}
+
+/// MAMBO-5-07 (gap #78): true when the dispatched member's latest envelope
+/// is an abandoned execution terminal — the kill switch's evidence record.
+/// Derived from durable records only; the parent plan run then closes to
+/// `escalated / execution-killed` instead of showing in-flight forever.
+fn killed_execution(envelope_bytes: &[u8]) -> bool {
+    LatestEnvelope::parse(envelope_bytes).is_some_and(|envelope| {
+        envelope.outcome_status() == OutcomeStatus::Abandoned
+            && envelope.request_type() == EvidenceRequestTypeV1::Execute
     })
 }
 
@@ -1285,8 +1305,9 @@ impl RunsStore {
 
     /// SALSA-3-24: refines `execution-dispatched` planning runs to
     /// `publication-parked` / `gate-parked:<gate>` with at most two batched
-    /// queries for the whole listing. Display only — queues never change,
-    /// and any missing input leaves the sub-status unrefined.
+    /// queries for the whole listing. Display only, and any missing input
+    /// leaves the sub-status unrefined. The queue moves only for a killed
+    /// child (MAMBO-5-07): `escalated / execution-killed`.
     async fn refine_parked(
         &self,
         summaries: &mut [RunSummary],
@@ -1298,6 +1319,14 @@ impl RunsStore {
             let Some(envelope) = envelopes_by_request.get(execution_id) else {
                 continue;
             };
+            // MAMBO-5-07 (gap #78): a killed child closes the parent's
+            // queue state — the one refinement that moves the queue,
+            // because an abandoned child can never progress the plan.
+            if killed_execution(envelope) {
+                summaries[*index].queue = Queue::Escalated;
+                summaries[*index].sub_status = SubStatus::ExecutionKilled;
+                continue;
+            }
             let Some((result_tree, ticket_digest)) = accepted_execution_measures(envelope) else {
                 continue;
             };
@@ -1485,7 +1514,15 @@ impl RunsStore {
                 .bind(&execution_id)
                 .fetch_optional(&self.pool)
                 .await?;
-            if let Some(execution_envelope) = execution_envelope
+            // MAMBO-5-07 (gap #78): a killed child closes the parent's
+            // queue state (see `refine_parked` — the same rule on the
+            // single-run path).
+            if let Some(execution_envelope) = execution_envelope.as_deref()
+                && killed_execution(execution_envelope)
+            {
+                summary.queue = Queue::Escalated;
+                summary.sub_status = SubStatus::ExecutionKilled;
+            } else if let Some(execution_envelope) = execution_envelope
                 && let Some((result_tree, ticket_digest)) =
                     accepted_execution_measures(&execution_envelope)
             {
@@ -4736,6 +4773,7 @@ mod tests {
             SubStatus::ExecutionDispatched,
             SubStatus::PublicationParked,
             SubStatus::GateParked("gate-parked:merge-window".to_owned()),
+            SubStatus::ExecutionKilled,
             SubStatus::ResolutionAccepted,
             SubStatus::Unreadable,
             SubStatus::Unknown,
@@ -4825,6 +4863,32 @@ mod tests {
             dispatched_execution_id(&bytes, "01900000-0000-7000-8000-0000000000ff"),
             None
         );
+    }
+
+    /// MAMBO-5-07 (gap #78): only an abandoned execute terminal — the kill
+    /// switch's record — closes the parent; every other child shape leaves
+    /// the refinement on its existing paths.
+    #[test]
+    fn killed_execution_recognizes_only_abandoned_execute_terminals() {
+        assert!(killed_execution(&v2_envelope(
+            "execute",
+            "abandoned",
+            json!({}),
+            None
+        )));
+        assert!(!killed_execution(&v2_envelope(
+            "execute",
+            "accepted",
+            json!({}),
+            None
+        )));
+        assert!(!killed_execution(&v2_envelope(
+            "plan",
+            "abandoned",
+            json!({}),
+            None
+        )));
+        assert!(!killed_execution(b"not json"));
     }
 
     #[test]

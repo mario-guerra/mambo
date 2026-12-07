@@ -294,11 +294,30 @@ fn collect_rust_files(directory: &Path, files: &mut Vec<PathBuf>) {
 struct FailingLedger;
 
 impl DailySpendLedger for FailingLedger {
-    fn reserve(&self, _charge_usd: f64, _ceiling_usd: f64) -> LedgerFuture<'_, ReserveOutcome> {
+    fn reserve<'a>(
+        &'a self,
+        _reservation_id: &'a str,
+        _request_id: &'a str,
+        _charge_usd: f64,
+        _ceiling_usd: f64,
+    ) -> LedgerFuture<'a, ReserveOutcome> {
         Box::pin(async { Err(GatewayError::Ledger("ledger offline".to_owned())) })
     }
 
-    fn reconcile(&self, _attributed_usd: f64, _release_usd: f64) -> LedgerFuture<'_, ()> {
+    fn reconcile<'a>(
+        &'a self,
+        _reservation_id: &'a str,
+        _attributed_usd: f64,
+        _release_usd: f64,
+    ) -> LedgerFuture<'a, ()> {
+        Box::pin(async { Err(GatewayError::Ledger("ledger offline".to_owned())) })
+    }
+
+    fn settle<'a>(&'a self, _reservation_id: &'a str) -> LedgerFuture<'a, f64> {
+        Box::pin(async { Err(GatewayError::Ledger("ledger offline".to_owned())) })
+    }
+
+    fn settle_request<'a>(&'a self, _request_id: &'a str) -> LedgerFuture<'a, f64> {
         Box::pin(async { Err(GatewayError::Ledger("ledger offline".to_owned())) })
     }
 }
@@ -314,7 +333,7 @@ async fn daily_ceiling_refusal_is_typed_writes_no_attribution_and_emits_a_span_e
     let ceiling = routing_table.daily_ceiling_usd();
     let ledger = Arc::new(InMemoryDailySpendLedger::default());
     ledger
-        .reserve(ceiling, ceiling)
+        .reserve("res-prefill", "req-prefill", ceiling, ceiling)
         .await
         .expect("pre-filling the ledger to the ceiling");
     let store = Arc::new(MemoryStore::default());

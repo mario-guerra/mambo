@@ -12,7 +12,8 @@
 
 use std::str::FromStr;
 
-use orchestration::execution::dispatch::record_dispatch;
+use orchestration::execution::ExecutionRequest;
+use orchestration::execution::dispatch::{persist_request_envelope, record_dispatch};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
@@ -209,6 +210,84 @@ async fn record_dispatch_is_idempotent_and_survives_missing_intake() {
     assert_eq!(planning_id, planning.to_string());
     assert_eq!(ticket_path, None);
     assert_eq!(risk_tier, None);
+
+    db.drop_database().await;
+}
+
+fn execution_request(request_id: Uuid, planning_request_id: Uuid) -> ExecutionRequest {
+    ExecutionRequest {
+        request_id,
+        planning_request_id,
+        approval_id: Uuid::now_v7().to_string(),
+        asserted_plan_digest: format!("sha256:{}", "a".repeat(64)),
+        decomposition_digest: format!("sha256:{}", "b".repeat(64)),
+        ticket_index: 0,
+        parent_ticket_id: "MAMBO-5".to_string(),
+        target_refs: vec![format!("mambo@{}", "d".repeat(40))],
+        retry_of: None,
+    }
+}
+
+/// MAMBO-5-07 (gap #78) AC1: the prepared execution request is durable in
+/// the CAS before ingress submission — persisting is idempotent under the
+/// deterministic request id (same digest, one row) and the stored bytes
+/// round-trip through strict decoding, so `mambo kill` can resolve the
+/// execution while it runs.
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+async fn persist_request_envelope_is_idempotent_and_round_trips() {
+    let db = disposable_db().await;
+    for sql in [
+        include_str!("../../artifact-store/migrations/0001_artifact_store.sql"),
+        include_str!("../../artifact-store/migrations/0002_operator_provenance.sql"),
+    ] {
+        sqlx::raw_sql(sql).execute(&db.migrator).await.unwrap();
+    }
+
+    let request = execution_request(Uuid::now_v7(), Uuid::now_v7());
+    let digest = persist_request_envelope(&db.writer, &request)
+        .await
+        .expect("first persistence succeeds");
+    let replay = persist_request_envelope(&db.writer, &request)
+        .await
+        .expect("replay is not an error");
+    assert_eq!(digest, replay, "idempotent: the same digest both times");
+
+    let (count, content): (i64, Vec<u8>) = {
+        let row = sqlx::query(
+            "SELECT (SELECT count(*)::bigint FROM artifacts) AS total, content \
+             FROM artifacts WHERE digest = $1",
+        )
+        .bind(&digest)
+        .fetch_one(&db.writer)
+        .await
+        .unwrap();
+        (row.get("total"), row.get("content"))
+    };
+    assert_eq!(count, 1, "exactly one CAS row after a replay");
+    let decoded: ExecutionRequest =
+        serde_json::from_slice(&content).expect("stored bytes decode strictly");
+    assert_eq!(decoded, request, "the envelope round-trips losslessly");
+
+    db.drop_database().await;
+}
+
+/// MAMBO-5-07 (gap #78) AC1 fail-closed: when the envelope cannot be made
+/// durable (here: no artifacts table at all), persistence errors and the
+/// dispatch path must not submit.
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+async fn persist_request_envelope_fails_closed_without_a_durable_store() {
+    let db = disposable_db().await;
+
+    let request = execution_request(Uuid::now_v7(), Uuid::now_v7());
+    let error = persist_request_envelope(&db.writer, &request)
+        .await
+        .expect_err("no artifacts table: not durable, not submitted");
+    assert!(
+        error.contains("CAS persistence failed"),
+        "the failure names the CAS seam: {error}"
+    );
 
     db.drop_database().await;
 }

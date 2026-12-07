@@ -18,8 +18,35 @@
 //!   request id: the CLI write at submission and the workflow write at
 //!   admission may both run (and replay) safely.
 
+use artifact_store::{ArtifactStore, Provenance};
 use sqlx::PgPool;
 use uuid::Uuid;
+
+use super::ExecutionRequest;
+
+/// MAMBO-5-07 (gap #78): persists the prepared [`ExecutionRequest`] to the
+/// CAS so `mambo kill` can resolve the execution by request id while it
+/// runs — before this write, the only durable trace of an execution was
+/// its terminal evidence record, so a live, spending execution was exactly
+/// the thing the kill switch could not see. Idempotent: the deterministic
+/// request id makes re-preparation serialize byte-identical content stored
+/// at the same digest (`ON CONFLICT DO NOTHING` inside the store).
+///
+/// # Errors
+///
+/// Returns the serialization or store failure; callers fail closed — a
+/// request that cannot be made durable is not submitted.
+pub async fn persist_request_envelope(
+    pool: &PgPool,
+    request: &ExecutionRequest,
+) -> Result<String, String> {
+    let bytes = serde_json::to_vec(request)
+        .map_err(|error| format!("execution request serialization failed: {error}"))?;
+    ArtifactStore::new(pool.clone())
+        .put(&bytes, "application/json", Provenance::Factory)
+        .await
+        .map_err(|error| format!("execution request CAS persistence failed: {error}"))
+}
 
 /// One idempotent insert. The planning intake row is left-joined so a
 /// dispatch with no resolvable planning intake record (never the case in

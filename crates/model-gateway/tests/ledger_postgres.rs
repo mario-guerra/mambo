@@ -1,7 +1,11 @@
 //! Pool-backed conformance for the SALSA-3-04 daily spend ledger: proves
 //! durable reservation accounting against real PostgreSQL — initialization,
 //! ceiling refusal, concurrency, restart durability, UTC rollover, and
-//! reservation→attribution reconciliation.
+//! reservation→attribution reconciliation — plus the MAMBO-5-07
+//! per-reservation rows: admission opens a row, reconciliation refreshes
+//! its lease and decrements its remainder, settlement closes it, expired
+//! leases are lazily reaped at the admission seam, and kill-path
+//! settlement (`settle_request`) returns capacity immediately.
 //!
 //! `#[ignore]`d: per the disposable-database convention (E3-06, gh crate
 //! precedent) every test provisions its own scratch database from
@@ -111,6 +115,47 @@ impl ScratchDb {
             .expect("today's ledger row");
         (row.get("reserved_usd"), row.get("attributed_usd"))
     }
+
+    /// One reservation row's `(reserved_usd, remaining_usd)` pair.
+    async fn reservation_row(&self, reservation_id: &str) -> (f64, f64) {
+        let row = self
+            .migrate
+            .query_one(
+                "SELECT reserved_usd, remaining_usd FROM model_gateway_reservations \
+                 WHERE reservation_id = $1",
+                &[&reservation_id],
+            )
+            .await
+            .expect("reservation row");
+        (row.get("reserved_usd"), row.get("remaining_usd"))
+    }
+
+    /// Open (remaining > 0) reservation rows owned by `request_id`.
+    async fn open_reservations(&self, request_id: &str) -> i64 {
+        self.migrate
+            .query_one(
+                "SELECT COUNT(*)::bigint FROM model_gateway_reservations \
+                 WHERE request_id = $1 AND remaining_usd > 0",
+                &[&request_id],
+            )
+            .await
+            .expect("open reservation count")
+            .get(0)
+    }
+
+    /// Backdates one row's liveness lease, simulating an owning process
+    /// that died `hours` ago without settling.
+    async fn backdate_lease(&self, reservation_id: &str, hours: f64) {
+        self.migrate
+            .execute(
+                "UPDATE model_gateway_reservations \
+                 SET lease_at = CURRENT_TIMESTAMP - make_interval(secs => $2::float8 * 3600.0) \
+                 WHERE reservation_id = $1",
+                &[&reservation_id, &hours],
+            )
+            .await
+            .expect("backdate lease");
+    }
 }
 
 type TestBody = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -137,6 +182,7 @@ async fn try_in_scratch_database(
         for sql in [
             include_str!("../migrations/0001_model_attribution.sql"),
             include_str!("../migrations/0002_daily_spend_ledger.sql"),
+            include_str!("../migrations/0003_reservation_rows.sql"),
         ] {
             migrate
                 .batch_execute(sql)
@@ -250,17 +296,27 @@ async fn first_reservation_initializes_the_row_and_the_ceiling_refuses_excess() 
             let ledger = db.writer_ledger().await;
 
             // First reservation of the day initializes the row.
-            let first = ledger.reserve(10.0, CEILING).await.expect("reserve");
+            let first = ledger
+                .reserve("res-1", "req-1", 10.0, CEILING)
+                .await
+                .expect("reserve");
             assert!(admitted(&first));
             assert_eq!(db.today_row().await, (10.0, 0.0));
 
             // Filling exactly to the ceiling still admits (inclusive boundary).
-            let to_ceiling = ledger.reserve(40.0, CEILING).await.expect("reserve");
+            let to_ceiling = ledger
+                .reserve("res-2", "req-2", 40.0, CEILING)
+                .await
+                .expect("reserve");
             assert!(admitted(&to_ceiling));
             assert_eq!(db.today_row().await, (50.0, 0.0));
 
-            // The next reservation is refused and consumes nothing.
-            let refused = ledger.reserve(0.01, CEILING).await.expect("reserve");
+            // The next reservation is refused and consumes nothing — and
+            // opens no reservation row.
+            let refused = ledger
+                .reserve("res-3", "req-3", 0.01, CEILING)
+                .await
+                .expect("reserve");
             match refused {
                 ReserveOutcome::CeilingReached { utc_day } => {
                     assert_eq!(utc_day.len(), 10, "ISO UTC day: {utc_day}");
@@ -268,6 +324,7 @@ async fn first_reservation_initializes_the_row_and_the_ceiling_refuses_excess() 
                 other => panic!("expected a ceiling refusal, got {other:?}"),
             }
             assert_eq!(db.today_row().await, (50.0, 0.0));
+            assert_eq!(db.open_reservations("req-3").await, 0);
         })
     })
     .await;
@@ -287,7 +344,11 @@ async fn concurrent_reservations_never_exceed_the_ceiling() {
                 for _ in 0..8 {
                     let task_ledger = Arc::clone(&ledger);
                     tasks.push(tokio::spawn(async move {
-                        task_ledger.reserve(1.0, CEILING).await.expect("reserve")
+                        let reservation_id = Uuid::new_v4().to_string();
+                        task_ledger
+                            .reserve(&reservation_id, "req-concurrent", 1.0, CEILING)
+                            .await
+                            .expect("reserve")
                     }));
                 }
             }
@@ -311,7 +372,7 @@ async fn reservations_survive_a_gateway_restart() {
         Box::pin(async move {
             let before_restart = db.writer_ledger().await;
             let filled = before_restart
-                .reserve(CEILING, CEILING)
+                .reserve("res-1", "req-1", CEILING, CEILING)
                 .await
                 .expect("reserve");
             assert!(admitted(&filled));
@@ -320,7 +381,10 @@ async fn reservations_survive_a_gateway_restart() {
             // A fresh ledger over a fresh connection — a restarted gateway —
             // still sees the exhausted day and refuses.
             let after_restart = db.writer_ledger().await;
-            let refused = after_restart.reserve(1.0, CEILING).await.expect("reserve");
+            let refused = after_restart
+                .reserve("res-2", "req-2", 1.0, CEILING)
+                .await
+                .expect("reserve");
             assert!(!admitted(&refused));
             assert_eq!(db.today_row().await, (50.0, 0.0));
         })
@@ -345,7 +409,10 @@ async fn utc_rollover_restores_admission_capacity() {
                 .expect("seed yesterday's exhausted row");
 
             let ledger = db.writer_ledger().await;
-            let outcome = ledger.reserve(1.0, CEILING).await.expect("reserve");
+            let outcome = ledger
+                .reserve("res-1", "req-1", 1.0, CEILING)
+                .await
+                .expect("reserve");
             assert!(admitted(&outcome));
             assert_eq!(db.today_row().await, (1.0, 0.0));
         })
@@ -360,18 +427,203 @@ async fn reconciliation_moves_reservation_into_attributed_spend() {
         Box::pin(async move {
             let ledger = db.writer_ledger().await;
 
-            let outcome = ledger.reserve(10.0, CEILING).await.expect("reserve");
+            let outcome = ledger
+                .reserve("res-1", "req-1", 10.0, CEILING)
+                .await
+                .expect("reserve");
             assert!(admitted(&outcome));
 
             // Actual metered cost replaces the matching slice of the
-            // reservation.
-            ledger.reconcile(2.5, 2.5).await.expect("reconcile");
+            // reservation — in the day aggregate and the row alike.
+            ledger
+                .reconcile("res-1", 2.5, 2.5)
+                .await
+                .expect("reconcile");
+            assert_eq!(db.today_row().await, (7.5, 2.5));
+            assert_eq!(db.reservation_row("res-1").await, (10.0, 7.5));
+
+            // An over-release can never drive the reservation negative:
+            // the row caps the released slice at its remainder, and the
+            // aggregate's GREATEST guard backs the CHECK constraint.
+            ledger
+                .reconcile("res-1", 5.0, 100.0)
+                .await
+                .expect("reconcile");
+            assert_eq!(db.today_row().await, (0.0, 7.5));
+            assert_eq!(db.reservation_row("res-1").await, (10.0, 0.0));
+        })
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------
+// MAMBO-5-07: per-reservation rows, lazy reaping, kill settlement.
+// ---------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+async fn admission_opens_a_row_and_settlement_closes_it_consistently() {
+    // AC4: the day aggregate and the reservation rows stay consistent
+    // through admit → attribute → settle.
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            let ledger = db.writer_ledger().await;
+
+            let outcome = ledger
+                .reserve("res-1", "req-1", 10.0, CEILING)
+                .await
+                .expect("reserve");
+            assert!(admitted(&outcome));
+            assert_eq!(db.reservation_row("res-1").await, (10.0, 10.0));
+            assert_eq!(db.today_row().await, (10.0, 0.0));
+
+            ledger
+                .reconcile("res-1", 2.5, 2.5)
+                .await
+                .expect("reconcile");
+            assert_eq!(db.reservation_row("res-1").await, (10.0, 7.5));
             assert_eq!(db.today_row().await, (7.5, 2.5));
 
-            // An over-release can never drive the reservation negative
-            // (GREATEST guard backing the CHECK constraint).
-            ledger.reconcile(5.0, 100.0).await.expect("reconcile");
-            assert_eq!(db.today_row().await, (0.0, 7.5));
+            // Settlement releases exactly the row's remainder, closes the
+            // row, and is idempotent.
+            let released = ledger.settle("res-1").await.expect("settle");
+            assert!((released - 7.5).abs() < 1e-9, "released {released}");
+            assert_eq!(db.reservation_row("res-1").await, (10.0, 0.0));
+            assert_eq!(db.today_row().await, (0.0, 2.5));
+            let again = ledger.settle("res-1").await.expect("settle");
+            assert_eq!(again, 0.0);
+            assert_eq!(db.today_row().await, (0.0, 2.5));
+        })
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+async fn expired_leases_are_reaped_at_the_admission_seam() {
+    // AC5: admit → simulated process death (no settle) → lease expiry →
+    // a second request is admitted where it would previously have been
+    // refused; a live (fresh-lease) reservation is never reaped.
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            let ledger = db.writer_ledger().await;
+
+            // The doomed session reserves the whole ceiling.
+            let filled = ledger
+                .reserve("res-dead", "req-dead", CEILING, CEILING)
+                .await
+                .expect("reserve");
+            assert!(admitted(&filled));
+
+            // Its lease is fresh: a second admission is refused, nothing
+            // is reaped.
+            let refused = ledger
+                .reserve("res-2", "req-2", CEILING, CEILING)
+                .await
+                .expect("reserve");
+            assert!(!admitted(&refused));
+            assert_eq!(db.reservation_row("res-dead").await, (CEILING, CEILING));
+
+            // The owning process died two hours ago (lease older than the
+            // default 90-minute TTL): the next reserve reaps it before the
+            // ceiling check and the second request is admitted.
+            db.backdate_lease("res-dead", 2.0).await;
+            let after_expiry = ledger
+                .reserve("res-2", "req-2", CEILING, CEILING)
+                .await
+                .expect("reserve");
+            assert!(admitted(&after_expiry));
+            assert_eq!(db.reservation_row("res-dead").await, (CEILING, 0.0));
+            assert_eq!(db.reservation_row("res-2").await, (CEILING, CEILING));
+            assert_eq!(db.today_row().await, (CEILING, 0.0));
+        })
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+async fn reconciliation_refreshes_the_lease_against_reaping() {
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            let ledger = db.writer_ledger().await;
+            let outcome = ledger
+                .reserve("res-live", "req-live", 40.0, CEILING)
+                .await
+                .expect("reserve");
+            assert!(admitted(&outcome));
+
+            // The lease went stale, but the live session reconciles (one
+            // model call) before anyone reserves: the refresh wins.
+            db.backdate_lease("res-live", 2.0).await;
+            ledger
+                .reconcile("res-live", 1.0, 1.0)
+                .await
+                .expect("reconcile");
+            let refused = ledger
+                .reserve("res-2", "req-2", 40.0, CEILING)
+                .await
+                .expect("reserve");
+            assert!(!admitted(&refused));
+            assert_eq!(db.reservation_row("res-live").await, (40.0, 39.0));
+        })
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+async fn settle_request_returns_killed_capacity_immediately() {
+    // AC6 (ledger half): same-day admission capacity returns immediately
+    // after a kill, without lease expiry.
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            let ledger = db.writer_ledger().await;
+
+            // The killed request holds two stage reservations; another
+            // request holds one.
+            for (reservation_id, request_id, charge) in [
+                ("res-k1", "req-killed", 20.0),
+                ("res-k2", "req-killed", 20.0),
+                ("res-o1", "req-other", 10.0),
+            ] {
+                let outcome = ledger
+                    .reserve(reservation_id, request_id, charge, CEILING)
+                    .await
+                    .expect("reserve");
+                assert!(admitted(&outcome));
+            }
+            ledger
+                .reconcile("res-k1", 4.0, 4.0)
+                .await
+                .expect("reconcile");
+            assert_eq!(db.open_reservations("req-killed").await, 2);
+            assert_eq!(db.today_row().await, (46.0, 4.0));
+
+            // Kill-path settlement: every open row owned by the killed
+            // request closes; the released amount is reported.
+            let released = ledger
+                .settle_request("req-killed")
+                .await
+                .expect("settle request");
+            assert!((released - 36.0).abs() < 1e-9, "released {released}");
+            assert_eq!(db.open_reservations("req-killed").await, 0);
+            assert_eq!(db.reservation_row("res-o1").await, (10.0, 10.0));
+            assert_eq!(db.today_row().await, (10.0, 4.0));
+
+            // Capacity is back the same day, no lease expiry involved.
+            let admitted_now = ledger
+                .reserve("res-next", "req-next", 36.0, CEILING)
+                .await
+                .expect("reserve");
+            assert!(admitted(&admitted_now));
+
+            // A second kill settlement finds nothing left to release.
+            let again = ledger
+                .settle_request("req-killed")
+                .await
+                .expect("settle request");
+            assert_eq!(again, 0.0);
         })
     })
     .await;

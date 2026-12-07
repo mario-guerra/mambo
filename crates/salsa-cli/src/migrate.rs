@@ -23,6 +23,10 @@ const REGISTRY: &[EmbeddedMigration] = &[
         sql: include_str!("../../model-gateway/migrations/0002_daily_spend_ledger.sql"),
     },
     EmbeddedMigration {
+        identity: "model-gateway/0003_reservation_rows.sql",
+        sql: include_str!("../../model-gateway/migrations/0003_reservation_rows.sql"),
+    },
+    EmbeddedMigration {
         identity: "artifact-store/0001_artifact_store.sql",
         sql: include_str!("../../artifact-store/migrations/0001_artifact_store.sql"),
     },

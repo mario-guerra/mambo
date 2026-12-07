@@ -2010,3 +2010,116 @@ async fn ticket_status_rolls_up_takes_current_spend_and_escalations() {
     })
     .await;
 }
+
+// ---------------------------------------------------------------------
+// MAMBO-5-07 (gap #78): a killed child execution closes the parent plan
+// run's queue state, derived from durable records only.
+// ---------------------------------------------------------------------
+
+const KILL_PLAN: &str = "019b0000-0000-7000-8000-000000000021";
+const KILL_EXEC: &str = "019b0000-0000-7000-8000-000000000022";
+const LIVE_PLAN: &str = "019b0000-0000-7000-8000-000000000023";
+const LIVE_EXEC: &str = "019b0000-0000-7000-8000-000000000024";
+
+/// A planning run's execution-dispatch narration: v2 `pending` whose last
+/// consumption binds the child execution id to this planning request.
+fn dispatch_narration_envelope(planning_id: &str, execution_id: &str) -> Vec<u8> {
+    versioned_envelope(
+        "evidence-envelope.v2",
+        planning_id,
+        "plan",
+        "T2",
+        "pending",
+        json!({}),
+        json!({ "consumptions": [{
+            "approval_id": Uuid::now_v7().to_string(),
+            "gate": "happy-gate",
+            "approved_digest": format!("sha256:{}", "a".repeat(64)),
+            "consumer_key": format!(
+                "execution:{execution_id}:{planning_id}:0:sha256:{}",
+                "a".repeat(64)
+            ),
+            "consumed_at": "2025-12-29T07:20:20Z",
+        }] }),
+    )
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+async fn killed_child_execution_closes_the_parent_plans_queue_state() {
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            // Parent A dispatched child A; the child's terminal evidence is
+            // the kill switch's abandoned execute record.
+            seed_evidence(
+                &db,
+                &dispatch_narration_envelope(KILL_PLAN, KILL_EXEC),
+                10.0,
+            )
+            .await;
+            seed_evidence(
+                &db,
+                &versioned_envelope(
+                    "evidence-envelope.v2",
+                    KILL_EXEC,
+                    "execute",
+                    "T2",
+                    "abandoned",
+                    json!({}),
+                    json!({}),
+                ),
+                20.0,
+            )
+            .await;
+            // Parent B dispatched child B, which is still running (its only
+            // record is... none yet): the parent must stay in flight.
+            seed_evidence(
+                &db,
+                &dispatch_narration_envelope(LIVE_PLAN, LIVE_EXEC),
+                30.0,
+            )
+            .await;
+
+            let store = RunsStore::new(db.writer.clone());
+
+            // `list`: the killed child's parent leaves execution-dispatched
+            // for escalated / execution-killed; the live one does not.
+            let listing = store.list(&RunsFilter::default()).await.expect("lists");
+            let by_id = |id: &str| {
+                listing
+                    .iter()
+                    .find(|summary| summary.request_id == id)
+                    .unwrap_or_else(|| panic!("run {id} listed"))
+            };
+            let killed_parent = by_id(KILL_PLAN);
+            assert_eq!(killed_parent.queue, Queue::Escalated);
+            assert_eq!(killed_parent.sub_status, SubStatus::ExecutionKilled);
+            let live_parent = by_id(LIVE_PLAN);
+            assert_eq!(live_parent.queue, Queue::InFlight);
+            assert_eq!(live_parent.sub_status, SubStatus::ExecutionDispatched);
+            let killed_child = by_id(KILL_EXEC);
+            assert_eq!(killed_child.queue, Queue::Terminal);
+            assert_eq!(killed_child.sub_status, SubStatus::Abandoned);
+
+            // `show`: the single-run path derives the same closure.
+            let killed_detail = store
+                .show(KILL_PLAN)
+                .await
+                .expect("show runs")
+                .expect("found");
+            assert_eq!(killed_detail.summary.queue, Queue::Escalated);
+            assert_eq!(killed_detail.summary.sub_status, SubStatus::ExecutionKilled);
+            let live_detail = store
+                .show(LIVE_PLAN)
+                .await
+                .expect("show runs")
+                .expect("found");
+            assert_eq!(live_detail.summary.queue, Queue::InFlight);
+            assert_eq!(
+                live_detail.summary.sub_status,
+                SubStatus::ExecutionDispatched
+            );
+        })
+    })
+    .await;
+}
