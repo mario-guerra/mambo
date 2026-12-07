@@ -20,7 +20,11 @@ mod heartbeat;
 mod present;
 mod progress;
 mod stage;
-mod transcript;
+/// SALSA-3-42 transcript read path. Public (MAMBO-5-08): the operator MCP
+/// server serves transcript tails through these exact functions — one
+/// brain, byte-for-byte the dashboard's own read — instead of forking the
+/// SQL. Only the read path is exported; presentation stays private.
+pub mod transcript;
 
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;

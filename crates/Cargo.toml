@@ -15,6 +15,7 @@ members = [
     "artifact-store",
     "approvals",
     "identity",
+    "mcp-operator",
     "runs",
     "dashboard",
     "salsa-cli",

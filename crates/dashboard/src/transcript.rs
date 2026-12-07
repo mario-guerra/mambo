@@ -20,7 +20,7 @@ use sqlx::{PgPool, Row};
 /// Transcript tail window: the page renders at most this many of the
 /// most recent chunks (tail-first), keeping the page bounded no matter
 /// how loud the stage was.
-pub(crate) const TAIL_CHUNK_LIMIT: i64 = 200;
+pub const TAIL_CHUNK_LIMIT: i64 = 200;
 
 /// Capability probe (`runs` crate precedent): both orchestration tables
 /// must exist before any transcript read — scratch schemas predating the
@@ -64,26 +64,26 @@ const STAGE_STATE_SQL: &str = "SELECT stage_name, attempt::bigint AS attempt, \
      ORDER BY attempt DESC LIMIT 1";
 
 /// Whether the connected schema carries the transcript surface.
-pub(crate) async fn transcript_capability(pool: &PgPool) -> Result<bool, sqlx::Error> {
+pub async fn transcript_capability(pool: &PgPool) -> Result<bool, sqlx::Error> {
     let row = sqlx::query(CAPABILITY_SQL).fetch_one(pool).await?;
     Ok(row.try_get("has_stage_transcripts")? && row.try_get("has_execution_operations")?)
 }
 
 /// One transcript link on the run detail page.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TranscriptLink {
-    pub(crate) stage_id: String,
-    pub(crate) stage_name: String,
-    pub(crate) attempt: i64,
-    pub(crate) open: bool,
-    pub(crate) chunks: i64,
+pub struct TranscriptLink {
+    pub stage_id: String,
+    pub stage_name: String,
+    pub attempt: i64,
+    pub open: bool,
+    pub chunks: i64,
 }
 
 /// Fetches the transcript links for `request_ids`, grouped by run id.
 /// One batched SELECT for the whole set after the capability probe; zero
 /// queries when the set is empty; empty map when the schema predates the
 /// transcript surface.
-pub(crate) async fn transcript_links(
+pub async fn transcript_links(
     pool: &PgPool,
     request_ids: &[String],
 ) -> Result<HashMap<String, Vec<TranscriptLink>>, sqlx::Error> {
@@ -115,18 +115,18 @@ pub(crate) async fn transcript_links(
 /// chunk exists for `(request_id, stage_id)` — the route 404s rather
 /// than render an empty claim.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct TranscriptTail {
-    pub(crate) stage_name: String,
-    pub(crate) attempt: i64,
-    pub(crate) open: bool,
+pub struct TranscriptTail {
+    pub stage_name: String,
+    pub attempt: i64,
+    pub open: bool,
     /// Total persisted chunks (the window may be smaller).
-    pub(crate) total_chunks: i64,
+    pub total_chunks: i64,
     /// The newest `TAIL_CHUNK_LIMIT` chunks in chronological order.
-    pub(crate) chunks: Vec<(i64, String)>,
+    pub chunks: Vec<(i64, String)>,
 }
 
 /// Reads the bounded transcript tail plus the stage's open/closed state.
-pub(crate) async fn transcript_tail(
+pub async fn transcript_tail(
     pool: &PgPool,
     request_id: &str,
     stage_id: &str,
