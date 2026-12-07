@@ -1,8 +1,8 @@
-# SALSA workspace — operator notes
+# MAMBO workspace — operator notes
 
 ## Publish-admission scanner toolchain (SALSA-3-02)
 
-`salsa publish` runs two fail-closed admission guards on the host that
+`mambo publish` runs two fail-closed admission guards on the host that
 executes it (`crates/gh/src/scan.rs`): a secret scan (gitleaks) over the
 added/modified files of the publication delta and a dependency-advisory
 scan (cargo-deny) whenever the delta touches `Cargo.toml`/`Cargo.lock`
@@ -39,22 +39,22 @@ one commit.
 curl -fsSL -o gitleaks.tar.gz \
   https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_darwin_arm64.tar.gz
 echo "b40ab0ae55c505963e365f271a8d3846efbc170aa17f2607f13df610a9aeb6a5  gitleaks.tar.gz" | shasum -a 256 -c
-mkdir -p ~/.salsa-scanners/gitleaks-8.30.1
-tar -xzf gitleaks.tar.gz -C ~/.salsa-scanners/gitleaks-8.30.1 gitleaks
+mkdir -p ~/.mambo-scanners/gitleaks-8.30.1
+tar -xzf gitleaks.tar.gz -C ~/.mambo-scanners/gitleaks-8.30.1 gitleaks
 
 # cargo-deny 0.18.9
 curl -fsSL -o cargo-deny.tar.gz \
   https://github.com/EmbarkStudios/cargo-deny/releases/download/0.18.9/cargo-deny-0.18.9-aarch64-apple-darwin.tar.gz
 echo "a06e6cbab3d51f51997c5bb986580e4127b65ac323d2f354535bcca0a5d9b67f  cargo-deny.tar.gz" | shasum -a 256 -c
-mkdir -p ~/.salsa-scanners
-tar -xzf cargo-deny.tar.gz -C ~/.salsa-scanners
+mkdir -p ~/.mambo-scanners
+tar -xzf cargo-deny.tar.gz -C ~/.mambo-scanners
 ```
 
 On Linux x86_64 use the `linux_x64` / `x86_64-unknown-linux-musl` artifacts
 and the digests above. (`cargo install cargo-deny --version 0.18.9 --locked`
 is an acceptable alternative source for cargo-deny.) Put both binaries on
-`PATH`, or point the guards at them explicitly with `SALSA_GITLEAKS_BIN`
-and `SALSA_CARGO_DENY_BIN`. Never commit binaries to the repository.
+`PATH`, or point the guards at them explicitly with `MAMBO_GITLEAKS_BIN`
+and `MAMBO_CARGO_DENY_BIN`. Never commit binaries to the repository.
 
 ### Advisory database (deterministic, no vendored snapshot)
 
@@ -117,15 +117,15 @@ scan a fresh clone or ignore findings under `crates/target/`.
 The dev stack's `factory` database is production state — the evidence
 chain, spend ledger, and publication records — never a test fixture.
 E3-06 documents a suite that treated it as one and broke the next
-`salsa migrate`. The following is normative for every DB-backed test
+`mambo migrate`. The following is normative for every DB-backed test
 suite in this workspace:
 
 * DB-backed test suites **MUST** use the disposable-database harness:
   provision a uniquely named scratch database per test from
-  `SALSA_TEST_ADMIN_DATABASE_URL` (owner `factory_migrate`), apply the
+  `MAMBO_TEST_ADMIN_DATABASE_URL` (owner `factory_migrate`), apply the
   crate's own migration SQL to that scratch database through
-  `SALSA_TEST_MIGRATE_DATABASE_URL`, exercise it through
-  `SALSA_TEST_WRITER_DATABASE_URL`, then drop it and assert zero
+  `MAMBO_TEST_MIGRATE_DATABASE_URL`, exercise it through
+  `MAMBO_TEST_WRITER_DATABASE_URL`, then drop it and assert zero
   residue (`pg_database` absence check). Reference implementations:
   `crates/gh/tests/credential_store.rs`,
   `crates/model-gateway/tests/ledger_postgres.rs` (the latter adds the
@@ -134,11 +134,11 @@ suite in this workspace:
   named `factory`. Harnesses **MUST** reject a `factory` target before
   opening a connection (see `ensure_not_factory` in
   `ledger_postgres.rs`, with ungated regression coverage).
-* `salsa migrate` is the **only** migration path for real databases.
+* `mambo migrate` is the **only** migration path for real databases.
   Applying migration SQL directly (`include_str!`) is permitted solely
   against a harness-provisioned scratch database.
 * Suites **MUST** stay `#[ignore]`d with the marker
-  `requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)` and
+  `requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)` and
   activate only via explicit environment plus `-- --ignored`.
 
 Activation example (throwaway server with the factory role topology —
@@ -146,8 +146,8 @@ placeholder credentials, never the live stack):
 
 ```sh
 cd crates
-SALSA_TEST_ADMIN_DATABASE_URL=postgres://postgres:CHANGEME@127.0.0.1:15999/postgres \
-SALSA_TEST_MIGRATE_DATABASE_URL=postgres://factory_migrate:CHANGEME@127.0.0.1:15999/postgres \
-SALSA_TEST_WRITER_DATABASE_URL=postgres://factory_writer:CHANGEME@127.0.0.1:15999/postgres \
+MAMBO_TEST_ADMIN_DATABASE_URL=postgres://postgres:CHANGEME@127.0.0.1:15999/postgres \
+MAMBO_TEST_MIGRATE_DATABASE_URL=postgres://factory_migrate:CHANGEME@127.0.0.1:15999/postgres \
+MAMBO_TEST_WRITER_DATABASE_URL=postgres://factory_writer:CHANGEME@127.0.0.1:15999/postgres \
 cargo test -p model-gateway --test ledger_postgres -- --ignored
 ```

@@ -73,7 +73,7 @@ consistency checker gains a duplicate-effect check.
 **Resolution.** Approvals get an explicit tiny state machine in Postgres:
 `reserved → consumed | revoked`, one row per approval, transitions by
 atomic compare-and-swap. An approval is revocable at any moment before
-consumption; `salsa approve revoke <id>` performs the CAS and appends a
+consumption; `mambo approve revoke <id>` performs the CAS and appends a
 revocation evidence record. The consuming workflow step performs
 *consume-or-fail*: the same CAS, atomically flipping `reserved → consumed`;
 if revocation won the race, consumption fails closed and the request
@@ -165,7 +165,7 @@ must reference that same digest (the CLI displays it to the approver — you
 approve *a fingerprint*, not "the latest plan"). The consuming step fetches
 the artifact from the CAS **by that digest** (content-addressing makes
 substitution impossible: wrong bytes = wrong digest = no fetch) and records
-the digest it consumed. `salsa check` verifies gate-digest = approval-digest
+the digest it consumed. `mambo check` verifies gate-digest = approval-digest
 = consumption-digest per request. Any mismatch is fail-closed.
 
 **Plain language.** We are deciding that what the gate passed, what the

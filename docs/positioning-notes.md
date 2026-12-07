@@ -78,7 +78,7 @@ this product.
   the run in seconds, not at ship time days later (3-14).
 - The factory's own database is defended from the factory: tests
   physically cannot touch production state (ungated refusal of the
-  `factory` database before any connection), and `salsa migrate`
+  `factory` database before any connection), and `mambo migrate`
   refuses to run DDL over tables the migration role doesn't own,
   printing the exact corrective statements (3-13, 3-15).
 

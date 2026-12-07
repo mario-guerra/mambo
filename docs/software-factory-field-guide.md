@@ -720,9 +720,9 @@ The factory's first HumanVerdict accept (SALSA-3-27 take 17, after the
 review loop issued one defective hold alongside two correct ones) exposed a
 designed-but-unfinished seam: accepting a *review-stage* escalation leaves
 no passing test stage, so no `request:result-tree:v1` claim exists and
-`salsa publish` fail-closed refuses the accepted candidate (#51). A second
+`mambo publish` fail-closed refuses the accepted candidate (#51). A second
 accepted candidate was unpublishable for the inverse reason — it violated
-an output contract (`.salsa/deletion-declarations.toml`) that no stage
+an output contract (`.mambo/deletion-declarations.toml`) that no stage
 input had ever told it about (#52). Both were operator-merged out-of-band
 with full verification recorded, but every such merge is a hole in the
 provenance story. *Principle: design the road back into the pipeline for

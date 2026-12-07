@@ -5,8 +5,8 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
-# MAMBO-7-01 rebrand cutover: `mambo` is the sole binary; the legacy
-# `salsa` bin target is gone.
+# MAMBO-7-01 rebrand cutover: `mambo` is the sole binary; the
+# pre-rebrand bin target is gone.
 [[bin]]
 name = "mambo"
 path = "src/main.rs"

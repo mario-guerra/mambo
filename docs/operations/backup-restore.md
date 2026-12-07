@@ -8,14 +8,14 @@ RTO. Deployment topology and service configuration live in
 
 ## 1. What the backup service produces
 
-Every `SALSA_BACKUP_INTERVAL_SECS` (default **21600 s / 6 h**) the
+Every `MAMBO_BACKUP_INTERVAL_SECS` (default **21600 s / 6 h**) the
 `backup` service:
 
 1. runs `pg_dump --format=custom` of the `factory` database into a
    temporary file (`.tmp-*`) on the host bind mount
-   (`SALSA_BACKUP_HOST_DIR`, mounted at `/var/lib/salsa/backups`);
+   (`MAMBO_BACKUP_HOST_DIR`, mounted at `/var/lib/mambo/backups`);
 2. restores that dump into a throwaway scratch database named
-   `salsa_backup_verify_<uuid7>` with `pg_restore --exit-on-error`;
+   `mambo_backup_verify_<uuid7>` with `pg_restore --exit-on-error`;
 3. runs the evidence-chain verification library against the restored
    copy and requires a **clean** chain;
 4. only then renames the temp file to its final name
@@ -23,7 +23,7 @@ Every `SALSA_BACKUP_INTERVAL_SECS` (default **21600 s / 6 h**) the
    `manifest.jsonl` — a dump without a `verified` manifest record is
    not a backup;
 5. drops the scratch database and applies retention (keep the newest
-   `SALSA_BACKUP_RETAIN_VERIFIED` = 7 verified dumps; the only
+   `MAMBO_BACKUP_RETAIN_VERIFIED` = 7 verified dumps; the only
    verified dump is never deleted).
 
 Failures are recorded honestly: `dump_failed` (pg_dump error, no file
@@ -36,7 +36,7 @@ read-only and raises `backup_stale` / `backup_verification_failed`.
 
 - **RPO: 6 hours** (one interval) under defaults. Worst case, a VM
   loss discards everything written since the newest *verified* dump.
-  Tighten `SALSA_BACKUP_INTERVAL_SECS` to shrink it.
+  Tighten `MAMBO_BACKUP_INTERVAL_SECS` to shrink it.
 - **RTO (measured 2026-11-30): under 1 minute** for §3 steps 2–4 on a
   throwaway postgres:16.6-alpine container on the backup host (2 s
   wall clock: fresh initdb + roles, `pg_restore` of a 512 KB dump,
@@ -44,7 +44,7 @@ read-only and raises `backup_stale` / `backup_verification_failed`.
   itself; budget VM reinstall + image pulls on top for a true
   bare-host recovery.
 
-Staleness alerting: the default `SALSA_ALERTER_BACKUP_MAX_AGE_SECS`
+Staleness alerting: the default `MAMBO_ALERTER_BACKUP_MAX_AGE_SECS`
 is **86400 s (24 h) — deliberately lax for a laptop deployment that
 sleeps**. Server deployments should tighten it to roughly **2× the
 backup interval** (e.g. 43200 with the default 6 h interval).
@@ -62,7 +62,7 @@ Ordering matters: a single-database `pg_dump` does not emit
    the file's integrity:
 
    ```sh
-   cd "$SALSA_BACKUP_HOST_DIR"
+   cd "$MAMBO_BACKUP_HOST_DIR"
    grep '"status":"verified"' manifest.jsonl | tail -1
    shasum -a 256 <filename-from-that-record>   # must equal its sha256 field
    ```
@@ -81,7 +81,7 @@ Ordering matters: a single-database `pg_dump` does not emit
    anything pre-exists):
 
    ```sh
-   docker compose cp "$SALSA_BACKUP_HOST_DIR/<dump>" postgres:/tmp/restore.dump
+   docker compose cp "$MAMBO_BACKUP_HOST_DIR/<dump>" postgres:/tmp/restore.dump
    docker compose exec postgres pg_restore --exit-on-error --clean --if-exists \
      --dbname=factory --username=postgres /tmp/restore.dump
    docker compose exec postgres rm /tmp/restore.dump
@@ -108,7 +108,7 @@ Ordering matters: a single-database `pg_dump` does not emit
   `docker compose logs backup` (one redacted JSON line per attempt).
 - **Trigger an immediate cycle:** `docker compose restart backup`
   (the service backs up once at boot, then on the interval).
-- **Free disk:** lower `SALSA_BACKUP_RETAIN_VERIFIED`; never hand-delete
+- **Free disk:** lower `MAMBO_BACKUP_RETAIN_VERIFIED`; never hand-delete
   the newest verified dump or `manifest.jsonl`.
 
 ## 5. Restore drill (operator-owned, measures RTO)
@@ -131,7 +131,7 @@ Quarterly, or after any topology change:
 
 The backup service holds the postgres **superuser** URL — confined to
 that single service's environment, used exclusively for the
-prefix-scoped scratch lifecycle (`salsa_backup_verify_*` create /
+prefix-scoped scratch lifecycle (`mambo_backup_verify_*` create /
 restore / drop / sweep) and the `pg_dump` read. A code-level guard
 (unit-tested) refuses to create or drop anything outside that prefix
 and refuses to touch `factory`. The enterprise shape is a dedicated

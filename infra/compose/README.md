@@ -51,7 +51,7 @@ only; their precise object grants are applied with the evidence-store schema.
 
 `intake` and `planning-endpoint` (SALSA-2-12) make operator dispatch
 persistent. Intake admits request envelopes on `127.0.0.1:3000` (bearer
-`SALSA_OPERATOR_TOKEN` from `.env`) and initiates the plan workflow on
+`MAMBO_OPERATOR_TOKEN` from `.env`) and initiates the plan workflow on
 Restate in the same atomic step; the planning-endpoint serves the workflow
 and registers its deployment with the Restate admin API automatically and
 idempotently on every start. Both mount the repository read-only at
@@ -76,7 +76,7 @@ clear it.
 
    ```bash
    cd crates && cargo build --release && cd ..
-   SALSA_BUILD_GIT_SHA=$(git rev-parse HEAD) \
+   MAMBO_BUILD_GIT_SHA=$(git rev-parse HEAD) \
      docker compose -f infra/compose/docker-compose.yml build planning-endpoint
    ```
 
@@ -112,7 +112,7 @@ clear it.
    ```
 
    The restart is complete only when `build_sha` equals `git rev-parse
-   HEAD` (a container built without `SALSA_BUILD_GIT_SHA` reports
+   HEAD` (a container built without `MAMBO_BUILD_GIT_SHA` reports
    `unknown`, which never verifies — rebuild with the arg) and
    `wire_compat_revision` is at least the CLI's (the CLI prints both in
    its refusal message). The planning-endpoint entrypoint also logs the
@@ -127,7 +127,7 @@ from clone to a reviewable local branch with zero GitHub credentials.
 1. **Clone the repository** and install the toolchain pinned by
    `crates/rust-toolchain.toml`.
 2. **Configure the model endpoint secret** in `.env` (the
-   `SALSA_MODEL_GATEWAY_API_KEY` placeholder), as described under
+   `MAMBO_MODEL_GATEWAY_API_KEY` placeholder), as described under
    *Configure* above.
 3. **Start the Compose stack**: `docker compose --profile dev up -d` and
    `./smoke.sh`.
@@ -144,34 +144,34 @@ from clone to a reviewable local branch with zero GitHub credentials.
    git -C /path/to/target/repo config uploadpack.allowAnySHA1InWant true
    git -C /path/to/target/repo config uploadpack.allowTipSHA1InWant true
 
-   export SALSA_LOCAL_PUBLISH_REPO=/path/to/target/repo
+   export MAMBO_LOCAL_PUBLISH_REPO=/path/to/target/repo
    mambo publish <request-id>
    ```
 
    All publication guards run unchanged on this path — evidence-chain
    verification, identity policy, the deletion guards, and the secret and
    dependency scanners — and the verified result lands as the non-forced
-   branch `salsa/<request-id>`. The target repository is touched only as a
+   branch `mambo/<request-id>`. The target repository is touched only as a
    Git remote: its worktree, index, `HEAD`, and every pre-existing ref
    stay untouched. The evidence envelope that a GitHub publication posts
-   as a PR comment is written to `salsa-publication-<request-id>.md` in
+   as a PR comment is written to `mambo-publication-<request-id>.md` in
    the directory you ran the command from. Review the branch:
 
    ```bash
    # Inside the target repository:
-   git diff main...salsa/<request-id>
+   git diff main...mambo/<request-id>
 
    # Or from any other clone:
-   git fetch "$SALSA_LOCAL_PUBLISH_REPO" salsa/<request-id>
+   git fetch "$MAMBO_LOCAL_PUBLISH_REPO" mambo/<request-id>
    git diff main...FETCH_HEAD
    ```
 
 6. **Merge through your normal Git workflow** (for example
-   `git merge --no-ff salsa/<request-id>`). The publish verb never
+   `git merge --no-ff mambo/<request-id>`). The publish verb never
    merges; the publication branch is the hand-off point.
 
 Re-running `mambo publish` for the same request replays the durable
-publication facts without pushing again; a `salsa/<request-id>` branch
+publication facts without pushing again; a `mambo/<request-id>` branch
 that already exists with different content is a refused conflict.
 
 ## Optional team operation: publishing to GitHub
@@ -192,7 +192,7 @@ zero GitHub API calls.
 
 ## Evidence-chain verification
 
-The `verify-chain` service runs `salsa verify-chain --json` when the stack starts
+The `verify-chain` service runs `mambo verify-chain --json` when the stack starts
 and every 24 hours thereafter. Each result is retained in the
 `verification-logs` volume and emitted to the service log. The stable JSON
 fields are `status`, `records_checked`, `last_seq`, and `chain_head` for a
@@ -215,31 +215,31 @@ staleness (SALSA-3-23: `backup_stale`, `backup_verification_failed`) read
 purely from the backup manifest on its read-only mount — see the backup
 section below. A failing check raises its own
 `check_failed:<check>` condition instead of silently skipping. Each
-condition fires once, reminds every `SALSA_ALERTER_REMINDER_SECS` (default
+condition fires once, reminds every `MAMBO_ALERTER_REMINDER_SECS` (default
 6 h) while still active, and emits exactly one `recovered` when it clears.
 
 Exactly one notification channel is active per process. The default is the
-local JSONL sink; set `SALSA_ALERTER_CHANNEL=webhook` plus
-`SALSA_ALERTER_WEBHOOK_URL` (a secret — set it only in `.env`) to POST each
+local JSONL sink; set `MAMBO_ALERTER_CHANNEL=webhook` plus
+`MAMBO_ALERTER_WEBHOOK_URL` (a secret — set it only in `.env`) to POST each
 event instead. In webhook mode `alerts.jsonl` is not written. Non-secret
-overrides (`SALSA_ALERTER_INTERVAL_SECS`, `SALSA_ALERTER_REMINDER_SECS`,
-`SALSA_ALERTER_IN_FLIGHT_MAX`, `SALSA_ALERTER_AWAITING_RATIFICATION_MAX`,
-`SALSA_ALERTER_SPEND_WARN_FRACTION`, `SALSA_ALERTER_BACKUP_MANIFEST_PATH`,
-`SALSA_ALERTER_BACKUP_MAX_AGE_SECS`) pass through from `.env`.
+overrides (`MAMBO_ALERTER_INTERVAL_SECS`, `MAMBO_ALERTER_REMINDER_SECS`,
+`MAMBO_ALERTER_IN_FLIGHT_MAX`, `MAMBO_ALERTER_AWAITING_RATIFICATION_MAX`,
+`MAMBO_ALERTER_SPEND_WARN_FRACTION`, `MAMBO_ALERTER_BACKUP_MANIFEST_PATH`,
+`MAMBO_ALERTER_BACKUP_MAX_AGE_SECS`) pass through from `.env`.
 
 Both the dedup journal (`state.jsonl`, written regardless of channel) and
 the local sink (`alerts.jsonl`) live in the `alerter-alerts` volume at
-`/var/lib/salsa/alerts`. Read the alerts:
+`/var/lib/mambo/alerts`. Read the alerts:
 
 ```sh
-docker compose exec alerter tail -f /var/lib/salsa/alerts/alerts.jsonl
+docker compose exec alerter tail -f /var/lib/mambo/alerts/alerts.jsonl
 # or without a running service:
-docker run --rm -v salsa-control-plane_alerter-alerts:/alerts:ro alpine:3.20 \
+docker run --rm -v mambo-control-plane_alerter-alerts:/alerts:ro alpine:3.20 \
   cat /alerts/alerts.jsonl
 ```
 
 The healthcheck probes the readiness marker
-(`/var/lib/salsa/alerts/alerter-ready`), written after boot and before the
+(`/var/lib/mambo/alerts/alerter-ready`), written after boot and before the
 first database call, so the service goes healthy even when the database is
 unreachable — that situation surfaces as `check_failed:*` alerts, never as
 a crash loop. Delivery is at-least-once: after a crash or an unacknowledged
@@ -253,25 +253,25 @@ owns no factory state, so removal is side-effect-free.
 ## Off-VM backups with verified restore
 
 The `backup` service (SALSA-3-23) dumps the factory database on a fixed
-interval (default 6 h, `SALSA_BACKUP_INTERVAL_SECS`) with `pg_dump
+interval (default 6 h, `MAMBO_BACKUP_INTERVAL_SECS`) with `pg_dump
 --format=custom`, restores each dump into a throwaway
-`salsa_backup_verify_*` scratch database, runs the evidence-chain
+`mambo_backup_verify_*` scratch database, runs the evidence-chain
 verification library against the restore, and only then publishes the dump
 atomically next to an appended `manifest.jsonl` record (`verified`,
 `dump_failed`, or `verification_failed`). Everything lands on a **host
-bind mount** — set `SALSA_BACKUP_HOST_DIR` in `.env` to a directory
+bind mount** — set `MAMBO_BACKUP_HOST_DIR` in `.env` to a directory
 outside the VM failure domain (required; compose refuses to start without
 it). The alerter mounts the same directory read-only and raises
 `backup_stale` when the newest verified dump is older than
-`SALSA_ALERTER_BACKUP_MAX_AGE_SECS` (default 24 h) and
+`MAMBO_ALERTER_BACKUP_MAX_AGE_SECS` (default 24 h) and
 `backup_verification_failed` when the latest attempt did not verify.
 
-Retention keeps the newest `SALSA_BACKUP_RETAIN_VERIFIED` (default 7)
+Retention keeps the newest `MAMBO_BACKUP_RETAIN_VERIFIED` (default 7)
 verified dumps and never deletes the only verified dump. The service's
 superuser connection exists solely for the scratch-database lifecycle and
 the dump read; the URL is confined to this one service and a code-level
 guard refuses to create or drop any database outside the
-`salsa_backup_verify_` prefix. The healthcheck probes `/tmp/backup-ready`,
+`mambo_backup_verify_` prefix. The healthcheck probes `/tmp/backup-ready`,
 written before the first database call. Restore procedure, RPO/RTO, and
 the restore-drill checklist live in `docs/operations/backup-restore.md`.
 
@@ -296,7 +296,7 @@ back with `docker compose rm -sf dashboard` — it owns no factory state.
 
 ## Preserved pre-rename volumes
 
-The Compose project is now `salsa-control-plane`, but its three top-level
+The Compose project is now `mambo-control-plane`, but its three top-level
 volumes are pinned to the existing `fab-control-plane_*` names. Those volumes
 contain the Phase 1 evidence chain, Restate state, and verification logs; never
 recreate or reinitialize them during the rename.
@@ -333,7 +333,7 @@ PROFILE_ARGS=(--profile dev) # append every other active profile discovered abov
 cd /effective/working-directory
 docker compose "${COMPOSE_ARGS[@]}" --project-name "$OLD_PROJECT" \
   "${PROFILE_ARGS[@]}" down --remove-orphans
-docker compose "${COMPOSE_ARGS[@]}" --project-name salsa-control-plane \
+docker compose "${COMPOSE_ARGS[@]}" --project-name mambo-control-plane \
   "${PROFILE_ARGS[@]}" up -d
 ```
 

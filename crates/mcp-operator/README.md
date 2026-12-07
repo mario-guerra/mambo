@@ -75,7 +75,7 @@ Claude-style `mcpServers` entry:
 }
 ```
 
-Optional: set `SALSA_ROUTING_TABLE_PATH` (e.g.
+Optional: set `MAMBO_ROUTING_TABLE_PATH` (e.g.
 `config/routing.v2.toml`) so `get_run`/`get_costs` can report the
 configured per-request budgets and the daily ceiling; without it those
 fields are `null`. The table is read for its budget numbers only.
@@ -91,7 +91,7 @@ one-line invocation in its place.
   guard (no write-verb substrings anywhere in `src/`, comments
   included; no model routing names).
 - `cargo test -p mcp-operator -- --ignored` — the disposable-Postgres
-  suite (`SALSA_TEST_*_DATABASE_URL` convention, see
+  suite (`MAMBO_TEST_*_DATABASE_URL` convention, see
   `crates/README.md`): the full tool surface against real rows, the
   three re-arm paths, the byte-for-byte shared-transcript proof, the
   bounds/binary refusals, and the PostgreSQL-enforced read-only

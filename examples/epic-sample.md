@@ -3,7 +3,7 @@
 ## Problem
 
 Operators audit factory runs by hand-decoding evidence envelopes with
-`salsa verify` and ad-hoc SQL. Every audit question ("which requests
+`mambo verify` and ad-hoc SQL. Every audit question ("which requests
 overshot budget last week?", "who approved this plan?") costs minutes of
 manual chain-walking, and non-operator stakeholders cannot answer any of
 them without shell access to the factory host.
