@@ -32,6 +32,23 @@ const PLANNING_PIPELINE: [&str; 6] = [
 /// The execution loop's stage order (ticket §2.3).
 const EXECUTION_PIPELINE: [&str; 4] = ["code", "review", "fix", "test"];
 
+/// MAMBO-5-12: the full planning plane in canonical order — the strip's
+/// six core stages plus the pipeline-adjacent stages that only some runs
+/// record (intake-classify, prd-lint, revise). The unified pipeline view
+/// renders every stage the pipeline ran; the extras appear only when the
+/// run recorded facts for them, so no phantom chips are ever claimed.
+const FULL_PLANNING_ORDER: [&str; 9] = [
+    "intake-classify",
+    "prd-lint",
+    "architect",
+    "critique",
+    "revise",
+    "pm",
+    "tickets",
+    "happy-gate",
+    "product",
+];
+
 /// Quiet badge threshold: ten minutes without a durable signal (§2.4).
 const QUIET_AFTER_SECONDS: i64 = 600;
 
@@ -440,6 +457,68 @@ pub(crate) fn run_progress(
         elapsed_pct,
         elapsed_text,
         signature,
+    })
+}
+
+/// MAMBO-5-12 (AC1/AC2): the plan plane of the unified pipeline strip —
+/// the run's canonical planning segments merged, in canonical order, with
+/// every pipeline-adjacent planning stage the run actually recorded facts
+/// for (intake-classify, prd-lint, revise). Extras derive their state
+/// from the latest recorded verdict (`held` on a hold, `done` otherwise);
+/// a stage the pipeline never ran renders no chip, so the strip shows
+/// every stage that ran and claims nothing more. Pure and clock-free.
+pub(crate) fn plan_plane_segments(
+    canonical: &[SegmentView],
+    facts: &[StageFact],
+) -> Vec<SegmentView> {
+    FULL_PLANNING_ORDER
+        .iter()
+        .filter_map(|name| {
+            canonical
+                .iter()
+                .find(|segment| segment.name == *name)
+                .cloned()
+                .or_else(|| extra_plan_segment(name, facts))
+        })
+        .collect()
+}
+
+/// One extra planning-stage chip from recorded envelope facts; `None`
+/// when the stage never ran.
+fn extra_plan_segment(name: &'static str, facts: &[StageFact]) -> Option<SegmentView> {
+    let mut tally = StageTally::default();
+    for fact in facts.iter().filter(|fact| fact.name == name) {
+        tally.entries += 1;
+        tally.attempts = tally.attempts.max(fact.attempts).max(tally.entries);
+        if fact.verdict == "hold" {
+            tally.holds += 1;
+        }
+        tally.latest_verdict = Some(fact.verdict.clone());
+    }
+    let verdict = tally.latest_verdict?;
+    let state: &'static str = if verdict == "hold" { "held" } else { "done" };
+    let mut title = format!("{name}: {state}");
+    if tally.attempts > 0 {
+        title.push_str(&format!(", attempt {}", tally.attempts));
+    }
+    if tally.holds > 0 {
+        title.push_str(&format!(
+            ", {} hold{}",
+            tally.holds,
+            if tally.holds == 1 { "" } else { "s" }
+        ));
+    }
+    Some(SegmentView {
+        name,
+        state,
+        label: if tally.attempts > 1 {
+            format!("attempt {}", tally.attempts)
+        } else {
+            String::new()
+        },
+        title,
+        pulse: false,
+        link: None,
     })
 }
 
@@ -1149,5 +1228,79 @@ mod tests {
             banner.text,
             "waiting on operator — parked at gate merge-window awaiting release"
         );
+    }
+
+    /// MAMBO-5-12 (AC1): the plan plane spans every planning stage the
+    /// pipeline recorded — the canonical six in frozen order, with
+    /// intake-classify / prd-lint / revise chips inserted from envelope
+    /// facts when (and only when) those stages actually ran.
+    #[test]
+    fn plan_plane_spans_every_recorded_planning_stage() {
+        let summary = summary("plan", Queue::InFlight, SubStatus::Ratified, BASE + 300);
+        let facts = vec![
+            fact("intake-classify", "pass", 1, BASE + 10),
+            fact("architect", "pass", 1, BASE + 60),
+            fact("critique", "hold", 1, BASE + 90),
+            fact("revise", "pass", 2, BASE + 120),
+            fact("critique", "go", 2, BASE + 150),
+        ];
+        let canonical = run_progress(&summary, &facts, &[], at(BASE + 300))
+            .expect("plan strip")
+            .segments;
+        let plane = plan_plane_segments(&canonical, &facts);
+        let names: Vec<&str> = plane.iter().map(|segment| segment.name).collect();
+        assert_eq!(
+            names,
+            [
+                "intake-classify",
+                "architect",
+                "critique",
+                "revise",
+                "pm",
+                "tickets",
+                "happy-gate",
+                "product"
+            ],
+            "recorded extras slot into frozen order; prd-lint never ran, so no chip"
+        );
+        let revise = plane
+            .iter()
+            .find(|segment| segment.name == "revise")
+            .expect("revise chip");
+        assert_eq!(revise.state, "done");
+        assert_eq!(revise.label, "attempt 2");
+        assert!(revise.link.is_none(), "extra chips never fabricate links");
+        let intake = plane
+            .iter()
+            .find(|segment| segment.name == "intake-classify")
+            .expect("intake chip");
+        assert_eq!(intake.state, "done");
+        assert!(intake.label.is_empty());
+    }
+
+    /// MAMBO-5-12 (AC1): with no extra facts the plan plane IS the
+    /// canonical strip — a plan-only page's segments are unchanged.
+    #[test]
+    fn plan_plane_without_extras_is_the_canonical_strip() {
+        let summary = summary("plan", Queue::InFlight, SubStatus::Planning, BASE + 60);
+        let facts = vec![fact("architect", "pass", 1, BASE + 60)];
+        let canonical = run_progress(&summary, &facts, &[], at(BASE + 120))
+            .expect("plan strip")
+            .segments;
+        let plane = plan_plane_segments(&canonical, &facts);
+        let canonical_names: Vec<&str> = canonical.iter().map(|segment| segment.name).collect();
+        let plane_names: Vec<&str> = plane.iter().map(|segment| segment.name).collect();
+        assert_eq!(plane_names, canonical_names);
+        // A held extra renders held.
+        let facts = vec![
+            fact("architect", "pass", 1, BASE + 60),
+            fact("prd-lint", "hold", 1, BASE + 30),
+        ];
+        let plane = plan_plane_segments(&canonical, &facts);
+        let lint = plane
+            .iter()
+            .find(|segment| segment.name == "prd-lint")
+            .expect("prd-lint chip");
+        assert_eq!(lint.state, "held");
     }
 }

@@ -1113,3 +1113,418 @@ async fn transcript_surface_degrades_cleanly_without_the_tables() {
     })
     .await;
 }
+
+// ---------------------------------------------------------------------
+// MAMBO-5-12: the unified pipeline run view.
+// ---------------------------------------------------------------------
+
+/// The MAMBO-5-12 pipeline fixture ids: a plan run, its execution
+/// generations, and an orphan execution whose plan never entered the
+/// universe.
+const PIPE_PLAN: &str = "44444444-4444-7444-8444-444444444444";
+const PIPE_EXEC: &str = "55555555-5555-7555-8555-555555555555";
+const PIPE_EXEC2: &str = "66666666-6666-7666-8666-666666666666";
+const ORPHAN_EXEC: &str = "77777777-7777-7777-8777-777777777777";
+
+/// Stage ids for the execution generation's operation rows.
+const STAGE_INTAKE: &str = "019b0000-0000-7000-8000-0000000000bf";
+const STAGE_CODE: &str = "019b0000-0000-7000-8000-0000000000c0";
+const STAGE_TEST_1: &str = "019b0000-0000-7000-8000-0000000000c1";
+const STAGE_FIX: &str = "019b0000-0000-7000-8000-0000000000c2";
+const STAGE_TEST_2: &str = "019b0000-0000-7000-8000-0000000000c3";
+
+/// A v1 envelope: the v0 shape plus `request_type` (runs_postgres.rs
+/// precedent) — `plan` runs classify to the planning plane, `execute`
+/// runs to the execution plane.
+fn v1_envelope(
+    request_id: &str,
+    request_type: &str,
+    status: &str,
+    stages: serde_json::Value,
+) -> Vec<u8> {
+    let mut envelope: serde_json::Value =
+        serde_json::from_slice(&v0_envelope(request_id, status, stages))
+            .expect("v0 fixture parses");
+    envelope["schema_version"] = json!("evidence-envelope.v1");
+    envelope["request_type"] = json!(request_type);
+    serde_json::to_vec(&envelope).expect("serializable fixture")
+}
+
+/// A stage object with a chosen name (the planning plane spans nine
+/// stages; `stage_json` hardcodes `architect`).
+fn named_stage_json(stage_id: &str, name: &str, verdict: &str) -> serde_json::Value {
+    let mut stage = stage_json(stage_id, verdict);
+    stage["name"] = json!(name);
+    stage
+}
+
+/// Applies the orchestration metadata migrations (execution operations
+/// and dispatches) to the scratch schema, the same way
+/// `crates/runs/tests/runs_postgres.rs` does.
+async fn apply_orchestration_migrations(db: &ScratchDb) {
+    for ddl in [
+        include_str!("../../orchestration/migrations/0001_execution_state.sql"),
+        include_str!("../../orchestration/migrations/0002_execution_dispatches.sql"),
+    ] {
+        sqlx::raw_sql(ddl)
+            .execute(&db.migrate)
+            .await
+            .expect("apply orchestration migration");
+    }
+}
+
+/// One durable dispatch row: the pipeline linkage MAMBO-5-12 renders.
+async fn seed_dispatch(db: &ScratchDb, request_id: &str, planning_id: &str, offset_seconds: f64) {
+    sqlx::query(
+        "INSERT INTO execution_dispatches \
+         (request_id, planning_request_id, ticket_path, risk_tier, dispatched_at) \
+         VALUES ($1::uuid, $2::uuid, 'docs/tickets/phase-5/MAMBO-5-12.md', 'T2', \
+                 to_timestamp($3))",
+    )
+    .bind(request_id)
+    .bind(planning_id)
+    .bind(EPOCH_BASE + offset_seconds)
+    .execute(&db.migrate)
+    .await
+    .expect("seed: dispatch row");
+}
+
+/// One completed execution_operations row with a verdict; `window` is the
+/// `(dispatched, completed)` offset pair from `EPOCH_BASE`.
+async fn seed_completed_operation(
+    db: &ScratchDb,
+    request_id: &str,
+    stage: &str,
+    attempt: i64,
+    stage_id: &str,
+    verdict: &str,
+    window: (f64, f64),
+) {
+    let (dispatched, completed) = window;
+    sqlx::query(
+        "INSERT INTO execution_operations \
+         (request_id, stage_name, attempt, stage_id, state, input_digest_set, \
+          stage_verdict, completion_disposition, created_at, completed_at) \
+         VALUES ($1::uuid, $2, $3, $4::uuid, 'completed', '[]'::jsonb, $5, 'completed', \
+                 to_timestamp($6), to_timestamp($7))",
+    )
+    .bind(request_id)
+    .bind(stage)
+    .bind(attempt)
+    .bind(stage_id)
+    .bind(verdict)
+    .bind(EPOCH_BASE + dispatched)
+    .bind(EPOCH_BASE + completed)
+    .execute(&db.migrate)
+    .await
+    .expect("seed: completed operation row");
+}
+
+/// GETs a URI without following redirects, returning the status and the
+/// `location` header (empty when none).
+async fn get_location(router: Router, uri: &str) -> (StatusCode, String) {
+    let response = router
+        .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+        .await
+        .expect("infallible router");
+    let status = response.status();
+    let location = response
+        .headers()
+        .get("location")
+        .map(|value| value.to_str().expect("ascii location").to_owned())
+        .unwrap_or_default();
+    (status, location)
+}
+
+/// Seeds the canonical MAMBO-5-12 pipeline: a ratified plan run (with
+/// intake-classify and architect facts and attributed spend) whose one
+/// dispatched execution generation ran two test→fix debug-loop cycles
+/// (code pass, test fail, fix pass, test pass), finished accepted, and
+/// carries its own attributed spend.
+async fn seed_pipeline(db: &ScratchDb) {
+    seed_intake(db, PIPE_PLAN, "T2", 0.0).await;
+    seed_evidence(
+        db,
+        &v1_envelope(
+            PIPE_PLAN,
+            "plan",
+            "accepted",
+            json!([
+                named_stage_json(STAGE_INTAKE, "intake-classify", "pass"),
+                named_stage_json(STAGE_IMPLEMENT, "architect", "pass"),
+            ]),
+        ),
+        10.0,
+    )
+    .await;
+    seed_attribution(db, PIPE_PLAN, STAGE_IMPLEMENT, 1000, 200, 1.25).await;
+    seed_dispatch(db, PIPE_EXEC, PIPE_PLAN, 20.0).await;
+    seed_completed_operation(db, PIPE_EXEC, "code", 1, STAGE_CODE, "pass", (30.0, 40.0)).await;
+    seed_completed_operation(db, PIPE_EXEC, "test", 1, STAGE_TEST_1, "fail", (50.0, 55.0)).await;
+    seed_completed_operation(db, PIPE_EXEC, "fix", 1, STAGE_FIX, "pass", (60.0, 70.0)).await;
+    seed_completed_operation(db, PIPE_EXEC, "test", 2, STAGE_TEST_2, "pass", (80.0, 85.0)).await;
+    seed_evidence(
+        db,
+        &v1_envelope(
+            PIPE_EXEC,
+            "execute",
+            "accepted",
+            json!([named_stage_json(STAGE_CODE, "code", "pass")]),
+        ),
+        90.0,
+    )
+    .await;
+    seed_attribution(db, PIPE_EXEC, STAGE_CODE, 500, 100, 0.50).await;
+    seed_attribution(db, PIPE_EXEC, STAGE_FIX, 300, 60, 0.25).await;
+}
+
+/// MAMBO-5-12 AC1/AC2/AC3/AC4/AC6: the plan run's page is the ONE
+/// pipeline page — both planes in one strip (deterministic test stage
+/// first-class, debug loop legible), the merged plane-labeled timeline
+/// dropping no evidence entry, pipeline spend split by plane — and the
+/// child execution URL redirects to it while per-stage drill-down routes
+/// keep serving their own content.
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+async fn unified_pipeline_page_spans_both_planes() {
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            apply_orchestration_migrations(&db).await;
+            seed_pipeline(&db).await;
+
+            // AC6: the child URL converges on the unified page, anchored
+            // at the child's own section.
+            let (status, location) =
+                get_location(db.dashboard_router(), &format!("/runs/{PIPE_EXEC}")).await;
+            assert_eq!(status, StatusCode::SEE_OTHER);
+            assert_eq!(location, format!("/runs/{PIPE_PLAN}#execution-{PIPE_EXEC}"));
+
+            // AC6: the per-stage drill-down and transcript routes never
+            // redirect — they keep serving the execution run's content.
+            let (status, stage_page) = get(
+                db.dashboard_router(),
+                &format!("/runs/{PIPE_EXEC}/stages/code/attempts/1"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(stage_page.contains("code"), "{stage_page}");
+
+            // AC1: the plan run's page renders both planes in one strip.
+            let (status, page) = get(db.dashboard_router(), &format!("/runs/{PIPE_PLAN}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(page.contains("plane-plan"), "{page}");
+            assert!(page.contains("plane-exec"), "{page}");
+            // The plan plane spans every planning stage the run recorded,
+            // including the extras outside the canonical six.
+            assert!(page.contains("intake-classify"), "{page}");
+            assert!(page.contains("architect"), "{page}");
+            // The execution chips keep their per-stage links; the test
+            // chip links the latest recorded attempt (AC2: first-class).
+            assert!(
+                page.contains(&format!("/runs/{PIPE_EXEC}/stages/test/attempts/2")),
+                "{page}"
+            );
+            assert!(
+                page.contains(&format!("id=\"execution-{PIPE_EXEC}\"")),
+                "the execution generation is an anchored section: {page}"
+            );
+            assert!(page.contains("generation 1 of 1"), "{page}");
+
+            // AC2: the deterministic test stage is first-class and the
+            // two test→fix loop reads as a loop — the fix names the test
+            // verdict that provoked it.
+            assert!(page.contains("deterministic — no agent"), "{page}");
+            assert!(
+                page.contains("debug loop — fixing test attempt 1 (fail)"),
+                "{page}"
+            );
+
+            // AC3: the merged timeline renders every evidence entry of
+            // both runs — library truth, none dropped — with plane labels.
+            let store = RunsStore::new(db.writer.clone());
+            let plan_detail = store
+                .show(PIPE_PLAN)
+                .await
+                .expect("library show")
+                .expect("plan run exists");
+            let exec_detail = store
+                .show(PIPE_EXEC)
+                .await
+                .expect("library show")
+                .expect("execution run exists");
+            let rendered_events = page.matches("<section class=\"event event-").count();
+            // The stage-attempts history also renders `event-operation`
+            // sections; subtract the operation rows to count timeline
+            // entries alone.
+            let operation_rows = page.matches("event event-operation").count();
+            assert_eq!(
+                rendered_events - operation_rows,
+                plan_detail.events.len() + exec_detail.events.len(),
+                "every timeline event of both planes renders exactly once: {page}"
+            );
+            assert!(
+                page.contains(">plan</span>") && page.contains(">execution</span>"),
+                "timeline entries carry plane labels: {page}"
+            );
+
+            // AC4: pipeline spend — per-plane split plus the total, each
+            // plane the library's own aggregate.
+            assert!(page.contains("pipeline total"), "{page}");
+            let plan_cost = format!("${:.2}", plan_detail.spend.cost_usd);
+            let exec_cost = format!("${:.2}", exec_detail.spend.cost_usd);
+            let total_cost = format!(
+                "${:.2}",
+                plan_detail.spend.cost_usd + exec_detail.spend.cost_usd
+            );
+            assert!(page.contains(&plan_cost), "plan plane spend: {page}");
+            assert!(page.contains(&exec_cost), "execution plane spend: {page}");
+            assert!(page.contains(&total_cost), "pipeline total spend: {page}");
+        })
+    })
+    .await;
+}
+
+/// MAMBO-5-12 AC5: the runs index collapses the pipeline into one row
+/// carrying the furthest plane's status, renders orphan executions as
+/// their own flagged rows (parent as plain text, never a dead link), and
+/// keeps header tallies consistent with the collapsed rows across
+/// filters.
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+async fn index_collapses_pipelines_and_flags_orphans() {
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            apply_orchestration_migrations(&db).await;
+            seed_universe(&db).await;
+            // The pipeline: a ratified plan whose execution generation is
+            // dispatched but has produced no evidence yet (in-flight).
+            seed_intake(&db, PIPE_PLAN, "T2", 40.0).await;
+            seed_evidence(
+                &db,
+                &v1_envelope(PIPE_PLAN, "plan", "accepted", json!([])),
+                50.0,
+            )
+            .await;
+            seed_dispatch(&db, PIPE_EXEC, PIPE_PLAN, 60.0).await;
+            // The orphan: a dispatch whose plan never entered the universe.
+            let missing_plan = Uuid::now_v7().to_string();
+            seed_dispatch(&db, ORPHAN_EXEC, &missing_plan, 70.0).await;
+
+            let (status, page) = get(db.dashboard_router(), "/").await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(
+                page.contains(&format!("data-request-id=\"{PIPE_PLAN}\"")),
+                "the pipeline renders as its plan row: {page}"
+            );
+            assert!(
+                !page.contains(&format!("data-request-id=\"{PIPE_EXEC}\"")),
+                "the execution run is folded into its plan row: {page}"
+            );
+            assert!(
+                page.contains(&format!("href=\"/runs/{PIPE_EXEC}\"")),
+                "the collapsed row links its execution generation: {page}"
+            );
+            // The row carries the furthest plane's status: the dispatched
+            // execution's, not the ratified plan's.
+            assert!(page.contains("dispatched-awaiting-evidence"), "{page}");
+            // The orphan renders as its own row, flagged, with its
+            // unresolvable plan named as plain text — never a dead link.
+            assert!(
+                page.contains(&format!("data-request-id=\"{ORPHAN_EXEC}\"")),
+                "{page}"
+            );
+            assert!(page.contains("orphan execution"), "{page}");
+            assert!(
+                !page.contains(&format!("href=\"/runs/{missing_plan}\"")),
+                "no dead link to the missing plan: {page}"
+            );
+            // Tallies count pipelines: the universe's three runs plus the
+            // pipeline (in-flight via its execution) plus the orphan.
+            assert!(page.contains("in-flight: 3"), "{page}");
+            assert!(page.contains("awaiting-ratification: 1"), "{page}");
+            assert!(page.contains("escalated: 0"), "{page}");
+            assert!(page.contains("terminal: 1"), "{page}");
+
+            // The queue filter reads the pipeline's effective status.
+            let (_, in_flight) = get(db.dashboard_router(), "/?queue=in-flight").await;
+            assert!(
+                in_flight.contains(&format!("data-request-id=\"{PIPE_PLAN}\"")),
+                "the pipeline is in-flight because its execution is: {in_flight}"
+            );
+            assert!(!in_flight.contains(&format!("data-request-id=\"{RUN_TERMINAL}\"")));
+            let (_, terminal) = get(db.dashboard_router(), "/?queue=terminal").await;
+            assert!(
+                !terminal.contains(&format!("data-request-id=\"{PIPE_PLAN}\"")),
+                "a pipeline whose execution is moving is not terminal: {terminal}"
+            );
+            assert!(terminal.contains(&format!("data-request-id=\"{RUN_TERMINAL}\"")));
+        })
+    })
+    .await;
+}
+
+/// MAMBO-5-12 AC7: a re-armed pipeline groups every execution generation
+/// on the one page, newest first, each generation an anchored section
+/// with its ordinal — and every generation's URL redirects to the same
+/// unified page.
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+async fn re_armed_pipeline_groups_every_generation() {
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            apply_orchestration_migrations(&db).await;
+            seed_intake(&db, PIPE_PLAN, "T2", 0.0).await;
+            seed_evidence(
+                &db,
+                &v1_envelope(PIPE_PLAN, "plan", "accepted", json!([])),
+                10.0,
+            )
+            .await;
+            seed_dispatch(&db, PIPE_EXEC, PIPE_PLAN, 20.0).await;
+            seed_completed_operation(&db, PIPE_EXEC, "code", 1, STAGE_CODE, "fail", (30.0, 40.0))
+                .await;
+            seed_dispatch(&db, PIPE_EXEC2, PIPE_PLAN, 50.0).await;
+            seed_completed_operation(
+                &db,
+                PIPE_EXEC2,
+                "code",
+                1,
+                STAGE_TEST_1,
+                "pass",
+                (60.0, 70.0),
+            )
+            .await;
+
+            let (status, page) = get(db.dashboard_router(), &format!("/runs/{PIPE_PLAN}")).await;
+            assert_eq!(status, StatusCode::OK);
+            let newest = position(&page, "generation 2 of 2");
+            let oldest = position(&page, "generation 1 of 2");
+            assert!(newest < oldest, "the newest generation leads the page");
+            assert!(
+                page.contains(&format!("id=\"execution-{PIPE_EXEC}\"")),
+                "{page}"
+            );
+            assert!(
+                page.contains(&format!("id=\"execution-{PIPE_EXEC2}\"")),
+                "{page}"
+            );
+            // Both generations' attempt rows are on the one page.
+            assert!(
+                page.contains(&format!("/runs/{PIPE_EXEC}/stages/code/attempts/1")),
+                "{page}"
+            );
+            assert!(
+                page.contains(&format!("/runs/{PIPE_EXEC2}/stages/code/attempts/1")),
+                "{page}"
+            );
+            // Every generation's URL converges on the unified page.
+            for child in [PIPE_EXEC, PIPE_EXEC2] {
+                let (status, location) =
+                    get_location(db.dashboard_router(), &format!("/runs/{child}")).await;
+                assert_eq!(status, StatusCode::SEE_OTHER);
+                assert_eq!(location, format!("/runs/{PIPE_PLAN}#execution-{child}"));
+            }
+        })
+    })
+    .await;
+}

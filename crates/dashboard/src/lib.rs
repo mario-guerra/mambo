@@ -35,7 +35,7 @@ use askama::Template;
 use axum::Router;
 use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::get;
 use chrono::{DateTime, SecondsFormat, Utc};
 use runs::{
@@ -46,7 +46,9 @@ use runs::{
 use serde::Deserialize;
 
 use heartbeat::{HeartbeatView, StageHeartbeat};
-use progress::{ActionBanner, ProgressView, action_banner, run_progress};
+use progress::{
+    ActionBanner, ProgressView, SegmentView, action_banner, plan_plane_segments, run_progress,
+};
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use stage::{AttemptRollup, FindingsView};
@@ -180,19 +182,21 @@ async fn index(State(state): State<DashboardState>, Query(params): Query<IndexPa
         Ok(inputs) => inputs,
         Err(error) => return database_error_page(&error),
     };
-    // SALSA-3-41: one batched heartbeat read over exactly the rendered
-    // non-terminal run ids, same read-only pool (AC2).
-    let heartbeats =
-        match heartbeat::stage_heartbeats(&state.pool, &heartbeat_ids(&summaries, filter)).await {
-            Ok(heartbeats) => heartbeats,
-            Err(error) => return database_error_page(&RunsError::Database(error)),
-        };
     // Render-time `now`, captured once per request after every store read
-    // (SALSA-3-22 discovery §5.4).
+    // (SALSA-3-22 discovery §5.4). The heartbeat read below is live data
+    // keyed by the rows' own ids, not a row source.
     let now = Utc::now();
     let progress_of = progress_map(&summaries, &inputs, now);
     let depths = QueueDepths::tally(&summaries);
     let mut rows = lineage_rows(&summaries, filter, now, &progress_of);
+    // SALSA-3-41: one batched heartbeat read over exactly the rendered
+    // rows' live run ids (MAMBO-5-12: a collapsed pipeline row's liveness
+    // is its furthest-plane run), same read-only pool (AC2).
+    let heartbeats = match heartbeat::stage_heartbeats(&state.pool, &row_heartbeat_ids(&rows)).await
+    {
+        Ok(heartbeats) => heartbeats,
+        Err(error) => return database_error_page(&RunsError::Database(error)),
+    };
     attach_heartbeats(&mut rows, &heartbeats, now);
     render(&IndexTemplate {
         depths,
@@ -268,17 +272,17 @@ async fn progress_json(
         Ok(inputs) => inputs,
         Err(error) => return database_error_page(&error),
     };
-    // SALSA-3-41: the poll target folds the same heartbeat signal into
-    // the same fingerprints the pages render, so a new attribution row
-    // is a material change the live client repaints on (AC5).
-    let heartbeats =
-        match heartbeat::stage_heartbeats(&state.pool, &heartbeat_ids(&summaries, filter)).await {
-            Ok(heartbeats) => heartbeats,
-            Err(error) => return database_error_page(&RunsError::Database(error)),
-        };
     let now = Utc::now();
     let progress_of = progress_map(&summaries, &inputs, now);
     let mut rows = lineage_rows(&summaries, filter, now, &progress_of);
+    // SALSA-3-41: the poll target folds the same heartbeat signal into
+    // the same fingerprints the pages render, so a new attribution row
+    // is a material change the live client repaints on (AC5).
+    let heartbeats = match heartbeat::stage_heartbeats(&state.pool, &row_heartbeat_ids(&rows)).await
+    {
+        Ok(heartbeats) => heartbeats,
+        Err(error) => return database_error_page(&RunsError::Database(error)),
+    };
     attach_heartbeats(&mut rows, &heartbeats, now);
     let body = serde_json::json!({
         "generated_at": ts(&now),
@@ -345,6 +349,18 @@ async fn run_detail(
         Ok(None) => return not_found_page(),
         Err(error) => return database_error_page(&error),
     };
+    // MAMBO-5-12 (AC6): a child execution run's URL converges on the one
+    // unified pipeline page — its plan run's detail view — anchored at
+    // the child's own section. Only when the parent actually resolves in
+    // the run universe; an orphan execution run keeps its own page,
+    // flagged below. The per-stage and transcript routes never redirect.
+    if let Some(parent) = detail.summary.parent_request_id.as_deref()
+        && summaries.iter().any(|summary| summary.request_id == parent)
+    {
+        let target = format!("/runs/{parent}#execution-{}", detail.summary.request_id);
+        return Redirect::to(&target).into_response();
+    }
+    let orphan = detail.summary.parent_request_id.is_some();
     // Lineage: a plan submission spawns execution under new request ids;
     // the plan page inlines every dispatched execution run (durable
     // `execution_dispatches` rows) so the full pipeline path is one page.
@@ -373,8 +389,7 @@ async fn run_detail(
     // non-terminal run ids (the run and its inlined children), same
     // read-only pool (AC2).
     let heartbeats =
-        match heartbeat::stage_heartbeats(&state.pool, &heartbeat_ids(&page_summaries, None)).await
-        {
+        match heartbeat::stage_heartbeats(&state.pool, &heartbeat_ids(&page_summaries)).await {
             Ok(heartbeats) => heartbeats,
             Err(error) => return database_error_page(&RunsError::Database(error)),
         };
@@ -400,12 +415,19 @@ async fn run_detail(
     // reads succeed (SALSA-3-22 discovery §5.4).
     let now = Utc::now();
     let progress_of = progress_map(&page_summaries, &inputs, now);
+    let empty_facts: Vec<StageFact> = Vec::new();
+    let facts = inputs
+        .facts
+        .get(&detail.summary.request_id)
+        .unwrap_or(&empty_facts);
+    let mut run = DetailView::from_detail(&detail, &children, &progress_of, facts, now)
+        .with_live(&heartbeats, now)
+        .with_attempts(&attempts, now)
+        .with_transcripts(&transcripts);
+    run.summary.orphan = orphan;
     render(&DetailTemplate {
         depths: QueueDepths::tally(&summaries),
-        run: DetailView::from_detail(&detail, &children, &progress_of, now)
-            .with_live(&heartbeats, now)
-            .with_attempts(&attempts, now)
-            .with_transcripts(&transcripts),
+        run,
     })
 }
 
@@ -658,16 +680,24 @@ async fn ticket_status_page(
 // SALSA-3-41 heartbeat wiring: the read set and the row attachment.
 // ---------------------------------------------------------------------------
 
-/// The heartbeat read set (AC2): exactly the run ids the page renders —
-/// the same `?queue=` filter the rows apply — minus terminal runs, whose
-/// spend is already final in their durable rows.
-fn heartbeat_ids(summaries: &[RunSummary], filter: Option<Queue>) -> Vec<String> {
+/// The detail page's heartbeat read set (AC2): exactly the run ids the
+/// page renders (the run and its inlined children) minus terminal runs,
+/// whose spend is already final in their durable rows.
+fn heartbeat_ids(summaries: &[RunSummary]) -> Vec<String> {
     summaries
         .iter()
-        .filter(|summary| {
-            filter.is_none_or(|queue| queue == summary.queue) && summary.queue != Queue::Terminal
-        })
+        .filter(|summary| summary.queue != Queue::Terminal)
         .map(|summary| summary.request_id.clone())
+        .collect()
+}
+
+/// The index/poll heartbeat read set (MAMBO-5-12): exactly the rendered
+/// rows' live run ids — a collapsed pipeline row's liveness belongs to
+/// its furthest-plane run — minus terminal rows.
+fn row_heartbeat_ids(rows: &[RunRowView]) -> Vec<String> {
+    rows.iter()
+        .filter(|row| row.queue != Queue::Terminal.as_str())
+        .map(|row| row.live_id.clone())
         .collect()
 }
 
@@ -675,7 +705,9 @@ fn heartbeat_ids(summaries: &[RunSummary], filter: Option<Queue>) -> Vec<String>
 /// with an open stage, AC3) and folds its signature into the row
 /// fingerprint (AC5). An in-flight row with zero attribution rollups
 /// renders the honest `starting` state. Non-in-flight rows are left
-/// untouched — terminal runs render nothing new.
+/// untouched — terminal runs render nothing new. The lookup key is the
+/// row's live run id: for a collapsed pipeline row (MAMBO-5-12) that is
+/// the furthest-plane execution run, not the plan id the row links.
 fn attach_heartbeats(
     rows: &mut [RunRowView],
     heartbeats: &HashMap<String, Vec<StageHeartbeat>>,
@@ -686,7 +718,7 @@ fn attach_heartbeats(
             continue;
         }
         let groups = heartbeats
-            .get(&row.request_id)
+            .get(&row.live_id)
             .map_or(&[] as &[StageHeartbeat], Vec::as_slice);
         let view = heartbeat::heartbeat_view(groups, now);
         row.fingerprint = format!("{}|{}", row.fingerprint, view.signature);
@@ -712,6 +744,10 @@ fn parse_queue(value: &str) -> Option<Queue> {
 }
 
 /// The four queue-depth header counts, tallied from one `list` result.
+/// MAMBO-5-12 (AC5): the tally counts *pipelines*, consistent with the
+/// rows the index renders — a child execution run folds into its plan's
+/// entry, and the entry counts under its furthest plane's queue. Runs
+/// without lineage (including orphan executions) count as before.
 struct QueueDepths {
     in_flight: usize,
     awaiting_ratification: usize,
@@ -727,8 +763,8 @@ impl QueueDepths {
             escalated: 0,
             terminal: 0,
         };
-        for summary in summaries {
-            match summary.queue {
+        for entry in pipeline_entries(summaries) {
+            match entry.status.queue {
                 Queue::InFlight => depths.in_flight += 1,
                 Queue::AwaitingRatification => depths.awaiting_ratification += 1,
                 Queue::Escalated => depths.escalated += 1,
@@ -774,10 +810,19 @@ struct RunRowView {
     request_id: String,
     request_id_short: String,
     /// Lineage: the planning run that dispatched this execution run
-    /// (durable `execution_dispatches` row), rendered as a parent link.
+    /// (durable `execution_dispatches` row). MAMBO-5-12: rendered only
+    /// for orphan rows — as flagged plain text, never a dead link.
     parent: Option<LineageLink>,
-    /// Lineage: rendered indented under its parent plan row on the index.
-    child: bool,
+    /// MAMBO-5-12 (AC5): an execution run whose plan is not in the run
+    /// universe — it keeps its own row, honestly flagged.
+    orphan: bool,
+    /// MAMBO-5-12 (AC5): the pipeline's execution runs, newest first,
+    /// folded into this plan row (each links to the unified page anchor).
+    pipeline_children: Vec<LineageLink>,
+    /// MAMBO-5-12: the run whose liveness this row reports — the
+    /// furthest-plane run of a collapsed pipeline, the run itself
+    /// otherwise. Heartbeats key off this id.
+    live_id: String,
     workflow_type: String,
     ticket_path: String,
     ticket_stem: String,
@@ -816,7 +861,9 @@ impl RunRowView {
                 .parent_request_id
                 .as_deref()
                 .map(LineageLink::for_request),
-            child: false,
+            orphan: false,
+            pipeline_children: Vec::new(),
+            live_id: summary.request_id.clone(),
             workflow_type: summary.workflow_type.clone(),
             ticket_path: summary.ticket_path.clone(),
             ticket_stem: present::ticket_stem(&summary.ticket_path),
@@ -855,66 +902,123 @@ impl RunRowView {
     }
 }
 
-/// Lineage grouping for the index (durable `execution_dispatches` rows):
-/// an execution row whose plan row is in the same view renders directly
-/// under that plan row, indented, so the two never read as unrelated runs.
-/// A group is emitted at the position of its most recently active member
-/// (the listing is most-recent-first), so grouping never pushes fresh
-/// activity down the page below unrelated older runs. Execution rows whose
-/// plan is filtered out stay in place and still name their plan via the
-/// row's parent link.
+/// One pipeline in the run listing (MAMBO-5-12): the leader run that owns
+/// the row, the run whose status the row reports, and the execution
+/// children folded into it.
+struct PipelineEntry<'a> {
+    /// The run the row names and links: the plan run of a pipeline, or
+    /// the run itself when it has no resolvable lineage.
+    leader: &'a RunSummary,
+    /// The furthest-plane run: the most recently active execution child
+    /// when any was dispatched, otherwise the leader itself. Its queue,
+    /// sub-status, banner, progress, and heartbeat carry the row.
+    status: &'a RunSummary,
+    /// The leader's execution children, most recently active first.
+    children: Vec<&'a RunSummary>,
+    /// An execution run whose plan is not in the run universe.
+    orphan: bool,
+}
+
+/// Rolls the listing up into one entry per pipeline (MAMBO-5-12, AC5):
+/// an execution run whose plan is in the same universe folds into that
+/// plan's entry and never gets its own; an execution run whose plan is
+/// unresolvable keeps its own entry, flagged as an orphan. An entry is
+/// emitted at the position of its most recently active member (the
+/// listing is most-recent-first), so collapsing never pushes fresh
+/// activity down the page below unrelated older runs.
+fn pipeline_entries(summaries: &[RunSummary]) -> Vec<PipelineEntry<'_>> {
+    let ids: HashSet<&str> = summaries
+        .iter()
+        .map(|summary| summary.request_id.as_str())
+        .collect();
+    let mut children_of: HashMap<&str, Vec<&RunSummary>> = HashMap::new();
+    for summary in summaries {
+        if let Some(parent) = summary.parent_request_id.as_deref()
+            && ids.contains(parent)
+        {
+            children_of.entry(parent).or_default().push(summary);
+        }
+    }
+    let mut emitted: HashSet<&str> = HashSet::with_capacity(summaries.len());
+    let mut entries = Vec::new();
+    for summary in summaries {
+        let leader_id = summary
+            .parent_request_id
+            .as_deref()
+            .filter(|parent| ids.contains(parent))
+            .unwrap_or(summary.request_id.as_str());
+        if !emitted.insert(leader_id) {
+            continue; // pipeline already emitted at its newest member
+        }
+        let leader = summaries
+            .iter()
+            .find(|candidate| candidate.request_id == leader_id)
+            .expect("pipeline leader is in the universe");
+        let children = children_of.remove(leader_id).unwrap_or_default();
+        // Listing order is most-recent-first, so the first child is the
+        // most recently active — the furthest plane's current truth.
+        let status = children.first().copied().unwrap_or(leader);
+        let orphan = leader.parent_request_id.is_some();
+        entries.push(PipelineEntry {
+            leader,
+            status,
+            children,
+            orphan,
+        });
+    }
+    entries
+}
+
+/// MAMBO-5-12 (AC5): one index row per pipeline. The row keeps the plan
+/// run's identity (id, link, ticket, workflow, tier, first activity) and
+/// carries the furthest plane's status: the newest child's queue and
+/// sub-status, its banner (real request id in any operator command), its
+/// progress strip, and its heartbeat. Evidence counts sum across the
+/// pipeline and last activity is the pipeline's newest, so the change
+/// fingerprint reacts to movement in either plane. The `?queue=` filter
+/// applies to the row's effective (furthest-plane) queue.
 fn lineage_rows(
     summaries: &[RunSummary],
     filter: Option<Queue>,
     now: DateTime<Utc>,
     progress_of: &HashMap<String, ProgressView>,
 ) -> Vec<RunRowView> {
-    let visible: Vec<&RunSummary> = summaries
-        .iter()
-        .filter(|summary| filter.is_none_or(|queue| queue == summary.queue))
-        .collect();
-    let present: HashSet<&str> = visible
-        .iter()
-        .map(|summary| summary.request_id.as_str())
-        .collect();
-    let mut children_of: HashMap<&str, Vec<&RunSummary>> = HashMap::new();
-    for summary in &visible {
-        if let Some(parent) = summary.parent_request_id.as_deref()
-            && present.contains(parent)
-        {
-            children_of.entry(parent).or_default().push(summary);
-        }
+    pipeline_entries(summaries)
+        .into_iter()
+        .filter(|entry| filter.is_none_or(|queue| queue == entry.status.queue))
+        .map(|entry| pipeline_row(&entry, now, progress_of))
+        .collect()
+}
+
+/// Builds the collapsed row for one pipeline entry.
+fn pipeline_row(
+    entry: &PipelineEntry<'_>,
+    now: DateTime<Utc>,
+    progress_of: &HashMap<String, ProgressView>,
+) -> RunRowView {
+    let mut display = entry.leader.clone();
+    display.queue = entry.status.queue;
+    display.sub_status = entry.status.sub_status.clone();
+    for child in &entry.children {
+        display.last_activity_at = display.last_activity_at.max(child.last_activity_at);
+        display.evidence_record_count += child.evidence_record_count;
     }
-    let mut emitted: HashSet<&str> = HashSet::with_capacity(visible.len());
-    let mut rows = Vec::with_capacity(visible.len());
-    for summary in &visible {
-        // The group leader is the plan row when it is visible; the group is
-        // emitted the first time any member appears in the newest-first
-        // listing, i.e. at the newest member's position.
-        let leader_id = summary
-            .parent_request_id
-            .as_deref()
-            .filter(|parent| present.contains(parent))
-            .unwrap_or(summary.request_id.as_str());
-        if !emitted.insert(leader_id) {
-            continue; // group already rendered at its newest member
-        }
-        let leader = visible
-            .iter()
-            .find(|candidate| candidate.request_id == leader_id)
-            .expect("group leader is in the visible set");
-        rows.push(
-            RunRowView::from_summary(leader, now)
-                .with_progress(leader, progress_of.get(leader_id).cloned()),
-        );
-        for child in children_of.get(leader_id).into_iter().flatten() {
-            let mut row = RunRowView::from_summary(child, now)
-                .with_progress(child, progress_of.get(&child.request_id).cloned());
-            row.child = true;
-            rows.push(row);
-        }
-    }
-    rows
+    let mut row = RunRowView::from_summary(&display, now);
+    // The banner always speaks for the status run (its request id is the
+    // one an operator command must name), with or without a strip.
+    row.banner = action_banner(entry.status, None);
+    let mut row = row.with_progress(
+        entry.status,
+        progress_of.get(&entry.status.request_id).cloned(),
+    );
+    row.live_id = entry.status.request_id.clone();
+    row.orphan = entry.orphan;
+    row.pipeline_children = entry
+        .children
+        .iter()
+        .map(|child| LineageLink::for_request(&child.request_id))
+        .collect();
+    row
 }
 
 /// A lineage link to a related run: full id for `href`/`title`, shortened
@@ -949,6 +1053,36 @@ struct EventView {
     age: String,
     stage: Option<StageView>,
     fields: Vec<EventField>,
+}
+
+/// MAMBO-5-12 (AC3): one rendered timeline entry — the event plus the
+/// plane label it belongs to. On a unified pipeline page the plan's and
+/// every execution generation's events merge into one time-ordered
+/// timeline and each entry names its plane; a run without children keeps
+/// an unlabeled timeline, byte-identical to before.
+struct TimelineEntryView {
+    /// `plan`, `execution`, or `execution <short-id>` (multi-generation);
+    /// empty when the timeline is not merged.
+    plane: String,
+    /// CSS class for the plane badge; empty when the timeline is not
+    /// merged.
+    plane_class: &'static str,
+    event: EventView,
+}
+
+/// The event's instant — the merge key of the unified timeline. Every
+/// [`TimelineEvent`] variant carries `at`.
+const fn event_at(event: &TimelineEvent) -> DateTime<Utc> {
+    match event {
+        TimelineEvent::Stage { at, .. }
+        | TimelineEvent::Approval { at, .. }
+        | TimelineEvent::Consumption { at, .. }
+        | TimelineEvent::Escalation { at, .. }
+        | TimelineEvent::Disposition { at, .. }
+        | TimelineEvent::UnreadableRecord { at, .. }
+        | TimelineEvent::UnattributedStageSpend { at, .. }
+        | TimelineEvent::Resume { at, .. } => *at,
+    }
 }
 
 /// One artifact inside a stage event: display text (schema-aware
@@ -1226,14 +1360,24 @@ impl EventView {
 /// stopped/undetermined banner for terminal and escalated runs.
 struct DetailView {
     summary: RunRowView,
-    events: Vec<EventView>,
+    events: Vec<TimelineEntryView>,
     spend: SpendTotalsView,
     refresh: bool,
     stopped: Option<String>,
-    /// Lineage: every execution run this plan dispatched, inlined as a
-    /// clearly-joined section after the plan timeline so the full pipeline
-    /// path reads on one page.
+    /// Lineage: every execution run this plan dispatched, grouped on the
+    /// unified pipeline page as generations (newest first) so the full
+    /// pipeline path reads on one page.
     children: Vec<ChildRunView>,
+    /// MAMBO-5-12 (AC1): the unified pipeline strip — one strip spanning
+    /// both planes, the plan plane (every planning stage the run
+    /// recorded) followed by the newest generation's execution plane.
+    /// Empty when the run dispatched no execution: a plan-only page
+    /// renders its existing strip unchanged.
+    planes: Vec<PlaneStrip>,
+    /// MAMBO-5-12 (AC4): pipeline spend — total plus the per-plane split.
+    /// `None` when the run dispatched no execution (the single-run spend
+    /// table renders unchanged).
+    pipeline_spend: Option<PipelineSpendView>,
     /// MAMBO-5-10: the run's full stage attempt history — every durable
     /// `execution_operations` row in dispatch order with its outcome and
     /// attributed cost, each linking to the per-stage inspection view
@@ -1250,31 +1394,132 @@ impl DetailView {
         detail: &RunDetail,
         children: &[RunDetail],
         progress_of: &HashMap<String, ProgressView>,
+        facts: &[StageFact],
         now: DateTime<Utc>,
     ) -> Self {
-        let children: Vec<ChildRunView> = children
+        let generations = children.len();
+        let mut child_views: Vec<ChildRunView> = children
             .iter()
-            .map(|child| ChildRunView::from_detail(child, progress_of, now))
+            .enumerate()
+            .map(|(index, child)| {
+                ChildRunView::from_detail(child, progress_of, now, index + 1, generations)
+            })
             .collect();
+        // Newest generation first: the live plane leads the page.
+        child_views.reverse();
         // The plan page keeps refreshing while any inlined execution run
         // is still moving, even after the plan request itself settled.
         let refresh =
-            queue_active(detail.summary.queue) || children.iter().any(|child| child.active);
+            queue_active(detail.summary.queue) || child_views.iter().any(|child| child.active);
+        // MAMBO-5-12 (AC3): with dispatched executions, both planes'
+        // events merge into one time-ordered timeline (newest first),
+        // each entry labeled with its plane — every entry of every plane,
+        // none dropped. Without children the timeline is unchanged.
+        let events: Vec<TimelineEntryView> = if children.is_empty() {
+            detail
+                .events
+                .iter()
+                .rev()
+                .map(|event| TimelineEntryView {
+                    plane: String::new(),
+                    plane_class: "",
+                    event: EventView::from_event(event, now),
+                })
+                .collect()
+        } else {
+            let mut tagged: Vec<(DateTime<Utc>, String, &TimelineEvent)> = detail
+                .events
+                .iter()
+                .map(|event| (event_at(event), "plan".to_owned(), event))
+                .collect();
+            for child in children {
+                let label = execution_plane_label(&child.summary.request_id, generations);
+                tagged.extend(
+                    child
+                        .events
+                        .iter()
+                        .map(|event| (event_at(event), label.clone(), event)),
+                );
+            }
+            // Stable sort: same-instant entries keep plan-before-child,
+            // older-generation-before-newer insertion order.
+            tagged.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+            tagged
+                .into_iter()
+                .map(|(_, plane, event)| {
+                    let plane_class = if plane == "plan" {
+                        "plane-plan"
+                    } else {
+                        "plane-exec"
+                    };
+                    TimelineEntryView {
+                        plane,
+                        plane_class,
+                        event: EventView::from_event(event, now),
+                    }
+                })
+                .collect()
+        };
+        // MAMBO-5-12 (AC1): the unified strip spans both planes — every
+        // planning stage the run recorded, then the newest generation's
+        // execution stages (whose chips keep their per-stage links).
+        let planes: Vec<PlaneStrip> = if children.is_empty() {
+            Vec::new()
+        } else {
+            let canonical = progress_of
+                .get(&detail.summary.request_id)
+                .map(|view| view.segments.clone())
+                .unwrap_or_default();
+            let newest = children.last();
+            let execution = newest
+                .and_then(|child| progress_of.get(&child.summary.request_id))
+                .map(|view| view.segments.clone())
+                .unwrap_or_default();
+            let execution_label = match (generations, newest) {
+                (n, Some(child)) if n > 1 => format!(
+                    "execution — generation {n} of {n} ({})",
+                    present::short_request_id(&child.summary.request_id)
+                ),
+                _ => "execution".to_owned(),
+            };
+            vec![
+                PlaneStrip {
+                    label: "plan".to_owned(),
+                    segments: plan_plane_segments(&canonical, facts),
+                },
+                PlaneStrip {
+                    label: execution_label,
+                    segments: execution,
+                },
+            ]
+        };
+        // MAMBO-5-12 (AC4): the pipeline totals — each plane's number is
+        // the library's own per-run aggregate rendered verbatim; the
+        // pipeline total is their presentation-level sum (a cross-run
+        // aggregate the library deliberately does not produce).
+        let pipeline_spend: Option<PipelineSpendView> = if children.is_empty() {
+            None
+        } else {
+            let execution = spend_sum(children.iter().map(|child| &child.spend));
+            let total = spend_sum([&detail.spend, &execution]);
+            Some(PipelineSpendView {
+                plan: SpendTotalsView::from_spend(&detail.spend),
+                execution: SpendTotalsView::from_spend(&execution),
+                total: SpendTotalsView::from_spend(&total),
+            })
+        };
         Self {
             summary: RunRowView::from_summary(&detail.summary, now).with_progress(
                 &detail.summary,
                 progress_of.get(&detail.summary.request_id).cloned(),
             ),
-            events: detail
-                .events
-                .iter()
-                .rev()
-                .map(|event| EventView::from_event(event, now))
-                .collect(),
+            events,
             spend: SpendTotalsView::from_spend(&detail.spend),
             refresh,
             stopped: stop_banner(detail),
-            children,
+            children: child_views,
+            planes,
+            pipeline_spend,
             attempts: Vec::new(),
             transcripts: Vec::new(),
         }
@@ -1420,10 +1665,46 @@ fn attempt_views(
     attempts: &HashMap<String, Vec<AttemptRollup>>,
     now: DateTime<Utc>,
 ) -> Vec<AttemptView> {
-    rollups_of(request_id, attempts)
+    let rollups = rollups_of(request_id, attempts);
+    rollups
         .iter()
-        .map(|rollup| AttemptView::from_rollup(request_id, rollup, now))
+        .enumerate()
+        .map(|(index, rollup)| {
+            let mut view = AttemptView::from_rollup(request_id, rollup, now);
+            view.loop_note = debug_loop_note(&rollups[..index], rollup);
+            view
+        })
         .collect()
+}
+
+/// MAMBO-5-12 (AC2): a `fix` attempt is the debug loop's response to the
+/// gate verdict that provoked it — the nearest preceding completed test
+/// or review attempt. The note keeps each test verdict legibly adjacent
+/// to the fix it provoked even when generations interleave other stages.
+/// Presentation only; no note when no provoking verdict is on record.
+fn debug_loop_note(prior: &[AttemptRollup], current: &AttemptRollup) -> String {
+    if current.stage_name != "fix" {
+        return String::new();
+    }
+    for rollup in prior.iter().rev() {
+        if rollup.open || !matches!(rollup.stage_name.as_str(), "test" | "review") {
+            continue;
+        }
+        let Some(verdict) = rollup.verdict.as_deref() else {
+            continue;
+        };
+        return match (rollup.stage_name.as_str(), verdict) {
+            ("test", "fail") => {
+                format!("debug loop — fixing test attempt {} (fail)", rollup.attempt)
+            }
+            ("review", "hold") => format!(
+                "debug loop — fixing review attempt {} (hold)",
+                rollup.attempt
+            ),
+            _ => String::new(),
+        };
+    }
+    String::new()
 }
 
 /// MAMBO-5-10 — one durable `execution_operations` row on the detail
@@ -1449,6 +1730,12 @@ struct AttemptView {
     /// Relative completion age; empty while the attempt is open (the
     /// template renders the completion fragment only when present).
     completed_age: String,
+    /// MAMBO-5-12 (AC2): the deterministic test stage launches no agent;
+    /// its rows say so instead of implying a missing transcript.
+    deterministic: bool,
+    /// MAMBO-5-12 (AC2): debug-loop annotation on fix attempts — names
+    /// the test/review verdict that provoked this fix. Empty otherwise.
+    loop_note: String,
 }
 
 impl AttemptView {
@@ -1480,6 +1767,8 @@ impl AttemptView {
             completed_age: rollup
                 .completed_at
                 .map_or_else(String::new, |at| present::relative_age(now, at)),
+            deterministic: stage::is_deterministic(&rollup.stage_name),
+            loop_note: String::new(),
         }
     }
 }
@@ -1488,14 +1777,59 @@ fn queue_active(queue: Queue) -> bool {
     matches!(queue, Queue::InFlight | Queue::AwaitingRatification)
 }
 
-/// One dispatched execution run inlined on its plan run's page: linked
-/// header with current queue/sub-status, its stopped note when terminal,
-/// and its full timeline as a joined section.
+/// MAMBO-5-12: one plane of the unified pipeline strip — its label and
+/// its display-ready segments (execution chips keep their per-stage
+/// links from the child run's own progress derivation).
+struct PlaneStrip {
+    label: String,
+    segments: Vec<SegmentView>,
+}
+
+/// MAMBO-5-12 (AC4): pipeline spend — the per-plane split (each the
+/// library's own per-run aggregate, rendered verbatim) and the pipeline
+/// total (their presentation-level sum).
+struct PipelineSpendView {
+    plan: SpendTotalsView,
+    execution: SpendTotalsView,
+    total: SpendTotalsView,
+}
+
+/// Sums per-run spend aggregates into a cross-run presentation total.
+fn spend_sum<'a>(parts: impl IntoIterator<Item = &'a RunSpend>) -> RunSpend {
+    let mut total = RunSpend::zero();
+    for part in parts {
+        total.cost_usd += part.cost_usd;
+        total.input_tokens += part.input_tokens;
+        total.cached_input_tokens += part.cached_input_tokens;
+        total.output_tokens += part.output_tokens;
+        total.invocations += part.invocations;
+    }
+    total
+}
+
+/// The merged timeline's plane label for one execution generation: the
+/// bare plane name when the pipeline has a single generation, the plane
+/// plus the generation's short id when re-arms made it ambiguous.
+fn execution_plane_label(request_id: &str, generations: usize) -> String {
+    if generations > 1 {
+        format!("execution {}", present::short_request_id(request_id))
+    } else {
+        "execution".to_owned()
+    }
+}
+
+/// One dispatched execution run grouped on its plan run's unified page:
+/// linked header with current queue/sub-status and generation ordinal,
+/// its stopped note when terminal, and its attempt history. Its timeline
+/// events merge into the page's unified timeline (never rendered here).
 struct ChildRunView {
     summary: RunRowView,
-    events: Vec<EventView>,
     stopped: Option<String>,
     active: bool,
+    /// MAMBO-5-12 (AC7): dispatch ordinal of this generation (1-based).
+    generation: usize,
+    /// Total generations the plan dispatched.
+    generations: usize,
     /// MAMBO-5-10: the child's own stage attempt history rows (AC4).
     attempts: Vec<AttemptView>,
     /// SALSA-3-42: the child's own transcript links.
@@ -1507,20 +1841,18 @@ impl ChildRunView {
         detail: &RunDetail,
         progress_of: &HashMap<String, ProgressView>,
         now: DateTime<Utc>,
+        generation: usize,
+        generations: usize,
     ) -> Self {
         Self {
             summary: RunRowView::from_summary(&detail.summary, now).with_progress(
                 &detail.summary,
                 progress_of.get(&detail.summary.request_id).cloned(),
             ),
-            events: detail
-                .events
-                .iter()
-                .rev()
-                .map(|event| EventView::from_event(event, now))
-                .collect(),
             stopped: stop_banner(detail),
             active: queue_active(detail.summary.queue),
+            generation,
+            generations,
             attempts: Vec::new(),
             transcripts: Vec::new(),
         }
@@ -2624,7 +2956,7 @@ mod tests {
         };
         DetailTemplate {
             depths: QueueDepths::tally(std::slice::from_ref(&detail.summary)),
-            run: DetailView::from_detail(&detail, &[], &HashMap::new(), test_now()),
+            run: DetailView::from_detail(&detail, &[], &HashMap::new(), &[], test_now()),
         }
         .render()
         .expect("detail template renders")
@@ -3064,7 +3396,7 @@ mod tests {
         };
         DetailTemplate {
             depths: QueueDepths::tally(std::slice::from_ref(&detail.summary)),
-            run: DetailView::from_detail(&detail, &[], &HashMap::new(), test_now()),
+            run: DetailView::from_detail(&detail, &[], &HashMap::new(), &[], test_now()),
         }
         .render()
         .expect("detail template renders")
@@ -3273,7 +3605,7 @@ mod tests {
         };
         let html = DetailTemplate {
             depths: QueueDepths::tally(std::slice::from_ref(&detail.summary)),
-            run: DetailView::from_detail(&detail, &[], &progress_of, test_now()),
+            run: DetailView::from_detail(&detail, &[], &progress_of, &[], test_now()),
         }
         .render()
         .expect("detail renders");
@@ -3529,13 +3861,12 @@ mod tests {
     const PLAN_ID: &str = "0193c9e4-7f3a-7000-8000-0123456789ab";
     const EXEC_ID: &str = "0193c9e4-7f3a-7000-8000-00000000e4ec";
 
-    /// Lineage: an execution row whose plan row is in the same view is
-    /// grouped directly under that plan row, indented, and the whole group
-    /// surfaces at the newest member's position so fresh activity stays at
-    /// the top; when the plan is filtered out the execution row stays in
-    /// place, un-indented.
+    /// MAMBO-5-12 (AC5): a pipeline is ONE index row — the plan leads it,
+    /// the row carries the furthest plane's status (the newest execution
+    /// generation's), surfaces at the newest member's position, and the
+    /// queue filter reads the pipeline's effective status.
     #[test]
-    fn index_groups_execution_rows_under_their_plan_row() {
+    fn index_collapses_a_pipeline_into_one_row() {
         let plan = summary(PLAN_ID, Queue::Terminal);
         let mut exec = summary(EXEC_ID, Queue::InFlight);
         exec.parent_request_id = Some(PLAN_ID.to_owned());
@@ -3547,33 +3878,57 @@ mod tests {
         let ids: Vec<&str> = rows.iter().map(|row| row.request_id.as_str()).collect();
         assert_eq!(
             ids,
-            [PLAN_ID, EXEC_ID, "0193c9e4-7f3a-7000-8000-000000000bbb"],
-            "the group surfaces at the newest member's (execution's) position, \
-             plan row leading, execution indented beneath it"
+            [PLAN_ID, "0193c9e4-7f3a-7000-8000-000000000bbb"],
+            "the pipeline collapses to its plan row, surfacing at the newest \
+             member's (execution's) position"
         );
-        assert!(
-            rows[1].child,
-            "grouped execution rows are marked as children"
+        assert_eq!(
+            rows[0].queue, "in-flight",
+            "the pipeline row carries the furthest plane's queue"
         );
-        assert!(!rows[0].child);
-        assert!(!rows[2].child);
+        assert_eq!(
+            rows[0].live_id, EXEC_ID,
+            "live polling follows the plane that is actually moving"
+        );
+        assert_eq!(
+            rows[0]
+                .pipeline_children
+                .iter()
+                .map(|child| child.request_id.as_str())
+                .collect::<Vec<_>>(),
+            [EXEC_ID]
+        );
+        assert!(!rows[0].orphan);
 
-        // Filtered to in-flight: the plan row is absent, so the execution
-        // row keeps its place and is not indented, but still names its plan.
+        // The queue filter reads the pipeline's effective status: the
+        // in-flight view keeps the pipeline (its execution is in flight)
+        // and the terminal view drops it.
         let rows = lineage_rows(&listing, Some(Queue::InFlight), test_now(), &HashMap::new());
         let ids: Vec<&str> = rows.iter().map(|row| row.request_id.as_str()).collect();
-        assert_eq!(ids[0], EXEC_ID);
-        assert!(!rows[0].child);
         assert_eq!(
-            rows[0].parent.as_ref().map(|p| p.request_id.as_str()),
-            Some(PLAN_ID)
+            ids,
+            [PLAN_ID, "0193c9e4-7f3a-7000-8000-000000000bbb"],
+            "the pipeline row passes the filter its execution plane matches"
         );
+        let rows = lineage_rows(&listing, Some(Queue::Terminal), test_now(), &HashMap::new());
+        assert!(
+            rows.is_empty(),
+            "a pipeline whose execution is still moving is not terminal"
+        );
+
+        // The tallies agree with the collapsed rows: two in-flight
+        // pipelines, zero terminal.
+        let depths = QueueDepths::tally(&listing);
+        assert_eq!(depths.in_flight, 2);
+        assert_eq!(depths.terminal, 0);
     }
 
-    /// Lineage: the index renders grouped execution rows indented and
-    /// labelled with a link to their plan row.
+    /// MAMBO-5-12 (AC5): the index renders the collapsed pipeline row with
+    /// links to its execution generations, and an orphan execution (parent
+    /// outside the run universe) renders as its own flagged row with the
+    /// parent named as plain text — never a dead link.
     #[test]
-    fn index_renders_child_rows_with_a_plan_link() {
+    fn index_renders_pipeline_rows_and_flags_orphans() {
         let plan = summary(PLAN_ID, Queue::Terminal);
         let mut exec = summary(EXEC_ID, Queue::InFlight);
         exec.parent_request_id = Some(PLAN_ID.to_owned());
@@ -3585,16 +3940,37 @@ mod tests {
         }
         .render()
         .expect("index renders");
-        assert!(html.contains("class=\"child-row\""));
+        assert!(
+            !html.contains(&format!("data-request-id=\"{EXEC_ID}\"")),
+            "the execution run is not its own row"
+        );
         assert!(html.contains(&format!(
-            "execution of <a class=\"mono\" href=\"/runs/{PLAN_ID}\""
+            "▸ <a class=\"mono\" href=\"/runs/{EXEC_ID}\" title=\"{EXEC_ID}\">execution"
         )));
+        assert!(!html.contains("orphan execution"));
+
+        // Orphan: the parent id is on record but absent from the universe.
+        let mut orphan = summary(EXEC_ID, Queue::InFlight);
+        orphan.parent_request_id = Some(PLAN_ID.to_owned());
+        let listing = [orphan];
+        let html = IndexTemplate {
+            depths: QueueDepths::tally(&listing),
+            filter_label: "all",
+            rows: lineage_rows(&listing, None, test_now(), &HashMap::new()),
+        }
+        .render()
+        .expect("index renders");
+        assert!(html.contains("orphan execution"));
+        assert!(
+            !html.contains(&format!("href=\"/runs/{PLAN_ID}\"")),
+            "an unresolvable parent is plain text, not a dead link"
+        );
     }
 
-    /// Lineage: an execution run's page names and links its parent plan
-    /// request.
+    /// MAMBO-5-12 (AC5): an orphan execution run's page flags the orphan
+    /// state and names its unresolvable plan request as plain text.
     #[test]
-    fn detail_links_an_execution_run_to_its_plan_run() {
+    fn detail_flags_an_orphan_execution_run() {
         let mut summary = summary(EXEC_ID, Queue::InFlight);
         summary.parent_request_id = Some(PLAN_ID.to_owned());
         let detail = RunDetail {
@@ -3604,18 +3980,23 @@ mod tests {
         };
         let html = DetailTemplate {
             depths: QueueDepths::tally(std::slice::from_ref(&detail.summary)),
-            run: DetailView::from_detail(&detail, &[], &HashMap::new(), test_now()),
+            run: DetailView::from_detail(&detail, &[], &HashMap::new(), &[], test_now()),
         }
         .render()
         .expect("detail template renders");
-        assert!(html.contains("Execution run dispatched by plan run"));
-        assert!(html.contains(&format!("href=\"/runs/{PLAN_ID}\"")));
+        assert!(html.contains("orphan execution"));
+        assert!(html.contains("Dispatched by plan run"));
+        assert!(
+            !html.contains(&format!("href=\"/runs/{PLAN_ID}\"")),
+            "an unresolvable parent is plain text, not a dead link"
+        );
     }
 
-    /// Lineage: a plan run's page inlines each dispatched execution run as
-    /// a linked, clearly-joined section with its status and timeline, and
-    /// keeps refreshing while that execution run is still moving even
-    /// though the plan request itself has settled.
+    /// MAMBO-5-12 (AC1/AC3): a plan run's page is the unified pipeline
+    /// page — one plane-labeled progress strip, the execution generation
+    /// as an anchored section, the child's events merged into the one
+    /// plane-labeled timeline — and it keeps refreshing while that
+    /// execution run is still moving even though the plan itself settled.
     #[test]
     fn detail_inlines_dispatched_execution_runs_on_the_plan_page() {
         const META: &str = "<meta http-equiv=\"refresh\" content=\"30\">";
@@ -3637,14 +4018,30 @@ mod tests {
                 &plan,
                 std::slice::from_ref(&child),
                 &HashMap::new(),
+                &[],
                 test_now(),
             ),
         }
         .render()
         .expect("detail template renders");
-        assert!(html.contains("<h2>Execution runs</h2>"));
-        assert!(html.contains(&format!("<a href=\"/runs/{EXEC_ID}\">execution run")));
-        assert!(html.contains("architect"), "child timeline is inlined");
+        assert!(html.contains("<h2>Stage attempts</h2>"));
+        assert!(
+            html.contains(&format!("id=\"execution-{EXEC_ID}\"")),
+            "the execution generation is an anchored section of the one page"
+        );
+        assert!(html.contains("generation 1 of 1"));
+        assert!(
+            html.contains("class=\"badge plane-plan\"") && html.contains(">plan</span>"),
+            "the pipeline strip labels the plan plane"
+        );
+        assert!(
+            html.contains("class=\"badge plane-exec\"") && html.contains(">execution</span>"),
+            "the pipeline strip labels the execution plane"
+        );
+        assert!(
+            html.contains("architect"),
+            "the child's events merge into the unified timeline"
+        );
         assert!(
             html.contains(META),
             "the plan page refreshes while its execution run is active"
@@ -3666,6 +4063,7 @@ mod tests {
                 &plan,
                 std::slice::from_ref(&stopped_child),
                 &HashMap::new(),
+                &[],
                 test_now(),
             ),
         }
@@ -3673,6 +4071,290 @@ mod tests {
         .expect("detail template renders");
         assert!(html.contains("This run has stopped: escalated at gate code."));
         assert!(!html.contains("http-equiv=\"refresh\""));
+    }
+
+    /// A stage event with a chosen name and instant, for merged-timeline
+    /// ordering scenarios.
+    fn named_stage_event(name: &str, epoch: i64) -> TimelineEvent {
+        match stage_event("evidence-envelope.v1", Vec::new(), Vec::new()) {
+            TimelineEvent::Stage {
+                stage_id,
+                stage_kind,
+                verdict,
+                verdict_kind,
+                attempts,
+                execution_plane,
+                defects,
+                artifacts,
+                model_invocations,
+                spend,
+                schema_version,
+                ..
+            } => TimelineEvent::Stage {
+                at: Utc.timestamp_opt(epoch, 0).unwrap(),
+                stage_id,
+                name: name.to_owned(),
+                stage_kind,
+                verdict,
+                verdict_kind,
+                attempts,
+                started_at: Utc.timestamp_opt(epoch - 5, 0).unwrap(),
+                ended_at: Utc.timestamp_opt(epoch - 2, 0).unwrap(),
+                execution_plane,
+                defects,
+                artifacts,
+                model_invocations,
+                spend,
+                schema_version,
+            },
+            _ => unreachable!("stage_event builds a stage event"),
+        }
+    }
+
+    /// MAMBO-5-12 (AC3): the unified timeline merges both planes' events
+    /// into one newest-first order, labels every entry with its plane,
+    /// and drops nothing.
+    #[test]
+    fn merged_timeline_orders_both_planes_and_drops_nothing() {
+        let plan = RunDetail {
+            summary: summary(PLAN_ID, Queue::Terminal),
+            events: vec![
+                named_stage_event("architect", 1_766_992_100),
+                named_stage_event("tickets", 1_766_992_300),
+            ],
+            spend: RunSpend::zero(),
+        };
+        let mut child_summary = summary(EXEC_ID, Queue::InFlight);
+        child_summary.parent_request_id = Some(PLAN_ID.to_owned());
+        let child = RunDetail {
+            summary: child_summary,
+            events: vec![
+                named_stage_event("code", 1_766_992_200),
+                named_stage_event("test", 1_766_992_400),
+            ],
+            spend: RunSpend::zero(),
+        };
+        let view = DetailView::from_detail(
+            &plan,
+            std::slice::from_ref(&child),
+            &HashMap::new(),
+            &[],
+            test_now(),
+        );
+        let order: Vec<(&str, &str)> = view
+            .events
+            .iter()
+            .map(|entry| {
+                (
+                    entry.plane.as_str(),
+                    entry.event.stage.as_ref().expect("stage").name.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            order,
+            [
+                ("execution", "test"),
+                ("plan", "tickets"),
+                ("execution", "code"),
+                ("plan", "architect"),
+            ],
+            "every event of both planes, merged newest-first, plane-labeled"
+        );
+        assert!(
+            view.events
+                .iter()
+                .all(|entry| !entry.plane_class.is_empty()),
+            "merged entries carry a plane badge class"
+        );
+
+        // A run with no children keeps its unlabeled timeline.
+        let solo = DetailView::from_detail(&plan, &[], &HashMap::new(), &[], test_now());
+        assert!(solo.events.iter().all(|entry| entry.plane.is_empty()));
+        assert!(solo.planes.is_empty());
+        assert!(solo.pipeline_spend.is_none());
+    }
+
+    /// MAMBO-5-12 (AC4): pipeline spend reports each plane's own
+    /// aggregate verbatim and their sum as the pipeline total.
+    #[test]
+    fn pipeline_spend_splits_planes_and_sums_the_total() {
+        let plan_spend = RunSpend {
+            cost_usd: 1.25,
+            input_tokens: 1000,
+            cached_input_tokens: 100,
+            output_tokens: 200,
+            invocations: 3,
+        };
+        let exec_spend = RunSpend {
+            cost_usd: 2.50,
+            input_tokens: 4000,
+            cached_input_tokens: 400,
+            output_tokens: 800,
+            invocations: 7,
+        };
+        let plan = RunDetail {
+            summary: summary(PLAN_ID, Queue::Terminal),
+            events: Vec::new(),
+            spend: plan_spend.clone(),
+        };
+        let mut child_summary = summary(EXEC_ID, Queue::InFlight);
+        child_summary.parent_request_id = Some(PLAN_ID.to_owned());
+        let child = RunDetail {
+            summary: child_summary,
+            events: Vec::new(),
+            spend: exec_spend.clone(),
+        };
+        let view = DetailView::from_detail(
+            &plan,
+            std::slice::from_ref(&child),
+            &HashMap::new(),
+            &[],
+            test_now(),
+        );
+        let pipeline = view.pipeline_spend.expect("pipeline spend");
+        let expected_plan = SpendTotalsView::from_spend(&plan_spend);
+        let expected_exec = SpendTotalsView::from_spend(&exec_spend);
+        let expected_total = SpendTotalsView::from_spend(&RunSpend {
+            cost_usd: 3.75,
+            input_tokens: 5000,
+            cached_input_tokens: 500,
+            output_tokens: 1000,
+            invocations: 10,
+        });
+        assert_eq!(pipeline.plan.cost_usd, expected_plan.cost_usd);
+        assert_eq!(pipeline.execution.cost_usd, expected_exec.cost_usd);
+        assert_eq!(pipeline.total.cost_usd, expected_total.cost_usd);
+        assert_eq!(pipeline.total.input_tokens, expected_total.input_tokens);
+        assert_eq!(
+            pipeline.total.cached_input_tokens,
+            expected_total.cached_input_tokens
+        );
+        assert_eq!(pipeline.total.output_tokens, expected_total.output_tokens);
+        assert_eq!(pipeline.total.invocations, expected_total.invocations);
+    }
+
+    /// MAMBO-5-12 (AC7): a re-armed pipeline groups every generation on
+    /// the one page — newest first, each an anchored section with its
+    /// ordinal — and the merged timeline disambiguates the generations'
+    /// plane labels with their short ids.
+    #[test]
+    fn re_armed_generations_group_newest_first_on_one_page() {
+        const EXEC2_ID: &str = "0193c9e4-7f3a-7000-8000-00000000e4ed";
+        let plan = RunDetail {
+            summary: summary(PLAN_ID, Queue::Terminal),
+            events: Vec::new(),
+            spend: RunSpend::zero(),
+        };
+        let mut first = summary(EXEC_ID, Queue::Escalated);
+        first.parent_request_id = Some(PLAN_ID.to_owned());
+        let mut second = summary(EXEC2_ID, Queue::InFlight);
+        second.parent_request_id = Some(PLAN_ID.to_owned());
+        // Dispatch order: oldest generation first.
+        let children = [
+            RunDetail {
+                summary: first,
+                events: vec![named_stage_event("code", 1_766_992_100)],
+                spend: RunSpend::zero(),
+            },
+            RunDetail {
+                summary: second,
+                events: vec![named_stage_event("code", 1_766_992_200)],
+                spend: RunSpend::zero(),
+            },
+        ];
+        let view = DetailView::from_detail(&plan, &children, &HashMap::new(), &[], test_now());
+        assert_eq!(
+            view.children
+                .iter()
+                .map(|child| (child.generation, child.summary.request_id.as_str()))
+                .collect::<Vec<_>>(),
+            [(2, EXEC2_ID), (1, EXEC_ID)],
+            "generations render newest first"
+        );
+        assert!(view.children.iter().all(|child| child.generations == 2));
+        assert!(
+            view.events
+                .iter()
+                .filter(|entry| entry.plane != "plan")
+                .all(|entry| entry.plane.starts_with("execution ")),
+            "multi-generation plane labels carry the generation's short id"
+        );
+        let html = DetailTemplate {
+            depths: QueueDepths::tally(std::slice::from_ref(&plan.summary)),
+            run: view,
+        }
+        .render()
+        .expect("detail template renders");
+        assert!(html.contains(&format!("id=\"execution-{EXEC_ID}\"")));
+        assert!(html.contains(&format!("id=\"execution-{EXEC2_ID}\"")));
+        let newest = html
+            .find("generation 2 of 2")
+            .expect("newest generation badge");
+        let oldest = html
+            .find("generation 1 of 2")
+            .expect("oldest generation badge");
+        assert!(newest < oldest, "the newest generation leads the page");
+        assert!(
+            html.contains("generation 2 of 2 ("),
+            "the pipeline strip names the generation it shows"
+        );
+    }
+
+    /// MAMBO-5-12 (AC2): fix attempts carry a debug-loop note naming the
+    /// exact test/review verdict that provoked them, and deterministic
+    /// test attempts are flagged as agentless.
+    #[test]
+    fn fix_attempts_name_the_verdict_that_provoked_them() {
+        let base = test_now() - chrono::Duration::seconds(900);
+        let step = |offset: i64| base + chrono::Duration::seconds(offset);
+        let rollups = vec![
+            test_rollup("code", 1, Some("pass"), step(0), Some(step(10)), Some(1.0)),
+            test_rollup("test", 1, Some("fail"), step(20), Some(step(30)), None),
+            test_rollup("fix", 1, Some("pass"), step(40), Some(step(50)), Some(2.0)),
+            test_rollup("test", 2, Some("fail"), step(60), Some(step(70)), None),
+            test_rollup("fix", 2, Some("pass"), step(80), Some(step(90)), Some(2.0)),
+            test_rollup(
+                "review",
+                1,
+                Some("hold"),
+                step(100),
+                Some(step(110)),
+                Some(0.5),
+            ),
+            test_rollup("fix", 3, None, step(120), None, None),
+        ];
+        let attempts = HashMap::from([(EXEC_ID.to_owned(), rollups)]);
+        let views = attempt_views(EXEC_ID, &attempts, test_now());
+        let notes: Vec<&str> = views
+            .iter()
+            .filter(|view| view.stage_name == "fix")
+            .map(|view| view.loop_note.as_str())
+            .collect();
+        assert_eq!(
+            notes,
+            [
+                "debug loop — fixing test attempt 1 (fail)",
+                "debug loop — fixing test attempt 2 (fail)",
+                "debug loop — fixing review attempt 1 (hold)",
+            ],
+            "two test→fix cycles and a review→fix read as distinct loops"
+        );
+        assert!(
+            views
+                .iter()
+                .filter(|view| view.stage_name == "test")
+                .all(|view| view.deterministic),
+            "the deterministic test stage is flagged as agentless"
+        );
+        assert!(
+            views
+                .iter()
+                .filter(|view| view.stage_name != "test")
+                .all(|view| !view.deterministic
+                    && (view.stage_name == "fix" || view.loop_note.is_empty())),
+            "non-fix, non-test attempts carry no loop note"
+        );
     }
 
     // -- SALSA-3-41: live stage heartbeat and operation timeline. --
@@ -3720,13 +4402,17 @@ mod tests {
             summary("waiting", Queue::AwaitingRatification),
             summary("esc", Queue::Escalated),
         ];
-        assert_eq!(
-            heartbeat_ids(&summaries, None),
-            ["flight", "waiting", "esc"]
-        );
-        assert_eq!(heartbeat_ids(&summaries, Some(Queue::InFlight)), ["flight"]);
-        assert!(heartbeat_ids(&summaries, Some(Queue::Terminal)).is_empty());
-        assert!(heartbeat_ids(&[], None).is_empty());
+        assert_eq!(heartbeat_ids(&summaries), ["flight", "waiting", "esc"]);
+        assert!(heartbeat_ids(&[]).is_empty());
+
+        // The index reads heartbeats for its rendered rows' live ids: a
+        // collapsed pipeline polls the execution run that is moving.
+        let plan = summary(PLAN_ID, Queue::Terminal);
+        let mut exec = summary(EXEC_ID, Queue::InFlight);
+        exec.parent_request_id = Some(PLAN_ID.to_owned());
+        let listing = [exec, plan];
+        let rows = lineage_rows(&listing, None, test_now(), &HashMap::new());
+        assert_eq!(row_heartbeat_ids(&rows), [EXEC_ID]);
     }
 
     /// AC1: an in-flight index row renders the heartbeat — call count,
@@ -3905,7 +4591,7 @@ mod tests {
         )]);
         let html = DetailTemplate {
             depths: QueueDepths::tally(std::slice::from_ref(&detail.summary)),
-            run: DetailView::from_detail(&detail, &[], &HashMap::new(), now)
+            run: DetailView::from_detail(&detail, &[], &HashMap::new(), &[], now)
                 .with_live(&heartbeats, now)
                 .with_attempts(&attempts, now),
         }
@@ -3952,7 +4638,7 @@ mod tests {
         };
         let html = DetailTemplate {
             depths: QueueDepths::tally(std::slice::from_ref(&detail.summary)),
-            run: DetailView::from_detail(&detail, &[], &HashMap::new(), now)
+            run: DetailView::from_detail(&detail, &[], &HashMap::new(), &[], now)
                 .with_live(&HashMap::new(), now)
                 .with_attempts(&HashMap::new(), now),
         }
@@ -4002,9 +4688,15 @@ mod tests {
         )]);
         let html = DetailTemplate {
             depths: QueueDepths::tally(std::slice::from_ref(&plan.summary)),
-            run: DetailView::from_detail(&plan, std::slice::from_ref(&child), &HashMap::new(), now)
-                .with_live(&heartbeats, now)
-                .with_attempts(&attempts, now),
+            run: DetailView::from_detail(
+                &plan,
+                std::slice::from_ref(&child),
+                &HashMap::new(),
+                &[],
+                now,
+            )
+            .with_live(&heartbeats, now)
+            .with_attempts(&attempts, now),
         }
         .render()
         .expect("detail template renders");
@@ -4096,7 +4788,7 @@ mod tests {
             events: Vec::new(),
             spend: RunSpend::zero(),
         };
-        let mut view = DetailView::from_detail(&detail, &[], &HashMap::new(), now);
+        let mut view = DetailView::from_detail(&detail, &[], &HashMap::new(), &[], now);
         view.summary.banner.family = "working";
         view.summary.banner.next = "next: review".to_owned();
         assert!(

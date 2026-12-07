@@ -5,6 +5,17 @@
 <span class="action-banner action-{{ b.family }}">{{ b.text }}{% if !b.command.is_empty() %} <code class="mono">{{ b.command }}</code>{% endif %}{% if !b.next.is_empty() %} <span class="banner-next">{{ b.next }}</span>{% endif %}</span>
 {% endmacro %}
 
+{# MAMBO-5-12: bare segment chips — the unified pipeline strip renders
+   each plane's segments with the exact chip markup the per-run strip
+   uses (same states, same per-stage links). #}
+{% macro chips(segments) %}
+<ul class="strip">
+  {% for seg in segments %}
+  <li class="seg-{{ seg.state }}{% if seg.pulse %} seg-pulse{% endif %}" title="{{ seg.title }}">{% if let Some(link) = seg.link %}<a href="/runs/{{ link.request_id|urlencode_strict }}/stages/{{ seg.name }}/attempts/{{ link.attempt }}">{{ seg.name }}</a>{% else %}{{ seg.name }}{% endif %}{% if !seg.label.is_empty() %} · {{ seg.label }}{% endif %}</li>
+  {% endfor %}
+</ul>
+{% endmacro %}
+
 {% macro strip(progress) %}
 {% if progress.resumed %}
 <span class="badge queue-in-flight">resumed</span>

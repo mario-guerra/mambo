@@ -11,8 +11,8 @@
   {% for row in rows %}
   <li>
   <section class="event event-operation">
-    <h3><span class="badge {{ row.role_class }}">{{ row.role_label }}</span> <a class="mono stage-raw" href="/runs/{{ row.request_id|urlencode_strict }}/stages/{{ row.stage_name|urlencode_strict }}/attempts/{{ row.attempt }}">{{ row.stage_name }}</a> <span class="badge badge-sub">attempt {{ row.attempt }}</span> <span class="badge {{ row.outcome_class }}">{{ row.outcome }}</span></h3>
-    <p class="muted">dispatched <span title="{{ row.dispatched_at }}">{{ row.dispatched_age }}</span>{% if !row.completed_age.is_empty() %} · completed <span title="{{ row.completed_at }}">{{ row.completed_age }}</span>{% endif %} · cost {{ row.cost }}</p>
+    <h3><span class="badge {{ row.role_class }}">{{ row.role_label }}</span> <a class="mono stage-raw" href="/runs/{{ row.request_id|urlencode_strict }}/stages/{{ row.stage_name|urlencode_strict }}/attempts/{{ row.attempt }}">{{ row.stage_name }}</a> <span class="badge badge-sub">attempt {{ row.attempt }}</span> <span class="badge {{ row.outcome_class }}">{{ row.outcome }}</span>{% if row.deterministic %} <span class="badge badge-sub">deterministic — no agent</span>{% endif %}</h3>
+    <p class="muted">dispatched <span title="{{ row.dispatched_at }}">{{ row.dispatched_age }}</span>{% if !row.completed_age.is_empty() %} · completed <span title="{{ row.completed_at }}">{{ row.completed_age }}</span>{% endif %} · cost {{ row.cost }}{% if !row.loop_note.is_empty() %} · <span class="loop-note">{{ row.loop_note }}</span>{% endif %}</p>
   </section>
   </li>
   {% endfor %}
@@ -34,17 +34,20 @@
 {% endif %}
 {% endmacro %}
 
-{% macro timeline(events) %}
-{% if events.is_empty() %}
+{# MAMBO-5-12 (AC3): entries are plane-tagged — on a unified pipeline
+   page each event names the plane (plan / execution generation) it came
+   from; a run without children renders no plane badges. #}
+{% macro timeline(entries) %}
+{% if entries.is_empty() %}
 <p class="empty">No timeline events.</p>
 {% else %}
 <ol class="timeline">
-  {% for event in events %}
+  {% for entry in entries %}
   <li>
-  <section class="event event-{{ event.kind }}">
-    {% if let Some(stage) = event.stage %}
-    <h3>{{ stage.name }} <span class="badge {{ stage.verdict_class }}">{{ stage.verdict }}</span></h3>
-    <p class="muted"><span class="badge badge-sub">stage</span> <span title="{{ event.at }}">{{ event.age }}</span> · started <span title="{{ stage.started_at }}">{{ stage.started_age }}</span> · ended <span title="{{ stage.ended_at }}">{{ stage.ended_age }}</span></p>
+  <section class="event event-{{ entry.event.kind }}">
+    {% if let Some(stage) = entry.event.stage %}
+    <h3>{% if !entry.plane.is_empty() %}<span class="badge {{ entry.plane_class }}">{{ entry.plane }}</span> {% endif %}{{ stage.name }} <span class="badge {{ stage.verdict_class }}">{{ stage.verdict }}</span></h3>
+    <p class="muted"><span class="badge badge-sub">stage</span> <span title="{{ entry.event.at }}">{{ entry.event.age }}</span> · started <span title="{{ stage.started_at }}">{{ stage.started_age }}</span> · ended <span title="{{ stage.ended_at }}">{{ stage.ended_age }}</span></p>
     <p class="meta muted">{{ stage.meta }}</p>
     {% if !stage.defects.is_empty() %}
     <details class="defects">
@@ -64,9 +67,9 @@
     </ul>
     {% endif %}
     {% else %}
-    <h3><span class="badge badge-sub">{{ event.kind }}</span> <span title="{{ event.at }}">{{ event.age }}</span> <span class="muted">{{ event.at }}</span></h3>
+    <h3>{% if !entry.plane.is_empty() %}<span class="badge {{ entry.plane_class }}">{{ entry.plane }}</span> {% endif %}<span class="badge badge-sub">{{ entry.event.kind }}</span> <span title="{{ entry.event.at }}">{{ entry.event.age }}</span> <span class="muted">{{ entry.event.at }}</span></h3>
     <dl>
-      {% for field in event.fields %}
+      {% for field in entry.event.fields %}
       <dt>{{ field.name }}</dt>
       <dd>{{ field.value }}</dd>
       {% endfor %}
@@ -99,6 +102,19 @@
   <span class="badge badge-sub">{{ run.summary.sub_status }}</span>
 </p>
 <p class="run-action">{% call prog::banner(run.summary.banner) %}{% endcall %}</p>
+{% if !run.planes.is_empty() %}
+{# MAMBO-5-12 (AC1): the unified pipeline strip — one progress strip
+   spanning the plan plane and the newest execution generation. #}
+<section class="run-progress pipeline">
+  {% for plane in run.planes %}
+  <div class="pipeline-plane">
+    <span class="plane-label badge {% if loop.first %}plane-plan{% else %}plane-exec{% endif %}">{{ plane.label }}</span>
+    {% call prog::chips(plane.segments.as_slice()) %}{% endcall %}
+  </div>
+  {% endfor %}
+  <p class="muted">last evidence {{ run.summary.last_activity_age }}</p>
+</section>
+{% else %}
 {% if let Some(progress) = run.summary.progress %}
 <section class="run-progress">
   {% call prog::strip(progress) %}{% endcall %}
@@ -109,11 +125,15 @@
   <p class="muted">last evidence {{ run.summary.last_activity_age }} · last durable signal {{ progress.last_signal_age }}</p>
 </section>
 {% endif %}
+{% endif %}
 {% if let Some(beat) = run.summary.heartbeat %}
 <p class="heartbeat">{% call heart::line(beat, beat.detail_line) %}{% endcall %}</p>
 {% endif %}
 {% if let Some(parent) = run.summary.parent %}
-<p class="lineage">Execution run dispatched by plan run <a class="mono" href="/runs/{{ parent.request_id|urlencode_strict }}" title="{{ parent.request_id }}">{{ parent.request_id_short }}</a>.</p>
+{# MAMBO-5-12 (AC5): a resolvable parent means the request already
+   redirected to the unified page, so a parent rendered here is an
+   orphan's — flagged, named as plain text, never a dead link. #}
+<p class="lineage"><span class="badge queue-awaiting">orphan execution</span> Dispatched by plan run <span class="mono" title="{{ parent.request_id }}">{{ parent.request_id_short }}</span>, which is not in the run universe.</p>
 {% endif %}
 <div class="table-wrap">
 <table>
@@ -130,6 +150,43 @@
 </div>
 
 <h2>Spend</h2>
+{% if let Some(pipeline) = run.pipeline_spend %}
+{# MAMBO-5-12 (AC4): pipeline spend — per-plane split plus the pipeline
+   total; each plane row is that run's own aggregate rendered verbatim. #}
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>plane</th><th class="num">cost_usd</th><th class="num">input_tokens</th><th class="num">cached_input_tokens</th><th class="num">output_tokens</th><th class="num">invocations</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th><span class="badge plane-plan">plan</span></th>
+      <td class="num">{{ pipeline.plan.cost_usd }}</td>
+      <td class="num">{{ pipeline.plan.input_tokens }}</td>
+      <td class="num">{{ pipeline.plan.cached_input_tokens }}</td>
+      <td class="num">{{ pipeline.plan.output_tokens }}</td>
+      <td class="num">{{ pipeline.plan.invocations }}</td>
+    </tr>
+    <tr>
+      <th><span class="badge plane-exec">execution</span></th>
+      <td class="num">{{ pipeline.execution.cost_usd }}</td>
+      <td class="num">{{ pipeline.execution.input_tokens }}</td>
+      <td class="num">{{ pipeline.execution.cached_input_tokens }}</td>
+      <td class="num">{{ pipeline.execution.output_tokens }}</td>
+      <td class="num">{{ pipeline.execution.invocations }}</td>
+    </tr>
+    <tr class="pipeline-total">
+      <th>pipeline total</th>
+      <td class="num">{{ pipeline.total.cost_usd }}</td>
+      <td class="num">{{ pipeline.total.input_tokens }}</td>
+      <td class="num">{{ pipeline.total.cached_input_tokens }}</td>
+      <td class="num">{{ pipeline.total.output_tokens }}</td>
+      <td class="num">{{ pipeline.total.invocations }}</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+{% else %}
 <div class="table-wrap">
 <table>
   <thead>
@@ -146,37 +203,30 @@
   </tbody>
 </table>
 </div>
-
-{% if !run.attempts.is_empty() %}
-<h2>Stage attempts</h2>
-<p class="muted">Dispatch order — every recorded attempt with its verdict and attributed cost; each stage links to its inspection view.</p>
-{% call attempts(run.attempts.as_slice()) %}{% endcall %}
 {% endif %}
-
-{% if !run.transcripts.is_empty() %}
-<h2>Agent transcripts</h2>
-{% call transcripts(run.transcripts.as_slice()) %}{% endcall %}
-{% endif %}
-
-<h2>Timeline</h2>
-{% call timeline(run.events.as_slice()) %}{% endcall %}
 
 {% if !run.children.is_empty() %}
-<h2>Execution runs</h2>
-<p class="lineage">This plan dispatched execution under the request id(s) below; their phases continue the pipeline shown above.</p>
+{# MAMBO-5-12 (AC2/AC7): ONE stage-attempts section for the whole
+   pipeline — the plan plane's attempts, then every execution generation
+   (newest first), each generation a labeled, anchored group. #}
+<h2>Stage attempts</h2>
+<p class="muted">Every recorded attempt across the pipeline — plan plane first, then each execution generation (newest first); each stage links to its inspection view.</p>
+{% if !run.attempts.is_empty() %}
+<section class="plane-group">
+  <h3><span class="badge plane-plan">plan</span></h3>
+  {% call attempts(run.attempts.as_slice()) %}{% endcall %}
+</section>
+{% endif %}
 {% for child in run.children %}
-<section class="child-run" data-request-id="{{ child.summary.request_id }}" data-fingerprint="{{ child.summary.fingerprint }}">
+<section class="child-run" id="execution-{{ child.summary.request_id }}" data-request-id="{{ child.summary.request_id }}" data-fingerprint="{{ child.summary.fingerprint }}">
   <h3 class="mono" title="{{ child.summary.request_id }}">
-    <a href="/runs/{{ child.summary.request_id|urlencode_strict }}">execution run {{ child.summary.request_id_short }}</a>
+    <span class="badge plane-exec">execution</span>
+    <span>run {{ child.summary.request_id_short }}</span>
+    <span class="badge badge-sub">generation {{ child.generation }} of {{ child.generations }}</span>
     <span class="badge {{ child.summary.queue_class }}">{{ child.summary.queue }}</span>
     <span class="badge badge-sub">{{ child.summary.sub_status }}</span>
   </h3>
   <p class="run-action">{% call prog::banner(child.summary.banner) %}{% endcall %}</p>
-  {% if let Some(progress) = child.summary.progress %}
-  <div class="run-progress">
-    {% call prog::strip(progress) %}{% endcall %}
-  </div>
-  {% endif %}
   {% if let Some(beat) = child.summary.heartbeat %}
   <p class="heartbeat">{% call heart::line(beat, beat.detail_line) %}{% endcall %}</p>
   {% endif %}
@@ -185,8 +235,24 @@
   {% endif %}
   {% call attempts(child.attempts.as_slice()) %}{% endcall %}
   {% call transcripts(child.transcripts.as_slice()) %}{% endcall %}
-  {% call timeline(child.events.as_slice()) %}{% endcall %}
 </section>
 {% endfor %}
+{% else %}
+{% if !run.attempts.is_empty() %}
+<h2>Stage attempts</h2>
+<p class="muted">Dispatch order — every recorded attempt with its verdict and attributed cost; each stage links to its inspection view.</p>
+{% call attempts(run.attempts.as_slice()) %}{% endcall %}
 {% endif %}
+{% endif %}
+
+{% if !run.transcripts.is_empty() %}
+<h2>Agent transcripts</h2>
+{% call transcripts(run.transcripts.as_slice()) %}{% endcall %}
+{% endif %}
+
+<h2>Timeline</h2>
+{% if !run.children.is_empty() %}
+<p class="muted">Merged across the pipeline — every plan and execution event in time order, newest first, labeled by plane.</p>
+{% endif %}
+{% call timeline(run.events.as_slice()) %}{% endcall %}
 {% endblock %}
