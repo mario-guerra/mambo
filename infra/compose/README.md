@@ -105,8 +105,9 @@ clear it.
    the SHA you built in step 1:
 
    ```bash
-   curl -s -X POST http://127.0.0.1:8080/EndpointIdentity/identity \
-     -H 'Content-Type: application/json' | jq .
+   # No Content-Type header: the handler takes no input and the ingress
+   # rejects a non-empty content type on empty-input calls.
+   curl -s -X POST http://127.0.0.1:8080/EndpointIdentity/identity | jq .
    git rev-parse HEAD
    ```
 
