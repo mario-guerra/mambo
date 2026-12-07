@@ -80,6 +80,18 @@ fn attempt_budget(stage: &str) -> Option<u64> {
         .copied()
 }
 
+/// MAMBO-5-10: the per-stage drill-down address of one chip — present
+/// only for stages with durable operation rows (completed, held, and
+/// live attempts are addressable; pending and facts-only stages render
+/// unlinked). The template builds the href from these parts with the
+/// established `|urlencode_strict` discipline.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct SegmentLink {
+    pub(crate) request_id: String,
+    /// The latest recorded attempt for the stage.
+    pub(crate) attempt: i64,
+}
+
 /// One segment of the pipeline strip, display-ready.
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct SegmentView {
@@ -93,6 +105,8 @@ pub(crate) struct SegmentView {
     pub(crate) title: String,
     /// Whether this segment pulses (the in-flight frontier only).
     pub(crate) pulse: bool,
+    /// MAMBO-5-10: the chip's per-stage view address, when one exists.
+    pub(crate) link: Option<SegmentLink>,
 }
 
 /// One run's live-progress view: the strip, the honest liveness fields,
@@ -374,12 +388,19 @@ pub(crate) fn run_progress(
                 if holds == 1 { "" } else { "s" }
             ));
         }
+        // MAMBO-5-10: durable operation rows make the stage attempt
+        // addressable — the chip links to the latest attempt's view.
+        let link = op_tallies.get(name).map(|tally| SegmentLink {
+            request_id: summary.request_id.clone(),
+            attempt: i64::try_from(tally.attempts.max(1)).unwrap_or(1),
+        });
         segments.push(SegmentView {
             name,
             state,
             label: label_parts.join(" · "),
             title,
             pulse,
+            link,
         });
     }
 
@@ -437,6 +458,11 @@ pub(crate) struct ActionBanner {
     /// The concrete operator command carrying the real request id; empty
     /// when no command is owed.
     pub(crate) command: String,
+    /// MAMBO-5-10: next-step guidance for a working execution run — what
+    /// follows the live stage per the deterministic verdict→transition
+    /// map. Presentation only; empty when the page has no attempt data
+    /// or no stage is live.
+    pub(crate) next: String,
 }
 
 /// Derives the run's single action banner. The optional progress view
@@ -464,6 +490,7 @@ pub(crate) fn action_banner(summary: &RunSummary, progress: Option<&ProgressView
                        publication"
                     .to_owned(),
                 command: String::new(),
+                next: String::new(),
             },
             SubStatus::GateParked(label) => ActionBanner {
                 family: "waiting",
@@ -472,6 +499,7 @@ pub(crate) fn action_banner(summary: &RunSummary, progress: Option<&ProgressView
                     label.strip_prefix("gate-parked:").unwrap_or(label)
                 ),
                 command: String::new(),
+                next: String::new(),
             },
             sub_status => working_banner(sub_status, active_stage, resumed),
         },
@@ -486,6 +514,7 @@ pub(crate) fn action_banner(summary: &RunSummary, progress: Option<&ProgressView
             }
             .to_owned(),
             command: format!("mambo execute {request_id}"),
+            next: String::new(),
         },
         Queue::Escalated => ActionBanner {
             family: "waiting",
@@ -502,11 +531,13 @@ pub(crate) fn action_banner(summary: &RunSummary, progress: Option<&ProgressView
                 ),
             },
             command: format!("mambo escalation resolve {request_id} ..."),
+            next: String::new(),
         },
         Queue::Terminal => ActionBanner {
             family: "ended",
             text: format!("ended — {}", summary.sub_status.label()),
             command: String::new(),
+            next: String::new(),
         },
     }
 }
@@ -537,6 +568,31 @@ fn working_banner(
         family: "working",
         text: format!("system working — {naming}; no action needed"),
         command: String::new(),
+        next: String::new(),
+    }
+}
+
+/// MAMBO-5-10: what follows the live execution stage, from the
+/// deterministic verdict→transition map (orchestrator semantics rendered,
+/// never re-decided): code → review; review → test gate on go, fix on
+/// hold (naming the upcoming fix attempt and the real remaining fix
+/// budget — the frozen contract's `budgets.cost_usd` minus recorded fix
+/// spend, floored at zero); fix → re-review; test → publication on pass,
+/// fix on fail. Pure in its arguments; empty for non-execution stages.
+pub(crate) fn next_step_note(active_stage: &str, fix_attempts: u64, fix_spent_usd: f64) -> String {
+    match active_stage {
+        "code" => "next: review".to_owned(),
+        "review" => {
+            let remaining = (crate::stage::fix_cost_budget() - fix_spent_usd).max(0.0);
+            format!(
+                "next: on go → test gate; on hold → fix (attempt {}, {} remaining)",
+                fix_attempts + 1,
+                present::format_usd(remaining)
+            )
+        }
+        "fix" => "next: re-review".to_owned(),
+        "test" => "next: on pass → publication; on fail → fix".to_owned(),
+        _ => String::new(),
     }
 }
 
@@ -998,6 +1054,74 @@ mod tests {
             "system working — resumed, in fix; no action needed"
         );
         assert!(banner.command.is_empty());
+    }
+
+    // -- MAMBO-5-10: chip links and next-step guidance. --
+
+    /// Stages with durable operation rows link to their latest attempt's
+    /// per-stage view; facts-only and pending stages render unlinked.
+    #[test]
+    fn segments_link_only_stages_with_operation_rows() {
+        let summary = summary(
+            "execute",
+            Queue::InFlight,
+            SubStatus::DispatchedAwaitingEvidence,
+            BASE + 300,
+        );
+        let facts = [fact("code", "report", 1, BASE + 300)];
+        let ops = [
+            op("code", 1, Some("report"), BASE, Some(BASE + 300)),
+            op("review", 1, Some("hold"), BASE + 310, Some(BASE + 500)),
+            op("review", 2, None, BASE + 710, None),
+        ];
+        let view = run_progress(&summary, &facts, &ops, at(BASE + 1010)).expect("exec strip");
+        let review_link = seg(&view, "review").link.as_ref().expect("review links");
+        assert_eq!(review_link.request_id, REQUEST_ID);
+        assert_eq!(review_link.attempt, 2, "the latest recorded attempt");
+        assert_eq!(seg(&view, "code").link.as_ref().expect("code").attempt, 1);
+        assert!(
+            seg(&view, "fix").link.is_none(),
+            "pending stages render unlinked"
+        );
+        // Facts-only stages (no durable operation row) stay unlinked:
+        // there is no addressable attempt to drill into.
+        let facts_only = run_progress(&summary, &facts, &[], at(BASE + 1010)).expect("strip");
+        assert!(facts_only.segments.iter().all(|s| s.link.is_none()));
+    }
+
+    /// AC5 fixture 1 — a running review names both next transitions with
+    /// the real remaining fix budget (the frozen contract's $40.00 minus
+    /// recorded fix spend) and the upcoming fix attempt number.
+    #[test]
+    fn next_step_for_a_running_review_names_both_transitions() {
+        assert_eq!(
+            next_step_note("review", 0, 0.0),
+            "next: on go → test gate; on hold → fix (attempt 1, $40.00 remaining)"
+        );
+        assert_eq!(
+            next_step_note("review", 1, 12.5),
+            "next: on go → test gate; on hold → fix (attempt 2, $27.50 remaining)"
+        );
+        // Overspend floors at zero — never a negative claim.
+        assert_eq!(
+            next_step_note("review", 3, 45.0),
+            "next: on go → test gate; on hold → fix (attempt 4, $0.00 remaining)"
+        );
+    }
+
+    /// AC5 fixture 2 — a running fix names re-review; the other
+    /// execution stages name their own successors; non-execution stages
+    /// stay quiet.
+    #[test]
+    fn next_step_for_the_other_stages() {
+        assert_eq!(next_step_note("fix", 1, 5.0), "next: re-review");
+        assert_eq!(next_step_note("code", 0, 0.0), "next: review");
+        assert_eq!(
+            next_step_note("test", 0, 0.0),
+            "next: on pass → publication; on fail → fix"
+        );
+        assert_eq!(next_step_note("architect", 0, 0.0), "");
+        assert_eq!(next_step_note("", 0, 0.0), "");
     }
 
     /// In-flight sub-statuses parked on an operator verb are honest:

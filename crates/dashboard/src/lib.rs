@@ -19,6 +19,7 @@
 mod heartbeat;
 mod present;
 mod progress;
+mod stage;
 mod transcript;
 
 use std::collections::{HashMap, HashSet};
@@ -44,6 +45,7 @@ use heartbeat::{HeartbeatView, StageHeartbeat};
 use progress::{ActionBanner, ProgressView, action_banner, run_progress};
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use stage::{AttemptRollup, FindingsView};
 use transcript::{TranscriptBlock, TranscriptLink};
 use uuid::Uuid;
 
@@ -114,6 +116,10 @@ pub fn router(state: DashboardState) -> Router {
         .route(
             "/runs/{request_id}/stages/{stage_id}/transcript",
             get(stage_transcript),
+        )
+        .route(
+            "/runs/{request_id}/stages/{stage_name}/attempts/{attempt}",
+            get(stage_view),
         )
         .route("/artifacts/{digest}", get(artifact))
         .route("/spend", get(spend))
@@ -379,6 +385,13 @@ async fn run_detail(
         Ok(links) => links,
         Err(error) => return database_error_page(&RunsError::Database(error)),
     };
+    // MAMBO-5-10: one batched, capability-gated attempt-rollup read over
+    // the same page run ids — the dispatch-ordered stage attempt history
+    // with per-attempt cost (AC4) and the banner's next-step note (AC5).
+    let attempts = match stage::attempt_rollups(&state.pool, &page_ids).await {
+        Ok(attempts) => attempts,
+        Err(error) => return database_error_page(&RunsError::Database(error)),
+    };
     // Render-time `now`, captured once per request after all store
     // reads succeed (SALSA-3-22 discovery §5.4).
     let now = Utc::now();
@@ -386,7 +399,8 @@ async fn run_detail(
     render(&DetailTemplate {
         depths: QueueDepths::tally(&summaries),
         run: DetailView::from_detail(&detail, &children, &progress_of, now)
-            .with_live(&inputs, &heartbeats, now)
+            .with_live(&heartbeats, now)
+            .with_attempts(&attempts, now)
             .with_transcripts(&transcripts),
     })
 }
@@ -413,6 +427,14 @@ async fn stage_transcript(
         Ok(None) => return not_found_page(),
         Err(error) => return database_error_page(&RunsError::Database(error)),
     };
+    // MAMBO-5-10: the pipeline strip's chips link to each stage's latest
+    // recorded attempt (AC1) — one batched rollup read for this run.
+    let attempts =
+        match stage::attempt_rollups(&state.pool, std::slice::from_ref(&request_id)).await {
+            Ok(attempts) => attempts,
+            Err(error) => return database_error_page(&RunsError::Database(error)),
+        };
+    let rollups = attempts.get(&request_id).map_or(&[] as &[_], Vec::as_slice);
     let blocks = transcript::tail_blocks(&tail.chunks);
     render(&TranscriptTemplate {
         depths: QueueDepths::tally(&summaries),
@@ -420,11 +442,11 @@ async fn stage_transcript(
             let (role_label, role_class) = present::stage_role(&tail.stage_name);
             TranscriptPageView {
                 request_id_short: present::short_request_id(&request_id),
+                pipeline: pipeline_strip(&tail.stage_name, rollups),
                 request_id,
                 stage_id,
                 role_label,
                 role_class,
-                pipeline: pipeline_strip(&tail.stage_name),
                 stage_name: tail.stage_name,
                 attempt: tail.attempt,
                 open: tail.open,
@@ -433,6 +455,118 @@ async fn stage_transcript(
                 blocks,
             }
         },
+    })
+}
+
+/// MAMBO-5-10: the per-stage inspection view — one stage attempt
+/// addressed by request id + stage name + attempt number. Metadata from
+/// its `execution_operations` row, the transcript window from
+/// `stage_transcripts` (the existing classified-line view; live tails
+/// keep refreshing), and output artifacts inline: `review.v1` as
+/// markdown prose, `review-findings.v1` as the drift-tolerant findings
+/// table, everything else listed by name/digest/size only. The request
+/// id is validated as a UUID and the attempt as a positive integer
+/// before any database access; an unknown triple is a 404.
+async fn stage_view(
+    State(state): State<DashboardState>,
+    Path((request_id, stage_name, attempt)): Path<(String, String, String)>,
+) -> Response {
+    if Uuid::parse_str(&request_id).is_err() {
+        return not_found_page();
+    }
+    let Ok(attempt) = attempt.parse::<i64>() else {
+        return not_found_page();
+    };
+    if attempt < 1 {
+        return not_found_page();
+    }
+    let summaries = match state.store.list(&RunsFilter::default()).await {
+        Ok(summaries) => summaries,
+        Err(error) => return database_error_page(&error),
+    };
+    let Some(summary) = summaries
+        .iter()
+        .find(|summary| summary.request_id == request_id)
+        .cloned()
+    else {
+        return not_found_page();
+    };
+    let attempts =
+        match stage::attempt_rollups(&state.pool, std::slice::from_ref(&request_id)).await {
+            Ok(attempts) => attempts,
+            Err(error) => return database_error_page(&RunsError::Database(error)),
+        };
+    let rollups = attempts.get(&request_id).map_or(&[] as &[_], Vec::as_slice);
+    let Some(rollup) = rollups
+        .iter()
+        .find(|rollup| rollup.stage_name == stage_name && rollup.attempt == attempt)
+        .cloned()
+    else {
+        return not_found_page();
+    };
+    // The run banner travels with the drill-down (ticket §2.5): the same
+    // progress inputs the run detail uses, scoped to this one run.
+    let page_summaries = vec![summary.clone()];
+    let inputs = match stage_inputs(&state.store, &page_summaries).await {
+        Ok(inputs) => inputs,
+        Err(error) => return database_error_page(&error),
+    };
+    // The transcript window (AC3): the existing classified-line view for
+    // probabilistic stages; deterministic stages run no agent at all.
+    let deterministic = stage::is_deterministic(&stage_name);
+    let transcript = if deterministic {
+        None
+    } else {
+        match transcript::transcript_tail(&state.pool, &request_id, &rollup.stage_id).await {
+            Ok(tail) => tail,
+            Err(error) => return database_error_page(&RunsError::Database(error)),
+        }
+    };
+    // Output artifacts: metadata (size) for every output, content only
+    // for the two review artifacts — bundle bytes are never rendered.
+    let digests: Vec<String> = rollup
+        .outputs
+        .iter()
+        .map(|output| output.digest.clone())
+        .collect();
+    let metas = match stage::artifact_metas(&state.pool, &digests).await {
+        Ok(metas) => metas,
+        Err(error) => return database_error_page(&RunsError::Database(error)),
+    };
+    let mut artifacts = Vec::with_capacity(rollup.outputs.len());
+    for output in &rollup.outputs {
+        let inline = matches!(output.name.as_str(), "review.v1" | "review-findings.v1")
+            && present::is_valid_digest(&output.digest);
+        let content = if inline {
+            match state.store.artifact(&output.digest).await {
+                Ok(blob) => blob.map(|blob| blob.content),
+                Err(error) => return database_error_page(&error),
+            }
+        } else {
+            None
+        };
+        artifacts.push(StageArtifactView::from_output(
+            output,
+            metas.get(&output.digest),
+            content.as_deref(),
+        ));
+    }
+    let now = Utc::now();
+    let progress_of = progress_map(&page_summaries, &inputs, now);
+    let progress = progress_of.get(&request_id);
+    let mut banner = action_banner(&summary, progress);
+    attach_next_step(&mut banner, progress, rollups);
+    render(&StageTemplate {
+        depths: QueueDepths::tally(&summaries),
+        view: StagePageView::new(
+            &request_id,
+            &rollup,
+            banner,
+            pipeline_strip(&stage_name, rollups),
+            transcript.as_ref(),
+            artifacts,
+            now,
+        ),
     })
 }
 
@@ -1096,11 +1230,12 @@ struct DetailView {
     /// clearly-joined section after the plan timeline so the full pipeline
     /// path reads on one page.
     children: Vec<ChildRunView>,
-    /// SALSA-3-41: durable `execution_operations` rows for this run,
-    /// newest dispatch first — provisioning/launch visibility between
-    /// dispatch and the first model call (AC4). Empty renders nothing:
-    /// runs without operations keep the existing layout unchanged.
-    operations: Vec<OperationView>,
+    /// MAMBO-5-10: the run's full stage attempt history — every durable
+    /// `execution_operations` row in dispatch order with its outcome and
+    /// attributed cost, each linking to the per-stage inspection view
+    /// (AC4). Empty renders nothing: runs without attempts keep the
+    /// existing layout unchanged.
+    attempts: Vec<AttemptView>,
     /// SALSA-3-42: one link per probabilistic stage with persisted
     /// transcript chunks. Empty renders nothing.
     transcripts: Vec<TranscriptLinkView>,
@@ -1136,25 +1271,47 @@ impl DetailView {
             refresh,
             stopped: stop_banner(detail),
             children,
-            operations: Vec::new(),
+            attempts: Vec::new(),
             transcripts: Vec::new(),
         }
     }
 
-    /// SALSA-3-41: attaches the live signals — the attribution heartbeat
-    /// for the run's and each inlined child's open stage (fingerprint
-    /// folded, AC5) and the durable operation timeline rows (AC4).
+    /// SALSA-3-41: attaches the live attribution heartbeat for the run's
+    /// and each inlined child's open stage (fingerprint folded, AC5).
     fn with_live(
         mut self,
-        inputs: &StageInputs,
         heartbeats: &HashMap<String, Vec<StageHeartbeat>>,
         now: DateTime<Utc>,
     ) -> Self {
         attach_heartbeats(std::slice::from_mut(&mut self.summary), heartbeats, now);
-        self.operations = operation_views(inputs.ops.get(&self.summary.request_id), now);
         for child in &mut self.children {
             attach_heartbeats(std::slice::from_mut(&mut child.summary), heartbeats, now);
-            child.operations = operation_views(inputs.ops.get(&child.summary.request_id), now);
+        }
+        self
+    }
+
+    /// MAMBO-5-10: attaches the stage attempt history for the run and
+    /// each inlined child (one batched read, AC4) and derives the
+    /// banner's next-step note from the active stage and the recorded
+    /// fix attempts/spend (AC5).
+    fn with_attempts(
+        mut self,
+        attempts: &HashMap<String, Vec<AttemptRollup>>,
+        now: DateTime<Utc>,
+    ) -> Self {
+        self.attempts = attempt_views(&self.summary.request_id, attempts, now);
+        attach_next_step(
+            &mut self.summary.banner,
+            self.summary.progress.as_ref(),
+            rollups_of(&self.summary.request_id, attempts),
+        );
+        for child in &mut self.children {
+            child.attempts = attempt_views(&child.summary.request_id, attempts, now);
+            attach_next_step(
+                &mut child.summary.banner,
+                child.summary.progress.as_ref(),
+                rollups_of(&child.summary.request_id, attempts),
+            );
         }
         self
     }
@@ -1214,60 +1371,109 @@ impl TranscriptLinkView {
     }
 }
 
-/// Newest dispatch first, matching the event timeline and transcript
-/// pages: the latest activity is always on top.
-fn operation_views(ops: Option<&Vec<StageOperation>>, now: DateTime<Utc>) -> Vec<OperationView> {
-    ops.into_iter()
-        .flatten()
-        .rev()
-        .map(|op| OperationView::from_operation(op, now))
+/// The run's rollups, or the empty slice when none were recorded.
+fn rollups_of<'a>(
+    request_id: &str,
+    attempts: &'a HashMap<String, Vec<AttemptRollup>>,
+) -> &'a [AttemptRollup] {
+    attempts.get(request_id).map_or(&[], Vec::as_slice)
+}
+
+/// MAMBO-5-10 (AC5): sets the working banner's next-step note from the
+/// pulsing (active) progress segment and the recorded fix attempts and
+/// spend. Non-working banners — waiting on operator, ended — carry no
+/// next step; the note is presentation only and excluded from the
+/// material-change fingerprint by construction.
+fn attach_next_step(
+    banner: &mut ActionBanner,
+    progress: Option<&ProgressView>,
+    rollups: &[AttemptRollup],
+) {
+    if banner.family != "working" {
+        return;
+    }
+    let Some(active) = progress.and_then(|progress| {
+        progress
+            .segments
+            .iter()
+            .find(|segment| segment.pulse)
+            .map(|segment| segment.name)
+    }) else {
+        return;
+    };
+    let fix: Vec<&AttemptRollup> = rollups
+        .iter()
+        .filter(|rollup| rollup.stage_name == "fix")
+        .collect();
+    let fix_spent = fix.iter().filter_map(|rollup| rollup.cost_usd).sum();
+    banner.next = progress::next_step_note(active, fix.len() as u64, fix_spent);
+}
+
+/// Dispatch order, matching the pipeline's own sequence: the attempt
+/// history reads top-to-bottom as the run actually unfolded (AC4).
+fn attempt_views(
+    request_id: &str,
+    attempts: &HashMap<String, Vec<AttemptRollup>>,
+    now: DateTime<Utc>,
+) -> Vec<AttemptView> {
+    rollups_of(request_id, attempts)
+        .iter()
+        .map(|rollup| AttemptView::from_rollup(request_id, rollup, now))
         .collect()
 }
 
-/// SALSA-3-41 — one durable `execution_operations` row on the detail
-/// page's per-stage operation timeline: stage name, attempt, dispatch
-/// and completion instants (relative age as display text, RFC 3339 in
-/// `title`), and the recorded outcome. An open row renders honestly as
-/// `in progress`.
-struct OperationView {
+/// MAMBO-5-10 — one durable `execution_operations` row on the detail
+/// page's stage attempt history: stage name, attempt, dispatch and
+/// completion instants (relative age as display text, RFC 3339 in
+/// `title`), the recorded outcome, and the attributed cost. An open row
+/// renders honestly as `in progress`. Each row links to the per-stage
+/// inspection view.
+struct AttemptView {
+    request_id: String,
     stage_name: String,
     role_label: String,
     role_class: &'static str,
     attempt: i64,
     outcome: String,
     outcome_class: &'static str,
+    /// Attributed model spend for this attempt; `-` when none recorded.
+    cost: String,
     dispatched_at: String,
     dispatched_age: String,
-    /// RFC 3339 completion instant; `-` while the operation is open.
+    /// RFC 3339 completion instant; `-` while the attempt is open.
     completed_at: String,
-    /// Relative completion age; empty while the operation is open (the
+    /// Relative completion age; empty while the attempt is open (the
     /// template renders the completion fragment only when present).
     completed_age: String,
 }
 
-impl OperationView {
-    fn from_operation(op: &StageOperation, now: DateTime<Utc>) -> Self {
-        let outcome = match (&op.stage_verdict, op.completed) {
+impl AttemptView {
+    fn from_rollup(request_id: &str, rollup: &AttemptRollup, now: DateTime<Utc>) -> Self {
+        let outcome = match (&rollup.verdict, rollup.open) {
             (Some(verdict), _) => verdict.clone(),
-            (None, true) => "completed".to_owned(),
-            (None, false) => "in progress".to_owned(),
+            (None, false) => "completed".to_owned(),
+            (None, true) => "in progress".to_owned(),
         };
-        let outcome_class = match &op.stage_verdict {
+        let outcome_class = match &rollup.verdict {
             Some(verdict) => present::verdict_class(verdict),
             None => "verdict-neutral",
         };
-        let (role_label, role_class) = present::stage_role(&op.stage_name);
+        let (role_label, role_class) = present::stage_role(&rollup.stage_name);
         Self {
-            stage_name: op.stage_name.clone(),
+            request_id: request_id.to_owned(),
+            stage_name: rollup.stage_name.clone(),
             role_label,
             role_class,
-            attempt: op.attempt,
+            attempt: rollup.attempt,
             outcome,
             outcome_class,
-            dispatched_at: ts(&op.dispatched_at),
-            dispatched_age: present::relative_age(now, op.dispatched_at),
-            completed_at: opt_ts(op.completed_at.as_ref()),
-            completed_age: op
+            cost: rollup
+                .cost_usd
+                .map_or_else(|| "-".to_owned(), present::format_usd),
+            dispatched_at: ts(&rollup.dispatched_at),
+            dispatched_age: present::relative_age(now, rollup.dispatched_at),
+            completed_at: opt_ts(rollup.completed_at.as_ref()),
+            completed_age: rollup
                 .completed_at
                 .map_or_else(String::new, |at| present::relative_age(now, at)),
         }
@@ -1286,8 +1492,8 @@ struct ChildRunView {
     events: Vec<EventView>,
     stopped: Option<String>,
     active: bool,
-    /// SALSA-3-41: the child's own operation timeline rows (AC4).
-    operations: Vec<OperationView>,
+    /// MAMBO-5-10: the child's own stage attempt history rows (AC4).
+    attempts: Vec<AttemptView>,
     /// SALSA-3-42: the child's own transcript links.
     transcripts: Vec<TranscriptLinkView>,
 }
@@ -1311,7 +1517,7 @@ impl ChildRunView {
                 .collect(),
             stopped: stop_banner(detail),
             active: queue_active(detail.summary.queue),
-            operations: Vec::new(),
+            attempts: Vec::new(),
             transcripts: Vec::new(),
         }
     }
@@ -1624,12 +1830,17 @@ struct PipelineStageView {
     role_label: String,
     role_class: &'static str,
     current: bool,
+    /// MAMBO-5-10: the stage's latest recorded attempt, when operation
+    /// rows exist — the chip links to that attempt's inspection view.
+    attempt: Option<i64>,
 }
 
 /// The execution pipeline strip for `stage_name`: all four execution
 /// stages in dispatch order with the viewed stage marked, or empty when
-/// the stage is not part of the execution pipeline.
-fn pipeline_strip(stage_name: &str) -> Vec<PipelineStageView> {
+/// the stage is not part of the execution pipeline. Stages with recorded
+/// attempts carry their latest attempt number so the chip can link to
+/// the per-stage inspection view (MAMBO-5-10).
+fn pipeline_strip(stage_name: &str, rollups: &[AttemptRollup]) -> Vec<PipelineStageView> {
     if present::execution_pipeline_position(stage_name).is_none() {
         return Vec::new();
     }
@@ -1642,6 +1853,11 @@ fn pipeline_strip(stage_name: &str) -> Vec<PipelineStageView> {
                 role_label,
                 role_class,
                 current: stage == stage_name,
+                attempt: rollups
+                    .iter()
+                    .filter(|rollup| rollup.stage_name == stage)
+                    .map(|rollup| rollup.attempt)
+                    .max(),
             }
         })
         .collect()
@@ -1652,6 +1868,142 @@ fn pipeline_strip(stage_name: &str) -> Vec<PipelineStageView> {
 struct TranscriptTemplate {
     depths: QueueDepths,
     view: TranscriptPageView,
+}
+
+/// MAMBO-5-10 — the per-stage inspection page's data: one attempt's
+/// operation metadata, its transcript window, and its output artifacts.
+struct StagePageView {
+    request_id: String,
+    request_id_short: String,
+    stage_name: String,
+    role_label: String,
+    role_class: &'static str,
+    attempt: i64,
+    open: bool,
+    /// Frozen-contract execution kind (`probabilistic`/`deterministic`);
+    /// `-` for stages outside the embedded contracts.
+    kind: String,
+    /// Configured harness label for probabilistic stages; `-` for
+    /// deterministic ones (no agent runs at all).
+    harness: String,
+    outcome: String,
+    outcome_class: &'static str,
+    cost: String,
+    dispatched_at: String,
+    dispatched_age: String,
+    completed_at: String,
+    completed_age: String,
+    stage_id: String,
+    banner: ActionBanner,
+    pipeline: Vec<PipelineStageView>,
+    /// Deterministic stages run no agent: the transcript section renders
+    /// an honest note instead of an empty window.
+    deterministic: bool,
+    /// The classified transcript window; `None` for deterministic stages
+    /// and for attempts without persisted transcript rows.
+    transcript: Option<StageTranscriptView>,
+    artifacts: Vec<StageArtifactView>,
+}
+
+/// The transcript window on the per-stage page: the same bounded,
+/// classified tail the transcript page renders.
+struct StageTranscriptView {
+    shown_chunks: i64,
+    total_chunks: i64,
+    blocks: Vec<TranscriptBlock>,
+}
+
+impl StagePageView {
+    fn new(
+        request_id: &str,
+        rollup: &AttemptRollup,
+        banner: ActionBanner,
+        pipeline: Vec<PipelineStageView>,
+        transcript: Option<&transcript::TranscriptTail>,
+        artifacts: Vec<StageArtifactView>,
+        now: DateTime<Utc>,
+    ) -> Self {
+        // Outcome/cost/instant presentation is shared with the detail
+        // page's attempt history — one rendering of the same facts.
+        let attempt = AttemptView::from_rollup(request_id, rollup, now);
+        Self {
+            request_id: request_id.to_owned(),
+            request_id_short: present::short_request_id(request_id),
+            stage_name: attempt.stage_name,
+            role_label: attempt.role_label,
+            role_class: attempt.role_class,
+            attempt: attempt.attempt,
+            open: rollup.open,
+            kind: stage::stage_kind(&rollup.stage_name)
+                .map_or_else(|| "-".to_owned(), str::to_owned),
+            harness: stage::harness_label(&rollup.stage_name).unwrap_or_else(|| "-".to_owned()),
+            outcome: attempt.outcome,
+            outcome_class: attempt.outcome_class,
+            cost: attempt.cost,
+            dispatched_at: attempt.dispatched_at,
+            dispatched_age: attempt.dispatched_age,
+            completed_at: attempt.completed_at,
+            completed_age: attempt.completed_age,
+            stage_id: rollup.stage_id.clone(),
+            banner,
+            pipeline,
+            deterministic: stage::is_deterministic(&rollup.stage_name),
+            transcript: transcript.map(|tail| StageTranscriptView {
+                shown_chunks: i64::try_from(tail.chunks.len()).unwrap_or(i64::MAX),
+                total_chunks: tail.total_chunks,
+                blocks: transcript::tail_blocks(&tail.chunks),
+            }),
+            artifacts,
+        }
+    }
+}
+
+/// MAMBO-5-10 — one output artifact on the per-stage page. The two
+/// review artifacts render inline (`review.v1` as sanitized markdown,
+/// `review-findings.v1` as the drift-tolerant findings table); everything
+/// else — patches, bundles — lists name/digest/size only, never bytes.
+struct StageArtifactView {
+    name: String,
+    digest: String,
+    /// `/artifacts/{digest}` for well-formed digests only.
+    href: Option<String>,
+    /// Stored size; `-` when the artifact row is absent.
+    size: String,
+    markdown: Option<String>,
+    findings: Option<FindingsView>,
+}
+
+impl StageArtifactView {
+    fn from_output(
+        output: &stage::OutputRef,
+        meta: Option<&stage::ArtifactMeta>,
+        content: Option<&[u8]>,
+    ) -> Self {
+        let markdown = (output.name == "review.v1")
+            .then(|| content.map(|bytes| stage::markdown_html(&String::from_utf8_lossy(bytes))))
+            .flatten();
+        let findings = (output.name == "review-findings.v1")
+            .then(|| content.map(stage::findings_view))
+            .flatten();
+        Self {
+            name: output.name.clone(),
+            digest: output.digest.clone(),
+            href: present::artifact_href(&output.digest),
+            size: meta.map_or_else(
+                || "-".to_owned(),
+                |meta| format!("{} bytes", meta.size_bytes),
+            ),
+            markdown,
+            findings,
+        }
+    }
+}
+
+#[derive(Template)]
+#[template(path = "stage.html")]
+struct StageTemplate {
+    depths: QueueDepths,
+    view: StagePageView,
 }
 
 #[derive(Template)]
@@ -3333,19 +3685,24 @@ mod tests {
         }
     }
 
-    fn test_op(
+    fn test_rollup(
         stage: &str,
+        attempt: i64,
         verdict: Option<&str>,
         dispatched: DateTime<Utc>,
         completed: Option<DateTime<Utc>>,
-    ) -> StageOperation {
-        StageOperation {
+        cost_usd: Option<f64>,
+    ) -> AttemptRollup {
+        AttemptRollup {
+            stage_id: format!("stage-{stage}-{attempt}"),
             stage_name: stage.to_owned(),
-            attempt: 1,
-            completed: completed.is_some(),
-            stage_verdict: verdict.map(str::to_owned),
+            attempt,
+            open: completed.is_none(),
+            verdict: verdict.map(str::to_owned),
             dispatched_at: dispatched,
             completed_at: completed,
+            cost_usd,
+            outputs: Vec::new(),
         }
     }
 
@@ -3498,12 +3855,13 @@ mod tests {
         assert_ne!(before[0].fingerprint, after[0].fingerprint);
     }
 
-    /// AC1/AC4: the detail page renders the open stage's heartbeat line
-    /// (model, calls, spend, tokens, age) and the per-stage operation
-    /// timeline (name, attempt, outcome, relative ages) newest dispatch
-    /// first, with an open operation honestly `in progress`.
+    /// The detail page renders the open stage's heartbeat line (model,
+    /// calls, spend, tokens, age) and the stage attempt history (name,
+    /// attempt, outcome, cost, relative ages) in dispatch order, with an
+    /// open attempt honestly `in progress` and each stage linking to its
+    /// inspection view (MAMBO-5-10 AC4).
     #[test]
-    fn detail_renders_heartbeat_line_and_operation_timeline() {
+    fn detail_renders_heartbeat_line_and_attempt_history() {
         let now = test_now();
         let detail = RunDetail {
             summary: uuid_summary(Queue::InFlight),
@@ -3511,23 +3869,29 @@ mod tests {
             spend: RunSpend::zero(),
         };
         let id = detail.summary.request_id.clone();
-        let inputs = StageInputs {
-            facts: HashMap::new(),
-            ops: HashMap::from([(
-                id.clone(),
-                vec![
-                    test_op(
-                        "architect",
-                        Some("pass"),
-                        now - chrono::Duration::seconds(180),
-                        Some(now - chrono::Duration::seconds(150)),
-                    ),
-                    test_op("builder", None, now - chrono::Duration::seconds(140), None),
-                ],
-            )]),
-        };
+        let attempts = HashMap::from([(
+            id.clone(),
+            vec![
+                test_rollup(
+                    "code",
+                    1,
+                    Some("pass"),
+                    now - chrono::Duration::seconds(180),
+                    Some(now - chrono::Duration::seconds(150)),
+                    Some(12.5),
+                ),
+                test_rollup(
+                    "review",
+                    1,
+                    None,
+                    now - chrono::Duration::seconds(140),
+                    None,
+                    None,
+                ),
+            ],
+        )]);
         let heartbeats = HashMap::from([(
-            id,
+            id.clone(),
             vec![test_beat(
                 "stage-open",
                 2,
@@ -3537,11 +3901,9 @@ mod tests {
         )]);
         let html = DetailTemplate {
             depths: QueueDepths::tally(std::slice::from_ref(&detail.summary)),
-            run: DetailView::from_detail(&detail, &[], &HashMap::new(), now).with_live(
-                &inputs,
-                &heartbeats,
-                now,
-            ),
+            run: DetailView::from_detail(&detail, &[], &HashMap::new(), now)
+                .with_live(&heartbeats, now)
+                .with_attempts(&attempts, now),
         }
         .render()
         .expect("detail template renders");
@@ -3550,56 +3912,57 @@ mod tests {
             "heartbeat detail line, got: {html}"
         );
         assert!(html.contains("active 12s ago"));
-        assert!(html.contains("<h2>Operations</h2>"));
-        let architect = html.find("architect").expect("architect operation");
-        let builder = html.find("builder").expect("builder operation");
+        assert!(html.contains("<h2>Stage attempts</h2>"));
+        let code = html
+            .find("/stages/code/attempts/1")
+            .expect("code attempt link");
+        let review = html
+            .find("/stages/review/attempts/1")
+            .expect("review attempt link");
+        assert!(code < review, "attempts render in dispatch order");
         assert!(
-            builder < architect,
-            "operations render newest dispatch first"
+            html.contains(&format!("/runs/{id}/stages/code/attempts/1")),
+            "each row links to the per-stage inspection view"
         );
         assert!(html.contains("attempt 1"));
         assert!(html.contains("verdict-pass\">pass"));
         assert!(
             html.contains("verdict-neutral\">in progress"),
-            "an open operation reads as in progress"
+            "an open attempt reads as in progress"
         );
+        assert!(html.contains("cost $12.50"), "attributed cost per attempt");
+        assert!(html.contains("cost -"), "no attribution renders as -");
         assert!(html.contains("dispatched <span"));
         assert!(html.contains("completed <span"));
     }
 
-    /// AC4: a run with no durable operation rows keeps the existing
-    /// detail layout — no Operations section at all.
+    /// A run with no durable operation rows keeps the existing detail
+    /// layout — no stage-attempts section at all.
     #[test]
-    fn detail_without_operations_renders_no_operations_section() {
+    fn detail_without_attempts_renders_no_attempt_section() {
         let now = test_now();
         let detail = RunDetail {
             summary: uuid_summary(Queue::InFlight),
             events: Vec::new(),
             spend: RunSpend::zero(),
         };
-        let inputs = StageInputs {
-            facts: HashMap::new(),
-            ops: HashMap::new(),
-        };
         let html = DetailTemplate {
             depths: QueueDepths::tally(std::slice::from_ref(&detail.summary)),
-            run: DetailView::from_detail(&detail, &[], &HashMap::new(), now).with_live(
-                &inputs,
-                &HashMap::new(),
-                now,
-            ),
+            run: DetailView::from_detail(&detail, &[], &HashMap::new(), now)
+                .with_live(&HashMap::new(), now)
+                .with_attempts(&HashMap::new(), now),
         }
         .render()
         .expect("detail template renders");
-        assert!(!html.contains("<h2>Operations</h2>"));
+        assert!(!html.contains("<h2>Stage attempts</h2>"));
         assert!(!html.contains("event-operation"));
     }
 
     /// Lineage: an inlined in-flight execution run carries its own
-    /// heartbeat and operation rows on the plan page, while the terminal
+    /// heartbeat and attempt rows on the plan page, while the terminal
     /// plan run itself renders no heartbeat.
     #[test]
-    fn detail_inlined_children_carry_their_own_heartbeat_and_operations() {
+    fn detail_inlined_children_carry_their_own_heartbeat_and_attempts() {
         let now = test_now();
         let plan = RunDetail {
             summary: summary(PLAN_ID, Queue::Terminal),
@@ -3613,18 +3976,17 @@ mod tests {
             events: Vec::new(),
             spend: RunSpend::zero(),
         };
-        let inputs = StageInputs {
-            facts: HashMap::new(),
-            ops: HashMap::from([(
-                EXEC_ID.to_owned(),
-                vec![test_op(
-                    "builder",
-                    None,
-                    now - chrono::Duration::seconds(90),
-                    None,
-                )],
-            )]),
-        };
+        let attempts = HashMap::from([(
+            EXEC_ID.to_owned(),
+            vec![test_rollup(
+                "code",
+                1,
+                None,
+                now - chrono::Duration::seconds(90),
+                None,
+                Some(0.05),
+            )],
+        )]);
         let heartbeats = HashMap::from([(
             EXEC_ID.to_owned(),
             vec![test_beat(
@@ -3637,18 +3999,350 @@ mod tests {
         let html = DetailTemplate {
             depths: QueueDepths::tally(std::slice::from_ref(&plan.summary)),
             run: DetailView::from_detail(&plan, std::slice::from_ref(&child), &HashMap::new(), now)
-                .with_live(&inputs, &heartbeats, now),
+                .with_live(&heartbeats, now)
+                .with_attempts(&attempts, now),
         }
         .render()
         .expect("detail template renders");
         assert!(html.contains("model test-model · 1 call · $0.05"));
         assert!(html.contains("active 5s ago"));
         assert!(html.contains("event-operation"));
-        assert!(html.contains("builder"));
+        assert!(html.contains(&format!("/runs/{EXEC_ID}/stages/code/attempts/1")));
         assert_eq!(
             html.matches("class=\"heartbeat\"").count(),
             1,
             "only the in-flight child renders a heartbeat line"
         );
+    }
+
+    /// MAMBO-5-10 AC5: a working banner on a run whose review stage is
+    /// live names both outgoing transitions with the real remaining fix
+    /// budget; non-working banners carry no next step.
+    #[test]
+    fn attach_next_step_names_transitions_for_working_banners_only() {
+        let segments = |pulsing: &str| -> ProgressView {
+            let summary = RunSummary {
+                request_id: EXEC_ID.to_owned(),
+                parent_request_id: None,
+                workflow_type: "execute".to_owned(),
+                ticket_path: "docs/tickets/phase-5/MAMBO-5-10.md".to_owned(),
+                risk_tier: "T2".to_owned(),
+                queue: Queue::InFlight,
+                sub_status: SubStatus::DispatchedAwaitingEvidence,
+                first_activity_at: test_now() - chrono::Duration::seconds(600),
+                last_activity_at: test_now() - chrono::Duration::seconds(30),
+                evidence_record_count: 2,
+            };
+            let ops = [StageOperation {
+                stage_name: pulsing.to_owned(),
+                attempt: 1,
+                completed: false,
+                stage_verdict: None,
+                dispatched_at: test_now() - chrono::Duration::seconds(30),
+                completed_at: None,
+            }];
+            run_progress(&summary, &[], &ops, test_now()).expect("execution strip")
+        };
+        let progress = segments("review");
+        let fix_history = vec![test_rollup(
+            "fix",
+            1,
+            Some("pass"),
+            test_now() - chrono::Duration::seconds(500),
+            Some(test_now() - chrono::Duration::seconds(400)),
+            Some(12.5),
+        )];
+        let mut working = ActionBanner {
+            family: "working",
+            text: "system working".to_owned(),
+            command: String::new(),
+            next: String::new(),
+        };
+        attach_next_step(&mut working, Some(&progress), &fix_history);
+        assert_eq!(
+            working.next,
+            "next: on go → test gate; on hold → fix (attempt 2, $27.50 remaining)"
+        );
+        let mut ended = ActionBanner {
+            family: "ended",
+            text: "ended".to_owned(),
+            command: String::new(),
+            next: String::new(),
+        };
+        attach_next_step(&mut ended, Some(&progress), &fix_history);
+        assert!(ended.next.is_empty(), "only working banners owe a next");
+        let mut no_pulse = ActionBanner {
+            family: "working",
+            text: "system working".to_owned(),
+            command: String::new(),
+            next: String::new(),
+        };
+        attach_next_step(&mut no_pulse, None, &fix_history);
+        assert!(no_pulse.next.is_empty(), "no active stage, no claim");
+    }
+
+    /// MAMBO-5-10: the banner's next-step note renders on the page while
+    /// staying out of the material-change fingerprint the polling client
+    /// compares.
+    #[test]
+    fn banner_next_renders_and_is_not_material() {
+        let now = test_now();
+        let detail = RunDetail {
+            summary: uuid_summary(Queue::InFlight),
+            events: Vec::new(),
+            spend: RunSpend::zero(),
+        };
+        let mut view = DetailView::from_detail(&detail, &[], &HashMap::new(), now);
+        view.summary.banner.family = "working";
+        view.summary.banner.next = "next: review".to_owned();
+        assert!(
+            !view.summary.fingerprint.contains("next: review"),
+            "the note never participates in the fingerprint"
+        );
+        let html = DetailTemplate {
+            depths: QueueDepths::tally(std::slice::from_ref(&detail.summary)),
+            run: view,
+        }
+        .render()
+        .expect("detail template renders");
+        assert!(
+            html.contains("<span class=\"banner-next\">next: review</span>"),
+            "the banner carries the next-step note"
+        );
+    }
+
+    // -- MAMBO-5-10: the per-stage inspection view. ----------------------
+
+    /// A malformed request id, a non-numeric attempt, and an attempt
+    /// below one are all 404s decided before any database access.
+    #[tokio::test]
+    async fn stage_view_validates_the_path_before_any_database_access() {
+        for path in [
+            "/runs/not-a-uuid/stages/review/attempts/1",
+            "/runs/0193c9e4-7f3a-7000-8000-0123456789ab/stages/review/attempts/two",
+            "/runs/0193c9e4-7f3a-7000-8000-0123456789ab/stages/review/attempts/0",
+            "/runs/0193c9e4-7f3a-7000-8000-0123456789ab/stages/review/attempts/-1",
+        ] {
+            let (status, _) = send(
+                offline_router(),
+                Request::get(path).body(Body::empty()).unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path} must be 404");
+        }
+    }
+
+    fn stage_fixture_rollup(stage: &str, outputs: Vec<stage::OutputRef>) -> AttemptRollup {
+        let now = test_now();
+        AttemptRollup {
+            stage_id: format!("stage-{stage}-2"),
+            stage_name: stage.to_owned(),
+            attempt: 2,
+            open: false,
+            verdict: Some("hold".to_owned()),
+            dispatched_at: now - chrono::Duration::seconds(300),
+            completed_at: Some(now - chrono::Duration::seconds(120)),
+            cost_usd: Some(3.25),
+            outputs,
+        }
+    }
+
+    /// AC2: the stage page renders the attempt's metadata — stage, kind,
+    /// harness, attempt, outcome, instants, cost, stage id — plus the run
+    /// banner and a back link to the run.
+    #[test]
+    fn stage_page_renders_attempt_metadata_and_run_context() {
+        let now = test_now();
+        let rollup = stage_fixture_rollup("review", Vec::new());
+        let html = StageTemplate {
+            depths: QueueDepths::tally(&[]),
+            view: StagePageView::new(
+                EXEC_ID,
+                &rollup,
+                ActionBanner {
+                    family: "working",
+                    text: "system working — review underway".to_owned(),
+                    command: String::new(),
+                    next: "next: on go → test gate; on hold → fix (attempt 1, $40.00 \
+                           remaining)"
+                        .to_owned(),
+                },
+                pipeline_strip("review", std::slice::from_ref(&rollup)),
+                None,
+                Vec::new(),
+                now,
+            ),
+        }
+        .render()
+        .expect("stage template renders");
+        assert!(html.contains("<th>stage</th>"));
+        assert!(html.contains("review"));
+        assert!(html.contains("<th>kind</th><td>probabilistic</td>"));
+        assert!(html.contains("<th>harness</th><td>codex</td>"));
+        assert!(html.contains("attempt 2"));
+        assert!(html.contains("verdict-hold\">hold"));
+        assert!(
+            html.contains("<td class=\"num\">$3.25</td>"),
+            "cost: {html}"
+        );
+        assert!(html.contains("stage-review-2"), "stage id shown");
+        assert!(
+            html.contains(&format!("href=\"/runs/{EXEC_ID}\"")),
+            "back link to the run"
+        );
+        assert!(
+            html.contains("system working — review underway"),
+            "the run banner travels with the drill-down"
+        );
+        assert!(
+            html.contains("banner-next"),
+            "next-step guidance on the stage page too"
+        );
+        assert!(
+            html.contains(&format!("/runs/{EXEC_ID}/stages/review/attempts/2")),
+            "the pipeline strip links recorded attempts"
+        );
+        assert!(
+            html.contains("No transcript recorded for this attempt."),
+            "a probabilistic stage without transcript rows says so"
+        );
+        assert!(html.contains("No output artifacts recorded for this attempt."));
+    }
+
+    /// AC1: `review.v1` renders inline as markdown prose and
+    /// `review-findings.v1` as the findings table; other artifacts list
+    /// name/digest/size only — bytes are never rendered.
+    #[test]
+    fn stage_page_renders_review_artifacts_inline_and_patches_as_references() {
+        let now = test_now();
+        let review_digest = format!("sha256:{}", "a".repeat(64));
+        let findings_digest = format!("sha256:{}", "b".repeat(64));
+        let patch_digest = format!("sha256:{}", "c".repeat(64));
+        let rollup = stage_fixture_rollup("review", Vec::new());
+        let artifacts = vec![
+            StageArtifactView::from_output(
+                &stage::OutputRef {
+                    name: "review.v1".to_owned(),
+                    digest: review_digest.clone(),
+                },
+                Some(&stage::ArtifactMeta {
+                    size_bytes: 512,
+                    media_type: "text/markdown".to_owned(),
+                }),
+                Some(b"# Review\n\n- holds on `lib.rs`\n".as_slice()),
+            ),
+            StageArtifactView::from_output(
+                &stage::OutputRef {
+                    name: "review-findings.v1".to_owned(),
+                    digest: findings_digest.clone(),
+                },
+                Some(&stage::ArtifactMeta {
+                    size_bytes: 128,
+                    media_type: "application/json".to_owned(),
+                }),
+                Some(
+                    br#"{"verdict":"HOLD","findings":[{"severity":"major","file":"src/lib.rs","message":"boundary unchecked"}]}"#
+                        .as_slice(),
+                ),
+            ),
+            StageArtifactView::from_output(
+                &stage::OutputRef {
+                    name: "patch.v1".to_owned(),
+                    digest: patch_digest.clone(),
+                },
+                Some(&stage::ArtifactMeta {
+                    size_bytes: 2048,
+                    media_type: "text/x-patch".to_owned(),
+                }),
+                None,
+            ),
+        ];
+        let html = StageTemplate {
+            depths: QueueDepths::tally(&[]),
+            view: StagePageView::new(
+                EXEC_ID,
+                &rollup,
+                ActionBanner {
+                    family: "ended",
+                    text: "ended".to_owned(),
+                    command: String::new(),
+                    next: String::new(),
+                },
+                Vec::new(),
+                None,
+                artifacts,
+                now,
+            ),
+        }
+        .render()
+        .expect("stage template renders");
+        assert!(html.contains("<h3>Review</h3>"), "markdown heading: {html}");
+        assert!(html.contains("<li>holds on <code>lib.rs</code></li>"));
+        assert!(html.contains("verdict-hold\">HOLD"), "findings verdict");
+        assert!(html.contains("<td class=\"mono\">src/lib.rs</td>"));
+        assert!(html.contains("<td>boundary unchecked</td>"));
+        assert!(html.contains("512 bytes"));
+        assert!(html.contains("patch.v1"));
+        assert!(html.contains("2048 bytes"));
+        assert!(
+            html.contains(&format!("href=\"/artifacts/{patch_digest}\"")),
+            "the patch is a digest reference, never inlined"
+        );
+    }
+
+    /// AC3: a deterministic stage says plainly that no agent ran — no
+    /// fake empty transcript window.
+    #[test]
+    fn stage_page_is_honest_about_deterministic_stages() {
+        let now = test_now();
+        let rollup = stage_fixture_rollup("test", Vec::new());
+        let html = StageTemplate {
+            depths: QueueDepths::tally(&[]),
+            view: StagePageView::new(
+                EXEC_ID,
+                &rollup,
+                ActionBanner {
+                    family: "ended",
+                    text: "ended".to_owned(),
+                    command: String::new(),
+                    next: String::new(),
+                },
+                Vec::new(),
+                None,
+                Vec::new(),
+                now,
+            ),
+        }
+        .render()
+        .expect("stage template renders");
+        assert!(html.contains("<th>kind</th><td>deterministic</td>"));
+        assert!(html.contains("<th>harness</th><td>-</td>"), "no agent");
+        assert!(
+            html.contains("Deterministic stage — scripted checks, no agent, no transcript."),
+            "honest note instead of an empty window"
+        );
+        assert!(!html.contains("No transcript lines yet."));
+    }
+
+    /// AC1: the transcript page's pipeline strip links stages with
+    /// recorded attempts to their latest attempt's inspection view.
+    #[test]
+    fn pipeline_strip_links_latest_recorded_attempts() {
+        let rollups = vec![
+            stage_fixture_rollup("review", Vec::new()),
+            stage_fixture_rollup("code", Vec::new()),
+        ];
+        let strip = pipeline_strip("review", &rollups);
+        let review = strip
+            .iter()
+            .find(|stage| stage.stage_name == "review")
+            .expect("review chip");
+        assert_eq!(review.attempt, Some(2), "latest recorded attempt");
+        assert!(review.current);
+        let fix = strip
+            .iter()
+            .find(|stage| stage.stage_name == "fix")
+            .expect("fix chip");
+        assert_eq!(fix.attempt, None, "no rows, no link");
     }
 }

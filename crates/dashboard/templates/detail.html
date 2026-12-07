@@ -2,17 +2,17 @@
 {%- import "progress.html" as prog -%}
 {%- import "heartbeat.html" as heart -%}
 
-{# SALSA-3-41 per-stage operation timeline: durable execution_operations
-   rows, newest dispatch first — provisioning/launch visibility between
-   stage dispatch and the first model call. Renders nothing when empty. #}
-{% macro operations(ops) %}
-{% if !ops.is_empty() %}
+{# MAMBO-5-10 stage attempt history: every durable execution_operations
+   row in dispatch order with verdict and attributed cost, each linking
+   to its per-stage inspection view. Renders nothing when empty. #}
+{% macro attempts(rows) %}
+{% if !rows.is_empty() %}
 <ol class="timeline">
-  {% for op in ops %}
+  {% for row in rows %}
   <li>
   <section class="event event-operation">
-    <h3><span class="badge {{ op.role_class }}">{{ op.role_label }}</span> <span class="mono stage-raw">{{ op.stage_name }}</span> <span class="badge badge-sub">attempt {{ op.attempt }}</span> <span class="badge {{ op.outcome_class }}">{{ op.outcome }}</span></h3>
-    <p class="muted">dispatched <span title="{{ op.dispatched_at }}">{{ op.dispatched_age }}</span>{% if !op.completed_age.is_empty() %} · completed <span title="{{ op.completed_at }}">{{ op.completed_age }}</span>{% endif %}</p>
+    <h3><span class="badge {{ row.role_class }}">{{ row.role_label }}</span> <a class="mono stage-raw" href="/runs/{{ row.request_id|urlencode_strict }}/stages/{{ row.stage_name|urlencode_strict }}/attempts/{{ row.attempt }}">{{ row.stage_name }}</a> <span class="badge badge-sub">attempt {{ row.attempt }}</span> <span class="badge {{ row.outcome_class }}">{{ row.outcome }}</span></h3>
+    <p class="muted">dispatched <span title="{{ row.dispatched_at }}">{{ row.dispatched_age }}</span>{% if !row.completed_age.is_empty() %} · completed <span title="{{ row.completed_at }}">{{ row.completed_age }}</span>{% endif %} · cost {{ row.cost }}</p>
   </section>
   </li>
   {% endfor %}
@@ -147,9 +147,10 @@
 </table>
 </div>
 
-{% if !run.operations.is_empty() %}
-<h2>Operations</h2>
-{% call operations(run.operations.as_slice()) %}{% endcall %}
+{% if !run.attempts.is_empty() %}
+<h2>Stage attempts</h2>
+<p class="muted">Dispatch order — every recorded attempt with its verdict and attributed cost; each stage links to its inspection view.</p>
+{% call attempts(run.attempts.as_slice()) %}{% endcall %}
 {% endif %}
 
 {% if !run.transcripts.is_empty() %}
@@ -182,7 +183,7 @@
   {% if let Some(stopped) = child.stopped %}
   <p class="stop-banner">{{ stopped }}</p>
   {% endif %}
-  {% call operations(child.operations.as_slice()) %}{% endcall %}
+  {% call attempts(child.attempts.as_slice()) %}{% endcall %}
   {% call transcripts(child.transcripts.as_slice()) %}{% endcall %}
   {% call timeline(child.events.as_slice()) %}{% endcall %}
 </section>

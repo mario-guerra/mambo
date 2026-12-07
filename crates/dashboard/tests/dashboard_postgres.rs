@@ -752,13 +752,15 @@ async fn progress_fingerprint_changes_when_an_attribution_row_lands() {
     .await;
 }
 
-/// AC4: durable `execution_operations` rows render as a per-stage
-/// operation timeline on the detail page — name, attempt, outcome, and
-/// relative ages — with an open operation honestly `in progress`; a run
-/// without operation rows keeps the existing layout.
+/// MAMBO-5-10 AC4: durable `execution_operations` rows render as the
+/// stage attempt history on the detail page — name, attempt, outcome,
+/// attributed cost, and relative ages, in dispatch order — with an open
+/// attempt honestly `in progress` and each row linking to the per-stage
+/// inspection view; a run without operation rows keeps the existing
+/// layout.
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
-async fn detail_renders_the_operation_timeline_from_execution_operations() {
+async fn detail_renders_the_stage_attempt_history_from_execution_operations() {
     in_scratch_database(|db| {
         Box::pin(async move {
             seed_universe(&db).await;
@@ -795,24 +797,158 @@ async fn detail_renders_the_operation_timeline_from_execution_operations() {
             .execute(&db.migrate)
             .await
             .expect("seed: dispatched operation row");
+            // Attributed spend for the completed attempt's stage id —
+            // the history's per-attempt cost column (AC4).
+            seed_attribution(&db, RUN_IN_FLIGHT, STAGE_IMPLEMENT, 800, 150, 1.25).await;
 
             let (status, page) =
                 get(db.dashboard_router(), &format!("/runs/{RUN_IN_FLIGHT}")).await;
             assert_eq!(status, StatusCode::OK);
-            assert!(page.contains("<h2>Operations</h2>"), "{page}");
-            let architect = position(&page, "architect");
-            let builder = position(&page, "builder");
-            assert!(builder < architect, "newest dispatch first");
+            assert!(page.contains("<h2>Stage attempts</h2>"), "{page}");
+            // The hrefs are unique to the history rows (the banner above
+            // also names the active stage, so bare names won't do).
+            let architect = position(
+                &page,
+                &format!("/runs/{RUN_IN_FLIGHT}/stages/architect/attempts/1"),
+            );
+            let builder = position(
+                &page,
+                &format!("/runs/{RUN_IN_FLIGHT}/stages/builder/attempts/1"),
+            );
+            assert!(architect < builder, "dispatch order, earliest first");
             assert!(page.contains("attempt 1"), "{page}");
             assert!(page.contains("verdict-pass\">pass"), "{page}");
             assert!(page.contains("verdict-neutral\">in progress"), "{page}");
             assert!(page.contains("dispatched <span"), "{page}");
             assert!(page.contains("completed <span"), "{page}");
+            assert!(page.contains("cost $1.25"), "attributed cost: {page}");
+            assert!(page.contains("cost -"), "open attempt has no cost: {page}");
+            assert!(
+                page.contains(&format!(
+                    "/runs/{RUN_IN_FLIGHT}/stages/architect/attempts/1"
+                )),
+                "each row links to the per-stage view: {page}"
+            );
 
-            // A run with no operation rows renders no Operations section.
+            // A run with no operation rows renders no attempt history.
             let (status, bare) = get(db.dashboard_router(), &format!("/runs/{RUN_TERMINAL}")).await;
             assert_eq!(status, StatusCode::OK);
-            assert!(!bare.contains("<h2>Operations</h2>"), "{bare}");
+            assert!(!bare.contains("<h2>Stage attempts</h2>"), "{bare}");
+        })
+    })
+    .await;
+}
+
+/// MAMBO-5-10 AC1/AC2/AC3: the per-stage inspection route renders the
+/// attempt's metadata, the transcript window, and the review artifacts
+/// inline — prose as markdown, findings as the table — against real
+/// orchestration, attribution, transcript, and artifact rows; unknown
+/// attempts are 404.
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+async fn stage_view_renders_metadata_transcript_and_inline_review_artifacts() {
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            seed_universe(&db).await;
+            for sql in [
+                include_str!("../../orchestration/migrations/0001_execution_state.sql"),
+                include_str!("../../orchestration/migrations/0003_stage_transcripts.sql"),
+            ] {
+                sqlx::raw_sql(sql)
+                    .execute(&db.migrate)
+                    .await
+                    .expect("apply the orchestration migrations");
+            }
+            // The review attempt: completed on hold, with both review
+            // artifacts in its output digest set.
+            let review_digest = format!("sha256:{}", "d".repeat(64));
+            let findings_digest = format!("sha256:{}", "e".repeat(64));
+            seed_artifact(
+                &db,
+                &review_digest,
+                b"# Review\n\nOne boundary is unchecked:\n\n- `src/lib.rs` trusts the digest\n",
+                "text/markdown",
+            )
+            .await;
+            seed_artifact(
+                &db,
+                &findings_digest,
+                br#"{"verdict":"HOLD","findings":[{"severity":"major","file":"src/lib.rs","message":"digest unchecked at the boundary"}]}"#,
+                "application/json",
+            )
+            .await;
+            sqlx::query(
+                "INSERT INTO execution_operations \
+                 (request_id, stage_name, attempt, stage_id, state, input_digest_set, \
+                  output_digest_set, stage_verdict, completion_disposition, created_at, \
+                  completed_at) \
+                 VALUES ($1::uuid, 'review', 1, $2::uuid, 'completed', '[]'::jsonb, \
+                         $3::jsonb, 'hold', 'completed', to_timestamp($4), to_timestamp($5))",
+            )
+            .bind(RUN_IN_FLIGHT)
+            .bind(STAGE_IMPLEMENT)
+            .bind(format!(
+                r#"[{{"name":"review.v1","digest":"{review_digest}"}},{{"name":"review-findings.v1","digest":"{findings_digest}"}}]"#
+            ))
+            .bind(EPOCH_BASE + 40.0)
+            .bind(EPOCH_BASE + 70.0)
+            .execute(&db.migrate)
+            .await
+            .expect("seed: completed review operation row");
+            seed_attribution(&db, RUN_IN_FLIGHT, STAGE_IMPLEMENT, 900, 120, 2.50).await;
+            sqlx::query(
+                "INSERT INTO stage_transcripts (request_id, stage_id, seq, content) \
+                 VALUES ($1, $2, 0, $3)",
+            )
+            .bind(RUN_IN_FLIGHT)
+            .bind(STAGE_IMPLEMENT)
+            .bind(r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Reviewing the diff."}]}}"#)
+            .execute(&db.writer)
+            .await
+            .expect("seed: transcript chunk");
+
+            // The run detail's pipeline chip links here (AC1).
+            let (status, detail) =
+                get(db.dashboard_router(), &format!("/runs/{RUN_IN_FLIGHT}")).await;
+            assert_eq!(status, StatusCode::OK);
+            let href = format!("/runs/{RUN_IN_FLIGHT}/stages/review/attempts/1");
+            assert!(detail.contains(&href), "chip/history link: {detail}");
+
+            let (status, page) = get(db.dashboard_router(), &href).await;
+            assert_eq!(status, StatusCode::OK);
+            // AC2: metadata from the operation row.
+            assert!(page.contains("<th>kind</th><td>probabilistic</td>"), "{page}");
+            assert!(page.contains("<th>harness</th><td>codex</td>"), "{page}");
+            assert!(page.contains("attempt 1"), "{page}");
+            assert!(page.contains("verdict-hold\">hold"), "{page}");
+            assert!(page.contains("$2.50"), "attributed cost: {page}");
+            assert!(page.contains(STAGE_IMPLEMENT), "stage id shown: {page}");
+            // AC3: the transcript window.
+            assert!(page.contains("Reviewing the diff."), "{page}");
+            // AC1: review prose inline as markdown, findings as a table.
+            assert!(page.contains("<h3>Review</h3>"), "markdown: {page}");
+            assert!(
+                page.contains("<code>src/lib.rs</code> trusts the digest"),
+                "inline code spans render: {page}"
+            );
+            assert!(page.contains("verdict-hold\">HOLD"), "{page}");
+            assert!(
+                page.contains("<td>digest unchecked at the boundary</td>"),
+                "findings table: {page}"
+            );
+            assert!(
+                page.contains(&format!("/artifacts/{review_digest}")),
+                "artifacts keep their digest links: {page}"
+            );
+
+            // Unknown attempt and unknown stage are honest 404s.
+            for bad in [
+                format!("/runs/{RUN_IN_FLIGHT}/stages/review/attempts/2"),
+                format!("/runs/{RUN_IN_FLIGHT}/stages/code/attempts/1"),
+            ] {
+                let (status, _) = get(db.dashboard_router(), &bad).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{bad} must be 404");
+            }
         })
     })
     .await;

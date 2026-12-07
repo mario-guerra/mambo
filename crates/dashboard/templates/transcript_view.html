@@ -1,0 +1,51 @@
+{# MAMBO-5-10: shared fragments for the transcript page and the
+   per-stage inspection view — one rendering of the execution pipeline
+   strip and of the classified transcript blocks, never forked. #}
+
+{# The execution pipeline strip. Stages with a recorded attempt link to
+   that attempt's inspection view (AC1); the rest render as plain chips. #}
+{% macro pipeline(stages, request_id) %}
+{% if !stages.is_empty() %}
+<p class="pipeline-strip">Execution pipeline:
+  {% for stage in stages %}
+  {% if !loop.first %}<span class="pipeline-arrow">→</span>{% endif %}
+  {% if let Some(attempt) = stage.attempt %}<a class="pipeline-link" href="/runs/{{ request_id|urlencode_strict }}/stages/{{ stage.stage_name }}/attempts/{{ attempt }}"><span class="badge {% if stage.current %}{{ stage.role_class }} pipeline-current{% else %}pipeline-dim{% endif %}" title="{{ stage.stage_name }}">{{ stage.role_label }}</span></a>{% else %}<span class="badge {% if stage.current %}{{ stage.role_class }} pipeline-current{% else %}pipeline-dim{% endif %}" title="{{ stage.stage_name }}">{{ stage.role_label }}</span>{% endif %}
+  {% endfor %}
+</p>
+{% endif %}
+{% endmacro %}
+
+{# The classified transcript window: newest entry first, session noise
+   folded into meta groups (SALSA-3-42 rendering, unchanged). #}
+{% macro window(blocks) %}
+{% if blocks.is_empty() %}
+<p class="empty">No transcript lines yet.</p>
+{% else %}
+<div class="transcript">
+  {% for block in blocks %}
+  {% if let Some(entry) = block.entry %}
+  <article class="t-entry k-{{ entry.kind_class() }}">
+    <span class="line-no mono">#{{ entry.line_no }}</span>
+    {% for line in entry.lines %}
+    <p class="t-{{ line.kind }}{% if line.kind == "tool" || line.kind == "raw" %} mono{% endif %}{% if line.is_bullet() %} t-li{% endif %}">{{ line.html()|safe }}</p>
+    {% endfor %}
+    {% if let Some(output) = entry.output %}
+    <details class="t-output"><summary>full output</summary><pre class="mono">{{ output }}</pre></details>
+    {% endif %}
+    {% if let Some(raw) = entry.raw_json %}
+    <details class="t-raw-json"><summary>raw JSON</summary><pre class="mono">{{ raw }}</pre></details>
+    {% endif %}
+  </article>
+  {% endif %}
+  {% if let Some(group) = block.meta_group %}
+  <details class="meta-group">
+    <summary>{{ group.count }} session event(s) · {{ group.summary }} <span class="mono">#{{ group.first_no }}–#{{ group.last_no }}</span></summary>
+    {% for raw in group.raws %}
+    <pre class="mono">{{ raw }}</pre>
+    {% endfor %}
+  </details>
+  {% endif %}
+  {% endfor %}
+</div>
+{% endif %}
+{% endmacro %}

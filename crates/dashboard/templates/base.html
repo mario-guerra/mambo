@@ -39,6 +39,7 @@
   .pipeline-arrow { color: #999; margin: 0 0.15rem; }
   .pipeline-current { outline: 2px solid currentColor; outline-offset: 1px; }
   .pipeline-dim { background: #f6f6f6; color: #999; border: 1px solid #ddd; font-weight: 400; }
+  .pipeline-link { text-decoration: none; }
   .table-wrap { overflow-x: auto; }
   table { border-collapse: collapse; width: 100%; margin-top: 0.5rem; background: #fff; }
   th, td { border: 1px solid #ddd; padding: 0.35rem 0.55rem; text-align: left; vertical-align: top; }
@@ -69,6 +70,7 @@
   tr.spend-grand-total th, tr.spend-grand-total td { background: #f0f0f0; font-weight: 700; border-top: 2px solid #1a1a1a; }
   ul.strip { list-style: none; display: inline-flex; flex-wrap: wrap; gap: 0.2rem; margin: 0; padding: 0; }
   ul.strip li { font-size: 0.72rem; padding: 0.05rem 0.4rem; border-radius: 3px; border: 1px solid #ccc; background: #ededed; color: #444; white-space: nowrap; }
+  ul.strip li a { color: inherit; }
   .seg-done { background: #dff2df; color: #1d5e1d; border-color: #a4d4a4; }
   .seg-active { background: #e2ecf9; color: #1a3a6b; border-color: #a9c4e8; font-weight: 600; }
   .seg-held { background: #fdf2d0; color: #7a5a0f; border-color: #e8cf8a; }
@@ -89,6 +91,13 @@
   .action-working { background: #e2ecf9; color: #1a3a6b; border: 1px solid #a9c4e8; }
   .action-waiting { background: #fdf2d0; color: #7a5a0f; border: 1px solid #e8cf8a; font-weight: 600; }
   .action-ended { background: #ededed; color: #555; border: 1px solid #ccc; }
+  /* MAMBO-5-10: next-step note on working banners and the per-stage
+     inspection page's inline review artifacts. */
+  .banner-next { opacity: 0.8; font-size: 0.95em; }
+  .stage-artifact { margin: 0.8rem 0; padding: 0.5rem 0.7rem; border: 1px solid #ddd; border-radius: 4px; background: #fff; }
+  .stage-artifact .artifact-digest { word-break: break-all; margin: 0.1rem 0 0.4rem 0; }
+  .md { font-size: 0.9rem; }
+  .md pre.md-code { background: #f6f6f6; border: 1px solid #ddd; border-radius: 4px; padding: 0.45rem 0.6rem; overflow-x: auto; white-space: pre-wrap; }
   p.run-action { margin: 0.3rem 0; }
   .live-indicator { display: none; font-size: 0.8rem; color: #555; font-weight: 400; vertical-align: middle; }
   .live-indicator.on { display: inline-flex; align-items: center; gap: 0.35rem; }

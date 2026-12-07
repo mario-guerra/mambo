@@ -2,7 +2,7 @@
    banner per run — working / waiting on operator / ended — derived from
    the frozen queue/sub-status classification, presentation only. #}
 {% macro banner(b) %}
-<span class="action-banner action-{{ b.family }}">{{ b.text }}{% if !b.command.is_empty() %} <code class="mono">{{ b.command }}</code>{% endif %}</span>
+<span class="action-banner action-{{ b.family }}">{{ b.text }}{% if !b.command.is_empty() %} <code class="mono">{{ b.command }}</code>{% endif %}{% if !b.next.is_empty() %} <span class="banner-next">{{ b.next }}</span>{% endif %}</span>
 {% endmacro %}
 
 {% macro strip(progress) %}
@@ -11,7 +11,9 @@
 {% endif %}
 <ul class="strip">
   {% for seg in progress.segments %}
-  <li class="seg-{{ seg.state }}{% if seg.pulse %} seg-pulse{% endif %}" title="{{ seg.title }}">{{ seg.name }}{% if !seg.label.is_empty() %} · {{ seg.label }}{% endif %}</li>
+  {# MAMBO-5-10 (AC1): stages with recorded attempts link straight to the
+     latest attempt's inspection view; others render as before. #}
+  <li class="seg-{{ seg.state }}{% if seg.pulse %} seg-pulse{% endif %}" title="{{ seg.title }}">{% if let Some(link) = seg.link %}<a href="/runs/{{ link.request_id|urlencode_strict }}/stages/{{ seg.name }}/attempts/{{ link.attempt }}">{{ seg.name }}</a>{% else %}{{ seg.name }}{% endif %}{% if !seg.label.is_empty() %} · {{ seg.label }}{% endif %}</li>
   {% endfor %}
 </ul>
 {% if !progress.stage_note.is_empty() %}

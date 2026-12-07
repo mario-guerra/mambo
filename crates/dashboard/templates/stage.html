@@ -1,0 +1,84 @@
+{% extends "base.html" %}
+{%- import "progress.html" as prog -%}
+{%- import "transcript_view.html" as tview -%}
+
+{# MAMBO-5-10: the per-stage inspection view — one stage attempt's
+   operation metadata, transcript window, and output artifacts, with the
+   run's action banner so the drill-down never loses the run context. #}
+
+{% block title %}SALSA stage {{ view.stage_name }} attempt {{ view.attempt }} · run {{ view.request_id_short }}{% endblock %}
+
+{# The existing refresh mechanism, applied only while the attempt is
+   open — a completed attempt's page is a static snapshot. #}
+{% block refresh %}{% if view.open %}<meta http-equiv="refresh" content="10">{% endif %}{% endblock %}
+
+{% block content %}
+<h1>Stage — <span class="badge {{ view.role_class }}">{{ view.role_label }}</span> <span class="mono stage-raw">{{ view.stage_name }}</span> <span class="badge badge-sub">attempt {{ view.attempt }}</span> <span class="badge {{ view.outcome_class }}">{{ view.outcome }}</span></h1>
+<p class="lineage">run <a class="mono" href="/runs/{{ view.request_id|urlencode_strict }}" title="{{ view.request_id }}">{{ view.request_id_short }}</a></p>
+<p class="run-action">{% call prog::banner(view.banner) %}{% endcall %}</p>
+{% call tview::pipeline(view.pipeline.as_slice(), view.request_id) %}{% endcall %}
+
+<div class="table-wrap">
+<table>
+  <tbody>
+    <tr><th>stage</th><td><span class="mono">{{ view.stage_name }}</span> <span class="badge {{ view.role_class }}">{{ view.role_label }}</span></td></tr>
+    <tr><th>attempt</th><td class="num">{{ view.attempt }}</td></tr>
+    <tr><th>kind</th><td>{{ view.kind }}</td></tr>
+    <tr><th>harness</th><td>{{ view.harness }}</td></tr>
+    <tr><th>outcome</th><td><span class="badge {{ view.outcome_class }}">{{ view.outcome }}</span></td></tr>
+    <tr><th>dispatched</th><td><span title="{{ view.dispatched_at }}">{{ view.dispatched_age }}</span> — {{ view.dispatched_at }}</td></tr>
+    <tr><th>completed</th><td>{% if !view.completed_age.is_empty() %}<span title="{{ view.completed_at }}">{{ view.completed_age }}</span> — {{ view.completed_at }}{% else %}-{% endif %}</td></tr>
+    <tr><th>cost</th><td class="num">{{ view.cost }}</td></tr>
+    <tr><th>stage_id</th><td class="mono">{{ view.stage_id }}</td></tr>
+  </tbody>
+</table>
+</div>
+
+<h2>Transcript</h2>
+{% if view.deterministic %}
+<p class="muted">Deterministic stage — scripted checks, no agent, no transcript. The evidence lives in the run timeline and the output artifacts below.</p>
+{% else %}
+{% if let Some(tail) = view.transcript %}
+<p class="muted">Newest activity on top — line numbers count from the start of the window ({{ tail.shown_chunks }} of {{ tail.total_chunks }} chunk(s) shown).
+{% if view.open %}Refreshes every 10 seconds while the stage is open.{% else %}The stage is closed; this page no longer refreshes.{% endif %}</p>
+{% call tview::window(tail.blocks.as_slice()) %}{% endcall %}
+{% else %}
+<p class="empty">No transcript recorded for this attempt.</p>
+{% endif %}
+{% endif %}
+
+<h2>Artifacts</h2>
+{% if view.artifacts.is_empty() %}
+<p class="empty">No output artifacts recorded for this attempt.</p>
+{% else %}
+{% for artifact in view.artifacts %}
+<section class="stage-artifact">
+  <h3><span class="mono">{{ artifact.name }}</span> <span class="muted">{{ artifact.size }}</span></h3>
+  <p class="muted mono artifact-digest">{% if let Some(href) = artifact.href %}<a href="{{ href }}">{{ artifact.digest }}</a>{% else %}{{ artifact.digest }}{% endif %}</p>
+  {% if let Some(markdown) = artifact.markdown %}
+  <div class="md">{{ markdown|safe }}</div>
+  {% endif %}
+  {% if let Some(findings) = artifact.findings %}
+  <p>verdict <span class="badge {{ findings.verdict_class }}">{{ findings.verdict }}</span></p>
+  {% if findings.malformed %}
+  <p class="muted">The findings payload did not match the expected shape; it is rendered best-effort below.</p>
+  {% endif %}
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>severity</th><th>location</th><th>finding</th></tr></thead>
+    <tbody>
+      {% if findings.rows.is_empty() %}
+      <tr><td colspan="3" class="empty">No findings recorded.</td></tr>
+      {% else %}
+      {% for row in findings.rows %}
+      <tr><td><span class="badge {{ row.severity_class }}">{{ row.severity }}</span></td><td class="mono">{{ row.location }}</td><td>{{ row.summary }}</td></tr>
+      {% endfor %}
+      {% endif %}
+    </tbody>
+  </table>
+  </div>
+  {% endif %}
+</section>
+{% endfor %}
+{% endif %}
+{% endblock %}
