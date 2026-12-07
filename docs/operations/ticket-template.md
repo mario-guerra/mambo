@@ -42,6 +42,12 @@ escalation id, ADR, audit row>.
 ## 5. Permitted new dependencies
 
 None. <Or the exhaustive list; anything unlisted is forbidden.>
+
+## 6. Live seams
+
+<Every boundary the offline tests stub, each paired with the scripted
+live check that covers it — or `None.` plus a one-sentence
+justification.>
 ```
 
 ## 2. Normative rules (mechanically enforced)
@@ -101,6 +107,27 @@ None. <Or the exhaustive list; anything unlisted is forbidden.>
   `path:line-line`. Spans that are not file:line citations (hosts,
   ports, image tags, digests) are not constrained.
 
+### Live seams
+
+- **[TKT012]** A ticket whose numeric phase in the TKT001 title is 7
+  or greater MUST contain a `Live seams` section exactly once as a
+  level-2 (`##`) heading, after the `Permitted new dependencies`
+  section (headings follow the TKT006 conventions: an optional `N.`
+  number and a suffix are allowed). The section MUST NOT be empty: it
+  MUST enumerate every boundary the ticket's offline tests stub
+  (external APIs, realtime channels, auth/keys, production-build
+  behavior), each paired with the scripted live check that covers it —
+  or state `None.` followed by a one-sentence justification when the
+  ticket genuinely has no stubbed external seam (most factory-internal
+  tickets); a bare `None.` with nothing after it is a violation.
+  *Applicability is deterministic and parsed from the title alone:*
+  tickets with phase 6 or lower predate this rule and are immutable
+  recorded history, so the rule does not apply to them; phase 7 is the
+  first phase authored after the rule landed. The lint checks the
+  section's presence, uniqueness, position, non-emptiness, and the
+  `None.` justification; whether each listed check genuinely covers
+  its seam is reviewed by humans, not the lint.
+
 ## 3. Guidance (not mechanically checked)
 
 - Number the `##` sections sequentially from 1.
@@ -116,6 +143,14 @@ None. <Or the exhaustive list; anything unlisted is forbidden.>
 - `Out of scope` lists work that is forbidden even if trivially easy;
   `Permitted new dependencies` is exhaustive — anything unlisted is
   forbidden.
+- The exit report for a ticket with a non-`None.` Live seams section
+  cites each listed live check's result before claiming the ticket
+  landed. The defect family behind this expectation is enterprise gap
+  #98: MAMBO-10-01 landed with 200+ offline tests green and then died
+  eight times in its first eight live sessions, every failure at a
+  seam the offline suite stubbed by design — stub fidelity is bounded
+  by the same model knowledge that wrote the code, so the stub and the
+  bug share an author.
 
 ### Product-ticket pre-flight (learned from the MAMBO-10-02 and 10-01 cycles)
 

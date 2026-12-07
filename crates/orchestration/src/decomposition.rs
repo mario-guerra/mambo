@@ -203,9 +203,14 @@ pub fn decomposition_instruction(
          exactly one **Depends on:** line naming its dependency ticket ids or \
          `none`; exactly one **Spec basis:** line; the numbered sections \
          `## 1. Why`, `## 2. Required change`, `## 3. Acceptance criteria`, \
-         `## 4. Out of scope`, `## 5. Permitted new dependencies` in that order; \
-         at least one `- [ ]` checkbox in the acceptance criteria; a non-empty \
-         out-of-scope section.\n\
+         `## 4. Out of scope`, `## 5. Permitted new dependencies`, \
+         `## 6. Live seams` in that order; at least one `- [ ]` checkbox in the \
+         acceptance criteria; a non-empty out-of-scope section; a Live seams \
+         section pairing every boundary the ticket's offline tests stub \
+         (external APIs, realtime channels, auth/keys, production-build \
+         behavior) with the scripted live check that covers it, or stating \
+         `None.` followed by a one-sentence justification when the ticket has \
+         no stubbed external seam.\n\
          - Emit the DAG manifest at path `{DAG_MANIFEST_PATH}` as JSON with \
          exactly these fields: schema_version (\"{PROGRAM_DAG_SCHEMA_VERSION}\"), \
          ticket_namespace (\"{namespace}\"), tickets (array of objects with id, \
@@ -1800,6 +1805,10 @@ Everything else.
 ## 5. Permitted new dependencies
 
 None.
+
+## 6. Live seams
+
+None. The widget fixture stubs no external boundary.
 ";
 
     fn conforming_manifest() -> String {

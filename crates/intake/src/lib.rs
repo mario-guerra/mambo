@@ -1337,6 +1337,10 @@ Everything else.
 ## 5. Permitted new dependencies
 
 None.
+
+## 6. Live seams
+
+None. This fixture stubs no external boundary.
 ";
 
     /// The conforming ticket broken twice: no checkbox criterion (TKT008)
@@ -1345,6 +1349,18 @@ None.
         CONFORMING_TICKET
             .replacen("- [ ] One criterion.", "1. One criterion.", 1)
             .replacen("Everything else.\n", "\n", 1)
+    }
+
+    /// The conforming ticket with its Live seams section removed: a
+    /// new-phase (phase 9) ticket that violates exactly TKT012.
+    fn no_live_seams_ticket() -> String {
+        let stripped = CONFORMING_TICKET.replacen(
+            "\n## 6. Live seams\n\nNone. This fixture stubs no external boundary.\n",
+            "",
+            1,
+        );
+        assert_ne!(stripped, CONFORMING_TICKET, "section must be removed");
+        stripped
     }
 
     fn valid_request() -> Value {
@@ -1405,6 +1421,11 @@ None.
             .expect("write ticket fixture");
         std::fs::write(path.join("docs/tickets/broken.md"), broken_ticket())
             .expect("write ticket fixture");
+        std::fs::write(
+            path.join("docs/tickets/no-live-seams.md"),
+            no_live_seams_ticket(),
+        )
+        .expect("write ticket fixture");
         std::fs::write(
             path.join("docs/tickets/binary.md"),
             [0x23, 0x20, 0xff, 0xfe, 0x0a],
@@ -2121,6 +2142,40 @@ None.
             .expect("the conforming plan was dispatched");
         assert_eq!(key, REQUEST_ID);
         assert_eq!(send_body, expected_send);
+        std::fs::remove_dir_all(repository).expect("remove fixture repo");
+    }
+
+    /// MAMBO-6-08: a plan whose new-phase ticket lacks the Live seams
+    /// section is refused with the existing `ticket_lint` payload shape,
+    /// carrying exactly the TKT012 violation the lint library reports.
+    #[test]
+    fn plan_ticket_without_live_seams_is_refused_with_tkt012() {
+        let (repository, _) = fixture_repository();
+        let app = router(state(repository.clone()));
+        let refused = request(
+            app,
+            "POST",
+            "/requests",
+            Some(plan_request("docs/tickets/no-live-seams.md").to_string()),
+        );
+        assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(refused.body["kind"], "ticket_lint");
+        let expected: Vec<Value> = ticket_lint::lint_ticket(&no_live_seams_ticket())
+            .iter()
+            .map(|violation| {
+                json!({
+                    "path": "docs/tickets/no-live-seams.md",
+                    "line": violation.line,
+                    "column": violation.column,
+                    "rule": violation.rule,
+                    "message": violation.message,
+                    "remedy": violation.remedy,
+                })
+            })
+            .collect();
+        assert_eq!(expected.len(), 1, "fixture must break exactly TKT012");
+        assert_eq!(expected[0]["rule"], "TKT012");
+        assert_eq!(refused.body["violations"], json!(expected));
         std::fs::remove_dir_all(repository).expect("remove fixture repo");
     }
 

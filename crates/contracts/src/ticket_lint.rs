@@ -77,6 +77,14 @@ pub const REQUIRED_SECTIONS: [&str; 5] = [
     "Permitted new dependencies",
 ];
 
+/// TKT012 applies only to tickets whose numeric phase in the TKT001
+/// title is this value or greater: phases 1–6 predate the rule and are
+/// immutable recorded history (the template states the same cutoff).
+pub const LIVE_SEAMS_PHASE_CUTOFF: u64 = 7;
+
+/// The TKT012 section name.
+pub const LIVE_SEAMS_SECTION: &str = "Live seams";
+
 const SPRINT: &str = "**Sprint:**";
 const PRIORITY: &str = "**Priority:**";
 const EFFORT: &str = "**Effort:**";
@@ -172,6 +180,20 @@ pub static RULES: &[Rule] = &[
                       `path:line` or `path:line-line`.",
         remedy: "cite verified claims as `path:line` or `path:line-line`",
         check: check_citation_syntax,
+    },
+    Rule {
+        id: "TKT012",
+        requirement: "A ticket whose numeric phase in the TKT001 title is 7 or \
+                      greater MUST contain a Live seams section exactly once as a \
+                      level-2 (`##`) heading, after Permitted new dependencies. The \
+                      section MUST NOT be empty: it MUST enumerate every boundary the \
+                      offline tests stub, each paired with the scripted live check \
+                      that covers it — or state `None.` followed by a one-sentence \
+                      justification.",
+        remedy: "add a `## Live seams` section after Permitted new dependencies \
+                 pairing every stubbed boundary with its scripted live check, or \
+                 state `None.` followed by a one-sentence justification",
+        check: check_live_seams,
     },
 ];
 
@@ -717,6 +739,97 @@ fn ends_with_file_extension(head: &str) -> bool {
     })
 }
 
+/// The numeric phase of a valid TKT001 title line, `None` when the
+/// title does not parse (TKT001 owns that diagnostic). A phase too
+/// large for `u64` is still numeric and is treated as above the
+/// TKT012 cutoff.
+fn title_phase(source: &TicketSource) -> Option<u64> {
+    let first = source.lines.first().map_or("", |line| line.text);
+    if !title_line_is_valid(first) {
+        return None;
+    }
+    let rest = first
+        .strip_prefix("# MAMBO-")
+        .or_else(|| first.strip_prefix("# SALSA-"))?;
+    let (ticket_id, _) = rest.split_once(" — ")?;
+    let phase = ticket_id.split('-').next()?;
+    Some(phase.parse().unwrap_or(u64::MAX))
+}
+
+fn check_live_seams(source: &TicketSource) -> Vec<Finding> {
+    let Some(phase) = title_phase(source) else {
+        return Vec::new(); // TKT001 owns an unparseable title.
+    };
+    if phase < LIVE_SEAMS_PHASE_CUTOFF {
+        return Vec::new(); // Pre-cutoff tickets are immutable recorded history.
+    }
+    let matches = source.matching_headings(LIVE_SEAMS_SECTION);
+    match matches.as_slice() {
+        [] => {
+            return vec![Finding::whole_file(format!(
+                "section \"{LIVE_SEAMS_SECTION}\" has no `##` heading (required for \
+                 phase-{LIVE_SEAMS_PHASE_CUTOFF}-and-later tickets)"
+            ))];
+        }
+        [_] => {}
+        [_, duplicates @ ..] => {
+            return duplicates
+                .iter()
+                .map(|duplicate| {
+                    Finding::new(
+                        duplicate.line,
+                        1,
+                        format!("section \"{LIVE_SEAMS_SECTION}\" appears more than once"),
+                    )
+                })
+                .collect();
+        }
+    }
+    let Some((heading_line, content)) = source.section_content(LIVE_SEAMS_SECTION) else {
+        return Vec::new(); // Unreachable: exactly one heading matched above.
+    };
+    let mut findings = Vec::new();
+    if let [dependencies] = source
+        .matching_headings("Permitted new dependencies")
+        .as_slice()
+        && heading_line < dependencies.line
+    {
+        findings.push(Finding::new(
+            heading_line,
+            1,
+            format!(
+                "section \"{LIVE_SEAMS_SECTION}\" must appear after \
+                 \"Permitted new dependencies\""
+            ),
+        ));
+    }
+    let text = content
+        .iter()
+        .map(|line| line.text.trim())
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if text.is_empty() {
+        findings.push(Finding::new(
+            heading_line,
+            1,
+            format!("the {LIVE_SEAMS_SECTION} section is empty"),
+        ));
+    } else if let Some(justification) = text.strip_prefix("None.")
+        && justification.trim().is_empty()
+    {
+        findings.push(Finding::new(
+            heading_line,
+            1,
+            format!(
+                "the {LIVE_SEAMS_SECTION} section states `None.` without the \
+                 one-sentence justification"
+            ),
+        ));
+    }
+    findings
+}
+
 /// `path.ext:N` or `path.ext:N-N`, nothing else.
 fn is_valid_citation(span: &str) -> bool {
     let Some((head, tail)) = span.split_once(':') else {
@@ -765,6 +878,10 @@ Everything else.
 ## 5. Permitted new dependencies
 
 None.
+
+## 6. Live seams
+
+None. This fixture stubs no external boundary.
 ";
 
     fn rules_fired(content: &str) -> Vec<&'static str> {
@@ -1081,6 +1198,95 @@ None.
         // Same location (1:1): rule-id order breaks the tie.
         assert_eq!(violations[0].rule, "TKT001");
         assert_eq!(violations[1].rule, "TKT002");
+    }
+
+    const LIVE_SEAMS_FIXTURE: &str =
+        "## 6. Live seams\n\nNone. This fixture stubs no external boundary.\n";
+
+    #[test]
+    fn tkt012_rejects_missing_section_at_or_above_the_cutoff() {
+        let content = CONFORMING.replacen(LIVE_SEAMS_FIXTURE, "", 1);
+        let violations = lint_ticket(&content);
+        let finding = violations.iter().find(|v| v.rule == "TKT012").unwrap();
+        assert!(finding.message.contains("no `##` heading"));
+        assert_eq!((finding.line, finding.column), (1, 1));
+        assert!(finding.remedy.contains("## Live seams"));
+    }
+
+    #[test]
+    fn tkt012_silent_below_the_cutoff() {
+        // A phase-6 ticket (recorded history) without the section is clean.
+        let content = CONFORMING
+            .replacen("# SALSA-9-99", "# MAMBO-6-99", 1)
+            .replacen(LIVE_SEAMS_FIXTURE, "", 1);
+        assert_eq!(lint_ticket(&content), Vec::new());
+    }
+
+    #[test]
+    fn tkt012_rejects_empty_section() {
+        let content =
+            CONFORMING.replacen("None. This fixture stubs no external boundary.\n", "\n", 1);
+        let violations = lint_ticket(&content);
+        let finding = violations.iter().find(|v| v.rule == "TKT012").unwrap();
+        assert!(finding.message.contains("empty"));
+    }
+
+    #[test]
+    fn tkt012_rejects_bare_none_without_justification() {
+        let content =
+            CONFORMING.replacen("None. This fixture stubs no external boundary.", "None.", 1);
+        let violations = lint_ticket(&content);
+        let finding = violations.iter().find(|v| v.rule == "TKT012").unwrap();
+        assert!(finding.message.contains("justification"));
+    }
+
+    #[test]
+    fn tkt012_accepts_a_seam_list() {
+        let content = CONFORMING.replacen(
+            "None. This fixture stubs no external boundary.",
+            "- Payments API (offline tests stub the HTTP client) — \
+             `scripts/live-payments-check.sh`.\n\
+             - Realtime channel auth — `scripts/live-realtime-check.sh`.",
+            1,
+        );
+        assert_eq!(lint_ticket(&content), Vec::new());
+    }
+
+    #[test]
+    fn tkt012_accepts_justified_none() {
+        // The baseline fixture itself is the justified-`None.` case.
+        assert_eq!(lint_ticket(CONFORMING), Vec::new());
+    }
+
+    #[test]
+    fn tkt012_reports_duplicate_section() {
+        let content = format!("{CONFORMING}\n## 7. Live seams\n\nAgain.\n");
+        let violations = lint_ticket(&content);
+        let finding = violations.iter().find(|v| v.rule == "TKT012").unwrap();
+        assert!(finding.message.contains("more than once"));
+    }
+
+    #[test]
+    fn tkt012_rejects_section_before_permitted_new_dependencies() {
+        let content = CONFORMING.replacen(LIVE_SEAMS_FIXTURE, "", 1).replacen(
+            "## 5. Permitted new dependencies",
+            "## 5. Live seams\n\nNone. This fixture stubs no external boundary.\n\n\
+                 ## 6. Permitted new dependencies",
+            1,
+        );
+        let violations = lint_ticket(&content);
+        let finding = violations.iter().find(|v| v.rule == "TKT012").unwrap();
+        assert!(finding.message.contains("after"));
+    }
+
+    #[test]
+    fn tkt012_silent_when_the_title_does_not_parse() {
+        let content = CONFORMING
+            .replacen("# SALSA-9-99 — Test ticket", "no title", 1)
+            .replacen(LIVE_SEAMS_FIXTURE, "", 1);
+        let fired = rules_fired(&content);
+        assert!(fired.contains(&"TKT001"));
+        assert!(!fired.contains(&"TKT012"));
     }
 
     #[test]

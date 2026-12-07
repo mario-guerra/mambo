@@ -37,6 +37,10 @@ Everything else.
 ## 5. Permitted new dependencies
 
 None.
+
+## 6. Live seams
+
+None. This fixture stubs no external boundary.
 ";
 
 fn fixture_dir(test: &str) -> PathBuf {
@@ -158,6 +162,47 @@ fn repeated_runs_are_byte_identical() {
     assert_eq!(first.stdout, second.stdout);
     assert_eq!(first.stderr, second.stderr);
     assert!(!first.stderr.is_empty());
+}
+
+/// MAMBO-6-08: a new-phase ticket (phase at or above the TKT012 cutoff)
+/// without the Live seams section is rejected with the TKT012 diagnostic
+/// through the real CLI path.
+#[test]
+fn new_phase_ticket_without_live_seams_is_rejected_with_tkt012() {
+    let dir = fixture_dir("live-seams");
+    let missing = CONFORMING.replacen(
+        "\n## 6. Live seams\n\nNone. This fixture stubs no external boundary.\n",
+        "",
+        1,
+    );
+    assert_ne!(missing, CONFORMING, "fixture section must be removed");
+    let path = write_fixture(&dir, "no-live-seams.md", missing.as_bytes());
+    let output = run_lint(&[&path]);
+    assert!(!output.status.success());
+    let lines = stderr_lines(&output);
+    assert_eq!(lines.len(), 1, "exactly the TKT012 diagnostic: {lines:?}");
+    assert!(
+        lines[0].contains("TKT012") && lines[0].contains(&path) && lines[0].contains("fix:"),
+        "{lines:?}"
+    );
+}
+
+/// MAMBO-6-08 backward compatibility: a pre-cutoff ticket (phase 6 or
+/// lower) without the Live seams section still lints clean.
+#[test]
+fn pre_cutoff_ticket_without_live_seams_lints_clean() {
+    let dir = fixture_dir("live-seams-historical");
+    let historical = CONFORMING
+        .replacen("# SALSA-9-99", "# MAMBO-6-99", 1)
+        .replacen(
+            "\n## 6. Live seams\n\nNone. This fixture stubs no external boundary.\n",
+            "",
+            1,
+        );
+    let path = write_fixture(&dir, "historical.md", historical.as_bytes());
+    let output = run_lint(&[&path]);
+    assert!(output.status.success(), "expected exit 0: {output:?}");
+    assert!(output.stderr.is_empty(), "stderr must be silent");
 }
 
 #[test]

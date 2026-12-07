@@ -865,7 +865,13 @@ fn tickets_grammar_instruction(parent: &str) -> String {
          `# {parent}-<SUFFIX>: <member title>`, where <SUFFIX> is one or more ASCII \
          alphanumerics (examples: `# {parent}-01: ...`, `# {parent}-T1: ...`).\n\
          - Declare at least one member; member identifiers must be unique.\n\
-         - Use no other `#`-level (h1) headings anywhere in the document."
+         - Use no other `#`-level (h1) headings anywhere in the document.\n\
+         - Every member ticket MUST include a `## Live seams` section (the \
+         normative ticket template's rule TKT012) pairing every boundary its \
+         offline tests stub (external APIs, realtime channels, auth/keys, \
+         production-build behavior) with the scripted live check that covers it, \
+         or stating `None.` followed by a one-sentence justification when the \
+         member has no stubbed external seam."
     )
 }
 
@@ -2272,6 +2278,14 @@ mod tests {
                           # SALSA-2-15-T1: Version verb\nbody\n";
         super::validate_tickets_decomposition("SALSA-2-15", conformant)
             .expect("conformant decomposition passes");
+        // MAMBO-6-08: a member carrying the instructed Live seams section is
+        // still accepted by the same validation path.
+        let with_live_seams = "# SALSA-2-15: Decomposition\n\npreamble\n\n\
+                               # SALSA-2-15-T1: Version verb\nbody\n\n\
+                               ## Live seams\n\n\
+                               None. The version verb stubs no external boundary.\n";
+        super::validate_tickets_decomposition("SALSA-2-15", with_live_seams)
+            .expect("a member with a Live seams section passes");
         // The live SALSA-2-15-T1 dogfood defect: a member heading without the
         // preamble heading must fail at planning time.
         let missing_preamble = "# SALSA-2-15-T1: Version verb\nbody\n";
@@ -2307,6 +2321,11 @@ mod tests {
         assert!(prompt.starts_with("BASE PROMPT"));
         assert!(prompt.contains("# SALSA-2-15: <document title>"));
         assert!(prompt.contains("# SALSA-2-15-<SUFFIX>: <member title>"));
+        // MAMBO-6-08: the instruction names the Live seams section and the
+        // per-seam scripted-check requirement.
+        assert!(prompt.contains("## Live seams"));
+        assert!(prompt.contains("scripted live check"));
+        assert!(prompt.contains("`None.` followed by a one-sentence justification"));
     }
 
     /// SALSA-3-04: a stage failed by the daily ceiling types the refusal as

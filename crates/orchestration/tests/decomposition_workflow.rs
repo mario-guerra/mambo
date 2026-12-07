@@ -143,7 +143,8 @@ fn conforming_ticket(ordinal: u32, depends: &str) -> String {
          ## 2. Required change\n\nChange `crates/widget/src/lib.rs:1`.\n\n\
          ## 3. Acceptance criteria\n\n- [ ] One binary criterion.\n\n\
          ## 4. Out of scope\n\nEverything else.\n\n\
-         ## 5. Permitted new dependencies\n\nNone.\n"
+         ## 5. Permitted new dependencies\n\nNone.\n\n\
+         ## 6. Live seams\n\nNone. The fixture widget stubs no external boundary.\n"
     )
 }
 
