@@ -1063,16 +1063,184 @@ impl SettlementPort for LedgerSettlementPort<'_> {
 fn resolve_operator_principal() -> Result<String, String> {
     let principal = std::env::var(OPERATOR_PRINCIPAL_ENV)
         .map_err(|_| format!("{OPERATOR_PRINCIPAL_ENV} must be set"))?;
-    if !identity::is_principal(&principal) {
+    let policy = load_repository_policy()?;
+    require_kill_authority(&policy, &principal)?;
+    Ok(principal)
+}
+
+/// The kill-switch identity requirement, shared by both operator surfaces
+/// (MAMBO-5-09): a canonical principal holding the `approve` action in the
+/// identity policy of record.
+pub fn require_kill_authority(
+    policy: &identity::IdentityPolicy,
+    principal: &str,
+) -> Result<(), String> {
+    if !identity::is_principal(principal) {
         return Err(format!(
             "{OPERATOR_PRINCIPAL_ENV} {principal:?} is not a canonical principal"
         ));
     }
-    let policy = load_repository_policy()?;
     policy
-        .require(&principal, Action::Approve)
+        .require(principal, Action::Approve)
         .map_err(|error| error.to_string())?;
-    Ok(principal)
+    Ok(())
+}
+
+/// The outcome of one shared-library kill, rendered for the MCP surface.
+pub struct KillRunOutcome {
+    /// The structured report — the same facts `render_report` prints.
+    pub report: Value,
+    /// Mirrors `render_report`'s exit semantics: `true` exactly when the
+    /// CLI would have exited successfully.
+    pub success: bool,
+    /// The fail-closed unknown-request refusal (CLI exit code 2).
+    pub not_found: bool,
+}
+
+/// MAMBO-5-09 `kill_run`: the exact single-request kill the CLI performs —
+/// same ports, same coordinator, same fail-closed semantics — as one
+/// blocking call (it builds its own Tokio runtime, so the async MCP server
+/// wraps it in `spawn_blocking`). The caller is responsible for identity
+/// authorization via [`require_kill_authority`].
+pub fn kill_request_blocking(
+    request_id: Uuid,
+    principal: &str,
+    database_url: &str,
+) -> Result<KillRunOutcome, String> {
+    let admin_url = std::env::var(RESTATE_ADMIN_URL_ENV)
+        .unwrap_or_else(|_| DEFAULT_RESTATE_ADMIN_URL.to_owned());
+    let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
+    let pool = runtime
+        .block_on(sqlx::PgPool::connect(database_url))
+        .map_err(|error| format!("database connect failed: {error}"))?;
+    let restate = HttpRestatePort::new(&runtime, &admin_url, ADMIN_HTTP_TIMEOUT)?;
+    let context = PostgresContextPort::new(&runtime, pool.clone());
+    let containers = DockerContainerPort;
+    let evidence = ChainEvidencePort::new(&runtime, pool.clone());
+    let settlement = LedgerSettlementPort::new(&runtime, database_url)?;
+    let report = kill_one(
+        request_id,
+        principal,
+        &context,
+        &restate,
+        &containers,
+        &evidence,
+        &settlement,
+    );
+    runtime.block_on(pool.close());
+    let report = report?;
+    Ok(kill_run_outcome(request_id, &report))
+}
+
+/// Renders a kill report as the structured facts the MCP surface returns,
+/// classified with exactly `render_report`'s success semantics.
+fn kill_run_outcome(request_id: Uuid, report: &RequestKillReport) -> KillRunOutcome {
+    use serde_json::json;
+    match report {
+        RequestKillReport::Unknown => KillRunOutcome {
+            report: json!({
+                "request_id": request_id,
+                "disposition": "unknown-request",
+                "detail": format!(
+                    "request {request_id} has no durable request envelope in the CAS; \
+                     nothing was fenced and no evidence was appended"
+                ),
+            }),
+            success: false,
+            not_found: true,
+        },
+        RequestKillReport::CorrelationFailure => KillRunOutcome {
+            report: json!({
+                "request_id": request_id,
+                "disposition": "correlation-failure",
+                "detail": format!(
+                    "request {request_id} is durably known but Restate returned zero \
+                     correlated invocations; refusing to treat it as terminal \
+                     (fail-closed correlation error; nothing was fenced)"
+                ),
+            }),
+            success: false,
+            not_found: false,
+        },
+        RequestKillReport::AlreadyTerminal { invocations } => KillRunOutcome {
+            report: json!({
+                "request_id": request_id,
+                "disposition": "already-terminal",
+                "invocations": invocations,
+                "detail": "no-op: nothing fenced, nothing stopped, no evidence appended",
+            }),
+            success: true,
+            not_found: false,
+        },
+        RequestKillReport::Killed {
+            fences,
+            cleanup,
+            outcome,
+            settlement,
+            evidence,
+        } => {
+            let fence_rows: Vec<Value> = fences
+                .iter()
+                .map(|fence| {
+                    json!({
+                        "invocation_id": fence.invocation_id,
+                        "result": match &fence.result {
+                            FenceResult::Cancelled => json!("cancelled"),
+                            FenceResult::AlreadyTerminal => json!("already-terminal"),
+                            FenceResult::Failed(detail) => json!({ "failed": detail }),
+                        },
+                    })
+                })
+                .collect();
+            let containers = match cleanup {
+                ContainerCleanup::EnumerationFailed { detail, .. } => {
+                    json!({ "enumeration_failed": detail })
+                }
+                ContainerCleanup::Enumerated(stops) => json!(
+                    stops
+                        .iter()
+                        .map(|stop| {
+                            json!({
+                                "container_id": stop.container.id,
+                                "result": match &stop.result {
+                                    Ok(()) => json!("stopped"),
+                                    Err(detail) => json!({ "failed": detail }),
+                                },
+                            })
+                        })
+                        .collect::<Vec<Value>>()
+                ),
+            };
+            let settlement_json = match settlement {
+                Ok(released) => json!({ "released_usd": released }),
+                Err(error) => json!({ "failed": error }),
+            };
+            let (evidence_json, evidence_ok) = match evidence {
+                Ok((seq, record_hash)) => (json!({ "seq": seq, "record_hash": record_hash }), true),
+                Err(error) => (json!({ "failed": error }), false),
+            };
+            let outcome_label = match outcome {
+                AggregateOutcome::Compensated => "compensated",
+                AggregateOutcome::ManualInterventionRequired => "manual-intervention-required",
+                AggregateOutcome::Failed => "failed",
+            };
+            let success =
+                evidence_ok && settlement.is_ok() && *outcome == AggregateOutcome::Compensated;
+            KillRunOutcome {
+                report: json!({
+                    "request_id": request_id,
+                    "disposition": "killed",
+                    "outcome": outcome_label,
+                    "fences": fence_rows,
+                    "containers": containers,
+                    "settlement": settlement_json,
+                    "evidence": evidence_json,
+                }),
+                success,
+                not_found: false,
+            }
+        }
+    }
 }
 
 pub(crate) fn kill_command(request_id: Option<&str>, all: bool, yes: bool) -> ExitCode {
@@ -1175,7 +1343,7 @@ pub(crate) fn kill_command(request_id: Option<&str>, all: bool, yes: bool) -> Ex
 
 /// Request ids are UUIDv7 everywhere in the factory; anything else cannot
 /// name a durable request and is refused before any lookup.
-pub(crate) fn parse_request_id(raw: &str) -> Result<Uuid, String> {
+pub fn parse_request_id(raw: &str) -> Result<Uuid, String> {
     Uuid::parse_str(raw)
         .ok()
         .filter(|uuid| uuid.get_version_num() == 7)

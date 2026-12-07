@@ -498,8 +498,10 @@ async fn every_tool_answers_and_unknown_ids_are_typed_not_found() {
             .await;
             let operator = db.operator();
 
-            // Every catalogued tool is routable and answers with a bounded
-            // JSON object carrying an explicit truncation marker.
+            // Every catalogued tool is routable. The read tools answer
+            // with a bounded JSON object carrying an explicit truncation
+            // marker; the MAMBO-5-09 write verbs — this operator carries
+            // no write surface — refuse as unavailable, never silently.
             let args_for = |tool: &str| match tool {
                 "get_run" | "get_evidence" | "get_transcript" => {
                     json!({ "request_id": RUN_ESC_TOOLING })
@@ -511,6 +513,25 @@ async fn every_tool_answers_and_unknown_ids_are_typed_not_found() {
             };
             for tool in catalog() {
                 let name = tool.name.as_ref();
+                let read_only = tool
+                    .annotations
+                    .as_ref()
+                    .and_then(|annotations| annotations.read_only_hint)
+                    .unwrap_or(false);
+                if !read_only {
+                    match call(&operator, name, args_for(name)).await {
+                        Err(ToolFailure::Unavailable { detail }) => assert!(
+                            detail.contains("no write surface"),
+                            "{name}: the refusal must name the missing write surface, \
+                             got {detail:?}"
+                        ),
+                        other => panic!(
+                            "{name} without a write surface must refuse as \
+                             unavailable, got {other:?}"
+                        ),
+                    }
+                    continue;
+                }
                 let value = call_ok(&operator, name, args_for(name)).await;
                 assert!(value.is_object(), "{name} must answer a JSON object");
                 assert!(

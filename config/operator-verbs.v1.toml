@@ -1,0 +1,57 @@
+# operator-verbs.v1 — tiered authorization for the operator MCP write
+# surface (MAMBO-5-09). The MCP server loads this file on every write
+# attempt; an absent or malformed file refuses ALL write verbs while
+# read verbs keep working (fail-closed).
+#
+# Tiers: "agent" (operator-agent/<name> principals and above) and
+# "human" (operator/<name> principals only). A verb marked
+# `confirm = true` is the two-key pattern: a human principal may
+# exercise it directly, while an agent principal must supply the
+# single-use confirm token the server prints to its own stderr.
+#
+# `[agent_ceilings]` bounds what operator-agent/* principals may do
+# regardless of verb tier.
+
+schema_version = "operator-verbs.v1"
+
+[verbs.submit_work]
+min_tier = "agent"
+confirm = false
+
+[verbs.dispatch_execution]
+min_tier = "agent"
+confirm = false
+
+[verbs.retry_execution]
+min_tier = "agent"
+confirm = false
+
+[verbs.resolve_escalation]
+min_tier = "agent"
+confirm = false
+
+# publish_run with dry_run = true (the default): rendering an intent is
+# read-shaped and open to agents.
+[verbs.publish_run]
+min_tier = "agent"
+confirm = false
+
+# publish_run with dry_run = false: irreversible, two-key.
+[verbs.publish_run_real]
+min_tier = "human"
+confirm = true
+
+[verbs.kill_run]
+min_tier = "human"
+confirm = true
+
+[agent_ceilings]
+# Maximum review-loop grants an operator-agent/* principal may attach
+# to a single dispatch_execution or resolve_escalation call.
+max_review_loop_grants = 2
+# Maximum resolve_escalation calls an operator-agent/* principal may
+# have accepted per UTC day (counted from the operator action audit).
+max_accepted_escalations_per_utc_day = 5
+# Whether operator-agent/* principals may execute publish_run with
+# dry_run = false at all (the confirm token is still required).
+allow_real_publish = true

@@ -1,5 +1,7 @@
-//! MAMBO-5-08 — `mcp-operator`: the read-only operator MCP server over
-//! stdio. Protocol frames own stdout; diagnostics go to stderr only.
+//! MAMBO-5-08/5-09 — `mcp-operator`: the operator MCP server over stdio
+//! (nine read-only observation tools plus six governed write verbs).
+//! Protocol frames own stdout; diagnostics and the single-use confirm
+//! token go to stderr only.
 
 use mcp_operator::Operator;
 
@@ -20,9 +22,11 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-/// Connects the read-only pool from `FACTORY_READER_DATABASE_URL` and
-/// serves the tool surface over stdio until the client disconnects.
-/// Error text never carries the connection URL.
+/// Connects the read-only observation pool from
+/// `FACTORY_READER_DATABASE_URL`, arms the governed write surface
+/// (typed principal, verb policy, audit pool, confirm token on stderr),
+/// and serves the tool surface over stdio until the client disconnects.
+/// Error text never carries a connection URL.
 async fn serve() -> Result<(), String> {
     let operator = Operator::from_env()?;
     let service = rmcp::serve_server(operator, rmcp::transport::io::stdio())

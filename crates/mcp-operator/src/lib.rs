@@ -1,23 +1,35 @@
-//! MAMBO-5-08 — the operator MCP server: the factory's observation
-//! surface as Model Context Protocol tools over stdio.
+//! MAMBO-5-08 / MAMBO-5-09 — the operator MCP server: the factory's
+//! observation surface plus the governed write verbs, as Model Context
+//! Protocol tools over stdio.
 //!
-//! One brain, read-only by construction. Every tool is presentation over
-//! the `runs`/`dashboard`/`evidence` read libraries (or a SELECT
-//! mirroring one of their queries); the crate connects through a
-//! read-only pool (`default_transaction_read_only = on`) under a
-//! credential that carries SELECT grants only, named by
-//! [`READER_URL_ENV`]. No write verbs exist anywhere in this crate — a
-//! source guard test enforces that the way the dashboard's does.
+//! One brain. The read tools are presentation over the
+//! `runs`/`dashboard`/`evidence` read libraries (or a SELECT mirroring
+//! one of their queries) through a read-only pool
+//! (`default_transaction_read_only = on`) under a SELECT-only
+//! credential, named by [`READER_URL_ENV`]. The write verbs
+//! (MAMBO-5-09) call the SAME extracted `salsa-cli` library functions
+//! the `mambo` CLI runs, under tiered governance: a mandatory typed
+//! principal ([`PRINCIPAL_ENV`]), the fail-closed
+//! `config/operator-verbs.v1.toml` verb policy, and a single-use
+//! confirm token for irreversible verbs. This crate still contains no
+//! raw mutation SQL — the source guard keeps enforcing that; durable
+//! effects happen inside the shared library over the writer credential
+//! ([`WRITER_URL_ENV`]).
 //!
 //! Boundedness is a hard invariant: every tool result honours a row or
 //! byte ceiling (see [`limits`]) and carries `truncated: true` whenever
 //! anything was cut. Unknown identifiers are typed not-found refusals —
 //! never empty successes — so an agent cannot mistake absence for an
-//! empty factory.
+//! empty factory. Every write attempt — refused or accepted — is
+//! recorded with principal, verb, arguments digest, and reason.
 
+pub mod governance;
 pub mod limits;
 pub mod rearm;
 mod tools;
+mod writes;
+
+pub use writes::{WriteConfig, WriteSurface};
 
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, Implementation, ListToolsResult,
@@ -34,6 +46,21 @@ use sqlx::PgPool;
 /// credential. The pool additionally pins
 /// `default_transaction_read_only = on` as defence in depth.
 pub const READER_URL_ENV: &str = "FACTORY_READER_DATABASE_URL";
+
+/// The environment variable naming the writer database URL (MAMBO-5-09):
+/// the write verbs and the operator action audit run over it. Shared
+/// with the CLI ([`salsa_cli::DATABASE_URL_ENV`]).
+pub const WRITER_URL_ENV: &str = salsa_cli::DATABASE_URL_ENV;
+
+/// The environment variable naming the mandatory typed principal
+/// (MAMBO-5-09 §2.8): `operator/<name>` for humans,
+/// `operator-agent/<name>` for agents. The server refuses to start
+/// without it. Shared with the CLI's own principal variable.
+pub const PRINCIPAL_ENV: &str = salsa_cli::plan::OPERATOR_PRINCIPAL_ENV;
+
+/// The environment variable naming the local publication target path,
+/// exactly as the CLI reads it (SALSA-3-08).
+pub const LOCAL_PUBLISH_REPO_ENV: &str = "SALSA_LOCAL_PUBLISH_REPO";
 
 /// The environment variable naming the routing-table path (optional).
 /// When set, `get_run`/`get_costs` report the configured budget and
@@ -63,6 +90,10 @@ pub enum ToolFailure {
     NotText { kind: String, detail: String },
     /// The database could not serve the read.
     Unavailable { detail: String },
+    /// A governed write verb refused: policy, tier, confirm-token,
+    /// eligibility, or the shared library's own refusal (MAMBO-5-09).
+    /// Already audit-recorded when the writer pool could record it.
+    Refused { detail: String },
 }
 
 impl ToolFailure {
@@ -74,6 +105,7 @@ impl ToolFailure {
             Self::InvalidParams { .. } => "invalid-params",
             Self::NotText { .. } => "not-text",
             Self::Unavailable { .. } => "unavailable",
+            Self::Refused { .. } => "refused",
         }
     }
 }
@@ -84,8 +116,11 @@ pub struct Operator {
     pub(crate) store: RunsStore,
     pub(crate) pool: PgPool,
     routing: Option<model_gateway::RoutingTable>,
-    /// Secret values (the reader URL) scrubbed from every failure detail.
+    /// Secret values (connection URLs, the intake token) scrubbed from
+    /// every failure detail.
     secrets: Vec<String>,
+    /// The governed write surface (MAMBO-5-09); `None` serves reads only.
+    pub(crate) writes: Option<WriteSurface>,
 }
 
 impl Operator {
@@ -103,17 +138,52 @@ impl Operator {
             pool,
             routing,
             secrets,
+            writes: None,
         }
     }
 
-    /// Builds the server from the environment: [`READER_URL_ENV`]
-    /// (required) through the dashboard's read-only pool, plus
-    /// [`ROUTING_TABLE_PATH_ENV`] (optional) for budget figures.
+    /// Arms the governed write surface (MAMBO-5-09): types the principal,
+    /// mints the single-use confirm token (printed to the server's own
+    /// stderr), and registers the write secrets for redaction.
     ///
     /// # Errors
     ///
-    /// Returns a human-readable line (no secrets) when the reader URL is
-    /// absent or the pool cannot be configured.
+    /// Returns a human-readable line when the principal is not a typed
+    /// operator principal or the confirm token cannot be minted.
+    pub fn with_writes(mut self, config: WriteConfig, writer: PgPool) -> Result<Self, String> {
+        self.secrets.push(config.writer_url.clone());
+        if let Some(token) = &config.intake_token {
+            self.secrets.push(token.clone());
+        }
+        self.writes = Some(WriteSurface::new(config, writer)?);
+        Ok(self)
+    }
+
+    /// The live confirm token, for the host process that constructed this
+    /// server in-process (the integration harness). No MCP tool exposes
+    /// it; a connected client can never reach this.
+    #[must_use]
+    pub fn confirm_token_for_host(&self) -> Option<String> {
+        self.writes
+            .as_ref()
+            .map(WriteSurface::confirm_token_for_host)
+    }
+
+    /// Builds the server from the environment: [`READER_URL_ENV`]
+    /// (required) through the dashboard's read-only pool,
+    /// [`ROUTING_TABLE_PATH_ENV`] (optional) for budget figures, plus the
+    /// MAMBO-5-09 write surface — [`PRINCIPAL_ENV`] (required; the server
+    /// refuses to start untyped) and [`WRITER_URL_ENV`] (required so every
+    /// write attempt can be audit-recorded). The remaining write
+    /// configuration is captured here once: the verb and identity policy
+    /// paths under the resolved checkout root, the Restate ingress URL,
+    /// intake URL/token/slug, and the local publication target.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable line (no secrets) when a required
+    /// variable is absent, the principal is not typed, or a pool cannot
+    /// be configured.
     pub fn from_env() -> Result<Self, String> {
         let url = std::env::var(READER_URL_ENV)
             .map_err(|_| format!("{READER_URL_ENV} must name the read-only database URL"))?;
@@ -122,7 +192,47 @@ impl Operator {
         let routing = std::env::var(ROUTING_TABLE_PATH_ENV)
             .ok()
             .and_then(|path| model_gateway::RoutingTable::load(path).ok());
-        Ok(Self::new(pool, routing, vec![url]))
+        // MAMBO-5-09 §2.8: the principal is mandatory and typed — the
+        // server starts only with it set.
+        let principal = std::env::var(PRINCIPAL_ENV).map_err(|_| {
+            format!(
+                "{PRINCIPAL_ENV} must be set (operator/<name> for humans, \
+                 operator-agent/<name> for agents); this server refuses to \
+                 start untyped"
+            )
+        })?;
+        governance::parse_principal(&principal)?;
+        let writer_url = std::env::var(WRITER_URL_ENV).map_err(|_| {
+            format!(
+                "{WRITER_URL_ENV} must name the writer database URL so write \
+                 attempts can be audit-recorded"
+            )
+        })?;
+        let writer = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect_lazy(&writer_url)
+            .map_err(|error| redact_with(&error.to_string(), std::slice::from_ref(&writer_url)))?;
+        let checkout_root = std::env::current_dir()
+            .ok()
+            .and_then(|cwd| salsa_cli::identity_check::repository_root(&cwd).ok());
+        let config_root = checkout_root
+            .clone()
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let config = WriteConfig {
+            principal,
+            verb_policy_path: config_root.join("config/operator-verbs.v1.toml"),
+            identity_policy_path: config_root.join("config/identity.v1.toml"),
+            checkout_root,
+            writer_url,
+            ingress_url: std::env::var(writes::INGRESS_URL_ENV).ok(),
+            intake_url: std::env::var(salsa_cli::plan::INTAKE_URL_ENV)
+                .unwrap_or_else(|_| salsa_cli::plan::DEFAULT_INTAKE_URL.to_owned()),
+            intake_token: std::env::var(salsa_cli::plan::OPERATOR_TOKEN_ENV).ok(),
+            repository_slug: std::env::var(salsa_cli::plan::REPOSITORY_SLUG_ENV)
+                .unwrap_or_else(|_| salsa_cli::plan::DEFAULT_REPOSITORY_SLUG.to_owned()),
+            local_publish_repository: std::env::var(LOCAL_PUBLISH_REPO_ENV).ok(),
+        };
+        Self::new(pool, routing, vec![url]).with_writes(config, writer)
     }
 
     /// The configured daily ceiling, when a routing table is loaded.
@@ -165,6 +275,13 @@ impl Operator {
             "get_artifact" => self.get_artifact(args).await,
             "get_transcript" => self.get_transcript(args).await,
             "get_costs" => self.get_costs(args).await,
+            // MAMBO-5-09: the governed write verbs.
+            "submit_work" => self.submit_work(args).await,
+            "dispatch_execution" => self.dispatch_execution(args).await,
+            "retry_execution" => self.retry_execution(args).await,
+            "resolve_escalation" => self.resolve_escalation(args).await,
+            "publish_run" => self.publish_run(args).await,
+            "kill_run" => self.kill_run(args).await,
             _ => return None,
         };
         Some(outcome)
@@ -176,9 +293,9 @@ impl Operator {
         let (kind, detail) = match failure {
             ToolFailure::NotFound { kind, detail } => (Some((*kind).to_owned()), detail),
             ToolFailure::NotText { kind, detail } => (Some(kind.clone()), detail),
-            ToolFailure::InvalidParams { detail } | ToolFailure::Unavailable { detail } => {
-                (None, detail)
-            }
+            ToolFailure::InvalidParams { detail }
+            | ToolFailure::Unavailable { detail }
+            | ToolFailure::Refused { detail } => (None, detail),
         };
         json!({
             "error": {
@@ -218,9 +335,17 @@ defect is a Budget* refusal — spend ceilings are policy and never re-armable (
 exists — ACCEPT resumes at the deterministic test stage over the recorded patch (SALSA-3-39); \
 otherwise `none`. Typed not-found when the run or its escalation does not exist.";
 
-/// The catalog of every tool this server serves, in call-plan order.
-/// All tools are read-only and annotated as such; all results are
-/// bounded and carry `truncated: true` whenever anything was cut.
+/// The schema fragment every write verb shares for the optional
+/// single-use confirm token (MAMBO-5-09 §2.10). The value is compared
+/// and consumed server-side; it never appears in any output.
+const CONFIRM_TOKEN_SCHEMA: &str = "The single-use confirm token the server printed to its \
+     own stderr, required when the verb policy marks this verb `confirm` and the principal's \
+     tier alone does not authorize it. Consumed on success; never echoed back.";
+
+/// The catalog of every tool this server serves, in call-plan order:
+/// first the nine read-only observation tools (bounded, `truncated:
+/// true` whenever anything was cut), then the six governed write verbs
+/// (MAMBO-5-09), annotated non-read-only.
 #[must_use]
 pub fn catalog() -> Vec<Tool> {
     fn object_schema(properties: Value, required: &[&str]) -> JsonObject {
@@ -235,6 +360,19 @@ pub fn catalog() -> Vec<Tool> {
     fn tool(name: &'static str, description: &str, schema: JsonObject) -> Tool {
         Tool::new(name, description.to_owned(), schema)
             .annotate(ToolAnnotations::new().read_only(true))
+    }
+    fn write_tool(
+        name: &'static str,
+        destructive: bool,
+        description: &str,
+        schema: JsonObject,
+    ) -> Tool {
+        Tool::new(name, description.to_owned(), schema).annotate(
+            ToolAnnotations::new()
+                .read_only(false)
+                .destructive(destructive)
+                .open_world(false),
+        )
     }
     vec![
         tool(
@@ -384,6 +522,127 @@ pub fn catalog() -> Vec<Tool> {
                 &[],
             ),
         ),
+        // -------------------------------------------------------------
+        // MAMBO-5-09: the governed write verbs. Same shared library as
+        // the `mambo` CLI; every attempt is audit-recorded.
+        // -------------------------------------------------------------
+        write_tool(
+            "submit_work",
+            false,
+            "Submits a ticket already committed in this server's checkout, exactly as \
+             `mambo submit`: the path must exist inside the checkout root and match HEAD \
+             byte-for-byte (uncommitted or out-of-tree paths refuse). Returns the minted \
+             planning request id and the intake admission facts. Governed by the \
+             operator-verbs.v1 policy (fail-closed) and audit-recorded.",
+            object_schema(
+                json!({
+                    "ticket_path": { "type": "string",
+                                     "description": "Ticket file path, relative to the checkout root (or absolute inside it)." },
+                    "confirm_token": { "type": "string", "description": CONFIRM_TOKEN_SCHEMA },
+                }),
+                &["ticket_path"],
+            ),
+        ),
+        write_tool(
+            "dispatch_execution",
+            false,
+            "Dispatches the next eligible member of a converged plan, exactly as `mambo \
+             execute`: deterministic member identity, exact pre-reserved dispatch approval, \
+             one ExecutionRequest to the Restate ingress. Refuses non-eligible lineages \
+             with the sequencer's own diagnosis. Governed and audit-recorded.",
+            object_schema(
+                json!({
+                    "planning_request_id": { "type": "string",
+                                             "description": "Canonical UUID text of the converged planning run." },
+                    "confirm_token": { "type": "string", "description": CONFIRM_TOKEN_SCHEMA },
+                }),
+                &["planning_request_id"],
+            ),
+        ),
+        write_tool(
+            "retry_execution",
+            false,
+            "Re-arms a converged plan after a dead execution (gap #62), exactly as `mambo \
+             execute --retry` — with eligibility enforced server-side by the SAME decision \
+             function behind get_escalation's rearm_eligibility: only the literal Tooling \
+             taxonomy re-arms. A budget refusal names the gap #85 resubmission path; a \
+             pre-test gate with a completed patch names the SALSA-3-39 accept-resume path. \
+             Governed and audit-recorded.",
+            object_schema(
+                json!({
+                    "planning_request_id": { "type": "string",
+                                             "description": "Canonical UUID text of the planning run whose execution died." },
+                    "confirm_token": { "type": "string", "description": CONFIRM_TOKEN_SCHEMA },
+                }),
+                &["planning_request_id"],
+            ),
+        ),
+        write_tool(
+            "resolve_escalation",
+            false,
+            "Records the accountable disposition of an escalated run, exactly as `mambo \
+             escalation resolve`: the mandatory rationale_markdown (non-trivial; empty or \
+             placeholder bodies refuse) is CAS-persisted as the disposition artifact with \
+             this server's principal as approver, then the v2 resolution record is appended \
+             under the chain-head lock. An accept of a resumable escalation submits its \
+             resume. Agent principals are bounded by the policy's grant and daily-acceptance \
+             ceilings. Governed and audit-recorded.",
+            object_schema(
+                json!({
+                    "request_id": { "type": "string",
+                                    "description": "Canonical UUID text of the escalated run." },
+                    "decision": { "type": "string", "enum": ["accept", "reject"],
+                                  "description": "The accountable verdict." },
+                    "rationale_markdown": { "type": "string",
+                                            "description": "The disposition document (markdown). Mandatory and substantive." },
+                    "grant_review_loops": { "type": "integer", "minimum": 1, "maximum": 3,
+                                            "description": "Review-loop grant for an accept (gap #73), bounded for agents." },
+                    "confirm_token": { "type": "string", "description": CONFIRM_TOKEN_SCHEMA },
+                }),
+                &["request_id", "decision", "rationale_markdown"],
+            ),
+        ),
+        write_tool(
+            "publish_run",
+            true,
+            "Publishes an accepted run, exactly as `mambo publish`. dry_run defaults to \
+             TRUE and renders the publication intent without writing anything; a real \
+             publication (dry_run=false) is a separate policy verb (publish_run_real), \
+             two-keyed by default: a human principal, or an agent holding the single-use \
+             confirm token from the server's stderr. Governed and audit-recorded.",
+            object_schema(
+                json!({
+                    "request_id": { "type": "string",
+                                    "description": "Canonical UUID text of the accepted run." },
+                    "dry_run": { "type": "boolean",
+                                 "description": "Default TRUE. Set false to execute the real publication pipeline." },
+                    "target": { "type": "string", "enum": ["local", "github"],
+                                "description": "Publication target (default local, ADR-0010's golden path)." },
+                    "confirm_token": { "type": "string", "description": CONFIRM_TOKEN_SCHEMA },
+                }),
+                &["request_id"],
+            ),
+        ),
+        write_tool(
+            "kill_run",
+            true,
+            "The kill switch, exactly as `mambo kill`: cancels the run's workflows, stops \
+             its containers, appends the killed terminal evidence, and settles its \
+             reservation — fail-closed. rationale_markdown is mandatory and non-trivial; \
+             it is audit-recorded with the acting principal. Two-keyed by default: a human \
+             principal, or an agent holding the single-use confirm token. The principal \
+             must hold `approve` in the identity policy of record.",
+            object_schema(
+                json!({
+                    "request_id": { "type": "string",
+                                    "description": "Canonical UUID text of the run to kill." },
+                    "rationale_markdown": { "type": "string",
+                                            "description": "Why this run must stop (markdown). Mandatory and substantive." },
+                    "confirm_token": { "type": "string", "description": CONFIRM_TOKEN_SCHEMA },
+                }),
+                &["request_id", "rationale_markdown"],
+            ),
+        ),
     ]
 }
 
@@ -399,12 +658,18 @@ impl ServerHandler for Operator {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "Read-only observation tools over the MAMBO software factory's durable \
-                 state (runs, escalations, evidence, artifacts, transcripts, costs). \
-                 Every result is bounded and marks truncation explicitly; unknown \
-                 identifiers come back as typed not-found errors. This server holds a \
-                 reader credential and can take no action on the factory: dispositions, \
-                 ratification, and re-arming remain human CLI acts.",
+                "Observation tools plus governed write verbs over the MAMBO software \
+                 factory. Reads (list_runs, get_run, list_escalations, get_escalation, \
+                 get_evidence, get_evidence_record, get_artifact, get_transcript, \
+                 get_costs) are bounded, mark truncation explicitly, and refuse unknown \
+                 identifiers as typed not-found errors. Writes (submit_work, \
+                 dispatch_execution, retry_execution, resolve_escalation, publish_run, \
+                 kill_run) run the same shared library as the mambo CLI under tiered \
+                 governance: a typed principal, the fail-closed operator-verbs.v1 \
+                 policy, and a single-use confirm token (printed to the server's own \
+                 stderr) for irreversible verbs — publish_run defaults to dry_run=true. \
+                 Every write attempt, refused or accepted, is audit-recorded with \
+                 principal, verb, arguments digest, and reason.",
             )
     }
 
@@ -443,23 +708,57 @@ impl ServerHandler for Operator {
 mod tests {
     use super::*;
 
+    /// The nine observation tools (MAMBO-5-08).
+    const READ_TOOLS: [&str; 9] = [
+        "list_runs",
+        "get_run",
+        "list_escalations",
+        "get_escalation",
+        "get_evidence",
+        "get_evidence_record",
+        "get_artifact",
+        "get_transcript",
+        "get_costs",
+    ];
+
+    /// The six governed write verbs (MAMBO-5-09).
+    const WRITE_TOOLS: [&str; 6] = [
+        "submit_work",
+        "dispatch_execution",
+        "retry_execution",
+        "resolve_escalation",
+        "publish_run",
+        "kill_run",
+    ];
+
     #[test]
-    fn catalog_serves_nine_read_only_tools_with_schemas() {
+    fn catalog_serves_fifteen_tools_with_schemas_and_honest_annotations() {
         let tools = catalog();
-        assert_eq!(tools.len(), 9);
+        assert_eq!(tools.len(), READ_TOOLS.len() + WRITE_TOOLS.len());
         let mut names: Vec<&str> = tools.iter().map(|tool| tool.name.as_ref()).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 9, "tool names must be unique");
+        assert_eq!(names.len(), tools.len(), "tool names must be unique");
         for tool in &tools {
-            assert!(
-                tool.annotations
-                    .as_ref()
-                    .and_then(|annotations| annotations.read_only_hint)
-                    .unwrap_or(false),
-                "{} must be annotated read-only",
-                tool.name
-            );
+            let read_only = tool
+                .annotations
+                .as_ref()
+                .and_then(|annotations| annotations.read_only_hint)
+                .unwrap_or(false);
+            if READ_TOOLS.contains(&tool.name.as_ref()) {
+                assert!(read_only, "{} must be annotated read-only", tool.name);
+            } else {
+                assert!(
+                    WRITE_TOOLS.contains(&tool.name.as_ref()),
+                    "{} is neither a read nor a write tool",
+                    tool.name
+                );
+                assert!(
+                    !read_only,
+                    "{} is a write verb and must not claim read-only",
+                    tool.name
+                );
+            }
             let description = tool.description.as_deref().unwrap_or_default();
             assert!(
                 !description.is_empty(),
@@ -473,6 +772,49 @@ mod tests {
                 tool.name
             );
         }
+    }
+
+    #[test]
+    fn irreversible_write_verbs_are_annotated_destructive_and_token_gated() {
+        let tools = catalog();
+        for name in ["publish_run", "kill_run"] {
+            let tool = tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .expect("catalogued");
+            assert_eq!(
+                tool.annotations
+                    .as_ref()
+                    .and_then(|annotations| annotations.destructive_hint),
+                Some(true),
+                "{name} must be annotated destructive"
+            );
+        }
+        for tool in &tools {
+            if WRITE_TOOLS.contains(&tool.name.as_ref()) {
+                let properties = tool
+                    .input_schema
+                    .get("properties")
+                    .and_then(Value::as_object)
+                    .expect("object properties");
+                assert!(
+                    properties.contains_key("confirm_token"),
+                    "{} must accept the confirm token",
+                    tool.name
+                );
+            }
+        }
+        let publish = tools
+            .iter()
+            .find(|tool| tool.name == "publish_run")
+            .expect("catalogued");
+        let description = publish.description.as_deref().unwrap_or_default();
+        assert!(
+            description
+                .to_lowercase()
+                .contains("dry_run defaults to true"),
+            "publish_run must document its dry-run default: {description}"
+        );
     }
 
     #[test]

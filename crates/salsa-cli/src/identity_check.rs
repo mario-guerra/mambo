@@ -28,7 +28,7 @@ const IDENTITY_CONFIG_RELATIVE_PATH: &str = "config/identity.v1.toml";
 /// Resolves the canonicalized repository root containing `cwd` via
 /// `git rev-parse --show-toplevel`. Fails when `cwd` is not inside a git
 /// worktree — repository-pinned configuration has no fallback location.
-pub(crate) fn repository_root(cwd: &Path) -> Result<PathBuf, String> {
+pub fn repository_root(cwd: &Path) -> Result<PathBuf, String> {
     let output = std::process::Command::new("git")
         .arg("-C")
         .arg(cwd)
@@ -55,7 +55,7 @@ fn repository_policy_path(cwd: &Path) -> Result<PathBuf, String> {
 /// Loads the repository identity policy fail-closed: any missing file,
 /// parse error, or validation error refuses the calling command before it
 /// touches any store.
-pub(crate) fn load_repository_policy() -> Result<IdentityPolicy, String> {
+pub fn load_repository_policy() -> Result<IdentityPolicy, String> {
     let cwd = std::env::current_dir()
         .map_err(|error| format!("cannot resolve current directory: {error}"))?;
     let path = repository_policy_path(&cwd)?;

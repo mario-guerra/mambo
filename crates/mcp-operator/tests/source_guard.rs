@@ -1,11 +1,14 @@
 //! Source-scan regression guard (MAMBO-5-08 §3, AC5 — the dashboard's
 //! idiom): the operator server's *production* sources (`src/`) must
 //! contain no mutation verbs at all — comments included — and no model
-//! routing names. The read-only session
+//! routing names. Since MAMBO-5-09 the crate also carries governed write
+//! verbs, but every state change goes through the shared `salsa-cli`
+//! library functions (the same code the CLI runs) — the MCP crate itself
+//! still owns no SQL. The observation pool's read-only session
 //! (`default_transaction_read_only = on`, proven against live PostgreSQL
-//! in `tests/mcp_postgres.rs`) is the enforcement mechanism; this guard
-//! is a labeled tripwire against someone adding write SQL or routing
-//! identity to the crate, not the read-only proof.
+//! in `tests/mcp_postgres.rs`) remains the enforcement mechanism for the
+//! read surface; this guard is a labeled tripwire against someone adding
+//! write SQL or routing identity to this crate, not the read-only proof.
 
 use std::fs;
 use std::path::{Path, PathBuf};

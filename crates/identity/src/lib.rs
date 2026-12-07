@@ -69,6 +69,9 @@ impl fmt::Display for Action {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrincipalKind {
     Operator,
+    /// An autonomous operator surface (MAMBO-5-09): subject to the verb
+    /// policy's agent-tier ceilings rather than human authority.
+    OperatorAgent,
     Service,
     Agent,
     /// A policy engine acting as the accountable grantor for decisions the
@@ -82,6 +85,7 @@ impl PrincipalKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Operator => "operator",
+            Self::OperatorAgent => "operator-agent",
             Self::Service => "service",
             Self::Agent => "agent",
             Self::Policy => "policy",
@@ -92,6 +96,7 @@ impl PrincipalKind {
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
             "operator" => Some(Self::Operator),
+            "operator-agent" => Some(Self::OperatorAgent),
             "service" => Some(Self::Service),
             "agent" => Some(Self::Agent),
             "policy" => Some(Self::Policy),
@@ -609,6 +614,12 @@ actions = ["append-evidence"]
             PrincipalKind::from_name("operator"),
             Some(PrincipalKind::Operator)
         );
+        assert_eq!(
+            PrincipalKind::from_name("operator-agent"),
+            Some(PrincipalKind::OperatorAgent)
+        );
+        assert_eq!(PrincipalKind::OperatorAgent.as_str(), "operator-agent");
+        assert!(is_principal("operator-agent/triage-bot"));
         assert_eq!(PrincipalKind::from_name("human"), None);
     }
 

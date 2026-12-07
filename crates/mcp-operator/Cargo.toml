@@ -12,15 +12,29 @@ workspace = true
 chrono = { version = "0.4.45", features = ["serde"] }
 dashboard = { path = "../dashboard" }
 evidence = { path = "../evidence" }
+identity = { path = "../identity" }
 model-gateway = { path = "../model-gateway" }
 # MAMBO-5-08 §5: the one permitted new dependency — the official Rust MCP
 # SDK, pinned exactly. Server over stdio only (§4): no HTTP/SSE features.
 rmcp = { version = "=3.12.1", default-features = false, features = ["server", "transport-io"] }
 runs = { path = "../runs" }
+# MAMBO-5-09: the write verbs call the same extracted library functions
+# the CLI runs — one implementation, two operator surfaces.
+salsa-cli = { path = "../salsa-cli" }
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0.154"
 sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "runtime-tokio"] }
 tokio = { version = "1", features = ["io-std", "macros", "rt-multi-thread"] }
+# The workspace-locked TOML parser already used by identity and
+# model-gateway; no new external dependency (MAMBO-5-09 §5).
+toml = "0.8"
 
 [dev-dependencies]
+# Workspace-internal fixture seams for the MAMBO-5-09 write-verb
+# integration suite (the closure_flow/resume_flow precedent): no new
+# external dependency.
+approvals = { path = "../approvals" }
+artifact-store = { path = "../artifact-store" }
+contracts = { path = "../contracts" }
+orchestration = { path = "../orchestration" }
 uuid = { version = "1.29.3", features = ["v7"] }

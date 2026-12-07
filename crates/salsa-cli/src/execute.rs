@@ -39,7 +39,13 @@ use uuid::Uuid;
 
 use crate::{CommandFailure, DATABASE_URL_ENV, identity_check, parse_request_records};
 
-pub(crate) const INGRESS_URL_ENV: &str = "SALSA_RESTATE_INGRESS_URL";
+/// The Restate ingress URL every dispatch submits through.
+pub const INGRESS_URL_ENV: &str = "SALSA_RESTATE_INGRESS_URL";
+
+/// Where dispatch narration lines go: the CLI prints them to stdout; the
+/// MCP operator server collects them into the tool result, because its
+/// stdout carries the MCP protocol stream and must stay silent.
+pub type NarrationSink<'a> = &'a mut (dyn FnMut(String) + Send);
 
 pub(crate) fn execute_command(request_id: &str, no_watch: bool, retry: bool) -> ExitCode {
     let database_url = match crate::database_url() {
@@ -80,9 +86,12 @@ pub(crate) fn execute_command(request_id: &str, no_watch: bool, retry: bool) -> 
         let pool = sqlx::PgPool::connect(&database_url)
             .await
             .map_err(|error| CommandFailure::new(format!("database connection failed: {error}")))?;
+        let mut narrate = |line: String| println!("{line}");
         let result = match &identity {
-            Some(identity) => execute_retry_inner(&pool, identity, &ingress_url, request_id).await,
-            None => execute_inner(&pool, &ingress_url, request_id)
+            Some(identity) => {
+                execute_retry_inner(&pool, identity, &ingress_url, request_id, &mut narrate).await
+            }
+            None => execute_inner(&pool, &ingress_url, request_id, &mut narrate)
                 .await
                 .map(RetryOutcome::Dispatched),
         };
@@ -125,10 +134,11 @@ pub(crate) fn execute_command(request_id: &str, no_watch: bool, retry: bool) -> 
 /// Derives the next eligible member, selects the exact pre-reserved
 /// dispatch approval, and submits one `ExecutionRequest` to the Restate
 /// ingress. Returns the minted execution request id.
-pub(crate) async fn execute_inner(
+pub async fn execute_inner(
     pool: &sqlx::PgPool,
     ingress_url: &str,
     request_id: &str,
+    narrate: NarrationSink<'_>,
 ) -> Result<Uuid, CommandFailure> {
     let context = assemble_plan_facts(pool, request_id).await?;
     let (ticket_index, member_id) = match closure::derive(&context.facts) {
@@ -158,6 +168,7 @@ pub(crate) async fn execute_inner(
         &member_id,
         execution_request_id,
         None,
+        narrate,
     )
     .await
 }
@@ -168,6 +179,7 @@ pub(crate) async fn execute_inner(
 /// Restate ingress and narrates each durable identity. `retry_of`
 /// threads gap #62 lineage into the request so the execution terminal
 /// carries `execution.retry_of=<id>`.
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_member(
     pool: &sqlx::PgPool,
     ingress_url: &str,
@@ -176,33 +188,39 @@ async fn dispatch_member(
     member_id: &str,
     execution_request_id: Uuid,
     retry_of: Option<Uuid>,
+    narrate: NarrationSink<'_>,
 ) -> Result<Uuid, CommandFailure> {
     let request =
         prepare_member_dispatch(pool, context, ticket_index, execution_request_id, retry_of)
             .await?;
-    println!("planning request: {}", context.planning_request_id);
-    println!("plan digest:      {}", context.facts.plan_digest);
-    println!("member:           {member_id} (index {ticket_index})");
-    println!("approval id:      {}", request.approval_id);
-    println!("consumer key:     {}", request.consumer_key());
+    narrate(format!("planning request: {}", context.planning_request_id));
+    narrate(format!("plan digest:      {}", context.facts.plan_digest));
+    narrate(format!(
+        "member:           {member_id} (index {ticket_index})"
+    ));
+    narrate(format!("approval id:      {}", request.approval_id));
+    narrate(format!("consumer key:     {}", request.consumer_key()));
     if let Some(dead) = retry_of {
-        println!("retry of:         {dead}");
+        narrate(format!("retry of:         {dead}"));
     }
-    // Printed before submission: on an uncertain outcome the operator
+    // Narrated before submission: on an uncertain outcome the operator
     // reconciles under this durable identity instead of re-dispatching.
-    println!("request id:       {execution_request_id}");
+    narrate(format!("request id:       {execution_request_id}"));
 
     submit(ingress_url, &request).await?;
-    println!("disposition:      submitted to ExecutionWorkflow ingress");
+    narrate("disposition:      submitted to ExecutionWorkflow ingress".to_owned());
     Ok(execution_request_id)
 }
 
 /// The disposition of one `execute` / `execute --retry` invocation.
-pub(crate) enum RetryOutcome {
+pub enum RetryOutcome {
     /// An execution request was submitted to the ingress.
     Dispatched(Uuid),
     /// risk-tiers.v0 requires a human grant before the re-arm proceeds.
-    AwaitingHuman { tier: contracts::RiskTier },
+    AwaitingHuman {
+        /// The tier whose policy decision requires the human grant.
+        tier: contracts::RiskTier,
+    },
 }
 
 /// Re-arms a converged plan after a rejected execution whose defects
@@ -216,11 +234,12 @@ pub(crate) enum RetryOutcome {
 /// the identical fresh request: a quality re-arm is a new code take
 /// against the same converged plan with a FULL review-hold budget, not a
 /// continuation of the dead one.
-async fn execute_retry_inner(
+pub async fn execute_retry_inner(
     pool: &sqlx::PgPool,
     identity: &identity::IdentityPolicy,
     ingress_url: &str,
     request_id: &str,
+    narrate: NarrationSink<'_>,
 ) -> Result<RetryOutcome, CommandFailure> {
     let context = assemble_plan_facts(pool, request_id).await?;
     let decision = closure::derive(&context.facts)
@@ -235,13 +254,13 @@ async fn execute_retry_inner(
     // or an absent diagnosis) refuses legibly.
     let defects = dead_execution_defects(pool, dead_execution_id).await?;
     let lane = rearm_defect_class(dead_execution_id, &defects).map_err(CommandFailure::new)?;
-    println!(
+    narrate(format!(
         "re-arm lane:      {}",
         match lane {
             RearmLane::Environment => "environment (Tooling stage failure)",
             RearmLane::Quality => "quality (fresh code take, full review-hold budget)",
         }
-    );
+    ));
 
     // Idempotency is derived from the dead execution request id: the same
     // dead execution always re-arms to the same v7 request id, so a second
@@ -295,9 +314,43 @@ async fn execute_retry_inner(
         &member_id,
         retry_id,
         Some(dead_execution_id),
+        narrate,
     )
     .await?;
     Ok(RetryOutcome::Dispatched(dispatched))
+}
+
+/// The re-arm candidate of a converged plan: the dead execution its
+/// closure parks on an escalation (MAMBO-5-09 `retry_execution`
+/// eligibility input). Unlike the full retry path this does not yet
+/// require the REJECT disposition: the MCP server derives eligibility
+/// from the dead execution's own diagnosis FIRST, so a refusal names the
+/// taxonomy-correct alternative path before any disposition-state check.
+pub async fn rearm_candidate(
+    pool: &sqlx::PgPool,
+    request_id: &str,
+) -> Result<Uuid, CommandFailure> {
+    let context = assemble_plan_facts(pool, request_id).await?;
+    let decision = closure::derive(&context.facts)
+        .map_err(|refusal| CommandFailure::new(format!("invalid lineage: {refusal}")))?;
+    match decision {
+        ClosureDecision::EscalationParked {
+            execution_request_id,
+            ..
+        } => Ok(execution_request_id),
+        ClosureDecision::NextMember {
+            ticket_index,
+            member_id,
+        } => Err(CommandFailure::new(format!(
+            "cannot re-arm: no execution is parked on a rejected escalation; the next action \
+             is dispatching member {member_id} (index {ticket_index}) via `salsa execute` \
+             (without --retry)"
+        ))),
+        other => Err(CommandFailure::new(format!(
+            "cannot re-arm: {}",
+            render_non_eligible(&other)
+        ))),
+    }
 }
 
 /// Maps the sequencer's disposition to the one re-armable shape: an
@@ -348,6 +401,21 @@ async fn dead_execution_defects(
     pool: &sqlx::PgPool,
     dead_execution_id: Uuid,
 ) -> Result<Vec<String>, CommandFailure> {
+    Ok(dead_execution_diagnosis(pool, dead_execution_id)
+        .await?
+        .map(|(_, defects)| defects)
+        .unwrap_or_default())
+}
+
+/// The `(gate, defects)` diagnosis of the dead execution's terminal
+/// escalation, read from its durable evidence — the exact record the
+/// `--retry` taxonomy reasons over, shared with the MCP server's
+/// pre-dispatch eligibility probe (MAMBO-5-09). `None` when the terminal
+/// carries no escalation diagnosis.
+pub async fn dead_execution_diagnosis(
+    pool: &sqlx::PgPool,
+    dead_execution_id: Uuid,
+) -> Result<Option<(String, Vec<String>)>, CommandFailure> {
     let evidence = EvidenceStore::new(pool.clone());
     let records = evidence
         .get_by_request_id(&dead_execution_id.to_string())
@@ -366,8 +434,7 @@ async fn dead_execution_defects(
         .envelope;
     Ok(terminal
         .escalation_diagnosis()
-        .map(|(_, _, defects)| defects.to_vec())
-        .unwrap_or_default())
+        .map(|(gate, _, defects)| (gate.to_owned(), defects.to_vec())))
 }
 
 /// The re-armable lane a dead execution's defects select (gap #77): what

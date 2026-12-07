@@ -20,13 +20,13 @@ use model_gateway::RoutingTable;
 use serde_json::{Value, json};
 use sqlx::Row;
 
-pub(crate) const INTAKE_URL_ENV: &str = "SALSA_INTAKE_URL";
-pub(crate) const OPERATOR_TOKEN_ENV: &str = "SALSA_OPERATOR_TOKEN";
-pub(crate) const OPERATOR_PRINCIPAL_ENV: &str = "SALSA_OPERATOR_PRINCIPAL";
-pub(crate) const REPOSITORY_SLUG_ENV: &str = "SALSA_REPOSITORY_SLUG";
-pub(crate) const DEFAULT_INTAKE_URL: &str = "http://127.0.0.1:3000";
+pub const INTAKE_URL_ENV: &str = "SALSA_INTAKE_URL";
+pub const OPERATOR_TOKEN_ENV: &str = "SALSA_OPERATOR_TOKEN";
+pub const OPERATOR_PRINCIPAL_ENV: &str = "SALSA_OPERATOR_PRINCIPAL";
+pub const REPOSITORY_SLUG_ENV: &str = "SALSA_REPOSITORY_SLUG";
+pub const DEFAULT_INTAKE_URL: &str = "http://127.0.0.1:3000";
 /// The harness's repository slug; overridable for renamed deployments.
-pub(crate) const DEFAULT_REPOSITORY_SLUG: &str = "mario-guerra/salsa";
+pub const DEFAULT_REPOSITORY_SLUG: &str = "mario-guerra/salsa";
 pub(crate) const WALL_TIME_SECONDS: u64 = 3600;
 const POLL_INTERVAL: Duration = Duration::from_secs(30);
 /// Watch cap: the request wall-time budget plus a grace margin, after which
@@ -48,6 +48,99 @@ pub fn plan_command(
     }
 }
 
+/// The environment-derived submission identity and transport: who submits,
+/// with what intake token, to which intake, for which repository. The CLI
+/// reads it per invocation; the MCP operator server builds the same shape
+/// from its own typed principal and startup environment (MAMBO-5-09).
+pub struct SubmissionEnv {
+    /// The accountable requester principal.
+    pub principal: String,
+    /// The intake bearer token (a secret; never rendered).
+    pub token: String,
+    /// The intake base URL.
+    pub intake_url: String,
+    /// The `owner/name` slug the request targets.
+    pub repository_slug: String,
+}
+
+/// Reads [`SubmissionEnv`] from the process environment, exactly as
+/// `salsa plan` always has: principal and token are mandatory, intake URL
+/// and repository slug carry their harness defaults.
+pub fn submission_env() -> Result<SubmissionEnv, String> {
+    let principal = std::env::var(OPERATOR_PRINCIPAL_ENV)
+        .map_err(|_| format!("{OPERATOR_PRINCIPAL_ENV} must be set"))?;
+    let token = std::env::var(OPERATOR_TOKEN_ENV)
+        .map_err(|_| format!("{OPERATOR_TOKEN_ENV} must be set"))?;
+    let intake_url =
+        std::env::var(INTAKE_URL_ENV).unwrap_or_else(|_| DEFAULT_INTAKE_URL.to_owned());
+    let repository_slug =
+        std::env::var(REPOSITORY_SLUG_ENV).unwrap_or_else(|_| DEFAULT_REPOSITORY_SLUG.to_owned());
+    Ok(SubmissionEnv {
+        principal,
+        token,
+        intake_url,
+        repository_slug,
+    })
+}
+
+/// A built `request-envelope.v0`, ready to submit to intake.
+pub struct PreparedSubmission {
+    /// The minted UUIDv7 planning request id.
+    pub request_id: String,
+    /// The full request envelope document.
+    pub envelope: Value,
+}
+
+/// Builds the `request-envelope.v0` for a located ticket, exactly as the
+/// CLI always has: budget from the pinned routing table unless overridden,
+/// target ref pinned to the repository HEAD, fresh UUIDv7 request id.
+pub fn prepare_submission(
+    repo_root: &Path,
+    relative_ticket: &str,
+    ticket_path: &Path,
+    extra_paths: &[String],
+    budget_usd: Option<f64>,
+    env: &SubmissionEnv,
+) -> Result<PreparedSubmission, String> {
+    let budget = match budget_usd {
+        Some(value) => value,
+        None => planning_budget_default(repo_root)?,
+    };
+    let pinned_commit = git_output(repo_root, &["rev-parse", "HEAD"])?;
+    let request_id = uuid_v7()?;
+    let title = ticket_title(ticket_path)?;
+    let ticket_id = ticket_identifier(ticket_path);
+
+    let mut paths = vec![relative_ticket.to_owned()];
+    paths.extend(extra_paths.iter().cloned());
+    let envelope = json!({
+        "schema_version": "request-envelope.v0",
+        "id": request_id,
+        "created_at": Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        "type": "plan",
+        "requester": {"principal": env.principal, "kind": "human"},
+        "purpose": format!(
+            "Produce an implementation plan for ticket {title}, exactly as scoped by the \
+             ticket file included in the declared targets. The plan must decompose the \
+             ticket into ordered implementation steps for a single builder commit, \
+             honoring the ticket's acceptance criteria, Out-of-scope section, and \
+             permitted-dependency list. Flag any conflict with frozen contracts as an \
+             escalation rather than planning around it."
+        ),
+        "targets": [{"repo": env.repository_slug, "ref": pinned_commit, "paths": paths}],
+        "outcome": format!("A reviewed implementation plan for ticket {ticket_id}"),
+        "risk": {"tier": "T0", "reversibility": "reversible"},
+        "authority": {"max_credential_ttl_seconds": 300},
+        "budgets": {"wall_time_seconds": WALL_TIME_SECONDS, "cost_usd": budget},
+        "execution_profile": {"plane_requirements": ["linux-container"]},
+        "rollout_profile": "plan-only",
+    });
+    Ok(PreparedSubmission {
+        request_id,
+        envelope,
+    })
+}
+
 fn run(
     ticket_file: &str,
     extra_paths: &[String],
@@ -59,50 +152,19 @@ fn run(
         return Err(format!("ticket file '{ticket_file}' does not exist"));
     }
     let (repo_root, relative_ticket) = locate_in_repository(ticket_path)?;
-    let principal = std::env::var(OPERATOR_PRINCIPAL_ENV)
-        .map_err(|_| format!("{OPERATOR_PRINCIPAL_ENV} must be set"))?;
-    let token = std::env::var(OPERATOR_TOKEN_ENV)
-        .map_err(|_| format!("{OPERATOR_TOKEN_ENV} must be set"))?;
-    let intake_url =
-        std::env::var(INTAKE_URL_ENV).unwrap_or_else(|_| DEFAULT_INTAKE_URL.to_owned());
-    let repository_slug =
-        std::env::var(REPOSITORY_SLUG_ENV).unwrap_or_else(|_| DEFAULT_REPOSITORY_SLUG.to_owned());
-    let budget = match budget_usd {
-        Some(value) => value,
-        None => planning_budget_default(&repo_root)?,
-    };
-    let pinned_commit = git_output(&repo_root, &["rev-parse", "HEAD"])?;
-    let request_id = uuid_v7()?;
-    let title = ticket_title(ticket_path)?;
-    let ticket_id = ticket_identifier(ticket_path);
-
-    let mut paths = vec![relative_ticket.clone()];
-    paths.extend(extra_paths.iter().cloned());
-    let envelope = json!({
-        "schema_version": "request-envelope.v0",
-        "id": request_id,
-        "created_at": Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-        "type": "plan",
-        "requester": {"principal": principal, "kind": "human"},
-        "purpose": format!(
-            "Produce an implementation plan for ticket {title}, exactly as scoped by the \
-             ticket file included in the declared targets. The plan must decompose the \
-             ticket into ordered implementation steps for a single builder commit, \
-             honoring the ticket's acceptance criteria, Out-of-scope section, and \
-             permitted-dependency list. Flag any conflict with frozen contracts as an \
-             escalation rather than planning around it."
-        ),
-        "targets": [{"repo": repository_slug, "ref": pinned_commit, "paths": paths}],
-        "outcome": format!("A reviewed implementation plan for ticket {ticket_id}"),
-        "risk": {"tier": "T0", "reversibility": "reversible"},
-        "authority": {"max_credential_ttl_seconds": 300},
-        "budgets": {"wall_time_seconds": WALL_TIME_SECONDS, "cost_usd": budget},
-        "execution_profile": {"plane_requirements": ["linux-container"]},
-        "rollout_profile": "plan-only",
-    });
+    let env = submission_env()?;
+    let prepared = prepare_submission(
+        &repo_root,
+        &relative_ticket,
+        ticket_path,
+        extra_paths,
+        budget_usd,
+        &env,
+    )?;
+    let request_id = prepared.request_id;
 
     // Warn-only clone preflight before any paid dispatch.
-    checkout_preflight(&repository_slug);
+    checkout_preflight(&env.repository_slug);
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -124,7 +186,8 @@ fn run(
     runtime
         .block_on(crate::skew::preflight(&guard_ingress_url))
         .map_err(|failure| failure.message)?;
-    let admission = match runtime.block_on(submit(&intake_url, &token, &envelope)) {
+    let admission = match runtime.block_on(submit(&env.intake_url, &env.token, &prepared.envelope))
+    {
         Ok(admission) => admission,
         // SALSA-3-11: intake's structured ticket-lint refusal renders every
         // violation in the canonical `salsa ticket lint` line format, so the
@@ -174,7 +237,7 @@ fn run(
 /// variable makes this a no-op: the CLI never guesses server-side paths.
 /// Submission is never blocked; the authoritative checks stay in the
 /// stages.
-fn checkout_preflight(repository_slug: &str) {
+pub fn checkout_preflight(repository_slug: &str) {
     let Ok(checkout_root) = std::env::var("SALSA_CHECKOUT_ROOT") else {
         return;
     };
@@ -220,7 +283,7 @@ fn checkout_preflight_warnings(
 
 /// Resolves the repository root containing the ticket and the ticket's
 /// repo-relative path; fails when the file lies outside a git repository.
-pub(crate) fn locate_in_repository(ticket_path: &Path) -> Result<(PathBuf, String), String> {
+pub fn locate_in_repository(ticket_path: &Path) -> Result<(PathBuf, String), String> {
     let ticket = ticket_path
         .canonicalize()
         .map_err(|error| format!("cannot resolve ticket path: {error}"))?;
@@ -239,6 +302,40 @@ pub(crate) fn locate_in_repository(ticket_path: &Path) -> Result<(PathBuf, Strin
         .ok_or_else(|| "ticket path is not valid UTF-8".to_owned())?
         .to_owned();
     Ok((root, relative))
+}
+
+/// Refuses a ticket whose repository-relative path is not committed, or
+/// whose working-tree bytes differ from HEAD (MAMBO-5-09 `submit_work`
+/// server-side validation): the pinned target ref must actually contain
+/// the ticket the operator believes it submits.
+pub fn ensure_committed(repo_root: &Path, relative_ticket: &str) -> Result<(), String> {
+    let committed = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["cat-file", "-e", &format!("HEAD:{relative_ticket}")])
+        .output()
+        .map_err(|error| format!("git cat-file: {error}"))?;
+    if !committed.status.success() {
+        return Err(format!(
+            "ticket {relative_ticket} is not committed at HEAD of {}; commit it first — the \
+             pinned target ref must contain the ticket",
+            repo_root.display()
+        ));
+    }
+    let unmodified = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["diff", "--quiet", "HEAD", "--", relative_ticket])
+        .status()
+        .map_err(|error| format!("git diff: {error}"))?;
+    if !unmodified.success() {
+        return Err(format!(
+            "ticket {relative_ticket} differs from HEAD of {}; commit the working-tree \
+             changes first — the pinned target ref must match the submitted ticket",
+            repo_root.display()
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn planning_budget_default(repo_root: &Path) -> Result<f64, String> {
@@ -327,20 +424,38 @@ pub(crate) fn uuid_v7() -> Result<String, String> {
 
 /// How a submission failed: intake's structured SALSA-3-11 ticket-lint
 /// refusal, or anything else (rendered opaquely, exactly as before).
-pub(crate) enum SubmitError {
+pub enum SubmitError {
+    /// The ticket failed the normative template lint at intake.
     TicketLint(Vec<LintViolation>),
+    /// Any other failure, rendered opaquely.
     Other(String),
 }
 
 /// One intake ticket-lint violation, decoded from the `kind:
 /// "ticket_lint"` refusal payload.
-pub(crate) struct LintViolation {
+pub struct LintViolation {
     path: String,
     line: usize,
     column: usize,
     rule: String,
     message: String,
     remedy: String,
+}
+
+impl LintViolation {
+    /// The canonical `salsa ticket lint` line for this violation —
+    /// identical on every operator surface.
+    #[must_use]
+    pub fn render(&self) -> String {
+        crate::ticket::render_violation(
+            &self.path,
+            self.line,
+            self.column,
+            &self.rule,
+            &self.message,
+            &self.remedy,
+        )
+    }
 }
 
 /// Decodes only intake's explicit `{"kind": "ticket_lint", "violations":
@@ -370,11 +485,9 @@ fn decode_lint_refusal(body: &str) -> Option<Vec<LintViolation>> {
     Some(decoded)
 }
 
-pub(crate) async fn submit(
-    intake_url: &str,
-    token: &str,
-    envelope: &Value,
-) -> Result<Value, SubmitError> {
+/// Submits one request envelope to intake, decoding the structured
+/// ticket-lint refusal and expecting HTTP 202 with the admission facts.
+pub async fn submit(intake_url: &str, token: &str, envelope: &Value) -> Result<Value, SubmitError> {
     let response = reqwest::Client::new()
         .post(format!("{}/requests", intake_url.trim_end_matches('/')))
         .bearer_auth(token)

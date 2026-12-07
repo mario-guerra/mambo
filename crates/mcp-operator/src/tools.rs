@@ -128,7 +128,7 @@ fn attempt_budget(stage: &str) -> Option<u64> {
 // Argument helpers.
 // ---------------------------------------------------------------------
 
-fn required_str<'a>(args: &'a JsonObject, name: &str) -> Result<&'a str, ToolFailure> {
+pub(crate) fn required_str<'a>(args: &'a JsonObject, name: &str) -> Result<&'a str, ToolFailure> {
     args.get(name)
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
@@ -187,7 +187,7 @@ fn optional_i64(args: &JsonObject, name: &str) -> Result<Option<i64>, ToolFailur
 
 /// UUID text (the `runs` library treats ids as canonical UUID text and
 /// asks adapters to pre-validate — the dashboard route precedent).
-fn validate_uuid(value: &str) -> Result<(), ToolFailure> {
+pub(crate) fn validate_uuid(value: &str) -> Result<(), ToolFailure> {
     let bytes = value.as_bytes();
     let dashes = [8usize, 13, 18, 23];
     let shape_ok = bytes.len() == 36
@@ -317,7 +317,10 @@ impl Operator {
 
     /// Whether a completed patch-producing operation exists for the run
     /// (SALSA-3-39 mirror; see [`COMPLETED_PATCH_SQL`]).
-    async fn completed_patch_exists(&self, request_id: &str) -> Result<bool, ToolFailure> {
+    pub(crate) async fn completed_patch_exists(
+        &self,
+        request_id: &str,
+    ) -> Result<bool, ToolFailure> {
         let (has_operations, _) = self.capabilities().await?;
         if !has_operations {
             return Ok(false);
