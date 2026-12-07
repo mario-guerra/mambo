@@ -664,7 +664,7 @@ fn validate_declared_envelope(envelope_bytes: &[u8]) -> Result<String, EvidenceE
 
 /// Validates exact envelope bytes by their declared schema version (v0, v1,
 /// v2, or program-evidence.v0) without writing, returning the request id.
-/// Read-side consumers (e.g. `salsa escalation list`) use this to fail
+/// Read-side consumers (e.g. `mambo escalation list`) use this to fail
 /// closed on any malformed record instead of silently skipping it.
 pub fn validate_declared(envelope_bytes: &[u8]) -> Result<String, EvidenceError> {
     validate_declared_envelope(envelope_bytes)

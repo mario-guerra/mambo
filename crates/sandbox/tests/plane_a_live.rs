@@ -120,7 +120,7 @@ fn plane_a_isolation_conformance() {
         &[
             "inspect",
             "--format",
-            "{{index .Config.Labels \"salsa.request_id\"}} {{index .Config.Labels \"salsa.stage_name\"}}",
+            "{{index .Config.Labels \"mambo.request_id\"}} {{index .Config.Labels \"mambo.stage_name\"}}",
             handle.container_name(),
         ],
     );
@@ -202,7 +202,7 @@ fn plane_a_isolation_conformance() {
         "non-allowlisted domain must be denied by the proxy"
     );
     std::thread::sleep(Duration::from_secs(1));
-    let log = fs::read_to_string(handle.proxy_state_dir().join("log/salsa-access.log"))
+    let log = fs::read_to_string(handle.proxy_state_dir().join("log/mambo-access.log"))
         .expect("stage proxy structured log is host-readable");
     let denial = log
         .lines()

@@ -11,7 +11,7 @@
 //! narration), the recorded patch is re-dispatched to the deterministic
 //! test runner, and a pass mints the `request:result-tree:v1` claim through
 //! [`super::engine::completion_claims`] — the exact rule the normal path
-//! uses — so `salsa publish` admits the candidate with no admission-rule
+//! uses — so `mambo publish` admits the candidate with no admission-rule
 //! changes.
 //!
 //! Fail-closed boundaries:
@@ -127,7 +127,7 @@ pub fn validate_granted_review_loops(granted: u32) -> Result<(), String> {
     Ok(())
 }
 
-/// The durable resume request `salsa escalation resolve` submits to the
+/// The durable resume request `mambo escalation resolve` submits to the
 /// `ExecutionResumeWorkflow` after appending an accepted disposition.
 /// `deny_unknown_fields` stays on deliberately: both sender and receiver
 /// live in this repository and ship together, and the new optional field
@@ -1145,7 +1145,7 @@ mod tests {
                 policy_version: "policy.v1".to_owned(),
                 skill_versions: None,
                 context_sources: None,
-                target_refs: Some(vec![format!("mario-guerra/salsa@{}", "a".repeat(40))]),
+                target_refs: Some(vec![format!("mario-guerra/mambo@{}", "a".repeat(40))]),
             },
             stages: vec![],
             compensations: None,

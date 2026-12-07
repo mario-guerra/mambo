@@ -15,18 +15,18 @@
 # {request_id, stage_id, stage_name} attribution. The runtime shape per
 # stage is exactly:
 #
-#   stage container ──(internal: true net, no route out)── stage proxy ──(salsa-plane-a-egress)── allowlisted hosts
+#   stage container ──(internal: true net, no route out)── stage proxy ──(mambo-plane-a-egress)── allowlisted hosts
 #
 # The x-plane-a block below is the compose side of the single-source
 # conformance check: crates/sandbox parses these values and refuses to
 # start Docker resources if they disagree with config/plane-a.toml.
 x-plane-a:
   registry_endpoint: "127.0.0.1:5010"
-  sandbox_repository: "127.0.0.1:5010/salsa/plane-a-sandbox"
-  egress_network: "salsa-plane-a-egress"
+  sandbox_repository: "127.0.0.1:5010/mambo/plane-a-sandbox"
+  egress_network: "mambo-plane-a-egress"
   proxy_image: "docker.io/ubuntu/squid@sha256:6a097f68bae708cedbabd6188d68c7e2e7a38cedd05a176e1cc0ba29e3bbe029"
 
-name: salsa-plane-a
+name: mambo-plane-a
 
 services:
   # Local, loopback-only OCI registry (docker.io/library/registry:3.0.0,
@@ -44,5 +44,5 @@ networks:
   # Egress-capable side of every per-stage dual-homed proxy. Stage
   # containers are NEVER attached here.
   egress:
-    name: salsa-plane-a-egress
+    name: mambo-plane-a-egress
     driver: bridge

@@ -7,10 +7,10 @@
 //! the planning workflow's pending terminal calls
 //! [`drive_pending_terminal`] so a converged T0–T2 plan reaches
 //! execution-dispatched with no client process attached, and the CLI verbs
-//! (`salsa approve plan`, `salsa execute`, the watch observer) call the
+//! (`mambo approve plan`, `mambo execute`, the watch observer) call the
 //! same functions, so both paths reserve, grant, and dispatch through
 //! identical machinery. T3 plans park pending exactly as before, awaiting
-//! an accountable human `salsa approve plan`.
+//! an accountable human `mambo approve plan`.
 //!
 //! Race safety: concurrent drivers (the server hook, an attached CLI, a
 //! manual verb) serialize the grant-and-dispatch critical section under a
@@ -131,7 +131,7 @@ pub async fn current_tier(
 
 /// Grant flow (N3/N5): locate and display the gated plan digest, reserve the
 /// state-machine row first, then append the grant evidence record. If the
-/// process dies between the two writes, `salsa check consistency` reports
+/// process dies between the two writes, `mambo check consistency` reports
 /// the row-without-evidence gap — detection, not prevention.
 pub async fn approve_plan_inner(
     pool: &sqlx::PgPool,
@@ -227,7 +227,7 @@ pub async fn approve_plan_inner(
     let (seq, _) = evidence.append(&envelope).await.map_err(|error| {
         DriverFailure::new(format!(
             "approval {approval_id} is reserved but its grant evidence append failed \
-             (salsa check consistency will report the gap): {error}"
+             (mambo check consistency will report the gap): {error}"
         ))
     })?;
     Ok(seq)
@@ -251,12 +251,12 @@ pub fn select_reserved_dispatch_approval(
     match matching.as_slice() {
         [] => Err(DriverFailure::new(format!(
             "no reserved dispatch approval matches gate {gate} and plan digest {plan_digest}; \
-             reserve one with `salsa approve plan <planning-request-id> --approver <principal>`"
+             reserve one with `mambo approve plan <planning-request-id> --approver <principal>`"
         ))),
         [row] => Ok(row.approval_id.clone()),
         many => Err(DriverFailure::new(format!(
             "{} reserved dispatch approvals match gate {gate} and plan digest {plan_digest}; \
-             ambiguous — revoke the surplus with `salsa approve revoke` before dispatching",
+             ambiguous — revoke the surplus with `mambo approve revoke` before dispatching",
             many.len()
         ))),
     }
@@ -629,13 +629,13 @@ pub async fn member_execution_request_id(
     Err(DriverFailure::new(format!(
         "member {ticket_index} of plan {planning_request_id} has exhausted \
          {MAX_DISPATCH_ATTEMPTS} dispatch identities; inspect its refusals with \
-         `salsa evidence` before dispatching again"
+         `mambo evidence` before dispatching again"
     )))
 }
 
 /// Builds the one `ExecutionRequest` for a member dispatch from durable
-/// records only — the shared tail of the server driver, `salsa execute`,
-/// and `salsa execute --retry`: selects the exact pre-reserved dispatch
+/// records only — the shared tail of the server driver, `mambo execute`,
+/// and `mambo execute --retry`: selects the exact pre-reserved dispatch
 /// approval, validates the pinned target, and records dispatch-time
 /// visibility (idempotent `ON CONFLICT DO NOTHING`). The caller owns
 /// transport: the server submits through its Restate workflow client, the
@@ -681,7 +681,7 @@ pub async fn prepare_member_dispatch(
     // MAMBO-5-07 (gap #78): the kill switch resolves its target through a
     // durable envelope in the CAS, so the prepared request is persisted
     // before ingress submission. Every dispatch path — server driver,
-    // `salsa execute`, `salsa execute --retry` — shares this tail. Fail
+    // `mambo execute`, `mambo execute --retry` — shares this tail. Fail
     // closed: a request that cannot be made durable is not submitted.
     persist_request_envelope(pool, &request)
         .await
@@ -732,7 +732,7 @@ fn autonomy_lock_key(request_id: &str) -> i64 {
 
 /// Applies risk-tiers.v0 to one pending plan and, when the decision is
 /// Auto, performs exactly one approve-and-prepare-dispatch step through
-/// the same machinery a human-driven `salsa approve plan` and `salsa
+/// the same machinery a human-driven `mambo approve plan` and `mambo
 /// execute` use. The decision reads the latest record's tier, so a raised
 /// tier governs.
 ///

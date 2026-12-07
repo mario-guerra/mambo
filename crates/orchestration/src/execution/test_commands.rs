@@ -129,18 +129,18 @@ mod tests {
     const REGISTRY: &str = r#"
 version = "test-commands.v2"
 
-[[repositories."mario-guerra/salsa".commands]]
+[[repositories."mario-guerra/mambo".commands]]
 argv = ["cargo", "test", "--workspace"]
 cwd = "crates"
 
-[[repositories."mario-guerra/salsa".commands]]
+[[repositories."mario-guerra/mambo".commands]]
 argv = ["npm", "test"]
 cwd = "products/video-call-evaluation"
 "#;
 
     #[test]
     fn resolves_exact_repository_key_to_validated_ordered_bytes() {
-        let bytes = resolve_test_command(REGISTRY.as_bytes(), "mario-guerra/salsa").unwrap();
+        let bytes = resolve_test_command(REGISTRY.as_bytes(), "mario-guerra/mambo").unwrap();
         let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let commands = value["commands"].as_array().unwrap();
         assert_eq!(commands.len(), 2, "order and arity preserved");
@@ -167,12 +167,12 @@ cwd = "products/video-call-evaluation"
         let v1 = r#"
 version = "test-commands.v1"
 
-[repositories."mario-guerra/salsa"]
+[repositories."mario-guerra/mambo"]
 argv = ["cargo", "test", "--workspace"]
 cwd = "crates"
 "#;
         assert_eq!(
-            resolve_test_command(v1.as_bytes(), "mario-guerra/salsa"),
+            resolve_test_command(v1.as_bytes(), "mario-guerra/mambo"),
             Err(TestCommandError::UnsupportedVersion(
                 "test-commands.v1".to_owned()
             ))
@@ -183,7 +183,7 @@ cwd = "crates"
     fn unknown_future_version_fails_closed() {
         let registry = REGISTRY.replace("test-commands.v2", "test-commands.v3");
         assert!(matches!(
-            resolve_test_command(registry.as_bytes(), "mario-guerra/salsa"),
+            resolve_test_command(registry.as_bytes(), "mario-guerra/mambo"),
             Err(TestCommandError::UnsupportedVersion(_))
         ));
     }
@@ -191,9 +191,9 @@ cwd = "crates"
     #[test]
     fn duplicate_repository_keys_fail_closed_as_malformed() {
         let registry =
-            format!("{REGISTRY}\n[repositories.\"mario-guerra/salsa\"]\ncommands = []\n");
+            format!("{REGISTRY}\n[repositories.\"mario-guerra/mambo\"]\ncommands = []\n");
         assert!(matches!(
-            resolve_test_command(registry.as_bytes(), "mario-guerra/salsa"),
+            resolve_test_command(registry.as_bytes(), "mario-guerra/mambo"),
             Err(TestCommandError::Malformed(_))
         ));
     }
@@ -203,11 +203,11 @@ cwd = "crates"
         let registry = r#"
 version = "test-commands.v2"
 
-[repositories."mario-guerra/salsa"]
+[repositories."mario-guerra/mambo"]
 commands = []
 "#;
         assert!(matches!(
-            resolve_test_command(registry.as_bytes(), "mario-guerra/salsa"),
+            resolve_test_command(registry.as_bytes(), "mario-guerra/mambo"),
             Err(TestCommandError::InvalidCommand(_))
         ));
     }
@@ -217,12 +217,12 @@ commands = []
         let registry = r#"
 version = "test-commands.v2"
 
-[[repositories."mario-guerra/salsa".commands]]
+[[repositories."mario-guerra/mambo".commands]]
 argv = []
 cwd = "."
 "#;
         assert!(matches!(
-            resolve_test_command(registry.as_bytes(), "mario-guerra/salsa"),
+            resolve_test_command(registry.as_bytes(), "mario-guerra/mambo"),
             Err(TestCommandError::InvalidCommand(_))
         ));
     }
@@ -232,29 +232,29 @@ cwd = "."
         let registry = r#"
 version = "test-commands.v2"
 
-[[repositories."mario-guerra/salsa".commands]]
+[[repositories."mario-guerra/mambo".commands]]
 argv = ["true"]
 cwd = "."
 shell = "bash -c"
 "#;
         assert!(matches!(
-            resolve_test_command(registry.as_bytes(), "mario-guerra/salsa"),
+            resolve_test_command(registry.as_bytes(), "mario-guerra/mambo"),
             Err(TestCommandError::Malformed(_))
         ));
     }
 
-    /// AC4 (SALSA-3-43): the SHIPPED registry resolves `mario-guerra/salsa`
+    /// AC4 (SALSA-3-43): the SHIPPED registry resolves `mario-guerra/mambo`
     /// to exactly the five offline commands, in order. The e2e smoke entry
     /// is intentionally absent until the product ships `test:e2e`
     /// (MAMBO-10-05, ticket §4).
     #[test]
-    fn shipped_registry_resolves_salsa_to_the_five_ordered_commands() {
+    fn shipped_registry_resolves_mambo_to_the_five_ordered_commands() {
         let shipped = std::fs::read(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../config/test-commands.v2.toml"
         ))
         .expect("shipped registry exists");
-        let bytes = resolve_test_command(&shipped, "mario-guerra/salsa").unwrap();
+        let bytes = resolve_test_command(&shipped, "mario-guerra/mambo").unwrap();
         let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let commands = value["commands"].as_array().unwrap();
         let expected: [(&[&str], &str); 5] = [

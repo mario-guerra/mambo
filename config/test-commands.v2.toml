@@ -1,4 +1,4 @@
-# SALSA deterministic test-command registry v2 (SALSA-3-43; supersedes
+# MAMBO deterministic test-command registry v2 (SALSA-3-43; supersedes
 # the v1 single-command registry of SALSA-2-11/E-SALSA-2-11-04). The SOLE
 # source of truth for the execution test stage: exact-match key = target
 # repository (the substring before the final `@` of the execution
@@ -24,22 +24,22 @@
 
 version = "test-commands.v2"
 
-[[repositories."mario-guerra/salsa".commands]]
+[[repositories."mario-guerra/mambo".commands]]
 argv = ["cargo", "test", "--workspace"]
 cwd = "crates"
 
-[[repositories."mario-guerra/salsa".commands]]
+[[repositories."mario-guerra/mambo".commands]]
 argv = ["npm", "ci"]
 cwd = "products/video-call-evaluation"
 
-[[repositories."mario-guerra/salsa".commands]]
+[[repositories."mario-guerra/mambo".commands]]
 argv = ["npm", "test"]
 cwd = "products/video-call-evaluation"
 
-[[repositories."mario-guerra/salsa".commands]]
+[[repositories."mario-guerra/mambo".commands]]
 argv = ["npm", "run", "lint"]
 cwd = "products/video-call-evaluation"
 
-[[repositories."mario-guerra/salsa".commands]]
+[[repositories."mario-guerra/mambo".commands]]
 argv = ["npm", "run", "build"]
 cwd = "products/video-call-evaluation"

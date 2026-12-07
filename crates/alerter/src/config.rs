@@ -1,6 +1,6 @@
 //! Validated environment configuration (discovery §12.5). With only
 //! `FACTORY_WRITER_DATABASE_URL` set, every other knob takes a usable
-//! default: local JSONL channel, `/var/lib/salsa/alerts` paths, 300 s
+//! default: local JSONL channel, `/var/lib/mambo/alerts` paths, 300 s
 //! interval, 21 600 s reminder, 10 s webhook timeout, thresholds 10/5,
 //! spend-warning fraction 0.8. Invalid values fail startup with a message
 //! that never echoes a secret.
@@ -10,24 +10,24 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 pub const ENV_DATABASE_URL: &str = "FACTORY_WRITER_DATABASE_URL";
-pub const ENV_CHANNEL: &str = "SALSA_ALERTER_CHANNEL";
-pub const ENV_ALERTS_PATH: &str = "SALSA_ALERTER_ALERTS_PATH";
-pub const ENV_STATE_PATH: &str = "SALSA_ALERTER_STATE_PATH";
-pub const ENV_WEBHOOK_URL: &str = "SALSA_ALERTER_WEBHOOK_URL";
-pub const ENV_WEBHOOK_TIMEOUT_SECS: &str = "SALSA_ALERTER_WEBHOOK_TIMEOUT_SECS";
-pub const ENV_INTERVAL_SECS: &str = "SALSA_ALERTER_INTERVAL_SECS";
-pub const ENV_REMINDER_SECS: &str = "SALSA_ALERTER_REMINDER_SECS";
-pub const ENV_IN_FLIGHT_MAX: &str = "SALSA_ALERTER_IN_FLIGHT_MAX";
-pub const ENV_AWAITING_RATIFICATION_MAX: &str = "SALSA_ALERTER_AWAITING_RATIFICATION_MAX";
-pub const ENV_SPEND_WARN_FRACTION: &str = "SALSA_ALERTER_SPEND_WARN_FRACTION";
-pub const ENV_CONFIG_ROOT: &str = "SALSA_ALERTER_CONFIG_ROOT";
-pub const ENV_BACKUP_MANIFEST_PATH: &str = "SALSA_ALERTER_BACKUP_MANIFEST_PATH";
-pub const ENV_BACKUP_MAX_AGE_SECS: &str = "SALSA_ALERTER_BACKUP_MAX_AGE_SECS";
-pub const ENV_RESTATE_ADMIN_URL: &str = "SALSA_ALERTER_RESTATE_ADMIN_URL";
+pub const ENV_CHANNEL: &str = "MAMBO_ALERTER_CHANNEL";
+pub const ENV_ALERTS_PATH: &str = "MAMBO_ALERTER_ALERTS_PATH";
+pub const ENV_STATE_PATH: &str = "MAMBO_ALERTER_STATE_PATH";
+pub const ENV_WEBHOOK_URL: &str = "MAMBO_ALERTER_WEBHOOK_URL";
+pub const ENV_WEBHOOK_TIMEOUT_SECS: &str = "MAMBO_ALERTER_WEBHOOK_TIMEOUT_SECS";
+pub const ENV_INTERVAL_SECS: &str = "MAMBO_ALERTER_INTERVAL_SECS";
+pub const ENV_REMINDER_SECS: &str = "MAMBO_ALERTER_REMINDER_SECS";
+pub const ENV_IN_FLIGHT_MAX: &str = "MAMBO_ALERTER_IN_FLIGHT_MAX";
+pub const ENV_AWAITING_RATIFICATION_MAX: &str = "MAMBO_ALERTER_AWAITING_RATIFICATION_MAX";
+pub const ENV_SPEND_WARN_FRACTION: &str = "MAMBO_ALERTER_SPEND_WARN_FRACTION";
+pub const ENV_CONFIG_ROOT: &str = "MAMBO_ALERTER_CONFIG_ROOT";
+pub const ENV_BACKUP_MANIFEST_PATH: &str = "MAMBO_ALERTER_BACKUP_MANIFEST_PATH";
+pub const ENV_BACKUP_MAX_AGE_SECS: &str = "MAMBO_ALERTER_BACKUP_MAX_AGE_SECS";
+pub const ENV_RESTATE_ADMIN_URL: &str = "MAMBO_ALERTER_RESTATE_ADMIN_URL";
 
-const DEFAULT_ALERTS_PATH: &str = "/var/lib/salsa/alerts/alerts.jsonl";
-const DEFAULT_STATE_PATH: &str = "/var/lib/salsa/alerts/state.jsonl";
-const DEFAULT_BACKUP_MANIFEST_PATH: &str = "/var/lib/salsa/backups/manifest.jsonl";
+const DEFAULT_ALERTS_PATH: &str = "/var/lib/mambo/alerts/alerts.jsonl";
+const DEFAULT_STATE_PATH: &str = "/var/lib/mambo/alerts/state.jsonl";
+const DEFAULT_BACKUP_MANIFEST_PATH: &str = "/var/lib/mambo/backups/manifest.jsonl";
 const DEFAULT_RESTATE_ADMIN_URL: &str = "http://127.0.0.1:9070";
 const READY_MARKER_NAME: &str = "alerter-ready";
 
@@ -225,7 +225,7 @@ impl Config {
 
     /// The readiness-marker path: `alerter-ready` beside the alerts sink
     /// (discovery §12.7; compose healthcheck
-    /// `test -f /var/lib/salsa/alerts/alerter-ready`).
+    /// `test -f /var/lib/mambo/alerts/alerter-ready`).
     #[must_use]
     pub fn ready_marker_path(&self) -> PathBuf {
         self.alerts_path
@@ -297,7 +297,7 @@ mod tests {
         assert_eq!(config.restate_admin_url, DEFAULT_RESTATE_ADMIN_URL);
         assert_eq!(
             config.ready_marker_path(),
-            PathBuf::from("/var/lib/salsa/alerts/alerter-ready")
+            PathBuf::from("/var/lib/mambo/alerts/alerter-ready")
         );
         assert_eq!(
             config.routing_table_path(),

@@ -1,11 +1,11 @@
-//! `salsa program <epic-file>` — the program-layer dispatch verb
+//! `mambo program <epic-file>` — the program-layer dispatch verb
 //! (SALSA-3-34, ADR-0012 §Decision item 1).
 //!
 //! Constructs a `program-request.v0` envelope around an epic brief, submits
 //! it to intake (which validates, classifies, and initiates the durable
 //! `ProgramWorkflow` at admission), and optionally watches the evidence
 //! store until the chain's terminal record appears — the same watch loop
-//! `salsa plan` uses, because a program chain lands its terminal evidence
+//! `mambo plan` uses, because a program chain lands its terminal evidence
 //! under the same request id.
 
 use std::{path::Path, process::ExitCode};

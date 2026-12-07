@@ -73,7 +73,7 @@ impl AlertChannel for LocalJsonlSink {
     }
 }
 
-/// Optional channel: one compact `salsa-alert.v1` JSON object per HTTP
+/// Optional channel: one compact `mambo-alert.v2` JSON object per HTTP
 /// POST with `Content-Type: application/json`; any 2xx response is
 /// success. The URL is a secret and never appears in diagnostics.
 pub struct WebhookSink {

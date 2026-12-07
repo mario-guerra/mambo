@@ -29,8 +29,8 @@ pub const WIRE_COMPAT_REVISION: u32 = 2;
 
 /// The git SHA this crate was compiled from, injected by the build script
 /// at compile time. `unknown` when the build ran outside a git checkout
-/// and no explicit `SALSA_BUILD_GIT_SHA` build value was provided.
-pub const BUILD_GIT_SHA: &str = match option_env!("SALSA_BUILD_GIT_SHA") {
+/// and no explicit `MAMBO_BUILD_GIT_SHA` build value was provided.
+pub const BUILD_GIT_SHA: &str = match option_env!("MAMBO_BUILD_GIT_SHA") {
     Some(sha) => sha,
     None => "unknown",
 };
@@ -89,7 +89,7 @@ mod tests {
         let identity = build_identity();
         assert_eq!(
             identity.build_sha,
-            option_env!("SALSA_BUILD_GIT_SHA").unwrap_or("unknown"),
+            option_env!("MAMBO_BUILD_GIT_SHA").unwrap_or("unknown"),
             "the served SHA must be the build-script-injected compile-time value"
         );
         assert_eq!(identity.build_sha, BUILD_GIT_SHA);

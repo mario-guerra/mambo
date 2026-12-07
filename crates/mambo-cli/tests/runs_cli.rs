@@ -1,6 +1,6 @@
-//! `salsa runs` CLI conformance (SALSA-3-17): offline argument/environment
+//! `mambo runs` CLI conformance (SALSA-3-17): offline argument/environment
 //! behavior plus gated end-to-end output contracts against a disposable
-//! scratch database (the `SALSA_TEST_*_DATABASE_URL` convention — no test
+//! scratch database (the `MAMBO_TEST_*_DATABASE_URL` convention — no test
 //! here ever touches a database named `factory`).
 
 use std::process::{Command, Output};
@@ -10,8 +10,8 @@ use serde_json::json;
 use sqlx::{Connection, PgConnection, PgPool};
 use uuid::Uuid;
 
-fn salsa(args: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_salsa"));
+fn mambo(args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mambo"));
     command.args(args);
     command
 }
@@ -22,9 +22,9 @@ fn salsa(args: &[&str]) -> Command {
 
 #[test]
 fn invalid_queue_value_is_a_usage_error() {
-    let output = salsa(&["runs", "--queue", "nonsense"])
+    let output = mambo(&["runs", "--queue", "nonsense"])
         .output()
-        .expect("spawn salsa");
+        .expect("spawn mambo");
     assert_eq!(output.status.code(), Some(2), "clap usage error exits 2");
     let stderr = String::from_utf8_lossy(&output.stderr);
     for valid in [
@@ -39,10 +39,10 @@ fn invalid_queue_value_is_a_usage_error() {
 
 #[test]
 fn missing_database_url_fails_closed() {
-    let output = salsa(&["runs"])
+    let output = mambo(&["runs"])
         .env_remove("FACTORY_WRITER_DATABASE_URL")
         .output()
-        .expect("spawn salsa");
+        .expect("spawn mambo");
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty(), "no stdout on failure");
     assert_eq!(
@@ -52,7 +52,7 @@ fn missing_database_url_fails_closed() {
 }
 
 // ---------------------------------------------------------------------
-// Disposable scratch-database harness (SALSA_TEST_*_DATABASE_URL
+// Disposable scratch-database harness (MAMBO_TEST_*_DATABASE_URL
 // convention, after crates/model-gateway/tests/ledger_postgres.rs).
 // ---------------------------------------------------------------------
 
@@ -70,7 +70,7 @@ fn ensure_not_factory(database: &str, source: &str) -> Result<(), String> {
 
 fn scratch_database_name() -> String {
     format!(
-        "salsa_runs_cli_{}_{}",
+        "mambo_runs_cli_{}_{}",
         std::process::id(),
         Uuid::now_v7().simple()
     )
@@ -105,7 +105,7 @@ fn factory_database_is_rejected_before_any_connection() {
     assert!(ensure_not_factory("factory", "a test").is_err());
     assert!(ensure_not_factory("FACTORY", "a test").is_err());
     let url = "postgres://user:secret@localhost:5432/factory";
-    let error = retarget(url, "SALSA_TEST_WRITER_DATABASE_URL", "postgres").unwrap_err();
+    let error = retarget(url, "MAMBO_TEST_WRITER_DATABASE_URL", "postgres").unwrap_err();
     assert!(error.contains("factory"), "{error}");
     assert!(!error.contains("secret"), "credentials leaked: {error}");
     assert!(retarget("postgres://u:p@h:1/postgres", "a test", "factory").is_err());
@@ -117,15 +117,15 @@ fn factory_database_is_rejected_before_any_connection() {
 async fn with_seeded_scratch_db(test: impl FnOnce(String) + Send + 'static) {
     let database = scratch_database_name();
     let mut admin =
-        PgConnection::connect(&guarded_url("SALSA_TEST_ADMIN_DATABASE_URL", "postgres"))
+        PgConnection::connect(&guarded_url("MAMBO_TEST_ADMIN_DATABASE_URL", "postgres"))
             .await
             .expect("admin connection");
     sqlx::raw_sql(&format!("CREATE DATABASE {database} OWNER factory_migrate"))
         .execute(&mut admin)
         .await
         .expect("provision: create scratch database");
-    let migrate_url = guarded_url("SALSA_TEST_MIGRATE_DATABASE_URL", &database);
-    let writer_url = guarded_url("SALSA_TEST_WRITER_DATABASE_URL", &database);
+    let migrate_url = guarded_url("MAMBO_TEST_MIGRATE_DATABASE_URL", &database);
+    let writer_url = guarded_url("MAMBO_TEST_WRITER_DATABASE_URL", &database);
 
     let outcome = tokio::task::spawn_blocking(move || {
         let runtime = tokio::runtime::Runtime::new().expect("seed runtime");
@@ -231,10 +231,10 @@ async fn seed(migrate: &PgPool, writer: &PgPool) {
 }
 
 fn run_against(writer_url: &str, args: &[&str]) -> Output {
-    salsa(args)
+    mambo(args)
         .env("FACTORY_WRITER_DATABASE_URL", writer_url)
         .output()
-        .expect("spawn salsa")
+        .expect("spawn mambo")
 }
 
 // ---------------------------------------------------------------------
@@ -242,7 +242,7 @@ fn run_against(writer_url: &str, args: &[&str]) -> Output {
 // ---------------------------------------------------------------------
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn runs_renders_plain_json_filtered_and_empty_outputs() {
     with_seeded_scratch_db(|writer_url| {
         // Plain: one key=value line per run, newest activity first.
@@ -314,7 +314,7 @@ async fn runs_renders_plain_json_filtered_and_empty_outputs() {
 
 #[test]
 fn show_without_a_request_id_is_a_usage_error() {
-    let output = salsa(&["runs", "show"]).output().expect("spawn salsa");
+    let output = mambo(&["runs", "show"]).output().expect("spawn mambo");
     assert_eq!(output.status.code(), Some(2), "clap usage error exits 2");
     assert!(output.stdout.is_empty());
     let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
@@ -323,9 +323,9 @@ fn show_without_a_request_id_is_a_usage_error() {
 
 #[test]
 fn show_with_an_invalid_uuid_is_a_usage_error() {
-    let output = salsa(&["runs", "show", "not-a-uuid"])
+    let output = mambo(&["runs", "show", "not-a-uuid"])
         .output()
-        .expect("spawn salsa");
+        .expect("spawn mambo");
     assert_eq!(output.status.code(), Some(2), "clap value error exits 2");
     assert!(output.stdout.is_empty());
     let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
@@ -336,9 +336,9 @@ fn show_with_an_invalid_uuid_is_a_usage_error() {
 fn spend_rejects_the_parent_queue_flag() {
     // `--queue` belongs to the bare `runs` listing; subcommands must not
     // inherit it (frozen §8.1: args conflict with subcommands).
-    let output = salsa(&["runs", "spend", "--queue", "in-flight"])
+    let output = mambo(&["runs", "spend", "--queue", "in-flight"])
         .output()
-        .expect("spawn salsa");
+        .expect("spawn mambo");
     assert_eq!(output.status.code(), Some(2), "clap usage error exits 2");
     assert!(output.stdout.is_empty());
 }
@@ -349,10 +349,10 @@ fn show_and_spend_fail_closed_without_a_database_url() {
         &["runs", "show", "019b0000-0000-7000-8000-000000000001"][..],
         &["runs", "spend"][..],
     ] {
-        let output = salsa(args)
+        let output = mambo(args)
             .env_remove("FACTORY_WRITER_DATABASE_URL")
             .output()
-            .expect("spawn salsa");
+            .expect("spawn mambo");
         assert_eq!(output.status.code(), Some(1), "{args:?}");
         assert!(output.stdout.is_empty(), "no stdout on failure");
         assert_eq!(
@@ -364,7 +364,7 @@ fn show_and_spend_fail_closed_without_a_database_url() {
 
 #[test]
 fn runs_help_lists_the_nested_subcommands_and_keeps_the_parent_flags() {
-    let output = salsa(&["runs", "--help"]).output().expect("spawn salsa");
+    let output = mambo(&["runs", "--help"]).output().expect("spawn mambo");
     assert_eq!(output.status.code(), Some(0));
     let stdout = String::from_utf8_lossy(&output.stdout);
     for expected in ["show", "spend", "--queue", "--json"] {
@@ -376,10 +376,10 @@ fn runs_help_lists_the_nested_subcommands_and_keeps_the_parent_flags() {
 fn parent_queue_and_json_flags_still_parse_without_a_subcommand() {
     // Frozen 3-17 surface: flag parsing succeeds (the exit-1 environment
     // failure proves we reached the runs command, not a clap error).
-    let output = salsa(&["runs", "--queue", "in-flight", "--json"])
+    let output = mambo(&["runs", "--queue", "in-flight", "--json"])
         .env_remove("FACTORY_WRITER_DATABASE_URL")
         .output()
-        .expect("spawn salsa");
+        .expect("spawn mambo");
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
@@ -392,7 +392,7 @@ fn parent_queue_and_json_flags_still_parse_without_a_subcommand() {
 // ---------------------------------------------------------------------
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn show_renders_frozen_plain_and_json_outputs() {
     with_seeded_scratch_db(|writer_url| {
         let output = run_against(&writer_url, &["runs", "show", CONVERGED_RUN]);
@@ -454,7 +454,7 @@ async fn show_renders_frozen_plain_and_json_outputs() {
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn spend_renders_frozen_plain_and_json_outputs() {
     with_seeded_scratch_db(|writer_url| {
         let output = run_against(&writer_url, &["runs", "spend"]);

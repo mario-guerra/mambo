@@ -59,9 +59,9 @@ async fn consumption_narration_is_append_or_return_keyed_by_approval_id() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let database = format!("salsa_consumption_test_{}_{}", std::process::id(), suffix);
+    let database = format!("mambo_consumption_test_{}_{}", std::process::id(), suffix);
     let maintenance = PgPool::connect_with(isolated_options(
-        "SALSA_TEST_ADMIN_DATABASE_URL",
+        "MAMBO_TEST_ADMIN_DATABASE_URL",
         "postgres",
     ))
     .await
@@ -72,7 +72,7 @@ async fn consumption_narration_is_append_or_return_keyed_by_approval_id() {
         .unwrap();
 
     let migrator = PgPool::connect_with(isolated_options(
-        "SALSA_TEST_MIGRATE_DATABASE_URL",
+        "MAMBO_TEST_MIGRATE_DATABASE_URL",
         &database,
     ))
     .await
@@ -82,7 +82,7 @@ async fn consumption_narration_is_append_or_return_keyed_by_approval_id() {
         .await
         .unwrap();
     let writer = PgPool::connect_with(isolated_options(
-        "SALSA_TEST_WRITER_DATABASE_URL",
+        "MAMBO_TEST_WRITER_DATABASE_URL",
         &database,
     ))
     .await

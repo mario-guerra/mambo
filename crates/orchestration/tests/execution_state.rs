@@ -5,8 +5,8 @@
 //!
 //! These tests are `#[ignore]`d: they require a disposable PostgreSQL
 //! instance and explicit opt-in environment:
-//!   - `SALSA_TEST_ADMIN_DATABASE_URL`, `SALSA_TEST_MIGRATE_DATABASE_URL`,
-//!     and `SALSA_TEST_WRITER_DATABASE_URL` pointing at a disposable
+//!   - `MAMBO_TEST_ADMIN_DATABASE_URL`, `MAMBO_TEST_MIGRATE_DATABASE_URL`,
+//!     and `MAMBO_TEST_WRITER_DATABASE_URL` pointing at a disposable
 //!     PostgreSQL with the factory role topology (infra/compose).
 //!
 //! Each test creates its own throwaway database (owner `factory_migrate`),
@@ -41,12 +41,12 @@ async fn disposable_repo() -> Disposable {
     // A v7 uuid suffix keeps concurrently created test databases unique
     // even when their creation timestamps collide.
     let database = format!(
-        "salsa_exec_state_{}_{}",
+        "mambo_exec_state_{}_{}",
         std::process::id(),
         Uuid::now_v7().simple()
     );
     let maintenance = PgPool::connect_with(isolated_options(
-        "SALSA_TEST_ADMIN_DATABASE_URL",
+        "MAMBO_TEST_ADMIN_DATABASE_URL",
         "postgres",
     ))
     .await
@@ -56,7 +56,7 @@ async fn disposable_repo() -> Disposable {
         .await
         .unwrap();
     let migrator = PgPool::connect_with(isolated_options(
-        "SALSA_TEST_MIGRATE_DATABASE_URL",
+        "MAMBO_TEST_MIGRATE_DATABASE_URL",
         &database,
     ))
     .await
@@ -67,7 +67,7 @@ async fn disposable_repo() -> Disposable {
         .unwrap();
     migrator.close().await;
     let writer = PgPool::connect_with(isolated_options(
-        "SALSA_TEST_WRITER_DATABASE_URL",
+        "MAMBO_TEST_WRITER_DATABASE_URL",
         &database,
     ))
     .await
@@ -105,7 +105,7 @@ fn digest(byte: u8) -> String {
 /// in-doubt (never redispatched), and once completed it replays the stored
 /// outcome instead of inserting.
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn duplicate_dispatch_is_in_doubt_then_replays_the_completed_outcome() {
     let disposable = disposable_repo().await;
     let repo = &disposable.repo;
@@ -165,7 +165,7 @@ async fn duplicate_dispatch_is_in_doubt_then_replays_the_completed_outcome() {
 /// mismatch aborts the whole completion and the operation stays
 /// dispatched (no partial state).
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn claim_mismatch_aborts_the_whole_completion_transaction() {
     let disposable = disposable_repo().await;
     let repo = &disposable.repo;
@@ -226,7 +226,7 @@ async fn claim_mismatch_aborts_the_whole_completion_transaction() {
 /// Claims are immutable per `(request_id, key)` but independent across
 /// requests, even under the same contract-style key literal.
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn claims_replay_identically_and_are_scoped_per_request() {
     let disposable = disposable_repo().await;
     let repo = &disposable.repo;
@@ -280,7 +280,7 @@ async fn claims_replay_identically_and_are_scoped_per_request() {
 /// cleanup failed replays as completed (escalation material), never as an
 /// in-doubt operation. Identical completion replay is also idempotent.
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn cleanup_failed_completion_replays_as_completed_not_in_doubt() {
     let disposable = disposable_repo().await;
     let repo = &disposable.repo;
@@ -327,7 +327,7 @@ async fn cleanup_failed_completion_replays_as_completed_not_in_doubt() {
 /// `execution_claims`: immutability is enforced by the database itself,
 /// not just by repository discipline.
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn the_writer_role_cannot_rewrite_or_delete_claims() {
     let disposable = disposable_repo().await;
     let request_id = Uuid::now_v7();
@@ -353,7 +353,7 @@ async fn the_writer_role_cannot_rewrite_or_delete_claims() {
 /// the exact `(request_id, result_tree_digest)` pair — never "latest by
 /// recency". Zero matches and multiple matches both fail closed.
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn the_final_operation_lookup_is_digest_anchored_and_unique() {
     let disposable = disposable_repo().await;
     let repo = &disposable.repo;

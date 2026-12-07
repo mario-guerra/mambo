@@ -392,9 +392,9 @@ mod tests {
             dir,
             &[
                 "-c",
-                "user.name=salsa-test",
+                "user.name=mambo-test",
                 "-c",
-                "user.email=salsa-test@example.invalid",
+                "user.email=mambo-test@example.invalid",
                 "commit",
                 "--quiet",
                 "-m",
@@ -461,9 +461,9 @@ mod tests {
             &repo,
             &[
                 "-c",
-                "user.name=salsa-test",
+                "user.name=mambo-test",
                 "-c",
-                "user.email=salsa-test@example.invalid",
+                "user.email=mambo-test@example.invalid",
                 "commit",
                 "--quiet",
                 "-m",

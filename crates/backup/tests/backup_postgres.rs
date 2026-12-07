@@ -8,10 +8,10 @@
 //! `#[ignore]`d: per the disposable-database convention (E3-06,
 //! `crates/alerter/tests/alerter_postgres.rs` precedent) every test
 //! provisions its own **source** scratch database (prefix
-//! `salsa_backup_src_`, deliberately distinct from the pipeline's
-//! `salsa_backup_verify_` prefix) from `SALSA_TEST_ADMIN_DATABASE_URL`,
-//! applies the evidence migration via `SALSA_TEST_MIGRATE_DATABASE_URL`,
-//! seeds through `SALSA_TEST_WRITER_DATABASE_URL`, then drops everything
+//! `mambo_backup_src_`, deliberately distinct from the pipeline's
+//! `mambo_backup_verify_` prefix) from `MAMBO_TEST_ADMIN_DATABASE_URL`,
+//! applies the evidence migration via `MAMBO_TEST_MIGRATE_DATABASE_URL`,
+//! seeds through `MAMBO_TEST_WRITER_DATABASE_URL`, then drops everything
 //! and asserts zero residue. `pg_dump`/`pg_restore` (PostgreSQL ≥ 16
 //! client tools) must be on `PATH`. No test here ever touches a database
 //! named `factory`.
@@ -31,7 +31,7 @@ use sqlx::{Connection, PgConnection, PgPool};
 use uuid::Uuid;
 
 // ---------------------------------------------------------------------
-// Disposable source-database harness (SALSA_TEST_*_DATABASE_URL
+// Disposable source-database harness (MAMBO_TEST_*_DATABASE_URL
 // convention, after crates/alerter/tests/alerter_postgres.rs).
 // ---------------------------------------------------------------------
 
@@ -49,11 +49,11 @@ fn ensure_not_factory(database: &str, source: &str) -> Result<(), String> {
 }
 
 /// Unique, bounded (≤ 63 bytes), `[a-z0-9_]`-safe source-database name,
-/// outside the pipeline's `salsa_backup_verify_` scratch prefix so the
+/// outside the pipeline's `mambo_backup_verify_` scratch prefix so the
 /// sweep can never collect the source under test.
 fn source_database_name() -> String {
     format!(
-        "salsa_backup_src_{}_{}",
+        "mambo_backup_src_{}_{}",
         std::process::id(),
         Uuid::now_v7().simple()
     )
@@ -99,20 +99,20 @@ struct SourceDb {
 type TestBody = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// The pipeline's crash-residue sweep is cluster-global by design
-/// (every `salsa_backup_verify_*` database is a leftover to collect),
+/// (every `mambo_backup_verify_*` database is a leftover to collect),
 /// so concurrent attempts on one shared test cluster would sweep each
 /// other's in-flight scratch databases. Serialize the gated tests.
 static SWEEP_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Full disposable lifecycle: provision source → migrate → test →
 /// cleanup → residue-check (source database and any
-/// `salsa_backup_verify_*` leftovers).
+/// `mambo_backup_verify_*` leftovers).
 async fn try_in_source_database(
     test: impl FnOnce(SourceDb) -> TestBody + Send + 'static,
 ) -> Result<(), tokio::task::JoinError> {
     let _gate = SWEEP_GATE.lock().await;
     let database = source_database_name();
-    let admin_url = guarded_url("SALSA_TEST_ADMIN_DATABASE_URL", "postgres");
+    let admin_url = guarded_url("MAMBO_TEST_ADMIN_DATABASE_URL", "postgres");
     let mut admin = PgConnection::connect(&admin_url)
         .await
         .expect("admin connection");
@@ -120,9 +120,9 @@ async fn try_in_source_database(
         .execute(&mut admin)
         .await
         .expect("provision: create source database");
-    let migrate_url = guarded_url("SALSA_TEST_MIGRATE_DATABASE_URL", &database);
-    let writer_url = guarded_url("SALSA_TEST_WRITER_DATABASE_URL", &database);
-    let backup_admin_url = guarded_url("SALSA_TEST_ADMIN_DATABASE_URL", &database);
+    let migrate_url = guarded_url("MAMBO_TEST_MIGRATE_DATABASE_URL", &database);
+    let writer_url = guarded_url("MAMBO_TEST_WRITER_DATABASE_URL", &database);
+    let backup_admin_url = guarded_url("MAMBO_TEST_ADMIN_DATABASE_URL", &database);
 
     let outcome = tokio::spawn(async move {
         let migrate = PgPool::connect(&migrate_url).await.expect("migrate pool");
@@ -218,7 +218,7 @@ async fn seed_chain(db: &SourceDb, envelopes: usize) {
 /// `verify_chain` clean → a `verified` manifest record referencing a
 /// published dump, and no scratch residue.
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn round_trip_dump_restore_verify_records_verified() {
     in_source_database(|db| {
         Box::pin(async move {
@@ -252,7 +252,7 @@ async fn round_trip_dump_restore_verify_records_verified() {
 /// flipped bytes and the attempt records `verification_failed` — while
 /// the scratch database is still cleaned up.
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn a_corrupted_dump_is_detected_as_verification_failed() {
     in_source_database(|db| {
         Box::pin(async move {
@@ -298,7 +298,7 @@ async fn a_corrupted_dump_is_detected_as_verification_failed() {
 /// caught by `verify_chain` on the restored copy: the backup pipeline
 /// verifies integrity, not just restorability.
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn a_broken_source_chain_fails_verification_on_the_restored_copy() {
     in_source_database(|db| {
         Box::pin(async move {
@@ -326,10 +326,10 @@ async fn a_broken_source_chain_fails_verification_on_the_restored_copy() {
     .await;
 }
 
-/// The crash-residue sweep: a leftover `salsa_backup_verify_*` database
+/// The crash-residue sweep: a leftover `mambo_backup_verify_*` database
 /// from a simulated crash is collected by the next attempt.
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn the_sweep_collects_leftover_verify_scratch_databases() {
     in_source_database(|db| {
         Box::pin(async move {
@@ -360,7 +360,7 @@ async fn the_sweep_collects_leftover_verify_scratch_databases() {
 /// Retention over real attempts: with `retain = 1`, the second verified
 /// dump evicts the first, and the newest always survives.
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn retention_prunes_surplus_verified_dumps_across_real_attempts() {
     in_source_database(|db| {
         Box::pin(async move {
@@ -368,7 +368,7 @@ async fn retention_prunes_surplus_verified_dumps_across_real_attempts() {
             let config = test_config(
                 &db.config.admin_database_url,
                 &db.config.backup_dir,
-                &[("SALSA_BACKUP_RETAIN_VERIFIED", "1")],
+                &[("MAMBO_BACKUP_RETAIN_VERIFIED", "1")],
             );
             let first = backup::run_attempt(&config).await;
             assert_eq!(first.record.status, Status::Verified);

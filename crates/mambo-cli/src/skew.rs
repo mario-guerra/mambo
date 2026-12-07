@@ -32,7 +32,7 @@ pub(crate) const RESTART_PROCEDURE: &str =
 #[must_use]
 pub(crate) fn cli_identity() -> BuildIdentity {
     BuildIdentity {
-        build_sha: option_env!("SALSA_BUILD_GIT_SHA")
+        build_sha: option_env!("MAMBO_BUILD_GIT_SHA")
             .filter(|sha| !sha.trim().is_empty())
             .unwrap_or("unknown")
             .to_owned(),

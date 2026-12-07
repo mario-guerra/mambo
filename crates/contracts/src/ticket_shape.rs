@@ -8,7 +8,7 @@
 //! (which product roots exist) are supplied by the caller as
 //! [`RepoShapeFacts`]. The recommendation is strictly advisory: the
 //! classifier recommends, the operator decides, and admission is never
-//! blocked, delayed, or re-routed by it (the callers in `salsa-cli`
+//! blocked, delayed, or re-routed by it (the callers in `mambo-cli`
 //! and `mcp-operator` enforce that posture; this module only computes).
 //!
 //! Calibration (gap #90's labeled example): the MAMBO-10-01 ticket

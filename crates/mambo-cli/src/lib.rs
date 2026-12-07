@@ -1,6 +1,6 @@
-//! The SALSA / MAMBO control-plane verbs as a library.
+//! The MAMBO / MAMBO control-plane verbs as a library.
 //!
-//! The `salsa` and `mambo` binaries are thin shims over [`cli_main`]; the
+//! The `mambo` and `mambo` binaries are thin shims over [`cli_main`]; the
 //! MCP operator server (`crates/mcp-operator`, MAMBO-5-09) calls the same
 //! exported verb functions directly, so both operator surfaces share one
 //! implementation of submit, dispatch, retry, escalation resolution,
@@ -78,14 +78,14 @@ use uuid::Uuid;
 pub const DATABASE_URL_ENV: &str = "FACTORY_WRITER_DATABASE_URL";
 const MIGRATE_DATABASE_URL_ENV: &str = "FACTORY_MIGRATE_DATABASE_URL";
 /// Names the local Git repository (bare or working clone) that the
-/// default `salsa publish` target pushes to (SALSA-3-08, ADR-0010).
-const LOCAL_PUBLISH_REPO_ENV: &str = "SALSA_LOCAL_PUBLISH_REPO";
-const JAEGER_QUERY_URL_ENV: &str = "SALSA_JAEGER_QUERY_URL";
+/// default `mambo publish` target pushes to (SALSA-3-08, ADR-0010).
+const LOCAL_PUBLISH_REPO_ENV: &str = "MAMBO_LOCAL_PUBLISH_REPO";
+const JAEGER_QUERY_URL_ENV: &str = "MAMBO_JAEGER_QUERY_URL";
 const DEFAULT_JAEGER_QUERY_URL: &str = "http://127.0.0.1:16686";
 const NOT_FOUND_EXIT_CODE: u8 = 2;
 
 #[derive(Debug, Parser)]
-#[command(name = "salsa", version, about = "SALSA control-plane command line")]
+#[command(name = "mambo", version, about = "MAMBO control-plane command line")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -165,8 +165,8 @@ enum Command {
     },
     /// Publish an accepted execution result (SALSA-2-13, SALSA-3-08).
     /// The default `local` target pushes the verified result tree as
-    /// branch `salsa/<request-id>` to the repository named by
-    /// SALSA_LOCAL_PUBLISH_REPO, with zero GitHub credentials; the
+    /// branch `mambo/<request-id>` to the repository named by
+    /// MAMBO_LOCAL_PUBLISH_REPO, with zero GitHub credentials; the
     /// explicit `github` target opens a draft PR with its
     /// evidence-envelope comment.
     Publish {
@@ -358,7 +358,7 @@ enum ApproveCommand {
     },
     /// Revoke a reserved approval before the factory consumes it.
     Revoke {
-        /// Approval UUID printed by `salsa approve plan`.
+        /// Approval UUID printed by `mambo approve plan`.
         approval_id: String,
         /// Human principal revoking the approval (v1 canonical form).
         #[arg(long)]
@@ -430,11 +430,11 @@ enum EscalationCommand {
     },
 }
 
-/// Where `salsa publish` lands the verified result tree (SALSA-3-08).
+/// Where `mambo publish` lands the verified result tree (SALSA-3-08).
 /// Defaults to `local`, ADR-0010's zero-credential golden path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum PublishTargetArg {
-    /// Push to the local Git repository named by SALSA_LOCAL_PUBLISH_REPO.
+    /// Push to the local Git repository named by MAMBO_LOCAL_PUBLISH_REPO.
     Local,
     /// Push to the configured GitHub repository and open a draft PR.
     Github,
@@ -497,7 +497,7 @@ enum ArtifactCommand {
 }
 
 /// Parses the command line and runs the selected verb — the entire CLI.
-/// Both binaries (`salsa`, canonical; `mambo`, rebrand alias) call this.
+/// Both binaries (`mambo`, canonical; `mambo`, rebrand alias) call this.
 pub fn cli_main() -> ExitCode {
     match Cli::parse().command {
         Some(Command::Version { json }) => version::version_command(json),
@@ -636,7 +636,7 @@ pub fn cli_main() -> ExitCode {
         },
         Some(Command::Status { ticket, json }) => status::status_command(&ticket, json),
         None => {
-            println!("salsa {}", env!("CARGO_PKG_VERSION"));
+            println!("mambo {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
     }
@@ -654,7 +654,7 @@ fn migrate_command(baseline: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let applied_by = std::env::var("SALSA_MIGRATION_APPLIED_BY")
+    let applied_by = std::env::var("MAMBO_MIGRATION_APPLIED_BY")
         .unwrap_or_else(|_| "operator:unknown".to_owned());
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
@@ -1233,7 +1233,7 @@ fn approve_plan_command(
 }
 
 // ---------------------------------------------------------------------------
-// Gate P: `salsa approve prd` (SALSA-3-34, ADR-0012 §Decision item 2).
+// Gate P: `mambo approve prd` (SALSA-3-34, ADR-0012 §Decision item 2).
 // ---------------------------------------------------------------------------
 
 /// The program layer's PRD ratification gate name.
@@ -1425,7 +1425,7 @@ fn prd_outcome_envelope(
 /// digest, reserve the state-machine row, append the grant evidence record,
 /// and consume the approval through the blessed `consume_verified` path so
 /// the ratified PRD re-enters the pipeline in one accountable command. A
-/// crash between writes is detection territory (`salsa check consistency`),
+/// crash between writes is detection territory (`mambo check consistency`),
 /// exactly as for plans.
 async fn approve_prd_inner(
     pool: &sqlx::PgPool,
@@ -1516,7 +1516,7 @@ async fn approve_prd_inner(
     let (seq, _) = evidence.append(&envelope_bytes).await.map_err(|error| {
         CommandFailure::new(format!(
             "approval {approval_id} is reserved but its grant evidence append failed \
-             (salsa check consistency will report the gap): {error}"
+             (mambo check consistency will report the gap): {error}"
         ))
     })?;
 
@@ -1533,7 +1533,7 @@ async fn approve_prd_inner(
     .map_err(|error| {
         CommandFailure::new(format!(
             "approval {approval_id} is granted (evidence seq {seq}) but its consumption \
-             failed (salsa check consistency will report the gap): {error}"
+             failed (mambo check consistency will report the gap): {error}"
         ))
     })?;
     // The approval is fully recorded; now turn ratified intent into work.
@@ -1685,7 +1685,7 @@ async fn reject_prd_inner(
 
 /// Restate ingress for the Gate P rework dispatch (same variable the
 /// execute verb uses).
-const PRD_INGRESS_URL_ENV: &str = "SALSA_RESTATE_INGRESS_URL";
+const PRD_INGRESS_URL_ENV: &str = "MAMBO_RESTATE_INGRESS_URL";
 
 /// Recovers the verbatim program envelope from the chain's first
 /// intake-classify stage artifact (its durable submission copy); both Gate
@@ -1762,10 +1762,10 @@ async fn dispatch_decomposition(
     prd_ref: &str,
     prior_model_spend_usd: f64,
 ) -> Result<(), CommandFailure> {
-    let checkout_ref = std::env::var("SALSA_CHECKOUT_REF").unwrap_or_else(|_| "salsa".to_owned());
-    let context_budget_bytes = match std::env::var("SALSA_CONTEXT_BUDGET_BYTES") {
+    let checkout_ref = std::env::var("MAMBO_CHECKOUT_REF").unwrap_or_else(|_| "mambo".to_owned());
+    let context_budget_bytes = match std::env::var("MAMBO_CONTEXT_BUDGET_BYTES") {
         Ok(value) => value.parse::<usize>().map_err(|_| {
-            CommandFailure::new("SALSA_CONTEXT_BUDGET_BYTES must be a positive integer".to_owned())
+            CommandFailure::new("MAMBO_CONTEXT_BUDGET_BYTES must be a positive integer".to_owned())
         })?,
         Err(_) => 524_288,
     };
@@ -1821,10 +1821,10 @@ async fn dispatch_prd_retry(
 ) -> Result<(), CommandFailure> {
     // Harness-value defaults, mirroring intake's admission dispatch
     // (`intake::DEFAULT_CHECKOUT_REF` / `DEFAULT_CONTEXT_BUDGET_BYTES`).
-    let checkout_ref = std::env::var("SALSA_CHECKOUT_REF").unwrap_or_else(|_| "salsa".to_owned());
-    let context_budget_bytes = match std::env::var("SALSA_CONTEXT_BUDGET_BYTES") {
+    let checkout_ref = std::env::var("MAMBO_CHECKOUT_REF").unwrap_or_else(|_| "mambo".to_owned());
+    let context_budget_bytes = match std::env::var("MAMBO_CONTEXT_BUDGET_BYTES") {
         Ok(value) => value.parse::<usize>().map_err(|_| {
-            CommandFailure::new("SALSA_CONTEXT_BUDGET_BYTES must be a positive integer".to_owned())
+            CommandFailure::new("MAMBO_CONTEXT_BUDGET_BYTES must be a positive integer".to_owned())
         })?,
         Err(_) => 524_288,
     };
@@ -1948,7 +1948,7 @@ async fn approve_revoke_inner(
     let evidence_failure = |error: String| {
         CommandFailure::new(format!(
             "approval {approval_id} is revoked but its revocation evidence append failed \
-             (salsa check consistency will report the gap): {error}"
+             (mambo check consistency will report the gap): {error}"
         ))
     };
     let latest = records
@@ -1969,7 +1969,7 @@ async fn approve_revoke_inner(
 }
 
 // ---------------------------------------------------------------------------
-// salsa escalation — human disposition of escalated plans (SALSA-2-14)
+// mambo escalation — human disposition of escalated plans (SALSA-2-14)
 // ---------------------------------------------------------------------------
 
 /// The immutable CAS metadata a disposition document must carry.
@@ -1995,7 +1995,7 @@ struct PendingEscalation {
     evidence_seq: i64,
 }
 
-/// The stable top-level shape of `salsa escalation list --json`.
+/// The stable top-level shape of `mambo escalation list --json`.
 #[derive(Serialize)]
 struct PendingEscalationsOutput<'a> {
     pending_escalations: &'a [PendingEscalation],
@@ -2225,7 +2225,7 @@ fn escalation_resolve_command(
                 Some(ResumeKind::Test) => {
                     println!(
                         "submitted test-stage resume for {request_id}; watch with \
-                         `salsa runs show {request_id}`"
+                         `mambo runs show {request_id}`"
                     );
                 }
                 Some(ResumeKind::Fix {
@@ -2234,7 +2234,7 @@ fn escalation_resolve_command(
                     println!(
                         "submitted fix-stage resume for {request_id} with \
                          {granted_review_loops} additional review loop(s); watch with \
-                         `salsa runs show {request_id}`"
+                         `mambo runs show {request_id}`"
                     );
                 }
                 Some(ResumeKind::Rearm {
@@ -2244,14 +2244,14 @@ fn escalation_resolve_command(
                         "re-submitted the recorded review-loop grant of \
                          {granted_review_loops} loop(s) for {request_id}; the grant was \
                          never exercised — the prior resume died before its first model \
-                         invocation; watch with `salsa runs show {request_id}`"
+                         invocation; watch with `mambo runs show {request_id}`"
                     );
                 }
                 Some(ResumeKind::PlanRevise) => {
                     println!(
                         "submitted answer-in-place planning resume for {request_id}; the run \
                          re-enters at the revise stage against a fresh checkout pin; watch \
-                         with `salsa runs show {request_id}`"
+                         with `mambo runs show {request_id}`"
                     );
                 }
                 None => {}
@@ -2819,7 +2819,7 @@ pub async fn resolve_escalation_inner(
         .map_err(|error| match error {
             EvidenceError::StaleResolution(_) => CommandFailure::new(
                 "the escalation changed or was resolved concurrently; rerun \
-                 salsa escalation list",
+                 mambo escalation list",
             ),
             other => CommandFailure::new(other.to_string()),
         })?;
@@ -3317,12 +3317,12 @@ fn emit_broken(json: bool, chain_break: &ChainBreak) {
     }
 }
 
-/// `salsa publish <request-id> [--target <local|github>]` (SALSA-2-13,
+/// `mambo publish <request-id> [--target <local|github>]` (SALSA-2-13,
 /// SALSA-3-08): verifies the evidence chain at this CLI boundary, loads
 /// the repository-pinned identity policy fail-closed, and hands the
 /// verified envelope bytes to the publication pipeline. The default
 /// `local` target (ADR-0010's golden path) pushes to the repository
-/// named by SALSA_LOCAL_PUBLISH_REPO and needs no GitHub credentials;
+/// named by MAMBO_LOCAL_PUBLISH_REPO and needs no GitHub credentials;
 /// GitHub App configuration, the App private key, and the GitHub API
 /// client are loaded only for the explicit `github` target.
 ///
@@ -3427,7 +3427,7 @@ pub enum PublishRunOutcome {
 }
 
 /// The publish verb both operator surfaces run (MAMBO-5-09 extraction of
-/// `salsa publish`): every prerequisite, verification, and admission step
+/// `mambo publish`): every prerequisite, verification, and admission step
 /// in the exact order the CLI always performed them, ending in
 /// [`plan_publish`] for a dry run or [`publish`] for the real pipeline.
 /// Blocking: it builds its own Tokio runtime exactly as the CLI does, so
@@ -3612,7 +3612,7 @@ pub fn publish_run_blocking(
 }
 
 /// Resolves and validates the local publication target (SALSA-3-08):
-/// SALSA_LOCAL_PUBLISH_REPO must be set and must name an existing
+/// MAMBO_LOCAL_PUBLISH_REPO must be set and must name an existing
 /// directory — a bare repository or a working clone.
 fn validate_local_repository(raw: Option<&str>) -> Result<std::path::PathBuf, String> {
     let raw = raw.ok_or_else(|| {
@@ -3634,7 +3634,7 @@ fn validate_local_repository(raw: Option<&str>) -> Result<std::path::PathBuf, St
 }
 
 /// Writes the rendered evidence envelope of a fresh local publication to
-/// `salsa-publication-<request-id>.md` in the operator's working
+/// `mambo-publication-<request-id>.md` in the operator's working
 /// directory. Returns the written path; `None` when the facts carry no
 /// envelope (GitHub target or durable replay).
 fn write_local_envelope(facts: &PublicationFacts) -> Result<Option<std::path::PathBuf>, String> {
@@ -3642,7 +3642,7 @@ fn write_local_envelope(facts: &PublicationFacts) -> Result<Option<std::path::Pa
         return Ok(None);
     };
     let path =
-        std::path::PathBuf::from(format!("salsa-publication-{}.md", facts.record.request_id));
+        std::path::PathBuf::from(format!("mambo-publication-{}.md", facts.record.request_id));
     std::fs::write(&path, body).map_err(|error| {
         format!(
             "evidence envelope could not be written to {}: {error}",
@@ -3710,7 +3710,7 @@ fn emit_publication_facts(
                 );
             }
             println!(
-                "Merge through your normal Git workflow (e.g. git merge --no-ff {}); SALSA never merges.",
+                "Merge through your normal Git workflow (e.g. git merge --no-ff {}); MAMBO never merges.",
                 record.branch
             );
         }
@@ -3718,7 +3718,7 @@ fn emit_publication_facts(
 }
 
 /// Stable JSON for durable publication facts — the `--json` document of
-/// `salsa publish`, byte-identical on both operator surfaces.
+/// `mambo publish`, byte-identical on both operator surfaces.
 #[must_use]
 pub fn publication_facts_json(
     facts: &PublicationFacts,
@@ -3739,7 +3739,7 @@ pub fn publication_facts_json(
     })
 }
 
-/// Stable JSON for a rendered publication intent (`salsa publish
+/// Stable JSON for a rendered publication intent (`mambo publish
 /// --dry-run --json`, SALSA-3-06). Follows the publish JSON conventions;
 /// `status` is always `dry-run` so output can never be mistaken for an
 /// executed publication.
@@ -3883,7 +3883,7 @@ fn publication_intent_text(intent: &PublicationIntent) -> String {
                 }
                 PublicationTarget::Local => {
                     out.push_str(&format!(
-                        "Evidence envelope (written to salsa-publication-{}.md on a real \
+                        "Evidence envelope (written to mambo-publication-{}.md on a real \
                          publish):\n",
                         fresh.request_id
                     ));
@@ -3901,7 +3901,7 @@ fn publication_intent_text(intent: &PublicationIntent) -> String {
                     ));
                     out.push_str(&format!(
                         "Merge through your normal Git workflow (e.g. git merge --no-ff {}); \
-                         SALSA never merges.\n",
+                         MAMBO never merges.\n",
                         fresh.branch
                     ));
                 }
@@ -3920,7 +3920,7 @@ fn emit_publication_intent(json_output: bool, intent: &PublicationIntent) {
     }
 }
 
-/// `salsa gh resolve-credential` (SALSA-2-13 N10/N10a): records one
+/// `mambo gh resolve-credential` (SALSA-2-13 N10/N10a): records one
 /// immutable accountable disposition for an active credential defect —
 /// a revocation-failure exception or an expired-unrevoked token. It never
 /// rewrites audit data and never claims the revocation succeeded.
@@ -4897,7 +4897,7 @@ async fn query_jaeger_spans(base_url: &str, request_id: &str) -> Result<Vec<Span
     }
     if spans.is_empty() {
         return Err(format!(
-            "no Jaeger spans found for request {request_id}; the endpoint may have run without SALSA_OTLP_ENDPOINT, or the OpenTelemetry collector may be down"
+            "no Jaeger spans found for request {request_id}; the endpoint may have run without MAMBO_OTLP_ENDPOINT, or the OpenTelemetry collector may be down"
         ));
     }
     Ok(spans)
@@ -4971,7 +4971,7 @@ mod tests {
     #[test]
     fn publish_target_defaults_to_local_and_refuses_unknowns() {
         // SALSA-3-08: local is the default target (ADR-0010 golden path).
-        let default = Cli::try_parse_from(["salsa", "publish", "an-id"]).unwrap();
+        let default = Cli::try_parse_from(["mambo", "publish", "an-id"]).unwrap();
         assert!(matches!(
             default.command,
             Some(Command::Publish { request_id, target: super::PublishTargetArg::Local, .. })
@@ -4979,7 +4979,7 @@ mod tests {
         ));
         // GitHub remains available by explicit opt-in only.
         let github =
-            Cli::try_parse_from(["salsa", "publish", "an-id", "--target", "github"]).unwrap();
+            Cli::try_parse_from(["mambo", "publish", "an-id", "--target", "github"]).unwrap();
         assert!(matches!(
             github.command,
             Some(Command::Publish {
@@ -4988,10 +4988,10 @@ mod tests {
             })
         ));
         // Exactly one target per invocation; unknown names are refused.
-        assert!(Cli::try_parse_from(["salsa", "publish", "an-id", "--target", "gitlab"]).is_err());
+        assert!(Cli::try_parse_from(["mambo", "publish", "an-id", "--target", "gitlab"]).is_err());
         assert!(
             Cli::try_parse_from([
-                "salsa", "publish", "an-id", "--target", "local", "--target", "github"
+                "mambo", "publish", "an-id", "--target", "local", "--target", "github"
             ])
             .is_err()
         );
@@ -5000,13 +5000,13 @@ mod tests {
     #[test]
     fn publish_dry_run_is_opt_in_and_composes_with_target_and_json() {
         // SALSA-3-06: the default is a real publication.
-        let default = Cli::try_parse_from(["salsa", "publish", "an-id"]).unwrap();
+        let default = Cli::try_parse_from(["mambo", "publish", "an-id"]).unwrap();
         assert!(matches!(
             default.command,
             Some(Command::Publish { dry_run: false, .. })
         ));
         let dry = Cli::try_parse_from([
-            "salsa",
+            "mambo",
             "publish",
             "an-id",
             "--dry-run",
@@ -5041,7 +5041,7 @@ mod tests {
                 "/srv/targets/widgets.git".to_owned()
             },
             result_tree_digest: format!("sha256:{}", "a".repeat(64)),
-            branch: "salsa/00000000-0000-0000-0000-000000000007".to_owned(),
+            branch: "mambo/00000000-0000-0000-0000-000000000007".to_owned(),
             pinned_base: "b".repeat(40),
             action: BranchAction::Push,
             delta: FileDelta {
@@ -5049,7 +5049,7 @@ mod tests {
                 modifies: vec!["README.md".to_owned()],
                 deletes: vec!["old.txt".to_owned()],
             },
-            commit_message: "SALSA publication\n\nrequest: 7".to_owned(),
+            commit_message: "MAMBO publication\n\nrequest: 7".to_owned(),
             pr_title: github.then(|| "TICKET-1: a title".to_owned()),
             pr_body: github.then(|| "Automated publication body".to_owned()),
             evidence_comment: "<!-- marker -->\nenvelope".to_owned(),
@@ -5070,7 +5070,7 @@ mod tests {
         );
         assert_eq!(
             value["branch"],
-            "salsa/00000000-0000-0000-0000-000000000007"
+            "mambo/00000000-0000-0000-0000-000000000007"
         );
         assert_eq!(value["pinned_base"], "b".repeat(40));
         assert_eq!(value["branch_action"], "push");
@@ -5078,7 +5078,7 @@ mod tests {
         assert_eq!(value["delta"]["adds"], json!(["src/new.rs"]));
         assert_eq!(value["delta"]["modifies"], json!(["README.md"]));
         assert_eq!(value["delta"]["deletes"], json!(["old.txt"]));
-        assert_eq!(value["commit_message"], "SALSA publication\n\nrequest: 7");
+        assert_eq!(value["commit_message"], "MAMBO publication\n\nrequest: 7");
         assert_eq!(value["pr_title"], "TICKET-1: a title");
         assert_eq!(value["pr_body"], "Automated publication body");
         assert_eq!(value["evidence_comment"], "<!-- marker -->\nenvelope");
@@ -5107,7 +5107,7 @@ mod tests {
             record: PublicationRecord {
                 request_id: uuid::Uuid::from_u128(7),
                 result_tree_digest: format!("sha256:{}", "a".repeat(64)),
-                branch: "salsa/00000000-0000-0000-0000-000000000007".to_owned(),
+                branch: "mambo/00000000-0000-0000-0000-000000000007".to_owned(),
                 head_sha: "d".repeat(40),
                 target: PublicationTarget::Github,
                 pr_number: Some(12),
@@ -5132,7 +5132,7 @@ mod tests {
         assert!(text.contains("nothing was published"));
         assert!(text.contains("Target: github (octo/widgets)"));
         assert!(text.contains(&format!(
-            "Branch: salsa/00000000-0000-0000-0000-000000000007 from pinned base {}",
+            "Branch: mambo/00000000-0000-0000-0000-000000000007 from pinned base {}",
             "b".repeat(40)
         )));
         assert!(text.contains("Action: would push a new commit"));
@@ -5141,7 +5141,7 @@ mod tests {
         assert!(text.contains("  A src/new.rs"));
         assert!(text.contains("  M README.md"));
         assert!(text.contains("  D old.txt (declared)"));
-        assert!(text.contains("Commit message:\n  SALSA publication"));
+        assert!(text.contains("Commit message:\n  MAMBO publication"));
         assert!(text.contains("Draft PR title: TICKET-1: a title"));
         assert!(text.contains("resolved at publish time"));
         assert!(text.contains("Evidence comment (posted on the draft PR):"));
@@ -5155,11 +5155,11 @@ mod tests {
         assert!(text.contains("Target: local (/srv/targets/widgets.git)"));
         assert!(text.contains(
             "Evidence envelope (written to \
-             salsa-publication-00000000-0000-0000-0000-000000000007.md"
+             mambo-publication-00000000-0000-0000-0000-000000000007.md"
         ));
-        assert!(text.contains("git diff main...salsa/00000000-0000-0000-0000-000000000007"));
+        assert!(text.contains("git diff main...mambo/00000000-0000-0000-0000-000000000007"));
         assert!(text.contains("git fetch /srv/targets/widgets.git"));
-        assert!(text.contains("SALSA never merges."));
+        assert!(text.contains("MAMBO never merges."));
         assert!(!text.contains("Draft PR"));
     }
 
@@ -5169,7 +5169,7 @@ mod tests {
             record: PublicationRecord {
                 request_id: uuid::Uuid::from_u128(7),
                 result_tree_digest: format!("sha256:{}", "a".repeat(64)),
-                branch: "salsa/00000000-0000-0000-0000-000000000007".to_owned(),
+                branch: "mambo/00000000-0000-0000-0000-000000000007".to_owned(),
                 head_sha: "d".repeat(40),
                 target: PublicationTarget::Local,
                 pr_number: None,
@@ -5183,7 +5183,7 @@ mod tests {
         assert!(text.contains("already published"));
         assert!(text.contains("would adopt the existing publication and change nothing"));
         assert!(text.contains(&format!(
-            "Branch: salsa/00000000-0000-0000-0000-000000000007 at {}",
+            "Branch: mambo/00000000-0000-0000-0000-000000000007 at {}",
             "d".repeat(40)
         )));
         assert!(!text.contains("Draft PR"));
@@ -5191,27 +5191,27 @@ mod tests {
 
     #[test]
     fn parses_artifact_import_and_coverage_commands() {
-        let import = Cli::try_parse_from(["salsa", "artifact", "import", "/tmp/legacy"]).unwrap();
+        let import = Cli::try_parse_from(["mambo", "artifact", "import", "/tmp/legacy"]).unwrap();
         assert!(matches!(
             import.command,
             Some(Command::Artifact {
                 command: ArtifactCommand::Import { dir }
             }) if dir == "/tmp/legacy"
         ));
-        let coverage = Cli::try_parse_from(["salsa", "artifact", "coverage"]).unwrap();
+        let coverage = Cli::try_parse_from(["mambo", "artifact", "coverage"]).unwrap();
         assert!(matches!(
             coverage.command,
             Some(Command::Artifact {
                 command: ArtifactCommand::Coverage
             })
         ));
-        assert!(Cli::try_parse_from(["salsa", "artifact", "import"]).is_err());
+        assert!(Cli::try_parse_from(["mambo", "artifact", "import"]).is_err());
     }
 
     #[test]
     fn kill_command_forms_are_enforced_at_parse_time() {
         let single =
-            Cli::try_parse_from(["salsa", "kill", "0193e5a0-0000-7000-8000-000000000000"]).unwrap();
+            Cli::try_parse_from(["mambo", "kill", "0193e5a0-0000-7000-8000-000000000000"]).unwrap();
         assert!(matches!(
             single.command,
             Some(Command::Kill {
@@ -5220,7 +5220,7 @@ mod tests {
                 yes: false,
             }) if id == "0193e5a0-0000-7000-8000-000000000000"
         ));
-        let all = Cli::try_parse_from(["salsa", "kill", "--all", "--yes"]).unwrap();
+        let all = Cli::try_parse_from(["mambo", "kill", "--all", "--yes"]).unwrap();
         assert!(matches!(
             all.command,
             Some(Command::Kill {
@@ -5232,11 +5232,11 @@ mod tests {
         // --all without --yes and --yes without --all parse; the runtime
         // refuses both before doing any work (boolean flags carry a default
         // value, so clap's requires/conflicts cannot police them).
-        assert!(Cli::try_parse_from(["salsa", "kill", "--all"]).is_ok());
-        assert!(Cli::try_parse_from(["salsa", "kill", "--yes", "some-id"]).is_ok());
+        assert!(Cli::try_parse_from(["mambo", "kill", "--all"]).is_ok());
+        assert!(Cli::try_parse_from(["mambo", "kill", "--yes", "some-id"]).is_ok());
         // A bare kill and a request id combined with --all are malformed.
-        assert!(Cli::try_parse_from(["salsa", "kill"]).is_err());
-        assert!(Cli::try_parse_from(["salsa", "kill", "some-id", "--all"]).is_err());
+        assert!(Cli::try_parse_from(["mambo", "kill"]).is_err());
+        assert!(Cli::try_parse_from(["mambo", "kill", "some-id", "--all"]).is_err());
     }
 
     #[test]
@@ -5282,9 +5282,9 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let database = format!("salsa_cli_{label}_test_{}_{}", std::process::id(), suffix);
+        let database = format!("mambo_cli_{label}_test_{}_{}", std::process::id(), suffix);
         let maintenance = PgPool::connect_with(isolated_options(
-            "SALSA_TEST_ADMIN_DATABASE_URL",
+            "MAMBO_TEST_ADMIN_DATABASE_URL",
             "postgres",
         ))
         .await
@@ -5294,7 +5294,7 @@ mod tests {
             .await
             .unwrap();
         let migrator = PgPool::connect_with(isolated_options(
-            "SALSA_TEST_MIGRATE_DATABASE_URL",
+            "MAMBO_TEST_MIGRATE_DATABASE_URL",
             &database,
         ))
         .await
@@ -5355,7 +5355,7 @@ mod tests {
         .unwrap();
         migrator.close().await;
         let writer = PgPool::connect_with(isolated_options(
-            "SALSA_TEST_WRITER_DATABASE_URL",
+            "MAMBO_TEST_WRITER_DATABASE_URL",
             &database,
         ))
         .await
@@ -5421,9 +5421,9 @@ mod tests {
         }
 
         let writer_url_env =
-            std::env::var("SALSA_TEST_WRITER_DATABASE_URL").expect("explicit writer URL");
+            std::env::var("MAMBO_TEST_WRITER_DATABASE_URL").expect("explicit writer URL");
         let database = format!(
-            "salsa_cli_execution_test_{}_{}",
+            "mambo_cli_execution_test_{}_{}",
             std::process::id(),
             uuid::Uuid::now_v7().simple()
         );
@@ -5437,7 +5437,7 @@ mod tests {
         let broken_request = uuid::Uuid::now_v7();
         let seeded_digest = runtime.block_on(async {
             let maintenance = PgPool::connect_with(isolated_options(
-                "SALSA_TEST_ADMIN_DATABASE_URL",
+                "MAMBO_TEST_ADMIN_DATABASE_URL",
                 "postgres",
             ))
             .await
@@ -5448,7 +5448,7 @@ mod tests {
                 .unwrap();
             maintenance.close().await;
             let migrator = PgPool::connect_with(isolated_options(
-                "SALSA_TEST_MIGRATE_DATABASE_URL",
+                "MAMBO_TEST_MIGRATE_DATABASE_URL",
                 &database,
             ))
             .await
@@ -5469,7 +5469,7 @@ mod tests {
             migrator.close().await;
 
             let writer = PgPool::connect_with(isolated_options(
-                "SALSA_TEST_WRITER_DATABASE_URL",
+                "MAMBO_TEST_WRITER_DATABASE_URL",
                 &database,
             ))
             .await
@@ -5511,7 +5511,7 @@ mod tests {
                     planning_request_id: uuid::Uuid::now_v7(),
                     workflow_version: "execution-workflow.v1".to_owned(),
                     policy_version: "policy.v1".to_owned(),
-                    target_refs: vec![format!("mario-guerra/salsa@{}", "a".repeat(40))],
+                    target_refs: vec![format!("mario-guerra/mambo@{}", "a".repeat(40))],
                     risk_tier: contracts::RiskTier::T2,
                     budget_usd: 15.0,
                     binding_measures: vec![
@@ -5569,7 +5569,7 @@ mod tests {
         });
 
         // The appended execute records keep the evidence hash chain valid
-        // (AC6's `salsa verify-chain` leg).
+        // (AC6's `mambo verify-chain` leg).
         match verify_chain_database_url(&writer_url).unwrap() {
             ChainVerification::Clean {
                 records_checked, ..
@@ -5605,7 +5605,7 @@ mod tests {
 
         runtime.block_on(async {
             let maintenance = PgPool::connect_with(isolated_options(
-                "SALSA_TEST_ADMIN_DATABASE_URL",
+                "MAMBO_TEST_ADMIN_DATABASE_URL",
                 "postgres",
             ))
             .await
@@ -5624,7 +5624,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         let path = std::env::temp_dir().join(format!(
-            "salsa-cli-{label}-{}-{}",
+            "mambo-cli-{label}-{}-{}",
             std::process::id(),
             suffix
         ));
@@ -5760,7 +5760,7 @@ mod tests {
 
     #[test]
     fn parses_artifact_commands_with_safe_defaults() {
-        let put = Cli::try_parse_from(["salsa", "artifact", "put", "input.bin"]).unwrap();
+        let put = Cli::try_parse_from(["mambo", "artifact", "put", "input.bin"]).unwrap();
         assert!(matches!(
             put.command,
             Some(Command::Artifact {
@@ -5768,12 +5768,12 @@ mod tests {
             }) if media_type == "application/octet-stream"
         ));
         assert!(
-            Cli::try_parse_from(["salsa", "artifact", "get", "sha256:abc", "-o", "output.bin"])
+            Cli::try_parse_from(["mambo", "artifact", "get", "sha256:abc", "-o", "output.bin"])
                 .is_ok()
         );
         assert!(
             Cli::try_parse_from([
-                "salsa",
+                "mambo",
                 "migrate",
                 "--baseline",
                 "evidence/0001_evidence_store.sql",
@@ -5785,7 +5785,7 @@ mod tests {
 
     #[test]
     fn create_new_refuses_to_clobber_an_existing_artifact_file() {
-        let path = std::env::temp_dir().join(format!("salsa-cli-test-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("mambo-cli-test-{}", std::process::id()));
         std::fs::write(&path, b"original").unwrap();
         assert!(std::fs::File::create_new(&path).is_err());
         std::fs::remove_file(path).unwrap();
@@ -5794,7 +5794,7 @@ mod tests {
     #[test]
     fn parses_all_evidence_modes() {
         for mode in [None, Some("--raw"), Some("--hash"), Some("--verify")] {
-            let mut arguments = vec!["salsa", "evidence", "01900000-0000-7000-8000-000000000001"];
+            let mut arguments = vec!["mambo", "evidence", "01900000-0000-7000-8000-000000000001"];
             arguments.extend(mode);
             assert!(Cli::try_parse_from(arguments).is_ok());
         }
@@ -5804,7 +5804,7 @@ mod tests {
     fn raw_and_hash_modes_conflict() {
         assert!(
             Cli::try_parse_from([
-                "salsa",
+                "mambo",
                 "evidence",
                 "01900000-0000-7000-8000-000000000001",
                 "--raw",
@@ -5817,7 +5817,7 @@ mod tests {
     #[test]
     fn evidence_arguments_are_preserved() {
         let cli = Cli::try_parse_from([
-            "salsa",
+            "mambo",
             "evidence",
             "01900000-0000-7000-8000-000000000001",
             "--raw",
@@ -5845,14 +5845,14 @@ mod tests {
 
     #[test]
     fn parses_json_verification_mode() {
-        let cli = Cli::try_parse_from(["salsa", "verify-chain", "--json"]);
+        let cli = Cli::try_parse_from(["mambo", "verify-chain", "--json"]);
         assert!(cli.is_ok());
     }
 
     #[test]
     fn parses_plan_approval_and_revocation() {
         let cli = Cli::try_parse_from([
-            "salsa",
+            "mambo",
             "approve",
             "plan",
             "01900000-0000-7000-8000-000000000001",
@@ -5867,7 +5867,7 @@ mod tests {
             }) if approver == "operator/mario"
         ));
         let with_digest = Cli::try_parse_from([
-            "salsa",
+            "mambo",
             "approve",
             "plan",
             "01900000-0000-7000-8000-000000000001",
@@ -5885,7 +5885,7 @@ mod tests {
             }) if digest == "sha256:aa"
         ));
         let revoke = Cli::try_parse_from([
-            "salsa",
+            "mambo",
             "approve",
             "revoke",
             "01900000-0000-7000-8000-0000000000aa",
@@ -5900,7 +5900,7 @@ mod tests {
             }) if approval_id == "01900000-0000-7000-8000-0000000000aa" && by == "operator/mario"
         ));
         assert!(
-            Cli::try_parse_from(["salsa", "approve", "revoke", "x"]).is_err(),
+            Cli::try_parse_from(["mambo", "approve", "revoke", "x"]).is_err(),
             "--by is required"
         );
     }
@@ -5911,17 +5911,17 @@ mod tests {
     #[test]
     fn parses_execute_and_gate_without_identity_overrides() {
         let id = "01900000-0000-7000-8000-000000000001";
-        let execute = Cli::try_parse_from(["salsa", "execute", id]).expect("execute parses");
+        let execute = Cli::try_parse_from(["mambo", "execute", id]).expect("execute parses");
         assert!(matches!(
             execute.command,
             Some(Command::Execute { request_id, no_watch: false, retry: false }) if request_id == id
         ));
-        let no_watch = Cli::try_parse_from(["salsa", "execute", id, "--no-watch"]).unwrap();
+        let no_watch = Cli::try_parse_from(["mambo", "execute", id, "--no-watch"]).unwrap();
         assert!(matches!(
             no_watch.command,
             Some(Command::Execute { no_watch: true, .. })
         ));
-        let retry = Cli::try_parse_from(["salsa", "execute", id, "--retry"]).unwrap();
+        let retry = Cli::try_parse_from(["mambo", "execute", id, "--retry"]).unwrap();
         assert!(matches!(
             retry.command,
             Some(Command::Execute {
@@ -5931,10 +5931,10 @@ mod tests {
             })
         ));
         for forbidden in [
-            ["salsa", "execute", id, "--ticket-index", "1"].as_slice(),
-            ["salsa", "execute", id, "--digest", "sha256:aa"].as_slice(),
-            ["salsa", "execute", id, "--approval-id", "x"].as_slice(),
-            ["salsa", "execute", id, "extra-positional"].as_slice(),
+            ["mambo", "execute", id, "--ticket-index", "1"].as_slice(),
+            ["mambo", "execute", id, "--digest", "sha256:aa"].as_slice(),
+            ["mambo", "execute", id, "--approval-id", "x"].as_slice(),
+            ["mambo", "execute", id, "extra-positional"].as_slice(),
         ] {
             assert!(
                 Cli::try_parse_from(forbidden.iter().copied()).is_err(),
@@ -5942,7 +5942,7 @@ mod tests {
             );
         }
         let gate = Cli::try_parse_from([
-            "salsa",
+            "mambo",
             "approve",
             "gate",
             id,
@@ -5957,12 +5957,12 @@ mod tests {
             }) if request_id == id && approver == "operator/mario"
         ));
         assert!(
-            Cli::try_parse_from(["salsa", "approve", "gate", id]).is_err(),
+            Cli::try_parse_from(["mambo", "approve", "gate", id]).is_err(),
             "--approver is required"
         );
         for forbidden in [
             [
-                "salsa",
+                "mambo",
                 "approve",
                 "gate",
                 id,
@@ -5973,7 +5973,7 @@ mod tests {
             ]
             .as_slice(),
             [
-                "salsa",
+                "mambo",
                 "approve",
                 "gate",
                 id,
@@ -5998,7 +5998,7 @@ mod tests {
     fn parses_submit_with_plan_as_alias() {
         for verb in ["submit", "plan"] {
             let cli = Cli::try_parse_from([
-                "salsa",
+                "mambo",
                 verb,
                 "docs/tickets/T.md",
                 "--path",
@@ -6153,7 +6153,7 @@ actions = ["append-evidence"]
         assert!(unresolved.contains("expected pending"));
         let no_disposition = approval_eligibility(REQUEST_ID, &escalated, true)
             .expect_err("a bare --resolve-escalation no longer suffices");
-        assert!(no_disposition.contains(&format!("salsa escalation resolve {REQUEST_ID}")));
+        assert!(no_disposition.contains(&format!("mambo escalation resolve {REQUEST_ID}")));
 
         // An accepted, validly linked disposition resolution approves only
         // with the flag.
@@ -6555,7 +6555,7 @@ actions = ["append-evidence"]
                     .await
                     .unwrap();
                 let owner = PgPool::connect_with(isolated_options(
-                    "SALSA_TEST_MIGRATE_DATABASE_URL",
+                    "MAMBO_TEST_MIGRATE_DATABASE_URL",
                     &database,
                 ))
                 .await
@@ -6941,7 +6941,7 @@ actions = ["append-evidence"]
 
     #[test]
     fn undecodable_evidence_fails_before_any_identity_report() {
-        // `salsa check consistency` parses the history (and `v1_envelopes`)
+        // `mambo check consistency` parses the history (and `v1_envelopes`)
         // before the identity section is ever computed: an undecodable
         // record is a generic `invalid_evidence` pre-report error naming
         // the sequence, never an identity finding.
@@ -7240,14 +7240,14 @@ actions = ["append-evidence"]
 
     #[test]
     fn parses_escalation_commands_with_no_defaults() {
-        let list = Cli::try_parse_from(["salsa", "escalation", "list"]).unwrap();
+        let list = Cli::try_parse_from(["mambo", "escalation", "list"]).unwrap();
         assert!(matches!(
             list.command,
             Some(Command::Escalation {
                 command: EscalationCommand::List { json: false }
             })
         ));
-        let json = Cli::try_parse_from(["salsa", "escalation", "list", "--json"]).unwrap();
+        let json = Cli::try_parse_from(["mambo", "escalation", "list", "--json"]).unwrap();
         assert!(matches!(
             json.command,
             Some(Command::Escalation {
@@ -7255,7 +7255,7 @@ actions = ["append-evidence"]
             })
         ));
         let resolve = Cli::try_parse_from([
-            "salsa",
+            "mambo",
             "escalation",
             "resolve",
             REQUEST_ID,
@@ -7283,7 +7283,7 @@ actions = ["append-evidence"]
                 && disposition_file == "disposition.md"
         ));
         let granted = Cli::try_parse_from([
-            "salsa",
+            "mambo",
             "escalation",
             "resolve",
             REQUEST_ID,
@@ -7307,7 +7307,7 @@ actions = ["append-evidence"]
             })
         ));
         let reject = Cli::try_parse_from([
-            "salsa",
+            "mambo",
             "escalation",
             "resolve",
             REQUEST_ID,
@@ -7331,9 +7331,9 @@ actions = ["append-evidence"]
         // Every resolution parameter is required and the decision set is
         // closed: no default decision, approver, or disposition path.
         for missing in [
-            vec!["salsa", "escalation", "resolve", REQUEST_ID],
+            vec!["mambo", "escalation", "resolve", REQUEST_ID],
             vec![
-                "salsa",
+                "mambo",
                 "escalation",
                 "resolve",
                 REQUEST_ID,
@@ -7343,7 +7343,7 @@ actions = ["append-evidence"]
                 "d.md",
             ],
             vec![
-                "salsa",
+                "mambo",
                 "escalation",
                 "resolve",
                 REQUEST_ID,
@@ -7353,7 +7353,7 @@ actions = ["append-evidence"]
                 "d.md",
             ],
             vec![
-                "salsa",
+                "mambo",
                 "escalation",
                 "resolve",
                 REQUEST_ID,
@@ -7363,7 +7363,7 @@ actions = ["append-evidence"]
                 "operator/mario",
             ],
             vec![
-                "salsa",
+                "mambo",
                 "escalation",
                 "resolve",
                 REQUEST_ID,
@@ -7614,7 +7614,7 @@ actions = ["append-evidence"]
                     approve_plan_inner(&writer, &test_policy(), request_id, "operator/mario", true, None)
                         .await
                         .expect_err("escalation without disposition is unapprovable");
-                assert!(blocked.message.contains("salsa escalation resolve"));
+                assert!(blocked.message.contains("mambo escalation resolve"));
 
                 // Resolve accept: CAS artifact + conditional v2 append.
                 let document = b"# Disposition\n\nAccepted: defects addressed by revision.\n";
@@ -7873,7 +7873,7 @@ actions = ["append-evidence"]
     #[test]
     fn parses_consistency_check() {
         let cli = Cli::try_parse_from([
-            "salsa",
+            "mambo",
             "check",
             "consistency",
             "01900000-0000-7000-8000-000000000001",
@@ -7940,7 +7940,7 @@ actions = ["append-evidence"]
     #[test]
     fn program_and_approve_prd_verbs_parse() {
         let program = Cli::try_parse_from([
-            "salsa",
+            "mambo",
             "program",
             "examples/epic-sample.md",
             "--budget-usd",
@@ -7955,7 +7955,7 @@ actions = ["append-evidence"]
                     && (budget - 25.0).abs() < f64::EPSILON
         ));
         let approve =
-            Cli::try_parse_from(["salsa", "approve", "prd", "an-id", "--approver", "operator"])
+            Cli::try_parse_from(["mambo", "approve", "prd", "an-id", "--approver", "operator"])
                 .unwrap();
         assert!(matches!(
             approve.command,
@@ -7966,7 +7966,7 @@ actions = ["append-evidence"]
         // note file without --reject likewise: the pair travels together.
         assert!(
             Cli::try_parse_from([
-                "salsa",
+                "mambo",
                 "approve",
                 "prd",
                 "an-id",
@@ -7978,7 +7978,7 @@ actions = ["append-evidence"]
         );
         assert!(
             Cli::try_parse_from([
-                "salsa",
+                "mambo",
                 "approve",
                 "prd",
                 "an-id",

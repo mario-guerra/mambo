@@ -5,7 +5,7 @@ version = "routing.v2"
 safety_factor = 2.0
 
 # Ratified per-request budget defaults (Phase 2 D1). SALSA-2-12's
-# `salsa plan` verb consumes planning_usd; the execution dispatch path
+# `mambo plan` verb consumes planning_usd; the execution dispatch path
 # consumes execution_usd. Versioned with the routing policy.
 [request_budget_defaults]
 planning_usd = 5.0

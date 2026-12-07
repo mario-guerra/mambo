@@ -1,4 +1,4 @@
-//! `salsa plan <ticket-file>` — the operator dispatch verb (SALSA-2-12 N4).
+//! `mambo plan <ticket-file>` — the operator dispatch verb (SALSA-2-12 N4).
 //!
 //! Constructs a `request-envelope.v0` exactly as the planning harness does,
 //! submits it to intake (which initiates the Restate workflow at admission),
@@ -20,13 +20,13 @@ use model_gateway::RoutingTable;
 use serde_json::{Value, json};
 use sqlx::Row;
 
-pub const INTAKE_URL_ENV: &str = "SALSA_INTAKE_URL";
-pub const OPERATOR_TOKEN_ENV: &str = "SALSA_OPERATOR_TOKEN";
-pub const OPERATOR_PRINCIPAL_ENV: &str = "SALSA_OPERATOR_PRINCIPAL";
-pub const REPOSITORY_SLUG_ENV: &str = "SALSA_REPOSITORY_SLUG";
+pub const INTAKE_URL_ENV: &str = "MAMBO_INTAKE_URL";
+pub const OPERATOR_TOKEN_ENV: &str = "MAMBO_OPERATOR_TOKEN";
+pub const OPERATOR_PRINCIPAL_ENV: &str = "MAMBO_OPERATOR_PRINCIPAL";
+pub const REPOSITORY_SLUG_ENV: &str = "MAMBO_REPOSITORY_SLUG";
 pub const DEFAULT_INTAKE_URL: &str = "http://127.0.0.1:3000";
 /// The harness's repository slug; overridable for renamed deployments.
-pub const DEFAULT_REPOSITORY_SLUG: &str = "mario-guerra/salsa";
+pub const DEFAULT_REPOSITORY_SLUG: &str = "mario-guerra/mambo";
 pub(crate) const WALL_TIME_SECONDS: u64 = 3600;
 const POLL_INTERVAL: Duration = Duration::from_secs(30);
 /// Watch cap: the request wall-time budget plus a grace margin, after which
@@ -64,7 +64,7 @@ pub struct SubmissionEnv {
 }
 
 /// Reads [`SubmissionEnv`] from the process environment, exactly as
-/// `salsa plan` always has: principal and token are mandatory, intake URL
+/// `mambo plan` always has: principal and token are mandatory, intake URL
 /// and repository slug carry their harness defaults.
 pub fn submission_env() -> Result<SubmissionEnv, String> {
     let principal = std::env::var(OPERATOR_PRINCIPAL_ENV)
@@ -190,7 +190,7 @@ fn run(
     {
         Ok(admission) => admission,
         // SALSA-3-11: intake's structured ticket-lint refusal renders every
-        // violation in the canonical `salsa ticket lint` line format, so the
+        // violation in the canonical `mambo ticket lint` line format, so the
         // operator can fix the ticket and resubmit without consulting logs.
         Err(SubmitError::TicketLint(violations)) => {
             eprintln!("plan refused: the ticket failed the normative template lint");
@@ -255,7 +255,7 @@ fn run(
 }
 
 /// Warn-only missing-clone preflight: when the operator environment
-/// exposes `SALSA_CHECKOUT_ROOT`, verify the two operator-held clones the
+/// exposes `MAMBO_CHECKOUT_ROOT`, verify the two operator-held clones the
 /// pipeline consumes before a paid dispatch. Planning aligns
 /// `<checkout-root>/<checkout-ref>` (orchestration's pinned-checkout
 /// alignment; the ref defaults to intake's harness value) and execution
@@ -265,10 +265,10 @@ fn run(
 /// Submission is never blocked; the authoritative checks stay in the
 /// stages.
 pub fn checkout_preflight(repository_slug: &str) {
-    let Ok(checkout_root) = std::env::var("SALSA_CHECKOUT_ROOT") else {
+    let Ok(checkout_root) = std::env::var("MAMBO_CHECKOUT_ROOT") else {
         return;
     };
-    let checkout_ref = std::env::var("SALSA_CHECKOUT_REF").unwrap_or_else(|_| "salsa".to_owned());
+    let checkout_ref = std::env::var("MAMBO_CHECKOUT_REF").unwrap_or_else(|_| "mambo".to_owned());
     for warning in
         checkout_preflight_warnings(Path::new(&checkout_root), &checkout_ref, repository_slug)
     {
@@ -402,7 +402,8 @@ pub(crate) fn ticket_title(ticket_path: &Path) -> Result<String, String> {
         .to_owned())
 }
 
-/// Derives the harness's `SALSA-N-NN` identifier from the file stem, falling
+/// Derives the harness's `MAMBO-N-NN` identifier (or the historical
+/// `SALSA-N-NN` shape) from the file stem, falling
 /// back to the full stem for tickets outside that naming convention.
 fn ticket_identifier(ticket_path: &Path) -> String {
     let stem = ticket_path
@@ -470,7 +471,7 @@ pub struct LintViolation {
 }
 
 impl LintViolation {
-    /// The canonical `salsa ticket lint` line for this violation —
+    /// The canonical `mambo ticket lint` line for this violation —
     /// identical on every operator surface.
     #[must_use]
     pub fn render(&self) -> String {
@@ -783,7 +784,7 @@ pub(crate) async fn watch_terminal(
         if started.elapsed() > WATCH_LIMIT {
             return Err(format!(
                 "no terminal evidence record after {} seconds; the run may still be \
-                 in flight — re-check with `salsa evidence {request_id}`",
+                 in flight — re-check with `mambo evidence {request_id}`",
                 WATCH_LIMIT.as_secs()
             ));
         }
@@ -806,39 +807,39 @@ mod tests {
     #[test]
     fn checkout_preflight_warns_per_missing_clone_and_is_silent_when_seeded() {
         let root = std::env::temp_dir().join(format!(
-            "salsa-plan-preflight-{}-{:?}",
+            "mambo-plan-preflight-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
         let _ = std::fs::remove_dir_all(&root);
-        let slug = "mario-guerra/salsa";
+        let slug = "mario-guerra/mambo";
 
         // Both clones missing: two warnings, planning first.
-        let warnings = checkout_preflight_warnings(&root, "salsa", slug);
+        let warnings = checkout_preflight_warnings(&root, "mambo", slug);
         assert_eq!(warnings.len(), 2);
         assert!(warnings[0].contains("planning checkout clone"));
-        assert!(warnings[0].contains(&root.join("salsa").display().to_string()));
+        assert!(warnings[0].contains(&root.join("mambo").display().to_string()));
         assert!(warnings[1].contains("execution source clone"));
         assert!(
-            warnings[1].contains(&root.join("mario-guerra/salsa").display().to_string()),
+            warnings[1].contains(&root.join("mario-guerra/mambo").display().to_string()),
             "source path follows the slug's path components: {}",
             warnings[1]
         );
         assert!(
-            warnings[1].contains("git clone https://github.com/mario-guerra/salsa.git"),
+            warnings[1].contains("git clone https://github.com/mario-guerra/mambo.git"),
             "warning names the seeding command: {}",
             warnings[1]
         );
 
         // A directory without .git is still a miss.
-        std::fs::create_dir_all(root.join("salsa")).expect("planning dir");
-        let warnings = checkout_preflight_warnings(&root, "salsa", slug);
+        std::fs::create_dir_all(root.join("mambo")).expect("planning dir");
+        let warnings = checkout_preflight_warnings(&root, "mambo", slug);
         assert_eq!(warnings.len(), 2);
 
         // Seeded clones silence the preflight.
-        std::fs::create_dir_all(root.join("salsa/.git")).expect("planning clone");
-        std::fs::create_dir_all(root.join("mario-guerra/salsa/.git")).expect("source clone");
-        assert!(checkout_preflight_warnings(&root, "salsa", slug).is_empty());
+        std::fs::create_dir_all(root.join("mambo/.git")).expect("planning clone");
+        std::fs::create_dir_all(root.join("mario-guerra/mambo/.git")).expect("source clone");
+        assert!(checkout_preflight_warnings(&root, "mambo", slug).is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1047,7 +1048,7 @@ mod tests {
             "stages": [
                 {"name": "intake-classify", "verdict": "pass"},
                 {"name": "context-snapshot", "verdict": "fail",
-                 "defects": ["could not read /srv/checkouts/salsa/docs/t.md: os error 2"]},
+                 "defects": ["could not read /srv/checkouts/mambo/docs/t.md: os error 2"]},
                 {"name": "critique", "verdict": "hold", "defects": ["ignored: not a fail"]},
                 {"name": "tickets", "verdict": "fail", "defects": ["grammar violation", "second"]}
             ],
@@ -1061,7 +1062,7 @@ mod tests {
             lines,
             [
                 "  stage context-snapshot failed: could not read \
-                 /srv/checkouts/salsa/docs/t.md: os error 2",
+                 /srv/checkouts/mambo/docs/t.md: os error 2",
                 "  stage tickets failed: grammar violation",
                 "  stage tickets failed: second",
                 "  outcome measure: spend $1.25 of $20.00",

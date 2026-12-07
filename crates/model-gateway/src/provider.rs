@@ -4,14 +4,14 @@ use reqwest::{Client, StatusCode};
 
 use crate::{json, prompt::PromptAssembly};
 
-const BASE_URL_ENV: &str = "SALSA_MODEL_GATEWAY_BASE_URL";
-const API_KEY_ENV: &str = "SALSA_MODEL_GATEWAY_API_KEY";
+const BASE_URL_ENV: &str = "MAMBO_MODEL_GATEWAY_BASE_URL";
+const API_KEY_ENV: &str = "MAMBO_MODEL_GATEWAY_API_KEY";
 
 /// SALSA-3-31 Phase B: the Anthropic-native Messages deployment is a
 /// DIFFERENT upstream resource/credential pair from the OpenAI-compatible
 /// one, configured environment-only like it.
-pub const ANTHROPIC_BASE_URL_ENV: &str = "SALSA_ANTHROPIC_BASE_URL";
-pub const ANTHROPIC_API_KEY_ENV: &str = "SALSA_ANTHROPIC_API_KEY";
+pub const ANTHROPIC_BASE_URL_ENV: &str = "MAMBO_ANTHROPIC_BASE_URL";
+pub const ANTHROPIC_API_KEY_ENV: &str = "MAMBO_ANTHROPIC_API_KEY";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderUsage {
@@ -71,7 +71,7 @@ pub(crate) struct MessagesRelay {
 /// Provider client for the Anthropic-native Messages API (SALSA-3-31 Phase
 /// B): a buffered verbatim SSE relay mirroring
 /// [`OpenAiCompatibleClient::relay_responses`]. Its upstream is a separate
-/// resource/credential pair (`SALSA_ANTHROPIC_*`) from the
+/// resource/credential pair (`MAMBO_ANTHROPIC_*`) from the
 /// OpenAI-compatible client's; the bearer token travels only via the
 /// standard `Authorization` header (the same convention the captured
 /// runtime used), never in a URL or body.

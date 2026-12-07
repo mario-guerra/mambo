@@ -33,10 +33,10 @@ impl StageIdentity {
 
     pub(crate) fn labels(&self) -> Vec<String> {
         vec![
-            format!("salsa.request_id={}", self.request_id),
-            format!("salsa.stage_id={}", self.stage_id),
-            format!("salsa.stage_name={}", self.stage_name),
-            "salsa.plane=linux-container".to_owned(),
+            format!("mambo.request_id={}", self.request_id),
+            format!("mambo.stage_id={}", self.stage_id),
+            format!("mambo.stage_name={}", self.stage_name),
+            "mambo.plane=linux-container".to_owned(),
         ]
     }
 }
@@ -58,8 +58,8 @@ impl ResourceNames {
     ) -> Self {
         let suffix = identity.suffix();
         Self {
-            sandbox_container: format!("salsa-plane-a-{suffix}"),
-            proxy_container: format!("salsa-plane-a-proxy-{suffix}"),
+            sandbox_container: format!("mambo-plane-a-{suffix}"),
+            proxy_container: format!("mambo-plane-a-proxy-{suffix}"),
             network: format!("{internal_network_prefix}-{suffix}"),
             proxy_state_dir: denial_log_root.join(&suffix),
         }
@@ -141,10 +141,10 @@ mod tests {
     #[test]
     fn resource_names_follow_the_plan_data_model() {
         let identity = StageIdentity::new("req-1", "stage-2", "code").expect("identity");
-        let names = ResourceNames::derive(&identity, "salsa-plane-a-net", Path::new("/state"));
-        assert_eq!(names.sandbox_container, "salsa-plane-a-req-1-stage-2");
-        assert_eq!(names.proxy_container, "salsa-plane-a-proxy-req-1-stage-2");
-        assert_eq!(names.network, "salsa-plane-a-net-req-1-stage-2");
+        let names = ResourceNames::derive(&identity, "mambo-plane-a-net", Path::new("/state"));
+        assert_eq!(names.sandbox_container, "mambo-plane-a-req-1-stage-2");
+        assert_eq!(names.proxy_container, "mambo-plane-a-proxy-req-1-stage-2");
+        assert_eq!(names.network, "mambo-plane-a-net-req-1-stage-2");
         assert_eq!(names.proxy_state_dir, Path::new("/state/req-1-stage-2"));
     }
 
@@ -154,10 +154,10 @@ mod tests {
         assert_eq!(
             identity.labels(),
             vec![
-                "salsa.request_id=req-1".to_owned(),
-                "salsa.stage_id=stage-2".to_owned(),
-                "salsa.stage_name=code".to_owned(),
-                "salsa.plane=linux-container".to_owned(),
+                "mambo.request_id=req-1".to_owned(),
+                "mambo.stage_id=stage-2".to_owned(),
+                "mambo.stage_name=code".to_owned(),
+                "mambo.plane=linux-container".to_owned(),
             ]
         );
     }

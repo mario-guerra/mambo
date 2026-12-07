@@ -1,4 +1,4 @@
-//! Versioned policy decisions and risk-tier state for SALSA.
+//! Versioned policy decisions and risk-tier state for MAMBO.
 
 use std::{error::Error, fmt};
 

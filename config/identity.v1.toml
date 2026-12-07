@@ -1,4 +1,4 @@
-# SALSA static identity model v1 (SALSA-2-06, defect 6).
+# MAMBO static identity model v1 (SALSA-2-06, defect 6).
 #
 # Declares every principal that may act on the factory's protected verbs,
 # the roles they hold, and the role→action grants over the closed action

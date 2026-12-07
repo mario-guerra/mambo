@@ -1,5 +1,5 @@
 //! SALSA-3-24 T5: restart-safe plan execution closure against a disposable
-//! scratch database (the `SALSA_TEST_*_DATABASE_URL` convention — no test
+//! scratch database (the `MAMBO_TEST_*_DATABASE_URL` convention — no test
 //! here ever touches a database named `factory`).
 //!
 //! The harness builds multi-member plan fixtures through the real durable
@@ -8,12 +8,12 @@
 //! and `gh::PublicationLedger::insert` — then proves that progression
 //! decisions derive from durable records alone:
 //!
-//! - every `salsa` binary invocation is a fresh process (a restart by
+//! - every `mambo` binary invocation is a fresh process (a restart by
 //!   construction): it re-derives the sequencer decision from the database
 //!   and never consults process memory or a cursor;
 //! - [`derive_from_database`] re-assembles [`PlanFacts`] from durable rows
 //!   over a freshly connected pool between steps, mirroring the CLI's
-//!   assembly (`crates/salsa-cli/src/execute.rs::assemble_plan_facts`), and
+//!   assembly (`crates/mambo-cli/src/execute.rs::assemble_plan_facts`), and
 //!   feeds the pure sequencer `orchestration::execution::closure::derive`.
 //!
 //! Admission-side effects (dispatch-approval consumption under the
@@ -49,7 +49,7 @@ const MEMBER_GATE: &str = "merge-window";
 const DEAD_INGRESS: &str = "http://127.0.0.1:9";
 
 // ---------------------------------------------------------------------
-// Scratch-database harness (after crates/salsa-cli/tests/runs_cli.rs).
+// Scratch-database harness (after crates/mambo-cli/tests/runs_cli.rs).
 // ---------------------------------------------------------------------
 
 fn ensure_not_factory(database: &str, source: &str) -> Result<(), String> {
@@ -89,7 +89,7 @@ fn guarded_url(environment: &str, database: &str) -> String {
 
 fn scratch_database_name() -> String {
     format!(
-        "salsa_closure_{}_{}",
+        "mambo_closure_{}_{}",
         std::process::id(),
         Uuid::now_v7().simple()
     )
@@ -98,7 +98,7 @@ fn scratch_database_name() -> String {
 /// Every migration the closure flow touches, in dependency order: evidence
 /// chain, intake (target refs, declared ticket path), approvals ledger,
 /// CAS artifacts, the publication ledger, and the SALSA-3-33
-/// dispatch-visibility table `salsa execute` writes at submission.
+/// dispatch-visibility table `mambo execute` writes at submission.
 const MIGRATIONS: &[&str] = &[
     include_str!("../../evidence/migrations/0001_evidence_store.sql"),
     include_str!("../../intake/migrations/0001_intake_records.sql"),
@@ -119,7 +119,7 @@ struct Scratch {
 async fn provision() -> Scratch {
     let database = scratch_database_name();
     let mut admin =
-        PgConnection::connect(&guarded_url("SALSA_TEST_ADMIN_DATABASE_URL", "postgres"))
+        PgConnection::connect(&guarded_url("MAMBO_TEST_ADMIN_DATABASE_URL", "postgres"))
             .await
             .expect("admin connection");
     sqlx::raw_sql(&format!("CREATE DATABASE {database} OWNER factory_migrate"))
@@ -127,7 +127,7 @@ async fn provision() -> Scratch {
         .await
         .expect("provision: create scratch database");
     admin.close().await.expect("close admin connection");
-    let migrate = PgPool::connect(&guarded_url("SALSA_TEST_MIGRATE_DATABASE_URL", &database))
+    let migrate = PgPool::connect(&guarded_url("MAMBO_TEST_MIGRATE_DATABASE_URL", &database))
         .await
         .expect("migrate pool");
     for sql in MIGRATIONS {
@@ -137,7 +137,7 @@ async fn provision() -> Scratch {
             .expect("migrate: apply migration");
     }
     migrate.close().await;
-    let writer_url = guarded_url("SALSA_TEST_WRITER_DATABASE_URL", &database);
+    let writer_url = guarded_url("MAMBO_TEST_WRITER_DATABASE_URL", &database);
     Scratch {
         database,
         writer_url,
@@ -146,7 +146,7 @@ async fn provision() -> Scratch {
 
 async fn drop_scratch(scratch: &Scratch) {
     let mut admin =
-        PgConnection::connect(&guarded_url("SALSA_TEST_ADMIN_DATABASE_URL", "postgres"))
+        PgConnection::connect(&guarded_url("MAMBO_TEST_ADMIN_DATABASE_URL", "postgres"))
             .await
             .expect("admin connection");
     sqlx::raw_sql(&format!("DROP DATABASE {} WITH (FORCE)", scratch.database))
@@ -171,19 +171,19 @@ fn repository_policy() -> IdentityPolicy {
     IdentityPolicy::load(&path).expect("repository identity policy loads")
 }
 
-/// Spawns the real `salsa` binary — a fresh process, i.e. a restart.
-fn salsa(scratch: &Scratch, args: &[&str]) -> Output {
-    salsa_with_ingress(scratch, args, DEAD_INGRESS)
+/// Spawns the real `mambo` binary — a fresh process, i.e. a restart.
+fn mambo(scratch: &Scratch, args: &[&str]) -> Output {
+    mambo_with_ingress(scratch, args, DEAD_INGRESS)
 }
 
-/// Spawns the real `salsa` binary against an explicit ingress URL.
-fn salsa_with_ingress(scratch: &Scratch, args: &[&str], ingress_url: &str) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_salsa"))
+/// Spawns the real `mambo` binary against an explicit ingress URL.
+fn mambo_with_ingress(scratch: &Scratch, args: &[&str], ingress_url: &str) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_mambo"))
         .args(args)
         .env("FACTORY_WRITER_DATABASE_URL", &scratch.writer_url)
-        .env("SALSA_RESTATE_INGRESS_URL", ingress_url)
+        .env("MAMBO_RESTATE_INGRESS_URL", ingress_url)
         .output()
-        .expect("spawn salsa")
+        .expect("spawn mambo")
 }
 
 /// A two-shot stub ingress for the uncertain-submission path: the first
@@ -286,7 +286,7 @@ fn v0_stage(name: &str, artifacts: &[&str]) -> Value {
 
 /// Seeds the converged planning run: plan + decomposition + member tickets
 /// in CAS, the v0 planning terminal (architect + tickets stages), and the
-/// intake row `salsa execute` reads its pinned targets from.
+/// intake row `mambo execute` reads its pinned targets from.
 async fn seed_plan(pool: &PgPool) -> PlanFixture {
     let planning_id = Uuid::now_v7();
     let artifacts = ArtifactStore::new(pool.clone());
@@ -472,7 +472,7 @@ async fn publish(pool: &PgPool, execution_id: Uuid, result_tree_digest: &str) {
 // ---------------------------------------------------------------------
 
 /// Mirrors the CLI's fact assembly
-/// (`crates/salsa-cli/src/execute.rs::assemble_plan_facts`) using only
+/// (`crates/mambo-cli/src/execute.rs::assemble_plan_facts`) using only
 /// durable rows read through a given pool, then runs the pure sequencer.
 /// Called over freshly connected pools to prove restart re-derivation.
 async fn derive_from_database(
@@ -625,9 +625,9 @@ fn next_member_index(decision: &Result<ClosureDecision, ClosureRefusal>) -> u32 
     }
 }
 
-/// The planning run's sub-status as `salsa runs --json` reports it.
+/// The planning run's sub-status as `mambo runs --json` reports it.
 fn runs_sub_status(scratch: &Scratch, planning_id: Uuid) -> String {
-    let output = salsa(scratch, &["runs", "--json"]);
+    let output = mambo(scratch, &["runs", "--json"]);
     assert!(output.status.success(), "runs: {}", stderr_of(&output));
     let listing: Vec<Value> = serde_json::from_slice(&output.stdout).expect("runs --json parses");
     listing
@@ -645,7 +645,7 @@ fn runs_sub_status(scratch: &Scratch, planning_id: Uuid) -> String {
 // ---------------------------------------------------------------------
 
 #[test]
-#[ignore = "requires SALSA_TEST_*_DATABASE_URL (disposable scratch PostgreSQL)"]
+#[ignore = "requires MAMBO_TEST_*_DATABASE_URL (disposable scratch PostgreSQL)"]
 fn restart_safe_progression_publication_and_gate_barriers() {
     let runtime = tokio::runtime::Runtime::new().expect("test runtime");
     let scratch = runtime.block_on(provision());
@@ -663,7 +663,7 @@ fn restart_safe_progression_publication_and_gate_barriers() {
         0
     );
 
-    // Step 1 — a reserved dispatch approval makes `salsa execute` eligible;
+    // Step 1 — a reserved dispatch approval makes `mambo execute` eligible;
     // an ingress that passes the skew preflight and then severs the
     // submission forces the uncertain-submission path: the durable request
     // identity is printed BEFORE submission and the refusal carries the
@@ -675,7 +675,7 @@ fn restart_safe_progression_publication_and_gate_barriers() {
         id
     });
     let (severed_url, severed_handle) = identity_then_severed_ingress();
-    let output = salsa_with_ingress(&scratch, &["execute", &planning.to_string()], &severed_url);
+    let output = mambo_with_ingress(&scratch, &["execute", &planning.to_string()], &severed_url);
     severed_handle.join().expect("severed ingress stub thread");
     assert_eq!(output.status.code(), Some(1), "severed submission fails");
     let stdout = stdout_of(&output);
@@ -714,7 +714,7 @@ fn restart_safe_progression_publication_and_gate_barriers() {
             ..
         })
     ));
-    let output = salsa(&scratch, &["execute", &planning.to_string()]);
+    let output = mambo(&scratch, &["execute", &planning.to_string()]);
     assert_eq!(output.status.code(), Some(1));
     assert!(
         stderr_of(&output).contains("in doubt"),
@@ -747,11 +747,11 @@ fn restart_safe_progression_publication_and_gate_barriers() {
                 ..
             })
         ));
-        let output = salsa(&scratch, &["execute", &planning.to_string()]);
+        let output = mambo(&scratch, &["execute", &planning.to_string()]);
         assert_eq!(output.status.code(), Some(1));
         let stderr = stderr_of(&output);
         assert!(stderr.contains("publication parked"), "{stderr}");
-        assert!(stderr.contains("salsa publish"), "{stderr}");
+        assert!(stderr.contains("mambo publish"), "{stderr}");
     }
     // The runs read model refines the same durable scenario that blocks
     // the execute verb (T4 integration).
@@ -824,20 +824,20 @@ fn restart_safe_progression_publication_and_gate_barriers() {
             ..
         })
     ));
-    let output = salsa(&scratch, &["execute", &planning.to_string()]);
+    let output = mambo(&scratch, &["execute", &planning.to_string()]);
     assert_eq!(output.status.code(), Some(1));
     let stderr = stderr_of(&output);
     assert!(stderr.contains("gate parked"), "{stderr}");
-    assert!(stderr.contains("salsa approve gate"), "{stderr}");
+    assert!(stderr.contains("mambo approve gate"), "{stderr}");
     assert_eq!(
         runs_sub_status(&scratch, planning),
         format!("gate-parked:{MEMBER_GATE}")
     );
 
-    // Step 7 — `salsa approve gate` (fresh process) consumes the reserved
+    // Step 7 — `mambo approve gate` (fresh process) consumes the reserved
     // approval under the deterministic consumer key and narrates on the
     // planning chain; only then does member 2 become eligible.
-    let output = salsa(
+    let output = mambo(
         &scratch,
         &[
             "approve",
@@ -869,7 +869,7 @@ fn restart_safe_progression_publication_and_gate_barriers() {
     );
     // Replaying the gate verb after the release is a refusal, not a second
     // consumption: the next action is dispatching member 2.
-    let output = salsa(
+    let output = mambo(
         &scratch,
         &[
             "approve",
@@ -909,7 +909,7 @@ fn restart_safe_progression_publication_and_gate_barriers() {
         runtime.block_on(restarted_derivation(&scratch, planning)),
         Ok(ClosureDecision::Complete)
     ));
-    let output = salsa(&scratch, &["execute", &planning.to_string()]);
+    let output = mambo(&scratch, &["execute", &planning.to_string()]);
     assert_eq!(output.status.code(), Some(1));
     assert!(
         stderr_of(&output).contains("already complete"),
@@ -925,7 +925,7 @@ fn restart_safe_progression_publication_and_gate_barriers() {
 // ---------------------------------------------------------------------
 
 #[test]
-#[ignore = "requires SALSA_TEST_*_DATABASE_URL (disposable scratch PostgreSQL)"]
+#[ignore = "requires MAMBO_TEST_*_DATABASE_URL (disposable scratch PostgreSQL)"]
 fn escalation_blocks_and_duplicate_lineage_is_surfaced() {
     let runtime = tokio::runtime::Runtime::new().expect("test runtime");
     let scratch = runtime.block_on(provision());
@@ -951,7 +951,7 @@ fn escalation_blocks_and_duplicate_lineage_is_surfaced() {
             ..
         })
     ));
-    let output = salsa(&scratch, &["execute", &planning.to_string()]);
+    let output = mambo(&scratch, &["execute", &planning.to_string()]);
     assert_eq!(output.status.code(), Some(1));
     let stderr = stderr_of(&output);
     assert!(stderr.contains("escalation parked"), "{stderr}");
@@ -973,7 +973,7 @@ fn escalation_blocks_and_duplicate_lineage_is_surfaced() {
             ..
         })
     ));
-    let output = salsa(&scratch, &["execute", &planning.to_string()]);
+    let output = mambo(&scratch, &["execute", &planning.to_string()]);
     assert_eq!(output.status.code(), Some(1));
     assert!(
         stderr_of(&output).contains("invalid lineage"),

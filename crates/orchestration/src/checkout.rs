@@ -14,7 +14,7 @@ use std::process::{Command, Output};
 
 /// Aligns `pinned_checkout` to the commit pinned in the request's primary
 /// `target_refs` entry (`<repo>@<40-hex-sha>`). The first entry is the
-/// primary target by house convention: `salsa plan` puts the planned repo
+/// primary target by house convention: `mambo plan` puts the planned repo
 /// first, the program workflow reads its epic from `targets[0]`, and
 /// execution admission validates a sole target.
 ///
@@ -198,7 +198,7 @@ mod tests {
             .expect("clock after epoch")
             .as_nanos();
         let path = std::env::temp_dir().join(format!(
-            "salsa-align-{label}-{}-{unique}-{sequence}",
+            "mambo-align-{label}-{}-{unique}-{sequence}",
             std::process::id()
         ));
         std::fs::create_dir_all(&path).expect("create fixture directory");

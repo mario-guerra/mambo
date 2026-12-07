@@ -1,4 +1,4 @@
-//! End-to-end tests for `salsa ticket lint` (SALSA-3-10): real binary,
+//! End-to-end tests for `mambo ticket lint` (SALSA-3-10): real binary,
 //! real exit codes, real streams. Fixtures live under Cargo's
 //! per-target temporary directory inside `target/`.
 
@@ -56,12 +56,12 @@ fn write_fixture(dir: &Path, name: &str, bytes: &[u8]) -> String {
 }
 
 fn run_lint<S: AsRef<std::ffi::OsStr>>(paths: &[S]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_salsa"))
+    Command::new(env!("CARGO_BIN_EXE_mambo"))
         .arg("ticket")
         .arg("lint")
         .args(paths)
         .output()
-        .expect("run salsa ticket lint")
+        .expect("run mambo ticket lint")
 }
 
 fn stderr_lines(output: &Output) -> Vec<String> {

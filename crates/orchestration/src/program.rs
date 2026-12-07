@@ -53,7 +53,7 @@ pub struct ProgramRequest {
     pub checkout_ref: String,
     pub context_budget_bytes: usize,
     /// Operator rejection note from Gate P, present only on the bounded
-    /// rework run dispatched after `salsa approve prd --reject`.
+    /// rework run dispatched after `mambo approve prd --reject`.
     pub rejection_note: Option<String>,
 }
 

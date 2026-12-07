@@ -25,13 +25,13 @@
 //!   required; SSE response framing with a terminal usage event and
 //!   `data: [DONE]`). A non-streaming request is an unsupported shape.
 //! - **Authentication transport:** Codex `model_providers.<id>.env_key`
-//!   reads the per-launch bearer token from the `SALSA_STAGE_TOKEN`
+//!   reads the per-launch bearer token from the `MAMBO_STAGE_TOKEN`
 //!   environment variable (injected only via the sandbox
 //!   `explicit_environment`) and emits `Authorization: Bearer <token>`.
 //! - **Identity transport:** Codex `model_providers.<id>.env_http_headers`
-//!   emits `X-Salsa-Request-Id`, `X-Salsa-Stage-Id`, and
-//!   `X-Salsa-Stage-Name` from the `SALSA_REQUEST_ID`, `SALSA_STAGE_ID`,
-//!   and `SALSA_STAGE_NAME` environment variables on every request.
+//!   emits `X-Mambo-Request-Id`, `X-Mambo-Stage-Id`, and
+//!   `X-Mambo-Stage-Name` from the `MAMBO_REQUEST_ID`, `MAMBO_STAGE_ID`,
+//!   and `MAMBO_STAGE_NAME` environment variables on every request.
 //! - **Request shape:** `messages` is a non-empty array of
 //!   `{role, content}` objects with `role ∈ {system, user, assistant}` and
 //!   string-only `content`. Multipart content, tool roles, and non-empty
@@ -103,19 +103,19 @@ pub const RESPONSES_WIRE_API: &str = "responses";
 pub const RESPONSES_PROFILE_ID: &str = "codex-rust-v0.171.0-responses-sse-v1";
 
 /// Codex provider id used in `-c model_providers.<id>.…` overrides.
-pub const PROVIDER_ID: &str = "salsa";
+pub const PROVIDER_ID: &str = "mambo";
 
 /// Environment variable Codex reads the bearer token from (`env_key`).
-pub const TOKEN_ENV: &str = "SALSA_STAGE_TOKEN";
+pub const TOKEN_ENV: &str = "MAMBO_STAGE_TOKEN";
 
 /// Environment variables Codex forwards as identity headers
 /// (`env_http_headers`), and the exact header names the facade enforces.
-pub const REQUEST_ID_ENV: &str = "SALSA_REQUEST_ID";
-pub const STAGE_ID_ENV: &str = "SALSA_STAGE_ID";
-pub const STAGE_NAME_ENV: &str = "SALSA_STAGE_NAME";
-pub const REQUEST_ID_HEADER: &str = "x-salsa-request-id";
-pub const STAGE_ID_HEADER: &str = "x-salsa-stage-id";
-pub const STAGE_NAME_HEADER: &str = "x-salsa-stage-name";
+pub const REQUEST_ID_ENV: &str = "MAMBO_REQUEST_ID";
+pub const STAGE_ID_ENV: &str = "MAMBO_STAGE_ID";
+pub const STAGE_NAME_ENV: &str = "MAMBO_STAGE_NAME";
+pub const REQUEST_ID_HEADER: &str = "x-mambo-request-id";
+pub const STAGE_ID_HEADER: &str = "x-mambo-stage-id";
+pub const STAGE_NAME_HEADER: &str = "x-mambo-stage-name";
 
 /// Environment variables the pinned Claude Code runtime reads its facade
 /// transport from (SALSA-3-31 capture procedure / operator authorization
@@ -179,7 +179,7 @@ const ALLOWED_ROLES: &[&str] = &["system", "user", "assistant"];
 /// segments so the gateway's prompt volatility ordering holds for agent
 /// traffic exactly as it does for in-process callers.
 const STATIC_SEGMENT: &str =
-    "SALSA execution-stage facade; frozen Codex chat profile codex-rust-v0.171.0-chat-sse-v1.";
+    "MAMBO execution-stage facade; frozen Codex chat profile codex-rust-v0.171.0-chat-sse-v1.";
 const SCHEMA_SEGMENT: &str = "openai.chat-completions.sse.v1";
 
 /// Codex `-c` configuration overrides selecting the frozen responses
@@ -195,7 +195,7 @@ pub fn codex_config_overrides(base_url: &str) -> Vec<String> {
         format!("model_providers.{PROVIDER_ID}.wire_api={RESPONSES_WIRE_API}"),
         format!("model_providers.{PROVIDER_ID}.env_key={TOKEN_ENV}"),
         format!(
-            "model_providers.{PROVIDER_ID}.env_http_headers={{\"X-Salsa-Request-Id\"=\"{REQUEST_ID_ENV}\",\"X-Salsa-Stage-Id\"=\"{STAGE_ID_ENV}\",\"X-Salsa-Stage-Name\"=\"{STAGE_NAME_ENV}\"}}"
+            "model_providers.{PROVIDER_ID}.env_http_headers={{\"X-Mambo-Request-Id\"=\"{REQUEST_ID_ENV}\",\"X-Mambo-Stage-Id\"=\"{STAGE_ID_ENV}\",\"X-Mambo-Stage-Name\"=\"{STAGE_NAME_ENV}\"}}"
         ),
         // Upstream providers rate-limit in bursts (429 with Retry-After);
         // the runtime's default retry budget gave up mid-stage during the
@@ -670,9 +670,9 @@ mod tests {
         // overrides select the frozen responses profile.
         assert!(joined.contains("wire_api=responses"));
         assert!(!joined.contains("wire_api=chat"));
-        assert!(joined.contains("env_key=SALSA_STAGE_TOKEN"));
+        assert!(joined.contains("env_key=MAMBO_STAGE_TOKEN"));
         assert!(joined.contains("base_url=http://host.docker.internal:43117/v1"));
-        assert!(joined.contains("X-Salsa-Request-Id"));
+        assert!(joined.contains("X-Mambo-Request-Id"));
         assert!(joined.contains("request_max_retries=10"));
         assert!(joined.contains("stream_max_retries=10"));
         // Configuration names environment variables, never their values.
@@ -883,7 +883,17 @@ mod tests {
         assert!(!CAPTURED_MESSAGES_META.contains("x-api-key"));
         assert!(!CAPTURED_MESSAGES_META.contains("Bearer "));
         assert!(CAPTURED_MESSAGES_META.contains(CLAUDE_ANTHROPIC_VERSION));
-        for header in [REQUEST_ID_HEADER, STAGE_ID_HEADER, STAGE_NAME_HEADER] {
+        // The capture is recorded history (SALSA-3-31 Phase A) and predates
+        // the MAMBO rebrand: the fixture carries the identity headers under
+        // their historical `x-salsa-*` names. The runtime forwards whatever
+        // header names `ANTHROPIC_CUSTOM_HEADERS` carries verbatim, so the
+        // capture still proves the env-only identity transport for the
+        // renamed `x-mambo-*` headers the facade enforces today.
+        for header in [
+            "x-salsa-request-id",
+            "x-salsa-stage-id",
+            "x-salsa-stage-name",
+        ] {
             assert!(
                 CAPTURED_MESSAGES_META.contains(&format!("{header}: ")),
                 "identity header {header} must be present in the capture"

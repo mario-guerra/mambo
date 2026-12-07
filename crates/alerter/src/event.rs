@@ -1,4 +1,4 @@
-//! The versioned operator-facing alert event (`salsa-alert.v1`),
+//! The versioned operator-facing alert event (`mambo-alert.v2`),
 //! discovery §12.3. One compact JSON object per line; identical bytes for
 //! the local sink and the webhook body. Serde field declaration order is
 //! the stable wire key order — do not reorder fields.
@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 /// The frozen schema identifier carried by every event.
-pub const SCHEMA: &str = "salsa-alert.v1";
+pub const SCHEMA: &str = "mambo-alert.v2";
 
 /// Condition keys (discovery §12.2).
 pub const CHAIN_BROKEN: &str = "chain_broken";
@@ -70,7 +70,7 @@ impl Check {
     }
 }
 
-/// One alert event. Field order is the frozen `salsa-alert.v1` key order.
+/// One alert event. Field order is the frozen `mambo-alert.v2` key order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AlertEvent {
     pub schema: String,
@@ -127,7 +127,7 @@ mod tests {
         );
         assert_eq!(
             event.to_line(),
-            "{\"schema\":\"salsa-alert.v1\",\"kind\":\"fired\",\
+            "{\"schema\":\"mambo-alert.v2\",\"kind\":\"fired\",\
              \"condition\":\"chain_broken\",\"check\":\"chain\",\
              \"at\":\"2026-11-30T12:00:00Z\",\
              \"detail\":{\"reason\":\"record_hash_mismatch\",\"seq\":7}}"

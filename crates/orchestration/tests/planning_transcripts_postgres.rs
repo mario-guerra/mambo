@@ -7,9 +7,9 @@
 //!
 //! `#[ignore]`d per the disposable-database convention (see
 //! `transcript_postgres.rs`): each test provisions its own throwaway
-//! database from `SALSA_TEST_ADMIN_DATABASE_URL`, migrates through
-//! `SALSA_TEST_MIGRATE_DATABASE_URL`, writes through
-//! `SALSA_TEST_WRITER_DATABASE_URL`, then drops the database.
+//! database from `MAMBO_TEST_ADMIN_DATABASE_URL`, migrates through
+//! `MAMBO_TEST_MIGRATE_DATABASE_URL`, writes through
+//! `MAMBO_TEST_WRITER_DATABASE_URL`, then drops the database.
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -42,7 +42,7 @@ fn isolated_options(environment: &str, database: &str) -> PgConnectOptions {
 /// The writer URL against the disposable database, in the connection-URL
 /// form the production tee receives from the stage service.
 fn writer_url(database: &str) -> String {
-    let url = std::env::var("SALSA_TEST_WRITER_DATABASE_URL")
+    let url = std::env::var("MAMBO_TEST_WRITER_DATABASE_URL")
         .expect("explicit disposable test database URL");
     let (base, _) = url.rsplit_once('/').expect("URL has a database segment");
     format!("{base}/{database}")
@@ -57,12 +57,12 @@ struct Disposable {
 
 async fn disposable_db() -> Disposable {
     let database = format!(
-        "salsa_planning_tee_{}_{}",
+        "mambo_planning_tee_{}_{}",
         std::process::id(),
         Uuid::now_v7().simple()
     );
     let maintenance = PgPool::connect_with(isolated_options(
-        "SALSA_TEST_ADMIN_DATABASE_URL",
+        "MAMBO_TEST_ADMIN_DATABASE_URL",
         "postgres",
     ))
     .await
@@ -72,7 +72,7 @@ async fn disposable_db() -> Disposable {
         .await
         .unwrap();
     let migrator = PgPool::connect_with(isolated_options(
-        "SALSA_TEST_MIGRATE_DATABASE_URL",
+        "MAMBO_TEST_MIGRATE_DATABASE_URL",
         &database,
     ))
     .await
@@ -86,7 +86,7 @@ async fn disposable_db() -> Disposable {
         sqlx::raw_sql(sql).execute(&migrator).await.unwrap();
     }
     let writer = PgPool::connect_with(isolated_options(
-        "SALSA_TEST_WRITER_DATABASE_URL",
+        "MAMBO_TEST_WRITER_DATABASE_URL",
         &database,
     ))
     .await
@@ -186,7 +186,7 @@ impl Fixture {
             checkout_root: self.checkouts.path().to_path_buf(),
             repository_root: root.clone(),
             contract_root: root.join("contracts/stages"),
-            artifact_database_url: std::env::var("SALSA_TEST_WRITER_DATABASE_URL")
+            artifact_database_url: std::env::var("MAMBO_TEST_WRITER_DATABASE_URL")
                 .unwrap_or_default(),
         }
     }
@@ -266,7 +266,7 @@ async fn rows(pool: &PgPool, request_id: &str, stage_id: &str) -> Vec<(i64, Stri
 /// stage that makes zero gateway calls (the deterministic ones) writes
 /// zero rows, and the run's terminal envelope is unchanged by the tee.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires the disposable-database SALSA_TEST_*_DATABASE_URL environment"]
+#[ignore = "requires the disposable-database MAMBO_TEST_*_DATABASE_URL environment"]
 async fn planning_run_tees_each_stage_request_response_pair() {
     let db = disposable_db().await;
     let url = writer_url(&db.database);
@@ -393,7 +393,7 @@ async fn planning_run_tees_each_stage_request_response_pair() {
 /// nothing. A failed gateway call still records its request row and the
 /// error detail its response row can carry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires the disposable-database SALSA_TEST_*_DATABASE_URL environment"]
+#[ignore = "requires the disposable-database MAMBO_TEST_*_DATABASE_URL environment"]
 async fn tee_applies_the_execution_redaction_and_byte_budget() {
     let db = disposable_db().await;
     let url = writer_url(&db.database);
@@ -502,7 +502,7 @@ async fn tee_applies_the_execution_redaction_and_byte_budget() {
 /// (INSERT revoked, the closed-pool class) degrades capture only — the
 /// gateway reply is identical in every case.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires the disposable-database SALSA_TEST_*_DATABASE_URL environment"]
+#[ignore = "requires the disposable-database MAMBO_TEST_*_DATABASE_URL environment"]
 async fn transcript_write_failure_never_changes_the_gateway_reply() {
     // Unreachable database: capture is disabled, the reply is untouched.
     let request_id = Uuid::now_v7().to_string();

@@ -9,9 +9,9 @@
 //!
 //! `#[ignore]`d: per the disposable-database convention (E3-06, gh crate
 //! precedent) every test provisions its own scratch database from
-//! `SALSA_TEST_ADMIN_DATABASE_URL`, applies the crate's migrations via
-//! `SALSA_TEST_MIGRATE_DATABASE_URL`, exercises the ledger through
-//! `SALSA_TEST_WRITER_DATABASE_URL`, then drops the database and asserts
+//! `MAMBO_TEST_ADMIN_DATABASE_URL`, applies the crate's migrations via
+//! `MAMBO_TEST_MIGRATE_DATABASE_URL`, exercises the ledger through
+//! `MAMBO_TEST_WRITER_DATABASE_URL`, then drops the database and asserts
 //! zero residue. No test here ever touches a database named `factory`.
 
 use std::future::Future;
@@ -26,7 +26,7 @@ use uuid::Uuid;
 const CEILING: f64 = 50.0;
 
 // ---------------------------------------------------------------------
-// Disposable scratch-database harness (SALSA_TEST_*_DATABASE_URL
+// Disposable scratch-database harness (MAMBO_TEST_*_DATABASE_URL
 // convention, after crates/gh/tests/credential_store.rs).
 // ---------------------------------------------------------------------
 
@@ -48,7 +48,7 @@ fn ensure_not_factory(database: &str, source: &str) -> Result<(), String> {
 /// Unique, bounded (≤ 63 bytes), `[a-z0-9_]`-safe scratch identifier.
 fn scratch_database_name() -> String {
     format!(
-        "salsa_model_gateway_{}_{}",
+        "mambo_model_gateway_{}_{}",
         std::process::id(),
         Uuid::new_v4().simple()
     )
@@ -169,13 +169,13 @@ async fn try_in_scratch_database(
     test: impl FnOnce(ScratchDb) -> TestBody + Send + 'static,
 ) -> Result<(), tokio::task::JoinError> {
     let database = scratch_database_name();
-    let admin = connect(&guarded_config("SALSA_TEST_ADMIN_DATABASE_URL", "postgres")).await;
+    let admin = connect(&guarded_config("MAMBO_TEST_ADMIN_DATABASE_URL", "postgres")).await;
     admin
         .batch_execute(&format!("CREATE DATABASE {database} OWNER factory_migrate"))
         .await
         .expect("provision: create scratch database");
-    let migrate_config = guarded_config("SALSA_TEST_MIGRATE_DATABASE_URL", &database);
-    let writer_config = guarded_config("SALSA_TEST_WRITER_DATABASE_URL", &database);
+    let migrate_config = guarded_config("MAMBO_TEST_MIGRATE_DATABASE_URL", &database);
+    let writer_config = guarded_config("MAMBO_TEST_WRITER_DATABASE_URL", &database);
 
     let outcome = tokio::spawn(async move {
         let migrate = connect(&migrate_config).await;
@@ -241,17 +241,17 @@ fn factory_database_is_rejected_before_any_connection_or_ddl() {
     // The retarget name is guarded…
     assert!(ensure_not_factory("factory", "a test").is_err());
     assert!(ensure_not_factory("FACTORY", "a test").is_err());
-    assert!(ensure_not_factory("salsa_model_gateway_1_a", "a test").is_ok());
+    assert!(ensure_not_factory("mambo_model_gateway_1_a", "a test").is_ok());
     // …and so is the configured URL's own database name, pre-connection.
     let url = "postgres://user:secret@localhost:5432/factory";
-    let error = database_config(url, "SALSA_TEST_ADMIN_DATABASE_URL", "postgres").unwrap_err();
+    let error = database_config(url, "MAMBO_TEST_ADMIN_DATABASE_URL", "postgres").unwrap_err();
     assert!(error.contains("factory"), "{error}");
     assert!(!error.contains("secret"), "credentials leaked: {error}");
     // Retargeting at `factory` is rejected even from a safe URL.
     let safe = "postgres://user:secret@localhost:5432/postgres";
     assert!(database_config(safe, "a test", "factory").is_err());
     // A safe URL retargeted at a scratch name passes the guard.
-    assert!(database_config(safe, "a test", "salsa_model_gateway_1_a").is_ok());
+    assert!(database_config(safe, "a test", "mambo_model_gateway_1_a").is_ok());
 }
 
 #[test]
@@ -260,7 +260,7 @@ fn scratch_database_names_are_safe_bounded_and_unique() {
     let second = scratch_database_name();
     assert_ne!(first, second);
     for name in [&first, &second] {
-        assert!(name.starts_with("salsa_model_gateway_"), "{name}");
+        assert!(name.starts_with("mambo_model_gateway_"), "{name}");
         assert!(name.len() <= 63, "identifier too long: {name}");
         assert!(
             name.chars()
@@ -276,7 +276,7 @@ fn scratch_database_names_are_safe_bounded_and_unique() {
 // ---------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn panicking_test_bodies_still_drop_their_scratch_database() {
     let outcome = try_in_scratch_database(|_db| {
         Box::pin(async { panic!("deliberate: cleanup must still run") })
@@ -289,7 +289,7 @@ async fn panicking_test_bodies_still_drop_their_scratch_database() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn first_reservation_initializes_the_row_and_the_ceiling_refuses_excess() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -331,7 +331,7 @@ async fn first_reservation_initializes_the_row_and_the_ceiling_refuses_excess() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn concurrent_reservations_never_exceed_the_ceiling() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -366,7 +366,7 @@ async fn concurrent_reservations_never_exceed_the_ceiling() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn reservations_survive_a_gateway_restart() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -393,7 +393,7 @@ async fn reservations_survive_a_gateway_restart() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn utc_rollover_restores_admission_capacity() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -421,7 +421,7 @@ async fn utc_rollover_restores_admission_capacity() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn reconciliation_moves_reservation_into_attributed_spend() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -461,7 +461,7 @@ async fn reconciliation_moves_reservation_into_attributed_spend() {
 // ---------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn admission_opens_a_row_and_settlement_closes_it_consistently() {
     // AC4: the day aggregate and the reservation rows stay consistent
     // through admit → attribute → settle.
@@ -499,7 +499,7 @@ async fn admission_opens_a_row_and_settlement_closes_it_consistently() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn expired_leases_are_reaped_at_the_admission_seam() {
     // AC5: admit → simulated process death (no settle) → lease expiry →
     // a second request is admitted where it would previously have been
@@ -542,7 +542,7 @@ async fn expired_leases_are_reaped_at_the_admission_seam() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn reconciliation_refreshes_the_lease_against_reaping() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -572,7 +572,7 @@ async fn reconciliation_refreshes_the_lease_against_reaping() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn settle_request_returns_killed_capacity_immediately() {
     // AC6 (ledger half): same-day admission capacity returns immediately
     // after a kill, without lease expiry.

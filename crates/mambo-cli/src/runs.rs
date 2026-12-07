@@ -1,4 +1,4 @@
-//! `salsa runs` — the operator runs index (SALSA-3-17) plus the
+//! `mambo runs` — the operator runs index (SALSA-3-17) plus the
 //! per-request timeline (`runs show`) and spend roll-ups (`runs spend`)
 //! (SALSA-3-18).
 //!
@@ -120,7 +120,7 @@ pub(crate) fn runs_command(queue: Option<QueueArg>, orphans: bool, json_output: 
 }
 
 // ---------------------------------------------------------------------------
-// SALSA-3-18: `salsa runs show <request-id>` and `salsa runs spend`.
+// SALSA-3-18: `mambo runs show <request-id>` and `mambo runs spend`.
 // ---------------------------------------------------------------------------
 
 /// Replaces every control character (U+0000–U+001F, U+007F) with U+FFFD.
@@ -214,7 +214,7 @@ fn render_event(event: &TimelineEvent, lines: &mut Vec<String>) {
                 schema_version,
                 spend_part,
             ));
-            // v1/v2 artifacts are `salsa artifact get` inputs; v0 artifacts
+            // v1/v2 artifacts are `mambo artifact get` inputs; v0 artifacts
             // are legacy free text and labeled apart (§6.7).
             let label = if schema_version == "evidence-envelope.v0" {
                 "v0_artifact"

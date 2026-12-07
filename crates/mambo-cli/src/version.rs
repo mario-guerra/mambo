@@ -13,7 +13,7 @@ fn git_sha_or_unknown(git_sha: Option<&str>) -> &str {
 }
 
 fn render_human(version: &str, git_sha: Option<&str>) -> String {
-    format!("salsa {version} ({})", git_sha_or_unknown(git_sha))
+    format!("mambo {version} ({})", git_sha_or_unknown(git_sha))
 }
 
 fn render_json(version: &str, git_sha: Option<&str>) -> String {
@@ -26,7 +26,7 @@ fn render_json(version: &str, git_sha: Option<&str>) -> String {
 
 pub(crate) fn version_command(json_output: bool) -> ExitCode {
     let version = env!("CARGO_PKG_VERSION");
-    let git_sha = option_env!("SALSA_BUILD_GIT_SHA");
+    let git_sha = option_env!("MAMBO_BUILD_GIT_SHA");
     let output = if json_output {
         render_json(version, git_sha)
     } else {

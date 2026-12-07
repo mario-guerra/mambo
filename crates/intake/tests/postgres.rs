@@ -7,8 +7,8 @@
 //! admission history.
 //!
 //! `#[ignore]`d: they require a disposable PostgreSQL with the factory
-//! role topology (infra/compose) via `SALSA_TEST_ADMIN_DATABASE_URL`,
-//! `SALSA_TEST_MIGRATE_DATABASE_URL`, and `SALSA_TEST_WRITER_DATABASE_URL`.
+//! role topology (infra/compose) via `MAMBO_TEST_ADMIN_DATABASE_URL`,
+//! `MAMBO_TEST_MIGRATE_DATABASE_URL`, and `MAMBO_TEST_WRITER_DATABASE_URL`.
 //! Per E3-06/E3-07 they never touch the live `factory` database: every
 //! test creates its own scratch database and drops it afterwards.
 
@@ -33,7 +33,7 @@ struct Disposable {
     database: String,
 }
 
-/// The crate's migrations in `salsa migrate` registry order; tests that
+/// The crate's migrations in `mambo migrate` registry order; tests that
 /// prove historical-row compatibility apply a prefix of this list.
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_intake_records.sql"),
@@ -51,12 +51,12 @@ async fn disposable_db_with(migrations: &[&str]) -> Disposable {
         .expect("clock after epoch")
         .as_nanos();
     let database = format!(
-        "salsa_intake_store_{}_{unique}_{}",
+        "mambo_intake_store_{}_{unique}_{}",
         std::process::id(),
         SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     );
     let maintenance = PgPool::connect_with(isolated_options(
-        "SALSA_TEST_ADMIN_DATABASE_URL",
+        "MAMBO_TEST_ADMIN_DATABASE_URL",
         "postgres",
     ))
     .await
@@ -66,7 +66,7 @@ async fn disposable_db_with(migrations: &[&str]) -> Disposable {
         .await
         .unwrap();
     let migrator = PgPool::connect_with(isolated_options(
-        "SALSA_TEST_MIGRATE_DATABASE_URL",
+        "MAMBO_TEST_MIGRATE_DATABASE_URL",
         &database,
     ))
     .await
@@ -75,7 +75,7 @@ async fn disposable_db_with(migrations: &[&str]) -> Disposable {
         sqlx::raw_sql(migration).execute(&migrator).await.unwrap();
     }
     let writer = PgPool::connect_with(isolated_options(
-        "SALSA_TEST_WRITER_DATABASE_URL",
+        "MAMBO_TEST_WRITER_DATABASE_URL",
         &database,
     ))
     .await
@@ -119,7 +119,7 @@ fn admission_record(request_id: &str) -> IntakeRecord {
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn admission_records_round_trip_and_survive_a_store_restart() {
     let db = disposable_db().await;
     let store = IntakeStore::Postgres(db.writer.clone());
@@ -156,7 +156,7 @@ async fn admission_records_round_trip_and_survive_a_store_restart() {
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn duplicate_writes_are_first_writer_wins_and_never_mutate_history() {
     let db = disposable_db().await;
     let store = IntakeStore::Postgres(db.writer.clone());
@@ -193,7 +193,7 @@ async fn duplicate_writes_are_first_writer_wins_and_never_mutate_history() {
 /// verbatim (no normalization anywhere between bind and decode), and a
 /// non-plan admission stores SQL NULL that decodes as `None`.
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn declared_ticket_path_round_trips_verbatim_and_non_plan_rows_are_null() {
     let db = disposable_db().await;
     let store = IntakeStore::Postgres(db.writer.clone());
@@ -232,7 +232,7 @@ async fn declared_ticket_path_round_trips_verbatim_and_non_plan_rows_are_null() 
 /// the current store mapping after 0002 is applied, decoding as `None` —
 /// no backfill, no rewrite.
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn rows_admitted_before_0002_read_back_with_a_null_declared_ticket_path() {
     // Apply only 0001, so the insert below is a genuine old-shape row.
     let db = disposable_db_with(&MIGRATIONS[..1]).await;
@@ -264,7 +264,7 @@ async fn rows_admitted_before_0002_read_back_with_a_null_declared_ticket_path() 
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn schema_refuses_orphan_dispatches_and_malformed_records() {
     let db = disposable_db().await;
     let store = IntakeStore::Postgres(db.writer.clone());
@@ -303,7 +303,7 @@ async fn schema_refuses_orphan_dispatches_and_malformed_records() {
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn the_writer_role_cannot_update_or_delete_admission_history() {
     let db = disposable_db().await;
     let store = IntakeStore::Postgres(db.writer.clone());

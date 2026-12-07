@@ -210,7 +210,7 @@ impl HttpGitHubApi {
             .map_err(|error| GitHubError::Jwt(format!("unusable RSA private key: {error}")))?;
         let client = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
-            .user_agent("salsa-publication/0.1")
+            .user_agent("mambo-publication/0.1")
             .build()
             .map_err(|error| GitHubError::Transport {
                 operation: "client-build",

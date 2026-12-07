@@ -3,7 +3,7 @@
 //! Three mechanisms, all fail-closed:
 //!
 //! 1. **Typed principal.** The server runs only with
-//!    `SALSA_OPERATOR_PRINCIPAL` set to `operator/<name>` (a human) or
+//!    `MAMBO_OPERATOR_PRINCIPAL` set to `operator/<name>` (a human) or
 //!    `operator-agent/<name>` (an agent). The prefix IS the tier.
 //! 2. **Verb policy.** `config/operator-verbs.v1.toml` maps every write
 //!    verb to a minimum tier, marks the irreversible ones `confirm`,
@@ -73,14 +73,14 @@ pub struct OperatorPrincipal {
     pub tier: Tier,
 }
 
-/// Parses and types `SALSA_OPERATOR_PRINCIPAL`. Only the two operator
+/// Parses and types `MAMBO_OPERATOR_PRINCIPAL`. Only the two operator
 /// kinds are acceptable here: services, pipeline agents, and policy
 /// engines are not operator surfaces.
 pub fn parse_principal(raw: &str) -> Result<OperatorPrincipal, String> {
     let raw = raw.trim();
     if !identity::is_principal(raw) {
         return Err(format!(
-            "SALSA_OPERATOR_PRINCIPAL {raw:?} is not a canonical principal \
+            "MAMBO_OPERATOR_PRINCIPAL {raw:?} is not a canonical principal \
              (expected operator/<name> or operator-agent/<name>)"
         ));
     }
@@ -89,7 +89,7 @@ pub fn parse_principal(raw: &str) -> Result<OperatorPrincipal, String> {
         Some(("operator-agent", _)) => Tier::Agent,
         _ => {
             return Err(format!(
-                "SALSA_OPERATOR_PRINCIPAL {raw:?} is not an operator principal \
+                "MAMBO_OPERATOR_PRINCIPAL {raw:?} is not an operator principal \
                  (expected operator/<name> or operator-agent/<name>)"
             ));
         }

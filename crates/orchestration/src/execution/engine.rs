@@ -744,7 +744,7 @@ mod tests {
             decomposition_digest: digest_of(0xa1),
             ticket_index: 0,
             parent_ticket_id: "SALSA-2".to_owned(),
-            target_refs: vec![format!("mario-guerra/salsa@{}", "a".repeat(40))],
+            target_refs: vec![format!("mario-guerra/mambo@{}", "a".repeat(40))],
             retry_of: None,
             retry_measures: Vec::new(),
         }
@@ -753,7 +753,7 @@ mod tests {
     fn admission() -> Admission {
         Admission {
             target: crate::execution::admission::TargetBinding {
-                repository: "mario-guerra/salsa".to_owned(),
+                repository: "mario-guerra/mambo".to_owned(),
                 pinned_ref: "a".repeat(40),
             },
             ticket: TicketMember {

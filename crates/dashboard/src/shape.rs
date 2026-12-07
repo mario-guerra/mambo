@@ -6,7 +6,7 @@
 //! session-read-only pool, guarded by the same `to_regclass` capability
 //! probe as the other optional surfaces: a schema without the
 //! `request_measures` table (migration
-//! `salsa-cli/0002_request_measures.sql`) simply renders no advisory,
+//! `mambo-cli/0002_request_measures.sql`) simply renders no advisory,
 //! as does a run with no recorded shape measures. Read-only by design:
 //! the dashboard renders what submission recorded and offers no verb.
 

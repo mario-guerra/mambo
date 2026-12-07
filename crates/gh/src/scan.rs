@@ -92,7 +92,7 @@ pub struct ScannerConfig {
 impl ScannerConfig {
     /// Resolves the production scanner configuration from the factory
     /// repository root: committed policy files at the root, binaries from
-    /// `PATH` (overridable via `SALSA_GITLEAKS_BIN` / `SALSA_CARGO_DENY_BIN`
+    /// `PATH` (overridable via `MAMBO_GITLEAKS_BIN` / `MAMBO_CARGO_DENY_BIN`
     /// for hosts that install them elsewhere), and the advisory database
     /// under cargo-deny's default `$CARGO_HOME/advisory-dbs`. Missing
     /// policy files refuse immediately; binary and advisory-db presence is
@@ -116,9 +116,9 @@ impl ScannerConfig {
             .or_else(|| std::env::home_dir().map(|home| home.join(".cargo")))
             .ok_or_else(|| "cannot resolve CARGO_HOME for the advisory database".to_owned())?;
         Ok(Self {
-            gitleaks_bin: binary_from_env("SALSA_GITLEAKS_BIN", "gitleaks"),
+            gitleaks_bin: binary_from_env("MAMBO_GITLEAKS_BIN", "gitleaks"),
             gitleaks_config,
-            cargo_deny_bin: binary_from_env("SALSA_CARGO_DENY_BIN", "cargo-deny"),
+            cargo_deny_bin: binary_from_env("MAMBO_CARGO_DENY_BIN", "cargo-deny"),
             deny_config,
             advisory_db: cargo_home.join("advisory-dbs").join(ADVISORY_DB_DIR),
             advisory_db_commit: ADVISORY_DB_COMMIT.to_owned(),

@@ -5,8 +5,8 @@
 //! and DELETE on every one of these tables.
 //!
 //! `#[ignore]`d: they require a disposable PostgreSQL with the factory
-//! role topology (infra/compose) via `SALSA_TEST_ADMIN_DATABASE_URL`,
-//! `SALSA_TEST_MIGRATE_DATABASE_URL`, and `SALSA_TEST_WRITER_DATABASE_URL`.
+//! role topology (infra/compose) via `MAMBO_TEST_ADMIN_DATABASE_URL`,
+//! `MAMBO_TEST_MIGRATE_DATABASE_URL`, and `MAMBO_TEST_WRITER_DATABASE_URL`.
 
 use std::str::FromStr;
 
@@ -33,12 +33,12 @@ struct Disposable {
 
 async fn disposable_db() -> Disposable {
     let database = format!(
-        "salsa_gh_store_{}_{}",
+        "mambo_gh_store_{}_{}",
         std::process::id(),
         Uuid::now_v7().simple()
     );
     let maintenance = PgPool::connect_with(isolated_options(
-        "SALSA_TEST_ADMIN_DATABASE_URL",
+        "MAMBO_TEST_ADMIN_DATABASE_URL",
         "postgres",
     ))
     .await
@@ -48,7 +48,7 @@ async fn disposable_db() -> Disposable {
         .await
         .unwrap();
     let migrator = PgPool::connect_with(isolated_options(
-        "SALSA_TEST_MIGRATE_DATABASE_URL",
+        "MAMBO_TEST_MIGRATE_DATABASE_URL",
         &database,
     ))
     .await
@@ -58,7 +58,7 @@ async fn disposable_db() -> Disposable {
         .await
         .unwrap();
     let writer = PgPool::connect_with(isolated_options(
-        "SALSA_TEST_WRITER_DATABASE_URL",
+        "MAMBO_TEST_WRITER_DATABASE_URL",
         &database,
     ))
     .await
@@ -90,7 +90,7 @@ async fn seeded_mint(ledger: &CredentialLedger) -> Uuid {
         .insert_mint(
             Uuid::now_v7(),
             42,
-            "mario-guerra/salsa",
+            "mario-guerra/mambo",
             PERMISSIONS,
             Utc::now(),
             Utc::now() + Duration::hours(1),
@@ -100,7 +100,7 @@ async fn seeded_mint(ledger: &CredentialLedger) -> Uuid {
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn mint_outcome_cardinality_is_one_and_the_projection_round_trips() {
     let db = disposable_db().await;
     let ledger = CredentialLedger::new(db.writer.clone());
@@ -110,7 +110,7 @@ async fn mint_outcome_cardinality_is_one_and_the_projection_round_trips() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].mint_id, mint_id);
     assert_eq!(rows[0].installation_id, 42);
-    assert_eq!(rows[0].repository, "mario-guerra/salsa");
+    assert_eq!(rows[0].repository, "mario-guerra/mambo");
     assert!(rows[0].revoked_at.is_none() && rows[0].revocation_exception.is_none());
 
     ledger.record_revoked(mint_id, Utc::now()).await.unwrap();
@@ -134,7 +134,7 @@ async fn mint_outcome_cardinality_is_one_and_the_projection_round_trips() {
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn outcome_mutual_exclusion_and_exception_prefix_are_schema_enforced() {
     let db = disposable_db().await;
     let ledger = CredentialLedger::new(db.writer.clone());
@@ -189,7 +189,7 @@ async fn outcome_mutual_exclusion_and_exception_prefix_are_schema_enforced() {
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn dispositions_are_unique_fk_bound_and_non_blank() {
     let db = disposable_db().await;
     let ledger = CredentialLedger::new(db.writer.clone());
@@ -235,18 +235,18 @@ async fn dispositions_are_unique_fk_bound_and_non_blank() {
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn publication_records_round_trip_and_refuse_duplicates() {
     let db = disposable_db().await;
     let ledger = PublicationLedger::new(db.writer.clone());
     let record = PublicationRecord {
         request_id: Uuid::now_v7(),
         result_tree_digest: format!("sha256:{}", "a".repeat(64)),
-        branch: "salsa/req".to_owned(),
+        branch: "mambo/req".to_owned(),
         head_sha: "b".repeat(40),
         target: PublicationTarget::Github,
         pr_number: Some(7),
-        pr_url: Some("https://github.com/mario-guerra/salsa/pull/7".to_owned()),
+        pr_url: Some("https://github.com/mario-guerra/mambo/pull/7".to_owned()),
         comment_id: Some(99),
         created_at: Utc::now(),
     };
@@ -271,7 +271,7 @@ async fn publication_records_round_trip_and_refuse_duplicates() {
     let local = PublicationRecord {
         request_id: Uuid::now_v7(),
         result_tree_digest: format!("sha256:{}", "e".repeat(64)),
-        branch: "salsa/local".to_owned(),
+        branch: "mambo/local".to_owned(),
         head_sha: "f".repeat(40),
         target: PublicationTarget::Local,
         pr_number: None,
@@ -301,7 +301,7 @@ async fn publication_records_round_trip_and_refuse_duplicates() {
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn the_writer_role_cannot_update_or_delete_audit_history() {
     let db = disposable_db().await;
     let ledger = CredentialLedger::new(db.writer.clone());
@@ -316,7 +316,7 @@ async fn the_writer_role_cannot_update_or_delete_audit_history() {
         .insert(&PublicationRecord {
             request_id: Uuid::now_v7(),
             result_tree_digest: format!("sha256:{}", "c".repeat(64)),
-            branch: "salsa/x".to_owned(),
+            branch: "mambo/x".to_owned(),
             head_sha: "d".repeat(40),
             target: PublicationTarget::Github,
             pr_number: Some(1),

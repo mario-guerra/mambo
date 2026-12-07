@@ -93,10 +93,10 @@ impl TrustedRuntimeConfig {
                 .map_err(|_| PlanningError::Configuration(format!("{name} is not set")))
         }
         Ok(Self {
-            checkout_root: required("SALSA_CHECKOUT_ROOT")?.into(),
-            repository_root: required("SALSA_REPOSITORY_ROOT")?.into(),
-            contract_root: required("SALSA_STAGE_CONTRACT_ROOT")?.into(),
-            artifact_database_url: required("SALSA_ARTIFACT_DATABASE_URL")?,
+            checkout_root: required("MAMBO_CHECKOUT_ROOT")?.into(),
+            repository_root: required("MAMBO_REPOSITORY_ROOT")?.into(),
+            contract_root: required("MAMBO_STAGE_CONTRACT_ROOT")?.into(),
+            artifact_database_url: required("MAMBO_ARTIFACT_DATABASE_URL")?,
         })
     }
 
@@ -750,7 +750,7 @@ impl StagedInputs {
         store: &ArtifactStore,
         contract: &StageContract,
     ) -> Result<Self, PlanningError> {
-        let root = std::env::temp_dir().join(format!("salsa-stage-inputs-{}", Uuid::now_v7()));
+        let root = std::env::temp_dir().join(format!("mambo-stage-inputs-{}", Uuid::now_v7()));
         fs::create_dir_all(&root)?;
         let staged = Self { root };
         for input in &contract.inputs {
@@ -827,7 +827,8 @@ fn ensure_expected_digest(expected: &str, actual: &str) -> Result<(), PlanningEr
 }
 
 /// Derives the parent ticket identifier from the request's declared ticket
-/// path, mirroring the dispatcher derivation in `salsa-cli` (`SALSA-N-NN`
+/// path, mirroring the dispatcher derivation in `mambo-cli` (`MAMBO-N-NN`,
+/// or the historical `SALSA-N-NN` shape,
 /// from the first three dash segments when they match `UPPER-digits-digits`,
 /// otherwise the full file stem). Returns `None` when no ticket path is
 /// declared, in which case N7a enforcement is skipped (execution admission

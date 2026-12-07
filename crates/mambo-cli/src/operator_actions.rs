@@ -5,7 +5,7 @@
 //! who (the typed principal), what (the verb and an arguments digest),
 //! and why it was allowed or refused. The evidence-envelope schemas are
 //! frozen, so this audit trail lives in its own factory-owned, append-only
-//! table (`crates/salsa-cli/migrations/0001_operator_actions.sql`) rather
+//! table (`crates/mambo-cli/migrations/0001_operator_actions.sql`) rather
 //! than on the evidence chain. The same table backs the per-principal-class
 //! ceilings: the agent daily acceptance budget counts accepted rows here.
 

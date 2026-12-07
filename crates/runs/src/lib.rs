@@ -131,7 +131,7 @@ pub enum SubStatus {
     ExecutionDispatched,
     /// SALSA-3-24: the dispatched member's execution was accepted but its
     /// result tree has no exact-match publication record yet — plan
-    /// progression is parked on `salsa publish`.
+    /// progression is parked on `mambo publish`.
     PublicationParked,
     /// SALSA-3-24: the dispatched member is accepted and published but
     /// declares a gate awaiting its gate-GO release. Carries the FULL
@@ -3126,7 +3126,7 @@ mod tests {
 
     #[test]
     fn program_pending_without_consumptions_awaits_prd_ratification() {
-        // SALSA-3-34 AC6: Gate P visibility in `salsa runs`.
+        // SALSA-3-34 AC6: Gate P visibility in `mambo runs`.
         let bytes = program_envelope("pending", json!({}), None);
         let classification = classify(&bytes);
         assert_eq!(classification.queue, Queue::AwaitingRatification);
@@ -3725,7 +3725,7 @@ mod tests {
         let manifest_dir = env!("CARGO_MANIFEST_DIR");
         let sources = [
             format!("{manifest_dir}/src/lib.rs"),
-            format!("{manifest_dir}/../salsa-cli/src/runs.rs"),
+            format!("{manifest_dir}/../mambo-cli/src/runs.rs"),
         ];
         let write_verbs = [
             "insert", "update", "delete", "drop", "alter", "create", "grant", "revoke", "truncate",

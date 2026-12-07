@@ -1,7 +1,7 @@
 //! SALSA-2-08: conformance for the blessed consume-through-CAS path.
 //!
 //! Disposable-database tests (same pattern as `approvals/tests/postgres.rs`:
-//! explicit `SALSA_TEST_*` credentials, a throwaway database per test,
+//! explicit `MAMBO_TEST_*` credentials, a throwaway database per test,
 //! teardown; never the factory database) covering the full N5 matrix for
 //! `orchestration::consumption::consume_verified`: wrong digest with the
 //! approval intact, absent artifact, corrupted artifact, revoked approval,
@@ -63,7 +63,7 @@ fn unique_database(label: &str) -> String {
         .unwrap()
         .as_nanos();
     format!(
-        "salsa_consume_{label}_{}_{}_{}",
+        "mambo_consume_{label}_{}_{}_{}",
         std::process::id(),
         suffix,
         DISAMBIGUATOR.fetch_add(1, Ordering::Relaxed)
@@ -80,7 +80,7 @@ where
 {
     let database = unique_database(label);
     let maintenance = PgPool::connect_with(isolated_options(
-        "SALSA_TEST_ADMIN_DATABASE_URL",
+        "MAMBO_TEST_ADMIN_DATABASE_URL",
         "postgres",
     ))
     .await
@@ -90,7 +90,7 @@ where
         .await
         .unwrap();
     let migrator = PgPool::connect_with(isolated_options(
-        "SALSA_TEST_MIGRATE_DATABASE_URL",
+        "MAMBO_TEST_MIGRATE_DATABASE_URL",
         &database,
     ))
     .await
@@ -103,7 +103,7 @@ where
         sqlx::raw_sql(migration).execute(&migrator).await.unwrap();
     }
     let writer = PgPool::connect_with(isolated_options(
-        "SALSA_TEST_WRITER_DATABASE_URL",
+        "MAMBO_TEST_WRITER_DATABASE_URL",
         &database,
     ))
     .await

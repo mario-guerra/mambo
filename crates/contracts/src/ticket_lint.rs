@@ -5,7 +5,7 @@
 //! of that template, tagged there with the same stable rule id. The
 //! lint is pure text-in/diagnostics-out — no IO, no network, no
 //! database, no environment reads, no subprocess, no model — so both
-//! the `salsa ticket lint` CLI and the intake service (SALSA-3-11) can
+//! the `mambo ticket lint` CLI and the intake service (SALSA-3-11) can
 //! call [`lint_ticket`] in-process on ticket content they obtained
 //! themselves.
 
@@ -1427,7 +1427,7 @@ None. This fixture stubs no external boundary.
         // Break the title, drop a metadata key, remove checkboxes, and
         // empty Out of scope all at once: every rule still reports.
         let content = CONFORMING
-            .replacen("# SALSA-9-99 — Test ticket", "SALSA title", 1)
+            .replacen("# SALSA-9-99 — Test ticket", "MAMBO title", 1)
             .replacen("**Effort:** S · ", "", 1)
             .replacen("- [ ] One criterion.", "1. One criterion.", 1)
             .replacen("Everything else.\n", "\n", 1);

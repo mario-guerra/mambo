@@ -1,4 +1,4 @@
-//! Identity policy loading and the `salsa check consistency` identity
+//! Identity policy loading and the `mambo check consistency` identity
 //! section (SALSA-2-06 N2/N4a).
 //!
 //! The policy is loaded from exactly `<repo-root>/config/identity.v1.toml`,
@@ -62,7 +62,7 @@ pub fn load_repository_policy() -> Result<IdentityPolicy, String> {
     IdentityPolicy::load(&path).map_err(|error| format!("{}: {error}", path.display()))
 }
 
-/// The identity section of `salsa check consistency`. `issues` are
+/// The identity section of `mambo check consistency`. `issues` are
 /// failures; `v0_actor_observations` are informational only — v0 records
 /// predate actor attribution and are never identity findings.
 #[derive(Debug, Serialize)]

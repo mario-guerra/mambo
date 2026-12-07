@@ -18,9 +18,9 @@ async fn artifact_store_conformance_uses_a_disposable_database() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let database = format!("salsa_artifact_test_{}_{}", std::process::id(), suffix);
+    let database = format!("mambo_artifact_test_{}_{}", std::process::id(), suffix);
     let maintenance = PgPool::connect_with(isolated_options(
-        "SALSA_TEST_ADMIN_DATABASE_URL",
+        "MAMBO_TEST_ADMIN_DATABASE_URL",
         "postgres",
     ))
     .await
@@ -31,13 +31,13 @@ async fn artifact_store_conformance_uses_a_disposable_database() {
         .unwrap();
 
     let migrator = PgPool::connect_with(isolated_options(
-        "SALSA_TEST_MIGRATE_DATABASE_URL",
+        "MAMBO_TEST_MIGRATE_DATABASE_URL",
         &database,
     ))
     .await
     .unwrap();
     let writer = PgPool::connect_with(isolated_options(
-        "SALSA_TEST_WRITER_DATABASE_URL",
+        "MAMBO_TEST_WRITER_DATABASE_URL",
         &database,
     ))
     .await
@@ -166,7 +166,7 @@ async fn artifact_store_conformance_uses_a_disposable_database() {
     migrator.close().await;
     maintenance.close().await;
     let maintenance = PgPool::connect_with(isolated_options(
-        "SALSA_TEST_ADMIN_DATABASE_URL",
+        "MAMBO_TEST_ADMIN_DATABASE_URL",
         "postgres",
     ))
     .await

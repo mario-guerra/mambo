@@ -239,7 +239,7 @@ async fn harness(behaviors: Vec<Behavior>) -> Harness {
 
 /// Like [`harness`], with the mock provider ALSO wired as the Anthropic
 /// Messages upstream (SALSA-3-31 Phase B). A distinct credential stands in
-/// for the separate `SALSA_ANTHROPIC_*` resource/key pair.
+/// for the separate `MAMBO_ANTHROPIC_*` resource/key pair.
 async fn claude_harness(behaviors: Vec<Behavior>) -> Harness {
     let provider = mock_provider(behaviors).await;
     let store = Arc::new(MemoryStore::default());
@@ -285,7 +285,7 @@ fn budget(max_agent_turns: u64) -> StageBudget {
 }
 
 fn chat_body() -> String {
-    "{\"model\":\"salsa\",\"stream\":true,\"messages\":[{\"role\":\"system\",\"content\":\"You are the code stage.\"},{\"role\":\"user\",\"content\":\"implement the ticket\"}],\"max_completion_tokens\":512}"
+    "{\"model\":\"mambo\",\"stream\":true,\"messages\":[{\"role\":\"system\",\"content\":\"You are the code stage.\"},{\"role\":\"user\",\"content\":\"implement the ticket\"}],\"max_completion_tokens\":512}"
         .to_owned()
 }
 
@@ -328,9 +328,9 @@ fn conforming_messages(
     client
         .post(url)
         .bearer_auth(token)
-        .header("x-salsa-request-id", &identity.request_id)
-        .header("x-salsa-stage-id", &identity.stage_id)
-        .header("x-salsa-stage-name", &identity.stage_name)
+        .header("x-mambo-request-id", &identity.request_id)
+        .header("x-mambo-stage-id", &identity.stage_id)
+        .header("x-mambo-stage-name", &identity.stage_name)
         .header("anthropic-version", "2023-06-01")
         .body(messages_body())
 }
@@ -345,9 +345,9 @@ fn conforming_responses(
     client
         .post(url)
         .bearer_auth(token)
-        .header("x-salsa-request-id", &identity.request_id)
-        .header("x-salsa-stage-id", &identity.stage_id)
-        .header("x-salsa-stage-name", &identity.stage_name)
+        .header("x-mambo-request-id", &identity.request_id)
+        .header("x-mambo-stage-id", &identity.stage_id)
+        .header("x-mambo-stage-name", &identity.stage_name)
         .body(responses_body())
 }
 
@@ -361,9 +361,9 @@ fn conforming(
     client
         .post(url)
         .bearer_auth(token)
-        .header("x-salsa-request-id", &identity.request_id)
-        .header("x-salsa-stage-id", &identity.stage_id)
-        .header("x-salsa-stage-name", &identity.stage_name)
+        .header("x-mambo-request-id", &identity.request_id)
+        .header("x-mambo-stage-id", &identity.stage_id)
+        .header("x-mambo-stage-name", &identity.stage_name)
         .body(chat_body())
 }
 
@@ -423,9 +423,9 @@ async fn fail_closed_paths_reject_before_any_provider_or_session_invocation() {
         .client
         .post(&url)
         .bearer_auth(&registration.token)
-        .header("x-salsa-request-id", &identity.request_id)
-        .header("x-salsa-stage-id", "someone-else")
-        .header("x-salsa-stage-name", &identity.stage_name)
+        .header("x-mambo-request-id", &identity.request_id)
+        .header("x-mambo-stage-id", "someone-else")
+        .header("x-mambo-stage-name", &identity.stage_name)
         .body(chat_body())
         .send()
         .await
@@ -433,7 +433,7 @@ async fn fail_closed_paths_reject_before_any_provider_or_session_invocation() {
     assert_eq!(response.status(), 403);
     // A duplicated identity header is ambiguous and fails closed.
     let response = conforming(&harness.client, &url, &registration.token, &identity)
-        .header("x-salsa-stage-id", "someone-else")
+        .header("x-mambo-stage-id", "someone-else")
         .send()
         .await
         .expect("send");
@@ -727,16 +727,16 @@ async fn responses_route_gates_mirror_the_chat_route_and_fail_closed() {
         .client
         .post(&url)
         .bearer_auth(&registration.token)
-        .header("x-salsa-request-id", &identity.request_id)
-        .header("x-salsa-stage-id", "someone-else")
-        .header("x-salsa-stage-name", &identity.stage_name)
+        .header("x-mambo-request-id", &identity.request_id)
+        .header("x-mambo-stage-id", "someone-else")
+        .header("x-mambo-stage-name", &identity.stage_name)
         .body(responses_body())
         .send()
         .await
         .expect("send");
     assert_eq!(response.status(), 403);
     let response = conforming_responses(&harness.client, &url, &registration.token, &identity)
-        .header("x-salsa-stage-id", "someone-else")
+        .header("x-mambo-stage-id", "someone-else")
         .send()
         .await
         .expect("send");
@@ -1408,7 +1408,7 @@ async fn messages_route_gates_fail_closed_before_any_upstream_call() {
 
     // Identity header mismatch and absence.
     let response = conforming_messages(&harness.client, &url, &registration.token, &identity)
-        .header("x-salsa-stage-id", "someone-else")
+        .header("x-mambo-stage-id", "someone-else")
         .send()
         .await
         .expect("send");

@@ -16,10 +16,10 @@ use model_gateway::wire_profile;
 
 /// Workspace-relative directory the runner materializes non-patch inputs
 /// into before launch (ticket, review findings, prior diffs).
-pub const INPUT_DIR: &str = ".salsa-stage-input";
+pub const INPUT_DIR: &str = ".mambo-stage-input";
 
 /// Workspace-relative directory the review protocol writes into.
-pub const OUTPUT_DIR: &str = ".salsa-stage-output";
+pub const OUTPUT_DIR: &str = ".mambo-stage-output";
 
 /// Review protocol filenames (exact bytes become `review.v1` and
 /// `review-findings.v1`).
@@ -566,7 +566,7 @@ mod tests {
     #[test]
     fn codex_argv_is_shell_free_and_never_carries_the_token() {
         let argv = codex_exec_argv(
-            "salsa-plane-a-r1-s1",
+            "mambo-plane-a-r1-s1",
             "http://host.docker.internal:43117/v1",
             "do the work",
         );
@@ -575,7 +575,7 @@ mod tests {
             &[
                 "docker".to_owned(),
                 "exec".to_owned(),
-                "salsa-plane-a-r1-s1".to_owned()
+                "mambo-plane-a-r1-s1".to_owned()
             ]
         );
         assert_eq!(&argv[3..5], &["codex".to_owned(), "exec".to_owned()]);
@@ -612,11 +612,11 @@ mod tests {
             },
         );
         assert_eq!(
-            env.get(&OsString::from("SALSA_STAGE_TOKEN")),
+            env.get(&OsString::from("MAMBO_STAGE_TOKEN")),
             Some(&OsString::from("secret-token-value"))
         );
         assert_eq!(
-            env.get(&OsString::from("SALSA_STAGE_NAME")),
+            env.get(&OsString::from("MAMBO_STAGE_NAME")),
             Some(&OsString::from("code"))
         );
         assert!(argv.iter().all(|arg| !arg.contains("secret-token-value")));
@@ -624,7 +624,7 @@ mod tests {
 
     #[test]
     fn claude_argv_is_shell_free_and_never_carries_the_token() {
-        let argv = claude_exec_argv("salsa-plane-a-r1-s1", Some(40), "do the work");
+        let argv = claude_exec_argv("mambo-plane-a-r1-s1", Some(40), "do the work");
         // Workdir travels on `docker exec -w` (the runtime takes no cwd
         // flag), unlike Codex's own `--cd`.
         assert_eq!(
@@ -634,7 +634,7 @@ mod tests {
                 "exec".to_owned(),
                 "-w".to_owned(),
                 "/workspace".to_owned(),
-                "salsa-plane-a-r1-s1".to_owned(),
+                "mambo-plane-a-r1-s1".to_owned(),
                 "claude".to_owned(),
             ]
         );
@@ -696,7 +696,7 @@ mod tests {
         assert_eq!(
             env.get(&OsString::from("ANTHROPIC_CUSTOM_HEADERS")),
             Some(&OsString::from(
-                "x-salsa-request-id: r1\nx-salsa-stage-id: s1\nx-salsa-stage-name: code"
+                "x-mambo-request-id: r1\nx-mambo-stage-id: s1\nx-mambo-stage-name: code"
             ))
         );
         for kill_switch in [
@@ -780,7 +780,7 @@ mod tests {
         )
         .unwrap()
         .remove(0);
-        let argv = test_exec_argv("salsa-plane-a-r1-s1", &command);
+        let argv = test_exec_argv("mambo-plane-a-r1-s1", &command);
         assert_eq!(
             argv,
             vec![
@@ -788,7 +788,7 @@ mod tests {
                 "exec",
                 "-w",
                 "/workspace/contracts/tests",
-                "salsa-plane-a-r1-s1",
+                "mambo-plane-a-r1-s1",
                 "npm",
                 "test"
             ]
@@ -842,9 +842,9 @@ mod tests {
             None,
         );
         assert!(text.starts_with("SKILL BODY"));
-        assert!(text.contains("/workspace/.salsa-stage-input/ticket"));
-        assert!(text.contains("/workspace/.salsa-stage-input/prior-findings"));
-        assert!(text.contains(".salsa-stage-output/review.md"));
+        assert!(text.contains("/workspace/.mambo-stage-input/ticket"));
+        assert!(text.contains("/workspace/.mambo-stage-input/prior-findings"));
+        assert!(text.contains(".mambo-stage-output/review.md"));
         assert!(text.contains("review-findings.json"));
 
         let code = build_instructions("code", "SKILL", &[], "base", &no_findings, None);
@@ -883,7 +883,7 @@ mod tests {
         let findings = crate::declarations::guarded_findings(&base, &result).unwrap();
         let text = build_instructions("code", "SKILL", &[], "pinned-base", &findings, None);
         assert!(text.contains("## Publication declarations contract"));
-        assert!(text.contains(".salsa/deletion-declarations.toml"));
+        assert!(text.contains(".mambo/deletion-declarations.toml"));
         assert!(text.contains("`crates/a/tests/t.rs` [test-path]"));
         assert!(text.contains("base = \"pinned-base\""));
         assert!(text.contains("[[declarations]]"));

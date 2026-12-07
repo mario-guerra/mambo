@@ -3,7 +3,7 @@
 //! When the critique gate exhausts its revise budget with open
 //! `needs-clarification:` questions, the escalation batches EVERY residual
 //! question (workflow.rs, half one of MAMBO-5-02) and the operator answers
-//! them all in ONE round: `salsa escalation resolve --decision accept
+//! them all in ONE round: `mambo escalation resolve --decision accept
 //! --answer-clarifications` records the answers as the disposition artifact
 //! and submits this module's resume. The SAME planning run — same request
 //! id, same evidence chain — resumes at the revise stage with the answered
@@ -333,18 +333,18 @@ pub struct CheckoutEnvironment {
     pub context_budget_bytes: usize,
 }
 impl CheckoutEnvironment {
-    /// Reads `SALSA_CHECKOUT_REF` / `SALSA_CONTEXT_BUDGET_BYTES` with the
+    /// Reads `MAMBO_CHECKOUT_REF` / `MAMBO_CONTEXT_BUDGET_BYTES` with the
     /// intake defaults, exactly like the planning front door.
     pub fn from_env() -> Result<Self, String> {
-        let checkout_ref = std::env::var("SALSA_CHECKOUT_REF")
+        let checkout_ref = std::env::var("MAMBO_CHECKOUT_REF")
             .unwrap_or_else(|_| intake::DEFAULT_CHECKOUT_REF.to_owned());
-        let context_budget_bytes = match std::env::var("SALSA_CONTEXT_BUDGET_BYTES") {
+        let context_budget_bytes = match std::env::var("MAMBO_CONTEXT_BUDGET_BYTES") {
             Ok(raw) => raw
                 .parse::<usize>()
                 .ok()
                 .filter(|bytes| *bytes > 0)
                 .ok_or_else(|| {
-                    "SALSA_CONTEXT_BUDGET_BYTES must be a positive integer".to_owned()
+                    "MAMBO_CONTEXT_BUDGET_BYTES must be a positive integer".to_owned()
                 })?,
             Err(_) => intake::DEFAULT_CONTEXT_BUDGET_BYTES,
         };

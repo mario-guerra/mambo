@@ -2,7 +2,7 @@
 //! gate = approval = consumption.
 //!
 //! Pure evaluation over one request's evidence history, its approval rows,
-//! and precomputed verifying-CAS results — shared by `salsa check
+//! and precomputed verifying-CAS results — shared by `mambo check
 //! consistency` and the conformance tests so the CLI and the walkthrough
 //! exercise the same verifier. Three legs:
 //!

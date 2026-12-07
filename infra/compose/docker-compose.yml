@@ -1,4 +1,4 @@
-name: salsa-control-plane
+name: mambo-control-plane
 
 services:
   postgres:
@@ -34,7 +34,7 @@ services:
 
   restate:
     image: restatedev/restate:1.8.1
-    command: ["--node-name", "${RESTATE_NODE_NAME:-salsa-control-plane}"]
+    command: ["--node-name", "${RESTATE_NODE_NAME:-mambo-control-plane}"]
     volumes:
       - restate-data:/restate-data
     ports:
@@ -55,13 +55,13 @@ services:
       context: ../..
       dockerfile: infra/compose/Dockerfile.intake
     environment:
-      SALSA_OPERATOR_TOKEN: ${SALSA_OPERATOR_TOKEN:?set SALSA_OPERATOR_TOKEN in .env}
-      SALSA_REPOSITORY_SLUG: ${SALSA_REPOSITORY_SLUG:-mario-guerra/salsa}
-      SALSA_REPOSITORY_PATH: /srv/repo
-      SALSA_CONFIG_ROOT: /srv/repo
-      SALSA_RESTATE_INGRESS_URL: http://restate:8080
-      SALSA_INTAKE_BIND_ADDR: 0.0.0.0
-      SALSA_INTAKE_PORT: "3000"
+      MAMBO_OPERATOR_TOKEN: ${MAMBO_OPERATOR_TOKEN:?set MAMBO_OPERATOR_TOKEN in .env}
+      MAMBO_REPOSITORY_SLUG: ${MAMBO_REPOSITORY_SLUG:-mario-guerra/mambo}
+      MAMBO_REPOSITORY_PATH: /srv/repo
+      MAMBO_CONFIG_ROOT: /srv/repo
+      MAMBO_RESTATE_INGRESS_URL: http://restate:8080
+      MAMBO_INTAKE_BIND_ADDR: 0.0.0.0
+      MAMBO_INTAKE_PORT: "3000"
       # SALSA-3-12: durable admission records via the runtime writer role.
       FACTORY_WRITER_DATABASE_URL: postgresql://factory_writer:${FACTORY_WRITER_PASSWORD}@postgres:5432/factory
     volumes:
@@ -92,23 +92,23 @@ services:
       dockerfile: infra/compose/Dockerfile.planning-endpoint
       # MAMBO-5-05: the context has no .git, so the build identity SHA is
       # passed explicitly — build with
-      # `SALSA_BUILD_GIT_SHA=$(git rev-parse HEAD) docker compose build`.
+      # `MAMBO_BUILD_GIT_SHA=$(git rev-parse HEAD) docker compose build`.
       args:
-        SALSA_BUILD_GIT_SHA: ${SALSA_BUILD_GIT_SHA:-}
+        MAMBO_BUILD_GIT_SHA: ${MAMBO_BUILD_GIT_SHA:-}
     environment:
-      SALSA_MODEL_GATEWAY_BASE_URL: ${SALSA_MODEL_GATEWAY_BASE_URL:?set SALSA_MODEL_GATEWAY_BASE_URL in .env}
-      SALSA_MODEL_GATEWAY_API_KEY: ${SALSA_MODEL_GATEWAY_API_KEY:?set SALSA_MODEL_GATEWAY_API_KEY in .env}
-      SALSA_ATTRIBUTION_DATABASE_URL: postgresql://factory_writer:${FACTORY_WRITER_PASSWORD}@postgres:5432/factory
+      MAMBO_MODEL_GATEWAY_BASE_URL: ${MAMBO_MODEL_GATEWAY_BASE_URL:?set MAMBO_MODEL_GATEWAY_BASE_URL in .env}
+      MAMBO_MODEL_GATEWAY_API_KEY: ${MAMBO_MODEL_GATEWAY_API_KEY:?set MAMBO_MODEL_GATEWAY_API_KEY in .env}
+      MAMBO_ATTRIBUTION_DATABASE_URL: postgresql://factory_writer:${FACTORY_WRITER_PASSWORD}@postgres:5432/factory
       FACTORY_WRITER_DATABASE_URL: postgresql://factory_writer:${FACTORY_WRITER_PASSWORD}@postgres:5432/factory
-      SALSA_ARTIFACT_DATABASE_URL: postgresql://factory_writer:${FACTORY_WRITER_PASSWORD}@postgres:5432/factory
-      SALSA_OTLP_ENDPOINT: http://otel-collector:4318/v1/traces
-      SALSA_CHECKOUT_ROOT: /var/lib/salsa/checkouts
-      SALSA_REPOSITORY_ROOT: /srv/repo
-      SALSA_STAGE_CONTRACT_ROOT: /srv/repo/contracts/stages
-      SALSA_PLANNING_ENDPOINT_BIND: 0.0.0.0:9081
+      MAMBO_ARTIFACT_DATABASE_URL: postgresql://factory_writer:${FACTORY_WRITER_PASSWORD}@postgres:5432/factory
+      MAMBO_OTLP_ENDPOINT: http://otel-collector:4318/v1/traces
+      MAMBO_CHECKOUT_ROOT: /var/lib/mambo/checkouts
+      MAMBO_REPOSITORY_ROOT: /srv/repo
+      MAMBO_STAGE_CONTRACT_ROOT: /srv/repo/contracts/stages
+      MAMBO_PLANNING_ENDPOINT_BIND: 0.0.0.0:9081
     volumes:
       - ../..:/srv/repo:ro
-      - planning-checkouts:/var/lib/salsa/checkouts
+      - planning-checkouts:/var/lib/mambo/checkouts
     healthcheck:
       # Healthy only after the entrypoint registered the deployment.
       test: ["CMD", "test", "-f", "/tmp/deployment-registered"]
@@ -154,11 +154,11 @@ services:
     command:
       - |
         while true; do
-          printf '%s ' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" >> /var/log/salsa/verify-chain.log
-          if salsa verify-chain --json >> /var/log/salsa/verify-chain.log 2>&1; then
-            tail -n 1 /var/log/salsa/verify-chain.log
+          printf '%s ' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" >> /var/log/mambo/verify-chain.log
+          if mambo verify-chain --json >> /var/log/mambo/verify-chain.log 2>&1; then
+            tail -n 1 /var/log/mambo/verify-chain.log
           else
-            tail -n 1 /var/log/salsa/verify-chain.log
+            tail -n 1 /var/log/mambo/verify-chain.log
             exit 1
           fi
           sleep 86400
@@ -167,7 +167,7 @@ services:
       postgres:
         condition: service_healthy
     volumes:
-      - verification-logs:/var/log/salsa
+      - verification-logs:/var/log/mambo
     networks:
       - control-plane
 
@@ -180,30 +180,30 @@ services:
       dockerfile: infra/compose/Dockerfile.alerter
     environment:
       FACTORY_WRITER_DATABASE_URL: postgresql://factory_writer:${FACTORY_WRITER_PASSWORD}@postgres:5432/factory
-      SALSA_ALERTER_CONFIG_ROOT: /srv/repo
+      MAMBO_ALERTER_CONFIG_ROOT: /srv/repo
       # Optional non-secret overrides (defaults apply when unset). The
       # webhook URL is a secret: set it only via .env, never inline here.
-      SALSA_ALERTER_CHANNEL: ${SALSA_ALERTER_CHANNEL:-}
-      SALSA_ALERTER_WEBHOOK_URL: ${SALSA_ALERTER_WEBHOOK_URL:-}
-      SALSA_ALERTER_WEBHOOK_TIMEOUT_SECS: ${SALSA_ALERTER_WEBHOOK_TIMEOUT_SECS:-}
-      SALSA_ALERTER_INTERVAL_SECS: ${SALSA_ALERTER_INTERVAL_SECS:-}
-      SALSA_ALERTER_REMINDER_SECS: ${SALSA_ALERTER_REMINDER_SECS:-}
-      SALSA_ALERTER_IN_FLIGHT_MAX: ${SALSA_ALERTER_IN_FLIGHT_MAX:-}
-      SALSA_ALERTER_AWAITING_RATIFICATION_MAX: ${SALSA_ALERTER_AWAITING_RATIFICATION_MAX:-}
-      SALSA_ALERTER_SPEND_WARN_FRACTION: ${SALSA_ALERTER_SPEND_WARN_FRACTION:-}
-      SALSA_ALERTER_BACKUP_MANIFEST_PATH: ${SALSA_ALERTER_BACKUP_MANIFEST_PATH:-}
-      SALSA_ALERTER_BACKUP_MAX_AGE_SECS: ${SALSA_ALERTER_BACKUP_MAX_AGE_SECS:-}
+      MAMBO_ALERTER_CHANNEL: ${MAMBO_ALERTER_CHANNEL:-}
+      MAMBO_ALERTER_WEBHOOK_URL: ${MAMBO_ALERTER_WEBHOOK_URL:-}
+      MAMBO_ALERTER_WEBHOOK_TIMEOUT_SECS: ${MAMBO_ALERTER_WEBHOOK_TIMEOUT_SECS:-}
+      MAMBO_ALERTER_INTERVAL_SECS: ${MAMBO_ALERTER_INTERVAL_SECS:-}
+      MAMBO_ALERTER_REMINDER_SECS: ${MAMBO_ALERTER_REMINDER_SECS:-}
+      MAMBO_ALERTER_IN_FLIGHT_MAX: ${MAMBO_ALERTER_IN_FLIGHT_MAX:-}
+      MAMBO_ALERTER_AWAITING_RATIFICATION_MAX: ${MAMBO_ALERTER_AWAITING_RATIFICATION_MAX:-}
+      MAMBO_ALERTER_SPEND_WARN_FRACTION: ${MAMBO_ALERTER_SPEND_WARN_FRACTION:-}
+      MAMBO_ALERTER_BACKUP_MANIFEST_PATH: ${MAMBO_ALERTER_BACKUP_MANIFEST_PATH:-}
+      MAMBO_ALERTER_BACKUP_MAX_AGE_SECS: ${MAMBO_ALERTER_BACKUP_MAX_AGE_SECS:-}
       # MAMBO-5-05: the failed-invocation check reads Restate introspection.
-      SALSA_ALERTER_RESTATE_ADMIN_URL: http://restate:9070
+      MAMBO_ALERTER_RESTATE_ADMIN_URL: http://restate:9070
     volumes:
       - ../..:/srv/repo:ro
-      - alerter-alerts:/var/lib/salsa/alerts
+      - alerter-alerts:/var/lib/mambo/alerts
       # Read-only view of the off-VM backup directory (SALSA-3-23): the
       # staleness check consumes manifest.jsonl, never writes to it.
-      - ${SALSA_BACKUP_HOST_DIR:?set SALSA_BACKUP_HOST_DIR in .env}:/var/lib/salsa/backups:ro
+      - ${MAMBO_BACKUP_HOST_DIR:?set MAMBO_BACKUP_HOST_DIR in .env}:/var/lib/mambo/backups:ro
     healthcheck:
       # The readiness marker is written after boot, before any DB call.
-      test: ["CMD", "test", "-f", "/var/lib/salsa/alerts/alerter-ready"]
+      test: ["CMD", "test", "-f", "/var/lib/mambo/alerts/alerter-ready"]
       interval: 2s
       timeout: 3s
       retries: 30
@@ -224,14 +224,14 @@ services:
       context: ../..
       dockerfile: infra/compose/Dockerfile.backup
     environment:
-      SALSA_BACKUP_ADMIN_DATABASE_URL: postgresql://postgres:${POSTGRES_SUPERUSER_PASSWORD}@postgres:5432/factory
+      MAMBO_BACKUP_ADMIN_DATABASE_URL: postgresql://postgres:${POSTGRES_SUPERUSER_PASSWORD}@postgres:5432/factory
       # Optional non-secret overrides (defaults apply when unset).
-      SALSA_BACKUP_INTERVAL_SECS: ${SALSA_BACKUP_INTERVAL_SECS:-}
-      SALSA_BACKUP_RETAIN_VERIFIED: ${SALSA_BACKUP_RETAIN_VERIFIED:-}
-      SALSA_BACKUP_COMMAND_TIMEOUT_SECS: ${SALSA_BACKUP_COMMAND_TIMEOUT_SECS:-}
+      MAMBO_BACKUP_INTERVAL_SECS: ${MAMBO_BACKUP_INTERVAL_SECS:-}
+      MAMBO_BACKUP_RETAIN_VERIFIED: ${MAMBO_BACKUP_RETAIN_VERIFIED:-}
+      MAMBO_BACKUP_COMMAND_TIMEOUT_SECS: ${MAMBO_BACKUP_COMMAND_TIMEOUT_SECS:-}
     volumes:
       # Host bind mount — dumps and the manifest land outside the VM.
-      - ${SALSA_BACKUP_HOST_DIR:?set SALSA_BACKUP_HOST_DIR in .env}:/var/lib/salsa/backups
+      - ${MAMBO_BACKUP_HOST_DIR:?set MAMBO_BACKUP_HOST_DIR in .env}:/var/lib/mambo/backups
     healthcheck:
       # The readiness marker is written after boot, before any DB call.
       test: ["CMD", "test", "-f", "/tmp/backup-ready"]
@@ -256,8 +256,8 @@ services:
       FACTORY_WRITER_DATABASE_URL: postgresql://factory_writer:${FACTORY_WRITER_PASSWORD}@postgres:5432/factory
       # Bind all interfaces inside the container; the host publication
       # below is what stays loopback-only.
-      SALSA_DASHBOARD_BIND_ADDR: 0.0.0.0
-      SALSA_DASHBOARD_PORT: "8088"
+      MAMBO_DASHBOARD_BIND_ADDR: 0.0.0.0
+      MAMBO_DASHBOARD_PORT: "8088"
     ports:
       - "127.0.0.1:8088:8088"
     healthcheck:

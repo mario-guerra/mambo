@@ -412,7 +412,7 @@ mod tests {
             decomposition_digest: DECOMP_DIGEST.to_owned(),
             ticket_index: 0,
             parent_ticket_id: "SALSA-2".to_owned(),
-            target_refs: vec![format!("mario-guerra/salsa@{PINNED}")],
+            target_refs: vec![format!("mario-guerra/mambo@{PINNED}")],
             retry_of: None,
             retry_measures: Vec::new(),
         }
@@ -524,7 +524,7 @@ mod tests {
         ));
 
         let mut bad = request();
-        bad.parent_ticket_id = "SALSA 2".to_owned();
+        bad.parent_ticket_id = "MAMBO 2".to_owned();
         assert!(matches!(
             validate_request(&bad),
             Err(AdmissionError::Request(_))

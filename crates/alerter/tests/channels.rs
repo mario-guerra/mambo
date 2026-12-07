@@ -138,17 +138,17 @@ async fn webhook_mode_never_writes_the_local_alerts_sink() {
             "FACTORY_WRITER_DATABASE_URL",
             "postgres://factory_writer:secret@127.0.0.1:1/void".to_owned(),
         ),
-        ("SALSA_ALERTER_CHANNEL", "webhook".to_owned()),
+        ("MAMBO_ALERTER_CHANNEL", "webhook".to_owned()),
         (
-            "SALSA_ALERTER_WEBHOOK_URL",
+            "MAMBO_ALERTER_WEBHOOK_URL",
             format!("http://127.0.0.1:{port}/hook"),
         ),
         (
-            "SALSA_ALERTER_ALERTS_PATH",
+            "MAMBO_ALERTER_ALERTS_PATH",
             alerts_path.to_string_lossy().into_owned(),
         ),
         (
-            "SALSA_ALERTER_STATE_PATH",
+            "MAMBO_ALERTER_STATE_PATH",
             dir.join("state.jsonl").to_string_lossy().into_owned(),
         ),
     ]);
@@ -172,11 +172,11 @@ async fn local_default_appends_event_lines_to_the_alerts_sink() {
             "postgres://factory_writer:secret@127.0.0.1:1/void".to_owned(),
         ),
         (
-            "SALSA_ALERTER_ALERTS_PATH",
+            "MAMBO_ALERTER_ALERTS_PATH",
             alerts_path.to_string_lossy().into_owned(),
         ),
         (
-            "SALSA_ALERTER_STATE_PATH",
+            "MAMBO_ALERTER_STATE_PATH",
             dir.join("state.jsonl").to_string_lossy().into_owned(),
         ),
     ]);

@@ -158,10 +158,10 @@ fn test_config(base: &str) -> GitHubAppConfig {
     GitHubAppConfig {
         app_client_id: "Iv1.testclient".to_owned(),
         installation_id: 42,
-        repository: "mario-guerra/salsa".to_owned(),
+        repository: "mario-guerra/mambo".to_owned(),
         api_base_url: base.to_owned(),
-        bot_name: "fab-salsa[bot]".to_owned(),
-        bot_email: "0+fab-salsa[bot]@users.noreply.github.com".to_owned(),
+        bot_name: "fab-mambo[bot]".to_owned(),
+        bot_email: "0+fab-mambo[bot]@users.noreply.github.com".to_owned(),
     }
 }
 
@@ -198,7 +198,7 @@ async fn mint_sends_a_valid_rs256_app_jwt_and_the_exact_downscoped_body() {
     assert_eq!(
         body,
         json!({
-            "repositories": ["salsa"],
+            "repositories": ["mambo"],
             "permissions": {"contents": "write", "pull_requests": "write"},
         })
     );
@@ -290,7 +290,7 @@ async fn reads_retry_on_5xx_and_then_succeed() {
     let requests = captured.lock().unwrap().clone();
     assert_eq!(requests.len(), 2, "one bounded retry consumed");
     assert_eq!(requests[0].method, "GET");
-    assert_eq!(requests[0].path, "/repos/mario-guerra/salsa");
+    assert_eq!(requests[0].path, "/repos/mario-guerra/mambo");
 }
 
 #[tokio::test]
@@ -298,7 +298,7 @@ async fn mutations_are_never_retried() {
     let (base, captured) = scripted_server(vec![(500, "boom".to_owned())]).await;
     let token = SecretToken::new("ghs_writer".to_owned());
     let error = api(&base)
-        .create_draft_pull_request(&token, "T: title", "body", "salsa/x", "main")
+        .create_draft_pull_request(&token, "T: title", "body", "mambo/x", "main")
         .await
         .unwrap_err();
     match error {
@@ -318,8 +318,8 @@ async fn create_draft_pull_request_sends_draft_true_and_parses_the_facts() {
         201,
         json!({
             "number": 7,
-            "html_url": "https://github.com/mario-guerra/salsa/pull/7",
-            "head": {"ref": "salsa/req", "sha": "a".repeat(40)},
+            "html_url": "https://github.com/mario-guerra/mambo/pull/7",
+            "head": {"ref": "mambo/req", "sha": "a".repeat(40)},
             "draft": true,
             "state": "open",
         })
@@ -328,18 +328,18 @@ async fn create_draft_pull_request_sends_draft_true_and_parses_the_facts() {
     .await;
     let token = SecretToken::new("ghs_writer".to_owned());
     let pull = api(&base)
-        .create_draft_pull_request(&token, "SALSA-2-13: title", "body", "salsa/req", "main")
+        .create_draft_pull_request(&token, "SALSA-2-13: title", "body", "mambo/req", "main")
         .await
         .unwrap();
     assert_eq!(pull.number, 7);
     assert!(pull.draft);
-    assert_eq!(pull.head_ref, "salsa/req");
+    assert_eq!(pull.head_ref, "mambo/req");
 
     let requests = captured.lock().unwrap().clone();
     let body: Value = serde_json::from_str(&requests[0].body).unwrap();
     assert_eq!(body["draft"], json!(true));
-    assert_eq!(body["head"], json!("salsa/req"));
+    assert_eq!(body["head"], json!("mambo/req"));
     assert_eq!(body["base"], json!("main"));
     assert_eq!(body["title"], json!("SALSA-2-13: title"));
-    assert_eq!(requests[0].path, "/repos/mario-guerra/salsa/pulls");
+    assert_eq!(requests[0].path, "/repos/mario-guerra/mambo/pulls");
 }

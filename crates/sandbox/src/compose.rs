@@ -107,11 +107,11 @@ mod tests {
 version = "plane-a.v1"
 compose_file = "infra/plane-a/docker-compose.yml"
 [sandbox_image]
-reference = "127.0.0.1:5010/salsa/plane-a-sandbox@sha256:{DIGEST}"
+reference = "127.0.0.1:5010/mambo/plane-a-sandbox@sha256:{DIGEST}"
 [proxy]
 image = "docker.io/ubuntu/squid@sha256:{DIGEST}"
-internal_network_prefix = "salsa-plane-a-net"
-egress_network = "salsa-plane-a-egress"
+internal_network_prefix = "mambo-plane-a-net"
+egress_network = "mambo-plane-a-egress"
 host = "proxy"
 port = 3128
 denial_log_root = ".tmp/plane-a"
@@ -130,8 +130,8 @@ test = ["crates.io"]
         format!(
             r#"x-plane-a:
   registry_endpoint: "127.0.0.1:5010"
-  sandbox_repository: "127.0.0.1:5010/salsa/plane-a-sandbox"
-  egress_network: "salsa-plane-a-egress"
+  sandbox_repository: "127.0.0.1:5010/mambo/plane-a-sandbox"
+  egress_network: "mambo-plane-a-egress"
   proxy_image: "docker.io/ubuntu/squid@sha256:{DIGEST}"
 services: {{}}
 "#
@@ -154,7 +154,7 @@ services: {{}}
 
     #[test]
     fn missing_key_rejects() {
-        let source = compose_source().replace("  egress_network: \"salsa-plane-a-egress\"\n", "");
+        let source = compose_source().replace("  egress_network: \"mambo-plane-a-egress\"\n", "");
         assert!(matches!(
             parse_compose_topology(&source),
             Err(SandboxError::InvalidConfig(_))
@@ -173,7 +173,7 @@ services: {{}}
 
     #[test]
     fn egress_network_disagreement_rejects() {
-        let source = compose_source().replace("salsa-plane-a-egress", "other-net");
+        let source = compose_source().replace("mambo-plane-a-egress", "other-net");
         let topology = parse_compose_topology(&source).expect("topology");
         assert!(matches!(
             check_agreement(&config(), &topology),
@@ -184,8 +184,8 @@ services: {{}}
     #[test]
     fn repository_outside_local_registry_rejects() {
         let source = compose_source().replace(
-            "127.0.0.1:5010/salsa/plane-a-sandbox\"",
-            "ghcr.io/salsa/plane-a-sandbox\"",
+            "127.0.0.1:5010/mambo/plane-a-sandbox\"",
+            "ghcr.io/mambo/plane-a-sandbox\"",
         );
         let topology = parse_compose_topology(&source).expect("topology");
         assert!(matches!(

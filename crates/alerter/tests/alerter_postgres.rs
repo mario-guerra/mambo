@@ -7,10 +7,10 @@
 //!
 //! `#[ignore]`d: per the disposable-database convention (E3-06,
 //! `crates/runs/tests/runs_postgres.rs` precedent) every test provisions
-//! its own scratch database from `SALSA_TEST_ADMIN_DATABASE_URL`, applies
+//! its own scratch database from `MAMBO_TEST_ADMIN_DATABASE_URL`, applies
 //! the evidence/intake/approvals/model-gateway migrations via
-//! `SALSA_TEST_MIGRATE_DATABASE_URL`, exercises the alerter through its
-//! own `read_only_pool` over `SALSA_TEST_WRITER_DATABASE_URL`, then drops
+//! `MAMBO_TEST_MIGRATE_DATABASE_URL`, exercises the alerter through its
+//! own `read_only_pool` over `MAMBO_TEST_WRITER_DATABASE_URL`, then drops
 //! the database and asserts zero residue. No test here ever touches a
 //! database named `factory`.
 
@@ -34,7 +34,7 @@ use sqlx::{Connection, PgConnection, PgPool};
 use uuid::Uuid;
 
 // ---------------------------------------------------------------------
-// Disposable scratch-database harness (SALSA_TEST_*_DATABASE_URL
+// Disposable scratch-database harness (MAMBO_TEST_*_DATABASE_URL
 // convention, after crates/runs/tests/runs_postgres.rs).
 // ---------------------------------------------------------------------
 
@@ -54,7 +54,7 @@ fn ensure_not_factory(database: &str, source: &str) -> Result<(), String> {
 /// Unique, bounded (≤ 63 bytes), `[a-z0-9_]`-safe scratch identifier.
 fn scratch_database_name() -> String {
     format!(
-        "salsa_alerter_{}_{}",
+        "mambo_alerter_{}_{}",
         std::process::id(),
         Uuid::now_v7().simple()
     )
@@ -107,15 +107,15 @@ async fn try_in_scratch_database(
 ) -> Result<(), tokio::task::JoinError> {
     let database = scratch_database_name();
     let mut admin =
-        PgConnection::connect(&guarded_url("SALSA_TEST_ADMIN_DATABASE_URL", "postgres"))
+        PgConnection::connect(&guarded_url("MAMBO_TEST_ADMIN_DATABASE_URL", "postgres"))
             .await
             .expect("admin connection");
     sqlx::raw_sql(&format!("CREATE DATABASE {database} OWNER factory_migrate"))
         .execute(&mut admin)
         .await
         .expect("provision: create scratch database");
-    let migrate_url = guarded_url("SALSA_TEST_MIGRATE_DATABASE_URL", &database);
-    let writer_url = guarded_url("SALSA_TEST_WRITER_DATABASE_URL", &database);
+    let migrate_url = guarded_url("MAMBO_TEST_MIGRATE_DATABASE_URL", &database);
+    let writer_url = guarded_url("MAMBO_TEST_WRITER_DATABASE_URL", &database);
 
     let outcome = tokio::spawn(async move {
         let migrate = PgPool::connect(&migrate_url).await.expect("migrate pool");
@@ -267,19 +267,19 @@ fn test_config(db: &ScratchDb, dir: &Path, extra: &[(&str, &str)]) -> Config {
             db.writer_url.clone(),
         ),
         (
-            "SALSA_ALERTER_ALERTS_PATH".to_owned(),
+            "MAMBO_ALERTER_ALERTS_PATH".to_owned(),
             dir.join("alerts.jsonl").to_string_lossy().into_owned(),
         ),
         (
-            "SALSA_ALERTER_STATE_PATH".to_owned(),
+            "MAMBO_ALERTER_STATE_PATH".to_owned(),
             dir.join("state.jsonl").to_string_lossy().into_owned(),
         ),
         (
-            "SALSA_ALERTER_CONFIG_ROOT".to_owned(),
+            "MAMBO_ALERTER_CONFIG_ROOT".to_owned(),
             repository_root.to_owned(),
         ),
         (
-            "SALSA_ALERTER_BACKUP_MANIFEST_PATH".to_owned(),
+            "MAMBO_ALERTER_BACKUP_MANIFEST_PATH".to_owned(),
             manifest_path.to_string_lossy().into_owned(),
         ),
     ]);
@@ -345,7 +345,7 @@ fn find<'a>(lines: &'a [serde_json::Value], kind: &str, condition: &str) -> &'a 
 // ---------------------------------------------------------------------
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn broken_chain_fires_chain_broken() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -373,7 +373,7 @@ async fn broken_chain_fires_chain_broken() {
             );
             let lines = delivered_lines(&config, "chain");
             let fired = find(&lines, "fired", "chain_broken");
-            assert_eq!(fired["schema"], "salsa-alert.v1");
+            assert_eq!(fired["schema"], "mambo-alert.v2");
             assert_eq!(fired["check"], "chain");
             assert_eq!(fired["detail"]["seq"], tampered_seq);
             assert_eq!(fired["detail"]["reason"], "record_hash_mismatch");
@@ -383,7 +383,7 @@ async fn broken_chain_fires_chain_broken() {
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn queue_depth_and_unreadable_fixtures_fire() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -396,7 +396,7 @@ async fn queue_depth_and_unreadable_fixtures_fire() {
             seed_unreadable(&db, 1, &unreadable).await;
 
             // Thresholds lowered to zero so depth strictly exceeds them.
-            let config = test_config(&db, &dir, &[("SALSA_ALERTER_IN_FLIGHT_MAX", "0")]);
+            let config = test_config(&db, &dir, &[("MAMBO_ALERTER_IN_FLIGHT_MAX", "0")]);
             let pool = alerter::read_only_pool(&config.database_url).expect("read-only pool");
             let mut engine = Engine::from_journal(&config.state_path, 21_600).unwrap();
             let transitions = run_one_cycle(&config, &pool, &mut engine).await;
@@ -425,7 +425,7 @@ async fn queue_depth_and_unreadable_fixtures_fire() {
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn daily_spend_over_the_fraction_fires_and_recovers() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -473,7 +473,7 @@ async fn daily_spend_over_the_fraction_fires_and_recovers() {
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn writes_through_the_alerter_pool_are_rejected_as_read_only() {
     in_scratch_database(|db| {
         Box::pin(async move {

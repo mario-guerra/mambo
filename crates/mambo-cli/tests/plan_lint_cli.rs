@@ -1,7 +1,7 @@
-//! End-to-end tests for the `salsa plan` SALSA-3-11 lint-refusal path:
+//! End-to-end tests for the `mambo plan` SALSA-3-11 lint-refusal path:
 //! real binary, real exit codes, real streams, against a single-request
 //! mock intake. A structured `ticket_lint` refusal renders every
-//! violation in the canonical `salsa ticket lint` line format and exits
+//! violation in the canonical `mambo ticket lint` line format and exits
 //! nonzero; any other refusal body keeps the pre-existing opaque
 //! rendering.
 
@@ -117,19 +117,19 @@ fn run_plan(ticket: &Path, intake_url: &str) -> Output {
     // The skew guard (MAMBO-5-05) runs before the intake submission; a
     // revision-equal stub identity lets it proceed.
     let (ingress_url, identity_handle) = mock_identity_ingress();
-    let output = Command::new(env!("CARGO_BIN_EXE_salsa"))
+    let output = Command::new(env!("CARGO_BIN_EXE_mambo"))
         .arg("plan")
         .arg(ticket)
         .args(["--budget-usd", "1.0", "--no-watch"])
-        .env("SALSA_INTAKE_URL", intake_url)
-        .env("SALSA_RESTATE_INGRESS_URL", &ingress_url)
-        .env("SALSA_OPERATOR_PRINCIPAL", "operator")
-        .env("SALSA_OPERATOR_TOKEN", "secret")
+        .env("MAMBO_INTAKE_URL", intake_url)
+        .env("MAMBO_RESTATE_INGRESS_URL", &ingress_url)
+        .env("MAMBO_OPERATOR_PRINCIPAL", "operator")
+        .env("MAMBO_OPERATOR_TOKEN", "secret")
         // MAMBO-6-07: deterministic advisory recording path — without a
         // writer database the CLI warns and still succeeds.
         .env_remove("FACTORY_WRITER_DATABASE_URL")
         .output()
-        .expect("run salsa plan");
+        .expect("run mambo plan");
     let identity_request = identity_handle.join().expect("identity stub thread");
     assert!(
         identity_request.starts_with("POST /EndpointIdentity/identity "),
@@ -165,7 +165,7 @@ fn lint_refusal_renders_every_violation_canonically_and_exits_nonzero() {
             "docs/tickets/SALSA-9-99-test.md:3:1: TKT002: missing metadata line (fix: add it)",
             "docs/tickets/SALSA-9-99-test.md:9:1: TKT009: empty section (fix: fill it)",
         ],
-        "canonical `salsa ticket lint` line format, complete and in order"
+        "canonical `mambo ticket lint` line format, complete and in order"
     );
 }
 

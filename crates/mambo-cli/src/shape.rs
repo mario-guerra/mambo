@@ -1,5 +1,5 @@
 //! MAMBO-6-07 — the submission-time ticket-shape advisory, shared by
-//! CLI `salsa plan` and the MCP `submit_work` verb so both surfaces
+//! CLI `mambo plan` and the MCP `submit_work` verb so both surfaces
 //! render byte-identical advice (enterprise gap #90).
 //!
 //! The classification itself lives in [`contracts::ticket_shape`] and
@@ -7,7 +7,7 @@
 //! `products/<name>` roots exist), renders the operator-facing lines,
 //! and records the result as request measures in the factory-owned
 //! `request_measures` table (migration
-//! `salsa-cli/0002_request_measures.sql`) — the same "frozen envelope
+//! `mambo-cli/0002_request_measures.sql`) — the same "frozen envelope
 //! schemas get a factory table, not a new envelope kind" posture as
 //! `operator_action_records` (MAMBO-5-09), and the measure-string
 //! precedent of `execution.budget_rearm.*` (MAMBO-6-03).
@@ -43,7 +43,7 @@ impl ShapeAdvisory {
         self.assessment.recommendation.as_str()
     }
 
-    /// The operator-facing render, one string per line. CLI `salsa
+    /// The operator-facing render, one string per line. CLI `mambo
     /// plan` prints exactly these lines and MCP `submit_work` returns
     /// exactly these lines, so the two surfaces can never drift.
     #[must_use]

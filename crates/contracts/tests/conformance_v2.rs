@@ -6,7 +6,7 @@
 //! the parallel Rust v2 types against it. The schema-inexpressible v2
 //! invariants (the fail-closed 7-step linkage algorithm and
 //! declared-version-only dispatch) are enforced and tested in
-//! `crates/evidence` and `crates/salsa-cli`, not here.
+//! `crates/evidence` and `crates/mambo-cli`, not here.
 
 use contracts::*;
 use jsonschema::Validator;

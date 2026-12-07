@@ -118,7 +118,7 @@ pub(crate) struct HttpIntrospectionSource {
 
 impl HttpIntrospectionSource {
     /// Builds the source against the admin URL the kill flow already uses
-    /// (`SALSA_RESTATE_ADMIN_URL`, default `http://127.0.0.1:9070`).
+    /// (`MAMBO_RESTATE_ADMIN_URL`, default `http://127.0.0.1:9070`).
     pub(crate) fn from_env() -> Result<Self, String> {
         let admin_url = std::env::var(crate::kill::RESTATE_ADMIN_URL_ENV)
             .unwrap_or_else(|_| crate::kill::DEFAULT_RESTATE_ADMIN_URL.to_owned());

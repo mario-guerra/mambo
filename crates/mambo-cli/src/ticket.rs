@@ -1,4 +1,4 @@
-//! `salsa ticket lint` — validate ticket files against the normative
+//! `mambo ticket lint` — validate ticket files against the normative
 //! template (`docs/operations/ticket-template.md`, SALSA-3-10).
 //!
 //! The command is a thin IO shell over
@@ -11,8 +11,8 @@ use std::{fs, process::ExitCode};
 
 use contracts::ticket_lint::{Violation, lint_ticket};
 
-/// Canonical one-line diagnostic shared by `salsa ticket lint` and the
-/// `salsa plan` lint-refusal renderer (SALSA-3-11): field-based so both
+/// Canonical one-line diagnostic shared by `mambo ticket lint` and the
+/// `mambo plan` lint-refusal renderer (SALSA-3-11): field-based so both
 /// the lint library's static `Violation`s and intake's owned response
 /// diagnostics format identically, byte for byte.
 pub(crate) fn render_violation(

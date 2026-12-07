@@ -170,7 +170,7 @@ impl EvidenceAppendService {
                 .map_err(|error| TerminalError::new(error.to_string()));
             pool.close().await;
             let (seq, hash) = result?;
-            if let Ok(path) = env::var("SALSA_EVIDENCE_COMMIT_FAILPOINT") {
+            if let Ok(path) = env::var("MAMBO_EVIDENCE_COMMIT_FAILPOINT") {
                 fs::write(path, b"committed")
                     .map_err(|error| TerminalError::new(error.to_string()))?;
                 tokio::time::sleep(Duration::from_secs(8)).await;
@@ -908,7 +908,7 @@ fn audit_stage(record: &contracts::StageRecord) -> Result<(), String> {
     audit_stage_name(record.name.as_str())
 }
 fn audit_stage_name(name: &str) -> Result<(), String> {
-    if let Ok(path) = env::var("SALSA_PLANNING_EFFECT_LOG") {
+    if let Ok(path) = env::var("MAMBO_PLANNING_EFFECT_LOG") {
         use std::io::Write as _;
         let mut file = fs::OpenOptions::new()
             .create(true)
@@ -955,7 +955,7 @@ async fn landed_invoker_with_contract(
     prior_model_spend_usd: f64,
     artifacts: &BTreeMap<String, String>,
 ) -> Result<TranscribingGateway<LandedGatewayInvoker>, String> {
-    let routing_path = env::var("SALSA_ROUTING_TABLE_PATH").map_or_else(
+    let routing_path = env::var("MAMBO_ROUTING_TABLE_PATH").map_or_else(
         |_| invocation.repository_root.join("config/routing.v2.toml"),
         Into::into,
     );
@@ -965,8 +965,8 @@ async fn landed_invoker_with_contract(
     let provider =
         OpenAiCompatibleClient::from_env(Duration::from_secs(contract.budgets.wall_time_seconds))
             .map_err(|e| e.to_string())?;
-    let database_url = env::var("SALSA_ATTRIBUTION_DATABASE_URL")
-        .map_err(|_| "SALSA_ATTRIBUTION_DATABASE_URL is not set".to_owned())?;
+    let database_url = env::var("MAMBO_ATTRIBUTION_DATABASE_URL")
+        .map_err(|_| "MAMBO_ATTRIBUTION_DATABASE_URL is not set".to_owned())?;
     let (client, connection) = tokio_postgres::connect(&database_url, tokio_postgres::NoTls)
         .await
         .map_err(|e| e.to_string())?;
@@ -1122,7 +1122,7 @@ fn execution_stage_id(template: uuid::Uuid, sequence: u32) -> uuid::Uuid {
     uuid::Uuid::from_bytes(bytes)
 }
 fn telemetry_from_env() -> Result<Option<Telemetry>, String> {
-    env::var("SALSA_OTLP_ENDPOINT")
+    env::var("MAMBO_OTLP_ENDPOINT")
         .ok()
         .map(Telemetry::init_otlp)
         .transpose()
@@ -1252,9 +1252,9 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let database = format!("salsa_landed_test_{}_{}", std::process::id(), suffix);
+        let database = format!("mambo_landed_test_{}_{}", std::process::id(), suffix);
         let maintenance = sqlx::PgPool::connect_with(isolated_options(
-            "SALSA_TEST_ADMIN_DATABASE_URL",
+            "MAMBO_TEST_ADMIN_DATABASE_URL",
             "postgres",
         ))
         .await
@@ -1264,7 +1264,7 @@ mod tests {
             .await
             .unwrap();
         let migrator = sqlx::PgPool::connect_with(isolated_options(
-            "SALSA_TEST_MIGRATE_DATABASE_URL",
+            "MAMBO_TEST_MIGRATE_DATABASE_URL",
             &database,
         ))
         .await
@@ -1277,7 +1277,7 @@ mod tests {
         .unwrap();
         migrator.close().await;
         let writer = sqlx::PgPool::connect_with(isolated_options(
-            "SALSA_TEST_WRITER_DATABASE_URL",
+            "MAMBO_TEST_WRITER_DATABASE_URL",
             &database,
         ))
         .await

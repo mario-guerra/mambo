@@ -7,7 +7,7 @@
 //! one of their queries) through a read-only pool
 //! (`default_transaction_read_only = on`) under a SELECT-only
 //! credential, named by [`READER_URL_ENV`]. The write verbs
-//! (MAMBO-5-09) call the SAME extracted `salsa-cli` library functions
+//! (MAMBO-5-09) call the SAME extracted `mambo-cli` library functions
 //! the `mambo` CLI runs, under tiered governance: a mandatory typed
 //! principal ([`PRINCIPAL_ENV`]), the fail-closed
 //! `config/operator-verbs.v1.toml` verb policy, and a single-use
@@ -49,24 +49,24 @@ pub const READER_URL_ENV: &str = "FACTORY_READER_DATABASE_URL";
 
 /// The environment variable naming the writer database URL (MAMBO-5-09):
 /// the write verbs and the operator action audit run over it. Shared
-/// with the CLI ([`salsa_cli::DATABASE_URL_ENV`]).
-pub const WRITER_URL_ENV: &str = salsa_cli::DATABASE_URL_ENV;
+/// with the CLI ([`mambo_cli::DATABASE_URL_ENV`]).
+pub const WRITER_URL_ENV: &str = mambo_cli::DATABASE_URL_ENV;
 
 /// The environment variable naming the mandatory typed principal
 /// (MAMBO-5-09 §2.8): `operator/<name>` for humans,
 /// `operator-agent/<name>` for agents. The server refuses to start
 /// without it. Shared with the CLI's own principal variable.
-pub const PRINCIPAL_ENV: &str = salsa_cli::plan::OPERATOR_PRINCIPAL_ENV;
+pub const PRINCIPAL_ENV: &str = mambo_cli::plan::OPERATOR_PRINCIPAL_ENV;
 
 /// The environment variable naming the local publication target path,
 /// exactly as the CLI reads it (SALSA-3-08).
-pub const LOCAL_PUBLISH_REPO_ENV: &str = "SALSA_LOCAL_PUBLISH_REPO";
+pub const LOCAL_PUBLISH_REPO_ENV: &str = "MAMBO_LOCAL_PUBLISH_REPO";
 
 /// The environment variable naming the routing-table path (optional).
 /// When set, `get_run`/`get_costs` report the configured budget and
 /// daily-ceiling figures; when absent those fields are `null`. The table
 /// is read for its budget numbers only — never for routing identity.
-pub const ROUTING_TABLE_PATH_ENV: &str = "SALSA_ROUTING_TABLE_PATH";
+pub const ROUTING_TABLE_PATH_ENV: &str = "MAMBO_ROUTING_TABLE_PATH";
 
 /// The replacement for any secret that would otherwise appear in error
 /// text.
@@ -214,7 +214,7 @@ impl Operator {
             .map_err(|error| redact_with(&error.to_string(), std::slice::from_ref(&writer_url)))?;
         let checkout_root = std::env::current_dir()
             .ok()
-            .and_then(|cwd| salsa_cli::identity_check::repository_root(&cwd).ok());
+            .and_then(|cwd| mambo_cli::identity_check::repository_root(&cwd).ok());
         let config_root = checkout_root
             .clone()
             .unwrap_or_else(|| std::path::PathBuf::from("."));
@@ -225,13 +225,13 @@ impl Operator {
             checkout_root,
             writer_url,
             ingress_url: std::env::var(writes::INGRESS_URL_ENV).ok(),
-            intake_url: std::env::var(salsa_cli::plan::INTAKE_URL_ENV)
-                .unwrap_or_else(|_| salsa_cli::plan::DEFAULT_INTAKE_URL.to_owned()),
-            intake_token: std::env::var(salsa_cli::plan::OPERATOR_TOKEN_ENV).ok(),
-            repository_slug: std::env::var(salsa_cli::plan::REPOSITORY_SLUG_ENV)
-                .unwrap_or_else(|_| salsa_cli::plan::DEFAULT_REPOSITORY_SLUG.to_owned()),
+            intake_url: std::env::var(mambo_cli::plan::INTAKE_URL_ENV)
+                .unwrap_or_else(|_| mambo_cli::plan::DEFAULT_INTAKE_URL.to_owned()),
+            intake_token: std::env::var(mambo_cli::plan::OPERATOR_TOKEN_ENV).ok(),
+            repository_slug: std::env::var(mambo_cli::plan::REPOSITORY_SLUG_ENV)
+                .unwrap_or_else(|_| mambo_cli::plan::DEFAULT_REPOSITORY_SLUG.to_owned()),
             local_publish_repository: std::env::var(LOCAL_PUBLISH_REPO_ENV).ok(),
-            stage_contract_root: salsa_cli::execute::stage_contract_root(),
+            stage_contract_root: mambo_cli::execute::stage_contract_root(),
         };
         Self::new(pool, routing, vec![url]).with_writes(config, writer)
     }
@@ -330,7 +330,7 @@ pub const GET_ESCALATION_DESCRIPTION: &str = "One escalation's full diagnosis fo
 gate, iteration count, defect strings with their failure taxonomy, the human disposition when \
 one exists, and the computed rearm_eligibility with a one-line reason. The decision tree: \
 `retry` when every defect is the literal Tooling taxonomy — an environment fault, where \
-REJECT then `salsa execute --retry` re-arms the plan (gap #62) — or when every defect is a \
+REJECT then `mambo execute --retry` re-arms the plan (gap #62) — or when every defect is a \
 Budget* stop, where REJECT, a raised stage budget in `contracts/stages/<stage>.v0.json`, then \
 `--retry` re-arms the plan and the dispatch verifies the raise (gap #93); `resubmit-only` \
 when a Budget* refusal is mixed with non-budget defects — there spend ceilings are policy and \

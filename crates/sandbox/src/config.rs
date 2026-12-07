@@ -473,12 +473,12 @@ version = "plane-a.v1"
 compose_file = "infra/plane-a/docker-compose.yml"
 
 [sandbox_image]
-reference = "127.0.0.1:5010/salsa/plane-a-sandbox@sha256:{DIGEST}"
+reference = "127.0.0.1:5010/mambo/plane-a-sandbox@sha256:{DIGEST}"
 
 [proxy]
 image = "docker.io/ubuntu/squid@sha256:{DIGEST}"
-internal_network_prefix = "salsa-plane-a-net"
-egress_network = "salsa-plane-a-egress"
+internal_network_prefix = "mambo-plane-a-net"
+egress_network = "mambo-plane-a-egress"
 host = "proxy"
 port = 3128
 denial_log_root = ".tmp/plane-a"
@@ -506,7 +506,7 @@ sandbox_host = "host.docker.internal"
         assert_eq!(config.version(), SUPPORTED_CONFIG_VERSION);
         assert_eq!(
             config.sandbox_repository(),
-            "127.0.0.1:5010/salsa/plane-a-sandbox"
+            "127.0.0.1:5010/mambo/plane-a-sandbox"
         );
         assert_eq!(
             config.compose_file(),
@@ -558,8 +558,8 @@ sandbox_host = "host.docker.internal"
     #[test]
     fn floating_tag_rejects() {
         let source = valid_source().replace(
-            &format!("127.0.0.1:5010/salsa/plane-a-sandbox@sha256:{DIGEST}"),
-            "127.0.0.1:5010/salsa/plane-a-sandbox:latest",
+            &format!("127.0.0.1:5010/mambo/plane-a-sandbox@sha256:{DIGEST}"),
+            "127.0.0.1:5010/mambo/plane-a-sandbox:latest",
         );
         assert!(matches!(
             parse(&source),
@@ -580,7 +580,7 @@ sandbox_host = "host.docker.internal"
     #[test]
     fn bare_image_id_rejects() {
         let source = valid_source().replace(
-            &format!("127.0.0.1:5010/salsa/plane-a-sandbox@sha256:{DIGEST}"),
+            &format!("127.0.0.1:5010/mambo/plane-a-sandbox@sha256:{DIGEST}"),
             &format!("sha256:{DIGEST}"),
         );
         assert!(matches!(

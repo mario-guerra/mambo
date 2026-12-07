@@ -66,6 +66,9 @@ const REGISTRY: &[EmbeddedMigration] = &[
         identity: "intake/0002_declared_ticket_path.sql",
         sql: include_str!("../../intake/migrations/0002_declared_ticket_path.sql"),
     },
+    // Identity strings are frozen history: they key rows already recorded
+    // in the live `factory_schema_migrations` table, so they keep the
+    // pre-rebrand `salsa-cli/` prefix even though the crate is `mambo-cli`.
     EmbeddedMigration {
         identity: "salsa-cli/0001_operator_actions.sql",
         sql: include_str!("../migrations/0001_operator_actions.sql"),
@@ -76,7 +79,7 @@ const REGISTRY: &[EmbeddedMigration] = &[
     },
 ];
 
-/// One factory-managed table whose owner is not the role `salsa migrate`
+/// One factory-managed table whose owner is not the role `mambo migrate`
 /// is connecting as (escalation E3-07).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OwnershipMismatch {
@@ -420,17 +423,17 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        format!("salsa_migrate_{label}_{}_{}", std::process::id(), suffix)
+        format!("mambo_migrate_{label}_{}_{}", std::process::id(), suffix)
     }
 
     fn disposable_options(database: &str) -> PgConnectOptions {
-        let url = std::env::var("SALSA_TEST_MIGRATE_DATABASE_URL")
+        let url = std::env::var("MAMBO_TEST_MIGRATE_DATABASE_URL")
             .expect("explicit disposable migration database URL");
         PgConnectOptions::from_str(&url).unwrap().database(database)
     }
 
     fn admin_options(database: &str) -> PgConnectOptions {
-        let url = std::env::var("SALSA_TEST_ADMIN_DATABASE_URL")
+        let url = std::env::var("MAMBO_TEST_ADMIN_DATABASE_URL")
             .expect("explicit disposable maintenance database URL");
         PgConnectOptions::from_str(&url).unwrap().database(database)
     }
@@ -477,18 +480,29 @@ mod tests {
                     .extension()
                     .is_some_and(|extension| extension == "sql")
                 {
+                    let crate_dir = migration
+                        .path()
+                        .parent()
+                        .unwrap()
+                        .parent()
+                        .unwrap()
+                        .file_name()
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .to_owned();
+                    // Registry identities are frozen history: the rows in
+                    // the live `factory_schema_migrations` table were
+                    // recorded under the pre-rebrand `salsa-cli/` prefix,
+                    // so the renamed `mambo-cli` crate keeps that identity.
+                    let identity_dir = if crate_dir == "mambo-cli" {
+                        "salsa-cli".to_owned()
+                    } else {
+                        crate_dir
+                    };
                     migrations.push(format!(
                         "{}/{}",
-                        migration
-                            .path()
-                            .parent()
-                            .unwrap()
-                            .parent()
-                            .unwrap()
-                            .file_name()
-                            .unwrap()
-                            .to_str()
-                            .unwrap(),
+                        identity_dir,
                         migration.file_name().to_str().unwrap()
                     ));
                 }
@@ -665,7 +679,7 @@ mod tests {
     #[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
     async fn migration_refuses_on_managed_table_ownership_skew() {
         // E3-07: a managed table created with admin (superuser) credentials
-        // is owned by the wrong role; `salsa migrate` must refuse before any
+        // is owned by the wrong role; `mambo migrate` must refuse before any
         // pending DDL, name the table, and emit the exact correction.
         let database = unique_database("ownership");
         create_database(&database).await;

@@ -10,7 +10,7 @@
 //! Dependency boundary (discovery §7): publication facts arrive as typed
 //! input structs; this module never links `gh` (which depends on
 //! `orchestration` — the reverse edge would be a cycle). The adapter that
-//! assembles [`PlanFacts`] from live stores is `salsa-cli`.
+//! assembles [`PlanFacts`] from live stores is `mambo-cli`.
 
 use uuid::Uuid;
 

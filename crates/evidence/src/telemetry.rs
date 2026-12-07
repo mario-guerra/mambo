@@ -1,7 +1,7 @@
 //! OpenTelemetry span helpers for diagnostics.
 //!
 //! The exported attribute constants below are the single source of truth for
-//! SALSA correlation, reference, and GenAI attribute names. Helpers accept
+//! MAMBO correlation, reference, and GenAI attribute names. Helpers accept
 //! typed identifiers, hashes, and metadata; their inputs have no prompt or
 //! response body fields.
 //!
@@ -51,8 +51,8 @@ pub const GEN_AI_USAGE_OUTPUT_TOKENS_ATTRIBUTE: &str = "gen_ai.usage.output_toke
 /// GenAI semantic convention: cached input token count.
 pub const GEN_AI_USAGE_CACHED_INPUT_TOKENS_ATTRIBUTE: &str = "gen_ai.usage.cached_input_tokens";
 
-/// OpenTelemetry service name and instrumentation scope for SALSA.
-pub const SERVICE_NAME: &str = "software-salsa";
+/// OpenTelemetry service name and instrumentation scope for MAMBO.
+pub const SERVICE_NAME: &str = "software-mambo";
 const WORKFLOW_SPAN_NAME: &str = "factory.workflow";
 const STAGE_SPAN_NAME: &str = "factory.stage";
 const AGENT_SPAN_NAME: &str = "factory.agent_subprocess";
@@ -285,7 +285,7 @@ impl fmt::Display for TokenCountOutOfRange {
 
 impl Error for TokenCountOutOfRange {}
 
-/// Configured OpenTelemetry provider used by SALSA span helpers.
+/// Configured OpenTelemetry provider used by MAMBO span helpers.
 #[derive(Clone)]
 pub struct Telemetry {
     provider: SdkTracerProvider,

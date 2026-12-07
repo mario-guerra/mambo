@@ -505,7 +505,7 @@ pub fn approval_eligibility(
     if status == OutcomeStatus::Escalated {
         return Err(if resolve_escalation {
             format!(
-                "escalated plan has no accepted disposition resolution; run: salsa escalation \
+                "escalated plan has no accepted disposition resolution; run: mambo escalation \
                  resolve {request_id} --decision accept --approver <principal> \
                  --disposition-file <path>"
             )

@@ -62,9 +62,9 @@ async fn conditional_resolution_append_is_toctou_safe() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let database = format!("salsa_disposition_test_{}_{}", std::process::id(), suffix);
+    let database = format!("mambo_disposition_test_{}_{}", std::process::id(), suffix);
     let maintenance = PgPool::connect_with(isolated_options(
-        "SALSA_TEST_ADMIN_DATABASE_URL",
+        "MAMBO_TEST_ADMIN_DATABASE_URL",
         "postgres",
     ))
     .await
@@ -75,7 +75,7 @@ async fn conditional_resolution_append_is_toctou_safe() {
         .unwrap();
 
     let migrator = PgPool::connect_with(isolated_options(
-        "SALSA_TEST_MIGRATE_DATABASE_URL",
+        "MAMBO_TEST_MIGRATE_DATABASE_URL",
         &database,
     ))
     .await
@@ -85,7 +85,7 @@ async fn conditional_resolution_append_is_toctou_safe() {
         .await
         .unwrap();
     let writer = PgPool::connect_with(isolated_options(
-        "SALSA_TEST_WRITER_DATABASE_URL",
+        "MAMBO_TEST_WRITER_DATABASE_URL",
         &database,
     ))
     .await

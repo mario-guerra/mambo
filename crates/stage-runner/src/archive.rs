@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 
 /// Domain-separation tag of the canonical tree-content digest. Changing
 /// the serialization is a breaking change and requires a new tag.
-pub const TREE_DIGEST_DOMAIN_TAG: &str = "salsa-publication-tree-v1";
+pub const TREE_DIGEST_DOMAIN_TAG: &str = "mambo-publication-tree-v1";
 
 /// The two canonical git file modes a published tree may contain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

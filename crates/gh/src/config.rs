@@ -2,7 +2,7 @@
 //! (`config/github-app.v1.toml`) and the out-of-repository private key.
 //!
 //! The config carries non-secret operational values only. The App private
-//! key path comes exclusively from the `SALSA_GITHUB_APP_PRIVATE_KEY_PATH`
+//! key path comes exclusively from the `MAMBO_GITHUB_APP_PRIVATE_KEY_PATH`
 //! environment variable; paths inside the worktree and key files readable
 //! by other users are refused so the key can never be committed or leaked
 //! through the repository.
@@ -14,7 +14,7 @@ pub const GITHUB_APP_CONFIG_RELATIVE_PATH: &str = "config/github-app.v1.toml";
 
 /// Environment variable naming the App private key PEM file. This is the
 /// only channel through which key material reaches the publisher.
-pub const PRIVATE_KEY_PATH_ENV: &str = "SALSA_GITHUB_APP_PRIVATE_KEY_PATH";
+pub const PRIVATE_KEY_PATH_ENV: &str = "MAMBO_GITHUB_APP_PRIVATE_KEY_PATH";
 
 /// Validated GitHub App operational configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,7 +170,7 @@ fn is_owner_repo(value: &str) -> bool {
     part_ok(owner) && part_ok(repo) && !repo.contains('/')
 }
 
-/// Resolves the App private key path from `SALSA_GITHUB_APP_PRIVATE_KEY_PATH`
+/// Resolves the App private key path from `MAMBO_GITHUB_APP_PRIVATE_KEY_PATH`
 /// and reads the PEM bytes. Fail-closed: the variable must be set, the file
 /// must exist, it must live outside `worktree_root` (so the key can never be
 /// committed), and on Unix it must not be readable by group or other users.
@@ -224,10 +224,10 @@ mod tests {
 version = 1
 app_client_id = "Iv23liExample"
 installation_id = 12345678
-repository = "mario-guerra/salsa"
+repository = "mario-guerra/mambo"
 api_base_url = "https://api.github.com"
-bot_name = "fab-salsa[bot]"
-bot_email = "1234+fab-salsa[bot]@users.noreply.github.com"
+bot_name = "fab-mambo[bot]"
+bot_email = "1234+fab-mambo[bot]@users.noreply.github.com"
 "#;
 
     #[test]
@@ -235,10 +235,10 @@ bot_email = "1234+fab-salsa[bot]@users.noreply.github.com"
         let config = GitHubAppConfig::from_toml_str(VALID).unwrap();
         assert_eq!(config.app_client_id, "Iv23liExample");
         assert_eq!(config.installation_id, 12345678);
-        assert_eq!(config.repository, "mario-guerra/salsa");
-        assert_eq!(config.repository_name(), "salsa");
+        assert_eq!(config.repository, "mario-guerra/mambo");
+        assert_eq!(config.repository_name(), "mambo");
         assert_eq!(config.api_base_url, "https://api.github.com");
-        assert_eq!(config.bot_name, "fab-salsa[bot]");
+        assert_eq!(config.bot_name, "fab-mambo[bot]");
     }
 
     #[test]
@@ -269,12 +269,12 @@ bot_email = "1234+fab-salsa[bot]@users.noreply.github.com"
     fn non_https_api_base_and_malformed_identities_refuse() {
         let http = VALID.replace("https://api.github.com", "http://api.github.com");
         assert!(GitHubAppConfig::from_toml_str(&http).is_err());
-        let bad_repo = VALID.replace("mario-guerra/salsa", "not-a-repo");
+        let bad_repo = VALID.replace("mario-guerra/mambo", "not-a-repo");
         assert!(GitHubAppConfig::from_toml_str(&bad_repo).is_err());
-        let nested_repo = VALID.replace("mario-guerra/salsa", "a/b/c");
+        let nested_repo = VALID.replace("mario-guerra/mambo", "a/b/c");
         assert!(GitHubAppConfig::from_toml_str(&nested_repo).is_err());
         let bad_email = VALID.replace(
-            "\"1234+fab-salsa[bot]@users.noreply.github.com\"",
+            "\"1234+fab-mambo[bot]@users.noreply.github.com\"",
             "\"not an email\"",
         );
         assert!(GitHubAppConfig::from_toml_str(&bad_email).is_err());

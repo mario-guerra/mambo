@@ -6,21 +6,21 @@
 # service across restarts).
 set -eu
 
-: "${SALSA_CHECKOUT_ROOT:?SALSA_CHECKOUT_ROOT must be set}"
-: "${SALSA_REPOSITORY_ROOT:?SALSA_REPOSITORY_ROOT must be set}"
-RESTATE_ADMIN_URL=${SALSA_RESTATE_ADMIN_URL:-http://restate:9070}
-DEPLOYMENT_URI=${SALSA_DEPLOYMENT_URI:-http://planning-endpoint:9081}
+: "${MAMBO_CHECKOUT_ROOT:?MAMBO_CHECKOUT_ROOT must be set}"
+: "${MAMBO_REPOSITORY_ROOT:?MAMBO_REPOSITORY_ROOT must be set}"
+RESTATE_ADMIN_URL=${MAMBO_RESTATE_ADMIN_URL:-http://restate:9070}
+DEPLOYMENT_URI=${MAMBO_DEPLOYMENT_URI:-http://planning-endpoint:9081}
 
 # Sync the named checkout to the repository HEAD. The workflow reads the
 # pinned checkout as-is (it never fetches), so restart this service to pick
 # up commits made after startup.
-checkout="$SALSA_CHECKOUT_ROOT/${SALSA_CHECKOUT_REF:-salsa}"
+checkout="$MAMBO_CHECKOUT_ROOT/${MAMBO_CHECKOUT_REF:-mambo}"
 if [ ! -d "$checkout/.git" ]; then
   rm -rf "$checkout"
-  git clone --no-local --quiet "$SALSA_REPOSITORY_ROOT" "$checkout"
+  git clone --no-local --quiet "$MAMBO_REPOSITORY_ROOT" "$checkout"
 fi
-head=$(git -C "$SALSA_REPOSITORY_ROOT" rev-parse HEAD)
-git -C "$checkout" fetch --quiet "$SALSA_REPOSITORY_ROOT" "$head"
+head=$(git -C "$MAMBO_REPOSITORY_ROOT" rev-parse HEAD)
+git -C "$checkout" fetch --quiet "$MAMBO_REPOSITORY_ROOT" "$head"
 git -C "$checkout" checkout --detach --quiet "$head"
 echo "checkout $checkout pinned to $head"
 
@@ -62,7 +62,7 @@ while [ "$attempt" -lt 60 ]; do
       # which binary is actually registered (best-effort; the identity
       # handler is read-only and keyless).
       identity=$(curl -s -X POST \
-        "${SALSA_RESTATE_INGRESS_URL:-http://restate:8080}/EndpointIdentity/identity" \
+        "${MAMBO_RESTATE_INGRESS_URL:-http://restate:8080}/EndpointIdentity/identity" \
         -H 'Content-Type: application/json' || true)
       echo "serving build identity: ${identity:-unavailable}"
       # Healthcheck marker: the service is healthy only once registered.

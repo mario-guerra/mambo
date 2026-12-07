@@ -2,14 +2,14 @@
 //!
 //! One disposable-database test drives the full lifecycle through the
 //! blessed consumption path and verifies the three-way digest binding
-//! (gate = approval = consumption) with the same evaluator `salsa check
+//! (gate = approval = consumption) with the same evaluator `mambo check
 //! consistency` uses, after every step:
 //!
 //! approve → consume with the WRONG digest (rejected, nothing recorded) →
 //! consume with the right digest → replay (idempotent, no second
 //! narration) → three-way binding green + evidence chain clean.
 //!
-//! Disposable databases only (explicit `SALSA_TEST_*` credentials,
+//! Disposable databases only (explicit `MAMBO_TEST_*` credentials,
 //! create/drop per test); never the factory database.
 
 use std::{
@@ -72,9 +72,9 @@ where
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let database = format!("salsa_binding_{label}_{}_{}", std::process::id(), suffix);
+    let database = format!("mambo_binding_{label}_{}_{}", std::process::id(), suffix);
     let maintenance = PgPool::connect_with(isolated_options(
-        "SALSA_TEST_ADMIN_DATABASE_URL",
+        "MAMBO_TEST_ADMIN_DATABASE_URL",
         "postgres",
     ))
     .await
@@ -84,7 +84,7 @@ where
         .await
         .unwrap();
     let migrator = PgPool::connect_with(isolated_options(
-        "SALSA_TEST_MIGRATE_DATABASE_URL",
+        "MAMBO_TEST_MIGRATE_DATABASE_URL",
         &database,
     ))
     .await
@@ -98,7 +98,7 @@ where
     }
     migrator.close().await;
     let writer = PgPool::connect_with(isolated_options(
-        "SALSA_TEST_WRITER_DATABASE_URL",
+        "MAMBO_TEST_WRITER_DATABASE_URL",
         &database,
     ))
     .await
@@ -113,7 +113,7 @@ where
 }
 
 /// A v1 planning record whose `architect` stage produced `plan_digest` and
-/// whose `approvals[]` entry narrates the grant — the shape `salsa approve
+/// whose `approvals[]` entry narrates the grant — the shape `mambo approve
 /// plan` leaves behind, seeded directly so the walkthrough exercises the
 /// stores, not the CLI binary.
 fn planning_record(plan_digest: &str) -> Vec<u8> {
@@ -123,7 +123,7 @@ fn planning_record(plan_digest: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-/// Builds the binding inputs exactly the way `salsa check consistency`
+/// Builds the binding inputs exactly the way `mambo check consistency`
 /// does: the request's stored records, its approval rows as plain data,
 /// and a verifying CAS read for every consumed digest.
 async fn binding_report(

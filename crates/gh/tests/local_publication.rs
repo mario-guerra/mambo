@@ -128,8 +128,8 @@ fn run_branch_phase(
         tree,
         digest,
         digest,
-        "salsa-factory",
-        "salsa-factory@localhost",
+        "mambo-factory",
+        "mambo-factory@localhost",
         &scanners(),
     )
 }
@@ -188,7 +188,7 @@ fn a_bare_target_gains_exactly_the_publication_branch() {
             &head,
         ],
     );
-    assert_eq!(identity, "salsa-factory <salsa-factory@localhost>");
+    assert_eq!(identity, "mambo-factory <mambo-factory@localhost>");
 }
 
 #[test]
@@ -258,7 +258,7 @@ fn a_divergent_existing_branch_fails_closed() {
     let request_id = Uuid::now_v7();
     let branch = publication_branch(request_id);
 
-    // Someone already holds salsa/<request-id> with different content.
+    // Someone already holds mambo/<request-id> with different content.
     let squatter = root.path().join("squatter");
     std::fs::create_dir_all(&squatter).unwrap();
     git(&squatter, &["init", "-q"]);

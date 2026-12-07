@@ -39,10 +39,10 @@ fn spawn_backup(dir: &std::path::Path, interval_secs: &str) -> ChildGuard {
     std::fs::create_dir_all(&backups).expect("create backup dir");
     let child = Command::new(env!("CARGO_BIN_EXE_backup"))
         .env_clear()
-        .env("SALSA_BACKUP_ADMIN_DATABASE_URL", UNREACHABLE_ADMIN_URL)
-        .env("SALSA_BACKUP_DIR", backups.as_os_str())
-        .env("SALSA_BACKUP_INTERVAL_SECS", interval_secs)
-        .env("SALSA_BACKUP_COMMAND_TIMEOUT_SECS", "5")
+        .env("MAMBO_BACKUP_ADMIN_DATABASE_URL", UNREACHABLE_ADMIN_URL)
+        .env("MAMBO_BACKUP_DIR", backups.as_os_str())
+        .env("MAMBO_BACKUP_INTERVAL_SECS", interval_secs)
+        .env("MAMBO_BACKUP_COMMAND_TIMEOUT_SECS", "5")
         // The marker derivation honors TMPDIR (the container default is
         // /tmp/backup-ready); each test isolates its own marker.
         .env("TMPDIR", dir.as_os_str())

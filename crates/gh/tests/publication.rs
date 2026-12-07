@@ -7,8 +7,8 @@
 //! containment path — with zero network access.
 //!
 //! `#[ignore]`d: they require a disposable PostgreSQL with the factory
-//! role topology (infra/compose) via `SALSA_TEST_ADMIN_DATABASE_URL`,
-//! `SALSA_TEST_MIGRATE_DATABASE_URL`, and `SALSA_TEST_WRITER_DATABASE_URL`.
+//! role topology (infra/compose) via `MAMBO_TEST_ADMIN_DATABASE_URL`,
+//! `MAMBO_TEST_MIGRATE_DATABASE_URL`, and `MAMBO_TEST_WRITER_DATABASE_URL`.
 
 use std::path::Path;
 use std::str::FromStr;
@@ -59,12 +59,12 @@ struct Disposable {
 
 async fn disposable_db() -> Disposable {
     let database = format!(
-        "salsa_gh_pub_{}_{}",
+        "mambo_gh_pub_{}_{}",
         std::process::id(),
         Uuid::now_v7().simple()
     );
     let maintenance = PgPool::connect_with(isolated_options(
-        "SALSA_TEST_ADMIN_DATABASE_URL",
+        "MAMBO_TEST_ADMIN_DATABASE_URL",
         "postgres",
     ))
     .await
@@ -74,7 +74,7 @@ async fn disposable_db() -> Disposable {
         .await
         .unwrap();
     let migrator = PgPool::connect_with(isolated_options(
-        "SALSA_TEST_MIGRATE_DATABASE_URL",
+        "MAMBO_TEST_MIGRATE_DATABASE_URL",
         &database,
     ))
     .await
@@ -90,7 +90,7 @@ async fn disposable_db() -> Disposable {
     }
     migrator.close().await;
     let writer = PgPool::connect_with(isolated_options(
-        "SALSA_TEST_WRITER_DATABASE_URL",
+        "MAMBO_TEST_WRITER_DATABASE_URL",
         &database,
     ))
     .await
@@ -332,7 +332,7 @@ impl GitHubApi for FakeApi {
             ));
             let pull = PullRequestFacts {
                 number: 7,
-                html_url: "https://github.com/mario-guerra/salsa/pull/7".to_owned(),
+                html_url: "https://github.com/mario-guerra/mambo/pull/7".to_owned(),
                 head_ref: head_ref.to_owned(),
                 head_sha: String::new(),
                 draft: true,
@@ -363,7 +363,7 @@ impl GitHubApi for FakeApi {
             let comment = IssueComment {
                 id: 500 + state.created_comments.len() as u64,
                 body: body.to_owned(),
-                author_login: "fab-salsa[bot]".to_owned(),
+                author_login: "fab-mambo[bot]".to_owned(),
             };
             state.comments.push(comment.clone());
             Ok(comment)
@@ -380,10 +380,10 @@ fn test_config() -> GitHubAppConfig {
     GitHubAppConfig {
         app_client_id: "Iv1.testclient".to_owned(),
         installation_id: 42,
-        repository: "mario-guerra/salsa".to_owned(),
+        repository: "mario-guerra/mambo".to_owned(),
         api_base_url: "https://api.github.com".to_owned(),
-        bot_name: "fab-salsa[bot]".to_owned(),
-        bot_email: "0+fab-salsa[bot]@users.noreply.github.com".to_owned(),
+        bot_name: "fab-mambo[bot]".to_owned(),
+        bot_email: "0+fab-mambo[bot]@users.noreply.github.com".to_owned(),
     }
 }
 
@@ -506,7 +506,7 @@ async fn seed_accepted_execution(pool: &PgPool, base_sha: &str) -> Seeded {
             planning_request_id: Uuid::now_v7(),
             workflow_version: "execution-workflow.v1".to_owned(),
             policy_version: "policy.v1".to_owned(),
-            target_refs: vec![format!("mario-guerra/salsa@{base_sha}")],
+            target_refs: vec![format!("mario-guerra/mambo@{base_sha}")],
             risk_tier: RiskTier::T2,
             budget_usd: 15.0,
             binding_measures: vec![
@@ -566,7 +566,7 @@ async fn run_publish(
     let config = test_config();
     // SALSA-3-02: production scanner resolution against this repository's
     // committed policy files. These gated tests therefore additionally
-    // require the pinned gitleaks on PATH (or SALSA_GITLEAKS_BIN); the
+    // require the pinned gitleaks on PATH (or MAMBO_GITLEAKS_BIN); the
     // published fixture trees carry no Cargo state, so cargo-deny and the
     // advisory database are not exercised here (see tests/scanners.rs).
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -613,7 +613,7 @@ async fn run_publish_local(
 // ---------------------------------------------------------------------
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn publish_creates_branch_draft_pr_comment_record_and_revokes() {
     let db = disposable_db().await;
     let root = tempfile::tempdir().unwrap();
@@ -653,8 +653,8 @@ async fn publish_creates_branch_draft_pr_comment_record_and_revokes() {
     );
     assert_eq!(
         identity,
-        "fab-salsa[bot] <0+fab-salsa[bot]@users.noreply.github.com>|\
-         fab-salsa[bot] <0+fab-salsa[bot]@users.noreply.github.com>"
+        "fab-mambo[bot] <0+fab-mambo[bot]@users.noreply.github.com>|\
+         fab-mambo[bot] <0+fab-mambo[bot]@users.noreply.github.com>"
     );
 
     // Exactly one draft PR from the admitted ticket title, and exactly one
@@ -680,7 +680,7 @@ async fn publish_creates_branch_draft_pr_comment_record_and_revokes() {
         assert!(comment.contains(&seeded.claimed_digest));
         assert!(comment.contains("operator/mario-guerra"));
         assert!(comment.contains("| test |"));
-        assert!(comment.contains("salsa verify-chain"));
+        assert!(comment.contains("mambo verify-chain"));
         assert!(!comment.contains("ghs_faketoken"), "no token in evidence");
     }
 
@@ -703,7 +703,7 @@ async fn publish_creates_branch_draft_pr_comment_record_and_revokes() {
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn replay_returns_the_durable_record_without_minting_again() {
     let db = disposable_db().await;
     let root = tempfile::tempdir().unwrap();
@@ -750,7 +750,7 @@ async fn replay_returns_the_durable_record_without_minting_again() {
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn a_publication_record_with_a_different_digest_is_a_conflict() {
     let db = disposable_db().await;
     let root = tempfile::tempdir().unwrap();
@@ -787,7 +787,7 @@ async fn a_publication_record_with_a_different_digest_is_a_conflict() {
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn an_existing_branch_with_identical_content_is_adopted() {
     let db = disposable_db().await;
     let root = tempfile::tempdir().unwrap();
@@ -846,7 +846,7 @@ async fn an_existing_branch_with_identical_content_is_adopted() {
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn an_existing_branch_with_different_content_fails_closed() {
     let db = disposable_db().await;
     let root = tempfile::tempdir().unwrap();
@@ -911,7 +911,7 @@ async fn an_existing_branch_with_different_content_fails_closed() {
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn a_revocation_failure_is_a_security_event_until_dispositioned() {
     let db = disposable_db().await;
     let root = tempfile::tempdir().unwrap();
@@ -973,7 +973,7 @@ async fn a_revocation_failure_is_a_security_event_until_dispositioned() {
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn the_publication_observation_binds_record_claim_and_envelope() {
     let db = disposable_db().await;
     let root = tempfile::tempdir().unwrap();
@@ -1057,7 +1057,7 @@ async fn authorization_is_refused_before_any_store_or_remote_io() {
 // ---------------------------------------------------------------------
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn local_publication_pushes_branch_records_local_row_and_mints_nothing() {
     let db = disposable_db().await;
     let root = tempfile::tempdir().unwrap();
@@ -1191,7 +1191,7 @@ async fn run_dry_run_local(
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn dry_run_github_renders_full_intent_with_zero_side_effects() {
     let db = disposable_db().await;
     let root = tempfile::tempdir().unwrap();
@@ -1212,7 +1212,7 @@ async fn dry_run_github_renders_full_intent_with_zero_side_effects() {
     };
     assert_eq!(fresh.request_id, seeded.request_id);
     assert_eq!(fresh.target, PublicationTarget::Github);
-    assert_eq!(fresh.target_identity, "mario-guerra/salsa");
+    assert_eq!(fresh.target_identity, "mario-guerra/mambo");
     assert_eq!(fresh.result_tree_digest, seeded.claimed_digest);
     assert_eq!(fresh.branch, publication_branch(seeded.request_id));
     assert_eq!(fresh.pinned_base, base_sha);
@@ -1272,7 +1272,7 @@ async fn dry_run_github_renders_full_intent_with_zero_side_effects() {
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn dry_run_local_renders_intent_then_replay_after_real_publication() {
     let db = disposable_db().await;
     let root = tempfile::tempdir().unwrap();
@@ -1332,7 +1332,7 @@ async fn dry_run_local_renders_intent_then_replay_after_real_publication() {
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn dry_run_refuses_with_the_real_diagnostic_and_zero_side_effects() {
     let db = disposable_db().await;
     let root = tempfile::tempdir().unwrap();

@@ -4,8 +4,8 @@
 //! Every test is `#[ignore]`d because it requires the pinned scanner
 //! toolchain described in `crates/README.md`:
 //!
-//! * gitleaks 8.30.1 on `PATH` (or `SALSA_GITLEAKS_BIN`),
-//! * cargo-deny 0.18.9 on `PATH` (or `SALSA_CARGO_DENY_BIN`),
+//! * gitleaks 8.30.1 on `PATH` (or `MAMBO_GITLEAKS_BIN`),
+//! * cargo-deny 0.18.9 on `PATH` (or `MAMBO_CARGO_DENY_BIN`),
 //! * the pinned RustSec advisory-db clone provisioned under
 //!   `$CARGO_HOME/advisory-dbs` at the exact pinned commit.
 //!
@@ -21,7 +21,7 @@ use gh::scan::{self, ScannerConfig};
 use std::path::Path;
 
 /// Production resolution against this repository's committed policy files
-/// (`.gitleaks.toml`, `deny.toml`), exactly as `salsa publish` performs it.
+/// (`.gitleaks.toml`, `deny.toml`), exactly as `mambo publish` performs it.
 fn scanners() -> ScannerConfig {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     ScannerConfig::resolve(&repo_root).expect("pinned scanner toolchain must be installed")

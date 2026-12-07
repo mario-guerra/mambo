@@ -2,7 +2,7 @@
 //! classifies every credential audit row into exactly one of four states,
 //! verifies publication records against their execution facts, and treats
 //! structural surprises as integrity findings. All IO lives in the caller
-//! (`salsa-cli`); this module sees plain data only.
+//! (`mambo-cli`); this module sees plain data only.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -26,7 +26,7 @@ pub struct PublicationObservation {
     pub terminal_envelope_present: bool,
 }
 
-/// The `credentials` section of `salsa check consistency`.
+/// The `credentials` section of `mambo check consistency`.
 #[derive(Debug, Serialize)]
 pub struct CredentialsReport {
     pub mints_checked: usize,
@@ -136,7 +136,7 @@ pub fn credentials_report(
                 } else {
                     issues.push(format!(
                         "credential defect: mint {} (request {}) recorded {exception:?} and awaits \
-                         an operator disposition (`salsa gh resolve-credential`)",
+                         an operator disposition (`mambo gh resolve-credential`)",
                         row.mint_id, row.request_id
                     ));
                 }
@@ -209,7 +209,7 @@ mod tests {
             mint_id: Uuid::from_u128(id),
             request_id: Uuid::from_u128(id + 1000),
             installation_id: 42,
-            repository: "mario-guerra/salsa".to_owned(),
+            repository: "mario-guerra/mambo".to_owned(),
             permissions: crate::credentials::MINT_PERMISSIONS_JSON.to_owned(),
             minted_at: Utc::now() + Duration::seconds(minted_offset),
             expires_at: Utc::now() + Duration::seconds(expires_offset),
@@ -329,11 +329,11 @@ mod tests {
             PublicationRecord {
                 request_id: Uuid::from_u128(id),
                 result_tree_digest: digest.to_owned(),
-                branch: format!("salsa/{}", Uuid::from_u128(id)),
+                branch: format!("mambo/{}", Uuid::from_u128(id)),
                 head_sha: "a".repeat(40),
                 target: crate::persistence::PublicationTarget::Github,
                 pr_number: Some(7),
-                pr_url: Some("https://github.com/mario-guerra/salsa/pull/7".to_owned()),
+                pr_url: Some("https://github.com/mario-guerra/mambo/pull/7".to_owned()),
                 comment_id: Some(9),
                 created_at: Utc::now(),
             }

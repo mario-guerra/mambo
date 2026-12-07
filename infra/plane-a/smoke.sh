@@ -37,8 +37,8 @@ STAGE_ID="stage-a"
 STAGE_NAME="code"
 SUFFIX="${REQUEST_ID}-${STAGE_ID}"
 STAGE_NET="${NETWORK_PREFIX}-${SUFFIX}"
-PROXY_CONTAINER="salsa-plane-a-proxy-${SUFFIX}"
-STAGE_CONTAINER="salsa-plane-a-${SUFFIX}"
+PROXY_CONTAINER="mambo-plane-a-proxy-${SUFFIX}"
+STAGE_CONTAINER="mambo-plane-a-${SUFFIX}"
 STATE_DIR="${LOG_ROOT}/${SUFFIX}"
 WORKSPACE_ROOT="${LOG_ROOT}/smoke-workspaces"
 WORKSPACE="${WORKSPACE_ROOT}/${SUFFIX}"
@@ -93,7 +93,7 @@ git -C "${WORKSPACE}" checkout -q --detach "${PINNED_REF}"
 # placeholders the sandbox crate substitutes) and validate it natively.
 ALLOWLIST_LINES="$(sed -n 's/^code = \[\(.*\)\]$/\1/p' "${CONFIG}" | head -n 1 \
     | tr ',' '\n' | sed 's/[" ]//g' | sed '/^$/d' \
-    | sed 's/^/acl salsa_allowed_dst dstdomain /')"
+    | sed 's/^/acl mambo_allowed_dst dstdomain /')"
 python3 - "$TEMPLATE" "${STATE_DIR}/squid.conf" <<EOF
 import sys
 template = open(sys.argv[1]).read()
@@ -116,16 +116,16 @@ docker run --rm --entrypoint squid \
 echo "OK: stage policy rendered and natively validated"
 
 docker network create --internal \
-    --label "salsa.request_id=${REQUEST_ID}" --label "salsa.stage_id=${STAGE_ID}" \
-    --label "salsa.stage_name=${STAGE_NAME}" --label "salsa.plane=linux-container" \
+    --label "mambo.request_id=${REQUEST_ID}" --label "mambo.stage_id=${STAGE_ID}" \
+    --label "mambo.stage_name=${STAGE_NAME}" --label "mambo.plane=linux-container" \
     "${STAGE_NET}" >/dev/null
 
 docker create --name "${PROXY_CONTAINER}" \
     --network "${STAGE_NET}" --network-alias "${PROXY_HOST}" \
     -v "${STATE_DIR}/squid.conf:/etc/squid/squid.conf:ro" \
     -v "${STATE_DIR}/log:/var/log/squid" \
-    --label "salsa.request_id=${REQUEST_ID}" --label "salsa.stage_id=${STAGE_ID}" \
-    --label "salsa.stage_name=${STAGE_NAME}" --label "salsa.plane=linux-container" \
+    --label "mambo.request_id=${REQUEST_ID}" --label "mambo.stage_id=${STAGE_ID}" \
+    --label "mambo.stage_name=${STAGE_NAME}" --label "mambo.plane=linux-container" \
     "${PROXY_IMAGE}" >/dev/null
 docker network connect "${EGRESS_NETWORK}" "${PROXY_CONTAINER}"
 docker start "${PROXY_CONTAINER}" >/dev/null
@@ -139,8 +139,8 @@ docker run -d --name "${STAGE_CONTAINER}" \
     -e "http_proxy=http://${PROXY_HOST}:${PROXY_PORT}" \
     -e "https_proxy=http://${PROXY_HOST}:${PROXY_PORT}" \
     -e "NO_PROXY=localhost,127.0.0.1" -e "no_proxy=localhost,127.0.0.1" \
-    --label "salsa.request_id=${REQUEST_ID}" --label "salsa.stage_id=${STAGE_ID}" \
-    --label "salsa.stage_name=${STAGE_NAME}" --label "salsa.plane=linux-container" \
+    --label "mambo.request_id=${REQUEST_ID}" --label "mambo.stage_id=${STAGE_ID}" \
+    --label "mambo.stage_name=${STAGE_NAME}" --label "mambo.plane=linux-container" \
     "${SANDBOX_IMAGE}" >/dev/null
 
 RUNTIME_UID="$(docker exec "${STAGE_CONTAINER}" id -u)"
@@ -167,7 +167,7 @@ if docker exec "${STAGE_CONTAINER}" \
     fail "blocked domain was reachable through the proxy"
 fi
 sleep 1
-DENIAL_LINE="$(grep "verdict=TCP_DENIED" "${STATE_DIR}/log/salsa-access.log" \
+DENIAL_LINE="$(grep "verdict=TCP_DENIED" "${STATE_DIR}/log/mambo-access.log" \
     | grep "dst=${BLOCKED_HOST}" | head -n 1)"
 [[ -n "${DENIAL_LINE}" ]] || fail "no structured denial line for ${BLOCKED_HOST}"
 echo "${DENIAL_LINE}" | grep -q "request_id=${REQUEST_ID}" || fail "denial line missing request_id"

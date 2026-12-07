@@ -11,7 +11,7 @@
 //! Boundaries:
 //! - **Not evidence.** The row is index metadata only; evidence-chain
 //!   semantics (content, hashing, chain) are untouched.
-//! - **Not intake.** `salsa execute` never routes through intake
+//! - **Not intake.** `mambo execute` never routes through intake
 //!   (SALSA-3-24 §6 Amendment); this table is the execution-side analogue
 //!   of the intake row's visibility role, nothing more.
 //! - **Idempotent.** `ON CONFLICT DO NOTHING` under the durable execution

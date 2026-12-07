@@ -55,9 +55,9 @@ fn commit_file(dir: &Path, name: &str, content: &str, message: &str) {
         dir,
         &[
             "-c",
-            "user.name=salsa-test",
+            "user.name=mambo-test",
             "-c",
-            "user.email=salsa-test@example.invalid",
+            "user.email=mambo-test@example.invalid",
             "commit",
             "--quiet",
             "-m",
@@ -156,9 +156,9 @@ fn patch_bundle_with(fixture: &Fixture, files: &[(&str, &str)]) -> Vec<u8> {
         &work,
         &[
             "-c",
-            "user.name=salsa-test",
+            "user.name=mambo-test",
             "-c",
-            "user.email=salsa-test@example.invalid",
+            "user.email=mambo-test@example.invalid",
             "commit",
             "--quiet",
             "-m",
@@ -378,7 +378,7 @@ impl StageSandbox for FakeSandbox {
                 Ok(())
             }
             LaunchBehavior::Timeout => Err(SandboxError::Timeout {
-                container_name: "salsa-plane-a-fake".to_owned(),
+                container_name: "mambo-plane-a-fake".to_owned(),
             }),
         }
     }
@@ -393,7 +393,7 @@ impl StageSandbox for FakeSandbox {
             QuiesceBehavior::Complete => Ok(StageCompletion::Completed),
             QuiesceBehavior::TimedOut => Ok(StageCompletion::TimedOut),
             QuiesceBehavior::Fail => Err(SandboxError::QuiesceFailed {
-                container_name: "salsa-plane-a-fake".to_owned(),
+                container_name: "mambo-plane-a-fake".to_owned(),
                 detail: "proxy refused to die".to_owned(),
             }),
         }
@@ -402,7 +402,7 @@ impl StageSandbox for FakeSandbox {
     fn destroy(&mut self) -> Result<(), SandboxError> {
         if self.fail_destroy {
             return Err(SandboxError::DestroyFailed {
-                container_name: "salsa-plane-a-fake".to_owned(),
+                container_name: "mambo-plane-a-fake".to_owned(),
                 workspace: self.workspace.borrow().clone().unwrap_or_default(),
                 detail: "residual network".to_owned(),
             });
@@ -415,7 +415,7 @@ impl StageSandbox for FakeSandbox {
     }
 
     fn container_name(&self) -> String {
-        "salsa-plane-a-fake".to_owned()
+        "mambo-plane-a-fake".to_owned()
     }
 }
 
@@ -586,7 +586,7 @@ impl WorkloadSupervisor for FakeSupervisor {
                 commit_file(&workspace, "agent.txt", "agent work\n", "agent commit");
             }
             WorkloadScript::ReviewAndSucceed => {
-                let out = workspace.join(".salsa-stage-output");
+                let out = workspace.join(".mambo-stage-output");
                 fs::create_dir_all(&out).unwrap();
                 fs::write(out.join("review.md"), "## Review\nSolid.\n").unwrap();
                 fs::write(
@@ -596,7 +596,7 @@ impl WorkloadSupervisor for FakeSupervisor {
                 .unwrap();
             }
             WorkloadScript::BadReviewAndSucceed => {
-                let out = workspace.join(".salsa-stage-output");
+                let out = workspace.join(".mambo-stage-output");
                 fs::create_dir_all(&out).unwrap();
                 fs::write(out.join("review.md"), "## Review\n").unwrap();
                 fs::write(
@@ -634,9 +634,9 @@ impl WorkloadSupervisor for FakeSupervisor {
                     &workspace,
                     &[
                         "-c",
-                        "user.name=salsa-test",
+                        "user.name=mambo-test",
                         "-c",
-                        "user.email=salsa-test@example.invalid",
+                        "user.email=mambo-test@example.invalid",
                         "commit",
                         "--quiet",
                         "-m",
@@ -652,9 +652,9 @@ impl WorkloadSupervisor for FakeSupervisor {
                     &workspace,
                     &[
                         "-c",
-                        "user.name=salsa-test",
+                        "user.name=mambo-test",
                         "-c",
-                        "user.email=salsa-test@example.invalid",
+                        "user.email=mambo-test@example.invalid",
                         "commit",
                         "--quiet",
                         "-m",
@@ -943,7 +943,7 @@ fn code_happy_path_shares_one_deadline_and_orders_the_lifecycle() {
     // The token travels only in the explicit environment, never in argv.
     let environment = harness.sandbox.launch_environment.clone().unwrap();
     assert_eq!(
-        environment.get(&OsString::from("SALSA_STAGE_TOKEN")),
+        environment.get(&OsString::from("MAMBO_STAGE_TOKEN")),
         Some(&OsString::from("fake-bearer-token-value"))
     );
     {
@@ -1088,7 +1088,7 @@ fn test_stage_is_deterministic_with_exit_derived_verdicts() {
                     "exec".to_owned(),
                     "-w".to_owned(),
                     "/workspace".to_owned(),
-                    "salsa-plane-a-fake".to_owned()
+                    "mambo-plane-a-fake".to_owned()
                 ]
             );
             assert!(argv.iter().all(|arg| !arg.contains("codex")));
@@ -1278,7 +1278,7 @@ fn test_stage_prechecks_declarations_and_refuses_undeclared_test_edits() {
         assert!(detail.contains(&format!("{name} [test-path]")), "{detail}");
     }
     assert!(
-        detail.contains(".salsa/deletion-declarations.toml"),
+        detail.contains(".mambo/deletion-declarations.toml"),
         "{detail}"
     );
 
@@ -1307,7 +1307,7 @@ fn test_stage_precheck_admits_exactly_declared_test_edits() {
         &fixture,
         &[
             ("crates/model-gateway/tests/facade.rs", "fn modified() {}\n"),
-            (".salsa/deletion-declarations.toml", &declaration),
+            (".mambo/deletion-declarations.toml", &declaration),
         ],
     );
     let mut harness = Harness::with_fixture("test", WorkloadScript::Exit(0), fixture, Some(patch));
@@ -1360,7 +1360,7 @@ fn fix_stage_instructions_carry_the_declarations_contract_for_policed_diffs() {
         "{instructions}"
     );
     assert!(instructions.contains("`crates/model-gateway/tests/facade.rs` [test-path]"));
-    assert!(instructions.contains(".salsa/deletion-declarations.toml"));
+    assert!(instructions.contains(".mambo/deletion-declarations.toml"));
     assert!(instructions.contains(&format!("base = \"{}\"", harness.fixture.base)));
 }
 

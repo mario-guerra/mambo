@@ -128,8 +128,8 @@ async fn real_workflow_store_spans_and_attribution_are_consistent_and_corruption
         .expect("FACTORY_MIGRATE_DATABASE_URL must identify factory_migrate");
     let writer_url = std::env::var("FACTORY_WRITER_DATABASE_URL")
         .expect("FACTORY_WRITER_DATABASE_URL must identify factory_writer");
-    let attribution_url = std::env::var("SALSA_ATTRIBUTION_DATABASE_URL")
-        .expect("SALSA_ATTRIBUTION_DATABASE_URL must identify factory_writer");
+    let attribution_url = std::env::var("MAMBO_ATTRIBUTION_DATABASE_URL")
+        .expect("MAMBO_ATTRIBUTION_DATABASE_URL must identify factory_writer");
     let mut test_lock = PgConnection::connect(&migrate_url)
         .await
         .expect("migration connection");

@@ -1,4 +1,4 @@
-//! `salsa status <ticket>` — the ticket-centric rollup (SALSA-3-33).
+//! `mambo status <ticket>` — the ticket-centric rollup (SALSA-3-33).
 //!
 //! A thin adapter over [`::runs::RunsStore::ticket_status`]: parse the
 //! selector, resolve `FACTORY_WRITER_DATABASE_URL`, call the library,

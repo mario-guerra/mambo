@@ -886,9 +886,9 @@ fn sse_response(model: &str, response: &crate::ProviderResponse) -> Response {
     let total = usage.input_tokens.saturating_add(usage.output_tokens);
     let cached = usage.cached_input_tokens.unwrap_or(0);
     let body = format!(
-        "data: {{\"id\":\"chatcmpl-salsa\",\"object\":\"chat.completion.chunk\",\"model\":{model},\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":{content}}},\"finish_reason\":null}}]}}\n\n\
-         data: {{\"id\":\"chatcmpl-salsa\",\"object\":\"chat.completion.chunk\",\"model\":{model},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":{finish}}}]}}\n\n\
-         data: {{\"id\":\"chatcmpl-salsa\",\"object\":\"chat.completion.chunk\",\"model\":{model},\"choices\":[],\"usage\":{{\"prompt_tokens\":{input},\"completion_tokens\":{output},\"total_tokens\":{total},\"prompt_tokens_details\":{{\"cached_tokens\":{cached}}}}}}}\n\n\
+        "data: {{\"id\":\"chatcmpl-mambo\",\"object\":\"chat.completion.chunk\",\"model\":{model},\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":{content}}},\"finish_reason\":null}}]}}\n\n\
+         data: {{\"id\":\"chatcmpl-mambo\",\"object\":\"chat.completion.chunk\",\"model\":{model},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":{finish}}}]}}\n\n\
+         data: {{\"id\":\"chatcmpl-mambo\",\"object\":\"chat.completion.chunk\",\"model\":{model},\"choices\":[],\"usage\":{{\"prompt_tokens\":{input},\"completion_tokens\":{output},\"total_tokens\":{total},\"prompt_tokens_details\":{{\"cached_tokens\":{cached}}}}}}}\n\n\
          data: [DONE]\n\n",
         input = usage.input_tokens,
         output = usage.output_tokens,

@@ -49,13 +49,13 @@ impl DisposableStore {
             .as_nanos();
         let ordinal = DISAMBIGUATOR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let database = format!(
-            "salsa_decomposition_test_{}_{}_{}",
+            "mambo_decomposition_test_{}_{}_{}",
             std::process::id(),
             suffix,
             ordinal
         );
         let maintenance = PgPool::connect_with(isolated_options(
-            "SALSA_TEST_ADMIN_DATABASE_URL",
+            "MAMBO_TEST_ADMIN_DATABASE_URL",
             "postgres",
         ))
         .await
@@ -66,7 +66,7 @@ impl DisposableStore {
             .unwrap();
         maintenance.close().await;
         let migrator = PgPool::connect_with(isolated_options(
-            "SALSA_TEST_MIGRATE_DATABASE_URL",
+            "MAMBO_TEST_MIGRATE_DATABASE_URL",
             &database,
         ))
         .await
@@ -79,7 +79,7 @@ impl DisposableStore {
         .unwrap();
         migrator.close().await;
         let writer = PgPool::connect_with(isolated_options(
-            "SALSA_TEST_WRITER_DATABASE_URL",
+            "MAMBO_TEST_WRITER_DATABASE_URL",
             &database,
         ))
         .await
@@ -109,7 +109,7 @@ impl DisposableStore {
         drop(store);
         writer.close().await;
         let maintenance = PgPool::connect_with(isolated_options(
-            "SALSA_TEST_ADMIN_DATABASE_URL",
+            "MAMBO_TEST_ADMIN_DATABASE_URL",
             "postgres",
         ))
         .await
@@ -250,7 +250,7 @@ impl Fixture {
             contract_root: root.join("contracts/stages"),
             // run_decomposition_local receives the store directly; the URL
             // field is only consumed by the serving entry point.
-            artifact_database_url: std::env::var("SALSA_TEST_WRITER_DATABASE_URL")
+            artifact_database_url: std::env::var("MAMBO_TEST_WRITER_DATABASE_URL")
                 .unwrap_or_default(),
         }
     }

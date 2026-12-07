@@ -342,7 +342,7 @@ mod tests {
             planning_request_id: Uuid::now_v7(),
             workflow_version: "execution-workflow.v1".to_owned(),
             policy_version: "policy.v1".to_owned(),
-            target_refs: vec![format!("mario-guerra/salsa@{}", "a".repeat(40))],
+            target_refs: vec![format!("mario-guerra/mambo@{}", "a".repeat(40))],
             risk_tier: RiskTier::T2,
             budget_usd: 15.0,
             binding_measures: vec![

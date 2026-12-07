@@ -398,7 +398,7 @@ mod tests {
     fn redaction_scrubs_every_credential_class_before_persistence() {
         let environment = BTreeMap::from([
             (
-                OsString::from("SALSA_PROVIDER_API_KEY"),
+                OsString::from("MAMBO_PROVIDER_API_KEY"),
                 OsString::from("sk-live-apikey-123456"),
             ),
             (
@@ -410,7 +410,7 @@ mod tests {
                 OsString::from("hunter2-postgres"),
             ),
             (
-                OsString::from("SALSA_STAGE_NAME"),
+                OsString::from("MAMBO_STAGE_NAME"),
                 OsString::from("code"), // not a credential key: must survive
             ),
         ]);

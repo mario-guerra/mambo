@@ -1,8 +1,8 @@
-# SALSA GitHub App operational configuration v1 (SALSA-2-13).
+# MAMBO GitHub App operational configuration v1 (SALSA-2-13).
 #
 # Non-secret operational values only. The App private key NEVER lives in
-# this file or anywhere in the repository: `salsa publish` reads its
-# filesystem path exclusively from the SALSA_GITHUB_APP_PRIVATE_KEY_PATH
+# this file or anywhere in the repository: `mambo publish` reads its
+# filesystem path exclusively from the MAMBO_GITHUB_APP_PRIVATE_KEY_PATH
 # environment variable and refuses paths inside the worktree or files
 # readable by other users.
 #
@@ -21,7 +21,7 @@ app_client_id = "Iv23liaPRIdhiDnqdOUu"
 installation_id = 185423479
 
 # The sole repository this factory publishes to, in owner/repo form.
-repository = "mario-guerra/salsa"
+repository = "mario-guerra/mambo"
 
 # GitHub REST API base. https is mandatory; the loader rejects anything else.
 api_base_url = "https://api.github.com"

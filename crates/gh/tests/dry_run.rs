@@ -1,4 +1,4 @@
-//! SALSA-3-06: the read-only branch-planning phase of `salsa publish
+//! SALSA-3-06: the read-only branch-planning phase of `mambo publish
 //! --dry-run` — guard parity with real admission and zero target
 //! mutations, proven against real local Git remotes.
 //!
@@ -182,8 +182,8 @@ fn planning_over_an_existing_identical_branch_reports_adoption() {
         &tree,
         &digest,
         &digest,
-        "salsa-factory",
-        "salsa-factory@localhost",
+        "mambo-factory",
+        "mambo-factory@localhost",
         &scanners(),
     )
     .unwrap();
@@ -205,7 +205,7 @@ fn planning_over_a_divergent_branch_fails_closed_without_mutation() {
     let request_id = Uuid::now_v7();
     let branch = publication_branch(request_id);
 
-    // Someone already holds salsa/<request-id> with different content.
+    // Someone already holds mambo/<request-id> with different content.
     let squatter = root.path().join("squatter");
     std::fs::create_dir_all(&squatter).unwrap();
     git(&squatter, &["init", "-q"]);

@@ -1,6 +1,6 @@
 //! Publication of one completed execution request (SALSA-2-13, extended
 //! by SALSA-3-08): verify the durable execution facts, assemble the
-//! result-tree commit on the pinned base, and push `salsa/<request-id>`
+//! result-tree commit on the pinned base, and push `mambo/<request-id>`
 //! to the selected target. The local target (ADR-0010's golden path)
 //! pushes to an operator-configured local Git repository with zero
 //! GitHub credentials and zero GitHub API calls; the GitHub target
@@ -52,21 +52,21 @@ const TICKET_DIGEST_MEASURE_PREFIX: &str = "admission.ticket_digest=";
 /// The stable, machine-findable marker identifying the single evidence
 /// comment of a publication.
 pub fn publication_marker(request_id: Uuid) -> String {
-    format!("<!-- salsa-publication:{request_id} -->")
+    format!("<!-- mambo-publication:{request_id} -->")
 }
 
 /// The deterministic publication branch of a request.
 pub fn publication_branch(request_id: Uuid) -> String {
-    format!("salsa/{request_id}")
+    format!("mambo/{request_id}")
 }
 
 /// Commit identity of local-target publications (SALSA-3-08): the local
 /// golden path requires no GitHub App configuration, so authorship is a
 /// fixed factory identity. Provenance is anchored by the result-tree
 /// digest in the commit message, never by authorship.
-pub const LOCAL_BOT_NAME: &str = "salsa-factory";
+pub const LOCAL_BOT_NAME: &str = "mambo-factory";
 /// See [`LOCAL_BOT_NAME`].
-pub const LOCAL_BOT_EMAIL: &str = "salsa-factory@localhost";
+pub const LOCAL_BOT_EMAIL: &str = "mambo-factory@localhost";
 
 /// Where to publish. The `Local` variant structurally carries no GitHub
 /// API handle, App configuration, or credential inputs: the golden path
@@ -473,7 +473,7 @@ pub async fn publish(context: PublishContext<'_>) -> Result<PublicationFacts, Pu
 /// The outcome of the target-agnostic branch phase.
 #[derive(Debug)]
 pub struct BranchOutcome {
-    /// The head commit of `salsa/<request-id>` on the target.
+    /// The head commit of `mambo/<request-id>` on the target.
     pub head_sha: String,
     /// False when an existing identical branch was adopted without any
     /// ref update.
@@ -484,7 +484,7 @@ pub struct BranchOutcome {
 /// performing it (SALSA-3-06).
 #[derive(Debug)]
 pub enum BranchAction {
-    /// `salsa/<request-id>` does not exist: publication would push a new
+    /// `mambo/<request-id>` does not exist: publication would push a new
     /// commit parented on the pinned base.
     Push,
     /// The branch already exists with identical canonical tree content;
@@ -503,7 +503,7 @@ pub struct BranchPlan {
 
 /// The deterministic commit message of a publication branch.
 pub fn publication_commit_message(request_id: Uuid, claimed_digest: &str) -> String {
-    format!("SALSA publication {request_id}\n\nresult-tree {claimed_digest}")
+    format!("MAMBO publication {request_id}\n\nresult-tree {claimed_digest}")
 }
 
 /// The read-only prefix of the branch phase, shared verbatim between
@@ -602,7 +602,7 @@ pub fn plan_branch(
 /// evaluation over the pinned base, then content-anchored create-or-adopt
 /// of the publication branch. Runs entirely in an isolated temporary
 /// workspace; the target is touched only as a remote, and the only
-/// possible mutation is the non-forced creation of `salsa/<request-id>`.
+/// possible mutation is the non-forced creation of `mambo/<request-id>`.
 /// `token` is `None` for local path remotes.
 #[allow(clippy::too_many_arguments)]
 pub fn admit_and_push_branch(
@@ -665,7 +665,7 @@ pub fn admit_and_push_branch(
 /// The deterministic body of the draft publication pull request.
 pub fn pull_request_body(request_id: Uuid, claimed_digest: &str) -> String {
     format!(
-        "Automated SALSA publication.\n\n\
+        "Automated MAMBO publication.\n\n\
          - Request: `{request_id}`\n- Result tree: `{claimed_digest}`\n"
     )
 }
@@ -1154,7 +1154,7 @@ pub fn render_publication_comment(
 ) -> String {
     let mut body = String::new();
     body.push_str(&publication_marker(request_id));
-    body.push_str("\n## SALSA publication evidence\n\n");
+    body.push_str("\n## MAMBO publication evidence\n\n");
     body.push_str(&format!("- Request: `{request_id}`\n"));
     body.push_str(&format!("- Result tree: `{result_tree_digest}`\n"));
     body.push_str(&format!("- Final operation stage: `{final_stage}`\n\n"));
@@ -1211,7 +1211,7 @@ pub fn render_publication_comment(
     }
 
     body.push_str(&format!(
-        "\n### Verify locally\n\n```\nsalsa verify-chain\nsalsa evidence {request_id} --verify\n```\n"
+        "\n### Verify locally\n\n```\nmambo verify-chain\nmambo evidence {request_id} --verify\n```\n"
     ));
     body
 }
@@ -1245,8 +1245,8 @@ mod tests {
         let id = Uuid::from_u128(7);
         assert_eq!(
             publication_marker(id),
-            format!("<!-- salsa-publication:{id} -->")
+            format!("<!-- mambo-publication:{id} -->")
         );
-        assert_eq!(publication_branch(id), format!("salsa/{id}"));
+        assert_eq!(publication_branch(id), format!("mambo/{id}"));
     }
 }

@@ -7,9 +7,9 @@
 //! `#[ignore]`d: per the disposable-database convention (E3-06,
 //! `crates/dashboard/tests/dashboard_postgres.rs` precedent) every test
 //! provisions its own scratch database from
-//! `SALSA_TEST_ADMIN_DATABASE_URL`, applies the migrations via
-//! `SALSA_TEST_MIGRATE_DATABASE_URL`, exercises the server through its
-//! production `read_only_pool` over `SALSA_TEST_WRITER_DATABASE_URL`,
+//! `MAMBO_TEST_ADMIN_DATABASE_URL`, applies the migrations via
+//! `MAMBO_TEST_MIGRATE_DATABASE_URL`, exercises the server through its
+//! production `read_only_pool` over `MAMBO_TEST_WRITER_DATABASE_URL`,
 //! then drops the database and asserts zero residue. No test here ever
 //! touches a database named `factory`.
 
@@ -25,7 +25,7 @@ use sqlx::{Connection, PgConnection, PgPool};
 use uuid::Uuid;
 
 // ---------------------------------------------------------------------
-// Disposable scratch-database harness (SALSA_TEST_*_DATABASE_URL
+// Disposable scratch-database harness (MAMBO_TEST_*_DATABASE_URL
 // convention, copied from crates/dashboard/tests/dashboard_postgres.rs).
 // ---------------------------------------------------------------------
 
@@ -45,7 +45,7 @@ fn ensure_not_factory(database: &str, source: &str) -> Result<(), String> {
 /// Unique, bounded (≤ 63 bytes), `[a-z0-9_]`-safe scratch identifier.
 fn scratch_database_name() -> String {
     format!(
-        "salsa_mcp_operator_{}_{}",
+        "mambo_mcp_operator_{}_{}",
         std::process::id(),
         Uuid::now_v7().simple()
     )
@@ -105,15 +105,15 @@ async fn try_in_scratch_database(
 ) -> Result<(), tokio::task::JoinError> {
     let database = scratch_database_name();
     let mut admin =
-        PgConnection::connect(&guarded_url("SALSA_TEST_ADMIN_DATABASE_URL", "postgres"))
+        PgConnection::connect(&guarded_url("MAMBO_TEST_ADMIN_DATABASE_URL", "postgres"))
             .await
             .expect("admin connection");
     sqlx::raw_sql(&format!("CREATE DATABASE {database} OWNER factory_migrate"))
         .execute(&mut admin)
         .await
         .expect("provision: create scratch database");
-    let migrate_url = guarded_url("SALSA_TEST_MIGRATE_DATABASE_URL", &database);
-    let writer_url = guarded_url("SALSA_TEST_WRITER_DATABASE_URL", &database);
+    let migrate_url = guarded_url("MAMBO_TEST_MIGRATE_DATABASE_URL", &database);
+    let writer_url = guarded_url("MAMBO_TEST_WRITER_DATABASE_URL", &database);
 
     let outcome = tokio::spawn(async move {
         let migrate = PgPool::connect(&migrate_url).await.expect("migrate pool");
@@ -474,7 +474,7 @@ fn assert_not_found(outcome: Result<Value, ToolFailure>, expected_kind: &str, co
 // ---------------------------------------------------------------------
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn every_tool_answers_and_unknown_ids_are_typed_not_found() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -661,7 +661,7 @@ async fn every_tool_answers_and_unknown_ids_are_typed_not_found() {
 // ---------------------------------------------------------------------
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn rearm_eligibility_computes_the_three_disposition_paths() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -729,7 +729,7 @@ async fn rearm_eligibility_computes_the_three_disposition_paths() {
 // ---------------------------------------------------------------------
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn transcript_tool_matches_the_shared_dashboard_path_byte_for_byte() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -813,7 +813,7 @@ async fn transcript_tool_matches_the_shared_dashboard_path_byte_for_byte() {
 // ---------------------------------------------------------------------
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn bounds_hold_and_binary_artifacts_are_refused() {
     in_scratch_database(|db| {
         Box::pin(async move {

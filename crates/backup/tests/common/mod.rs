@@ -29,7 +29,7 @@ pub fn test_config(admin_url: &str, dir: &Path, extra: &[(&str, &str)]) -> Confi
     let mut vars = HashMap::from([
         (ENV_ADMIN_DATABASE_URL.to_owned(), admin_url.to_owned()),
         (
-            "SALSA_BACKUP_DIR".to_owned(),
+            "MAMBO_BACKUP_DIR".to_owned(),
             dir.to_string_lossy().into_owned(),
         ),
     ]);

@@ -1,6 +1,6 @@
 //! Validated environment configuration (SALSA-3-23 discovery §10.2).
-//! With only `SALSA_BACKUP_ADMIN_DATABASE_URL` set, every other knob
-//! takes a usable default: `/var/lib/salsa/backups`, a 21 600 s (6 h)
+//! With only `MAMBO_BACKUP_ADMIN_DATABASE_URL` set, every other knob
+//! takes a usable default: `/var/lib/mambo/backups`, a 21 600 s (6 h)
 //! interval — the documented RPO — retention of the last 7 verified
 //! dumps, and a 1 800 s per-command timeout. Invalid values fail startup
 //! with a message that never echoes a secret.
@@ -9,13 +9,13 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
 
-pub const ENV_ADMIN_DATABASE_URL: &str = "SALSA_BACKUP_ADMIN_DATABASE_URL";
-pub const ENV_BACKUP_DIR: &str = "SALSA_BACKUP_DIR";
-pub const ENV_INTERVAL_SECS: &str = "SALSA_BACKUP_INTERVAL_SECS";
-pub const ENV_RETAIN_VERIFIED: &str = "SALSA_BACKUP_RETAIN_VERIFIED";
-pub const ENV_COMMAND_TIMEOUT_SECS: &str = "SALSA_BACKUP_COMMAND_TIMEOUT_SECS";
+pub const ENV_ADMIN_DATABASE_URL: &str = "MAMBO_BACKUP_ADMIN_DATABASE_URL";
+pub const ENV_BACKUP_DIR: &str = "MAMBO_BACKUP_DIR";
+pub const ENV_INTERVAL_SECS: &str = "MAMBO_BACKUP_INTERVAL_SECS";
+pub const ENV_RETAIN_VERIFIED: &str = "MAMBO_BACKUP_RETAIN_VERIFIED";
+pub const ENV_COMMAND_TIMEOUT_SECS: &str = "MAMBO_BACKUP_COMMAND_TIMEOUT_SECS";
 
-const DEFAULT_BACKUP_DIR: &str = "/var/lib/salsa/backups";
+const DEFAULT_BACKUP_DIR: &str = "/var/lib/mambo/backups";
 const READY_MARKER_NAME: &str = "backup-ready";
 
 /// A configuration failure. Messages name the offending variable and the
@@ -249,7 +249,7 @@ mod tests {
         assert_eq!(config.command_timeout_secs, 1_800);
         assert_eq!(
             config.manifest_path(),
-            PathBuf::from("/var/lib/salsa/backups/manifest.jsonl")
+            PathBuf::from("/var/lib/mambo/backups/manifest.jsonl")
         );
         let params = config.pg_params().unwrap();
         assert_eq!(

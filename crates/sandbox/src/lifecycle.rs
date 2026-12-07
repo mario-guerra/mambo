@@ -1225,7 +1225,7 @@ mod tests {
 
     fn fixture(tag: &str) -> Fixture {
         let root = std::env::temp_dir().join(format!(
-            "salsa-sandbox-lc-{tag}-{}-{:?}",
+            "mambo-sandbox-lc-{tag}-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
@@ -1235,7 +1235,7 @@ mod tests {
         fs::write(
             root.join("infra/plane-a/docker-compose.yml"),
             format!(
-                "x-plane-a:\n  registry_endpoint: \"127.0.0.1:5010\"\n  sandbox_repository: \"127.0.0.1:5010/salsa/plane-a-sandbox\"\n  egress_network: \"salsa-plane-a-egress\"\n  proxy_image: \"docker.io/ubuntu/squid@sha256:{DIGEST}\"\n"
+                "x-plane-a:\n  registry_endpoint: \"127.0.0.1:5010\"\n  sandbox_repository: \"127.0.0.1:5010/mambo/plane-a-sandbox\"\n  egress_network: \"mambo-plane-a-egress\"\n  proxy_image: \"docker.io/ubuntu/squid@sha256:{DIGEST}\"\n"
             ),
         )
         .expect("compose");
@@ -1244,11 +1244,11 @@ mod tests {
 version = "plane-a.v1"
 compose_file = "infra/plane-a/docker-compose.yml"
 [sandbox_image]
-reference = "127.0.0.1:5010/salsa/plane-a-sandbox@sha256:{DIGEST}"
+reference = "127.0.0.1:5010/mambo/plane-a-sandbox@sha256:{DIGEST}"
 [proxy]
 image = "docker.io/ubuntu/squid@sha256:{DIGEST}"
-internal_network_prefix = "salsa-plane-a-net"
-egress_network = "salsa-plane-a-egress"
+internal_network_prefix = "mambo-plane-a-net"
+egress_network = "mambo-plane-a-egress"
 host = "proxy"
 port = 3128
 denial_log_root = "state"
@@ -1337,9 +1337,9 @@ test = ["crates.io"]
         let runner = FakeRunner::new(happy_responder);
         let handle = launch_happy(&fixture, &runner);
 
-        assert_eq!(handle.container_name(), "salsa-plane-a-r1-s1");
-        assert_eq!(handle.proxy_container_name(), "salsa-plane-a-proxy-r1-s1");
-        assert_eq!(handle.network_name(), "salsa-plane-a-net-r1-s1");
+        assert_eq!(handle.container_name(), "mambo-plane-a-r1-s1");
+        assert_eq!(handle.proxy_container_name(), "mambo-plane-a-proxy-r1-s1");
+        assert_eq!(handle.network_name(), "mambo-plane-a-net-r1-s1");
 
         let calls = runner.calls();
         let find = |needle: &str| {
@@ -1354,36 +1354,36 @@ test = ["crates.io"]
         // the stage container last.
         let validate = find("--entrypoint squid");
         let network = find("network create --internal");
-        let proxy_create = find("docker create --name salsa-plane-a-proxy-r1-s1");
-        let connect = find("network connect salsa-plane-a-egress salsa-plane-a-proxy-r1-s1");
-        let start = find("docker start salsa-plane-a-proxy-r1-s1");
-        let sandbox = find("docker run -d --name salsa-plane-a-r1-s1");
+        let proxy_create = find("docker create --name mambo-plane-a-proxy-r1-s1");
+        let connect = find("network connect mambo-plane-a-egress mambo-plane-a-proxy-r1-s1");
+        let start = find("docker start mambo-plane-a-proxy-r1-s1");
+        let sandbox = find("docker run -d --name mambo-plane-a-r1-s1");
         assert!(validate < network && network < proxy_create);
         assert!(proxy_create < connect && connect < start && start < sandbox);
 
         // The rendered policy exists and carries exactly the stage policy.
         let rendered =
             fs::read_to_string(handle.proxy_state_dir().join("squid.conf")).expect("policy");
-        assert!(rendered.contains("acl salsa_allowed_dst dstdomain github.com"));
+        assert!(rendered.contains("acl mambo_allowed_dst dstdomain github.com"));
         assert!(rendered.contains("request_id=r1 stage_id=s1 stage_name=code"));
 
         // The stage container joins ONLY the internal network with proxy
         // env, workspace mount, labels, and no privilege escape hatches.
         let run_line = &calls[sandbox];
-        assert!(run_line.contains("--network salsa-plane-a-net-r1-s1"));
-        assert!(!run_line.contains("salsa-plane-a-egress"));
+        assert!(run_line.contains("--network mambo-plane-a-net-r1-s1"));
+        assert!(!run_line.contains("mambo-plane-a-egress"));
         assert!(run_line.contains("-e HTTP_PROXY=http://proxy:3128"));
         assert!(run_line.contains("-e NO_PROXY=localhost,127.0.0.1"));
         assert!(run_line.contains(":/workspace"));
-        assert!(run_line.contains("--label salsa.request_id=r1"));
-        assert!(run_line.contains("--label salsa.stage_name=code"));
-        assert!(run_line.contains("--label salsa.plane=linux-container"));
+        assert!(run_line.contains("--label mambo.request_id=r1"));
+        assert!(run_line.contains("--label mambo.stage_name=code"));
+        assert!(run_line.contains("--label mambo.plane=linux-container"));
         assert!(run_line.contains(&format!("@sha256:{DIGEST}")));
         assert!(!run_line.contains("--privileged"));
         assert!(!run_line.contains("docker.sock"));
         // Proxy is the only dual-homed resource.
-        assert!(calls[proxy_create].contains("--network salsa-plane-a-net-r1-s1"));
-        assert!(calls[connect].contains("salsa-plane-a-egress"));
+        assert!(calls[proxy_create].contains("--network mambo-plane-a-net-r1-s1"));
+        assert!(calls[connect].contains("mambo-plane-a-egress"));
     }
 
     /// Gap #100: readiness is accept()-verified, not process-state-only.
@@ -1418,7 +1418,7 @@ test = ["crates.io"]
             .expect("probe recorded");
         let sandbox = calls
             .iter()
-            .position(|c| c.starts_with("docker run -d --name salsa-plane-a-r1-s1"))
+            .position(|c| c.starts_with("docker run -d --name mambo-plane-a-r1-s1"))
             .expect("stage container started");
         assert!(last_probe < sandbox, "stage starts after proxy accepts");
         drop(handle);
@@ -1469,17 +1469,17 @@ test = ["crates.io"]
         .expect("launch succeeds");
         let rendered =
             fs::read_to_string(handle.proxy_state_dir().join("squid.conf")).expect("policy");
-        assert!(rendered.contains("acl salsa_gateway_dst dstdomain host.docker.internal"));
-        assert!(rendered.contains("acl salsa_gateway_port port 43117"));
-        assert!(rendered.contains("http_access deny salsa_connect salsa_gateway_port"));
-        assert!(rendered.contains("http_access allow salsa_gateway_dst salsa_gateway_port"));
+        assert!(rendered.contains("acl mambo_gateway_dst dstdomain host.docker.internal"));
+        assert!(rendered.contains("acl mambo_gateway_port port 43117"));
+        assert!(rendered.contains("http_access deny mambo_connect mambo_gateway_port"));
+        assert!(rendered.contains("http_access allow mambo_gateway_dst mambo_gateway_port"));
         destroy_with(&runner, &handle).expect("destroy");
 
         let plain_fixture = fixture("no-gateway");
         let handle = launch_happy(&plain_fixture, &runner);
         let rendered =
             fs::read_to_string(handle.proxy_state_dir().join("squid.conf")).expect("policy");
-        assert!(!rendered.contains("salsa_gateway"));
+        assert!(!rendered.contains("mambo_gateway"));
     }
 
     #[test]
@@ -1671,7 +1671,7 @@ test = ["crates.io"]
         fs::write(
             fixture.root.join("infra/plane-a/docker-compose.yml"),
             format!(
-                "x-plane-a:\n  registry_endpoint: \"127.0.0.1:5010\"\n  sandbox_repository: \"127.0.0.1:5010/salsa/plane-a-sandbox\"\n  egress_network: \"other-egress\"\n  proxy_image: \"docker.io/ubuntu/squid@sha256:{DIGEST}\"\n"
+                "x-plane-a:\n  registry_endpoint: \"127.0.0.1:5010\"\n  sandbox_repository: \"127.0.0.1:5010/mambo/plane-a-sandbox\"\n  egress_network: \"other-egress\"\n  proxy_image: \"docker.io/ubuntu/squid@sha256:{DIGEST}\"\n"
             ),
         )
         .expect("compose");
@@ -1725,12 +1725,12 @@ test = ["crates.io"]
         assert!(
             calls
                 .iter()
-                .any(|c| c == "docker rm -f salsa-plane-a-proxy-r1-s1")
+                .any(|c| c == "docker rm -f mambo-plane-a-proxy-r1-s1")
         );
         assert!(
             calls
                 .iter()
-                .any(|c| c == "docker network rm salsa-plane-a-net-r1-s1")
+                .any(|c| c == "docker network rm mambo-plane-a-net-r1-s1")
         );
         assert!(!fixture.root.join("state/r1-s1").exists());
         assert!(!workspace_path.exists());
@@ -1822,25 +1822,25 @@ test = ["crates.io"]
         assert_eq!(
             result,
             Err(SandboxError::Timeout {
-                container_name: "salsa-plane-a-r1-s1".to_owned()
+                container_name: "mambo-plane-a-r1-s1".to_owned()
             })
         );
         let calls = runner.calls();
-        assert!(calls.iter().any(|c| c == "docker kill salsa-plane-a-r1-s1"));
+        assert!(calls.iter().any(|c| c == "docker kill mambo-plane-a-r1-s1"));
         assert!(
             calls
                 .iter()
-                .any(|c| c == "docker rm -f salsa-plane-a-r1-s1")
+                .any(|c| c == "docker rm -f mambo-plane-a-r1-s1")
         );
         assert!(
             calls
                 .iter()
-                .any(|c| c == "docker rm -f salsa-plane-a-proxy-r1-s1")
+                .any(|c| c == "docker rm -f mambo-plane-a-proxy-r1-s1")
         );
         assert!(
             calls
                 .iter()
-                .any(|c| c == "docker network rm salsa-plane-a-net-r1-s1")
+                .any(|c| c == "docker network rm mambo-plane-a-net-r1-s1")
         );
         assert!(!handle.workspace_path().exists());
         assert!(!handle.proxy_state_dir().exists());
@@ -1848,7 +1848,7 @@ test = ["crates.io"]
         assert_eq!(
             wait_with(&runner, &handle),
             Err(SandboxError::Timeout {
-                container_name: "salsa-plane-a-r1-s1".to_owned()
+                container_name: "mambo-plane-a-r1-s1".to_owned()
             })
         );
         assert_eq!(destroy_with(&runner, &handle), Ok(()));
@@ -1875,8 +1875,8 @@ test = ["crates.io"]
         let runner = FakeRunner::new(happy_responder);
         let handle = launch_happy(&fixture, &runner);
         let failing = FakeRunner::new(|line, args| {
-            if line == "docker rm -f salsa-plane-a-r1-s1"
-                || line == "docker container inspect salsa-plane-a-r1-s1"
+            if line == "docker rm -f mambo-plane-a-r1-s1"
+                || line == "docker container inspect mambo-plane-a-r1-s1"
             {
                 // Removal fails and the container is verifiably still there.
                 if line.starts_with("docker rm") {
@@ -1960,28 +1960,28 @@ test = ["crates.io"]
         assert!(
             calls
                 .iter()
-                .any(|c| c == "docker rm -f salsa-plane-a-r1-s1")
+                .any(|c| c == "docker rm -f mambo-plane-a-r1-s1")
         );
         assert!(
             calls
                 .iter()
-                .any(|c| c == "docker rm -f salsa-plane-a-proxy-r1-s1")
+                .any(|c| c == "docker rm -f mambo-plane-a-proxy-r1-s1")
         );
         assert!(
             calls
                 .iter()
-                .any(|c| c == "docker network rm salsa-plane-a-net-r1-s1")
+                .any(|c| c == "docker network rm mambo-plane-a-net-r1-s1")
         );
         // Absence of every runtime resource is verified, never inferred.
         assert!(
             calls
                 .iter()
-                .any(|c| c == "docker container inspect salsa-plane-a-r1-s1")
+                .any(|c| c == "docker container inspect mambo-plane-a-r1-s1")
         );
         assert!(
             calls
                 .iter()
-                .any(|c| c == "docker network inspect salsa-plane-a-net-r1-s1")
+                .any(|c| c == "docker network inspect mambo-plane-a-net-r1-s1")
         );
         // The workspace (and stage proxy state) survive quiescence.
         assert!(handle.workspace_path().exists());
@@ -2013,7 +2013,7 @@ test = ["crates.io"]
         let fixture = fixture("quiesce-fail");
         // The stage container survives `rm -f`: absence verification sees it.
         let runner = FakeRunner::new(|line, args| {
-            if line == "docker container inspect salsa-plane-a-r1-s1" {
+            if line == "docker container inspect mambo-plane-a-r1-s1" {
                 ExecOutput::ok("[{}]\n")
             } else {
                 happy_responder(line, args)
@@ -2025,8 +2025,8 @@ test = ["crates.io"]
         assert_eq!(
             result,
             Err(SandboxError::QuiesceFailed {
-                container_name: "salsa-plane-a-r1-s1".to_owned(),
-                detail: "container salsa-plane-a-r1-s1 still present".to_owned(),
+                container_name: "mambo-plane-a-r1-s1".to_owned(),
+                detail: "container mambo-plane-a-r1-s1 still present".to_owned(),
             })
         );
         // No terminal state was recorded; the workspace is untouched.
@@ -2069,16 +2069,16 @@ test = ["crates.io"]
         let result = wait_and_quiesce_until_with(&runner, &handle, Instant::now());
         assert_eq!(result, Ok(StageCompletion::TimedOut));
         let calls = runner.calls();
-        assert!(calls.iter().any(|c| c == "docker kill salsa-plane-a-r1-s1"));
+        assert!(calls.iter().any(|c| c == "docker kill mambo-plane-a-r1-s1"));
         assert!(
             calls
                 .iter()
-                .any(|c| c == "docker rm -f salsa-plane-a-r1-s1")
+                .any(|c| c == "docker rm -f mambo-plane-a-r1-s1")
         );
         assert!(
             calls
                 .iter()
-                .any(|c| c == "docker network rm salsa-plane-a-net-r1-s1")
+                .any(|c| c == "docker network rm mambo-plane-a-net-r1-s1")
         );
         // Timeout retains the workspace for best-effort export (E2-15).
         assert!(handle.workspace_path().exists());
@@ -2103,7 +2103,7 @@ test = ["crates.io"]
         assert_eq!(
             result.expect_err("pre-expired deadline must fail"),
             SandboxError::Timeout {
-                container_name: "salsa-plane-a-r1-s1".to_owned()
+                container_name: "mambo-plane-a-r1-s1".to_owned()
             }
         );
         assert!(runner.calls().is_empty(), "no Docker work may start");
@@ -2127,7 +2127,7 @@ test = ["crates.io"]
         assert_eq!(
             result.expect_err("hung launch must time out"),
             SandboxError::Timeout {
-                container_name: "salsa-plane-a-r1-s1".to_owned()
+                container_name: "mambo-plane-a-r1-s1".to_owned()
             }
         );
         // Partial resources were removed under the post-expiry grace and
@@ -2136,17 +2136,17 @@ test = ["crates.io"]
         assert!(
             calls
                 .iter()
-                .any(|c| c == "docker rm -f salsa-plane-a-proxy-r1-s1")
+                .any(|c| c == "docker rm -f mambo-plane-a-proxy-r1-s1")
         );
         assert!(
             calls
                 .iter()
-                .any(|c| c == "docker network rm salsa-plane-a-net-r1-s1")
+                .any(|c| c == "docker network rm mambo-plane-a-net-r1-s1")
         );
         assert!(
             calls
                 .iter()
-                .any(|c| c == "docker container inspect salsa-plane-a-proxy-r1-s1")
+                .any(|c| c == "docker container inspect mambo-plane-a-proxy-r1-s1")
         );
     }
 
@@ -2177,7 +2177,7 @@ test = ["crates.io"]
         assert_eq!(
             result.expect_err("unready proxy must time out at the deadline"),
             SandboxError::Timeout {
-                container_name: "salsa-plane-a-r1-s1".to_owned()
+                container_name: "mambo-plane-a-r1-s1".to_owned()
             }
         );
         // Far below the fixed 50 × 100ms readiness window: the deadline,
@@ -2205,7 +2205,7 @@ test = ["crates.io"]
         )
         .expect("launch succeeds");
         assert_eq!(handle.deadline, deadline);
-        assert_eq!(handle.container_name(), "salsa-plane-a-r1-s1");
+        assert_eq!(handle.container_name(), "mambo-plane-a-r1-s1");
         assert_eq!(
             wait_and_quiesce_until_with(&runner, &handle, deadline),
             Ok(StageCompletion::Completed)

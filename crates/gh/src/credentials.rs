@@ -93,7 +93,7 @@ pub async fn mint_credential(
 }
 
 /// How finalization ended. `Failed` is a security event: the caller must
-/// exit non-success and the defect stays visible in `salsa check
+/// exit non-success and the defect stays visible in `mambo check
 /// consistency` until an operator disposition (N10/N10a).
 #[derive(Debug)]
 pub enum RevocationOutcome {

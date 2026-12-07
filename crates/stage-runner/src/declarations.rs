@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::archive::{TreeFile, ValidatedTree};
 
 /// Repository-relative path of the declarations file the guard reads.
-pub const DECLARATIONS_PATH: &str = ".salsa/deletion-declarations.toml";
+pub const DECLARATIONS_PATH: &str = ".mambo/deletion-declarations.toml";
 const DELETION: &str = "deletion";
 const TEST_PATH: &str = "test-path";
 const TEST_FUNCTION: &str = "test-function";

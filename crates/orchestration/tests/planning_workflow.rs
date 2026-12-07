@@ -53,13 +53,13 @@ impl DisposableStore {
             .as_nanos();
         let ordinal = DISAMBIGUATOR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let database = format!(
-            "salsa_planning_test_{}_{}_{}",
+            "mambo_planning_test_{}_{}_{}",
             std::process::id(),
             suffix,
             ordinal
         );
         let maintenance = PgPool::connect_with(isolated_options(
-            "SALSA_TEST_ADMIN_DATABASE_URL",
+            "MAMBO_TEST_ADMIN_DATABASE_URL",
             "postgres",
         ))
         .await
@@ -70,7 +70,7 @@ impl DisposableStore {
             .unwrap();
         maintenance.close().await;
         let migrator = PgPool::connect_with(isolated_options(
-            "SALSA_TEST_MIGRATE_DATABASE_URL",
+            "MAMBO_TEST_MIGRATE_DATABASE_URL",
             &database,
         ))
         .await
@@ -83,7 +83,7 @@ impl DisposableStore {
         .unwrap();
         migrator.close().await;
         let writer = PgPool::connect_with(isolated_options(
-            "SALSA_TEST_WRITER_DATABASE_URL",
+            "MAMBO_TEST_WRITER_DATABASE_URL",
             &database,
         ))
         .await
@@ -113,7 +113,7 @@ impl DisposableStore {
         drop(store);
         writer.close().await;
         let maintenance = PgPool::connect_with(isolated_options(
-            "SALSA_TEST_ADMIN_DATABASE_URL",
+            "MAMBO_TEST_ADMIN_DATABASE_URL",
             "postgres",
         ))
         .await
@@ -190,7 +190,7 @@ impl Fixture {
             contract_root: root.join("contracts/stages"),
             // run_local receives the store directly; the URL field is only
             // consumed by the serving entry point.
-            artifact_database_url: std::env::var("SALSA_TEST_WRITER_DATABASE_URL")
+            artifact_database_url: std::env::var("MAMBO_TEST_WRITER_DATABASE_URL")
                 .unwrap_or_default(),
         }
     }
@@ -818,7 +818,7 @@ async fn answered_clarification_resumes_the_same_run_at_revise() {
     // The planning harness provisions the artifact store only; the resume
     // chain walk also needs the evidence store in the same scratch database.
     let migrator = PgPool::connect_with(isolated_options(
-        "SALSA_TEST_MIGRATE_DATABASE_URL",
+        "MAMBO_TEST_MIGRATE_DATABASE_URL",
         &db.database,
     ))
     .await
@@ -1066,7 +1066,7 @@ async fn answered_clarification_resumes_the_same_run_at_revise() {
 
 #[test]
 fn removed_artifact_root_variable_is_absent_from_sources_and_scripts() {
-    let needle = format!("SALSA_ARTIFACT_{}", "ROOT");
+    let needle = format!("MAMBO_ARTIFACT_{}", "ROOT");
     let crates_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut offenders = Vec::new();
     scan(&crates_root, &needle, &mut offenders);

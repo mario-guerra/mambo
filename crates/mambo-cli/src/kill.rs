@@ -1,4 +1,4 @@
-//! `salsa kill` — the operator kill switch (SALSA-3-03, audit row 1.6).
+//! `mambo kill` — the operator kill switch (SALSA-3-03, audit row 1.6).
 //!
 //! Kills one request (or, with `--all --yes`, every request with a
 //! non-terminal invocation): fences its durable Restate invocation(s)
@@ -40,13 +40,13 @@ use uuid::Uuid;
 
 use crate::{DATABASE_URL_ENV, NOT_FOUND_EXIT_CODE, identity_check::load_repository_policy};
 
-/// The operator principal variable `salsa plan` already uses for
+/// The operator principal variable `mambo plan` already uses for
 /// `requester.principal`; the kill approval is recorded under the same
 /// resolved identity.
-const OPERATOR_PRINCIPAL_ENV: &str = "SALSA_OPERATOR_PRINCIPAL";
+const OPERATOR_PRINCIPAL_ENV: &str = "MAMBO_OPERATOR_PRINCIPAL";
 /// Restate admin API base; `infra/compose/docker-compose.yml` binds the
 /// pinned `restatedev/restate:1.8.1` admin port host-side at 127.0.0.1:9070.
-pub(crate) const RESTATE_ADMIN_URL_ENV: &str = "SALSA_RESTATE_ADMIN_URL";
+pub(crate) const RESTATE_ADMIN_URL_ENV: &str = "MAMBO_RESTATE_ADMIN_URL";
 pub(crate) const DEFAULT_RESTATE_ADMIN_URL: &str = "http://127.0.0.1:9070";
 /// Bounded admin-API timeout (existing CLI HTTP use sets explicit bounds;
 /// every admin call is small and local).
@@ -63,10 +63,10 @@ const OPERATOR_KILL_GATE: &str = "operator-kill";
 /// (`crates/sandbox/src/names.rs:36`); consumed here as a documented
 /// literal because a `sandbox` dependency edge would rewrite `Cargo.lock`,
 /// which SALSA-3-03 freezes. Pinned by tests on both sides.
-const REQUEST_ID_LABEL: &str = "salsa.request_id";
+const REQUEST_ID_LABEL: &str = "mambo.request_id";
 /// Stage-identity Docker label (`crates/sandbox/src/names.rs:37`), used to
 /// attribute container compensations to their owning stage.
-const STAGE_ID_LABEL: &str = "salsa.stage_id";
+const STAGE_ID_LABEL: &str = "mambo.stage_id";
 
 /// Provenance versions for reconstructed kill evidence, mirroring the
 /// owning workflow lane (test-pinned against the orchestration constants).
@@ -118,7 +118,7 @@ pub(crate) struct FenceAttempt {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ContainerRow {
     pub id: String,
-    /// The container's `salsa.stage_id` label when it is a UUIDv7 (the
+    /// The container's `mambo.stage_id` label when it is a UUIDv7 (the
     /// compensation `stage_id` the frozen schema requires).
     pub stage_id: Option<Uuid>,
 }
@@ -258,7 +258,7 @@ pub(crate) trait RestatePort {
 }
 
 pub(crate) trait ContainerPort {
-    /// Live containers labeled `salsa.request_id=<request_id>`.
+    /// Live containers labeled `mambo.request_id=<request_id>`.
     fn list(&self, request_id: Uuid) -> Result<Vec<ContainerRow>, String>;
     /// Best-effort stop of one container.
     fn stop(&self, container_id: &str) -> Result<(), String>;
@@ -752,7 +752,7 @@ impl ContainerPort for DockerContainerPort {
     }
 }
 
-/// Parses one `docker ps --format '{{.ID}}\t{{.Label "salsa.stage_id"}}'`
+/// Parses one `docker ps --format '{{.ID}}\t{{.Label "mambo.stage_id"}}'`
 /// line; the stage label is kept only when it is a UUIDv7 (the only form
 /// the frozen compensation schema accepts).
 pub(crate) fn parse_container_line(line: &str) -> ContainerRow {
@@ -1798,7 +1798,7 @@ mod tests {
             "type": "plan",
             "requester": {"principal": "operator/mario-guerra", "kind": "human"},
             "purpose": "test purpose",
-            "targets": [{"repo": "mario-guerra/salsa", "ref": "abc123", "paths": ["a.md"]}],
+            "targets": [{"repo": "mario-guerra/mambo", "ref": "abc123", "paths": ["a.md"]}],
             "outcome": "a plan",
             "risk": {"tier": "T0", "reversibility": "reversible"},
             "authority": {"max_credential_ttl_seconds": 300},
@@ -2270,7 +2270,7 @@ mod tests {
         assert_eq!(record["policy"]["risk_tier"], "T0");
         assert_eq!(
             record["provenance"]["target_refs"],
-            json!(["mario-guerra/salsa@abc123"])
+            json!(["mario-guerra/mambo@abc123"])
         );
     }
 
@@ -2355,8 +2355,8 @@ mod tests {
         // Producer: crates/sandbox/src/names.rs:34-41 (pinned by that
         // crate's own tests). A dependency edge would rewrite Cargo.lock,
         // so the convention is pinned here by literal instead.
-        assert_eq!(REQUEST_ID_LABEL, "salsa.request_id");
-        assert_eq!(STAGE_ID_LABEL, "salsa.stage_id");
+        assert_eq!(REQUEST_ID_LABEL, "mambo.request_id");
+        assert_eq!(STAGE_ID_LABEL, "mambo.stage_id");
     }
 
     #[test]
@@ -2415,7 +2415,7 @@ mod tests {
     /// execution envelope's own digest and its parent plan; refusal
     /// semantics (unknown, ambiguous, missing parent) are preserved.
     #[test]
-    #[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+    #[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
     fn execution_requests_resolve_through_the_cas_with_refusals_preserved() {
         use std::str::FromStr as _;
 
@@ -2428,13 +2428,13 @@ mod tests {
 
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         let database = format!(
-            "salsa_kill_{}_{}",
+            "mambo_kill_{}_{}",
             std::process::id(),
             Uuid::now_v7().simple()
         );
         let (maintenance, writer) = runtime.block_on(async {
             let maintenance =
-                sqlx::PgPool::connect_with(isolated("SALSA_TEST_ADMIN_DATABASE_URL", "postgres"))
+                sqlx::PgPool::connect_with(isolated("MAMBO_TEST_ADMIN_DATABASE_URL", "postgres"))
                     .await
                     .unwrap();
             sqlx::raw_sql(&format!("CREATE DATABASE {database} OWNER factory_migrate"))
@@ -2442,7 +2442,7 @@ mod tests {
                 .await
                 .unwrap();
             let migrator =
-                sqlx::PgPool::connect_with(isolated("SALSA_TEST_MIGRATE_DATABASE_URL", &database))
+                sqlx::PgPool::connect_with(isolated("MAMBO_TEST_MIGRATE_DATABASE_URL", &database))
                     .await
                     .unwrap();
             for sql in [
@@ -2454,7 +2454,7 @@ mod tests {
             }
             migrator.close().await;
             let writer =
-                sqlx::PgPool::connect_with(isolated("SALSA_TEST_WRITER_DATABASE_URL", &database))
+                sqlx::PgPool::connect_with(isolated("MAMBO_TEST_WRITER_DATABASE_URL", &database))
                     .await
                     .unwrap();
             (maintenance, writer)

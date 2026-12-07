@@ -6,10 +6,10 @@
 //!
 //! `#[ignore]`d: per the disposable-database convention (E3-06,
 //! `crates/runs/tests/runs_postgres.rs` precedent) every test provisions
-//! its own scratch database from `SALSA_TEST_ADMIN_DATABASE_URL`, applies
-//! the migrations via `SALSA_TEST_MIGRATE_DATABASE_URL`, exercises the
+//! its own scratch database from `MAMBO_TEST_ADMIN_DATABASE_URL`, applies
+//! the migrations via `MAMBO_TEST_MIGRATE_DATABASE_URL`, exercises the
 //! dashboard through its production `read_only_pool` over
-//! `SALSA_TEST_WRITER_DATABASE_URL`, then drops the database and asserts
+//! `MAMBO_TEST_WRITER_DATABASE_URL`, then drops the database and asserts
 //! zero residue. No test here ever touches a database named `factory`.
 
 use std::future::Future;
@@ -28,7 +28,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 // ---------------------------------------------------------------------
-// Disposable scratch-database harness (SALSA_TEST_*_DATABASE_URL
+// Disposable scratch-database harness (MAMBO_TEST_*_DATABASE_URL
 // convention, copied from crates/runs/tests/runs_postgres.rs).
 // ---------------------------------------------------------------------
 
@@ -50,7 +50,7 @@ fn ensure_not_factory(database: &str, source: &str) -> Result<(), String> {
 /// Unique, bounded (≤ 63 bytes), `[a-z0-9_]`-safe scratch identifier.
 fn scratch_database_name() -> String {
     format!(
-        "salsa_dashboard_{}_{}",
+        "mambo_dashboard_{}_{}",
         std::process::id(),
         Uuid::now_v7().simple()
     )
@@ -115,15 +115,15 @@ async fn try_in_scratch_database(
 ) -> Result<(), tokio::task::JoinError> {
     let database = scratch_database_name();
     let mut admin =
-        PgConnection::connect(&guarded_url("SALSA_TEST_ADMIN_DATABASE_URL", "postgres"))
+        PgConnection::connect(&guarded_url("MAMBO_TEST_ADMIN_DATABASE_URL", "postgres"))
             .await
             .expect("admin connection");
     sqlx::raw_sql(&format!("CREATE DATABASE {database} OWNER factory_migrate"))
         .execute(&mut admin)
         .await
         .expect("provision: create scratch database");
-    let migrate_url = guarded_url("SALSA_TEST_MIGRATE_DATABASE_URL", &database);
-    let writer_url = guarded_url("SALSA_TEST_WRITER_DATABASE_URL", &database);
+    let migrate_url = guarded_url("MAMBO_TEST_MIGRATE_DATABASE_URL", &database);
+    let writer_url = guarded_url("MAMBO_TEST_WRITER_DATABASE_URL", &database);
 
     let outcome = tokio::spawn(async move {
         let migrate = PgPool::connect(&migrate_url).await.expect("migrate pool");
@@ -345,7 +345,7 @@ fn grouped(value: i64) -> String {
 // ---------------------------------------------------------------------
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn index_serves_counts_and_rows_from_the_same_snapshot() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -388,7 +388,7 @@ async fn index_serves_counts_and_rows_from_the_same_snapshot() {
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn filtered_view_keeps_full_header_counts_from_one_list() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -415,7 +415,7 @@ async fn filtered_view_keeps_full_header_counts_from_one_list() {
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn detail_page_matches_the_library_show() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -456,7 +456,7 @@ async fn detail_page_matches_the_library_show() {
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn unknown_but_well_formed_run_id_is_404() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -471,7 +471,7 @@ async fn unknown_but_well_formed_run_id_is_404() {
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn index_links_resolve_to_the_matching_detail_page() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -501,7 +501,7 @@ async fn index_links_resolve_to_the_matching_detail_page() {
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn spend_page_matches_the_library_report() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -537,7 +537,7 @@ async fn spend_page_matches_the_library_report() {
 // ---------------------------------------------------------------------
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn dashboard_pool_cannot_write_while_the_writer_pool_can() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -589,7 +589,7 @@ async fn seed_artifact(db: &ScratchDb, digest: &str, content: &[u8], media_type:
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn artifact_route_serves_stored_bytes_with_inline_text_content_type() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -630,7 +630,7 @@ async fn artifact_route_serves_stored_bytes_with_inline_text_content_type() {
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn artifact_route_answers_404_for_missing_and_malformed_digests() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -660,7 +660,7 @@ const RUN_IN_FLIGHT2: &str = "44444444-4444-7444-8444-444444444444";
 const STAGE_OPEN: &str = "019b0000-0000-7000-8000-0000000000d2";
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn heartbeat_renders_from_attribution_rows_for_open_runs_only() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -707,7 +707,7 @@ async fn heartbeat_renders_from_attribution_rows_for_open_runs_only() {
 /// change — the `/progress.json` fingerprint for that run differs before
 /// and after the insert, while an untouched run's fingerprint does not.
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn progress_fingerprint_changes_when_an_attribution_row_lands() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -759,7 +759,7 @@ async fn progress_fingerprint_changes_when_an_attribution_row_lands() {
 /// inspection view; a run without operation rows keeps the existing
 /// layout.
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn detail_renders_the_stage_attempt_history_from_execution_operations() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -845,7 +845,7 @@ async fn detail_renders_the_stage_attempt_history_from_execution_operations() {
 /// orchestration, attribution, transcript, and artifact rows; unknown
 /// attempts are 404.
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn stage_view_renders_metadata_transcript_and_inline_review_artifacts() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -960,7 +960,7 @@ async fn stage_view_renders_metadata_transcript_and_inline_review_artifacts() {
 /// lines raw — auto-refreshes only while the stage is open, and is
 /// reachable from the run detail page.
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn transcript_page_renders_the_tail_and_is_linked_from_the_detail_page() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -1095,7 +1095,7 @@ async fn transcript_page_renders_the_tail_and_is_linked_from_the_detail_page() {
 /// per-stage transcript drill-down renders the labeled request/response
 /// rows, open (still refreshing) since no operation row can close them.
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn planning_stage_transcripts_render_without_an_operation_row() {
     const STAGE_PLANNING: &str = "019b0000-0000-7000-8000-0000000000d9";
     in_scratch_database(|db| {
@@ -1174,7 +1174,7 @@ async fn planning_stage_transcripts_render_without_an_operation_row() {
 /// transcript route — the capability probe takes the empty path instead
 /// of erroring.
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn transcript_surface_degrades_cleanly_without_the_tables() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -1365,7 +1365,7 @@ async fn seed_pipeline(db: &ScratchDb) {
 /// child execution URL redirects to it while per-stage drill-down routes
 /// keep serving their own content.
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn unified_pipeline_page_spans_both_planes() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -1470,7 +1470,7 @@ async fn unified_pipeline_page_spans_both_planes() {
 /// keeps header tallies consistent with the collapsed rows across
 /// filters.
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn index_collapses_pipelines_and_flags_orphans() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -1548,7 +1548,7 @@ async fn index_collapses_pipelines_and_flags_orphans() {
 /// with its ordinal — and every generation's URL redirects to the same
 /// unified page.
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn re_armed_pipeline_groups_every_generation() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -1642,7 +1642,7 @@ fn banner_count(page: &str) -> usize {
 /// banner per run, and every waiting-on-operator banner embeds the
 /// literal request id in its copyable command.
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn run_pages_render_exactly_one_banner_per_queue_state() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -1776,7 +1776,7 @@ async fn run_pages_render_exactly_one_banner_per_queue_state() {
 /// the compact owed-action chip and the header tally counts exactly
 /// those rows.
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn index_marks_waiting_rows_and_tallies_owed_actions() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -1856,7 +1856,7 @@ const STAGE_FPY: &str = "019b0000-0000-7000-8000-0000000000e0";
 /// schema predates the execution plane, and is honest about an empty
 /// population.
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn index_renders_first_pass_yield_from_first_review_verdicts() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -1962,10 +1962,10 @@ async fn index_renders_first_pass_yield_from_first_review_verdicts() {
 // ---------------------------------------------------------------------
 
 /// Applies the factory-owned `request_measures` table (migration
-/// `salsa-cli/0002_request_measures.sql`) to the scratch schema.
+/// `mambo-cli/0002_request_measures.sql`) to the scratch schema.
 async fn apply_request_measures_migration(db: &ScratchDb) {
     sqlx::raw_sql(include_str!(
-        "../../salsa-cli/migrations/0002_request_measures.sql"
+        "../../mambo-cli/migrations/0002_request_measures.sql"
     ))
     .execute(&db.migrate)
     .await
@@ -1990,7 +1990,7 @@ async fn seed_measure(db: &ScratchDb, request_id: &str, measure: &str) {
 /// recommendation and its fired signals read-only; a run in the same
 /// schema without measures renders no advisory section.
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn detail_renders_the_recorded_ticket_shape_advisory() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -2038,7 +2038,7 @@ async fn detail_renders_the_recorded_ticket_shape_advisory() {
 /// The `signals=none` sentinel of an unremarkable single-pipeline run
 /// renders the recommendation with no signal rows.
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn detail_renders_a_single_pipeline_advisory_without_signal_rows() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -2067,7 +2067,7 @@ async fn detail_renders_a_single_pipeline_advisory_without_signal_rows() {
 /// this file) renders the detail page unchanged — the capability probe
 /// takes the empty path instead of erroring.
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn ticket_shape_surface_degrades_cleanly_without_the_table() {
     in_scratch_database(|db| {
         Box::pin(async move {

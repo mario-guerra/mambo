@@ -2,7 +2,7 @@
 //! discovery §7): append-only JSONL, one compact object per attempt,
 //! produced by this crate and consumed read-only by the alerter's backup
 //! check. Serde field declaration order is the stable wire key order —
-//! do not reorder fields. The schema is code-owned (the `salsa-alert.v1`
+//! do not reorder fields. The schema is code-owned (the `mambo-alert.v2`
 //! precedent); nothing is added to the locked `contracts/schemas/`.
 
 use std::io::Write;

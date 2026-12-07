@@ -26,7 +26,7 @@
 //!   admission, branch/PR/comment create-or-adopt idempotency, the
 //!   durable publication record, and guaranteed credential finalization.
 //! * [`check`] — the pure `credentials` consistency section consumed by
-//!   `salsa check consistency`.
+//!   `mambo check consistency`.
 //! * [`scan`] — fail-closed secret (gitleaks) and dependency-advisory
 //!   (cargo-deny) guards at publication admission (SALSA-3-02).
 

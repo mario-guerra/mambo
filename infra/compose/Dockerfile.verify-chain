@@ -6,9 +6,9 @@ COPY crates /workspace/crates
 COPY contracts /workspace/contracts
 
 WORKDIR /workspace/crates
-RUN cargo build --release --package salsa-cli
+RUN cargo build --release --package mambo-cli
 
 FROM alpine:3.20
-COPY --from=builder /workspace/crates/target/release/salsa /usr/local/bin/salsa
+COPY --from=builder /workspace/crates/target/release/mambo /usr/local/bin/mambo
 
 ENTRYPOINT ["/bin/sh", "-c"]

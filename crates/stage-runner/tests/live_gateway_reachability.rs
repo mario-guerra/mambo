@@ -234,9 +234,9 @@ fn pinned_agent_reaches_the_facade_through_the_sandbox_proxy() {
         &repo,
         &[
             "-c",
-            "user.name=salsa-live",
+            "user.name=mambo-live",
             "-c",
-            "user.email=salsa-live@example.invalid",
+            "user.email=mambo-live@example.invalid",
             "commit",
             "--quiet",
             "-m",

@@ -7,8 +7,8 @@
 //!
 //! `#[ignore]`d (the same opt-in convention as `live_codex_conformance`):
 //! requires the pinned runtime binary on the host — at
-//! `$SALSA_CLAUDE_RUNTIME_BIN`, or the operator-pinned default
-//! `~/.salsa-runtimes/claude-code-2.1.331/claude-darwin-arm64`. Run with:
+//! `$MAMBO_CLAUDE_RUNTIME_BIN`, or the operator-pinned default
+//! `~/.mambo-runtimes/claude-code-2.1.331/claude-darwin-arm64`. Run with:
 //! `cargo test -p model-gateway --test live_claude_conformance -- --ignored --nocapture`
 //!
 //! The runtime's nonessential probes (`/v1/me`, token counting, …) 404 at
@@ -55,14 +55,14 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
-/// The pinned runtime binary: `$SALSA_CLAUDE_RUNTIME_BIN` when set, else
+/// The pinned runtime binary: `$MAMBO_CLAUDE_RUNTIME_BIN` when set, else
 /// the operator-pinned install location from the capture procedure.
 fn runtime_binary() -> PathBuf {
-    if let Ok(path) = std::env::var("SALSA_CLAUDE_RUNTIME_BIN") {
+    if let Ok(path) = std::env::var("MAMBO_CLAUDE_RUNTIME_BIN") {
         return PathBuf::from(path);
     }
     let home = std::env::var("HOME").expect("HOME is set");
-    Path::new(&home).join(".salsa-runtimes/claude-code-2.1.331/claude-darwin-arm64")
+    Path::new(&home).join(".mambo-runtimes/claude-code-2.1.331/claude-darwin-arm64")
 }
 
 /// The exact conformant Messages SSE reply shape the capture listener
@@ -145,7 +145,7 @@ async fn pinned_claude_completes_a_turn_against_the_messages_facade() {
     let binary = runtime_binary();
     assert!(
         binary.is_file(),
-        "pinned runtime binary not found at {} (set SALSA_CLAUDE_RUNTIME_BIN)",
+        "pinned runtime binary not found at {} (set MAMBO_CLAUDE_RUNTIME_BIN)",
         binary.display()
     );
 
@@ -190,7 +190,7 @@ async fn pinned_claude_completes_a_turn_against_the_messages_facade() {
     // itself: the base URL carries NO `/v1` suffix.
     let base_url = format!("http://{}", facade.local_addr());
     let custom_headers = format!(
-        "x-salsa-request-id: {}\nx-salsa-stage-id: {}\nx-salsa-stage-name: {}",
+        "x-mambo-request-id: {}\nx-mambo-stage-id: {}\nx-mambo-stage-name: {}",
         identity.request_id, identity.stage_id, identity.stage_name
     );
     // The permitted headless invocation from the capture procedure /

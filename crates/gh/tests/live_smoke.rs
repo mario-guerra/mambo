@@ -9,8 +9,8 @@
 //!
 //! Run explicitly:
 //! ```sh
-//! SALSA_GITHUB_LIVE=1 \
-//! SALSA_GITHUB_APP_PRIVATE_KEY_PATH=/secure/location/fab.pem \
+//! MAMBO_GITHUB_LIVE=1 \
+//! MAMBO_GITHUB_APP_PRIVATE_KEY_PATH=/secure/location/fab.pem \
 //! cargo test -p gh --test live_smoke -- --ignored --nocapture
 //! ```
 
@@ -18,11 +18,11 @@ use gh::api::{GitHubApi, GitHubError, HttpGitHubApi};
 use gh::config::{GITHUB_APP_CONFIG_RELATIVE_PATH, GitHubAppConfig, read_private_key_pem};
 
 #[tokio::test]
-#[ignore = "live GitHub credential smoke; operator-run with SALSA_GITHUB_LIVE=1"]
+#[ignore = "live GitHub credential smoke; operator-run with MAMBO_GITHUB_LIVE=1"]
 async fn mint_then_revoke_then_the_token_is_rejected() {
-    if std::env::var("SALSA_GITHUB_LIVE").as_deref() != Ok("1") {
+    if std::env::var("MAMBO_GITHUB_LIVE").as_deref() != Ok("1") {
         eprintln!(
-            "skipping live smoke: set SALSA_GITHUB_LIVE=1 to talk to the \
+            "skipping live smoke: set MAMBO_GITHUB_LIVE=1 to talk to the \
              real GitHub API with the registered App credentials"
         );
         return;
@@ -34,7 +34,7 @@ async fn mint_then_revoke_then_the_token_is_rejected() {
         .unwrap();
     let config = GitHubAppConfig::load(&root.join(GITHUB_APP_CONFIG_RELATIVE_PATH))
         .expect("a real github-app.v1.toml with the registered installation id");
-    let pem = read_private_key_pem(&root).expect("SALSA_GITHUB_APP_PRIVATE_KEY_PATH");
+    let pem = read_private_key_pem(&root).expect("MAMBO_GITHUB_APP_PRIVATE_KEY_PATH");
     let api = HttpGitHubApi::new(&config, &pem).unwrap();
 
     // Mint: the audit-row persistence path is covered by the DB-gated

@@ -1,5 +1,5 @@
 //! Scratch verification-database lifecycle (discovery §6): uniquely
-//! named `salsa_backup_verify_*` databases created, restored into,
+//! named `mambo_backup_verify_*` databases created, restored into,
 //! verified, and dropped through the admin pool — with a code-level
 //! guard that refuses to CREATE or DROP anything outside that prefix
 //! (and so can never address `factory` or any real store), per the
@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 /// Every scratch database this crate may CREATE, DROP, or sweep carries
 /// this prefix. The sweep and the guard are both scoped to it.
-pub const SCRATCH_PREFIX: &str = "salsa_backup_verify_";
+pub const SCRATCH_PREFIX: &str = "mambo_backup_verify_";
 
 /// Unique, bounded (≤ 63 bytes), `[a-z0-9_]`-safe scratch identifier.
 #[must_use]
@@ -112,7 +112,7 @@ pub async fn drop(admin: &PgPool, name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Drops every leftover `salsa_backup_verify_*` database (crash-safe
+/// Drops every leftover `mambo_backup_verify_*` database (crash-safe
 /// self-healing, run at the start of every cycle). Returns the names it
 /// dropped.
 ///
@@ -189,7 +189,7 @@ mod tests {
         assert!(ensure_scratch_name("factory").is_err());
         assert!(ensure_scratch_name("FACTORY").is_err());
         assert!(ensure_scratch_name("postgres").is_err());
-        assert!(ensure_scratch_name("salsa_alerter_1_2").is_err());
+        assert!(ensure_scratch_name("mambo_alerter_1_2").is_err());
         assert!(
             ensure_scratch_name(&format!("{SCRATCH_PREFIX}ok_1")).is_ok(),
             "prefixed names pass"

@@ -107,8 +107,8 @@ RUN set -eux; \
     triple="${toolchain#*.*.*-}"; \
     ln -s "${toolchain}" "/usr/local/rustup/toolchains/stable-${triple}"; \
     printf 'export PATH="/usr/local/cargo/bin:${PATH}"\nexport RUSTUP_TOOLCHAIN="%s"\n' "${toolchain}" \
-      > /etc/profile.d/50-salsa-rust.sh; \
-    chmod 0644 /etc/profile.d/50-salsa-rust.sh; \
+      > /etc/profile.d/50-mambo-rust.sh; \
+    chmod 0644 /etc/profile.d/50-mambo-rust.sh; \
     bash -lc 'cargo fmt --version && cargo clippy --version && command -v cargo'; \
     mkdir /tmp/toolchain-probe && cd /tmp/toolchain-probe; \
     cp /tmp/build-context/rust-toolchain.toml rust-toolchain.toml; \

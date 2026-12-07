@@ -124,7 +124,7 @@ async fn a_timed_out_dump_is_recorded_as_dump_failed_with_no_artifact() {
     let config = test_config(
         UNREACHABLE_ADMIN_URL,
         &dir,
-        &[("SALSA_BACKUP_COMMAND_TIMEOUT_SECS", "1")],
+        &[("MAMBO_BACKUP_COMMAND_TIMEOUT_SECS", "1")],
     );
     let outcome = backup::run_attempt_with(&config, |_tmp_path| async {
         tokio::time::sleep(std::time::Duration::from_secs(3600)).await;

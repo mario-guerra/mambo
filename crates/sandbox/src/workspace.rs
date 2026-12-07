@@ -167,7 +167,7 @@ mod tests {
 
     fn temp_root(tag: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!(
-            "salsa-sandbox-ws-{tag}-{}-{:?}",
+            "mambo-sandbox-ws-{tag}-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));

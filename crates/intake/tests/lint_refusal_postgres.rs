@@ -6,9 +6,9 @@
 //!
 //! `#[ignore]`d: per the disposable-database convention (E3-06) the test
 //! provisions its own scratch database from
-//! `SALSA_TEST_ADMIN_DATABASE_URL`, applies the intake, model-gateway,
-//! and evidence migrations via `SALSA_TEST_MIGRATE_DATABASE_URL`, serves
-//! intake over `SALSA_TEST_WRITER_DATABASE_URL`, then drops the database
+//! `MAMBO_TEST_ADMIN_DATABASE_URL`, applies the intake, model-gateway,
+//! and evidence migrations via `MAMBO_TEST_MIGRATE_DATABASE_URL`, serves
+//! intake over `MAMBO_TEST_WRITER_DATABASE_URL`, then drops the database
 //! and asserts zero residue. No test here ever touches a database named
 //! `factory`.
 
@@ -72,13 +72,13 @@ fn guarded_options(environment: &str, database: &str) -> PgConnectOptions {
 fn factory_database_is_rejected_by_the_guard() {
     assert!(ensure_not_factory("factory", "a test").is_err());
     assert!(ensure_not_factory("FACTORY", "a test").is_err());
-    assert!(ensure_not_factory("salsa_intake_lint_1_2_3", "a test").is_ok());
+    assert!(ensure_not_factory("mambo_intake_lint_1_2_3", "a test").is_ok());
     let error = ensure_not_factory("factory", "a test").unwrap_err();
     assert!(error.contains("factory"), "{error}");
 }
 
 // ---------------------------------------------------------------------
-// Disposable scratch-database harness (SALSA_TEST_*_DATABASE_URL
+// Disposable scratch-database harness (MAMBO_TEST_*_DATABASE_URL
 // convention, after crates/intake/tests/postgres.rs).
 // ---------------------------------------------------------------------
 
@@ -96,12 +96,12 @@ async fn disposable_db() -> Disposable {
         .expect("clock after epoch")
         .as_nanos();
     let database = format!(
-        "salsa_intake_lint_{}_{unique}_{}",
+        "mambo_intake_lint_{}_{unique}_{}",
         std::process::id(),
         SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     );
     let maintenance =
-        PgPool::connect_with(guarded_options("SALSA_TEST_ADMIN_DATABASE_URL", "postgres"))
+        PgPool::connect_with(guarded_options("MAMBO_TEST_ADMIN_DATABASE_URL", "postgres"))
             .await
             .unwrap();
     sqlx::raw_sql(&format!("CREATE DATABASE {database} OWNER factory_migrate"))
@@ -109,7 +109,7 @@ async fn disposable_db() -> Disposable {
         .await
         .unwrap();
     let migrator = PgPool::connect_with(guarded_options(
-        "SALSA_TEST_MIGRATE_DATABASE_URL",
+        "MAMBO_TEST_MIGRATE_DATABASE_URL",
         &database,
     ))
     .await
@@ -125,7 +125,7 @@ async fn disposable_db() -> Disposable {
     ] {
         sqlx::raw_sql(migration).execute(&migrator).await.unwrap();
     }
-    let writer = PgPool::connect_with(guarded_options("SALSA_TEST_WRITER_DATABASE_URL", &database))
+    let writer = PgPool::connect_with(guarded_options("MAMBO_TEST_WRITER_DATABASE_URL", &database))
         .await
         .unwrap();
     Disposable {
@@ -181,7 +181,7 @@ fn run_git<const N: usize>(path: &PathBuf, args: [&str; N]) {
 /// template comprehensively.
 fn fixture_repository() -> PathBuf {
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
-        "salsa-intake-lint-git-{}-{}",
+        "mambo-intake-lint-git-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -229,7 +229,7 @@ fn plan_request() -> Value {
 // ---------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn a_lint_refused_plan_leaves_zero_durable_residue_and_dispatches_nothing() {
     let db = disposable_db().await;
     let repository = fixture_repository();
@@ -257,7 +257,7 @@ async fn a_lint_refused_plan_leaves_zero_durable_residue_and_dispatches_nothing(
         HashMap::from([(TARGET_REPO.to_owned(), repository.clone())]),
         WorkflowInitiator::Restate(RestateInitiator {
             ingress_url,
-            checkout_ref: "salsa".to_owned(),
+            checkout_ref: "mambo".to_owned(),
             context_budget_bytes: 524_288,
         }),
         IntakeStore::Postgres(db.writer.clone()),

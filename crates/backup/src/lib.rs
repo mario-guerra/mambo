@@ -8,7 +8,7 @@
 //!
 //! Binding specification: `docs/reports/phase-3/SALSA-3-23-discovery.md`
 //! §§4–13, architect-approved. The binary is read-only toward every
-//! factory store: its only DDL targets are `salsa_backup_verify_*`
+//! factory store: its only DDL targets are `mambo_backup_verify_*`
 //! scratch databases behind a code-level guard.
 
 pub mod config;

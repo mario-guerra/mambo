@@ -1,5 +1,5 @@
 //! Chain-integrity check: the direct `evidence::verify_chain` library
-//! seam (discovery §2). Never shells out to `salsa verify-chain` and never
+//! seam (discovery §2). Never shells out to `mambo verify-chain` and never
 //! parses CLI output; the verification runs inside the library's own
 //! `REPEATABLE READ READ ONLY` transaction.
 

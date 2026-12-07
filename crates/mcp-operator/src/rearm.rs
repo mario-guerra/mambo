@@ -3,8 +3,8 @@
 //! The operational folklore this encodes (gaps #62, #85, and #93,
 //! SALSA-3-39) lives in exactly two places that cannot drift apart: this
 //! module and the `get_escalation` tool description in [`crate::catalog`]. The
-//! taxonomy parse mirrors `salsa-cli`'s re-arm guard
-//! (`environment_defect_class` in `crates/salsa-cli/src/execute.rs`):
+//! taxonomy parse mirrors `mambo-cli`'s re-arm guard
+//! (`environment_defect_class` in `crates/mambo-cli/src/execute.rs`):
 //! the engine writes defects as `stage-failure (<taxonomy>): <detail>`
 //! and the taxonomy token compares case-insensitively because some
 //! wiring fallbacks lowercase it.
@@ -37,7 +37,7 @@ pub fn defect_taxonomy(defect: &str) -> Option<&str> {
 }
 
 /// Whether a taxonomy token names an environment (Tooling) fault —
-/// the ONLY class `salsa execute --retry` re-arms (gap #62).
+/// the ONLY class `mambo execute --retry` re-arms (gap #62).
 fn is_tooling(taxonomy: &str) -> bool {
     taxonomy.eq_ignore_ascii_case("tooling")
 }
@@ -82,7 +82,7 @@ pub fn decide(gate: &str, defects: &[String], completed_patch: bool) -> RearmEli
         return RearmEligibility {
             action: "retry",
             reason: "every defect is a stage-failure (Tooling) environment fault; after an \
-                     accountable REJECT disposition, `salsa execute <planning-id> --retry` \
+                     accountable REJECT disposition, `mambo execute <planning-id> --retry` \
                      re-arms the plan (gap #62)"
                 .to_owned(),
         };
@@ -96,7 +96,7 @@ pub fn decide(gate: &str, defects: &[String], completed_patch: bool) -> RearmEli
             action: "retry",
             reason: "every defect is a budget-class stop; after an accountable REJECT \
                      disposition, raise the exhausted stage's budget in its stage contract, \
-                     then `salsa execute <planning-id> --retry` re-arms the plan — the retry \
+                     then `mambo execute <planning-id> --retry` re-arms the plan — the retry \
                      verifies the raise and refuses without it (gap #93)"
                 .to_owned(),
         };

@@ -22,14 +22,14 @@ fn main() -> ExitCode {
 fn run() -> Result<(), String> {
     let database_url = std::env::var("FACTORY_WRITER_DATABASE_URL")
         .map_err(|_| "FACTORY_WRITER_DATABASE_URL is not set".to_owned())?;
-    let bind_addr: IpAddr = std::env::var("SALSA_DASHBOARD_BIND_ADDR")
+    let bind_addr: IpAddr = std::env::var("MAMBO_DASHBOARD_BIND_ADDR")
         .unwrap_or_else(|_| dashboard::DEFAULT_BIND_ADDR.to_owned())
         .parse()
-        .map_err(|error| format!("SALSA_DASHBOARD_BIND_ADDR is not an IP address: {error}"))?;
-    let port: u16 = match std::env::var("SALSA_DASHBOARD_PORT") {
+        .map_err(|error| format!("MAMBO_DASHBOARD_BIND_ADDR is not an IP address: {error}"))?;
+    let port: u16 = match std::env::var("MAMBO_DASHBOARD_PORT") {
         Ok(value) => value
             .parse()
-            .map_err(|error| format!("SALSA_DASHBOARD_PORT is not a port: {error}"))?,
+            .map_err(|error| format!("MAMBO_DASHBOARD_PORT is not a port: {error}"))?,
         Err(_) => dashboard::DEFAULT_PORT,
     };
     let address = SocketAddr::new(bind_addr, port);

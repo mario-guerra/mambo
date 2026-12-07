@@ -1,4 +1,4 @@
-//! Authenticated HTTP intake for versioned SALSA request envelopes.
+//! Authenticated HTTP intake for versioned MAMBO request envelopes.
 
 use std::{
     collections::HashMap,
@@ -39,7 +39,7 @@ const PROGRAM_REQUEST_SCHEMA: &str =
     include_str!("../../../contracts/schemas/program-request.v0.schema.json");
 
 /// Harness-derived default for the pinned checkout reference (N1).
-pub const DEFAULT_CHECKOUT_REF: &str = "salsa";
+pub const DEFAULT_CHECKOUT_REF: &str = "mambo";
 /// Harness-derived default for the planning context map budget (N1).
 pub const DEFAULT_CONTEXT_BUDGET_BYTES: usize = 524_288;
 
@@ -278,15 +278,15 @@ impl IntakeState {
     }
 
     /// Builds the production state from the environment: bearer token from
-    /// `SALSA_OPERATOR_TOKEN`, Restate ingress from `SALSA_RESTATE_INGRESS_URL`
+    /// `MAMBO_OPERATOR_TOKEN`, Restate ingress from `MAMBO_RESTATE_INGRESS_URL`
     /// (required, fail-closed), the durable record store from
     /// `FACTORY_WRITER_DATABASE_URL` (required, fail-closed; SALSA-3-12),
-    /// workflow inputs from `SALSA_CHECKOUT_REF` and
-    /// `SALSA_CONTEXT_BUDGET_BYTES` (harness-value defaults), and the trusted
-    /// `.lockedfiles` root from `SALSA_CONFIG_ROOT` when set.
+    /// workflow inputs from `MAMBO_CHECKOUT_REF` and
+    /// `MAMBO_CONTEXT_BUDGET_BYTES` (harness-value defaults), and the trusted
+    /// `.lockedfiles` root from `MAMBO_CONFIG_ROOT` when set.
     pub fn from_env(local_repositories: HashMap<String, PathBuf>) -> Result<Self, IntakeError> {
-        let token = env::var("SALSA_OPERATOR_TOKEN")
-            .map_err(|_| IntakeError::Environment("SALSA_OPERATOR_TOKEN must be set".to_owned()))?;
+        let token = env::var("MAMBO_OPERATOR_TOKEN")
+            .map_err(|_| IntakeError::Environment("MAMBO_OPERATOR_TOKEN must be set".to_owned()))?;
         let database_url = env::var("FACTORY_WRITER_DATABASE_URL").map_err(|_| {
             IntakeError::Environment("FACTORY_WRITER_DATABASE_URL must be set".to_owned())
         })?;
@@ -296,15 +296,15 @@ impl IntakeState {
                 IntakeError::Environment(format!("invalid FACTORY_WRITER_DATABASE_URL: {error}"))
             })?;
         let store = IntakeStore::Postgres(pool);
-        let ingress_url = env::var("SALSA_RESTATE_INGRESS_URL").map_err(|_| {
-            IntakeError::Environment("SALSA_RESTATE_INGRESS_URL must be set".to_owned())
+        let ingress_url = env::var("MAMBO_RESTATE_INGRESS_URL").map_err(|_| {
+            IntakeError::Environment("MAMBO_RESTATE_INGRESS_URL must be set".to_owned())
         })?;
         let checkout_ref =
-            env::var("SALSA_CHECKOUT_REF").unwrap_or_else(|_| DEFAULT_CHECKOUT_REF.to_owned());
-        let context_budget_bytes = match env::var("SALSA_CONTEXT_BUDGET_BYTES") {
+            env::var("MAMBO_CHECKOUT_REF").unwrap_or_else(|_| DEFAULT_CHECKOUT_REF.to_owned());
+        let context_budget_bytes = match env::var("MAMBO_CONTEXT_BUDGET_BYTES") {
             Ok(value) => value.parse().map_err(|_| {
                 IntakeError::Environment(
-                    "SALSA_CONTEXT_BUDGET_BYTES must be a positive integer".to_owned(),
+                    "MAMBO_CONTEXT_BUDGET_BYTES must be a positive integer".to_owned(),
                 )
             })?,
             Err(_) => DEFAULT_CONTEXT_BUDGET_BYTES,
@@ -314,7 +314,7 @@ impl IntakeState {
             checkout_ref,
             context_budget_bytes,
         });
-        match env::var("SALSA_CONFIG_ROOT") {
+        match env::var("MAMBO_CONFIG_ROOT") {
             Ok(root) => Self::with_trusted_root(
                 token,
                 local_repositories,
@@ -829,7 +829,7 @@ struct IntakeApi;
 /// Generates the OpenAPI document for the two intake endpoints.
 pub fn openapi_document() -> utoipa::openapi::OpenApi {
     let mut document = IntakeApi::openapi();
-    document.info.title = "SALSA Intake API".to_owned();
+    document.info.title = "MAMBO Intake API".to_owned();
     document.info.version = REQUEST_SCHEMA_VERSION.to_owned();
     document.info.description = Some("The Phase 1 request submission and status API.".to_owned());
     document
@@ -1093,7 +1093,7 @@ fn pin_targets(
 
 /// SALSA-3-11: enforces the normative ticket lint on a plan request. The
 /// ticket is the first declared path of the first target — the producer's
-/// and workflow's shared convention (`salsa plan` puts it first; the
+/// and workflow's shared convention (`mambo plan` puts it first; the
 /// workflow derives the parent ticket from `targets[0].paths[0]`) — read
 /// from the pinned commit object, never from a request-supplied filesystem
 /// path or the mutable working tree. On success it returns that canonical
@@ -1417,7 +1417,7 @@ None. This fixture stubs no external boundary.
             .expect("clock after epoch")
             .as_nanos();
         let path = std::env::temp_dir().join(format!(
-            "salsa-intake-git-{}-{unique}-{sequence}",
+            "mambo-intake-git-{}-{unique}-{sequence}",
             std::process::id()
         ));
         std::fs::create_dir_all(&path).expect("create fixture repo");
@@ -1517,7 +1517,7 @@ None. This fixture stubs no external boundary.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("probe listener");
         WorkflowInitiator::Restate(RestateInitiator {
             ingress_url: format!("http://{}", listener.local_addr().expect("probe port")),
-            checkout_ref: "salsa".to_owned(),
+            checkout_ref: "mambo".to_owned(),
             context_budget_bytes: 524_288,
         })
     }
@@ -1707,7 +1707,7 @@ None. This fixture stubs no external boundary.
             repository.clone(),
             WorkflowInitiator::Restate(RestateInitiator {
                 ingress_url,
-                checkout_ref: "salsa".to_owned(),
+                checkout_ref: "mambo".to_owned(),
                 context_budget_bytes: 524_288,
             }),
         ));
@@ -1738,7 +1738,7 @@ None. This fixture stubs no external boundary.
         assert_eq!(key, REQUEST_ID);
         let request = &workflow_body["request"];
         assert_eq!(request["request"]["id"], REQUEST_ID);
-        assert_eq!(request["checkout_ref"], "salsa");
+        assert_eq!(request["checkout_ref"], "mambo");
         assert_eq!(request["context_budget_bytes"], 524_288);
         // The scheduler-owned plane decision is applied to the dispatched
         // envelope at intake.
@@ -2031,7 +2031,7 @@ None. This fixture stubs no external boundary.
             repository.clone(),
             WorkflowInitiator::Restate(RestateInitiator {
                 ingress_url,
-                checkout_ref: "salsa".to_owned(),
+                checkout_ref: "mambo".to_owned(),
                 context_budget_bytes: 524_288,
             }),
             IntakeStore::Memory(MemoryStore::new()),
@@ -2119,7 +2119,7 @@ None. This fixture stubs no external boundary.
             repository.clone(),
             WorkflowInitiator::Restate(RestateInitiator {
                 ingress_url,
-                checkout_ref: "salsa".to_owned(),
+                checkout_ref: "mambo".to_owned(),
                 context_budget_bytes: 524_288,
             }),
             IntakeStore::Memory(MemoryStore::new()),
@@ -2148,7 +2148,7 @@ None. This fixture stubs no external boundary.
             "request": {
                 "request": dispatched,
                 "target_refs": [format!("{TARGET_REPO}@{sha}")],
-                "checkout_ref": "salsa",
+                "checkout_ref": "mambo",
                 "context_budget_bytes": 524_288,
             }
         }))
@@ -2478,7 +2478,7 @@ None. This fixture stubs no external boundary.
             repository.clone(),
             WorkflowInitiator::Restate(RestateInitiator {
                 ingress_url,
-                checkout_ref: "salsa".to_owned(),
+                checkout_ref: "mambo".to_owned(),
                 context_budget_bytes: 524_288,
             }),
             IntakeStore::Memory(MemoryStore::new()),
@@ -2499,7 +2499,7 @@ None. This fixture stubs no external boundary.
         assert_eq!(request["request"]["id"], REQUEST_ID);
         assert_eq!(request["request"]["schema_version"], "program-request.v0");
         assert_eq!(request["request"]["type"], "program");
-        assert_eq!(request["checkout_ref"], "salsa");
+        assert_eq!(request["checkout_ref"], "mambo");
         assert_eq!(request["context_budget_bytes"], 524_288);
         assert!(request["rejection_note"].is_null());
         assert_eq!(

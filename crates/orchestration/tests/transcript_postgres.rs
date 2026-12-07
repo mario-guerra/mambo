@@ -6,9 +6,9 @@
 //!
 //! `#[ignore]`d per the disposable-database convention (see
 //! `execution_state.rs`): each test provisions its own throwaway database
-//! from `SALSA_TEST_ADMIN_DATABASE_URL`, migrates through
-//! `SALSA_TEST_MIGRATE_DATABASE_URL`, writes through
-//! `SALSA_TEST_WRITER_DATABASE_URL`, then drops the database.
+//! from `MAMBO_TEST_ADMIN_DATABASE_URL`, migrates through
+//! `MAMBO_TEST_MIGRATE_DATABASE_URL`, writes through
+//! `MAMBO_TEST_WRITER_DATABASE_URL`, then drops the database.
 
 use std::io::Cursor;
 use std::str::FromStr;
@@ -32,7 +32,7 @@ fn isolated_options(environment: &str, database: &str) -> PgConnectOptions {
 /// The writer URL against the disposable database, in the connection-URL
 /// form the production store receives from the execution runtime.
 fn writer_url(database: &str) -> String {
-    let url = std::env::var("SALSA_TEST_WRITER_DATABASE_URL")
+    let url = std::env::var("MAMBO_TEST_WRITER_DATABASE_URL")
         .expect("explicit disposable test database URL");
     let (base, _) = url.rsplit_once('/').expect("URL has a database segment");
     format!("{base}/{database}")
@@ -47,12 +47,12 @@ struct Disposable {
 
 async fn disposable_db() -> Disposable {
     let database = format!(
-        "salsa_transcript_{}_{}",
+        "mambo_transcript_{}_{}",
         std::process::id(),
         Uuid::now_v7().simple()
     );
     let maintenance = PgPool::connect_with(isolated_options(
-        "SALSA_TEST_ADMIN_DATABASE_URL",
+        "MAMBO_TEST_ADMIN_DATABASE_URL",
         "postgres",
     ))
     .await
@@ -62,7 +62,7 @@ async fn disposable_db() -> Disposable {
         .await
         .unwrap();
     let migrator = PgPool::connect_with(isolated_options(
-        "SALSA_TEST_MIGRATE_DATABASE_URL",
+        "MAMBO_TEST_MIGRATE_DATABASE_URL",
         &database,
     ))
     .await
@@ -72,7 +72,7 @@ async fn disposable_db() -> Disposable {
         .await
         .unwrap();
     let writer = PgPool::connect_with(isolated_options(
-        "SALSA_TEST_WRITER_DATABASE_URL",
+        "MAMBO_TEST_WRITER_DATABASE_URL",
         &database,
     ))
     .await
@@ -110,7 +110,7 @@ fn identity() -> StageIdentityValues {
 /// still running (observed strictly before `wait_until` returns), rows
 /// ordered by a gapless `seq`, content redacted, raw bytes untouched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires the disposable-database SALSA_TEST_*_DATABASE_URL environment"]
+#[ignore = "requires the disposable-database MAMBO_TEST_*_DATABASE_URL environment"]
 async fn transcript_rows_stream_while_the_workload_is_still_running() {
     let db = disposable_db().await;
     let identity = identity();
@@ -226,7 +226,7 @@ async fn transcript_rows_stream_while_the_workload_is_still_running() {
 /// fails — the drain still returns the raw bytes unchanged, the
 /// degradation latch carries the diagnostic, and zero rows persist.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires the disposable-database SALSA_TEST_*_DATABASE_URL environment"]
+#[ignore = "requires the disposable-database MAMBO_TEST_*_DATABASE_URL environment"]
 async fn write_failures_degrade_silently_and_never_block_the_drain() {
     let db = disposable_db().await;
     sqlx::raw_sql("REVOKE INSERT ON stage_transcripts FROM factory_writer")
@@ -278,7 +278,7 @@ async fn write_failures_degrade_silently_and_never_block_the_drain() {
 /// A store that cannot even connect opens no sink: capture degrades to
 /// the pre-transcript behavior instead of failing the stage.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires the disposable-database SALSA_TEST_*_DATABASE_URL environment"]
+#[ignore = "requires the disposable-database MAMBO_TEST_*_DATABASE_URL environment"]
 async fn unreachable_database_disables_capture_instead_of_failing() {
     let handle = tokio::runtime::Handle::current();
     let identity = identity();

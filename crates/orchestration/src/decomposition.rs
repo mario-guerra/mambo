@@ -64,7 +64,7 @@ const GATE_P_RATIFIED_SENTINEL: &str = "GATE P RATIFIED: the ratified-prd input 
      no separate plan gate exists on the decomposition run.";
 
 /// Durable, caller-supplied decomposition-run data (stable references
-/// only), dispatched by `salsa approve prd` after the ratified PRD's
+/// only), dispatched by `mambo approve prd` after the ratified PRD's
 /// approval is consumed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DecompositionRequest {

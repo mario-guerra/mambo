@@ -1,7 +1,7 @@
 //! SALSA-3-19: read-only operator dashboard.
 //!
 //! A server-rendered HTML view over the typed `runs` read model — the same
-//! library surface `salsa runs` consumes (SALSA-3-18 handoff: library DTOs
+//! library surface `mambo runs` consumes (SALSA-3-18 handoff: library DTOs
 //! only, never CLI text). Three pages (runs index, per-run timeline, spend
 //! roll-up) plus a DB-independent `/health`; GET-only, loopback-only by
 //! default, and strictly read-only at the PostgreSQL session level
@@ -58,11 +58,11 @@ use transcript::{TranscriptBlock, TranscriptLink};
 use uuid::Uuid;
 
 /// Default bind address — loopback only (ticket §6: never exposed beyond
-/// the operator's machine). Overridden by `SALSA_DASHBOARD_BIND_ADDR`.
+/// the operator's machine). Overridden by `MAMBO_DASHBOARD_BIND_ADDR`.
 pub const DEFAULT_BIND_ADDR: &str = "127.0.0.1";
 
 /// Default port (free in the compose port table). Overridden by
-/// `SALSA_DASHBOARD_PORT`.
+/// `MAMBO_DASHBOARD_PORT`.
 pub const DEFAULT_PORT: u16 = 8088;
 
 // ---------------------------------------------------------------------------
@@ -669,7 +669,7 @@ struct TicketParams {
 
 /// Ticket-centric rollup (SALSA-3-33). One unfiltered `list` serves both
 /// the header counts and — through [`RunsStore::ticket_status_in`], the
-/// exact query logic `salsa status` uses — the rollup, so both views of
+/// exact query logic `mambo status` uses — the rollup, so both views of
 /// the same instant agree. A missing/empty `?ticket=` is a 400 before any
 /// database access; no-runs and ambiguous selectors render as pages, never
 /// errors.

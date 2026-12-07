@@ -244,6 +244,6 @@ mod tests {
                 "{media_type:?} should be invalid"
             );
         }
-        assert!(valid_media_type("application/vnd.salsa+json"));
+        assert!(valid_media_type("application/vnd.mambo+json"));
     }
 }

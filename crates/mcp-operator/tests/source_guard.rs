@@ -2,7 +2,7 @@
 //! idiom): the operator server's *production* sources (`src/`) must
 //! contain no mutation verbs at all — comments included — and no model
 //! routing names. Since MAMBO-5-09 the crate also carries governed write
-//! verbs, but every state change goes through the shared `salsa-cli`
+//! verbs, but every state change goes through the shared `mambo-cli`
 //! library functions (the same code the CLI runs) — the MCP crate itself
 //! still owns no SQL. The observation pool's read-only session
 //! (`default_transaction_read_only = on`, proven against live PostgreSQL

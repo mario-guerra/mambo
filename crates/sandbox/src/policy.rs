@@ -5,15 +5,15 @@ use crate::names::StageIdentity;
 /// The gateway access rules rendered into `{{gateway_access_lines}}` for a
 /// stage that holds a facade lease (SALSA-2-21): plain HTTP to exactly one
 /// `host:port`, with CONNECT to that port explicitly denied first. Placed
-/// before `http_access deny !salsa_safe_ports` by the template so the
+/// before `http_access deny !mambo_safe_ports` by the template so the
 /// facade's ephemeral port is reachable; every other destination on that
 /// port still falls through to the default-deny rules.
 fn gateway_access_lines(gateway: &GatewayEndpoint) -> [String; 4] {
     [
-        format!("acl salsa_gateway_dst dstdomain {}", gateway.host()),
-        format!("acl salsa_gateway_port port {}", gateway.port()),
-        "http_access deny salsa_connect salsa_gateway_port".to_owned(),
-        "http_access allow salsa_gateway_dst salsa_gateway_port".to_owned(),
+        format!("acl mambo_gateway_dst dstdomain {}", gateway.host()),
+        format!("acl mambo_gateway_port port {}", gateway.port()),
+        "http_access deny mambo_connect mambo_gateway_port".to_owned(),
+        "http_access allow mambo_gateway_dst mambo_gateway_port".to_owned(),
     ]
 }
 
@@ -36,7 +36,7 @@ pub(crate) fn render_policy(
     let allowlist_lines = allowlist
         .hosts()
         .iter()
-        .map(|host| format!("acl salsa_allowed_dst dstdomain {host}"))
+        .map(|host| format!("acl mambo_allowed_dst dstdomain {host}"))
         .collect::<Vec<_>>()
         .join("\n");
 
@@ -80,7 +80,7 @@ fn verify_rendered_policy(
         .lines()
         .filter(|line| {
             line.trim_start()
-                .starts_with("acl salsa_allowed_dst dstdomain ")
+                .starts_with("acl mambo_allowed_dst dstdomain ")
         })
         .count();
     if destination_rules != allowlist.hosts().len() {
@@ -90,7 +90,7 @@ fn verify_rendered_policy(
         )));
     }
     for host in allowlist.hosts() {
-        if !rendered.contains(&format!("acl salsa_allowed_dst dstdomain {host}")) {
+        if !rendered.contains(&format!("acl mambo_allowed_dst dstdomain {host}")) {
             return Err(SandboxError::ProxyProvisionFailed(format!(
                 "rendered policy is missing allowlisted host {host}"
             )));
@@ -120,7 +120,7 @@ fn verify_rendered_policy(
 /// must carry exactly the requested gateway rules — no rules when no
 /// endpoint was requested, the exact four-line block (CONNECT denied
 /// before the single host:port allow) when one was, and the allow must
-/// precede the `deny !salsa_safe_ports` port gate or the facade port stays
+/// precede the `deny !mambo_safe_ports` port gate or the facade port stays
 /// unreachable.
 fn verify_gateway_rules(
     rendered: &str,
@@ -130,7 +130,7 @@ fn verify_gateway_rules(
     let gateway_lines: Vec<&str> = lines
         .iter()
         .copied()
-        .filter(|line| line.contains("salsa_gateway"))
+        .filter(|line| line.contains("mambo_gateway"))
         .collect();
     match gateway {
         None => {
@@ -153,10 +153,10 @@ fn verify_gateway_rules(
             }
             let allow = lines
                 .iter()
-                .position(|line| *line == "http_access allow salsa_gateway_dst salsa_gateway_port");
+                .position(|line| *line == "http_access allow mambo_gateway_dst mambo_gateway_port");
             let port_gate = lines
                 .iter()
-                .position(|line| *line == "http_access deny !salsa_safe_ports");
+                .position(|line| *line == "http_access deny !mambo_safe_ports");
             match (allow, port_gate) {
                 (Some(allow), Some(port_gate)) if allow < port_gate => {}
                 _ => {
@@ -214,8 +214,8 @@ test = ["crates.io"]
         let rendered = render_policy(TEMPLATE, &identity(), &allowlist(), 3128, None)
             .expect("rendered policy");
         assert!(rendered.contains("http_port 3128"));
-        assert!(rendered.contains("acl salsa_allowed_dst dstdomain github.com"));
-        assert!(rendered.contains("acl salsa_allowed_dst dstdomain crates.io"));
+        assert!(rendered.contains("acl mambo_allowed_dst dstdomain github.com"));
+        assert!(rendered.contains("acl mambo_allowed_dst dstdomain crates.io"));
         assert!(rendered.contains("http_access deny all"));
         assert!(rendered.contains("request_id=req-1 stage_id=stage-2 stage_name=code"));
         assert!(!rendered.contains("{{"));
@@ -229,7 +229,7 @@ test = ["crates.io"]
             .lines()
             .filter(|line| {
                 line.trim_start()
-                    .starts_with("acl salsa_allowed_dst dstdomain ")
+                    .starts_with("acl mambo_allowed_dst dstdomain ")
             })
             .count();
         assert_eq!(
@@ -267,7 +267,7 @@ test = ["crates.io"]
 
     #[test]
     fn template_with_extra_destination_rule_fails_closed() {
-        let template = format!("{TEMPLATE}\nacl salsa_allowed_dst dstdomain evil.example\n");
+        let template = format!("{TEMPLATE}\nacl mambo_allowed_dst dstdomain evil.example\n");
         assert!(matches!(
             render_policy(&template, &identity(), &allowlist(), 3128, None),
             Err(SandboxError::ProxyProvisionFailed(_))
@@ -284,9 +284,9 @@ test = ["crates.io"]
     fn gateway_endpoint_renders_single_host_port_allow() {
         let rendered = render_policy(TEMPLATE, &identity(), &allowlist(), 3128, Some(&gateway()))
             .expect("rendered policy");
-        assert!(rendered.contains("acl salsa_gateway_dst dstdomain host.docker.internal"));
-        assert!(rendered.contains("acl salsa_gateway_port port 43117"));
-        assert!(rendered.contains("http_access allow salsa_gateway_dst salsa_gateway_port"));
+        assert!(rendered.contains("acl mambo_gateway_dst dstdomain host.docker.internal"));
+        assert!(rendered.contains("acl mambo_gateway_port port 43117"));
+        assert!(rendered.contains("http_access allow mambo_gateway_dst mambo_gateway_port"));
         assert!(!rendered.contains("{{"));
     }
 
@@ -297,10 +297,10 @@ test = ["crates.io"]
         let rendered = render_policy(TEMPLATE, &identity(), &allowlist(), 3128, Some(&gateway()))
             .expect("rendered policy");
         let allow = rendered
-            .find("http_access allow salsa_gateway_dst salsa_gateway_port")
+            .find("http_access allow mambo_gateway_dst mambo_gateway_port")
             .expect("gateway allow present");
         let port_gate = rendered
-            .find("http_access deny !salsa_safe_ports")
+            .find("http_access deny !mambo_safe_ports")
             .expect("safe-ports deny present");
         assert!(
             allow < port_gate,
@@ -315,10 +315,10 @@ test = ["crates.io"]
         let rendered = render_policy(TEMPLATE, &identity(), &allowlist(), 3128, Some(&gateway()))
             .expect("rendered policy");
         let deny_connect = rendered
-            .find("http_access deny salsa_connect salsa_gateway_port")
+            .find("http_access deny mambo_connect mambo_gateway_port")
             .expect("gateway CONNECT deny present");
         let allow = rendered
-            .find("http_access allow salsa_gateway_dst salsa_gateway_port")
+            .find("http_access allow mambo_gateway_dst mambo_gateway_port")
             .expect("gateway allow present");
         assert!(
             deny_connect < allow,
@@ -341,7 +341,7 @@ test = ["crates.io"]
             render_policy(&pre_gateway_template, &identity(), &allowlist(), 3128, None)
                 .expect("rendered policy");
         assert_eq!(with_token, without_token);
-        assert!(!with_token.contains("salsa_gateway"));
+        assert!(!with_token.contains("mambo_gateway"));
     }
 
     // A template that lost the gateway token cannot silently drop the
@@ -367,7 +367,7 @@ test = ["crates.io"]
         let rendered = render_policy(TEMPLATE, &identity(), &allowlist(), 3128, Some(&gateway()))
             .expect("rendered policy");
         let dir =
-            std::env::temp_dir().join(format!("salsa-2-21-squid-parse-{}", std::process::id()));
+            std::env::temp_dir().join(format!("mambo-2-21-squid-parse-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         let path = dir.join("squid.conf");
         std::fs::write(&path, &rendered).expect("write rendered policy");

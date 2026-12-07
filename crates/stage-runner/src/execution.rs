@@ -1762,7 +1762,7 @@ impl StageSandbox for PlaneAStageSandbox {
 
     fn container_name(&self) -> String {
         self.handle.as_ref().map_or_else(
-            || format!("salsa-plane-a-{}-{}", self.request_id, self.stage_id),
+            || format!("mambo-plane-a-{}-{}", self.request_id, self.stage_id),
             |handle| handle.container_name().to_owned(),
         )
     }

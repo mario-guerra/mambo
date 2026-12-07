@@ -38,19 +38,19 @@ fn spawn_alerter(dir: &std::path::Path, interval_secs: &str) -> ChildGuard {
         .env_clear()
         .env("FACTORY_WRITER_DATABASE_URL", UNREACHABLE_DATABASE_URL)
         .env(
-            "SALSA_ALERTER_ALERTS_PATH",
+            "MAMBO_ALERTER_ALERTS_PATH",
             dir.join("alerts.jsonl").as_os_str(),
         )
         .env(
-            "SALSA_ALERTER_STATE_PATH",
+            "MAMBO_ALERTER_STATE_PATH",
             dir.join("state.jsonl").as_os_str(),
         )
-        .env("SALSA_ALERTER_INTERVAL_SECS", interval_secs)
-        .env("SALSA_ALERTER_CONFIG_ROOT", repository_root)
+        .env("MAMBO_ALERTER_INTERVAL_SECS", interval_secs)
+        .env("MAMBO_ALERTER_CONFIG_ROOT", repository_root)
         // An absent manifest: the backup check deterministically fails
         // with check_failed:backup, keeping this suite fully offline.
         .env(
-            "SALSA_ALERTER_BACKUP_MANIFEST_PATH",
+            "MAMBO_ALERTER_BACKUP_MANIFEST_PATH",
             dir.join("backups/manifest.jsonl").as_os_str(),
         )
         .stdin(Stdio::null())
@@ -170,7 +170,7 @@ fn local_default_channel_fires_check_failed_alerts_when_the_database_is_down() {
             .iter()
             .find(|line| line["condition"] == format!("check_failed:{check}"))
             .unwrap_or_else(|| panic!("missing fired check_failed:{check}"));
-        assert_eq!(event["schema"], "salsa-alert.v1");
+        assert_eq!(event["schema"], "mambo-alert.v2");
         assert_eq!(event["kind"], "fired");
         assert_eq!(event["check"], check);
         let error = event["detail"]["error"].as_str().expect("detail.error");

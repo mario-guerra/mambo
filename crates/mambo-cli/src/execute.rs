@@ -1,4 +1,4 @@
-//! `salsa execute <planning-request-id>` and `salsa approve gate` —
+//! `mambo execute <planning-request-id>` and `mambo approve gate` —
 //! sequential plan-execution closure (SALSA-3-24).
 //!
 //! Both verbs assemble the same immutable durable facts (planning evidence
@@ -41,14 +41,14 @@ use uuid::Uuid;
 use crate::{CommandFailure, DATABASE_URL_ENV, identity_check, parse_request_records};
 
 /// The Restate ingress URL every dispatch submits through.
-pub const INGRESS_URL_ENV: &str = "SALSA_RESTATE_INGRESS_URL";
+pub const INGRESS_URL_ENV: &str = "MAMBO_RESTATE_INGRESS_URL";
 
 /// The stage-contract directory (the server driver's existing
-/// `SALSA_STAGE_CONTRACT_ROOT` convention). The budget-class re-arm
+/// `MAMBO_STAGE_CONTRACT_ROOT` convention). The budget-class re-arm
 /// (gap #93) reads the CURRENT exhausted-stage ceiling from
 /// `<root>/<stage>.v0.json`; when the variable is unset the CLI falls
 /// back to `contracts/stages` under the repository root.
-pub const STAGE_CONTRACT_ROOT_ENV: &str = "SALSA_STAGE_CONTRACT_ROOT";
+pub const STAGE_CONTRACT_ROOT_ENV: &str = "MAMBO_STAGE_CONTRACT_ROOT";
 
 /// The stage-contract directory of record for this process: the explicit
 /// environment override, else `contracts/stages` under the enclosing git
@@ -133,8 +133,8 @@ pub(crate) fn execute_command(request_id: &str, no_watch: bool, retry: bool) -> 
     match result {
         Ok(RetryOutcome::AwaitingHuman { tier }) => {
             println!(
-                "re-arm parked: tier {} requires an accountable human per {}; run `salsa \
-                 approve plan {request_id} --approver <principal>`, then re-run `salsa \
+                "re-arm parked: tier {} requires an accountable human per {}; run `mambo \
+                 approve plan {request_id} --approver <principal>`, then re-run `mambo \
                  execute {request_id} --retry`",
                 tier.as_str(),
                 policy::POLICY_VERSION
@@ -439,7 +439,7 @@ pub async fn rearm_candidate(
             member_id,
         } => Err(CommandFailure::new(format!(
             "cannot re-arm: no execution is parked on a rejected escalation; the next action \
-             is dispatching member {member_id} (index {ticket_index}) via `salsa execute` \
+             is dispatching member {member_id} (index {ticket_index}) via `mambo execute` \
              (without --retry)"
         ))),
         other => Err(CommandFailure::new(format!(
@@ -475,7 +475,7 @@ fn rearm_target(decision: &ClosureDecision) -> Result<(u32, String, Uuid), Strin
             ..
         } => Err(format!(
             "cannot re-arm: the escalation of execution {execution_request_id} has no \
-             accountable disposition; resolve it first with `salsa escalation resolve \
+             accountable disposition; resolve it first with `mambo escalation resolve \
              {execution_request_id} --decision reject ...`"
         )),
         ClosureDecision::NextMember {
@@ -483,7 +483,7 @@ fn rearm_target(decision: &ClosureDecision) -> Result<(u32, String, Uuid), Strin
             member_id,
         } => Err(format!(
             "cannot re-arm: no execution is parked on a rejected escalation; the next action \
-             is dispatching member {member_id} (index {ticket_index}) via `salsa execute` \
+             is dispatching member {member_id} (index {ticket_index}) via `mambo execute` \
              (without --retry)"
         )),
         other => Err(format!("cannot re-arm: {}", render_non_eligible(other))),
@@ -780,7 +780,7 @@ fn verify_budget_raise(
             "cannot re-arm: execution {dead_execution_id} died on a budget stop at stage \
              {gate} after exhausting ${exhausted_usd:.2}, and {contract_file} declares no \
              cost_usd budget to compare against; set cost_usd above ${exhausted_usd:.2} in \
-             {contract_file}, then re-run `salsa execute <planning-request-id> --retry`"
+             {contract_file}, then re-run `mambo execute <planning-request-id> --retry`"
         ));
     };
     if new_ceiling_usd <= exhausted_usd {
@@ -789,7 +789,7 @@ fn verify_budget_raise(
              {gate} after exhausting ${exhausted_usd:.2} (spend at death \
              ${:.2}, ceiling at death ${:.2}), and the current cost_usd \
              ${new_ceiling_usd:.2} in {contract_file} does not exceed that figure; raise \
-             cost_usd above ${exhausted_usd:.2} in {contract_file}, then re-run `salsa \
+             cost_usd above ${exhausted_usd:.2} in {contract_file}, then re-run `mambo \
              execute <planning-request-id> --retry`",
             position.spend_usd, position.old_ceiling_usd
         ));
@@ -829,7 +829,7 @@ fn ensure_first_rearm(
     if lineage.contains(&retry_id) {
         return Err(format!(
             "cannot re-arm: execution {dead_execution_id} was already re-armed as execution \
-             {retry_id}; a dead execution is re-armed at most once; inspect it with `salsa \
+             {retry_id}; a dead execution is re-armed at most once; inspect it with `mambo \
              evidence {retry_id}`"
         ));
     }
@@ -856,7 +856,7 @@ async fn submit(ingress_url: &str, request: &ExecutionRequest) -> Result<(), Com
         .map_err(|error| {
             CommandFailure::new(format!(
                 "ingress submission failed: {error}; the submission outcome is uncertain — \
-                 wait for the consumption narration (`salsa runs show {}`) before re-running \
+                 wait for the consumption narration (`mambo runs show {}`) before re-running \
                  execute; never dispatch a replacement request",
                 request.planning_request_id
             ))
@@ -884,7 +884,7 @@ pub(crate) fn render_non_eligible(decision: &ClosureDecision) -> String {
         } => format!(
             "publication parked: member {member_id} (index {ticket_index}, execution \
              {execution_request_id}) is accepted but its result tree {result_tree_digest} has \
-             no exact-match publication record; run `salsa publish {execution_request_id}`"
+             no exact-match publication record; run `mambo publish {execution_request_id}`"
         ),
         ClosureDecision::GateParked {
             ticket_index,
@@ -897,7 +897,7 @@ pub(crate) fn render_non_eligible(decision: &ClosureDecision) -> String {
             "gate parked: member {member_id} (index {ticket_index}, execution \
              {execution_request_id}) declares gate {gate} and awaits a consumed gate-GO \
              approval bound to {result_tree_digest} under consumer key \
-             {expected_consumer_key}; run `salsa approve gate <planning-request-id> \
+             {expected_consumer_key}; run `mambo approve gate <planning-request-id> \
              --approver <principal>`"
         ),
         ClosureDecision::EscalationParked {
@@ -913,7 +913,7 @@ pub(crate) fn render_non_eligible(decision: &ClosureDecision) -> String {
             disposition.as_str(),
             if *disposition == EscalationDisposition::Rejected {
                 "; an environment-, quality-, or budget-class failure can be re-armed with \
-                 `salsa execute <planning-request-id> --retry`"
+                 `mambo execute <planning-request-id> --retry`"
             } else {
                 ""
             }
@@ -925,7 +925,7 @@ pub(crate) fn render_non_eligible(decision: &ClosureDecision) -> String {
         } => format!(
             "in doubt: member {member_id} (index {ticket_index}) has a consumed dispatch \
              approval for execution {execution_request_id} but no terminal evidence; the \
-             execution may still be running — wait or inspect `salsa evidence \
+             execution may still be running — wait or inspect `mambo evidence \
              {execution_request_id}`"
         ),
         ClosureDecision::Complete => {
@@ -1061,7 +1061,7 @@ async fn approve_gate_inner(
             many => {
                 return Err(CommandFailure::new(format!(
                     "{} reserved approvals match gate {gate} and digest {result_tree_digest}; \
-                     ambiguous — revoke the surplus with `salsa approve revoke`",
+                     ambiguous — revoke the surplus with `mambo approve revoke`",
                     many.len()
                 )));
             }
@@ -1106,7 +1106,7 @@ fn render_gate_ineligible(decision: &ClosureDecision) -> String {
             member_id,
         } => format!(
             "the next action is dispatching member {member_id} (index {ticket_index}) via \
-             `salsa execute`"
+             `mambo execute`"
         ),
         ClosureDecision::GateParked { .. } => {
             unreachable!("gate-parked is the eligible disposition")
@@ -1457,7 +1457,7 @@ mod tests {
             old_ceiling_usd: 20.0,
         };
         let root = std::env::temp_dir().join(format!(
-            "salsa-budget-rearm-{}-{:?}",
+            "mambo-budget-rearm-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));

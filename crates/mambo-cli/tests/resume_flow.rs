@@ -1,10 +1,10 @@
 //! SALSA-3-39: test-stage resume for HumanVerdict accepts of pre-test
 //! execution escalations, against a disposable scratch database (the
-//! `SALSA_TEST_*_DATABASE_URL` convention — no test here ever touches a
+//! `MAMBO_TEST_*_DATABASE_URL` convention — no test here ever touches a
 //! database named `factory`).
 //!
 //! Each test drives the real seams end to end:
-//! - the real `salsa escalation resolve` binary records the disposition and
+//! - the real `mambo escalation resolve` binary records the disposition and
 //!   submits the resume to a local stub ingress (the Restate runtime itself
 //!   is out of scope here; `drive_test_resume` recovers the identical facts
 //!   from the same durable rows);
@@ -12,7 +12,7 @@
 //!   [`run_test_resume`] protocol against the production
 //!   [`ExecutionStateRepo`] and [`EvidenceStore`], with only the stage
 //!   runner scripted;
-//! - `salsa verify-chain` and `salsa publish --dry-run` then adjudicate the
+//! - `mambo verify-chain` and `mambo publish --dry-run` then adjudicate the
 //!   resulting chain exactly as an operator would. The publish fixture's
 //!   result tree matches the seeded local target's base commit, so the
 //!   changed set is empty and the secret/dependency guards short-circuit
@@ -50,7 +50,7 @@ const APPROVER: &str = "operator/mario-guerra";
 const DEAD_INGRESS: &str = "http://127.0.0.1:9";
 
 // ---------------------------------------------------------------------
-// Scratch-database harness (after crates/salsa-cli/tests/closure_flow.rs).
+// Scratch-database harness (after crates/mambo-cli/tests/closure_flow.rs).
 // ---------------------------------------------------------------------
 
 fn ensure_not_factory(database: &str, source: &str) -> Result<(), String> {
@@ -90,7 +90,7 @@ fn guarded_url(environment: &str, database: &str) -> String {
 
 fn scratch_database_name() -> String {
     format!(
-        "salsa_resume_{}_{}",
+        "mambo_resume_{}_{}",
         std::process::id(),
         Uuid::now_v7().simple()
     )
@@ -118,7 +118,7 @@ struct Scratch {
 async fn provision() -> Scratch {
     let database = scratch_database_name();
     let mut admin =
-        PgConnection::connect(&guarded_url("SALSA_TEST_ADMIN_DATABASE_URL", "postgres"))
+        PgConnection::connect(&guarded_url("MAMBO_TEST_ADMIN_DATABASE_URL", "postgres"))
             .await
             .expect("admin connection");
     sqlx::raw_sql(&format!("CREATE DATABASE {database} OWNER factory_migrate"))
@@ -126,7 +126,7 @@ async fn provision() -> Scratch {
         .await
         .expect("provision: create scratch database");
     admin.close().await.expect("close admin connection");
-    let migrate = PgPool::connect(&guarded_url("SALSA_TEST_MIGRATE_DATABASE_URL", &database))
+    let migrate = PgPool::connect(&guarded_url("MAMBO_TEST_MIGRATE_DATABASE_URL", &database))
         .await
         .expect("migrate pool");
     for sql in MIGRATIONS {
@@ -136,7 +136,7 @@ async fn provision() -> Scratch {
             .expect("migrate: apply migration");
     }
     migrate.close().await;
-    let writer_url = guarded_url("SALSA_TEST_WRITER_DATABASE_URL", &database);
+    let writer_url = guarded_url("MAMBO_TEST_WRITER_DATABASE_URL", &database);
     Scratch {
         database,
         writer_url,
@@ -145,7 +145,7 @@ async fn provision() -> Scratch {
 
 async fn drop_scratch(scratch: &Scratch) {
     let mut admin =
-        PgConnection::connect(&guarded_url("SALSA_TEST_ADMIN_DATABASE_URL", "postgres"))
+        PgConnection::connect(&guarded_url("MAMBO_TEST_ADMIN_DATABASE_URL", "postgres"))
             .await
             .expect("admin connection");
     sqlx::raw_sql(&format!("DROP DATABASE {} WITH (FORCE)", scratch.database))
@@ -162,7 +162,7 @@ async fn fresh_pool(scratch: &Scratch) -> PgPool {
 }
 
 /// The repository root this crate lives in: identity policy and scanner
-/// configuration resolve from here, exactly as `salsa publish` requires.
+/// configuration resolve from here, exactly as `mambo publish` requires.
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -170,20 +170,20 @@ fn repo_root() -> PathBuf {
         .expect("repository root")
 }
 
-/// Spawns the real `salsa` binary — a fresh process, i.e. a restart.
+/// Spawns the real `mambo` binary — a fresh process, i.e. a restart.
 /// `extra` sets additional environment variables (e.g. the ingress URL or
 /// the local publish repository).
-fn salsa(scratch: &Scratch, args: &[&str], extra: &[(&str, &str)]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_salsa"));
+fn mambo(scratch: &Scratch, args: &[&str], extra: &[(&str, &str)]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mambo"));
     command
         .args(args)
         .current_dir(repo_root())
         .env("FACTORY_WRITER_DATABASE_URL", &scratch.writer_url)
-        .env("SALSA_RESTATE_INGRESS_URL", DEAD_INGRESS);
+        .env("MAMBO_RESTATE_INGRESS_URL", DEAD_INGRESS);
     for (key, value) in extra {
         command.env(key, value);
     }
-    command.output().expect("spawn salsa")
+    command.output().expect("spawn mambo")
 }
 
 fn stdout_of(output: &Output) -> String {
@@ -556,7 +556,7 @@ async fn seed_escalated(
             planning_request_id: Uuid::now_v7(),
             workflow_version: "execution-workflow.v1".to_owned(),
             policy_version: "policy.v1".to_owned(),
-            target_refs: vec![format!("mario-guerra/salsa@{base_sha}")],
+            target_refs: vec![format!("mario-guerra/mambo@{base_sha}")],
             risk_tier: RiskTier::T2,
             budget_usd: 15.0,
             binding_measures: vec![
@@ -698,7 +698,7 @@ async fn run_resume(
 // ---------------------------------------------------------------------
 
 #[test]
-#[ignore = "requires SALSA_TEST_*_DATABASE_URL (disposable scratch PostgreSQL)"]
+#[ignore = "requires MAMBO_TEST_*_DATABASE_URL (disposable scratch PostgreSQL)"]
 fn accepted_review_escalation_resumes_test_and_publish_admits() {
     let runtime = tokio::runtime::Runtime::new().expect("test runtime");
     runtime.block_on(accepted_review_escalation_resumes_test_and_publish_admits_inner());
@@ -719,7 +719,7 @@ async fn accepted_review_escalation_resumes_test_and_publish_admits_inner() {
         &work,
         "# Disposition\n\nAccepted: the review finding is a false positive.\n",
     );
-    let resolve = salsa(
+    let resolve = mambo(
         &scratch,
         &[
             "escalation",
@@ -732,7 +732,7 @@ async fn accepted_review_escalation_resumes_test_and_publish_admits_inner() {
             "--disposition-file",
             disposition_path.to_str().unwrap(),
         ],
-        &[("SALSA_RESTATE_INGRESS_URL", &ingress.url)],
+        &[("MAMBO_RESTATE_INGRESS_URL", &ingress.url)],
     );
     assert!(
         resolve.status.success(),
@@ -796,7 +796,7 @@ async fn accepted_review_escalation_resumes_test_and_publish_admits_inner() {
 
     // AC4: the full chain verifies, and the records sit in resume order —
     // escalation, disposition, resume-basis narration, resumed terminal.
-    let verify = salsa(&scratch, &["verify-chain"], &[]);
+    let verify = mambo(&scratch, &["verify-chain"], &[]);
     assert!(
         verify.status.success(),
         "verify-chain failed: {}",
@@ -841,10 +841,10 @@ async fn accepted_review_escalation_resumes_test_and_publish_admits_inner() {
     assert!(records[2].seq < records[3].seq);
 
     // AC1: the standard publish path admits the resumed result.
-    let publish = salsa(
+    let publish = mambo(
         &scratch,
         &["publish", &request_id, "--dry-run"],
-        &[("SALSA_LOCAL_PUBLISH_REPO", bare.to_str().unwrap())],
+        &[("MAMBO_LOCAL_PUBLISH_REPO", bare.to_str().unwrap())],
     );
     assert!(
         publish.status.success(),
@@ -872,7 +872,7 @@ async fn accepted_review_escalation_resumes_test_and_publish_admits_inner() {
 // ---------------------------------------------------------------------
 
 #[test]
-#[ignore = "requires SALSA_TEST_*_DATABASE_URL (disposable scratch PostgreSQL)"]
+#[ignore = "requires MAMBO_TEST_*_DATABASE_URL (disposable scratch PostgreSQL)"]
 fn failing_resumed_test_escalates_at_test_gate_and_publish_refuses() {
     let runtime = tokio::runtime::Runtime::new().expect("test runtime");
     runtime.block_on(failing_resumed_test_escalates_at_test_gate_and_publish_refuses_inner());
@@ -891,7 +891,7 @@ async fn failing_resumed_test_escalates_at_test_gate_and_publish_refuses_inner()
         &work,
         "# Disposition\n\nAccepted: ship the recorded patch as-is.\n",
     );
-    let resolve = salsa(
+    let resolve = mambo(
         &scratch,
         &[
             "escalation",
@@ -904,7 +904,7 @@ async fn failing_resumed_test_escalates_at_test_gate_and_publish_refuses_inner()
             "--disposition-file",
             disposition_path.to_str().unwrap(),
         ],
-        &[("SALSA_RESTATE_INGRESS_URL", &ingress.url)],
+        &[("MAMBO_RESTATE_INGRESS_URL", &ingress.url)],
     );
     assert!(
         resolve.status.success(),
@@ -944,10 +944,10 @@ async fn failing_resumed_test_escalates_at_test_gate_and_publish_refuses_inner()
             .unwrap(),
         None
     );
-    let publish = salsa(
+    let publish = mambo(
         &scratch,
         &["publish", &request_id, "--dry-run"],
-        &[("SALSA_LOCAL_PUBLISH_REPO", bare.to_str().unwrap())],
+        &[("MAMBO_LOCAL_PUBLISH_REPO", bare.to_str().unwrap())],
     );
     assert!(!publish.status.success(), "publish must refuse");
     let publish_stderr = stderr_of(&publish);
@@ -957,7 +957,7 @@ async fn failing_resumed_test_escalates_at_test_gate_and_publish_refuses_inner()
     );
 
     // The chain still verifies: the resumed failure is ordinary evidence.
-    let verify = salsa(&scratch, &["verify-chain"], &[]);
+    let verify = mambo(&scratch, &["verify-chain"], &[]);
     assert!(verify.status.success(), "{}", stderr_of(&verify));
 
     // The fresh test-gate escalation is itself not resumable: a second
@@ -966,7 +966,7 @@ async fn failing_resumed_test_escalates_at_test_gate_and_publish_refuses_inner()
         &work.join("seed"),
         "# Disposition\n\nAccepted: the test failure is environmental.\n",
     );
-    let second = salsa(
+    let second = mambo(
         &scratch,
         &[
             "escalation",
@@ -1001,7 +1001,7 @@ async fn failing_resumed_test_escalates_at_test_gate_and_publish_refuses_inner()
 // ---------------------------------------------------------------------
 
 #[test]
-#[ignore = "requires SALSA_TEST_*_DATABASE_URL (disposable scratch PostgreSQL)"]
+#[ignore = "requires MAMBO_TEST_*_DATABASE_URL (disposable scratch PostgreSQL)"]
 fn post_test_accept_does_not_rerun_test_and_killed_accept_fails_closed() {
     let runtime = tokio::runtime::Runtime::new().expect("test runtime");
     runtime.block_on(post_test_accept_does_not_rerun_test_and_killed_accept_fails_closed_inner());
@@ -1022,7 +1022,7 @@ async fn post_test_accept_does_not_rerun_test_and_killed_accept_fails_closed_inn
         &work,
         "# Disposition\n\nAccepted: the failing test asserts obsolete behavior.\n",
     );
-    let resolve = salsa(
+    let resolve = mambo(
         &scratch,
         &[
             "escalation",
@@ -1073,7 +1073,7 @@ async fn post_test_accept_does_not_rerun_test_and_killed_accept_fails_closed_inn
         &work.join("patchless-dir-create"),
         "# Disposition\n\nAccepted: resume without a patch.\n",
     );
-    let refused = salsa(
+    let refused = mambo(
         &scratch,
         &[
             "escalation",
@@ -1086,7 +1086,7 @@ async fn post_test_accept_does_not_rerun_test_and_killed_accept_fails_closed_inn
             "--disposition-file",
             patchless_path.to_str().unwrap(),
         ],
-        &[("SALSA_RESTATE_INGRESS_URL", &ingress.url)],
+        &[("MAMBO_RESTATE_INGRESS_URL", &ingress.url)],
     );
     assert!(!refused.status.success(), "patchless accept must refuse");
     let refused_stderr = stderr_of(&refused);
@@ -1132,7 +1132,7 @@ async fn post_test_accept_does_not_rerun_test_and_killed_accept_fails_closed_inn
         &work.join("killed-dir-create"),
         "# Disposition\n\nAccepted: resume a killed request.\n",
     );
-    let killed_refusal = salsa(
+    let killed_refusal = mambo(
         &scratch,
         &[
             "escalation",

@@ -14,8 +14,8 @@
 //! `artifact-store/tests/postgres.rs` — NEVER the live factory database):
 //!   - a local Docker daemon and the pinned Plane A images
 //!     (`infra/plane-a/build.sh`);
-//!   - `SALSA_TEST_ADMIN_DATABASE_URL`, `SALSA_TEST_MIGRATE_DATABASE_URL`,
-//!     and `SALSA_TEST_WRITER_DATABASE_URL` pointing at a disposable
+//!   - `MAMBO_TEST_ADMIN_DATABASE_URL`, `MAMBO_TEST_MIGRATE_DATABASE_URL`,
+//!     and `MAMBO_TEST_WRITER_DATABASE_URL` pointing at a disposable
 //!     PostgreSQL instance (conformance test only).
 //!
 //! Run explicitly:
@@ -55,7 +55,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 const IGNORE_REASON: &str = "requires a local Docker daemon, the pinned Plane A images \
-                             (infra/plane-a/build.sh), and disposable SALSA_TEST_*_DATABASE_URL \
+                             (infra/plane-a/build.sh), and disposable MAMBO_TEST_*_DATABASE_URL \
                              credentials; never targets the factory database";
 
 // ---------------------------------------------------------------------------
@@ -103,9 +103,9 @@ fn commit_file(dir: &Path, name: &str, content: &str, message: &str) {
         dir,
         &[
             "-c",
-            "user.name=salsa-live",
+            "user.name=mambo-live",
             "-c",
-            "user.email=salsa-live@example.invalid",
+            "user.email=mambo-live@example.invalid",
             "commit",
             "--quiet",
             "-m",
@@ -292,9 +292,9 @@ async fn disposable_store() -> ArtifactStore {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let database = format!("salsa_exec_live_{}_{}", std::process::id(), suffix);
+    let database = format!("mambo_exec_live_{}_{}", std::process::id(), suffix);
     let maintenance = PgPool::connect_with(isolated_options(
-        "SALSA_TEST_ADMIN_DATABASE_URL",
+        "MAMBO_TEST_ADMIN_DATABASE_URL",
         "postgres",
     ))
     .await
@@ -304,7 +304,7 @@ async fn disposable_store() -> ArtifactStore {
         .await
         .unwrap();
     let migrator = PgPool::connect_with(isolated_options(
-        "SALSA_TEST_MIGRATE_DATABASE_URL",
+        "MAMBO_TEST_MIGRATE_DATABASE_URL",
         &database,
     ))
     .await
@@ -316,7 +316,7 @@ async fn disposable_store() -> ArtifactStore {
     .await
     .unwrap();
     let writer = PgPool::connect_with(isolated_options(
-        "SALSA_TEST_WRITER_DATABASE_URL",
+        "MAMBO_TEST_WRITER_DATABASE_URL",
         &database,
     ))
     .await
@@ -342,7 +342,7 @@ impl StageSandbox for StagedSandbox {
         let path = self.inner.provision()?;
         self.provisions += 1;
         if let Some(script) = self.script.as_ref() {
-            let dir = path.join(".salsa-live");
+            let dir = path.join(".mambo-live");
             fs::create_dir_all(&dir).expect("stage live script dir");
             fs::write(dir.join("workload.sh"), script).expect("stage live script");
         }
@@ -410,7 +410,7 @@ impl WorkloadSupervisor for SubstitutingSupervisor {
         assert!(argv.contains(&"--skip-git-repo-check".to_owned()));
         assert!(
             argv.iter()
-                .any(|arg| arg.contains("wire_api=chat") || arg.contains("model_provider=salsa"))
+                .any(|arg| arg.contains("wire_api=chat") || arg.contains("model_provider=mambo"))
         );
         let substituted: Vec<String> = match self.workload {
             LiveWorkload::StagedScript => vec![
@@ -418,7 +418,7 @@ impl WorkloadSupervisor for SubstitutingSupervisor {
                 "exec".to_owned(),
                 self.container.clone(),
                 "sh".to_owned(),
-                "/workspace/.salsa-live/workload.sh".to_owned(),
+                "/workspace/.mambo-live/workload.sh".to_owned(),
             ],
             LiveWorkload::Hang => vec![
                 "docker".to_owned(),
@@ -449,12 +449,12 @@ impl EventSink for Events {
 fn workload_script(facade_port: u16) -> String {
     format!(
         "#!/bin/sh\nset -eu\n\
-         BODY='{{\"model\":\"salsa\",\"stream\":true,\"messages\":[{{\"role\":\"system\",\"content\":\"You are the code stage.\"}},{{\"role\":\"user\",\"content\":\"implement the ticket\"}}],\"max_completion_tokens\":256}}'\n\
+         BODY='{{\"model\":\"mambo\",\"stream\":true,\"messages\":[{{\"role\":\"system\",\"content\":\"You are the code stage.\"}},{{\"role\":\"user\",\"content\":\"implement the ticket\"}}],\"max_completion_tokens\":256}}'\n\
          RESPONSE=$(curl -sS --max-time 60 \\\n\
-           -H \"Authorization: Bearer ${{SALSA_STAGE_TOKEN}}\" \\\n\
-           -H \"x-salsa-request-id: ${{SALSA_REQUEST_ID}}\" \\\n\
-           -H \"x-salsa-stage-id: ${{SALSA_STAGE_ID}}\" \\\n\
-           -H \"x-salsa-stage-name: ${{SALSA_STAGE_NAME}}\" \\\n\
+           -H \"Authorization: Bearer ${{MAMBO_STAGE_TOKEN}}\" \\\n\
+           -H \"x-mambo-request-id: ${{MAMBO_REQUEST_ID}}\" \\\n\
+           -H \"x-mambo-stage-id: ${{MAMBO_STAGE_ID}}\" \\\n\
+           -H \"x-mambo-stage-name: ${{MAMBO_STAGE_NAME}}\" \\\n\
            -H \"content-type: application/json\" \\\n\
            -d \"$BODY\" \\\n\
            \"http://host.docker.internal:{facade_port}/v1/chat/completions\")\n\
@@ -463,7 +463,7 @@ fn workload_script(facade_port: u16) -> String {
          cd /workspace\n\
          printf 'agent work\\n' > agent.txt\n\
          git add agent.txt\n\
-         git -c user.name=salsa-live -c user.email=salsa-live@example.invalid \\\n\
+         git -c user.name=mambo-live -c user.email=mambo-live@example.invalid \\\n\
            commit --quiet -m 'live agent commit'\n"
     )
 }
@@ -540,7 +540,7 @@ fn plane_a_sandbox(fixture: &LiveFixture, request_id: &str, stage_id: &str) -> P
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "requires a local Docker daemon, the pinned Plane A images (infra/plane-a/build.sh), and disposable SALSA_TEST_*_DATABASE_URL credentials; never targets the factory database"]
+#[ignore = "requires a local Docker daemon, the pinned Plane A images (infra/plane-a/build.sh), and disposable MAMBO_TEST_*_DATABASE_URL credentials; never targets the factory database"]
 fn live_code_stage_reaches_facade_and_exports_a_verified_bundle() {
     let _ = IGNORE_REASON;
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -561,7 +561,7 @@ fn live_code_stage_reaches_facade_and_exports_a_verified_bundle() {
 
     let fixture = live_fixture(600);
     let (request_id, stage_id) = unique_identity();
-    let container = format!("salsa-plane-a-{request_id}-{stage_id}");
+    let container = format!("mambo-plane-a-{request_id}-{stage_id}");
 
     let mut cas = LiveCas {
         runtime: runtime.handle().clone(),
@@ -647,7 +647,7 @@ fn live_code_stage_reaches_facade_and_exports_a_verified_bundle() {
     assert!(docker_resource_absent("container", &container));
     assert!(docker_resource_absent(
         "network",
-        &format!("salsa-plane-a-net-{request_id}-{stage_id}")
+        &format!("mambo-plane-a-net-{request_id}-{stage_id}")
     ));
     runtime.block_on(live.facade.shutdown());
 }
@@ -679,7 +679,7 @@ fn live_timeout_is_bounded_by_one_deadline_and_cleans_up() {
     // charge the SAME deadline, so the whole run stays near wall_time.
     let fixture = live_fixture(45);
     let (request_id, stage_id) = unique_identity();
-    let container = format!("salsa-plane-a-{request_id}-{stage_id}");
+    let container = format!("mambo-plane-a-{request_id}-{stage_id}");
 
     let mut cas = NoWriteCas::default();
     let mut facade_access = GatewayFacadeAccess::new(&live.facade, runtime.handle().clone());
@@ -747,11 +747,11 @@ fn live_timeout_is_bounded_by_one_deadline_and_cleans_up() {
     assert!(docker_resource_absent("container", &container));
     assert!(docker_resource_absent(
         "container",
-        &format!("salsa-plane-a-proxy-{request_id}-{stage_id}")
+        &format!("mambo-plane-a-proxy-{request_id}-{stage_id}")
     ));
     assert!(docker_resource_absent(
         "network",
-        &format!("salsa-plane-a-net-{request_id}-{stage_id}")
+        &format!("mambo-plane-a-net-{request_id}-{stage_id}")
     ));
     runtime.block_on(live.facade.shutdown());
 }

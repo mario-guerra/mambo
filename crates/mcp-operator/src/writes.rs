@@ -1,7 +1,7 @@
 //! MAMBO-5-09 — the operator write verbs, full CLI parity.
 //!
 //! One brain, one implementation: every verb here calls the same
-//! extracted `salsa-cli` library function the `mambo` CLI runs, so both
+//! extracted `mambo-cli` library function the `mambo` CLI runs, so both
 //! operator surfaces produce identical evidence and dispositions for the
 //! same inputs. The crate still contains no raw mutation SQL (the source
 //! guard keeps enforcing that); durable effects happen inside the shared
@@ -15,9 +15,9 @@
 
 use std::path::{Path, PathBuf};
 
-use salsa_cli::operator_actions::{self, ActionAttempt, ActionOutcome};
-use salsa_cli::plan::{PreparedSubmission, SubmissionEnv};
-use salsa_cli::{EscalationDecision, PublishRunError, PublishRunOutcome, PublishTargetArg};
+use mambo_cli::operator_actions::{self, ActionAttempt, ActionOutcome};
+use mambo_cli::plan::{PreparedSubmission, SubmissionEnv};
+use mambo_cli::{EscalationDecision, PublishRunError, PublishRunOutcome, PublishTargetArg};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
@@ -29,13 +29,13 @@ use crate::{JsonObject, Operator, ToolFailure};
 
 /// The environment variable naming the single-request Restate ingress
 /// URL, exactly as the CLI reads it.
-pub const INGRESS_URL_ENV: &str = salsa_cli::execute::INGRESS_URL_ENV;
+pub const INGRESS_URL_ENV: &str = mambo_cli::execute::INGRESS_URL_ENV;
 
 /// The write-surface configuration the server captures once at startup
 /// (environment in production, injected in tests — tool calls never read
 /// the process environment for these).
 pub struct WriteConfig {
-    /// The raw `SALSA_OPERATOR_PRINCIPAL` value.
+    /// The raw `MAMBO_OPERATOR_PRINCIPAL` value.
     pub principal: String,
     /// `config/operator-verbs.v1.toml`, re-read fail-closed per attempt.
     pub verb_policy_path: PathBuf,
@@ -213,7 +213,7 @@ impl Operator {
         let Some(surface) = self.writes.as_ref() else {
             return Err(ToolFailure::Unavailable {
                 detail: "this server has no write surface configured \
-                         (SALSA_OPERATOR_PRINCIPAL and the writer database URL \
+                         (MAMBO_OPERATOR_PRINCIPAL and the writer database URL \
                          are required at startup)"
                     .to_owned(),
             });
@@ -310,7 +310,7 @@ impl Operator {
         };
         let Some(token) = surface.config.intake_token.clone() else {
             return Err(governed
-                .refuse("SALSA_OPERATOR_TOKEN is not configured on this server".to_owned())
+                .refuse("MAMBO_OPERATOR_TOKEN is not configured on this server".to_owned())
                 .await);
         };
         let supplied = Path::new(ticket_path);
@@ -326,7 +326,7 @@ impl Operator {
         }
         // The ticket must live in THIS server's checkout: out-of-tree
         // paths refuse even when they are valid git repositories.
-        let (repo_root, relative) = match salsa_cli::plan::locate_in_repository(&absolute) {
+        let (repo_root, relative) = match mambo_cli::plan::locate_in_repository(&absolute) {
             Ok(located) => located,
             Err(reason) => return Err(governed.refuse(reason).await),
         };
@@ -342,7 +342,7 @@ impl Operator {
                 ))
                 .await);
         }
-        if let Err(reason) = salsa_cli::plan::ensure_committed(&repo_root, &relative) {
+        if let Err(reason) = mambo_cli::plan::ensure_committed(&repo_root, &relative) {
             return Err(governed.refuse(reason).await);
         }
         let env = SubmissionEnv {
@@ -354,7 +354,7 @@ impl Operator {
         let PreparedSubmission {
             request_id,
             envelope,
-        } = match salsa_cli::plan::prepare_submission(
+        } = match mambo_cli::plan::prepare_submission(
             &repo_root,
             &relative,
             &absolute,
@@ -365,7 +365,7 @@ impl Operator {
             Ok(prepared) => prepared,
             Err(reason) => return Err(governed.refuse(reason).await),
         };
-        match salsa_cli::plan::submit(&env.intake_url, &env.token, &envelope).await {
+        match mambo_cli::plan::submit(&env.intake_url, &env.token, &envelope).await {
             Ok(admission) => {
                 let reason = format!("submitted {relative} as planning request {request_id}");
                 let mut response = json!({
@@ -378,9 +378,9 @@ impl Operator {
                 // shared module as CLI `mambo submit`, so both surfaces
                 // render byte-identical lines. Any failure here is
                 // reported in the response, never an admission error.
-                match salsa_cli::shape::assess_ticket(&repo_root, &absolute) {
+                match mambo_cli::shape::assess_ticket(&repo_root, &absolute) {
                     Ok(advisory) => {
-                        let recorded = salsa_cli::shape::record_measures(
+                        let recorded = mambo_cli::shape::record_measures(
                             &surface.writer,
                             &request_id,
                             &surface.principal.id,
@@ -403,10 +403,10 @@ impl Operator {
                 }
                 Ok(governed.accept(response, &reason).await)
             }
-            Err(salsa_cli::plan::SubmitError::TicketLint(violations)) => {
+            Err(mambo_cli::plan::SubmitError::TicketLint(violations)) => {
                 let rendered: Vec<String> = violations
                     .iter()
-                    .map(salsa_cli::plan::LintViolation::render)
+                    .map(mambo_cli::plan::LintViolation::render)
                     .collect();
                 Err(governed
                     .refuse(format!(
@@ -415,7 +415,7 @@ impl Operator {
                     ))
                     .await)
             }
-            Err(salsa_cli::plan::SubmitError::Other(reason)) => Err(governed.refuse(reason).await),
+            Err(mambo_cli::plan::SubmitError::Other(reason)) => Err(governed.refuse(reason).await),
         }
     }
 
@@ -434,7 +434,7 @@ impl Operator {
                 .await);
         };
         let mut narration: Vec<String> = Vec::new();
-        let dispatched = salsa_cli::execute::execute_inner(
+        let dispatched = mambo_cli::execute::execute_inner(
             &surface.writer,
             &ingress_url,
             request_id,
@@ -481,7 +481,7 @@ impl Operator {
         // closure parks on, then run the decision tree over its own
         // durable diagnosis.
         let dead_execution_id =
-            match salsa_cli::execute::rearm_candidate(&surface.writer, request_id).await {
+            match mambo_cli::execute::rearm_candidate(&surface.writer, request_id).await {
                 Ok(id) => id,
                 Err(failure) => {
                     return Err(governed.refuse(failure.message().to_owned()).await);
@@ -489,7 +489,7 @@ impl Operator {
             };
         let dead_id_text = dead_execution_id.to_string();
         let diagnosis =
-            match salsa_cli::execute::dead_execution_diagnosis(&surface.writer, dead_execution_id)
+            match mambo_cli::execute::dead_execution_diagnosis(&surface.writer, dead_execution_id)
                 .await
             {
                 Ok(diagnosis) => diagnosis,
@@ -524,7 +524,7 @@ impl Operator {
                 }
             };
         let mut narration: Vec<String> = Vec::new();
-        let outcome = salsa_cli::execute::execute_retry_inner(
+        let outcome = mambo_cli::execute::execute_retry_inner(
             &surface.writer,
             &identity_policy,
             &ingress_url,
@@ -534,7 +534,7 @@ impl Operator {
         )
         .await;
         match outcome {
-            Ok(salsa_cli::execute::RetryOutcome::Dispatched(execution_request_id)) => {
+            Ok(mambo_cli::execute::RetryOutcome::Dispatched(execution_request_id)) => {
                 let reason = format!("re-armed as execution {execution_request_id}");
                 Ok(governed
                     .accept(
@@ -549,7 +549,7 @@ impl Operator {
                     )
                     .await)
             }
-            Ok(salsa_cli::execute::RetryOutcome::AwaitingHuman { tier }) => {
+            Ok(mambo_cli::execute::RetryOutcome::AwaitingHuman { tier }) => {
                 let reason = format!("re-arm awaits a human grant (risk tier {tier:?})");
                 Ok(governed
                     .accept(
@@ -638,7 +638,7 @@ impl Operator {
                         .await);
                 }
             };
-        let resolved = salsa_cli::resolve_escalation_inner(
+        let resolved = mambo_cli::resolve_escalation_inner(
             &surface.writer,
             &identity_policy,
             request_id,
@@ -654,14 +654,14 @@ impl Operator {
             Ok((artifact_digest, resolution_seq, resume)) => {
                 let resume_json = match resume {
                     None => Value::Null,
-                    Some(salsa_cli::ResumeKind::Test) => json!({ "kind": "test" }),
-                    Some(salsa_cli::ResumeKind::Fix {
+                    Some(mambo_cli::ResumeKind::Test) => json!({ "kind": "test" }),
+                    Some(mambo_cli::ResumeKind::Fix {
                         granted_review_loops,
                     }) => json!({ "kind": "fix", "granted_review_loops": granted_review_loops }),
-                    Some(salsa_cli::ResumeKind::Rearm {
+                    Some(mambo_cli::ResumeKind::Rearm {
                         granted_review_loops,
                     }) => json!({ "kind": "rearm", "granted_review_loops": granted_review_loops }),
-                    Some(salsa_cli::ResumeKind::PlanRevise) => json!({ "kind": "plan-revise" }),
+                    Some(mambo_cli::ResumeKind::PlanRevise) => json!({ "kind": "plan-revise" }),
                 };
                 let reason = format!(
                     "{} escalation of {request_id}; disposition {artifact_digest}",
@@ -724,7 +724,7 @@ impl Operator {
         // The shared publish function builds its own runtime (CLI
         // parity), so it must leave this async thread.
         let outcome = tokio::task::spawn_blocking(move || {
-            match salsa_cli::publish_run_blocking(
+            match mambo_cli::publish_run_blocking(
                 &request_id,
                 target,
                 dry_run,
@@ -732,12 +732,12 @@ impl Operator {
                 local_repository.as_deref(),
             ) {
                 Ok(PublishRunOutcome::DryRun(intent)) => {
-                    Ok(salsa_cli::publication_intent_json(&intent))
+                    Ok(mambo_cli::publication_intent_json(&intent))
                 }
                 Ok(PublishRunOutcome::Published {
                     facts,
                     envelope_path,
-                }) => Ok(salsa_cli::publication_facts_json(
+                }) => Ok(mambo_cli::publication_facts_json(
                     &facts,
                     envelope_path.as_deref(),
                 )),
@@ -779,7 +779,7 @@ impl Operator {
     pub(crate) async fn kill_run(&self, args: &JsonObject) -> Result<Value, ToolFailure> {
         let governed = self.govern("kill_run", "kill_run", args).await?;
         let raw_request_id = required_str(args, "request_id")?;
-        let request_id = match salsa_cli::kill::parse_request_id(raw_request_id) {
+        let request_id = match mambo_cli::kill::parse_request_id(raw_request_id) {
             Ok(parsed) => parsed,
             Err(reason) => return Err(ToolFailure::InvalidParams { detail: reason }),
         };
@@ -798,14 +798,14 @@ impl Operator {
                 }
             };
         if let Err(reason) =
-            salsa_cli::kill::require_kill_authority(&identity_policy, &surface.principal.id)
+            mambo_cli::kill::require_kill_authority(&identity_policy, &surface.principal.id)
         {
             return Err(governed.refuse(reason).await);
         }
         let principal = surface.principal.id.clone();
         let writer_url = surface.config.writer_url.clone();
         let outcome = tokio::task::spawn_blocking(move || {
-            salsa_cli::kill::kill_request_blocking(request_id, &principal, &writer_url)
+            mambo_cli::kill::kill_request_blocking(request_id, &principal, &writer_url)
         })
         .await;
         let outcome = match outcome {

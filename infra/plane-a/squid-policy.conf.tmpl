@@ -16,25 +16,25 @@ http_port {{proxy_port}}
 # line per allowlisted host, generated from config/plane-a.toml.
 {{allowlist_lines}}
 
-acl salsa_ssl_ports port 443
-acl salsa_safe_ports port 80
-acl salsa_safe_ports port 443
-acl salsa_connect method CONNECT
+acl mambo_ssl_ports port 443
+acl mambo_safe_ports port 80
+acl mambo_safe_ports port 443
+acl mambo_connect method CONNECT
 
 {{gateway_access_lines}}
 # Default-deny policy: plain HTTP and HTTPS CONNECT are allowed only to
 # allowlisted hosts on safe ports; everything else is denied and logged.
-http_access deny !salsa_safe_ports
-http_access deny salsa_connect !salsa_ssl_ports
-http_access allow salsa_allowed_dst
+http_access deny !mambo_safe_ports
+http_access deny mambo_connect !mambo_ssl_ports
+http_access allow mambo_allowed_dst
 http_access deny all
 
 # Structured per-request policy log with immutable stage attribution
 # (N5). The request/stage identity is rendered in as static fields before
 # proxy startup — the stage container cannot alter it. verdict=TCP_DENIED
 # marks a denial.
-logformat salsa_policy ts=%ts.%03tu request_id={{request_id}} stage_id={{stage_id}} stage_name={{stage_name}} dst=%>rd verdict=%Ss status=%>Hs
-access_log stdio:/var/log/squid/salsa-access.log salsa_policy
+logformat mambo_policy ts=%ts.%03tu request_id={{request_id}} stage_id={{stage_id}} stage_name={{stage_name}} dst=%>rd verdict=%Ss status=%>Hs
+access_log stdio:/var/log/squid/mambo-access.log mambo_policy
 
 # No caching, no pid file, logs to the stage-scoped mounted directory only.
 cache deny all

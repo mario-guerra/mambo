@@ -6,9 +6,9 @@
 //!
 //! `#[ignore]`d per the disposable-database convention (see
 //! `execution_state.rs`): each test provisions its own throwaway database
-//! from `SALSA_TEST_ADMIN_DATABASE_URL`, migrates through
-//! `SALSA_TEST_MIGRATE_DATABASE_URL`, writes through
-//! `SALSA_TEST_WRITER_DATABASE_URL`, then drops the database.
+//! from `MAMBO_TEST_ADMIN_DATABASE_URL`, migrates through
+//! `MAMBO_TEST_MIGRATE_DATABASE_URL`, writes through
+//! `MAMBO_TEST_WRITER_DATABASE_URL`, then drops the database.
 
 use std::str::FromStr;
 
@@ -32,12 +32,12 @@ struct Disposable {
 
 async fn disposable_db() -> Disposable {
     let database = format!(
-        "salsa_dispatch_{}_{}",
+        "mambo_dispatch_{}_{}",
         std::process::id(),
         Uuid::now_v7().simple()
     );
     let maintenance = PgPool::connect_with(isolated_options(
-        "SALSA_TEST_ADMIN_DATABASE_URL",
+        "MAMBO_TEST_ADMIN_DATABASE_URL",
         "postgres",
     ))
     .await
@@ -47,7 +47,7 @@ async fn disposable_db() -> Disposable {
         .await
         .unwrap();
     let migrator = PgPool::connect_with(isolated_options(
-        "SALSA_TEST_MIGRATE_DATABASE_URL",
+        "MAMBO_TEST_MIGRATE_DATABASE_URL",
         &database,
     ))
     .await
@@ -64,7 +64,7 @@ async fn disposable_db() -> Disposable {
         sqlx::raw_sql(sql).execute(&migrator).await.unwrap();
     }
     let writer = PgPool::connect_with(isolated_options(
-        "SALSA_TEST_WRITER_DATABASE_URL",
+        "MAMBO_TEST_WRITER_DATABASE_URL",
         &database,
     ))
     .await
@@ -142,7 +142,7 @@ async fn dispatch_row(
 /// risk tier, and empty declared paths normalize to NULL (the read model's
 /// `unknown`), never the empty string.
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn record_dispatch_carries_the_planning_tickets_path_and_tier() {
     let db = disposable_db().await;
 
@@ -184,7 +184,7 @@ async fn record_dispatch_carries_the_planning_tickets_path_and_tier() {
 /// and a missing planning intake row still records the dispatch with NULL
 /// metadata: visibility never blocks on the join.
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn record_dispatch_is_idempotent_and_survives_missing_intake() {
     let db = disposable_db().await;
 
@@ -235,7 +235,7 @@ fn execution_request(request_id: Uuid, planning_request_id: Uuid) -> ExecutionRe
 /// round-trip through strict decoding, so `mambo kill` can resolve the
 /// execution while it runs.
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn persist_request_envelope_is_idempotent_and_round_trips() {
     let db = disposable_db().await;
     for sql in [
@@ -277,7 +277,7 @@ async fn persist_request_envelope_is_idempotent_and_round_trips() {
 /// durable (here: no artifacts table at all), persistence errors and the
 /// dispatch path must not submit.
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn persist_request_envelope_fails_closed_without_a_durable_store() {
     let db = disposable_db().await;
 

@@ -81,30 +81,30 @@ impl ExecutionRuntime {
         fn required(name: &str) -> Result<String, String> {
             std::env::var(name).map_err(|_| format!("{name} is not set"))
         }
-        let repository_root = PathBuf::from(required("SALSA_REPOSITORY_ROOT")?);
-        let checkout_root = PathBuf::from(required("SALSA_CHECKOUT_ROOT")?);
-        let routing_table_path = std::env::var("SALSA_ROUTING_TABLE_PATH").map_or_else(
+        let repository_root = PathBuf::from(required("MAMBO_REPOSITORY_ROOT")?);
+        let checkout_root = PathBuf::from(required("MAMBO_CHECKOUT_ROOT")?);
+        let routing_table_path = std::env::var("MAMBO_ROUTING_TABLE_PATH").map_or_else(
             |_| repository_root.join("config/routing.v2.toml"),
             Into::into,
         );
-        let test_commands_path = std::env::var("SALSA_TEST_COMMANDS_PATH").map_or_else(
+        let test_commands_path = std::env::var("MAMBO_TEST_COMMANDS_PATH").map_or_else(
             |_| repository_root.join("config/test-commands.v2.toml"),
             Into::into,
         );
-        let harness_path = std::env::var("SALSA_HARNESS_PATH").map_or_else(
+        let harness_path = std::env::var("MAMBO_HARNESS_PATH").map_or_else(
             |_| repository_root.join("config/harness.v1.toml"),
             Into::into,
         );
-        let plane_a_config_path = std::env::var("SALSA_PLANE_A_CONFIG_PATH")
+        let plane_a_config_path = std::env::var("MAMBO_PLANE_A_CONFIG_PATH")
             .map_or_else(|_| repository_root.join("config/plane-a.toml"), Into::into);
-        let workspace_root = std::env::var("SALSA_EXECUTION_WORKSPACE_ROOT")
+        let workspace_root = std::env::var("MAMBO_EXECUTION_WORKSPACE_ROOT")
             .map_or_else(|_| checkout_root.join(".execution-workspaces"), Into::into);
-        let facade_bind = std::env::var("SALSA_EXECUTION_FACADE_BIND")
+        let facade_bind = std::env::var("MAMBO_EXECUTION_FACADE_BIND")
             .unwrap_or_else(|_| "127.0.0.1:0".to_owned())
             .parse()
-            .map_err(|error| format!("SALSA_EXECUTION_FACADE_BIND is invalid: {error}"))?;
+            .map_err(|error| format!("MAMBO_EXECUTION_FACADE_BIND is invalid: {error}"))?;
         Ok(Self {
-            contract_root: PathBuf::from(required("SALSA_STAGE_CONTRACT_ROOT")?),
+            contract_root: PathBuf::from(required("MAMBO_STAGE_CONTRACT_ROOT")?),
             repository_root,
             checkout_root,
             routing_table_path,
@@ -113,9 +113,9 @@ impl ExecutionRuntime {
             plane_a_config_path,
             workspace_root,
             facade_bind,
-            artifact_database_url: required("SALSA_ARTIFACT_DATABASE_URL")?,
+            artifact_database_url: required("MAMBO_ARTIFACT_DATABASE_URL")?,
             factory_writer_database_url: required("FACTORY_WRITER_DATABASE_URL")?,
-            attribution_database_url: required("SALSA_ATTRIBUTION_DATABASE_URL")?,
+            attribution_database_url: required("MAMBO_ATTRIBUTION_DATABASE_URL")?,
         })
     }
 

@@ -1,17 +1,12 @@
 [package]
-name = "salsa-cli"
+name = "mambo-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
 
-[[bin]]
-name = "salsa"
-path = "src/main.rs"
-
-# MAMBO rebrand compat alias (docs/mambo-rebrand-plan.md: compat before
-# cutover). Same CLI, second bin name; `salsa` remains the canonical binary
-# until the Phase B functional rename lands.
+# MAMBO-7-01 rebrand cutover: `mambo` is the sole binary; the legacy
+# `salsa` bin target is gone.
 [[bin]]
 name = "mambo"
 path = "src/main.rs"

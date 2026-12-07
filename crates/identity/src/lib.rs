@@ -1,4 +1,4 @@
-//! The SALSA static identity model (SALSA-2-06, defect 6): a versioned,
+//! The MAMBO static identity model (SALSA-2-06, defect 6): a versioned,
 //! reviewable configuration file (`config/identity.v1.toml`) declaring
 //! principals, roles, and role→action grants over a closed action
 //! vocabulary, loaded fail-closed into an immutable in-memory

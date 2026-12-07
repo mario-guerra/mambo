@@ -16,14 +16,14 @@ use crate::archive::{FileMode, TreeFile};
 /// The process-private environment variable the per-invocation credential
 /// helper reads. Set only on child `git` processes that talk to the
 /// authenticated remote.
-pub const TOKEN_ENV: &str = "SALSA_GITHUB_INSTALLATION_TOKEN";
+pub const TOKEN_ENV: &str = "MAMBO_GITHUB_INSTALLATION_TOKEN";
 
 /// The per-invocation credential helper: username is the fixed
 /// `x-access-token`, password comes from the child's own environment —
 /// the token never appears in argv-visible form or any file.
 const CREDENTIAL_HELPER_CONFIG: &str = concat!(
     "credential.helper=!f() { echo username=x-access-token; ",
-    "echo \"password=$SALSA_GITHUB_INSTALLATION_TOKEN\"; }; f"
+    "echo \"password=$MAMBO_GITHUB_INSTALLATION_TOKEN\"; }; f"
 );
 
 /// A failed git invocation (argv + stderr, token-redacted).
@@ -101,7 +101,7 @@ fn credential_args() -> [&'static str; 4] {
 pub fn init_repo(dir: &Path) -> Result<(), GitError> {
     run_git(
         dir,
-        &["init", "-q", "--initial-branch=salsa-work", "."],
+        &["init", "-q", "--initial-branch=mambo-work", "."],
         &[],
         None,
     )
@@ -352,23 +352,23 @@ mod tests {
             &work,
             &base,
             &tree.files,
-            "fab-salsa[bot]",
-            "1+fab-salsa[bot]@users.noreply.github.com",
-            "SALSA publication test",
+            "fab-mambo[bot]",
+            "1+fab-mambo[bot]@users.noreply.github.com",
+            "MAMBO publication test",
         )
         .unwrap();
-        push_commit(&work, remote_url, &commit, "salsa/test-request", None).unwrap();
+        push_commit(&work, remote_url, &commit, "mambo/test-request", None).unwrap();
 
         // The pinned identity is on the commit, author and committer alike.
         let (author, author_email, committer, committer_email) =
             commit_identity(&work, &commit).unwrap();
-        assert_eq!(author, "fab-salsa[bot]");
-        assert_eq!(committer, "fab-salsa[bot]");
-        assert_eq!(author_email, "1+fab-salsa[bot]@users.noreply.github.com");
-        assert_eq!(committer_email, "1+fab-salsa[bot]@users.noreply.github.com");
+        assert_eq!(author, "fab-mambo[bot]");
+        assert_eq!(committer, "fab-mambo[bot]");
+        assert_eq!(author_email, "1+fab-mambo[bot]@users.noreply.github.com");
+        assert_eq!(committer_email, "1+fab-mambo[bot]@users.noreply.github.com");
 
         // Remote head agrees and the re-enumerated tree digest matches.
-        let head = ls_remote_head(&work, remote_url, "salsa/test-request", None)
+        let head = ls_remote_head(&work, remote_url, "mambo/test-request", None)
             .unwrap()
             .expect("branch exists");
         assert_eq!(head, commit);
@@ -376,7 +376,7 @@ mod tests {
         let verify = root.path().join("verify");
         std::fs::create_dir(&verify).unwrap();
         init_repo(&verify).unwrap();
-        fetch(&verify, remote_url, "refs/heads/salsa/test-request", None).unwrap();
+        fetch(&verify, remote_url, "refs/heads/mambo/test-request", None).unwrap();
         let fetched = remote_tree_files(&verify, &head).unwrap();
         // The commit tree includes the base README (we committed on top of
         // the materialized files only — the work tree had exactly the
@@ -387,7 +387,7 @@ mod tests {
             "fetched remote tree must equal the validated archive content"
         );
         assert!(
-            ls_remote_head(&verify, remote_url, "salsa/absent", None)
+            ls_remote_head(&verify, remote_url, "mambo/absent", None)
                 .unwrap()
                 .is_none()
         );

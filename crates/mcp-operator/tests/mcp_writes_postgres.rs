@@ -8,16 +8,16 @@
 //!
 //! `#[ignore]`d: per the disposable-database convention (E3-06, the
 //! `tests/mcp_postgres.rs` precedent) every test provisions its own
-//! scratch database from `SALSA_TEST_ADMIN_DATABASE_URL`, applies the
-//! full production migration set via `SALSA_TEST_MIGRATE_DATABASE_URL`,
+//! scratch database from `MAMBO_TEST_ADMIN_DATABASE_URL`, applies the
+//! full production migration set via `MAMBO_TEST_MIGRATE_DATABASE_URL`,
 //! exercises the server through its production pools over
-//! `SALSA_TEST_WRITER_DATABASE_URL`, then drops the database and asserts
+//! `MAMBO_TEST_WRITER_DATABASE_URL`, then drops the database and asserts
 //! zero residue. No test here ever touches a database named `factory`.
 //!
 //! Fixtures come from the established seams: the closure lineage
-//! builders mirror `crates/salsa-cli/tests/closure_flow.rs` and the
+//! builders mirror `crates/mambo-cli/tests/closure_flow.rs` and the
 //! escalated-execution/publication fixtures mirror
-//! `crates/salsa-cli/tests/resume_flow.rs`.
+//! `crates/mambo-cli/tests/resume_flow.rs`.
 
 use std::future::Future;
 use std::io::{Read, Write};
@@ -66,7 +66,7 @@ const DISPATCH_GATE: &str = "happy-gate";
 const PARENT_ID: &str = "MAMBO-W9";
 
 // ---------------------------------------------------------------------
-// Disposable scratch-database harness (SALSA_TEST_*_DATABASE_URL
+// Disposable scratch-database harness (MAMBO_TEST_*_DATABASE_URL
 // convention, copied from tests/mcp_postgres.rs).
 // ---------------------------------------------------------------------
 
@@ -83,7 +83,7 @@ fn ensure_not_factory(database: &str, source: &str) -> Result<(), String> {
 
 fn scratch_database_name() -> String {
     format!(
-        "salsa_mcp_writes_{}_{}",
+        "mambo_mcp_writes_{}_{}",
         std::process::id(),
         Uuid::now_v7().simple()
     )
@@ -126,19 +126,19 @@ async fn try_in_scratch_database(
 ) -> Result<(), tokio::task::JoinError> {
     let database = scratch_database_name();
     let mut admin =
-        PgConnection::connect(&guarded_url("SALSA_TEST_ADMIN_DATABASE_URL", "postgres"))
+        PgConnection::connect(&guarded_url("MAMBO_TEST_ADMIN_DATABASE_URL", "postgres"))
             .await
             .expect("admin connection");
     sqlx::raw_sql(&format!("CREATE DATABASE {database} OWNER factory_migrate"))
         .execute(&mut admin)
         .await
         .expect("provision: create scratch database");
-    let migrate_url = guarded_url("SALSA_TEST_MIGRATE_DATABASE_URL", &database);
-    let writer_url = guarded_url("SALSA_TEST_WRITER_DATABASE_URL", &database);
+    let migrate_url = guarded_url("MAMBO_TEST_MIGRATE_DATABASE_URL", &database);
+    let writer_url = guarded_url("MAMBO_TEST_WRITER_DATABASE_URL", &database);
 
     let outcome = tokio::spawn(async move {
         let migrate = PgPool::connect(&migrate_url).await.expect("migrate pool");
-        // The full production registry (crates/salsa-cli/src/migrate.rs),
+        // The full production registry (crates/mambo-cli/src/migrate.rs),
         // in dependency order: the write verbs touch the execution,
         // approval, publication, intake, and operator-action schemas.
         for sql in [
@@ -156,8 +156,8 @@ async fn try_in_scratch_database(
             include_str!("../../gh/migrations/0002_publication_target.sql"),
             include_str!("../../intake/migrations/0001_intake_records.sql"),
             include_str!("../../intake/migrations/0002_declared_ticket_path.sql"),
-            include_str!("../../salsa-cli/migrations/0001_operator_actions.sql"),
-            include_str!("../../salsa-cli/migrations/0002_request_measures.sql"),
+            include_str!("../../mambo-cli/migrations/0001_operator_actions.sql"),
+            include_str!("../../mambo-cli/migrations/0002_request_measures.sql"),
         ] {
             sqlx::raw_sql(sql)
                 .execute(&migrate)
@@ -926,7 +926,7 @@ async fn seed_escalated_execution(pool: &PgPool, base_sha: &str) -> EscalatedFix
             planning_request_id: Uuid::now_v7(),
             workflow_version: "execution-workflow.v1".to_owned(),
             policy_version: "policy.v1".to_owned(),
-            target_refs: vec![format!("mario-guerra/salsa@{base_sha}")],
+            target_refs: vec![format!("mario-guerra/mambo@{base_sha}")],
             risk_tier: RiskTier::T2,
             budget_usd: 15.0,
             binding_measures: vec![
@@ -1056,7 +1056,7 @@ const GOOD_RATIONALE: &str = "The sandbox image was missing a pinned toolchain; 
 // ---------------------------------------------------------------------
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn absent_or_malformed_policy_refuses_all_writes_while_reads_work() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -1135,7 +1135,7 @@ async fn absent_or_malformed_policy_refuses_all_writes_while_reads_work() {
 // ---------------------------------------------------------------------
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn tier_enforcement_refuses_agents_and_admits_humans_with_audit() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -1193,7 +1193,7 @@ allow_real_publish = false
             // succeeded: principal, verb, arguments digest, and reason.
             let rows = audit_rows(&db).await;
             assert_eq!(rows.len(), 2, "{rows:?}");
-            let expected_digest = salsa_cli::operator_actions::arguments_digest(&args);
+            let expected_digest = mambo_cli::operator_actions::arguments_digest(&args);
             let (principal, verb, digest, outcome, reason) = &rows[0];
             assert_eq!(principal, AGENT);
             assert_eq!(verb, "resolve_escalation");
@@ -1219,7 +1219,7 @@ allow_real_publish = false
 // ---------------------------------------------------------------------
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn resolve_escalation_rationale_governance_and_cli_parity() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -1286,11 +1286,11 @@ async fn resolve_escalation_rationale_governance_and_cli_parity() {
             let cli_rationale = rationale.replace(&mcp_request, &cli_request);
             let mcp_rationale_bytes = rationale.replace(&cli_request, &mcp_request);
             assert_eq!(mcp_rationale_bytes, rationale);
-            let (cli_digest, _seq, resume) = salsa_cli::resolve_escalation_inner(
+            let (cli_digest, _seq, resume) = mambo_cli::resolve_escalation_inner(
                 &db.writer,
                 &identity_policy,
                 &cli_request,
-                salsa_cli::EscalationDecision::Reject,
+                mambo_cli::EscalationDecision::Reject,
                 AGENT,
                 cli_rationale.as_bytes(),
                 None,
@@ -1349,7 +1349,7 @@ async fn resolve_escalation_rationale_governance_and_cli_parity() {
 // ---------------------------------------------------------------------
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn retry_execution_enforces_server_side_rearm_eligibility() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -1479,7 +1479,7 @@ fn write_stage_contract(dir: &Path, stage: &str, cost_usd: f64) {
 // ---------------------------------------------------------------------
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn budget_class_rearm_requires_a_verified_budget_raise() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -1541,7 +1541,7 @@ async fn budget_class_rearm_requires_a_verified_budget_raise() {
 
             // AC5: the MCP refusal is byte-identical to the CLI's — the
             // same shared execute_retry_inner produced both.
-            let cli_refusal = salsa_cli::execute::execute_retry_inner(
+            let cli_refusal = mambo_cli::execute::execute_retry_inner(
                 &db.writer,
                 &identity_policy,
                 &ingress.url,
@@ -1648,7 +1648,7 @@ async fn budget_class_rearm_requires_a_verified_budget_raise() {
 // ---------------------------------------------------------------------
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn budget_rearm_carries_the_dead_takes_checkpoint_into_the_dispatch() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -1758,7 +1758,7 @@ async fn budget_rearm_carries_the_dead_takes_checkpoint_into_the_dispatch() {
 // ---------------------------------------------------------------------
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn confirm_token_gates_real_publication_and_never_leaks() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -1825,7 +1825,7 @@ async fn confirm_token_gates_real_publication_and_never_leaks() {
                 "the intent names the claimed result tree: {rehearsal}"
             );
             outputs.push(rehearsal.to_string());
-            let branch = format!("salsa/{request_id}");
+            let branch = format!("mambo/{request_id}");
             let refs = git(
                 &work,
                 &["--git-dir", bare.to_str().unwrap(), "for-each-ref"],
@@ -1877,7 +1877,7 @@ async fn confirm_token_gates_real_publication_and_never_leaks() {
             );
             // The operator-contract envelope file lands in the process
             // working directory; remove the test residue.
-            let envelope_file = PathBuf::from(format!("salsa-publication-{request_id}.md"));
+            let envelope_file = PathBuf::from(format!("mambo-publication-{request_id}.md"));
             if envelope_file.exists() {
                 std::fs::remove_file(&envelope_file).unwrap();
             }
@@ -1935,7 +1935,7 @@ async fn confirm_token_gates_real_publication_and_never_leaks() {
 // ---------------------------------------------------------------------
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn kill_run_demands_rationale_and_tier_and_records_every_attempt() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -2079,7 +2079,7 @@ const FLEET_TICKET: &str = "# FLEET-1-01 — build the widget product\n\n\
                             Build everything under `products/widget/` from nothing.\n";
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn submit_work_surfaces_the_ticket_shape_advisory_and_records_measures() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -2115,7 +2115,7 @@ async fn submit_work_surfaces_the_ticket_shape_advisory_and_records_measures() {
             // lines to what CLI `mambo submit` prints — both render the
             // one shared module's output for the same ticket and repo.
             let advisory =
-                salsa_cli::shape::assess_ticket(&checkout, &checkout.join(ticket_relative))
+                mambo_cli::shape::assess_ticket(&checkout, &checkout.join(ticket_relative))
                     .expect("the shared advisory computes");
             assert_eq!(advisory.recommendation(), "program-fleet");
             assert_eq!(

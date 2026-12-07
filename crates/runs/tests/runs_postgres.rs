@@ -7,10 +7,10 @@
 //!
 //! `#[ignore]`d: per the disposable-database convention (E3-06,
 //! `crates/model-gateway/tests/ledger_postgres.rs` precedent) every test
-//! provisions its own scratch database from `SALSA_TEST_ADMIN_DATABASE_URL`,
+//! provisions its own scratch database from `MAMBO_TEST_ADMIN_DATABASE_URL`,
 //! applies the evidence/intake/approvals migrations via
-//! `SALSA_TEST_MIGRATE_DATABASE_URL`, exercises the store through
-//! `SALSA_TEST_WRITER_DATABASE_URL`, then drops the database and asserts
+//! `MAMBO_TEST_MIGRATE_DATABASE_URL`, exercises the store through
+//! `MAMBO_TEST_WRITER_DATABASE_URL`, then drops the database and asserts
 //! zero residue. No test here ever touches a database named `factory`.
 
 use std::future::Future;
@@ -24,7 +24,7 @@ use sqlx::{Connection, PgConnection, PgPool};
 use uuid::Uuid;
 
 // ---------------------------------------------------------------------
-// Disposable scratch-database harness (SALSA_TEST_*_DATABASE_URL
+// Disposable scratch-database harness (MAMBO_TEST_*_DATABASE_URL
 // convention, after crates/model-gateway/tests/ledger_postgres.rs).
 // ---------------------------------------------------------------------
 
@@ -46,7 +46,7 @@ fn ensure_not_factory(database: &str, source: &str) -> Result<(), String> {
 /// Unique, bounded (≤ 63 bytes), `[a-z0-9_]`-safe scratch identifier.
 fn scratch_database_name() -> String {
     format!(
-        "salsa_runs_{}_{}",
+        "mambo_runs_{}_{}",
         std::process::id(),
         Uuid::now_v7().simple()
     )
@@ -103,15 +103,15 @@ async fn try_in_scratch_database(
 ) -> Result<(), tokio::task::JoinError> {
     let database = scratch_database_name();
     let mut admin =
-        PgConnection::connect(&guarded_url("SALSA_TEST_ADMIN_DATABASE_URL", "postgres"))
+        PgConnection::connect(&guarded_url("MAMBO_TEST_ADMIN_DATABASE_URL", "postgres"))
             .await
             .expect("admin connection");
     sqlx::raw_sql(&format!("CREATE DATABASE {database} OWNER factory_migrate"))
         .execute(&mut admin)
         .await
         .expect("provision: create scratch database");
-    let migrate_url = guarded_url("SALSA_TEST_MIGRATE_DATABASE_URL", &database);
-    let writer_url = guarded_url("SALSA_TEST_WRITER_DATABASE_URL", &database);
+    let migrate_url = guarded_url("MAMBO_TEST_MIGRATE_DATABASE_URL", &database);
+    let writer_url = guarded_url("MAMBO_TEST_WRITER_DATABASE_URL", &database);
 
     let outcome = tokio::spawn(async move {
         let migrate = PgPool::connect(&migrate_url).await.expect("migrate pool");
@@ -299,10 +299,10 @@ fn factory_database_is_rejected_before_any_connection_or_ddl() {
     // The retarget name is guarded…
     assert!(ensure_not_factory("factory", "a test").is_err());
     assert!(ensure_not_factory("FACTORY", "a test").is_err());
-    assert!(ensure_not_factory("salsa_runs_1_a", "a test").is_ok());
+    assert!(ensure_not_factory("mambo_runs_1_a", "a test").is_ok());
     // …and so is the configured URL's own database name, pre-connection.
     let url = "postgres://user:secret@localhost:5432/factory";
-    let error = retarget(url, "SALSA_TEST_ADMIN_DATABASE_URL", "postgres").unwrap_err();
+    let error = retarget(url, "MAMBO_TEST_ADMIN_DATABASE_URL", "postgres").unwrap_err();
     assert!(error.contains("factory"), "{error}");
     assert!(!error.contains("secret"), "credentials leaked: {error}");
     // Retargeting at `factory` is rejected even from a safe URL.
@@ -310,17 +310,17 @@ fn factory_database_is_rejected_before_any_connection_or_ddl() {
     assert!(retarget(safe, "a test", "factory").is_err());
     // A safe URL retargets cleanly, preserving any query string.
     assert_eq!(
-        retarget(safe, "a test", "salsa_runs_1_a").expect("retargets"),
-        "postgres://user:secret@localhost:5432/salsa_runs_1_a"
+        retarget(safe, "a test", "mambo_runs_1_a").expect("retargets"),
+        "postgres://user:secret@localhost:5432/mambo_runs_1_a"
     );
     assert_eq!(
         retarget(
             "postgres://user:secret@localhost:5432/postgres?sslmode=disable",
             "a test",
-            "salsa_runs_1_a"
+            "mambo_runs_1_a"
         )
         .expect("retargets"),
-        "postgres://user:secret@localhost:5432/salsa_runs_1_a?sslmode=disable"
+        "postgres://user:secret@localhost:5432/mambo_runs_1_a?sslmode=disable"
     );
 }
 
@@ -330,7 +330,7 @@ fn scratch_database_names_are_safe_bounded_and_unique() {
     let second = scratch_database_name();
     assert_ne!(first, second);
     for name in [&first, &second] {
-        assert!(name.starts_with("salsa_runs_"), "{name}");
+        assert!(name.starts_with("mambo_runs_"), "{name}");
         assert!(name.len() <= 63, "identifier too long: {name}");
         assert!(
             name.chars()
@@ -355,7 +355,7 @@ const RUN_F: &str = "019b0000-0000-7000-8000-00000000000f"; // completed
 const RUN_G: &str = "019b0000-0000-7000-8000-000000000010"; // abandoned
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn runs_index_classifies_orders_and_filters() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -566,7 +566,7 @@ async fn runs_index_classifies_orders_and_filters() {
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn ticket_path_follows_the_connected_schema_generation() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -630,7 +630,7 @@ async fn ticket_path_follows_the_connected_schema_generation() {
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn empty_database_lists_nothing() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -727,7 +727,7 @@ const STAGE_B: &str = "019b0000-0000-7000-8000-0000000000a2";
 const APPROVAL_1: &str = "019b0000-0000-7000-8000-0000000000f1";
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn show_builds_the_timeline_merges_stages_and_attaches_spend() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -962,7 +962,7 @@ async fn show_builds_the_timeline_merges_stages_and_attaches_spend() {
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn show_renders_disposition_resolution_and_empty_attribution_total() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -1038,7 +1038,7 @@ async fn show_renders_disposition_resolution_and_empty_attribution_total() {
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn spend_groups_by_ticket_with_capability_gate_and_reconciles() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -1298,7 +1298,7 @@ fn named_stage(
 /// `dispatched` row that marks a stage in progress before its first
 /// evidence lands.
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn stage_facts_and_stage_operations_feed_live_progress() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -1545,7 +1545,7 @@ fn relay_url(url: &str, relay: std::net::SocketAddr) -> (String, String) {
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn query_topology_is_fixed_and_the_relay_detects_n_plus_one() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1756,7 +1756,7 @@ const EXEC_RUN_2: &str = "019b0000-0000-7000-8000-000000000023";
 /// first evidence record upgrades the classification without losing the
 /// carried ticket path. The timeline stays evidence-only throughout.
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn dispatch_rows_are_visible_before_evidence_and_upgrade_when_it_lands() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -1822,7 +1822,7 @@ async fn dispatch_rows_are_visible_before_evidence_and_upgrade_when_it_lands() {
 /// AC3: `--orphans` returns exactly the runs whose ticket path is unknown,
 /// and composes with the queue filter.
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn orphans_filter_lists_only_unknown_ticket_runs() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -1881,7 +1881,7 @@ async fn orphans_filter_lists_only_unknown_ticket_runs() {
 /// full path and unambiguous short id resolve; an ambiguous short id is
 /// refused with candidates; an unmatched selector reports no runs.
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn ticket_status_rolls_up_takes_current_spend_and_escalations() {
     in_scratch_database(|db| {
         Box::pin(async move {
@@ -2045,7 +2045,7 @@ fn dispatch_narration_envelope(planning_id: &str, execution_id: &str) -> Vec<u8>
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
 async fn killed_child_execution_closes_the_parent_plans_queue_state() {
     in_scratch_database(|db| {
         Box::pin(async move {

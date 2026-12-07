@@ -168,14 +168,14 @@ async fn append_records(store: &EvidenceStore, count: usize) {
     }
 }
 
-fn run_salsa_evidence(arguments: &[&str]) -> Output {
-    let mut command = if let Ok(binary) = std::env::var("SALSA_TEST_BIN") {
+fn run_mambo_evidence(arguments: &[&str]) -> Output {
+    let mut command = if let Ok(binary) = std::env::var("MAMBO_TEST_BIN") {
         Command::new(binary)
     } else {
         let mut cargo = Command::new(env!("CARGO"));
         cargo
             .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/.."))
-            .args(["run", "--quiet", "-p", "salsa-cli", "--"]);
+            .args(["run", "--quiet", "-p", "mambo-cli", "--"]);
         cargo
     };
     command.arg("evidence").args(arguments).output().unwrap()
@@ -203,7 +203,7 @@ async fn evidence_cli_retrieves_all_modes_and_serves_broken_chain() {
     store.append(&first).await.unwrap();
     store.append(&second).await.unwrap();
 
-    let default = run_salsa_evidence(&[REQUEST_ID]);
+    let default = run_mambo_evidence(&[REQUEST_ID]);
     assert!(default.status.success());
     assert!(default.stdout.starts_with(b"{\n  \"schema_version\":"));
     assert_eq!(
@@ -214,11 +214,11 @@ async fn evidence_cli_retrieves_all_modes_and_serves_broken_chain() {
         2
     );
 
-    let raw = run_salsa_evidence(&[REQUEST_ID, "--raw"]);
+    let raw = run_mambo_evidence(&[REQUEST_ID, "--raw"]);
     assert!(raw.status.success());
     assert_eq!(raw.stdout, [first.as_slice(), second.as_slice()].concat());
 
-    let hashes = run_salsa_evidence(&[REQUEST_ID, "--hash"]);
+    let hashes = run_mambo_evidence(&[REQUEST_ID, "--hash"]);
     assert!(hashes.status.success());
     let hash_output = String::from_utf8(hashes.stdout).unwrap();
     assert_eq!(hash_output.lines().count(), 2);
@@ -228,7 +228,7 @@ async fn evidence_cli_retrieves_all_modes_and_serves_broken_chain() {
             && line.contains(" prev_record_hash=")
     }));
 
-    let verified = run_salsa_evidence(&[REQUEST_ID, "--verify"]);
+    let verified = run_mambo_evidence(&[REQUEST_ID, "--verify"]);
     assert!(verified.status.success());
     assert!(
         String::from_utf8(verified.stderr)
@@ -236,14 +236,14 @@ async fn evidence_cli_retrieves_all_modes_and_serves_broken_chain() {
             .contains("evidence chain verification: clean")
     );
 
-    let missing = run_salsa_evidence(&["01900000-0000-7000-8000-000000000099"]);
+    let missing = run_mambo_evidence(&["01900000-0000-7000-8000-000000000099"]);
     assert_eq!(missing.status.code(), Some(2));
 
     sqlx::query("UPDATE evidence_records SET record_hash = repeat('f', 64) WHERE seq = 1")
         .execute(&migrate_pool)
         .await
         .unwrap();
-    let broken = run_salsa_evidence(&[REQUEST_ID, "--verify"]);
+    let broken = run_mambo_evidence(&[REQUEST_ID, "--verify"]);
     assert_eq!(broken.status.code(), Some(1));
     assert!(broken.stdout.starts_with(b"{\n  \"schema_version\":"));
     assert!(
