@@ -706,8 +706,9 @@ and sampler, promotions past sampled review are disabled for production code
 **The gates catch everyone — including their author.** The ticket-lint
 contract (SALSA-3-10) plus its corpus test (`phase3_corpus_lints_clean`,
 which lints every phase-3 ticket inside `cargo test --workspace`) refused
-five *operator-authored* tickets in one day: SALSA-3-29/-30/-31/-32/-33 all
-used a free-form status word and a renamed required section, and the
+five *operator-authored* tickets in one day (2026-12-02): SALSA-3-29/-30/
+-31/-32/-33 shared the same small family of defects (free-form status
+words, a renamed required section, and missing checkbox criteria), and the
 workspace build went red until the operator conformed his own documents to
 the grammar he had commissioned. This is the desired end state, not an
 embarrassment: the same machine check that polices builder output polices
@@ -720,7 +721,8 @@ The factory's first HumanVerdict accept (SALSA-3-27 take 17, after the
 review loop issued one defective hold alongside two correct ones) exposed a
 designed-but-unfinished seam: accepting a *review-stage* escalation leaves
 no passing test stage, so no `request:result-tree:v1` claim exists and
-`mambo publish` fail-closed refuses the accepted candidate (#51). A second
+`salsa publish` (the CLI binary of the day; now `mambo`) fail-closed
+refuses the accepted candidate (#51). A second
 accepted candidate was unpublishable for the inverse reason — it violated
 an output contract (`.mambo/deletion-declarations.toml`) that no stage
 input had ever told it about (#52). Both were operator-merged out-of-band
@@ -728,7 +730,12 @@ with full verification recorded, but every such merge is a hole in the
 provenance story. *Principle: design the road back into the pipeline for
 every escalation verdict — an accept that cannot re-enter the machine
 converts your strongest evidence chain into a human's word exactly where
-it matters most.*
+it matters most.* Both seams have since been closed: SALSA-3-39 added the
+test-stage resume that gives a review-accept a passing test stage and its
+result-tree claim, and SALSA-3-40 put output contracts into stage inputs;
+both fixes were proven in production on 2026-12-04
+([SALSA-3-39 exit note](./reports/phase-3/SALSA-3-39-exit-note.md),
+[SALSA-3-40](./tickets/phase-3/SALSA-3-40-output-contracts-in-stage-inputs.md)).
 
 ---
 
