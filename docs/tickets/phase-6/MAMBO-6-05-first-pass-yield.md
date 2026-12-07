@@ -4,7 +4,10 @@
 **T3 GATE:** this ticket edits `.agent/workflows/stage-code.md` and
 `.agent/workflows/stage-fix.md`, which are `.lockedfiles` globs.
 It must not dispatch until the operator's explicit approval is
-recorded here. **Operator approval:** PENDING.
+recorded here. **Operator approval:** APPROVED — operator directive,
+2026-12-07, scope limited to the rubric-read instruction and the
+mandatory closing self-audit in `stage-code.md` and `stage-fix.md`;
+`stage-review.md` untouched.
 
 **Depends on:** nothing in flight. Touches `.agent/workflows/
 stage-code.md` and `stage-fix.md` (T3, see gate), the matching
