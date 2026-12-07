@@ -641,8 +641,28 @@ fn start_stage_resources(
             ],
         );
         if matches!(&output, Ok(o) if o.success && o.stdout.trim() == "true") {
-            ready = true;
-            break;
+            // Gap #100: `State.Running` is process state, not service
+            // readiness — squid accepts on 3128 only a few seconds after
+            // start, and the stage's first proxied request raced it.
+            // Readiness is accept()-verified from inside the proxy
+            // container (bash `/dev/tcp`, present in the pinned image).
+            let probe = run_docker(
+                runner,
+                &[
+                    "exec",
+                    &names.proxy_container,
+                    "bash",
+                    "-c",
+                    "exec 3<>/dev/tcp/127.0.0.1/3128",
+                ],
+            );
+            if matches!(&probe, Ok(o) if o.success) {
+                ready = true;
+                break;
+            }
+            if matches!(&probe, Err(error) if error.kind() == std::io::ErrorKind::TimedOut) {
+                break;
+            }
         }
         // Deadline-supervised launches (SALSA-2-10): readiness polling
         // consumes the shared stage deadline; expiry ends polling at once
@@ -658,7 +678,7 @@ fn start_stage_resources(
     }
     if !ready {
         return Err(SandboxError::ProxyProvisionFailed(format!(
-            "stage proxy {} did not reach running state",
+            "stage proxy {} did not start accepting connections",
             names.proxy_container
         )));
     }
@@ -1269,6 +1289,9 @@ test = ["crates.io"]
             ExecOutput::ok("")
         } else if line.contains("{{.State.Running}}") {
             ExecOutput::ok("true\n")
+        } else if line.starts_with("docker exec") && line.contains("/dev/tcp/127.0.0.1/3128") {
+            // Gap #100 accept-probe: proxy answering on 3128.
+            ExecOutput::ok("")
         } else if line.contains("{{.State.Status}}") {
             ExecOutput::ok("exited\n")
         } else if line.starts_with("docker network create")
@@ -1361,6 +1384,68 @@ test = ["crates.io"]
         // Proxy is the only dual-homed resource.
         assert!(calls[proxy_create].contains("--network salsa-plane-a-net-r1-s1"));
         assert!(calls[connect].contains("salsa-plane-a-egress"));
+    }
+
+    /// Gap #100: readiness is accept()-verified, not process-state-only.
+    /// A proxy whose squid is still initializing (probe refused twice,
+    /// then accepting) delays the stage container until the probe
+    /// succeeds; a proxy that never accepts fails the launch even though
+    /// `State.Running` is true throughout.
+    #[test]
+    fn proxy_readiness_requires_the_accept_probe_not_just_running_state() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let probes = std::sync::Arc::new(AtomicU32::new(0));
+        let seen = std::sync::Arc::clone(&probes);
+        let slow_squid = move |line: &str, args: &[String]| {
+            if line.starts_with("docker exec") && line.contains("/dev/tcp/127.0.0.1/3128") {
+                // Refused on the first two probes, accepting afterwards.
+                if seen.fetch_add(1, Ordering::SeqCst) < 2 {
+                    return ExecOutput::err("bash: connect: Connection refused");
+                }
+                return ExecOutput::ok("");
+            }
+            happy_responder(line, args)
+        };
+        let slow_fixture = fixture("slow-squid");
+        let runner = FakeRunner::new(slow_squid);
+        let handle = launch_happy(&slow_fixture, &runner);
+        assert_eq!(probes.load(Ordering::SeqCst), 3, "two refusals, one accept");
+        // The stage container starts only after the accepting probe.
+        let calls = runner.calls();
+        let last_probe = calls
+            .iter()
+            .rposition(|c| c.contains("/dev/tcp/127.0.0.1/3128"))
+            .expect("probe recorded");
+        let sandbox = calls
+            .iter()
+            .position(|c| c.starts_with("docker run -d --name salsa-plane-a-r1-s1"))
+            .expect("stage container started");
+        assert!(last_probe < sandbox, "stage starts after proxy accepts");
+        drop(handle);
+
+        let never_accepts = |line: &str, args: &[String]| {
+            if line.starts_with("docker exec") && line.contains("/dev/tcp/127.0.0.1/3128") {
+                return ExecOutput::err("bash: connect: Connection refused");
+            }
+            happy_responder(line, args)
+        };
+        let stuck_fixture = fixture("never-accepts");
+        let runner = FakeRunner::new(never_accepts);
+        let error = launch_with(
+            &runner,
+            &stuck_fixture.config,
+            stuck_fixture.workspace.clone(),
+            &identity(),
+            Duration::from_secs(300),
+            &BTreeMap::new(),
+            None,
+        )
+        .expect_err("launch must fail when the proxy never accepts");
+        assert!(
+            matches!(&error, SandboxError::ProxyProvisionFailed(detail)
+                if detail.contains("did not start accepting connections")),
+            "typed proxy failure: {error:?}"
+        );
     }
 
     // SALSA-2-21: a launch carrying a gateway endpoint renders the single

@@ -577,3 +577,31 @@ ratification before the ticket freezes, and must land as
 operator-overridable configuration rather than hard constants (the
 `SPEND_CUTOFF_USD`/`RESERVATION_CEILING_USD` env-override pattern from
 the 2026-12-06 operator ruling is the precedent).
+
+## Gap #100 — Readiness probed process state, not service acceptance: the stage proxy race (2026-12-07)
+
+**Discovered:** rerunning the live execution suite after the Plane A
+image repin: `live_code_stage_reaches_facade_and_exports_a_verified_bundle`
+failed 2/2 with `curl: (7) Failed to connect to proxy port 3128 after
+8 ms`. The sandbox launcher polled `docker inspect {{.State.Running}}`
+and declared the squid proxy ready the instant the process existed;
+squid needs ~2-4 seconds after start before it accepts connections on
+3128. The stage container launched immediately, its first proxied
+request raced squid's initialization, and the whole stage died on a
+connection refusal that a two-second wait would have avoided.
+
+**Enterprise lesson:** this is gap #98's lesson turned on the factory
+itself: "process is running" is not "service is ready", and any
+readiness gate that checks the former while depending on the latter is
+a live seam waiting to fail. The unit tests were all green because the
+scripted Docker daemon answered `Running: true` and nothing modeled
+the gap between a process existing and a socket accepting. Only the
+live suite, the exact instrument gap #98 prescribes, caught it.
+
+**Remedy:** readiness checks must verify the behavior the dependent
+actually needs. The proxy readiness loop now requires an
+accept()-verified probe (a `/dev/tcp` connect to 3128 from inside the
+proxy container) after `Running`, within the same bounded,
+deadline-supervised attempt budget; a proxy that runs but never
+accepts fails the launch with a typed error. Unit tests now model the
+refused-then-accepting window explicitly.
