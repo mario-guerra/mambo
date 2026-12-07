@@ -545,12 +545,31 @@ impl StubIngress {
                             }
                         }
                         let text = String::from_utf8_lossy(&collected);
-                        if let Some(line) = text.lines().next() {
-                            thread_requests.lock().unwrap().push(line.to_owned());
+                        let line = text.lines().next().unwrap_or_default().to_owned();
+                        if line.starts_with("POST /EndpointIdentity/identity") {
+                            // MAMBO-5-05 skew-guard traffic (resume_flow.rs
+                            // precedent): answer with a revision equal to
+                            // this test binary's so the guard passes;
+                            // identity reads are not submissions and are
+                            // not recorded.
+                            let body = format!(
+                                r#"{{"build_sha":"stub","wire_compat_revision":{}}}"#,
+                                orchestration::build_identity::WIRE_COMPAT_REVISION
+                            );
+                            let response = format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                                 content-length: {}\r\n\r\n{body}",
+                                body.len()
+                            );
+                            stream.write_all(response.as_bytes()).ok();
+                        } else {
+                            if !line.is_empty() {
+                                thread_requests.lock().unwrap().push(line);
+                            }
+                            stream
+                                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                                .ok();
                         }
-                        stream
-                            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
-                            .ok();
                     }
                     Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(std::time::Duration::from_millis(10));
