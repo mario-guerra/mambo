@@ -1,7 +1,8 @@
 # Rebrand plan: SALSA → MAMBO in build artifacts
 
-**Status:** DRAFT, awaiting two operator rulings (below). Executes in a
-quiet window (no lanes in flight) after phase-6 wave two lands.
+**Status:** RATIFIED 2026-12-07 (both operator rulings recorded below).
+Executes in a quiet window (no lanes in flight) after phase-6 wave two
+lands.
 
 ## Scope ruling
 
@@ -55,12 +56,14 @@ infra, and `.github/workflows`. Each class needs an explicit operator
    the identifier at runtime (e.g. alerter events); readers accept
    both during the transition. Existing evidence rows keep citing the
    old schema IDs; chain verification stays intact.
-   **Ruling:** ______
+   **Ruling:** APPROVED by operator, 2026-12-07 ("yes, ok to mint new
+   schema versions").
 2. **Wire/DB-visible names** (Restate services, Docker labels, DB
    roles). Proposal: one cutover commit + one full redeploy
    (teardown + re-register) in the same quiet window; `factory_*` DB
    roles are brand-neutral and stay.
-   **Ruling:** ______
+   **Ruling:** APPROVED by operator, 2026-12-07 ("I'm fine with a
+   brief teardown of the running deployment").
 
 ## Execution shape (phase-7 tickets, authored after rulings)
 
