@@ -205,6 +205,50 @@ fn pre_cutoff_ticket_without_live_seams_lints_clean() {
     assert!(output.stderr.is_empty(), "stderr must be silent");
 }
 
+/// MAMBO-6-09 (the gap #99 AC9 shape): an unsourced `$5.00` session
+/// ceiling in an acceptance criterion is rejected with the TKT013
+/// diagnostic through the real CLI path.
+#[test]
+fn unsourced_spend_ceiling_is_rejected_with_tkt013() {
+    let dir = fixture_dir("quant-provenance");
+    let unsourced = CONFORMING.replacen(
+        "- [ ] One criterion.",
+        "- [ ] The session MUST stop spending at a $5.00 per-session ceiling.",
+        1,
+    );
+    assert_ne!(unsourced, CONFORMING, "fixture criterion must be replaced");
+    let path = write_fixture(&dir, "unsourced-ceiling.md", unsourced.as_bytes());
+    let output = run_lint(&[&path]);
+    assert!(!output.status.success());
+    let lines = stderr_lines(&output);
+    assert_eq!(lines.len(), 1, "exactly the TKT013 diagnostic: {lines:?}");
+    assert!(
+        lines[0].contains("TKT013")
+            && lines[0].contains(&path)
+            && lines[0].contains("$5.00")
+            && lines[0].contains("fix:"),
+        "{lines:?}"
+    );
+}
+
+/// MAMBO-6-09 backward compatibility: a pre-cutoff ticket (phase 6 or
+/// lower) keeps its untagged numbers and still lints clean.
+#[test]
+fn pre_cutoff_ticket_with_untagged_limits_lints_clean() {
+    let dir = fixture_dir("quant-provenance-historical");
+    let historical = CONFORMING
+        .replacen("# SALSA-9-99", "# MAMBO-6-99", 1)
+        .replacen(
+            "- [ ] One criterion.",
+            "- [ ] The session MUST stop spending at a $5.00 per-session ceiling.",
+            1,
+        );
+    let path = write_fixture(&dir, "historical.md", historical.as_bytes());
+    let output = run_lint(&[&path]);
+    assert!(output.status.success(), "expected exit 0: {output:?}");
+    assert!(output.stderr.is_empty(), "stderr must be silent");
+}
+
 #[test]
 fn zero_paths_is_a_usage_error() {
     let output = run_lint::<&str>(&[]);

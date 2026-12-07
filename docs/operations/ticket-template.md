@@ -128,6 +128,42 @@ justification.>
   `None.` justification; whether each listed check genuinely covers
   its seam is reviewed by humans, not the lint.
 
+### Quantitative-limit provenance
+
+- **[TKT013]** In a ticket whose numeric phase in the TKT001 title is
+  7 or greater, every *enforced quantitative limit* — a number the
+  implementation will refuse, cap, or stop on (budgets, ceilings,
+  cutoffs, timeouts, rate caps) — MUST carry an inline provenance tag
+  in the same sentence as the limit: `(operator-stated: <source>)` or
+  `(derived: <one-line derivation>)`. Mechanical detection is
+  deliberately narrow (precision over recall) and flags exactly two
+  shapes: a **currency amount** — `$` immediately followed by a
+  digit, or a standalone number followed by the standalone word
+  `USD` — and a **keyword-adjacent number** — a standalone number in
+  the same sentence as one of the keywords `cap`, `ceiling`,
+  `cutoff`, `limit`, `budget`, `timeout`, `max` (case-insensitive
+  whole words). Sentences are delimited within a single line by `.`,
+  `!`, or `?` followed by whitespace or end of line; a number is
+  standalone only when not immediately adjacent to a letter, a digit,
+  `-`, `_`, `/`, or `:`; fenced code blocks, inline backtick spans,
+  and ratification lines are never scanned — so version numbers,
+  ports, line numbers, dates, counts of tests, and rule/ticket ids do
+  not trip the rule. A ticket containing a `derived:` tag MUST carry
+  a ratification line recording the operator's approval before its
+  Status may leave PROPOSED: a line of the exact form
+  `**Ratified:** <operator>, <date> — <the approved limit>` (the lint
+  checks that a `**Ratified:**` line with a non-empty value is
+  present whenever a `derived:` tag exists and the Status word is not
+  PROPOSED; whether the named operator genuinely approved is reviewed
+  by humans, not the lint). Derived limits MUST land as
+  operator-overridable configuration with a documented default, never
+  hard constants (the `SPEND_CUTOFF_USD` env-override pattern is the
+  precedent); the lint restates this sentence in the rule's remedy,
+  and compliance is reviewed by humans, not the lint.
+  *Applicability is deterministic and parsed from the title alone*,
+  under the same cutoff as TKT012: tickets with phase 6 or lower
+  predate this rule and are immutable recorded history.
+
 ## 3. Guidance (not mechanically checked)
 
 - Number the `##` sections sequentially from 1.

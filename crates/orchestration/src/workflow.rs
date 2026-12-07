@@ -871,7 +871,14 @@ fn tickets_grammar_instruction(parent: &str) -> String {
          offline tests stub (external APIs, realtime channels, auth/keys, \
          production-build behavior) with the scripted live check that covers it, \
          or stating `None.` followed by a one-sentence justification when the \
-         member has no stubbed external seam."
+         member has no stubbed external seam.\n\
+         - Every enforced quantitative limit in a member ticket — a number the \
+         implementation will refuse, cap, or stop on (budgets, ceilings, \
+         cutoffs, timeouts, rate caps) — MUST carry an inline provenance tag in \
+         the same sentence (the normative ticket template's rule TKT013): \
+         `(operator-stated: <source>)` or `(derived: <one-line derivation>)`. \
+         Never invent an `operator-stated:` source — a limit you cannot trace \
+         to the operator's own words MUST be tagged `derived:`."
     )
 }
 
@@ -2286,6 +2293,16 @@ mod tests {
                                None. The version verb stubs no external boundary.\n";
         super::validate_tickets_decomposition("SALSA-2-15", with_live_seams)
             .expect("a member with a Live seams section passes");
+        // MAMBO-6-09: a member carrying the instructed provenance tags on its
+        // enforced limits is still accepted by the same validation path.
+        let with_provenance = "# SALSA-2-15: Decomposition\n\npreamble\n\n\
+                               # SALSA-2-15-T1: Version verb\nbody\n\n\
+                               The session stops at a $5.00 spend ceiling \
+                               (derived: one session's share of the weekly key \
+                               budget) with a 300 second timeout \
+                               (operator-stated: 2026-12-06 operator ruling).\n";
+        super::validate_tickets_decomposition("SALSA-2-15", with_provenance)
+            .expect("a member with provenance-tagged limits passes");
         // The live SALSA-2-15-T1 dogfood defect: a member heading without the
         // preamble heading must fail at planning time.
         let missing_preamble = "# SALSA-2-15-T1: Version verb\nbody\n";
@@ -2326,6 +2343,12 @@ mod tests {
         assert!(prompt.contains("## Live seams"));
         assert!(prompt.contains("scripted live check"));
         assert!(prompt.contains("`None.` followed by a one-sentence justification"));
+        // MAMBO-6-09: the instruction requires provenance tags on every
+        // enforced limit and forbids inventing operator-stated sources.
+        assert!(prompt.contains("rule TKT013"));
+        assert!(prompt.contains("`(operator-stated: <source>)`"));
+        assert!(prompt.contains("`(derived: <one-line derivation>)`"));
+        assert!(prompt.contains("MUST be tagged `derived:`"));
     }
 
     /// SALSA-3-04: a stage failed by the daily ceiling types the refusal as

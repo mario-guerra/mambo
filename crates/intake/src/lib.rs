@@ -1363,6 +1363,19 @@ None. This fixture stubs no external boundary.
         stripped
     }
 
+    /// The conforming ticket carrying the gap #99 AC9 shape — an
+    /// unsourced `$5.00` session ceiling in an acceptance criterion: a
+    /// new-phase (phase 9) ticket that violates exactly TKT013.
+    fn unsourced_limit_ticket() -> String {
+        let unsourced = CONFORMING_TICKET.replacen(
+            "- [ ] One criterion.",
+            "- [ ] The session MUST stop spending at a $5.00 per-session ceiling.",
+            1,
+        );
+        assert_ne!(unsourced, CONFORMING_TICKET, "criterion must be replaced");
+        unsourced
+    }
+
     fn valid_request() -> Value {
         json!({
             "schema_version": "request-envelope.v0",
@@ -1424,6 +1437,11 @@ None. This fixture stubs no external boundary.
         std::fs::write(
             path.join("docs/tickets/no-live-seams.md"),
             no_live_seams_ticket(),
+        )
+        .expect("write ticket fixture");
+        std::fs::write(
+            path.join("docs/tickets/unsourced-limit.md"),
+            unsourced_limit_ticket(),
         )
         .expect("write ticket fixture");
         std::fs::write(
@@ -2175,6 +2193,41 @@ None. This fixture stubs no external boundary.
             .collect();
         assert_eq!(expected.len(), 1, "fixture must break exactly TKT012");
         assert_eq!(expected[0]["rule"], "TKT012");
+        assert_eq!(refused.body["violations"], json!(expected));
+        std::fs::remove_dir_all(repository).expect("remove fixture repo");
+    }
+
+    /// MAMBO-6-09: a plan whose new-phase ticket carries an unsourced
+    /// enforced limit (the gap #99 `$5.00` session ceiling) is refused
+    /// with the existing `ticket_lint` payload shape, carrying exactly
+    /// the TKT013 violation the lint library reports.
+    #[test]
+    fn plan_ticket_with_unsourced_limit_is_refused_with_tkt013() {
+        let (repository, _) = fixture_repository();
+        let app = router(state(repository.clone()));
+        let refused = request(
+            app,
+            "POST",
+            "/requests",
+            Some(plan_request("docs/tickets/unsourced-limit.md").to_string()),
+        );
+        assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(refused.body["kind"], "ticket_lint");
+        let expected: Vec<Value> = ticket_lint::lint_ticket(&unsourced_limit_ticket())
+            .iter()
+            .map(|violation| {
+                json!({
+                    "path": "docs/tickets/unsourced-limit.md",
+                    "line": violation.line,
+                    "column": violation.column,
+                    "rule": violation.rule,
+                    "message": violation.message,
+                    "remedy": violation.remedy,
+                })
+            })
+            .collect();
+        assert_eq!(expected.len(), 1, "fixture must break exactly TKT013");
+        assert_eq!(expected[0]["rule"], "TKT013");
         assert_eq!(refused.body["violations"], json!(expected));
         std::fs::remove_dir_all(repository).expect("remove fixture repo");
     }

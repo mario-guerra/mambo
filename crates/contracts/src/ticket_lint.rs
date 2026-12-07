@@ -85,6 +85,18 @@ pub const LIVE_SEAMS_PHASE_CUTOFF: u64 = 7;
 /// The TKT012 section name.
 pub const LIVE_SEAMS_SECTION: &str = "Live seams";
 
+/// TKT013 applies under the same deterministic title-phase cutoff as
+/// TKT012: phases 1–6 predate the rule and are immutable recorded
+/// history (the template states the same cutoff).
+pub const QUANT_PROVENANCE_PHASE_CUTOFF: u64 = LIVE_SEAMS_PHASE_CUTOFF;
+
+/// The TKT013 keyword list: a standalone number in the same sentence
+/// as one of these (case-insensitive whole words) is an enforced-limit
+/// candidate (the template states the same list).
+pub const QUANT_LIMIT_KEYWORDS: [&str; 7] = [
+    "cap", "ceiling", "cutoff", "limit", "budget", "timeout", "max",
+];
+
 const SPRINT: &str = "**Sprint:**";
 const PRIORITY: &str = "**Priority:**";
 const EFFORT: &str = "**Effort:**";
@@ -92,6 +104,9 @@ const STATUS: &str = "**Status:**";
 const DEPENDS_ON: &str = "**Depends on:**";
 const SPEC_BASIS: &str = "**Spec basis:**";
 const AMENDMENT_OPENER: &str = "(amended ";
+const OPERATOR_STATED_TAG: &str = "(operator-stated:";
+const DERIVED_TAG: &str = "(derived:";
+const RATIFIED_MARKER: &str = "**Ratified:**";
 
 /// The complete rule table. Table-driven by design: adding a rule means
 /// adding one entry here plus its normative sentence in the template.
@@ -194,6 +209,24 @@ pub static RULES: &[Rule] = &[
                  pairing every stubbed boundary with its scripted live check, or \
                  state `None.` followed by a one-sentence justification",
         check: check_live_seams,
+    },
+    Rule {
+        id: "TKT013",
+        requirement: "In a ticket whose numeric phase in the TKT001 title is 7 or \
+                      greater, every enforced quantitative limit — a currency amount \
+                      (`$` plus a digit, or a standalone number followed by `USD`) or \
+                      a standalone number in the same sentence as one of the keywords \
+                      cap, ceiling, cutoff, limit, budget, timeout, max — MUST carry \
+                      an inline provenance tag `(operator-stated: <source>)` or \
+                      `(derived: <one-line derivation>)` in the same sentence; a \
+                      `derived:` tag MUST carry a `**Ratified:**` line before the \
+                      Status may leave PROPOSED.",
+        remedy: "tag the limit `(operator-stated: <source>)` or `(derived: <one-line \
+                 derivation>)` in its sentence; a derived limit needs a \
+                 `**Ratified:** <operator>, <date> — <the approved limit>` line \
+                 before the Status leaves PROPOSED, and lands as operator-overridable \
+                 configuration with a documented default, never a hard constant",
+        check: check_quant_limit_provenance,
     },
 ];
 
@@ -468,18 +501,20 @@ fn check_metadata_keys(source: &TicketSource) -> Vec<Finding> {
     findings
 }
 
-fn check_status_vocabulary(source: &TicketSource) -> Vec<Finding> {
+/// The single `**Status:**` occurrence as `(line, column, value)`,
+/// handling the wrapped metadata block (a value starting on the next
+/// non-blank prelude line is valid). `None` when the key is missing or
+/// duplicated (TKT002 owns those diagnostics).
+fn status_occurrence(source: &TicketSource) -> Option<(usize, usize, String)> {
     let positions = source.prelude_marker_positions(STATUS);
     let [(line, column)] = positions.as_slice() else {
-        return Vec::new(); // TKT002 owns missing/duplicate **Status:**.
+        return None;
     };
     let same_line = source
         .prelude_marker_value(STATUS)
         .unwrap_or("")
         .trim()
         .to_owned();
-    // The metadata block wraps in practice; a value starting on the
-    // next non-blank prelude line is valid.
     let value = if same_line.is_empty() {
         source
             .prelude_lines()
@@ -491,16 +526,29 @@ fn check_status_vocabulary(source: &TicketSource) -> Vec<Finding> {
     } else {
         same_line
     };
-    let first_word: String = value
+    Some((*line, *column, value))
+}
+
+/// The leading upper-case word of the `**Status:**` value — the
+/// closed-vocabulary candidate (`PROPOSED`, `MERGED`, …).
+fn status_first_word(value: &str) -> String {
+    value
         .chars()
         .take_while(|c| c.is_ascii_uppercase())
-        .collect();
+        .collect()
+}
+
+fn check_status_vocabulary(source: &TicketSource) -> Vec<Finding> {
+    let Some((line, column, value)) = status_occurrence(source) else {
+        return Vec::new(); // TKT002 owns missing/duplicate **Status:**.
+    };
+    let first_word = status_first_word(&value);
     if STATUS_VOCABULARY.contains(&first_word.as_str()) {
         Vec::new()
     } else {
         vec![Finding::new(
-            *line,
-            *column,
+            line,
+            column,
             format!(
                 "status value {value:?} does not start with a closed-vocabulary \
                  status word"
@@ -828,6 +876,213 @@ fn check_live_seams(source: &TicketSource) -> Vec<Finding> {
         ));
     }
     findings
+}
+
+fn check_quant_limit_provenance(source: &TicketSource) -> Vec<Finding> {
+    let Some(phase) = title_phase(source) else {
+        return Vec::new(); // TKT001 owns an unparseable title.
+    };
+    if phase < QUANT_PROVENANCE_PHASE_CUTOFF {
+        return Vec::new(); // Pre-cutoff tickets are immutable recorded history.
+    }
+    let mut findings = Vec::new();
+    let mut derived_tagged = false;
+    let mut ratified = false;
+    for line in source.lines.iter().filter(|line| !line.fenced) {
+        if let Some(value) = line.text.trim_start().strip_prefix(RATIFIED_MARKER) {
+            // Ratification lines restate the approved limit; never scanned.
+            if !value.trim().is_empty() {
+                ratified = true;
+            }
+            continue;
+        }
+        // Inline code spans are never scanned: citations, hosts, ports,
+        // image tags, and env names are not enforced limits.
+        let scrubbed = scrub_inline_code(line.text);
+        if scrubbed.contains(DERIVED_TAG) {
+            derived_tagged = true;
+        }
+        for (offset, sentence) in sentences(&scrubbed) {
+            if sentence.contains(OPERATOR_STATED_TAG) || sentence.contains(DERIVED_TAG) {
+                continue; // Provenance is recorded in the same sentence.
+            }
+            if let Some((index, token)) = limit_trigger(&sentence) {
+                findings.push(Finding::new(
+                    line.number,
+                    offset + index + 1,
+                    format!(
+                        "enforced-limit candidate `{token}` carries no provenance \
+                         tag in its sentence"
+                    ),
+                ));
+            }
+        }
+    }
+    if derived_tagged
+        && !ratified
+        && status_occurrence(source)
+            .is_some_and(|(_, _, value)| status_first_word(&value) != "PROPOSED")
+    {
+        findings.push(Finding::whole_file(
+            "a `derived:` provenance tag has no `**Ratified:**` line with a \
+             non-empty value, and the Status has left PROPOSED"
+                .to_owned(),
+        ));
+    }
+    findings
+}
+
+/// Replaces the characters of inline single-backtick code spans
+/// (backticks included) with spaces, preserving every character
+/// position so columns reported against the scrubbed line are valid in
+/// the original.
+fn scrub_inline_code(line: &str) -> String {
+    let mut chars: Vec<char> = line.chars().collect();
+    let mut spans = Vec::new();
+    let mut open: Option<usize> = None;
+    for (index, ch) in chars.iter().enumerate() {
+        if *ch != '`' {
+            continue;
+        }
+        match open.take() {
+            None => open = Some(index),
+            Some(start) => spans.push((start, index)),
+        }
+    }
+    for (start, end) in spans {
+        for scrubbed in &mut chars[start..=end] {
+            *scrubbed = ' ';
+        }
+    }
+    chars.into_iter().collect()
+}
+
+/// Splits one line into sentences at `.`, `!`, or `?` followed by
+/// whitespace or end of line, returned as
+/// `(0-based char offset, sentence)`. Decimal points (`$5.00`) never
+/// split because a digit, not whitespace, follows them.
+fn sentences(text: &str) -> Vec<(usize, String)> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut result = Vec::new();
+    let mut start = 0;
+    for (index, ch) in chars.iter().enumerate() {
+        let terminator = matches!(ch, '.' | '!' | '?');
+        if terminator && chars.get(index + 1).is_none_or(|next| next.is_whitespace()) {
+            result.push((start, chars[start..=index].iter().collect()));
+            start = index + 1;
+        }
+    }
+    if start < chars.len() {
+        result.push((start, chars[start..].iter().collect()));
+    }
+    result
+}
+
+/// The first enforced-limit candidate in one sentence, as
+/// `(0-based char index, matched token)`: a currency amount (`$` plus
+/// a digit, or a standalone number followed by the standalone word
+/// `USD`), or — when a TKT013 keyword appears in the sentence — the
+/// first standalone number.
+fn limit_trigger(sentence: &str) -> Option<(usize, String)> {
+    let chars: Vec<char> = sentence.chars().collect();
+    // Currency: `$` immediately followed by a digit.
+    for (index, ch) in chars.iter().enumerate() {
+        if *ch == '$' && chars.get(index + 1).is_some_and(char::is_ascii_digit) {
+            let amount: String = chars[index + 1..]
+                .iter()
+                .take_while(|c| c.is_ascii_digit() || **c == '.')
+                .collect();
+            let token = format!("${}", amount.trim_end_matches('.'));
+            return Some((index, token));
+        }
+    }
+    let numbers = standalone_numbers(&chars);
+    // Currency: a standalone number followed by the standalone word `USD`.
+    for (index, token) in &numbers {
+        let mut after = index + token.chars().count();
+        let mut whitespace = 0;
+        while chars.get(after).is_some_and(|c| c.is_whitespace()) {
+            after += 1;
+            whitespace += 1;
+        }
+        let usd_follows = whitespace > 0
+            && chars[after..].starts_with(&['U', 'S', 'D'])
+            && chars
+                .get(after + 3)
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && *c != '_');
+        if usd_follows {
+            return Some((*index, format!("{token} USD")));
+        }
+    }
+    // Keyword-adjacent: any standalone number in a keyword sentence.
+    if sentence_has_keyword(&chars) {
+        return numbers.into_iter().next();
+    }
+    None
+}
+
+/// Standalone numbers in one sentence as
+/// `(0-based char index, token)`: a maximal run of digits and interior
+/// decimal points, not immediately adjacent to a letter, a digit, `-`,
+/// `_`, `/`, or `:` — so versions trip only beside a keyword, and
+/// ports, line ranges, dates, times, and rule/ticket ids never
+/// qualify.
+fn standalone_numbers(chars: &[char]) -> Vec<(usize, String)> {
+    let joins_adjacent = |c: &char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/' | ':');
+    let mut numbers = Vec::new();
+    let mut index = 0;
+    while index < chars.len() {
+        if !chars[index].is_ascii_digit() {
+            index += 1;
+            continue;
+        }
+        let mut end = index;
+        while chars
+            .get(end)
+            .is_some_and(|c| c.is_ascii_digit() || *c == '.')
+        {
+            end += 1;
+        }
+        // Trailing dots are sentence punctuation, not decimals.
+        while chars[end - 1] == '.' {
+            end -= 1;
+        }
+        let standalone = (index == 0 || !joins_adjacent(&chars[index - 1]))
+            && chars.get(end).is_none_or(|c| !joins_adjacent(c));
+        if standalone {
+            numbers.push((index, chars[index..end].iter().collect()));
+        }
+        index = end.max(index + 1);
+        while chars.get(index).is_some_and(|c| c.is_ascii_digit()) {
+            index += 1; // Skip the rest of a non-standalone run.
+        }
+    }
+    numbers
+}
+
+/// Whether any TKT013 keyword appears as a case-insensitive whole word
+/// (a maximal ASCII-alphabetic run) in the sentence.
+fn sentence_has_keyword(chars: &[char]) -> bool {
+    let mut index = 0;
+    while index < chars.len() {
+        if !chars[index].is_ascii_alphabetic() {
+            index += 1;
+            continue;
+        }
+        let mut end = index;
+        while chars.get(end).is_some_and(char::is_ascii_alphabetic) {
+            end += 1;
+        }
+        let word: String = chars[index..end]
+            .iter()
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if QUANT_LIMIT_KEYWORDS.contains(&word.as_str()) {
+            return true;
+        }
+        index = end;
+    }
+    false
 }
 
 /// `path.ext:N` or `path.ext:N-N`, nothing else.
@@ -1287,6 +1542,158 @@ None. This fixture stubs no external boundary.
         let fired = rules_fired(&content);
         assert!(fired.contains(&"TKT001"));
         assert!(!fired.contains(&"TKT012"));
+    }
+
+    // --- TKT013 (MAMBO-6-09) ------------------------------------------------
+
+    /// The gap #99 AC9 shape: an unsourced `$5.00` session ceiling in an
+    /// acceptance criterion.
+    const UNSOURCED_CEILING: &str =
+        "- [ ] The session MUST stop spending at a $5.00 per-session ceiling.";
+
+    #[test]
+    fn tkt013_rejects_untagged_currency_amount() {
+        let content = CONFORMING.replacen("- [ ] One criterion.", UNSOURCED_CEILING, 1);
+        let violations = lint_ticket(&content);
+        let finding = violations.iter().find(|v| v.rule == "TKT013").unwrap();
+        assert!(finding.message.contains("`$5.00`"), "{finding:?}");
+        assert!(
+            finding
+                .remedy
+                .contains("operator-overridable configuration")
+        );
+        assert_eq!(violations.len(), 1, "exactly TKT013 fires: {violations:?}");
+    }
+
+    #[test]
+    fn tkt013_rejects_untagged_usd_amount() {
+        let content = CONFORMING.replacen("Because.", "The run stops at 5 USD.", 1);
+        let violations = lint_ticket(&content);
+        let finding = violations.iter().find(|v| v.rule == "TKT013").unwrap();
+        assert!(finding.message.contains("`5 USD`"), "{finding:?}");
+    }
+
+    #[test]
+    fn tkt013_rejects_untagged_keyword_adjacent_number() {
+        let content = CONFORMING.replacen("Because.", "The session timeout is 300 seconds.", 1);
+        let violations = lint_ticket(&content);
+        let finding = violations.iter().find(|v| v.rule == "TKT013").unwrap();
+        assert!(finding.message.contains("`300`"), "{finding:?}");
+    }
+
+    #[test]
+    fn tkt013_accepts_operator_stated_tag_in_the_same_sentence() {
+        let content = CONFORMING.replacen(
+            "- [ ] One criterion.",
+            "- [ ] The session MUST stop spending at a $5.00 per-session ceiling \
+             (operator-stated: 2026-12-06 operator ruling).",
+            1,
+        );
+        assert_eq!(lint_ticket(&content), Vec::new());
+    }
+
+    #[test]
+    fn tkt013_accepts_unratified_derived_tag_while_status_is_proposed() {
+        // The derivation's own numbers and keywords are exempt with it.
+        let content = CONFORMING.replacen(
+            "- [ ] One criterion.",
+            "- [ ] Stop at a $5.00 per-session ceiling (derived: one session's \
+             share of the $100/7-day key budget).",
+            1,
+        );
+        assert_eq!(lint_ticket(&content), Vec::new());
+    }
+
+    #[test]
+    fn tkt013_rejects_derived_tag_without_ratification_once_status_leaves_proposed() {
+        let content = CONFORMING
+            .replacen("\nPROPOSED\n", "\nBUILDING\n", 1)
+            .replacen(
+                "- [ ] One criterion.",
+                "- [ ] Stop at a $5.00 ceiling (derived: from the weekly key budget).",
+                1,
+            );
+        let violations = lint_ticket(&content);
+        let finding = violations.iter().find(|v| v.rule == "TKT013").unwrap();
+        assert!(finding.message.contains("**Ratified:**"), "{finding:?}");
+        assert_eq!((finding.line, finding.column), (1, 1));
+    }
+
+    #[test]
+    fn tkt013_accepts_derived_tag_with_a_ratification_line() {
+        // The ratification line restates the approved limit without
+        // re-tripping the rule.
+        let content = CONFORMING
+            .replacen("\nPROPOSED\n", "\nBUILDING\n", 1)
+            .replacen(
+                "Because.",
+                "Stop at a $5.00 ceiling (derived: from the weekly key budget).\n\n\
+                 **Ratified:** operator, 2026-12-06 — approved the $5.00 \
+                 per-session ceiling.",
+                1,
+            );
+        assert_eq!(lint_ticket(&content), Vec::new());
+    }
+
+    #[test]
+    fn tkt013_rejects_a_ratification_line_without_a_value() {
+        let content = CONFORMING
+            .replacen("\nPROPOSED\n", "\nBUILDING\n", 1)
+            .replacen(
+                "Because.",
+                "Stop at a $5.00 ceiling (derived: from the weekly key budget).\n\n\
+                 **Ratified:**",
+                1,
+            );
+        let violations = lint_ticket(&content);
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.rule == "TKT013" && v.message.contains("**Ratified:**")),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn tkt013_does_not_trip_on_versions_ports_line_numbers_test_counts_or_ids() {
+        let content = CONFORMING.replacen(
+            "Because.",
+            "Upgrade restate to 1.8.1, listening on 127.0.0.1:9070 and port 8080. \
+             All 214 offline tests pass on lines 62-80 as of 2026-12-06. \
+             Rules TKT012 and TKT013 apply to MAMBO-7-01.",
+            1,
+        );
+        assert_eq!(lint_ticket(&content), Vec::new());
+    }
+
+    #[test]
+    fn tkt013_does_not_scan_inline_code_or_fenced_blocks() {
+        let content = CONFORMING.replacen(
+            "Because.",
+            "Override `SPEND_CUTOFF_USD` (documented default `$5.00`).\n\n\
+             ```text\nbudget cap: $40.00 USD\n```",
+            1,
+        );
+        assert_eq!(lint_ticket(&content), Vec::new());
+    }
+
+    #[test]
+    fn tkt013_silent_below_the_cutoff() {
+        // A phase-6 ticket (recorded history) keeps its untagged numbers.
+        let content = CONFORMING
+            .replacen("# SALSA-9-99", "# MAMBO-6-99", 1)
+            .replacen("- [ ] One criterion.", UNSOURCED_CEILING, 1);
+        assert_eq!(lint_ticket(&content), Vec::new());
+    }
+
+    #[test]
+    fn tkt013_silent_when_the_title_does_not_parse() {
+        let content = CONFORMING
+            .replacen("# SALSA-9-99 — Test ticket", "no title", 1)
+            .replacen("- [ ] One criterion.", UNSOURCED_CEILING, 1);
+        let fired = rules_fired(&content);
+        assert!(fired.contains(&"TKT001"));
+        assert!(!fired.contains(&"TKT013"));
     }
 
     #[test]
