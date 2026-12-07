@@ -97,6 +97,7 @@
   .action-working { background: #e2ecf9; color: #1a3a6b; border: 1px solid #a9c4e8; }
   .action-waiting { background: #fdf2d0; color: #7a5a0f; border: 1px solid #e8cf8a; font-weight: 600; }
   .action-ended { background: #ededed; color: #555; border: 1px solid #ccc; }
+  .badge-your-move { background: #fdf2d0; color: #7a5a0f; border: 1px solid #e8cf8a; font-weight: 700; letter-spacing: 0.03em; }
   /* MAMBO-5-10: next-step note on working banners and the per-stage
      inspection page's inline review artifacts. */
   .banner-next { opacity: 0.8; font-size: 0.95em; }
@@ -150,6 +151,7 @@
     {% block live %}{% endblock %}
   </nav>
   <ul class="depths">
+    {% block owed %}{% endblock %}
     <li class="badge queue-in-flight">in-flight: {{ depths.in_flight }}</li>
     <li class="badge queue-awaiting-ratification">awaiting-ratification: {{ depths.awaiting_ratification }}</li>
     <li class="badge queue-escalated">escalated: {{ depths.escalated }}</li>

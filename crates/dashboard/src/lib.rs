@@ -201,6 +201,7 @@ async fn index(State(state): State<DashboardState>, Query(params): Query<IndexPa
     render(&IndexTemplate {
         depths,
         filter_label: filter.map_or("all", Queue::as_str),
+        owed: owed_action_count(&summaries, &progress_of),
         rows,
     })
 }
@@ -779,6 +780,24 @@ impl QueueDepths {
     fn active(&self) -> bool {
         self.in_flight + self.awaiting_ratification > 0
     }
+}
+
+/// MAMBO-6-02 (gap #94): how many pipelines are waiting on an operator
+/// action — the same banner mapping the rows render (including the
+/// resumed-escalation refinement from the progress views), counted over
+/// the unfiltered listing like the queue depths, so the operator can scan
+/// for owed actions from any filter.
+fn owed_action_count(
+    summaries: &[RunSummary],
+    progress_of: &HashMap<String, ProgressView>,
+) -> usize {
+    pipeline_entries(summaries)
+        .iter()
+        .filter(|entry| {
+            action_banner(entry.status, progress_of.get(&entry.status.request_id)).family
+                == "waiting"
+        })
+        .count()
 }
 
 // ---------------------------------------------------------------------------
@@ -2131,6 +2150,10 @@ impl TicketStatusView {
 struct IndexTemplate {
     depths: QueueDepths,
     filter_label: &'static str,
+    /// MAMBO-6-02 (gap #94): the waiting-on-operator tally — pipelines
+    /// whose action banner is the waiting family, counted over the
+    /// unfiltered listing (same snapshot as the queue depths).
+    owed: usize,
     rows: Vec<RunRowView>,
 }
 
@@ -2512,6 +2535,7 @@ mod tests {
         let html = IndexTemplate {
             depths: QueueDepths::tally(std::slice::from_ref(&row)),
             filter_label: "all",
+            owed: 0,
             rows: vec![RunRowView::from_summary(&row, test_now())],
         }
         .render()
@@ -2536,6 +2560,7 @@ mod tests {
         let html = IndexTemplate {
             depths: QueueDepths::tally(std::slice::from_ref(&row)),
             filter_label: "all",
+            owed: 0,
             rows: vec![RunRowView::from_summary(&row, test_now())],
         }
         .render()
@@ -2553,6 +2578,7 @@ mod tests {
         let html = IndexTemplate {
             depths: QueueDepths::tally(std::slice::from_ref(&row)),
             filter_label: "all",
+            owed: 0,
             rows: vec![RunRowView::from_summary(&row, test_now())],
         }
         .render()
@@ -2976,6 +3002,7 @@ mod tests {
             let html = IndexTemplate {
                 depths: QueueDepths::tally(std::slice::from_ref(&row)),
                 filter_label: "all",
+                owed: 0,
                 rows: vec![RunRowView::from_summary(&row, test_now())],
             }
             .render()
@@ -3005,6 +3032,7 @@ mod tests {
             let html = IndexTemplate {
                 depths: QueueDepths::tally(std::slice::from_ref(&row)),
                 filter_label: "all",
+                owed: 0,
                 rows: vec![RunRowView::from_summary(&row, test_now())],
             }
             .render()
@@ -3026,6 +3054,7 @@ mod tests {
         let html = IndexTemplate {
             depths: QueueDepths::tally(std::slice::from_ref(&row)),
             filter_label: "all",
+            owed: 0,
             rows: vec![RunRowView::from_summary(&row, test_now())],
         }
         .render()
@@ -3048,6 +3077,7 @@ mod tests {
         let html = IndexTemplate {
             depths: QueueDepths::tally(std::slice::from_ref(&row)),
             filter_label: "all",
+            owed: 0,
             rows: vec![RunRowView::from_summary(&row, test_now())],
         }
         .render()
@@ -3304,6 +3334,7 @@ mod tests {
         let index = IndexTemplate {
             depths: QueueDepths::tally(std::slice::from_ref(&row)),
             filter_label: "all",
+            owed: 0,
             rows: vec![RunRowView::from_summary(&row, test_now())],
         }
         .render()
@@ -3357,6 +3388,7 @@ mod tests {
         let index = IndexTemplate {
             depths: QueueDepths::tally(&[]),
             filter_label: "all",
+            owed: 0,
             rows: Vec::new(),
         }
         .render()
@@ -3469,6 +3501,7 @@ mod tests {
         let active = IndexTemplate {
             depths: QueueDepths::tally(&[summary("a", Queue::InFlight)]),
             filter_label: "all",
+            owed: 0,
             rows: Vec::new(),
         }
         .render()
@@ -3480,6 +3513,7 @@ mod tests {
                 summary("b", Queue::Escalated),
             ]),
             filter_label: "all",
+            owed: 0,
             rows: Vec::new(),
         }
         .render()
@@ -3506,6 +3540,7 @@ mod tests {
         let index = IndexTemplate {
             depths: QueueDepths::tally(&[summary("a", Queue::InFlight)]),
             filter_label: "all",
+            owed: 0,
             rows: Vec::new(),
         }
         .render()
@@ -3551,6 +3586,7 @@ mod tests {
         let html = IndexTemplate {
             depths: QueueDepths::tally(&listing),
             filter_label: "all",
+            owed: 0,
             rows: lineage_rows(&listing, None, test_now(), &progress_of),
         }
         .render()
@@ -3636,6 +3672,7 @@ mod tests {
             IndexTemplate {
                 depths: QueueDepths::tally(&listing),
                 filter_label: "all",
+                owed: 0,
                 rows: lineage_rows(&listing, None, now, &progress_of),
             }
             .render()
@@ -3687,7 +3724,10 @@ mod tests {
                 Queue::Escalated,
                 runs::SubStatus::EscalationGate("review".to_owned()),
                 "action-waiting",
-                format!("<code class=\"mono\">mambo escalation resolve {id} ...</code>"),
+                format!(
+                    "<code class=\"mono\">mambo escalation resolve {id} --decision \
+                     accept|reject ...</code>"
+                ),
             ),
             (
                 Queue::Terminal,
@@ -3717,6 +3757,7 @@ mod tests {
             let html = IndexTemplate {
                 depths: QueueDepths::tally(&listing),
                 filter_label: "all",
+                owed: 0,
                 rows: lineage_rows(&listing, None, test_now(), &progress_of),
             }
             .render()
@@ -3755,6 +3796,7 @@ mod tests {
         let html = IndexTemplate {
             depths: QueueDepths::tally(&listing),
             filter_label: "all",
+            owed: 0,
             rows: lineage_rows(&listing, None, test_now(), &HashMap::new()),
         }
         .render()
@@ -3780,12 +3822,13 @@ mod tests {
         let html = IndexTemplate {
             depths: QueueDepths::tally(&listing),
             filter_label: "all",
+            owed: 0,
             rows: lineage_rows(&listing, None, test_now(), &progress_of),
         }
         .render()
         .expect("index renders");
         assert!(
-            html.contains("system working — in critique; no action needed"),
+            html.contains("system working — in critique (plan plane); no action needed"),
             "working banner names the frontier stage: {html}"
         );
     }
@@ -3810,6 +3853,127 @@ mod tests {
         assert_eq!(ended.matches("class=\"action-banner").count(), 1);
         assert!(ended.contains("action-banner action-ended"));
         assert!(ended.contains("ended — completed"));
+    }
+
+    // -- MAMBO-6-02 (gap #94): owed-action marker and tally (AC3), and
+    //    the escalated banner's link to the on-page escalation detail. --
+
+    /// Waiting-on-operator rows carry the compact YOUR MOVE chip, other
+    /// rows do not, and the header tally counts exactly the waiting rows.
+    #[test]
+    fn index_marks_waiting_rows_and_tallies_owed_actions() {
+        let mut converged = summary(
+            "0193c9e4-7f3a-7000-8000-00000000aaa1",
+            Queue::AwaitingRatification,
+        );
+        converged.sub_status = runs::SubStatus::Converged;
+        let mut escalated = summary("0193c9e4-7f3a-7000-8000-00000000aaa2", Queue::Escalated);
+        escalated.sub_status = runs::SubStatus::EscalationGate("review".to_owned());
+        let mut working = summary("0193c9e4-7f3a-7000-8000-00000000aaa3", Queue::InFlight);
+        working.sub_status = runs::SubStatus::Planning;
+        let ended = summary("0193c9e4-7f3a-7000-8000-00000000aaa4", Queue::Terminal);
+        let listing = vec![converged, escalated, working.clone(), ended];
+        let progress_of = HashMap::new();
+        let owed = owed_action_count(&listing, &progress_of);
+        assert_eq!(owed, 2, "two pipelines owe an operator action");
+        let html = IndexTemplate {
+            depths: QueueDepths::tally(&listing),
+            filter_label: "all",
+            owed,
+            rows: lineage_rows(&listing, None, test_now(), &progress_of),
+        }
+        .render()
+        .expect("index renders");
+        assert!(
+            html.contains("your move: 2"),
+            "the tally counts the waiting rows: {html}"
+        );
+        assert_eq!(
+            html.matches(">YOUR MOVE<").count(),
+            2,
+            "one chip per waiting row: {html}"
+        );
+        // The chip sits in the waiting rows only.
+        for (id, marked) in [
+            ("0193c9e4-7f3a-7000-8000-00000000aaa1", true),
+            ("0193c9e4-7f3a-7000-8000-00000000aaa2", true),
+            ("0193c9e4-7f3a-7000-8000-00000000aaa3", false),
+            ("0193c9e4-7f3a-7000-8000-00000000aaa4", false),
+        ] {
+            let start = html
+                .find(&format!("data-request-id=\"{id}\""))
+                .expect("row present");
+            let end = html[start..].find("</tr>").expect("row closes") + start;
+            assert_eq!(
+                html[start..end].contains(">YOUR MOVE<"),
+                marked,
+                "owed-action marker for {id}: {html}"
+            );
+        }
+    }
+
+    /// The tally derives from the same banner mapping the rows render:
+    /// a resumed escalation reads as working and is not counted as owed.
+    #[test]
+    fn owed_tally_follows_the_resumed_escalation_refinement() {
+        let mut escalated = plan_summary(
+            Queue::Escalated,
+            runs::SubStatus::EscalationGate("review".to_owned()),
+        );
+        escalated.workflow_type = "execute".to_owned();
+        assert_eq!(
+            owed_action_count(std::slice::from_ref(&escalated), &HashMap::new()),
+            1
+        );
+        // An accepted disposition re-opened a stage: the run is working.
+        let ops = vec![runs::StageOperation {
+            stage_name: "fix".to_owned(),
+            attempt: 3,
+            completed: false,
+            stage_verdict: None,
+            dispatched_at: Utc.timestamp_opt(1_766_992_950, 0).unwrap(),
+            completed_at: None,
+        }];
+        let mut progress_of = HashMap::new();
+        progress_of.insert(
+            escalated.request_id.clone(),
+            run_progress(&escalated, &[], &ops, test_now()).expect("exec strip"),
+        );
+        assert_eq!(
+            owed_action_count(std::slice::from_ref(&escalated), &progress_of),
+            0,
+            "a resumed escalation is working, not owed"
+        );
+    }
+
+    /// The escalated run page links the escalation detail already on the
+    /// page (the timeline anchor); non-escalated pages carry no such link.
+    #[test]
+    fn detail_escalated_banner_links_the_escalation_detail() {
+        let escalated = render_detail_for(
+            Queue::Escalated,
+            runs::SubStatus::EscalationGate("code".to_owned()),
+            Vec::new(),
+        );
+        assert!(
+            escalated.contains("href=\"#timeline\""),
+            "the waiting banner links the on-page escalation detail: {escalated}"
+        );
+        assert!(escalated.contains("id=\"timeline\""), "{escalated}");
+        for html in [
+            render_detail_for(Queue::InFlight, runs::SubStatus::Planning, Vec::new()),
+            render_detail_for(Queue::Terminal, runs::SubStatus::Completed, Vec::new()),
+            render_detail_for(
+                Queue::AwaitingRatification,
+                runs::SubStatus::Converged,
+                Vec::new(),
+            ),
+        ] {
+            assert!(
+                !html.contains("class=\"banner-link\""),
+                "only escalated pages link the escalation detail: {html}"
+            );
+        }
     }
 
     /// Task 4: terminal and escalated runs carry a prominent stopped
@@ -3936,6 +4100,7 @@ mod tests {
         let html = IndexTemplate {
             depths: QueueDepths::tally(&listing),
             filter_label: "all",
+            owed: 0,
             rows: lineage_rows(&listing, None, test_now(), &HashMap::new()),
         }
         .render()
@@ -3956,6 +4121,7 @@ mod tests {
         let html = IndexTemplate {
             depths: QueueDepths::tally(&listing),
             filter_label: "all",
+            owed: 0,
             rows: lineage_rows(&listing, None, test_now(), &HashMap::new()),
         }
         .render()
@@ -4453,6 +4619,7 @@ mod tests {
         let html = IndexTemplate {
             depths: QueueDepths::tally(&[flight, term]),
             filter_label: "all",
+            owed: 0,
             rows,
         }
         .render()
@@ -4480,6 +4647,7 @@ mod tests {
         let html = IndexTemplate {
             depths: QueueDepths::tally(std::slice::from_ref(&flight)),
             filter_label: "all",
+            owed: 0,
             rows,
         }
         .render()
@@ -4507,6 +4675,7 @@ mod tests {
         let html = IndexTemplate {
             depths: QueueDepths::tally(std::slice::from_ref(&flight)),
             filter_label: "all",
+            owed: 0,
             rows,
         }
         .render()

@@ -1528,3 +1528,228 @@ async fn re_armed_pipeline_groups_every_generation() {
     })
     .await;
 }
+
+// ---------------------------------------------------------------------
+// MAMBO-6-02 (gap #94): operator action banners over the queue
+// classification — one plain-language banner per run page, the literal
+// request id in every owed command, and the runs-index owed-action
+// marker and tally.
+// ---------------------------------------------------------------------
+
+/// MAMBO-6-02 fixture ids beyond the canonical universe.
+const RUN_ESCALATED: &str = "88888888-8888-7888-8888-888888888888";
+const RUN_PUBLISHED: &str = "99999999-9999-7999-8999-999999999999";
+const RUN_REJECTED: &str = "aaaaaaaa-aaaa-7aaa-8aaa-aaaaaaaaaaaa";
+
+/// Patches an envelope fixture's outcome with an escalation diagnosis
+/// (the `outcome.escalation.gate` shape the classifier reads).
+fn with_escalation(envelope: Vec<u8>, gate: &str) -> Vec<u8> {
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&envelope).expect("envelope fixture parses");
+    value["outcome"]["escalation"] =
+        json!({ "gate": gate, "iterations": 1, "defects": ["boundary violation"] });
+    serde_json::to_vec(&value).expect("serializable fixture")
+}
+
+/// Counts rendered action banners on a page.
+fn banner_count(page: &str) -> usize {
+    page.matches("class=\"action-banner").count()
+}
+
+/// MAMBO-6-02 AC1: a fixture per queue state — in-flight,
+/// awaiting-ratification, escalated with and without a dispatched
+/// execution, terminal published/rejected/killed — renders exactly one
+/// banner per run, and every waiting-on-operator banner embeds the
+/// literal request id in its copyable command.
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+async fn run_pages_render_exactly_one_banner_per_queue_state() {
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            apply_orchestration_migrations(&db).await;
+            // in-flight (intake only), awaiting-ratification (pending
+            // envelope), terminal-killed (abandoned envelope).
+            seed_universe(&db).await;
+            // escalated without an execution: a plan run whose latest
+            // envelope is escalated at a named gate.
+            seed_evidence(
+                &db,
+                &with_escalation(
+                    v0_envelope(RUN_ESCALATED, "escalated", json!([])),
+                    "critique",
+                ),
+                100.0,
+            )
+            .await;
+            // terminal published: an accepted execute record.
+            seed_evidence(
+                &db,
+                &v1_envelope(RUN_PUBLISHED, "execute", "accepted", json!([])),
+                110.0,
+            )
+            .await;
+            // terminal rejected.
+            seed_evidence(
+                &db,
+                &v0_envelope(RUN_REJECTED, "rejected", json!([])),
+                120.0,
+            )
+            .await;
+            // escalated WITH an execution: a plan whose dispatched
+            // generation escalated at the review gate.
+            seed_intake(&db, PIPE_PLAN, "T2", 130.0).await;
+            seed_evidence(
+                &db,
+                &v1_envelope(PIPE_PLAN, "plan", "accepted", json!([])),
+                140.0,
+            )
+            .await;
+            seed_dispatch(&db, PIPE_EXEC, PIPE_PLAN, 150.0).await;
+            seed_evidence(
+                &db,
+                &with_escalation(
+                    v1_envelope(PIPE_EXEC, "execute", "escalated", json!([])),
+                    "review",
+                ),
+                160.0,
+            )
+            .await;
+
+            // (a) system working — in-flight, no action needed.
+            let (status, page) =
+                get(db.dashboard_router(), &format!("/runs/{RUN_IN_FLIGHT}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(banner_count(&page), 1, "exactly one banner: {page}");
+            assert!(page.contains("action-banner action-working"), "{page}");
+            assert!(page.contains("no action needed"), "{page}");
+
+            // (b) waiting on operator — ratification, with the literal
+            // request id in the copyable execute command.
+            let (status, page) = get(db.dashboard_router(), &format!("/runs/{RUN_AWAITING}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(banner_count(&page), 1, "exactly one banner: {page}");
+            assert!(page.contains("action-banner action-waiting"), "{page}");
+            assert!(
+                page.contains(&format!("mambo execute {RUN_AWAITING}")),
+                "the literal request id in the command: {page}"
+            );
+
+            // (b) waiting on operator — escalated without an execution,
+            // with the literal id in the resolve command and the link to
+            // the on-page escalation detail.
+            let (status, page) =
+                get(db.dashboard_router(), &format!("/runs/{RUN_ESCALATED}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(banner_count(&page), 1, "exactly one banner: {page}");
+            assert!(page.contains("action-banner action-waiting"), "{page}");
+            assert!(page.contains("escalated at gate critique"), "{page}");
+            assert!(
+                page.contains(&format!(
+                    "mambo escalation resolve {RUN_ESCALATED} --decision accept|reject ..."
+                )),
+                "the literal request id in the resolve command: {page}"
+            );
+            assert!(
+                page.contains("href=\"#timeline\"") && page.contains("id=\"timeline\""),
+                "the escalated banner links the on-page escalation detail: {page}"
+            );
+
+            // (b) escalated WITH an execution: the unified pipeline page
+            // renders one banner per run — the plan's own plus the
+            // escalated generation's, whose command names the child id.
+            let (status, page) = get(db.dashboard_router(), &format!("/runs/{PIPE_PLAN}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                banner_count(&page),
+                2,
+                "one banner per run on the unified page: {page}"
+            );
+            assert!(
+                page.contains(&format!(
+                    "mambo escalation resolve {PIPE_EXEC} --decision accept|reject ..."
+                )),
+                "the escalated generation's command names the child id: {page}"
+            );
+
+            // (c) ended — published, rejected, killed.
+            for (id, outcome) in [
+                (RUN_PUBLISHED, "ended — completed"),
+                (RUN_REJECTED, "ended — rejected"),
+                (RUN_TERMINAL, "ended — abandoned"),
+            ] {
+                let (status, page) = get(db.dashboard_router(), &format!("/runs/{id}")).await;
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(
+                    banner_count(&page),
+                    1,
+                    "exactly one banner for {id}: {page}"
+                );
+                assert!(page.contains("action-banner action-ended"), "{page}");
+                assert!(page.contains(outcome), "{outcome} for {id}: {page}");
+            }
+        })
+    })
+    .await;
+}
+
+/// MAMBO-6-02 AC3: the runs index marks waiting-on-operator rows with
+/// the compact owed-action chip and the header tally counts exactly
+/// those rows.
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+async fn index_marks_waiting_rows_and_tallies_owed_actions() {
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            // One waiting ratification + one waiting escalation; the
+            // in-flight and terminal runs owe nothing.
+            seed_universe(&db).await;
+            seed_evidence(
+                &db,
+                &with_escalation(
+                    v0_envelope(RUN_ESCALATED, "escalated", json!([])),
+                    "critique",
+                ),
+                100.0,
+            )
+            .await;
+
+            let (status, page) = get(db.dashboard_router(), "/").await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(
+                page.contains("your move: 2"),
+                "the tally counts the waiting rows: {page}"
+            );
+            assert_eq!(
+                page.matches(">YOUR MOVE<").count(),
+                2,
+                "one chip per waiting row: {page}"
+            );
+            for (id, marked) in [
+                (RUN_AWAITING, true),
+                (RUN_ESCALATED, true),
+                (RUN_IN_FLIGHT, false),
+                (RUN_TERMINAL, false),
+            ] {
+                let start = position(&page, &format!("data-request-id=\"{id}\""));
+                let end = page[start..].find("</tr>").expect("row closes") + start;
+                assert_eq!(
+                    page[start..end].contains(">YOUR MOVE<"),
+                    marked,
+                    "owed-action marker for {id}: {page}"
+                );
+            }
+
+            // The tally reads the unfiltered snapshot from any filter —
+            // the operator can scan for owed actions from every view.
+            let (status, filtered) = get(db.dashboard_router(), "/?queue=terminal").await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(filtered.contains("your move: 2"), "{filtered}");
+            assert_eq!(
+                filtered.matches(">YOUR MOVE<").count(),
+                0,
+                "no waiting rows in the terminal view: {filtered}"
+            );
+        })
+    })
+    .await;
+}

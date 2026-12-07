@@ -101,7 +101,10 @@
   <span class="badge {{ run.summary.queue_class }}">{{ run.summary.queue }}</span>
   <span class="badge badge-sub">{{ run.summary.sub_status }}</span>
 </p>
-<p class="run-action">{% call prog::banner(run.summary.banner) %}{% endcall %}</p>
+{# MAMBO-6-02 (gap #94): an escalated run's waiting banner links the
+   escalation detail already on this page (the timeline's escalation
+   entry with its defects). #}
+<p class="run-action">{% call prog::banner(run.summary.banner) %}{% endcall %}{% if run.summary.queue == "escalated" && run.summary.banner.family == "waiting" %} <a class="banner-link" href="#timeline">escalation detail below</a>{% endif %}</p>
 {% if !run.planes.is_empty() %}
 {# MAMBO-5-12 (AC1): the unified pipeline strip — one progress strip
    spanning the plan plane and the newest execution generation. #}
@@ -250,7 +253,7 @@
 {% call transcripts(run.transcripts.as_slice()) %}{% endcall %}
 {% endif %}
 
-<h2>Timeline</h2>
+<h2 id="timeline">Timeline</h2>
 {% if !run.children.is_empty() %}
 <p class="muted">Merged across the pipeline — every plan and execution event in time order, newest first, labeled by plane.</p>
 {% endif %}

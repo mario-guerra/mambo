@@ -595,6 +595,18 @@ pub(crate) fn action_banner(summary: &RunSummary, progress: Option<&ProgressView
             command: format!("mambo execute {request_id}"),
             next: String::new(),
         },
+        // MAMBO-6-02 honest edge case: a killed execution is not an
+        // unresolved escalation record, so the resolve verb would be
+        // wrong guidance — the specific line states the fact instead of
+        // fabricating a command that cannot run.
+        Queue::Escalated if summary.sub_status == SubStatus::ExecutionKilled => ActionBanner {
+            family: "waiting",
+            text: "waiting on operator — the dispatched execution was killed; the plan \
+                   cannot progress until a fresh execution is dispatched"
+                .to_owned(),
+            command: String::new(),
+            next: String::new(),
+        },
         Queue::Escalated => ActionBanner {
             family: "waiting",
             text: match &summary.sub_status {
@@ -609,7 +621,7 @@ pub(crate) fn action_banner(summary: &RunSummary, progress: Option<&ProgressView
                     other.label()
                 ),
             },
-            command: format!("mambo escalation resolve {request_id} ..."),
+            command: format!("mambo escalation resolve {request_id} --decision accept|reject ..."),
             next: String::new(),
         },
         Queue::Terminal => ActionBanner {
@@ -622,16 +634,23 @@ pub(crate) fn action_banner(summary: &RunSummary, progress: Option<&ProgressView
 }
 
 /// The working-family sentence names what is running: the pulsing stage
-/// when the strip knows one, otherwise the sub-status phase in plain
-/// words.
+/// (and its plane — MAMBO-6-02) when the strip knows one, otherwise the
+/// sub-status phase in plain words.
 fn working_banner(
     sub_status: &SubStatus,
     active_stage: Option<&'static str>,
     resumed: bool,
 ) -> ActionBanner {
+    let plane = |stage: &str| {
+        if present::execution_pipeline_position(stage).is_some() {
+            "execution"
+        } else {
+            "plan"
+        }
+    };
     let naming = match active_stage {
-        Some(stage) if resumed => format!("resumed, in {stage}"),
-        Some(stage) => format!("in {stage}"),
+        Some(stage) if resumed => format!("resumed, in {stage} ({} plane)", plane(stage)),
+        Some(stage) => format!("in {stage} ({} plane)", plane(stage)),
         None => match sub_status {
             SubStatus::Planning => "planning".to_owned(),
             SubStatus::DispatchedAwaitingEvidence => {
@@ -1022,7 +1041,7 @@ mod tests {
         assert_eq!(banner.family, "working");
         assert_eq!(
             banner.text,
-            "system working — in critique; no action needed"
+            "system working — in critique (plan plane); no action needed"
         );
         assert!(banner.command.is_empty());
         // Without a strip (no known pipeline) the phase names the work.
@@ -1067,7 +1086,10 @@ mod tests {
         let view = run_progress(&summary, &[], &ops, at(BASE + 1010)).expect("exec strip");
         let banner = action_banner(&summary, Some(&view));
         assert_eq!(banner.family, "working");
-        assert_eq!(banner.text, "system working — in review; no action needed");
+        assert_eq!(
+            banner.text,
+            "system working — in review (execution plane); no action needed"
+        );
         assert!(banner.command.is_empty());
     }
 
@@ -1090,7 +1112,7 @@ mod tests {
         );
         assert_eq!(
             banner.command,
-            format!("mambo escalation resolve {REQUEST_ID} ...")
+            format!("mambo escalation resolve {REQUEST_ID} --decision accept|reject ...")
         );
     }
 
@@ -1130,7 +1152,7 @@ mod tests {
         assert_eq!(banner.family, "working");
         assert_eq!(
             banner.text,
-            "system working — resumed, in fix; no action needed"
+            "system working — resumed, in fix (execution plane); no action needed"
         );
         assert!(banner.command.is_empty());
     }
@@ -1228,6 +1250,147 @@ mod tests {
             banner.text,
             "waiting on operator — parked at gate merge-window awaiting release"
         );
+    }
+
+    /// MAMBO-6-02 (AC2): the banner mapping, enumerated over EVERY
+    /// queue/sub-status combination the classifier can emit — exactly one
+    /// of the three families per combination, and every owed command
+    /// carries the literal request id.
+    ///
+    /// The reachable set, from `crates/runs` (`classify_envelope`,
+    /// `summarize_run`, `refine_parked`):
+    /// - `in-flight`: `planning`, `dispatched-awaiting-evidence`,
+    ///   `ratified`, `execution-dispatched`, `resolution-accepted`, and
+    ///   the SALSA-3-24 refinements `publication-parked` /
+    ///   `gate-parked:<gate>`.
+    /// - `awaiting-ratification`: `converged`,
+    ///   `awaiting-prd-ratification`.
+    /// - `escalated`: `<gate>` (`EscalationGate`), `unknown` (a v0
+    ///   escalation without a gate), `unreadable`, and the MAMBO-5-07
+    ///   refinement `execution-killed`.
+    /// - `terminal`: `abandoned`, `rejected`, `completed`.
+    ///
+    /// Unreachable combinations (documented, not enumerated): every other
+    /// queue × sub-status pairing — e.g. `terminal/planning`,
+    /// `awaiting-ratification/<gate>`, `in-flight/converged`,
+    /// `escalated/completed` — is never produced: the classifier assigns
+    /// queue and sub-status together in one match, and the refinements
+    /// only ever emit the pairs listed above. The mapping is nonetheless
+    /// total over `Queue` (every match arm returns exactly one banner),
+    /// so even an impossible pair could never render zero or two banners.
+    #[test]
+    fn banner_mapping_covers_every_reachable_queue_sub_status_combination() {
+        let cases: Vec<(Queue, SubStatus, &str)> = vec![
+            (Queue::InFlight, SubStatus::Planning, "working"),
+            (
+                Queue::InFlight,
+                SubStatus::DispatchedAwaitingEvidence,
+                "working",
+            ),
+            (Queue::InFlight, SubStatus::Ratified, "working"),
+            (Queue::InFlight, SubStatus::ExecutionDispatched, "working"),
+            (Queue::InFlight, SubStatus::ResolutionAccepted, "working"),
+            (Queue::InFlight, SubStatus::PublicationParked, "waiting"),
+            (
+                Queue::InFlight,
+                SubStatus::GateParked("gate-parked:merge-window".to_owned()),
+                "waiting",
+            ),
+            (Queue::AwaitingRatification, SubStatus::Converged, "waiting"),
+            (
+                Queue::AwaitingRatification,
+                SubStatus::AwaitingPrdRatification,
+                "waiting",
+            ),
+            (
+                Queue::Escalated,
+                SubStatus::EscalationGate("review".to_owned()),
+                "waiting",
+            ),
+            (Queue::Escalated, SubStatus::Unknown, "waiting"),
+            (Queue::Escalated, SubStatus::Unreadable, "waiting"),
+            (Queue::Escalated, SubStatus::ExecutionKilled, "waiting"),
+            (Queue::Terminal, SubStatus::Abandoned, "ended"),
+            (Queue::Terminal, SubStatus::Rejected, "ended"),
+            (Queue::Terminal, SubStatus::Completed, "ended"),
+        ];
+        for (queue, sub_status, family) in cases {
+            let label = sub_status.label().to_owned();
+            let run = summary("plan", queue, sub_status, BASE + 900);
+            let banner = action_banner(&run, None);
+            assert_eq!(
+                banner.family,
+                family,
+                "family for {}/{label}",
+                queue.as_str()
+            );
+            assert!(
+                ["working", "waiting", "ended"].contains(&banner.family),
+                "exactly one of the three families for {}/{label}",
+                queue.as_str()
+            );
+            assert!(
+                !banner.text.is_empty(),
+                "a banner sentence for {}/{label}",
+                queue.as_str()
+            );
+            // Working and ended banners never owe a command; every owed
+            // command embeds the literal request id, never a placeholder.
+            if banner.family == "working" || banner.family == "ended" {
+                assert!(banner.command.is_empty(), "{}/{label}", queue.as_str());
+            }
+            if !banner.command.is_empty() {
+                assert!(
+                    banner.command.contains(REQUEST_ID),
+                    "literal request id in the command for {}/{label}: {}",
+                    queue.as_str(),
+                    banner.command
+                );
+            }
+        }
+        // The owed-command set: ratification (both spellings) and the
+        // resolvable escalations carry a concrete command.
+        for (queue, sub_status) in [
+            (Queue::AwaitingRatification, SubStatus::Converged),
+            (
+                Queue::AwaitingRatification,
+                SubStatus::AwaitingPrdRatification,
+            ),
+            (
+                Queue::Escalated,
+                SubStatus::EscalationGate("review".to_owned()),
+            ),
+            (Queue::Escalated, SubStatus::Unknown),
+            (Queue::Escalated, SubStatus::Unreadable),
+        ] {
+            let run = summary("plan", queue, sub_status, BASE + 900);
+            assert!(
+                !action_banner(&run, None).command.is_empty(),
+                "an owed command for {}",
+                queue.as_str()
+            );
+        }
+    }
+
+    /// MAMBO-6-02 honest edge case: a killed execution does not repeat
+    /// the resolve verb (the plan's latest record is not an escalation) —
+    /// the specific line states the fact and owes no command.
+    #[test]
+    fn banner_execution_killed_states_the_fact_without_a_command() {
+        let run = summary(
+            "plan",
+            Queue::Escalated,
+            SubStatus::ExecutionKilled,
+            BASE + 900,
+        );
+        let banner = action_banner(&run, None);
+        assert_eq!(banner.family, "waiting");
+        assert_eq!(
+            banner.text,
+            "waiting on operator — the dispatched execution was killed; the plan \
+             cannot progress until a fresh execution is dispatched"
+        );
+        assert!(banner.command.is_empty());
     }
 
     /// MAMBO-5-12 (AC1): the plan plane spans every planning stage the

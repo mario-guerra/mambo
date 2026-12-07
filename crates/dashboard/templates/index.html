@@ -8,6 +8,11 @@
    client cannot run. #}
 {% block refresh %}{% if depths.active() %}<noscript><meta http-equiv="refresh" content="30"></noscript>{% endif %}{% endblock %}
 
+{# MAMBO-6-02 (gap #94): the waiting-on-operator tally — how many
+   pipelines owe a human action, counted over the same unfiltered
+   snapshot as the queue depths. #}
+{% block owed %}<li class="badge badge-your-move">your move: {{ owed }}</li>{% endblock %}
+
 {% block live %}<span id="live-indicator" class="live-indicator" data-kind="index"><span class="live-dot"></span><span class="live-text">LIVE</span></span>{% endblock %}
 
 {% block script %}<script src="/assets/live.js" defer></script>{% endblock %}
@@ -47,7 +52,10 @@
       <td>{{ row.workflow_type }}</td>
       <td><span title="{{ row.ticket_path }}">{{ row.ticket_stem }}</span></td>
       <td>{{ row.risk_tier }}</td>
-      <td><span class="badge {{ row.queue_class }}">{{ row.queue }}</span></td>
+      {# MAMBO-6-02 (gap #94): the owed-action marker leads the queue
+         badge — the chip answers "what now", the queue/sub-status badges
+         stay as the audit vocabulary. #}
+      <td>{% if row.banner.family == "waiting" %}<span class="badge badge-your-move">YOUR MOVE</span> {% endif %}<span class="badge {{ row.queue_class }}">{{ row.queue }}</span></td>
       <td><span class="badge badge-sub">{{ row.sub_status }}</span></td>
       <td>{% call prog::banner(row.banner) %}{% endcall %}{% if let Some(progress) = row.progress %}{% call prog::strip(progress) %}{% endcall %}{% endif %}{% if let Some(beat) = row.heartbeat %}<span class="heartbeat">{% call heart::line(beat, beat.line) %}{% endcall %}</span>{% endif %}</td>
       <td><span title="{{ row.first_activity_at }}">{{ row.first_activity_age }}</span></td>
