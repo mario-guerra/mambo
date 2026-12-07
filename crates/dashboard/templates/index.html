@@ -19,6 +19,9 @@
 
 {% block content %}
 <h1>Runs ({{ filter_label }})</h1>
+{% if let Some(kpi) = first_pass_yield %}
+<p class="kpi">{{ kpi }}</p>
+{% endif %}
 <p class="filters">
   <a href="/">all</a>
   <a href="/?queue=in-flight">in-flight</a>

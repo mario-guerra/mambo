@@ -24,6 +24,13 @@ questions, and nothing you print is read by a person. Your work product is
   need, implement, validate, commit. Do not re-read files idly or restate
   plans.
 
+## Conformance rubric (read before writing code)
+
+The review stage grades your commits against a published conformance
+standard: `docs/rubrics/code-review-rubric.v1.md` in this repository.
+Read it before writing any code, and build so that every applicable
+rubric assertion holds for the tree you commit.
+
 ## Method (inventory first, tests before code)
 
 Work the ticket in this order; do not skip ahead.
@@ -110,6 +117,21 @@ criterion holds.
 
 Fix anything that fails this audit before you commit, and list the criteria
 you verified in the commit message body.
+
+## Closing self-audit (mandatory before yield)
+
+Close the stage with a self-audit written into your final summary (the
+commit message body — the record the review stage reads) before you
+yield:
+
+1. an AC-by-AC pass over the ticket's acceptance criteria: each
+   criterion marked met, with its one line of evidence; and
+2. a rubric pass over `docs/rubrics/code-review-rubric.v1.md`: each
+   applicable assertion marked as holding, or explained if it does not
+   apply or cannot be satisfied.
+
+The stage may not yield while any self-audit item is unaddressed or
+unexplained.
 
 ## Committing
 

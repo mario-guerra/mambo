@@ -1833,3 +1833,124 @@ async fn index_marks_waiting_rows_and_tallies_owed_actions() {
     })
     .await;
 }
+
+// ---------------------------------------------------------------------
+// MAMBO-6-05 — the standing first-pass-yield KPI (gap #97 remedy 5).
+// ---------------------------------------------------------------------
+
+/// First-pass-yield fixture runs: a known first-verdict history across
+/// three reviewed execution runs plus one never-reviewed run.
+const FPY_GO_FIRST: &str = "88888888-8888-7888-8888-888888888888";
+const FPY_HOLD_THEN_GO: &str = "99999999-9999-7999-8999-999999999999";
+const FPY_HOLD_ONLY: &str = "aaaaaaaa-aaaa-7aaa-8aaa-aaaaaaaaaaaa";
+const FPY_NO_REVIEW: &str = "bbbbbbbb-bbbb-7bbb-8bbb-bbbbbbbbbbbb";
+const STAGE_FPY: &str = "019b0000-0000-7000-8000-0000000000e0";
+
+/// MAMBO-6-05 AC4: the runs index renders the standing first-pass-yield
+/// KPI — the share of execution runs whose FIRST review verdict was
+/// `go`, over all `execution_operations` history — correctly on a
+/// fixture with known first-verdict history: one run went `go` first
+/// (a later hold does not demote it), one held first and recovered (the
+/// recovery does not count), one only held, and a never-reviewed run is
+/// out of the population. The KPI also absents itself cleanly when the
+/// schema predates the execution plane, and is honest about an empty
+/// population.
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (SALSA_TEST_*_DATABASE_URL)"]
+async fn index_renders_first_pass_yield_from_first_review_verdicts() {
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            // Schema without the execution plane: the index renders and
+            // the KPI is absent (capability probe, not an error page).
+            let (status, page) = get(db.dashboard_router(), "/").await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(!page.contains("first-pass yield"), "{page}");
+
+            apply_orchestration_migrations(&db).await;
+
+            // Execution plane present, zero reviews: an honest empty
+            // population, never a fabricated percentage.
+            let (status, page) = get(db.dashboard_router(), "/").await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(
+                page.contains("first-pass yield: n/a (0 of 0 first reviews)"),
+                "{page}"
+            );
+
+            // First review go, later hold: counts as a first-pass go.
+            seed_completed_operation(
+                &db,
+                FPY_GO_FIRST,
+                "review",
+                1,
+                STAGE_FPY,
+                "go",
+                (10.0, 15.0),
+            )
+            .await;
+            seed_completed_operation(
+                &db,
+                FPY_GO_FIRST,
+                "review",
+                2,
+                STAGE_FPY,
+                "hold",
+                (20.0, 25.0),
+            )
+            .await;
+            // First review hold, later go: the recovery must NOT count.
+            seed_completed_operation(
+                &db,
+                FPY_HOLD_THEN_GO,
+                "review",
+                1,
+                STAGE_FPY,
+                "hold",
+                (10.0, 15.0),
+            )
+            .await;
+            seed_completed_operation(
+                &db,
+                FPY_HOLD_THEN_GO,
+                "review",
+                2,
+                STAGE_FPY,
+                "go",
+                (20.0, 25.0),
+            )
+            .await;
+            // Only ever held.
+            seed_completed_operation(
+                &db,
+                FPY_HOLD_ONLY,
+                "review",
+                1,
+                STAGE_FPY,
+                "hold",
+                (10.0, 15.0),
+            )
+            .await;
+            // A run that never reached review is out of the population.
+            seed_completed_operation(
+                &db,
+                FPY_NO_REVIEW,
+                "code",
+                1,
+                STAGE_FPY,
+                "pass",
+                (10.0, 15.0),
+            )
+            .await;
+
+            // 1 go of 3 first reviews = 33%, over all history (none of
+            // these runs is in the evidence/intake run universe).
+            let (status, page) = get(db.dashboard_router(), "/").await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(
+                page.contains("first-pass yield: 33% (1 of 3 first reviews)"),
+                "{page}"
+            );
+        })
+    })
+    .await;
+}

@@ -17,6 +17,7 @@
 //! partial page.
 
 mod heartbeat;
+mod kpi;
 mod present;
 mod progress;
 mod stage;
@@ -198,10 +199,18 @@ async fn index(State(state): State<DashboardState>, Query(params): Query<IndexPa
         Err(error) => return database_error_page(&RunsError::Database(error)),
     };
     attach_heartbeats(&mut rows, &heartbeats, now);
+    // MAMBO-6-05 (gap #97): the standing first-pass-yield KPI — all
+    // history, SELECT-only, absent when the schema lacks the execution
+    // plane (capability probe inside).
+    let first_pass_yield = match kpi::first_pass_yield(&state.pool).await {
+        Ok(value) => value.map(|figure| figure.line()),
+        Err(error) => return database_error_page(&RunsError::Database(error)),
+    };
     render(&IndexTemplate {
         depths,
         filter_label: filter.map_or("all", Queue::as_str),
         owed: owed_action_count(&summaries, &progress_of),
+        first_pass_yield,
         rows,
     })
 }
@@ -2154,6 +2163,9 @@ struct IndexTemplate {
     /// whose action banner is the waiting family, counted over the
     /// unfiltered listing (same snapshot as the queue depths).
     owed: usize,
+    /// MAMBO-6-05 — the standing first-pass-yield KPI line, absent when
+    /// the connected schema predates the execution plane.
+    first_pass_yield: Option<String>,
     rows: Vec<RunRowView>,
 }
 
@@ -2533,6 +2545,7 @@ mod tests {
         let mut row = summary("weird/id?x=1 y#frag", Queue::InFlight);
         row.ticket_path = "<script>alert(1)</script>".to_owned();
         let html = IndexTemplate {
+            first_pass_yield: None,
             depths: QueueDepths::tally(std::slice::from_ref(&row)),
             filter_label: "all",
             owed: 0,
@@ -2558,6 +2571,7 @@ mod tests {
     fn index_template_leaves_uuid_links_verbatim() {
         let row = summary("0193c9e4-7f3a-7000-8000-0123456789ab", Queue::Terminal);
         let html = IndexTemplate {
+            first_pass_yield: None,
             depths: QueueDepths::tally(std::slice::from_ref(&row)),
             filter_label: "all",
             owed: 0,
@@ -2576,6 +2590,7 @@ mod tests {
         let original = "weird/id?x=1 y#frag";
         let row = summary(original, Queue::InFlight);
         let html = IndexTemplate {
+            first_pass_yield: None,
             depths: QueueDepths::tally(std::slice::from_ref(&row)),
             filter_label: "all",
             owed: 0,
@@ -3000,6 +3015,7 @@ mod tests {
         ] {
             let row = uuid_summary(queue);
             let html = IndexTemplate {
+                first_pass_yield: None,
                 depths: QueueDepths::tally(std::slice::from_ref(&row)),
                 filter_label: "all",
                 owed: 0,
@@ -3030,6 +3046,7 @@ mod tests {
             let mut row = uuid_summary(Queue::InFlight);
             row.sub_status = sub_status;
             let html = IndexTemplate {
+                first_pass_yield: None,
                 depths: QueueDepths::tally(std::slice::from_ref(&row)),
                 filter_label: "all",
                 owed: 0,
@@ -3052,6 +3069,7 @@ mod tests {
     fn index_rows_shorten_identifiers_without_touching_hrefs() {
         let row = uuid_summary(Queue::Terminal);
         let html = IndexTemplate {
+            first_pass_yield: None,
             depths: QueueDepths::tally(std::slice::from_ref(&row)),
             filter_label: "all",
             owed: 0,
@@ -3075,6 +3093,7 @@ mod tests {
     fn index_rows_show_relative_ages_with_iso_titles() {
         let row = uuid_summary(Queue::InFlight);
         let html = IndexTemplate {
+            first_pass_yield: None,
             depths: QueueDepths::tally(std::slice::from_ref(&row)),
             filter_label: "all",
             owed: 0,
@@ -3332,6 +3351,7 @@ mod tests {
     fn rendered_pages_have_inline_css_and_no_scripts_or_external_urls() {
         let row = uuid_summary(Queue::InFlight);
         let index = IndexTemplate {
+            first_pass_yield: None,
             depths: QueueDepths::tally(std::slice::from_ref(&row)),
             filter_label: "all",
             owed: 0,
@@ -3386,6 +3406,7 @@ mod tests {
     #[test]
     fn empty_states_are_rendered_on_every_page() {
         let index = IndexTemplate {
+            first_pass_yield: None,
             depths: QueueDepths::tally(&[]),
             filter_label: "all",
             owed: 0,
@@ -3499,6 +3520,7 @@ mod tests {
     fn index_refresh_meta_is_present_only_with_active_rows() {
         const META: &str = "<meta http-equiv=\"refresh\" content=\"30\">";
         let active = IndexTemplate {
+            first_pass_yield: None,
             depths: QueueDepths::tally(&[summary("a", Queue::InFlight)]),
             filter_label: "all",
             owed: 0,
@@ -3508,6 +3530,7 @@ mod tests {
         .expect("index renders");
         assert!(active.contains(META));
         let stopped = IndexTemplate {
+            first_pass_yield: None,
             depths: QueueDepths::tally(&[
                 summary("a", Queue::Terminal),
                 summary("b", Queue::Escalated),
@@ -3538,6 +3561,7 @@ mod tests {
     fn refresh_meta_is_wrapped_in_noscript_on_both_pages() {
         const WRAPPED: &str = "<noscript><meta http-equiv=\"refresh\" content=\"30\"></noscript>";
         let index = IndexTemplate {
+            first_pass_yield: None,
             depths: QueueDepths::tally(&[summary("a", Queue::InFlight)]),
             filter_label: "all",
             owed: 0,
@@ -3584,6 +3608,7 @@ mod tests {
         );
         let listing = vec![row];
         let html = IndexTemplate {
+            first_pass_yield: None,
             depths: QueueDepths::tally(&listing),
             filter_label: "all",
             owed: 0,
@@ -3670,6 +3695,7 @@ mod tests {
             );
             let listing = vec![row.clone()];
             IndexTemplate {
+                first_pass_yield: None,
                 depths: QueueDepths::tally(&listing),
                 filter_label: "all",
                 owed: 0,
@@ -3755,6 +3781,7 @@ mod tests {
             }
             let listing = vec![row];
             let html = IndexTemplate {
+                first_pass_yield: None,
                 depths: QueueDepths::tally(&listing),
                 filter_label: "all",
                 owed: 0,
@@ -3794,6 +3821,7 @@ mod tests {
         );
         let listing = vec![escalated];
         let html = IndexTemplate {
+            first_pass_yield: None,
             depths: QueueDepths::tally(&listing),
             filter_label: "all",
             owed: 0,
@@ -3820,6 +3848,7 @@ mod tests {
         );
         let listing = vec![working];
         let html = IndexTemplate {
+            first_pass_yield: None,
             depths: QueueDepths::tally(&listing),
             filter_label: "all",
             owed: 0,
@@ -3880,6 +3909,7 @@ mod tests {
             depths: QueueDepths::tally(&listing),
             filter_label: "all",
             owed,
+            first_pass_yield: None,
             rows: lineage_rows(&listing, None, test_now(), &progress_of),
         }
         .render()
@@ -4098,6 +4128,7 @@ mod tests {
         exec.parent_request_id = Some(PLAN_ID.to_owned());
         let listing = [exec, plan];
         let html = IndexTemplate {
+            first_pass_yield: None,
             depths: QueueDepths::tally(&listing),
             filter_label: "all",
             owed: 0,
@@ -4119,6 +4150,7 @@ mod tests {
         orphan.parent_request_id = Some(PLAN_ID.to_owned());
         let listing = [orphan];
         let html = IndexTemplate {
+            first_pass_yield: None,
             depths: QueueDepths::tally(&listing),
             filter_label: "all",
             owed: 0,
@@ -4617,6 +4649,7 @@ mod tests {
             "terminal rows render exactly as before"
         );
         let html = IndexTemplate {
+            first_pass_yield: None,
             depths: QueueDepths::tally(&[flight, term]),
             filter_label: "all",
             owed: 0,
@@ -4645,6 +4678,7 @@ mod tests {
         assert_eq!(view.badge_label, "starting");
         assert_eq!(view.badge_class, "verdict-neutral");
         let html = IndexTemplate {
+            first_pass_yield: None,
             depths: QueueDepths::tally(std::slice::from_ref(&flight)),
             filter_label: "all",
             owed: 0,
@@ -4673,6 +4707,7 @@ mod tests {
         )]);
         attach_heartbeats(&mut rows, &heartbeats, now);
         let html = IndexTemplate {
+            first_pass_yield: None,
             depths: QueueDepths::tally(std::slice::from_ref(&flight)),
             filter_label: "all",
             owed: 0,

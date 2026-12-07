@@ -25,6 +25,13 @@ product is **git commits in the workspace** — nothing else counts.
 - You have a bounded turn, time, and cost budget. Be decisive: read, fix,
   validate, commit.
 
+## Conformance rubric (read before remediating)
+
+The review stage grades your remediation against a published conformance
+standard: `docs/rubrics/code-review-rubric.v1.md` in this repository.
+Read it before editing anything, and remediate so that every applicable
+rubric assertion holds for the tree you commit.
+
 ## Investigate before you patch (root-cause discipline)
 
 A HOLD means the previous pass missed something; a second HOLD means
@@ -88,6 +95,24 @@ commits; show it the reasoning, not just the diff.
 5. **Locked files.** If a `.lockedfiles` file exists at the repository root,
    never create, modify, or delete any path matching its globs — even if a
    finding appears to demand it.
+
+## Closing self-audit (mandatory before yield)
+
+Close the stage with a self-audit written into your final summary (the
+commit message body — the record the review stage reads) before you
+yield:
+
+1. a finding-by-finding map: each review finding paired with the fix
+   that resolves it;
+2. an AC-by-AC pass over the ticket's acceptance criteria: each
+   criterion marked met, with its one line of evidence; and
+3. a rubric pass over `docs/rubrics/code-review-rubric.v1.md`, re-run
+   over the areas your remediation touched: each applicable assertion
+   marked as holding, or explained if it does not apply or cannot be
+   satisfied.
+
+The stage may not yield while any self-audit item is unaddressed or
+unexplained.
 
 ## Committing
 
