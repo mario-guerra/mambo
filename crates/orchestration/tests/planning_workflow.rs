@@ -256,6 +256,20 @@ fn invocation(index: usize) -> ModelInvocation {
 fn ok(output: &'static str) -> Result<&'static str, InvocationFailure> {
     Ok(output)
 }
+/// An N7a-conformant tickets emission for runs that must reach a terminal
+/// `Pending` outcome. The fixture request's first target path is
+/// `src/lib.rs`, so the planning-time grammar enforcement (SALSA-2-15 glue)
+/// derives parent ticket `lib` and rejects any tickets output lacking a
+/// `# lib: …` preamble heading and at least one `# lib-<SUFFIX>: …` member;
+/// a bare verdict block abandons the run at the tickets stage. The member
+/// body also satisfies the commit-only member lint (gap #56).
+const CONFORMANT_TICKETS: &str = "# lib: Fixture decomposition\n\n\
+     Scope: one member implementing the fixture.\n\n\
+     # lib-01: Implement the fixture function\n\n\
+     Implement the fixture function and commit it under src/.\n\n\
+     ## Live seams\n\n\
+     None. The member exercises no stubbed external seam.\n\n\
+     ```verdict\nREPORT\n```";
 fn sequence(envelope: &EvidenceEnvelope) -> Vec<StageName> {
     envelope.stages.iter().map(|s| s.name).collect()
 }
@@ -307,7 +321,7 @@ async fn happy_path_classifies_accounts_and_persists_every_artifact() {
                 ok("```verdict\nREPORT\n```"),
                 ok("```verdict\nGO\n```"),
                 ok("```verdict\nGO\n```"),
-                ok("```verdict\nREPORT\n```"),
+                ok(CONFORMANT_TICKETS),
             ],
         )
         .await
@@ -376,7 +390,7 @@ async fn overshooting_spend_records_budget_overshoot_exception() {
                 ok("```verdict\nREPORT\n```"),
                 ok("```verdict\nGO\n```"),
                 ok("```verdict\nGO\n```"),
-                ok("```verdict\nREPORT\n```"),
+                ok(CONFORMANT_TICKETS),
             ],
             0.30,
         )
