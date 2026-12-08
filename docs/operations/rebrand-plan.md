@@ -1,6 +1,8 @@
 # Rebrand plan: SALSA → MAMBO in build artifacts
 
-**Status:** RATIFIED 2026-12-07 (both operator rulings recorded below).
+**Status:** EXECUTED 2026-12-07 (both operator rulings recorded below;
+all three passes landed — see
+`docs/reports/phase-7/MAMBO-7-03-exit-note.md` for the cutover record).
 Executes in a quiet window (no lanes in flight) after phase-6 wave two
 lands.
 
