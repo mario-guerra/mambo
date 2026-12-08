@@ -296,6 +296,20 @@ happy-gate machinery.
       the single builder member must be commit-deliverable against
       these seams unconditionally.
 
+    Cited seams (machine-checkable form of the verified seams above,
+    MAMBO-3-57; `mambo ticket lint` resolves each entry at the pinned
+    base commit via `git show`, never the working tree):
+
+    Cited seams:
+
+    - `crates/orchestration/src/lib.rs:ProgramDecompositionWorkflow`
+    - `crates/orchestration/src/lib.rs:run`
+    - `crates/orchestration/src/lib.rs:ProgramStageService`
+    - `crates/mambo-cli/src/lib.rs`
+    - `crates/artifact-store/src/lib.rs:ArtifactStore`
+    - `crates/artifact-store/src/lib.rs:get`
+    - `crates/orchestration/tests/decomposition_workflow.rs:DisposableStore`
+
 ---
 
 ## 1. Why — the gate's machine half must be independent of the stage

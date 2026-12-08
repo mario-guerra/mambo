@@ -317,6 +317,12 @@ enum TicketCommand {
         /// One or more ticket markdown files.
         #[arg(required = true, value_name = "PATH")]
         paths: Vec<String>,
+        /// Base commit against which `Cited seams:` entries are verified
+        /// (MAMBO-3-57): every cited `path[:symbol]` is resolved via
+        /// `git show <base>:<path>` in the current repository — never the
+        /// working tree. Tickets without the section pass unchanged.
+        #[arg(long, default_value = "HEAD", value_name = "COMMIT")]
+        base: String,
     },
 }
 
@@ -617,8 +623,8 @@ pub fn cli_main() -> ExitCode {
             no_watch,
         }) => program::program_command(&epic_file, &paths, budget_usd, no_watch),
         Some(Command::Ticket {
-            command: TicketCommand::Lint { paths },
-        }) => ticket::lint_command(&paths),
+            command: TicketCommand::Lint { paths, base },
+        }) => ticket::lint_command(&paths, &base),
         Some(Command::Kill {
             request_id,
             all,

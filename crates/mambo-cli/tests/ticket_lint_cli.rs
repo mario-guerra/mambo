@@ -64,6 +64,18 @@ fn run_lint<S: AsRef<std::ffi::OsStr>>(paths: &[S]) -> Output {
         .expect("run mambo ticket lint")
 }
 
+/// Run `mambo ticket lint` with `dir` as the working directory, so the
+/// seam-citation resolver's `git show` runs against that repository.
+fn run_lint_in<S: AsRef<std::ffi::OsStr>>(dir: &Path, args: &[S]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_mambo"))
+        .current_dir(dir)
+        .arg("ticket")
+        .arg("lint")
+        .args(args)
+        .output()
+        .expect("run mambo ticket lint")
+}
+
 fn stderr_lines(output: &Output) -> Vec<String> {
     String::from_utf8_lossy(&output.stderr)
         .lines()
@@ -279,6 +291,139 @@ fn phase3_corpus_lints_clean() {
     assert!(
         output.status.success() && output.stdout.is_empty() && output.stderr.is_empty(),
         "phase-3 corpus must lint clean and silent:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+// -- Seam-citation lint (MAMBO-3-57) ------------------------------------
+
+fn git(dir: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(output.status.success(), "git {args:?} failed: {output:?}");
+}
+
+/// A fresh git repository with one committed source file, returning the
+/// repository directory. The directory is recreated from scratch so
+/// repeated test runs always commit onto an empty history.
+fn seam_repo(test: &str, committed_source: &str) -> PathBuf {
+    let dir = fixture_dir(test);
+    fs::remove_dir_all(&dir).expect("reset fixture repo");
+    fs::create_dir_all(&dir).expect("recreate fixture repo");
+    git(&dir, &["init", "-q"]);
+    fs::write(dir.join("thing.rs"), committed_source).expect("write source");
+    git(&dir, &["add", "thing.rs"]);
+    git(
+        &dir,
+        &[
+            "-c",
+            "user.email=lint@test",
+            "-c",
+            "user.name=lint",
+            "commit",
+            "-q",
+            "-m",
+            "base",
+        ],
+    );
+    dir
+}
+
+fn with_cited_seams(entries: &str) -> String {
+    format!("{CONFORMING}\nCited seams:\n\n{entries}")
+}
+
+#[test]
+fn cited_seams_existing_at_base_lint_clean() {
+    let dir = seam_repo(
+        "seams-pass",
+        "pub struct Widget;\n\npub fn widget_count() -> usize { 1 }\n",
+    );
+    let ticket = with_cited_seams("- `thing.rs:Widget`\n- `thing.rs:widget_count`\n- `thing.rs`\n");
+    write_fixture(&dir, "ticket.md", ticket.as_bytes());
+    let output = run_lint_in(&dir, &["ticket.md"]);
+    assert!(output.status.success(), "expected exit 0: {output:?}");
+    assert!(
+        output.stderr.is_empty(),
+        "stderr must be silent: {output:?}"
+    );
+}
+
+/// AC2: citations resolve at the base COMMIT, never the working tree —
+/// a symbol present only as an uncommitted edit still fails.
+#[test]
+fn cited_seams_are_checked_at_base_commit_not_working_tree() {
+    let dir = seam_repo("seams-base-not-tree", "pub struct Widget;\n");
+    // The symbol exists in the working tree but not at the committed base.
+    fs::write(
+        dir.join("thing.rs"),
+        "pub struct Widget;\n\npub fn gadget() {}\n",
+    )
+    .expect("edit working tree");
+    let ticket = with_cited_seams("- `thing.rs:gadget`\n");
+    write_fixture(&dir, "ticket.md", ticket.as_bytes());
+    let output = run_lint_in(&dir, &["ticket.md"]);
+    assert!(
+        !output.status.success(),
+        "working-tree symbol must not pass"
+    );
+    let lines = stderr_lines(&output);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].contains("SEAM001")
+            && lines[0].contains("`gadget`")
+            && lines[0].contains("`thing.rs`"),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn missing_cited_path_fails_naming_the_path() {
+    let dir = seam_repo("seams-missing-path", "pub struct Widget;\n");
+    let ticket = with_cited_seams("- `absent.rs:Widget`\n");
+    write_fixture(&dir, "ticket.md", ticket.as_bytes());
+    let output = run_lint_in(&dir, &["ticket.md"]);
+    assert!(!output.status.success());
+    let lines = stderr_lines(&output);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].contains("SEAM001")
+            && lines[0].contains("`absent.rs` does not exist at the base commit"),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn unresolvable_base_commit_is_reported() {
+    let dir = seam_repo("seams-bad-base", "pub struct Widget;\n");
+    let ticket = with_cited_seams("- `thing.rs:Widget`\n");
+    write_fixture(&dir, "ticket.md", ticket.as_bytes());
+    let output = run_lint_in(&dir, &["--base", "deadbeef", "ticket.md"]);
+    assert!(!output.status.success());
+    let lines = stderr_lines(&output);
+    assert!(
+        lines[0].contains("cannot resolve base commit `deadbeef`"),
+        "{lines:?}"
+    );
+}
+
+/// MAMBO-3-57 AC4: the MAMBO-3-46 backfill — the §0.11 operator-verified
+/// seams in machine-checkable `Cited seams:` form — parses and resolves
+/// at the enclosing repository's checked-out commit.
+#[test]
+fn mambo_3_46_backfill_lints_clean_at_the_checked_out_base() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let ticket = "docs/tickets/phase-3/MAMBO-3-46-gate-d-machine-half.md";
+    let content = fs::read_to_string(repo_root.join(ticket)).expect("read MAMBO-3-46");
+    let citations = contracts::ticket_lint::cited_seams(&content);
+    assert_eq!(citations.len(), 7, "backfill entries parsed: {citations:?}");
+    let output = run_lint_in(&repo_root, &[ticket]);
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "MAMBO-3-46 backfill must lint clean:\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
 }

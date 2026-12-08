@@ -174,6 +174,22 @@ justification.>
   under the same cutoff as TKT012: tickets with phase 6 or lower
   predate this rule and are immutable recorded history.
 
+### Cited seams (opt-in, resolved at the pinned base commit)
+
+- **[SEAM001]** A ticket MAY carry a `Cited seams:` section (a line
+  whose trimmed text is exactly `Cited seams:`, followed by `-` list
+  items, optionally backticked) enumerating the code seams the ticket
+  relies on, one `path` or `path:symbol` per item (MAMBO-3-57). When
+  the section is present, `mambo ticket lint` resolves every entry at
+  the base commit (`--base`, default `HEAD`) via `git show
+  <base>:<path>` — never the working tree: the file MUST exist at that
+  commit, and a cited `:symbol` MUST have a plain-text definition
+  match in that file (a `fn`/`struct`/`enum`/`trait`/`const` keyword
+  followed by the symbol name — existence and name-match only, no
+  type-level analysis). Tickets without the section pass unchanged;
+  legacy tickets are never retrofitted mechanically. The worked
+  example is the MAMBO-3-46 §0.11 backfill.
+
 ## 3. Guidance (not mechanically checked)
 
 - Number the `##` sections sequentially from 1.

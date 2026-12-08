@@ -7,9 +7,12 @@
 //! stopping, renders every violation to stderr, and exits zero with no
 //! output only when every file is clean.
 
-use std::{fs, process::ExitCode};
+use std::{
+    fs,
+    process::{Command, ExitCode},
+};
 
-use contracts::ticket_lint::{Violation, lint_ticket};
+use contracts::ticket_lint::{Violation, check_cited_seams, lint_ticket};
 
 /// Canonical one-line diagnostic shared by `mambo ticket lint` and the
 /// `mambo plan` lint-refusal renderer (SALSA-3-11): field-based so both
@@ -37,7 +40,7 @@ fn render(path: &str, violation: &Violation) -> String {
     )
 }
 
-pub(crate) fn lint_command(paths: &[String]) -> ExitCode {
+pub(crate) fn lint_command(paths: &[String], base: &str) -> ExitCode {
     let mut clean = true;
     for path in paths {
         let bytes = match fs::read(path) {
@@ -60,11 +63,51 @@ pub(crate) fn lint_command(paths: &[String]) -> ExitCode {
             eprintln!("{}", render(path, &violation));
             clean = false;
         }
+        // Seam-citation lint (MAMBO-3-57): opt-in via a `Cited seams:`
+        // section; every cited path resolves at the base COMMIT via
+        // `git show` — never the working tree. Tickets without the
+        // section call the resolver zero times and pass unchanged.
+        for violation in check_cited_seams(&text, |seam_path| read_at_base(base, seam_path)) {
+            eprintln!("{}", render(path, &violation));
+            clean = false;
+        }
     }
     if clean {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+/// Read one repo-relative path at the base commit through
+/// `git show <base>:<path>` in the current repository: `Ok(Some)` with
+/// the blob content, `Ok(None)` when the path does not exist at the
+/// base, `Err` when the base itself cannot be resolved or git cannot
+/// run. Never reads the working tree.
+fn read_at_base(base: &str, path: &str) -> Result<Option<String>, String> {
+    let shown = Command::new("git")
+        .args(["show", &format!("{base}:{path}")])
+        .output()
+        .map_err(|error| format!("cannot run git: {error}"))?;
+    if shown.status.success() {
+        return String::from_utf8(shown.stdout)
+            .map(Some)
+            .map_err(|_| format!("`{path}` at `{base}` is not valid UTF-8"));
+    }
+    // Distinguish a missing path from an unresolvable base commit.
+    let verified = Command::new("git")
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{base}^{{commit}}"),
+        ])
+        .output()
+        .map_err(|error| format!("cannot run git: {error}"))?;
+    if verified.status.success() {
+        Ok(None)
+    } else {
+        Err(format!("cannot resolve base commit `{base}`"))
     }
 }
 

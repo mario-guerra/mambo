@@ -1100,6 +1100,190 @@ fn is_valid_citation(span: &str) -> bool {
     }
 }
 
+// ---------------------------------------------------------------------
+// Seam-citation lint (MAMBO-3-57): ticket-cited code must exist at the
+// pinned base commit.
+//
+// Opt-in and separate from the pure template [`RULES`]: the check needs
+// file content at a base COMMIT (never the working tree), so the caller
+// supplies a resolver — the CLI backs it with `git show <base>:<path>`.
+// Tickets without a `Cited seams:` section produce no citations and the
+// check is a no-op pass.
+// ---------------------------------------------------------------------
+
+/// The exact (trimmed) marker line that opens a seam-citation section.
+pub const CITED_SEAMS_MARKER: &str = "Cited seams:";
+
+/// Stable rule id for seam-citation violations (MAMBO-3-57). Not part
+/// of [`RULES`]: the check is opt-in and needs base-commit IO, so it is
+/// never implied by [`lint_ticket`].
+pub const SEAM_RULE_ID: &str = "SEAM001";
+
+/// Definition keywords a cited `:symbol` must follow in the file at the
+/// base commit (existence and name-match only; no type-level analysis).
+pub const SEAM_DEFINITION_KEYWORDS: [&str; 5] = ["fn", "struct", "enum", "trait", "const"];
+
+const SEAM_REMEDY: &str = "cite only seams that exist at the pinned base commit, as \
+                           `path` or `path:symbol` where the file defines the symbol \
+                           (fn/struct/enum/trait/const name)";
+
+/// One entry of a `Cited seams:` section: a repo-relative path, plus an
+/// optional symbol whose definition must appear in that file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeamCitation {
+    /// 1-based line of the list item carrying the entry.
+    pub line: usize,
+    /// 1-based character column of the entry text within its line.
+    pub column: usize,
+    /// Repo-relative path, resolved at the base commit.
+    pub path: String,
+    /// Symbol whose fn/struct/enum/trait/const definition must appear
+    /// in the file, when the entry has the `path:symbol` form.
+    pub symbol: Option<String>,
+}
+
+/// Parse every `Cited seams:` entry in a ticket.
+///
+/// The convention is deliberately plain: a non-fenced line whose
+/// trimmed text is exactly [`CITED_SEAMS_MARKER`] opens a section; the
+/// entries are the subsequent `-` list items (optionally backticked,
+/// `path` or `path:symbol`, any indentation); blank lines inside the
+/// section are skipped; the first non-blank line that is not a list
+/// item closes it. A ticket without the marker yields no citations.
+#[must_use]
+pub fn cited_seams(content: &str) -> Vec<SeamCitation> {
+    let source = TicketSource::parse(content);
+    let mut citations = Vec::new();
+    let mut in_section = false;
+    for line in &source.lines {
+        if line.fenced {
+            in_section = false;
+            continue;
+        }
+        let trimmed = line.text.trim();
+        if trimmed == CITED_SEAMS_MARKER {
+            in_section = true;
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some(item) = trimmed
+            .strip_prefix('-')
+            .filter(|rest| rest.starts_with(char::is_whitespace))
+            .map(str::trim_start)
+        else {
+            in_section = false;
+            continue;
+        };
+        let entry = item.trim().trim_matches('`');
+        if entry.is_empty() {
+            continue;
+        }
+        let column = line
+            .text
+            .find(entry)
+            .map_or(1, |offset| line.text[..offset].chars().count() + 1);
+        let (path, symbol) = match entry.split_once(':') {
+            Some((path, symbol)) if !symbol.is_empty() => {
+                (path.to_owned(), Some(symbol.to_owned()))
+            }
+            _ => (entry.trim_end_matches(':').to_owned(), None),
+        };
+        citations.push(SeamCitation {
+            line: line.number,
+            column,
+            path,
+            symbol,
+        });
+    }
+    citations
+}
+
+/// Check every [`cited_seams`] entry against file content at the pinned
+/// base commit, supplied by `read_at_base`.
+///
+/// `read_at_base(path)` returns `Ok(Some(content))` when the file
+/// exists at the base commit, `Ok(None)` when it does not, and
+/// `Err(why)` when the base itself cannot be read (unresolvable commit,
+/// git unavailable). Every failure names the exact path (and symbol)
+/// that did not resolve. A ticket without the section is a no-op pass.
+pub fn check_cited_seams<F>(content: &str, mut read_at_base: F) -> Vec<Violation>
+where
+    F: FnMut(&str) -> Result<Option<String>, String>,
+{
+    let mut violations = Vec::new();
+    for citation in cited_seams(content) {
+        let message = match read_at_base(&citation.path) {
+            Err(why) => Some(format!(
+                "cannot read cited seam `{}` at the base commit: {why}",
+                citation.path
+            )),
+            Ok(None) => Some(format!(
+                "cited seam `{}` does not exist at the base commit",
+                citation.path
+            )),
+            Ok(Some(file)) => match &citation.symbol {
+                None => None,
+                Some(symbol) if symbol_defined(&file, symbol) => None,
+                Some(symbol) => Some(format!(
+                    "cited symbol `{symbol}` has no fn/struct/enum/trait/const \
+                     definition in `{}` at the base commit",
+                    citation.path
+                )),
+            },
+        };
+        if let Some(message) = message {
+            violations.push(Violation {
+                rule: SEAM_RULE_ID,
+                line: citation.line,
+                column: citation.column,
+                message,
+                remedy: SEAM_REMEDY,
+            });
+        }
+    }
+    violations
+}
+
+/// Whether `file` contains a definition-shaped, whole-word match for
+/// `symbol`: one of [`SEAM_DEFINITION_KEYWORDS`] followed by whitespace
+/// and the symbol name. Plain text scan — boring and fast beats precise
+/// and fragile.
+fn symbol_defined(file: &str, symbol: &str) -> bool {
+    file.lines().any(|line| line_defines_symbol(line, symbol))
+}
+
+fn line_defines_symbol(line: &str, symbol: &str) -> bool {
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+    for keyword in SEAM_DEFINITION_KEYWORDS {
+        let mut search = 0;
+        while let Some(found) = line[search..].find(keyword) {
+            let start = search + found;
+            let end = start + keyword.len();
+            search = end;
+            let preceded_by_ident = line[..start].chars().next_back().is_some_and(is_ident);
+            if preceded_by_ident {
+                continue;
+            }
+            let after = &line[end..];
+            if !after.starts_with(char::is_whitespace) {
+                continue;
+            }
+            let name = after.trim_start();
+            if let Some(rest) = name.strip_prefix(symbol)
+                && !rest.chars().next().is_some_and(is_ident)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1703,5 +1887,129 @@ None. This fixture stubs no external boundary.
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(ids, sorted);
+    }
+
+    // -- Seam-citation lint (MAMBO-3-57) ------------------------------
+
+    /// A `Cited seams:` block appended after the Live seams section.
+    const CITED: &str = "\n\
+        Cited seams:\n\
+        \n\
+        - `crates/widgets/src/lib.rs:Widget`\n\
+        - crates/widgets/src/lib.rs:widget_count\n\
+        - `crates/widgets/README.md`\n";
+
+    /// A base-commit resolver over a fixed two-file tree.
+    fn fixture_base(path: &str) -> Result<Option<String>, String> {
+        match path {
+            "crates/widgets/src/lib.rs" => Ok(Some(
+                "pub struct Widget {}\n\npub(crate) fn widget_count() -> usize { 0 }\n".to_owned(),
+            )),
+            "crates/widgets/README.md" => Ok(Some("widgets\n".to_owned())),
+            _ => Ok(None),
+        }
+    }
+
+    #[test]
+    fn cited_seams_parses_entries_with_and_without_symbols() {
+        let content = format!("{CONFORMING}{CITED}");
+        let citations = cited_seams(&content);
+        assert_eq!(citations.len(), 3, "{citations:?}");
+        assert_eq!(citations[0].path, "crates/widgets/src/lib.rs");
+        assert_eq!(citations[0].symbol.as_deref(), Some("Widget"));
+        assert_eq!(citations[1].symbol.as_deref(), Some("widget_count"));
+        assert_eq!(citations[2].path, "crates/widgets/README.md");
+        assert_eq!(citations[2].symbol, None);
+    }
+
+    #[test]
+    fn ticket_without_cited_seams_section_is_a_no_op_pass() {
+        assert_eq!(cited_seams(CONFORMING), Vec::new());
+        assert_eq!(
+            check_cited_seams(CONFORMING, |_| panic!("resolver must not run")),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn all_cited_seams_existing_at_base_pass() {
+        let content = format!("{CONFORMING}{CITED}");
+        assert_eq!(check_cited_seams(&content, fixture_base), Vec::new());
+    }
+
+    #[test]
+    fn missing_path_at_base_fails_naming_the_path() {
+        let content =
+            format!("{CONFORMING}\nCited seams:\n\n- `crates/widgets/src/gone.rs:Widget`\n");
+        let violations = check_cited_seams(&content, fixture_base);
+        assert_eq!(violations.len(), 1, "{violations:?}");
+        assert_eq!(violations[0].rule, SEAM_RULE_ID);
+        assert!(
+            violations[0]
+                .message
+                .contains("`crates/widgets/src/gone.rs` does not exist at the base commit"),
+            "{}",
+            violations[0].message
+        );
+    }
+
+    #[test]
+    fn file_exists_but_symbol_missing_fails_naming_the_symbol() {
+        let content =
+            format!("{CONFORMING}\nCited seams:\n\n- `crates/widgets/src/lib.rs:Gadget`\n");
+        let violations = check_cited_seams(&content, fixture_base);
+        assert_eq!(violations.len(), 1, "{violations:?}");
+        assert_eq!(violations[0].rule, SEAM_RULE_ID);
+        assert!(
+            violations[0].message.contains("`Gadget`")
+                && violations[0]
+                    .message
+                    .contains("`crates/widgets/src/lib.rs`"),
+            "{}",
+            violations[0].message
+        );
+    }
+
+    #[test]
+    fn unreadable_base_fails_with_the_resolver_error() {
+        let content = format!("{CONFORMING}{CITED}");
+        let violations = check_cited_seams(&content, |_| {
+            Err("cannot resolve base commit `oops`".to_owned())
+        });
+        assert_eq!(violations.len(), 3, "{violations:?}");
+        assert!(
+            violations[0]
+                .message
+                .contains("cannot resolve base commit `oops`")
+        );
+    }
+
+    #[test]
+    fn symbol_match_requires_a_definition_keyword_and_whole_word() {
+        // A bare mention is not a definition.
+        assert!(!symbol_defined("Widget is great", "Widget"));
+        // A prefix of a longer identifier is not a match.
+        assert!(!symbol_defined("pub struct WidgetFactory {}", "Widget"));
+        // A keyword glued to another identifier is not a definition.
+        assert!(!symbol_defined("my_fn Widget", "Widget"));
+        // fn/struct/enum/trait/const all count.
+        assert!(symbol_defined("pub async fn run(", "run"));
+        assert!(symbol_defined(
+            "struct DisposableStore {",
+            "DisposableStore"
+        ));
+        assert!(symbol_defined("pub enum Verdict {", "Verdict"));
+        assert!(symbol_defined("pub trait Store:", "Store"));
+        assert!(symbol_defined("pub const LIMIT: usize = 1;", "LIMIT"));
+    }
+
+    #[test]
+    fn cited_seams_section_ends_at_the_first_non_item_line() {
+        let content = format!(
+            "{CONFORMING}\nCited seams:\n\n- `a.rs:Alpha`\n\nProse resumes here.\n\n- `b.rs:Beta`\n"
+        );
+        let citations = cited_seams(&content);
+        assert_eq!(citations.len(), 1, "{citations:?}");
+        assert_eq!(citations[0].path, "a.rs");
     }
 }
