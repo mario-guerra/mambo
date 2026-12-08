@@ -51,6 +51,30 @@ pub const RETRY_MEASURE_CHECKPOINT: &str = "execution.budget_rearm.checkpoint";
 /// bearing the checkpoint commit (informational; resume fetches by sha).
 pub const RETRY_MEASURE_CHECKPOINT_BRANCH: &str = "execution.budget_rearm.checkpoint_branch";
 
+/// MAMBO-3-52 (gap #104): free-form retry measure carrying one
+/// review-findings artifact digest sealed by the rejected take this re-arm
+/// supersedes, as `execution.rearm.prior_take_finding=<sha256:64-hex>`.
+/// Repeated once per forwarded artifact, in the rejected take's stage
+/// order. The engine binds the measures into every terminal envelope of
+/// the new take, so the forwarded digests stay recoverable from evidence.
+pub const RETRY_MEASURE_PRIOR_TAKE_FINDING: &str = "execution.rearm.prior_take_finding";
+
+/// The rejected take's review-findings artifact digests a re-arm dispatch
+/// forwards into the retried code stage, parsed from the request's
+/// free-form retry measures in order. Fail-open per entry: a malformed
+/// digest is skipped (the forwarding is advisory — never a dispatch
+/// failure), and no well-formed entries means nothing is forwarded.
+#[must_use]
+pub fn rearm_prior_take_findings(retry_measures: &[String]) -> Vec<String> {
+    retry_measures
+        .iter()
+        .filter_map(|measure| measure.strip_prefix(RETRY_MEASURE_PRIOR_TAKE_FINDING))
+        .filter_map(|rest| rest.strip_prefix('='))
+        .filter(|digest| is_sha256_digest(digest))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// The checkpoint commit a budget re-arm dispatch asks the retried code
 /// stage to resume over, parsed from the request's free-form retry
 /// measures. Fail-closed: anything but exactly one well-formed
@@ -104,12 +128,11 @@ pub struct ExecutionRequest {
     /// free-form outcome measure `execution.retry_of=<dead-request-id>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_of: Option<Uuid>,
-    /// Budget-class re-arm raise facts (gap #93): free-form outcome
-    /// measures the re-arming caller verified at disposition time (old
-    /// ceiling, spend at death, new ceiling). The engine binds them into
-    /// every terminal envelope it writes, alongside `execution.retry_of`,
-    /// using the existing free-form measure grammar — no schema change.
-    /// Empty on every non-budget dispatch.
+    /// Re-arm facts carried as free-form outcome measures (gap #93 budget
+    /// raise facts; gap #104 forwarded prior-take findings). The engine
+    /// binds them into every terminal envelope it writes, alongside
+    /// `execution.retry_of`, using the existing free-form measure grammar
+    /// — no schema change. Empty on every non-retry dispatch.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retry_measures: Vec<String>,
 }
@@ -173,5 +196,47 @@ mod checkpoint_measure_tests {
         for measures in cases {
             assert_eq!(rearm_resume_checkpoint(&measures), None, "{measures:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod prior_take_finding_measure_tests {
+    use super::*;
+
+    const DIGEST_A: &str =
+        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const DIGEST_B: &str =
+        "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    /// MAMBO-3-52: well-formed finding measures parse back out in order,
+    /// ignoring unrelated measures interleaved among them.
+    #[test]
+    fn rearm_prior_take_findings_preserves_measure_order() {
+        let measures = vec![
+            format!("{RETRY_MEASURE_PRIOR_TAKE_FINDING}={DIGEST_A}"),
+            "execution.retry_of=01900000-0000-7000-8000-00000000dead".to_owned(),
+            format!("{RETRY_MEASURE_PRIOR_TAKE_FINDING}={DIGEST_B}"),
+        ];
+        assert_eq!(
+            rearm_prior_take_findings(&measures),
+            vec![DIGEST_A.to_owned(), DIGEST_B.to_owned()]
+        );
+    }
+
+    /// MAMBO-3-52: malformed entries are skipped — the forwarding is
+    /// advisory, so a bad digest never becomes a dispatch failure.
+    #[test]
+    fn rearm_prior_take_findings_skips_malformed_entries() {
+        let measures = vec![
+            format!("{RETRY_MEASURE_PRIOR_TAKE_FINDING}=deadbeef"),
+            format!("{RETRY_MEASURE_PRIOR_TAKE_FINDING}={}", "Z".repeat(71)),
+            RETRY_MEASURE_PRIOR_TAKE_FINDING.to_owned(),
+            format!("{RETRY_MEASURE_PRIOR_TAKE_FINDING}={DIGEST_B}"),
+        ];
+        assert_eq!(
+            rearm_prior_take_findings(&measures),
+            vec![DIGEST_B.to_owned()]
+        );
+        assert!(rearm_prior_take_findings(&[]).is_empty());
     }
 }

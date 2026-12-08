@@ -596,6 +596,7 @@ fn live_code_stage_reaches_facade_and_exports_a_verified_bundle() {
             gateway_sandbox_host: gateway_sandbox_host(),
             harness: stage_runner::adapters::Harness::default(),
             resume_checkpoint: None,
+            prior_take_findings: Vec::new(),
         };
         let mut deps = ExecutionDeps {
             repository_root: &fixture.root,
@@ -709,6 +710,7 @@ fn live_timeout_is_bounded_by_one_deadline_and_cleans_up() {
             gateway_sandbox_host: gateway_sandbox_host(),
             harness: stage_runner::adapters::Harness::default(),
             resume_checkpoint: None,
+            prior_take_findings: Vec::new(),
         };
         let mut deps = ExecutionDeps {
             repository_root: &fixture.root,

@@ -48,7 +48,7 @@ use super::resume::{
     validate_granted_review_loops,
 };
 use super::transcripts::PostgresTranscripts;
-use super::{ExecutionRequest, rearm_resume_checkpoint};
+use super::{ExecutionRequest, rearm_prior_take_findings, rearm_resume_checkpoint};
 
 /// Provenance version of the execution composition recorded in evidence.
 pub const EXECUTION_WORKFLOW_VERSION: &str = "execution-workflow.v1";
@@ -414,6 +414,9 @@ pub struct RunnerStageDriver {
     /// MAMBO-6-04: the dead take's budget-stop checkpoint commit a budget
     /// re-arm retry resumes its code stage over. `None` everywhere else.
     resume_checkpoint: Option<String>,
+    /// MAMBO-3-52: the rejected take's review-findings artifact digests a
+    /// re-arm retry forwards into its code stage. Empty everywhere else.
+    prior_take_findings: Vec<String>,
 }
 
 impl RunnerStageDriver {
@@ -431,6 +434,7 @@ impl RunnerStageDriver {
         budget_usd: f64,
         spans: Option<ExecutionSpans>,
         resume_checkpoint: Option<String>,
+        prior_take_findings: Vec<String>,
     ) -> Self {
         Self {
             runtime,
@@ -442,6 +446,7 @@ impl RunnerStageDriver {
             spent_usd: 0.0,
             spans,
             resume_checkpoint,
+            prior_take_findings,
         }
     }
 
@@ -580,6 +585,14 @@ impl RunnerStageDriver {
                 .resume_checkpoint
                 .clone()
                 .filter(|_| stage_name == "code"),
+            // MAMBO-3-52: only the re-armed take's code stage receives the
+            // rejected take's forwarded review findings; every other stage
+            // sees exactly the inputs a fresh take's would.
+            prior_take_findings: if stage_name == "code" {
+                self.prior_take_findings.clone()
+            } else {
+                Vec::new()
+            },
         };
         let mut deps = ExecutionDeps {
             repository_root: &self.runtime.repository_root,
@@ -875,6 +888,10 @@ pub async fn drive_execution(
             // checkpoint in its free-form retry measures; the driver
             // resumes the code stage over it.
             let resume_checkpoint = rearm_resume_checkpoint(&request.retry_measures);
+            // MAMBO-3-52: a re-arm retry carries the rejected take's
+            // review-findings digests in its free-form retry measures; the
+            // driver forwards them into the code stage as advisory input.
+            let prior_take_findings = rearm_prior_take_findings(&request.retry_measures);
             let mut driver = RunnerStageDriver::new(
                 runtime,
                 store.clone(),
@@ -884,6 +901,7 @@ pub async fn drive_execution(
                 config.budget_usd,
                 spans,
                 resume_checkpoint,
+                prior_take_findings,
             );
             run_execution(
                 request,
@@ -970,6 +988,7 @@ pub async fn drive_test_resume(
                 config.budget_usd,
                 spans,
                 None,
+                Vec::new(),
             );
             run_test_resume(&facts, &mut driver, &state, &evidence_store)
                 .await
@@ -1327,6 +1346,7 @@ pub async fn drive_fix_resume(
                     config.budget_usd,
                     spans,
                     None,
+                    Vec::new(),
                 );
                 run_fix_resume(&facts, &mut driver, &state, &store, &evidence_store)
                     .await

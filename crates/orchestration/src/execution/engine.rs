@@ -1538,4 +1538,53 @@ mod tests {
             );
         }
     }
+
+    /// MAMBO-3-52 criterion 3: the forwarded prior-take finding digests
+    /// ride the free-form retry measures into every terminal envelope the
+    /// new execution writes, in order — so which findings were forwarded
+    /// stays recoverable from the new execution's evidence trail alone.
+    #[test]
+    fn forwarded_finding_measures_land_alongside_the_retry_lineage() {
+        let mut request = request();
+        let dead = Uuid::now_v7();
+        request.retry_of = Some(dead);
+        request.retry_measures = vec![
+            format!(
+                "{}=sha256:{}",
+                crate::execution::RETRY_MEASURE_PRIOR_TAKE_FINDING,
+                "a".repeat(64)
+            ),
+            format!(
+                "{}=sha256:{}",
+                crate::execution::RETRY_MEASURE_PRIOR_TAKE_FINDING,
+                "b".repeat(64)
+            ),
+        ];
+        let bytes = admission_failure_envelope(&request, &config(), "refused");
+        evidence::validate_declared(&bytes).expect("re-arm envelope must validate");
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let measures: Vec<&str> = value["outcome"]["measures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m.as_str().unwrap())
+            .collect();
+        assert!(measures.contains(&format!("execution.retry_of={dead}").as_str()));
+        let forwarded: Vec<&str> = measures
+            .iter()
+            .copied()
+            .filter(|measure| {
+                measure.starts_with(crate::execution::RETRY_MEASURE_PRIOR_TAKE_FINDING)
+            })
+            .collect();
+        assert_eq!(
+            forwarded,
+            request
+                .retry_measures
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            "forwarded digests must land in terminal measures, in order"
+        );
+    }
 }

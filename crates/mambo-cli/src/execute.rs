@@ -25,12 +25,13 @@ use evidence::EvidenceStore;
 use identity::Action;
 use orchestration::{
     autonomy::{
-        PLAN_APPROVAL_GATE, PlanClosureContext, approve_plan_inner, assemble_plan_facts,
-        current_tier, member_execution_request_id, prepare_member_dispatch,
+        LatestEnvelope, PLAN_APPROVAL_GATE, PlanClosureContext, approve_plan_inner,
+        assemble_plan_facts, current_tier, member_execution_request_id, prepare_member_dispatch,
     },
     consumption::consume_verified,
     execution::{
         ExecutionRequest, RETRY_MEASURE_CHECKPOINT, RETRY_MEASURE_CHECKPOINT_BRANCH,
+        RETRY_MEASURE_PRIOR_TAKE_FINDING,
         checkpoint::{CheckpointRef, parse_checkpoint_note},
         closure::{self, ClosureDecision, EscalationDisposition},
         resume::REVIEW_HOLD_EXHAUSTION_MARKER,
@@ -320,7 +321,7 @@ pub async fn execute_retry_inner(
     // CURRENT stage contract carries the ceiling; the verified facts are
     // narrated here and recorded in the evidence beside the
     // `execution.retry_of` lineage via the request's free-form measures.
-    let retry_measures = if lane == RearmLane::Budget {
+    let mut retry_measures = if lane == RearmLane::Budget {
         let gate = gate.expect("a budget-class lane always has a diagnosed gate");
         let position = dead_execution_budget_position(pool, dead_execution_id).await?;
         let raise = verify_budget_raise(dead_execution_id, &gate, position, stage_contract_root)
@@ -356,6 +357,28 @@ pub async fn execute_retry_inner(
     } else {
         Vec::new()
     };
+
+    // MAMBO-3-52 (gap #104): forward the rejected take's sealed review
+    // findings into the fresh take's code stage, on every re-arm lane.
+    // The digests ride the same free-form retry measures as the budget
+    // facts — recorded in the new execution's terminal evidence beside
+    // `execution.retry_of` — and the dispatch wiring materializes the
+    // artifacts as advisory code-stage input. A rejected take that sealed
+    // no review stage forwards nothing, and the re-arm proceeds unchanged.
+    let forwarded = forwarded_prior_take_findings(pool, dead_execution_id).await?;
+    if forwarded.is_empty() {
+        narrate("prior findings:   none sealed by the rejected take; nothing forwarded".to_owned());
+    } else {
+        narrate(format!(
+            "prior findings:   forwarding {} review-findings artifact(s) from the rejected take",
+            forwarded.len()
+        ));
+    }
+    retry_measures.extend(
+        forwarded
+            .iter()
+            .map(|digest| format!("{RETRY_MEASURE_PRIOR_TAKE_FINDING}={digest}")),
+    );
 
     // Idempotency is derived from the dead execution request id: the same
     // dead execution always re-arms to the same v7 request id, so a second
@@ -518,6 +541,100 @@ pub async fn dead_execution_diagnosis(
     Ok(terminal
         .escalation_diagnosis()
         .map(|(gate, _, defects)| (gate.to_owned(), defects.to_vec())))
+}
+
+/// MAMBO-3-52 (gap #104): the review-findings artifact digests the dead
+/// execution sealed, in stage order, read from its durable terminal
+/// envelope and classified by fetched content. Advisory fail-open on
+/// facts: no sealed review stages, a missing artifact, or an
+/// unclassifiable review record each forward nothing (never a re-arm
+/// failure); only an infrastructure read error propagates.
+async fn forwarded_prior_take_findings(
+    pool: &sqlx::PgPool,
+    dead_execution_id: Uuid,
+) -> Result<Vec<String>, CommandFailure> {
+    let evidence = EvidenceStore::new(pool.clone());
+    let records = evidence
+        .get_by_request_id(&dead_execution_id.to_string())
+        .await
+        .map_err(|error| CommandFailure::new(error.to_string()))?;
+    let history = parse_request_records(&records)
+        .map_err(|error| CommandFailure::new(format!("execution {dead_execution_id}: {error}")))?;
+    let Some(terminal) = history.first() else {
+        return Ok(Vec::new());
+    };
+    let rounds = sealed_review_artifact_digests(&terminal.envelope);
+    if rounds.is_empty() {
+        return Ok(Vec::new());
+    }
+    let store = ArtifactStore::new(pool.clone());
+    let mut bytes_by_digest = std::collections::BTreeMap::new();
+    for digest in rounds.iter().flatten() {
+        if let Some(artifact) = store
+            .get(digest)
+            .await
+            .map_err(|error| CommandFailure::new(error.to_string()))?
+        {
+            bytes_by_digest.insert(digest.clone(), artifact.content);
+        }
+    }
+    Ok(select_review_findings(&rounds, &bytes_by_digest))
+}
+
+/// The artifact digests of every sealed review stage in the dead take's
+/// terminal envelope, one list per review round in stage order. Execution
+/// terminals are `evidence-envelope.v2`; anything else (or a review
+/// record without artifacts) contributes nothing.
+fn sealed_review_artifact_digests(terminal: &LatestEnvelope) -> Vec<Vec<String>> {
+    let LatestEnvelope::V2(envelope) = terminal else {
+        return Vec::new();
+    };
+    envelope
+        .stages
+        .iter()
+        .filter(|stage| stage.name == contracts::StageNameV1::Review)
+        .map(|stage| stage.artifacts.clone().unwrap_or_default())
+        .collect()
+}
+
+/// Picks each review round's findings artifact by content: a review stage
+/// seals `review.v1` (markdown prose) and `review-findings.v1` (the JSON
+/// verdict/findings document), recorded as bare digests — so the findings
+/// artifact is the one whose fetched bytes parse as a JSON object with a
+/// `findings` array. A round with no classifiable artifact forwards
+/// nothing from that round.
+fn select_review_findings(
+    rounds: &[Vec<String>],
+    bytes_by_digest: &std::collections::BTreeMap<String, Vec<u8>>,
+) -> Vec<String> {
+    rounds
+        .iter()
+        .filter_map(|artifacts| {
+            artifacts
+                .iter()
+                .find(|digest| {
+                    bytes_by_digest
+                        .get(*digest)
+                        .is_some_and(|bytes| is_review_findings_json(bytes))
+                })
+                .cloned()
+        })
+        .collect()
+}
+
+/// Whether the bytes are a `review-findings.v1`-shaped JSON document: an
+/// object carrying a `findings` array. The prose `review.v1` artifact is
+/// markdown and never parses as such.
+fn is_review_findings_json(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(bytes)
+        .ok()
+        .as_ref()
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|object| {
+            object
+                .get("findings")
+                .is_some_and(serde_json::Value::is_array)
+        })
 }
 
 /// The re-armable lane a dead execution's defects select (gap #77): what
@@ -1118,6 +1235,10 @@ fn render_gate_ineligible(decision: &ClosureDecision) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use orchestration::execution::machine::{
+        CompletedStageRecord, EnvelopeIdentity, ExecStage, NamedDigest, TerminalOutcome,
+        build_terminal_envelope,
+    };
 
     const DIGEST_A: &str =
         "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1174,6 +1295,163 @@ mod tests {
                 .to_owned(),
         ];
         assert_eq!(budget_checkpoint_from_defects(&malformed), None);
+    }
+
+    /// One sealed stage record for a hand-built terminal envelope.
+    fn sealed(
+        stage: ExecStage,
+        verdict: contracts::StageVerdict,
+        artifacts: &[(&str, &str)],
+    ) -> CompletedStageRecord {
+        CompletedStageRecord {
+            stage,
+            stage_id: Uuid::now_v7(),
+            attempt: 1,
+            verdict,
+            started_at: Default::default(),
+            ended_at: Default::default(),
+            inputs: Vec::new(),
+            artifacts: artifacts
+                .iter()
+                .map(|(name, digest)| NamedDigest::new(name, digest))
+                .collect(),
+            invocations: Vec::new(),
+            performer: None,
+        }
+    }
+
+    /// A rejected take's terminal envelope, wrapped the way the durable
+    /// evidence read hands it back.
+    fn terminal_envelope(stages: &[CompletedStageRecord]) -> LatestEnvelope {
+        let identity = EnvelopeIdentity {
+            request_id: dead_id(),
+            planning_request_id: Uuid::now_v7(),
+            workflow_version: "wf-1".to_owned(),
+            policy_version: "pol-1".to_owned(),
+            target_refs: vec!["repo@0000000000000000000000000000000000000000".to_owned()],
+            risk_tier: contracts::RiskTier::T1,
+            budget_usd: 10.0,
+            binding_measures: Vec::new(),
+            consumption: None,
+        };
+        let outcome = TerminalOutcome::Escalated {
+            gate: "review".to_owned(),
+            iterations: 1,
+            defects: vec!["stage-failure (Substantive): review refused".to_owned()],
+        };
+        LatestEnvelope::V2(Box::new(build_terminal_envelope(
+            &identity, stages, &outcome,
+        )))
+    }
+
+    fn hex_digest(fill: char) -> String {
+        format!("sha256:{}", fill.to_string().repeat(64))
+    }
+
+    /// MAMBO-3-52: each sealed review round's findings artifact is picked
+    /// by content — the JSON object carrying a `findings` array — from the
+    /// round's bare digests, in the rejected take's stage order; the prose
+    /// `review.v1` markdown is never selected, and non-review stages
+    /// contribute nothing.
+    #[test]
+    fn forwarded_findings_select_each_review_rounds_json_by_content() {
+        let (md_1, json_1) = (hex_digest('1'), hex_digest('2'));
+        let (md_2, json_2) = (hex_digest('3'), hex_digest('4'));
+        let code_out = hex_digest('5');
+        let envelope = terminal_envelope(&[
+            sealed(
+                ExecStage::Code,
+                contracts::StageVerdict::Report,
+                &[("patch.v1", &code_out)],
+            ),
+            sealed(
+                ExecStage::Review,
+                contracts::StageVerdict::Hold,
+                &[("review.v1", &md_1), ("review-findings.v1", &json_1)],
+            ),
+            sealed(
+                ExecStage::Fix,
+                contracts::StageVerdict::Report,
+                &[("patch.v1", &code_out)],
+            ),
+            sealed(
+                ExecStage::Review,
+                contracts::StageVerdict::Hold,
+                &[("review.v1", &md_2), ("review-findings.v1", &json_2)],
+            ),
+        ]);
+        let rounds = sealed_review_artifact_digests(&envelope);
+        assert_eq!(rounds.len(), 2, "one digest list per sealed review round");
+
+        let bytes: std::collections::BTreeMap<String, Vec<u8>> = [
+            (md_1, b"## Review\nProse, not JSON.\n".to_vec()),
+            (
+                json_1.clone(),
+                br#"{"verdict": "HOLD", "findings": [{"id": 1}]}"#.to_vec(),
+            ),
+            (md_2, b"## Review\nSecond round prose.\n".to_vec()),
+            (
+                json_2.clone(),
+                br#"{"verdict": "HOLD", "findings": [{"id": 2}]}"#.to_vec(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            select_review_findings(&rounds, &bytes),
+            vec![json_1, json_2],
+            "findings artifacts, by content, in stage order"
+        );
+    }
+
+    /// MAMBO-3-52 criterion 4: a rejected take that never sealed a review
+    /// stage forwards nothing — and an unclassifiable review round (its
+    /// artifacts missing from the store or none parsing as a findings
+    /// document) is skipped without failing, while classifiable rounds
+    /// still forward.
+    #[test]
+    fn rearm_without_sealed_review_findings_forwards_nothing() {
+        // No review stage sealed at all (died at the code gate).
+        let envelope = terminal_envelope(&[sealed(
+            ExecStage::Code,
+            contracts::StageVerdict::Report,
+            &[("patch.v1", &hex_digest('5'))],
+        )]);
+        assert!(sealed_review_artifact_digests(&envelope).is_empty());
+        assert!(
+            select_review_findings(&[], &std::collections::BTreeMap::new()).is_empty(),
+            "nothing to forward is an empty set, never an error"
+        );
+
+        // One round's artifacts are unfetchable, another parses as prose
+        // only; the one classifiable round still forwards.
+        let good = hex_digest('6');
+        let rounds = vec![vec![hex_digest('7')], vec![hex_digest('8'), good.clone()]];
+        let bytes: std::collections::BTreeMap<String, Vec<u8>> = [
+            (hex_digest('8'), b"not json at all".to_vec()),
+            (
+                good.clone(),
+                br#"{"verdict": "GO", "findings": []}"#.to_vec(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(select_review_findings(&rounds, &bytes), vec![good]);
+    }
+
+    /// The findings classifier: a JSON object with a `findings` array and
+    /// nothing else-shaped — markdown prose, non-array `findings`, and
+    /// top-level arrays all refuse.
+    #[test]
+    fn review_findings_are_classified_by_shape() {
+        assert!(is_review_findings_json(
+            br#"{"verdict": "HOLD", "findings": [{"id": 1}]}"#
+        ));
+        assert!(is_review_findings_json(br#"{"findings": []}"#));
+        assert!(!is_review_findings_json(b"## Review\nSolid work.\n"));
+        assert!(!is_review_findings_json(br#"{"findings": "none"}"#));
+        assert!(!is_review_findings_json(br#"[{"findings": []}]"#));
+        assert!(!is_review_findings_json(b""));
     }
 
     /// Gap #62 invariants 2 and 3: only an escalation with an accountable

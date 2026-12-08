@@ -321,6 +321,13 @@ pub struct ExecutionRequest<'a> {
     /// the code stage. An unreachable checkpoint falls back to the fresh
     /// pinned base with an operator-visible note — never a stage failure.
     pub resume_checkpoint: Option<String>,
+    /// MAMBO-3-52 (gap #104): review-findings artifact digests sealed by
+    /// the rejected take this re-armed request supersedes, in that take's
+    /// stage order. Only valid for the code stage. Each artifact is
+    /// fetched by digest and materialized verbatim under
+    /// `.mambo-stage-input/prior-take-findings/` as advisory context for
+    /// the fresh take — never instructions.
+    pub prior_take_findings: Vec<String>,
 }
 
 /// Collaborators the runner drives. All interaction goes through these
@@ -525,6 +532,24 @@ fn validate(request: &ExecutionRequest<'_>) -> Result<ExecStage, ExecutionFailur
             )));
         }
     }
+    // MAMBO-3-52: forwarded prior-take findings are a code-stage concern
+    // only — the re-armed take's fix/review/test stages see exactly the
+    // inputs a fresh take's would.
+    if !request.prior_take_findings.is_empty() {
+        if stage != ExecStage::Code {
+            return Err(tooling(format!(
+                "prior-take findings apply only to the code stage, not {}",
+                contract.name.as_str()
+            )));
+        }
+        for digest in &request.prior_take_findings {
+            if !is_sha256_ref(digest) {
+                return Err(tooling(format!(
+                    "prior-take finding is not content addressed: {digest}"
+                )));
+            }
+        }
+    }
     if stage.is_probabilistic() {
         if contract.skill_ref.is_none() {
             return Err(tooling("probabilistic stage requires skill_ref".to_owned()));
@@ -654,6 +679,20 @@ fn prepare(
                 aux_inputs.insert(name.clone(), content);
             }
         }
+    }
+    // MAMBO-3-52: the rejected take's review findings, fetched by digest
+    // (so the materialized bytes are exactly the sealed artifacts) and
+    // named one file per review round in the rejected take's stage order.
+    for (index, digest) in request.prior_take_findings.iter().enumerate() {
+        let name = format!(
+            "{}/{:02}.json",
+            adapters::PRIOR_TAKE_FINDINGS_DIR,
+            index + 1
+        );
+        let content = cas.get(digest).map_err(|error| {
+            tooling(format!("cannot fetch prior-take finding {name:?}: {error}"))
+        })?;
+        aux_inputs.insert(name, content);
     }
     Ok(Prepared {
         stage,
@@ -909,7 +948,14 @@ fn execute(
         fs::create_dir_all(&input_dir)
             .map_err(|error| tooling(format!("cannot create input dir: {error}")))?;
         for (name, content) in &prepared.aux_inputs {
-            fs::write(input_dir.join(name), content)
+            let path = input_dir.join(name);
+            // MAMBO-3-52: input names may carry one directory level
+            // (`prior-take-findings/01.json`); flat names are unaffected.
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|error| tooling(format!("cannot create input dir: {error}")))?;
+            }
+            fs::write(&path, content)
                 .map_err(|error| tooling(format!("cannot write input {name:?}: {error}")))?;
         }
     }

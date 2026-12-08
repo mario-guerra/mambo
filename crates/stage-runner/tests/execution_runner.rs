@@ -459,6 +459,10 @@ struct SharedWorkloadState {
     /// The raw bytes the shipping tailed drain returned (the evidence
     /// path), recorded for byte-identity assertions (SALSA-3-42).
     drained_stdout: Option<Vec<u8>>,
+    /// MAMBO-3-52: the forwarded prior-take findings materialized under
+    /// `.mambo-stage-input/prior-take-findings/` at workload start,
+    /// file name → exact bytes (the workspace is destroyed afterwards).
+    observed_prior_findings: BTreeMap<String, Vec<u8>>,
 }
 
 struct FakeSupervisor {
@@ -486,6 +490,7 @@ impl FakeSupervisor {
                 wait_deadline: None,
                 terminated: false,
                 drained_stdout: None,
+                observed_prior_findings: BTreeMap::new(),
             })),
             agent_stdout,
         }
@@ -581,6 +586,20 @@ impl WorkloadSupervisor for FakeSupervisor {
             transcript,
         ));
         let workspace = self.workspace.borrow().clone().expect("workspace exists");
+        // MAMBO-3-52: capture the forwarded findings exactly as the agent
+        // would see them at launch (the sandbox destroys the workspace
+        // before assertions can read it).
+        let findings_dir = workspace.join(".mambo-stage-input/prior-take-findings");
+        if findings_dir.is_dir() {
+            let mut state = self.state.borrow_mut();
+            for entry in fs::read_dir(&findings_dir).unwrap() {
+                let entry = entry.unwrap();
+                state.observed_prior_findings.insert(
+                    entry.file_name().to_string_lossy().into_owned(),
+                    fs::read(entry.path()).unwrap(),
+                );
+            }
+        }
         match self.script {
             WorkloadScript::CommitAndSucceed | WorkloadScript::CommitAndHang => {
                 commit_file(&workspace, "agent.txt", "agent work\n", "agent commit");
@@ -742,6 +761,7 @@ struct Harness {
     gateway_sandbox_host: Option<String>,
     harness: stage_runner::adapters::Harness,
     resume_checkpoint: Option<String>,
+    prior_take_findings: Vec<String>,
 }
 
 impl Harness {
@@ -803,6 +823,7 @@ impl Harness {
             gateway_sandbox_host: Some("host.docker.internal".to_owned()),
             harness: stage_runner::adapters::Harness::default(),
             resume_checkpoint: None,
+            prior_take_findings: Vec::new(),
         }
     }
 
@@ -815,6 +836,7 @@ impl Harness {
             gateway_sandbox_host: self.gateway_sandbox_host.clone(),
             harness: self.harness,
             resume_checkpoint: self.resume_checkpoint.clone(),
+            prior_take_findings: self.prior_take_findings.clone(),
         };
         let mut deps = ExecutionDeps {
             repository_root: self.skill_root.path(),
@@ -2144,4 +2166,79 @@ fn checkpoint_bearing_branches_are_plain_branches_to_other_subsystems() {
         "publication inputs are byte-identical over a checkpoint-bearing repository"
     );
     assert_eq!(report_before.head, report_after.head);
+}
+
+/// MAMBO-3-52 criteria 1 and 2: a re-armed code stage handed the rejected
+/// take's review-findings digests materializes each artifact verbatim
+/// under `.mambo-stage-input/prior-take-findings/` — one file per review
+/// round, in the rejected take's stage order, bytes exactly matching the
+/// sealed artifacts — before the agent launches, and the agent
+/// instructions frame them as advisory findings from a discarded prior
+/// attempt.
+#[test]
+fn rearmed_code_stage_materializes_forwarded_prior_take_findings() {
+    let mut harness = Harness::new("code", WorkloadScript::CommitAndSucceed);
+    let round_one: &[u8] = br#"{"verdict": "HOLD", "findings": [{"id": 1}]}"#;
+    let round_two: &[u8] = br#"{"verdict": "HOLD", "findings": [{"id": 2}]}"#;
+    let first = harness.cas.seed(round_one);
+    let second = harness.cas.seed(round_two);
+    harness.prior_take_findings = vec![first, second];
+    let report = harness.run().unwrap();
+    assert_eq!(report.verdict, StageVerdict::Report);
+
+    let state = harness.supervisor.state.borrow();
+    assert_eq!(
+        state
+            .observed_prior_findings
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["01.json", "02.json"],
+        "one file per review round, in the rejected take's stage order"
+    );
+    assert_eq!(state.observed_prior_findings["01.json"], round_one);
+    assert_eq!(state.observed_prior_findings["02.json"], round_two);
+
+    let argv = state.started_argv[0].join(" ");
+    assert!(argv.contains("## Review findings from a previous rejected attempt (advisory)"));
+    assert!(argv.contains("/workspace/.mambo-stage-input/prior-take-findings/01.json"));
+    assert!(argv.contains("/workspace/.mambo-stage-input/prior-take-findings/02.json"));
+    assert!(argv.contains("do not repeat the mistakes"));
+    assert!(argv.contains("advisory context only"));
+}
+
+/// MAMBO-3-52 criterion 4: with nothing forwarded (the rejected take
+/// sealed no review stages) the re-armed code stage runs exactly as a
+/// fresh take — no findings directory, no advisory section, no failure.
+#[test]
+fn code_stage_without_forwarded_findings_runs_as_a_fresh_take() {
+    let mut harness = Harness::new("code", WorkloadScript::CommitAndSucceed);
+    harness.prior_take_findings = Vec::new();
+    let report = harness.run().unwrap();
+    assert_eq!(report.verdict, StageVerdict::Report);
+    let state = harness.supervisor.state.borrow();
+    assert!(state.observed_prior_findings.is_empty());
+    let argv = state.started_argv[0].join(" ");
+    assert!(!argv.contains("previous rejected attempt"));
+    assert!(!argv.contains("prior-take-findings"));
+}
+
+/// MAMBO-3-52: forwarded findings on any stage but code — or a digest
+/// that is not content addressed — fail closed at validation, before any
+/// lifecycle work.
+#[test]
+fn prior_take_findings_apply_only_to_the_code_stage() {
+    let mut harness = Harness::new("review", WorkloadScript::ReviewAndSucceed);
+    let digest = harness.cas.seed(br#"{"verdict": "HOLD", "findings": []}"#);
+    harness.prior_take_findings = vec![digest];
+    let error = failure(harness.run().unwrap_err());
+    assert_eq!(error.taxonomy, FailureTaxonomy::Tooling);
+    assert!(error.detail.contains("only to the code stage"));
+    assert!(harness.event_names().is_empty(), "no lifecycle started");
+
+    let mut harness = Harness::new("code", WorkloadScript::CommitAndSucceed);
+    harness.prior_take_findings = vec!["not-a-digest".to_owned()];
+    let error = failure(harness.run().unwrap_err());
+    assert_eq!(error.taxonomy, FailureTaxonomy::Tooling);
+    assert!(error.detail.contains("not content addressed"));
 }
