@@ -14,6 +14,44 @@ ledger row #53; SALSA-3-36 §0 intake clarifications (operator/
 mario-guerra, 2026-12-08), which carry over verbatim; the existing
 happy-gate machinery.
 
+## 0. Intake clarifications (operator/mario-guerra, 2026-12-07; gate product-clarification, evidence seq 447)
+
+1. **Durable state owner and transitions.** The evidence chain is the
+   only durable state owner; queue state is derived from it, never
+   stored (`crates/runs` queue-derivation rules). The
+   `ProgramDecompositionWorkflow` appends every record; this ticket
+   adds no new state store and no new transition record.
+   - *Pass:* the machine half runs inside decomposition completion,
+     before the terminal envelope is appended. The terminal envelope
+     carries outcome `Pending` and pins the validated
+     decomposition-tree.v1 index digest in its artifact map (and in
+     the tickets stage record's recorded artifacts). Under the
+     derived-queue rules, a program run whose latest envelope is
+     `Pending` with no consumptions sits at `awaiting-ratification`
+     (sub-status converged) — the parked state Gate D's human half
+     (MAMBO-3-47) later consumes.
+   - *First machine-half failure:* re-enter the tickets stage exactly
+     once with the violation set as revise context; the rerun's
+     attempts and defects are evidence-recorded in that stage record
+     (mirrors Gate P's bounded-rework convention, SALSA-3-36 §0.4).
+   - *Second machine-half failure:* terminal envelope with an
+     `Escalated` outcome naming the gate (`gate-d-machine`) and the
+     violation set as defects; derived queue = escalated, human
+     disposition required.
+2. **Canonical digest.** Gate D binds the **decomposition-tree.v1
+   index digest** — the CAS ref of the `DecompositionTreeIndex`
+   (schema version plus a path→CAS-ref map covering every emitted
+   file, including `program-dag.json`). The stage produces it, stores
+   it in CAS, and records it as the `decomposition-tree.v1` artifact
+   entry of the terminal envelope; readers obtain it from that
+   envelope. Binding the index transitively pins the
+   `program-dag.json` manifest (reachable only through an index
+   entry), so the tamper check is two-level: member bytes re-hashed
+   against their index refs, and the index digest checked against
+   the envelope-recorded digest. Binding the bare manifest digest
+   alone would leave ticket members unpinned and is explicitly not
+   the design.
+
 ---
 
 ## 1. Why — the gate's machine half must be independent of the stage
@@ -43,7 +81,8 @@ publication are MAMBO-3-47 and MAMBO-3-48.
 3. **Terminal parked state.** A tree that passes the machine half
    leaves the program parked at `awaiting-ratification` (the state
    the live MAMBO-E-01 program already demonstrates), recording the
-   validated manifest digest the human half will bind to.
+   validated decomposition-tree.v1 index digest the human half will
+   bind to (§0.2).
 4. **Tamper evidence.** The machine half operates on the pinned
    artifact tree by digest; any post-stage mutation of a member is a
    digest mismatch and refuses fail-closed.
@@ -52,7 +91,7 @@ publication are MAMBO-3-47 and MAMBO-3-48.
 
 1. [ ] The SALSA-3-35 decomposition fixture corpus passes the machine
    half and parks at `awaiting-ratification` with the validated
-   manifest digest recorded (workflow test).
+   decomposition-tree.v1 index digest recorded (workflow test).
 2. [ ] The machine half refuses a tampered artifact tree (one ticket
    mutated post-stage) — digest mismatch, fail closed (test).
 3. [ ] The checks catch each fixture class: lint-violating ticket,
