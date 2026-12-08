@@ -78,8 +78,14 @@ execution_usd = 30.0
 # findings open. The operator directed same-day completion; a
 # re-armed take needs the $30 execution reservation to admit.
 # Revert to 200 at the next UTC rollover.
+# 2026-12-08 (later, same day): reverted 275 -> 200 ahead of the
+# rollover, authorized by operator/mario-guerra. The pipeline was
+# frozen for feature work by operator ruling (see
+# docs/enterprise-gap-ledger.md, pipeline-freeze ruling); no further
+# pipeline spend is authorized today, so the relief headroom is
+# retired early.
 [daily_ceiling]
-usd = 275.0
+usd = 200.0
 
 # expected_case_usd values are operator-seeded starting estimates
 # (ADR-0006: recalibrated from trailing stage-economics medians once 20
