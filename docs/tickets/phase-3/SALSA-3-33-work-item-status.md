@@ -1,7 +1,7 @@
 # SALSA-3-33 — Work-item status: ticket-centric rollup and dispatch-time visibility
 
-**Sprint:** 3 (backlog) · **Priority:** P2 · **Effort:** M · **Status:** PROPOSED
-— dispatch after the launch-blocking pair (SALSA-3-31, SALSA-3-32).
+**Sprint:** 3 (backlog) · **Priority:** P2 · **Effort:** M · **Status:** MERGED
+(`4b5fd05`, merge `6a6933d`).
 
 **Depends on:** SALSA-3-17 (runs index), SALSA-3-18 (run timeline),
 SALSA-3-21 (persist ticket path) — all MERGED.
