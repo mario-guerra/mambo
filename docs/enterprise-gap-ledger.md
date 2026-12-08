@@ -765,3 +765,43 @@ makes the freeze decision legible).
 forwarding), MAMBO-3-53 (gap #103, gateway model-pin enforcement),
 MAMBO-3-49/50/51 (gap #102, harness-first verify), MAMBO-6-01 (live
 transcripts; supervision burden).
+
+---
+
+## Gap #103 addendum — root cause resolved (2026-12-08, MAMBO-3-53)
+
+The forensic investigation (MAMBO-3-53, operator lane) overturned the
+original hypothesis. **No request escaped the gateway's routing
+authority.** Every provider-bound request in the incident stage was
+spliced to the pinned route model, and the attribution rows for the
+day contain zero foreign-model entries. The chain actually was:
+
+1. The stage runner launches the vendor harness without telling it
+   which model the route pins (no model flag, no env hint), so the
+   harness assumed its built-in default — claude-opus-5-5, a premium
+   model not present in the routing table.
+2. Believing it was on that default, the harness self-accounted all
+   usage under it at that model's list prices (the "opus" strings in
+   the usage record came from the harness's own terminal accounting
+   blocks, not from the gateway), and used that model family's
+   compaction behavior, which emits a `system`-role message.
+3. The frozen anthropic-messages wire profile correctly rejects
+   `system` roles → provider 400 → the harness treated it as a fatal
+   API error and the take burned.
+
+The gateway's actual defect was **silence**: it swallowed the
+client-asserted-model mismatch, so the operator could not distinguish
+a harness lie from a gateway leak. MAMBO-3-53 closes that (structured
+mismatch evidence, route-pin 403 on cross-surface addressing,
+attribution strictly from the enforced route model).
+
+**Enterprise lesson:** attribution you did not enforce is testimony,
+not evidence. The client's claim about which model served it must
+never reach billing or evidence paths; and every mismatch between
+client belief and enforced reality must be surfaced, because the
+*belief* drives client-side behavior that can still break the run.
+
+**Residual follow-up:** the runner should pass the pinned model
+identity to the harness at launch so client-side behavior (context
+budgeting, compaction dialect) matches the enforced route. Tracked as
+a small stage-runner change, not part of MAMBO-3-53's gateway scope.
