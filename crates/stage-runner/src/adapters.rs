@@ -134,9 +134,17 @@ pub fn facade_environment(
 /// headless mode inside the stage container. Configuration travels as `-c`
 /// overrides from the frozen wire profile; instructions are a single argv
 /// element (no shell ever interprets them); credentials are read by Codex
-/// from the explicit environment only.
+/// from the explicit environment only. `pinned_model` is the route model
+/// the facade lease carries (MAMBO-3-56, gap #103): without it the runtime
+/// assumes its built-in default and budgets context, compacts, and
+/// self-accounts for the wrong model.
 #[must_use]
-pub fn codex_exec_argv(container_name: &str, base_url: &str, instructions: &str) -> Vec<String> {
+pub fn codex_exec_argv(
+    container_name: &str,
+    base_url: &str,
+    pinned_model: &str,
+    instructions: &str,
+) -> Vec<String> {
     let mut argv = vec![
         "docker".to_owned(),
         "exec".to_owned(),
@@ -154,7 +162,7 @@ pub fn codex_exec_argv(container_name: &str, base_url: &str, instructions: &str)
         // command fails, so the stage can never produce a commit.
         "--dangerously-bypass-approvals-and-sandbox".to_owned(),
     ];
-    for override_value in wire_profile::codex_config_overrides(base_url) {
+    for override_value in wire_profile::codex_config_overrides(base_url, pinned_model) {
         argv.push("-c".to_owned());
         argv.push(override_value);
     }
@@ -169,15 +177,19 @@ pub fn codex_exec_argv(container_name: &str, base_url: &str, instructions: &str)
 /// The explicit environment for a Claude-harness stage, under the variable
 /// names frozen by SALSA-3-31: the bearer token, the facade base URL
 /// (env-only — the pinned runtime has no base-URL flag), the three identity
-/// headers via `ANTHROPIC_CUSTOM_HEADERS`, and the kill switches that
-/// suppress every call bypassing the facade. As with Codex, the token
-/// travels ONLY here; it never appears in argv, configuration, logs, or
-/// events.
+/// headers via `ANTHROPIC_CUSTOM_HEADERS`, the pinned route model
+/// (MAMBO-3-56, gap #103: without it the harness assumes its built-in
+/// default, budgets the wrong context window, emits that model's compaction
+/// dialect — which the frozen wire profile rejects — and self-accounts at
+/// the wrong list prices), and the kill switches that suppress every call
+/// bypassing the facade. As with Codex, the token travels ONLY here; it
+/// never appears in argv, configuration, logs, or events.
 #[must_use]
 pub fn claude_facade_environment(
     base_url: &str,
     token: &str,
     identity: &StageIdentityValues,
+    pinned_model: &str,
 ) -> BTreeMap<OsString, OsString> {
     // The lease base URL carries the Codex-shaped `/v1` suffix; the Claude
     // runtime derives `{base}/v1/messages?beta=true` itself, so the suffix
@@ -202,6 +214,10 @@ pub fn claude_facade_environment(
                 &identity.stage_id,
                 &identity.stage_name,
             )),
+        ),
+        (
+            OsString::from(wire_profile::CLAUDE_MODEL_ENV),
+            OsString::from(pinned_model),
         ),
     ]);
     for name in wire_profile::CLAUDE_KILL_SWITCH_ENVS {
@@ -643,6 +659,7 @@ mod tests {
         let argv = codex_exec_argv(
             "mambo-plane-a-r1-s1",
             "http://host.docker.internal:43117/v1",
+            "routed-model",
             "do the work",
         );
         assert_eq!(
@@ -673,6 +690,10 @@ mod tests {
         );
         assert!(argv.iter().any(|arg| arg.contains("wire_api=responses")));
         assert!(!argv.iter().any(|arg| arg.contains("wire_api=chat")));
+        // MAMBO-3-56: the pinned route model rides a `-c model=` override so
+        // the runtime never assumes its built-in default (placeholder here;
+        // the real identifier is threaded from the facade lease).
+        assert!(argv.contains(&"model=routed-model".to_owned()));
         // …while the token travels only through the explicit environment.
         assert!(
             argv.iter()
@@ -757,6 +778,7 @@ mod tests {
             "http://host.docker.internal:43117/v1",
             "secret-token-value",
             &identity,
+            "routed-model",
         );
         // The facade base URL reaches the runtime WITHOUT the `/v1` suffix:
         // the pinned runtime derives `/v1/messages?beta=true` itself.
@@ -774,6 +796,12 @@ mod tests {
                 "x-mambo-request-id: r1\nx-mambo-stage-id: s1\nx-mambo-stage-name: code"
             ))
         );
+        // MAMBO-3-56: the pinned route model travels in the explicit
+        // environment so the harness never assumes its built-in default.
+        assert_eq!(
+            env.get(&OsString::from("ANTHROPIC_MODEL")),
+            Some(&OsString::from("routed-model"))
+        );
         for kill_switch in [
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
             "DISABLE_TELEMETRY",
@@ -786,6 +814,49 @@ mod tests {
                 "missing kill switch {kill_switch}"
             );
         }
+    }
+
+    /// MAMBO-3-56 AC1: the composed launch env/argv for an anthropic-pinned
+    /// stage carries the route's model identity. The identity is loaded from
+    /// `config/routing.v2.toml` — never a literal in source (the model-leak
+    /// guard scans this file too).
+    #[test]
+    fn composed_launch_carries_the_config_pinned_route_model() {
+        let table = model_gateway::RoutingTable::load(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/routing.v2.toml"),
+        )
+        .expect("routing table loads");
+        let route = table.route("code").expect("code route");
+        assert_eq!(
+            route.provider, "anthropic-messages",
+            "the code stage is the anthropic-pinned route this test exercises"
+        );
+        let identity = StageIdentityValues {
+            request_id: "r1".to_owned(),
+            stage_id: "s1".to_owned(),
+            stage_name: "code".to_owned(),
+        };
+        // Claude harness: the model travels in the explicit environment.
+        let env = claude_facade_environment(
+            "http://host.docker.internal:43117/v1",
+            "secret-token-value",
+            &identity,
+            &route.model,
+        );
+        assert_eq!(
+            env.get(&OsString::from(wire_profile::CLAUDE_MODEL_ENV)),
+            Some(&OsString::from(route.model.as_str()))
+        );
+        // Codex harness: the model travels as a `-c model=` override.
+        let review = table.route("review").expect("review route");
+        assert_eq!(review.provider, "openai-compatible");
+        let argv = codex_exec_argv(
+            "mambo-plane-a-r1-s1",
+            "http://host.docker.internal:43117/v1",
+            &review.model,
+            "do the work",
+        );
+        assert!(argv.contains(&format!("model={}", review.model)));
     }
 
     #[test]

@@ -270,6 +270,9 @@ fn pinned_claude_reaches_the_facade_through_the_sandbox_proxy() {
             stage_id: stage_id.clone(),
             stage_name: "code".to_owned(),
         },
+        // MAMBO-3-56: the registration carries the pinned route model so
+        // the runtime never assumes its built-in default.
+        &registration.pinned_model,
     );
     let handle = sandbox::launch(
         &config,

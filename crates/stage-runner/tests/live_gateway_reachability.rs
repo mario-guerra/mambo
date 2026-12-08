@@ -284,7 +284,14 @@ fn pinned_agent_reaches_the_facade_through_the_sandbox_proxy() {
 
     // The agent-facing lease URL (SALSA-2-21): sandbox_host + facade port.
     let base_url = format!("http://{sandbox_host}:{facade_port}/v1");
-    let argv = codex_exec_argv(handle.container_name(), &base_url, "say hi");
+    // MAMBO-3-56: the registration carries the pinned route model so the
+    // runtime never assumes its built-in default.
+    let argv = codex_exec_argv(
+        handle.container_name(),
+        &base_url,
+        &registration.pinned_model,
+        "say hi",
+    );
     // The invocation carries no credentials (the token travels only in the
     // container environment), so argv is safe to log verbatim.
     println!("live probe invocation: {}", argv.join(" "));

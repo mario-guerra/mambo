@@ -222,7 +222,9 @@ async fn pinned_codex_completes_a_turn_against_the_responses_facade() {
         .arg("--cd")
         .arg("/tmp")
         .arg("--skip-git-repo-check");
-    for override_value in wire_profile::codex_config_overrides(&base_url) {
+    for override_value in
+        wire_profile::codex_config_overrides(&base_url, &registration.pinned_model)
+    {
         command.arg("-c").arg(override_value);
     }
     command.arg("--").arg("say hi");

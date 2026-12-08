@@ -1758,6 +1758,65 @@ async fn messages_model_mismatch_is_evidenced_and_attribution_uses_the_pinned_mo
     harness.facade.shutdown().await;
 }
 
+/// MAMBO-3-56 AC2: a harness launched with the registration's pinned model
+/// — the exact identity the runner now injects at launch — produces zero
+/// `ModelPinMismatch` events through the facade path. The registration
+/// surfaces the same identifier enforcement resolves from the routing
+/// table (config-loaded; never a literal in source), so the MAMBO-3-53
+/// evidence stays a backstop that approximately never fires.
+#[tokio::test]
+async fn launch_supplied_with_the_registration_pinned_model_emits_no_mismatch() {
+    let harness = claude_harness(vec![Behavior::RespondMessagesSse]).await;
+    let identity = identity();
+    let registration = harness
+        .facade
+        .register(identity.clone(), budget(8), 15.0, 1)
+        .await
+        .expect("registration admits");
+    // The lease value IS the enforced route model: one source of truth.
+    let enforced = routing()
+        .route(&identity.stage_name)
+        .expect("pinned route")
+        .model
+        .clone();
+    assert_eq!(registration.pinned_model, enforced);
+
+    // A correctly launched harness asserts the model its launch supplied.
+    let fixture = messages_body();
+    let client_model = fixture
+        .split_once("\"model\":\"")
+        .expect("fixture asserts a model")
+        .1
+        .split_once('"')
+        .expect("fixture model is terminated")
+        .0
+        .to_owned();
+    let aligned = fixture.replace(
+        &format!("\"model\":\"{client_model}\""),
+        &format!("\"model\":\"{}\"", registration.pinned_model),
+    );
+    let response = conforming_messages(
+        &harness.client,
+        &messages_url(&harness.facade),
+        &registration.token,
+        &identity,
+    )
+    .body(aligned)
+    .send()
+    .await
+    .expect("send");
+    assert_eq!(response.status(), 200);
+    assert!(
+        !harness
+            .facade
+            .events()
+            .iter()
+            .any(|event| matches!(event, FacadeEvent::ModelPinMismatch { .. })),
+        "a launch supplied with the pinned model must produce no mismatch evidence"
+    );
+    harness.facade.shutdown().await;
+}
+
 /// MAMBO-3-53 AC3 + AC4 (responses surface): same contract as the Messages
 /// leg — pinned model enforced on the provider-bound bytes, structured
 /// mismatch evidence, attribution carries the enforced model.

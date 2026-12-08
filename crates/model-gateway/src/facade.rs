@@ -67,12 +67,17 @@ pub struct FacadeIdentity {
 }
 
 /// Successful registration: the minted bearer token (environment-only
-/// transport; never log, never place in argv) and the loopback base URL.
+/// transport; never log, never place in argv), the loopback base URL, and
+/// the pinned route model (MAMBO-3-56): the exact identifier the gateway
+/// enforces on every provider-bound request for this stage, surfaced so
+/// the runner can launch the harness already knowing its model instead of
+/// letting it assume a built-in default (gap #103).
 #[derive(Debug, Clone)]
 pub struct FacadeRegistration {
     pub registration_id: String,
     pub token: String,
     pub base_url: String,
+    pub pinned_model: String,
 }
 
 /// Terminal accounting surfaced to the runner at revocation.
@@ -240,6 +245,16 @@ impl FacadeHandle {
         remaining_request_usd: f64,
         transport_retry_max_attempts: u32,
     ) -> Result<FacadeRegistration, GatewayError> {
+        // MAMBO-3-56: the pinned route model travels back to the runner so
+        // the harness launches knowing its actual model. Resolved from the
+        // same routing table enforcement uses — one source of truth.
+        let pinned_model = self
+            .state
+            .gateway
+            .routing
+            .route(&identity.stage_name)?
+            .model
+            .clone();
         let session = self
             .state
             .gateway
@@ -276,6 +291,7 @@ impl FacadeHandle {
             registration_id,
             token,
             base_url: format!("http://{}/v1", self.local_addr),
+            pinned_model,
         })
     }
 

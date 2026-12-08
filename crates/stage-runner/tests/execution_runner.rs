@@ -277,6 +277,10 @@ impl FacadeAccess for FakeFacade {
             // the runner must rewrite it to the container-visible URL
             // (SALSA-2-21 AC3).
             base_url: "http://127.0.0.1:43117/v1".to_owned(),
+            // MAMBO-3-56: the pinned route model a real registration
+            // resolves from the routing table (placeholder value; real
+            // identifiers exist only under config/).
+            pinned_model: "fake-pinned-model".to_owned(),
         })
     }
 
@@ -916,6 +920,41 @@ fn claude_harness_swaps_the_launch_without_touching_the_lifecycle() {
     let instructions = argv.last().unwrap();
     assert!(instructions.contains("# Skill for code"));
     assert_eq!(&argv[argv.len() - 2], "--");
+}
+
+/// MAMBO-3-56 (gap #103): the pinned model the facade lease carries reaches
+/// both harness launches — the Claude explicit environment and the Codex
+/// `-c model=` override — so the harness never assumes a built-in default
+/// model and the MAMBO-3-53 mismatch evidence stays a backstop.
+#[test]
+fn launches_carry_the_lease_pinned_model_for_both_harnesses() {
+    // Claude harness: the model travels in the explicit environment.
+    let mut harness = Harness::new("code", WorkloadScript::CommitAndSucceed);
+    harness.harness = stage_runner::adapters::Harness::Claude;
+    harness.run().unwrap();
+    let environment = harness.sandbox.launch_environment.clone().unwrap();
+    assert_eq!(
+        environment.get(&OsString::from("ANTHROPIC_MODEL")),
+        Some(&OsString::from("fake-pinned-model"))
+    );
+    {
+        let state = harness.supervisor.state.borrow();
+        assert!(
+            state.started_argv[0]
+                .iter()
+                .all(|arg| !arg.contains("fake-pinned-model")),
+            "Claude transport is environment-only"
+        );
+    }
+
+    // Codex harness: the model travels as a `-c model=` override in argv.
+    let mut harness = Harness::new("code", WorkloadScript::CommitAndSucceed);
+    harness.run().unwrap();
+    let state = harness.supervisor.state.borrow();
+    assert!(
+        state.started_argv[0].contains(&"model=fake-pinned-model".to_owned()),
+        "the Codex launch carries the lease's pinned model override"
+    );
 }
 
 #[test]

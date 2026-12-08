@@ -131,6 +131,14 @@ pub const CLAUDE_TOKEN_ENV: &str = "ANTHROPIC_AUTH_TOKEN";
 /// verbatim ([`REQUEST_ID_HEADER`], [`STAGE_ID_HEADER`],
 /// [`STAGE_NAME_HEADER`]).
 pub const CLAUDE_CUSTOM_HEADERS_ENV: &str = "ANTHROPIC_CUSTOM_HEADERS";
+/// Model identity variable the pinned Claude runtime honors on the
+/// Messages surface (MAMBO-3-56, gap #103): without it the harness assumes
+/// its built-in default model, budgets context for the wrong window, emits
+/// that model's compaction dialect (rejected by the frozen wire profile),
+/// and self-accounts usage at the wrong list prices. The VALUE is always
+/// the pinned route model resolved from configuration at registration —
+/// never a literal in source.
+pub const CLAUDE_MODEL_ENV: &str = "ANTHROPIC_MODEL";
 /// Kill-switch variables (each set to `"1"`) suppressing every runtime
 /// call that would bypass the facade base URL: nonessential traffic,
 /// telemetry, error reporting, and auto-updates (capture procedure,
@@ -187,9 +195,13 @@ const SCHEMA_SEGMENT: &str = "openai.chat-completions.sse.v1";
 /// (e.g. `http://host.docker.internal:<port>/v1`); the pinned runtime
 /// derives `POST {base_url}/responses` from it. Token and identity values
 /// travel ONLY through the environment (`explicit_environment`); they never
-/// appear in configuration or argv.
-pub fn codex_config_overrides(base_url: &str) -> Vec<String> {
+/// appear in configuration or argv. `model` is the pinned route model
+/// (MAMBO-3-56, gap #103): the gateway splices it into every provider-bound
+/// request regardless, but the runtime's own belief drives client-side
+/// context budgeting and self-accounting, so the launch tells it the truth.
+pub fn codex_config_overrides(base_url: &str, model: &str) -> Vec<String> {
     vec![
+        format!("model={model}"),
         format!("model_providers.{PROVIDER_ID}.name={PROVIDER_ID}"),
         format!("model_providers.{PROVIDER_ID}.base_url={base_url}"),
         format!("model_providers.{PROVIDER_ID}.wire_api={RESPONSES_WIRE_API}"),
@@ -692,12 +704,17 @@ mod tests {
 
     #[test]
     fn config_overrides_select_the_profile_without_secret_values() {
-        let overrides = codex_config_overrides("http://host.docker.internal:43117/v1");
+        let overrides =
+            codex_config_overrides("http://host.docker.internal:43117/v1", "routed-model");
         let joined = overrides.join(" ");
         // E2-19: the pinned runtime hard-rejects wire_api=chat; the
         // overrides select the frozen responses profile.
         assert!(joined.contains("wire_api=responses"));
         assert!(!joined.contains("wire_api=chat"));
+        // MAMBO-3-56: the pinned route model reaches the runtime as a
+        // top-level `model` override (placeholder here; real identifiers
+        // exist only under config/ and are threaded at registration).
+        assert!(overrides.contains(&"model=routed-model".to_owned()));
         assert!(joined.contains("env_key=MAMBO_STAGE_TOKEN"));
         assert!(joined.contains("base_url=http://host.docker.internal:43117/v1"));
         assert!(joined.contains("X-Mambo-Request-Id"));

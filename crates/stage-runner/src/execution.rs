@@ -70,12 +70,16 @@ pub trait ExecutionCas {
 }
 
 /// A live facade registration: the minted bearer token (environment-only;
-/// never logged, never argv) and the container-visible base URL.
+/// never logged, never argv), the container-visible base URL, and the
+/// pinned route model the gateway enforces for this stage (MAMBO-3-56):
+/// the launch passes it to the harness so it never assumes a built-in
+/// default model (gap #103).
 #[derive(Debug, Clone)]
 pub struct FacadeLease {
     pub registration_id: String,
     pub token: String,
     pub base_url: String,
+    pub pinned_model: String,
 }
 
 /// Terminal registration accounting surfaced at revocation.
@@ -1076,9 +1080,12 @@ fn execute(
         .as_ref()
         .map_or_else(BTreeMap::new, |lease| match request.harness {
             adapters::Harness::Codex => facade_environment(&lease.token, &identity),
-            adapters::Harness::Claude => {
-                adapters::claude_facade_environment(&lease.base_url, &lease.token, &identity)
-            }
+            adapters::Harness::Claude => adapters::claude_facade_environment(
+                &lease.base_url,
+                &lease.token,
+                &identity,
+                &lease.pinned_model,
+            ),
         });
 
     // SALSA-3-42: live transcript tail for probabilistic stages only.
@@ -1240,9 +1247,12 @@ fn execute(
             // the harness changes only how the agent process launches
             // (ADR-0003 seam).
             match request.harness {
-                adapters::Harness::Codex => {
-                    adapters::codex_exec_argv(&container, &lease.base_url, &instructions)
-                }
+                adapters::Harness::Codex => adapters::codex_exec_argv(
+                    &container,
+                    &lease.base_url,
+                    &lease.pinned_model,
+                    &instructions,
+                ),
                 adapters::Harness::Claude => adapters::claude_exec_argv(
                     &container,
                     contract.budgets.max_agent_turns,
@@ -2104,6 +2114,7 @@ impl FacadeAccess for GatewayFacadeAccess<'_> {
             registration_id: registration.registration_id,
             token: registration.token,
             base_url: registration.base_url,
+            pinned_model: registration.pinned_model,
         })
     }
 
