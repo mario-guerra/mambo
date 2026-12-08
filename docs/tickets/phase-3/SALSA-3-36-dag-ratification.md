@@ -1,7 +1,10 @@
 # SALSA-3-36 — Program layer: Gate D — DAG ratification and ticket publication
 
 **Sprint:** 3 (launch-blocking) · **Priority:** P0 · **Effort:** M ·
-**Status:** PROPOSED — third of the ADR-0012 chain.
+**Status:** CUT (split into MAMBO-3-46, MAMBO-3-47, MAMBO-3-48 after
+the code-stage builder escalated this ticket Substantive as an XL
+single-commit member — execution 8b163679, evidence seq 445; the §0
+intake clarifications carry over verbatim into all three splits).
 
 **Depends on:** SALSA-3-35 (decomposition artifact + DAG manifest —
 this gate's input).
