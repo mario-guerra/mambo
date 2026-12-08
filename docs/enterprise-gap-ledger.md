@@ -671,3 +671,68 @@ model identifiers), so even a perfect candidate would have failed the
 test stage — deterministic base-green verification at submission time
 (a MAMBO-3-49 admission concern) would have caught it before $37 of
 spend.
+
+## Gap #103 — Harness model switch mid-stage kills the agent on a provider API error (2026-12-08)
+
+**Discovered:** MAMBO-3-46 round-11 execution take 1 (request
+6db2ca3e…, rejected seq 495). Fix attempt 2 died 15 turns in with
+`API Error: 400 unsupported message role "system"`, terminal_reason
+`api_error`, agent exit 1 → stage-failure escalation. The usage
+record attributes the crashed turns to claude-opus-5-5, but
+`routes.fix` pins claude-sonnet-5 through the Anthropic Messages
+relay: the harness switched models mid-stage without a routing
+decision, and the request it composed for the substitute model
+carried a system-role message the Messages API rejects.
+
+**Why it matters:** the model gateway is supposed to be the single
+routing authority (ADR-0004); a harness that silently re-routes
+inside the sandbox bypasses attribution, pricing, and the
+different-model independence constraint between author and reviewer
+stages. The crash was the benign symptom; an undetected silent switch
+would be the malignant one.
+
+**Enterprise lesson:** agent harnesses have their own model-selection
+logic (fallbacks, compaction helpers, subagent defaults) that must be
+explicitly pinned or disabled when the platform owns routing.
+Attribution should alarm when observed canonical models diverge from
+the routed model, not just when spend appears.
+
+**Fix vehicle:** none yet; candidate remediations are (a) relay-side
+enforcement — refuse any request whose model differs from the routed
+model for the stage credential, (b) harness configuration audit to
+pin every auxiliary model path, (c) an alerter check on
+model_gateway_attribution canonical-model vs route divergence.
+
+## Gap #104 — Rejected takes teach the factory nothing: no cross-take learning channel (2026-12-08)
+
+**Discovered:** same round-11 re-arm. The re-armed take's code stage
+receives the ticket, the converged plan member, and the pinned
+context snapshot — and nothing else. Take 1's review findings (three
+enumerated, actionable defects) exist on the evidence chain but are
+not in take 2's context; the only cross-take link is the audit-only
+`execution.retry_of` field. The builder cannot query the evidence
+store either: Plane A is commit-only and network-isolated by design.
+So the factory re-pays code + review to rediscover defects it has
+already paid review to enumerate.
+
+**Why the isolation is right and the gap is real:** hermetic context
+is what makes the evidence chain meaningful — a builder free-reading
+mutable operational state would break reproducibility and open a
+prompt-injection surface from the factory's own history. The gap is
+not the isolation; it is the absence of a *pinned, digest-addressed*
+channel that carries prior-take findings forward through the re-arm
+path the way ticket amendments carry them through replanning.
+
+**Enterprise lesson:** retry mechanisms that discard failure context
+convert every retry into a fresh gamble at full price. The learning
+channel must be content-addressed and provenance-recorded, not a
+side-channel peek.
+
+**Fix vehicle:** proposed (not yet ticketed): `mambo execute --retry`
+injects the rejected take's review-findings artifacts — already
+content-addressed on the chain, already produced by a trusted stage —
+into the new take's code-stage context by digest, recorded as stage
+input, advisory not binding. Operator ruling 2026-12-08
+(operator/mario-guerra): if the current MAMBO-3-46 take fails again,
+pause the ticket and build this mechanism first; the rediscovery tax
+is now the dominant cost of the pipeline.
