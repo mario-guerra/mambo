@@ -102,6 +102,24 @@ happy-gate machinery.
      deterministic validator re-derives the identical violation set,
      so the run can neither double re-enter nor lose the violations.
 
+6. **Single-commit delivery discipline across fix loops (binding,
+   learned from review of execution 777866f7, findings
+   sha256:937d48bd… and sha256:9e67d3ab…).** The repository invariant
+   requires exactly ONE builder commit containing the implementation,
+   tests, and report. Fix-stage iterations MUST NOT append commits:
+   - Every fix loop amends the single builder commit in place
+     (`git commit --amend`) — never `git commit` a new one. Before
+     handing back to review, the builder verifies
+     `git rev-list --count <pinned-base>..HEAD` prints exactly `1`.
+   - The candidate branch must contain only the builder's own commit
+     from the pinned base; no unrelated commits may enter the range.
+   - The verified-facts report's diff section MUST name the pinned
+     base commit as the comparison base and list exactly the paths in
+     `git diff --name-only <pinned-base>..HEAD` — no more, no fewer.
+   - The candidate touches only paths required by this ticket; files
+     outside the orchestration/contracts/runs crates and the report
+     path (e.g. `products/`) must not appear in the diff.
+
 ---
 
 ## 1. Why — the gate's machine half must be independent of the stage
@@ -170,6 +188,11 @@ publication are MAMBO-3-47 and MAMBO-3-48.
      (`crates/runs`) and asserts the run derives
      `awaiting-ratification` — in the same test, not only via the
      pre-existing classifier fixture.
+7. [ ] Single-commit delivery (binding, §0.6): the final candidate is
+   exactly one commit from the pinned base
+   (`git rev-list --count <pinned-base>..HEAD` = 1), its diff touches
+   only ticket-scoped paths, and the verified-facts report names the
+   pinned base and the exact delivered path list.
 
 ## 4. Out of scope
 
