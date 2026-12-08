@@ -48,6 +48,18 @@ git -C "$checkout" fetch --quiet "$REPO_ROOT" "$head"
 git -C "$checkout" checkout --detach --quiet "$head"
 echo "checkout $checkout pinned to $head"
 
+# Repository-keyed checkout: execution also resolves <owner>/<repo> under
+# the checkout root (observed live on SALSA-3-36 execution 98c9f801).
+repo_checkout="$CHECKOUT_ROOT/mario-guerra/mambo"
+if [[ ! -d "$repo_checkout/.git" ]]; then
+    mkdir -p "$(dirname "$repo_checkout")"
+    rm -rf "$repo_checkout"
+    git clone --no-local --quiet "$REPO_ROOT" "$repo_checkout"
+fi
+git -C "$repo_checkout" fetch --quiet "$REPO_ROOT" "$head"
+git -C "$repo_checkout" checkout --detach --quiet "$head"
+echo "checkout $repo_checkout pinned to $head"
+
 export MAMBO_ATTRIBUTION_DATABASE_URL="postgresql://factory_writer:${FACTORY_WRITER_PASSWORD}@127.0.0.1:15432/factory"
 export FACTORY_WRITER_DATABASE_URL="$MAMBO_ATTRIBUTION_DATABASE_URL"
 export MAMBO_ARTIFACT_DATABASE_URL="$MAMBO_ATTRIBUTION_DATABASE_URL"
