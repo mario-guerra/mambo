@@ -213,6 +213,11 @@ pub fn codex_config_overrides(base_url: &str) -> Vec<String> {
 pub(crate) struct ParsedChatRequest {
     pub prompt: PromptAssembly,
     pub max_output_tokens: u64,
+    /// The client-asserted `model` value when present (MAMBO-3-53): never
+    /// forwarded — the routed model is authoritative — but surfaced so the
+    /// facade can emit mismatch evidence when a harness silently asserts a
+    /// model other than the pinned route's.
+    pub client_model: Option<String>,
 }
 
 /// SUPERSEDED (E2-19): parse and validate a chat-completions request body
@@ -245,11 +250,15 @@ pub(crate) fn parse_chat_request(body: &str) -> Result<ParsedChatRequest, String
             _ => return Err("unsupported request shape: tool declarations".into()),
         }
     }
-    if let Some(model) = object.get("model")
-        && model.as_str().is_none()
-    {
-        return Err("model must be a string when present".into());
-    }
+    let client_model = match object.get("model") {
+        None => None,
+        Some(model) => Some(
+            model
+                .as_str()
+                .ok_or_else(|| "model must be a string when present".to_owned())?
+                .to_owned(),
+        ),
+    };
 
     let messages = object
         .get("messages")
@@ -309,6 +318,7 @@ pub(crate) fn parse_chat_request(body: &str) -> Result<ParsedChatRequest, String
             DynamicSegment::new(dynamic.join("\n\n")),
         ),
         max_output_tokens,
+        client_model,
     })
 }
 
@@ -338,6 +348,11 @@ const RESPONSES_ALLOWED_TOP_LEVEL_KEYS: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParsedResponsesRequest {
     model_span: (usize, usize),
+    /// The client-asserted `model` value (MAMBO-3-53): never forwarded —
+    /// the routed model is spliced over its span — but surfaced so the
+    /// facade can emit mismatch evidence when the agent asserts a model
+    /// other than the pinned route's.
+    pub(crate) client_model: String,
 }
 
 impl ParsedResponsesRequest {
@@ -405,9 +420,11 @@ pub(crate) fn parse_responses_request(body: &str) -> Result<ParsedResponsesReque
         return Err("each input item must be an object".into());
     }
 
-    if object.get("model").and_then(Value::as_str).is_none() {
-        return Err("model must be a string".into());
-    }
+    let client_model = object
+        .get("model")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "model must be a string".to_owned())?
+        .to_owned();
 
     // Byte spans over the raw body for the model splice; duplicated
     // top-level keys fail closed here (an ambiguous splice target).
@@ -416,7 +433,10 @@ pub(crate) fn parse_responses_request(body: &str) -> Result<ParsedResponsesReque
         .get("model")
         .copied()
         .ok_or_else(|| "model must be a string".to_owned())?;
-    Ok(ParsedResponsesRequest { model_span })
+    Ok(ParsedResponsesRequest {
+        model_span,
+        client_model,
+    })
 }
 
 /// Top-level request keys the frozen Claude Messages profile accepts —
@@ -458,6 +478,11 @@ const CLAUDE_ALLOWED_ROLES: &[&str] = &["user", "assistant"];
 pub(crate) struct ParsedMessagesRequest {
     model_span: (usize, usize),
     pub max_output_tokens: u64,
+    /// The client-asserted `model` value (MAMBO-3-53): never forwarded —
+    /// the routed model is spliced over its span — but surfaced so the
+    /// facade can emit mismatch evidence when the agent asserts a model
+    /// other than the pinned route's.
+    pub client_model: String,
 }
 
 impl ParsedMessagesRequest {
@@ -543,9 +568,11 @@ pub(crate) fn parse_messages_request(body: &str) -> Result<ParsedMessagesRequest
         .filter(|tokens| *tokens > 0)
         .ok_or_else(|| "max_tokens must be a positive integer".to_owned())?;
 
-    if object.get("model").and_then(Value::as_str).is_none() {
-        return Err("model must be a string".into());
-    }
+    let client_model = object
+        .get("model")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "model must be a string".to_owned())?
+        .to_owned();
 
     // Byte spans over the raw body for the model splice; duplicated
     // top-level keys fail closed here (an ambiguous splice target).
@@ -557,6 +584,7 @@ pub(crate) fn parse_messages_request(body: &str) -> Result<ParsedMessagesRequest
     Ok(ParsedMessagesRequest {
         model_span,
         max_output_tokens,
+        client_model,
     })
 }
 

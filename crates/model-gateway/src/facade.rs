@@ -42,6 +42,7 @@ use uuid::Uuid;
 
 use crate::budget::{BudgetStop, StageBudget};
 use crate::provider;
+use crate::routing::{ANTHROPIC_MESSAGES_PROVIDER, OPENAI_COMPATIBLE_PROVIDER};
 use crate::wire_profile::{
     self, CLAUDE_ANTHROPIC_VERSION, CLAUDE_MESSAGES_PATH, CLAUDE_MESSAGES_PROFILE_ID,
     CLAUDE_MESSAGES_QUERY, REQUEST_ID_HEADER, RESPONSES_PROFILE_ID, STAGE_ID_HEADER,
@@ -81,8 +82,9 @@ pub struct RevocationReport {
     pub budget_stop: Option<BudgetStop>,
 }
 
-/// Non-sensitive observability events (ids and counts only — no tokens, no
-/// authorization material, no prompt content).
+/// Non-sensitive observability events (ids, counts, and routing-config
+/// identifiers only — no tokens, no authorization material, no prompt
+/// content).
 #[derive(Debug, Clone, PartialEq)]
 pub enum FacadeEvent {
     /// `codex_wire_profile_selected`
@@ -103,6 +105,18 @@ pub enum FacadeEvent {
     },
     SettlementFailed {
         registration_id: String,
+    },
+    /// `model_pin_mismatch` (MAMBO-3-53) — the agent-asserted `model`
+    /// named a model other than the pinned route's. The pinned model was
+    /// enforced on the provider-bound request and in attribution; this
+    /// event is the structured evidence that the client believed
+    /// otherwise. Both model values are routing-config identifiers
+    /// (configuration, never prompt content).
+    ModelPinMismatch {
+        registration_id: String,
+        route_class: String,
+        requested_model: String,
+        pinned_model: String,
     },
 }
 
@@ -347,6 +361,82 @@ fn plain(status: StatusCode, reason: &str) -> Response {
     (status, reason.to_owned()).into_response()
 }
 
+/// MAMBO-3-53 route-pin gate: a registered stage token may only invoke
+/// the relay surface whose provider serves its pinned route. Cross-surface
+/// addressing (e.g. an Anthropic-pinned stage POSTing `/v1/responses`)
+/// would splice the pinned model into a request bound for a DIFFERENT
+/// upstream — rejected fail-closed with a structured 403 naming the pinned
+/// route, the requested target, and the stage id, before any budget or
+/// provider work. Returns `Some(rejection)` on violation.
+fn route_pin_violation(
+    state: &FacadeState,
+    identity: &FacadeIdentity,
+    requested_target: &str,
+    surface_provider: &str,
+) -> Option<Response> {
+    let pinned_provider = match state.gateway.routing.route(&identity.stage_name) {
+        Ok(route) => route.provider.clone(),
+        Err(error) => return Some(plain(StatusCode::BAD_GATEWAY, &error.to_string())),
+    };
+    if pinned_provider == surface_provider {
+        return None;
+    }
+    eprintln!(
+        "model-gateway facade: route_pin_violation stage_id={} pinned_route={} pinned_provider={} requested_target={}",
+        identity.stage_id, identity.stage_name, pinned_provider, requested_target
+    );
+    let body = format!(
+        "{{\"error\":\"route_pin_violation\",\"pinned_route\":{},\"pinned_provider\":{},\"requested_target\":{},\"stage_id\":{}}}",
+        provider::encode_json_string(&identity.stage_name),
+        provider::encode_json_string(&pinned_provider),
+        provider::encode_json_string(requested_target),
+        provider::encode_json_string(&identity.stage_id),
+    );
+    Some(
+        (
+            StatusCode::FORBIDDEN,
+            [
+                (header::CONTENT_TYPE, "application/json"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            body,
+        )
+            .into_response(),
+    )
+}
+
+/// MAMBO-3-53 mismatch evidence: when the agent-asserted `model` names a
+/// model other than the pinned route's, record a structured
+/// `model_pin_mismatch` event and an operator log line. The pinned model
+/// has already been enforced on the provider-bound request (the splice is
+/// unconditional); this records that the client believed otherwise, so an
+/// operator can distinguish a client-side misattribution from a real
+/// gateway leak (the 2026-12-08 incident).
+fn record_model_pin_mismatch(
+    state: &FacadeState,
+    registration_id: &str,
+    identity: &FacadeIdentity,
+    client_model: Option<&str>,
+    pinned_model: &str,
+) {
+    let Some(requested_model) = client_model else {
+        return;
+    };
+    if requested_model == pinned_model {
+        return;
+    }
+    eprintln!(
+        "model-gateway facade: model_pin_mismatch stage_id={} route_class={} requested_model={} pinned_model={} (pinned model enforced on the provider-bound request)",
+        identity.stage_id, identity.stage_name, requested_model, pinned_model
+    );
+    state.record(FacadeEvent::ModelPinMismatch {
+        registration_id: registration_id.to_owned(),
+        route_class: identity.stage_name.clone(),
+        requested_model: requested_model.to_owned(),
+        pinned_model: pinned_model.to_owned(),
+    });
+}
+
 /// `POST /v1/responses` — the frozen responses profile (SALSA-2-20): a
 /// validating, budgeting pass-through. Gate order is identical to the chat
 /// route: bearer token (401) → identity headers (403) → frozen wire parse
@@ -427,20 +517,41 @@ async fn responses(
         }
     }
 
-    // 3. Frozen wire profile gate (400): fail-closed responses parse. The
+    // 3. Route-pin gate (403, MAMBO-3-53): this surface relays over the
+    // OpenAI-compatible upstream; a stage pinned to any other provider may
+    // not address it.
+    if let Some(rejection) = route_pin_violation(
+        &state,
+        &identity,
+        "/v1/responses",
+        OPENAI_COMPATIBLE_PROVIDER,
+    ) {
+        return rejection;
+    }
+
+    // 4. Frozen wire profile gate (400): fail-closed responses parse. The
     // reason never contains message content.
     let parsed = match wire_profile::parse_responses_request(&body) {
         Ok(parsed) => parsed,
         Err(reason) => return plain(StatusCode::BAD_REQUEST, &reason),
     };
 
-    // 4. Model splice (the agent never chooses the model) and token
+    // 5. Model splice (the agent never chooses the model) and token
     // accounting over the EXACT provider-bound serialized request bytes
-    // with the deterministic in-process estimation rule (E2-15).
+    // with the deterministic in-process estimation rule (E2-15). A
+    // client-asserted model other than the pin is overwritten AND recorded
+    // as structured mismatch evidence (MAMBO-3-53).
     let route = match state.gateway.routing.route(&identity.stage_name) {
         Ok(route) => route,
         Err(error) => return plain(StatusCode::BAD_GATEWAY, &error.to_string()),
     };
+    record_model_pin_mismatch(
+        &state,
+        &registration_id,
+        &identity,
+        Some(&parsed.client_model),
+        &route.model,
+    );
     let provider_bound_body = parsed.provider_bound_body(&body, &route.model);
     let actual_input_tokens =
         u64::try_from(provider_bound_body.len().div_ceil(4)).unwrap_or(u64::MAX);
@@ -449,7 +560,7 @@ async fn responses(
         actual_input_tokens,
     });
 
-    // 5. The one admitted session: one budget decision per facade request;
+    // 6. The one admitted session: one budget decision per facade request;
     // transport-class retries reuse it, strictly before the first relayed
     // byte (the upstream stream is fully buffered before relay).
     let passthrough = ResponsesPassthrough {
@@ -587,7 +698,19 @@ async fn messages(
         }
     }
 
-    // 3. Frozen wire profile gate (400): the endpoint enumeration admits
+    // 3. Route-pin gate (403, MAMBO-3-53): this surface relays over the
+    // Anthropic Messages upstream; a stage pinned to any other provider
+    // may not address it.
+    if let Some(rejection) = route_pin_violation(
+        &state,
+        &identity,
+        "/v1/messages",
+        ANTHROPIC_MESSAGES_PROVIDER,
+    ) {
+        return rejection;
+    }
+
+    // 4. Frozen wire profile gate (400): the endpoint enumeration admits
     // only the captured query shape (`?beta=true`, or none), then the
     // fail-closed Messages parse. Reasons never contain message content.
     match uri.query() {
@@ -622,7 +745,7 @@ async fn messages(
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
 
-    // 4. Upstream capability gate (502): a gateway without the Anthropic
+    // 5. Upstream capability gate (502): a gateway without the Anthropic
     // Messages provider cannot serve this profile — fail before the budget
     // decision rather than retry a permanent condition.
     if state.gateway.anthropic.is_none() {
@@ -632,13 +755,22 @@ async fn messages(
         );
     }
 
-    // 5. Model splice (the agent never chooses the model) and token
+    // 6. Model splice (the agent never chooses the model) and token
     // accounting over the EXACT provider-bound serialized request bytes
-    // with the deterministic in-process estimation rule (E2-15).
+    // with the deterministic in-process estimation rule (E2-15). A
+    // client-asserted model other than the pin is overwritten AND recorded
+    // as structured mismatch evidence (MAMBO-3-53).
     let route = match state.gateway.routing.route(&identity.stage_name) {
         Ok(route) => route,
         Err(error) => return plain(StatusCode::BAD_GATEWAY, &error.to_string()),
     };
+    record_model_pin_mismatch(
+        &state,
+        &registration_id,
+        &identity,
+        Some(&parsed.client_model),
+        &route.model,
+    );
     let provider_bound_body = parsed.provider_bound_body(&body, &route.model);
     let actual_input_tokens =
         u64::try_from(provider_bound_body.len().div_ceil(4)).unwrap_or(u64::MAX);
@@ -647,7 +779,7 @@ async fn messages(
         actual_input_tokens,
     });
 
-    // 6. The one admitted session: one budget decision per facade request;
+    // 7. The one admitted session: one budget decision per facade request;
     // transport-class retries reuse it, strictly before the first relayed
     // byte (the upstream stream is fully buffered before relay).
     let passthrough = MessagesPassthrough {
@@ -794,18 +926,39 @@ async fn chat_completions(
         }
     }
 
-    // 3. Frozen wire profile gate (400).
+    // 3. Route-pin gate (403, MAMBO-3-53): this surface relays over the
+    // OpenAI-compatible upstream; a stage pinned to any other provider may
+    // not address it.
+    if let Some(rejection) = route_pin_violation(
+        &state,
+        &identity,
+        "/v1/chat/completions",
+        OPENAI_COMPATIBLE_PROVIDER,
+    ) {
+        return rejection;
+    }
+
+    // 4. Frozen wire profile gate (400).
     let parsed = match wire_profile::parse_chat_request(&body) {
         Ok(parsed) => parsed,
         Err(reason) => return plain(StatusCode::BAD_REQUEST, &reason),
     };
 
-    // 4. Token accounting over the EXACT provider-bound serialized request
-    // bytes with the deterministic in-process estimation rule (E2-15).
+    // 5. Token accounting over the EXACT provider-bound serialized request
+    // bytes with the deterministic in-process estimation rule (E2-15). A
+    // client-asserted model other than the pin is overwritten AND recorded
+    // as structured mismatch evidence (MAMBO-3-53).
     let route = match state.gateway.routing.route(&identity.stage_name) {
         Ok(route) => route,
         Err(error) => return plain(StatusCode::BAD_GATEWAY, &error.to_string()),
     };
+    record_model_pin_mismatch(
+        &state,
+        &registration_id,
+        &identity,
+        parsed.client_model.as_deref(),
+        &route.model,
+    );
     let provider_bound = provider::build_request_body(
         &route.model,
         &parsed.prompt,
@@ -819,7 +972,7 @@ async fn chat_completions(
     });
     let model = route.model.clone();
 
-    // 5. The one admitted session; transport-class retries reuse the single
+    // 6. The one admitted session; transport-class retries reuse the single
     // approved budget decision (one turn).
     let request = GatewayRequest {
         request_id: identity.request_id.clone(),

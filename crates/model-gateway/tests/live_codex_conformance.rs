@@ -160,7 +160,9 @@ async fn pinned_codex_completes_a_turn_against_the_responses_facade() {
     let identity = FacadeIdentity {
         request_id: "live-conformance-req".to_owned(),
         stage_id: "live-conformance-stage".to_owned(),
-        stage_name: "code".to_owned(),
+        // MAMBO-3-53: the responses surface serves OpenAI-pinned routes
+        // only; `review` is the OpenAI-compatible execution stage.
+        stage_name: "review".to_owned(),
     };
     let registration = facade
         .register(

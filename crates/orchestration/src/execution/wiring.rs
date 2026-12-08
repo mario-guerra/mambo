@@ -313,6 +313,19 @@ fn event_attributes(event: &ExecutionEvent) -> Vec<(&'static str, AttributeValue
         ExecutionEvent::FacadeTransportRetry { attempt } => {
             vec![("attempt", AttributeValue::Integer(i64::from(*attempt)))]
         }
+        // MAMBO-3-53: routing-config identifiers only — never content.
+        ExecutionEvent::FacadeModelPinMismatch {
+            route_class,
+            requested_model,
+            pinned_model,
+        } => vec![
+            ("route_class", AttributeValue::Text(route_class.clone())),
+            (
+                "requested_model",
+                AttributeValue::Text(requested_model.clone()),
+            ),
+            ("pinned_model", AttributeValue::Text(pinned_model.clone())),
+        ],
         ExecutionEvent::FacadeRevoked {
             requests_served,
             budget_stop,

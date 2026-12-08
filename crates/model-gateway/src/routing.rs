@@ -3,6 +3,15 @@ use std::{collections::BTreeMap, fmt, fs, path::Path, str::FromStr};
 const REASONING_EFFORTS: [&str; 3] = ["low", "medium", "high"];
 const DEFAULT_REASONING_EFFORT: &str = "low";
 
+/// Provider identifier for routes relayed over the OpenAI-compatible
+/// upstream (the `/v1/responses` and `/v1/chat/completions` facade
+/// surfaces). Matches the `provider` values in `config/routing.v2.toml`.
+pub const OPENAI_COMPATIBLE_PROVIDER: &str = "openai-compatible";
+/// Provider identifier for routes relayed over the Anthropic Messages
+/// upstream (the `/v1/messages` facade surface). Matches the `provider`
+/// values in `config/routing.v2.toml`.
+pub const ANTHROPIC_MESSAGES_PROVIDER: &str = "anthropic-messages";
+
 /// Immutable startup routing policy. Construct a new gateway to load another version.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RoutingTable {

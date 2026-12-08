@@ -40,7 +40,10 @@ pub use provider::{
     ANTHROPIC_API_KEY_ENV, ANTHROPIC_BASE_URL_ENV, AnthropicMessagesClient, OpenAiCompatibleClient,
     ProviderError, ProviderResponse, ProviderUsage,
 };
-pub use routing::{PriceCard, Route, RoutingError, RoutingTable};
+pub use routing::{
+    ANTHROPIC_MESSAGES_PROVIDER, OPENAI_COMPATIBLE_PROVIDER, PriceCard, Route, RoutingError,
+    RoutingTable,
+};
 
 use attribution::SharedStore;
 
@@ -328,6 +331,18 @@ impl Gateway {
         was_clamped: bool,
     ) -> Result<(AttributedResponse, bool), GatewayError> {
         let route = self.routing.route(&request.route_class)?;
+        // MAMBO-3-53 backstop: the in-process chat path completes over the
+        // OpenAI-compatible provider only. Fail closed before any upstream
+        // byte rather than send a route pinned to a different provider's
+        // model to this upstream.
+        if route.provider != routing::OPENAI_COMPATIBLE_PROVIDER {
+            return Err(GatewayError::InvalidRequest(format!(
+                "route {:?} is pinned to provider {:?}; the in-process chat path serves only {:?}",
+                request.route_class,
+                route.provider,
+                routing::OPENAI_COMPATIBLE_PROVIDER
+            )));
+        }
         let response = self
             .provider
             .complete(
@@ -405,6 +420,18 @@ impl Gateway {
         passthrough: &ResponsesPassthrough,
     ) -> Result<(provider::ResponsesRelay, AttributionRow), GatewayError> {
         let route = self.routing.route(&passthrough.route_class)?;
+        // MAMBO-3-53 backstop behind the facade's route-pin gate: this
+        // relay serves ONLY routes pinned to the OpenAI-compatible
+        // provider. Fail closed before any upstream byte rather than
+        // splice the pinned model into a different upstream's request.
+        if route.provider != routing::OPENAI_COMPATIBLE_PROVIDER {
+            return Err(GatewayError::InvalidRequest(format!(
+                "route {:?} is pinned to provider {:?}; the responses relay serves only {:?}",
+                passthrough.route_class,
+                route.provider,
+                routing::OPENAI_COMPATIBLE_PROVIDER
+            )));
+        }
         let relay = self
             .provider
             .relay_responses(&passthrough.provider_bound_body)
@@ -470,6 +497,18 @@ impl Gateway {
             ))
         })?;
         let route = self.routing.route(&passthrough.route_class)?;
+        // MAMBO-3-53 backstop behind the facade's route-pin gate: this
+        // relay serves ONLY routes pinned to the Anthropic Messages
+        // provider. Fail closed before any upstream byte rather than
+        // splice the pinned model into a different upstream's request.
+        if route.provider != routing::ANTHROPIC_MESSAGES_PROVIDER {
+            return Err(GatewayError::InvalidRequest(format!(
+                "route {:?} is pinned to provider {:?}; the messages relay serves only {:?}",
+                passthrough.route_class,
+                route.provider,
+                routing::ANTHROPIC_MESSAGES_PROVIDER
+            )));
+        }
         let relay = anthropic
             .relay_messages(
                 &passthrough.provider_bound_body,

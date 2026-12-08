@@ -276,6 +276,18 @@ fn identity() -> FacadeIdentity {
     }
 }
 
+/// A stage pinned to an OpenAI-compatible route (`review` in the loaded
+/// routing config) for the responses/chat surfaces: MAMBO-3-53 pins each
+/// stage token to the relay surface its route's provider serves, and
+/// `code` is Anthropic-pinned.
+fn codex_identity() -> FacadeIdentity {
+    FacadeIdentity {
+        request_id: "req-1".to_owned(),
+        stage_id: "stage-1".to_owned(),
+        stage_name: "review".to_owned(),
+    }
+}
+
 fn budget(max_agent_turns: u64) -> StageBudget {
     StageBudget {
         cost_usd: 2.0,
@@ -395,11 +407,11 @@ async fn fail_closed_paths_reject_before_any_provider_or_session_invocation() {
     let harness = harness(Vec::new()).await;
     let registration = harness
         .facade
-        .register(identity(), budget(8), 15.0, 1)
+        .register(codex_identity(), budget(8), 15.0, 1)
         .await
         .expect("registration admits");
     let url = completions_url(&harness.facade);
-    let identity = identity();
+    let identity = codex_identity();
 
     // Missing bearer token.
     let response = harness
@@ -498,11 +510,11 @@ async fn happy_path_streams_sse_reuses_the_token_and_attributes_the_stage_identi
     let harness = harness(vec![Behavior::Respond, Behavior::Respond]).await;
     let registration = harness
         .facade
-        .register(identity(), budget(8), 15.0, 1)
+        .register(codex_identity(), budget(8), 15.0, 1)
         .await
         .expect("registration admits");
     let url = completions_url(&harness.facade);
-    let identity = identity();
+    let identity = codex_identity();
 
     let response = conforming(&harness.client, &url, &registration.token, &identity)
         .send()
@@ -590,11 +602,11 @@ async fn mid_stage_turn_cap_refusal_is_429_and_surfaces_in_the_revocation_report
     let harness = harness(vec![Behavior::Respond]).await;
     let registration = harness
         .facade
-        .register(identity(), budget(1), 15.0, 1)
+        .register(codex_identity(), budget(1), 15.0, 1)
         .await
         .expect("registration admits");
     let url = completions_url(&harness.facade);
-    let identity = identity();
+    let identity = codex_identity();
 
     let first = conforming(&harness.client, &url, &registration.token, &identity)
         .send()
@@ -637,11 +649,11 @@ async fn transport_failures_retry_within_one_turn_and_server_errors_do_not() {
     let harness = harness(vec![Behavior::DropConnection, Behavior::Respond]).await;
     let registration = harness
         .facade
-        .register(identity(), budget(1), 15.0, 2)
+        .register(codex_identity(), budget(1), 15.0, 2)
         .await
         .expect("registration admits");
     let url = completions_url(&harness.facade);
-    let identity = identity();
+    let identity = codex_identity();
 
     let response = conforming(&harness.client, &url, &registration.token, &identity)
         .send()
@@ -670,7 +682,7 @@ async fn transport_failures_retry_within_one_turn_and_server_errors_do_not() {
     let harness = self::harness(vec![Behavior::ServerError, Behavior::Respond]).await;
     let registration = harness
         .facade
-        .register(self::identity(), budget(2), 15.0, 3)
+        .register(self::codex_identity(), budget(2), 15.0, 3)
         .await
         .expect("registration admits");
     let url = completions_url(&harness.facade);
@@ -699,11 +711,11 @@ async fn responses_route_gates_mirror_the_chat_route_and_fail_closed() {
     let harness = harness(Vec::new()).await;
     let registration = harness
         .facade
-        .register(identity(), budget(8), 15.0, 1)
+        .register(codex_identity(), budget(8), 15.0, 1)
         .await
         .expect("registration admits");
     let url = responses_url(&harness.facade);
-    let identity = identity();
+    let identity = codex_identity();
 
     // Missing bearer token.
     let response = harness
@@ -786,11 +798,11 @@ async fn responses_route_relays_upstream_sse_verbatim_and_accounts_completed_usa
     let harness = harness(vec![Behavior::RespondResponsesSse]).await;
     let registration = harness
         .facade
-        .register(identity(), budget(8), 15.0, 1)
+        .register(codex_identity(), budget(8), 15.0, 1)
         .await
         .expect("registration admits");
     let url = responses_url(&harness.facade);
-    let identity = identity();
+    let identity = codex_identity();
 
     let response = conforming_responses(&harness.client, &url, &registration.token, &identity)
         .send()
@@ -861,7 +873,7 @@ async fn responses_route_relays_upstream_sse_verbatim_and_accounts_completed_usa
 #[tokio::test]
 async fn responses_route_budget_stop_is_429_before_any_upstream_call() {
     let harness = harness(Vec::new()).await;
-    let route = routing().route("code").expect("code route").clone();
+    let route = routing().route("review").expect("review route").clone();
     // The tightest admissible stage budget for the route; an input estimate
     // whose cost exceeds it must be refused before any spend.
     let stage_budget = StageBudget {
@@ -871,11 +883,11 @@ async fn responses_route_budget_stop_is_429_before_any_upstream_call() {
     };
     let registration = harness
         .facade
-        .register(identity(), stage_budget, 15.0, 1)
+        .register(codex_identity(), stage_budget, 15.0, 1)
         .await
         .expect("registration admits");
     let url = responses_url(&harness.facade);
-    let identity = identity();
+    let identity = codex_identity();
 
     // Pad the user text until the deterministic estimate over the
     // provider-bound bytes costs more than the whole stage budget.
@@ -927,11 +939,11 @@ async fn responses_route_transport_retries_reuse_one_turn_and_server_errors_are_
     .await;
     let registration = harness
         .facade
-        .register(identity(), budget(1), 15.0, 2)
+        .register(codex_identity(), budget(1), 15.0, 2)
         .await
         .expect("registration admits");
     let url = responses_url(&harness.facade);
-    let identity = identity();
+    let identity = codex_identity();
 
     let response = conforming_responses(&harness.client, &url, &registration.token, &identity)
         .send()
@@ -962,7 +974,7 @@ async fn responses_route_transport_retries_reuse_one_turn_and_server_errors_are_
     let harness = self::harness(vec![Behavior::ServerError, Behavior::RespondResponsesSse]).await;
     let registration = harness
         .facade
-        .register(self::identity(), budget(2), 15.0, 3)
+        .register(self::codex_identity(), budget(2), 15.0, 3)
         .await
         .expect("registration admits");
     let url = responses_url(&harness.facade);
@@ -1160,14 +1172,14 @@ async fn revoke_settles_only_the_remaining_reservation_after_attribution() {
         .await
         .expect("facade binds");
     let registration = facade
-        .register(identity(), budget(8), 15.0, 1)
+        .register(codex_identity(), budget(8), 15.0, 1)
         .await
         .expect("registration admits");
     let response = conforming(
         &reqwest::Client::new(),
         &completions_url(&facade),
         &registration.token,
-        &identity(),
+        &codex_identity(),
     )
     .send()
     .await
@@ -1214,14 +1226,14 @@ async fn revoke_after_complete_attribution_skips_settlement_reconciliation() {
         .await
         .expect("facade binds");
     let registration = facade
-        .register(identity(), budget(8), 15.0, 1)
+        .register(codex_identity(), budget(8), 15.0, 1)
         .await
         .expect("registration admits");
     let response = conforming(
         &reqwest::Client::new(),
         &completions_url(&facade),
         &registration.token,
-        &identity(),
+        &codex_identity(),
     )
     .send()
     .await
@@ -1552,5 +1564,267 @@ async fn messages_route_budget_stop_is_429_before_any_upstream_call() {
         report.budget_stop,
         Some(model_gateway::BudgetStop::FirstCallInputCostExceedsRemaining)
     );
+    harness.facade.shutdown().await;
+}
+
+/// MAMBO-3-53 AC2: a registered stage token can only address the relay
+/// surface its pinned route's provider serves. Cross-surface addressing is
+/// rejected with a structured 403 naming the pinned route, the requested
+/// target, and the stage id — before any provider or session invocation.
+#[tokio::test]
+async fn cross_surface_requests_are_rejected_with_a_structured_route_pin_error() {
+    let harness = claude_harness(Vec::new()).await;
+
+    // An Anthropic-pinned stage must not reach either OpenAI-compatible
+    // surface.
+    let claude_identity = identity();
+    let claude_registration = harness
+        .facade
+        .register(claude_identity.clone(), budget(8), 15.0, 1)
+        .await
+        .expect("registration admits");
+    for (request, target) in [
+        (
+            conforming_responses(
+                &harness.client,
+                &responses_url(&harness.facade),
+                &claude_registration.token,
+                &claude_identity,
+            ),
+            "/v1/responses",
+        ),
+        (
+            conforming(
+                &harness.client,
+                &completions_url(&harness.facade),
+                &claude_registration.token,
+                &claude_identity,
+            ),
+            "/v1/chat/completions",
+        ),
+    ] {
+        let response = request.send().await.expect("send");
+        assert_eq!(response.status(), 403);
+        assert_eq!(
+            response
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok()),
+            Some("application/json")
+        );
+        let body = response.text().await.expect("rejection body");
+        assert!(body.contains("\"error\":\"route_pin_violation\""));
+        assert!(body.contains(&format!(
+            "\"pinned_route\":\"{}\"",
+            claude_identity.stage_name
+        )));
+        assert!(body.contains("\"pinned_provider\":\"anthropic-messages\""));
+        assert!(body.contains(&format!("\"requested_target\":\"{target}\"")));
+        assert!(body.contains(&format!("\"stage_id\":\"{}\"", claude_identity.stage_id)));
+    }
+
+    // An OpenAI-pinned stage must not reach the Messages surface.
+    let mut review_identity = codex_identity();
+    review_identity.stage_id = "stage-2".to_owned();
+    let review_registration = harness
+        .facade
+        .register(review_identity.clone(), budget(8), 15.0, 1)
+        .await
+        .expect("registration admits");
+    let response = conforming_messages(
+        &harness.client,
+        &messages_url(&harness.facade),
+        &review_registration.token,
+        &review_identity,
+    )
+    .send()
+    .await
+    .expect("send");
+    assert_eq!(response.status(), 403);
+    let body = response.text().await.expect("rejection body");
+    assert!(body.contains("\"error\":\"route_pin_violation\""));
+    assert!(body.contains(&format!(
+        "\"pinned_route\":\"{}\"",
+        review_identity.stage_name
+    )));
+    assert!(body.contains("\"pinned_provider\":\"openai-compatible\""));
+    assert!(body.contains("\"requested_target\":\"/v1/messages\""));
+    assert!(body.contains(&format!("\"stage_id\":\"{}\"", review_identity.stage_id)));
+
+    // The provider was never contacted and no attribution row exists: both
+    // rejections happened before any session or provider work, and no
+    // mismatch event fired (the request never reached the splice).
+    assert_eq!(harness.provider.hits.load(Ordering::SeqCst), 0);
+    assert!(harness.store.0.lock().expect("rows").is_empty());
+    assert!(
+        !harness
+            .facade
+            .events()
+            .iter()
+            .any(|event| matches!(event, FacadeEvent::ModelPinMismatch { .. }))
+    );
+    harness.facade.shutdown().await;
+}
+
+/// MAMBO-3-53 AC3 + AC4 (Messages surface): a conforming body asserting a
+/// model other than the pin is still served with the pinned model enforced
+/// on the provider-bound bytes, the mismatch is recorded as a structured
+/// event, and the attribution row carries the enforced model — never the
+/// client string. A body asserting the pinned model emits no event.
+#[tokio::test]
+async fn messages_model_mismatch_is_evidenced_and_attribution_uses_the_pinned_model() {
+    let harness = claude_harness(vec![
+        Behavior::RespondMessagesSse,
+        Behavior::RespondMessagesSse,
+    ])
+    .await;
+    let identity = identity();
+    let registration = harness
+        .facade
+        .register(identity.clone(), budget(8), 15.0, 1)
+        .await
+        .expect("registration admits");
+    let url = messages_url(&harness.facade);
+    let pinned_model = routing()
+        .route(&identity.stage_name)
+        .expect("pinned route")
+        .model
+        .clone();
+    // The committed capture fixture asserts its own capture-time model,
+    // which differs from the pinned route model.
+    let fixture = messages_body();
+    let client_model = fixture
+        .split_once("\"model\":\"")
+        .expect("fixture asserts a model")
+        .1
+        .split_once('"')
+        .expect("fixture model is terminated")
+        .0
+        .to_owned();
+    assert_ne!(client_model, pinned_model);
+
+    let response = conforming_messages(&harness.client, &url, &registration.token, &identity)
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(response.status(), 200);
+
+    // AC3: the provider-bound bytes carry the pinned model, never the
+    // client-asserted one, and the mismatch event is emitted.
+    let bodies = harness.provider.bodies.lock().expect("bodies").clone();
+    assert_eq!(bodies.len(), 1);
+    assert!(bodies[0].contains(&pinned_model));
+    assert!(!bodies[0].contains(&client_model));
+    let mismatches: Vec<FacadeEvent> = harness
+        .facade
+        .events()
+        .into_iter()
+        .filter(|event| matches!(event, FacadeEvent::ModelPinMismatch { .. }))
+        .collect();
+    assert_eq!(
+        mismatches,
+        vec![FacadeEvent::ModelPinMismatch {
+            registration_id: registration.registration_id.clone(),
+            route_class: identity.stage_name.clone(),
+            requested_model: client_model.clone(),
+            pinned_model: pinned_model.clone(),
+        }]
+    );
+
+    // AC4: spend attribution uses the enforced model, not the client string.
+    let rows = harness.store.0.lock().expect("rows").clone();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].invocation.model, pinned_model);
+    assert_eq!(rows[0].invocation.provider, "anthropic-messages");
+
+    // A body asserting the pinned model is served without a mismatch event.
+    let aligned = fixture.replace(
+        &format!("\"model\":\"{client_model}\""),
+        &format!("\"model\":\"{pinned_model}\""),
+    );
+    let response = conforming_messages(&harness.client, &url, &registration.token, &identity)
+        .body(aligned)
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(response.status(), 200);
+    let mismatch_count = harness
+        .facade
+        .events()
+        .iter()
+        .filter(|event| matches!(event, FacadeEvent::ModelPinMismatch { .. }))
+        .count();
+    assert_eq!(mismatch_count, 1);
+    harness.facade.shutdown().await;
+}
+
+/// MAMBO-3-53 AC3 + AC4 (responses surface): same contract as the Messages
+/// leg — pinned model enforced on the provider-bound bytes, structured
+/// mismatch evidence, attribution carries the enforced model.
+#[tokio::test]
+async fn responses_model_mismatch_is_evidenced_and_attribution_uses_the_pinned_model() {
+    let harness = harness(vec![
+        Behavior::RespondResponsesSse,
+        Behavior::RespondResponsesSse,
+    ])
+    .await;
+    let identity = codex_identity();
+    let registration = harness
+        .facade
+        .register(identity.clone(), budget(8), 15.0, 1)
+        .await
+        .expect("registration admits");
+    let url = responses_url(&harness.facade);
+    let pinned_model = routing()
+        .route(&identity.stage_name)
+        .expect("pinned route")
+        .model
+        .clone();
+    assert_ne!(pinned_model, "agent-asserted-model");
+
+    let response = conforming_responses(&harness.client, &url, &registration.token, &identity)
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(response.status(), 200);
+
+    // AC3: pinned model on the wire, client assertion never forwarded, and
+    // the structured mismatch event emitted.
+    let bodies = harness.provider.bodies.lock().expect("bodies").clone();
+    assert_eq!(bodies.len(), 1);
+    assert!(bodies[0].contains(&pinned_model));
+    assert!(!bodies[0].contains("agent-asserted-model"));
+    assert!(harness.facade.events().iter().any(|event| matches!(
+        event,
+        FacadeEvent::ModelPinMismatch {
+            route_class,
+            requested_model,
+            pinned_model: event_pinned,
+            ..
+        } if route_class == &identity.stage_name
+            && requested_model == "agent-asserted-model"
+            && event_pinned == &pinned_model
+    )));
+
+    // AC4: spend attribution uses the enforced model, not the client string.
+    let rows = harness.store.0.lock().expect("rows").clone();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].invocation.model, pinned_model);
+
+    // A body asserting the pinned model is served without a mismatch event.
+    let aligned = responses_body().replace("agent-asserted-model", &pinned_model);
+    let response = conforming_responses(&harness.client, &url, &registration.token, &identity)
+        .body(aligned)
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(response.status(), 200);
+    let mismatch_count = harness
+        .facade
+        .events()
+        .iter()
+        .filter(|event| matches!(event, FacadeEvent::ModelPinMismatch { .. }))
+        .count();
+    assert_eq!(mismatch_count, 1);
     harness.facade.shutdown().await;
 }

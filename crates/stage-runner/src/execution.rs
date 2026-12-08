@@ -223,6 +223,14 @@ pub enum ExecutionEvent {
     FacadeSettlementFailed {
         registration_id: String,
     },
+    /// Drained facade event (MAMBO-3-53): the agent-asserted `model` named
+    /// a model other than the pinned route's; the pinned model was
+    /// enforced. Routing-config identifiers only — never content.
+    FacadeModelPinMismatch {
+        route_class: String,
+        requested_model: String,
+        pinned_model: String,
+    },
     FacadeRevoked {
         requests_served: u64,
         /// Terminal budget stop (if any), as its stable debug identifier —
@@ -282,6 +290,7 @@ impl ExecutionEvent {
             Self::FacadeTokenizerCounted { .. } => "tokenizer_counted",
             Self::FacadeTransportRetry { .. } => "provider_transport_retry",
             Self::FacadeSettlementFailed { .. } => "settlement_failed",
+            Self::FacadeModelPinMismatch { .. } => "model_pin_mismatch",
             Self::FacadeRevoked { .. } => "facade_revoked",
             Self::TranscriptWriteDegraded { .. } => "transcript_write_degraded",
             Self::CheckpointCommitted { .. } => "checkpoint_committed",
@@ -753,6 +762,16 @@ fn revoke_now(deps: &mut ExecutionDeps<'_>, lifecycle: &mut LifecycleState) {
                     FacadeEvent::SettlementFailed { registration_id } => {
                         ExecutionEvent::FacadeSettlementFailed { registration_id }
                     }
+                    FacadeEvent::ModelPinMismatch {
+                        route_class,
+                        requested_model,
+                        pinned_model,
+                        ..
+                    } => ExecutionEvent::FacadeModelPinMismatch {
+                        route_class,
+                        requested_model,
+                        pinned_model,
+                    },
                 });
             }
             deps.events.record(ExecutionEvent::FacadeRevoked {
