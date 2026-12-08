@@ -161,6 +161,35 @@ happy-gate machinery.
      exact operator command for the credentialed disposable-database
      tier (§0.7 Q1).
 
+8. **Credentialed-tier fidelity and loader-finding distinctness
+   (binding, learned from review of execution 9dbadfbf…, findings
+   sha256:f8bcd65e…).** Three requirements earlier rounds failed:
+   - **Runnable pinned Git fixture.** Any checkout fixture a
+     credentialed test constructs MUST be a real Git repository
+     (`git init` + commit inside the test's temp dir is sufficient)
+     whose pinned target ref is the actual 40-hex commit id of that
+     fixture repository. The exact ignored-test command documented in
+     the verified-facts report must pass against the committed code
+     with no local source patches; a suite that abandons before
+     reaching Gate D does not count as coverage.
+   - **Production-path persistence, mutation-resistant.** The
+     first-Gate-D-failure case MUST trigger a deterministic Gate D
+     defect while the real `execute_tickets_stage` runs its Gate D
+     phase (for example by pinning an index digest whose member set
+     deterministically fails validation) and MUST assert both the
+     persisted `gate-d-violations.v1` artifact and the retry handoff
+     from the values `execute_tickets_stage` itself returns or
+     persists. Reconstructing persistence in test code is prohibited:
+     the test must fail if the production persistence call is
+     deleted.
+   - **Distinct loader findings.** The member loader must emit
+     path-specific findings that distinguish an ABSENT member object
+     from a CORRUPT or UNREADABLE one, retaining the store's
+     classification and corruption reason verbatim in the finding
+     text, and these loader findings merge canonically (sorted,
+     deduplicated) with the pure validator's findings into the single
+     violation set.
+
 ---
 
 ## 1. Why — the gate's machine half must be independent of the stage
