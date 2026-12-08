@@ -736,3 +736,31 @@ input, advisory not binding. Operator ruling 2026-12-08
 (operator/mario-guerra): if the current MAMBO-3-46 take fails again,
 pause the ticket and build this mechanism first; the rediscovery tax
 is now the dominant cost of the pipeline.
+
+---
+
+## Operator ruling — 2026-12-08: pipeline freeze until gap remediation
+
+Ruling (operator/mario-guerra): the factory pipeline is **frozen for
+real work** until gaps #102, #103, and #104 are remediated. MAMBO-3-46
+closed one M-sized ticket at a cost of roughly a full operator-day of
+supervision across eleven planning rounds and two execution takes —
+including a harness crash (gap #103), a verbatim cross-take finding
+repeat (gap #104), and review-hold loops the builder should have
+self-caught (gap #102). Interim delivery, including the gap
+remediation itself, runs through direct operator-dispatched sub-agent
+lanes with operator review before landing on main. The pipeline
+resumes feature work only when the operator judges it can carry a
+ticket to merge without continuous supervision.
+
+**Enterprise lesson:** the go-to-market metric for an agent factory is
+operator-minutes per merged ticket, not merge rate. A pipeline that
+converts failures into operator attention is a demo, not a product.
+Freezing the line to fix the machines that make the machines is the
+correct factory response (and the factory's own gap ledger is what
+makes the freeze decision legible).
+
+**Fix vehicles:** MAMBO-3-52 (gap #104, cross-take findings
+forwarding), MAMBO-3-53 (gap #103, gateway model-pin enforcement),
+MAMBO-3-49/50/51 (gap #102, harness-first verify), MAMBO-6-01 (live
+transcripts; supervision burden).
