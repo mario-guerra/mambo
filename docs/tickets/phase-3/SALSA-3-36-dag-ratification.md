@@ -10,6 +10,45 @@ this gate's input).
 existing happy-gate and approvals machinery (reserve/consume
 semantics); SCOPE.md Amendment A5.
 
+## 0. Intake clarifications (operator/mario-guerra, 2026-12-08)
+
+1. **Approver authorization.** `approve dag` enforces the existing
+   static identity model (`config/identity.v1.toml` via
+   `crates/identity`): the supplied `--approver` must be a declared
+   principal holding a role granted the `approve` action, exactly as
+   `approve prd` and `approve plan` enforce it today. An undeclared
+   principal fails closed with the existing identity-denial path
+   (`principal_not_declared`). No new authorization mechanism; no
+   acceptance of arbitrary `--approver` strings.
+2. **Live acceptance sample and publish repo.** Integration tests use
+   the SALSA-3-35 decomposition fixture corpus against a temporary
+   local publish repository created by the test (the existing
+   ADR-0010 local-publication path resolved through
+   `MAMBO_LOCAL_PUBLISH_REPO`); tests must not depend on live
+   database state. The *live* operator check after merge is the
+   parked MAMBO-E-01 program: request
+   `01a2534a-e646-720e-80e1-3d9183d8561e`, decomposition run
+   `01a2534a-e646-720e-80e1-3d9183d8561e--decomposition-1`, converged
+   `decomposition-tree.v1` manifest digest
+   `sha256:9d1cdb4201dec67f7ca1ed526ceeb9888631f9701e8fdaa7e448cff3dc86bf8c`
+   (terminal tickets envelope at evidence seq 432). Operator
+   validation of that live program is not part of this ticket's
+   committed test suite.
+3. **Command surface.** The binary is `mambo` (MAMBO-7-03 cutover).
+   Implement `mambo approve dag` and `mambo program show`. Do not
+   introduce or retain any `salsa` command surface; occurrences of
+   `salsa` elsewhere in this ticket read as `mambo`.
+4. **Retry and rejection semantics.** Mirror Gate P's bounded-rework
+   convention: a machine-half (happy gate) failure re-enters the
+   decomposition stage exactly once with the violation set as revise
+   context, then escalates on a second machine-half failure. A first
+   human rejection (with note) re-enters decomposition exactly once
+   with the note in stage input; a successfully revised DAG returns
+   for a fresh digest-bound Gate D approval (new reserve/consume);
+   if that rejection-triggered rerun fails to converge or fails the
+   machine half, escalate immediately; a second human rejection
+   escalates.
+
 ## 1. Why — one human judgment for a whole program
 
 Per-ticket human approval does not scale past toy programs, and
