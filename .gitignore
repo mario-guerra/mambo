@@ -5,6 +5,7 @@ research/
 
 # Session/scratch
 .tmp/
+.vscode/
 
 # Rust
 target/
