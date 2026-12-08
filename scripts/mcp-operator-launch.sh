@@ -10,7 +10,8 @@
 #   - FACTORY_READER_PASSWORD / FACTORY_WRITER_PASSWORD in infra/compose/.env
 #
 # Optional overrides via environment:
-#   MAMBO_OPERATOR_PRINCIPAL  (default operator/mariog)
+#   MAMBO_OPERATOR_PRINCIPAL  (default operator/mario-guerra — must be
+#   declared in config/identity.v1.toml or resolve/kill verbs refuse)
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -40,7 +41,12 @@ fi
 
 export FACTORY_READER_DATABASE_URL="postgres://factory_reader:${FACTORY_READER_PASSWORD}@127.0.0.1:15432/factory"
 export FACTORY_WRITER_DATABASE_URL="postgres://factory_writer:${FACTORY_WRITER_PASSWORD}@127.0.0.1:15432/factory"
-export MAMBO_OPERATOR_PRINCIPAL="${MAMBO_OPERATOR_PRINCIPAL:-operator/mariog}"
+# Principal must match a declared id in config/identity.v1.toml.
+export MAMBO_OPERATOR_PRINCIPAL="${MAMBO_OPERATOR_PRINCIPAL:-operator/mario-guerra}"
 export MAMBO_ROUTING_TABLE_PATH="${MAMBO_ROUTING_TABLE_PATH:-$REPO_ROOT/config/routing.v2.toml}"
+# Write verbs that dispatch through Restate (retry_execution etc.).
+export MAMBO_RESTATE_INGRESS_URL="${MAMBO_RESTATE_INGRESS_URL:-http://127.0.0.1:8080}"
 
+# config/ and checkout-root resolution derive from the server's cwd.
+cd "$REPO_ROOT"
 exec "$BIN"
