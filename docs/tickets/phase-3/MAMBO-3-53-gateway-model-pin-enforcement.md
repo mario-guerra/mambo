@@ -13,8 +13,10 @@
 On 2026-12-08, a fix-stage agent for MAMBO-3-46 (take 1) crashed mid-stage
 with `API Error: 400 unsupported message role "system"`, and the gateway's
 spend rows attributed the stage's usage to `claude-opus-5-5` even though
-`routes.fix` in `config/routing.v2.toml` pins `claude-sonnet-5` via the
-anthropic-messages relay. The harness performed an uncommanded model switch
+`routes.fix` in `config/routing.v2.toml` pins a different model via the
+anthropic-messages relay (read the config for the identifier; routing model
+names must not appear in workspace source or docs outside `config/` per the
+model-leak guard). The harness performed an uncommanded model switch
 (its own fallback/compaction logic) that bypassed the gateway's routing
 authority. This is gap #103. The crash burned a $15.51 take.
 
@@ -26,8 +28,8 @@ API surface. Root cause is part of this ticket.
 
 ## Scope
 
-1. Root-cause how a stage whose route pins `claude-sonnet-5` produced
-   provider usage attributed to `claude-opus-5-5`. Evidence available to you:
+1. Root-cause how a stage pinned to `routes.fix` produced provider usage
+   attributed to `claude-opus-5-5`. Evidence available to you:
    gateway code; `config/routing.v2.toml` routes; the harness transcript in
    `.tmp/host-endpoint12.log` (grep for `"is_error":true` and model names);
    `model_gateway_daily_spend` and per-stage spend rows in Postgres. Write

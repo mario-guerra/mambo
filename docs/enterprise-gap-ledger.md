@@ -678,9 +678,10 @@ spend.
 6db2ca3e…, rejected seq 495). Fix attempt 2 died 15 turns in with
 `API Error: 400 unsupported message role "system"`, terminal_reason
 `api_error`, agent exit 1 → stage-failure escalation. The usage
-record attributes the crashed turns to claude-opus-5-5, but
-`routes.fix` pins claude-sonnet-5 through the Anthropic Messages
-relay: the harness switched models mid-stage without a routing
+record attributes the crashed turns to claude-opus-5-5, a model
+`routes.fix` does not pin (the route binds its configured model
+through the Anthropic Messages relay; see `config/routing.v2.toml`):
+the harness switched models mid-stage without a routing
 decision, and the request it composed for the substitute model
 carried a system-role message the Messages API rejects.
 
