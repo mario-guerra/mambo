@@ -240,6 +240,59 @@ happy-gate machinery.
     `Escalated` (the round-9 candidate tested only the former — the
     mutation-vulnerable-test class §0.8 forbids).
 
+11. **Verified orchestration seams (operator-verified against the
+    pinned base, 2026-12-08).** Round-10 planning stalled because the
+    architect could not verify the production seams from the supplied
+    context and proposed a conditional "escalate if the seam is
+    absent" branch. The seams exist; they are verified and binding
+    here so the plan relies on them unconditionally and invents no
+    new durable state:
+    - **Production registration.** `ProgramDecompositionWorkflow`
+      (struct at `crates/orchestration/src/lib.rs:627`, handler
+      `run`) is bound into the served endpoint at
+      `crates/orchestration/src/lib.rs:1177` via `long_running(...)`,
+      alongside `ProgramStageService`. Gate P dispatches it keyed
+      `{request_id}--decomposition-1` (send-URL construction at
+      `crates/mambo-cli/src/lib.rs:1783`).
+    - **Journal boundary.** Inside `run`, every stage executes
+      through `ctx.service_client::<ProgramStageServiceClient>()`
+      `.execute_decomposition(Json(stage_request)).call().await`.
+      This is a Restate workflow-context service call: the completed
+      request/response pair is journaled, and on replay the recorded
+      `DecompositionStageExecutionResponse` values are returned in
+      order without re-execution (ADR-0001 durable execution — the
+      identical pattern `PlanWorkflow` and `ProgramWorkflow` already
+      rely on in the same file). The workflow rebuilds the in-memory
+      `DecompositionMachine` on replay by re-applying those recorded
+      responses through `machine.apply_response(...)` in the same
+      driver loop before any new stage executes.
+    - **Consequence for the retry architecture.** The Gate-D failed
+      attempt count, retry phase, artifact bindings, and the next
+      stage request derived by `machine.stage_request()` are pure
+      functions of the ordered response history the machine has
+      applied (equivalently, of the stage records it accumulates
+      into its envelope). They MUST live as `DecompositionMachine`
+      state reconstructed via the replay above. No new journal
+      operation, no new request/result contract, no external durable
+      store, and no machine serialization is needed or permitted.
+    - **Artifact loading.** `ArtifactStore::get(&self, digest:
+      &str) -> Result<Option<Artifact>, ArtifactStoreError>`
+      (`crates/artifact-store/src/lib.rs:142`) is the production
+      content-addressed read; Gate D's machine half reads member
+      artifacts through the store handle already threaded into
+      `ProgramStageService`.
+    - **`DisposableStore` is test-only.** It is the existing
+      integration-test fixture at
+      `crates/orchestration/tests/decomposition_workflow.rs:36`
+      (disposable Postgres-backed store for workflow tests); it is
+      not a production mechanic and requires no production
+      verification.
+    - **No escalation branch.** Because the seams above are verified,
+      a plan whose builder member conditionally "stops and
+      architecturally escalates if the seam is absent" is MALFORMED:
+      the single builder member must be commit-deliverable against
+      these seams unconditionally.
+
 ---
 
 ## 1. Why — the gate's machine half must be independent of the stage
