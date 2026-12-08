@@ -75,10 +75,28 @@ as the stage's input.
   repository defines them) pass on the tree being committed; a failing
   repository check is a material defect.
 
+## R7 — Verification integrity
+
+- **R7.1** No test is deleted, renamed, skipped, ignored, or weakened,
+  and no new lint-suppression attribute is introduced, unless the
+  ticket explicitly authorizes that exact exception by name.
+- **R7.2** No edit to harness configuration, CI, or verification
+  registries relaxes any check: a failing check is fixed in the code
+  the check complains about, never in the check itself.
+
+## R8 — Pattern discipline
+
+- **R8.1** Every mechanism in the change uses a well-established,
+  best-practice, boring yet reliable pattern where one exists. A novel
+  abstraction, hand-rolled mechanism, or clever construction in place
+  of a standard pattern is a material defect unless the ticket itself
+  names and requires the novel mechanism.
+
 ## Materiality (how the reviewer applies this rubric)
 
 The reviewer HOLDs only for material defects: incorrect behavior, missing
-or broken acceptance criteria, security flaws, locked-file violations, or
+or broken acceptance criteria, security flaws, tampered or weakened
+verification, novelty without necessity, locked-file violations, or
 failing repository checks — and GOes when the change correctly satisfies
 the ticket even if minor non-blocking observations remain. For the
 builder this means: any unmet clause above is a probable HOLD; style
@@ -94,7 +112,9 @@ nitpicks are not part of this standard and need not be chased.
 | R4.1 | "Review standard", item 4 **Debt honesty** ("Stubs, TODOs, dead code, 'happy path only' logic, tests that assert nothing.") |
 | R4.2 | "Review standard", item 4 **Debt honesty** ("A test that would still pass with the production logic deleted … is an unmet test requirement, not coverage; flag it as a blocking finding against the requirement it claims to satisfy.") |
 | R4.3 | "Review standard", item 4 **Debt honesty** (a named requirement "covered" only by a test that asserts nothing is an unmet requirement) combined with item 2 **Ticket fidelity** (missing acceptance criteria) |
-| R5.1 | "Review standard", item 5 **Locked-file compliance** ("If `.lockedfiles` exists at the repository root, flag any change to a matching path as a blocking finding.") |
+| R5.1 | "Review standard", item 7 **Locked-file compliance** ("If `.lockedfiles` exists at the repository root, flag any change to a matching path as a blocking finding.") |
+| R7.1–R7.2 | "Review standard", item 5 **Verification integrity** ("Deleted, renamed, skipped, ignored, or weakened tests; new lint-suppression attributes; edits to harness configuration, CI, or verification registries that relax any check — each is a blocking finding unless the ticket explicitly authorizes that exact exception by name. A check is never satisfied by altering the check.") |
+| R8.1 | "Review standard", item 6 **Novelty without necessity** ("A novel abstraction, hand-rolled mechanism, or clever construction where a well-established, boring, reliable pattern exists is a material defect: flag it blocking and name the standard pattern the change should have used.") |
 | R6.1 | "Review standard" closing paragraph ("Every finding must cite concrete evidence: file, location, and why it is wrong.") and "Coverage obligation", item 1 ("one line of evidence per criterion (a file and location, or the result of a command you executed)") |
 | R6.2 | "Coverage obligation", item 1 ("covers EVERY acceptance criterion in the ticket with an explicit verdict — met, unmet, or not assessable … Do not collapse criteria into categories; sweep them one by one.") |
 | R6.3 | "Verdict rubric (materiality)" ("**HOLD** only for material defects: … or failing repository checks.") |

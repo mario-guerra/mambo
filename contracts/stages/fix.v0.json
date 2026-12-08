@@ -6,7 +6,7 @@
   "kind": "probabilistic",
   "skill_ref": {
     "path": ".agent/workflows/stage-fix.md",
-    "content_hash": "sha256:b8a079f4f8db38289fc0719033aea6927e66ae3c4610b3f2b70a14198269728a"
+    "content_hash": "sha256:7c0d4ad0e93b81fbec5a4c839c5115ff01ab43a7fe238610b76ccc62ea969a5e"
   },
   "model_route": {
     "tier": "codegen",

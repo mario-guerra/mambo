@@ -78,11 +78,25 @@ Work the ticket in this order; do not skip ahead.
    all of them, and nothing beyond them. No opportunistic refactors.
 3. **Repository conventions win.** Match the existing language, style,
    structure, naming, and test patterns of the codebase you are in.
-4. **Validate with the repository's own toolchain.** Discover how this
+4. **Boring, proven patterns only.** Build with well-established,
+   best-practice, boring yet reliable patterns — the solution a careful
+   senior engineer would recognize on sight. A novel abstraction,
+   hand-rolled mechanism, or clever construction where a standard
+   pattern exists is a defect, not a contribution: the review stage is
+   instructed to flag novelty without necessity as blocking. When a
+   genuinely novel mechanism is unavoidable, the ticket must already
+   name it; otherwise take the boring path.
+5. **Validate with the repository's own toolchain.** Discover how this
    repository builds and tests itself (look for its manifest and CI/config
    files) and run those checks — formatter, linter, test suite — before
    committing. Fix what they surface.
-5. **Locked files.** If a `.lockedfiles` file exists at the repository root,
+6. **The checks are the contract.** Never make a formatter, linter, or
+   test failure pass by altering the check. No new lint-suppression
+   attributes; no deleted, renamed, skipped, ignored, or weakened
+   tests; no edits to harness configuration, CI, or verification
+   registries — unless the ticket explicitly authorizes each named
+   exception. Fix the code the check is complaining about.
+7. **Locked files.** If a `.lockedfiles` file exists at the repository root,
    never create, modify, or delete any path matching its globs.
 
 ## Self-audit before committing (acceptance-criteria sweep)

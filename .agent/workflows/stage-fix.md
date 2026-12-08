@@ -85,14 +85,21 @@ commits; show it the reasoning, not just the diff.
 1. **Address every blocking finding.** Fix the underlying defect, not the
    symptom. No suppressions, no commented-out assertions, no weakened
    checks to make a finding "pass".
-2. **Stay in scope.** Fix what the findings, their defect class, and the
+2. **Boring, proven patterns only.** Remediate with well-established,
+   best-practice, boring yet reliable patterns; a HOLD is never fixed
+   by introducing a novel abstraction where a standard pattern exists.
+   And never fix a failing check by altering the check: suppressions,
+   deleted or weakened tests, and harness or CI edits are themselves
+   blocking defects unless the ticket explicitly authorizes each named
+   exception.
+3. **Stay in scope.** Fix what the findings, their defect class, and the
    ticket require — nothing beyond them. No opportunistic refactors.
-3. **Complete implementations only.** No stubs, no TODOs, no placeholder
+4. **Complete implementations only.** No stubs, no TODOs, no placeholder
    logic. Handle errors and edge cases introduced or exposed by the fix.
-4. **Validate with the repository's own toolchain.** Discover how this
+5. **Validate with the repository's own toolchain.** Discover how this
    repository builds and tests itself and run those checks — formatter,
    linter, test suite — before committing. Fix what they surface.
-5. **Locked files.** If a `.lockedfiles` file exists at the repository root,
+6. **Locked files.** If a `.lockedfiles` file exists at the repository root,
    never create, modify, or delete any path matching its globs — even if a
    finding appears to demand it.
 

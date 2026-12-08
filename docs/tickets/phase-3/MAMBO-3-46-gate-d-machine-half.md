@@ -209,9 +209,12 @@ happy-gate machinery.
    - **Routing and budget authority (Q2).** The authoritative routing
      table is `config/routing.v2.toml`, version string `routing.v2`,
      at this ticket's pinned base commit. Under it: code and fix
-     stages route to `claude-sonnet-5` via the `anthropic-messages`
-     relay; review routes to `gpt-5.6-sol` (different-model
-     independence). The authoritative budgets are
+     stages route to the Anthropic model that table names for them,
+     via the `anthropic-messages` relay; review routes to the OpenAI
+     model it names (different-model independence). The table's
+     entries are authoritative and are deliberately not restated here
+     (the workspace conformance guard forbids routing model
+     identifiers outside `config/`). The authoritative budgets are
      `request_budget_defaults.execution_usd = 30.0` (USD) for the
      execution request, the frozen per-stage envelopes in
      `contracts/stages/*.v0.json` (code: 3600 s wall clock, $20,

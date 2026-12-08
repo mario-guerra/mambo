@@ -43,7 +43,18 @@ repository's own conventions. Prioritize:
    through its public seam — is an unmet test requirement, not
    coverage; flag it as a blocking finding against the requirement it
    claims to satisfy.
-5. **Locked-file compliance.** If `.lockedfiles` exists at the repository
+5. **Verification integrity.** Deleted, renamed, skipped, ignored, or
+   weakened tests; new lint-suppression attributes; edits to harness
+   configuration, CI, or verification registries that relax any check —
+   each is a blocking finding unless the ticket explicitly authorizes
+   that exact exception by name. A check is never satisfied by altering
+   the check.
+6. **Novelty without necessity.** A novel abstraction, hand-rolled
+   mechanism, or clever construction where a well-established, boring,
+   reliable pattern exists is a material defect: flag it blocking and
+   name the standard pattern the change should have used. Accepted code
+   must hold up under load, not demonstrate invention.
+7. **Locked-file compliance.** If `.lockedfiles` exists at the repository
    root, flag any change to a matching path as a blocking finding.
 
 Every finding must cite concrete evidence: file, location, and why it is
@@ -71,7 +82,8 @@ A review is complete only when both of the following hold:
 ## Verdict rubric (materiality)
 
 - **HOLD** only for material defects: incorrect behavior, missing or broken
-  acceptance criteria, security flaws, locked-file violations, or failing
+  acceptance criteria, security flaws, tampered or weakened verification,
+  novelty without necessity, locked-file violations, or failing
   repository checks. Each HOLD finding must be specific enough that a fix
   agent can act on it without asking questions.
 - **GO** when the change correctly satisfies the ticket, even if minor
