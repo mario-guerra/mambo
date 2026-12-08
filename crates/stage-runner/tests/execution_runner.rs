@@ -1258,6 +1258,139 @@ fn multi_command_test_stage_passes_only_when_every_command_succeeds() {
     );
 }
 
+const VERIFY_COMMANDS: &[u8] = br#"{"profile": "rust", "commands": [
+    {"argv": ["cargo", "fmt", "--check"], "cwd": "crates"},
+    {"argv": ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"], "cwd": "crates"},
+    {"argv": ["cargo", "test", "--workspace"], "cwd": "crates"}
+]}"#;
+
+fn verify_harness(script: WorkloadScript) -> Harness {
+    let mut harness = Harness::new("verify", script);
+    // The verify contract declares exactly workspace, patch, and
+    // verify-command — no ticket.
+    harness.inputs.remove("ticket");
+    let digest = harness.cas.seed(VERIFY_COMMANDS);
+    harness.inputs.insert("verify-command".to_owned(), digest);
+    harness
+}
+
+/// MAMBO-3-49: the deterministic verify stage runs the resolved profile's
+/// commands strictly in order with zero model interactions; a clean run
+/// (every command exits 0) persists a passing `verify-report.v1` whose
+/// per-command results carry full outputs AND their content digests
+/// (AC5's report shape), with no result tree — publication stays with the
+/// post-review test stage.
+#[test]
+fn verify_stage_passes_only_when_green_and_clean_and_reports_output_digests() {
+    let mut harness = verify_harness(WorkloadScript::ExitSequence(&[0, 0, 0]));
+    let report = harness.run().unwrap();
+
+    assert_eq!(report.verdict, StageVerdict::Pass);
+    assert_eq!(report.artifacts.len(), 1, "no result tree from verify");
+    assert_eq!(report.artifacts[0].name, "verify-report.v1");
+    assert!(report.head.is_none(), "verify publishes nothing");
+
+    // Zero facade/model interactions on the deterministic path (ADR-0003).
+    assert!(harness.facade.calls.is_empty());
+    let environment = harness.sandbox.launch_environment.clone().unwrap();
+    assert!(environment.is_empty(), "no token, no identity env");
+    assert_eq!(harness.sandbox.launch_gateway, Some(None));
+
+    // Strict order with per-command cwd.
+    {
+        let state = harness.supervisor.state.borrow();
+        assert_eq!(state.started_argv.len(), 3, "every command ran");
+        assert!(state.started_argv[0].contains(&"fmt".to_owned()));
+        assert!(state.started_argv[1].contains(&"clippy".to_owned()));
+        assert!(state.started_argv[2].contains(&"test".to_owned()));
+        assert!(
+            state.started_argv[0].contains(&"/workspace/crates".to_owned()),
+            "per-command cwd is honored"
+        );
+    }
+
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&harness.cas.objects[&report.artifacts[0].digest]).unwrap();
+    assert_eq!(parsed["schema_version"], "verify-report.v1");
+    assert_eq!(parsed["profile"], "rust");
+    assert_eq!(parsed["verdict"], "pass");
+    assert_eq!(parsed["failure"], serde_json::Value::Null);
+    let commands = parsed["commands"].as_array().unwrap();
+    assert_eq!(commands.len(), 3);
+    for command in commands {
+        assert_eq!(command["verdict"], "pass");
+        assert_eq!(command["exit_code"], 0);
+        assert!(command["duration_ms"].as_u64().is_some());
+        // The per-command output digests are the content digests of the
+        // captured outputs — verifiable from the report bytes alone.
+        let stdout = command["stdout"].as_str().unwrap();
+        let stderr = command["stderr"].as_str().unwrap();
+        assert_eq!(
+            command["stdout_digest"].as_str().unwrap(),
+            sha256_artifact_ref(stdout.as_bytes())
+        );
+        assert_eq!(
+            command["stderr_digest"].as_str().unwrap(),
+            sha256_artifact_ref(stderr.as_bytes())
+        );
+    }
+
+    let events = harness.event_names();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|name| **name == "verify_completed")
+            .count(),
+        1
+    );
+}
+
+/// MAMBO-3-49 AC1 (runner half): a candidate whose first check (the
+/// `cargo fmt --check` slot) exits non-zero FAILS the verify stage at that
+/// command — subsequent commands never start, the report names the failing
+/// command's identity, and the verdict routes FAIL (the machine half then
+/// routes FAIL to fix without consuming review budget).
+#[test]
+fn verify_stage_fails_at_the_first_unclean_command_with_identity() {
+    let mut harness = verify_harness(WorkloadScript::ExitSequence(&[5, 0, 0]));
+    let report = harness.run().unwrap();
+
+    assert_eq!(report.verdict, StageVerdict::Fail);
+    assert_eq!(report.artifacts.len(), 1);
+    assert_eq!(report.artifacts[0].name, "verify-report.v1");
+
+    {
+        let state = harness.supervisor.state.borrow();
+        assert_eq!(state.started_argv.len(), 1, "first failure stops the run");
+    }
+
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&harness.cas.objects[&report.artifacts[0].digest]).unwrap();
+    assert_eq!(parsed["verdict"], "fail");
+    let commands = parsed["commands"].as_array().unwrap();
+    assert_eq!(commands.len(), 1, "only executed commands are reported");
+    assert_eq!(commands[0]["exit_code"], 5);
+    assert_eq!(commands[0]["verdict"], "fail");
+    assert!(
+        commands[0]["stderr"]
+            .as_str()
+            .unwrap()
+            .contains("stderr of command 1"),
+        "failing command output is captured in full"
+    );
+    let detail = parsed["failure"].as_str().unwrap();
+    assert!(detail.contains("command 1"), "{detail}");
+    assert!(detail.contains("fmt"), "{detail}");
+    assert!(detail.contains("exit code 5"), "{detail}");
+    assert!(
+        detail.contains("subsequent commands did not run"),
+        "{detail}"
+    );
+
+    assert!(harness.facade.calls.is_empty());
+    assert!(harness.sandbox.destroyed, "cleanup still runs");
+}
+
 /// SALSA-3-40 criteria 2 and 4 (gap #52, the SALSA-3-28 replay): a patch
 /// modifying `tests/` files with no declarations file fails the test stage
 /// BEFORE anything launches, with the publish guard's refusal text — naming

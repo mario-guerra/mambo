@@ -10,6 +10,8 @@
 //!   the SALSA-3-24 fail-closed member gate grammar.
 //! - [`closure`] — the pure plan-closure sequencer (SALSA-3-24 T1).
 //! - [`test_commands`] — the `test-commands.v2` registry (E-04, SALSA-3-43).
+//! - [`verification_profiles`] — the `verification-profiles.v1` registry
+//!   feeding the deterministic verify stage (MAMBO-3-49, ADR-0013).
 //! - [`transformer`] — deterministic test-FAIL → review-findings bridge
 //!   (E-06).
 //! - [`persistence`] — durable execution-operation state and immutable
@@ -32,6 +34,7 @@ pub mod test_commands;
 pub mod tickets;
 pub mod transcripts;
 pub mod transformer;
+pub mod verification_profiles;
 pub mod wiring;
 
 use uuid::Uuid;

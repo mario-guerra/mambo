@@ -1,0 +1,38 @@
+{
+  "schema_version": "stage-contract.v0",
+  "stage_id": "01900000-0000-7000-8000-00000000000d",
+  "request_id": "01900000-0000-7000-8000-000000000000",
+  "name": "verify",
+  "kind": "deterministic",
+  "inputs": [
+    {
+      "name": "workspace",
+      "artifact_ref": "workspace.v1"
+    },
+    {
+      "name": "patch",
+      "artifact_ref": "patch.v1"
+    },
+    {
+      "name": "verify-command",
+      "artifact_ref": "verify-command.v1"
+    }
+  ],
+  "expected_outputs": [
+    "verify-report.v1"
+  ],
+  "verdict_spec": {
+    "kind": "pass-fail",
+    "route_on_hold": "fix",
+    "max_loops": 3
+  },
+  "budgets": {
+    "wall_time_seconds": 1800
+  },
+  "retry": {
+    "class": "none",
+    "max_attempts": 1,
+    "max_format_repairs": 0
+  },
+  "idempotency_key": "request:verify:report:v0"
+}

@@ -195,6 +195,7 @@ string_enum!(StageName {
     Tickets => "tickets",
     Scaffold => "scaffold",
     Code => "code",
+    Verify => "verify",
     Review => "review",
     Fix => "fix",
     Test => "test",

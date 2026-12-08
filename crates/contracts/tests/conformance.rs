@@ -75,11 +75,13 @@ fn assert_enum_variants<T>(
 /// Rust loader is the runtime validation authority and carries the name; the
 /// frozen schemas gain it in a future vocabulary amendment. Until then the
 /// schema-conformance sweeps run over the frozen vocabulary subset.
+/// `StageName::Verify` (MAMBO-3-49, deterministic verify stage) holds the
+/// same posture.
 fn frozen_vocabulary_stage_names() -> Vec<StageName> {
     StageName::ALL
         .iter()
         .copied()
-        .filter(|name| *name != StageName::Product)
+        .filter(|name| !matches!(name, StageName::Product | StageName::Verify))
         .collect()
 }
 

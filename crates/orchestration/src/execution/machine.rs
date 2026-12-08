@@ -1,10 +1,12 @@
 //! The pure execution routing machine (SALSA-2-11, FR3/FR5/FR6).
 //!
 //! `ExecutionMachine` is deterministic plain data: it owns ONLY the
-//! `code → review → fix → test` routing, the separated loop budgets
-//! (review-HOLD vs test-FAIL, each bounded by its stage contract's
-//! `max_loops`), and the digest bookkeeping that tells each dispatch which
-//! named inputs to consume. It performs no I/O: the engine feeds it
+//! `code → verify → review → fix → test` routing (MAMBO-3-49 inserted the
+//! deterministic verify gate between every builder output and the
+//! reviewer), the separated loop budgets (review-HOLD vs test-FAIL vs
+//! verify-FAIL, each bounded by its stage contract's `max_loops`), and the
+//! digest bookkeeping that tells each dispatch which named inputs to
+//! consume. It performs no I/O: the engine feeds it
 //! completions and it answers with the next directive. Terminal assembly
 //! (the v2 evidence envelope) lives beside it so the whole decision surface
 //! is unit-testable without a database, a runner, or Restate.
@@ -16,8 +18,10 @@ use contracts::{
     OutcomeStatus, PerformerKindV1, PerformerV1, PolicyException, PolicyRecord, Provenance,
     RiskTier, StageKind, StageNameV1, StageRecordV1, StageVerdict, VerdictKind,
 };
+use contracts::{CheckResult, CheckResultValue, Checks};
 use stage_runner::execution::{
     PATCH_ARTIFACT, RESULT_TREE_ARTIFACT, REVIEW_FINDINGS_ARTIFACT, TEST_REPORT_ARTIFACT,
+    VERIFY_REPORT_ARTIFACT,
 };
 use uuid::Uuid;
 
@@ -35,6 +39,10 @@ pub enum ExecStage {
     Review,
     Fix,
     Test,
+    /// MAMBO-3-49: the deterministic green-and-clean gate between every
+    /// builder output (code or fix) and the reviewer. Appended last so the
+    /// existing per-stage attempt slots keep their positions.
+    Verify,
 }
 
 impl ExecStage {
@@ -45,23 +53,29 @@ impl ExecStage {
             Self::Review => "review",
             Self::Fix => "fix",
             Self::Test => "test",
+            Self::Verify => "verify",
         }
     }
 
+    /// The frozen v1 evidence stage name, when the vocabulary carries one.
+    /// `None` for the verify stage (MAMBO-3-49): the frozen stageName enums
+    /// predate it, so verify completions land in `checks.deterministic`
+    /// instead of `stages` (same Amendment A4 posture as `product`).
     #[must_use]
-    pub const fn name_v1(self) -> StageNameV1 {
+    pub const fn name_v1(self) -> Option<StageNameV1> {
         match self {
-            Self::Code => StageNameV1::Code,
-            Self::Review => StageNameV1::Review,
-            Self::Fix => StageNameV1::Fix,
-            Self::Test => StageNameV1::Test,
+            Self::Code => Some(StageNameV1::Code),
+            Self::Review => Some(StageNameV1::Review),
+            Self::Fix => Some(StageNameV1::Fix),
+            Self::Test => Some(StageNameV1::Test),
+            Self::Verify => None,
         }
     }
 
     #[must_use]
     pub const fn kind(self) -> StageKind {
         match self {
-            Self::Test => StageKind::Deterministic,
+            Self::Test | Self::Verify => StageKind::Deterministic,
             _ => StageKind::Probabilistic,
         }
     }
@@ -71,7 +85,7 @@ impl ExecStage {
         match self {
             Self::Code | Self::Fix => VerdictKind::ReportOnly,
             Self::Review => VerdictKind::GoHold,
-            Self::Test => VerdictKind::PassFail,
+            Self::Test | Self::Verify => VerdictKind::PassFail,
         }
     }
 }
@@ -93,12 +107,16 @@ impl NamedDigest {
     }
 }
 
-/// Loop budgets from the frozen stage contracts (`max_loops`): review-HOLD
-/// and test-FAIL budgets are SEPARATE counters (FR5/FR6).
+/// Loop budgets from the stage contracts (`max_loops`): review-HOLD,
+/// test-FAIL, and verify-FAIL budgets are SEPARATE counters (FR5/FR6;
+/// MAMBO-3-49 AC1 — verify iterations never consume the review budget).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LoopLimits {
     pub review_max_loops: u32,
     pub test_max_loops: u32,
+    /// Maximum CONSECUTIVE verify FAILs (the counter resets on a verify
+    /// PASS) before the request escalates at the `verify` gate (AC3).
+    pub verify_max_loops: u32,
 }
 
 /// Durable prior-take progress restored by a fix-stage resume (gap #73):
@@ -109,10 +127,16 @@ pub struct LoopLimits {
 pub struct FixResumePriors {
     pub review_holds: u32,
     pub test_fails: u32,
+    /// Trailing consecutive verify FAILs at escalation (MAMBO-3-49),
+    /// recovered from the terminal's `checks.deterministic` entries.
+    pub verify_fails: u32,
     pub code_attempts: u32,
     pub review_attempts: u32,
     pub fix_attempts: u32,
     pub test_attempts: u32,
+    /// Highest prior verify attempt (MAMBO-3-49), recovered from the
+    /// terminal's `checks.deterministic` entries.
+    pub verify_attempts: u32,
 }
 
 /// One stage dispatch order: durable identity `(stage, attempt)` plus the
@@ -135,6 +159,17 @@ pub enum Directive {
     TransformFailure {
         test_report_digest: String,
         patch_digest: String,
+    },
+    /// Run the deterministic verify-FAIL transformer (MAMBO-3-49 AC2) over
+    /// the exact persisted failed verify report, then answer with
+    /// `FindingsReady`. `verify_attempt` is the monotonic verify stage
+    /// attempt — the engine keys the findings claim on it, so distinct
+    /// verify rounds (the consecutive-FAIL counter resets on PASS) never
+    /// collide on one claim key.
+    TransformVerifyFailure {
+        verify_report_digest: String,
+        patch_digest: String,
+        verify_attempt: u32,
     },
     /// Terminal: the composition converged; the result tree is final.
     Converged { result_tree_digest: String },
@@ -186,10 +221,12 @@ impl std::error::Error for MachineError {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     AwaitCode,
+    AwaitVerify,
     AwaitReview,
     AwaitFix,
     AwaitTest,
     AwaitFindings,
+    AwaitVerifyFindings,
     Terminal,
 }
 
@@ -199,12 +236,18 @@ pub struct ExecutionMachine {
     limits: LoopLimits,
     ticket_digest: String,
     test_command_digest: String,
+    verify_command_digest: String,
     phase: Phase,
     patch_digest: Option<String>,
     findings_digest: Option<String>,
+    /// Latest PASSING verify report (MAMBO-3-49 AC2): the reviewer consumes
+    /// it alongside the ticket and the patch.
+    verify_report_digest: Option<String>,
     review_holds: u32,
     test_fails: u32,
-    attempts: [u32; 4],
+    /// CONSECUTIVE verify FAILs; resets to zero on a verify PASS (AC3).
+    verify_fails: u32,
+    attempts: [u32; 5],
 }
 
 impl ExecutionMachine {
@@ -215,17 +258,21 @@ impl ExecutionMachine {
         limits: LoopLimits,
         ticket_digest: &str,
         test_command_digest: &str,
+        verify_command_digest: &str,
     ) -> (Self, Directive) {
         let mut machine = Self {
             limits,
             ticket_digest: ticket_digest.to_owned(),
             test_command_digest: test_command_digest.to_owned(),
+            verify_command_digest: verify_command_digest.to_owned(),
             phase: Phase::AwaitCode,
             patch_digest: None,
             findings_digest: None,
+            verify_report_digest: None,
             review_holds: 0,
             test_fails: 0,
-            attempts: [0; 4],
+            verify_fails: 0,
+            attempts: [0; 5],
         };
         let directive = machine.dispatch(ExecStage::Code);
         (machine, directive)
@@ -236,13 +283,14 @@ impl ExecutionMachine {
     /// limits (`review_max_loops` = the prior contract budget plus the
     /// grant) and the durable priors; the first directive dispatches `fix`
     /// with the latest held findings, and the loop then continues normally
-    /// (fix → review → … → test). A further exhaustion under the extended
-    /// budget escalates through the standard defect grammar.
+    /// (fix → verify → review → … → test). A further exhaustion under the
+    /// extended budget escalates through the standard defect grammar.
     #[must_use]
     pub fn resume_at_fix(
         limits: LoopLimits,
         ticket_digest: &str,
         test_command_digest: &str,
+        verify_command_digest: &str,
         patch_digest: &str,
         findings_digest: &str,
         priors: FixResumePriors,
@@ -251,16 +299,20 @@ impl ExecutionMachine {
             limits,
             ticket_digest: ticket_digest.to_owned(),
             test_command_digest: test_command_digest.to_owned(),
+            verify_command_digest: verify_command_digest.to_owned(),
             phase: Phase::AwaitFix,
             patch_digest: Some(patch_digest.to_owned()),
             findings_digest: Some(findings_digest.to_owned()),
+            verify_report_digest: None,
             review_holds: priors.review_holds,
             test_fails: priors.test_fails,
+            verify_fails: priors.verify_fails,
             attempts: [
                 priors.code_attempts,
                 priors.review_attempts,
                 priors.fix_attempts,
                 priors.test_attempts,
+                priors.verify_attempts,
             ],
         };
         let directive = machine.dispatch(ExecStage::Fix);
@@ -280,6 +332,12 @@ impl ExecutionMachine {
             ExecStage::Review => vec![
                 NamedDigest::new("ticket", &self.ticket_digest),
                 NamedDigest::new("patch", self.patch()),
+                NamedDigest::new(
+                    "verify-report",
+                    self.verify_report_digest
+                        .as_deref()
+                        .expect("review dispatch follows a passing verify"),
+                ),
             ],
             ExecStage::Fix => vec![
                 NamedDigest::new("ticket", &self.ticket_digest),
@@ -295,12 +353,17 @@ impl ExecutionMachine {
                 NamedDigest::new("patch", self.patch()),
                 NamedDigest::new("test-command", &self.test_command_digest),
             ],
+            ExecStage::Verify => vec![
+                NamedDigest::new("patch", self.patch()),
+                NamedDigest::new("verify-command", &self.verify_command_digest),
+            ],
         };
         self.phase = match stage {
             ExecStage::Code => Phase::AwaitCode,
             ExecStage::Review => Phase::AwaitReview,
             ExecStage::Fix => Phase::AwaitFix,
             ExecStage::Test => Phase::AwaitTest,
+            ExecStage::Verify => Phase::AwaitVerify,
         };
         Directive::Dispatch(StageDispatch {
             stage,
@@ -341,8 +404,54 @@ impl ExecutionMachine {
                 },
             ) => {
                 self.patch_digest = Some(require(&artifacts, "code", PATCH_ARTIFACT)?);
-                Ok(self.dispatch(ExecStage::Review))
+                Ok(self.dispatch(ExecStage::Verify))
             }
+            // MAMBO-3-49: the deterministic green-and-clean gate. PASS
+            // resets the consecutive-FAIL counter and hands the reviewer
+            // the passing report; FAIL routes back into the fix loop via
+            // the deterministic verify transformer without ever touching
+            // the review budget (AC1), escalating only when the
+            // consecutive-FAIL budget is exhausted (AC3).
+            (
+                Phase::AwaitVerify,
+                MachineEvent::StageCompleted {
+                    stage: ExecStage::Verify,
+                    verdict,
+                    artifacts,
+                },
+            ) => match verdict {
+                StageVerdict::Pass => {
+                    let report = require(&artifacts, "verify", VERIFY_REPORT_ARTIFACT)?;
+                    self.verify_report_digest = Some(report);
+                    self.verify_fails = 0;
+                    Ok(self.dispatch(ExecStage::Review))
+                }
+                StageVerdict::Fail => {
+                    self.verify_fails += 1;
+                    let report = require(&artifacts, "verify", VERIFY_REPORT_ARTIFACT)?;
+                    if self.verify_fails >= self.limits.verify_max_loops {
+                        return Ok(self.terminal_escalation(
+                            "verify",
+                            self.verify_fails,
+                            vec![format!(
+                                "verify-fail-exhaustion: verify failed {} consecutive \
+                                 times; latest report {report}",
+                                self.verify_fails
+                            )],
+                        ));
+                    }
+                    self.phase = Phase::AwaitVerifyFindings;
+                    Ok(Directive::TransformVerifyFailure {
+                        verify_report_digest: report,
+                        patch_digest: self.patch().to_owned(),
+                        verify_attempt: self.attempts[ExecStage::Verify as usize],
+                    })
+                }
+                other => Err(MachineError::UnexpectedEvent(format!(
+                    "verify completed with verdict {}",
+                    other.as_str()
+                ))),
+            },
             (
                 Phase::AwaitReview,
                 MachineEvent::StageCompleted {
@@ -384,7 +493,7 @@ impl ExecutionMachine {
             ) => {
                 self.patch_digest = Some(require(&artifacts, "fix", PATCH_ARTIFACT)?);
                 self.findings_digest = None;
-                Ok(self.dispatch(ExecStage::Review))
+                Ok(self.dispatch(ExecStage::Verify))
             }
             (
                 Phase::AwaitTest,
@@ -426,7 +535,10 @@ impl ExecutionMachine {
                     other.as_str()
                 ))),
             },
-            (Phase::AwaitFindings, MachineEvent::FindingsReady { digest }) => {
+            (
+                Phase::AwaitFindings | Phase::AwaitVerifyFindings,
+                MachineEvent::FindingsReady { digest },
+            ) => {
                 self.findings_digest = Some(digest);
                 Ok(self.dispatch(ExecStage::Fix))
             }
@@ -446,6 +558,13 @@ impl ExecutionMachine {
     #[must_use]
     pub const fn test_fails(&self) -> u32 {
         self.test_fails
+    }
+
+    /// CONSECUTIVE verify-FAIL iterations so far (MAMBO-3-49; resets on a
+    /// verify PASS — for evidence diagnostics).
+    #[must_use]
+    pub const fn verify_fails(&self) -> u32 {
+        self.verify_fails
     }
 }
 
@@ -529,7 +648,12 @@ pub fn build_terminal_envelope(
     stages: &[CompletedStageRecord],
     outcome: &TerminalOutcome,
 ) -> EvidenceEnvelopeV2 {
-    let stage_records: Vec<StageRecordV1> = stages.iter().map(stage_record).collect();
+    let stage_records: Vec<StageRecordV1> = stages.iter().filter_map(stage_record).collect();
+    // MAMBO-3-49: verify completions land in `checks.deterministic` — the
+    // frozen v1 stageName vocabulary predates the verify stage, and the
+    // checks ledger is the schema's sanctioned home for deterministic
+    // gates ("e.g. cargo check, clippy, tests").
+    let verify_checks: Vec<CheckResult> = stages.iter().filter_map(verify_check).collect();
     let model_cost_usd: f64 = stages
         .iter()
         .flat_map(|stage| stage.invocations.iter())
@@ -614,7 +738,15 @@ pub fn build_terminal_envelope(
         },
         stages: stage_records,
         compensations: None,
-        checks: None,
+        checks: if verify_checks.is_empty() {
+            None
+        } else {
+            Some(Checks {
+                deterministic: Some(verify_checks),
+                probabilistic: None,
+                independent: None,
+            })
+        },
         policy: PolicyRecord {
             risk_tier: identity.risk_tier,
             tier_raised: None,
@@ -637,7 +769,12 @@ pub fn build_terminal_envelope(
     }
 }
 
-pub(crate) fn stage_record(stage: &CompletedStageRecord) -> StageRecordV1 {
+/// The v1 evidence stage record for one completed stage — `None` for the
+/// verify stage, whose completions are recorded as deterministic checks
+/// (see [`verify_check`]) because the frozen v1 stageName vocabulary
+/// predates it (MAMBO-3-49).
+pub(crate) fn stage_record(stage: &CompletedStageRecord) -> Option<StageRecordV1> {
+    let name = stage.stage.name_v1()?;
     let kind = stage.stage.kind();
     let actor = Some(EvidenceActorV1 {
         performer: match (&stage.performer, kind) {
@@ -652,9 +789,9 @@ pub(crate) fn stage_record(stage: &CompletedStageRecord) -> StageRecordV1 {
         },
         accountable: ORCHESTRATION_PRINCIPAL.to_owned(),
     });
-    StageRecordV1 {
+    Some(StageRecordV1 {
         stage_id: stage.stage_id,
-        name: stage.stage.name_v1(),
+        name,
         kind,
         actor,
         verdict_kind: stage.stage.verdict_kind(),
@@ -686,7 +823,30 @@ pub(crate) fn stage_record(stage: &CompletedStageRecord) -> StageRecordV1 {
         } else {
             Some(stage.invocations.clone())
         },
+    })
+}
+
+/// The deterministic check entry for one completed VERIFY stage
+/// (MAMBO-3-49): `verify:attempt:<N>` with the pass/fail result and the
+/// `verify-report.v1` digest in the detail, so every verify round stays
+/// chain-recorded in the terminal envelope and recoverable by digest.
+pub(crate) fn verify_check(stage: &CompletedStageRecord) -> Option<CheckResult> {
+    if stage.stage != ExecStage::Verify {
+        return None;
     }
+    Some(CheckResult {
+        name: format!("verify:attempt:{}", stage.attempt),
+        result: if stage.verdict == StageVerdict::Pass {
+            CheckResultValue::Pass
+        } else {
+            CheckResultValue::Fail
+        },
+        detail: stage
+            .artifacts
+            .iter()
+            .find(|artifact| artifact.name == VERIFY_REPORT_ARTIFACT)
+            .map(|artifact| format!("{VERIFY_REPORT_ARTIFACT}={}", artifact.digest)),
+    })
 }
 
 #[cfg(test)]
@@ -696,6 +856,7 @@ mod tests {
     const LIMITS: LoopLimits = LoopLimits {
         review_max_loops: 3,
         test_max_loops: 2,
+        verify_max_loops: 3,
     };
 
     fn digest(byte: u8) -> String {
@@ -728,18 +889,34 @@ mod tests {
         }
     }
 
+    /// Advances through a PASSING verify stage carrying the given report
+    /// digest byte and returns the next directive (MAMBO-3-49).
+    fn verify_passed(machine: &mut ExecutionMachine, report: u8) -> Directive {
+        machine
+            .advance(completed(
+                ExecStage::Verify,
+                StageVerdict::Pass,
+                &[(VERIFY_REPORT_ARTIFACT, report)],
+            ))
+            .unwrap()
+    }
+
     #[test]
-    fn happy_path_routes_code_review_test_and_converges() {
+    fn happy_path_routes_code_verify_review_test_and_converges() {
         let ticket = digest(0x01);
         let test_command = digest(0x02);
-        let (mut machine, first) = ExecutionMachine::new(LIMITS, &ticket, &test_command);
+        let verify_command = digest(0x03);
+        let (mut machine, first) =
+            ExecutionMachine::new(LIMITS, &ticket, &test_command, &verify_command);
 
         let code = expect_dispatch(first);
         assert_eq!(code.stage, ExecStage::Code);
         assert_eq!(code.attempt, 1);
         assert_eq!(code.inputs, vec![NamedDigest::new("ticket", &ticket)]);
 
-        let review = expect_dispatch(
+        // MAMBO-3-49 AC2: the builder's output routes to the deterministic
+        // verify gate BEFORE any reviewer sees it.
+        let verify = expect_dispatch(
             machine
                 .advance(completed(
                     ExecStage::Code,
@@ -748,12 +925,26 @@ mod tests {
                 ))
                 .unwrap(),
         );
+        assert_eq!(verify.stage, ExecStage::Verify);
+        assert_eq!(verify.attempt, 1);
+        assert_eq!(
+            verify.inputs,
+            vec![
+                NamedDigest::new("patch", &digest(0x10)),
+                NamedDigest::new("verify-command", &verify_command),
+            ]
+        );
+
+        // AC2: the reviewer consumes the PASSING verify report alongside
+        // the ticket and the patch.
+        let review = expect_dispatch(verify_passed(&mut machine, 0x14));
         assert_eq!(review.stage, ExecStage::Review);
         assert_eq!(
             review.inputs,
             vec![
                 NamedDigest::new("ticket", &ticket),
                 NamedDigest::new("patch", &digest(0x10)),
+                NamedDigest::new("verify-report", &digest(0x14)),
             ]
         );
 
@@ -792,7 +983,7 @@ mod tests {
 
     #[test]
     fn review_hold_routes_fix_with_findings_then_rereview() {
-        let (mut machine, _) = ExecutionMachine::new(LIMITS, &digest(1), &digest(2));
+        let (mut machine, _) = ExecutionMachine::new(LIMITS, &digest(1), &digest(2), &digest(3));
         machine
             .advance(completed(
                 ExecStage::Code,
@@ -800,6 +991,7 @@ mod tests {
                 &[(PATCH_ARTIFACT, 0x10)],
             ))
             .unwrap();
+        verify_passed(&mut machine, 0x14);
         let fix = expect_dispatch(
             machine
                 .advance(completed(
@@ -819,8 +1011,9 @@ mod tests {
             ]
         );
 
-        // Fix produces a NEW patch; review attempt 2 consumes it.
-        let review = expect_dispatch(
+        // Fix produces a NEW patch; it re-verifies (attempt 2) and review
+        // attempt 2 consumes the new patch plus the new verify report.
+        let reverify = expect_dispatch(
             machine
                 .advance(completed(
                     ExecStage::Fix,
@@ -829,6 +1022,9 @@ mod tests {
                 ))
                 .unwrap(),
         );
+        assert_eq!(reverify.stage, ExecStage::Verify);
+        assert_eq!(reverify.attempt, 2);
+        let review = expect_dispatch(verify_passed(&mut machine, 0x15));
         assert_eq!(review.stage, ExecStage::Review);
         assert_eq!(review.attempt, 2);
         assert_eq!(
@@ -836,6 +1032,7 @@ mod tests {
             vec![
                 NamedDigest::new("ticket", &digest(1)),
                 NamedDigest::new("patch", &digest(0x30)),
+                NamedDigest::new("verify-report", &digest(0x15)),
             ]
         );
         assert_eq!(machine.review_holds(), 1);
@@ -843,7 +1040,7 @@ mod tests {
 
     #[test]
     fn review_hold_exhaustion_escalates_with_gate_and_iterations() {
-        let (mut machine, _) = ExecutionMachine::new(LIMITS, &digest(1), &digest(2));
+        let (mut machine, _) = ExecutionMachine::new(LIMITS, &digest(1), &digest(2), &digest(3));
         machine
             .advance(completed(
                 ExecStage::Code,
@@ -851,6 +1048,7 @@ mod tests {
                 &[(PATCH_ARTIFACT, 0x10)],
             ))
             .unwrap();
+        verify_passed(&mut machine, 0x60);
         for round in 0..2 {
             machine
                 .advance(completed(
@@ -866,6 +1064,7 @@ mod tests {
                     &[(PATCH_ARTIFACT, 0x30 + round)],
                 ))
                 .unwrap();
+            verify_passed(&mut machine, 0x61 + round);
         }
         let terminal = machine
             .advance(completed(
@@ -896,19 +1095,23 @@ mod tests {
         let priors = FixResumePriors {
             review_holds: 3,
             test_fails: 0,
+            verify_fails: 0,
             code_attempts: 1,
             review_attempts: 3,
             fix_attempts: 2,
             test_attempts: 0,
+            verify_attempts: 3,
         };
         let extended = LoopLimits {
             review_max_loops: 4,
             test_max_loops: 2,
+            verify_max_loops: 3,
         };
         let (machine, directive) = ExecutionMachine::resume_at_fix(
             extended,
             &digest(1),
             &digest(2),
+            &digest(3),
             &digest(0x30),
             &digest(0x2f),
             priors,
@@ -935,24 +1138,28 @@ mod tests {
         let priors = FixResumePriors {
             review_holds: 3,
             test_fails: 0,
+            verify_fails: 0,
             code_attempts: 1,
             review_attempts: 3,
             fix_attempts: 2,
             test_attempts: 0,
+            verify_attempts: 3,
         };
         let extended = LoopLimits {
             review_max_loops: 4,
             test_max_loops: 2,
+            verify_max_loops: 3,
         };
         let (mut machine, _) = ExecutionMachine::resume_at_fix(
             extended,
             &digest(1),
             &digest(2),
+            &digest(3),
             &digest(0x30),
             &digest(0x2f),
             priors,
         );
-        let review = expect_dispatch(
+        let verify = expect_dispatch(
             machine
                 .advance(completed(
                     ExecStage::Fix,
@@ -961,6 +1168,12 @@ mod tests {
                 ))
                 .unwrap(),
         );
+        assert_eq!(verify.stage, ExecStage::Verify);
+        assert_eq!(
+            verify.attempt, 4,
+            "continues past the prior verify attempts"
+        );
+        let review = expect_dispatch(verify_passed(&mut machine, 0x44));
         assert_eq!(review.stage, ExecStage::Review);
         assert_eq!(review.attempt, 4);
         let test = expect_dispatch(
@@ -1003,19 +1216,23 @@ mod tests {
         let priors = FixResumePriors {
             review_holds: 3,
             test_fails: 0,
+            verify_fails: 0,
             code_attempts: 1,
             review_attempts: 3,
             fix_attempts: 2,
             test_attempts: 0,
+            verify_attempts: 3,
         };
         let extended = LoopLimits {
             review_max_loops: 4,
             test_max_loops: 2,
+            verify_max_loops: 3,
         };
         let (mut machine, _) = ExecutionMachine::resume_at_fix(
             extended,
             &digest(1),
             &digest(2),
+            &digest(3),
             &digest(0x30),
             &digest(0x2f),
             priors,
@@ -1027,6 +1244,7 @@ mod tests {
                 &[(PATCH_ARTIFACT, 0x40)],
             ))
             .unwrap();
+        verify_passed(&mut machine, 0x44);
         let terminal = machine
             .advance(completed(
                 ExecStage::Review,
@@ -1061,19 +1279,23 @@ mod tests {
         let priors = FixResumePriors {
             review_holds: 3,
             test_fails: 0,
+            verify_fails: 0,
             code_attempts: 1,
             review_attempts: 3,
             fix_attempts: 2,
             test_attempts: 0,
+            verify_attempts: 3,
         };
         let extended = LoopLimits {
             review_max_loops: 5,
             test_max_loops: 2,
+            verify_max_loops: 3,
         };
         let (mut machine, _) = ExecutionMachine::resume_at_fix(
             extended,
             &digest(1),
             &digest(2),
+            &digest(3),
             &digest(0x30),
             &digest(0x2f),
             priors,
@@ -1085,6 +1307,7 @@ mod tests {
                 &[(PATCH_ARTIFACT, 0x40)],
             ))
             .unwrap();
+        verify_passed(&mut machine, 0x44);
         let fix = expect_dispatch(
             machine
                 .advance(completed(
@@ -1101,7 +1324,7 @@ mod tests {
 
     #[test]
     fn test_fail_transforms_then_fixes_then_rereviews() {
-        let (mut machine, _) = ExecutionMachine::new(LIMITS, &digest(1), &digest(2));
+        let (mut machine, _) = ExecutionMachine::new(LIMITS, &digest(1), &digest(2), &digest(3));
         machine
             .advance(completed(
                 ExecStage::Code,
@@ -1109,6 +1332,7 @@ mod tests {
                 &[(PATCH_ARTIFACT, 0x10)],
             ))
             .unwrap();
+        verify_passed(&mut machine, 0x14);
         machine
             .advance(completed(
                 ExecStage::Review,
@@ -1146,8 +1370,9 @@ mod tests {
                 NamedDigest::new("findings", &digest(0x41)),
             ]
         );
-        // After the fix, routing returns to review — never straight to test.
-        let review = expect_dispatch(
+        // After the fix, routing returns to verify then review — never
+        // straight to test (MAMBO-3-49).
+        let verify = expect_dispatch(
             machine
                 .advance(completed(
                     ExecStage::Fix,
@@ -1156,13 +1381,15 @@ mod tests {
                 ))
                 .unwrap(),
         );
+        assert_eq!(verify.stage, ExecStage::Verify);
+        let review = expect_dispatch(verify_passed(&mut machine, 0x15));
         assert_eq!(review.stage, ExecStage::Review);
         assert_eq!(machine.test_fails(), 1);
     }
 
     #[test]
     fn test_fail_exhaustion_escalates_separately_from_review_budget() {
-        let (mut machine, _) = ExecutionMachine::new(LIMITS, &digest(1), &digest(2));
+        let (mut machine, _) = ExecutionMachine::new(LIMITS, &digest(1), &digest(2), &digest(3));
         machine
             .advance(completed(
                 ExecStage::Code,
@@ -1170,6 +1397,7 @@ mod tests {
                 &[(PATCH_ARTIFACT, 0x10)],
             ))
             .unwrap();
+        verify_passed(&mut machine, 0x70);
         machine
             .advance(completed(
                 ExecStage::Review,
@@ -1196,6 +1424,7 @@ mod tests {
                 &[(PATCH_ARTIFACT, 0x50)],
             ))
             .unwrap();
+        verify_passed(&mut machine, 0x71);
         // One review HOLD here must NOT consume the test budget.
         machine
             .advance(completed(
@@ -1211,6 +1440,7 @@ mod tests {
                 &[(PATCH_ARTIFACT, 0x52)],
             ))
             .unwrap();
+        verify_passed(&mut machine, 0x72);
         machine
             .advance(completed(
                 ExecStage::Review,
@@ -1242,7 +1472,7 @@ mod tests {
 
     #[test]
     fn missing_required_artifacts_are_protocol_errors() {
-        let (mut machine, _) = ExecutionMachine::new(LIMITS, &digest(1), &digest(2));
+        let (mut machine, _) = ExecutionMachine::new(LIMITS, &digest(1), &digest(2), &digest(3));
         let error = machine
             .advance(completed(ExecStage::Code, StageVerdict::Report, &[]))
             .unwrap_err();
@@ -1316,5 +1546,275 @@ mod tests {
                 .unwrap()
                 .starts_with("admission.ticket_digest=")
         }));
+    }
+
+    /// MAMBO-3-49 AC1: a verify FAIL routes back to fix via the
+    /// deterministic transformer WITHOUT consuming the review-loop budget —
+    /// no review ever ran, no hold was counted, and the next review still
+    /// dispatches as attempt 1.
+    #[test]
+    fn verify_fail_routes_to_fix_without_consuming_review_budget() {
+        let (mut machine, _) = ExecutionMachine::new(LIMITS, &digest(1), &digest(2), &digest(3));
+        machine
+            .advance(completed(
+                ExecStage::Code,
+                StageVerdict::Report,
+                &[(PATCH_ARTIFACT, 0x10)],
+            ))
+            .unwrap();
+        let transform = machine
+            .advance(completed(
+                ExecStage::Verify,
+                StageVerdict::Fail,
+                &[(VERIFY_REPORT_ARTIFACT, 0x20)],
+            ))
+            .unwrap();
+        assert_eq!(
+            transform,
+            Directive::TransformVerifyFailure {
+                verify_report_digest: digest(0x20),
+                patch_digest: digest(0x10),
+                verify_attempt: 1,
+            }
+        );
+        assert_eq!(machine.verify_fails(), 1);
+        let fix = expect_dispatch(
+            machine
+                .advance(MachineEvent::FindingsReady {
+                    digest: digest(0x21),
+                })
+                .unwrap(),
+        );
+        assert_eq!(fix.stage, ExecStage::Fix);
+        assert_eq!(
+            fix.inputs,
+            vec![
+                NamedDigest::new("ticket", &digest(1)),
+                NamedDigest::new("patch", &digest(0x10)),
+                NamedDigest::new("findings", &digest(0x21)),
+            ]
+        );
+        let reverify = expect_dispatch(
+            machine
+                .advance(completed(
+                    ExecStage::Fix,
+                    StageVerdict::Report,
+                    &[(PATCH_ARTIFACT, 0x30)],
+                ))
+                .unwrap(),
+        );
+        assert_eq!(reverify.stage, ExecStage::Verify);
+        assert_eq!(reverify.attempt, 2);
+        let review = expect_dispatch(verify_passed(&mut machine, 0x22));
+        assert_eq!(review.stage, ExecStage::Review);
+        assert_eq!(review.attempt, 1, "review budget untouched by verify fails");
+        assert_eq!(machine.review_holds(), 0);
+        assert_eq!(machine.verify_fails(), 0, "counter resets on a verify PASS");
+    }
+
+    /// MAMBO-3-49 AC3: N CONSECUTIVE verify FAILs escalate at the `verify`
+    /// gate with the standard exhaustion defect grammar.
+    #[test]
+    fn verify_fail_exhaustion_escalates_at_the_verify_gate() {
+        let (mut machine, _) = ExecutionMachine::new(LIMITS, &digest(1), &digest(2), &digest(3));
+        machine
+            .advance(completed(
+                ExecStage::Code,
+                StageVerdict::Report,
+                &[(PATCH_ARTIFACT, 0x10)],
+            ))
+            .unwrap();
+        for round in 0..2u8 {
+            machine
+                .advance(completed(
+                    ExecStage::Verify,
+                    StageVerdict::Fail,
+                    &[(VERIFY_REPORT_ARTIFACT, 0x20 + round)],
+                ))
+                .unwrap();
+            machine
+                .advance(MachineEvent::FindingsReady {
+                    digest: digest(0x40 + round),
+                })
+                .unwrap();
+            machine
+                .advance(completed(
+                    ExecStage::Fix,
+                    StageVerdict::Report,
+                    &[(PATCH_ARTIFACT, 0x50 + round)],
+                ))
+                .unwrap();
+        }
+        let terminal = machine
+            .advance(completed(
+                ExecStage::Verify,
+                StageVerdict::Fail,
+                &[(VERIFY_REPORT_ARTIFACT, 0x2f)],
+            ))
+            .unwrap();
+        match terminal {
+            Directive::Escalated {
+                gate,
+                iterations,
+                defects,
+            } => {
+                assert_eq!(gate, "verify");
+                assert_eq!(iterations, 3);
+                assert_eq!(
+                    defects,
+                    vec![format!(
+                        "verify-fail-exhaustion: verify failed 3 consecutive times; \
+                         latest report {}",
+                        digest(0x2f)
+                    )]
+                );
+            }
+            other => panic!("expected escalation, got {other:?}"),
+        }
+        assert_eq!(machine.review_holds(), 0, "review budget never consumed");
+    }
+
+    /// MAMBO-3-49 AC3: the verify-FAIL budget counts CONSECUTIVE fails —
+    /// a verify PASS resets the counter, so a later round gets the full
+    /// budget again.
+    #[test]
+    fn verify_fail_counter_resets_on_a_pass_between_rounds() {
+        let (mut machine, _) = ExecutionMachine::new(LIMITS, &digest(1), &digest(2), &digest(3));
+        machine
+            .advance(completed(
+                ExecStage::Code,
+                StageVerdict::Report,
+                &[(PATCH_ARTIFACT, 0x10)],
+            ))
+            .unwrap();
+        // Two fails (one short of the budget), then a pass.
+        for round in 0..2u8 {
+            machine
+                .advance(completed(
+                    ExecStage::Verify,
+                    StageVerdict::Fail,
+                    &[(VERIFY_REPORT_ARTIFACT, 0x20 + round)],
+                ))
+                .unwrap();
+            machine
+                .advance(MachineEvent::FindingsReady {
+                    digest: digest(0x40 + round),
+                })
+                .unwrap();
+            machine
+                .advance(completed(
+                    ExecStage::Fix,
+                    StageVerdict::Report,
+                    &[(PATCH_ARTIFACT, 0x50 + round)],
+                ))
+                .unwrap();
+        }
+        assert_eq!(machine.verify_fails(), 2);
+        machine
+            .advance(completed(
+                ExecStage::Verify,
+                StageVerdict::Pass,
+                &[(VERIFY_REPORT_ARTIFACT, 0x22)],
+            ))
+            .unwrap();
+        assert_eq!(machine.verify_fails(), 0);
+        // A later review HOLD re-enters fix → verify; the fresh FAIL is
+        // round 1 of a NEW consecutive run, not exhaustion.
+        machine
+            .advance(completed(
+                ExecStage::Review,
+                StageVerdict::Hold,
+                &[(REVIEW_FINDINGS_ARTIFACT, 0x60)],
+            ))
+            .unwrap();
+        machine
+            .advance(completed(
+                ExecStage::Fix,
+                StageVerdict::Report,
+                &[(PATCH_ARTIFACT, 0x61)],
+            ))
+            .unwrap();
+        let directive = machine
+            .advance(completed(
+                ExecStage::Verify,
+                StageVerdict::Fail,
+                &[(VERIFY_REPORT_ARTIFACT, 0x62)],
+            ))
+            .unwrap();
+        assert_eq!(
+            directive,
+            Directive::TransformVerifyFailure {
+                verify_report_digest: digest(0x62),
+                patch_digest: digest(0x61),
+                verify_attempt: 4,
+            },
+            "a fail after a pass transforms instead of escalating"
+        );
+        assert_eq!(machine.verify_fails(), 1);
+    }
+
+    /// MAMBO-3-49 AC2/AC3: every verify round is chain-recorded in the
+    /// terminal envelope as a deterministic check (`verify:attempt:<N>`
+    /// with the report digest), NEVER as a v1 stage record — the frozen
+    /// stageName vocabulary predates the verify stage.
+    #[test]
+    fn verify_rounds_land_in_deterministic_checks_not_stages() {
+        let now = DateTime::parse_from_rfc3339("2026-02-07T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let identity = EnvelopeIdentity {
+            request_id: Uuid::parse_str("01890a5d-ac96-774b-bcce-b302099a8057").unwrap(),
+            planning_request_id: Uuid::parse_str("01890a5d-ac96-774b-bcce-b302099a8058").unwrap(),
+            workflow_version: "execution-workflow.v1".to_owned(),
+            policy_version: "policy.v1".to_owned(),
+            target_refs: vec![format!("repo@{}", "a".repeat(40))],
+            risk_tier: RiskTier::T2,
+            budget_usd: 15.0,
+            binding_measures: vec![],
+            consumption: None,
+        };
+        let verify_stage = |attempt: u32, verdict: StageVerdict, report: u8| CompletedStageRecord {
+            stage: ExecStage::Verify,
+            stage_id: Uuid::parse_str("01890a5d-ac96-774b-bcce-b302099a8059").unwrap(),
+            attempt,
+            verdict,
+            started_at: now,
+            ended_at: now,
+            inputs: vec![NamedDigest::new("patch", &digest(0x10))],
+            artifacts: vec![NamedDigest::new(VERIFY_REPORT_ARTIFACT, &digest(report))],
+            invocations: vec![],
+            performer: None,
+        };
+        let stages = vec![
+            verify_stage(1, StageVerdict::Fail, 0x20),
+            verify_stage(2, StageVerdict::Pass, 0x21),
+        ];
+        let outcome = TerminalOutcome::Escalated {
+            gate: "review".to_owned(),
+            iterations: 3,
+            defects: vec!["review-hold-exhaustion: review held 3 times".to_owned()],
+        };
+        let envelope = build_terminal_envelope(&identity, &stages, &outcome);
+        assert!(
+            envelope.stages.is_empty(),
+            "verify never lands in v1 stage records"
+        );
+        let checks = envelope.checks.expect("verify rounds recorded as checks");
+        let deterministic = checks.deterministic.expect("deterministic ledger");
+        assert_eq!(deterministic.len(), 2);
+        assert_eq!(deterministic[0].name, "verify:attempt:1");
+        assert_eq!(deterministic[0].result, CheckResultValue::Fail);
+        assert_eq!(
+            deterministic[0].detail.as_deref(),
+            Some(format!("verify-report.v1={}", digest(0x20)).as_str())
+        );
+        assert_eq!(deterministic[1].name, "verify:attempt:2");
+        assert_eq!(deterministic[1].result, CheckResultValue::Pass);
+        // Determinism: serializing twice yields identical bytes.
+        let first =
+            serde_json::to_vec(&build_terminal_envelope(&identity, &stages, &outcome)).unwrap();
+        let second =
+            serde_json::to_vec(&build_terminal_envelope(&identity, &stages, &outcome)).unwrap();
+        assert_eq!(first, second);
     }
 }

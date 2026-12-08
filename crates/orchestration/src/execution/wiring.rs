@@ -64,6 +64,7 @@ pub struct ExecutionRuntime {
     pub checkout_root: PathBuf,
     pub routing_table_path: PathBuf,
     pub test_commands_path: PathBuf,
+    pub verification_profiles_path: PathBuf,
     pub harness_path: PathBuf,
     pub plane_a_config_path: PathBuf,
     pub workspace_root: PathBuf,
@@ -91,6 +92,11 @@ impl ExecutionRuntime {
             |_| repository_root.join("config/test-commands.v2.toml"),
             Into::into,
         );
+        let verification_profiles_path = std::env::var("MAMBO_VERIFICATION_PROFILES_PATH")
+            .map_or_else(
+                |_| repository_root.join("config/verification-profiles.v1.toml"),
+                Into::into,
+            );
         let harness_path = std::env::var("MAMBO_HARNESS_PATH").map_or_else(
             |_| repository_root.join("config/harness.v1.toml"),
             Into::into,
@@ -109,6 +115,7 @@ impl ExecutionRuntime {
             checkout_root,
             routing_table_path,
             test_commands_path,
+            verification_profiles_path,
             harness_path,
             plane_a_config_path,
             workspace_root,
@@ -150,11 +157,12 @@ impl ExecutionRuntime {
     }
 
     /// Engine configuration from durable sources only: loop limits from the
-    /// frozen review/test contracts, budget from the committed routing
+    /// review/test/verify contracts, budget from the committed routing
     /// table's `request_budget_defaults.execution_usd`.
     pub fn engine_config(&self) -> Result<EngineConfig, String> {
         let review = self.load_contract("review")?;
         let test = self.load_contract("test")?;
+        let verify = self.load_contract("verify")?;
         let limits = LoopLimits {
             review_max_loops: u32::from(
                 review
@@ -166,6 +174,12 @@ impl ExecutionRuntime {
                 test.verdict_spec
                     .max_loops
                     .ok_or_else(|| "test contract carries no max_loops".to_owned())?,
+            ),
+            verify_max_loops: u32::from(
+                verify
+                    .verdict_spec
+                    .max_loops
+                    .ok_or_else(|| "verify contract carries no max_loops".to_owned())?,
             ),
         };
         let routing_text = std::fs::read_to_string(&self.routing_table_path).map_err(|error| {
@@ -285,7 +299,9 @@ fn event_attributes(event: &ExecutionEvent) -> Vec<(&'static str, AttributeValue
         ExecutionEvent::PatchMaterialized { head } => {
             vec![("head", AttributeValue::Text(head.clone()))]
         }
-        ExecutionEvent::AgentCompleted { success } | ExecutionEvent::TestCompleted { success } => {
+        ExecutionEvent::AgentCompleted { success }
+        | ExecutionEvent::TestCompleted { success }
+        | ExecutionEvent::VerifyCompleted { success } => {
             vec![("success", AttributeValue::Flag(*success))]
         }
         ExecutionEvent::SandboxQuiesced { timed_out } => {
@@ -686,7 +702,9 @@ impl StageDriver for RunnerStageDriver {
             Some((spans, stage_ref, scope))
         });
         let stage_span = stage_telemetry.as_ref().map(|(_, _, scope)| scope.clone());
-        if dispatch.stage == ExecStage::Test {
+        // Deterministic stages (test, verify) construct no facade and run
+        // no model (ADR-0003).
+        if matches!(dispatch.stage, ExecStage::Test | ExecStage::Verify) {
             let mut facade = NoFacade;
             self.run_blocking(
                 &contract,
@@ -733,7 +751,7 @@ impl StageDriver for RunnerStageDriver {
         stage: ExecStage,
         stage_id: Uuid,
     ) -> Result<StageAccounting, DriverFailure> {
-        if stage == ExecStage::Test {
+        if matches!(stage, ExecStage::Test | ExecStage::Verify) {
             return Ok(StageAccounting::default());
         }
         let accounting = query_stage_attribution(
@@ -889,8 +907,24 @@ pub async fn drive_execution(
             runtime.test_commands_path.display()
         )
     })?;
+    let verify_registry_toml =
+        std::fs::read(&runtime.verification_profiles_path).map_err(|error| {
+            format!(
+                "cannot read verification-profile registry {}: {error}",
+                runtime.verification_profiles_path.display()
+            )
+        })?;
 
-    let outcome = match admit(request, &approvals, &store, &evidence_store, &registry_toml).await {
+    let outcome = match admit(
+        request,
+        &approvals,
+        &store,
+        &evidence_store,
+        &registry_toml,
+        &verify_registry_toml,
+    )
+    .await
+    {
         Err(error) => {
             let refusal = admission_refusal(request, &config, &evidence_store, &error).await;
             close_pools(artifact_pool, factory_pool).await;
@@ -1295,6 +1329,29 @@ async fn fix_resume_facts(
         )
         .await
         .map_err(|error| format!("test-command persistence failed: {error}"))?;
+    // MAMBO-3-49: the resumed fix→verify loop needs the verify command,
+    // re-derived from the committed registry exactly like admission does
+    // (CAS puts are insert-only by digest, so replays converge).
+    let verify_registry_toml =
+        std::fs::read(&runtime.verification_profiles_path).map_err(|error| {
+            format!(
+                "cannot read verification-profile registry {}: {error}",
+                runtime.verification_profiles_path.display()
+            )
+        })?;
+    let verify_command_bytes = super::verification_profiles::resolve_verify_command(
+        &verify_registry_toml,
+        &target.repository,
+    )
+    .map_err(|error| format!("verify-command resolution failed: {error}"))?;
+    let verify_command_digest = store
+        .put(
+            &verify_command_bytes,
+            "application/json",
+            artifact_store::Provenance::Factory,
+        )
+        .await
+        .map_err(|error| format!("verify-command persistence failed: {error}"))?;
     Ok((
         FixResumeFacts {
             escalated,
@@ -1304,6 +1361,7 @@ async fn fix_resume_facts(
             budget_usd: config.budget_usd,
             ticket_digest,
             test_command_digest,
+            verify_command_digest,
             patch_digest,
             findings_digest,
             priors,
@@ -1472,6 +1530,7 @@ mod tests {
             },
             ExecutionEvent::AgentCompleted { success: true },
             ExecutionEvent::TestCompleted { success: false },
+            ExecutionEvent::VerifyCompleted { success: true },
             ExecutionEvent::WorkloadExecTimeout,
             ExecutionEvent::WorkloadExecTerminated,
             ExecutionEvent::SandboxQuiesced { timed_out: true },

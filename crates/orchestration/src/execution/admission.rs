@@ -16,9 +16,11 @@
 //!    `ticket_index` — the member's digest is derived from decomposition
 //!    content, never accepted from the caller.
 //! 6. Deterministic test-command resolution for the sole validated
-//!    repository key (E-SALSA-2-11-04).
+//!    repository key (E-SALSA-2-11-04), and deterministic
+//!    verification-profile resolution for the same key (MAMBO-3-49).
 //!
-//! The admitted bundle (ticket bytes, test-command bytes) is CAS-persisted
+//! The admitted bundle (ticket bytes, test-command bytes, verify-command
+//! bytes) is CAS-persisted
 //! so later stages consume digests, not ambient state, and the binding
 //! triple `{decomposition_digest, ticket_index, ticket_digest}` is recorded
 //! in terminal evidence by the machine.
@@ -34,6 +36,7 @@ use super::{
     ExecutionRequest, is_sha256_digest,
     test_commands::{self, TestCommandError},
     tickets::{self, TicketMember, TicketsError},
+    verification_profiles::{self, VerifyCommandError},
 };
 
 /// The sole validated execution target (FR1.8).
@@ -56,6 +59,8 @@ pub struct Admission {
     pub ticket_digest: String,
     /// CAS digest of the persisted `test-command.v2` bytes.
     pub test_command_digest: String,
+    /// CAS digest of the persisted `verify-command.v1` bytes (MAMBO-3-49).
+    pub verify_command_digest: String,
     /// Verified digest of the decomposition the member was selected from.
     pub decomposition_digest: String,
     /// Risk tier inherited from the planning run's terminal evidence — the
@@ -98,6 +103,8 @@ pub enum AdmissionError {
     Tickets(TicketsError),
     /// Deterministic test-command resolution failed (E-04).
     TestCommand(TestCommandError),
+    /// Deterministic verification-profile resolution failed (MAMBO-3-49).
+    VerifyCommand(VerifyCommandError),
     /// CAS persistence of the admitted bundle failed.
     Store(artifact_store::ArtifactStoreError),
     /// Evidence-store read failed while loading planning lineage.
@@ -120,6 +127,9 @@ impl std::fmt::Display for AdmissionError {
             Self::Tickets(error) => write!(formatter, "decomposition selection failed: {error}"),
             Self::TestCommand(error) => {
                 write!(formatter, "test-command resolution failed: {error}")
+            }
+            Self::VerifyCommand(error) => {
+                write!(formatter, "verify-command resolution failed: {error}")
             }
             Self::Store(error) => write!(formatter, "artifact persistence failed: {error}"),
             Self::Evidence(error) => write!(formatter, "evidence read failed: {error}"),
@@ -306,6 +316,7 @@ pub async fn admit(
     artifacts: &ArtifactStore,
     evidence: &EvidenceStore,
     registry_toml: &[u8],
+    verify_registry_toml: &[u8],
 ) -> Result<(Admission, contracts::EvidenceConsumptionV2), AdmissionError> {
     validate_request(request)?;
     let target = parse_sole_target(&request.target_refs)?;
@@ -360,9 +371,14 @@ pub async fn admit(
     .map_err(AdmissionError::Tickets)?;
 
     // (4) Deterministic test-command resolution for the sole validated
-    // repository key (E-04): exact-match lookup, no fallbacks.
+    // repository key (E-04): exact-match lookup, no fallbacks. The verify
+    // profile resolves identically (MAMBO-3-49): absent or malformed
+    // registry entries refuse admission BEFORE any dispatch.
     let test_command_bytes = test_commands::resolve_test_command(registry_toml, &target.repository)
         .map_err(AdmissionError::TestCommand)?;
+    let verify_command_bytes =
+        verification_profiles::resolve_verify_command(verify_registry_toml, &target.repository)
+            .map_err(AdmissionError::VerifyCommand)?;
 
     // (5) CAS-persist the admitted bundle so stages consume digests.
     let ticket_digest = artifacts
@@ -374,6 +390,14 @@ pub async fn admit(
         .put(&test_command_bytes, "application/json", Provenance::Factory)
         .await
         .map_err(AdmissionError::Store)?;
+    let verify_command_digest = artifacts
+        .put(
+            &verify_command_bytes,
+            "application/json",
+            Provenance::Factory,
+        )
+        .await
+        .map_err(AdmissionError::Store)?;
 
     Ok((
         Admission {
@@ -381,6 +405,7 @@ pub async fn admit(
             ticket,
             ticket_digest,
             test_command_digest,
+            verify_command_digest,
             decomposition_digest: request.decomposition_digest.clone(),
             risk_tier,
         },

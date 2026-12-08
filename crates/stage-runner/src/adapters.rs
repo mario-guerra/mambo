@@ -439,52 +439,63 @@ pub fn parse_test_commands(bytes: &[u8]) -> Result<Vec<TestCommand>, String> {
             ));
         }
     }
+    parse_command_list("test-command.v2", object)
+}
+
+/// The shared fail-closed `commands` grammar of the deterministic command
+/// artifacts (`test-command.v2`, `verify-command.v1`): a non-empty ordered
+/// array of objects each carrying exactly `argv` (a non-empty array of
+/// non-empty strings, executed directly — no shell ever parses it) and
+/// `cwd` (a clean relative path beneath the workspace, `"."` for the
+/// workspace root). `label` names the declaring artifact in every error.
+fn parse_command_list(
+    label: &str,
+    object: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Vec<TestCommand>, String> {
     let items = object
         .get("commands")
-        .ok_or_else(|| "test-command.v2 is missing commands".to_owned())?
+        .ok_or_else(|| format!("{label} is missing commands"))?
         .as_array()
-        .ok_or_else(|| "test-command.v2 commands must be an array".to_owned())?;
+        .ok_or_else(|| format!("{label} commands must be an array"))?;
     if items.is_empty() {
-        return Err("test-command.v2 commands must be non-empty".to_owned());
+        return Err(format!("{label} commands must be non-empty"));
     }
     let mut commands = Vec::with_capacity(items.len());
     for item in items {
         let entry = item
             .as_object()
-            .ok_or_else(|| "test-command.v2 commands elements must be objects".to_owned())?;
+            .ok_or_else(|| format!("{label} commands elements must be objects"))?;
         for key in entry.keys() {
             if key != "argv" && key != "cwd" {
-                return Err(format!(
-                    "test-command.v2 command has unsupported key {key:?}"
-                ));
+                return Err(format!("{label} command has unsupported key {key:?}"));
             }
         }
         let argv_items = entry
             .get("argv")
-            .ok_or_else(|| "test-command.v2 command is missing argv".to_owned())?
+            .ok_or_else(|| format!("{label} command is missing argv"))?
             .as_array()
-            .ok_or_else(|| "test-command.v2 command argv must be an array".to_owned())?;
+            .ok_or_else(|| format!("{label} command argv must be an array"))?;
         if argv_items.is_empty() {
-            return Err("test-command.v2 command argv must be non-empty".to_owned());
+            return Err(format!("{label} command argv must be non-empty"));
         }
         let mut argv = Vec::with_capacity(argv_items.len());
         for element in argv_items {
             let element = element
                 .as_str()
-                .ok_or_else(|| "test-command.v2 argv elements must be strings".to_owned())?;
+                .ok_or_else(|| format!("{label} argv elements must be strings"))?;
             if element.is_empty() {
-                return Err("test-command.v2 argv elements must be non-empty".to_owned());
+                return Err(format!("{label} argv elements must be non-empty"));
             }
             argv.push(element.to_owned());
         }
         let cwd = entry
             .get("cwd")
-            .ok_or_else(|| "test-command.v2 command is missing cwd".to_owned())?
+            .ok_or_else(|| format!("{label} command is missing cwd"))?
             .as_str()
-            .ok_or_else(|| "test-command.v2 command cwd must be a string".to_owned())?;
+            .ok_or_else(|| format!("{label} command cwd must be a string"))?;
         if !safe_relative_cwd(cwd) {
             return Err(format!(
-                "test-command.v2 cwd must be a clean relative path beneath the workspace, \
+                "{label} cwd must be a clean relative path beneath the workspace, \
                  got {cwd:?}"
             ));
         }
@@ -494,6 +505,46 @@ pub fn parse_test_commands(bytes: &[u8]) -> Result<Vec<TestCommand>, String> {
         });
     }
     Ok(commands)
+}
+
+/// Validated `verify-command.v1` contents (MAMBO-3-49): the registry
+/// profile id and the ORDERED verification command list. The clean-pass
+/// criterion is exit 0 for every command — the harness's own
+/// warnings-as-errors flags do the "clean" half.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyCommands {
+    pub profile: String,
+    pub commands: Vec<TestCommand>,
+}
+
+/// Parse `verify-command.v1` fail-closed (MAMBO-3-49, same posture as
+/// [`parse_test_commands`]): a JSON object with exactly `profile` (a
+/// non-empty string identifying the registry profile) and `commands` (the
+/// shared ordered command-list grammar). No fallback shapes.
+pub fn parse_verify_commands(bytes: &[u8]) -> Result<VerifyCommands, String> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|error| format!("verify-command.v1 is not valid JSON: {error}"))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| "verify-command.v1 must be a JSON object".to_owned())?;
+    for key in object.keys() {
+        if key != "profile" && key != "commands" {
+            return Err(format!("verify-command.v1 has unsupported key {key:?}"));
+        }
+    }
+    let profile = object
+        .get("profile")
+        .ok_or_else(|| "verify-command.v1 is missing profile".to_owned())?
+        .as_str()
+        .ok_or_else(|| "verify-command.v1 profile must be a string".to_owned())?;
+    if profile.trim().is_empty() {
+        return Err("verify-command.v1 profile must be non-empty".to_owned());
+    }
+    let commands = parse_command_list("verify-command.v1", object)?;
+    Ok(VerifyCommands {
+        profile: profile.to_owned(),
+        commands,
+    })
 }
 
 /// Shell-free `docker exec` argv for a deterministic test command: direct

@@ -32,6 +32,10 @@
     {
       "name": "fix-diff",
       "artifact_ref": "patch-diff.v1"
+    },
+    {
+      "name": "verify-report",
+      "artifact_ref": "verify-report.v1"
     }
   ],
   "expected_outputs": [

@@ -40,7 +40,7 @@ use super::{
         CompletedOperation, CompletionDisposition, DispatchState, ExecutionStateError,
         OperationOutput, PendingClaim,
     },
-    transformer::transform_failed_test_report,
+    transformer::{transform_failed_test_report, transform_failed_verify_report},
 };
 
 /// A successful stage run as the driver reports it. Everything evidential
@@ -295,6 +295,7 @@ where
         config.limits,
         &admission.ticket_digest,
         &admission.test_command_digest,
+        &admission.verify_command_digest,
     );
     let mut records: Vec<CompletedStageRecord> = Vec::new();
     let terminal_outcome = drive_machine(
@@ -525,6 +526,47 @@ where
                     .claim(
                         request_id,
                         &format!("request:test:findings:attempt:{}", machine.test_fails()),
+                        &digest,
+                    )
+                    .await?;
+                directive = machine.advance(MachineEvent::FindingsReady { digest })?;
+            }
+            // MAMBO-3-49 AC2: the deterministic verify-FAIL bridge. Keyed
+            // on the monotonic verify attempt (NOT the consecutive-FAIL
+            // counter, which resets on PASS), so every verify round claims
+            // a distinct findings key.
+            Directive::TransformVerifyFailure {
+                ref verify_report_digest,
+                ref patch_digest,
+                verify_attempt,
+            } => {
+                let report_bytes = blobs
+                    .get(verify_report_digest)
+                    .await
+                    .map_err(EngineError::Blob)?
+                    .ok_or_else(|| {
+                        EngineError::Blob(format!(
+                            "failed verify report {verify_report_digest} is not in the CAS"
+                        ))
+                    })?;
+                let findings = transform_failed_verify_report(
+                    &report_bytes,
+                    verify_report_digest,
+                    patch_digest,
+                )
+                .map_err(|error| {
+                    EngineError::Protocol(format!(
+                        "deterministic verify transformer refused the persisted report: {error}"
+                    ))
+                })?;
+                let digest = blobs
+                    .put(&findings, "application/json")
+                    .await
+                    .map_err(EngineError::Blob)?;
+                state
+                    .claim(
+                        request_id,
+                        &format!("request:verify:findings:attempt:{verify_attempt}"),
                         &digest,
                     )
                     .await?;
@@ -764,6 +806,7 @@ mod tests {
             },
             ticket_digest: digest_of(0xb0),
             test_command_digest: digest_of(0xb1),
+            verify_command_digest: digest_of(0xb2),
             decomposition_digest: digest_of(0xa1),
             risk_tier: RiskTier::T2,
         }
@@ -774,6 +817,7 @@ mod tests {
             limits: LoopLimits {
                 review_max_loops: 3,
                 test_max_loops: 2,
+                verify_max_loops: 3,
             },
             workflow_version: "execution-workflow.v1".to_owned(),
             policy_version: "policy.v1".to_owned(),
@@ -1012,6 +1056,7 @@ mod tests {
     struct ScriptedDriver {
         script: Vec<Result<DriverStageOutcome, DriverFailure>>,
         log: Vec<(ExecStage, u32)>,
+        dispatched_inputs: Vec<Vec<NamedDigest>>,
     }
 
     impl ScriptedDriver {
@@ -1019,6 +1064,7 @@ mod tests {
             Self {
                 script,
                 log: Vec::new(),
+                dispatched_inputs: Vec::new(),
             }
         }
     }
@@ -1044,6 +1090,7 @@ mod tests {
             _stage_id: Uuid,
         ) -> Result<DriverStageOutcome, DriverFailure> {
             self.log.push((dispatch.stage, dispatch.attempt));
+            self.dispatched_inputs.push(dispatch.inputs.clone());
             if self.script.is_empty() {
                 panic!("driver invoked beyond its script: {:?}", dispatch.stage);
             }
@@ -1056,7 +1103,7 @@ mod tests {
             _stage_id: Uuid,
         ) -> Result<StageAccounting, DriverFailure> {
             Ok(match stage {
-                ExecStage::Test => StageAccounting::default(),
+                ExecStage::Test | ExecStage::Verify => StageAccounting::default(),
                 _ => StageAccounting {
                     performer: Some("fake-model".to_owned()),
                     invocations: vec![invocation()],
@@ -1067,7 +1114,13 @@ mod tests {
 
     use stage_runner::execution::{
         PATCH_ARTIFACT, REVIEW_ARTIFACT, REVIEW_FINDINGS_ARTIFACT, TEST_REPORT_ARTIFACT,
+        VERIFY_REPORT_ARTIFACT,
     };
+
+    /// A passing verify round carrying the given report digest byte.
+    fn verify_passed(byte: u8) -> Result<DriverStageOutcome, DriverFailure> {
+        ok_outcome(StageVerdict::Pass, &[(VERIFY_REPORT_ARTIFACT, byte)])
+    }
 
     #[tokio::test]
     async fn happy_path_converges_claims_and_appends_valid_evidence() {
@@ -1077,6 +1130,7 @@ mod tests {
         let evidence_port = FakeEvidence::default();
         let mut driver = ScriptedDriver::new(vec![
             ok_outcome(StageVerdict::Report, &[(PATCH_ARTIFACT, 0x10)]),
+            verify_passed(0x15),
             ok_outcome(
                 StageVerdict::Go,
                 &[(REVIEW_ARTIFACT, 0x11), (REVIEW_FINDINGS_ARTIFACT, 0x12)],
@@ -1109,6 +1163,7 @@ mod tests {
             driver.log,
             vec![
                 (ExecStage::Code, 1),
+                (ExecStage::Verify, 1),
                 (ExecStage::Review, 1),
                 (ExecStage::Test, 1)
             ]
@@ -1117,6 +1172,10 @@ mod tests {
         assert_eq!(
             claims.get("request:code:patch.v1:attempt:1"),
             Some(&digest_of(0x10))
+        );
+        assert_eq!(
+            claims.get("request:verify:verify-report.v1:attempt:1"),
+            Some(&digest_of(0x15))
         );
         assert_eq!(
             claims.get("request:test:result-tree.v1:attempt:1"),
@@ -1186,6 +1245,7 @@ mod tests {
 
         let mut driver = ScriptedDriver::new(vec![
             ok_outcome(StageVerdict::Report, &[(PATCH_ARTIFACT, 0x10)]),
+            verify_passed(0x15),
             ok_outcome(StageVerdict::Go, &[(REVIEW_FINDINGS_ARTIFACT, 0x12)]),
             // First test run fails with the seeded report digest.
             Ok(DriverStageOutcome {
@@ -1194,6 +1254,7 @@ mod tests {
                 cleanup_failed: false,
             }),
             ok_outcome(StageVerdict::Report, &[(PATCH_ARTIFACT, 0x20)]),
+            verify_passed(0x25),
             ok_outcome(StageVerdict::Go, &[(REVIEW_FINDINGS_ARTIFACT, 0x21)]),
             ok_outcome(
                 StageVerdict::Pass,
@@ -1222,9 +1283,11 @@ mod tests {
             driver.log,
             vec![
                 (ExecStage::Code, 1),
+                (ExecStage::Verify, 1),
                 (ExecStage::Review, 1),
                 (ExecStage::Test, 1),
                 (ExecStage::Fix, 1),
+                (ExecStage::Verify, 2),
                 (ExecStage::Review, 2),
                 (ExecStage::Test, 2),
             ]
@@ -1251,6 +1314,256 @@ mod tests {
         );
         assert_eq!(value["findings"][0]["test_report"], report_digest);
         assert_eq!(value["findings"][0]["patch"], digest_of(0x10));
+    }
+
+    /// A failed `verify-report.v1` fixture: the fmt gate broke, everything
+    /// else never ran. Shaped exactly like the stage runner's report.
+    fn failed_verify_report() -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "schema_version": "verify-report.v1",
+            "profile": "rust",
+            "verdict": "fail",
+            "commands": [{
+                "argv": ["cargo", "fmt", "--check"],
+                "cwd": "crates",
+                "exit_code": 1,
+                "verdict": "fail",
+                "duration_ms": 42,
+                "stdout": "Diff in src/lib.rs",
+                "stderr": "",
+                "stdout_digest": "sha256:aa",
+                "stderr_digest": "sha256:bb",
+            }],
+            "failure": "command 1 ([\"cargo\", \"fmt\", \"--check\"] in \"crates\") \
+                        failed with exit code 1; subsequent commands did not run",
+        }))
+        .unwrap()
+    }
+
+    /// MAMBO-3-49 AC1 + AC2 + AC5 (engine half, fixtures only — no live
+    /// database): the resolved verify-command list is CAS-persisted and its
+    /// digest rides every verify dispatch; a verify FAIL transforms into
+    /// verify-provenance findings for the fix stage WITHOUT consuming a
+    /// review attempt; the passing round then routes to review with the
+    /// `verify-report.v1` artifact among the review inputs; and every
+    /// verify round is chain-recorded in the terminal's deterministic
+    /// checks.
+    #[tokio::test]
+    async fn verify_fail_transforms_fixes_and_the_clean_round_reaches_review() {
+        let request = request();
+        let state = FakeState::default();
+        let blobs = FakeBlobs::default();
+        let evidence_port = FakeEvidence::default();
+
+        // AC5 dispatch half: the verify command the machine dispatches is
+        // the registry-resolved, CAS-persisted artifact — resolved here
+        // through the SHIPPED loader over the shipped profile shape.
+        let registry = br#"
+version = "verification-profiles.v1"
+
+[repositories."mario-guerra/mambo"]
+profile = "rust"
+commands = [
+    { argv = ["cargo", "fmt", "--check"], cwd = "crates" },
+    { argv = ["cargo", "test", "--workspace"], cwd = "crates" },
+]
+"#;
+        let verify_command_bytes = crate::execution::verification_profiles::resolve_verify_command(
+            registry,
+            "mario-guerra/mambo",
+        )
+        .unwrap();
+        let verify_command_digest = blobs.seed(&verify_command_bytes);
+        let mut admission = admission();
+        admission.verify_command_digest = verify_command_digest.clone();
+
+        // Seed the failed verify report the transformer must consume.
+        let report_digest = blobs.seed(&failed_verify_report());
+
+        let mut driver = ScriptedDriver::new(vec![
+            ok_outcome(StageVerdict::Report, &[(PATCH_ARTIFACT, 0x10)]),
+            // First verify round: unclean (the fmt fixture above).
+            Ok(DriverStageOutcome {
+                verdict: StageVerdict::Fail,
+                artifacts: vec![NamedDigest::new(VERIFY_REPORT_ARTIFACT, &report_digest)],
+                cleanup_failed: false,
+            }),
+            ok_outcome(StageVerdict::Report, &[(PATCH_ARTIFACT, 0x20)]),
+            verify_passed(0x25),
+            ok_outcome(StageVerdict::Go, &[(REVIEW_FINDINGS_ARTIFACT, 0x21)]),
+            ok_outcome(
+                StageVerdict::Pass,
+                &[(TEST_REPORT_ARTIFACT, 0x22), (RESULT_TREE_ARTIFACT, 0x23)],
+            ),
+        ]);
+        let terminal = run_execution(
+            &request,
+            &admission,
+            None,
+            &config(),
+            &mut driver,
+            &state,
+            &blobs,
+            &evidence_port,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            terminal.outcome,
+            TerminalOutcome::Converged {
+                result_tree_digest: digest_of(0x23)
+            }
+        );
+        // AC1: the verify failure routed to fix and back to verify; review
+        // ran ONCE, at attempt 1 — no review budget was consumed.
+        assert_eq!(
+            driver.log,
+            vec![
+                (ExecStage::Code, 1),
+                (ExecStage::Verify, 1),
+                (ExecStage::Fix, 1),
+                (ExecStage::Verify, 2),
+                (ExecStage::Review, 1),
+                (ExecStage::Test, 1),
+            ]
+        );
+        // AC5: both verify dispatches carried the CAS-persisted command
+        // digest, and the bytes behind it are the resolved registry entry.
+        for index in [1, 3] {
+            let inputs = &driver.dispatched_inputs[index];
+            assert!(
+                inputs
+                    .iter()
+                    .any(|input| input.name == "verify-command"
+                        && input.digest == verify_command_digest),
+                "verify dispatch {index} must carry the resolved command: {inputs:?}"
+            );
+        }
+        assert_eq!(
+            blobs.content.lock().unwrap().get(&verify_command_digest),
+            Some(&verify_command_bytes)
+        );
+        // AC2: the review dispatch consumed the PASSING verify report.
+        let review_inputs = &driver.dispatched_inputs[4];
+        assert!(
+            review_inputs
+                .iter()
+                .any(|input| input.name == "verify-report" && input.digest == digest_of(0x25)),
+            "review input must carry the passing verify report: {review_inputs:?}"
+        );
+
+        // The transformed findings were CAS-persisted and claimed under
+        // the verify-attempt key with verify provenance.
+        let claims = state.claims.lock().unwrap();
+        let findings_digest = claims
+            .get("request:verify:findings:attempt:1")
+            .expect("transformed verify findings claim")
+            .clone();
+        drop(claims);
+        let findings = blobs
+            .content
+            .lock()
+            .unwrap()
+            .get(&findings_digest)
+            .cloned()
+            .expect("findings bytes in CAS");
+        let value: serde_json::Value = serde_json::from_slice(&findings).unwrap();
+        assert_eq!(value["verdict"], "HOLD");
+        assert_eq!(
+            value["findings"][0]["source"],
+            "deterministic-verify-transformer"
+        );
+        assert_eq!(value["findings"][0]["verify_report"], report_digest);
+        assert_eq!(value["findings"][0]["patch"], digest_of(0x10));
+
+        // Chain evidence: both verify rounds land in the validated
+        // terminal's deterministic checks, not in its stage records.
+        let envelope: serde_json::Value = serde_json::from_slice(&terminal.envelope).unwrap();
+        let checks = envelope["checks"]["deterministic"].as_array().unwrap();
+        assert_eq!(checks.len(), 2);
+        assert_eq!(checks[0]["name"], "verify:attempt:1");
+        assert_eq!(checks[0]["result"], "fail");
+        assert_eq!(
+            checks[0]["detail"],
+            format!("verify-report.v1={report_digest}")
+        );
+        assert_eq!(checks[1]["name"], "verify:attempt:2");
+        assert_eq!(checks[1]["result"], "pass");
+        assert!(
+            envelope["stages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|stage| stage["name"] != "verify"),
+            "verify never masquerades as a frozen-vocabulary stage record"
+        );
+    }
+
+    /// MAMBO-3-49 AC3: `max_loops` CONSECUTIVE verify failures escalate at
+    /// the `verify` gate with the named exhaustion reason, and the
+    /// escalation is chain-recorded in a terminal that passes the shipped
+    /// evidence validator.
+    #[tokio::test]
+    async fn verify_fail_exhaustion_escalates_and_is_chain_recorded() {
+        let request = request();
+        let state = FakeState::default();
+        let blobs = FakeBlobs::default();
+        let evidence_port = FakeEvidence::default();
+        let report_digest = blobs.seed(&failed_verify_report());
+        let verify_failed = || {
+            Ok(DriverStageOutcome {
+                verdict: StageVerdict::Fail,
+                artifacts: vec![NamedDigest::new(VERIFY_REPORT_ARTIFACT, &report_digest)],
+                cleanup_failed: false,
+            })
+        };
+        let mut driver = ScriptedDriver::new(vec![
+            ok_outcome(StageVerdict::Report, &[(PATCH_ARTIFACT, 0x10)]),
+            verify_failed(),
+            ok_outcome(StageVerdict::Report, &[(PATCH_ARTIFACT, 0x11)]),
+            verify_failed(),
+            ok_outcome(StageVerdict::Report, &[(PATCH_ARTIFACT, 0x12)]),
+            verify_failed(),
+        ]);
+        let terminal = run_execution(
+            &request,
+            &admission(),
+            None,
+            &config(),
+            &mut driver,
+            &state,
+            &blobs,
+            &evidence_port,
+        )
+        .await
+        .unwrap();
+        match &terminal.outcome {
+            TerminalOutcome::Escalated {
+                gate,
+                iterations,
+                defects,
+            } => {
+                assert_eq!(gate, "verify");
+                assert_eq!(*iterations, 3);
+                assert_eq!(
+                    defects[0],
+                    format!(
+                        "verify-fail-exhaustion: verify failed 3 consecutive times; \
+                         latest report {report_digest}"
+                    )
+                );
+            }
+            other => panic!("expected escalation, got {other:?}"),
+        }
+        // Chain-recorded: the appended terminal (already validated by the
+        // evidence port) carries the escalation and all three fail rounds.
+        let envelope: serde_json::Value = serde_json::from_slice(&terminal.envelope).unwrap();
+        assert_eq!(envelope["outcome"]["status"], "escalated");
+        assert_eq!(envelope["outcome"]["escalation"]["gate"], "verify");
+        assert_eq!(envelope["outcome"]["escalation"]["iterations"], 3);
+        let checks = envelope["checks"]["deterministic"].as_array().unwrap();
+        assert_eq!(checks.len(), 3);
+        assert!(checks.iter().all(|check| check["result"] == "fail"));
     }
 
     #[tokio::test]
@@ -1378,6 +1691,7 @@ mod tests {
         let evidence_port = FakeEvidence::default();
         let script = vec![
             ok_outcome(StageVerdict::Report, &[(PATCH_ARTIFACT, 0x10)]),
+            verify_passed(0x15),
             ok_outcome(StageVerdict::Go, &[(REVIEW_FINDINGS_ARTIFACT, 0x12)]),
             ok_outcome(
                 StageVerdict::Pass,
@@ -1428,10 +1742,13 @@ mod tests {
         let evidence_port = FakeEvidence::default();
         let mut driver = ScriptedDriver::new(vec![
             ok_outcome(StageVerdict::Report, &[(PATCH_ARTIFACT, 0x10)]),
+            verify_passed(0x31),
             ok_outcome(StageVerdict::Hold, &[(REVIEW_FINDINGS_ARTIFACT, 0x11)]),
             ok_outcome(StageVerdict::Report, &[(PATCH_ARTIFACT, 0x12)]),
+            verify_passed(0x32),
             ok_outcome(StageVerdict::Hold, &[(REVIEW_FINDINGS_ARTIFACT, 0x13)]),
             ok_outcome(StageVerdict::Report, &[(PATCH_ARTIFACT, 0x14)]),
+            verify_passed(0x33),
             ok_outcome(StageVerdict::Hold, &[(REVIEW_FINDINGS_ARTIFACT, 0x15)]),
         ]);
         let terminal = run_execution(

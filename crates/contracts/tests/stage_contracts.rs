@@ -50,6 +50,19 @@ fn patched_for_frozen_schema(contract: &Value) -> Value {
     patched
 }
 
+/// MAMBO-3-49, same Amendment A4 posture as the `product` stage: the frozen
+/// `stage-contract.v0` vocabulary predates the deterministic `verify`
+/// stage. The typed Rust loader is the runtime validation authority; until
+/// the schema vocabulary is amended, the frozen-schema check runs on a copy
+/// patched to the in-vocabulary deterministic `test` name — verify's
+/// pass-fail verdict spec, deterministic kind, and every other schema
+/// constraint stay enforced byte-for-byte.
+fn verify_patched_for_frozen_schema(contract: &Value) -> Value {
+    let mut patched = contract.clone();
+    patched["name"] = Value::from("test");
+    patched
+}
+
 fn repository_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
@@ -101,6 +114,8 @@ fn all_stage_contracts_validate_and_reference_hashed_skills() {
         };
         let schema_instance = if contract["name"] == "product" {
             patched_for_frozen_schema(&contract)
+        } else if contract["name"] == "verify" {
+            verify_patched_for_frozen_schema(&contract)
         } else {
             contract.clone()
         };
@@ -153,6 +168,7 @@ fn all_stage_contracts_validate_and_reference_hashed_skills() {
         "revise",
         "test",
         "tickets",
+        "verify",
     ];
     assert_eq!(
         contracts.keys().map(String::as_str).collect::<Vec<_>>(),

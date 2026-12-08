@@ -61,7 +61,7 @@
 //!   N — it never increases [`MAX_GRANTED_REVIEW_LOOPS`] and never stacks.
 
 use contracts::{
-    AcceptanceBasis, EscalationRecordV1, EvidenceEnvelopeV2, EvidenceOutcomeV2,
+    AcceptanceBasis, CheckResultValue, EscalationRecordV1, EvidenceEnvelopeV2, EvidenceOutcomeV2,
     EvidenceRequestTypeV1, ExceptionKind, OutcomeStatus, PolicyException, StageNameV1,
     StageVerdict,
 };
@@ -79,7 +79,7 @@ use super::{
     },
     machine::{
         CompletedStageRecord, ExecStage, ExecutionMachine, FixResumePriors, LoopLimits,
-        MachineError, NamedDigest, StageDispatch, TerminalOutcome, stage_record,
+        MachineError, NamedDigest, StageDispatch, TerminalOutcome, stage_record, verify_check,
     },
     persistence::{CompletionDisposition, DispatchState, OperationOutput},
 };
@@ -462,7 +462,39 @@ pub fn latest_held_review_attempt(escalated: &EvidenceEnvelopeV2) -> Result<u32,
 /// review holds count the hold-verdict reviews, and test fails count the
 /// fail-verdict tests — exactly the counters the machine carried when it
 /// escalated, so the resumed dispatch keys continue the sequence.
+///
+/// Verify priors (MAMBO-3-49) come from the terminal's
+/// `checks.deterministic` entries (`verify:attempt:<N>` — the frozen v1
+/// stageName vocabulary predates the verify stage, so verify rounds never
+/// land in `stages`): `verify_attempts` is the highest recorded attempt
+/// and `verify_fails` the TRAILING consecutive fails in attempt order
+/// (the machine's counter resets on PASS). Pre-verify terminals carry no
+/// such checks and restore zeros.
 pub fn fix_resume_priors(escalated: &EvidenceEnvelopeV2) -> Result<FixResumePriors, String> {
+    let mut verify_rounds: Vec<(u32, bool)> = escalated
+        .checks
+        .as_ref()
+        .and_then(|checks| checks.deterministic.as_ref())
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|check| {
+                    let attempt: u32 = check.name.strip_prefix("verify:attempt:")?.parse().ok()?;
+                    Some((attempt, check.result == CheckResultValue::Pass))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    verify_rounds.sort_unstable_by_key(|(attempt, _)| *attempt);
+    let verify_attempts = verify_rounds.last().map_or(0, |(attempt, _)| *attempt);
+    let verify_fails = u32::try_from(
+        verify_rounds
+            .iter()
+            .rev()
+            .take_while(|(_, passed)| !passed)
+            .count(),
+    )
+    .map_err(|_| "verify-fail count is out of range".to_owned())?;
     let highest_attempt = |name: StageNameV1| -> Result<u32, String> {
         let highest = escalated
             .stages
@@ -484,10 +516,12 @@ pub fn fix_resume_priors(escalated: &EvidenceEnvelopeV2) -> Result<FixResumePrio
     Ok(FixResumePriors {
         review_holds: verdict_count(StageNameV1::Review, StageVerdict::Hold)?,
         test_fails: verdict_count(StageNameV1::Test, StageVerdict::Fail)?,
+        verify_fails,
         code_attempts: highest_attempt(StageNameV1::Code)?,
         review_attempts: highest_attempt(StageNameV1::Review)?,
         fix_attempts: highest_attempt(StageNameV1::Fix)?,
         test_attempts: highest_attempt(StageNameV1::Test)?,
+        verify_attempts,
     })
 }
 
@@ -569,8 +603,8 @@ pub fn resumed_terminal_envelope(
     outcome: &TerminalOutcome,
 ) -> EvidenceEnvelopeV2 {
     let mut envelope = escalated.clone();
-    if let Some(stage) = test_stage {
-        envelope.stages.push(stage_record(stage));
+    if let Some(record) = test_stage.and_then(stage_record) {
+        envelope.stages.push(record);
     }
     let mut measures = escalated.outcome.measures.clone().unwrap_or_default();
     measures.push(resume_basis_measure(disposition_digest));
@@ -687,6 +721,9 @@ pub struct FixResumeFacts {
     pub budget_usd: f64,
     pub ticket_digest: String,
     pub test_command_digest: String,
+    /// The re-derived `verify-command.v1` digest (MAMBO-3-49, committed
+    /// verification-profile registry) the resumed fix→verify loop consumes.
+    pub verify_command_digest: String,
     pub patch_digest: String,
     pub findings_digest: String,
     pub priors: FixResumePriors,
@@ -741,7 +778,25 @@ pub fn fix_resumed_terminal_envelope(
 ) -> EvidenceEnvelopeV2 {
     let mut envelope = escalated.clone();
     for stage in stages {
-        envelope.stages.push(stage_record(stage));
+        if let Some(record) = stage_record(stage) {
+            envelope.stages.push(record);
+        }
+    }
+    // MAMBO-3-49: resumed verify rounds extend the terminal's
+    // deterministic-checks ledger, so every verify round across the whole
+    // chain stays recorded.
+    let new_verify_checks: Vec<contracts::CheckResult> =
+        stages.iter().filter_map(verify_check).collect();
+    if !new_verify_checks.is_empty() {
+        let checks = envelope.checks.get_or_insert(contracts::Checks {
+            deterministic: None,
+            probabilistic: None,
+            independent: None,
+        });
+        checks
+            .deterministic
+            .get_or_insert_with(Vec::new)
+            .extend(new_verify_checks);
     }
     let added_cost: f64 = stages
         .iter()
@@ -882,11 +937,13 @@ where
             .review_max_loops
             .saturating_add(facts.granted_review_loops),
         test_max_loops: facts.limits.test_max_loops,
+        verify_max_loops: facts.limits.verify_max_loops,
     };
     let (mut machine, directive) = ExecutionMachine::resume_at_fix(
         limits,
         &facts.ticket_digest,
         &facts.test_command_digest,
+        &facts.verify_command_digest,
         &facts.patch_digest,
         &facts.findings_digest,
         facts.priors,
@@ -1246,6 +1303,12 @@ mod tests {
         chrono::DateTime::from_timestamp_micros(1_770_000_000_000_000 + offset).unwrap()
     }
 
+    /// Fixture records all use frozen-vocabulary stages, so the Option
+    /// returned by [`stage_record`] always carries a record here.
+    fn stage_record_v1(stage: &CompletedStageRecord) -> contracts::StageRecordV1 {
+        stage_record(stage).expect("fixture stage is in the frozen v1 vocabulary")
+    }
+
     fn test_stage_record(attempt: u32, verdict: StageVerdict) -> CompletedStageRecord {
         CompletedStageRecord {
             stage: ExecStage::Test,
@@ -1272,10 +1335,10 @@ mod tests {
         let mut escalated = escalated_fixture("fix");
         escalated
             .stages
-            .push(stage_record(&test_stage_record(1, StageVerdict::Fail)));
+            .push(stage_record_v1(&test_stage_record(1, StageVerdict::Fail)));
         escalated
             .stages
-            .push(stage_record(&test_stage_record(2, StageVerdict::Fail)));
+            .push(stage_record_v1(&test_stage_record(2, StageVerdict::Fail)));
         assert_eq!(next_test_attempt(&escalated), 3);
     }
 
@@ -1740,7 +1803,7 @@ mod tests {
 
     // ---------------- fix-stage resume (gap #73) ----------------
 
-    use stage_runner::execution::PATCH_ARTIFACT;
+    use stage_runner::execution::{PATCH_ARTIFACT, VERIFY_REPORT_ARTIFACT};
 
     fn model_invocation(cost: f64) -> contracts::ModelInvocation {
         contracts::ModelInvocation {
@@ -1790,37 +1853,37 @@ mod tests {
             disposition: None,
         });
         escalated.stages = vec![
-            stage_record(&probabilistic_record(
+            stage_record_v1(&probabilistic_record(
                 ExecStage::Code,
                 1,
                 StageVerdict::Report,
                 (PATCH_ARTIFACT, 0x10),
             )),
-            stage_record(&probabilistic_record(
+            stage_record_v1(&probabilistic_record(
                 ExecStage::Review,
                 1,
                 StageVerdict::Hold,
                 (REVIEW_FINDINGS_ARTIFACT, 0x21),
             )),
-            stage_record(&probabilistic_record(
+            stage_record_v1(&probabilistic_record(
                 ExecStage::Fix,
                 1,
                 StageVerdict::Report,
                 (PATCH_ARTIFACT, 0x30),
             )),
-            stage_record(&probabilistic_record(
+            stage_record_v1(&probabilistic_record(
                 ExecStage::Review,
                 2,
                 StageVerdict::Hold,
                 (REVIEW_FINDINGS_ARTIFACT, 0x22),
             )),
-            stage_record(&probabilistic_record(
+            stage_record_v1(&probabilistic_record(
                 ExecStage::Fix,
                 2,
                 StageVerdict::Report,
                 (PATCH_ARTIFACT, 0x31),
             )),
-            stage_record(&probabilistic_record(
+            stage_record_v1(&probabilistic_record(
                 ExecStage::Review,
                 3,
                 StageVerdict::Hold,
@@ -1840,10 +1903,12 @@ mod tests {
             limits: LoopLimits {
                 review_max_loops: 3,
                 test_max_loops: 2,
+                verify_max_loops: 3,
             },
             budget_usd: 10.0,
             ticket_digest: digest_of(0xb0),
             test_command_digest: digest_of(0x20),
+            verify_command_digest: digest_of(0x25),
             patch_digest: digest_of(0x31),
             findings_digest: digest_of(0x2f),
             priors,
@@ -1954,15 +2019,65 @@ mod tests {
             FixResumePriors {
                 review_holds: 3,
                 test_fails: 0,
+                verify_fails: 0,
                 code_attempts: 1,
                 review_attempts: 3,
                 fix_attempts: 2,
                 test_attempts: 0,
+                verify_attempts: 0,
             }
         );
         assert_eq!(latest_held_review_attempt(&escalated).unwrap(), 3);
         assert!(latest_held_review_attempt(&escalated_fixture("code")).is_err());
         assert_eq!(admitted_ticket_digest(&escalated).unwrap(), digest_of(0xb0));
+    }
+
+    /// MAMBO-3-49: verify priors restore from the terminal's deterministic
+    /// checks (verify rounds never land in frozen-vocabulary stage
+    /// records): `verify_attempts` is the highest recorded round and
+    /// `verify_fails` counts only the TRAILING consecutive fails — a pass
+    /// between rounds resets the machine's counter, so it resets here too.
+    #[test]
+    fn verify_priors_derive_from_the_deterministic_checks() {
+        let check = |attempt: u32, result: CheckResultValue| contracts::CheckResult {
+            name: format!("verify:attempt:{attempt}"),
+            result,
+            detail: Some(format!(
+                "verify-report.v1={}",
+                digest_of(0x60 + attempt as u8)
+            )),
+        };
+        let mut escalated = exhaustion_fixture();
+        escalated.checks = Some(contracts::Checks {
+            deterministic: Some(vec![
+                check(1, CheckResultValue::Fail),
+                check(2, CheckResultValue::Pass),
+                check(3, CheckResultValue::Fail),
+                check(4, CheckResultValue::Fail),
+            ]),
+            probabilistic: None,
+            independent: None,
+        });
+        let priors = fix_resume_priors(&escalated).unwrap();
+        assert_eq!(priors.verify_attempts, 4);
+        assert_eq!(
+            priors.verify_fails, 2,
+            "only the trailing consecutive fails count; the pass reset the counter"
+        );
+
+        // Foreign deterministic checks never masquerade as verify rounds.
+        escalated.checks = Some(contracts::Checks {
+            deterministic: Some(vec![contracts::CheckResult {
+                name: "lint:attempt:9".to_owned(),
+                result: CheckResultValue::Fail,
+                detail: None,
+            }]),
+            probabilistic: None,
+            independent: None,
+        });
+        let priors = fix_resume_priors(&escalated).unwrap();
+        assert_eq!(priors.verify_attempts, 0);
+        assert_eq!(priors.verify_fails, 0);
     }
 
     #[test]
@@ -2085,6 +2200,7 @@ mod tests {
         let evidence_port = FakeEvidence::default();
         let mut driver = ScriptedDriver::new(vec![
             ok_outcome(StageVerdict::Report, &[(PATCH_ARTIFACT, 0x40)]),
+            ok_outcome(StageVerdict::Pass, &[(VERIFY_REPORT_ARTIFACT, 0x45)]),
             ok_outcome(StageVerdict::Go, &[(REVIEW_FINDINGS_ARTIFACT, 0x41)]),
             ok_outcome(
                 StageVerdict::Pass,
@@ -2100,12 +2216,14 @@ mod tests {
                 result_tree_digest: digest_of(0x14)
             }
         );
-        // The take resumes where it stopped: fix attempt 3, review attempt
-        // 4 (the granted loop), then the first test attempt.
+        // The take resumes where it stopped: fix attempt 3, the first
+        // verify round (pre-verify terminals restore zero verify priors),
+        // review attempt 4 (the granted loop), then the first test attempt.
         assert_eq!(
             driver.log,
             vec![
                 (ExecStage::Fix, 3),
+                (ExecStage::Verify, 1),
                 (ExecStage::Review, 4),
                 (ExecStage::Test, 1)
             ]
@@ -2129,6 +2247,7 @@ mod tests {
         let evidence_port = FakeEvidence::default();
         let mut driver = ScriptedDriver::new(vec![
             ok_outcome(StageVerdict::Report, &[(PATCH_ARTIFACT, 0x40)]),
+            ok_outcome(StageVerdict::Pass, &[(VERIFY_REPORT_ARTIFACT, 0x45)]),
             ok_outcome(StageVerdict::Hold, &[(REVIEW_FINDINGS_ARTIFACT, 0x41)]),
         ]);
         let terminal = run_fix_resume(&facts, &mut driver, &state, &blobs, &evidence_port)
@@ -2172,6 +2291,7 @@ mod tests {
         let script = || {
             vec![
                 ok_outcome(StageVerdict::Report, &[(PATCH_ARTIFACT, 0x40)]),
+                ok_outcome(StageVerdict::Pass, &[(VERIFY_REPORT_ARTIFACT, 0x45)]),
                 ok_outcome(StageVerdict::Go, &[(REVIEW_FINDINGS_ARTIFACT, 0x41)]),
                 ok_outcome(
                     StageVerdict::Pass,
@@ -2430,6 +2550,7 @@ mod tests {
         let evidence_gen2 = FakeEvidence::default();
         let mut driver_gen2 = ScriptedDriver::new(vec![
             ok_outcome(StageVerdict::Report, &[(PATCH_ARTIFACT, 0x50)]),
+            ok_outcome(StageVerdict::Pass, &[(VERIFY_REPORT_ARTIFACT, 0x55)]),
             ok_outcome(StageVerdict::Go, &[(REVIEW_FINDINGS_ARTIFACT, 0x51)]),
             ok_outcome(
                 StageVerdict::Pass,
@@ -2457,6 +2578,7 @@ mod tests {
             driver_gen2.log,
             vec![
                 (ExecStage::Fix, 4),
+                (ExecStage::Verify, 1),
                 (ExecStage::Review, 4),
                 (ExecStage::Test, 1)
             ]

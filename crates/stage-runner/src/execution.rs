@@ -51,6 +51,10 @@ pub const PATCH_DIFF_ARTIFACT: &str = "patch-diff.v1";
 pub const REVIEW_ARTIFACT: &str = "review.v1";
 pub const REVIEW_FINDINGS_ARTIFACT: &str = "review-findings.v1";
 pub const TEST_REPORT_ARTIFACT: &str = "test-report.v2";
+/// Deterministic verify-stage report (MAMBO-3-49): machine-readable
+/// per-command results (argv, cwd, exit status, duration, output digests)
+/// plus the full captured output.
+pub const VERIFY_REPORT_ARTIFACT: &str = "verify-report.v1";
 /// Canonical post-PASS result tree (SALSA-2-11, defect 4): a `git archive`
 /// tar of the tested `HEAD` commit, exported from the quiesced workspace
 /// before cleanup and addressed by its CAS SHA-256 — never a Git object id.
@@ -194,6 +198,11 @@ pub enum ExecutionEvent {
     TestCompleted {
         success: bool,
     },
+    /// MAMBO-3-49: the deterministic verify stage's ordered command list
+    /// completed (green-and-clean only when every command exited 0).
+    VerifyCompleted {
+        success: bool,
+    },
     WorkloadExecTimeout,
     WorkloadExecTerminated,
     SandboxQuiesced {
@@ -281,6 +290,7 @@ impl ExecutionEvent {
             Self::HarnessSelected { .. } => "harness_selected",
             Self::AgentCompleted { .. } => "agent_completed",
             Self::TestCompleted { .. } => "test_completed",
+            Self::VerifyCompleted { .. } => "verify_completed",
             Self::WorkloadExecTimeout => "workload_exec_timeout",
             Self::WorkloadExecTerminated => "workload_exec_terminated",
             Self::SandboxQuiesced { .. } => "sandbox_quiesced",
@@ -408,6 +418,7 @@ pub enum ExecutionError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExecStage {
     Code,
+    Verify,
     Review,
     Fix,
     Test,
@@ -415,7 +426,7 @@ enum ExecStage {
 
 impl ExecStage {
     const fn is_probabilistic(self) -> bool {
-        !matches!(self, Self::Test)
+        !matches!(self, Self::Test | Self::Verify)
     }
 }
 
@@ -426,6 +437,10 @@ struct Prepared {
     /// Ordered `test-command.v2` list (SALSA-3-43): executed strictly in
     /// order; the first non-zero exit fails the stage.
     test_commands: Option<Vec<TestCommand>>,
+    /// Resolved `verify-command.v1` (MAMBO-3-49): the registry profile id
+    /// and the ordered verification command list, executed strictly in
+    /// order; the first non-zero exit fails the stage.
+    verify_commands: Option<adapters::VerifyCommands>,
     aux_inputs: BTreeMap<String, Vec<u8>>,
 }
 
@@ -436,6 +451,9 @@ struct CommandRun {
     command: TestCommand,
     success: bool,
     exit_code: Option<i32>,
+    /// Wall-clock supervision time of this command (MAMBO-3-49): recorded
+    /// for every deterministic command run, reported by `verify-report.v1`.
+    duration: Duration,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
 }
@@ -494,6 +512,7 @@ fn validate(request: &ExecutionRequest<'_>) -> Result<ExecStage, ExecutionFailur
     let tooling = |detail: String| ExecutionFailure::new(FailureTaxonomy::Tooling, detail);
     let stage = match contract.name {
         StageName::Code => ExecStage::Code,
+        StageName::Verify => ExecStage::Verify,
         StageName::Review => ExecStage::Review,
         StageName::Fix => ExecStage::Fix,
         StageName::Test => ExecStage::Test,
@@ -601,12 +620,16 @@ fn validate(request: &ExecutionRequest<'_>) -> Result<ExecStage, ExecutionFailur
         }
     } else {
         if contract.skill_ref.is_some() || contract.model_route.is_some() {
-            return Err(tooling(
-                "deterministic test stage must not carry skill or model route".to_owned(),
-            ));
+            return Err(tooling(format!(
+                "deterministic {} stage must not carry skill or model route",
+                contract.name.as_str()
+            )));
         }
         if contract.retry.class != RetryClass::None {
-            return Err(tooling("test stage retry class must be none".to_owned()));
+            return Err(tooling(format!(
+                "{} stage retry class must be none",
+                contract.name.as_str()
+            )));
         }
     }
     let declared: Vec<&str> = contract
@@ -634,6 +657,10 @@ fn validate(request: &ExecutionRequest<'_>) -> Result<ExecStage, ExecutionFailur
         ExecStage::Test => {
             required.push("patch");
             required.push("test-command");
+        }
+        ExecStage::Verify => {
+            required.push("patch");
+            required.push("verify-command");
         }
     }
     for name in required {
@@ -668,6 +695,7 @@ fn prepare(
     };
     let mut bundle = None;
     let mut test_commands = None;
+    let mut verify_commands = None;
     let mut aux_inputs = BTreeMap::new();
     for (name, digest) in &request.inputs {
         if name == "workspace" {
@@ -681,6 +709,12 @@ fn prepare(
             "test-command" => {
                 test_commands = Some(
                     adapters::parse_test_commands(&content)
+                        .map_err(|error| ExecutionFailure::new(FailureTaxonomy::Format, error))?,
+                );
+            }
+            "verify-command" => {
+                verify_commands = Some(
+                    adapters::parse_verify_commands(&content)
                         .map_err(|error| ExecutionFailure::new(FailureTaxonomy::Format, error))?,
                 );
             }
@@ -708,6 +742,7 @@ fn prepare(
         skill,
         bundle,
         test_commands,
+        verify_commands,
         aux_inputs,
     })
 }
@@ -1089,27 +1124,38 @@ fn execute(
     // same deadline (never synchronously awaited at start).
     let container = deps.sandbox.container_name();
 
-    // Observations. Test stage (SALSA-3-43): the ordered `test-command.v2`
-    // list runs strictly in order, each command supervised against the SAME
-    // stage deadline; the first non-zero exit stops the sequence. Agent
-    // stages: the single probabilistic workload exit.
+    // Observations. Deterministic stages — test (SALSA-3-43) and verify
+    // (MAMBO-3-49): the resolved ordered command list runs strictly in
+    // order, each command supervised against the SAME stage deadline; the
+    // first non-zero exit stops the sequence. Agent stages: the single
+    // probabilistic workload exit.
     let mut test_runs: Vec<CommandRun> = Vec::new();
     let mut exited: Option<AgentExit> = None;
     let mut workload_timed_out = false;
 
-    if stage == ExecStage::Test {
-        let commands = prepared
-            .test_commands
-            .clone()
-            .expect("validated test stage carries test commands");
+    if !stage.is_probabilistic() {
+        let commands = if stage == ExecStage::Test {
+            prepared
+                .test_commands
+                .clone()
+                .expect("validated test stage carries test commands")
+        } else {
+            prepared
+                .verify_commands
+                .as_ref()
+                .expect("validated verify stage carries verify commands")
+                .commands
+                .clone()
+        };
         for command in commands {
             let argv = adapters::test_exec_argv(&container, &command);
-            // The deterministic test stage never opens a transcript.
+            // Deterministic stages never open a transcript.
             let mut child = deps
                 .supervisor
                 .start(&argv, None)
                 .map_err(|error| tooling(format!("workload start failed: {error}")))?;
             deps.events.record(ExecutionEvent::WorkloadExecStarted);
+            let started = Instant::now();
             let wait = match child.wait_until(deadline) {
                 Ok(wait) => wait,
                 Err(error) => {
@@ -1140,6 +1186,7 @@ fn execute(
                         command,
                         success,
                         exit_code,
+                        duration: started.elapsed(),
                         stdout,
                         stderr,
                     });
@@ -1151,8 +1198,14 @@ fn execute(
         }
         if !workload_timed_out {
             let all_passed = test_runs.iter().all(|run| run.success);
-            deps.events.record(ExecutionEvent::TestCompleted {
-                success: all_passed,
+            deps.events.record(if stage == ExecStage::Test {
+                ExecutionEvent::TestCompleted {
+                    success: all_passed,
+                }
+            } else {
+                ExecutionEvent::VerifyCompleted {
+                    success: all_passed,
+                }
             });
         }
     } else {
@@ -1288,10 +1341,20 @@ fn execute(
         return Err(failure);
     }
 
-    // Deterministic test verdict comes from the exit statuses: pass
-    // requires every command in the ordered list to succeed (SALSA-3-43).
+    // Deterministic verdicts come from the exit statuses: pass requires
+    // every command in the ordered list to succeed (SALSA-3-43 test,
+    // MAMBO-3-49 verify).
     if stage == ExecStage::Test {
         return persist_test_report(deps, &workspace, &test_runs, None);
+    }
+    if stage == ExecStage::Verify {
+        let profile = prepared
+            .verify_commands
+            .as_ref()
+            .expect("validated verify stage carries verify commands")
+            .profile
+            .clone();
+        return persist_verify_report(deps, &profile, &test_runs);
     }
     let AgentExit {
         success,
@@ -1365,7 +1428,7 @@ fn execute(
             })
         }
         ExecStage::Review => persist_review_outputs(contract, &workspace, deps, requests_served),
-        ExecStage::Test => unreachable!("handled above"),
+        ExecStage::Test | ExecStage::Verify => unreachable!("handled above"),
     }
 }
 
@@ -1707,6 +1770,74 @@ fn persist_test_report(
         verdict,
         artifacts,
         head,
+        requests_served: 0,
+    })
+}
+
+/// Persist the `verify-report.v1` stage artifact (MAMBO-3-49): the ordered
+/// per-command observations — argv, cwd, exit code, verdict, duration, the
+/// FULL captured output, and the output digests — plus an explicit
+/// `failure` detail naming the failing command's identity. The overall
+/// verdict is `pass` only when at least one command ran and every command
+/// succeeded (green and clean: the registry commands carry their own
+/// warnings-as-errors flags, so exit 0 means zero warnings). Unlike the
+/// test stage, verify exports no result tree — digest-after-verify stays
+/// bound to the final test stage.
+fn persist_verify_report(
+    deps: &mut ExecutionDeps<'_>,
+    profile: &str,
+    runs: &[CommandRun],
+) -> Result<ExecutionReport, ExecutionFailure> {
+    let failure = runs
+        .iter()
+        .enumerate()
+        .find(|(_, run)| !run.success)
+        .map(|(index, run)| {
+            format!(
+                "command {} ({:?} in {:?}) failed with {}; subsequent \
+                 commands did not run",
+                index + 1,
+                run.command.argv,
+                run.command.cwd,
+                run.exit_code
+                    .map_or_else(|| "a signal".to_owned(), |code| format!("exit code {code}")),
+            )
+        });
+    let success = failure.is_none() && !runs.is_empty();
+    let commands: Vec<serde_json::Value> = runs
+        .iter()
+        .map(|run| {
+            serde_json::json!({
+                "argv": run.command.argv,
+                "cwd": run.command.cwd,
+                "exit_code": run.exit_code,
+                "verdict": if run.success { "pass" } else { "fail" },
+                "duration_ms": u64::try_from(run.duration.as_millis()).unwrap_or(u64::MAX),
+                "stdout": String::from_utf8_lossy(&run.stdout),
+                "stderr": String::from_utf8_lossy(&run.stderr),
+                "stdout_digest": crate::sha256_artifact_ref(&run.stdout),
+                "stderr_digest": crate::sha256_artifact_ref(&run.stderr),
+            })
+        })
+        .collect();
+    let report_json = serde_json::json!({
+        "schema_version": "verify-report.v1",
+        "profile": profile,
+        "verdict": if success { "pass" } else { "fail" },
+        "commands": commands,
+        "failure": failure,
+    });
+    let content = serde_json::to_vec(&report_json)
+        .map_err(|error| ExecutionFailure::new(FailureTaxonomy::Tooling, error.to_string()))?;
+    let artifact = put_artifact(deps, VERIFY_REPORT_ARTIFACT, &content, JSON_MEDIA_TYPE)?;
+    Ok(ExecutionReport {
+        verdict: if success {
+            StageVerdict::Pass
+        } else {
+            StageVerdict::Fail
+        },
+        artifacts: vec![artifact],
+        head: None,
         requests_served: 0,
     })
 }

@@ -1,0 +1,28 @@
+# Verification-profile registry (MAMBO-3-49, ADR-0013 mechanical core).
+#
+# Sole source of truth for the deterministic execution verify stage:
+# exact-match key = target repository (the substring before the final `@`
+# of the sole validated target ref), value = a profile id plus an ORDERED
+# list of {argv, cwd} commands. The clean-pass criterion is exit 0 for
+# every command, with the harness's own warnings-as-errors flags doing the
+# "clean" half. Resolution is a deterministic exact-key lookup — no
+# fallbacks, no precedence chains, no convention probing. Absent,
+# duplicate, or malformed entries fail closed BEFORE dispatch. No model
+# ever selects or edits a verify command.
+
+version = "verification-profiles.v1"
+
+[repositories."mario-guerra/mambo"]
+profile = "rust"
+
+[[repositories."mario-guerra/mambo".commands]]
+argv = ["cargo", "fmt", "--check"]
+cwd = "crates"
+
+[[repositories."mario-guerra/mambo".commands]]
+argv = ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]
+cwd = "crates"
+
+[[repositories."mario-guerra/mambo".commands]]
+argv = ["cargo", "test", "--workspace"]
+cwd = "crates"
