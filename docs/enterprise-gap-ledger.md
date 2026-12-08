@@ -605,3 +605,32 @@ proxy container) after `Running`, within the same bounded,
 deadline-supervised attempt budget; a proxy that runs but never
 accepts fails the launch with a typed error. Unit tests now model the
 refused-then-accepting window explicitly.
+
+## Gap #101 — The rebrand sweep could not see its own CI harness: locked workflow kept stale env keys (2026-12-07)
+
+**Discovered:** first CI run on pushed main after the MAMBO-7-01/7-02
+rebrand: all five gated admission scanner tests (`gh --test scanners`)
+failed in 0.00s. MAMBO-7-01 renamed the overrides `gh::scan` reads to
+`MAMBO_GITLEAKS_BIN` / `MAMBO_CARGO_DENY_BIN`, but the CI job in
+`.github/workflows/rust-ci.yml` still exported the `SALSA_*` names. The
+pinned binaries live in `RUNNER_TEMP`, not on `PATH`, so
+`ScannerConfig::resolve` found nothing and the shared test fixture
+panicked before any scanner logic ran.
+
+**Why the sweep missed it:** `.github/workflows/*` is a `.lockedfiles`
+glob, deliberately outside the rebrand lane's write scope, and nothing
+mechanically ties the env-var names the workflow exports to the names
+the code consumes. The rename landed green locally because local runs
+resolve the scanners from `PATH`, where the override names are never
+exercised.
+
+**Enterprise lesson:** renames that cross a privilege boundary (code an
+agent may edit vs. CI config it may not) need an explicit contract
+check, not a grep sweep. A consumer/producer pair split across that
+boundary will pass every local gate and fail only in the environment
+that exercises the override path.
+
+**Fix:** operator T3 ruling 2026-12-07 approved the two-key rename in
+the locked workflow; committed as `fix(ci)` with the ruling recorded in
+the commit message. The gated scanner job is the regression guard: any
+future env-name drift fails CI at setup, loudly.
