@@ -116,6 +116,22 @@ publication are MAMBO-3-47 and MAMBO-3-48.
 5. [ ] DoD: `cargo fmt --check`, `cargo clippy --workspace
    --all-targets -- -D warnings`, `cargo test --workspace` green from
    `crates/`.
+6. [ ] Test-liveness requirements (binding, learned from review of the
+   prior execution 51d5a3b6, findings sha256:4a746459… and
+   sha256:02176f0c…):
+   - Every test this ticket requires runs under a plain
+     `cargo test --workspace` from `crates/` — none may be marked
+     `#[ignore]` or gated behind feature flags, external services, or
+     environment variables absent from the repository test
+     environment.
+   - The validator and workflow cases exercise the persisted
+     `ArtifactStore` and the production `execute_tickets_stage` path
+     (not reimplementations or stubs of either).
+   - The passing index-binding case feeds the Gate-D-produced terminal
+     envelope through the established queue derivation
+     (`crates/runs`) and asserts the run derives
+     `awaiting-ratification` — in the same test, not only via the
+     pre-existing classifier fixture.
 
 ## 4. Out of scope
 
