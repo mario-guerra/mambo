@@ -142,9 +142,11 @@ happy-gate machinery.
      execute the credentialed tier; it MUST author those tests to the
      convention exactly, and the verified-facts report MUST list the
      precise command (env vars + `cargo test -- --ignored` filter) for
-     the operator, who executes the credentialed tier before merge as
-     an acceptance condition. No new store implementation, in-memory
-     stub of `ArtifactStore`, or new dependency is authorized.
+     the operator. The operator's execution of that tier is a
+     ratification-time operational check (§0.9), NOT an acceptance
+     condition of the builder commit. No new store implementation,
+     in-memory stub of `ArtifactStore`, or new dependency is
+     authorized.
    - **Builder routing and cost (Q2).** No model pin: the builder
      model is whatever the factory routing table of record assigns to
      T2 execution stages. The implementation cost envelope is the
@@ -189,6 +191,33 @@ happy-gate machinery.
      text, and these loader findings merge canonically (sorted,
      deduplicated) with the pure validator's findings into the single
      violation set.
+
+9. **Delivery boundary and pinned routing authority (clarification
+   round 8).**
+   - **Delivery boundary (Q1).** YES — AC6 is amended as asked:
+     acceptance of the builder commit is satisfied by (a) the
+     committed credentialed-tier tests authored exactly to the §0.7
+     convention and the §0.8 fidelity requirements, and (b) the
+     committed verified-facts report containing the exact
+     credentialed-tier command (env vars + filter). The operator's
+     execution of that command is a post-acceptance operational check
+     performed at ratification, outside this commit's acceptance
+     criteria; a failure there is handled by the operator as a new
+     defect, not by this ticket. Reviewers evaluate the credentialed
+     tests statically (fixture validity, §0.8 mutation-resistance,
+     convention conformance) — they do not require credentials.
+   - **Routing and budget authority (Q2).** The authoritative routing
+     table is `config/routing.v2.toml`, version string `routing.v2`,
+     at this ticket's pinned base commit. Under it: code and fix
+     stages route to `claude-sonnet-5` via the `anthropic-messages`
+     relay; review routes to `gpt-5.6-sol` (different-model
+     independence). The authoritative budgets are
+     `request_budget_defaults.execution_usd = 30.0` (USD) for the
+     execution request, the frozen per-stage envelopes in
+     `contracts/stages/*.v0.json` (code: 3600 s wall clock, $20,
+     10000 turns; fix and review per their own contracts), and the
+     `[daily_ceiling]` in the same routing table. This ticket changes
+     none of these and authorizes no overrides.
 
 ---
 
@@ -250,9 +279,11 @@ publication are MAMBO-3-47 and MAMBO-3-48.
      gated behind feature flags, external services, or environment
      variables. The ONLY authorized exception is the credentialed
      disposable-database tier defined in §0.7 (Q1), which follows the
-     repository's established `DisposableStore` convention; the
-     verified-facts report must give the exact operator command to run
-     that tier, and the operator runs it before merge.
+     repository's established `DisposableStore` convention. Delivery
+     is satisfied by the COMMITTED credentialed-tier tests plus the
+     verified-facts report's exact operator command (§0.9); the
+     operator's execution of that command is an operational check
+     outside this commit's acceptance.
    - The credentialed-tier cases (§0.7) exercise the persisted
      `ArtifactStore` and the production `execute_tickets_stage` path
      (not reimplementations or stubs of either).
