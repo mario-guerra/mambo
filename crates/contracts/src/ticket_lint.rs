@@ -97,6 +97,20 @@ pub const QUANT_LIMIT_KEYWORDS: [&str; 7] = [
     "cap", "ceiling", "cutoff", "limit", "budget", "timeout", "max",
 ];
 
+/// The TKT014 marker line (MAMBO-3-50): opens the optional
+/// authorized-test-removals block. The block is the single human escape
+/// hatch the verify stage's test-inventory guard honors, so its shape is
+/// lint-enforced at intake and parsed identically by the guard
+/// ([`authorized_test_removals`]).
+pub const AUTHORIZED_TEST_REMOVALS_MARKER: &str = "Authorized test removals:";
+
+/// The TKT015 marker line (MAMBO-3-50): opens the optional
+/// deliverable-paths block. Every declared path must map to exactly one
+/// registered verification profile ([`profile_for_deliverable_path`],
+/// ADR-0013 item 7); the verify stage's suppression guard honors declared
+/// paths as the only authorization for touching the verification surface.
+pub const DELIVERABLE_PATHS_MARKER: &str = "Deliverable paths:";
+
 const SPRINT: &str = "**Sprint:**";
 const PRIORITY: &str = "**Priority:**";
 const EFFORT: &str = "**Effort:**";
@@ -227,6 +241,28 @@ pub static RULES: &[Rule] = &[
                  before the Status leaves PROPOSED, and lands as operator-overridable \
                  configuration with a documented default, never a hard constant",
         check: check_quant_limit_provenance,
+    },
+    Rule {
+        id: "TKT014",
+        requirement: "An `Authorized test removals:` block, when present, MUST list \
+                      at least one entry, and every entry MUST be a list item \
+                      carrying one fully qualified test path (`::`-separated \
+                      identifier segments) and nothing else.",
+        remedy: "list each authorized removal as `- <module::path::test_name>`, one \
+                 fully qualified test path per line, directly under the \
+                 `Authorized test removals:` marker",
+        check: check_authorized_test_removals,
+    },
+    Rule {
+        id: "TKT015",
+        requirement: "A `Deliverable paths:` block, when present, MUST list at least \
+                      one entry; every entry MUST be a normalized repo-relative path \
+                      list item, and every listed path MUST map to exactly one \
+                      registered verification profile (tier-1 or artifact).",
+        remedy: "declare each deliverable as `- <repo-relative path>` under the \
+                 `Deliverable paths:` marker, and keep every path inside a mapped \
+                 workspace or artifact class (ADR-0013: no profile, no admission)",
+        check: check_deliverable_paths,
     },
 ];
 
@@ -1284,6 +1320,220 @@ fn line_defines_symbol(line: &str, symbol: &str) -> bool {
     false
 }
 
+// --- test-integrity declarations (MAMBO-3-50) -------------------------------
+
+/// One entry of a marker-opened declaration block: the 1-based source
+/// line and the payload after the `- ` list marker, trimmed.
+struct BlockEntry<'a> {
+    line: usize,
+    payload: &'a str,
+}
+
+/// A marker-opened declaration block: the marker's 1-based line and its
+/// list entries. The block is the lines immediately following a non-fenced
+/// line whose trimmed text equals the marker exactly; it ends at the first
+/// line that is not a `- ` list item.
+struct DeclarationBlock<'a> {
+    marker_line: usize,
+    entries: Vec<BlockEntry<'a>>,
+}
+
+/// All `marker`-opened declaration blocks in source order. Fenced lines
+/// never open a block and never contribute entries.
+fn declaration_blocks<'a>(source: &TicketSource<'a>, marker: &str) -> Vec<DeclarationBlock<'a>> {
+    let mut blocks = Vec::new();
+    let mut index = 0;
+    while index < source.lines.len() {
+        let line = &source.lines[index];
+        if line.fenced || line.text.trim() != marker {
+            index += 1;
+            continue;
+        }
+        let mut entries = Vec::new();
+        let mut cursor = index + 1;
+        while cursor < source.lines.len() {
+            let candidate = &source.lines[cursor];
+            let Some(payload) = (!candidate.fenced)
+                .then(|| candidate.text.trim_start().strip_prefix("- "))
+                .flatten()
+            else {
+                break;
+            };
+            entries.push(BlockEntry {
+                line: candidate.number,
+                payload: payload.trim(),
+            });
+            cursor += 1;
+        }
+        blocks.push(DeclarationBlock {
+            marker_line: line.number,
+            entries,
+        });
+        index = cursor;
+    }
+    blocks
+}
+
+/// `text` is a fully qualified test path: one or more non-empty
+/// `[A-Za-z0-9_]` identifier segments joined by `::`.
+fn is_qualified_test_path(text: &str) -> bool {
+    !text.is_empty()
+        && text.split("::").all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+}
+
+/// `text` is a normalized repo-relative path: non-empty `/`-separated
+/// segments, no leading `/`, no backslash, no whitespace, and no `.`/`..`
+/// traversal segments.
+fn is_repo_relative_path(text: &str) -> bool {
+    !text.is_empty()
+        && !text.contains('\\')
+        && !text.contains(char::is_whitespace)
+        && text
+            .split('/')
+            .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+}
+
+/// The shipped deliverable-path → verification-profile mapping for this
+/// repository's layout (ADR-0013 item 7: ticket lint maps each declared
+/// deliverable path to exactly one profile key; the verify stage
+/// dispatches per-profile command sets over the union).
+///
+/// Tier-1 workspaces map by prefix — `crates/` under the Rust profile,
+/// `site/` under the TypeScript profile — and everything else maps to its
+/// artifact class by file shape (ADR-0013 item 5: Markdown/docs, SQL,
+/// Terraform, Bicep, YAML/CI, shell, Dockerfiles, "and similar" — here
+/// the TOML/JSON configuration this repository is steered by). A path
+/// mapping to `None` fails intake: no profile, no admission.
+#[must_use]
+pub fn profile_for_deliverable_path(path: &str) -> Option<&'static str> {
+    if path.starts_with("crates/") {
+        return Some("rust");
+    }
+    if path.starts_with("site/") {
+        return Some("typescript");
+    }
+    let name = path.rsplit('/').next().unwrap_or(path);
+    if name == "Dockerfile" || name.starts_with("Dockerfile.") {
+        return Some("dockerfile");
+    }
+    match name.rsplit_once('.').map(|(_, extension)| extension)? {
+        "md" => Some("markdown"),
+        "sql" => Some("sql"),
+        "tf" => Some("terraform"),
+        "bicep" => Some("bicep"),
+        "yml" | "yaml" => Some("yaml"),
+        "sh" => Some("shell"),
+        "toml" => Some("toml"),
+        "json" => Some("json"),
+        _ => None,
+    }
+}
+
+/// The well-formed entries of every `Authorized test removals:` block in
+/// `content` (MAMBO-3-50): the exact list the verify stage's
+/// test-inventory guard consumes. Malformed entries are TKT014 intake
+/// findings and are never silently honored here — the guard stays
+/// fail-closed on anything the lint would reject.
+#[must_use]
+pub fn authorized_test_removals(content: &str) -> Vec<String> {
+    let source = TicketSource::parse(content);
+    declaration_blocks(&source, AUTHORIZED_TEST_REMOVALS_MARKER)
+        .iter()
+        .flat_map(|block| block.entries.iter())
+        .filter(|entry| is_qualified_test_path(entry.payload))
+        .map(|entry| entry.payload.to_owned())
+        .collect()
+}
+
+/// The well-formed entries of every `Deliverable paths:` block in
+/// `content` (MAMBO-3-50): the exact list the verify stage's suppression
+/// guard consumes when deciding whether a verification-surface touch was
+/// declared. Malformed entries are TKT015 intake findings and are never
+/// silently honored here.
+#[must_use]
+pub fn deliverable_paths(content: &str) -> Vec<String> {
+    let source = TicketSource::parse(content);
+    declaration_blocks(&source, DELIVERABLE_PATHS_MARKER)
+        .iter()
+        .flat_map(|block| block.entries.iter())
+        .filter(|entry| is_repo_relative_path(entry.payload))
+        .map(|entry| entry.payload.to_owned())
+        .collect()
+}
+
+fn check_authorized_test_removals(source: &TicketSource) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    for block in declaration_blocks(source, AUTHORIZED_TEST_REMOVALS_MARKER) {
+        if block.entries.is_empty() {
+            findings.push(Finding::new(
+                block.marker_line,
+                1,
+                format!(
+                    "`{AUTHORIZED_TEST_REMOVALS_MARKER}` block declares no removals; \
+                     list one fully qualified test path per line or drop the block"
+                ),
+            ));
+        }
+        for entry in &block.entries {
+            if !is_qualified_test_path(entry.payload) {
+                findings.push(Finding::new(
+                    entry.line,
+                    1,
+                    format!(
+                        "{:?} is not a fully qualified test path \
+                         (`::`-separated identifier segments)",
+                        entry.payload
+                    ),
+                ));
+            }
+        }
+    }
+    findings
+}
+
+fn check_deliverable_paths(source: &TicketSource) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    for block in declaration_blocks(source, DELIVERABLE_PATHS_MARKER) {
+        if block.entries.is_empty() {
+            findings.push(Finding::new(
+                block.marker_line,
+                1,
+                format!(
+                    "`{DELIVERABLE_PATHS_MARKER}` block declares no paths; \
+                     list one repo-relative path per line or drop the block"
+                ),
+            ));
+        }
+        for entry in &block.entries {
+            if !is_repo_relative_path(entry.payload) {
+                findings.push(Finding::new(
+                    entry.line,
+                    1,
+                    format!("{:?} is not a normalized repo-relative path", entry.payload),
+                ));
+                continue;
+            }
+            if profile_for_deliverable_path(entry.payload).is_none() {
+                findings.push(Finding::new(
+                    entry.line,
+                    1,
+                    format!(
+                        "deliverable path {:?} maps to no registered verification \
+                         profile (ADR-0013: no profile, no admission)",
+                        entry.payload
+                    ),
+                ));
+            }
+        }
+    }
+    findings
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1878,6 +2128,164 @@ None. This fixture stubs no external boundary.
         let fired = rules_fired(&content);
         assert!(fired.contains(&"TKT001"));
         assert!(!fired.contains(&"TKT013"));
+    }
+
+    /// A conforming ticket carrying both optional test-integrity blocks
+    /// (MAMBO-3-50): well-formed blocks add no violations.
+    fn with_integrity_blocks(removals: &str, deliverables: &str) -> String {
+        CONFORMING.replacen(
+            "## 4. Out of scope",
+            &format!(
+                "{AUTHORIZED_TEST_REMOVALS_MARKER}\n{removals}\n\
+                 {DELIVERABLE_PATHS_MARKER}\n{deliverables}\n## 4. Out of scope"
+            ),
+            1,
+        )
+    }
+
+    #[test]
+    fn tkt014_and_tkt015_accept_well_formed_blocks() {
+        let content = with_integrity_blocks(
+            "- machine::tests::old_test_name\n- lonely_test\n",
+            "- crates/contracts/src/ticket_lint.rs\n- config/verification-profiles.v1.toml\n\
+             - docs/reports/topic.md\n",
+        );
+        assert_eq!(lint_ticket(&content), Vec::new());
+    }
+
+    #[test]
+    fn tkt014_rejects_a_malformed_removal_entry_and_an_empty_block() {
+        // AC6 (first half): a malformed `Authorized test removals:` entry
+        // is an intake finding naming its line.
+        let content = with_integrity_blocks(
+            "- machine::tests::old test name\n",
+            "- crates/contracts/src/lib.rs\n",
+        );
+        let violations = lint_ticket(&content);
+        let finding = violations.iter().find(|v| v.rule == "TKT014").unwrap();
+        assert!(
+            finding.message.contains("not a fully qualified test path"),
+            "{}",
+            finding.message
+        );
+        assert!(finding.message.contains("old test name"));
+        assert!(finding.line > 1, "entry line is named, not the whole file");
+
+        let empty = CONFORMING.replacen(
+            "## 4. Out of scope",
+            &format!("{AUTHORIZED_TEST_REMOVALS_MARKER}\n\n## 4. Out of scope"),
+            1,
+        );
+        let violations = lint_ticket(&empty);
+        let finding = violations.iter().find(|v| v.rule == "TKT014").unwrap();
+        assert!(finding.message.contains("declares no removals"));
+    }
+
+    #[test]
+    fn tkt015_rejects_an_unmapped_deliverable_path() {
+        // AC6 (second half): a deliverable path mapping to no registered
+        // profile is a fail-closed intake finding.
+        let content = with_integrity_blocks(
+            "- machine::tests::old_test_name\n",
+            "- vendor/service.cpp\n",
+        );
+        let violations = lint_ticket(&content);
+        let finding = violations.iter().find(|v| v.rule == "TKT015").unwrap();
+        assert!(
+            finding
+                .message
+                .contains("maps to no registered verification profile"),
+            "{}",
+            finding.message
+        );
+        assert!(finding.message.contains("vendor/service.cpp"));
+        assert!(finding.remedy.contains("ADR-0013"));
+    }
+
+    #[test]
+    fn tkt015_rejects_malformed_paths_and_empty_blocks() {
+        let content = with_integrity_blocks(
+            "- machine::tests::old_test_name\n",
+            "- /absolute/path.rs\n- ../escape.md\n",
+        );
+        let fired: Vec<_> = lint_ticket(&content)
+            .into_iter()
+            .filter(|v| v.rule == "TKT015")
+            .collect();
+        assert_eq!(fired.len(), 2, "{fired:?}");
+        assert!(
+            fired
+                .iter()
+                .all(|v| v.message.contains("not a normalized repo-relative path"))
+        );
+
+        let empty = CONFORMING.replacen(
+            "## 4. Out of scope",
+            &format!("{DELIVERABLE_PATHS_MARKER}\n\n## 4. Out of scope"),
+            1,
+        );
+        let violations = lint_ticket(&empty);
+        assert!(violations.iter().any(|v| v.rule == "TKT015"));
+    }
+
+    #[test]
+    fn integrity_block_parsers_return_only_well_formed_entries() {
+        let content = with_integrity_blocks(
+            "- machine::tests::kept\n- broken entry\n",
+            "- crates/contracts/src/lib.rs\n- /absolute.rs\n",
+        );
+        assert_eq!(
+            authorized_test_removals(&content),
+            vec!["machine::tests::kept".to_owned()]
+        );
+        assert_eq!(
+            deliverable_paths(&content),
+            vec!["crates/contracts/src/lib.rs".to_owned()]
+        );
+        // Absent blocks parse to empty lists; prose mentioning the marker
+        // in backticks never opens a block.
+        assert!(authorized_test_removals(CONFORMING).is_empty());
+        assert!(
+            authorized_test_removals(
+                "see the `Authorized test removals:` section\n- not::an::entry\n"
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn deliverable_profile_mapping_is_shipped_for_this_repository() {
+        // ADR-0013 item 7: tier-1 workspaces by prefix, artifacts by shape.
+        assert_eq!(
+            profile_for_deliverable_path("crates/orchestration/src/lib.rs"),
+            Some("rust")
+        );
+        assert_eq!(
+            profile_for_deliverable_path("site/src/index.ts"),
+            Some("typescript")
+        );
+        assert_eq!(
+            profile_for_deliverable_path("docs/reports/topic.md"),
+            Some("markdown")
+        );
+        assert_eq!(
+            profile_for_deliverable_path("config/verification-profiles.v1.toml"),
+            Some("toml")
+        );
+        assert_eq!(
+            profile_for_deliverable_path("contracts/stages/verify.v0.json"),
+            Some("json")
+        );
+        assert_eq!(
+            profile_for_deliverable_path("infra/compose/Dockerfile.gateway"),
+            Some("dockerfile")
+        );
+        assert_eq!(
+            profile_for_deliverable_path("scripts/check.sh"),
+            Some("shell")
+        );
+        assert_eq!(profile_for_deliverable_path("vendor/service.cpp"), None);
+        assert_eq!(profile_for_deliverable_path("LICENSE"), None);
     }
 
     #[test]

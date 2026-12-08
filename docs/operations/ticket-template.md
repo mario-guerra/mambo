@@ -190,6 +190,40 @@ justification.>
   legacy tickets are never retrofitted mechanically. The worked
   example is the MAMBO-3-46 §0.11 backfill.
 
+### Test-integrity declarations
+
+Two optional declaration blocks (MAMBO-3-50) carry the planning-time
+human decisions the deterministic verify stage enforces. A block opens
+with a line whose trimmed text is exactly the marker shown below and
+consists of the `- ` list items immediately following it; the first
+non-list line ends the block. Fenced code blocks never open or feed a
+block, so prose citing a marker in backticks is inert. Both blocks are
+optional — the rules below constrain their shape only when a marker is
+present.
+
+- **[TKT014]** An `Authorized test removals:` block, when present,
+  MUST list at least one entry, and every entry MUST be a list item
+  carrying one fully qualified test path (`::`-separated identifier
+  segments, e.g. `- machine::tests::old_test_name`) and nothing else.
+  The block is the single human escape hatch the verify stage's
+  test-inventory guard honors: a candidate that removes, renames, or
+  newly ignores a test not named here fails verify even when the
+  suite is green. The guard consumes exactly the entries this rule
+  accepts; a malformed entry is an intake finding, never a silent
+  authorization.
+- **[TKT015]** A `Deliverable paths:` block, when present, MUST list
+  at least one entry; every entry MUST be a normalized repo-relative
+  path list item (no leading `/`, no `.`/`..` segments, no
+  whitespace), and every listed path MUST map to exactly one
+  registered verification profile — tier-1 (`crates/` → Rust,
+  `site/` → TypeScript) or artifact (by file shape: Markdown, SQL,
+  Terraform, Bicep, YAML, shell, Dockerfile, TOML, JSON) — per
+  ADR-0013 item 7. An unmapped path is a fail-closed intake finding:
+  no profile, no admission. Declared deliverable paths are also the
+  only authorization the verify stage's suppression guard accepts for
+  a patch that touches the verification surface (the profile and
+  test-command registries, toolchain pins, and lint tables).
+
 ## 3. Guidance (not mechanically checked)
 
 - Number the `##` sections sequentially from 1.

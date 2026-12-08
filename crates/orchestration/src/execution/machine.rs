@@ -354,6 +354,10 @@ impl ExecutionMachine {
                 NamedDigest::new("test-command", &self.test_command_digest),
             ],
             ExecStage::Verify => vec![
+                // MAMBO-3-50: the ticket rides along so the runner's
+                // test-integrity guards can honor its `Authorized test
+                // removals:` and `Deliverable paths:` declarations.
+                NamedDigest::new("ticket", &self.ticket_digest),
                 NamedDigest::new("patch", self.patch()),
                 NamedDigest::new("verify-command", &self.verify_command_digest),
             ],
@@ -930,6 +934,7 @@ mod tests {
         assert_eq!(
             verify.inputs,
             vec![
+                NamedDigest::new("ticket", &ticket),
                 NamedDigest::new("patch", &digest(0x10)),
                 NamedDigest::new("verify-command", &verify_command),
             ]

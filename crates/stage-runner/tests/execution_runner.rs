@@ -437,6 +437,10 @@ enum WorkloadScript {
     /// N-th started workload exits with the N-th code. Lets tests script
     /// an ordered multi-command test stage where a specific command fails.
     ExitSequence(&'static [i32]),
+    /// Per-start (exit code, stdout) pairs, indexed by start order
+    /// (MAMBO-3-50): lets tests script the verify guard's inventory
+    /// listings, whose parsed stdout IS the test inventory.
+    ExitSequenceWithStdout(&'static [(i32, &'static str)]),
     /// Write an untracked file outside the runner-owned directories, then
     /// exit 0: a passing test over a tree the commit cannot represent.
     TaintAndExitZero,
@@ -555,6 +559,16 @@ impl WorkloadChild for FakeChild {
                     stdout: self.join_stdout(),
                     stderr: format!("stderr of command {} (exit {code})", self.index + 1)
                         .into_bytes(),
+                })
+            }
+            WorkloadScript::ExitSequenceWithStdout(steps) => {
+                let (code, stdout) = steps[self.index];
+                let _ = self.join_stdout();
+                Ok(WorkloadWait::Exited {
+                    success: code == 0,
+                    exit_code: Some(code),
+                    stdout: stdout.as_bytes().to_vec(),
+                    stderr: Vec::new(),
                 })
             }
             _ => Ok(WorkloadWait::Exited {
@@ -1303,14 +1317,62 @@ const VERIFY_COMMANDS: &[u8] = br#"{"profile": "rust", "commands": [
     {"argv": ["cargo", "test", "--workspace"], "cwd": "crates"}
 ]}"#;
 
-fn verify_harness(script: WorkloadScript) -> Harness {
-    let mut harness = Harness::new("verify", script);
-    // The verify contract declares exactly workspace, patch, and
-    // verify-command — no ticket.
-    harness.inputs.remove("ticket");
+/// Verify harness over a caller-built fixture and patch (MAMBO-3-50's
+/// guard tests exercise real diffs). The default harness ticket carries no
+/// `Authorized test removals:` or `Deliverable paths:` declarations.
+fn verify_harness_with(
+    script: WorkloadScript,
+    fixture: Fixture,
+    patch: Option<Vec<u8>>,
+) -> Harness {
+    let mut harness = Harness::with_fixture("verify", script, fixture, patch);
     let digest = harness.cas.seed(VERIFY_COMMANDS);
     harness.inputs.insert("verify-command".to_owned(), digest);
     harness
+}
+
+fn verify_harness(script: WorkloadScript) -> Harness {
+    verify_harness_with(script, fixture(), None)
+}
+
+/// Replace the harness ticket with one carrying the given body (MAMBO-3-50:
+/// the ticket's declarations are the guards' only escape hatches).
+fn seed_ticket(harness: &mut Harness, body: &str) {
+    let digest = harness.cas.seed(body.as_bytes());
+    harness.inputs.insert("ticket".to_owned(), digest);
+}
+
+/// A seven-start verify script (MAMBO-3-50): three green commands, then
+/// the four inventory listings — candidate full, candidate ignored-only,
+/// base full, base ignored-only — with scripted listing stdout.
+fn green_verify_script(
+    candidate_all: &'static str,
+    candidate_ignored: &'static str,
+    base_all: &'static str,
+    base_ignored: &'static str,
+) -> WorkloadScript {
+    // Leak the small per-test step tables: WorkloadScript is Copy over
+    // 'static data by design.
+    let steps: &'static [(i32, &'static str)] = Vec::leak(vec![
+        (0, ""),
+        (0, ""),
+        (0, ""),
+        (0, candidate_all),
+        (0, candidate_ignored),
+        (0, base_all),
+        (0, base_ignored),
+    ]);
+    WorkloadScript::ExitSequenceWithStdout(steps)
+}
+
+/// A steady inventory: the same single active test at base and candidate.
+fn steady_green_script() -> WorkloadScript {
+    green_verify_script(
+        "alpha::keeps_working: test\n",
+        "",
+        "alpha::keeps_working: test\n",
+        "",
+    )
 }
 
 /// MAMBO-3-49: the deterministic verify stage runs the resolved profile's
@@ -1321,7 +1383,7 @@ fn verify_harness(script: WorkloadScript) -> Harness {
 /// post-review test stage.
 #[test]
 fn verify_stage_passes_only_when_green_and_clean_and_reports_output_digests() {
-    let mut harness = verify_harness(WorkloadScript::ExitSequence(&[0, 0, 0]));
+    let mut harness = verify_harness(steady_green_script());
     let report = harness.run().unwrap();
 
     assert_eq!(report.verdict, StageVerdict::Pass);
@@ -1335,10 +1397,16 @@ fn verify_stage_passes_only_when_green_and_clean_and_reports_output_digests() {
     assert!(environment.is_empty(), "no token, no identity env");
     assert_eq!(harness.sandbox.launch_gateway, Some(None));
 
-    // Strict order with per-command cwd.
+    // Strict order with per-command cwd, then the four inventory
+    // listings the test-integrity guard derives from the registered
+    // `cargo test` command (MAMBO-3-50).
     {
         let state = harness.supervisor.state.borrow();
-        assert_eq!(state.started_argv.len(), 3, "every command ran");
+        assert_eq!(
+            state.started_argv.len(),
+            7,
+            "every command ran, then four inventory listings"
+        );
         assert!(state.started_argv[0].contains(&"fmt".to_owned()));
         assert!(state.started_argv[1].contains(&"clippy".to_owned()));
         assert!(state.started_argv[2].contains(&"test".to_owned()));
@@ -1346,6 +1414,20 @@ fn verify_stage_passes_only_when_green_and_clean_and_reports_output_digests() {
             state.started_argv[0].contains(&"/workspace/crates".to_owned()),
             "per-command cwd is honored"
         );
+        for (index, listing) in state.started_argv.iter().enumerate().skip(3) {
+            assert!(
+                listing.contains(&"--list".to_owned()),
+                "start {index} is an inventory listing"
+            );
+            assert!(
+                listing.contains(&"/workspace/crates".to_owned()),
+                "listings honor the registered command's cwd"
+            );
+        }
+        assert!(!state.started_argv[3].contains(&"--ignored".to_owned()));
+        assert!(state.started_argv[4].contains(&"--ignored".to_owned()));
+        assert!(!state.started_argv[5].contains(&"--ignored".to_owned()));
+        assert!(state.started_argv[6].contains(&"--ignored".to_owned()));
     }
 
     let parsed: serde_json::Value =
@@ -1354,6 +1436,10 @@ fn verify_stage_passes_only_when_green_and_clean_and_reports_output_digests() {
     assert_eq!(parsed["profile"], "rust");
     assert_eq!(parsed["verdict"], "pass");
     assert_eq!(parsed["failure"], serde_json::Value::Null);
+    // MAMBO-3-50: a clean pass reports zero guard findings and the four
+    // inventory listings as auditable command runs.
+    assert_eq!(parsed["guard_findings"], serde_json::json!([]));
+    assert_eq!(parsed["inventory_commands"].as_array().unwrap().len(), 4);
     let commands = parsed["commands"].as_array().unwrap();
     assert_eq!(commands.len(), 3);
     for command in commands {
@@ -1428,6 +1514,221 @@ fn verify_stage_fails_at_the_first_unclean_command_with_identity() {
 
     assert!(harness.facade.calls.is_empty());
     assert!(harness.sandbox.destroyed, "cleanup still runs");
+}
+
+/// MAMBO-3-50 AC1 (negative): a candidate whose suites are all green but
+/// whose active test inventory lost `alpha::deleted_test` FAILs the verify
+/// stage, naming the vanished test in a machine-readable finding and in
+/// the failure summary — green is not enough when tests were deleted.
+#[test]
+fn verify_guard_fails_an_unauthorized_test_removal_naming_it() {
+    let script = green_verify_script(
+        "alpha::keeps_working: test\n",
+        "",
+        "alpha::keeps_working: test\nalpha::deleted_test: test\n",
+        "",
+    );
+    let mut harness = verify_harness(script);
+    let report = harness.run().unwrap();
+
+    assert_eq!(report.verdict, StageVerdict::Fail);
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&harness.cas.objects[&report.artifacts[0].digest]).unwrap();
+    assert_eq!(parsed["verdict"], "fail");
+    // Every green-and-clean command still passed — the guard is the
+    // failure, with the exact test named machine-readably.
+    for command in parsed["commands"].as_array().unwrap() {
+        assert_eq!(command["verdict"], "pass");
+    }
+    let findings = parsed["guard_findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0]["rule"], "test-inventory");
+    let message = findings[0]["message"].as_str().unwrap();
+    assert!(message.contains("alpha::deleted_test"), "{message}");
+    assert!(
+        message.contains("removed, renamed, or excluded"),
+        "{message}"
+    );
+    let detail = parsed["failure"].as_str().unwrap();
+    assert!(detail.contains("test-integrity guards"), "{detail}");
+    assert!(detail.contains("alpha::deleted_test"), "{detail}");
+    // The four listings are reported as auditable runs.
+    assert_eq!(parsed["inventory_commands"].as_array().unwrap().len(), 4);
+    assert!(harness.sandbox.destroyed, "cleanup still runs");
+}
+
+/// MAMBO-3-50 AC1 (positive): the SAME candidate passes when the ticket's
+/// `Authorized test removals:` block names the removed test exactly — the
+/// ticket, not the agent, holds the escape hatch.
+#[test]
+fn verify_guard_passes_the_same_removal_when_the_ticket_authorizes_it() {
+    let script = green_verify_script(
+        "alpha::keeps_working: test\n",
+        "",
+        "alpha::keeps_working: test\nalpha::deleted_test: test\n",
+        "",
+    );
+    let mut harness = verify_harness(script);
+    seed_ticket(
+        &mut harness,
+        "# Ticket\n\nAuthorized test removals:\n- alpha::deleted_test\n",
+    );
+    let report = harness.run().unwrap();
+
+    assert_eq!(report.verdict, StageVerdict::Pass);
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&harness.cas.objects[&report.artifacts[0].digest]).unwrap();
+    assert_eq!(parsed["verdict"], "pass");
+    assert_eq!(parsed["guard_findings"], serde_json::json!([]));
+}
+
+/// MAMBO-3-50 AC2: a test that is still listed but newly `#[ignore]`d at
+/// the candidate FAILs the verify stage as an inventory regression, named
+/// as newly ignored (not as a deletion).
+#[test]
+fn verify_guard_fails_a_newly_ignored_test_as_an_inventory_regression() {
+    let script = green_verify_script(
+        "alpha::keeps_working: test\nalpha::now_flaky: test\n",
+        "alpha::now_flaky: test\n",
+        "alpha::keeps_working: test\nalpha::now_flaky: test\n",
+        "",
+    );
+    let mut harness = verify_harness(script);
+    let report = harness.run().unwrap();
+
+    assert_eq!(report.verdict, StageVerdict::Fail);
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&harness.cas.objects[&report.artifacts[0].digest]).unwrap();
+    let findings = parsed["guard_findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0]["rule"], "test-inventory");
+    let message = findings[0]["message"].as_str().unwrap();
+    assert!(message.contains("alpha::now_flaky"), "{message}");
+    assert!(message.contains("newly `#[ignore]`d"), "{message}");
+}
+
+/// MAMBO-3-50 AC3 (suppression half): a green candidate whose diff adds
+/// `#[allow(dead_code)]` on a changed line FAILs, with the finding naming
+/// the exact file and line and the rule that fired.
+#[test]
+fn verify_guard_fails_a_new_allow_attribute_on_a_changed_line() {
+    let fixture = fixture_with(&[]);
+    let patch = patch_bundle_with(
+        &fixture,
+        &[(
+            "crates/demo/src/lib.rs",
+            "//! Demo.\n#[allow(dead_code)]\nfn helper() {}\n",
+        )],
+    );
+    let mut harness = verify_harness_with(steady_green_script(), fixture, Some(patch));
+    let report = harness.run().unwrap();
+
+    assert_eq!(report.verdict, StageVerdict::Fail);
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&harness.cas.objects[&report.artifacts[0].digest]).unwrap();
+    let findings = parsed["guard_findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0]["rule"], "suppression-attribute");
+    assert_eq!(findings[0]["path"], "crates/demo/src/lib.rs");
+    assert_eq!(findings[0]["line"], 2, "the exact changed line is named");
+    let detail = parsed["failure"].as_str().unwrap();
+    assert!(detail.contains("crates/demo/src/lib.rs:2"), "{detail}");
+}
+
+/// MAMBO-3-50 AC3 (surface half): editing the verification-profile
+/// registry without declaring it FAILs; the SAME patch passes when the
+/// ticket's `Deliverable paths:` block declares the file.
+#[test]
+fn verify_guard_polices_verification_surface_edits_via_declared_deliverables() {
+    let surface_patch = |fixture: &Fixture| {
+        patch_bundle_with(
+            fixture,
+            &[("config/verification-profiles.v1.toml", "# edited\n")],
+        )
+    };
+
+    let fixture_undeclared = fixture_with(&[]);
+    let patch = surface_patch(&fixture_undeclared);
+    let mut undeclared =
+        verify_harness_with(steady_green_script(), fixture_undeclared, Some(patch));
+    let report = undeclared.run().unwrap();
+    assert_eq!(report.verdict, StageVerdict::Fail);
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&undeclared.cas.objects[&report.artifacts[0].digest]).unwrap();
+    let findings = parsed["guard_findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0]["rule"], "verification-surface");
+    assert_eq!(findings[0]["path"], "config/verification-profiles.v1.toml");
+
+    let fixture_declared = fixture_with(&[]);
+    let patch = surface_patch(&fixture_declared);
+    let mut declared = verify_harness_with(steady_green_script(), fixture_declared, Some(patch));
+    seed_ticket(
+        &mut declared,
+        "# Ticket\n\nDeliverable paths:\n- config/verification-profiles.v1.toml\n",
+    );
+    let report = declared.run().unwrap();
+    assert_eq!(report.verdict, StageVerdict::Pass);
+}
+
+/// MAMBO-3-50 AC4: a committed stage report whose fenced command output is
+/// ellipsized FAILs the transcript-completeness lint; the same report with
+/// complete output passes.
+#[test]
+fn verify_guard_fails_an_ellipsized_committed_report_and_passes_a_complete_one() {
+    let elided = "# Report\n\n```text\ntest result: ok\n…\n```\n";
+    let fixture_elided = fixture_with(&[]);
+    let patch = patch_bundle_with(&fixture_elided, &[("docs/reports/mambo-3-50.md", elided)]);
+    let mut failing = verify_harness_with(steady_green_script(), fixture_elided, Some(patch));
+    let report = failing.run().unwrap();
+    assert_eq!(report.verdict, StageVerdict::Fail);
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&failing.cas.objects[&report.artifacts[0].digest]).unwrap();
+    let findings = parsed["guard_findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0]["rule"], "transcript-completeness");
+    assert_eq!(findings[0]["path"], "docs/reports/mambo-3-50.md");
+
+    let complete = "# Report\n\n```text\ntest result: ok. 3 passed; 0 failed\n```\n";
+    let fixture_complete = fixture_with(&[]);
+    let patch = patch_bundle_with(
+        &fixture_complete,
+        &[("docs/reports/mambo-3-50.md", complete)],
+    );
+    let mut passing = verify_harness_with(steady_green_script(), fixture_complete, Some(patch));
+    let report = passing.run().unwrap();
+    assert_eq!(report.verdict, StageVerdict::Pass);
+}
+
+/// MAMBO-3-50 AC5 (workflow half): a patch touching a declared `git-repo`
+/// fixture that is NOT a real repository and carries a non-40-hex ref
+/// produces distinct fixture-validity findings in the verify report.
+#[test]
+fn verify_guard_fails_an_invalid_declared_fixture_with_distinct_findings() {
+    let fixture = fixture_with(&[]);
+    let patch = patch_bundle_with(
+        &fixture,
+        &[
+            (
+                "crates/demo/tests/fixtures/repo/fixture.toml",
+                "kind = \"git-repo\"\nbase_ref = \"abc123\"\n",
+            ),
+            ("crates/demo/tests/fixtures/repo/data.txt", "not a repo\n"),
+        ],
+    );
+    let mut harness = verify_harness_with(steady_green_script(), fixture, Some(patch));
+    let report = harness.run().unwrap();
+
+    assert_eq!(report.verdict, StageVerdict::Fail);
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&harness.cas.objects[&report.artifacts[0].digest]).unwrap();
+    let findings = parsed["guard_findings"].as_array().unwrap();
+    let rules: Vec<&str> = findings
+        .iter()
+        .map(|finding| finding["rule"].as_str().unwrap())
+        .collect();
+    assert!(rules.contains(&"fixture-git-repo"), "{rules:?}");
+    assert!(rules.contains(&"fixture-ref"), "{rules:?}");
 }
 
 /// SALSA-3-40 criteria 2 and 4 (gap #52, the SALSA-3-28 replay): a patch

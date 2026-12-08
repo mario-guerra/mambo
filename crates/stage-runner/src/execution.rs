@@ -37,6 +37,7 @@ use crate::checkpoint;
 use crate::declarations;
 use crate::gitops;
 use crate::transcript::{TranscriptRedactor, TranscriptStore, TranscriptTail, drain_with_tail};
+use crate::verify_guards;
 use crate::{FailureTaxonomy, RunnerConfig, budget_taxonomy, load_skill};
 
 /// Media types for execution-stage artifacts.
@@ -663,6 +664,9 @@ fn validate(request: &ExecutionRequest<'_>) -> Result<ExecStage, ExecutionFailur
             required.push("test-command");
         }
         ExecStage::Verify => {
+            // MAMBO-3-50: the ticket carries the guards' only escape
+            // hatches (`Authorized test removals:`, `Deliverable paths:`).
+            required.push("ticket");
             required.push("patch");
             required.push("verify-command");
         }
@@ -1139,6 +1143,11 @@ fn execute(
     let mut test_runs: Vec<CommandRun> = Vec::new();
     let mut exited: Option<AgentExit> = None;
     let mut workload_timed_out = false;
+    // MAMBO-3-50: verify-stage test-integrity guard outcomes — the
+    // machine-readable findings (any finding fails the stage) and the
+    // inventory listing runs recorded for the report's audit trail.
+    let mut guard_findings: Vec<verify_guards::GuardFinding> = Vec::new();
+    let mut inventory_runs: Vec<CommandRun> = Vec::new();
 
     if !stage.is_probabilistic() {
         let commands = if stage == ExecStage::Test {
@@ -1205,13 +1214,22 @@ fn execute(
         }
         if !workload_timed_out {
             let all_passed = test_runs.iter().all(|run| run.success);
+            // MAMBO-3-50: the test-integrity guards run INSIDE verify,
+            // strictly AFTER the green-and-clean commands all passed (a
+            // red suite already fails the stage; the guards decide whether
+            // green is honest). They run before quiescence because the
+            // inventory listings execute in the live sandbox.
+            if stage == ExecStage::Verify && all_passed {
+                (guard_findings, inventory_runs) =
+                    run_verify_guards(request, prepared, deps, &workspace, &container, deadline)?;
+            }
             deps.events.record(if stage == ExecStage::Test {
                 ExecutionEvent::TestCompleted {
                     success: all_passed,
                 }
             } else {
                 ExecutionEvent::VerifyCompleted {
-                    success: all_passed,
+                    success: all_passed && guard_findings.is_empty(),
                 }
             });
         }
@@ -1364,7 +1382,7 @@ fn execute(
             .expect("validated verify stage carries verify commands")
             .profile
             .clone();
-        return persist_verify_report(deps, &profile, &test_runs);
+        return persist_verify_report(deps, &profile, &test_runs, &inventory_runs, &guard_findings);
     }
     let AgentExit {
         success,
@@ -1784,6 +1802,214 @@ fn persist_test_report(
     })
 }
 
+/// MAMBO-3-50: one deterministic guard command, supervised against the
+/// SAME stage deadline as every other deterministic command. A deadline
+/// expiry is the stage's wall-time budget failure; the guard never
+/// tolerates a half-enumerated inventory.
+fn run_guard_command(
+    deps: &mut ExecutionDeps<'_>,
+    container: &str,
+    command: &TestCommand,
+    deadline: Instant,
+) -> Result<CommandRun, ExecutionFailure> {
+    let tooling = |detail: String| ExecutionFailure::new(FailureTaxonomy::Tooling, detail);
+    let argv = adapters::test_exec_argv(container, command);
+    let mut child = deps
+        .supervisor
+        .start(&argv, None)
+        .map_err(|error| tooling(format!("workload start failed: {error}")))?;
+    deps.events.record(ExecutionEvent::WorkloadExecStarted);
+    let started = Instant::now();
+    let wait = match child.wait_until(deadline) {
+        Ok(wait) => wait,
+        Err(error) => {
+            let _ = child.terminate();
+            return Err(tooling(format!("workload supervision failed: {error}")));
+        }
+    };
+    match wait {
+        WorkloadWait::DeadlineExpired => {
+            deps.events.record(ExecutionEvent::WorkloadExecTimeout);
+            let _ = child.terminate();
+            deps.events.record(ExecutionEvent::WorkloadExecTerminated);
+            Err(ExecutionFailure::new(
+                FailureTaxonomy::BudgetWallTimeCap,
+                "stage deadline expired during a verify guard listing",
+            ))
+        }
+        WorkloadWait::Exited {
+            success,
+            exit_code,
+            stdout,
+            stderr,
+        } => Ok(CommandRun {
+            command: command.clone(),
+            success,
+            exit_code,
+            duration: started.elapsed(),
+            stdout,
+            stderr,
+        }),
+    }
+}
+
+/// MAMBO-3-50: the verify stage's test-integrity guards and
+/// report-evidence lints, run AFTER the green-and-clean commands all
+/// passed and BEFORE the report is assembled. Returns the machine-readable
+/// findings (any finding fails the stage) plus the inventory listing runs
+/// for the report's audit trail. Pure guard policy lives in
+/// [`crate::verify_guards`]; this function supplies it the materialized
+/// diff, the committed candidate files, the ticket's declared escape
+/// hatches, and the harness's own listings at base and candidate.
+fn run_verify_guards(
+    request: &ExecutionRequest<'_>,
+    prepared: &Prepared,
+    deps: &mut ExecutionDeps<'_>,
+    workspace: &Path,
+    container: &str,
+    deadline: Instant,
+) -> Result<(Vec<verify_guards::GuardFinding>, Vec<CommandRun>), ExecutionFailure> {
+    let tooling = |detail: String| ExecutionFailure::new(FailureTaxonomy::Tooling, detail);
+    let verify = prepared
+        .verify_commands
+        .as_ref()
+        .expect("validated verify stage carries verify commands");
+    // The guards' only escape hatches are the ticket's declarations,
+    // parsed by exactly the parsers intake lint enforces (TKT014/TKT015):
+    // malformed entries were findings at intake and are never honored here.
+    let ticket = prepared
+        .aux_inputs
+        .get("ticket")
+        .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+        .unwrap_or_default();
+    let authorized: BTreeSet<String> = contracts::ticket_lint::authorized_test_removals(&ticket)
+        .into_iter()
+        .collect();
+    let deliverables: BTreeSet<String> = contracts::ticket_lint::deliverable_paths(&ticket)
+        .into_iter()
+        .collect();
+
+    let mut findings = Vec::new();
+
+    // Diff-based guards over the materialized candidate patch.
+    let diff_bytes = gitops::export_diff(workspace, &request.pinned_base)
+        .map_err(|error| tooling(format!("verify guard diff export failed: {error}")))?;
+    let diff_text = String::from_utf8_lossy(&diff_bytes);
+    let files = verify_guards::parse_unified_diff(&diff_text);
+    findings.extend(verify_guards::suppression_findings(&files));
+
+    let touched: BTreeSet<&str> = files
+        .iter()
+        .flat_map(|file| file.touched.iter())
+        .map(String::as_str)
+        .collect();
+    let mut lint_table_changes: Vec<String> = Vec::new();
+    for path in &touched {
+        if path.rsplit('/').next() == Some("Cargo.toml") {
+            let base = gitops::show_file(workspace, &request.pinned_base, path)
+                .map_err(|error| tooling(format!("verify guard base read failed: {error}")))?
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+            let candidate = fs::read_to_string(workspace.join(path)).ok();
+            if verify_guards::manifest_lint_tables_differ(base.as_deref(), candidate.as_deref()) {
+                lint_table_changes.push((*path).to_owned());
+            }
+        }
+    }
+    findings.extend(verify_guards::surface_findings(
+        &files,
+        &deliverables,
+        &lint_table_changes,
+    ));
+
+    // Report-evidence lint: transcript completeness of every committed
+    // stage report the patch touches (deleted reports have no candidate
+    // content to lint).
+    for path in &touched {
+        if verify_guards::is_committed_report(path)
+            && let Ok(content) = fs::read_to_string(workspace.join(path))
+        {
+            findings.extend(verify_guards::transcript_findings(path, &content));
+        }
+    }
+
+    // Report-evidence lint: validity of every declared fixture the patch
+    // touches (the nearest ancestor directory carrying a declaration).
+    let mut fixture_dirs: BTreeSet<String> = BTreeSet::new();
+    for path in &touched {
+        let mut directory = Path::new(path).parent();
+        while let Some(current) = directory {
+            let relative = current.to_string_lossy().into_owned();
+            if relative.is_empty() {
+                break;
+            }
+            if workspace
+                .join(current)
+                .join(verify_guards::FIXTURE_DECLARATION_FILE)
+                .is_file()
+            {
+                fixture_dirs.insert(relative);
+                break;
+            }
+            directory = current.parent();
+        }
+    }
+    for fixture_dir in &fixture_dirs {
+        findings.extend(verify_guards::fixture_findings(
+            fixture_dir,
+            &workspace.join(fixture_dir),
+        ));
+    }
+
+    // Test-inventory regression guard: the ACTIVE inventory (full listing
+    // minus ignored-only listing) at the pinned base versus the candidate,
+    // enumerated by the harness's own listing commands in the live
+    // sandbox. Base enumeration happens on a detached checkout of the
+    // pinned base; the candidate checkout is restored before returning.
+    let mut inventory_runs: Vec<CommandRun> = Vec::new();
+    if let Some(plan) = verify_guards::listing_plan(&verify.profile, &verify.commands) {
+        let candidate_head = gitops::rev_parse_head(workspace)
+            .map_err(|error| tooling(format!("cannot resolve the candidate head: {error}")))?;
+        let candidate_all = run_guard_command(deps, container, &plan.all, deadline)?;
+        let candidate_ignored = run_guard_command(deps, container, &plan.ignored, deadline)?;
+        gitops::checkout_detached(workspace, &request.pinned_base).map_err(|error| {
+            tooling(format!(
+                "cannot check out the pinned base for the inventory guard: {error}"
+            ))
+        })?;
+        let base_all = run_guard_command(deps, container, &plan.all, deadline)?;
+        let base_ignored = run_guard_command(deps, container, &plan.ignored, deadline)?;
+        gitops::checkout_detached(workspace, &candidate_head)
+            .map_err(|error| tooling(format!("cannot restore the candidate checkout: {error}")))?;
+        let runs = [candidate_all, candidate_ignored, base_all, base_ignored];
+        if let Some(failed) = runs.iter().find(|run| !run.success) {
+            return Err(tooling(format!(
+                "inventory listing command {:?} in {:?} failed with {}; \
+                 the test inventory cannot be enumerated",
+                failed.command.argv,
+                failed.command.cwd,
+                failed
+                    .exit_code
+                    .map_or_else(|| "a signal".to_owned(), |code| format!("exit code {code}")),
+            )));
+        }
+        let listing = |run: &CommandRun| {
+            verify_guards::parse_test_listing(&String::from_utf8_lossy(&run.stdout))
+        };
+        let candidate_full = listing(&runs[0]);
+        let candidate_active = verify_guards::active_inventory(&candidate_full, &listing(&runs[1]));
+        let base_active = verify_guards::active_inventory(&listing(&runs[2]), &listing(&runs[3]));
+        findings.extend(verify_guards::inventory_findings(
+            &base_active,
+            &candidate_active,
+            &candidate_full,
+            &authorized,
+        ));
+        inventory_runs = runs.into();
+    }
+
+    Ok((findings, inventory_runs))
+}
+
 /// Persist the `verify-report.v1` stage artifact (MAMBO-3-49): the ordered
 /// per-command observations — argv, cwd, exit code, verdict, duration, the
 /// FULL captured output, and the output digests — plus an explicit
@@ -1797,6 +2023,8 @@ fn persist_verify_report(
     deps: &mut ExecutionDeps<'_>,
     profile: &str,
     runs: &[CommandRun],
+    inventory_runs: &[CommandRun],
+    guard_findings: &[verify_guards::GuardFinding],
 ) -> Result<ExecutionReport, ExecutionFailure> {
     let failure = runs
         .iter()
@@ -1812,21 +2040,50 @@ fn persist_verify_report(
                 run.exit_code
                     .map_or_else(|| "a signal".to_owned(), |code| format!("exit code {code}")),
             )
+        })
+        .or_else(|| {
+            // MAMBO-3-50: a green run with guard findings fails; the
+            // summary names every finding so the failure is actionable
+            // without opening the structured list.
+            (!guard_findings.is_empty()).then(|| {
+                let rendered: Vec<String> = guard_findings
+                    .iter()
+                    .map(verify_guards::GuardFinding::render)
+                    .collect();
+                format!(
+                    "test-integrity guards reported {} finding(s): {}",
+                    rendered.len(),
+                    rendered.join("; "),
+                )
+            })
         });
     let success = failure.is_none() && !runs.is_empty();
-    let commands: Vec<serde_json::Value> = runs
+    let command_json = |run: &CommandRun| {
+        serde_json::json!({
+            "argv": run.command.argv,
+            "cwd": run.command.cwd,
+            "exit_code": run.exit_code,
+            "verdict": if run.success { "pass" } else { "fail" },
+            "duration_ms": u64::try_from(run.duration.as_millis()).unwrap_or(u64::MAX),
+            "stdout": String::from_utf8_lossy(&run.stdout),
+            "stderr": String::from_utf8_lossy(&run.stderr),
+            "stdout_digest": crate::sha256_artifact_ref(&run.stdout),
+            "stderr_digest": crate::sha256_artifact_ref(&run.stderr),
+        })
+    };
+    let commands: Vec<serde_json::Value> = runs.iter().map(command_json).collect();
+    let inventory_commands: Vec<serde_json::Value> =
+        inventory_runs.iter().map(command_json).collect();
+    // MAMBO-3-50: every guard finding is machine-readable — rule, path,
+    // line, and message — alongside the human-readable failure summary.
+    let findings: Vec<serde_json::Value> = guard_findings
         .iter()
-        .map(|run| {
+        .map(|finding| {
             serde_json::json!({
-                "argv": run.command.argv,
-                "cwd": run.command.cwd,
-                "exit_code": run.exit_code,
-                "verdict": if run.success { "pass" } else { "fail" },
-                "duration_ms": u64::try_from(run.duration.as_millis()).unwrap_or(u64::MAX),
-                "stdout": String::from_utf8_lossy(&run.stdout),
-                "stderr": String::from_utf8_lossy(&run.stderr),
-                "stdout_digest": crate::sha256_artifact_ref(&run.stdout),
-                "stderr_digest": crate::sha256_artifact_ref(&run.stderr),
+                "rule": finding.rule,
+                "path": finding.path,
+                "line": finding.line,
+                "message": finding.message,
             })
         })
         .collect();
@@ -1835,6 +2092,8 @@ fn persist_verify_report(
         "profile": profile,
         "verdict": if success { "pass" } else { "fail" },
         "commands": commands,
+        "inventory_commands": inventory_commands,
+        "guard_findings": findings,
         "failure": failure,
     });
     let content = serde_json::to_vec(&report_json)

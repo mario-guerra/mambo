@@ -10,6 +10,10 @@
       "artifact_ref": "workspace.v1"
     },
     {
+      "name": "ticket",
+      "artifact_ref": "ticket.v1"
+    },
+    {
       "name": "patch",
       "artifact_ref": "patch.v1"
     },

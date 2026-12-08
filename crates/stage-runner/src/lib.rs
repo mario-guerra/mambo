@@ -7,6 +7,7 @@ pub mod declarations;
 pub mod execution;
 pub mod gitops;
 pub mod transcript;
+pub mod verify_guards;
 
 use contracts::{StageContract, StageKind, StageVerdict, VerdictKind};
 use regex::Regex;

@@ -1,0 +1,971 @@
+//! Test-integrity guards and report-evidence lints for the deterministic
+//! verify stage (MAMBO-3-50, ADR-0013: the verification surface is
+//! tamper-guarded, refuse-by-default).
+//!
+//! MAMBO-3-49 made green-and-clean a machine gate; this module forbids the
+//! obvious counterfeit — making the gate easier instead of the code
+//! better. Every function here is a pure, deterministic computation over
+//! inputs the runner already holds (the materialized diff, the harness's
+//! own test listings, the committed candidate files, the ticket's declared
+//! escape hatches); no model runs on this path (ADR-0003). The execution
+//! glue — which commands to run, when to run them, and how findings become
+//! a FAIL `verify-report.v1` — lives in [`crate::execution`].
+//!
+//! The SOLO protocol posture, upgraded from honor system to machine
+//! enforcement: agents fix forward; a verify failure is never fixed by
+//! altering the check, deleting tests, or weakening conditions. The only
+//! escape hatches are planning-time human decisions carried by the ticket
+//! (`Authorized test removals:` for the inventory guard, `Deliverable
+//! paths:` for the verification surface), both lint-enforced at intake by
+//! the same parsers (`contracts::ticket_lint`).
+
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use crate::adapters::TestCommand;
+
+/// Guard rule id: a removed, renamed, or newly ignored test not named by
+/// the ticket's `Authorized test removals:` block.
+pub const INVENTORY_RULE: &str = "test-inventory";
+/// Guard rule id: a new lint-suppression attribute on a changed line.
+pub const SUPPRESSION_RULE: &str = "suppression-attribute";
+/// Guard rule id: an undeclared touch of the verification surface.
+pub const SURFACE_RULE: &str = "verification-surface";
+/// Lint rule id: an elided or length-mismatched committed report transcript.
+pub const TRANSCRIPT_RULE: &str = "transcript-completeness";
+/// Lint rule id: a declared fixture whose declaration is unreadable or of
+/// an unregistered kind.
+pub const FIXTURE_DECLARATION_RULE: &str = "fixture-declaration";
+/// Lint rule id: a declared git-repo fixture that is not a real repository.
+pub const FIXTURE_GIT_REPO_RULE: &str = "fixture-git-repo";
+/// Lint rule id: a fixture ref field that is not a 40-hex commit id.
+pub const FIXTURE_REF_RULE: &str = "fixture-ref";
+
+/// One machine-readable guard finding, recorded verbatim in
+/// `verify-report.v1` (`guard_findings`). Any finding fails the stage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardFinding {
+    /// Stable guard rule id (one of this module's `*_RULE` constants).
+    pub rule: &'static str,
+    /// Repo-relative path the finding names, when one applies.
+    pub path: Option<String>,
+    /// 1-based line in `path` (candidate side), when one applies.
+    pub line: Option<usize>,
+    /// What is wrong and how to fix forward.
+    pub message: String,
+}
+
+impl GuardFinding {
+    fn new(rule: &'static str, message: String) -> Self {
+        Self {
+            rule,
+            path: None,
+            line: None,
+            message,
+        }
+    }
+
+    fn at(rule: &'static str, path: &str, line: Option<usize>, message: String) -> Self {
+        Self {
+            rule,
+            path: Some(path.to_owned()),
+            line,
+            message,
+        }
+    }
+
+    /// Render for the report's human-facing `failure` detail.
+    #[must_use]
+    pub fn render(&self) -> String {
+        match (&self.path, self.line) {
+            (Some(path), Some(line)) => format!("{}: {path}:{line}: {}", self.rule, self.message),
+            (Some(path), None) => format!("{}: {path}: {}", self.rule, self.message),
+            _ => format!("{}: {}", self.rule, self.message),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unified-diff parsing (the candidate patch, `git diff base..HEAD`)
+// ---------------------------------------------------------------------------
+
+/// One added line of a changed file: its 1-based candidate-side line
+/// number and its text (without the leading `+`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddedLine {
+    pub line: usize,
+    pub text: String,
+}
+
+/// One file of a parsed unified diff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileDiff {
+    /// Candidate-side path (base-side path for deletions).
+    pub path: String,
+    /// Added lines with candidate-side line numbers.
+    pub added: Vec<AddedLine>,
+    /// Every path this entry touches (both diff sides; renames touch two).
+    pub touched: Vec<String>,
+}
+
+/// Deterministic parse of `git diff` unified output. Tolerant by
+/// construction: unrecognized lines are skipped, so a parse never fails —
+/// the guards fail closed on what IS parsed.
+#[must_use]
+pub fn parse_unified_diff(diff: &str) -> Vec<FileDiff> {
+    let mut files: Vec<FileDiff> = Vec::new();
+    let mut new_line: usize = 0;
+    for line in diff.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git a/") {
+            let (a_path, b_path) = rest
+                .split_once(" b/")
+                .map_or((rest.to_owned(), rest.to_owned()), |(a, b)| {
+                    (a.to_owned(), b.to_owned())
+                });
+            let mut touched = vec![a_path];
+            if !touched.contains(&b_path) {
+                touched.push(b_path.clone());
+            }
+            files.push(FileDiff {
+                path: b_path,
+                added: Vec::new(),
+                touched,
+            });
+            new_line = 0;
+        } else if let Some(rest) = line.strip_prefix("+++ ") {
+            // `/dev/null` (a deletion) keeps the `a/` path recorded at the
+            // header; a real `b/` path pins the candidate side.
+            if let (Some(path), Some(file)) = (rest.strip_prefix("b/"), files.last_mut()) {
+                path.clone_into(&mut file.path);
+            }
+        } else if let Some(rest) = line.strip_prefix("@@ ") {
+            // `-l[,c] +l[,c] @@`: the `+` start pins candidate numbering.
+            new_line = rest
+                .split_whitespace()
+                .find_map(|token| token.strip_prefix('+'))
+                .and_then(|token| {
+                    token
+                        .split(',')
+                        .next()
+                        .and_then(|start| start.parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+        } else if new_line > 0 {
+            if let Some(text) = line.strip_prefix('+') {
+                if let Some(file) = files.last_mut() {
+                    file.added.push(AddedLine {
+                        line: new_line,
+                        text: text.to_owned(),
+                    });
+                }
+                new_line += 1;
+            } else if line.starts_with(' ') {
+                new_line += 1;
+            }
+            // `-` (base-side) and `\ No newline` lines do not advance the
+            // candidate-side counter.
+        }
+    }
+    files
+}
+
+// ---------------------------------------------------------------------------
+// Suppression guard (diff-based, refuse-by-default)
+// ---------------------------------------------------------------------------
+
+const SUPPRESSION_ATTRIBUTES: [&str; 4] = ["#[allow(", "#![allow(", "#[expect(", "#![expect("];
+
+/// New lint-suppression attributes on changed lines of Rust sources: each
+/// is a FAIL finding naming the exact line. There is no ticket escape
+/// hatch for suppressions — the bar is fix forward, never quieter lints.
+#[must_use]
+pub fn suppression_findings(files: &[FileDiff]) -> Vec<GuardFinding> {
+    let mut findings = Vec::new();
+    for file in files {
+        if !file.path.ends_with(".rs") {
+            continue;
+        }
+        for added in &file.added {
+            if let Some(attribute) = SUPPRESSION_ATTRIBUTES
+                .iter()
+                .find(|attribute| added.text.contains(**attribute))
+            {
+                findings.push(GuardFinding::at(
+                    SUPPRESSION_RULE,
+                    &file.path,
+                    Some(added.line),
+                    format!(
+                        "changed line introduces the lint-suppression attribute \
+                         `{attribute}…)`; fix the lint instead of suppressing it"
+                    ),
+                ));
+            }
+        }
+    }
+    findings
+}
+
+// ---------------------------------------------------------------------------
+// Verification-surface guard (the check is never altered by the code it
+// checks)
+// ---------------------------------------------------------------------------
+
+/// `path` belongs to the verification surface: the profile and
+/// test-command registries, cargo/toolchain configuration, and the
+/// dependency-audit policy. Lint tables inside workspace manifests are
+/// covered separately by [`manifest_lint_tables_differ`].
+#[must_use]
+pub fn is_verification_surface(path: &str) -> bool {
+    if path == "config/verification-profiles.v1.toml" || path == "config/test-commands.v2.toml" {
+        return true;
+    }
+    if path.starts_with(".cargo/") {
+        return true;
+    }
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.starts_with("rust-toolchain") || name == "deny.toml"
+}
+
+/// The `lints` surfaces of one workspace manifest differ between base and
+/// candidate. `None` means the file does not exist on that side;
+/// unparseable TOML on either side counts as a difference (fail closed).
+#[must_use]
+pub fn manifest_lint_tables_differ(base: Option<&str>, candidate: Option<&str>) -> bool {
+    fn lint_tables(content: Option<&str>) -> Option<(Option<toml::Value>, Option<toml::Value>)> {
+        let Some(content) = content else {
+            return Some((None, None));
+        };
+        let value: toml::Value = content.parse().ok()?;
+        let lints = value.get("lints").cloned();
+        let workspace_lints = value
+            .get("workspace")
+            .and_then(|workspace| workspace.get("lints"))
+            .cloned();
+        Some((lints, workspace_lints))
+    }
+    match (lint_tables(base), lint_tables(candidate)) {
+        (Some(base), Some(candidate)) => base != candidate,
+        _ => true,
+    }
+}
+
+/// Undeclared verification-surface touches: every touched surface path not
+/// named by the ticket's `Deliverable paths:` block is a FAIL finding
+/// (the `.lockedfiles` philosophy applied to the verification surface).
+/// `lint_table_changes` carries the workspace-manifest paths whose `lints`
+/// tables differ between base and candidate (computed by the caller, which
+/// holds both trees).
+#[must_use]
+pub fn surface_findings(
+    files: &[FileDiff],
+    deliverable_paths: &BTreeSet<String>,
+    lint_table_changes: &[String],
+) -> Vec<GuardFinding> {
+    let mut findings = Vec::new();
+    let mut seen = BTreeSet::new();
+    for path in files.iter().flat_map(|file| file.touched.iter()) {
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        if is_verification_surface(path) && !deliverable_paths.contains(path) {
+            findings.push(GuardFinding::at(
+                SURFACE_RULE,
+                path,
+                None,
+                "the patch touches the verification surface without declaring the \
+                 file under the ticket's `Deliverable paths:` block"
+                    .to_owned(),
+            ));
+        }
+    }
+    for path in lint_table_changes {
+        if !deliverable_paths.contains(path) {
+            findings.push(GuardFinding::at(
+                SURFACE_RULE,
+                path,
+                None,
+                "the patch changes a workspace manifest's `lints` table without \
+                 declaring the manifest under the ticket's `Deliverable paths:` block"
+                    .to_owned(),
+            ));
+        }
+    }
+    findings
+}
+
+// ---------------------------------------------------------------------------
+// Report-evidence lint: transcript completeness
+// ---------------------------------------------------------------------------
+
+/// `path` is a committed stage report the transcript-completeness lint
+/// covers: the factory's committed-report convention is
+/// `docs/reports/**.md` (the tickets/architect workflows commit findings
+/// there).
+#[must_use]
+pub fn is_committed_report(path: &str) -> bool {
+    path.starts_with("docs/reports/") && path.ends_with(".md")
+}
+
+/// Transcript-completeness findings over one committed report's candidate
+/// content: inside fenced command-output blocks, an elision marker (a line
+/// that is exactly `…`/`...`, or ends with `…`) or a declared-length
+/// mismatch (a fence info string carrying `lines=<N>` over a block of a
+/// different length) FAILs — an abbreviated transcript is unauditable
+/// evidence.
+#[must_use]
+pub fn transcript_findings(path: &str, content: &str) -> Vec<GuardFinding> {
+    let mut findings = Vec::new();
+    let mut fence: Option<(usize, Option<usize>, usize)> = None; // (open line, declared, counted)
+    for (index, text) in content.lines().enumerate() {
+        let number = index + 1;
+        let trimmed = text.trim();
+        if trimmed.starts_with("```") {
+            if let Some((open_line, declared, counted)) = fence.take() {
+                if let Some(declared) = declared
+                    && declared != counted
+                {
+                    findings.push(GuardFinding::at(
+                        TRANSCRIPT_RULE,
+                        path,
+                        Some(open_line),
+                        format!(
+                            "fenced block declares lines={declared} but contains \
+                             {counted} line(s); commit the complete transcript"
+                        ),
+                    ));
+                }
+            } else {
+                let declared = trimmed
+                    .split_whitespace()
+                    .find_map(|token| token.strip_prefix("lines="))
+                    .and_then(|value| value.parse::<usize>().ok());
+                fence = Some((number, declared, 0));
+            }
+            continue;
+        }
+        if let Some((_, _, counted)) = fence.as_mut() {
+            *counted += 1;
+            if trimmed == "…" || trimmed == "..." || trimmed.ends_with('…') {
+                findings.push(GuardFinding::at(
+                    TRANSCRIPT_RULE,
+                    path,
+                    Some(number),
+                    "fenced command output carries an elision marker; commit the \
+                     complete transcript"
+                        .to_owned(),
+                ));
+            }
+        }
+    }
+    findings
+}
+
+// ---------------------------------------------------------------------------
+// Report-evidence lint: fixture validity (extensible validator registry)
+// ---------------------------------------------------------------------------
+
+type FixtureValidator = fn(&str, &Path, &toml::Value) -> Vec<GuardFinding>;
+
+/// The registered fixture validators, keyed by the declaration's `kind`.
+/// Extensible by adding a row; an unregistered kind fails closed.
+const FIXTURE_VALIDATORS: &[(&str, FixtureValidator)] = &[("git-repo", validate_git_repo_fixture)];
+
+/// The fixture declaration file a fixture directory carries at its root.
+pub const FIXTURE_DECLARATION_FILE: &str = "fixture.toml";
+
+/// Validate one declared fixture: parse `<dir>/fixture.toml`, dispatch on
+/// its `kind` through the validator registry, and fail closed on anything
+/// unreadable, undeclared, or unregistered.
+#[must_use]
+pub fn fixture_findings(fixture_dir: &str, fixture_dir_abs: &Path) -> Vec<GuardFinding> {
+    let declaration_path = format!("{fixture_dir}/{FIXTURE_DECLARATION_FILE}");
+    let bytes = match std::fs::read_to_string(fixture_dir_abs.join(FIXTURE_DECLARATION_FILE)) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return vec![GuardFinding::at(
+                FIXTURE_DECLARATION_RULE,
+                &declaration_path,
+                None,
+                format!("fixture declaration is unreadable: {error}"),
+            )];
+        }
+    };
+    let declaration: toml::Value = match bytes.parse() {
+        Ok(declaration) => declaration,
+        Err(error) => {
+            return vec![GuardFinding::at(
+                FIXTURE_DECLARATION_RULE,
+                &declaration_path,
+                None,
+                format!("fixture declaration is not valid TOML: {error}"),
+            )];
+        }
+    };
+    let Some(kind) = declaration.get("kind").and_then(toml::Value::as_str) else {
+        return vec![GuardFinding::at(
+            FIXTURE_DECLARATION_RULE,
+            &declaration_path,
+            None,
+            "fixture declaration carries no string `kind`".to_owned(),
+        )];
+    };
+    let Some((_, validator)) = FIXTURE_VALIDATORS.iter().find(|(name, _)| *name == kind) else {
+        return vec![GuardFinding::at(
+            FIXTURE_DECLARATION_RULE,
+            &declaration_path,
+            None,
+            format!("fixture kind {kind:?} has no registered validator"),
+        )];
+    };
+    validator(fixture_dir, fixture_dir_abs, &declaration)
+}
+
+/// `git-repo` fixtures must be real repositories — a working checkout
+/// (`.git` present) or a bare repository (`HEAD` plus `objects/`) — and
+/// every declared ref field must be a 40-hex commit id.
+fn validate_git_repo_fixture(
+    fixture_dir: &str,
+    fixture_dir_abs: &Path,
+    declaration: &toml::Value,
+) -> Vec<GuardFinding> {
+    let mut findings = Vec::new();
+    let is_working = fixture_dir_abs.join(".git").exists();
+    let is_bare =
+        fixture_dir_abs.join("HEAD").is_file() && fixture_dir_abs.join("objects").is_dir();
+    if !is_working && !is_bare {
+        findings.push(GuardFinding::at(
+            FIXTURE_GIT_REPO_RULE,
+            fixture_dir,
+            None,
+            "declared git-repo fixture is not a git repository (no `.git`, and \
+             no bare-repository `HEAD` + `objects/`)"
+                .to_owned(),
+        ));
+    }
+    let declaration_path = format!("{fixture_dir}/{FIXTURE_DECLARATION_FILE}");
+    collect_ref_findings(&declaration_path, "", declaration, &mut findings);
+    findings
+}
+
+fn is_forty_hex(value: &str) -> bool {
+    value.len() == 40
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Every key named `ref` or `*_ref` anywhere in the declaration must hold
+/// a 40-hex commit id (string values only; anything else is a finding).
+fn collect_ref_findings(
+    declaration_path: &str,
+    prefix: &str,
+    value: &toml::Value,
+    findings: &mut Vec<GuardFinding>,
+) {
+    let Some(table) = value.as_table() else {
+        return;
+    };
+    for (key, entry) in table {
+        let qualified = if prefix.is_empty() {
+            key.clone()
+        } else {
+            format!("{prefix}.{key}")
+        };
+        if key == "ref" || key.ends_with("_ref") {
+            let valid = entry.as_str().is_some_and(is_forty_hex);
+            if !valid {
+                findings.push(GuardFinding::at(
+                    FIXTURE_REF_RULE,
+                    declaration_path,
+                    None,
+                    format!("ref field `{qualified}` is not a 40-hex commit id: {entry}"),
+                ));
+            }
+        } else {
+            collect_ref_findings(declaration_path, &qualified, entry, findings);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test-inventory regression guard (profile-dispatched; Rust ships)
+// ---------------------------------------------------------------------------
+
+/// The two inventory listing commands for one side (base or candidate):
+/// the full listing and the ignored-only listing. The ACTIVE inventory is
+/// their set difference, so a new `#[ignore]` surfaces exactly like a
+/// removal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListingPlan {
+    pub all: TestCommand,
+    pub ignored: TestCommand,
+}
+
+/// Profile-dispatched listing derivation (MAMBO-3-50 §4: the guard trait
+/// is profile-dispatched; only the Rust implementation ships). `None`
+/// means the profile registers no inventory guard.
+#[must_use]
+pub fn listing_plan(profile: &str, commands: &[TestCommand]) -> Option<ListingPlan> {
+    match profile {
+        "rust" => rust_listing_plan(commands),
+        _ => None,
+    }
+}
+
+/// Rust profile: derive the listings from the registry's own `cargo test`
+/// command — same binary set, same cwd, same feature flags — so the
+/// inventory is enumerated by exactly the harness that gates the stage
+/// (`cargo test … -- --list` / `-- --list --ignored`).
+fn rust_listing_plan(commands: &[TestCommand]) -> Option<ListingPlan> {
+    let test_command = commands.iter().find(|command| {
+        command.argv.len() >= 2 && command.argv[0] == "cargo" && command.argv[1] == "test"
+    })?;
+    let cargo_args: Vec<String> = test_command
+        .argv
+        .iter()
+        .take_while(|argument| argument.as_str() != "--")
+        .cloned()
+        .collect();
+    let with_suffix = |suffix: &[&str]| {
+        let mut argv = cargo_args.clone();
+        argv.push("--".to_owned());
+        argv.extend(suffix.iter().map(|s| (*s).to_owned()));
+        TestCommand {
+            argv,
+            cwd: test_command.cwd.clone(),
+        }
+    };
+    Some(ListingPlan {
+        all: with_suffix(&["--list"]),
+        ignored: with_suffix(&["--list", "--ignored"]),
+    })
+}
+
+/// Deterministic parse of a libtest `--list` stdout: every `name: test`
+/// line contributes the name; summary lines and anything else are skipped.
+#[must_use]
+pub fn parse_test_listing(stdout: &str) -> BTreeSet<String> {
+    stdout
+        .lines()
+        .filter_map(|line| line.strip_suffix(": test"))
+        .map(|name| name.trim().to_owned())
+        .collect()
+}
+
+/// The active test inventory of one side: all listed tests minus the
+/// ignored-only listing.
+#[must_use]
+pub fn active_inventory(all: &BTreeSet<String>, ignored: &BTreeSet<String>) -> BTreeSet<String> {
+    all.difference(ignored).cloned().collect()
+}
+
+/// Inventory regression findings: every test active at the base and not
+/// active at the candidate FAILs unless the ticket's `Authorized test
+/// removals:` block names it exactly. A test still listed but newly
+/// ignored is named as such; one that vanished from the listing (deleted,
+/// renamed, or newly cfg-gated out) is named as removed. Additions never
+/// fail, so a rename surfaces as its unauthorized removal.
+#[must_use]
+pub fn inventory_findings(
+    base_active: &BTreeSet<String>,
+    candidate_active: &BTreeSet<String>,
+    candidate_all: &BTreeSet<String>,
+    authorized_removals: &BTreeSet<String>,
+) -> Vec<GuardFinding> {
+    base_active
+        .difference(candidate_active)
+        .filter(|test| !authorized_removals.contains(*test))
+        .map(|test| {
+            let fate = if candidate_all.contains(test) {
+                "is newly `#[ignore]`d at the candidate"
+            } else {
+                "was removed, renamed, or excluded from the candidate's test inventory"
+            };
+            GuardFinding::new(
+                INVENTORY_RULE,
+                format!(
+                    "test `{test}` {fate}; fix forward or name it under the \
+                     ticket's `Authorized test removals:` block"
+                ),
+            )
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn command(argv: &[&str], cwd: &str) -> TestCommand {
+        TestCommand {
+            argv: argv.iter().map(|s| (*s).to_owned()).collect(),
+            cwd: cwd.to_owned(),
+        }
+    }
+
+    fn set(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn unified_diff_parses_added_lines_with_candidate_numbers() {
+        let diff = "\
+diff --git a/src/lib.rs b/src/lib.rs
+index 000..111 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,3 +1,4 @@
+ fn kept() {}
++#[allow(dead_code)]
+ fn old() {}
++fn added() {}
+diff --git a/gone.rs b/gone.rs
+deleted file mode 100644
+--- a/gone.rs
++++ /dev/null
+@@ -1,1 +0,0 @@
+-fn gone() {}
+";
+        let files = parse_unified_diff(diff);
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].path, "src/lib.rs");
+        assert_eq!(
+            files[0].added,
+            vec![
+                AddedLine {
+                    line: 2,
+                    text: "#[allow(dead_code)]".to_owned()
+                },
+                AddedLine {
+                    line: 4,
+                    text: "fn added() {}".to_owned()
+                },
+            ]
+        );
+        assert_eq!(files[1].path, "gone.rs");
+        assert!(files[1].added.is_empty());
+        assert_eq!(files[1].touched, vec!["gone.rs".to_owned()]);
+    }
+
+    /// AC3 (first half, unit level): a new `#[allow(…)]` on a changed line
+    /// FAILs with the exact line named.
+    #[test]
+    fn suppression_guard_names_the_exact_changed_line() {
+        let files = vec![FileDiff {
+            path: "crates/x/src/lib.rs".to_owned(),
+            added: vec![
+                AddedLine {
+                    line: 7,
+                    text: "    #[allow(dead_code)]".to_owned(),
+                },
+                AddedLine {
+                    line: 9,
+                    text: "    fn fine() {}".to_owned(),
+                },
+            ],
+            touched: vec!["crates/x/src/lib.rs".to_owned()],
+        }];
+        let findings = suppression_findings(&files);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].rule, SUPPRESSION_RULE);
+        assert_eq!(findings[0].path.as_deref(), Some("crates/x/src/lib.rs"));
+        assert_eq!(findings[0].line, Some(7));
+        assert!(findings[0].message.contains("#[allow("));
+    }
+
+    #[test]
+    fn suppression_guard_covers_inner_attributes_and_expect() {
+        for attribute in [
+            "#![allow(unused)]",
+            "#[expect(dead_code)]",
+            "#![expect(unused)]",
+        ] {
+            let files = vec![FileDiff {
+                path: "a.rs".to_owned(),
+                added: vec![AddedLine {
+                    line: 1,
+                    text: attribute.to_owned(),
+                }],
+                touched: vec!["a.rs".to_owned()],
+            }];
+            assert_eq!(suppression_findings(&files).len(), 1, "{attribute}");
+        }
+        // Non-Rust files are not scanned for Rust attributes.
+        let files = vec![FileDiff {
+            path: "notes.md".to_owned(),
+            added: vec![AddedLine {
+                line: 1,
+                text: "#[allow(dead_code)]".to_owned(),
+            }],
+            touched: vec!["notes.md".to_owned()],
+        }];
+        assert!(suppression_findings(&files).is_empty());
+    }
+
+    #[test]
+    fn verification_surface_membership() {
+        for path in [
+            "config/verification-profiles.v1.toml",
+            "config/test-commands.v2.toml",
+            ".cargo/config.toml",
+            "rust-toolchain.toml",
+            "crates/rust-toolchain",
+            "deny.toml",
+            "crates/deny.toml",
+        ] {
+            assert!(is_verification_surface(path), "{path}");
+        }
+        for path in [
+            "config/routing.v2.toml",
+            "crates/orchestration/src/lib.rs",
+            "docs/reports/topic.md",
+        ] {
+            assert!(!is_verification_surface(path), "{path}");
+        }
+    }
+
+    /// AC3 (second half, unit level): touching the verification surface
+    /// without declaring the file FAILs; declaring it passes.
+    #[test]
+    fn surface_guard_honors_declared_deliverable_paths() {
+        let files = vec![FileDiff {
+            path: "config/verification-profiles.v1.toml".to_owned(),
+            added: Vec::new(),
+            touched: vec!["config/verification-profiles.v1.toml".to_owned()],
+        }];
+        let undeclared = surface_findings(&files, &BTreeSet::new(), &[]);
+        assert_eq!(undeclared.len(), 1);
+        assert_eq!(undeclared[0].rule, SURFACE_RULE);
+        assert_eq!(
+            undeclared[0].path.as_deref(),
+            Some("config/verification-profiles.v1.toml")
+        );
+        let declared = set(&["config/verification-profiles.v1.toml"]);
+        assert!(surface_findings(&files, &declared, &[]).is_empty());
+    }
+
+    #[test]
+    fn lint_table_changes_fail_unless_declared() {
+        let base = "[package]\nname = \"x\"\n[lints]\nworkspace = true\n";
+        let relaxed = "[package]\nname = \"x\"\n";
+        assert!(manifest_lint_tables_differ(Some(base), Some(relaxed)));
+        assert!(!manifest_lint_tables_differ(Some(base), Some(base)));
+        // Unparseable candidate fails closed.
+        assert!(manifest_lint_tables_differ(
+            Some(base),
+            Some("not = toml =")
+        ));
+        // Non-lint edits to a manifest are not a surface change.
+        let dependency_added =
+            "[package]\nname = \"x\"\nversion = \"1\"\n[lints]\nworkspace = true\n";
+        assert!(!manifest_lint_tables_differ(
+            Some(base),
+            Some(dependency_added)
+        ));
+
+        let findings = surface_findings(&[], &BTreeSet::new(), &["crates/x/Cargo.toml".to_owned()]);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].rule, SURFACE_RULE);
+        assert!(findings[0].message.contains("`lints` table"));
+        let declared = set(&["crates/x/Cargo.toml"]);
+        assert!(surface_findings(&[], &declared, &["crates/x/Cargo.toml".to_owned()]).is_empty());
+    }
+
+    /// AC4: an ellipsized committed report FAILs; a complete one PASSes.
+    #[test]
+    fn transcript_lint_rejects_elision_markers_and_passes_complete_output() {
+        let elided = "\
+# Report
+
+```text
+running 3 tests
+...
+test result: ok
+```
+";
+        let findings = transcript_findings("docs/reports/run.md", elided);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].rule, TRANSCRIPT_RULE);
+        assert_eq!(findings[0].line, Some(5));
+
+        let unicode = "```\nsome output…\n```\n";
+        assert_eq!(transcript_findings("docs/reports/run.md", unicode).len(), 1);
+
+        let complete = "\
+# Report
+
+```text
+running 3 tests
+test a ... ok
+test result: ok. 3 passed
+```
+
+Prose with an ellipsis … outside fences is fine.
+";
+        assert!(transcript_findings("docs/reports/run.md", complete).is_empty());
+    }
+
+    #[test]
+    fn transcript_lint_checks_declared_lengths() {
+        let mismatched = "```text lines=3\none\ntwo\n```\n";
+        let findings = transcript_findings("docs/reports/run.md", mismatched);
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("lines=3"));
+        assert!(findings[0].message.contains("2 line(s)"));
+        let matched = "```text lines=2\none\ntwo\n```\n";
+        assert!(transcript_findings("docs/reports/run.md", matched).is_empty());
+    }
+
+    #[test]
+    fn committed_report_convention_is_docs_reports_markdown() {
+        assert!(is_committed_report("docs/reports/topic.md"));
+        assert!(is_committed_report("docs/reports/program-10/x.md"));
+        assert!(!is_committed_report("docs/tickets/phase-3/x.md"));
+        assert!(!is_committed_report("docs/reports/data.json"));
+    }
+
+    /// AC5: a non-git directory posing as a repo fixture and a non-40-hex
+    /// ref each FAIL with distinct findings.
+    #[test]
+    fn fixture_lint_rejects_fake_repos_and_short_refs_distinctly() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("repo-fixture");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(FIXTURE_DECLARATION_FILE),
+            "kind = \"git-repo\"\nbase_ref = \"abc123\"\n",
+        )
+        .unwrap();
+        let findings = fixture_findings("tests/fixtures/repo-fixture", &dir);
+        let rules: Vec<&str> = findings.iter().map(|finding| finding.rule).collect();
+        assert!(rules.contains(&FIXTURE_GIT_REPO_RULE), "{findings:?}");
+        assert!(rules.contains(&FIXTURE_REF_RULE), "{findings:?}");
+        let repo_finding = findings
+            .iter()
+            .find(|finding| finding.rule == FIXTURE_GIT_REPO_RULE)
+            .unwrap();
+        assert_eq!(
+            repo_finding.path.as_deref(),
+            Some("tests/fixtures/repo-fixture")
+        );
+        let ref_finding = findings
+            .iter()
+            .find(|finding| finding.rule == FIXTURE_REF_RULE)
+            .unwrap();
+        assert!(ref_finding.message.contains("base_ref"));
+    }
+
+    #[test]
+    fn fixture_lint_accepts_a_real_bare_repo_with_forty_hex_refs() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("repo-fixture");
+        std::fs::create_dir_all(dir.join("objects")).unwrap();
+        std::fs::write(dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(
+            dir.join(FIXTURE_DECLARATION_FILE),
+            format!("kind = \"git-repo\"\nbase_ref = \"{}\"\n", "a".repeat(40)),
+        )
+        .unwrap();
+        assert!(fixture_findings("f", &dir).is_empty());
+    }
+
+    #[test]
+    fn fixture_lint_fails_closed_on_unregistered_kinds_and_bad_declarations() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("fixture");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(FIXTURE_DECLARATION_FILE), "kind = \"sqlite\"\n").unwrap();
+        let findings = fixture_findings("f", &dir);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].rule, FIXTURE_DECLARATION_RULE);
+        assert!(findings[0].message.contains("sqlite"));
+
+        std::fs::write(dir.join(FIXTURE_DECLARATION_FILE), "no kind here = 1\n").unwrap();
+        let findings = fixture_findings("f", &dir);
+        assert_eq!(findings[0].rule, FIXTURE_DECLARATION_RULE);
+    }
+
+    #[test]
+    fn listing_plan_derives_from_the_registered_cargo_test_command() {
+        let commands = [
+            command(&["cargo", "fmt", "--check"], "crates"),
+            command(&["cargo", "test", "--workspace"], "crates"),
+        ];
+        let plan = listing_plan("rust", &commands).unwrap();
+        assert_eq!(
+            plan.all.argv,
+            vec!["cargo", "test", "--workspace", "--", "--list"]
+        );
+        assert_eq!(
+            plan.ignored.argv,
+            vec!["cargo", "test", "--workspace", "--", "--list", "--ignored"]
+        );
+        assert_eq!(plan.all.cwd, "crates");
+        // Only the Rust guard ships; other profiles register none.
+        assert!(listing_plan("typescript", &commands).is_none());
+        // No cargo test command: nothing to derive from.
+        assert!(listing_plan("rust", &commands[..1]).is_none());
+    }
+
+    #[test]
+    fn test_listing_parse_is_exact() {
+        let stdout = "\
+tests::active_one: test
+tests::ignored_one: test
+
+2 tests, 0 benchmarks
+0 tests, 0 benchmarks
+";
+        assert_eq!(
+            parse_test_listing(stdout),
+            set(&["tests::active_one", "tests::ignored_one"])
+        );
+    }
+
+    /// AC1/AC2 (unit level): removal fails naming the test; authorization
+    /// passes it; a new `#[ignore]` fails as newly ignored; a rename fails
+    /// as the old name's removal.
+    #[test]
+    fn inventory_guard_fails_removals_ignores_and_renames_unless_authorized() {
+        let base_active = set(&["m::kept", "m::deleted", "m::silenced", "m::old_name"]);
+        let candidate_all = set(&["m::kept", "m::silenced", "m::new_name"]);
+        let candidate_ignored = set(&["m::silenced"]);
+        let candidate_active = active_inventory(&candidate_all, &candidate_ignored);
+
+        let findings = inventory_findings(
+            &base_active,
+            &candidate_active,
+            &candidate_all,
+            &BTreeSet::new(),
+        );
+        assert_eq!(findings.len(), 3);
+        let messages: Vec<&str> = findings
+            .iter()
+            .map(|finding| finding.message.as_str())
+            .collect();
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("`m::deleted`") && m.contains("removed, renamed, or excluded"))
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("`m::silenced`") && m.contains("newly `#[ignore]`d"))
+        );
+        assert!(messages.iter().any(|m| m.contains("`m::old_name`")));
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding.rule == INVENTORY_RULE)
+        );
+
+        // Authorizing every affected test passes the guard; additions
+        // (`m::new_name`) never fail it.
+        let authorized = set(&["m::deleted", "m::silenced", "m::old_name"]);
+        assert!(
+            inventory_findings(&base_active, &candidate_active, &candidate_all, &authorized)
+                .is_empty()
+        );
+    }
+}

@@ -310,6 +310,27 @@ pub fn export_diff(workspace: &Path, pinned_base: &str) -> Result<Vec<u8>, GitOp
     run_git(workspace, &["diff", &format!("{pinned_base}..HEAD")])
 }
 
+/// One committed file's bytes at `commit` (`git show <commit>:<path>`),
+/// for the verify stage's base-vs-candidate guard comparisons
+/// (MAMBO-3-50). `Ok(None)` when the path does not exist at that commit.
+pub fn show_file(
+    workspace: &Path,
+    commit: &str,
+    path: &str,
+) -> Result<Option<Vec<u8>>, GitOpsError> {
+    if !is_full_commit_id(commit) {
+        return Err(GitOpsError::Git {
+            operation: "show".to_owned(),
+            detail: format!("not a full commit id: {commit}"),
+        });
+    }
+    let spec = format!("{commit}:{path}");
+    if run_git(workspace, &["cat-file", "-e", &spec]).is_err() {
+        return Ok(None);
+    }
+    run_git(workspace, &["show", &spec]).map(Some)
+}
+
 /// Canonical result-tree export (SALSA-2-11, defect 4): `git archive` of
 /// one committed tree in uncompressed tar format. The bytes represent the
 /// committed repository tree ONLY — `.git` and anything untracked
