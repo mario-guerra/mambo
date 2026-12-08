@@ -69,8 +69,17 @@ execution_usd = 30.0
 # resume of take 4 (e2a4eb60) was refused at facade registration
 # (BudgetDailyCeiling) — attributed spend plus the stage reservation
 # crossed 100. Revert to 50 at the next UTC rollover.
+# 2026-12-08 operator relief, authorized by operator/mario-guerra:
+# raised 200 -> 275. The 12-08 ledger reached $183.55 attributed +
+# reserved across MAMBO-3-46 rounds 9-11; round-11 execution
+# 6db2ca3e died at fix attempt 2 on a harness api_error (400
+# "unsupported message role system" after an uncommanded model
+# switch to claude-opus-5-5), leaving three enumerated review
+# findings open. The operator directed same-day completion; a
+# re-armed take needs the $30 execution reservation to admit.
+# Revert to 200 at the next UTC rollover.
 [daily_ceiling]
-usd = 200.0
+usd = 275.0
 
 # expected_case_usd values are operator-seeded starting estimates
 # (ADR-0006: recalibrated from trailing stage-economics medians once 20
