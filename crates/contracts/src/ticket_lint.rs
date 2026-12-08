@@ -1,6 +1,6 @@
 //! Deterministic, offline lint for ticket files (SALSA-3-10).
 //!
-//! The normative authority is `docs/operations/ticket-template.md`:
+//! The canonical authority is `docs/operations/ticket-template.md`:
 //! every rule in [`RULES`] enforces exactly one MUST/MUST NOT sentence
 //! of that template, tagged there with the same stable rule id. The
 //! lint is pure text-in/diagnostics-out — no IO, no network, no
@@ -9,7 +9,7 @@
 //! call [`lint_ticket`] in-process on ticket content they obtained
 //! themselves.
 
-/// One violation of the normative ticket template.
+/// One violation of the canonical ticket template.
 ///
 /// Carries everything a caller needs to render an actionable
 /// diagnostic: the stable rule id, a 1-based location, what is wrong,

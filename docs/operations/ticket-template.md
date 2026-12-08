@@ -1,13 +1,23 @@
-# The normative ticket template
+# The canonical ticket template
 
 This document is the contract for MAMBO ticket files (SALSA-3-10). It
-codifies the existing phase-3 ticket practice — it does not invent a
-new format. Section 2 is **normative**: every MUST/MUST NOT sentence
-there is mechanically enforced by `mambo ticket lint` under the rule id
-tagged beside it, and the lint enforces **no rule that is not listed
-there**. Section 3 is guidance and is **not** mechanically checked.
+codifies the existing phase-3 ticket practice; it does not invent a
+new format. Section 2 is **binding**: every MUST/MUST NOT sentence
+there is mechanically enforced by `mambo ticket lint`, and the lint
+enforces **no rule that is not listed there**. Section 3 is guidance
+and is **not** mechanically checked.
 
 The key words MUST, MUST NOT, and SHOULD are used as in RFC 2119.
+
+**How to read the rule tags.** Each binding sentence in Section 2
+starts with a bold bracketed tag such as **[TKT001]**. That tag is the
+rule's id, the same way `E0308` names a Rust compiler error. When the
+lint rejects a ticket, every diagnostic names the rule that fired
+(`my-ticket.md:1:1: TKT001: …`), and searching this document for that
+id takes you straight to the sentence that governs it. The tags label
+the rules in this document only: **do not copy them into your
+ticket**. A conforming ticket contains none of them, as the worked
+example `docs/tickets/phase-3/SALSA-3-23-backup-dr.md` shows.
 
 ## 1. Canonical skeleton
 
@@ -29,7 +39,7 @@ escalation id, ADR, audit row>.
 
 ## 2. Required change
 
-1. <Numbered, normative statements of what must be built.>
+1. <Numbered, binding statements of what must be built.>
 
 ## 3. Acceptance criteria
 
@@ -50,7 +60,7 @@ live check that covers it — or `None.` plus a one-sentence
 justification.>
 ```
 
-## 2. Normative rules (mechanically enforced)
+## 2. Binding rules (mechanically enforced)
 
 ### Title and metadata
 
@@ -170,8 +180,8 @@ justification.>
 - `**Priority:**` SHOULD be one of P0/P1/P2 and `**Effort:**` one of
   S/M/L.
 - A `Verified facts` section SHOULD precede `Required change` whenever
-  the ticket asserts the current state of the code; every normative
-  claim in it is verified at source (run the cited tool, read the
+  the ticket asserts the current state of the code; every claim in it
+  is verified at source (run the cited tool, read the
   cited file) before the ticket lands.
 - Acceptance criteria SHOULD all be checkbox items, numbered
   (`1. [ ] …`) when other documents cross-reference them ("AC2").
