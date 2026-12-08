@@ -120,6 +120,47 @@ happy-gate machinery.
      outside the orchestration/contracts/runs crates and the report
      path (e.g. `products/`) must not appear in the diff.
 
+7. **Authorized test harness, builder routing, and report location
+   (clarification round 6).**
+   - **Test harness (Q1).** The machine-half validator MUST be a
+     deterministic pure function over the pinned artifact-tree bytes
+     (no store handle in its signature), so the fixture-class checks
+     (AC1 corpus classes, tamper refusal, table-driven violations)
+     run as plain `cargo test --workspace` tests with no credentials
+     and no `#[ignore]`. The cases that genuinely require the
+     persisted `ArtifactStore` and the production
+     `execute_tickets_stage` re-entry use the repository's
+     ESTABLISHED disposable-database convention — the
+     `DisposableStore` harness pattern in
+     `orchestration/tests/decomposition_workflow.rs`
+     (`MAMBO_TEST_ADMIN_DATABASE_URL` / `MAMBO_TEST_MIGRATE_DATABASE_URL`
+     / `MAMBO_TEST_WRITER_DATABASE_URL`,
+     `#[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]`).
+     That convention is the ONLY authorized exception to AC6's
+     no-`#[ignore]` rule. The builder sandbox does NOT provision the
+     test-database credentials, so the builder is NOT required to
+     execute the credentialed tier; it MUST author those tests to the
+     convention exactly, and the verified-facts report MUST list the
+     precise command (env vars + `cargo test -- --ignored` filter) for
+     the operator, who executes the credentialed tier before merge as
+     an acceptance condition. No new store implementation, in-memory
+     stub of `ArtifactStore`, or new dependency is authorized.
+   - **Builder routing and cost (Q2).** No model pin: the builder
+     model is whatever the factory routing table of record assigns to
+     T2 execution stages. The implementation cost envelope is the
+     execution request budget fixed at dispatch together with the
+     frozen per-stage contracts in `contracts/stages/`; this ticket
+     changes neither and authorizes no overrides.
+   - **Verified-facts report (Q3).** Path:
+     `docs/reports/phase-3/MAMBO-3-46-verified-facts.md`, delivered
+     inside the single builder commit. Minimum contents: (a) the
+     pinned base commit and the exact
+     `git diff --name-only <pinned-base>..HEAD` path list (§0.6);
+     (b) full DoD command transcripts (fmt, clippy, test); (c) an
+     AC-by-AC mapping to the implementing code and tests; (d) the
+     exact operator command for the credentialed disposable-database
+     tier (§0.7 Q1).
+
 ---
 
 ## 1. Why — the gate's machine half must be independent of the stage
@@ -175,19 +216,24 @@ publication are MAMBO-3-47 and MAMBO-3-48.
 6. [ ] Test-liveness requirements (binding, learned from review of the
    prior execution 51d5a3b6, findings sha256:4a746459… and
    sha256:02176f0c…):
-   - Every test this ticket requires runs under a plain
-     `cargo test --workspace` from `crates/` — none may be marked
-     `#[ignore]` or gated behind feature flags, external services, or
-     environment variables absent from the repository test
-     environment.
-   - The validator and workflow cases exercise the persisted
+   - Every validator/fixture-class test runs under a plain
+     `cargo test --workspace` from `crates/` — not `#[ignore]`d, not
+     gated behind feature flags, external services, or environment
+     variables. The ONLY authorized exception is the credentialed
+     disposable-database tier defined in §0.7 (Q1), which follows the
+     repository's established `DisposableStore` convention; the
+     verified-facts report must give the exact operator command to run
+     that tier, and the operator runs it before merge.
+   - The credentialed-tier cases (§0.7) exercise the persisted
      `ArtifactStore` and the production `execute_tickets_stage` path
      (not reimplementations or stubs of either).
-   - The passing index-binding case feeds the Gate-D-produced terminal
+   - The index-binding case feeds the Gate-D-produced terminal
      envelope through the established queue derivation
      (`crates/runs`) and asserts the run derives
      `awaiting-ratification` — in the same test, not only via the
-     pre-existing classifier fixture.
+     pre-existing classifier fixture. It lives in the credentialed
+     workflow tier (§0.7) because producing the terminal envelope
+     requires the persisted store.
 7. [ ] Single-commit delivery (binding, §0.6): the final candidate is
    exactly one commit from the pinned base
    (`git rev-list --count <pinned-base>..HEAD` = 1), its diff touches
