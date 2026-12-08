@@ -24,8 +24,8 @@ happy-gate machinery.
    - *Pass:* the machine half runs inside decomposition completion,
      before the terminal envelope is appended. The terminal envelope
      carries outcome `Pending` and pins the validated
-     decomposition-tree.v1 index digest in its artifact map (and in
-     the tickets stage record's recorded artifacts). Under the
+     decomposition-tree.v1 index digest in the terminal tickets-stage
+     record's `artifacts` digest list (see item 4). Under the
      derived-queue rules, a program run whose latest envelope is
      `Pending` with no consumptions sits at `awaiting-ratification`
      (sub-status converged) — the parked state Gate D's human half
@@ -42,9 +42,10 @@ happy-gate machinery.
    index digest** — the CAS ref of the `DecompositionTreeIndex`
    (schema version plus a path→CAS-ref map covering every emitted
    file, including `program-dag.json`). The stage produces it, stores
-   it in CAS, and records it as the `decomposition-tree.v1` artifact
-   entry of the terminal envelope; readers obtain it from that
-   envelope. Binding the index transitively pins the
+   it in CAS, and records it in the tickets stage record's
+   `artifacts` digest list of the terminal envelope; readers obtain
+   it from that envelope (item 4 fixes the exact recording
+   mechanics). Binding the index transitively pins the
    `program-dag.json` manifest (reachable only through an index
    entry), so the tamper check is two-level: member bytes re-hashed
    against their index refs, and the index digest checked against
@@ -63,6 +64,43 @@ happy-gate machinery.
    deliberately NOT this ticket: that is Gate D's human half,
    `mambo approve dag` (MAMBO-3-47), exercised by an authorized
    operator per the identity model carried over from SALSA-3-36 §0.1.
+4. **Envelope recording mechanics (clarification round 4, Q1).** The
+   frozen `EvidenceEnvelope` contract is NOT modified — no terminal
+   artifact map is added. Where this ticket says "artifact map" it
+   refers to the decomposition workflow's internal
+   `BTreeMap<String, ArtifactRef>` keyed `decomposition-tree.v1`
+   (`crates/orchestration/src/decomposition.rs`, the stage result's
+   `artifacts`), which is workflow plumbing, not envelope schema.
+   Acceptance means: the decomposition-tree.v1 index digest is
+   present in the terminal **tickets-stage record's `artifacts`
+   digest list** (the stage already records the tree ref first in
+   its recorded artifacts). Gate D binds by digest equality against
+   that list — the same scan-the-stage-artifact-lists convention
+   execution admission already uses for `decomposition_digest`
+   (`crates/orchestration/src/execution/admission.rs`). Any change
+   to the evidence-envelope schema is explicitly NOT authorized.
+5. **Durable violation-set handoff on first failure (clarification
+   round 4, Q2).** The handoff uses existing persisted mechanisms
+   plus one new logical artifact key — no new state store:
+   - The machine-half validator is deterministic over the pinned
+     artifact tree. On first failure its violation set is serialized
+     to CAS via the existing `ArtifactStore` under the new logical
+     key `gate-d-violations.v1` (a JSON array of violation strings),
+     and that artifact ref is recorded in the failed attempt's stage
+     record artifacts.
+   - The one permitted re-entry of the production
+     `execute_tickets_stage` path receives the violation set through
+     the stage's EXISTING `violations_context` parameter (the same
+     channel the stage self-lint loop already uses), resolved from
+     that CAS artifact. No new field is added to the decomposition
+     request or stage request.
+   - Recovery: the `ProgramDecompositionWorkflow` is a durable
+     (journaled) workflow, so the sequence validate → persist
+     violations → re-enter is exactly-once under replay. A resume
+     between validation failure and re-entry replays the journal:
+     the CAS put is idempotent (content-addressed), and the
+     deterministic validator re-derives the identical violation set,
+     so the run can neither double re-enter nor lose the violations.
 
 ---
 
