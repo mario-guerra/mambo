@@ -1,7 +1,10 @@
 # MAMBO-3-46 — Program layer: Gate D machine half — independent DAG re-validation
 
 **Sprint:** 3 (launch-blocking) · **Priority:** P0 · **Effort:** S ·
-**Status:** PROPOSED — first of the Gate D split (parent SALSA-3-36 was
+**Status:** MERGED — landed 2026-12-08 via operator lane after pipeline
+round 11 take 2 was killed (kill evidence seq 501); salvaged take state
+finished by operator-dispatched agent, reviewed and cherry-picked to main.
+Originally first of the Gate D split (parent SALSA-3-36 was
 CUT after the code-stage builder escalated it Substantive as an XL
 single-commit member, evidence seq 445; the split follows the
 builder's own seam analysis).
