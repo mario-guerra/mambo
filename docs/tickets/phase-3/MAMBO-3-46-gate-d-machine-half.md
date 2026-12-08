@@ -51,6 +51,18 @@ happy-gate machinery.
    the envelope-recorded digest. Binding the bare manifest digest
    alone would leave ticket members unpinned and is explicitly not
    the design.
+3. **Acceptance authority.** The factory's own pipeline is the
+   acceptance authority for this ticket: the standard T2 gates
+   (human plan approval by a principal with `approve` in
+   `config/identity.v1.toml`, then code/review/fix/test) plus the
+   green DoD and the workflow tests in §3. No additional named
+   operator must separately accept the machine-half behavior or the
+   `awaiting-ratification` parked state — that state is already live
+   factory behavior (program MAMBO-E-01) and is validated here by
+   workflow tests. Per-run human acceptance of a parked DAG tree is
+   deliberately NOT this ticket: that is Gate D's human half,
+   `mambo approve dag` (MAMBO-3-47), exercised by an authorized
+   operator per the identity model carried over from SALSA-3-36 §0.1.
 
 ---
 
