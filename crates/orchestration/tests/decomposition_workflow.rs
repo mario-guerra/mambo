@@ -9,9 +9,15 @@ use contracts::{
     Accounting, EvidenceEnvelope, ModelInvocation, OutcomeStatus, ProgramRequestEnvelope, RiskTier,
     StageName, StageVerdict, program_dag, ticket_lint,
 };
+use evidence::{
+    EvidenceStore,
+    telemetry::{RequestId, RequestReference},
+};
 use orchestration::decomposition::{
-    DECOMPOSITION_LINT_GATE, DECOMPOSITION_TREE_SCHEMA_VERSION, DecompositionRequest,
-    DecompositionTreeIndex, run_decomposition_local,
+    DECOMPOSITION_LINT_GATE, DECOMPOSITION_TREE_ARTIFACT, DECOMPOSITION_TREE_SCHEMA_VERSION,
+    DecompositionMachine, DecompositionRequest, DecompositionStageExecutionResponse,
+    DecompositionTreeIndex, GATE_D_MACHINE_GATE, GATE_D_VIOLATIONS_ARTIFACT,
+    execute_decomposition_stage, run_decomposition_local, transform_tickets_response,
 };
 use orchestration::workflow::TrustedRuntimeConfig;
 use serde_json::json;
@@ -20,6 +26,7 @@ use stage_runner::{GatewayReply, InvocationFailure, testing::ScriptedGateway};
 use std::{
     fs,
     path::PathBuf,
+    process::Command,
     str::FromStr,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -30,12 +37,50 @@ fn isolated_options(environment: &str, database: &str) -> PgConnectOptions {
     PgConnectOptions::from_str(&url).unwrap().database(database)
 }
 
+/// Rewrites a PostgreSQL URL's trailing database-name path segment,
+/// preserving any query string (the same retarget convention
+/// `crates/mambo-cli/tests/runs_cli.rs` uses for its disposable-database
+/// harness).
+fn retarget_database(url: &str, database: &str) -> String {
+    let (prefix, tail) = url
+        .rsplit_once('/')
+        .expect("disposable test database URL holds a database path");
+    match tail.split_once('?') {
+        Some((_, query)) => format!("{prefix}/{database}?{query}"),
+        None => format!("{prefix}/{database}"),
+    }
+}
+
+/// No `runs` crate dependency is permitted for `orchestration` (ticket §5
+/// permits none): this spawns the real `mambo runs show --json` CLI
+/// surface — the same production binary an operator runs — rather than
+/// linking `crates/runs` directly, exactly as `crates/evidence/tests/
+/// postgres.rs`'s `run_mambo_evidence` helper already does for the
+/// `evidence` CLI surface.
+fn mambo(args: &[&str], writer_url: &str) -> std::process::Output {
+    let mut command = if let Ok(binary) = std::env::var("MAMBO_TEST_BIN") {
+        Command::new(binary)
+    } else {
+        let mut cargo = Command::new(env!("CARGO"));
+        cargo
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/.."))
+            .args(["run", "--quiet", "-p", "mambo-cli", "--"]);
+        cargo
+    };
+    command
+        .args(args)
+        .env("FACTORY_WRITER_DATABASE_URL", writer_url)
+        .output()
+        .expect("spawn mambo")
+}
+
 /// A per-test PostgreSQL database created and dropped by the test itself,
 /// following the artifact-store conformance convention. The live `factory`
 /// database is never touched.
 struct DisposableStore {
     database: String,
     writer: PgPool,
+    writer_url: String,
     store: ArtifactStore,
 }
 impl DisposableStore {
@@ -71,12 +116,20 @@ impl DisposableStore {
         ))
         .await
         .unwrap();
-        sqlx::raw_sql(include_str!(
-            "../../artifact-store/migrations/0001_artifact_store.sql"
-        ))
-        .execute(&migrator)
-        .await
-        .unwrap();
+        for sql in [
+            include_str!("../../artifact-store/migrations/0001_artifact_store.sql"),
+            include_str!("../../artifact-store/migrations/0002_operator_provenance.sql"),
+            include_str!("../../evidence/migrations/0001_evidence_store.sql"),
+            include_str!("../../intake/migrations/0001_intake_records.sql"),
+            include_str!("../../intake/migrations/0002_declared_ticket_path.sql"),
+            // The queue-derivation surface (`mambo runs show`) joins the
+            // approvals and model-attribution tables; the same set the
+            // established `mambo-cli/tests/runs_cli.rs` harness applies.
+            include_str!("../../approvals/migrations/0001_approvals.sql"),
+            include_str!("../../model-gateway/migrations/0001_model_attribution.sql"),
+        ] {
+            sqlx::raw_sql(sql).execute(&migrator).await.unwrap();
+        }
         migrator.close().await;
         let writer = PgPool::connect_with(isolated_options(
             "MAMBO_TEST_WRITER_DATABASE_URL",
@@ -85,11 +138,41 @@ impl DisposableStore {
         .await
         .unwrap();
         let store = ArtifactStore::new(writer.clone());
+        let writer_url = retarget_database(
+            &std::env::var("MAMBO_TEST_WRITER_DATABASE_URL")
+                .expect("explicit disposable test database URL"),
+            &database,
+        );
         Self {
             database,
             writer,
+            writer_url,
             store,
         }
+    }
+
+    /// Executes one owner-privileged, parameterized fault-injection
+    /// statement against this disposable database only. The writer role is
+    /// deliberately granted no DELETE/UPDATE on `artifacts`
+    /// (`crates/artifact-store/migrations/0001_artifact_store.sql` grants
+    /// it SELECT and INSERT only), so post-stage tampering runs as the
+    /// migrate role that owns the disposable database's tables — never
+    /// against the live factory database.
+    async fn fault_inject(&self, sql: &str, digest: &str) -> u64 {
+        let owner = PgPool::connect_with(isolated_options(
+            "MAMBO_TEST_MIGRATE_DATABASE_URL",
+            &self.database,
+        ))
+        .await
+        .unwrap();
+        let affected = sqlx::query(sql)
+            .bind(digest)
+            .execute(&owner)
+            .await
+            .expect("authorized fault injection")
+            .rows_affected();
+        owner.close().await;
+        affected
     }
 
     async fn get(&self, reference: &str) -> Artifact {
@@ -104,6 +187,7 @@ impl DisposableStore {
         let Self {
             database,
             writer,
+            writer_url: _,
             store,
         } = self;
         drop(store);
@@ -232,10 +316,16 @@ impl Fixture {
         }))
         .expect("typed program envelope")
     }
+    /// The pinned target ref carries the real forty-hex commit id of the
+    /// committed fixture checkout (ticket §0.8: never a hand-written
+    /// placeholder), so the production pinned-checkout alignment that runs
+    /// inside the context-snapshot stage (gap #59) succeeds against the
+    /// fixture clone instead of abandoning the run before Gate D.
     fn request(&self, prd_ref: &str, prior_model_spend_usd: f64) -> DecompositionRequest {
+        let commit_sha = self.git_commit_fixture();
         DecompositionRequest {
             request: self.program(),
-            target_refs: vec!["fixture/repo@0123456789abcdef".to_owned()],
+            target_refs: vec![format!("fixture/repo@{commit_sha}")],
             checkout_ref: "fixture".to_owned(),
             context_budget_bytes: 1_000_000,
             prd_ref: prd_ref.to_owned(),
@@ -481,5 +571,509 @@ async fn hostile_emissions_exhaust_and_escalate() {
         Some(0),
         "nothing refusable reaches the artifact record"
     );
+    db.teardown().await;
+}
+
+// ---------------------------------------------------------------------
+// MAMBO-3-46: Gate-D independent validation, durable retry, topology.
+// ---------------------------------------------------------------------
+
+impl Fixture {
+    /// A temporary Git fixture: commits the checkout's current working
+    /// tree and returns the resulting forty-hex commit identifier, which
+    /// the test uses as the pinned target reference (never a hand-written
+    /// placeholder hex string).
+    fn git_commit_fixture(&self) -> String {
+        let repo_root = self.checkouts.path().join("fixture");
+        let run = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(&repo_root)
+                .status()
+                .expect("git available on PATH");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "mambo-3-46-fixture@example.invalid"]);
+        run(&["config", "user.name", "MAMBO-3-46 fixture"]);
+        run(&["add", "-A"]);
+        run(&["commit", "-q", "-m", "MAMBO-3-46 fixture commit"]);
+        let output = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&repo_root)
+            .output()
+            .expect("git rev-parse");
+        assert!(output.status.success());
+        let sha = String::from_utf8(output.stdout)
+            .expect("git rev-parse is UTF-8")
+            .trim()
+            .to_owned();
+        assert_eq!(sha.len(), 40, "HEAD must resolve to a forty-hex commit id");
+        assert!(sha.bytes().all(|b| b.is_ascii_hexdigit()));
+        sha
+    }
+
+    fn gate_d_request(&self, prd_ref: &str, target_ref: &str) -> DecompositionRequest {
+        DecompositionRequest {
+            request: self.program(),
+            target_refs: vec![target_ref.to_owned()],
+            checkout_ref: "fixture".to_owned(),
+            context_budget_bytes: 1_000_000,
+            prd_ref: prd_ref.to_owned(),
+            prior_model_spend_usd: 0.0,
+        }
+    }
+}
+
+/// Drives one stage through the real production boundary
+/// (`execute_decomposition_stage` against the real `ArtifactStore`) and
+/// returns the raw, untransformed completion — the shape the credentialed
+/// test needs so it can fault-inject *between* emission and the shared
+/// Gate-D transformer, exactly as `execute_landed_decomposition_stage` and
+/// `run_decomposition_local` do in production, except this test holds the
+/// handoff open.
+async fn drive_raw(
+    machine: &mut DecompositionMachine,
+    gateway: &mut ScriptedGateway,
+    request_ref: &RequestReference,
+    store: &ArtifactStore,
+) -> (
+    orchestration::decomposition::DecompositionStageExecutionRequest,
+    orchestration::decomposition::DecompositionStageExecutionResult,
+) {
+    let request = machine.stage_request().expect("a stage remains");
+    let result =
+        execute_decomposition_stage(request.clone(), gateway, None, None, request_ref, store)
+            .await
+            .expect("stage executes against the real store");
+    (request, result)
+}
+
+async fn apply_transformed(
+    machine: &mut DecompositionMachine,
+    request: &orchestration::decomposition::DecompositionStageExecutionRequest,
+    result: orchestration::decomposition::DecompositionStageExecutionResult,
+    store: &ArtifactStore,
+) -> orchestration::decomposition::DecompositionStageExecutionResult {
+    let transformed = transform_tickets_response(request, result, store)
+        .await
+        .expect("the shared production transformer applies");
+    machine
+        .apply_response(DecompositionStageExecutionResponse::Completed(Box::new(
+            transformed.clone(),
+        )))
+        .expect("the machine accepts the transformed response");
+    transformed
+}
+
+/// AC/live-seam: the real `ArtifactStore`, the real `execute_tickets_stage`
+/// (via `execute_decomposition_stage`), the real shared Gate-D transformer,
+/// and the real `DecompositionMachine` together. A real tree is emitted,
+/// one persisted ticket-member artifact is deleted through the disposable
+/// database connection (the documented parameterized deletion), and the
+/// shared transformer — invoked directly, only after this authorized
+/// fault injection — persists `gate-d-violations.v1`, records it second
+/// after the tree digest, and the retry request carries it forward
+/// through the existing artifact map into the real retry stage's
+/// `violations_context`. A passing retry then reaches `Pending`.
+#[tokio::test]
+#[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
+async fn gate_d_transformer_persists_failure_after_authorized_member_deletion() {
+    let db = DisposableStore::create().await;
+    let fixture = Fixture::new();
+    let commit_sha = fixture.git_commit_fixture();
+    let prd_ref = db
+        .store
+        .put(
+            ratified_prd().as_bytes(),
+            "text/markdown",
+            artifact_store::Provenance::Factory,
+        )
+        .await
+        .expect("ratified PRD persists");
+    let request = fixture.gate_d_request(&prd_ref, &format!("fixture/repo@{commit_sha}"));
+    let runtime = fixture.runtime();
+    let mut machine = DecompositionMachine::new(request, &runtime).expect("machine");
+    let program_id = uuid::Uuid::parse_str(PROGRAM_ID).expect("fixed program id");
+    let request_id = RequestId::from_bytes(*program_id.as_bytes()).expect("program id is UUIDv7");
+    let request_ref = RequestReference::new(request_id, None);
+    let mut gateway = Fixture::gateway(&[
+        verdict("REPORT"),
+        verdict("GO"),
+        ok(conforming_tree_output()),
+        ok(conforming_tree_output()),
+    ]);
+
+    // Seed, snapshot, architecture, critique(GO): applied as produced.
+    for _ in 0..4 {
+        let (_, result) = drive_raw(&mut machine, &mut gateway, &request_ref, &db.store).await;
+        machine
+            .apply_response(DecompositionStageExecutionResponse::Completed(Box::new(
+                result,
+            )))
+            .expect("applies");
+    }
+
+    // The initial Tickets emission: captured raw, before the transformer.
+    let (tickets_request, raw_result) =
+        drive_raw(&mut machine, &mut gateway, &request_ref, &db.store).await;
+    let tree_ref = raw_result
+        .artifacts
+        .get(DECOMPOSITION_TREE_ARTIFACT)
+        .cloned()
+        .expect("tree index artifact");
+    let index: DecompositionTreeIndex =
+        serde_json::from_slice(&db.get(&tree_ref).await.content).expect("typed tree index");
+    let (victim_path, victim_digest) = index
+        .files
+        .iter()
+        .find(|(path, _)| path.starts_with("tickets/"))
+        .expect("at least one ticket member");
+    let victim_path = victim_path.clone();
+    let victim_digest = victim_digest.clone();
+
+    // The documented, exact parameterized deletion of only the selected
+    // member artifact row (never the tree index itself).
+    let deleted = db
+        .fault_inject("DELETE FROM artifacts WHERE digest = $1", &victim_digest)
+        .await;
+    assert_eq!(deleted, 1);
+
+    let first_failure =
+        apply_transformed(&mut machine, &tickets_request, raw_result, &db.store).await;
+    let violations_ref = first_failure
+        .artifacts
+        .get(GATE_D_VIOLATIONS_ARTIFACT)
+        .cloned()
+        .expect("gate-d-violations.v1 is persisted on failure");
+    assert_eq!(
+        first_failure.record.artifacts.as_deref(),
+        Some([tree_ref.clone(), violations_ref.clone()].as_slice()),
+        "the violation reference is recorded second, after the tree digest"
+    );
+    let defects = first_failure
+        .record
+        .defects
+        .as_deref()
+        .expect("gate-d failure carries defects");
+    assert!(
+        defects.iter().any(|d| d.contains(&victim_path)),
+        "the deleted member's path appears in the canonical findings: {defects:?}"
+    );
+
+    assert_eq!(machine.next_stage(), Some(StageName::Tickets));
+    let retry_request = machine.stage_request().expect("retry request");
+    assert_eq!(
+        retry_request.artifacts.get(GATE_D_VIOLATIONS_ARTIFACT),
+        Some(&violations_ref),
+        "the retry request carries the persisted violation reference forward"
+    );
+
+    // The real retry stage executes and consumes the persisted violation
+    // context, authoring a fresh, independently-passing tree.
+    let retry_result = execute_decomposition_stage(
+        retry_request.clone(),
+        &mut gateway,
+        None,
+        None,
+        &request_ref,
+        &db.store,
+    )
+    .await
+    .expect("retry stage executes");
+    let retry_prompt = gateway.prompts.last().expect("retry invoked the gateway");
+    assert!(
+        retry_prompt.contains(&victim_path) || retry_prompt.contains("SELF-LINT REWORK"),
+        "the retry prompt carries the persisted violation context forward"
+    );
+    let passing = apply_transformed(&mut machine, &retry_request, retry_result, &db.store).await;
+    assert!(
+        passing.record.defects.is_none(),
+        "a clean retry carries no defects"
+    );
+    assert!(
+        !passing.artifacts.contains_key(GATE_D_VIOLATIONS_ARTIFACT),
+        "stale gate-d-violations.v1 is removed on a passing retry"
+    );
+
+    assert!(machine.next_stage().is_none());
+    let envelope = machine.finish().expect("terminal envelope");
+    assert_eq!(envelope.outcome.status, OutcomeStatus::Pending);
+    orchestration::decomposition::validate_terminal_decomposition_envelope(&envelope)
+        .expect("declared validation accepts the successful-retry topology");
+
+    // Derived-queue precondition (§0 intake clarification item 1): a
+    // request whose only evidence record is a terminal `Pending` envelope
+    // with no later consumption sits at `awaiting-ratification`. The
+    // ticket's Validation section (Live seams, "Queue derivation") requires
+    // this to be proven by calling the real public `runs` queue-derivation
+    // API, not by asserting a proxy over the raw evidence table. `runs` is
+    // not a permitted new dependency for `orchestration` (ticket §5), so
+    // this spawns the real `mambo runs show --json` binary — the exact
+    // operator surface, backed by the same `runs::RunsStore::show` library
+    // call — instead of linking the library directly.
+    let bytes = serde_json::to_vec(&envelope).expect("envelope serializes");
+    EvidenceStore::new(db.writer.clone())
+        .append(&bytes)
+        .await
+        .expect("terminal evidence appends");
+    let request_id = envelope.request_id.to_string();
+    let output = mambo(&["runs", "show", &request_id, "--json"], &db.writer_url);
+    assert!(
+        output.status.success(),
+        "mambo runs show failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let detail: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("runs show emits JSON");
+    assert_eq!(
+        detail["summary"]["queue"], "awaiting-ratification",
+        "the real runs queue-derivation API places the unconsumed terminal \
+         Pending record at awaiting-ratification: {detail}"
+    );
+
+    db.teardown().await;
+}
+
+/// AC: a repeated Gate-D failure escalates with gate name `gate-d-machine`
+/// against the real production storage and transformation boundary.
+#[tokio::test]
+#[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
+async fn gate_d_transformer_escalates_on_repeated_failure() {
+    let db = DisposableStore::create().await;
+    let fixture = Fixture::new();
+    let commit_sha = fixture.git_commit_fixture();
+    let prd_ref = db
+        .store
+        .put(
+            ratified_prd().as_bytes(),
+            "text/markdown",
+            artifact_store::Provenance::Factory,
+        )
+        .await
+        .expect("ratified PRD persists");
+    let request = fixture.gate_d_request(&prd_ref, &format!("fixture/repo@{commit_sha}"));
+    let runtime = fixture.runtime();
+    let mut machine = DecompositionMachine::new(request, &runtime).expect("machine");
+    let program_id = uuid::Uuid::parse_str(PROGRAM_ID).expect("fixed program id");
+    let request_id = RequestId::from_bytes(*program_id.as_bytes()).expect("program id is UUIDv7");
+    let request_ref = RequestReference::new(request_id, None);
+    let mut gateway = Fixture::gateway(&[
+        verdict("REPORT"),
+        verdict("GO"),
+        ok(conforming_tree_output()),
+        ok(conforming_tree_output()),
+    ]);
+    for _ in 0..4 {
+        let (_, result) = drive_raw(&mut machine, &mut gateway, &request_ref, &db.store).await;
+        machine
+            .apply_response(DecompositionStageExecutionResponse::Completed(Box::new(
+                result,
+            )))
+            .expect("applies");
+    }
+
+    for attempt in 0..2 {
+        let (tickets_request, raw_result) =
+            drive_raw(&mut machine, &mut gateway, &request_ref, &db.store).await;
+        let tree_ref = raw_result
+            .artifacts
+            .get(DECOMPOSITION_TREE_ARTIFACT)
+            .cloned()
+            .expect("tree index artifact");
+        let index: DecompositionTreeIndex =
+            serde_json::from_slice(&db.get(&tree_ref).await.content).expect("typed tree index");
+        let (_, victim_digest) = index
+            .files
+            .iter()
+            .find(|(path, _)| path.starts_with("tickets/"))
+            .expect("at least one ticket member");
+        let deleted = db
+            .fault_inject("DELETE FROM artifacts WHERE digest = $1", victim_digest)
+            .await;
+        assert_eq!(deleted, 1);
+        apply_transformed(&mut machine, &tickets_request, raw_result, &db.store).await;
+        if attempt == 0 {
+            assert_eq!(machine.next_stage(), Some(StageName::Tickets));
+        }
+    }
+    assert!(machine.next_stage().is_none());
+    let envelope = machine.finish().expect("terminal envelope");
+    assert_eq!(envelope.outcome.status, OutcomeStatus::Escalated);
+    assert_eq!(
+        envelope.outcome.escalation.as_ref().unwrap().gate,
+        GATE_D_MACHINE_GATE
+    );
+    orchestration::decomposition::validate_terminal_decomposition_envelope(&envelope)
+        .expect("declared validation accepts the repeated-failure topology");
+    db.teardown().await;
+}
+
+/// Regression guardrail: the Gate-D read of the pinned tree index is not
+/// an unchecked CAS read. The store recomputes the content digest on every
+/// read (`crates/artifact-store`, `artifact_from_row`), so mutating the
+/// STORED tree-index bytes after emission — the row's digest key left
+/// untouched — surfaces through the production loader as a tree-index
+/// corruption finding and the shared transformer fails closed into the
+/// first Gate-D failure instead of decoding tampered index bytes.
+#[tokio::test]
+#[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
+async fn gate_d_transformer_fails_closed_on_mutated_stored_index_bytes() {
+    let db = DisposableStore::create().await;
+    let fixture = Fixture::new();
+    let commit_sha = fixture.git_commit_fixture();
+    let prd_ref = db
+        .store
+        .put(
+            ratified_prd().as_bytes(),
+            "text/markdown",
+            artifact_store::Provenance::Factory,
+        )
+        .await
+        .expect("ratified PRD persists");
+    let request = fixture.gate_d_request(&prd_ref, &format!("fixture/repo@{commit_sha}"));
+    let runtime = fixture.runtime();
+    let mut machine = DecompositionMachine::new(request, &runtime).expect("machine");
+    let program_id = uuid::Uuid::parse_str(PROGRAM_ID).expect("fixed program id");
+    let request_id = RequestId::from_bytes(*program_id.as_bytes()).expect("program id is UUIDv7");
+    let request_ref = RequestReference::new(request_id, None);
+    let mut gateway = Fixture::gateway(&[
+        verdict("REPORT"),
+        verdict("GO"),
+        ok(conforming_tree_output()),
+    ]);
+    for _ in 0..4 {
+        let (_, result) = drive_raw(&mut machine, &mut gateway, &request_ref, &db.store).await;
+        machine
+            .apply_response(DecompositionStageExecutionResponse::Completed(Box::new(
+                result,
+            )))
+            .expect("applies");
+    }
+    let (tickets_request, raw_result) =
+        drive_raw(&mut machine, &mut gateway, &request_ref, &db.store).await;
+    let tree_ref = raw_result
+        .artifacts
+        .get(DECOMPOSITION_TREE_ARTIFACT)
+        .cloned()
+        .expect("tree index artifact");
+    // Mutate the stored index bytes in place (append one space byte): the
+    // row's content no longer hashes to its own digest key, which only the
+    // store's read-time digest recomputation can notice.
+    let mutated = db
+        .fault_inject(
+            "UPDATE artifacts SET content = content || '\\x20'::bytea WHERE digest = $1",
+            &tree_ref,
+        )
+        .await;
+    assert_eq!(mutated, 1);
+    let first_failure =
+        apply_transformed(&mut machine, &tickets_request, raw_result, &db.store).await;
+    let defects = first_failure
+        .record
+        .defects
+        .as_deref()
+        .expect("mutated stored index bytes must fail closed");
+    assert!(
+        defects
+            .iter()
+            .any(|d| d.contains(DECOMPOSITION_TREE_ARTIFACT) && d.contains("corruption")),
+        "the tree-index corruption finding names the artifact: {defects:?}"
+    );
+    assert_eq!(
+        machine.next_stage(),
+        Some(StageName::Tickets),
+        "a tampered index fails closed into the one authorized retry"
+    );
+    db.teardown().await;
+}
+
+/// AC1/AC6 (index-binding case): a clean decomposition pass parks at
+/// `awaiting-ratification` — in the same test, the Gate-D-produced
+/// terminal `Pending` envelope (its validated decomposition-tree.v1 index
+/// digest recorded first in the terminal tickets-stage record's artifact
+/// list) is appended through the production evidence chain and the run's
+/// queue is derived by the real `runs` queue-derivation surface, reached
+/// through the `mambo runs show --json` binary because ticket §5 permits
+/// no `runs` dependency for `orchestration`.
+#[tokio::test]
+#[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
+async fn passing_decomposition_derives_awaiting_ratification_through_runs_queue() {
+    let db = DisposableStore::create().await;
+    let envelope = Fixture::new()
+        .run(
+            &db.store,
+            0.0,
+            &[
+                verdict("REPORT"),
+                verdict("GO"),
+                ok(conforming_tree_output()),
+            ],
+        )
+        .await
+        .expect("workflow");
+    assert_eq!(envelope.outcome.status, OutcomeStatus::Pending);
+    let tickets_stage = envelope.stages.last().expect("tickets stage");
+    assert_eq!(tickets_stage.name, StageName::Tickets);
+    let tree_ref = tickets_stage
+        .artifacts
+        .as_deref()
+        .and_then(|refs| refs.first())
+        .expect("the validated tree-index digest is recorded first");
+    let index: DecompositionTreeIndex =
+        serde_json::from_slice(&db.get(tree_ref).await.content).expect("typed tree index");
+    assert_eq!(index.schema_version, DECOMPOSITION_TREE_SCHEMA_VERSION);
+    let bytes = serde_json::to_vec(&envelope).expect("envelope serializes");
+    EvidenceStore::new(db.writer.clone())
+        .append(&bytes)
+        .await
+        .expect("terminal evidence appends");
+    let request_id = envelope.request_id.to_string();
+    let output = mambo(&["runs", "show", &request_id, "--json"], &db.writer_url);
+    assert!(
+        output.status.success(),
+        "mambo runs show failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let detail: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("runs show emits JSON");
+    assert_eq!(
+        detail["summary"]["queue"], "awaiting-ratification",
+        "a lone unconsumed terminal Pending record derives awaiting-ratification: {detail}"
+    );
+    db.teardown().await;
+}
+
+/// Live seam: `run_decomposition_local` applies the shared transformer
+/// before a successful Tickets response ever reaches
+/// `DecompositionMachine::apply` — proven end to end against the real
+/// store with a clean fixture (no fault injection): the run reaches
+/// `Pending` with the tree-index digest first and no violation key.
+#[tokio::test]
+#[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
+async fn local_driver_applies_the_shared_transformer_before_machine_application() {
+    let db = DisposableStore::create().await;
+    let envelope = Fixture::new()
+        .run(
+            &db.store,
+            0.0,
+            &[
+                verdict("REPORT"),
+                verdict("GO"),
+                ok(conforming_tree_output()),
+            ],
+        )
+        .await
+        .expect("workflow");
+    assert_eq!(envelope.outcome.status, OutcomeStatus::Pending);
+    let tickets_stage = envelope.stages.last().expect("tickets stage");
+    let tree_ref = tickets_stage
+        .artifacts
+        .as_deref()
+        .and_then(|refs| refs.first())
+        .expect("tree index reference recorded first");
+    let index: DecompositionTreeIndex =
+        serde_json::from_slice(&db.get(tree_ref).await.content).expect("typed tree index");
+    assert_eq!(index.schema_version, DECOMPOSITION_TREE_SCHEMA_VERSION);
     db.teardown().await;
 }

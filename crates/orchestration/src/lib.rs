@@ -807,9 +807,23 @@ async fn execute_landed_decomposition_stage(
         }
     };
     match result {
+        // The shared production Gate-D transformer runs here, after a
+        // successful Tickets-stage emission and before the completed
+        // response is journaled or returned by the
+        // `ProgramStageService::execute_decomposition` handler (this
+        // function's return value is what `ctx.run` journals).
         Ok(result) => {
-            let _ = audit_stage_name(result.record.name.as_str());
-            DecompositionStageExecutionResponse::Completed(Box::new(result))
+            match decomposition::transform_tickets_response(&request, result, &store).await {
+                Ok(result) => {
+                    let _ = audit_stage_name(result.record.name.as_str());
+                    DecompositionStageExecutionResponse::Completed(Box::new(result))
+                }
+                Err(error) => {
+                    let failure = decomposition_fallback_failed_stage(&request, error.to_string());
+                    let _ = audit_stage_name(failure.record.name.as_str());
+                    DecompositionStageExecutionResponse::Failed(failure)
+                }
+            }
         }
         Err((detail, accounting)) => {
             let failure = decomposition_failed_stage(&request, detail.clone(), accounting)

@@ -254,6 +254,320 @@ pub struct DecompositionTreeIndex {
 /// Declared schema version of the decomposition tree index artifact.
 pub const DECOMPOSITION_TREE_SCHEMA_VERSION: &str = "decomposition-tree.v1";
 
+/// Internal artifact-map key the Gate-D transformer uses to persist a
+/// failing independent validation's canonical findings (JSON array of
+/// strings) and the key the retried `tickets` stage consumes through the
+/// existing `violations_context` path.
+pub const GATE_D_VIOLATIONS_ARTIFACT: &str = "gate-d-violations.v1";
+/// Escalation gate name recorded when a second, post-retry Gate-D
+/// validation fails: distinct from [`DECOMPOSITION_LINT_GATE`], which
+/// covers the pre-emission self-lint exhaustion.
+pub const GATE_D_MACHINE_GATE: &str = "gate-d-machine";
+
+/// The outcome of reading one CAS-addressed byte string on the Gate-D
+/// boundary: found content, an absent row, a digest-verification failure
+/// (corruption), or a store-native read failure with its reason. Offline
+/// tests construct these directly to drive [`validate_gate_d`]; the
+/// production loader ([`load_gate_d_members`]) derives them from the real
+/// `ArtifactStore`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GateDReadOutcome {
+    Found(Vec<u8>),
+    Missing,
+    Corrupt,
+    Unreadable(String),
+}
+
+/// Independent, pure Gate-D validator (ADR-0012 §Gate D): given the raw
+/// bytes behind the `decomposition-tree.v1` CAS reference (as a
+/// [`GateDReadOutcome`]) and the read outcome of every member the decoded
+/// index names, re-derives the tree/manifest/ticket correspondence from
+/// scratch and re-runs the frozen contract primitives
+/// (`ticket_lint::lint_ticket`, `program_dag::validate_dag`) independently
+/// of the decomposition stage's own in-stage self-lint
+/// ([`lint_decomposition_output`]), which this function never calls.
+///
+/// For every member supplied as `Found`, this function independently
+/// recomputes the content digest with the repository's own CAS digest
+/// primitive ([`artifact_store::digest`]) and compares it against the
+/// digest the tree index declares for that path; a mismatch is reported
+/// as corruption even though the caller tagged the read `Found`. This is
+/// what makes the validator's tamper evidence independent of whatever
+/// classification a loader attaches to a read outcome.
+///
+/// Returns a canonical (sorted, deduplicated) list of findings; an empty
+/// list is a Gate-D pass.
+#[must_use]
+pub fn validate_gate_d(
+    tree_index: &GateDReadOutcome,
+    members: &BTreeMap<String, GateDReadOutcome>,
+    namespace: &str,
+    envelope_budget_usd: f64,
+    p0_requirements: &[String],
+) -> Vec<String> {
+    let mut findings = Vec::new();
+    let index_bytes = match tree_index {
+        GateDReadOutcome::Found(bytes) => bytes,
+        GateDReadOutcome::Missing => {
+            findings.push(format!(
+                "GATE-D: {DECOMPOSITION_TREE_ARTIFACT} is missing from the artifact store"
+            ));
+            return canonicalize(findings);
+        }
+        GateDReadOutcome::Corrupt => {
+            findings.push(format!(
+                "GATE-D: {DECOMPOSITION_TREE_ARTIFACT} failed digest verification (corruption)"
+            ));
+            return canonicalize(findings);
+        }
+        GateDReadOutcome::Unreadable(reason) => {
+            findings.push(format!(
+                "GATE-D: {DECOMPOSITION_TREE_ARTIFACT} is unreadable: {reason}"
+            ));
+            return canonicalize(findings);
+        }
+    };
+    let index: DecompositionTreeIndex = match serde_json::from_slice(index_bytes) {
+        Ok(index) => index,
+        Err(error) => {
+            findings.push(format!(
+                "GATE-D: {DECOMPOSITION_TREE_ARTIFACT} is not a valid tree index: {error}"
+            ));
+            return canonicalize(findings);
+        }
+    };
+    if index.schema_version != DECOMPOSITION_TREE_SCHEMA_VERSION {
+        findings.push(format!(
+            "GATE-D: tree index schema_version is {:?}, expected {:?}",
+            index.schema_version, DECOMPOSITION_TREE_SCHEMA_VERSION
+        ));
+    }
+    if !index.files.contains_key(DAG_MANIFEST_PATH) {
+        findings.push(format!(
+            "GATE-D: {DAG_MANIFEST_PATH} is not named by the tree index"
+        ));
+    }
+    // Member/index correspondence: every read outcome supplied must be
+    // named by the index (extraneous members), and every indexed path
+    // must have a supplied read outcome (unaccounted members).
+    for path in members.keys() {
+        if !index.files.contains_key(path) {
+            findings.push(format!(
+                "GATE-D: {path} was read but is not named by the tree index"
+            ));
+        }
+    }
+    let mut manifest: Option<ProgramDagManifest> = None;
+    let mut ticket_contents: BTreeMap<String, String> = BTreeMap::new();
+    for path in index.files.keys() {
+        match members.get(path) {
+            None => findings.push(format!(
+                "GATE-D: {path} is named by the tree index but was never read"
+            )),
+            Some(GateDReadOutcome::Missing) => {
+                findings.push(format!("GATE-D: {path} is missing from the artifact store"));
+            }
+            Some(GateDReadOutcome::Corrupt) => {
+                findings.push(format!(
+                    "GATE-D: {path} failed digest verification (corruption)"
+                ));
+            }
+            Some(GateDReadOutcome::Unreadable(reason)) => {
+                findings.push(format!("GATE-D: {path} is unreadable: {reason}"));
+            }
+            Some(GateDReadOutcome::Found(bytes)) => {
+                // Independent tamper evidence: re-derive the digest from
+                // the actual bytes with the repository's own CAS digest
+                // primitive and compare it against the digest the tree
+                // index declared for this path, rather than trusting
+                // whatever classification the caller supplied. This is
+                // what lets `validate_gate_d` catch a post-index mutation
+                // on its own, even when fed a `Found` outcome.
+                let declared_digest = &index.files[path];
+                let actual_digest = artifact_store::digest(bytes);
+                if &actual_digest != declared_digest {
+                    findings.push(format!(
+                        "GATE-D: {path} failed digest verification (corruption): index declares {declared_digest}, content hashes to {actual_digest}"
+                    ));
+                    continue;
+                }
+                match String::from_utf8(bytes.clone()) {
+                    Err(_) => findings.push(format!("GATE-D: {path} is not UTF-8")),
+                    Ok(content) if path == DAG_MANIFEST_PATH => {
+                        match serde_json::from_str::<ProgramDagManifest>(&content) {
+                            Ok(parsed) => manifest = Some(parsed),
+                            Err(error) => findings.push(format!(
+                                "{DAG_MANIFEST_PATH}: invalid program-dag manifest: {error}"
+                            )),
+                        }
+                    }
+                    Ok(content) => {
+                        ticket_contents.insert(path.clone(), content);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(manifest) = &manifest {
+        for violation in program_dag::validate_dag(manifest, envelope_budget_usd, p0_requirements) {
+            findings.push(format!(
+                "{DAG_MANIFEST_PATH}: {} {}",
+                violation.rule, violation.message
+            ));
+        }
+        if manifest.ticket_namespace != namespace {
+            findings.push(format!(
+                "{DAG_MANIFEST_PATH}: ticket_namespace is {:?}, expected {namespace:?}",
+                manifest.ticket_namespace
+            ));
+        }
+        let declared: BTreeSet<&str> = manifest
+            .tickets
+            .iter()
+            .map(|ticket| ticket.path.as_str())
+            .collect();
+        for ticket in &manifest.tickets {
+            if !index.files.contains_key(&ticket.path) {
+                findings.push(format!(
+                    "{DAG_MANIFEST_PATH}: ticket {} declares unindexed file {}",
+                    ticket.id, ticket.path
+                ));
+            }
+        }
+        for path in ticket_contents.keys() {
+            if !declared.contains(path.as_str()) {
+                findings.push(format!(
+                    "{DAG_MANIFEST_PATH}: tree file {path} is not declared by any ticket"
+                ));
+            }
+        }
+    }
+    for (path, content) in &ticket_contents {
+        for violation in ticket_lint::lint_ticket(content) {
+            findings.push(format!(
+                "{path}:{}:{} {} {} Remedy: {}",
+                violation.line,
+                violation.column,
+                violation.rule,
+                violation.message,
+                violation.remedy
+            ));
+        }
+    }
+    canonicalize(findings)
+}
+
+/// Sorts and deduplicates a Gate-D finding list (canonical form).
+fn canonicalize(mut findings: Vec<String>) -> Vec<String> {
+    findings.sort();
+    findings.dedup();
+    findings
+}
+
+/// Store-backed Gate-D loader: resolves the `decomposition-tree.v1` CAS
+/// reference and every member it names into [`GateDReadOutcome`] values,
+/// recomputing digests through the live `ArtifactStore`'s own CAS
+/// primitives (`ArtifactStore::get` re-verifies the stored digest against
+/// the stored bytes on every read). An absent row is distinguished from a
+/// digest mismatch (corruption) and from any other store-native read
+/// failure, whose classification and reason are retained verbatim.
+pub async fn load_gate_d_members(
+    store: &ArtifactStore,
+    tree_ref: &str,
+) -> (GateDReadOutcome, BTreeMap<String, GateDReadOutcome>) {
+    let tree_index = fetch_gate_d_outcome(store, tree_ref).await;
+    let mut members = BTreeMap::new();
+    if let GateDReadOutcome::Found(bytes) = &tree_index
+        && let Ok(index) = serde_json::from_slice::<DecompositionTreeIndex>(bytes)
+    {
+        for (path, digest) in index.files {
+            let outcome = fetch_gate_d_outcome(store, &digest).await;
+            members.insert(path, outcome);
+        }
+    }
+    (tree_index, members)
+}
+
+async fn fetch_gate_d_outcome(store: &ArtifactStore, reference: &str) -> GateDReadOutcome {
+    match store.get(reference).await {
+        Ok(Some(artifact)) => GateDReadOutcome::Found(artifact.content),
+        Ok(None) => GateDReadOutcome::Missing,
+        Err(artifact_store::ArtifactStoreError::DigestMismatch) => GateDReadOutcome::Corrupt,
+        Err(error) => GateDReadOutcome::Unreadable(error.to_string()),
+    }
+}
+
+/// The shared production Gate-D post-stage transformer (the sole location
+/// that encodes Gate-D success/failure through the existing
+/// `DecompositionStageExecutionResult` fields): applied to every completed
+/// stage result, it is a no-op for every stage but a successfully emitted
+/// `tickets` stage (a self-lint exhaustion is left untouched — it is a
+/// distinct, pre-emission escalation).
+///
+/// On an independent pass: preserves `decomposition-tree.v1` in the
+/// internal artifact map, keeps the validated tree-index digest first in
+/// `StageRecord.artifacts`, removes any stale `gate-d-violations.v1` key,
+/// and leaves `StageRecord.defects` empty.
+///
+/// On an independent failure: persists the canonical violation array as
+/// JSON to CAS, maps `gate-d-violations.v1` to that reference in the
+/// internal artifact map, sets `StageRecord.defects` to the same array,
+/// and sets `StageRecord.artifacts` to exactly `[tree_ref, violations_ref]`
+/// (in that order). `self_lint_exhaustion` is always preserved as `None`.
+pub async fn transform_tickets_response(
+    request: &DecompositionStageExecutionRequest,
+    mut result: DecompositionStageExecutionResult,
+    store: &ArtifactStore,
+) -> Result<DecompositionStageExecutionResult, PlanningError> {
+    if result.record.name != StageName::Tickets || result.self_lint_exhaustion.is_some() {
+        return Ok(result);
+    }
+    let tree_ref = result
+        .artifacts
+        .get(DECOMPOSITION_TREE_ARTIFACT)
+        .cloned()
+        .ok_or_else(|| {
+            PlanningError::Validation(
+                "successful tickets completion carries no decomposition-tree.v1 artifact"
+                    .to_owned(),
+            )
+        })?;
+    let namespace = ticket_namespace(request.program.id);
+    let envelope_budget_usd = request.program.budgets.cost_usd;
+    let prd_bytes = store
+        .get(&request.prd_ref)
+        .await?
+        .ok_or_else(|| PlanningError::MissingArtifact(request.prd_ref.clone()))?;
+    let prd = String::from_utf8(prd_bytes.content)
+        .map_err(|_| PlanningError::Validation("ratified PRD is not UTF-8".to_owned()))?;
+    let p0_requirements = prd_lint::p0_requirements(&prd);
+    let (tree_index, members) = load_gate_d_members(store, &tree_ref).await;
+    let findings = validate_gate_d(
+        &tree_index,
+        &members,
+        &namespace,
+        envelope_budget_usd,
+        &p0_requirements,
+    );
+    // A stale `gate-d-violations.v1` key can only reach this point if a
+    // caller bypassed `execute_tickets_stage`'s own consumption of the key
+    // on retry; either way, the transformer is the sole authority over the
+    // key going forward.
+    result.artifacts.remove(GATE_D_VIOLATIONS_ARTIFACT);
+    if findings.is_empty() {
+        result.record.defects = None;
+        return Ok(result);
+    }
+    let violations_ref = put_json(store, &findings).await?;
+    result.artifacts.insert(
+        GATE_D_VIOLATIONS_ARTIFACT.to_owned(),
+        violations_ref.clone(),
+    );
+    result.record.defects = Some(findings);
+    result.record.artifacts = Some(vec![tree_ref, violations_ref]);
+    Ok(result)
+}
+
 /// Parses the file-block emission grammar. Returns the parsed tree or the
 /// grammar violations, rendered in the same actionable shape the lint
 /// violations use.
@@ -667,6 +981,27 @@ async fn execute_tickets_stage<G: AccountedGatewayInvoker>(
     // traceability map must cover its P0 requirements.
     push_input(&mut contract, "ratified-prd", "prd.v1");
     let mut artifacts = request.artifacts;
+    // A durable Gate-D retry (one post-stage retry is authorized) carries
+    // its persisted canonical violation JSON through the existing
+    // artifact-map plumbing; consume and validate it here, through the
+    // existing `violations_context` rework path, and remove the consumed
+    // key before any new tree is emitted so it never leaks into an
+    // unrelated stage's artifact map.
+    let gate_d_retry_context = match artifacts.remove(GATE_D_VIOLATIONS_ARTIFACT) {
+        Some(reference) => {
+            let bytes = store
+                .get(&reference)
+                .await?
+                .ok_or_else(|| PlanningError::MissingArtifact(reference.clone()))?;
+            let violations: Vec<String> = serde_json::from_slice(&bytes.content).map_err(|e| {
+                PlanningError::Validation(format!(
+                    "{GATE_D_VIOLATIONS_ARTIFACT} is not a JSON string array: {e}"
+                ))
+            })?;
+            Some(violations.join("\n"))
+        }
+        None => None,
+    };
     substitute_inputs(&mut contract, &artifacts)?;
     let risk = request.risk_tier.ok_or_else(|| {
         PlanningError::Validation("decomposition stage has no classified risk".to_owned())
@@ -692,7 +1027,7 @@ async fn execute_tickets_stage<G: AccountedGatewayInvoker>(
     let _span = stage_span(telemetry, workflow_span, request_ref, &contract);
 
     let mut iterations = 0_u32;
-    let mut violations_context: Option<String> = None;
+    let mut violations_context: Option<String> = gate_d_retry_context;
     let mut all_invocations = Vec::new();
     let mut attempts_total = 0_u64;
     let mut repairs_total = 0_u64;
@@ -905,6 +1240,92 @@ pub fn decomposition_fallback_failed_stage(
     }
 }
 
+/// The machine's strict decode of a completed, non-self-lint-exhausted
+/// Tickets response's Gate-D encoding (the existing-fields encoding
+/// [`transform_tickets_response`] is the sole writer of).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GateDOutcome {
+    Pass,
+    Failure { violations: Vec<String> },
+}
+
+/// Strictly decodes a completed Tickets response's Gate-D outcome from the
+/// existing fields the shared transformer encodes it through. Rejects
+/// malformed, untransformed, or contradictory encodings instead of
+/// inferring intent (e.g. a stale `gate-d-violations.v1` artifact-map key
+/// left behind by a bypassed transformer, with `StageRecord.defects` left
+/// empty, decodes to neither variant and is refused). On a failure
+/// encoding, the `gate-d-violations.v1` reference must equal the
+/// repository digest ([`artifact_store::digest`]) of the canonical JSON
+/// encoding of `StageRecord.defects` (`transform_tickets_response`'s own
+/// `put_json(&findings)` call computes the reference this way) — a
+/// persisted reference that does not match its co-persisted defects is a
+/// contradictory encoding, not a passable one, even though both fields are
+/// independently well-formed.
+fn decode_gate_d_outcome(
+    artifacts: &BTreeMap<String, String>,
+    record: &StageRecord,
+) -> Result<GateDOutcome, PlanningError> {
+    let tree_ref = artifacts.get(DECOMPOSITION_TREE_ARTIFACT).cloned();
+    let violations_ref = artifacts.get(GATE_D_VIOLATIONS_ARTIFACT).cloned();
+    let defects = record.defects.clone().unwrap_or_default();
+    let record_artifacts = record.artifacts.clone().unwrap_or_default();
+    match (defects.is_empty(), violations_ref) {
+        (true, None) => {
+            let tree_ref = tree_ref.ok_or_else(|| {
+                PlanningError::Validation(
+                    "untransformed tickets response: no decomposition-tree.v1 artifact".to_owned(),
+                )
+            })?;
+            if record_artifacts.first() != Some(&tree_ref) {
+                return Err(PlanningError::Validation(
+                    "gate-d pass does not record the validated tree-index digest first".to_owned(),
+                ));
+            }
+            Ok(GateDOutcome::Pass)
+        }
+        (false, Some(violations_ref)) => {
+            let tree_ref = tree_ref.ok_or_else(|| {
+                PlanningError::Validation(
+                    "gate-d failure carries no decomposition-tree.v1 artifact".to_owned(),
+                )
+            })?;
+            if record_artifacts != [tree_ref.clone(), violations_ref.clone()] {
+                return Err(PlanningError::Validation(
+                    "gate-d failure does not record the exact [tree, violations] artifact pair"
+                        .to_owned(),
+                ));
+            }
+            if canonicalize(defects.clone()) != defects {
+                return Err(PlanningError::Validation(
+                    "gate-d defects are not canonical (sorted, deduplicated): a \
+                     digest-consistent but noncanonical violation array is not a passable \
+                     encoding"
+                        .to_owned(),
+                ));
+            }
+            let expected_violations_bytes = serde_json::to_vec(&defects).map_err(|e| {
+                PlanningError::Validation(format!("gate-d defects do not serialize: {e}"))
+            })?;
+            let expected_violations_ref = artifact_store::digest(&expected_violations_bytes);
+            if violations_ref != expected_violations_ref {
+                return Err(PlanningError::Validation(
+                    "gate-d-violations.v1 does not equal the repository digest of the \
+                     canonical JSON StageRecord.defects: contradictory persisted retry \
+                     context"
+                        .to_owned(),
+                ));
+            }
+            Ok(GateDOutcome::Failure {
+                violations: defects,
+            })
+        }
+        _ => Err(PlanningError::Validation(
+            "malformed, untransformed, or contradictory gate-d tickets encoding".to_owned(),
+        )),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Seed,
@@ -933,6 +1354,12 @@ pub struct DecompositionMachine {
     /// Spend accrued by this run's own stages.
     model_spend_usd: f64,
     outcome: Option<EvidenceOutcome>,
+    /// Durable Gate-D retry state: reconstructed solely by replaying
+    /// journaled completed responses through `apply` (no machine
+    /// serialization, no extra journal operation). `true` once the one
+    /// authorized post-stage Tickets retry has been requested; a second
+    /// Gate-D failure thereafter escalates instead of retrying again.
+    gate_d_retry_requested: bool,
 }
 impl DecompositionMachine {
     pub fn new(
@@ -960,6 +1387,7 @@ impl DecompositionMachine {
             prior_model_spend_usd: request.prior_model_spend_usd.max(0.0),
             model_spend_usd: 0.0,
             outcome: None,
+            gate_d_retry_requested: false,
         })
     }
     #[must_use]
@@ -1038,13 +1466,24 @@ impl DecompositionMachine {
                 PlanningError::Validation("seed stage omitted classification".to_owned())
             })?);
         }
-        self.artifacts.extend(result.artifacts);
+        // Every `execute_*_stage` function receives the running artifact
+        // map as its own `request.artifacts` and returns it back
+        // (augmented) as `result.artifacts`, so replacing wholesale (not
+        // merging) lets a stage *remove* a stale key — the Gate-D retry
+        // path's `execute_tickets_stage` consumes and removes
+        // `gate-d-violations.v1` from its own copy before a passing
+        // retry's tree is emitted, and that removal must stick.
+        self.artifacts = result.artifacts;
         if let Some(decision) = result.policy_decision {
             self.decisions.push(decision);
         }
         let verdict = result.record.verdict;
         let defects = result.record.defects.clone().unwrap_or_default();
         self.add_record_spend(&result.record);
+        let self_lint_exhaustion = result.self_lint_exhaustion.clone();
+        let gate_d_outcome = (expected == StageName::Tickets && self_lint_exhaustion.is_none())
+            .then(|| decode_gate_d_outcome(&self.artifacts, &result.record))
+            .transpose()?;
         self.stages.push(result.record);
         self.phase = match expected {
             StageName::IntakeClassify => Phase::Snapshot,
@@ -1078,17 +1517,36 @@ impl DecompositionMachine {
                 }
             }
             StageName::Tickets => {
-                match result.self_lint_exhaustion {
+                match self_lint_exhaustion {
                     Some(exhaustion) => {
                         self.outcome = Some(escalated(
                             DECOMPOSITION_LINT_GATE,
                             exhaustion.iterations,
                             exhaustion.defects,
                         ));
+                        Phase::Terminal
                     }
-                    None => self.outcome = Some(pending()),
+                    None => match gate_d_outcome.expect("gate-d outcome computed for tickets") {
+                        GateDOutcome::Pass => {
+                            self.outcome = Some(pending());
+                            Phase::Terminal
+                        }
+                        GateDOutcome::Failure { violations } => {
+                            if self.gate_d_retry_requested {
+                                self.outcome = Some(escalated(GATE_D_MACHINE_GATE, 2, violations));
+                                Phase::Terminal
+                            } else {
+                                self.gate_d_retry_requested = true;
+                                // The one authorized durable retry: the
+                                // next `stage_request` re-requests Tickets,
+                                // carrying the persisted violation
+                                // reference forward through the artifact
+                                // map `execute_tickets_stage` consumes.
+                                Phase::Decomposition
+                            }
+                        }
+                    },
                 }
-                Phase::Terminal
             }
             other => {
                 return Err(PlanningError::Validation(format!(
@@ -1202,8 +1660,19 @@ pub fn validate_terminal_decomposition_envelope(
             "incorrect workflow or policy version".to_owned(),
         ));
     }
+    let tickets_indices: Vec<usize> = envelope
+        .stages
+        .iter()
+        .enumerate()
+        .filter(|(_, stage)| stage.name == StageName::Tickets)
+        .map(|(index, _)| index)
+        .collect();
     for (index, stage) in envelope.stages.iter().enumerate() {
+        // The *first* tickets stage must immediately follow critique GO
+        // (ADR-0012: no standalone human gate); a Gate-D retry's tickets
+        // stage instead follows its own failed predecessor, checked below.
         if stage.name == StageName::Tickets
+            && tickets_indices.first() == Some(&index)
             && !index
                 .checked_sub(1)
                 .and_then(|i| envelope.stages.get(i))
@@ -1224,10 +1693,139 @@ pub fn validate_terminal_decomposition_envelope(
             ));
         }
     }
+    validate_gate_d_topology(envelope, &tickets_indices)?;
     let bytes =
         serde_json::to_vec(envelope).map_err(|e| PlanningError::Validation(e.to_string()))?;
     evidence::validate_declared(&bytes).map_err(|e| PlanningError::Validation(e.to_string()))?;
     Ok(bytes)
+}
+
+/// A Tickets `StageRecord` is self-lint-exhausted iff its recorded
+/// artifacts are empty (`execute_tickets_stage`'s exhaustion branch emits
+/// nothing refusable); otherwise its Gate-D encoding is either a pass
+/// (empty defects, one or more recorded artifacts, the tree-index digest
+/// first) or a failure (non-empty defects, exactly the `[tree, violations]`
+/// artifact pair).
+fn tickets_gate_d_state(stage: &StageRecord) -> Result<Option<bool>, PlanningError> {
+    let artifacts = stage.artifacts.clone().unwrap_or_default();
+    let defects_empty = stage.defects.as_deref().unwrap_or_default().is_empty();
+    if artifacts.is_empty() {
+        // Self-lint exhaustion: not a Gate-D state at all.
+        return Ok(None);
+    }
+    match (defects_empty, artifacts.len()) {
+        (true, _) => Ok(Some(true)),
+        (false, 2) => Ok(Some(false)),
+        _ => Err(PlanningError::Validation(
+            "tickets stage carries a malformed gate-d artifact encoding".to_owned(),
+        )),
+    }
+}
+
+/// Validates the decomposition run's Gate-D retry topology
+/// independently of the machine that produced it (defense in depth):
+///
+/// - A self-lint exhaustion (no Gate-D state) must be the run's only
+///   `tickets` record.
+/// - Exactly one Gate-D `tickets` record is valid only when it passed,
+///   with a `Pending` outcome; an unretried Gate-D failure is refused
+///   whatever outcome it was packaged with.
+/// - Exactly two Gate-D `tickets` records are valid only when they are
+///   adjacent, the first failed, and either the second passed (outcome
+///   `Pending`) or the second failed too (outcome `Escalated` at
+///   `gate-d-machine`).
+/// - Three or more Gate-D `tickets` records are always refused (only one
+///   durable retry is authorized).
+fn validate_gate_d_topology(
+    envelope: &EvidenceEnvelope,
+    tickets_indices: &[usize],
+) -> Result<(), PlanningError> {
+    let mut gate_d_indices = Vec::new();
+    let mut self_lint_indices = Vec::new();
+    for &index in tickets_indices {
+        match tickets_gate_d_state(&envelope.stages[index])? {
+            Some(_) => gate_d_indices.push(index),
+            None => self_lint_indices.push(index),
+        }
+    }
+    // A self-lint exhaustion carries no Gate-D state at all, so it must be
+    // the run's *only* tickets record: it is never a valid Gate-D history
+    // member, whether alone alongside other self-lint records (extra
+    // self-lint records) or mixed with real Gate-D tickets records (a
+    // mixed self-lint/Gate-D history) — both are outside the permitted
+    // terminal forms this function enforces.
+    if !self_lint_indices.is_empty() {
+        return if tickets_indices.len() == 1 {
+            Ok(())
+        } else {
+            Err(PlanningError::Validation(
+                "a self-lint-exhausted tickets record must be the run's only tickets record"
+                    .to_owned(),
+            ))
+        };
+    }
+    match gate_d_indices.as_slice() {
+        [] => Ok(()),
+        [only] => {
+            if tickets_gate_d_state(&envelope.stages[*only])? == Some(true) {
+                if envelope.outcome.status == OutcomeStatus::Pending {
+                    Ok(())
+                } else {
+                    Err(PlanningError::Validation(
+                        "a passing gate-d tickets stage must terminate Pending".to_owned(),
+                    ))
+                }
+            } else {
+                Err(PlanningError::Validation(
+                    "an unretried gate-d failure cannot be the run's terminal tickets record"
+                        .to_owned(),
+                ))
+            }
+        }
+        [first, second] => {
+            if *second != *first + 1 {
+                return Err(PlanningError::Validation(
+                    "a gate-d tickets retry must immediately follow its failed predecessor"
+                        .to_owned(),
+                ));
+            }
+            if tickets_gate_d_state(&envelope.stages[*first])? != Some(false) {
+                return Err(PlanningError::Validation(
+                    "a gate-d tickets retry must be preceded by a valid gate-d failure".to_owned(),
+                ));
+            }
+            match tickets_gate_d_state(&envelope.stages[*second])? {
+                Some(true) => {
+                    if envelope.outcome.status == OutcomeStatus::Pending {
+                        Ok(())
+                    } else {
+                        Err(PlanningError::Validation(
+                            "a successful gate-d retry must terminate Pending".to_owned(),
+                        ))
+                    }
+                }
+                Some(false) => {
+                    let valid = envelope.outcome.status == OutcomeStatus::Escalated
+                        && envelope
+                            .outcome
+                            .escalation
+                            .as_ref()
+                            .is_some_and(|escalation| escalation.gate == GATE_D_MACHINE_GATE);
+                    if valid {
+                        Ok(())
+                    } else {
+                        Err(PlanningError::Validation(
+                            "a repeated gate-d failure must escalate at gate-d-machine".to_owned(),
+                        ))
+                    }
+                }
+                None => unreachable!("gate_d_indices only names Gate-D states"),
+            }
+        }
+        _ => Err(PlanningError::Validation(
+            "a decomposition run may carry at most one gate-d tickets retry".to_owned(),
+        )),
+    }
 }
 
 pub async fn run_decomposition_local<G: AccountedGatewayInvoker>(
@@ -1253,7 +1851,23 @@ pub async fn run_decomposition_local<G: AccountedGatewayInvoker>(
         )
         .await
         {
-            Ok(result) => DecompositionStageExecutionResponse::Completed(Box::new(result)),
+            // The shared production transformer runs before a successful
+            // Tickets response ever reaches `DecompositionMachine::apply`,
+            // exactly as the journaled `ProgramStageService` path applies
+            // it before the completed response is journaled or returned.
+            Ok(result) => match transform_tickets_response(&stage_request, result, store).await {
+                Ok(result) => DecompositionStageExecutionResponse::Completed(Box::new(result)),
+                Err(error) => DecompositionStageExecutionResponse::Failed(
+                    decomposition_failed_stage(
+                        &stage_request,
+                        error.to_string(),
+                        gateway.take_accounting(),
+                    )
+                    .unwrap_or_else(|_| {
+                        decomposition_fallback_failed_stage(&stage_request, error.to_string())
+                    }),
+                ),
+            },
             Err(error) => DecompositionStageExecutionResponse::Failed(
                 decomposition_failed_stage(
                     &stage_request,
@@ -1274,11 +1888,13 @@ pub async fn run_decomposition_local<G: AccountedGatewayInvoker>(
 mod tests {
     use super::{
         ARCHITECTURE_SPEC_ARTIFACT, DAG_MANIFEST_PATH, DECOMPOSITION_LINT_GATE,
-        DECOMPOSITION_TREE_ARTIFACT, DECOMPOSITION_WORKFLOW_VERSION, DecompositionFailedStage,
-        DecompositionMachine, DecompositionRequest, DecompositionStageExecutionResponse,
-        DecompositionStageExecutionResult, SelfLintExhaustion, decomposition_instruction,
-        lint_decomposition_output, parse_tree, ticket_namespace,
-        validate_terminal_decomposition_envelope,
+        DECOMPOSITION_TREE_ARTIFACT, DECOMPOSITION_TREE_SCHEMA_VERSION,
+        DECOMPOSITION_WORKFLOW_VERSION, DecompositionFailedStage, DecompositionMachine,
+        DecompositionRequest, DecompositionStageExecutionResponse,
+        DecompositionStageExecutionResult, DecompositionTreeIndex, GATE_D_MACHINE_GATE,
+        GATE_D_VIOLATIONS_ARTIFACT, GateDReadOutcome, SelfLintExhaustion,
+        decomposition_instruction, lint_decomposition_output, parse_tree, ticket_namespace,
+        validate_gate_d, validate_terminal_decomposition_envelope,
     };
     use crate::workflow::TrustedRuntimeConfig;
     use chrono::Utc;
@@ -1469,22 +2085,58 @@ mod tests {
         value
     }
 
+    /// Builds a Gate-D-transformed Tickets completion exactly as
+    /// `transform_tickets_response` would encode it: a self-lint
+    /// exhaustion carries no recorded artifacts (nothing refusable is
+    /// emitted), a pass records the tree-index digest first with empty
+    /// defects, and a Gate-D failure records exactly the `[tree,
+    /// violations]` artifact pair with the violation array as defects.
     fn tickets_result(exhaustion: Option<SelfLintExhaustion>) -> DecompositionStageExecutionResult {
-        let defects = exhaustion.as_ref().map(|value| value.defects.clone());
         let mut value = result(record(
             StageName::Tickets,
             StageKind::Probabilistic,
             VerdictKind::ReportOnly,
             StageVerdict::Report,
-            defects,
+            None,
         ));
+        value.record.artifacts = Some(Vec::new());
         if exhaustion.is_none() {
             value.artifacts = BTreeMap::from([
                 ("tickets.v1".to_owned(), digest(0x06)),
                 (DECOMPOSITION_TREE_ARTIFACT.to_owned(), digest(0x06)),
             ]);
+            value.record.artifacts = Some(vec![digest(0x06)]);
         }
         value.self_lint_exhaustion = exhaustion;
+        value
+    }
+
+    /// A Gate-D failure completion: the exact field encoding
+    /// `transform_tickets_response` produces for an independent-validation
+    /// failure.
+    fn gate_d_failed_tickets_result(violations: Vec<String>) -> DecompositionStageExecutionResult {
+        // The violations reference must be the real repository digest of
+        // the canonical JSON encoding of the defects array, exactly as
+        // `transform_tickets_response`'s `put_json(&findings)` call
+        // computes it (`decode_gate_d_outcome` independently verifies
+        // this binding) — never a placeholder sentinel digest.
+        let violations_ref =
+            artifact_store::digest(&serde_json::to_vec(&violations).expect("violations serialize"));
+        let mut value = result(record(
+            StageName::Tickets,
+            StageKind::Probabilistic,
+            VerdictKind::ReportOnly,
+            StageVerdict::Report,
+            Some(violations.clone()),
+        ));
+        value.artifacts = BTreeMap::from([
+            (DECOMPOSITION_TREE_ARTIFACT.to_owned(), digest(0x06)),
+            (
+                super::GATE_D_VIOLATIONS_ARTIFACT.to_owned(),
+                violations_ref.clone(),
+            ),
+        ]);
+        value.record.artifacts = Some(vec![digest(0x06), violations_ref]);
         value
     }
 
@@ -1940,5 +2592,540 @@ None. The widget fixture stubs no external boundary.
         assert!(instruction.contains("TKT001 bad title"));
         assert!(instruction.contains("- P0: must exist."));
         assert!(instruction.contains("MAMBO-785-01"));
+    }
+
+    // ---- independent Gate-D validator ----
+
+    const TICKET_PATH: &str = "tickets/MAMBO-785-01.md";
+
+    /// Builds a tree index whose declared digests are the real CAS
+    /// digests of the supplied member content, so `gate_d_members(ticket,
+    /// manifest)` built from the same strings binds cleanly against it.
+    fn gate_d_index_for(ticket: &str, manifest: &str) -> Vec<u8> {
+        serde_json::to_vec(&DecompositionTreeIndex {
+            schema_version: DECOMPOSITION_TREE_SCHEMA_VERSION.to_owned(),
+            files: BTreeMap::from([
+                (
+                    TICKET_PATH.to_owned(),
+                    artifact_store::digest(ticket.as_bytes()),
+                ),
+                (
+                    DAG_MANIFEST_PATH.to_owned(),
+                    artifact_store::digest(manifest.as_bytes()),
+                ),
+            ]),
+        })
+        .expect("tree index encodes")
+    }
+
+    fn gate_d_members(ticket: &str, manifest: &str) -> BTreeMap<String, GateDReadOutcome> {
+        BTreeMap::from([
+            (
+                TICKET_PATH.to_owned(),
+                GateDReadOutcome::Found(ticket.as_bytes().to_vec()),
+            ),
+            (
+                DAG_MANIFEST_PATH.to_owned(),
+                GateDReadOutcome::Found(manifest.as_bytes().to_vec()),
+            ),
+        ])
+    }
+
+    /// AC: a valid fixture tree passes independent Gate D. This test never
+    /// calls `lint_decomposition_output`, proving `validate_gate_d`'s
+    /// independence from the decomposition stage's own self-lint.
+    #[test]
+    fn gate_d_accepts_conforming_tree_independent_of_self_lint() {
+        let index =
+            GateDReadOutcome::Found(gate_d_index_for(CONFORMING_TICKET, &conforming_manifest()));
+        let members = gate_d_members(CONFORMING_TICKET, &conforming_manifest());
+        let findings = validate_gate_d(&index, &members, "MAMBO-785", 40.0, &[]);
+        assert_eq!(findings, Vec::<String>::new());
+    }
+
+    #[test]
+    fn gate_d_rejects_ticket_lint_violation() {
+        let ticket = CONFORMING_TICKET.replace("- [ ] One criterion.", "No checkbox here.");
+        let index = GateDReadOutcome::Found(gate_d_index_for(&ticket, &conforming_manifest()));
+        let members = gate_d_members(&ticket, &conforming_manifest());
+        let findings = validate_gate_d(&index, &members, "MAMBO-785", 40.0, &[]);
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.starts_with(TICKET_PATH) && f.contains("TKT")),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn gate_d_rejects_cyclic_dag() {
+        // A genuine two-ticket cycle: two tickets depending on each other.
+        let manifest = serde_json::json!({
+            "schema_version": "program-dag.v0",
+            "ticket_namespace": "MAMBO-785",
+            "tickets": [
+                {"id": "MAMBO-785-01", "path": TICKET_PATH, "title": "Build the widget", "risk_tier": "T1", "budget_usd": 2.0},
+                {"id": "MAMBO-785-02", "path": "tickets/MAMBO-785-02.md", "title": "Build the gadget", "risk_tier": "T1", "budget_usd": 2.0}
+            ],
+            "edges": [
+                {"from": "MAMBO-785-01", "to": "MAMBO-785-02"},
+                {"from": "MAMBO-785-02", "to": "MAMBO-785-01"}
+            ],
+            "p0_coverage": {}
+        })
+        .to_string();
+        let gadget_ticket = CONFORMING_TICKET
+            .replace("MAMBO-785-01", "MAMBO-785-02")
+            .replace("Build the widget", "Build the gadget");
+        let index = GateDReadOutcome::Found(
+            serde_json::to_vec(&DecompositionTreeIndex {
+                schema_version: DECOMPOSITION_TREE_SCHEMA_VERSION.to_owned(),
+                files: BTreeMap::from([
+                    (
+                        TICKET_PATH.to_owned(),
+                        artifact_store::digest(CONFORMING_TICKET.as_bytes()),
+                    ),
+                    (
+                        "tickets/MAMBO-785-02.md".to_owned(),
+                        artifact_store::digest(gadget_ticket.as_bytes()),
+                    ),
+                    (
+                        DAG_MANIFEST_PATH.to_owned(),
+                        artifact_store::digest(manifest.as_bytes()),
+                    ),
+                ]),
+            })
+            .unwrap(),
+        );
+        let members = BTreeMap::from([
+            (
+                TICKET_PATH.to_owned(),
+                GateDReadOutcome::Found(CONFORMING_TICKET.as_bytes().to_vec()),
+            ),
+            (
+                "tickets/MAMBO-785-02.md".to_owned(),
+                GateDReadOutcome::Found(gadget_ticket.as_bytes().to_vec()),
+            ),
+            (
+                DAG_MANIFEST_PATH.to_owned(),
+                GateDReadOutcome::Found(manifest.into_bytes()),
+            ),
+        ]);
+        let findings = validate_gate_d(&index, &members, "MAMBO-785", 40.0, &[]);
+        assert!(
+            findings.iter().any(|f| f.contains("DAG004")),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn gate_d_rejects_dangling_edge() {
+        let manifest = conforming_manifest()
+            .replace(r#""to":"MAMBO-785-01""#, r#""to":"MAMBO-785-09""#)
+            .replace(
+                r#""edges":[]"#,
+                r#""edges":[{"from":"MAMBO-785-01","to":"MAMBO-785-09"}]"#,
+            );
+        let index = GateDReadOutcome::Found(gate_d_index_for(CONFORMING_TICKET, &manifest));
+        let members = gate_d_members(CONFORMING_TICKET, &manifest);
+        let findings = validate_gate_d(&index, &members, "MAMBO-785", 40.0, &[]);
+        assert!(
+            findings.iter().any(|f| f.contains("DAG003")),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn gate_d_rejects_over_envelope_allocation() {
+        let manifest =
+            conforming_manifest().replace(r#""budget_usd":2.0"#, r#""budget_usd":100.0"#);
+        let index = GateDReadOutcome::Found(gate_d_index_for(CONFORMING_TICKET, &manifest));
+        let members = gate_d_members(CONFORMING_TICKET, &manifest);
+        let findings = validate_gate_d(&index, &members, "MAMBO-785", 40.0, &[]);
+        assert!(
+            findings.iter().any(|f| f.contains("DAG005")),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn gate_d_rejects_uncovered_p0_requirement() {
+        let index =
+            GateDReadOutcome::Found(gate_d_index_for(CONFORMING_TICKET, &conforming_manifest()));
+        let members = gate_d_members(CONFORMING_TICKET, &conforming_manifest());
+        let p0 = ["- P0: the widget must exist.".to_owned()];
+        let findings = validate_gate_d(&index, &members, "MAMBO-785", 40.0, &p0);
+        assert!(
+            findings.iter().any(|f| f.contains("DAG006")),
+            "{findings:?}"
+        );
+    }
+
+    /// AC: mutation of an indexed member after index creation (a digest
+    /// mismatch the live `ArtifactStore` reports on read) produces a
+    /// Gate-D corruption finding, distinguishable from a missing member
+    /// and from a store-native unreadable failure (its reason retained).
+    #[test]
+    fn gate_d_distinguishes_missing_corrupt_and_unreadable_members() {
+        let index =
+            GateDReadOutcome::Found(gate_d_index_for(CONFORMING_TICKET, &conforming_manifest()));
+        let members = BTreeMap::from([
+            (TICKET_PATH.to_owned(), GateDReadOutcome::Corrupt),
+            (DAG_MANIFEST_PATH.to_owned(), GateDReadOutcome::Missing),
+        ]);
+        let findings = validate_gate_d(&index, &members, "MAMBO-785", 40.0, &[]);
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.contains(TICKET_PATH) && f.contains("corruption")),
+            "{findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.contains(DAG_MANIFEST_PATH) && f.contains("missing")),
+            "{findings:?}"
+        );
+
+        let unreadable = BTreeMap::from([
+            (
+                TICKET_PATH.to_owned(),
+                GateDReadOutcome::Unreadable("connection reset".to_owned()),
+            ),
+            (
+                DAG_MANIFEST_PATH.to_owned(),
+                GateDReadOutcome::Found(conforming_manifest().into_bytes()),
+            ),
+        ]);
+        let findings = validate_gate_d(&index, &unreadable, "MAMBO-785", 40.0, &[]);
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.contains(TICKET_PATH) && f.contains("connection reset")),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn gate_d_findings_are_sorted_and_deduplicated() {
+        // Two identical violations (duplicate manifest references) must
+        // collapse to one canonical, sorted entry.
+        let ticket = CONFORMING_TICKET.replace("- [ ] One criterion.", "No checkbox here.");
+        let index = GateDReadOutcome::Found(gate_d_index_for(&ticket, &conforming_manifest()));
+        let members = gate_d_members(&ticket, &conforming_manifest());
+        let findings = validate_gate_d(&index, &members, "MAMBO-785", 40.0, &[]);
+        let mut sorted = findings.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(findings, sorted, "findings must already be canonical");
+    }
+
+    /// AC: mutation of an indexed member after index creation produces a
+    /// digest-corruption finding derived by `validate_gate_d` itself, not
+    /// merely by an externally supplied `GateDReadOutcome::Corrupt` tag.
+    /// This proves the independent digest-binding comparison runs even
+    /// when the loader (or a test fixture) hands the validator a `Found`
+    /// outcome for tampered bytes.
+    #[test]
+    fn gate_d_detects_member_mutated_after_index_creation() {
+        let index =
+            GateDReadOutcome::Found(gate_d_index_for(CONFORMING_TICKET, &conforming_manifest()));
+        let mutated_ticket = CONFORMING_TICKET.replace("widget", "tampered-widget");
+        assert_ne!(
+            mutated_ticket, CONFORMING_TICKET,
+            "fixture must actually mutate content"
+        );
+        let members = gate_d_members(&mutated_ticket, &conforming_manifest());
+        let findings = validate_gate_d(&index, &members, "MAMBO-785", 40.0, &[]);
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.contains(TICKET_PATH) && f.contains("digest")),
+            "{findings:?}"
+        );
+    }
+
+    // ---- machine retry/escalation topology ----
+
+    /// AC: a fully encoded initial Gate-D failure causes a Tickets retry,
+    /// and a subsequent fully encoded failure escalates at
+    /// `gate-d-machine`.
+    #[test]
+    fn machine_escalates_gate_d_machine_after_a_second_failure() {
+        let mut machine = machine(0.0);
+        for value in [
+            seed_result(),
+            snapshot_result(),
+            architect_result(),
+            critique_result(StageVerdict::Go),
+        ] {
+            machine.stage_request();
+            machine.apply_response(completed(value)).expect("applies");
+        }
+        let violations = vec!["GATE-D: tickets/MAMBO-785-01.md:1:1 TKT001 bad title".to_owned()];
+        machine.stage_request().expect("first tickets request");
+        machine
+            .apply_response(completed(gate_d_failed_tickets_result(violations.clone())))
+            .expect("first gate-d failure is recorded and retried");
+        assert_eq!(
+            machine.next_stage(),
+            Some(StageName::Tickets),
+            "the one authorized retry re-requests tickets"
+        );
+        machine.stage_request().expect("retry tickets request");
+        machine
+            .apply_response(completed(gate_d_failed_tickets_result(violations)))
+            .expect("second gate-d failure escalates rather than erroring");
+        assert!(machine.next_stage().is_none());
+        let envelope = machine.finish().expect("terminal envelope");
+        assert_eq!(envelope.outcome.status, OutcomeStatus::Escalated);
+        let escalation = envelope.outcome.escalation.as_ref().expect("escalation");
+        assert_eq!(escalation.gate, GATE_D_MACHINE_GATE);
+        validate_terminal_decomposition_envelope(&envelope).expect("declared validation");
+    }
+
+    /// AC: a Gate-D failure followed by a passing retry reaches `Pending`,
+    /// clears the stale `gate-d-violations.v1` key, and validates the
+    /// successful-retry terminal topology.
+    #[test]
+    fn machine_passing_retry_reaches_pending_and_clears_stale_violations() {
+        let mut machine = machine(0.0);
+        for value in [
+            seed_result(),
+            snapshot_result(),
+            architect_result(),
+            critique_result(StageVerdict::Go),
+        ] {
+            machine.stage_request();
+            machine.apply_response(completed(value)).expect("applies");
+        }
+        machine.stage_request().expect("first tickets request");
+        let violations = vec!["GATE-D: tickets/MAMBO-785-01.md:1:1 TKT001 bad title".to_owned()];
+        let expected_violations_ref =
+            artifact_store::digest(&serde_json::to_vec(&violations).expect("violations serialize"));
+        machine
+            .apply_response(completed(gate_d_failed_tickets_result(violations)))
+            .expect("applies");
+        let retry_request = machine.stage_request().expect("retry tickets request");
+        assert_eq!(
+            retry_request.artifacts.get(GATE_D_VIOLATIONS_ARTIFACT),
+            Some(&expected_violations_ref),
+            "the retry request carries the persisted violation reference forward"
+        );
+        machine
+            .apply_response(completed(tickets_result(None)))
+            .expect("the passing retry applies");
+        assert!(machine.next_stage().is_none());
+        let envelope = machine.finish().expect("terminal envelope");
+        assert_eq!(envelope.outcome.status, OutcomeStatus::Pending);
+        let tickets_stages: Vec<_> = envelope
+            .stages
+            .iter()
+            .filter(|s| s.name == StageName::Tickets)
+            .collect();
+        assert_eq!(tickets_stages.len(), 2);
+        validate_terminal_decomposition_envelope(&envelope).expect("declared validation");
+    }
+
+    /// AC: an untransformed successful Tickets result — one carrying a
+    /// stale `gate-d-violations.v1` artifact-map key behind empty defects,
+    /// the shape a bypassed transformer would leave behind — is rejected
+    /// by strict machine decoding and cannot reach `Pending`.
+    #[test]
+    fn machine_rejects_untransformed_successful_tickets_response() {
+        let mut machine = machine(0.0);
+        for value in [
+            seed_result(),
+            snapshot_result(),
+            architect_result(),
+            critique_result(StageVerdict::Go),
+        ] {
+            machine.stage_request();
+            machine.apply_response(completed(value)).expect("applies");
+        }
+        let mut bypassed = tickets_result(None);
+        bypassed
+            .artifacts
+            .insert(GATE_D_VIOLATIONS_ARTIFACT.to_owned(), digest(0x07));
+        machine.stage_request();
+        let error = machine
+            .apply_response(completed(bypassed))
+            .expect_err("a stale violations key behind empty defects must be refused");
+        assert!(error.to_string().contains("gate-d"));
+    }
+
+    /// Regression (round-2 review finding noncanonical-gate-d-failure-accepted):
+    /// `decode_gate_d_outcome` verifies the defects-JSON digest but must
+    /// also reject a digest-consistent violation array that is not itself
+    /// sorted and deduplicated. A noncanonical-but-digest-matching array
+    /// must never drive a retry or an escalation.
+    #[test]
+    fn machine_rejects_noncanonical_gate_d_defects() {
+        let mut machine = machine(0.0);
+        for value in [
+            seed_result(),
+            snapshot_result(),
+            architect_result(),
+            critique_result(StageVerdict::Go),
+        ] {
+            machine.stage_request();
+            machine.apply_response(completed(value)).expect("applies");
+        }
+        // Noncanonical: unsorted and containing a duplicate — but the
+        // persisted `gate-d-violations.v1` digest still matches this exact
+        // (noncanonical) byte sequence, so digest equality alone would
+        // accept it.
+        let noncanonical = vec![
+            "GATE-D: tickets/MAMBO-785-02.md:1:1 TKT001 bad title".to_owned(),
+            "GATE-D: tickets/MAMBO-785-01.md:1:1 TKT001 bad title".to_owned(),
+            "GATE-D: tickets/MAMBO-785-01.md:1:1 TKT001 bad title".to_owned(),
+        ];
+        machine.stage_request();
+        let error = machine
+            .apply_response(completed(gate_d_failed_tickets_result(noncanonical)))
+            .expect_err("a noncanonical (unsorted/duplicated) defects array must be refused");
+        assert!(
+            error.to_string().contains("canonical"),
+            "error must cite the canonicalization defect: {error}"
+        );
+    }
+
+    /// AC: terminal-envelope validation rejects Pending and escalation
+    /// histories that carry an unretried Gate-D failure.
+    #[test]
+    fn terminal_validator_rejects_unretried_gate_d_failure() {
+        let mut machine = machine(0.0);
+        for value in [
+            seed_result(),
+            snapshot_result(),
+            architect_result(),
+            critique_result(StageVerdict::Go),
+        ] {
+            machine.stage_request();
+            machine.apply_response(completed(value)).expect("applies");
+        }
+        machine.stage_request();
+        machine
+            .apply_response(completed(gate_d_failed_tickets_result(vec![
+                "GATE-D: tickets/MAMBO-785-01.md:1:1 TKT001 bad title".to_owned(),
+            ])))
+            .expect("the first failure is recorded, awaiting its retry");
+        assert_eq!(
+            machine.next_stage(),
+            Some(StageName::Tickets),
+            "the run is not terminal while the retry is outstanding"
+        );
+
+        // A single, unretried Gate-D failure must never be the run's
+        // terminal tickets record, whatever outcome status a bypass
+        // might label it with: build both mislabelled envelopes directly
+        // from a known-good terminal envelope and assert the independent
+        // validator refuses each.
+        let passing = passing_envelope();
+        let mut pending_bypass = passing.clone();
+        let failed_stage = gate_d_failed_record();
+        *pending_bypass.stages.last_mut().expect("tickets stage") = failed_stage.clone();
+        assert!(
+            validate_terminal_decomposition_envelope(&pending_bypass).is_err(),
+            "Pending must be rejected behind an unretried gate-d failure"
+        );
+
+        let mut escalated_bypass = pending_bypass;
+        escalated_bypass.outcome = contracts::EvidenceOutcome {
+            status: OutcomeStatus::Escalated,
+            acceptance_basis: None,
+            measures: None,
+            escalation: Some(contracts::EscalationRecord {
+                gate: GATE_D_MACHINE_GATE.to_owned(),
+                iterations: 1,
+                defects: vec!["GATE-D: a violation".to_owned()],
+            }),
+        };
+        assert!(
+            validate_terminal_decomposition_envelope(&escalated_bypass).is_err(),
+            "gate-d-machine escalation must be rejected behind an unretried gate-d failure"
+        );
+    }
+
+    /// Builds a known-good Pending terminal envelope (critique GO, a
+    /// single passing Gate-D tickets stage) for topology-mutation tests.
+    fn passing_envelope() -> contracts::EvidenceEnvelope {
+        let mut machine = machine(0.0);
+        for value in [
+            seed_result(),
+            snapshot_result(),
+            architect_result(),
+            critique_result(StageVerdict::Go),
+            tickets_result(None),
+        ] {
+            machine.stage_request();
+            machine.apply_response(completed(value)).expect("applies");
+        }
+        machine.finish().expect("terminal envelope")
+    }
+
+    /// A Gate-D-failed tickets `StageRecord` in the exact shape
+    /// `transform_tickets_response` encodes.
+    fn gate_d_failed_record() -> StageRecord {
+        let mut failed = record(
+            StageName::Tickets,
+            StageKind::Probabilistic,
+            VerdictKind::ReportOnly,
+            StageVerdict::Report,
+            Some(vec!["GATE-D: a violation".to_owned()]),
+        );
+        failed.artifacts = Some(vec![digest(0x06), digest(0x07)]);
+        failed
+    }
+
+    /// A self-lint-exhausted tickets `StageRecord`: empty recorded
+    /// artifacts (`execute_tickets_stage`'s exhaustion branch emits
+    /// nothing refusable), carrying no Gate-D state at all.
+    fn self_lint_exhausted_record() -> StageRecord {
+        let mut exhausted = record(
+            StageName::Tickets,
+            StageKind::Probabilistic,
+            VerdictKind::ReportOnly,
+            StageVerdict::Report,
+            Some(vec![
+                "tickets/MAMBO-785-01.md:1:1 TKT001 bad title".to_owned(),
+            ]),
+        );
+        exhausted.artifacts = Some(Vec::new());
+        exhausted
+    }
+
+    /// AC (sibling of `terminal-validator-accepts-extra-or-mixed-tickets-
+    /// histories`): `validate_gate_d_topology` must not silently drop
+    /// artifact-empty (self-lint-exhausted) tickets records before
+    /// validating count and adjacency — a self-lint record must be the
+    /// run's *only* tickets record, never one extra record alongside
+    /// other self-lint records, and never mixed into a Gate-D history.
+    #[test]
+    fn terminal_validator_rejects_extra_and_mixed_tickets_histories() {
+        let passing = passing_envelope();
+
+        // Two self-lint-exhausted tickets records (no Gate-D state at
+        // all) must not be silently filtered down to an empty, trivially
+        // valid Gate-D history.
+        let mut extra_self_lint = passing.clone();
+        *extra_self_lint.stages.last_mut().expect("tickets stage") = self_lint_exhausted_record();
+        extra_self_lint.stages.push(self_lint_exhausted_record());
+        assert!(
+            validate_terminal_decomposition_envelope(&extra_self_lint).is_err(),
+            "two self-lint-exhausted tickets records must be refused"
+        );
+
+        // A self-lint-exhausted record mixed with a real Gate-D-passing
+        // tickets record must not be filtered down to a trivially valid
+        // single-passing-record history.
+        let mut mixed = passing.clone();
+        let passing_tail = mixed.stages.pop().expect("tickets stage");
+        mixed.stages.push(self_lint_exhausted_record());
+        mixed.stages.push(passing_tail);
+        assert!(
+            validate_terminal_decomposition_envelope(&mixed).is_err(),
+            "a mixed self-lint/gate-d tickets history must be refused"
+        );
     }
 }
