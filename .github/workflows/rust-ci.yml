@@ -228,6 +228,6 @@ jobs:
       - name: Run gated admission scanner tests
         working-directory: crates
         env:
-          SALSA_GITLEAKS_BIN: ${{ runner.temp }}/scanners/gitleaks
-          SALSA_CARGO_DENY_BIN: ${{ runner.temp }}/scanners/cargo-deny
+          MAMBO_GITLEAKS_BIN: ${{ runner.temp }}/scanners/gitleaks
+          MAMBO_CARGO_DENY_BIN: ${{ runner.temp }}/scanners/cargo-deny
         run: cargo test -p gh --test scanners -- --ignored
