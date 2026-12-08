@@ -222,6 +222,24 @@ happy-gate machinery.
      `[daily_ceiling]` in the same routing table. This ticket changes
      none of these and authorizes no overrides.
 
+10. **Terminal-envelope topology: escalation requires the completed
+    retry (round-9 review finding, operator-ratified 2026-12-08).**
+    The round-9 candidate repeatedly failed one review finding; its
+    final, narrowed form is binding here so no builder rediscovers
+    it. `validate_terminal_decomposition_envelope` MUST NOT accept a
+    terminal Gate-D-failed Tickets record merely because the envelope
+    outcome is `Escalated`: a terminal Gate D escalation is valid
+    ONLY when the envelope contains two adjacent Gate-D-failed
+    Tickets attempts — the first failure, then the retry's failure,
+    with the terminal failure following the first. The sequence
+    `Critique(GO) → one Gate-D-failed Tickets record → Escalated`
+    (no retry) is a MALFORMED envelope and must be rejected by
+    validation. The test suite MUST include the converse malformed
+    cases for BOTH outcomes: an unretried Gate-D failure with outcome
+    `Pending` AND an unretried Gate-D failure with outcome
+    `Escalated` (the round-9 candidate tested only the former — the
+    mutation-vulnerable-test class §0.8 forbids).
+
 ---
 
 ## 1. Why — the gate's machine half must be independent of the stage

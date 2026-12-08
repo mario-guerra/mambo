@@ -634,3 +634,40 @@ that exercises the override path.
 the locked workflow; committed as `fix(ci)` with the ruling recorded in
 the commit message. The gated scanner job is the regression guard: any
 future env-name drift fails CI at setup, loudly.
+
+## Gap #102 — Review narrows but cannot force closure: five holds, one finding, grant exhausted (2026-12-08)
+
+**Discovered:** MAMBO-3-46 round-9 execution (request a300eecc…,
+rejected seq 488). Five review attempts (3 contract + 2 granted) each
+held; reviews 3, 4, and 5 all cited the same terminal-topology defect
+in progressively narrower form, and review 5 held on it ALONE with an
+explicit fix recipe — yet two fix stages ($6.7) converged on without
+closing it. A second instance of the mutation-vulnerable-test class
+rode along: the malformed case was tested for one outcome (`Pending`)
+but not its sibling (`Escalated`), so the defective predicate stayed
+green.
+
+**Why the loop shape, not the loop count, is the problem:** review is
+an enumerator, not an enforcer. Nothing in the loop compels a fix
+stage to write the converse test the finding names; the finding is
+prose, the fix verification is the same reviewer sampling again. Each
+extra loop re-buys the same sampling at $0.5 review + $4-6 fix, with
+no ratchet guaranteeing monotone progress toward closure.
+
+**Enterprise lesson:** when the same finding survives N review-fix
+round trips, the deficit is in the verification harness, not the
+reviewer's attention. Granting more loops after a documented grant
+boundary converts a bounded control into negotiation.
+
+**Fix vehicle:** the harness-first series landed this date —
+MAMBO-3-49 (deterministic verify stage), MAMBO-3-50 (test-integrity
+guards; the unwritten-converse-test pattern becomes machine-visible),
+MAMBO-3-51 (mutation testing: the surviving-predicate-with-green-test
+class dies here) — plus ticket §0.10 binding the review-5 recipe for
+round 10, and ADR-0013 (verification profiles). Secondary discovery
+recorded in the same disposition: the round-9 pinned base (858bbf9)
+had a RED workspace conformance guard (ticket prose restated routing
+model identifiers), so even a perfect candidate would have failed the
+test stage — deterministic base-green verification at submission time
+(a MAMBO-3-49 admission concern) would have caught it before $37 of
+spend.
