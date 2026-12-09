@@ -1,6 +1,6 @@
 # MAMBO-7-03 — Rebrand, pass 3: cutover redeploy and live verification
 
-**Sprint:** 7 · **Priority:** P0 · **Effort:** M · **Status:** PROPOSED
+**Sprint:** 7 · **Priority:** P0 · **Effort:** M · **Status:** MERGED (`44cd9fd`)
 
 **Depends on:** MAMBO-7-01 and MAMBO-7-02 (all renames landed on main
 before the cutover). Touches `infra/compose/*` runtime state (teardown

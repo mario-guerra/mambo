@@ -1,6 +1,6 @@
 # MAMBO-6-05 — First-pass yield: give the coder the rubric, track the KPI
 
-**Sprint:** 6 · **Priority:** P1 · **Effort:** M · **Status:** PROPOSED
+**Sprint:** 6 · **Priority:** P1 · **Effort:** M · **Status:** MERGED (`9e13421`)
 **T3 GATE:** this ticket edits `.agent/workflows/stage-code.md` and
 `.agent/workflows/stage-fix.md`, which are `.lockedfiles` globs.
 It must not dispatch until the operator's explicit approval is

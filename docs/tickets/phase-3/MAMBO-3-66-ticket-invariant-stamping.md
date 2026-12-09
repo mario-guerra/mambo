@@ -1,7 +1,7 @@
 # MAMBO-3-66 — Invariant stamping: decomposed tickets carry the PRD invariants they touch
 
 **Sprint:** 3 · **Priority:** P1 · **Effort:** M ·
-**Status:** PROPOSED — operator lane; pipeline frozen per 2026-12-08
+**Status:** MERGED (`5ecdb11`) — operator lane; pipeline frozen per 2026-12-08
 ruling.
 
 **Depends on:** MAMBO-3-62 (named invariants are what gets stamped);

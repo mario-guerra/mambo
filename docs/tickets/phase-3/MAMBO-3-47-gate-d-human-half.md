@@ -1,7 +1,7 @@
 # MAMBO-3-47 — Program layer: Gate D human half — ratification and program authority
 
 **Sprint:** 3 (launch-blocking) · **Priority:** P0 · **Effort:** M ·
-**Status:** PROPOSED — second of the Gate D split (parent SALSA-3-36
+**Status:** MERGED (`c66ee02`) — second of the Gate D split (parent SALSA-3-36
 was CUT after the code-stage builder escalated it Substantive as an
 XL single-commit member, evidence seq 445).
 

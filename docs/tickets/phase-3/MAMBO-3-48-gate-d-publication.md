@@ -1,7 +1,7 @@
 # MAMBO-3-48 — Program layer: Gate D publication — crash-safe ratified-ticket publication
 
 **Sprint:** 3 (launch-blocking) · **Priority:** P0 · **Effort:** S ·
-**Status:** PROPOSED — third of the Gate D split (parent SALSA-3-36
+**Status:** MERGED (`0879f88`) — third of the Gate D split (parent SALSA-3-36
 was CUT after the code-stage builder escalated it Substantive as an
 XL single-commit member, evidence seq 445).
 

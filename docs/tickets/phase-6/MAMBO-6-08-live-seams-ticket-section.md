@@ -1,6 +1,6 @@
 # MAMBO-6-08 — Live-seams section in the normative ticket template
 
-**Sprint:** 6 · **Priority:** P1 · **Effort:** M · **Status:** PROPOSED
+**Sprint:** 6 · **Priority:** P1 · **Effort:** M · **Status:** MERGED (`5873395`)
 
 **Depends on:** none. Touches `docs/operations/ticket-template.md`
 (NOT a locked glob), `crates/contracts/src/ticket_lint.rs`,

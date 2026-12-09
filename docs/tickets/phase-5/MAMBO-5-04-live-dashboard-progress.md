@@ -1,7 +1,7 @@
 # MAMBO-5-04 — Live run progress on the dashboard: stage pipeline, liveness, and stuck detection
 
 **Sprint:** 5 · **Priority:** P1 · **Effort:** M · **Status:**
-PROPOSED (operator release ruling 2026-12-03 permits phase-5 work via
+MERGED (`735f427`) (operator release ruling 2026-12-03 permits phase-5 work via
 delegated lanes while program 10 runs; the dashboard container is
 redeployable independently of the planning-endpoint and may be
 rebuilt when this lands)

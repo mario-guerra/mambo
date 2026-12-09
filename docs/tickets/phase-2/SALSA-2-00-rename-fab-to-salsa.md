@@ -1,6 +1,6 @@
 # SALSA-2-00: rename FAB → SALSA across code, infra, and collateral
 
-**Phase:** 2 (entry) · **Priority:** P1 · **Effort:** S · **Status:** BLOCKED
+**Phase:** 2 (entry) · **Priority:** P1 · **Effort:** S · **Status:** MERGED (executed in phase 2; predates per-ticket landing SHAs)
 UNTIL SF-1-19 merges (Phase 1 must close under its original name).
 
 ## 1. Overview

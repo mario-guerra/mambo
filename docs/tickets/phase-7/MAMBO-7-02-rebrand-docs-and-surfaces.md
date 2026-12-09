@@ -1,6 +1,6 @@
 # MAMBO-7-02 — Rebrand, pass 2: SALSA → MAMBO in docs, dashboard, and surfaces
 
-**Sprint:** 7 · **Priority:** P0 · **Effort:** M · **Status:** PROPOSED
+**Sprint:** 7 · **Priority:** P0 · **Effort:** M · **Status:** MERGED (`2f75ca3`)
 
 **Depends on:** MAMBO-7-01 (code/infra rename lands first so docs can
 cite the final names). Touches unlocked Markdown under `docs/`,

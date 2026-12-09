@@ -1,6 +1,6 @@
 # SALSA-3-31 — Facade: frozen Claude Code wire profile
 
-**Sprint:** 3 · **Priority:** P1 · **Effort:** M · **Status:** PLANNED
+**Sprint:** 3 · **Priority:** P1 · **Effort:** M · **Status:** MERGED (`5042150`)
 (rewritten clean 2026-12-02 per TKT010 after takes 6–7 exposed an
 unexecutable capture-first shape; dispositions at evidence seq 177 and
 182) — **LAUNCH-BLOCKING** (operator ruling 2026-12-02: the factory

@@ -1,7 +1,7 @@
 # SALSA-3-35 — Program layer: architecture and decomposition stages
 
 **Sprint:** 3 (launch-blocking) · **Priority:** P0 · **Effort:** L ·
-**Status:** PROPOSED — second of the ADR-0012 chain.
+**Status:** MERGED (`fcf4e65`) — second of the ADR-0012 chain.
 
 **Depends on:** SALSA-3-34 (program envelope + PM stage — the ratified
 PRD is this ticket's input).

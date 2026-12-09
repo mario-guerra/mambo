@@ -1,6 +1,6 @@
 # MAMBO-5-13 — Public roadmap on mambo.build, derived from repo truth
 
-**Sprint:** 5 · **Priority:** P1 · **Effort:** M · **Status:** PROPOSED
+**Sprint:** 5 · **Priority:** P1 · **Effort:** M · **Status:** MERGED (`e064a60`)
 
 **Depends on:** nothing in flight (touches `site/**` only, which no
 other lane touches). **Touches:** `site/**` exclusively — no crate, no

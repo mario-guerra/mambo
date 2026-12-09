@@ -1,6 +1,6 @@
 # MAMBO-6-02 — Operator action banners: who moves next, in plain language
 
-**Sprint:** 6 · **Priority:** P1 · **Effort:** M · **Status:** PROPOSED
+**Sprint:** 6 · **Priority:** P1 · **Effort:** M · **Status:** MERGED (`b611185`)
 
 **Depends on:** MAMBO-5-12 (the unified pipeline page is the surface).
 Touches `crates/dashboard/**` only.

@@ -1,6 +1,6 @@
 # MAMBO-6-01 — Planning-plane live transcripts: tee the gateway boundary
 
-**Sprint:** 6 · **Priority:** P0 · **Effort:** M · **Status:** PROPOSED
+**Sprint:** 6 · **Priority:** P0 · **Effort:** M · **Status:** MERGED (`071db26`)
 
 **Depends on:** nothing in flight. Touches `crates/orchestration/**`
 (the invoker seam and the existing transcript writer) and, only if a

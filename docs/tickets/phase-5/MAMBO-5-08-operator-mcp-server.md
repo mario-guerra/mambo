@@ -1,6 +1,6 @@
 # MAMBO-5-08 — Operator MCP server: read-only pipeline access for operator agents
 
-**Sprint:** 5 · **Priority:** P1 · **Effort:** M · **Status:** PROPOSED
+**Sprint:** 5 · **Priority:** P1 · **Effort:** M · **Status:** MERGED (`f16b412`)
 
 **Depends on:** SALSA-3-41 (status rollups), SALSA-3-42 (stage
 transcripts). Reuses, never forks: the `runs` crate's rollup queries,

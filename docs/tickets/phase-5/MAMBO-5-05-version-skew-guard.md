@@ -1,7 +1,7 @@
 # MAMBO-5-05 — Version-skew guard between the CLI and registered service endpoints
 
 **Sprint:** 5 · **Priority:** P1 · **Effort:** M · **Status:**
-PROPOSED (dispatch gated: per the phase-5 README, nothing in this
+MERGED (`2e571e4`) (dispatch gated: per the phase-5 README, nothing in this
 phase dispatches while program 10 has a run in flight)
 
 **Depends on:** nothing in-phase. Touches: `crates/orchestration`

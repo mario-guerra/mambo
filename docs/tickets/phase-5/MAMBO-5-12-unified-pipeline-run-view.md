@@ -1,6 +1,6 @@
 # MAMBO-5-12 — Unified pipeline run view: one page per ticket, plan through publish
 
-**Sprint:** 5 · **Priority:** P0 · **Effort:** L · **Status:** PROPOSED
+**Sprint:** 5 · **Priority:** P0 · **Effort:** L · **Status:** MERGED (`9b29692`)
 
 **Depends on:** MAMBO-5-10 (per-stage inspection — its routes and
 rollups are the execution-plane half of this view). Touches

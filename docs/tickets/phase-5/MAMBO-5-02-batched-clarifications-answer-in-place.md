@@ -1,7 +1,7 @@
 # MAMBO-5-02 — Batch residual clarifications at revise exhaustion; answer-in-place resume for plan-gate clarification escalations
 
 **Sprint:** 5 · **Priority:** P2 · **Effort:** L · **Status:**
-PROPOSED (dispatch gated: per the phase-5 README, nothing in this
+MERGED (`d91f603`) (dispatch gated: per the phase-5 README, nothing in this
 phase dispatches while program 10 has a run in flight)
 
 **Depends on:** nothing in-phase. Sibling precedents it must follow,

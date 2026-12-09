@@ -1,7 +1,7 @@
 # MAMBO-5-07 — Kill-switch coverage for every dispatch path; reservation settlement on every termination path
 
 **Sprint:** 5 · **Priority:** P0 · **Effort:** L · **Status:**
-PROPOSED (dispatch gated: per the phase-5 README, nothing in this
+MERGED (`04d5d77`) (dispatch gated: per the phase-5 README, nothing in this
 phase dispatches while program 10 has a run in flight)
 
 **Depends on:** nothing in-phase. Sibling precedents it must follow,

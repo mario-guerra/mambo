@@ -1,6 +1,6 @@
 # MAMBO-7-01 — Rebrand, pass 1: SALSA → MAMBO in code and infrastructure
 
-**Sprint:** 7 · **Priority:** P0 · **Effort:** L · **Status:** PROPOSED
+**Sprint:** 7 · **Priority:** P0 · **Effort:** L · **Status:** MERGED (`ff597e9`)
 
 **Depends on:** none (but MUST execute in a quiet window: no lane
 worktrees in flight). Touches `crates/*` (workspace-wide mechanical

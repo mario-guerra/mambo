@@ -1,7 +1,7 @@
 # MAMBO-5-03 — Server-side plan-autonomy driver: converged T0–T2 plans dispatch without any client process
 
 **Sprint:** 5 · **Priority:** P1 · **Effort:** M · **Status:**
-PROPOSED (operator release ruling 2026-12-03 permits phase-5 work to
+MERGED (`ee182cf`) (operator release ruling 2026-12-03 permits phase-5 work to
 proceed via delegated lanes while program 10 runs; code changes do not
 affect the running planning-endpoint until an operator-timed restart)
 

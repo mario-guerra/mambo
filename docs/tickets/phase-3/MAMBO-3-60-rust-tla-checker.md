@@ -1,7 +1,7 @@
 # MAMBO-3-60 — Evaluate tla-checker (pure Rust) as the Gate D model-check runner
 
 **Sprint:** 3 · **Priority:** P2 · **Effort:** S ·
-**Status:** PROPOSED — operator lane; pipeline frozen per 2026-12-08
+**Status:** MERGED (`4b821f5`) — operator lane; pipeline frozen per 2026-12-08
 ruling.
 
 **Depends on:** MAMBO-3-54 (the TLA+ spec, configs, and `make tla`

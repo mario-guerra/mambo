@@ -1,7 +1,7 @@
 # MAMBO-3-50 — Verify stage: test-integrity guards and report-evidence lints
 
 **Sprint:** 3 (launch-blocking) · **Priority:** P0 · **Effort:** M ·
-**Status:** PROPOSED — second of the harness-first series (3-49
+**Status:** MERGED (`2a4d8e6`) — second of the harness-first series (3-49
 verify stage, 3-50 this, 3-51 mutation testing).
 
 **Depends on:** MAMBO-3-49 (the verify stage these guards run

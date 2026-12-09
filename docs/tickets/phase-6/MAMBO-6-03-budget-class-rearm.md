@@ -1,6 +1,6 @@
 # MAMBO-6-03 — Budget-class re-arm: raise the budget, keep the plan
 
-**Sprint:** 6 · **Priority:** P0 · **Effort:** M · **Status:** PROPOSED
+**Sprint:** 6 · **Priority:** P0 · **Effort:** M · **Status:** MERGED (`745a1bb`)
 
 **Depends on:** MAMBO-5-06 (re-arm lanes) and MAMBO-5-09 (shared verb
 library) — both landed. Touches `crates/salsa-cli/**` (re-arm

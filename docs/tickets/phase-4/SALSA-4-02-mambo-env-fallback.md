@@ -1,7 +1,7 @@
 # SALSA-4-02 — `MAMBO_*` environment variables with `SALSA_*` fallback (B2 + B4)
 
 **Sprint:** 4 · **Priority:** P1 · **Effort:** L · **Status:**
-PROPOSED (dispatch gated: per the phase-4 README, nothing in this
+CUT (superseded by the phase-7 rebrand: MAMBO-7-01/02/03) (dispatch gated: per the phase-4 README, nothing in this
 phase dispatches before the phase-3 closure train — SALSA-3-27,
 SALSA-3-28, SALSA-3-25 merged — and the launch-blocking pair
 SALSA-3-31/SALSA-3-32 complete)

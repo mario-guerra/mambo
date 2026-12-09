@@ -1,6 +1,6 @@
 # MAMBO-6-07 — Deterministic ticket-shape classifier at admission
 
-**Sprint:** 6 · **Priority:** P1 · **Effort:** M · **Status:** PROPOSED
+**Sprint:** 6 · **Priority:** P1 · **Effort:** M · **Status:** MERGED (`8859cdd`)
 
 **Depends on:** none (gap #92 transcripts already landed as MAMBO-6-01).
 Touches `crates/contracts` (pure heuristic), `crates/salsa-cli`

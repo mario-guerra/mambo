@@ -1,7 +1,7 @@
 # MAMBO-3-65 — Durable terminal evidence for mixed-history Gate D retries
 
 **Sprint:** 3 · **Priority:** P2 · **Effort:** M ·
-**Status:** PROPOSED — operator lane; pipeline frozen per 2026-12-08
+**Status:** MERGED (`57aa24c`) — operator lane; pipeline frozen per 2026-12-08
 ruling.
 
 **Depends on:** MAMBO-3-54 (whose model checking surfaced the corners

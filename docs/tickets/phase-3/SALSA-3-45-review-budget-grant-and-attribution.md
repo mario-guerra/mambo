@@ -1,6 +1,6 @@
 # SALSA-3-45 — Budget-dead review recovery: honest attribution and a bounded review-budget grant
 
-**Sprint:** 3 / W3 · **Priority:** P1 · **Effort:** M · **Status:** PROPOSED
+**Sprint:** 3 / W3 · **Priority:** P1 · **Effort:** M · **Status:** MERGED (`42a495a`)
 
 **Depends on:** the landed gap-#73 grant machinery
 (`crates/orchestration/src/execution/resume.rs`). Touches

@@ -1,6 +1,6 @@
 # SALSA-3-29 — Pre-baked dependency layer in the sandbox image
 
-**Sprint:** 3 (backlog) · **Priority:** P1 · **Effort:** S · **Status:** PROPOSED
+**Sprint:** 3 (backlog) · **Priority:** P1 · **Effort:** S · **Status:** MERGED (`7c0b595`)
 — do not dispatch before SALSA-3-27 and SALSA-3-28 are MERGED.
 
 **Depends on:** SALSA-2-09 (sandbox image), SALSA-3-24 (closure of the

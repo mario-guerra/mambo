@@ -1,6 +1,6 @@
 # MAMBO-6-09 — Quantitative-limit provenance in the normative ticket template
 
-**Sprint:** 6 · **Priority:** P1 · **Effort:** M · **Status:** PROPOSED
+**Sprint:** 6 · **Priority:** P1 · **Effort:** M · **Status:** MERGED (`fe86a79`)
 
 **Depends on:** MAMBO-6-08 (same files: template + lint; land that
 first). Touches `docs/operations/ticket-template.md`,

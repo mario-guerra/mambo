@@ -1,7 +1,7 @@
 # MAMBO-3-63 — Design verify: formal check of risk-triggered architecture specs
 
 **Sprint:** 3 · **Priority:** P1 · **Effort:** L ·
-**Status:** PROPOSED — operator lane; pipeline frozen per 2026-12-08
+**Status:** MERGED (`821000f`) — operator lane; pipeline frozen per 2026-12-08
 ruling.
 
 **Depends on:** MAMBO-3-62 (named invariants are the properties the

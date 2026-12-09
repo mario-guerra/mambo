@@ -1,7 +1,7 @@
 # MAMBO-3-62 — PRD named invariants: requirements carry machine-checkable claims
 
 **Sprint:** 3 · **Priority:** P1 · **Effort:** S ·
-**Status:** PROPOSED — operator lane; pipeline frozen per 2026-12-08
+**Status:** MERGED (`aaa5f1e`) — operator lane; pipeline frozen per 2026-12-08
 ruling.
 
 **Depends on:** none (MAMBO-3-63 depends on this ticket; the seam- and

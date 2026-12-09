@@ -1,7 +1,7 @@
 # MAMBO-3-67 — mambo doctor: host prerequisite checks and a working quickstart
 
 **Sprint:** 3 · **Priority:** P1 · **Effort:** S ·
-**Status:** PROPOSED — operator lane; pipeline frozen per 2026-12-08
+**Status:** MERGED (`8c08a87`) — operator lane; pipeline frozen per 2026-12-08
 ruling.
 
 **Depends on:** none.

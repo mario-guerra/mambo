@@ -1,7 +1,7 @@
 # MAMBO-5-06 — Re-arm paths for work that died for reasons other than plan quality
 
 **Sprint:** 5 · **Priority:** P1 · **Effort:** L · **Status:**
-PROPOSED (dispatch gated: per the phase-5 README, nothing in this
+MERGED (`177b06e`) (dispatch gated: per the phase-5 README, nothing in this
 phase dispatches while program 10 has a run in flight)
 
 **Depends on:** nothing in-phase. Sibling precedents it must follow,

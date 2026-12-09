@@ -1,7 +1,7 @@
 # MAMBO-3-51 — Verify stage: mutation testing scoped to deliverable paths
 
 **Sprint:** 3 · **Priority:** P1 · **Effort:** M ·
-**Status:** PROPOSED — third of the harness-first series (3-49 verify
+**Status:** MERGED (`c06f9ce`) — third of the harness-first series (3-49 verify
 stage, 3-50 test-integrity guards, 3-51 this).
 
 **Depends on:** MAMBO-3-49 (runs as the final verify plane);

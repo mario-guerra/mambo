@@ -1,7 +1,7 @@
 # SALSA-3-34 — Program layer: program envelope, epic intake, and PM stage
 
 **Sprint:** 3 (launch-blocking) · **Priority:** P0 · **Effort:** L ·
-**Status:** PROPOSED — first of the ADR-0012 chain; dispatch after
+**Status:** MERGED (`4d02008`) — first of the ADR-0012 chain; dispatch after
 SALSA-3-31/3-32 or interleaved at operator discretion.
 
 **Depends on:** SALSA-3-24 (plan execution closure — MERGED),

@@ -1,7 +1,7 @@
 # MAMBO-5-01 — Bake the product-ticket pre-flight into the ticket-authoring skills
 
 **Sprint:** 5 · **Priority:** P2 · **Effort:** S · **Status:**
-PROPOSED (dispatch gated: per the phase-5 README, nothing in this
+MERGED (`0776c99`) (dispatch gated: per the phase-5 README, nothing in this
 phase dispatches while program 10 has a run in flight; **additionally
 gated on one T3 operator approval enumerating every locked file named
 below**)

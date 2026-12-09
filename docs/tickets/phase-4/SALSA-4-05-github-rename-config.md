@@ -1,7 +1,7 @@
 # SALSA-4-05 — GitHub repo and App rename: config updates (B5)
 
 **Sprint:** 4 · **Priority:** P2 · **Effort:** M · **Status:**
-PROPOSED (dispatch gated: per the phase-4 README, nothing in this
+CUT (superseded by the phase-7 rebrand: MAMBO-7-01/02/03) (dispatch gated: per the phase-4 README, nothing in this
 phase dispatches before the phase-3 closure train — SALSA-3-27,
 SALSA-3-28, SALSA-3-25 merged — and the launch-blocking pair
 SALSA-3-31/SALSA-3-32 complete; **additionally gated on the operator

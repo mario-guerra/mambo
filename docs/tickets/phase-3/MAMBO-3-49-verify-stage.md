@@ -1,7 +1,7 @@
 # MAMBO-3-49 — Execution loop: deterministic verify stage (green-and-clean before review)
 
 **Sprint:** 3 (launch-blocking) · **Priority:** P0 · **Effort:** M ·
-**Status:** PROPOSED — first of the harness-first series
+**Status:** MERGED (`ab9c77c`) — first of the harness-first series
 (3-49 verify stage, 3-50 test-integrity guards, 3-51 mutation
 testing), deliberately split M-sized per the SALSA-3-36 XL lesson
 (evidence seq 445).

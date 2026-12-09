@@ -1,7 +1,7 @@
 # MAMBO-5-11 — Shift-left: the builder gets the reviewer's rubric and must self-audit
 
 **Sprint:** 5 · **Priority:** P1 · **Effort:** S · **Status:**
-PROPOSED (operator release ruling 2026-12-06: "use all available
+MERGED (`dbc198d`) (operator release ruling 2026-12-06: "use all available
 lanes to continue making progress on MAMBO" — delegated-lane work
 authorized while program 10 is parked at escalation; stage-runner
 changes deploy at the next planning-endpoint restart, never mid-take)

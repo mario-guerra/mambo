@@ -1,7 +1,7 @@
 # MAMBO-3-59 — Plain-language pass: user-facing surfaces define every term
 
 **Sprint:** 3 · **Priority:** P1 · **Effort:** M ·
-**Status:** PROPOSED — operator lane; pipeline frozen per 2026-12-08
+**Status:** MERGED (`e710423`) — operator lane; pipeline frozen per 2026-12-08
 ruling.
 
 **Depends on:** none.

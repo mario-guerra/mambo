@@ -1,7 +1,7 @@
 # MAMBO-3-61 — Stateright model: implementation-level check of the Gate D machine
 
 **Sprint:** 3 · **Priority:** P1 · **Effort:** M ·
-**Status:** PROPOSED — operator lane; pipeline frozen per 2026-12-08
+**Status:** MERGED (`74a2fc8`) — operator lane; pipeline frozen per 2026-12-08
 ruling.
 
 **Depends on:** MAMBO-3-54 (the TLA+ spec whose invariants this model

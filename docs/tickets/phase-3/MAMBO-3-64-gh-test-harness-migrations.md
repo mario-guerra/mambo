@@ -1,7 +1,7 @@
 # MAMBO-3-64 — gh DB-gated test harnesses must apply every migration
 
 **Sprint:** 3 · **Priority:** P2 · **Effort:** S ·
-**Status:** PROPOSED — operator lane; pipeline frozen per 2026-12-08
+**Status:** MERGED (`9eee135`) — operator lane; pipeline frozen per 2026-12-08
 ruling.
 
 **Depends on:** none.

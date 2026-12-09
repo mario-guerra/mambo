@@ -1,6 +1,6 @@
 # MAMBO-6-06 — The chain of command: owner, foreman, factory (site feature)
 
-**Sprint:** 6 · **Priority:** P1 · **Effort:** M · **Status:** PROPOSED
+**Sprint:** 6 · **Priority:** P1 · **Effort:** M · **Status:** MERGED (`022ab5f`)
 
 **Depends on:** MAMBO-5-09 (the write surface being described) and
 MAMBO-5-13 (the derive-from-repo-truth site machinery this reuses).

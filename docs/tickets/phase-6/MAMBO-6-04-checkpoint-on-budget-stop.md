@@ -1,6 +1,6 @@
 # MAMBO-6-04 — Checkpoint on budget stop: dead takes keep their work
 
-**Sprint:** 6 · **Priority:** P0 · **Effort:** L · **Status:** PROPOSED
+**Sprint:** 6 · **Priority:** P0 · **Effort:** L · **Status:** MERGED (`43c5dda`)
 
 **Depends on:** MAMBO-6-03 (budget-class re-arm — the consumer of the
 checkpoint). Touches `crates/stage-runner/**` (the budget-stop path),

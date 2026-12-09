@@ -1,7 +1,7 @@
 # MAMBO-5-10 — Per-stage inspection: every completed pipeline stage is one click away
 
 **Sprint:** 5 · **Priority:** P1 · **Effort:** M · **Status:**
-PROPOSED (operator release ruling 2026-12-06: "use all available
+MERGED (`2a68c3e`) (operator release ruling 2026-12-06: "use all available
 lanes to continue making progress on MAMBO" — delegated-lane work
 authorized while program 10 is parked at escalation; the dashboard
 container is redeployable independently of the planning-endpoint)

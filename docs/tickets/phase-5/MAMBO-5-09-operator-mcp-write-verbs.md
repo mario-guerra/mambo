@@ -1,6 +1,6 @@
 # MAMBO-5-09 — Operator MCP write verbs: full pipeline operation under tiered governance
 
-**Sprint:** 5 · **Priority:** P1 · **Effort:** L · **Status:** PROPOSED
+**Sprint:** 5 · **Priority:** P1 · **Effort:** L · **Status:** MERGED (`3ba949a`)
 
 **Depends on:** MAMBO-5-08 (the read-only server this extends; same
 crate, same transport). Reuses, never forks: the salsa-cli verb
