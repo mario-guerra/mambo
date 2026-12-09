@@ -1,0 +1,1123 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MAMBO — Factory Floor (mockup v3)</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
+<script>
+(function () {
+  var t = localStorage.getItem('mambo-theme');
+  if (t !== 'light' && t !== 'dark') {
+    t = window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+  }
+  document.documentElement.setAttribute('data-theme', t);
+})();
+</script>
+<style>
+/* ============================================================
+   MAMBO Factory Floor v3 — instrument panel
+   Wider value range, one focal element per view, pipeline reads
+   as a flow, one spacing scale (4px), tabular numerals.
+   emerald = verified ONLY · vermilion = refusal ONLY ·
+   amber = brand/attention/working · one flourish: MERGED stamp.
+   ============================================================ */
+:root[data-theme="dark"] {
+  --bg: #0A0C0F;
+  --surface: #13161B;
+  --elevated: #1A1E25;
+  --inset: #0E1115;
+  --border: #21262E;
+  --border-strong: #2E3643;
+  --text: #EDF1F5;
+  --text-2: #A3AEBB;
+  --text-3: #636E7B;
+  --amber: #F59E0B;
+  --amber-text: #FBBF24;
+  --amber-bg: rgba(245, 158, 11, .08);
+  --amber-glow: rgba(245, 158, 11, .22);
+  --amber-border: rgba(245, 158, 11, .42);
+  --emerald: #34D399;
+  --emerald-bg: rgba(16, 185, 129, .10);
+  --emerald-border: rgba(52, 211, 153, .32);
+  --verm: #FB7185;
+  --verm-bg: rgba(225, 29, 72, .10);
+  --verm-border: rgba(251, 113, 133, .32);
+  --term-bg: #07090B;
+  --term-text: #AEBBC7;
+  --shadow: 0 0 0 1px var(--border);
+  --shadow-lift: 0 0 0 1px var(--border-strong), 0 12px 32px rgba(0,0,0,.4);
+  --focal-shadow: 0 0 0 1px var(--amber-border), 0 0 24px -6px var(--amber-glow);
+}
+:root[data-theme="light"] {
+  --bg: #F4F3EF;
+  --surface: #FFFFFF;
+  --elevated: #FFFFFF;
+  --inset: #F0EFEA;
+  --border: #E3E1D8;
+  --border-strong: #CFCCC0;
+  --text: #191E25;
+  --text-2: #525C68;
+  --text-3: #868F9B;
+  --amber: #D97706;
+  --amber-text: #A85A04;
+  --amber-bg: rgba(217, 119, 6, .07);
+  --amber-glow: rgba(217, 119, 6, .18);
+  --amber-border: rgba(217, 119, 6, .4);
+  --emerald: #0A7B55;
+  --emerald-bg: rgba(16, 185, 129, .09);
+  --emerald-border: rgba(10, 123, 85, .3);
+  --verm: #BE123C;
+  --verm-bg: rgba(225, 29, 72, .06);
+  --verm-border: rgba(190, 18, 60, .28);
+  --term-bg: #14181D;
+  --term-text: #C3CDD7;
+  --shadow: 0 0 0 1px var(--border), 0 1px 2px rgba(20,24,28,.04);
+  --shadow-lift: 0 0 0 1px var(--border), 0 4px 16px rgba(20,24,28,.09);
+  --focal-shadow: 0 0 0 1px var(--amber-border), 0 2px 16px -4px var(--amber-glow);
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html { font-size: 16px; }
+body {
+  background: var(--bg); color: var(--text);
+  font-family: 'Inter', -apple-system, sans-serif;
+  font-size: .875rem; line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  font-variant-numeric: tabular-nums;
+}
+a { color: inherit; text-decoration: none; }
+button { font: inherit; color: inherit; background: none; border: none; cursor: pointer; text-align: left; }
+
+.mono { font-family: 'JetBrains Mono', monospace; font-size: .8125rem; }
+.micro {
+  font-size: .65625rem; font-weight: 600; letter-spacing: .07em;
+  text-transform: uppercase; color: var(--text-3);
+}
+.num { font-family: 'JetBrains Mono', monospace; font-variant-numeric: tabular-nums; }
+
+/* ---------- mockup notice ---------- */
+.mock-note {
+  background: var(--inset); border-bottom: 1px solid var(--border);
+  color: var(--text-3); text-align: center;
+  font-size: .71875rem; font-weight: 500; padding: .3125rem 1rem;
+}
+.mock-note b { color: var(--amber-text); font-weight: 600; }
+
+/* ---------- top nav ---------- */
+.nav {
+  display: flex; align-items: center; gap: 1.25rem;
+  height: 3.5rem; padding: 0 1.75rem;
+  background: var(--surface); border-bottom: 1px solid var(--border);
+  position: sticky; top: 0; z-index: 50;
+}
+.nav .wordmark {
+  font-family: 'Space Grotesk', sans-serif; font-weight: 700;
+  font-size: 1rem; letter-spacing: .01em;
+}
+.nav .wordmark .accent { color: var(--amber); }
+.nav .crumb { color: var(--text-3); font-size: .8125rem; }
+.nav .crumb b { color: var(--text-2); font-weight: 500; }
+.nav .spacer { flex: 1; }
+.nav .spend { color: var(--text-3); font-size: .75rem; }
+.nav .spend b { color: var(--text); font-weight: 600; font-family: 'JetBrains Mono', monospace; font-size: .71875rem; }
+
+.chain-pill {
+  display: inline-flex; align-items: center; gap: .4375rem;
+  padding: .3125rem .6875rem; border-radius: 999px;
+  background: var(--emerald-bg); border: 1px solid var(--emerald-border);
+  color: var(--emerald); font-size: .71875rem; font-weight: 600;
+}
+.dot { width: .375rem; height: .375rem; border-radius: 50%; background: currentColor; flex: none; }
+.dot.pulse { animation: pulse 2.4s ease infinite; }
+@keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .3; } }
+
+.theme-toggle { display: inline-flex; gap: .125rem; border: 1px solid var(--border); border-radius: .5rem; background: var(--inset); padding: .125rem; }
+.theme-toggle button { padding: .25rem .5rem; line-height: 1; color: var(--text-3); font-size: .8125rem; border-radius: .375rem; }
+.theme-toggle button[aria-pressed="true"] { background: var(--surface); color: var(--text); box-shadow: var(--shadow); }
+
+/* ---------- layout ---------- */
+.page { max-width: 76rem; margin: 0 auto; padding: 2rem 1.75rem 5rem; }
+.page-head { display: flex; align-items: baseline; gap: 1rem; margin-bottom: 1.25rem; }
+h1 { font-family: 'Space Grotesk', sans-serif; font-weight: 600; font-size: 1.4375rem; letter-spacing: -.015em; }
+.page-head .sub { color: var(--text-3); font-size: .75rem; margin-left: auto; display: inline-flex; align-items: center; gap: .4375rem; }
+
+.section-head { display: flex; align-items: center; gap: .625rem; margin: 2.25rem 0 .875rem; }
+.section-head .count { color: var(--text-3); font-size: .6875rem; }
+
+.card { background: var(--surface); border-radius: .875rem; box-shadow: var(--shadow); }
+
+/* ============ FOCAL: your move ============ */
+.yourmove {
+  position: relative; overflow: hidden;
+  background: linear-gradient(135deg, var(--amber-bg) 0%, var(--surface) 55%);
+  box-shadow: var(--focal-shadow);
+  border-radius: .875rem;
+  padding: 1.25rem 1.375rem;
+  margin-bottom: 1.5rem;
+  display: grid; grid-template-columns: 1fr auto; gap: 1rem 2rem; align-items: center;
+}
+.yourmove .eyebrow {
+  display: inline-flex; align-items: center; gap: .5rem;
+  color: var(--amber-text); font-size: .6875rem; font-weight: 700;
+  letter-spacing: .09em; text-transform: uppercase; margin-bottom: .4375rem;
+}
+.yourmove .eyebrow .dot { animation: pulse 2s ease infinite; }
+.yourmove .title { font-family: 'Space Grotesk', sans-serif; font-weight: 600; font-size: 1.0625rem; letter-spacing: -.01em; }
+.yourmove .title .id { font-family: 'JetBrains Mono', monospace; font-weight: 500; font-size: .875rem; color: var(--text-2); margin-right: .5rem; }
+.yourmove .desc { color: var(--text-2); font-size: .8125rem; margin-top: .3125rem; max-width: 46rem; }
+.yourmove .side { display: grid; gap: .625rem; justify-items: end; }
+.btn {
+  display: inline-flex; align-items: center; gap: .4375rem;
+  padding: .4375rem .875rem; border-radius: .5625rem;
+  font-size: .8125rem; font-weight: 600;
+  border: 1px solid var(--border-strong); background: var(--elevated);
+}
+.btn:hover { border-color: var(--text-3); }
+.btn.primary { background: var(--amber); border-color: transparent; color: #17120A; }
+:root[data-theme="light"] .btn.primary { color: #FFF; }
+.yourmove .cmd { grid-column: 1 / -1; margin-top: .125rem; }
+
+/* command block */
+.cmd {
+  display: flex; align-items: center; gap: .75rem;
+  background: var(--term-bg); color: var(--term-text);
+  border-radius: .5625rem; padding: .625rem .9375rem;
+  font-family: 'JetBrains Mono', monospace; font-size: .75rem;
+  overflow-x: auto;
+}
+.cmd .prompt { color: var(--amber); user-select: none; }
+.cmd code { white-space: nowrap; }
+.cmd .copy {
+  margin-left: auto; flex: none; color: #76818D; font-size: .65625rem; font-weight: 700;
+  font-family: 'Inter', sans-serif; letter-spacing: .06em;
+  border: 1px solid #2A313A; border-radius: .375rem; padding: .25rem .5rem;
+}
+.cmd .copy:hover { color: #C3CDD7; border-color: #434D59; }
+
+/* ============ KPI band (one card, divided) ============ */
+.kpis { display: grid; grid-template-columns: repeat(4, 1fr); overflow: hidden; }
+.kpi { padding: 1.0625rem 1.375rem; min-width: 0; }
+.kpi + .kpi { border-left: 1px solid var(--border); }
+.kpi .label { margin-bottom: .5625rem; }
+.kpi .value {
+  font-family: 'Space Grotesk', sans-serif; font-weight: 600;
+  font-size: 1.625rem; letter-spacing: -.02em; line-height: 1.05;
+  font-variant-numeric: tabular-nums;
+}
+.kpi .value .unit { font-size: .9375rem; color: var(--text-2); font-weight: 500; }
+.kpi .note { font-size: .71875rem; color: var(--text-3); margin-top: .4375rem; }
+.kpi .note .up { color: var(--text-2); font-weight: 600; }
+.kpi.verified .value { color: var(--emerald); display: inline-flex; align-items: center; gap: .5625rem; font-size: 1.25rem; padding: .1875rem 0; }
+.kpi.verified .value .dot { width: .5rem; height: .5rem; }
+.meter { height: .25rem; border-radius: 999px; background: var(--inset); margin-top: .5625rem; overflow: hidden; }
+.meter > span { display: block; height: 100%; border-radius: 999px; background: var(--amber); }
+
+/* ============ filters ============ */
+.seg { display: inline-flex; gap: .125rem; background: var(--inset); border: 1px solid var(--border); border-radius: .625rem; padding: .1875rem; margin-left: auto; }
+.seg button { padding: .3125rem .75rem; border-radius: .4375rem; font-size: .78125rem; font-weight: 500; color: var(--text-2); }
+.seg button .n { color: var(--text-3); font-size: .6875rem; margin-left: .3125rem; font-family: 'JetBrains Mono', monospace; }
+.seg button[aria-pressed="true"] { background: var(--surface); color: var(--text); box-shadow: var(--shadow); }
+
+/* ============ pipeline table ============ */
+.table { overflow: hidden; }
+.thead, .row {
+  display: grid;
+  grid-template-columns: minmax(15rem, 1.4fr) 3.5rem minmax(10rem, 1fr) 9.5rem 5rem 3.5rem 1.5rem;
+  gap: 1.25rem; align-items: center; padding: 0 1.375rem;
+}
+.thead { height: 2.5rem; border-bottom: 1px solid var(--border); background: var(--inset); }
+.row { min-height: 3.75rem; border-bottom: 1px solid var(--border); cursor: pointer; transition: background .08s ease; }
+.row:last-child { border-bottom: none; }
+.row:hover { background: var(--inset); }
+.row .name { min-width: 0; }
+.row .name .id { font-family: 'JetBrains Mono', monospace; font-size: .71875rem; color: var(--text-3); }
+.row .name .title { font-weight: 550; font-size: .859375rem; margin-top: .125rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.row .tier { font-family: 'JetBrains Mono', monospace; font-size: .71875rem; color: var(--text-3); }
+.row .money { font-family: 'JetBrains Mono', monospace; font-size: .75rem; color: var(--text-2); text-align: right; }
+.row .age { font-family: 'JetBrains Mono', monospace; font-size: .71875rem; color: var(--text-3); text-align: right; }
+.row .chev { color: var(--text-3); text-align: right; }
+
+/* mini stage strip */
+.strip { display: flex; align-items: center; gap: .25rem; }
+.strip .gap { width: .375rem; height: 1px; background: var(--border-strong); margin: 0 .125rem; }
+.seg-dot { width: 1rem; height: .3125rem; border-radius: 999px; background: var(--border-strong); position: relative; }
+.seg-dot.done { background: var(--text-3); }
+.seg-dot.verified { background: var(--emerald); }
+.seg-dot.active { background: var(--amber); animation: pulse 2s ease infinite; }
+.seg-dot.refused { background: var(--verm); }
+.seg-dot:hover::after {
+  content: attr(data-tip); position: absolute; bottom: calc(100% + .5rem); left: 50%;
+  transform: translateX(-50%); white-space: nowrap; z-index: 10;
+  background: var(--elevated); color: var(--text); box-shadow: var(--shadow-lift);
+  font-size: .6875rem; font-weight: 500; padding: .3125rem .5625rem; border-radius: .4375rem;
+}
+
+/* state pills */
+.pill {
+  display: inline-flex; align-items: center; gap: .4375rem;
+  padding: .25rem .625rem; border-radius: 999px;
+  font-size: .6875rem; font-weight: 600; letter-spacing: .02em;
+  border: 1px solid var(--border-strong); color: var(--text-2);
+  white-space: nowrap;
+}
+.pill.working, .pill.yourmove { background: var(--amber-bg); border-color: var(--amber-border); color: var(--amber-text); }
+.pill.escalated, .pill.rejected { background: var(--verm-bg); border-color: var(--verm-border); color: var(--verm); }
+.pill.merged, .pill.pass { background: var(--emerald-bg); border-color: var(--emerald-border); color: var(--emerald); }
+
+/* THE flourish */
+.stamp-merged {
+  display: inline-block; transform: rotate(-3deg);
+  font-family: 'Space Grotesk', sans-serif; font-weight: 700;
+  font-size: .6875rem; letter-spacing: .1em;
+  color: var(--emerald); border: 1.5px solid var(--emerald);
+  border-radius: .3125rem; padding: .125rem .5rem;
+}
+
+/* ============ run view ============ */
+.backlink { display: inline-flex; align-items: center; gap: .4375rem; color: var(--text-3); font-size: .78125rem; font-weight: 500; margin-bottom: 1.25rem; }
+.backlink:hover { color: var(--text); }
+.run-head { display: flex; align-items: flex-start; gap: 1.5rem; flex-wrap: wrap; margin-bottom: 1.5rem; }
+.run-head h1 { font-size: 1.5625rem; }
+.run-head h1 .id { color: var(--text-3); font-weight: 500; }
+.run-meta { display: flex; flex-wrap: wrap; gap: .25rem 1.5rem; margin-top: .5625rem; }
+.run-meta .m { font-size: .75rem; color: var(--text-3); }
+.run-meta .m b { color: var(--text-2); font-weight: 500; font-family: 'JetBrains Mono', monospace; font-size: .71875rem; }
+
+.run-grid { display: grid; grid-template-columns: minmax(0,1fr) 19.5rem; gap: 1.5rem; align-items: start; }
+@media (max-width: 68rem) {
+  .run-grid { grid-template-columns: 1fr; }
+  .kpis { grid-template-columns: repeat(2, 1fr); }
+  .kpi:nth-child(3), .kpi:nth-child(4) { border-top: 1px solid var(--border); }
+  .kpi:nth-child(3) { border-left: none; }
+  .thead, .row { grid-template-columns: 1.4fr 9.5rem 3.5rem; }
+  .thead > :nth-child(2), .row > :nth-child(2), .thead > :nth-child(3), .row > :nth-child(3),
+  .thead > :nth-child(5), .row > :nth-child(5), .thead > :nth-child(7), .row > :nth-child(7) { display: none; }
+}
+
+/* ============ pipeline flow ============ */
+.flow-card { padding: 1.25rem 1.375rem 1.375rem; margin-bottom: 1.5rem; }
+.flow { display: flex; align-items: flex-start; gap: 0; }
+.flow .plane-group { flex: 1; min-width: 0; }
+.flow .plane-label { display: flex; align-items: baseline; gap: .5rem; margin-bottom: 1rem; }
+.flow .plane-label .mono { font-size: .6875rem; color: var(--text-3); }
+.flow .lane { display: flex; }
+.stage { flex: 1; display: flex; flex-direction: column; align-items: center; gap: .5rem; position: relative; min-width: 0; }
+.stage .track {
+  position: absolute; top: .4375rem; left: calc(-50% + .5rem); right: calc(50% + .5rem);
+  height: 2px; background: var(--border-strong); border-radius: 1px;
+}
+.stage:first-child .track { display: none; }
+.stage .track.done { background: var(--text-3); }
+.stage .track.verified { background: var(--emerald); }
+.stage .node {
+  width: 1rem; height: 1rem; border-radius: 50%; z-index: 1;
+  background: var(--surface); border: 2px solid var(--border-strong);
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.stage .node svg { width: .5625rem; height: .5625rem; }
+.stage.done .node { background: var(--text-3); border-color: var(--text-3); color: var(--surface); }
+.stage.verified .node { background: var(--emerald); border-color: var(--emerald); color: var(--surface); }
+.stage.refused .node { background: var(--verm); border-color: var(--verm); color: var(--surface); }
+.stage.current .node { background: var(--amber); border-color: var(--amber); box-shadow: 0 0 0 4px var(--amber-bg); animation: ringpulse 2s ease infinite; }
+@keyframes ringpulse { 0%,100% { box-shadow: 0 0 0 4px var(--amber-bg); } 50% { box-shadow: 0 0 0 7px var(--amber-bg); } }
+.stage .s-name { font-size: .6875rem; font-weight: 550; color: var(--text-2); white-space: nowrap; }
+.stage.pending .s-name { color: var(--text-3); font-weight: 400; }
+.stage .s-sub { font-size: .65625rem; color: var(--text-3); margin-top: -.3125rem; white-space: nowrap; }
+.stage.verified .s-sub { color: var(--emerald); font-weight: 600; }
+.stage.refused .s-sub { color: var(--verm); font-weight: 600; }
+.stage.current .s-sub { color: var(--amber-text); font-weight: 600; }
+.stage.linked { cursor: pointer; border-radius: .5rem; }
+.stage.linked:hover .s-name { color: var(--text); }
+.flow .bridge {
+  flex: none; width: 5.25rem; display: flex; flex-direction: column; align-items: center;
+  padding-top: 2.375rem; color: var(--text-3);
+}
+.flow .bridge .arrow { font-size: .875rem; line-height: 1; }
+.flow .bridge .b-label { font-size: .59375rem; font-weight: 600; letter-spacing: .05em; text-transform: uppercase; margin-top: .375rem; color: var(--text-3); white-space: nowrap; }
+
+/* ============ stage inspector ============ */
+.stage.linked:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
+.stage.linked .s-name { border-bottom: 1px dotted var(--border-strong); padding-bottom: 1px; }
+.stage.linked:hover .s-name { color: var(--text); border-bottom-color: var(--text-3); }
+.stage.sel .s-name { color: var(--amber-text); border-bottom: 2px solid var(--amber); padding-bottom: 0; font-weight: 650; }
+.inspector { margin-top: 1.375rem; border-top: 1px solid var(--border); padding-top: 1.0625rem; }
+.inspector:focus { outline: none; }
+.inspector:focus-visible { outline: 2px solid var(--amber); outline-offset: 5px; }
+.insp-head { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .75rem; margin-bottom: .75rem; padding-right: 2rem; position: relative; }
+.insp-title { font-weight: 650; font-size: .875rem; color: var(--text); white-space: nowrap; }
+.insp-head .insp-close { position: absolute; top: -.125rem; right: 0; }
+.insp-attempt { font-family: 'JetBrains Mono', monospace; font-size: .65625rem; color: var(--text-3); white-space: nowrap; }
+.insp-attempt:empty { display: none; }
+.insp-meta { margin-left: auto; display: flex; gap: 1.375rem; font-family: 'JetBrains Mono', monospace; font-size: .6875rem; color: var(--text-3); white-space: nowrap; }
+.insp-meta b { color: var(--text-2); font-weight: 500; }
+.insp-close { background: none; border: none; color: var(--text-3); cursor: pointer; font-size: .9375rem; line-height: 1; padding: .25rem .375rem; border-radius: .375rem; }
+.insp-close:hover { color: var(--text); background: var(--inset); }
+.insp-artifact {
+  background: var(--inset); border: 1px solid var(--border); border-radius: .5625rem;
+  padding: .875rem 1rem; font-size: .78125rem; line-height: 1.75; color: var(--text-2);
+}
+.insp-artifact p { margin: 0 0 .4375rem; }
+.insp-artifact p:last-child, .insp-artifact ol:last-child, .insp-artifact ul:last-child { margin-bottom: 0; }
+.insp-artifact ol, .insp-artifact ul { margin: .125rem 0 .4375rem 1.25rem; padding: 0; }
+.insp-artifact li { margin: .0625rem 0; }
+.insp-artifact b { color: var(--text); font-weight: 600; }
+.insp-artifact .mono, .insp-artifact code { font-family: 'JetBrains Mono', monospace; font-size: .71875rem; }
+.insp-foot { display: flex; gap: 1.5rem; margin-top: .75rem; align-items: baseline; }
+.insp-foot .fact b { font-family: 'JetBrains Mono', monospace; font-weight: 500; }
+
+/* ============ attempts ============ */
+.gen { margin-bottom: 1rem; overflow: hidden; }
+.gen-head {
+  display: flex; align-items: center; gap: .75rem; flex-wrap: wrap;
+  padding: .6875rem 1.375rem; border-bottom: 1px solid var(--border);
+  background: var(--inset);
+}
+.gen-tag {
+  font-family: 'JetBrains Mono', monospace; font-size: .6875rem; font-weight: 600;
+  color: var(--amber-text); background: var(--amber-bg);
+  border: 1px solid var(--amber-border); border-radius: .375rem;
+  padding: .1875rem .5rem;
+}
+.gen-head .note { color: var(--text-3); font-size: .75rem; }
+.gen.superseded .gen-tag { color: var(--text-3); background: none; border-color: var(--border-strong); }
+
+details.attempt { border-bottom: 1px solid var(--border); }
+details.attempt:last-child { border-bottom: none; }
+details.attempt > summary {
+  list-style: none; display: grid;
+  grid-template-columns: minmax(0,1fr) 10rem 3.5rem 4rem 1.25rem;
+  gap: 1rem; align-items: center;
+  padding: .8125rem 1.375rem; cursor: pointer;
+}
+details.attempt > summary::-webkit-details-marker { display: none; }
+details.attempt > summary:hover { background: var(--inset); }
+.attempt .stage-name { font-weight: 600; font-size: .8125rem; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.attempt .stage-name .role { color: var(--text-3); font-weight: 400; }
+.attempt .verdict { justify-self: start; }
+.attempt .verdict:empty::before { content: '—'; color: var(--text-3); font-size: .75rem; }
+.attempt .dur, .attempt .cost { font-family: 'JetBrains Mono', monospace; font-size: .71875rem; color: var(--text-3); text-align: right; }
+.attempt .chev { color: var(--text-3); transition: transform .12s ease; justify-self: end; font-size: .8125rem; }
+details[open].attempt > summary .chev { transform: rotate(90deg); }
+.attempt-body { padding: .125rem 1.375rem 1.125rem; }
+.facts { display: flex; flex-wrap: wrap; gap: .375rem 1.5rem; margin-bottom: .625rem; }
+.fact { font-size: .75rem; color: var(--text-3); }
+.fact b { color: var(--text-2); font-weight: 500; font-family: 'JetBrains Mono', monospace; font-size: .71875rem; }
+.defects { display: grid; gap: .4375rem; margin: .625rem 0; }
+.defect {
+  display: flex; gap: .6875rem; align-items: baseline;
+  background: var(--verm-bg); border: 1px solid var(--verm-border);
+  border-radius: .5625rem; padding: .5625rem .8125rem; font-size: .78125rem;
+}
+.defect .tag { font-family: 'JetBrains Mono', monospace; font-size: .6875rem; font-weight: 600; color: var(--verm); flex: none; }
+.resolved { display: flex; gap: .6875rem; align-items: baseline; font-size: .78125rem; color: var(--text-2); padding: .1875rem 0; }
+.resolved .tag { font-family: 'JetBrains Mono', monospace; font-size: .6875rem; font-weight: 600; color: var(--emerald); flex: none; }
+
+.linkbtn { color: var(--text-2); font-size: .71875rem; font-weight: 600; }
+.linkbtn::after { content: ' →'; }
+.linkbtn:hover { color: var(--text); }
+
+.terminal {
+  background: var(--term-bg); color: var(--term-text);
+  border-radius: .5625rem; padding: .8125rem .9375rem; margin-top: .625rem;
+  font-family: 'JetBrains Mono', monospace; font-size: .71875rem; line-height: 1.75;
+  overflow-x: auto; white-space: pre-line;
+}
+.terminal .t { color: #5C6771; }
+.terminal .hl { color: #FBBF24; }
+.terminal .okx { color: #34D399; }
+
+/* ============ right rail ============ */
+.rail { display: grid; gap: 1.25rem; position: sticky; top: 5rem; }
+.rail-card { padding: 1.125rem 1.25rem 1.25rem; }
+.rail-card > .micro { display: block; margin-bottom: .875rem; }
+.spend-big { font-family: 'Space Grotesk', sans-serif; font-weight: 600; font-size: 1.75rem; letter-spacing: -.02em; font-variant-numeric: tabular-nums; line-height: 1; }
+.spend-big .of { font-size: .78125rem; color: var(--text-3); font-weight: 400; font-family: 'Inter', sans-serif; letter-spacing: 0; }
+.split { display: flex; height: .4375rem; border-radius: 999px; overflow: hidden; margin: .875rem 0 .6875rem; background: var(--inset); }
+.split .plan { background: var(--amber); opacity: .4; }
+.split .exec { background: var(--amber); }
+.legend { display: grid; gap: .3125rem; }
+.legend .li { display: flex; align-items: baseline; font-size: .75rem; color: var(--text-3); }
+.legend .li .dots { flex: 1; margin: 0 .5rem; border-bottom: 1px dotted var(--border-strong); transform: translateY(-.1875rem); }
+.legend .li b { font-family: 'JetBrains Mono', monospace; font-size: .71875rem; color: var(--text-2); font-weight: 500; }
+.legend .li .swatch { width: .5rem; height: .5rem; border-radius: .1875rem; background: var(--amber); display: inline-block; margin-right: .4375rem; flex: none; align-self: center; }
+.legend .li .swatch.dim { opacity: .4; }
+.legend .li .swatch.none { background: var(--border-strong); }
+
+/* timeline */
+.tl { display: grid; }
+.ev { display: grid; grid-template-columns: 2.25rem auto minmax(0,1fr); column-gap: .625rem; position: relative; padding-bottom: .125rem; }
+.ev .rail-line { position: absolute; left: 3.04rem; top: 1.125rem; bottom: -.125rem; width: 1.5px; background: var(--border); }
+.ev:last-child .rail-line { display: none; }
+.ev .time { font-family: 'JetBrains Mono', monospace; font-size: .625rem; color: var(--text-3); padding-top: .4375rem; }
+.ev .node { width: .5rem; height: .5rem; border-radius: 50%; background: var(--text-3); margin-top: .5rem; z-index: 1; justify-self: center; }
+.ev .node.verified { background: var(--emerald); }
+.ev .node.refused { background: var(--verm); }
+.ev .node.working { background: var(--amber); }
+.ev .what {
+  display: block; width: 100%; font-size: .75rem; color: var(--text-2); line-height: 1.45;
+  padding: .25rem .4375rem .3125rem; margin-left: -.4375rem;
+  border-radius: .4375rem; cursor: pointer; transition: background .08s ease;
+}
+.ev .what:hover { background: var(--inset); }
+.ev .what b { color: var(--text); font-weight: 550; }
+.plane-tag {
+  font-family: 'JetBrains Mono', monospace; font-size: .5625rem; font-weight: 600;
+  color: var(--text-3); border: 1px solid var(--border-strong); border-radius: .25rem;
+  padding: .0625rem .28125rem; margin-right: .375rem; vertical-align: .0625rem;
+}
+.ev-detail {
+  display: none; margin: .125rem 0 .625rem; padding: .125rem 0 .125rem .6875rem;
+  border-left: 2px solid var(--border-strong);
+}
+.ev.open .ev-detail { display: block; }
+.ev-detail .dline { font-size: .71875rem; color: var(--text-3); padding: .09375rem 0; }
+.ev-detail .dline b { font-family: 'JetBrains Mono', monospace; font-size: .6875rem; color: var(--text-2); font-weight: 500; }
+.ev-detail .goto { display: inline-block; margin-top: .3125rem; font-size: .6875rem; font-weight: 600; color: var(--amber-text); cursor: pointer; }
+.ev-detail .goto::after { content: ' →'; }
+.ev-detail .goto:hover { text-decoration: underline; }
+@keyframes flash { 0% { background: var(--amber-bg); } 100% { background: transparent; } }
+.flash { animation: flash 1.6s ease; }
+
+.evidence .line { display: flex; align-items: baseline; font-size: .75rem; color: var(--text-3); padding: .1875rem 0; }
+.evidence .line .dots { flex: 1; margin: 0 .5rem; border-bottom: 1px dotted var(--border-strong); transform: translateY(-.1875rem); }
+.evidence .line b { font-family: 'JetBrains Mono', monospace; font-size: .71875rem; color: var(--text-2); font-weight: 500; }
+.evidence .verified-line { color: var(--emerald); font-weight: 600; font-size: .75rem; display: flex; align-items: center; gap: .4375rem; margin-bottom: .5625rem; }
+</style>
+</head>
+<body>
+
+<div class="mock-note"><b>Static mockup v3</b> — MAMBO-8-01 ground-truth candidate · data from live run MAMBO-3-46 · evidence seq 284..312</div>
+
+<nav class="nav">
+  <span class="wordmark">MAMBO<span class="accent">.</span></span>
+  <span class="crumb">/ <b>Factory Floor</b></span>
+  <span class="spacer"></span>
+  <span class="spend">today <b>$9.86</b> / $75.00</span>
+  <span class="chain-pill"><span class="dot pulse"></span>Chain verified · seq 312</span>
+  <div class="theme-toggle" role="group" aria-label="Theme">
+    <button id="th-light" aria-pressed="false" onclick="setTheme('light')" title="Light theme">☀</button>
+    <button id="th-dark" aria-pressed="true" onclick="setTheme('dark')" title="Dark theme">☾</button>
+  </div>
+</nav>
+
+<!-- ================= INDEX ================= -->
+<main class="page" id="view-index">
+  <div class="page-head">
+    <h1>Factory Floor</h1>
+    <span class="sub"><span class="dot pulse" style="color:var(--emerald)"></span>live · updated 41s ago</span>
+  </div>
+
+  <div class="yourmove" onclick="showRun()">
+    <div>
+      <div class="eyebrow"><span class="dot"></span>Needs your move</div>
+      <div class="title"><span class="id">MAMBO-3-46</span>Review budget exhausted — disposition required</div>
+      <div class="desc">The fix loop hit its review budget after 3 holds and stopped honestly (BudgetStop) rather than merge unreviewed work. Grant a bounded loop, re-arm the stage, or reject the take.</div>
+    </div>
+    <div class="side">
+      <span class="btn primary">Open run →</span>
+    </div>
+    <div class="cmd" onclick="event.stopPropagation()">
+      <span class="prompt">$</span><code>mambo grant review-loops 6db2ca3e --loops 1</code>
+      <button class="copy" onclick="copyCmd(this)">COPY</button>
+    </div>
+  </div>
+
+  <div class="card kpis">
+    <div class="kpi verified">
+      <div class="label micro">Evidence chain</div>
+      <div class="value"><span class="dot"></span>Verified</div>
+      <div class="note">seq 284..312 · verified 41s ago</div>
+    </div>
+    <div class="kpi">
+      <div class="label micro">First-pass yield</div>
+      <div class="value">78<span class="unit">%</span></div>
+      <div class="note"><span class="up">▲ 6 pts</span> vs trailing 7 days</div>
+    </div>
+    <div class="kpi">
+      <div class="label micro">Operator time / ticket</div>
+      <div class="value">12:24</div>
+      <div class="note">target ≤ 15:00 · 9 merged this week</div>
+    </div>
+    <div class="kpi">
+      <div class="label micro">Spend today</div>
+      <div class="value">$9.86</div>
+      <div class="meter"><span style="width:13%"></span></div>
+      <div class="note">5.5% of $75.00 daily cap</div>
+    </div>
+  </div>
+
+  <div class="section-head">
+    <span class="micro" style="color:var(--text-2)">Pipelines</span><span class="count">7</span>
+    <span class="seg" role="group" aria-label="Filter pipelines">
+      <button aria-pressed="true"  onclick="filterRows(this,'all')">All<span class="n">7</span></button>
+      <button aria-pressed="false" onclick="filterRows(this,'inflight')">In-flight<span class="n">2</span></button>
+      <button aria-pressed="false" onclick="filterRows(this,'yourmove')">Your move<span class="n">2</span></button>
+      <button aria-pressed="false" onclick="filterRows(this,'merged')">Merged<span class="n">2</span></button>
+      <button aria-pressed="false" onclick="filterRows(this,'terminal')">Terminal<span class="n">1</span></button>
+    </span>
+  </div>
+
+  <div class="card table">
+    <div class="thead">
+      <span class="micro">Pipeline</span><span class="micro">Tier</span><span class="micro">Progress</span>
+      <span class="micro">State</span><span class="micro" style="text-align:right">Spend</span>
+      <span class="micro" style="text-align:right">Age</span><span></span>
+    </div>
+
+    <a class="row" data-state="yourmove" onclick="showRun()">
+      <span class="name"><span class="id">MAMBO-3-46</span><div class="title">Gate D machine half</div></span>
+      <span class="tier">T2</span>
+      <span class="strip">
+        <span class="seg-dot done" data-tip="intake-classify ✓"></span><span class="seg-dot done" data-tip="architect ✓"></span><span class="seg-dot done" data-tip="critique · GO"></span><span class="seg-dot done" data-tip="pm ✓"></span><span class="seg-dot done" data-tip="tickets ✓"></span><span class="seg-dot verified" data-tip="happy-gate · verified"></span>
+        <span class="gap"></span>
+        <span class="seg-dot done" data-tip="code ✓"></span><span class="seg-dot verified" data-tip="test · PASS (deterministic)"></span><span class="seg-dot refused" data-tip="review · 3 holds"></span><span class="seg-dot refused" data-tip="escalated — review budget"></span><span class="seg-dot" data-tip="merge · pending"></span>
+      </span>
+      <span><span class="pill escalated"><span class="dot"></span>Escalated</span></span>
+      <span class="money">$9.44</span><span class="age">3h</span><span class="chev">›</span>
+    </a>
+
+    <a class="row" data-state="inflight">
+      <span class="name"><span class="id">SALSA-3-38</span><div class="title">Program roll-up feedback</div></span>
+      <span class="tier">T2</span>
+      <span class="strip">
+        <span class="seg-dot done" data-tip="intake-classify ✓"></span><span class="seg-dot done" data-tip="architect ✓"></span><span class="seg-dot done" data-tip="critique · GO"></span><span class="seg-dot done" data-tip="pm ✓"></span><span class="seg-dot done" data-tip="tickets ✓"></span><span class="seg-dot verified" data-tip="happy-gate · verified"></span>
+        <span class="gap"></span>
+        <span class="seg-dot active" data-tip="code · running (builder)"></span><span class="seg-dot" data-tip="test · pending"></span><span class="seg-dot" data-tip="review · pending"></span><span class="seg-dot" data-tip="fix · —"></span><span class="seg-dot" data-tip="merge · pending"></span>
+      </span>
+      <span><span class="pill working"><span class="dot pulse"></span>Working</span></span>
+      <span class="money">$3.20</span><span class="age">2h</span><span class="chev">›</span>
+    </a>
+
+    <a class="row" data-state="inflight">
+      <span class="name"><span class="id">MAMBO-8-01</span><div class="title">Factory floor dashboard</div></span>
+      <span class="tier">T2</span>
+      <span class="strip">
+        <span class="seg-dot done" data-tip="intake-classify ✓"></span><span class="seg-dot active" data-tip="architect · running"></span><span class="seg-dot" data-tip="critique · pending"></span><span class="seg-dot" data-tip="pm · pending"></span><span class="seg-dot" data-tip="tickets · pending"></span><span class="seg-dot" data-tip="happy-gate · pending"></span>
+        <span class="gap"></span>
+        <span class="seg-dot" data-tip="code · pending"></span><span class="seg-dot" data-tip="test · pending"></span><span class="seg-dot" data-tip="review · pending"></span><span class="seg-dot" data-tip="fix · —"></span><span class="seg-dot" data-tip="merge · pending"></span>
+      </span>
+      <span><span class="pill working"><span class="dot pulse"></span>Working</span></span>
+      <span class="money">$0.42</span><span class="age">25m</span><span class="chev">›</span>
+    </a>
+
+    <a class="row" data-state="yourmove">
+      <span class="name"><span class="id">MAMBO-6-07</span><div class="title">Submission preflight</div></span>
+      <span class="tier">T1</span>
+      <span class="strip">
+        <span class="seg-dot done" data-tip="intake-classify ✓"></span><span class="seg-dot done" data-tip="architect ✓"></span><span class="seg-dot done" data-tip="critique · GO"></span><span class="seg-dot done" data-tip="pm ✓"></span><span class="seg-dot done" data-tip="tickets ✓"></span><span class="seg-dot active" data-tip="awaiting DAG ratification"></span>
+        <span class="gap"></span>
+        <span class="seg-dot" data-tip="code · pending"></span><span class="seg-dot" data-tip="test · pending"></span><span class="seg-dot" data-tip="review · pending"></span><span class="seg-dot" data-tip="fix · —"></span><span class="seg-dot" data-tip="merge · pending"></span>
+      </span>
+      <span><span class="pill yourmove"><span class="dot"></span>Ratification</span></span>
+      <span class="money">$1.10</span><span class="age">3h</span><span class="chev">›</span>
+    </a>
+
+    <a class="row" data-state="merged">
+      <span class="name"><span class="id">SALSA-3-37</span><div class="title">Durable program dispatch</div></span>
+      <span class="tier">T3</span>
+      <span class="strip">
+        <span class="seg-dot done" data-tip="planning · complete"></span><span class="seg-dot done"></span><span class="seg-dot done"></span><span class="seg-dot done"></span><span class="seg-dot done"></span><span class="seg-dot verified" data-tip="happy-gate · verified"></span>
+        <span class="gap"></span>
+        <span class="seg-dot done" data-tip="code ✓"></span><span class="seg-dot verified" data-tip="test · PASS"></span><span class="seg-dot done" data-tip="review · approved"></span><span class="seg-dot done" data-tip="fix · —"></span><span class="seg-dot verified" data-tip="merged ✓"></span>
+      </span>
+      <span><span class="stamp-merged">MERGED</span></span>
+      <span class="money">$14.20</span><span class="age">2d</span><span class="chev">›</span>
+    </a>
+
+    <a class="row" data-state="merged">
+      <span class="name"><span class="id">SALSA-3-30</span><div class="title">Guard-corpus lint rule</div></span>
+      <span class="tier">T1</span>
+      <span class="strip">
+        <span class="seg-dot done" data-tip="planning · complete"></span><span class="seg-dot done"></span><span class="seg-dot done"></span><span class="seg-dot done"></span><span class="seg-dot done"></span><span class="seg-dot verified" data-tip="happy-gate · verified"></span>
+        <span class="gap"></span>
+        <span class="seg-dot done" data-tip="code ✓"></span><span class="seg-dot verified" data-tip="test · PASS"></span><span class="seg-dot done" data-tip="review · approved"></span><span class="seg-dot done" data-tip="fix · —"></span><span class="seg-dot verified" data-tip="merged ✓"></span>
+      </span>
+      <span><span class="stamp-merged">MERGED</span></span>
+      <span class="money">$2.05</span><span class="age">2d</span><span class="chev">›</span>
+    </a>
+
+    <a class="row" data-state="terminal">
+      <span class="name"><span class="id">SALSA-2-14</span><div class="title">Legacy adapter spike</div></span>
+      <span class="tier">T1</span>
+      <span class="strip">
+        <span class="seg-dot done" data-tip="planning · complete"></span><span class="seg-dot done"></span><span class="seg-dot done"></span><span class="seg-dot done"></span><span class="seg-dot done"></span><span class="seg-dot verified" data-tip="happy-gate · verified"></span>
+        <span class="gap"></span>
+        <span class="seg-dot done" data-tip="code ✓"></span><span class="seg-dot refused" data-tip="test · FAIL ×3"></span><span class="seg-dot refused" data-tip="rejected by operator"></span><span class="seg-dot"></span><span class="seg-dot"></span>
+      </span>
+      <span><span class="pill rejected">Rejected</span></span>
+      <span class="money">$6.90</span><span class="age">6d</span><span class="chev">›</span>
+    </a>
+  </div>
+</main>
+
+<!-- ================= RUN VIEW ================= -->
+<main class="page" id="view-run" hidden>
+  <a class="backlink" onclick="showIndex()">← Factory Floor</a>
+
+  <div class="run-head">
+    <div style="flex:1;min-width:20rem">
+      <h1><span class="id">MAMBO-3-46</span> · Gate D machine half</h1>
+      <div class="run-meta">
+        <span class="m">tier <b>T2</b></span>
+        <span class="m">plan <b>01A256DC</b> → exec <b>7AEC6044 · 6DB2CA3E</b></span>
+        <span class="m">started <b>2026-12-08 12:14</b></span>
+        <span class="m">updated <b>41s ago</b></span>
+        <span class="m">evidence <b>seq 284..312</b></span>
+      </div>
+    </div>
+    <span class="pill escalated" style="font-size:.75rem;padding:.375rem .8125rem"><span class="dot"></span>Escalated — review budget</span>
+  </div>
+
+  <div class="yourmove" id="yourmove-run">
+    <div>
+      <div class="eyebrow"><span class="dot"></span>Your move</div>
+      <div class="title">Review budget exhausted — disposition required</div>
+      <div class="desc">The fix loop hit its review budget after 3 holds and stopped honestly (BudgetStop: review-loops) rather than merge unreviewed work. Grant one bounded review loop, re-arm the stage, or reject the take.</div>
+    </div>
+    <div class="side"></div>
+    <div class="cmd">
+      <span class="prompt">$</span><code>mambo grant review-loops 6db2ca3e --loops 1</code>
+      <button class="copy" onclick="copyCmd(this)">COPY</button>
+    </div>
+  </div>
+
+  <div class="run-grid">
+    <div><!-- main column -->
+
+      <div class="card flow-card">
+        <div class="flow">
+          <div class="plane-group" style="flex: 6">
+            <div class="plane-label"><span class="micro">Planning plane</span><span class="mono">01A256DC</span></div>
+            <div class="lane">
+              <div class="stage done linked" id="st-intake" role="button" tabindex="0" aria-expanded="false" onclick="openStage('intake')" onkeydown="stageKey(event,'intake')"><span class="node"><svg viewBox="0 0 10 10" fill="none"><path d="M2 5.5L4 7.5L8 3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span class="s-name">intake</span></div>
+              <div class="stage done linked" id="st-architect" role="button" tabindex="0" aria-expanded="false" onclick="openStage('architect')" onkeydown="stageKey(event,'architect')"><span class="track done"></span><span class="node"><svg viewBox="0 0 10 10" fill="none"><path d="M2 5.5L4 7.5L8 3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span class="s-name">architect</span></div>
+              <div class="stage done linked" id="st-critique" role="button" tabindex="0" aria-expanded="false" onclick="openStage('critique')" onkeydown="stageKey(event,'critique')"><span class="track done"></span><span class="node"><svg viewBox="0 0 10 10" fill="none"><path d="M2 5.5L4 7.5L8 3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span class="s-name">critique</span><span class="s-sub">GO</span></div>
+              <div class="stage done linked" id="st-pm" role="button" tabindex="0" aria-expanded="false" onclick="openStage('pm')" onkeydown="stageKey(event,'pm')"><span class="track done"></span><span class="node"><svg viewBox="0 0 10 10" fill="none"><path d="M2 5.5L4 7.5L8 3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span class="s-name">pm</span></div>
+              <div class="stage done linked" id="st-tickets" role="button" tabindex="0" aria-expanded="false" onclick="openStage('tickets')" onkeydown="stageKey(event,'tickets')"><span class="track done"></span><span class="node"><svg viewBox="0 0 10 10" fill="none"><path d="M2 5.5L4 7.5L8 3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span class="s-name">tickets</span></div>
+              <div class="stage verified linked" id="st-happy-gate" role="button" tabindex="0" aria-expanded="false" onclick="openStage('happy-gate')" onkeydown="stageKey(event,'happy-gate')"><span class="track verified"></span><span class="node"><svg viewBox="0 0 10 10" fill="none"><path d="M2 5.5L4 7.5L8 3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span class="s-name">happy-gate</span><span class="s-sub">verified</span></div>
+            </div>
+          </div>
+          <div class="bridge"><span class="arrow">→</span><span class="b-label">dispatch</span></div>
+          <div class="plane-group" style="flex: 6">
+            <div class="plane-label"><span class="micro">Execution plane</span><span class="mono">6DB2CA3E · gen 2</span></div>
+            <div class="lane">
+              <div class="stage done linked" id="st-code" role="button" tabindex="0" aria-expanded="false" onclick="openStage('code')" onkeydown="stageKey(event,'code')"><span class="node"><svg viewBox="0 0 10 10" fill="none"><path d="M2 5.5L4 7.5L8 3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span class="s-name">code</span></div>
+              <div class="stage verified linked" id="st-test" role="button" tabindex="0" aria-expanded="false" onclick="openStage('test')" onkeydown="stageKey(event,'test')"><span class="track done"></span><span class="node"><svg viewBox="0 0 10 10" fill="none"><path d="M2 5.5L4 7.5L8 3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span class="s-name">test</span><span class="s-sub">PASS</span></div>
+              <div class="stage refused linked" id="st-review" role="button" tabindex="0" aria-expanded="false" onclick="openStage('review')" onkeydown="stageKey(event,'review')"><span class="track done"></span><span class="node"><svg viewBox="0 0 10 10" fill="none"><path d="M3 3L7 7M7 3L3 7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></span><span class="s-name">review</span><span class="s-sub">3 holds</span></div>
+              <div class="stage done linked" id="st-fix" role="button" tabindex="0" aria-expanded="false" onclick="openStage('fix')" onkeydown="stageKey(event,'fix')"><span class="track done"></span><span class="node"><svg viewBox="0 0 10 10" fill="none"><path d="M2 5.5L4 7.5L8 3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span class="s-name">fix</span></div>
+              <div class="stage current linked" id="st-escalated" role="button" tabindex="0" aria-expanded="false" onclick="openStage('escalated')" onkeydown="stageKey(event,'escalated')"><span class="track done"></span><span class="node"></span><span class="s-name">escalated</span><span class="s-sub">your move</span></div>
+              <div class="stage pending"><span class="track"></span><span class="node"></span><span class="s-name">merge</span></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="inspector" id="inspector" role="region" aria-labelledby="insp-title" tabindex="-1" hidden>
+          <div class="insp-head">
+            <span class="insp-title" id="insp-title"></span>
+            <span id="insp-verdict"></span>
+            <span class="insp-attempt" id="insp-attempt"></span>
+            <span class="insp-meta" id="insp-meta"></span>
+            <button class="insp-close" onclick="closeStage(true)" aria-label="Close stage detail">✕</button>
+          </div>
+          <div class="insp-artifact" id="insp-artifact"></div>
+          <div class="insp-foot" id="insp-foot"></div>
+        </div>
+      </div>
+
+      <div class="section-head" style="margin-top:0">
+        <span class="micro" style="color:var(--text-2)">Stage attempts</span><span class="count">newest generation first</span>
+      </div>
+
+      <div class="card gen">
+        <div class="gen-head">
+          <span class="gen-tag">GEN 2 · 6DB2CA3E</span>
+          <span class="note">re-armed from gen 1 after architecture-tier hold — carries forwarded findings</span>
+        </div>
+
+        <details class="attempt" id="att-code" open>
+          <summary>
+            <span class="stage-name">code · attempt 1 <span class="role">— builder</span></span>
+            <span class="verdict"></span>
+            <span class="dur">18m</span><span class="cost">$0.84</span><span class="chev">›</span>
+          </summary>
+          <div class="attempt-body">
+            <div class="facts">
+              <span class="fact">skeleton conformance <b>TKT019 clean</b></span>
+              <span class="fact">invariants stamped <b>INV001 · INV002</b></span>
+              <span class="fact">model <b>route-pinned</b></span>
+            </div>
+            <button class="linkbtn" onclick="toggleTerm(this)">Show transcript</button>
+            <div class="terminal" hidden><span class="t">[14:08:12]</span> stage=code attempt=1 agent=builder ▸ tool: <span class="hl">read_file</span> crates/orchestration/src/gate_d.rs
+<span class="t">[14:14:05]</span> ▸ tool: <span class="hl">edit</span> gate_d.rs — apply retry-terminal envelope
+<span class="t">[14:26:40]</span> cargo check — <span class="okx">clean</span> · stage report committed · evidence seq 298</div>
+          </div>
+        </details>
+
+        <details class="attempt" id="att-test">
+          <summary>
+            <span class="stage-name">test <span class="role">— deterministic gate</span></span>
+            <span class="verdict"><span class="pill pass">PASS</span></span>
+            <span class="dur">3m 12s</span><span class="cost">—</span><span class="chev">›</span>
+          </summary>
+          <div class="attempt-body">
+            <div class="facts">
+              <span class="fact">suite <b>cargo test --workspace</b></span>
+              <span class="fact">result <b>412 passed · 0 failed</b></span>
+              <span class="fact">no agent, no transcript · verdict at <b>seq 301</b></span>
+            </div>
+          </div>
+        </details>
+
+        <details class="attempt" id="att-review">
+          <summary>
+            <span class="stage-name">review · attempt 1 <span class="role">— reviewer</span></span>
+            <span class="verdict"><span class="pill rejected">HOLD · 2 defects</span></span>
+            <span class="dur">9m</span><span class="cost">$0.61</span><span class="chev">›</span>
+          </summary>
+          <div class="attempt-body">
+            <div class="defects">
+              <div class="defect"><span class="tag">D1</span><span>Missing idempotency guard on re-dispatch path — duplicate submit possible under retry.</span></div>
+              <div class="defect"><span class="tag">D2</span><span>Error taxonomy drift in driver.rs — new variant bypasses the terminal classifier.</span></div>
+            </div>
+            <button class="linkbtn" onclick="toggleTerm(this)">Show transcript</button>
+            <div class="terminal" hidden><span class="t">[14:40:21]</span> stage=review attempt=1 agent=reviewer ▸ verdict: <span class="hl">HOLD</span> — defects D1, D2 filed · evidence seq 302</div>
+          </div>
+        </details>
+
+        <details class="attempt" id="att-fix">
+          <summary>
+            <span class="stage-name">fix · attempt 1 <span class="role">— fixer</span></span>
+            <span class="verdict"></span>
+            <span class="dur">11m</span><span class="cost">$0.73</span><span class="chev">›</span>
+          </summary>
+          <div class="attempt-body">
+            <div class="resolved"><span class="tag">D1 ✓</span><span>Idempotency guard added — keyed on deterministic member request id.</span></div>
+            <div class="resolved"><span class="tag">D2 ✓</span><span>Variant mapped into terminal classifier; taxonomy test extended.</span></div>
+            <div class="facts" style="margin-top:.5rem"><span class="fact">forwarded finding <b>F3 — wedge risk noted, out of scope</b></span></div>
+          </div>
+        </details>
+
+        <details class="attempt" id="att-review23">
+          <summary>
+            <span class="stage-name">review · attempts 2–3 <span class="role">— reviewer</span></span>
+            <span class="verdict"><span class="pill escalated">HOLD ×2 → escalated</span></span>
+            <span class="dur">14m</span><span class="cost">$1.18</span><span class="chev">›</span>
+          </summary>
+          <div class="attempt-body">
+            <div class="facts">
+              <span class="fact">attempt 2 <b>HOLD — D3 style-tier defect · seq 304</b></span>
+              <span class="fact">attempt 3 <b>HOLD — D3 unresolved · seq 306</b></span>
+              <span class="fact">budget <b>review-loops 3/3 → BudgetStop · seq 312</b></span>
+            </div>
+          </div>
+        </details>
+      </div>
+
+      <div class="card gen superseded">
+        <details class="attempt" id="att-gen1">
+          <summary>
+            <span class="stage-name"><span class="gen-tag" style="margin-right:.625rem">GEN 1 · 7AEC6044</span><span class="role">superseded — re-armed after review hold</span></span>
+            <span class="verdict"></span>
+            <span class="dur">52m</span><span class="cost">$4.27</span><span class="chev">›</span>
+          </summary>
+          <div class="attempt-body">
+            <div class="facts">
+              <span class="fact">code attempt 1 <b>24m · $1.92</b></span>
+              <span class="fact">test <b>PASS</b></span>
+              <span class="fact">review <b>HOLD — architecture-tier defect</b></span>
+              <span class="fact">disposition <b>re-arm with forwarded findings → gen 2</b></span>
+            </div>
+          </div>
+        </details>
+      </div>
+
+    </div>
+
+    <aside class="rail">
+      <div class="card rail-card">
+        <span class="micro">Spend</span>
+        <div class="spend-big">$9.44 <span class="of">of $18.00 envelope</span></div>
+        <div class="split">
+          <span class="plan" style="width:10%"></span>
+          <span class="exec" style="width:42%"></span>
+        </div>
+        <div class="legend">
+          <span class="li"><span class="swatch dim"></span><span>planning</span><span class="dots"></span><b>$1.81</b></span>
+          <span class="li"><span class="swatch"></span><span>execution</span><span class="dots"></span><b>$7.63</b></span>
+          <span class="li"><span class="swatch none"></span><span>reserved</span><span class="dots"></span><b>$0.00</b></span>
+          <span class="li"><span class="swatch none"></span><span>daily</span><span class="dots"></span><b>$9.86 / $75.00</b></span>
+        </div>
+      </div>
+
+      <div class="card rail-card">
+        <span class="micro">Timeline</span>
+        <div class="tl">
+          <div class="ev"><span class="rail-line"></span><span class="time">12:14</span><span class="node"></span>
+            <span>
+              <button class="what" onclick="toggleEv(this)"><span class="plane-tag">PLAN</span>intake admitted · <b>envelope persisted</b></button>
+              <div class="ev-detail">
+                <div class="dline">evidence <b>seq 284</b> · actor <b>intake-classify</b></div>
+                <div class="dline">envelope <b>T2 · $18.00 cap</b></div>
+              </div>
+            </span>
+          </div>
+          <div class="ev"><span class="rail-line"></span><span class="time">12:19</span><span class="node"></span>
+            <span>
+              <button class="what" onclick="toggleEv(this)"><span class="plane-tag">PLAN</span>critique verdict <b>GO</b></button>
+              <div class="ev-detail">
+                <div class="dline">evidence <b>seq 286</b> · actor <b>critic</b></div>
+                <div class="dline">findings <b>0 blocking · 1 note</b></div>
+              </div>
+            </span>
+          </div>
+          <div class="ev"><span class="rail-line"></span><span class="time">12:22</span><span class="node verified"></span>
+            <span>
+              <button class="what" onclick="toggleEv(this)"><span class="plane-tag">PLAN</span><b>happy-gate verified</b> · plan approved</button>
+              <div class="ev-detail">
+                <div class="dline">evidence <b>seq 289</b> · approver <b>operator</b></div>
+                <div class="dline">gate <b>happy-gate · deterministic</b></div>
+              </div>
+            </span>
+          </div>
+          <div class="ev"><span class="rail-line"></span><span class="time">12:25</span><span class="node working"></span>
+            <span>
+              <button class="what" onclick="toggleEv(this)"><span class="plane-tag">EXEC</span>dispatch gen 1 <b>7AEC6044</b></button>
+              <div class="ev-detail">
+                <div class="dline">evidence <b>seq 290</b> · sandbox <b>worktree</b></div>
+                <span class="goto" onclick="jumpTo('att-gen1')">Open gen 1 history</span>
+              </div>
+            </span>
+          </div>
+          <div class="ev"><span class="rail-line"></span><span class="time">14:03</span><span class="node refused"></span>
+            <span>
+              <button class="what" onclick="toggleEv(this)"><span class="plane-tag">EXEC</span>review <b>HOLD</b> · re-armed → gen 2</button>
+              <div class="ev-detail">
+                <div class="dline">evidence <b>seq 296</b> · tier <b>architecture</b></div>
+                <div class="dline">disposition <b>re-arm + forward findings</b></div>
+                <span class="goto" onclick="jumpTo('att-gen1')">Open gen 1 history</span>
+              </div>
+            </span>
+          </div>
+          <div class="ev"><span class="rail-line"></span><span class="time">14:08</span><span class="node working"></span>
+            <span>
+              <button class="what" onclick="toggleEv(this)"><span class="plane-tag">EXEC</span>gen 2 <b>6DB2CA3E</b> dispatched · carries forwarded findings</button>
+              <div class="ev-detail">
+                <div class="dline">evidence <b>seq 297</b> · carried <b>architecture-tier findings</b></div>
+                <span class="goto" onclick="jumpTo('att-code')">Open code attempt</span>
+              </div>
+            </span>
+          </div>
+          <div class="ev"><span class="rail-line"></span><span class="time">14:31</span><span class="node verified"></span>
+            <span>
+              <button class="what" onclick="toggleEv(this)"><span class="plane-tag">EXEC</span>test <b>PASS</b> · deterministic gate</button>
+              <div class="ev-detail">
+                <div class="dline">evidence <b>seq 301</b> · result <b>412 passed</b></div>
+                <span class="goto" onclick="jumpTo('att-test')">Open test verdict</span>
+              </div>
+            </span>
+          </div>
+          <div class="ev"><span class="rail-line"></span><span class="time">15:24</span><span class="node refused"></span>
+            <span>
+              <button class="what" onclick="toggleEv(this)"><span class="plane-tag">EXEC</span><b>escalated</b> · review budget exhausted</button>
+              <div class="ev-detail">
+                <div class="dline">evidence <b>seq 312</b> · budget <b>review-loops 3/3</b></div>
+                <div class="dline">awaiting <b>operator disposition</b></div>
+                <span class="goto" onclick="jumpTo('att-review23')">Open review attempts</span>
+              </div>
+            </span>
+          </div>
+        </div>
+      </div>
+
+      <div class="card rail-card evidence">
+        <span class="micro">Evidence</span>
+        <div class="verified-line"><span class="dot"></span>Chain verified</div>
+        <div class="line"><span>sequence</span><span class="dots"></span><b>284..312</b></div>
+        <div class="line"><span>last verify</span><span class="dots"></span><b>41s ago</b></div>
+        <div class="line"><span>store</span><span class="dots"></span><b>hash-chained</b></div>
+      </div>
+    </aside>
+  </div>
+</main>
+
+<script>
+function setTheme(t) {
+  document.documentElement.setAttribute('data-theme', t);
+  localStorage.setItem('mambo-theme', t);
+  syncThemeButtons();
+}
+function syncThemeButtons() {
+  var t = document.documentElement.getAttribute('data-theme');
+  document.getElementById('th-light').setAttribute('aria-pressed', t === 'light');
+  document.getElementById('th-dark').setAttribute('aria-pressed', t === 'dark');
+}
+syncThemeButtons();
+
+function showRun() {
+  document.getElementById('view-index').hidden = true;
+  document.getElementById('view-run').hidden = false;
+  window.scrollTo(0, 0);
+}
+function showIndex() {
+  document.getElementById('view-run').hidden = true;
+  document.getElementById('view-index').hidden = false;
+  window.scrollTo(0, 0);
+}
+function filterRows(btn, state) {
+  btn.parentElement.querySelectorAll('button').forEach(function (b) {
+    b.setAttribute('aria-pressed', b === btn);
+  });
+  document.querySelectorAll('.row').forEach(function (r) {
+    r.style.display = (state === 'all' || r.dataset.state === state) ? '' : 'none';
+  });
+}
+function jumpTo(id) {
+  showRun();
+  var el = document.getElementById(id);
+  el.open = true;
+  el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  el.classList.remove('flash');
+  void el.offsetWidth;
+  el.classList.add('flash');
+}
+function toggleEv(btn) {
+  btn.closest('.ev').classList.toggle('open');
+}
+
+/* ---- stage inspector ----
+   Semantic locks hold here too: emerald = verified/pass outcomes only,
+   vermilion = refusal only, amber = needs-you. Artifacts (plans, emitted
+   tickets, classifications) wear the neutral pill.
+   Every number below is sourced from the attempt rows / timeline / rail —
+   never invented. Chain seq 284..312. */
+var STAGES = {
+  'intake': {
+    title: 'intake — classification', verdict: '<span class="pill">ACCEPTED</span>',
+    meta: 'deterministic · 0.4s · seq 284',
+    artifact: '<p><b>Ticket accepted — MAMBO-3-46</b></p><p>class <code>standard</code> · risk tier <code>T2</code> (envelope $18.00 cap) · duplicate check: none found</p><p>Schema validation clean against <code>ticket.v2</code>; routed to planning plane.</p>',
+    foot: [['Evidence', 'seq 284']]
+  },
+  'architect': {
+    title: 'architect — implementation plan', verdict: '<span class="pill">PLAN</span>',
+    meta: 'gpt-5.6-terra · 2m 58s · $0.71 · seq 285',
+    artifact: '<p><b>Approach</b> — extend the evidence-store read model with a per-run attempt index; render from existing facts. No new writers, no schema change.</p><p><b>Seams touched</b> — <code>dashboard/render.rs</code> (read path) · <code>evidence/queries.rs</code> (new indexed query) · templates</p><p><b>Work plan</b></p><ol><li>Indexed attempt query with generation grouping</li><li>Run-view template: attempt grid + verdict detail</li><li>Golden-fixture render tests for both themes</li><li>Doctor check: render path versus live chain head</li></ol><p><b>Verification strategy</b> — golden fixtures per surface; fail closed on unverifiable chain.</p>',
+    foot: [['Evidence', 'seq 285'], ['Plan artifact', 'plan.v1 · 4.2 KB']]
+  },
+  'critique': {
+    title: 'critique — adversarial read', verdict: '<span class="pill">GO</span>',
+    meta: 'gpt-5.6-sol · 1m 41s · $0.38 · seq 286',
+    artifact: '<p><b>Verdict: GO</b> — 0 blocking · 1 note</p><p><b>N1</b> Attempt index may grow unbounded per run; plan caps render at the latest 3 generations — acceptable, noted for ADR follow-up.</p>',
+    foot: [['Evidence', 'seq 286']]
+  },
+  'pm': {
+    title: 'pm — program decomposition', verdict: '<span class="pill">PLAN</span>',
+    meta: 'gpt-5.6-terra · 58s · $0.29 · seq 287',
+    artifact: '<p><b>Decomposition</b> — single-ticket program: no cross-ticket dependencies, trivial DAG.</p><p>Budget envelope <code>T2 · $18.00</code> · review loops <code>3</code>.</p>',
+    foot: [['Evidence', 'seq 287']]
+  },
+  'tickets': {
+    title: 'tickets — work order emission', verdict: '<span class="pill">EMITTED</span>',
+    meta: 'gpt-5.6-terra · 1m 05s · $0.43 · seq 288',
+    artifact: '<p><b>Emitted: MAMBO-3-46</b> — dashboard run view, attempt drill-down</p><p>Ticket lint <code>TKT001–TKT020</code> clean · acceptance criteria: 7 · locked-glob conflicts: none.</p>',
+    foot: [['Evidence', 'seq 288'], ['Ticket', 'MAMBO-3-46.md']]
+  },
+  'happy-gate': {
+    title: 'happy-gate — dispatch admission', verdict: '<span class="pill pass">VERIFIED</span>',
+    meta: 'deterministic · 2s · seq 289',
+    artifact: '<p><b>All gates verified</b> — approver: operator</p><ul><li>Budget admission: $18.00 envelope reserved under daily ceiling</li><li>Stage contracts resolved for all execution routes</li><li>Worktree clean at base · evidence chain head verified</li></ul>',
+    foot: [['Evidence', 'seq 289']]
+  },
+  'code': {
+    title: 'code — builder', verdict: '',
+    attempt: 'attempt 1 of 1 · gen 2',
+    meta: 'claude-sonnet-5 · 18m · $0.84 · seq 298',
+    artifact: '<p><b>Stage report committed</b> — evidence seq 298</p><p>skeleton conformance <code>TKT019</code> clean · invariants stamped <code>INV001 · INV002</code> · model route-pinned · cargo check clean</p>',
+    foot: [['Evidence', 'seq 298'], ['Gen 1', 'superseded · 24m · $1.92']], att: 'att-code', gen1: true
+  },
+  'test': {
+    title: 'test — deterministic gate', verdict: '<span class="pill pass">PASS</span>',
+    attempt: 'attempt 1 of 1 · gen 2',
+    meta: 'deterministic · 3m 12s · seq 301',
+    artifact: '<p><b>cargo test --workspace</b> — 412 passed · 0 failed</p><p>No agent, no transcript — verdict recorded directly at seq 301.</p>',
+    foot: [['Evidence', 'seq 301'], ['Gen 1', 'superseded · PASS']], att: 'att-test', gen1: true
+  },
+  'review': {
+    title: 'review — independent model', verdict: '<span class="pill rejected">HOLD · D3 unresolved</span>',
+    attempt: 'attempt 3 of 3 · gen 2',
+    meta: 'gpt-5.6-sol · 3 attempts · 23m · $1.79',
+    artifact: '<p><b>Attempt history</b></p><ol><li>HOLD — D1 idempotency guard, D2 taxonomy drift · <b>resolved by fix</b> · seq 302</li><li>HOLD — D3 style-tier defect · seq 304</li><li>HOLD — D3 unresolved · review-loops 3/3 → BudgetStop · seq 306</li></ol>',
+    foot: [['Evidence', 'seq 302–306'], ['Gen 1', 'superseded · HOLD → re-arm']], att: 'att-review23', gen1: true
+  },
+  'fix': {
+    title: 'fix — builder remediation', verdict: '',
+    attempt: 'attempt 1 of 1 · gen 2',
+    meta: 'claude-sonnet-5 · 11m · $0.73 · seq 303',
+    artifact: '<p><b>D1 ✓</b> idempotency guard added — keyed on deterministic member request id</p><p><b>D2 ✓</b> variant mapped into terminal classifier; taxonomy test extended</p><p>Forwarded finding <code>F3</code> — wedge risk noted, out of scope.</p>',
+    foot: [['Evidence', 'seq 303']], att: 'att-fix'
+  },
+  'escalated': {
+    title: 'escalated — review budget exhausted', verdict: '<span class="pill yourmove">YOUR MOVE</span>',
+    meta: 'BudgetStop · review-loops 3/3 · seq 312',
+    artifact: '<p><b>BudgetStop: review-loops</b> — 3 holds consumed, D3 still open.</p><p>The stage stopped honestly rather than merge unreviewed work. Disposition options and the grant command live on the your-move card — one source of truth.</p>',
+    foot: [['Evidence', 'seq 312']], att: 'att-review23', dispo: true
+  }
+};
+var openStageId = null;
+function openStage(id) {
+  if (openStageId === id) { closeStage(true); return; }
+  var s = STAGES[id];
+  if (!s) return;
+  closeStage(false);
+  openStageId = id;
+  var node = document.getElementById('st-' + id);
+  node.classList.add('sel');
+  node.setAttribute('aria-expanded', 'true');
+  document.getElementById('insp-title').textContent = s.title;
+  document.getElementById('insp-verdict').innerHTML = s.verdict;
+  document.getElementById('insp-attempt').textContent = s.attempt || '';
+  document.getElementById('insp-meta').textContent = s.meta;
+  document.getElementById('insp-artifact').innerHTML = s.artifact;
+  var foot = s.foot.map(function (f) {
+    return '<span class="fact">' + f[0] + ' <b>' + f[1] + '</b></span>';
+  }).join('');
+  if (s.dispo) foot += '<a class="linkbtn" href="#yourmove-run" onclick="jumpTo(\'yourmove-run\');return false">Disposition options</a>';
+  if (s.att) foot += '<a class="linkbtn" href="#' + s.att + '" onclick="jumpTo(\'' + s.att + '\');return false">View attempt</a>';
+  if (s.gen1) foot += '<a class="linkbtn" href="#att-gen1" onclick="jumpTo(\'att-gen1\');return false">Gen 1 history</a>';
+  document.getElementById('insp-foot').innerHTML = foot;
+  var insp = document.getElementById('inspector');
+  insp.hidden = false;
+  insp.focus({ preventScroll: false });
+}
+function closeStage(returnFocus) {
+  if (openStageId) {
+    var node = document.getElementById('st-' + openStageId);
+    node.classList.remove('sel');
+    node.setAttribute('aria-expanded', 'false');
+    if (returnFocus) node.focus();
+  }
+  openStageId = null;
+  document.getElementById('inspector').hidden = true;
+}
+function stageKey(e, id) {
+  if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openStage(id); }
+}
+document.addEventListener('keydown', function (e) {
+  if (e.key === 'Escape') closeStage(true);
+});
+function toggleTerm(btn) {
+  var term = btn.nextElementSibling;
+  term.hidden = !term.hidden;
+  btn.textContent = term.hidden ? 'Show transcript' : 'Hide transcript';
+}
+function copyCmd(btn) {
+  var code = btn.parentElement.querySelector('code').textContent;
+  navigator.clipboard && navigator.clipboard.writeText(code);
+  btn.textContent = 'COPIED';
+  setTimeout(function () { btn.textContent = 'COPY'; }, 1200);
+}
+</script>
+</body>
+</html>
