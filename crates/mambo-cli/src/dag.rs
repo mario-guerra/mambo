@@ -1148,25 +1148,38 @@ async fn program_show_inner(
         coverage: &coverage,
         design_verify: &design_verify,
     };
+    // SALSA-3-37: the live dispatch queue, assembled best-effort. A
+    // program that is not ratified or not yet dispatched has no queue, and
+    // that is a fact to render rather than a failure to abort the review.
+    let queue = crate::program_queue::queue_view(pool, request_id).await;
     if json {
-        return serde_json::to_string_pretty(&program_show_json(
+        let mut value = program_show_json(
             request_id,
             &tree_digest,
             &manifest_ref,
             ratified,
             &manifest,
             &views,
-        ))
-        .map_err(|error| CommandFailure::new(format!("rendering failed: {error}")));
+        );
+        if let Some(object) = value.as_object_mut() {
+            object.insert(
+                "dispatch_queue".to_owned(),
+                crate::program_queue::queue_json(&queue),
+            );
+        }
+        return serde_json::to_string_pretty(&value)
+            .map_err(|error| CommandFailure::new(format!("rendering failed: {error}")));
     }
-    Ok(render_manifest(
+    let mut rendered = render_manifest(
         request_id,
         &tree_digest,
         &manifest_ref,
         ratified,
         &manifest,
         &views,
-    ))
+    );
+    rendered.push_str(&crate::program_queue::render_queue(&queue));
+    Ok(rendered)
 }
 
 /// The Gate D invariant coverage map (MAMBO-3-66): which tickets of the

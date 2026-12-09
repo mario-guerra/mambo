@@ -13,6 +13,7 @@ pub mod plan_resume;
 pub mod planning_transcripts;
 pub mod program;
 pub mod program_authority;
+pub mod program_dispatch;
 pub mod workflow;
 
 use artifact_store::ArtifactStore;
@@ -712,6 +713,113 @@ impl ProgramDecompositionWorkflow {
     }
 }
 
+/// The request that starts one program's dependency-aware dispatch.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ProgramDispatchWorkflowRequest {
+    pub program_id: uuid::Uuid,
+}
+
+/// The terminal summary of one dispatch run.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ProgramDispatchWorkflowResponse {
+    pub state: program_dispatch::driver::DispatchState,
+    pub steps: u32,
+    pub detail: String,
+}
+
+/// The durable program-dispatch workflow (SALSA-3-37): one invocation per
+/// program, keyed by the program id, that walks the ratified DAG to
+/// completion.
+///
+/// Every iteration is a fresh derivation from durable evidence — the
+/// workflow keeps no queue of its own — so a crash and restart resumes at
+/// the same place the records put it rather than replaying a plan. The
+/// loop is bounded: the dispatch is a long-lived driver, not an immortal
+/// one, and an exhausted poll budget returns for an operator to re-run
+/// rather than growing the journal without limit.
+struct ProgramDispatchWorkflow {
+    runtime: Arc<TrustedRuntimeConfig>,
+}
+
+/// Interval between derivations while a member is in flight.
+const DISPATCH_POLL_INTERVAL: Duration = Duration::from_secs(30);
+/// Bounded poll budget (~16h at the interval above).
+const DISPATCH_POLL_BUDGET: u32 = 2_000;
+
+#[workflow(name = "ProgramDispatchWorkflow")]
+impl ProgramDispatchWorkflow {
+    #[handler(name = "run")]
+    async fn run(
+        &self,
+        ctx: WorkflowContext<'_>,
+        Json(request): Json<ProgramDispatchWorkflowRequest>,
+    ) -> HandlerResult<Json<ProgramDispatchWorkflowResponse>> {
+        if ctx.key() != request.program_id.to_string() {
+            return Err(
+                TerminalError::new("workflow key must equal the program request_id").into(),
+            );
+        }
+        let artifact_database_url = self.runtime.artifact_database_url.clone();
+        let program_id = request.program_id;
+        let mut steps = 0u32;
+        loop {
+            let artifact_url = artifact_database_url.clone();
+            let Json(step) = ctx
+                .run(move || {
+                    let artifact_url = artifact_url.clone();
+                    async move {
+                        let writer_url =
+                            std::env::var("FACTORY_WRITER_DATABASE_URL").map_err(|_| {
+                                TerminalError::new("FACTORY_WRITER_DATABASE_URL is not set")
+                            })?;
+                        program_dispatch::driver::dispatch_once(
+                            &writer_url,
+                            &artifact_url,
+                            program_id,
+                        )
+                        .await
+                        .map(Json)
+                        .map_err(TerminalError::new)
+                        .map_err(Into::into)
+                    }
+                })
+                .name("program-dispatch-step")
+                .await?;
+            steps += 1;
+
+            // One-way durable submission under the member's derived
+            // planning id: a repeat attaches to the running plan workflow
+            // instead of double-planning the ticket.
+            if let Some(submission) = step.submission {
+                let key = submission.request.request.id.to_string();
+                ctx.workflow_client::<PlanWorkflowClient>(key)
+                    .plan(Json(submission))
+                    .send();
+            }
+            if step.state.is_terminal() {
+                return Ok(Json(ProgramDispatchWorkflowResponse {
+                    state: step.state,
+                    steps,
+                    detail: step.detail,
+                }));
+            }
+            if steps >= DISPATCH_POLL_BUDGET {
+                return Ok(Json(ProgramDispatchWorkflowResponse {
+                    state: step.state,
+                    steps,
+                    detail: format!(
+                        "program {program_id} exhausted its {DISPATCH_POLL_BUDGET}-step poll \
+                         budget while {}; re-run `mambo program dispatch {program_id}` to \
+                         continue",
+                        step.state.as_str()
+                    ),
+                }));
+            }
+            ctx.sleep(DISPATCH_POLL_INTERVAL).await?;
+        }
+    }
+}
+
 async fn execute_landed_stage(
     request: StageExecutionRequest,
     store: ArtifactStore,
@@ -1207,8 +1315,12 @@ pub async fn serve(address: std::net::SocketAddr, runtime: TrustedRuntimeConfig)
                 telemetry: Arc::clone(&telemetry),
             }))
             .bind(long_running(ProgramDecompositionWorkflow {
-                runtime: Arc::new(runtime),
+                runtime: Arc::new(runtime.clone()),
                 telemetry: Arc::clone(&telemetry),
+            }))
+            // SALSA-3-37: the dependency-aware program dispatch driver.
+            .bind(long_running(ProgramDispatchWorkflow {
+                runtime: Arc::new(runtime),
             }))
             .bind(long_running(PlanningStageService {
                 store: store.clone(),

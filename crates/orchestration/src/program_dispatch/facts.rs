@@ -1,0 +1,636 @@
+//! Live assembly of the facts the program-dispatch sequencer consumes.
+//!
+//! Everything here reads durable records and derives; nothing is cached,
+//! nothing is remembered between steps. That is what makes a crashed and
+//! restarted dispatch workflow resume rather than restart: the queue is a
+//! function of the chain, not of the workflow journal.
+//!
+//! The program chain is mixed-schema (the decomposition terminal is
+//! `evidence-envelope.v0` while Gate P/PM/authority/dispatch narrations
+//! are `program-evidence.v0`), and member chains are the ordinary
+//! per-ticket schema. Rather than re-deriving every envelope shape, the
+//! measure readers here probe generically for `outcome.measures`, which is
+//! identical across all of them and is the only field dispatch narration
+//! uses.
+
+use std::collections::BTreeSet;
+
+use artifact_store::ArtifactStore;
+use contracts::{
+    ProgramRequestEnvelope,
+    program_dag::{DagEdge, ProgramDagManifest},
+};
+use evidence::{EvidenceRecord, EvidenceStore};
+use serde::Deserialize;
+use uuid::Uuid;
+
+use super::{
+    DispatchControl, MemberLineage, MemberLineageState, ProgramDispatchFacts, parse_lineage_measure,
+};
+use crate::autonomy::assemble_plan_facts;
+use crate::decomposition::{
+    DAG_MANIFEST_PATH, DECOMPOSITION_TREE_SCHEMA_VERSION, DecompositionTreeIndex,
+};
+use crate::execution::closure::{self, ClosureDecision, EscalationDisposition};
+use crate::program_authority::{
+    PlanApprovalResolution, load_chain_authority, resolve_member_plan_approval,
+};
+
+/// The measure the merge engine stamps on a performed merge. Matched as a
+/// literal string on purpose: `merge` depends on `orchestration`, so this
+/// crate cannot link it, exactly as [`crate::autonomy`] reads the
+/// publication ledger by raw query rather than linking `gh`.
+const MERGE_PERFORMED_MEASURE: &str = "merge.event=performed";
+
+/// A schema-agnostic view of the one envelope field dispatch narration
+/// reads. Every evidence schema in the factory carries `outcome.measures`
+/// in this shape.
+#[derive(Debug, Deserialize)]
+struct MeasureProbe {
+    #[serde(default)]
+    outcome: OutcomeProbe,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OutcomeProbe {
+    #[serde(default)]
+    measures: Option<Vec<String>>,
+    #[serde(default)]
+    status: Option<String>,
+}
+
+/// Every measure of a chain, oldest record first.
+fn chain_measures(records: &[EvidenceRecord]) -> Vec<Vec<String>> {
+    records
+        .iter()
+        .map(|record| {
+            serde_json::from_slice::<MeasureProbe>(&record.envelope)
+                .ok()
+                .and_then(|probe| probe.outcome.measures)
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+/// The assembled sequencer facts plus the submission inputs a dispatch
+/// needs: the program request the members inherit from, and the chain's
+/// pinned target refs.
+#[derive(Debug, Clone)]
+pub struct ProgramDispatchContext {
+    pub facts: ProgramDispatchFacts,
+    pub program: ProgramRequestEnvelope,
+    pub target_refs: Vec<String>,
+}
+
+/// Assembles every durable fact for one program: the ratified authority,
+/// the ratified dependency edges, the narrated member lineages with their
+/// live member-chain state, the epic envelope, the attributed spend, and
+/// the recorded pause state.
+pub async fn assemble_program_dispatch_facts(
+    pool: &sqlx::PgPool,
+    artifacts: &ArtifactStore,
+    program_id: Uuid,
+) -> Result<ProgramDispatchContext, String> {
+    let evidence = EvidenceStore::new(pool.clone());
+    let key = program_id.to_string();
+    let records = evidence
+        .get_by_request_id(&key)
+        .await
+        .map_err(|error| error.to_string())?;
+    if records.is_empty() {
+        return Err(format!("evidence request id not found: {key}"));
+    }
+    let authority = load_chain_authority(&evidence, artifacts, &key)
+        .await?
+        .ok_or_else(|| {
+            format!(
+                "program {key} carries no ratified program-authority record; run \
+                 `mambo program approve-dag` before dispatch"
+            )
+        })?;
+    let edges = load_ratified_edges(artifacts, &authority.approved_digest).await?;
+    let program = recover_program_envelope(&records, artifacts).await?;
+    let target_refs = chain_target_refs(&records)?;
+
+    let measures = chain_measures(&records);
+    let paused = measures
+        .iter()
+        .flatten()
+        .filter_map(|measure| DispatchControl::parse(measure))
+        .next_back()
+        .is_some_and(|control| control == DispatchControl::Pause);
+
+    let narrated: Vec<(String, u32, Uuid)> = measures
+        .iter()
+        .flatten()
+        .filter_map(|measure| parse_lineage_measure(measure))
+        .collect();
+
+    let mut lineages = Vec::with_capacity(narrated.len());
+    let mut spend_ids: BTreeSet<String> = BTreeSet::new();
+    for (member_id, attempt, planning_request_id) in narrated {
+        let resolution = resolve_member_plan_approval(&authority, &member_id)?;
+        let assessment = assess_member_lineage(pool, planning_request_id, &resolution).await?;
+        spend_ids.insert(planning_request_id.to_string());
+        spend_ids.extend(assessment.spend_ids);
+        lineages.push(MemberLineage {
+            member_id,
+            attempt,
+            planning_request_id,
+            state: assessment.state,
+        });
+    }
+    let spent_usd = attributed_spend(pool, &spend_ids).await?;
+
+    Ok(ProgramDispatchContext {
+        facts: ProgramDispatchFacts {
+            program_id,
+            authority,
+            edges,
+            lineages,
+            envelope_budget_usd: program.budgets.cost_usd,
+            spent_usd,
+            paused,
+        },
+        program,
+        target_refs,
+    })
+}
+
+/// Loads the ratified DAG's dependency edges through the digest-verifying
+/// store path the Gate D approval was bound to: the approved
+/// `decomposition-tree.v1` index names the manifest's exact bytes.
+pub async fn load_ratified_edges(
+    artifacts: &ArtifactStore,
+    approved_digest: &str,
+) -> Result<Vec<DagEdge>, String> {
+    let index_bytes = artifacts
+        .get(approved_digest)
+        .await
+        .map_err(|error| format!("decomposition tree index read failed: {error}"))?
+        .ok_or_else(|| format!("decomposition tree index {approved_digest} is missing"))?;
+    let index: DecompositionTreeIndex = serde_json::from_slice(&index_bytes.content)
+        .map_err(|error| format!("stored decomposition tree index is invalid: {error}"))?;
+    if index.schema_version != DECOMPOSITION_TREE_SCHEMA_VERSION {
+        return Err(format!(
+            "decomposition tree index {approved_digest} declares schema_version {:?}, \
+             expected {DECOMPOSITION_TREE_SCHEMA_VERSION:?}",
+            index.schema_version
+        ));
+    }
+    let manifest_ref = index
+        .files
+        .get(DAG_MANIFEST_PATH)
+        .ok_or_else(|| format!("tree index {approved_digest} does not name {DAG_MANIFEST_PATH}"))?;
+    let manifest_bytes = artifacts
+        .get(manifest_ref)
+        .await
+        .map_err(|error| format!("program-dag manifest read failed: {error}"))?
+        .ok_or_else(|| format!("program-dag manifest {manifest_ref} is missing"))?;
+    let manifest: ProgramDagManifest = serde_json::from_slice(&manifest_bytes.content)
+        .map_err(|error| format!("stored program-dag manifest is invalid: {error}"))?;
+    Ok(manifest.edges)
+}
+
+/// The program request — and with it the epic envelope every dispatch is
+/// checked against — recovered off the chain's intake-classify stage
+/// artifact, the same way `mambo program publish` recovers it.
+async fn recover_program_envelope(
+    records: &[EvidenceRecord],
+    artifacts: &ArtifactStore,
+) -> Result<ProgramRequestEnvelope, String> {
+    #[derive(Deserialize)]
+    struct StageProbe {
+        #[serde(default)]
+        stages: Vec<StageEntry>,
+    }
+    #[derive(Deserialize)]
+    struct StageEntry {
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        artifacts: Option<Vec<String>>,
+    }
+    let reference = records
+        .iter()
+        .filter_map(|record| serde_json::from_slice::<StageProbe>(&record.envelope).ok())
+        .flat_map(|probe| probe.stages)
+        .find(|stage| stage.name == "intake-classify")
+        .and_then(|stage| stage.artifacts.and_then(|refs| refs.first().cloned()))
+        .ok_or_else(|| {
+            "no intake-classify stage artifact on the program chain; the epic envelope \
+             cannot be recovered"
+                .to_owned()
+        })?;
+    let bytes = artifacts
+        .get(&reference)
+        .await
+        .map_err(|error| format!("program envelope read failed: {error}"))?
+        .ok_or_else(|| format!("program envelope artifact {reference} is missing"))?;
+    serde_json::from_slice(&bytes.content)
+        .map_err(|error| format!("stored program envelope is invalid: {error}"))
+}
+
+/// The chain's pinned target refs, from the newest record that records
+/// any. Members are planned against the same pinned checkout the program
+/// was decomposed from.
+fn chain_target_refs(records: &[EvidenceRecord]) -> Result<Vec<String>, String> {
+    #[derive(Deserialize)]
+    struct ProvenanceProbe {
+        #[serde(default)]
+        provenance: ProvenanceBlock,
+    }
+    #[derive(Default, Deserialize)]
+    struct ProvenanceBlock {
+        #[serde(default)]
+        target_refs: Option<Vec<String>>,
+    }
+    records
+        .iter()
+        .rev()
+        .filter_map(|record| serde_json::from_slice::<ProvenanceProbe>(&record.envelope).ok())
+        .find_map(|probe| probe.provenance.target_refs.filter(|refs| !refs.is_empty()))
+        .ok_or_else(|| {
+            "the program chain's provenance records no target refs; member dispatch \
+             cannot pin the checkout"
+                .to_owned()
+        })
+}
+
+/// Cumulative gateway-metered spend attributed to a program's member
+/// request ids. Members are the program's spend (ticket §2.5); the
+/// program's own PM and decomposition stages were spent before Gate D and
+/// are not part of the dispatch envelope check.
+async fn attributed_spend(
+    pool: &sqlx::PgPool,
+    request_ids: &BTreeSet<String>,
+) -> Result<f64, String> {
+    if request_ids.is_empty() {
+        return Ok(0.0);
+    }
+    let ids: Vec<String> = request_ids.iter().cloned().collect();
+    let total: Option<f64> = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(cost_usd), 0)::double precision FROM model_gateway_attribution \
+         WHERE request_id = ANY($1)",
+    )
+    .bind(&ids)
+    .fetch_one(pool)
+    .await
+    .map_err(|error| format!("attribution read failed: {error}"))?;
+    Ok(total.unwrap_or_default())
+}
+
+/// One member lineage's derived state plus the request ids whose spend is
+/// attributed to the program.
+struct LineageAssessment {
+    state: MemberLineageState,
+    spend_ids: Vec<String>,
+}
+
+/// Derives one member lineage's state from that member's OWN chains:
+/// planning terminal, plan approval, plan closure, publication ledger, and
+/// merge records. Nothing here consults program-workflow state.
+async fn assess_member_lineage(
+    pool: &sqlx::PgPool,
+    planning_request_id: Uuid,
+    resolution: &PlanApprovalResolution,
+) -> Result<LineageAssessment, String> {
+    let evidence = EvidenceStore::new(pool.clone());
+    let key = planning_request_id.to_string();
+    let records = evidence
+        .get_by_request_id(&key)
+        .await
+        .map_err(|error| error.to_string())?;
+    if records.is_empty() {
+        // Narrated but not yet (or only just) submitted. The submission is
+        // keyed by this same derived id, so the driver converges on it.
+        return Ok(LineageAssessment {
+            state: MemberLineageState::Running,
+            spend_ids: Vec::new(),
+        });
+    }
+    if let Some(gate) = escalated_gate(&records) {
+        return Ok(LineageAssessment {
+            state: MemberLineageState::Escalated {
+                gate,
+                disposition: chain_disposition(&records),
+            },
+            spend_ids: Vec::new(),
+        });
+    }
+
+    let context = match assemble_plan_facts(pool, &key).await {
+        Ok(context) => context,
+        // No converged plan yet: planning is still in flight.
+        Err(_) => {
+            return Ok(LineageAssessment {
+                state: MemberLineageState::Running,
+                spend_ids: Vec::new(),
+            });
+        }
+    };
+    let spend_ids: Vec<String> = context
+        .facts
+        .executions
+        .iter()
+        .map(|execution| execution.request_id.to_string())
+        .collect();
+
+    // ADR-0012's autonomy bound is stricter than the risk-tiers.v0 plan
+    // table: a T2+ member's converged plan waits for a FRESH human
+    // approval, which the program authority never supplies.
+    if matches!(resolution, PlanApprovalResolution::HumanRequired { .. })
+        && context.facts.executions.is_empty()
+    {
+        return Ok(LineageAssessment {
+            state: MemberLineageState::AwaitingHumanApproval,
+            spend_ids,
+        });
+    }
+
+    let state = match closure::derive(&context.facts) {
+        Ok(ClosureDecision::Complete) => {
+            if member_is_merged(&evidence, &context.facts.executions).await? {
+                MemberLineageState::Merged
+            } else {
+                // Converged and published, merge not yet recorded: the
+                // merge-policy engine owns it. Dependents stay blocked
+                // until the merge record exists.
+                MemberLineageState::Running
+            }
+        }
+        Ok(ClosureDecision::EscalationParked {
+            gate, disposition, ..
+        }) => MemberLineageState::Escalated { gate, disposition },
+        Ok(_) => MemberLineageState::Running,
+        Err(refusal) => {
+            return Err(format!("member plan {key} has invalid lineage: {refusal}"));
+        }
+    };
+    Ok(LineageAssessment { state, spend_ids })
+}
+
+/// A probe for the fields that distinguish a terminal from a narration.
+/// Narrations and grants carry an empty `stages` list by house convention,
+/// so the newest record that asserts work is the chain's live terminal —
+/// including after an answer-clarifications resume appends a converged
+/// terminal behind an earlier escalation.
+#[derive(Deserialize)]
+struct TerminalProbe {
+    #[serde(default)]
+    stages: Vec<serde_json::Value>,
+    #[serde(default)]
+    outcome: TerminalOutcome,
+}
+
+#[derive(Default, Deserialize)]
+struct TerminalOutcome {
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    escalation: Option<EscalationBlock>,
+    #[serde(default)]
+    disposition: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct EscalationBlock {
+    #[serde(default)]
+    gate: Option<String>,
+}
+
+/// The gate of the chain's live terminal when that terminal is escalated.
+fn escalated_gate(records: &[EvidenceRecord]) -> Option<String> {
+    let terminal = records.iter().rev().find_map(|record| {
+        serde_json::from_slice::<TerminalProbe>(&record.envelope)
+            .ok()
+            .filter(|probe| !probe.stages.is_empty())
+    })?;
+    if terminal.outcome.status.as_deref() != Some("escalated") {
+        return None;
+    }
+    Some(
+        terminal
+            .outcome
+            .escalation
+            .and_then(|block| block.gate)
+            .unwrap_or_else(|| "unspecified".to_owned()),
+    )
+}
+
+/// The accountable disposition of a chain's escalation: the newest
+/// disposition-resolution record decides, exactly as plan closure reads
+/// execution dispositions.
+fn chain_disposition(records: &[EvidenceRecord]) -> EscalationDisposition {
+    records
+        .iter()
+        .rev()
+        .filter_map(|record| serde_json::from_slice::<TerminalProbe>(&record.envelope).ok())
+        .find(|probe| probe.outcome.disposition.is_some())
+        .map_or(EscalationDisposition::Unresolved, |probe| {
+            match probe.outcome.status.as_deref() {
+                Some("accepted") => EscalationDisposition::Accepted,
+                Some("rejected") => EscalationDisposition::Rejected,
+                _ => EscalationDisposition::Unresolved,
+            }
+        })
+}
+
+/// Whether every execution of a member lineage carries a performed-merge
+/// record on its chain. "MERGED per the evidence chain" is the only thing
+/// that satisfies a dependency edge.
+async fn member_is_merged(
+    evidence: &EvidenceStore,
+    executions: &[closure::MemberExecution],
+) -> Result<bool, String> {
+    if executions.is_empty() {
+        return Ok(false);
+    }
+    for execution in executions {
+        let records = evidence
+            .get_by_request_id(&execution.request_id.to_string())
+            .await
+            .map_err(|error| error.to_string())?;
+        let merged = chain_measures(&records)
+            .iter()
+            .flatten()
+            .any(|measure| measure == MERGE_PERFORMED_MEASURE);
+        if !merged {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The status word of a chain's newest record, for operator rendering.
+#[must_use]
+pub fn latest_status(records: &[EvidenceRecord]) -> Option<String> {
+    records.iter().rev().find_map(|record| {
+        serde_json::from_slice::<MeasureProbe>(&record.envelope)
+            .ok()
+            .and_then(|probe| probe.outcome.status)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use evidence::EvidenceRecord;
+
+    fn record(seq: i64, envelope: serde_json::Value) -> EvidenceRecord {
+        EvidenceRecord {
+            seq,
+            request_id: "01900000-0000-7000-8000-000000000337".to_owned(),
+            envelope: serde_json::to_vec(&envelope).expect("fixture envelope"),
+            prev_record_hash: format!("hash-{}", seq - 1),
+            record_hash: format!("hash-{seq}"),
+        }
+    }
+
+    /// Dispatch narration must be readable off every evidence schema the
+    /// mixed program chain carries, without decoding the whole envelope.
+    #[test]
+    fn measures_are_read_across_mixed_schema_records() {
+        let records = vec![
+            record(
+                1,
+                serde_json::json!({
+                    "schema_version": "evidence-envelope.v0",
+                    "outcome": {"status": "accepted", "measures": ["result-tree.v1=abc"]}
+                }),
+            ),
+            record(
+                2,
+                serde_json::json!({
+                    "schema_version": "program-evidence.v0",
+                    "outcome": {
+                        "status": "accepted",
+                        "measures": [
+                            "program-dispatch lineage EPIC-01 0 \
+                             01900000-0000-7000-8000-000000000101"
+                        ]
+                    }
+                }),
+            ),
+            record(
+                3,
+                serde_json::json!({"schema_version": "program-evidence.v0"}),
+            ),
+        ];
+        let measures = chain_measures(&records);
+        assert_eq!(measures.len(), 3);
+        assert!(measures[2].is_empty());
+        let lineages: Vec<_> = measures
+            .iter()
+            .flatten()
+            .filter_map(|measure| parse_lineage_measure(measure))
+            .collect();
+        assert_eq!(lineages.len(), 1);
+        assert_eq!(lineages[0].0, "EPIC-01");
+    }
+
+    /// The newest control record decides; an earlier pause does not
+    /// survive a later resume.
+    #[test]
+    fn the_newest_control_record_decides_pause_state() {
+        let paused = |envelopes: Vec<serde_json::Value>| {
+            let records: Vec<_> = envelopes
+                .into_iter()
+                .enumerate()
+                .map(|(index, envelope)| record(index as i64 + 1, envelope))
+                .collect();
+            chain_measures(&records)
+                .iter()
+                .flatten()
+                .filter_map(|measure| DispatchControl::parse(measure))
+                .next_back()
+                .is_some_and(|control| control == DispatchControl::Pause)
+        };
+        let control = |word: &str| {
+            serde_json::json!({
+                "outcome": {"status": "accepted",
+                            "measures": [format!("program-dispatch control {word}")]}
+            })
+        };
+        assert!(!paused(vec![serde_json::json!({"outcome": {}})]));
+        assert!(paused(vec![control("pause")]));
+        assert!(!paused(vec![control("pause"), control("resume")]));
+        assert!(paused(vec![
+            control("pause"),
+            control("resume"),
+            control("pause")
+        ]));
+    }
+
+    /// The live terminal decides, not the newest record: narrations and
+    /// grants carry no stages and never mask an escalation, while an
+    /// answer-clarifications resume's converged terminal does.
+    #[test]
+    fn escalation_detection_reads_the_live_terminal() {
+        let escalated = serde_json::json!({
+            "stages": [{"name": "tickets"}],
+            "outcome": {"status": "escalated", "escalation": {"gate": "happy-gate"}}
+        });
+        let narration = serde_json::json!({"stages": [], "outcome": {"status": "accepted"}});
+        let resumed = serde_json::json!({
+            "stages": [{"name": "tickets"}],
+            "outcome": {"status": "accepted"}
+        });
+        assert_eq!(
+            escalated_gate(&[record(1, escalated.clone())]),
+            Some("happy-gate".to_owned())
+        );
+        assert_eq!(
+            escalated_gate(&[record(1, escalated.clone()), record(2, narration.clone())]),
+            Some("happy-gate".to_owned()),
+            "a disposition narration must not look like a converged terminal"
+        );
+        assert_eq!(
+            escalated_gate(&[record(1, escalated.clone()), record(2, resumed)]),
+            None
+        );
+        assert_eq!(
+            escalated_gate(&[record(
+                1,
+                serde_json::json!({"stages": [{}], "outcome": {"status": "escalated"}})
+            )]),
+            Some("unspecified".to_owned())
+        );
+        assert_eq!(escalated_gate(&[record(1, narration)]), None);
+    }
+
+    /// The newest disposition-resolution record carries the accountable
+    /// human decision; without one the escalation is unresolved.
+    #[test]
+    fn disposition_reads_the_newest_resolution_record() {
+        let escalated = serde_json::json!({
+            "stages": [{"name": "tickets"}],
+            "outcome": {"status": "escalated", "escalation": {"gate": "happy-gate"}}
+        });
+        let resolution = |status: &str| {
+            serde_json::json!({
+                "stages": [],
+                "outcome": {"status": status, "disposition": {"escalation_seq": 1}}
+            })
+        };
+        assert_eq!(
+            chain_disposition(&[record(1, escalated.clone())]),
+            EscalationDisposition::Unresolved
+        );
+        assert_eq!(
+            chain_disposition(&[
+                record(1, escalated.clone()),
+                record(2, resolution("rejected"))
+            ]),
+            EscalationDisposition::Rejected
+        );
+        assert_eq!(
+            chain_disposition(&[
+                record(1, escalated),
+                record(2, resolution("rejected")),
+                record(3, resolution("accepted"))
+            ]),
+            EscalationDisposition::Accepted
+        );
+    }
+}

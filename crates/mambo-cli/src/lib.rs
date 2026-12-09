@@ -17,6 +17,7 @@ mod migrate;
 pub mod operator_actions;
 pub mod plan;
 mod program;
+mod program_queue;
 mod resume_watch;
 mod runs;
 pub mod shape;
@@ -460,6 +461,25 @@ enum ProgramCommand {
         /// Program request UUID.
         request_id: String,
     },
+    /// Start the dependency-aware durable dispatch for a ratified program
+    /// (SALSA-3-37): walk the ticket DAG, driving one ready member at a
+    /// time through the per-ticket pipeline. Idempotent — re-running
+    /// attaches to a driver already in flight.
+    Dispatch {
+        /// Program request UUID.
+        request_id: String,
+    },
+    /// Hold the program before its next member dispatch. The in-flight
+    /// member finishes; nothing new starts until `resume`.
+    Pause {
+        /// Program request UUID.
+        request_id: String,
+    },
+    /// Release a paused program.
+    Resume {
+        /// Program request UUID.
+        request_id: String,
+    },
 }
 
 /// The `mambo merge` subcommands (SALSA-3-26). The default form — no
@@ -836,6 +856,15 @@ pub fn cli_main() -> ExitCode {
             Some(ProgramCommand::Publish { request_id }) => {
                 dag::program_publish_command(&request_id)
             }
+            Some(ProgramCommand::Dispatch { request_id }) => {
+                program_queue::program_dispatch_command(&request_id)
+            }
+            Some(ProgramCommand::Pause { request_id }) => {
+                program_queue::program_pause_command(&request_id)
+            }
+            Some(ProgramCommand::Resume { request_id }) => {
+                program_queue::program_resume_command(&request_id)
+            }
             None => match epic_file {
                 Some(epic_file) => {
                     program::program_command(&epic_file, &paths, budget_usd, no_watch)
@@ -843,7 +872,7 @@ pub fn cli_main() -> ExitCode {
                 None => {
                     eprintln!(
                         "program failed: provide an epic markdown file to submit, or a \
-                         subcommand (show, publish)"
+                         subcommand (show, publish, dispatch, pause, resume)"
                     );
                     ExitCode::FAILURE
                 }

@@ -1,0 +1,656 @@
+//! The program-dispatch driver: one derived action per call, narrated on
+//! the program chain before it is performed.
+//!
+//! The driver is deliberately thin. It owns no sequencing logic (that is
+//! [`super::derive`]) and no per-ticket machinery (that is the existing
+//! plan/execution/merge pipeline). It locks the program, assembles facts,
+//! derives, writes the narration the next derivation will read, and hands
+//! the caller the one submission to make.
+//!
+//! Write order is narrate-then-submit, and the member's planning request
+//! id is derived rather than minted, so a crash between the two converges:
+//! the next step sees a narrated lineage whose chain is empty and
+//! re-submits under the identical workflow key, which Restate attaches to
+//! rather than double-running.
+
+use artifact_store::ArtifactStore;
+use chrono::Utc;
+use contracts::{
+    AcceptanceBasis, EscalationRecord, EvidenceOutcome, OutcomeStatus,
+    PROGRAM_EVIDENCE_SCHEMA_VERSION, ProgramEvidenceEnvelope, REQUEST_SCHEMA_VERSION,
+    RequestBudgets, RequestEnvelope, RequestRisk, RequestType, Requester, RiskTier,
+};
+use evidence::EvidenceStore;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use super::facts::{ProgramDispatchContext, assemble_program_dispatch_facts};
+use super::{
+    DispatchControl, PARK_MEASURE_PREFIX, PROGRAM_DISPATCH_GATE, ParkReason,
+    ProgramDispatchDecision, derive, derive_queue, lineage_measure, park_measure,
+};
+use crate::DurablePlanRequest;
+use crate::program_authority::AuthorityMember;
+use crate::workflow::PlanningRequest;
+
+/// Default checkout alias and context budget for a member plan, matching
+/// the Gate P dispatch defaults so a member is planned exactly as a
+/// hand-submitted ticket would be.
+const DEFAULT_CHECKOUT_REF: &str = "mambo";
+const DEFAULT_CONTEXT_BUDGET_BYTES: usize = 524_288;
+
+/// The derived state word of one dispatch step, as the workflow and the
+/// operator see it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DispatchState {
+    /// A member plan was narrated and must be submitted.
+    Dispatch,
+    /// One member is in flight; nothing else may move.
+    Await,
+    /// An operator paused the program.
+    Paused,
+    /// The program parked with an escalation.
+    Parked,
+    /// Every member is merged.
+    Complete,
+}
+
+impl DispatchState {
+    /// Whether the dispatch workflow may stop at this state. A paused
+    /// program keeps polling so `mambo program resume` is all the operator
+    /// needs; a parked or complete program does not.
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Parked | Self::Complete)
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dispatch => "dispatch",
+            Self::Await => "await",
+            Self::Paused => "paused",
+            Self::Parked => "parked",
+            Self::Complete => "complete",
+        }
+    }
+}
+
+/// The durable result of one dispatch step: what was derived, what the
+/// caller must submit, and the operator sentence describing it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProgramDispatchStep {
+    pub state: DispatchState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub member_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub planning_request_id: Option<Uuid>,
+    /// The member plan to submit to `PlanWorkflow`, keyed by the member's
+    /// derived planning request id. Present on a fresh dispatch and on the
+    /// convergence re-submission of a narrated-but-unsubmitted member.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub submission: Option<DurablePlanRequest>,
+    /// The evidence seq of the narration this step appended, when it
+    /// appended one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence_seq: Option<i64>,
+    pub detail: String,
+}
+
+/// Performs exactly one dispatch step for a program, under the program's
+/// advisory lock so two drivers cannot both narrate a lineage.
+pub async fn program_dispatch_step(
+    pool: &sqlx::PgPool,
+    artifacts: &ArtifactStore,
+    program_id: Uuid,
+) -> Result<ProgramDispatchStep, String> {
+    let mut lock_tx = pool
+        .begin()
+        .await
+        .map_err(|error| format!("advisory lock begin failed: {error}"))?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(dispatch_lock_key(program_id))
+        .execute(lock_tx.as_mut())
+        .await
+        .map_err(|error| format!("advisory lock failed: {error}"))?;
+    let result = program_dispatch_step_locked(pool, artifacts, program_id).await;
+    // The lock transaction writes nothing; the rollback only releases it.
+    let _ = lock_tx.rollback().await;
+    result
+}
+
+async fn program_dispatch_step_locked(
+    pool: &sqlx::PgPool,
+    artifacts: &ArtifactStore,
+    program_id: Uuid,
+) -> Result<ProgramDispatchStep, String> {
+    let context = assemble_program_dispatch_facts(pool, artifacts, program_id).await?;
+    let decision = derive(&context.facts).map_err(|refusal| refusal.to_string())?;
+    match decision {
+        ProgramDispatchDecision::Paused => Ok(ProgramDispatchStep {
+            state: DispatchState::Paused,
+            member_id: None,
+            planning_request_id: None,
+            submission: None,
+            evidence_seq: None,
+            detail: format!(
+                "program {program_id} is paused; `mambo program resume {program_id}` \
+                 releases it"
+            ),
+        }),
+        ProgramDispatchDecision::Await {
+            member_id,
+            planning_request_id,
+        } => await_step(pool, &context, &member_id, planning_request_id).await,
+        ProgramDispatchDecision::Complete => complete_step(pool, &context, program_id).await,
+        ProgramDispatchDecision::Park { reason } => {
+            park_step(pool, &context, program_id, &reason).await
+        }
+        ProgramDispatchDecision::Dispatch {
+            member_id,
+            attempt,
+            planning_request_id,
+            member_tier,
+            approval: _,
+        } => {
+            dispatch_step(
+                pool,
+                &context,
+                &member_id,
+                attempt,
+                planning_request_id,
+                member_tier,
+            )
+            .await
+        }
+    }
+}
+
+/// A member is in flight. The one thing the driver still owes is
+/// convergence: a lineage narrated with an empty member chain means a
+/// crash landed between the narration and the submission, so the
+/// submission is handed back for an idempotent repeat.
+async fn await_step(
+    pool: &sqlx::PgPool,
+    context: &ProgramDispatchContext,
+    member_id: &str,
+    planning_request_id: Uuid,
+) -> Result<ProgramDispatchStep, String> {
+    let evidence = EvidenceStore::new(pool.clone());
+    let submitted = !evidence
+        .get_by_request_id(&planning_request_id.to_string())
+        .await
+        .map_err(|error| error.to_string())?
+        .is_empty();
+    let submission = if submitted {
+        None
+    } else {
+        Some(DurablePlanRequest {
+            request: member_plan_request(context, member_id, planning_request_id)?,
+        })
+    };
+    let detail = if submitted {
+        format!("member {member_id} is in flight as plan {planning_request_id}")
+    } else {
+        format!(
+            "member {member_id} was narrated as plan {planning_request_id} but carries no \
+             evidence; re-submitting under the same derived key"
+        )
+    };
+    Ok(ProgramDispatchStep {
+        state: DispatchState::Await,
+        member_id: Some(member_id.to_owned()),
+        planning_request_id: Some(planning_request_id),
+        submission,
+        evidence_seq: None,
+        detail,
+    })
+}
+
+/// Narrates the member's lineage BEFORE the submission exists, so the next
+/// derivation sees it whatever happens next.
+async fn dispatch_step(
+    pool: &sqlx::PgPool,
+    context: &ProgramDispatchContext,
+    member_id: &str,
+    attempt: u32,
+    planning_request_id: Uuid,
+    member_tier: RiskTier,
+) -> Result<ProgramDispatchStep, String> {
+    let request = member_plan_request(context, member_id, planning_request_id)?;
+    let measure = lineage_measure(member_id, attempt, planning_request_id);
+    // A narration, not an acceptance: the program's own outcome stays
+    // pending until every member has merged.
+    let seq = append_program_record(
+        pool,
+        context,
+        OutcomeStatus::Pending,
+        None,
+        Some(vec![measure]),
+        None,
+    )
+    .await?;
+    Ok(ProgramDispatchStep {
+        state: DispatchState::Dispatch,
+        member_id: Some(member_id.to_owned()),
+        planning_request_id: Some(planning_request_id),
+        submission: Some(DurablePlanRequest { request }),
+        evidence_seq: Some(seq),
+        detail: format!(
+            "dispatching member {member_id} ({}) as plan {planning_request_id} \
+             (attempt {attempt})",
+            member_tier.as_str()
+        ),
+    })
+}
+
+/// Parks the program with an escalation, so it lands in the existing
+/// escalation queue rather than a dispatch-specific one. Idempotent: an
+/// identical park already at the head of the chain is not re-appended, so
+/// a polling workflow does not grow the chain while an operator decides.
+async fn park_step(
+    pool: &sqlx::PgPool,
+    context: &ProgramDispatchContext,
+    program_id: Uuid,
+    reason: &ParkReason,
+) -> Result<ProgramDispatchStep, String> {
+    let measure = park_measure(reason);
+    let detail = reason.detail();
+    let parked_at = latest_park_measure(pool, program_id)
+        .await?
+        .filter(|(_, latest)| *latest == measure)
+        .map(|(seq, _)| seq);
+    let seq = if let Some(seq) = parked_at {
+        Some(seq)
+    } else {
+        Some(
+            append_program_record(
+                pool,
+                context,
+                OutcomeStatus::Escalated,
+                None,
+                Some(vec![measure]),
+                Some(EscalationRecord {
+                    gate: PROGRAM_DISPATCH_GATE.to_owned(),
+                    iterations: 1,
+                    defects: vec![detail.clone()],
+                }),
+            )
+            .await?,
+        )
+    };
+    Ok(ProgramDispatchStep {
+        state: DispatchState::Parked,
+        member_id: Some(reason.member_id().to_owned()),
+        planning_request_id: None,
+        submission: None,
+        evidence_seq: seq,
+        detail,
+    })
+}
+
+/// Narrates program completion once. The completion measure doubles as the
+/// idempotency marker.
+async fn complete_step(
+    pool: &sqlx::PgPool,
+    context: &ProgramDispatchContext,
+    program_id: Uuid,
+) -> Result<ProgramDispatchStep, String> {
+    let measure = format!(
+        "program-dispatch complete {} member(s)",
+        context.facts.authority.members.len()
+    );
+    let evidence = EvidenceStore::new(pool.clone());
+    let completed_at = evidence
+        .get_by_request_id(&program_id.to_string())
+        .await
+        .map_err(|error| error.to_string())?
+        .iter()
+        .find(|record| String::from_utf8_lossy(&record.envelope).contains(&measure))
+        .map(|record| record.seq);
+    let seq = if let Some(seq) = completed_at {
+        Some(seq)
+    } else {
+        Some(
+            append_program_record(
+                pool,
+                context,
+                OutcomeStatus::Accepted,
+                // Every member merged per its own chain; that is the
+                // program's acceptance, inherited from the members'.
+                Some(vec![AcceptanceBasis::MergedUnmodified]),
+                Some(vec![measure]),
+                None,
+            )
+            .await?,
+        )
+    };
+    Ok(ProgramDispatchStep {
+        state: DispatchState::Complete,
+        member_id: None,
+        planning_request_id: None,
+        submission: None,
+        evidence_seq: seq,
+        detail: format!(
+            "program {program_id} is complete: all {} member(s) merged per the evidence chain",
+            context.facts.authority.members.len()
+        ),
+    })
+}
+
+/// Records an operator pause or resume on the program chain. The control
+/// record is evidence, not configuration: the next derivation reads it
+/// like any other fact.
+pub async fn record_control(
+    pool: &sqlx::PgPool,
+    artifacts: &ArtifactStore,
+    program_id: Uuid,
+    control: DispatchControl,
+) -> Result<(i64, bool), String> {
+    let context = assemble_program_dispatch_facts(pool, artifacts, program_id).await?;
+    let already_paused = context.facts.paused;
+    let effective = match control {
+        DispatchControl::Pause => !already_paused,
+        DispatchControl::Resume => already_paused,
+    };
+    let seq = append_program_record(
+        pool,
+        &context,
+        OutcomeStatus::Pending,
+        None,
+        Some(vec![control.measure()]),
+        None,
+    )
+    .await?;
+    Ok((seq, effective))
+}
+
+/// The newest park measure on the program chain, if the chain carries one
+/// more recently than any lineage narration.
+async fn latest_park_measure(
+    pool: &sqlx::PgPool,
+    program_id: Uuid,
+) -> Result<Option<(i64, String)>, String> {
+    let evidence = EvidenceStore::new(pool.clone());
+    let records = evidence
+        .get_by_request_id(&program_id.to_string())
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(records.iter().rev().find_map(|record| {
+        let envelope: ProgramEvidenceEnvelope = serde_json::from_slice(&record.envelope).ok()?;
+        envelope
+            .outcome
+            .measures
+            .iter()
+            .flatten()
+            .find(|measure| measure.starts_with(PARK_MEASURE_PREFIX))
+            .map(|measure| (record.seq, measure.clone()))
+    }))
+}
+
+/// Appends one program-chain event record, inheriting provenance, policy,
+/// and economics from the chain's newest program record exactly as the
+/// Gate D narrations do.
+async fn append_program_record(
+    pool: &sqlx::PgPool,
+    context: &ProgramDispatchContext,
+    status: OutcomeStatus,
+    acceptance_basis: Option<Vec<AcceptanceBasis>>,
+    measures: Option<Vec<String>>,
+    escalation: Option<EscalationRecord>,
+) -> Result<i64, String> {
+    let evidence = EvidenceStore::new(pool.clone());
+    let key = context.facts.program_id.to_string();
+    let records = evidence
+        .get_by_request_id(&key)
+        .await
+        .map_err(|error| error.to_string())?;
+    let history = program_envelopes(&records)?;
+    let latest = history
+        .last()
+        .ok_or_else(|| format!("program {key} carries no program-evidence record"))?;
+    let envelope = dispatch_event_envelope(latest, status, acceptance_basis, measures, escalation);
+    let bytes = serde_json::to_vec(&envelope)
+        .map_err(|error| format!("dispatch envelope could not be encoded: {error}"))?;
+    let (seq, _) = evidence
+        .append(&bytes)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(seq)
+}
+
+/// A stage-less program evidence record narrating one dispatch event.
+fn dispatch_event_envelope(
+    latest: &ProgramEvidenceEnvelope,
+    status: OutcomeStatus,
+    acceptance_basis: Option<Vec<AcceptanceBasis>>,
+    measures: Option<Vec<String>>,
+    escalation: Option<EscalationRecord>,
+) -> ProgramEvidenceEnvelope {
+    ProgramEvidenceEnvelope {
+        schema_version: PROGRAM_EVIDENCE_SCHEMA_VERSION.to_owned(),
+        request_id: latest.request_id,
+        provenance: latest.provenance.clone(),
+        stages: Vec::new(),
+        compensations: None,
+        checks: None,
+        policy: latest.policy.clone(),
+        economics: latest.economics.clone(),
+        approvals: latest.approvals.clone(),
+        consumptions: None,
+        decisions: None,
+        release: None,
+        outcome: EvidenceOutcome {
+            status,
+            acceptance_basis,
+            measures,
+            escalation,
+        },
+    }
+}
+
+/// Builds one member's planning request from the program request and the
+/// ratified authority entry. The member inherits the program's pinned
+/// targets, authority, and execution profile; it carries the member's own
+/// risk tier, cost allocation, and ticket path, and names the program as
+/// its parent so `mambo evidence` joins the two levels (AC1).
+pub fn member_plan_request(
+    context: &ProgramDispatchContext,
+    member_id: &str,
+    planning_request_id: Uuid,
+) -> Result<PlanningRequest, String> {
+    let member = context
+        .facts
+        .authority
+        .members
+        .iter()
+        .find(|member| member.id == member_id)
+        .ok_or_else(|| format!("member {member_id} is not enumerated by the ratified authority"))?;
+    Ok(PlanningRequest {
+        request: member_envelope(&context.program, member, planning_request_id),
+        target_refs: context.target_refs.clone(),
+        checkout_ref: std::env::var("MAMBO_CHECKOUT_REF")
+            .unwrap_or_else(|_| DEFAULT_CHECKOUT_REF.to_owned()),
+        context_budget_bytes: std::env::var("MAMBO_CONTEXT_BUDGET_BYTES")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(DEFAULT_CONTEXT_BUDGET_BYTES),
+    })
+}
+
+fn member_envelope(
+    program: &contracts::ProgramRequestEnvelope,
+    member: &AuthorityMember,
+    planning_request_id: Uuid,
+) -> RequestEnvelope {
+    RequestEnvelope {
+        schema_version: REQUEST_SCHEMA_VERSION.to_owned(),
+        id: planning_request_id,
+        created_at: Utc::now(),
+        request_type: RequestType::Plan,
+        requester: Requester {
+            principal: program.requester.principal.clone(),
+            kind: program.requester.kind,
+            // The join that makes the two evidence levels one story.
+            parent_request_id: Some(program.id),
+        },
+        purpose: format!("{} — {}", member.id, member.title),
+        targets: program.targets.clone(),
+        outcome: format!(
+            "{} implemented and merged per its ticket at {}",
+            member.id, member.path
+        ),
+        spec_ref: Some(member.path.clone()),
+        acceptance_refs: None,
+        risk: RequestRisk {
+            tier: member.risk_tier,
+            blast_radius: program.risk.blast_radius.clone(),
+            reversibility: program.risk.reversibility,
+        },
+        data: program.data.clone(),
+        authority: program.authority.clone(),
+        budgets: RequestBudgets {
+            wall_time_seconds: program.budgets.wall_time_seconds,
+            cost_usd: member.budget_usd,
+            tokens: program.budgets.tokens,
+            tool_calls: program.budgets.tool_calls,
+            llm_calls: program.budgets.llm_calls,
+        },
+        execution_profile: program.execution_profile.clone(),
+        evidence_profile: program.evidence_profile,
+        rollout_profile: program.rollout_profile,
+        rollback_ref: program.rollback_ref.clone(),
+        callback: None,
+    }
+}
+
+/// The Postgres advisory-lock key for one program's dispatch, derived the
+/// same way plan autonomy derives its own.
+fn dispatch_lock_key(program_id: Uuid) -> i64 {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"program-dispatch-lock.v1:");
+    hasher.update(program_id.to_string().as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&digest[..8]);
+    i64::from_be_bytes(bytes)
+}
+
+/// The derived queue rendered for `mambo program show`, assembled live.
+pub async fn program_queue_view(
+    pool: &sqlx::PgPool,
+    artifacts: &ArtifactStore,
+    program_id: Uuid,
+) -> Result<QueueView, String> {
+    let context = assemble_program_dispatch_facts(pool, artifacts, program_id).await?;
+    let queue = derive_queue(&context.facts).map_err(|refusal| refusal.to_string())?;
+    let next = match derive(&context.facts) {
+        Ok(ProgramDispatchDecision::Dispatch { member_id, .. }) => Some(member_id),
+        _ => None,
+    };
+    Ok(QueueView {
+        paused: context.facts.paused,
+        spent_usd: context.facts.spent_usd,
+        envelope_budget_usd: context.facts.envelope_budget_usd,
+        in_flight: queue.in_flight().map(|(id, plan)| (id.to_owned(), plan)),
+        ready: queue.ready.clone(),
+        blocked: queue.blocked.clone(),
+        parked: queue
+            .parked()
+            .into_iter()
+            .map(|(id, status)| (id.to_owned(), status.as_str().to_owned()))
+            .collect(),
+        statuses: queue
+            .statuses
+            .iter()
+            .map(|(id, status)| (id.clone(), status.as_str().to_owned()))
+            .collect(),
+        next_dispatch: next,
+    })
+}
+
+/// The live queue state `mambo program show` renders.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueueView {
+    pub paused: bool,
+    pub spent_usd: f64,
+    pub envelope_budget_usd: f64,
+    pub in_flight: Option<(String, Uuid)>,
+    pub ready: Vec<String>,
+    pub blocked: Vec<String>,
+    pub parked: Vec<(String, String)>,
+    pub statuses: Vec<(String, String)>,
+    pub next_dispatch: Option<String>,
+}
+
+/// Every `program-evidence.v0` envelope on a mixed-schema program chain,
+/// oldest first. The decomposition terminal is `evidence-envelope.v0` and
+/// is skipped, never failed — the same discipline the authority reader
+/// uses.
+fn program_envelopes(
+    records: &[evidence::EvidenceRecord],
+) -> Result<Vec<ProgramEvidenceEnvelope>, String> {
+    let mut envelopes = Vec::new();
+    for record in records {
+        let probe: contracts::EvidenceSchemaVersionProbe = serde_json::from_slice(&record.envelope)
+            .map_err(|error| format!("evidence seq {}: invalid JSON: {error}", record.seq))?;
+        if probe.schema_version != PROGRAM_EVIDENCE_SCHEMA_VERSION {
+            continue;
+        }
+        envelopes.push(serde_json::from_slice(&record.envelope).map_err(|error| {
+            format!(
+                "evidence seq {}: invalid program envelope: {error}",
+                record.seq
+            )
+        })?);
+    }
+    Ok(envelopes)
+}
+
+/// Convenience for callers outside the workflow (the CLI): one dispatch
+/// step against freshly connected pools.
+pub async fn dispatch_once(
+    writer_database_url: &str,
+    artifact_database_url: &str,
+    program_id: Uuid,
+) -> Result<ProgramDispatchStep, String> {
+    let pool = sqlx::PgPool::connect(writer_database_url)
+        .await
+        .map_err(|error| format!("database connect failed: {error}"))?;
+    let artifact_pool = sqlx::PgPool::connect(artifact_database_url)
+        .await
+        .map_err(|error| format!("artifact database connect failed: {error}"))?;
+    let artifacts = ArtifactStore::new(artifact_pool);
+    let result = program_dispatch_step(&pool, &artifacts, program_id).await;
+    pool.close().await;
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PROGRAM: &str = "01900000-0000-7000-8000-000000000337";
+
+    /// The advisory-lock key is a stable function of the program id, so two
+    /// drivers on different hosts contend on the same lock.
+    #[test]
+    fn dispatch_lock_keys_are_stable_and_program_scoped() {
+        let first = Uuid::parse_str(PROGRAM).expect("fixture");
+        let second = Uuid::parse_str("01900000-0000-7000-8000-000000000338").expect("fixture");
+        assert_eq!(dispatch_lock_key(first), dispatch_lock_key(first));
+        assert_ne!(dispatch_lock_key(first), dispatch_lock_key(second));
+    }
+
+    /// Only a parked or complete program lets the dispatch workflow stop.
+    #[test]
+    fn only_parked_and_complete_states_are_terminal() {
+        assert!(DispatchState::Parked.is_terminal());
+        assert!(DispatchState::Complete.is_terminal());
+        assert!(!DispatchState::Paused.is_terminal());
+        assert!(!DispatchState::Await.is_terminal());
+        assert!(!DispatchState::Dispatch.is_terminal());
+    }
+}
