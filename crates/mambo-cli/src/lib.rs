@@ -8,6 +8,7 @@
 
 mod autonomy;
 mod dag;
+mod doctor;
 pub mod execute;
 pub mod identity_check;
 pub mod kill;
@@ -289,6 +290,12 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Report on every host prerequisite the golden path depends on
+    /// (MAMBO-3-67): Docker, the compose stack, the pinned secret/
+    /// dependency scanners, and the optional Java runtime. Prints one
+    /// line per check, pass or fail, with the fix command on failure;
+    /// never panics or exits early on a failing check.
+    Doctor,
 }
 
 /// SALSA-3-18 `runs` subcommands. The parent's bare/`--queue`/`--json`
@@ -746,6 +753,7 @@ pub fn cli_main() -> ExitCode {
             Some(RunsCommand::Spend { json }) => runs::spend_command(json),
         },
         Some(Command::Status { ticket, json }) => status::status_command(&ticket, json),
+        Some(Command::Doctor) => doctor::doctor_command(),
         None => {
             println!("mambo {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS

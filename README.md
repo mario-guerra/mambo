@@ -69,25 +69,36 @@ into a conforming ticket interactively; the full operator guide is
 [docs/operations/submitting-work.md](docs/operations/submitting-work.md).
 
 ```bash
-# 1. Bring up the control plane (Restate, Postgres, services); local-first,
+# 1. Build the mambo binary and put it on PATH
+cd crates && cargo build --release -p mambo-cli && cd -
+export PATH="$PWD/crates/target/release:$PATH"
+
+# 2. Bring up the control plane (Restate, Postgres, services); local-first,
 #    zero GitHub required on the golden path
+cp infra/compose/.env.example infra/compose/.env
 docker compose -f infra/compose/docker-compose.yml up -d
 
-# 2. Author a ticket, then let the linter check it against the contract
+# 3. Install the pinned secret/dependency-advisory scanners, put them on
+#    PATH, then confirm every host prerequisite the golden path needs
+./scripts/setup-scanners.sh
+source ~/.mambo-scanners/env.sh
+mambo doctor
+
+# 4. Author a ticket, then let the linter check it against the contract
 mambo ticket lint docs/tickets/<phase>/<TICKET>.md
 
-# 3. Submit: intake, planning, policy approval, and execution dispatch,
+# 5. Submit: intake, planning, policy approval, and execution dispatch,
 #    watched live to the terminal record (`plan` remains an alias)
 mambo submit docs/tickets/<phase>/<TICKET>.md
 
-# 4. Ratify the converged plan (digest-bound, single-consumption approval)
+# 6. Ratify the converged plan (digest-bound, single-consumption approval)
 mambo approve plan
 
-# 5. Execute: code → review → fix → test in an ephemeral sandbox;
+# 7. Execute: code → review → fix → test in an ephemeral sandbox;
 #    member, digest, and approval identity derived from durable records
 mambo execute <planning-request-id>
 
-# 6. Publish the verified result tree as a local review branch
+# 8. Publish the verified result tree as a local review branch
 #    (or --target github for a draft PR with its evidence envelope)
 mambo publish <execution-request-id>
 ```
