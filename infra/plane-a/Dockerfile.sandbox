@@ -253,6 +253,67 @@ RUN set -eux; \
     NODE_PATH=/usr/local/node/lib/node_modules node probe.cjs; \
     cd / && rm -rf /tmp/playwright-probe
 
+# Pre-baked dependency layer (SALSA-3-29, gap #45): every execution used
+# to recompile the entire third-party dependency graph from an empty
+# target directory — 10-15 min and 12-18 GB of transient host disk per
+# stage (the ammunition of both 2026-12-01 Docker crashes, gap #40).
+# Dependencies are fixed by crates/Cargo.lock, so the correct unit of
+# freshness is the lockfile revision, not the execution: build.sh stages
+# the lockfile plus a workspace manifest skeleton (real Cargo.tomls, stub
+# sources) and this stage compiles the dependency graph once, dev profile,
+# under the image's CARGO_INCREMENTAL=0 / CARGO_PROFILE_DEV_DEBUG=0 /
+# CARGO_BUILD_JOBS=4 settings, into a fixed in-image target directory.
+# CARGO_TARGET_DIR is image-level ENV so EVERY exec path — login-shell
+# `bash -lc` AND shell-free `docker exec` argv — resolves the baked layer
+# (the gap #41 lesson: profile.d never runs for direct argv). Runtime
+# containers write into their copy-on-write view of this layer; nothing
+# mutable is shared between runs, and per-container writes die with the
+# container (the mutable-shared-cache designs rejected in gap #45).
+# Workspace-member stub artifacts are removed after the dep build
+# (standard cargo-chef hygiene, done manually) so candidate crates always
+# compile fresh. Lockfile skew degrades gracefully: if the checkout's
+# Cargo.lock no longer matches the baked layer, cargo recompiles the
+# changed dependencies into the COW view — slow run, correct verdict.
+# CARGO_HOME (/usr/local/cargo) keeps the registry cache/sources the dep
+# build populated and is re-opened a+w afterwards so a non-root stale-
+# lockfile run can fetch the delta.
+ENV CARGO_TARGET_DIR=/opt/mambo/cargo-target
+COPY dep-skeleton /tmp/dep-skeleton
+RUN set -eux; \
+    echo "baked dependency layer lockfile:"; \
+    sha256sum /tmp/dep-skeleton/Cargo.lock; \
+    cd /tmp/dep-skeleton; \
+    cargo build --workspace --all-targets --locked; \
+    # This toolchain's cargo has no classic deps/ + .fingerprint/ split:
+    # every unit (deps and workspace members alike) lands under
+    # debug/build/<pkg-name>/<hash>/, and workspace members are ALSO
+    # uplifted to unhashed copies directly under debug/. Both locations
+    # must be purged per member so a later real-source build cannot
+    # reuse a stub-compiled artifact; third-party build/<pkg-name>/ dirs
+    # are untouched since they're never named after a workspace member.
+    while IFS= read -r name; do \
+      [ -n "${name}" ] || continue; \
+      underscored="$(printf '%s' "${name}" | tr '-' '_')"; \
+      rm -rf \
+        "${CARGO_TARGET_DIR}/debug/build/${name}" \
+        "${CARGO_TARGET_DIR}/debug/build/${underscored}"; \
+      rm -f \
+        "${CARGO_TARGET_DIR}/debug/${name}" \
+        "${CARGO_TARGET_DIR}/debug/${name}.d" \
+        "${CARGO_TARGET_DIR}/debug/lib${underscored}.rlib" \
+        "${CARGO_TARGET_DIR}/debug/lib${underscored}.d" \
+        "${CARGO_TARGET_DIR}/debug/examples/${name}"* \
+        "${CARGO_TARGET_DIR}/debug/examples/${underscored}"*; \
+    done < /tmp/dep-skeleton/workspace-members.txt; \
+    chmod -R a+rwX "${CARGO_TARGET_DIR}"; \
+    chmod -R a+rwX /usr/local/cargo; \
+    # Gap #41 probe, extended (SALSA-3-29 AC5): the baked target dir must
+    # be visible on BOTH exec paths — direct argv (image ENV, this shell)
+    # and login shell (whose /etc/profile must not clobber it).
+    [ "${CARGO_TARGET_DIR}" = "/opt/mambo/cargo-target" ]; \
+    bash -lc '[ "${CARGO_TARGET_DIR}" = "/opt/mambo/cargo-target" ] && cargo fmt --version >/dev/null'; \
+    cd / && rm -rf /tmp/dep-skeleton
+
 # Non-root stage user (N1). Runtime code additionally verifies the image
 # user is non-root before launching a stage container.
 RUN useradd --create-home --uid 10001 --shell /bin/bash sandbox

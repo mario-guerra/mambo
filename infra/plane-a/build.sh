@@ -57,7 +57,63 @@ echo "==> building ${BUILD_TAG} from Dockerfile.sandbox"
 # build fails on a repo-pin/image toolchain skew (gap #41) instead of
 # every runtime deterministic test stage.
 cp "${ROOT}/crates/rust-toolchain.toml" "${SCRIPT_DIR}/rust-toolchain.toml"
-trap 'rm -f "${SCRIPT_DIR}/rust-toolchain.toml"; cleanup' EXIT
+trap 'rm -rf "${SCRIPT_DIR}/rust-toolchain.toml" "${SCRIPT_DIR}/dep-skeleton"; cleanup' EXIT
+
+# Stage the pre-baked dependency-layer inputs (SALSA-3-29, gap #45): the
+# workspace lockfile plus a manifest skeleton — root crates/Cargo.toml and
+# every member's Cargo.toml with stub lib.rs/main.rs sources — so the image
+# can compile the third-party dependency graph once, at build time, keyed
+# to the lockfile revision. workspace-members.txt carries each member's
+# package name and declared [[bin]] names for the post-build stub-artifact
+# cleanup inside the image (cargo-chef hygiene, done manually).
+SKELETON_DIR="${SCRIPT_DIR}/dep-skeleton"
+rm -rf "${SKELETON_DIR}"
+mkdir -p "${SKELETON_DIR}"
+cp "${ROOT}/crates/Cargo.toml" "${SKELETON_DIR}/Cargo.toml"
+cp "${ROOT}/crates/Cargo.lock" "${SKELETON_DIR}/Cargo.lock"
+cp "${ROOT}/crates/rust-toolchain.toml" "${SKELETON_DIR}/rust-toolchain.toml"
+: > "${SKELETON_DIR}/workspace-members.txt"
+while IFS= read -r member; do
+    member_manifest="${ROOT}/crates/${member}/Cargo.toml"
+    [[ -f "${member_manifest}" ]] || {
+        echo "FATAL: workspace member '${member}' has no Cargo.toml" >&2
+        exit 1
+    }
+    mkdir -p "${SKELETON_DIR}/${member}/src"
+    cp "${member_manifest}" "${SKELETON_DIR}/${member}/Cargo.toml"
+    : > "${SKELETON_DIR}/${member}/src/lib.rs"
+    printf 'fn main() {}\n' > "${SKELETON_DIR}/${member}/src/main.rs"
+    # Copy convention-discovered build.rs verbatim (no member declares a
+    # `build = ...` path override): these scripts shell out to `git` with
+    # no [build-dependencies], so including them keeps the baked graph's
+    # build-script units identical to a real build instead of silently
+    # skipping them (member source stub artifacts are discarded after the
+    # dep bake either way).
+    if [[ -f "${ROOT}/crates/${member}/build.rs" ]]; then
+        cp "${ROOT}/crates/${member}/build.rs" "${SKELETON_DIR}/${member}/build.rs"
+    fi
+    package_name="$(sed -n 's/^name = "\(.*\)"$/\1/p' "${member_manifest}" | head -n 1)"
+    [[ -n "${package_name}" ]] || {
+        echo "FATAL: cannot read package name from ${member_manifest}" >&2
+        exit 1
+    }
+    {
+        echo "${package_name}"
+        awk '/^\[\[bin\]\]/{inbin=1;next} /^\[/{inbin=0} inbin' "${member_manifest}" \
+            | sed -n 's/^name = "\(.*\)"$/\1/p'
+    } >> "${SKELETON_DIR}/workspace-members.txt"
+done < <(awk '/^members = \[/{flag=1;next} flag && /^\]/{exit} flag {gsub(/[",[:space:]]/,""); if ($0 != "") print}' "${ROOT}/crates/Cargo.toml")
+sort -u -o "${SKELETON_DIR}/workspace-members.txt" "${SKELETON_DIR}/workspace-members.txt"
+
+# Print the staged lockfile revision so the operator can audit which
+# Cargo.lock a given image digest carries (SALSA-3-29 §2).
+if command -v sha256sum >/dev/null 2>&1; then
+    LOCKFILE_SHA="$(sha256sum "${SKELETON_DIR}/Cargo.lock" | awk '{print $1}')"
+else
+    LOCKFILE_SHA="$(shasum -a 256 "${SKELETON_DIR}/Cargo.lock" | awk '{print $1}')"
+fi
+echo "==> staged crates/Cargo.lock sha256: ${LOCKFILE_SHA}"
+
 docker build --file "${SCRIPT_DIR}/Dockerfile.sandbox" --tag "${BUILD_TAG}" "${SCRIPT_DIR}"
 
 echo "==> pushing to the local registry to obtain the manifest digest"

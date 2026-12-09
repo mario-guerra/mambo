@@ -31,7 +31,12 @@ compose_file = "infra/plane-a/docker-compose.yml"
 # Claude Code 2.1.331, both checksum-pinned in Dockerfile.sandbox).
 # 2026-12-07 re-pinned: MAMBO-7-01 rebrand — same image content rebuilt
 # into the renamed 127.0.0.1:5010/mambo/plane-a-sandbox repository.
-reference = "127.0.0.1:5010/mambo/plane-a-sandbox@sha256:3e688708b06a8716b25f0284af84a7de06923b88fd8c5a68fdbfb3c88d5a936e"
+# 2026-12-08 re-pinned: SALSA-3-29 pre-baked dependency layer — the image
+# now carries the crates/Cargo.lock dependency graph pre-compiled into
+# the baked CARGO_TARGET_DIR (/opt/mambo/cargo-target); build.sh prints
+# the staged lockfile's SHA-256 so the operator can audit which revision
+# an image digest carries.
+reference = "127.0.0.1:5010/mambo/plane-a-sandbox@sha256:3cdaf75ccbbb72b912a226c2bfdfc9e364e8568cdbf7aa9dc425e500268bb20c"
 
 [proxy]
 # ubuntu/squid 6.6-24.04 (mature, widely deployed forward proxy), pinned
