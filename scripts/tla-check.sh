@@ -29,11 +29,13 @@
 #     PATH. Override the binary location with TLA_CHECKER_BIN. Requires
 #     cargo on PATH; no Java.
 #
-#   tlc: tla2tools.jar from the upstream TLA+ release v1.7.4 (stable
-#     release, immutable asset), verified by SHA-256 before every use.
-#     Override the jar location with TLA2TOOLS_JAR (the digest is still
-#     verified, so only the genuine pinned artifact is ever executed).
-#     Requires a Java runtime on PATH.
+#   tlc: the shared MAMBO-3-54 pin in scripts/lib/tla2tools.sh
+#     (tla2tools.jar v1.7.4, SHA-256-verified before every use; override
+#     the jar location with TLA2TOOLS_JAR — the digest is still verified,
+#     so only the genuine pinned artifact is ever executed). MAMBO-3-63's
+#     scripts/design-verify.sh resolves the same jar through the same
+#     helper, so the digest lives in exactly one place. Requires a Java
+#     runtime on PATH.
 #
 # Exit status: 0 iff BOTH checks succeed —
 #   1. GateD.cfg: all safety invariants and the liveness property hold
@@ -51,14 +53,6 @@ SPEC_DIR="${REPO_ROOT}/specs/tla"
 TMP_DIR="${REPO_ROOT}/.tmp"
 
 TLA_CHECK_RUNNER="${TLA_CHECK_RUNNER:-tla-checker}"
-
-sha256_of() {
-    if command -v shasum >/dev/null 2>&1; then
-        shasum -a 256 "$1" | awk '{print $1}'
-    else
-        sha256sum "$1" | awk '{print $1}'
-    fi
-}
 
 # ---------------------------------------------------------------------
 # Runner: tla-checker (pure Rust, default — MAMBO-3-60)
@@ -94,10 +88,9 @@ tla_checker_json_line() {
 # Runner: tlc (Java, cross-check — TLA_CHECK_RUNNER=tlc)
 # ---------------------------------------------------------------------
 
-TLA2TOOLS_VERSION="1.7.4"
-TLA2TOOLS_URL="https://github.com/tlaplus/tlaplus/releases/download/v${TLA2TOOLS_VERSION}/tla2tools.jar"
-TLA2TOOLS_SHA256="936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
-TLA2TOOLS_JAR="${TLA2TOOLS_JAR:-${TMP_DIR}/tla2tools-${TLA2TOOLS_VERSION}.jar}"
+# shellcheck source=lib/tla2tools.sh
+. "${REPO_ROOT}/scripts/lib/tla2tools.sh"
+
 METADIR="${TMP_DIR}/tlc-states"
 
 ensure_tlc() {
@@ -105,27 +98,11 @@ ensure_tlc() {
         echo "tla-check: java runtime not found on PATH (host/CI tool prerequisite for TLA_CHECK_RUNNER=tlc)" >&2
         exit 1
     }
-    if [[ ! -f "${TLA2TOOLS_JAR}" ]]; then
-        echo "tla-check: fetching pinned tla2tools v${TLA2TOOLS_VERSION}" >&2
-        mkdir -p "$(dirname "${TLA2TOOLS_JAR}")"
-        curl -fsSL -o "${TLA2TOOLS_JAR}.download" "${TLA2TOOLS_URL}"
-        mv "${TLA2TOOLS_JAR}.download" "${TLA2TOOLS_JAR}"
-    fi
-    local actual_sha
-    actual_sha="$(sha256_of "${TLA2TOOLS_JAR}")"
-    if [[ "${actual_sha}" != "${TLA2TOOLS_SHA256}" ]]; then
-        echo "tla-check: ${TLA2TOOLS_JAR} SHA-256 mismatch" >&2
-        echo "  expected ${TLA2TOOLS_SHA256}" >&2
-        echo "  actual   ${actual_sha}" >&2
-        exit 1
-    fi
+    tla2tools_resolve "${TMP_DIR}"
 }
 
 run_tlc() {
-    # shellcheck disable=SC2068 # word-split the extra args deliberately
-    (cd "${SPEC_DIR}" && java -XX:+UseParallelGC -cp "${TLA2TOOLS_JAR}" \
-        tlc2.TLC -workers auto -metadir "${METADIR}" -nowarning \
-        -config "$1" GateD.tla)
+    tla2tools_run_tlc "${SPEC_DIR}" "${METADIR}" "$1" GateD.tla
 }
 
 # ---------------------------------------------------------------------

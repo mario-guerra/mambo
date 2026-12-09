@@ -5,6 +5,8 @@ pub mod build_identity;
 mod checkout;
 pub mod consumption;
 pub mod decomposition;
+pub mod design_manifest;
+pub mod design_verify;
 pub mod execution;
 mod member_lint;
 pub mod plan_resume;

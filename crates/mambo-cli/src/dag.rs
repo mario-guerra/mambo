@@ -46,6 +46,7 @@ use orchestration::decomposition::{
     DAG_MANIFEST_PATH, DECOMPOSITION_TREE_SCHEMA_VERSION, DECOMPOSITION_WORKFLOW_VERSION,
     DecompositionTreeIndex,
 };
+use orchestration::design_manifest::DesignVerifyReport;
 use orchestration::program_authority::{
     DAG_APPROVAL_GATE, ProgramAuthority, authority_digest_from_measure, authority_measure,
 };
@@ -1141,6 +1142,12 @@ async fn program_show_inner(
     });
     let invariants = chain_named_invariants(&history, &artifacts).await;
     let coverage = invariant_coverage(&artifacts, &tree_digest, &manifest, &invariants).await;
+    let design_verify = design_verify_view(&history, &artifacts).await;
+    let views = ReviewViews {
+        invariants: &invariants,
+        coverage: &coverage,
+        design_verify: &design_verify,
+    };
     if json {
         return serde_json::to_string_pretty(&program_show_json(
             request_id,
@@ -1148,8 +1155,7 @@ async fn program_show_inner(
             &manifest_ref,
             ratified,
             &manifest,
-            &invariants,
-            &coverage,
+            &views,
         ))
         .map_err(|error| CommandFailure::new(format!("rendering failed: {error}")));
     }
@@ -1159,8 +1165,7 @@ async fn program_show_inner(
         &manifest_ref,
         ratified,
         &manifest,
-        &invariants,
-        &coverage,
+        &views,
     ))
 }
 
@@ -1350,17 +1355,161 @@ async fn chain_named_invariants(
     }
 }
 
+/// The design-verify outcome of the shown plan (MAMBO-3-63): what the
+/// formal step decided per architecture component before this plan's
+/// tickets were written. Review rendering never fails closed on it — a
+/// chain with no design-verify record renders the stated reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DesignVerifyView {
+    /// No readable design-verify report exists for this plan. Carries the
+    /// stated reason; it is never read as a pass.
+    Unavailable(String),
+    /// The recorded report, as the step decided it.
+    Reported(DesignVerifyReport),
+}
+
+impl DesignVerifyView {
+    /// The machine form: the step's status and one entry per component,
+    /// so a consumer never has to re-read the architecture artifact.
+    pub(crate) fn to_json(&self) -> serde_json::Value {
+        match self {
+            Self::Unavailable(why) => json!({
+                "status": "unavailable",
+                "reason": why,
+                "components": [],
+                "findings": [],
+            }),
+            Self::Reported(report) => {
+                let mut value = report.to_json();
+                // `schema_version` is the artifact's own kind id; the view
+                // carries the decided fields, not a second kind claim.
+                if let Some(object) = value.as_object_mut() {
+                    object.remove("schema_version");
+                    object.insert("reason".to_owned(), json!(null));
+                }
+                value
+            }
+        }
+    }
+}
+
+/// Reads the design-verify report the accepted architecture of the shown
+/// plan was gated on (MAMBO-3-63). Fail-closed: only a document that
+/// declares the report kind in its own bytes is honored as one.
+async fn design_verify_view(
+    history: &[ChainRecord],
+    artifacts: &ArtifactStore,
+) -> DesignVerifyView {
+    let Some(envelope) = history
+        .iter()
+        .rev()
+        .find_map(|record| match &record.envelope {
+            ChainEnvelope::Planning(envelope)
+                if envelope.provenance.workflow_version == DECOMPOSITION_WORKFLOW_VERSION =>
+            {
+                Some(envelope)
+            }
+            _ => None,
+        })
+    else {
+        return DesignVerifyView::Unavailable(
+            "no decomposition run on this chain recorded a design-verify step".to_owned(),
+        );
+    };
+    let references: Vec<&String> = envelope
+        .stages
+        .iter()
+        .rev()
+        .find(|stage| stage.name == StageName::Critique)
+        .and_then(|stage| stage.artifacts.as_ref())
+        .map(|artifacts| artifacts.iter().collect())
+        .unwrap_or_default();
+    if references.is_empty() {
+        return DesignVerifyView::Unavailable(
+            "the accepted architecture of this plan records no design-verify artifact".to_owned(),
+        );
+    }
+    let mut last_error = None;
+    for reference in references {
+        match artifacts.get(reference).await {
+            Ok(Some(blob)) => match DesignVerifyReport::parse(&blob.content) {
+                Ok(report) => return DesignVerifyView::Reported(report),
+                Err(why) => last_error = Some(why),
+            },
+            Ok(None) => last_error = Some(format!("artifact {reference} is missing")),
+            Err(error) => last_error = Some(format!("artifact {reference} read failed: {error}")),
+        }
+    }
+    DesignVerifyView::Unavailable(format!(
+        "no design-verify report could be read from the accepted architecture: {}",
+        last_error.unwrap_or_else(|| "no candidate artifact".to_owned())
+    ))
+}
+
+/// The design-verify block every plan review surface renders: which
+/// components were machine-checked, which were skipped and on what stated
+/// justification, and what any refusal found. Pure rendering — no IO.
+fn render_design_verify(view: &DesignVerifyView) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from("design verify:\n");
+    match view {
+        DesignVerifyView::Unavailable(why) => {
+            let _ = writeln!(out, "  (unavailable: {why})");
+        }
+        DesignVerifyView::Reported(report) => {
+            let _ = writeln!(out, "  status: {}", report.status.as_str());
+            for component in &report.components {
+                let _ = writeln!(
+                    out,
+                    "  {} — formal {} — {}",
+                    component.name,
+                    component.formal.as_str(),
+                    component.status.as_str()
+                );
+                if let Some(justification) = &component.justification {
+                    let _ = writeln!(out, "    justification: {justification}");
+                }
+                if !component.invariants.is_empty() {
+                    let _ = writeln!(out, "    invariants: {}", component.invariants.join(", "));
+                }
+                if !component.properties.is_empty() {
+                    let _ = writeln!(out, "    properties: {}", component.properties.join(", "));
+                }
+                if let Some(digest) = &component.transcript_digest {
+                    let _ = writeln!(out, "    transcript: {digest}");
+                }
+                for finding in &component.findings {
+                    let _ = writeln!(out, "    {finding}");
+                }
+            }
+            for finding in &report.findings {
+                let _ = writeln!(out, "  {finding}");
+            }
+        }
+    }
+    out.trim_end().to_owned()
+}
+
+/// The derived review blocks `mambo program show` renders beside the
+/// plan manifest: the ratified requirements document's named invariants
+/// (MAMBO-3-62), the plan's coverage of them (MAMBO-3-66), and the
+/// design-verify outcome the architecture was gated on (MAMBO-3-63).
+struct ReviewViews<'a> {
+    invariants: &'a NamedInvariantsView,
+    coverage: &'a InvariantCoverageView,
+    design_verify: &'a DesignVerifyView,
+}
+
 /// The machine form of `mambo program show` (MAMBO-3-47). MAMBO-3-62
-/// appends `named_invariants` and MAMBO-3-66 `invariant_coverage`; every
-/// pre-existing key is byte-identical.
+/// appends `named_invariants`, MAMBO-3-66 `invariant_coverage` and
+/// MAMBO-3-63 `design_verify`; every pre-existing key is byte-identical.
 fn program_show_json(
     request_id: &str,
     tree_digest: &str,
     manifest_ref: &str,
     ratified: bool,
     manifest: &ProgramDagManifest,
-    invariants: &NamedInvariantsView,
-    coverage: &InvariantCoverageView,
+    views: &ReviewViews<'_>,
 ) -> serde_json::Value {
     json!({
         "program_id": request_id,
@@ -1368,8 +1517,9 @@ fn program_show_json(
         "manifest_digest": manifest_ref,
         "ratified": ratified,
         "manifest": manifest,
-        "named_invariants": invariants.to_json(),
-        "invariant_coverage": coverage.to_json(),
+        "named_invariants": views.invariants.to_json(),
+        "invariant_coverage": views.coverage.to_json(),
+        "design_verify": views.design_verify.to_json(),
     })
 }
 
@@ -1400,8 +1550,7 @@ fn render_manifest(
     manifest_ref: &str,
     ratified: bool,
     manifest: &ProgramDagManifest,
-    invariants: &NamedInvariantsView,
-    coverage: &InvariantCoverageView,
+    views: &ReviewViews<'_>,
 ) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
@@ -1457,18 +1606,20 @@ fn render_manifest(
     for (requirement, tickets) in &manifest.p0_coverage {
         let _ = writeln!(out, "  {requirement} -> {}", tickets.join(", "));
     }
-    let _ = writeln!(out, "\n{}", render_named_invariants(invariants));
-    let _ = writeln!(out, "\n{}", render_invariant_coverage(coverage));
+    let _ = writeln!(out, "\n{}", render_named_invariants(views.invariants));
+    let _ = writeln!(out, "\n{}", render_invariant_coverage(views.coverage));
+    let _ = writeln!(out, "\n{}", render_design_verify(views.design_verify));
     out.trim_end().to_owned()
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        ChainEnvelope, ChainRecord, DAG_REJECTION_MEASURE_PREFIX, InvariantCoverageView,
-        chain_prd_ref, chain_spend_usd, dag_digest, dag_ratification_eligibility,
-        latest_dag_tree_digest, map_invariant_coverage, parse_mixed_chain, prior_dag_rejections,
-        program_show_json, render_invariant_coverage, render_manifest,
+        ChainEnvelope, ChainRecord, DAG_REJECTION_MEASURE_PREFIX, DesignVerifyView,
+        InvariantCoverageView, ReviewViews, chain_prd_ref, chain_spend_usd, dag_digest,
+        dag_ratification_eligibility, latest_dag_tree_digest, map_invariant_coverage,
+        parse_mixed_chain, prior_dag_rejections, program_show_json, render_design_verify,
+        render_invariant_coverage, render_manifest,
     };
     use crate::NamedInvariantsView;
     use chrono::Utc;
@@ -1479,6 +1630,7 @@ mod tests {
         StageVerdict, VerdictKind, program_dag::ProgramDagManifest,
     };
     use evidence::EvidenceRecord;
+    use orchestration::design_manifest::DesignVerifyReport;
     use uuid::Uuid;
 
     const PROGRAM_ID: &str = "01900000-0000-7000-8000-000000000347";
@@ -1821,6 +1973,12 @@ mod tests {
         InvariantCoverageView::NotApplicable("fixture declares none".to_owned())
     }
 
+    /// The design-verify view of a plan predating the MAMBO-3-63 step:
+    /// unavailable, never silently read as a pass.
+    fn no_design_verify() -> DesignVerifyView {
+        DesignVerifyView::Unavailable("fixture records no design-verify step".to_owned())
+    }
+
     /// The fixture program's ratified PRD: two well-formed named
     /// invariants whose `from:` references resolve to its own P0 lines.
     fn fixture_prd() -> String {
@@ -1849,8 +2007,11 @@ mod tests {
             &digest(0xcc),
             false,
             &manifest,
-            &NamedInvariantsView::Absent,
-            &not_applicable(),
+            &ReviewViews {
+                invariants: &NamedInvariantsView::Absent,
+                coverage: &not_applicable(),
+                design_verify: &no_design_verify(),
+            },
         );
         for needle in [
             "namespace MAMBO-785",
@@ -1874,8 +2035,11 @@ mod tests {
             &digest(0xcc),
             true,
             &manifest,
-            &NamedInvariantsView::Absent,
-            &not_applicable(),
+            &ReviewViews {
+                invariants: &NamedInvariantsView::Absent,
+                coverage: &not_applicable(),
+                design_verify: &no_design_verify(),
+            },
         );
         assert!(ratified.contains("yes (program authority recorded)"));
     }
@@ -1901,8 +2065,11 @@ mod tests {
             &digest(0xcc),
             false,
             &manifest,
-            &NamedInvariantsView::Absent,
-            &not_applicable(),
+            &ReviewViews {
+                invariants: &NamedInvariantsView::Absent,
+                coverage: &not_applicable(),
+                design_verify: &no_design_verify(),
+            },
         );
         assert!(
             unratified.contains("ticket plan (DAG)"),
@@ -1936,8 +2103,11 @@ mod tests {
             &digest(0xcc),
             true,
             &manifest,
-            &NamedInvariantsView::Absent,
-            &not_applicable(),
+            &ReviewViews {
+                invariants: &NamedInvariantsView::Absent,
+                coverage: &not_applicable(),
+                design_verify: &no_design_verify(),
+            },
         );
         assert!(ratified.contains("ticket plan (DAG)"));
     }
@@ -1954,8 +2124,11 @@ mod tests {
             &digest(0xcc),
             true,
             &fixture_manifest(),
-            &view,
-            &not_applicable(),
+            &ReviewViews {
+                invariants: &view,
+                coverage: &not_applicable(),
+                design_verify: &no_design_verify(),
+            },
         );
         for needle in [
             "named invariants:",
@@ -1973,8 +2146,11 @@ mod tests {
             &digest(0xcc),
             false,
             &fixture_manifest(),
-            &NamedInvariantsView::Unavailable("no ratified prd".to_owned()),
-            &not_applicable(),
+            &ReviewViews {
+                invariants: &NamedInvariantsView::Unavailable("no ratified prd".to_owned()),
+                coverage: &not_applicable(),
+                design_verify: &no_design_verify(),
+            },
         );
         assert!(unavailable.contains("(unavailable: no ratified prd)"));
     }
@@ -1999,8 +2175,11 @@ mod tests {
             &digest(0xcc),
             true,
             &manifest,
-            &view,
-            &not_applicable(),
+            &ReviewViews {
+                invariants: &view,
+                coverage: &not_applicable(),
+                design_verify: &no_design_verify(),
+            },
         );
         let added = actual
             .as_object_mut()
@@ -2014,6 +2193,13 @@ mod tests {
             .expect("object")
             .remove("invariant_coverage")
             .expect("the MAMBO-3-66 key is additive");
+        // MAMBO-3-63 appends under its own key only; strip it too and the
+        // MAMBO-3-47 document must still be byte-identical.
+        actual
+            .as_object_mut()
+            .expect("object")
+            .remove("design_verify")
+            .expect("the MAMBO-3-63 key is additive");
         assert_eq!(
             serde_json::to_string_pretty(&actual).unwrap(),
             serde_json::to_string_pretty(&legacy).unwrap()
@@ -2031,8 +2217,11 @@ mod tests {
                 &digest(0xcc),
                 true,
                 &manifest,
-                &NamedInvariantsView::Absent,
-                &not_applicable(),
+                &ReviewViews {
+                    invariants: &NamedInvariantsView::Absent,
+                    coverage: &not_applicable(),
+                    design_verify: &no_design_verify(),
+                },
             )["named_invariants"],
             serde_json::json!({"status": "absent", "entries": []})
         );
@@ -2064,12 +2253,181 @@ mod tests {
             &digest(0xcc),
             true,
             &fixture_manifest(),
-            &NamedInvariantsView::of_prd(&fixture_prd()),
-            &coverage,
+            &ReviewViews {
+                invariants: &NamedInvariantsView::of_prd(&fixture_prd()),
+                coverage: &coverage,
+                design_verify: &no_design_verify(),
+            },
         );
         assert!(
             rendered.contains("invariant coverage:\n  INV-1 -> MAMBO-785-01, MAMBO-785-02"),
             "missing the coverage map in:\n{rendered}"
+        );
+    }
+
+    /// A recorded design-verify report as the review surface reads it:
+    /// one machine-checked component and one justified skip.
+    fn fixture_design_verify() -> DesignVerifyView {
+        let document = serde_json::json!({
+            "schema_version": "design-verify-report.v1",
+            "status": "passed",
+            "components": [
+                {
+                    "name": "ledger",
+                    "formal": "required",
+                    "status": "checked",
+                    "justification": null,
+                    "invariants": ["INV-1"],
+                    "properties": ["NoDoubleSpend"],
+                    "transcript_digest": digest(0x11),
+                    "findings": [],
+                },
+                {
+                    "name": "renderer",
+                    "formal": "none",
+                    "status": "skipped",
+                    "justification": "stateless view assembly; holds no durable state",
+                    "invariants": [],
+                    "properties": [],
+                    "transcript_digest": null,
+                    "findings": [],
+                },
+            ],
+            "findings": [],
+        });
+        DesignVerifyView::Reported(
+            DesignVerifyReport::parse(document.to_string().as_bytes()).expect("fixture report"),
+        )
+    }
+
+    /// MAMBO-3-63 AC6 (human half): the review output renders each
+    /// component's design-verify status — what was machine-checked (and
+    /// on what transcript), and what was skipped on what justification.
+    #[test]
+    fn render_carries_the_per_component_design_verify_status() {
+        let rendered = render_manifest(
+            PROGRAM_ID,
+            &digest(0xaa),
+            &digest(0xcc),
+            true,
+            &fixture_manifest(),
+            &ReviewViews {
+                invariants: &NamedInvariantsView::Absent,
+                coverage: &not_applicable(),
+                design_verify: &fixture_design_verify(),
+            },
+        );
+        for needle in [
+            "design verify:",
+            "status: passed",
+            "ledger — formal required — checked",
+            "invariants: INV-1",
+            "properties: NoDoubleSpend",
+            &format!("transcript: {}", digest(0x11)),
+            "renderer — formal none — skipped",
+            "justification: stateless view assembly; holds no durable state",
+        ] {
+            assert!(
+                rendered.contains(needle),
+                "missing {needle:?} in:\n{rendered}"
+            );
+        }
+        // A refusal renders its findings, and a plan with no recorded step
+        // renders the stated reason rather than an implied pass.
+        let refused = DesignVerifyView::Reported(
+            DesignVerifyReport::parse(
+                serde_json::json!({
+                    "schema_version": "design-verify-report.v1",
+                    "status": "failed",
+                    "components": [{
+                        "name": "ledger",
+                        "formal": "required",
+                        "status": "failed",
+                        "invariants": ["INV-1"],
+                        "findings": ["DV009: the pinned checker refuted component \"ledger\""],
+                    }],
+                    "findings": [],
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .expect("refused report"),
+        );
+        let rendered = render_design_verify(&refused);
+        assert!(rendered.contains("status: failed"), "{rendered}");
+        assert!(
+            rendered.contains("DV009: the pinned checker refuted"),
+            "{rendered}"
+        );
+        assert!(
+            render_design_verify(&no_design_verify())
+                .contains("(unavailable: fixture records no design-verify step)")
+        );
+    }
+
+    /// MAMBO-3-63 AC6 (machine half): `design_verify` is purely additive
+    /// — strip the new key (and the MAMBO-3-62/3-66 ones) and the document
+    /// is byte-identical to the MAMBO-3-47 machine output.
+    #[test]
+    fn program_show_json_adds_design_verify_and_leaves_every_other_key_byte_identical() {
+        let manifest = fixture_manifest();
+        let legacy = serde_json::json!({
+            "program_id": PROGRAM_ID,
+            "tree_digest": digest(0xaa),
+            "manifest_digest": digest(0xcc),
+            "ratified": true,
+            "manifest": manifest,
+        });
+        let mut actual = program_show_json(
+            PROGRAM_ID,
+            &digest(0xaa),
+            &digest(0xcc),
+            true,
+            &manifest,
+            &ReviewViews {
+                invariants: &NamedInvariantsView::Absent,
+                coverage: &not_applicable(),
+                design_verify: &fixture_design_verify(),
+            },
+        );
+        let object = actual.as_object_mut().expect("object");
+        let added = object.remove("design_verify").expect("new key present");
+        object.remove("named_invariants").expect("MAMBO-3-62 key");
+        object.remove("invariant_coverage").expect("MAMBO-3-66 key");
+        assert_eq!(
+            serde_json::to_string_pretty(&actual).unwrap(),
+            serde_json::to_string_pretty(&legacy).unwrap()
+        );
+        assert_eq!(added["status"], "passed");
+        assert_eq!(added["components"][0]["name"], "ledger");
+        assert_eq!(added["components"][0]["formal"], "required");
+        assert_eq!(added["components"][0]["status"], "checked");
+        assert_eq!(added["components"][0]["transcript_digest"], digest(0x11));
+        assert_eq!(added["components"][1]["status"], "skipped");
+        assert_eq!(
+            added["components"][1]["justification"],
+            "stateless view assembly; holds no durable state"
+        );
+        // A plan with no readable report says so; it never renders as a pass.
+        assert_eq!(
+            program_show_json(
+                PROGRAM_ID,
+                &digest(0xaa),
+                &digest(0xcc),
+                true,
+                &manifest,
+                &ReviewViews {
+                    invariants: &NamedInvariantsView::Absent,
+                    coverage: &not_applicable(),
+                    design_verify: &no_design_verify(),
+                },
+            )["design_verify"],
+            serde_json::json!({
+                "status": "unavailable",
+                "reason": "fixture records no design-verify step",
+                "components": [],
+                "findings": [],
+            })
         );
     }
 
@@ -2133,8 +2491,11 @@ mod tests {
             &digest(0xcc),
             true,
             &fixture_manifest(),
-            &NamedInvariantsView::of_prd(&fixture_prd()),
-            &coverage,
+            &ReviewViews {
+                invariants: &NamedInvariantsView::of_prd(&fixture_prd()),
+                coverage: &coverage,
+                design_verify: &no_design_verify(),
+            },
         );
         assert_eq!(
             document["invariant_coverage"],
@@ -2151,8 +2512,11 @@ mod tests {
                 &digest(0xcc),
                 true,
                 &fixture_manifest(),
-                &NamedInvariantsView::Absent,
-                &not_applicable(),
+                &ReviewViews {
+                    invariants: &NamedInvariantsView::Absent,
+                    coverage: &not_applicable(),
+                    design_verify: &no_design_verify(),
+                },
             )["invariant_coverage"]["status"],
             "not_applicable"
         );

@@ -18,8 +18,9 @@ use orchestration::decomposition::{
     DecompositionMachine, DecompositionRequest, DecompositionStageExecutionResponse,
     DecompositionTreeIndex, GATE_D_MACHINE_GATE, GATE_D_VIOLATIONS_ARTIFACT,
     decomposition_failed_stage, execute_decomposition_stage, run_decomposition_local,
-    transform_tickets_response,
+    run_decomposition_local_with_checker, transform_tickets_response,
 };
+use orchestration::design_verify::{CheckerOutcome, DesignChecker};
 use orchestration::workflow::TrustedRuntimeConfig;
 use serde_json::json;
 use sqlx::{PgPool, postgres::PgConnectOptions};
@@ -458,6 +459,39 @@ impl Fixture {
         .expect("decomposition run completes");
         (envelope, gateway.prompts)
     }
+    /// MAMBO-3-63 (machine seam): the same local driver with the
+    /// design-verify checker scripted, so a formal check's PASS, its
+    /// refusal, and the revise loop that refusal drives are all exercised
+    /// end to end without a host tool on `cargo test`'s execution path.
+    async fn run_with_checker(
+        &self,
+        store: &ArtifactStore,
+        prd: &str,
+        outputs: &[Result<String, InvocationFailure>],
+        checker: &mut ScriptedChecker,
+    ) -> (EvidenceEnvelope, Vec<String>) {
+        let prd_ref = store
+            .put(
+                prd.as_bytes(),
+                "text/markdown",
+                artifact_store::Provenance::Factory,
+            )
+            .await
+            .expect("ratified PRD persists");
+        let mut gateway = Self::gateway(outputs);
+        let envelope = run_decomposition_local_with_checker(
+            self.request(&prd_ref, 0.0),
+            &self.runtime(),
+            &mut gateway,
+            None,
+            store,
+            checker,
+        )
+        .await
+        .expect("decomposition run completes");
+        (envelope, gateway.prompts)
+    }
+
     /// MAMBO-3-47 AC3 (machine seam): the same local driver, but the
     /// request carries an operator's Gate-D rejection note. Returns the
     /// terminal envelope together with every model prompt the run issued,
@@ -483,6 +517,91 @@ impl Fixture {
             .await
             .expect("rework run completes");
         (envelope, gateway.prompts)
+    }
+}
+
+/// MAMBO-3-63: one `design-manifest.v1` block, as the architecture stage
+/// is instructed to emit it. The kind id is the fence's info string, so
+/// the declaration can never be honored as another kind's block.
+fn design_manifest_block(components: serde_json::Value) -> String {
+    format!(
+        "```design-manifest.v1\n{}\n```\n",
+        json!({"schema_version": "design-manifest.v1", "components": components})
+    )
+}
+
+/// The architecture stage's scripted output: the REPORT verdict plus the
+/// formal-risk declaration the design-verify step reads. The fixture
+/// widget is one stateless component, so it declares `formal: none` with
+/// the justification the step records as an explicit, audited skip.
+fn architecture_output() -> Result<String, InvocationFailure> {
+    Ok(format!(
+        "```verdict\nREPORT\n```\n\n## Component Boundaries\n\nOne widget component.\n\n{}",
+        design_manifest_block(json!([{
+            "name": "widget",
+            "formal": "none",
+            "justification":
+                "request-scoped assembly; holds no durable, concurrent or multi-writer state",
+        }]))
+    ))
+}
+
+/// An architecture whose one component declares `formal: required` and
+/// ships the TLA+ spec and TLC config whose checked property names the
+/// `INV-` id it verifies.
+fn architecture_output_requiring_formal() -> Result<String, InvocationFailure> {
+    Ok(format!(
+        "```verdict\nREPORT\n```\n\n## Component Boundaries\n\nOne widget component.\n\n{}",
+        design_manifest_block(json!([{
+            "name": "widget",
+            "formal": "required",
+            "invariants": ["INV-1"],
+            "spec": {
+                "module": "Widget",
+                "tla": "---- MODULE Widget ----\nVARIABLE made\n\n\
+                        Init == made = 0\n\
+                        Next == (made = 0 /\\ made' = 1) \\/ UNCHANGED made\n\
+                        Spec == Init /\\ [][Next]_made\n\n\
+                        \\* verifies INV-1\n\
+                        NeverTwice == made \\in {0, 1}\n====\n",
+                "cfg": "SPECIFICATION Spec\nINVARIANT NeverTwice\n",
+            },
+        }]))
+    ))
+}
+
+/// A scripted design checker: the MAMBO-3-51 fake-supervisor posture, so
+/// no host tool is ever on `cargo test`'s execution path. Each call
+/// consumes the next scripted outcome and records the spec it was given.
+struct ScriptedChecker {
+    outcomes: Vec<Result<CheckerOutcome, String>>,
+    seen: Vec<String>,
+}
+impl ScriptedChecker {
+    fn new(outcomes: Vec<Result<CheckerOutcome, String>>) -> Self {
+        Self {
+            outcomes,
+            seen: Vec::new(),
+        }
+    }
+    fn holding() -> Self {
+        Self::new(vec![Ok(CheckerOutcome {
+            holds: true,
+            transcript: "Model checking completed. No error has been found.\n".to_owned(),
+        })])
+    }
+}
+impl DesignChecker for ScriptedChecker {
+    fn check(
+        &mut self,
+        component: &str,
+        spec: &orchestration::design_manifest::ComponentSpec,
+    ) -> Result<CheckerOutcome, String> {
+        self.seen.push(format!("{component}:{}", spec.module));
+        if self.outcomes.is_empty() {
+            panic!("the scripted checker was called more times than it was scripted");
+        }
+        self.outcomes.remove(0)
     }
 }
 
@@ -522,7 +641,7 @@ async fn decomposition_artifacts_relint_clean_byte_for_byte() {
             &db.store,
             1.0,
             &[
-                verdict("REPORT"),
+                architecture_output(),
                 verdict("GO"),
                 ok(conforming_tree_output()),
             ],
@@ -606,7 +725,7 @@ async fn hostile_emission_is_corrected_in_stage() {
             &db.store,
             0.0,
             &[
-                verdict("REPORT"),
+                architecture_output(),
                 verdict("GO"),
                 ok(hostile_tree_output()),
                 ok(conforming_tree_output()),
@@ -642,7 +761,7 @@ async fn hostile_emissions_exhaust_and_escalate() {
             &db.store,
             0.0,
             &[
-                verdict("REPORT"),
+                architecture_output(),
                 verdict("GO"),
                 ok(hostile_tree_output()),
                 ok(hostile_tree_output()),
@@ -799,7 +918,7 @@ async fn gate_d_transformer_persists_failure_after_authorized_member_deletion() 
     let request_id = RequestId::from_bytes(*program_id.as_bytes()).expect("program id is UUIDv7");
     let request_ref = RequestReference::new(request_id, None);
     let mut gateway = Fixture::gateway(&[
-        verdict("REPORT"),
+        architecture_output(),
         verdict("GO"),
         ok(conforming_tree_output()),
         ok(conforming_tree_output()),
@@ -960,7 +1079,7 @@ async fn gate_d_transformer_escalates_on_repeated_failure() {
     let request_id = RequestId::from_bytes(*program_id.as_bytes()).expect("program id is UUIDv7");
     let request_ref = RequestReference::new(request_id, None);
     let mut gateway = Fixture::gateway(&[
-        verdict("REPORT"),
+        architecture_output(),
         verdict("GO"),
         ok(conforming_tree_output()),
         ok(conforming_tree_output()),
@@ -1113,7 +1232,7 @@ async fn gate_d_failure_then_exhausted_retry_records_its_escalation_on_the_chain
     let request_id = RequestId::from_bytes(*program_id.as_bytes()).expect("program id is UUIDv7");
     let request_ref = RequestReference::new(request_id, None);
     let mut gateway = Fixture::gateway(&[
-        verdict("REPORT"),
+        architecture_output(),
         verdict("GO"),
         ok(conforming_tree_output()),
         // The retry emits only lint-hostile trees, so the bounded in-stage
@@ -1175,7 +1294,7 @@ async fn gate_d_failure_then_failed_retry_records_its_abandonment_on_the_chain()
     let request_id = RequestId::from_bytes(*program_id.as_bytes()).expect("program id is UUIDv7");
     let request_ref = RequestReference::new(request_id, None);
     let mut gateway = Fixture::gateway(&[
-        verdict("REPORT"),
+        architecture_output(),
         verdict("GO"),
         ok(conforming_tree_output()),
         Err(InvocationFailure::Tooling(
@@ -1259,7 +1378,7 @@ async fn gate_d_transformer_fails_closed_on_mutated_stored_index_bytes() {
     let request_id = RequestId::from_bytes(*program_id.as_bytes()).expect("program id is UUIDv7");
     let request_ref = RequestReference::new(request_id, None);
     let mut gateway = Fixture::gateway(&[
-        verdict("REPORT"),
+        architecture_output(),
         verdict("GO"),
         ok(conforming_tree_output()),
     ]);
@@ -1326,7 +1445,7 @@ async fn passing_decomposition_derives_awaiting_ratification_through_runs_queue(
             &db.store,
             0.0,
             &[
-                verdict("REPORT"),
+                architecture_output(),
                 verdict("GO"),
                 ok(conforming_tree_output()),
             ],
@@ -1379,7 +1498,7 @@ async fn rework_run_carries_the_rejection_note_into_the_tickets_stage_input() {
             &db.store,
             note,
             &[
-                verdict("REPORT"),
+                architecture_output(),
                 verdict("GO"),
                 ok(conforming_tree_output()),
             ],
@@ -1419,7 +1538,7 @@ async fn local_driver_applies_the_shared_transformer_before_machine_application(
             &db.store,
             0.0,
             &[
-                verdict("REPORT"),
+                architecture_output(),
                 verdict("GO"),
                 ok(conforming_tree_output()),
             ],
@@ -1453,7 +1572,11 @@ async fn stamped_decomposition_carries_the_directive_and_passes_gate_d() {
         .run_with_prd(
             &db.store,
             &ratified_prd_with_invariants(),
-            &[verdict("REPORT"), verdict("GO"), ok(stamped_tree_output())],
+            &[
+                architecture_output(),
+                verdict("GO"),
+                ok(stamped_tree_output()),
+            ],
         )
         .await;
     let tickets_prompt = prompts.last().expect("tickets prompt");
@@ -1486,6 +1609,232 @@ async fn stamped_decomposition_carries_the_directive_and_passes_gate_d() {
             .is_empty(),
         "a fully covering stamped emission carries no Gate D defect: {:?}",
         tickets_stage.defects
+    );
+    db.teardown().await;
+}
+
+/// MAMBO-3-63 AC3 + AC7 (end to end): a `formal: required` component
+/// whose spec holds is machine-checked between architecture acceptance
+/// and decomposition dispatch. The run proceeds to tickets, and the
+/// critique stage the step gated records the design-verify report — whose
+/// per-component transcript digest resolves in CAS to the verbatim
+/// checker transcript the verdict rests on.
+#[tokio::test]
+#[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
+async fn design_verify_pass_pins_the_transcript_digest_and_dispatches_decomposition() {
+    let db = DisposableStore::create().await;
+    let mut checker = ScriptedChecker::holding();
+    let (envelope, _) = Fixture::new()
+        .run_with_checker(
+            &db.store,
+            &ratified_prd_with_invariants(),
+            &[
+                architecture_output_requiring_formal(),
+                verdict("GO"),
+                ok(stamped_tree_output()),
+            ],
+            &mut checker,
+        )
+        .await;
+    assert_eq!(
+        checker.seen,
+        ["widget:Widget"],
+        "the declared spec is checked"
+    );
+    assert_eq!(
+        sequence(&envelope),
+        [
+            StageName::IntakeClassify,
+            StageName::ContextSnapshot,
+            StageName::Architect,
+            StageName::Critique,
+            StageName::Tickets,
+        ],
+        "a holding design dispatches decomposition"
+    );
+    assert_eq!(envelope.outcome.status, OutcomeStatus::Pending);
+    let critique = envelope
+        .stages
+        .iter()
+        .find(|stage| stage.name == StageName::Critique)
+        .expect("critique stage");
+    assert_eq!(critique.verdict, StageVerdict::Go);
+    let mut report = None;
+    for reference in critique.artifacts.iter().flatten() {
+        if let Ok(parsed) =
+            serde_json::from_slice::<serde_json::Value>(&db.get(reference).await.content)
+            && parsed["schema_version"] == "design-verify-report.v1"
+        {
+            report = Some(parsed);
+        }
+    }
+    let report = report.expect("the gated critique stage records the design-verify report");
+    assert_eq!(report["status"], "passed");
+    assert_eq!(report["components"][0]["name"], "widget");
+    assert_eq!(report["components"][0]["status"], "checked");
+    assert_eq!(report["components"][0]["invariants"][0], "INV-1");
+    assert_eq!(report["components"][0]["properties"][0], "NeverTwice");
+    let transcript_digest = report["components"][0]["transcript_digest"]
+        .as_str()
+        .expect("a checked component pins its transcript digest");
+    assert!(
+        critique
+            .artifacts
+            .iter()
+            .flatten()
+            .any(|reference| reference == transcript_digest),
+        "the transcript digest is recorded on the chain: {:?}",
+        critique.artifacts
+    );
+    assert_eq!(
+        String::from_utf8(db.get(transcript_digest).await.content).expect("utf-8 transcript"),
+        "Model checking completed. No error has been found.\n",
+        "the pinned digest resolves to the verbatim checker transcript"
+    );
+    db.teardown().await;
+}
+
+/// MAMBO-3-63 AC2 (end to end): a refuted design holds the accepted
+/// architecture, threads the verbatim counterexample into the
+/// architecture revise prompt — and only there — and the re-verified
+/// revision then dispatches decomposition. No ticket is ever written
+/// behind the refuted design.
+#[tokio::test]
+#[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
+async fn a_refuted_design_threads_its_counterexample_into_the_revise_prompt_only() {
+    let db = DisposableStore::create().await;
+    let trace = "Error: Invariant NeverTwice is violated.\nState 1: made = 2\n";
+    let mut checker = ScriptedChecker::new(vec![
+        Ok(CheckerOutcome {
+            holds: false,
+            transcript: trace.to_owned(),
+        }),
+        Ok(CheckerOutcome {
+            holds: true,
+            transcript: "Model checking completed. No error has been found.\n".to_owned(),
+        }),
+    ]);
+    let (envelope, prompts) = Fixture::new()
+        .run_with_checker(
+            &db.store,
+            &ratified_prd_with_invariants(),
+            &[
+                architecture_output_requiring_formal(),
+                verdict("GO"),
+                architecture_output_requiring_formal(),
+                verdict("GO"),
+                ok(stamped_tree_output()),
+            ],
+            &mut checker,
+        )
+        .await;
+    assert_eq!(
+        sequence(&envelope),
+        [
+            StageName::IntakeClassify,
+            StageName::ContextSnapshot,
+            StageName::Architect,
+            StageName::Critique,
+            StageName::Revise,
+            StageName::Critique,
+            StageName::Tickets,
+        ],
+        "a refuted design routes through the architecture revise loop"
+    );
+    let refused = envelope
+        .stages
+        .iter()
+        .find(|stage| stage.name == StageName::Critique)
+        .expect("the gated critique stage");
+    assert_eq!(refused.verdict, StageVerdict::Hold);
+    assert!(
+        refused
+            .defects
+            .iter()
+            .flatten()
+            .any(|defect| defect.starts_with("design-verify: DV009:")),
+        "the hold names the step that refused: {:?}",
+        refused.defects
+    );
+    let carrying: Vec<usize> = prompts
+        .iter()
+        .enumerate()
+        .filter(|(_, prompt)| prompt.contains(trace))
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(
+        carrying.len(),
+        1,
+        "the counterexample reaches exactly one prompt: {carrying:?}"
+    );
+    let revise_prompt = &prompts[carrying[0]];
+    assert!(
+        revise_prompt.contains("COUNTEREXAMPLE TRACE"),
+        "{revise_prompt}"
+    );
+    assert!(
+        revise_prompt.contains("DESIGN VERIFY (design-verify) REFUSED"),
+        "{revise_prompt}"
+    );
+    assert!(
+        !prompts.last().expect("tickets prompt").contains(trace),
+        "the trace never travels on to decomposition"
+    );
+    assert_eq!(envelope.outcome.status, OutcomeStatus::Pending);
+    db.teardown().await;
+}
+
+/// MAMBO-3-63 AC4 (end to end): an architecture whose every component
+/// declares `formal: none` spends no checker run and records the explicit
+/// skip, with each component's stated justification, as the step's
+/// outcome on the chain.
+#[tokio::test]
+#[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
+async fn an_all_skipped_architecture_records_its_justified_skip() {
+    let db = DisposableStore::create().await;
+    // Scripted with no outcomes at all: any checker call panics.
+    let mut checker = ScriptedChecker::new(Vec::new());
+    let (envelope, _) = Fixture::new()
+        .run_with_checker(
+            &db.store,
+            &ratified_prd_with_invariants(),
+            &[
+                architecture_output(),
+                verdict("GO"),
+                ok(stamped_tree_output()),
+            ],
+            &mut checker,
+        )
+        .await;
+    assert!(checker.seen.is_empty(), "no component triggers the checker");
+    assert_eq!(envelope.outcome.status, OutcomeStatus::Pending);
+    let critique = envelope
+        .stages
+        .iter()
+        .find(|stage| stage.name == StageName::Critique)
+        .expect("critique stage");
+    let mut report = None;
+    for reference in critique.artifacts.iter().flatten() {
+        if let Ok(parsed) =
+            serde_json::from_slice::<serde_json::Value>(&db.get(reference).await.content)
+            && parsed["schema_version"] == "design-verify-report.v1"
+        {
+            report = Some(parsed);
+        }
+    }
+    let report = report.expect("an all-skipped run still records its report");
+    assert_eq!(report["status"], "skipped");
+    assert_eq!(report["components"][0]["status"], "skipped");
+    assert_eq!(report["components"][0]["formal"], "none");
+    assert!(
+        report["components"][0]["justification"]
+            .as_str()
+            .expect("a skip states its justification")
+            .contains("holds no durable, concurrent or multi-writer state")
+    );
+    assert!(
+        report["components"][0]["transcript_digest"].is_null(),
+        "a skip pins no transcript"
     );
     db.teardown().await;
 }
