@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MAMBO factory floor — all</title>
+<noscript><meta http-equiv="refresh" content="30"></noscript>
+<link rel="stylesheet" href="/assets/app.css"><script>
+(function(){var r=document.documentElement;r.className+=' js';try{var t=localStorage.getItem('mambo-theme');if(t==='dark'||t==='light'){r.setAttribute('data-theme',t);}}catch(e){}})();
+</script>
+</head>
+<body>
+<nav class="nav">
+  <a class="wordmark" href="/">MAMBO<span class="accent">.</span></a>
+  <span class="crumb">/ <b>Factory Floor</b></span>
+  <span class="spacer"></span>
+<span class="spend" title="not measured: the spend roll-up has no time window or cap. Factory total, all history: $412.80">today <b>—</b> / —</span>
+<span class="chain-pill " title="1,284 records across 2 pipelines · no chain verification recorded"><span class="dot pulse"></span>Envelopes readable · 1,284 records</span>
+
+  <div class="theme-toggle" role="group" aria-label="Color theme">
+    <button type="button" data-theme-set="light" aria-pressed="false" title="Light theme">&#9728;</button>
+    <button type="button" data-theme-set="dark" aria-pressed="false" title="Dark theme">&#9789;</button>
+  </div>
+</nav>
+<main class="page">
+
+<div class="page-head">
+  <h1>Factory Floor</h1>
+  <span class="sub" id="live-indicator" data-kind="index"><span class="dot pulse live"></span><span class="live-text">live · updated 0s ago</span></span>
+</div>
+
+
+
+<section class="yourmove clear">
+  <div>
+    <div class="eyebrow"><span class="dot"></span>Needs your move</div>
+    <div class="title">Nothing is waiting on you</div>
+    <div class="desc">Every pipeline in the universe is either working or finished. The factory will say so here the moment that changes.</div>
+  </div>
+  <div class="side"></div>
+</section>
+
+
+
+<div class="card kpis">
+  
+  <div class="kpi ">
+    <div class="label micro">Evidence chain</div>
+    <div class="value"><span class="dot"></span>Readable</div>
+    
+    <div class="note">1,284 records across 2 pipelines · no chain verification recorded</div>
+  </div>
+  
+  <div class="kpi ">
+    <div class="label micro">First-pass yield</div>
+    <div class="value">75<span class="unit">%</span></div>
+    
+    <div class="note">3 of 4 first reviews, all history</div>
+  </div>
+  
+  <div class="kpi ">
+    <div class="label micro">Operator time / ticket</div>
+    <div class="value unmeasured">—</div>
+    
+    <div class="note">not measured — the read model records no operator time (0 pipelines owe you a move)</div>
+  </div>
+  
+  <div class="kpi ">
+    <div class="label micro">Spend today</div>
+    <div class="value unmeasured">—</div>
+    <div class="meter"></div>
+    <div class="note">no daily window or cap in the read model — factory total, all history: $412.80</div>
+  </div>
+  
+</div>
+
+<div class="section-head">
+  <span class="micro">Pipelines</span><span class="count">2</span>
+  <span class="seg" role="group" aria-label="Filter pipelines by state">
+    
+    <a href="/?view=all" data-filter="all" aria-pressed="true">All<span class="n">2</span></a>
+    
+    <a href="/?view=inflight" data-filter="inflight" aria-pressed="false">In flight<span class="n">1</span></a>
+    
+    <a href="/?view=yourmove" data-filter="yourmove" aria-pressed="false">Your move<span class="n">0</span></a>
+    
+    <a href="/?view=merged" data-filter="merged" aria-pressed="false">Merged<span class="n">1</span></a>
+    
+    <a href="/?view=terminal" data-filter="terminal" aria-pressed="false">Terminal<span class="n">0</span></a>
+    
+  </span>
+</div>
+<p class="sr-only" id="filter-status" aria-live="polite"></p>
+
+
+<div class="card table">
+  <div class="thead" role="row">
+    <span class="micro">Pipeline</span><span class="micro">Tier</span><span class="micro">Progress</span>
+    <span class="micro">State</span><span class="micro money">Spend</span>
+    <span class="micro age">Age</span><span></span>
+  </div>
+  
+  
+  <div class="prow">
+  <a class="row" data-request-id="0193c9e4-7f3a-7000-8000-00000000f101" data-fingerprint="in-flight|planning|3|1766992900000000|architect:done:,critique:held:2/4 · 1 hold,pm:pending:,tickets:pending:,happy-gate:pending:,product:pending:|fresh|1766992900000000|1766992900000000|false" data-state="inflight" href="/runs/0193c9e4-7f3a-7000-8000-00000000f101">
+    
+    <span class="name"><span class="id" title="0193c9e4-7f3a-7000-8000-00000000f101">MAMBO-8-01 · run 1 · 0193c9e4</span><div class="title" title="docs/tickets/phase-8/MAMBO-8-01-factory-floor-dashboard.md">factory floor dashboard</div></span>
+    <span class="tier" title="tier-2">T2</span>
+    <span class="strip">
+      <span class="seg-dot done" data-tip="architect: done, attempt 1" tabindex="0"></span><span class="seg-dot refused" data-tip="critique: held, attempt 2 of 4, 1 hold" tabindex="0"></span><span class="seg-dot pending" data-tip="pm: pending" tabindex="0"></span><span class="seg-dot pending" data-tip="tickets: pending" tabindex="0"></span><span class="seg-dot pending" data-tip="happy-gate: pending" tabindex="0"></span><span class="seg-dot pending" data-tip="product: pending" tabindex="0"></span>
+      
+    </span>
+    <span><span class="pill working" title="planning · in critique for 1m"><span class="dot pulse"></span>Working</span></span>
+    <span class="money" title="attributed model spend">-</span>
+    <span class="age" title="2025-12-29T07:20:00Z">3m ago</span>
+    <span class="chev" aria-hidden="true">›</span>
+  </a>
+  <details class="prow-x">
+    <summary class="prow-toggle" title="status preview"><span class="chev-x" aria-hidden="true">›</span><span class="sr-only">Status preview for MAMBO-8-01 run 1 (0193c9e4)</span></summary>
+    <div class="prow-panel" data-preview="working">
+      <div class="prow-head">
+        <span class="prow-title">Working — in critique for 1m</span>
+        
+        <span class="prow-meta"><span class="fact">stage <b>critique · 2/4 · 1 hold</b></span><span class="fact">spend <b>—</b></span><span class="fact">liveness <b>live — last signal 1m ago</b></span></span>
+      </div>
+      
+      
+      
+      
+      
+      <a class="prow-open" href="/runs/0193c9e4-7f3a-7000-8000-00000000f101">Open run →</a>
+    </div>
+  </details>
+  </div>
+  
+  
+  <div class="prow">
+  <a class="row" data-request-id="0193c9e4-7f3a-7000-8000-00000000f104" data-fingerprint="terminal|completed|3|1766992900000000" data-state="merged" href="/runs/0193c9e4-7f3a-7000-8000-00000000f104">
+    
+    <span class="name"><span class="id" title="0193c9e4-7f3a-7000-8000-00000000f104">MAMBO-7-11 · run 1 · 0193c9e4</span><div class="title" title="docs/tickets/phase-7/MAMBO-7-11-transcript-window.md">transcript window</div></span>
+    <span class="tier" title="tier-2">T2</span>
+    <span class="strip">
+      
+      
+    </span>
+    <span><span class="stamp-merged" title="completed">MERGED</span></span>
+    <span class="money" title="attributed model spend">-</span>
+    <span class="age" title="2025-12-29T07:20:00Z">3m ago</span>
+    <span class="chev" aria-hidden="true">›</span>
+  </a>
+  <details class="prow-x">
+    <summary class="prow-toggle" title="status preview"><span class="chev-x" aria-hidden="true">›</span><span class="sr-only">Status preview for MAMBO-7-11 run 1 (0193c9e4)</span></summary>
+    <div class="prow-panel" data-preview="disposed">
+      <div class="prow-head">
+        <span class="prow-title">Recorded decision</span>
+        <span class="pill resolved">accepted</span>
+        <span class="prow-meta"><span class="fact">author <b>operator/mario-guerra</b></span><span class="fact">recorded <b>1m ago</b></span><span class="fact">spend <b>—</b></span></span>
+      </div>
+      
+      <ul class="prow-why">
+        <li>—</li>
+      </ul>
+      
+      
+      
+      <p class="prow-note">open the run for the full rationale</p>
+      
+      <a class="prow-open" href="/runs/0193c9e4-7f3a-7000-8000-00000000f104">Open run →</a>
+    </div>
+  </details>
+  </div>
+  
+</div>
+
+
+</main>
+<script src="/assets/floor.js" defer></script>
+<script src="/assets/live.js" defer></script>
+</body>
+</html>

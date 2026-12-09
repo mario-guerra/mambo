@@ -38,17 +38,22 @@ pub(crate) struct FirstPassYield {
 }
 
 impl FirstPassYield {
-    /// The standing KPI line: "first-pass yield: X% (N of M first
-    /// reviews)" — honest about an empty population instead of
-    /// fabricating a percentage.
-    pub(crate) fn line(&self) -> String {
+    /// MAMBO-8-01 KPI card: the bare percentage, rounded as the standing
+    /// line rounds it. `-` for an empty population — never a fabricated
+    /// figure.
+    pub(crate) fn percent_text(&self) -> String {
         if self.first_reviews == 0 {
-            return "first-pass yield: n/a (0 of 0 first reviews)".to_owned();
+            return "-".to_owned();
         }
         #[allow(clippy::cast_precision_loss)]
         let percent = (self.go_count as f64 / self.first_reviews as f64) * 100.0;
+        format!("{percent:.0}")
+    }
+
+    /// The population behind the figure, always stated.
+    pub(crate) fn population_note(&self) -> String {
         format!(
-            "first-pass yield: {percent:.0}% ({} of {} first reviews)",
+            "{} of {} first reviews, all history",
             self.go_count, self.first_reviews
         )
     }
@@ -92,29 +97,32 @@ mod tests {
     }
 
     #[test]
-    fn line_renders_percentage_count_and_population() {
+    fn percent_renders_the_rounded_figure_with_its_population() {
         let kpi = FirstPassYield {
             go_count: 3,
             first_reviews: 39,
         };
-        assert_eq!(kpi.line(), "first-pass yield: 8% (3 of 39 first reviews)");
+        assert_eq!(kpi.percent_text(), "8");
+        assert_eq!(kpi.population_note(), "3 of 39 first reviews, all history");
     }
 
     #[test]
-    fn line_renders_one_hundred_percent_when_every_first_review_was_go() {
+    fn percent_renders_one_hundred_when_every_first_review_was_go() {
         let kpi = FirstPassYield {
             go_count: 2,
             first_reviews: 2,
         };
-        assert_eq!(kpi.line(), "first-pass yield: 100% (2 of 2 first reviews)");
+        assert_eq!(kpi.percent_text(), "100");
+        assert_eq!(kpi.population_note(), "2 of 2 first reviews, all history");
     }
 
     #[test]
-    fn line_is_honest_about_an_empty_population() {
+    fn percent_is_honest_about_an_empty_population() {
         let kpi = FirstPassYield {
             go_count: 0,
             first_reviews: 0,
         };
-        assert_eq!(kpi.line(), "first-pass yield: n/a (0 of 0 first reviews)");
+        assert_eq!(kpi.percent_text(), "-");
+        assert_eq!(kpi.population_note(), "0 of 0 first reviews, all history");
     }
 }

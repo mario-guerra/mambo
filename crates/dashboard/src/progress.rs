@@ -460,6 +460,45 @@ pub(crate) fn run_progress(
     })
 }
 
+/// MAMBO-8-01: the execution plane a pipeline *will* run, every stage
+/// pending. The mockup's run view always shows both planes; a plan that
+/// has not dispatched yet therefore renders its execution plane from the
+/// declared execution stage order (the same frozen constant the live
+/// strip is built from) with nothing claimed about any stage. No
+/// evidence is implied: every node is `pending`, carries no link and
+/// opens no panel.
+/// MAMBO-8-01 (C1): the declared planning order with nothing claimed —
+/// the planning plane of a plan run whose progress the read model has
+/// not computed (no recorded stage facts at all). Every node is pending,
+/// so the plane states the shape of the pipeline and claims no work.
+pub(crate) fn unrecorded_planning_segments() -> Vec<SegmentView> {
+    PLANNING_PIPELINE
+        .iter()
+        .map(|name| SegmentView {
+            name,
+            state: "pending",
+            label: String::new(),
+            title: format!("{name}: nothing recorded"),
+            pulse: false,
+            link: None,
+        })
+        .collect()
+}
+
+pub(crate) fn undispatched_execution_segments() -> Vec<SegmentView> {
+    EXECUTION_PIPELINE
+        .iter()
+        .map(|name| SegmentView {
+            name,
+            state: "pending",
+            label: String::new(),
+            title: format!("{name}: not dispatched"),
+            pulse: false,
+            link: None,
+        })
+        .collect()
+}
+
 /// MAMBO-5-12 (AC1/AC2): the plan plane of the unified pipeline strip —
 /// the run's canonical planning segments merged, in canonical order, with
 /// every pipeline-adjacent planning stage the run actually recorded facts
@@ -621,7 +660,7 @@ pub(crate) fn action_banner(summary: &RunSummary, progress: Option<&ProgressView
                     other.label()
                 ),
             },
-            command: format!("mambo escalation resolve {request_id} --decision accept|reject ..."),
+            command: escalation_resolve_command(request_id),
             next: String::new(),
         },
         Queue::Terminal => ActionBanner {
@@ -631,6 +670,13 @@ pub(crate) fn action_banner(summary: &RunSummary, progress: Option<&ProgressView
             next: String::new(),
         },
     }
+}
+
+/// MAMBO-8-01 D2: the disposition command for one escalated run — the
+/// single spelling both the action banner and the escalation card
+/// render, so the operator is never shown two different verbs.
+pub(crate) fn escalation_resolve_command(request_id: &str) -> String {
+    format!("mambo escalation resolve {request_id} --decision accept|reject ...")
 }
 
 /// The working-family sentence names what is running: the pulsing stage

@@ -1839,15 +1839,51 @@ impl RunsStore {
         if request_ids.is_empty() {
             return Ok(HashMap::new());
         }
+        Ok(self
+            .latest_envelope_facts(request_ids)
+            .await?
+            .into_iter()
+            .map(|(request_id, facts)| (request_id, facts.stages))
+            .collect())
+    }
+
+    /// MAMBO-8-01 (D10) — the stage facts *and* the recorded outcome of
+    /// each run's newest stored envelope, from the one batched query
+    /// [`RunsStore::stage_facts`] already issues (never per-run). The
+    /// listing's status previews therefore cost no additional read.
+    /// Decoded tolerantly: an unreadable envelope contributes empty
+    /// facts and an empty outcome, never an error.
+    ///
+    /// # Errors
+    ///
+    /// [`RunsError::Database`] on connection/query failure.
+    pub async fn latest_envelope_facts(
+        &self,
+        request_ids: &[String],
+    ) -> Result<HashMap<String, EnvelopeFacts>, RunsError> {
+        if request_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
         let rows = sqlx::query(LATEST_ENVELOPES_SQL)
             .bind(request_ids)
             .fetch_all(&self.pool)
             .await?;
-        let mut facts: HashMap<String, Vec<StageFact>> = HashMap::new();
+        let mut facts: HashMap<String, EnvelopeFacts> = HashMap::new();
         for row in &rows {
             let request_id: String = row.try_get("request_id")?;
             let envelope: Vec<u8> = row.try_get("envelope")?;
-            facts.insert(request_id, stage_facts_from_envelope(&envelope));
+            let rationale: Option<Vec<u8>> = row.try_get("rationale")?;
+            let mut outcome = latest_outcome_from_envelope(&envelope);
+            if let Some(disposition) = outcome.disposition.as_mut() {
+                disposition.rationale = rationale.as_deref().map(excerpt_text).unwrap_or_default();
+            }
+            facts.insert(
+                request_id,
+                EnvelopeFacts {
+                    stages: stage_facts_from_envelope(&envelope),
+                    outcome,
+                },
+            );
         }
         Ok(facts)
     }
@@ -1928,6 +1964,56 @@ fn stage_facts_from_envelope(bytes: &[u8]) -> Vec<StageFact> {
         .collect()
 }
 
+/// MAMBO-8-01 (D10) — the newest envelope's recorded outcome, decoded by
+/// the same strict schema reader the run page uses, so the index and the
+/// run page quote one source. An envelope no validator accepts yields the
+/// default outcome (the row then says what it does know and no more).
+fn latest_outcome_from_envelope(bytes: &[u8]) -> LatestOutcome {
+    let Some(envelope) = LatestEnvelope::parse(bytes) else {
+        return LatestOutcome::default();
+    };
+    LatestOutcome {
+        status: envelope.outcome_status().as_str().to_owned(),
+        escalation: envelope
+            .escalation_parts()
+            .map(|(gate, iterations, defects, disposition)| EscalationFacts {
+                gate,
+                iterations,
+                defects,
+                ruling: disposition
+                    .as_ref()
+                    .map(|ruled| ruled.ruling.clone())
+                    .unwrap_or_default(),
+                ruling_author: disposition
+                    .as_ref()
+                    .map(|ruled| ruled.author.clone())
+                    .unwrap_or_default(),
+            }),
+        disposition: envelope
+            .disposition_resolution()
+            .map(|resolution| DispositionFacts {
+                author: resolution.author.clone(),
+                artifact_digest: resolution.artifact_digest.clone(),
+                resolves_evidence_seq: resolution.resolves_evidence_seq,
+                // Filled by the listing query's join, when the store has
+                // the document; the envelope itself carries no prose.
+                rationale: String::new(),
+            }),
+    }
+}
+
+/// MAMBO-8-01 (D11) — text from a byte-bounded artifact excerpt. The
+/// slice is cut by the database at a byte count, so its tail may land
+/// inside a multi-byte character; the partial tail is dropped rather
+/// than rendered as a replacement glyph. Non-text content yields
+/// whatever prefix is valid, which the caller is free to show or not.
+fn excerpt_text(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_owned(),
+        Err(error) => String::from_utf8_lossy(&bytes[..error.valid_up_to()]).into_owned(),
+    }
+}
+
 /// RFC 3339 → UTC, or `None` on any malformation (tolerance, not error).
 fn parse_stage_timestamp(value: &serde_json::Value) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(value.as_str()?)
@@ -1952,6 +2038,58 @@ pub struct StageFact {
     pub attempts: u64,
     pub started_at: DateTime<Utc>,
     pub ended_at: DateTime<Utc>,
+}
+
+/// MAMBO-8-01 (D10) — the outcome a run's newest stored envelope records,
+/// read for the index's per-row status preview. Carried by the same
+/// batched envelope read the stage strip already performs, so the index
+/// costs no extra query. Every field is the envelope's own text; an
+/// unreadable envelope yields the default (all empty), never an error.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct LatestOutcome {
+    /// `outcome.status` verbatim (`accepted`, `rejected`, `escalated`, …).
+    pub status: String,
+    /// `outcome.escalation`, when the record carries one.
+    pub escalation: Option<EscalationFacts>,
+    /// `outcome.disposition` (v2), when the record carries one.
+    pub disposition: Option<DispositionFacts>,
+}
+
+/// The escalation an envelope records: the gate it stopped at, how many
+/// iterations it took, the defect strings verbatim and — when a human
+/// already ruled inside the same record — that ruling.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct EscalationFacts {
+    pub gate: String,
+    pub iterations: u32,
+    pub defects: Vec<String>,
+    /// The ruling folded into the escalation record; empty while the
+    /// escalation is unanswered.
+    pub ruling: String,
+    pub ruling_author: String,
+}
+
+/// The disposition an envelope records: who ruled, the CAS artifact
+/// carrying the rationale, and (MAMBO-8-01 D11) the head of that
+/// rationale, joined in by the same batched listing query so a row can
+/// state *why* without a read of its own. Empty when the disposition
+/// names no artifact or the artifact is not in the store — honestly
+/// unknown, never guessed.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct DispositionFacts {
+    pub author: String,
+    pub artifact_digest: String,
+    pub resolves_evidence_seq: u64,
+    pub rationale: String,
+}
+
+/// MAMBO-8-01 (D10) — everything one run's newest stored envelope tells
+/// the listing: the stage facts the progress strip draws and the outcome
+/// the row preview explains.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct EnvelopeFacts {
+    pub stages: Vec<StageFact>,
+    pub outcome: LatestOutcome,
 }
 
 /// MAMBO-5-04 — one durable execution-operation row: written at dispatch
@@ -2138,6 +2276,11 @@ pub enum TimelineEvent {
         author: String,
         resolves_evidence_seq: u64,
         resolves_record_hash: String,
+        /// MAMBO-8-01 (D6): `outcome.status` of the record that carries
+        /// this disposition — the ruling as the evidence states it. A
+        /// re-armed run's current queue sub-status is a different fact
+        /// and must never be read as the decision.
+        record_status: String,
     },
     /// A record whose outcome measures narrate a resume basis (SALSA-3-39
     /// `resume-basis: ` grammar; gap #74 adds the optional fresh-pin
@@ -2332,10 +2475,34 @@ const DISPATCHED_EXECUTIONS_SQL: &str = "SELECT request_id::text AS request_id \
 /// MAMBO-5-04 — the newest stored envelope per requested run, one batched
 /// query for the whole listing. Decoded tolerantly in Rust (an unreadable
 /// envelope yields no stage facts, never an error). `SELECT` only.
-const LATEST_ENVELOPES_SQL: &str = "SELECT DISTINCT ON (request_id) \
+///
+/// MAMBO-8-01 (D11) — the same statement now also carries the head of the
+/// disposition rationale, so a listing row can answer *why* a run was
+/// ruled on without a second read. The join stays inside the one query:
+/// the inner `DISTINCT ON` still picks the newest envelope per run, and
+/// only those few rows are matched against the CAS.
+///
+/// Two deliberate choices keep this total — a malformed row must never
+/// fault the whole floor:
+/// - the digest is lifted with a POSIX match over `encode(envelope,
+///   'escape')`, which cannot raise the way `convert_from`/`::jsonb`
+///   can on a non-UTF-8 or non-JSON envelope; no match yields `NULL`,
+///   the `LEFT JOIN` yields no artifact, and the preview says `—`.
+///   `artifact_digest` is the disposition's field alone in every
+///   envelope schema version, so the match is unambiguous.
+/// - the excerpt is a *byte* slice of the stored content, decoded (and
+///   trimmed back to a character boundary) in Rust, so a binary or
+///   truncated artifact cannot raise either.
+const LATEST_ENVELOPES_SQL: &str = "SELECT latest.request_id, latest.envelope, \
+     substring(rationale.content FROM 1 FOR 600) AS rationale \
+     FROM (SELECT DISTINCT ON (request_id) \
      request_id::text AS request_id, envelope \
      FROM evidence_records WHERE request_id = ANY($1::uuid[]) \
-     ORDER BY request_id ASC, seq DESC";
+     ORDER BY request_id ASC, seq DESC) AS latest \
+     LEFT JOIN artifacts AS rationale \
+     ON rationale.digest = substring(encode(latest.envelope, 'escape') \
+     FROM '\"artifact_digest\"[[:space:]]*:[[:space:]]*\"(sha256:[0-9a-f]{64})\"') \
+     ORDER BY latest.request_id ASC";
 
 /// MAMBO-5-04 — durable per-stage operation rows for the requested runs.
 /// A row appears in state `dispatched` before the stage runner is invoked,
@@ -2839,6 +3006,7 @@ fn assemble_run_detail(
                 author: resolution.author.clone(),
                 resolves_evidence_seq: resolution.resolves_evidence_seq,
                 resolves_record_hash: resolution.resolves_record_hash.clone(),
+                record_status: latest.outcome_status().as_str().to_owned(),
             });
         }
     }
@@ -3856,6 +4024,58 @@ mod tests {
             SPEND_GROUPS_PRESENT_SQL
                 .contains("coalesce(nullif(i.declared_ticket_path, ''), 'unknown')")
         );
+    }
+
+    // --- MAMBO-8-01 (D11): the listing still costs exactly one read ----
+
+    /// The floor renders a preview under every row. The facts those
+    /// previews quote — stage facts, recorded outcome, and now the head
+    /// of the disposition rationale — must keep arriving in the *one*
+    /// statement the listing already issued. This test is the guard: if
+    /// anyone ever answers "why" with a second read (or a read per row),
+    /// it fails here rather than on the operator's index.
+    #[test]
+    fn the_listing_reads_envelopes_and_rationales_in_one_query() {
+        let source = include_str!("lib.rs");
+        let body = source
+            .split_once("pub async fn latest_envelope_facts(")
+            .expect("latest_envelope_facts is defined")
+            .1
+            .split_once("\n    /// MAMBO-5-04 — durable per-stage operation rows")
+            .expect("the next item follows it")
+            .0;
+        assert_eq!(
+            body.matches("sqlx::query").count(),
+            1,
+            "the listing's envelope read must stay a single statement"
+        );
+        assert_eq!(
+            body.matches(".fetch_").count(),
+            1,
+            "the listing's envelope read must stay a single round trip"
+        );
+        // One statement, and the rationale rides along inside it.
+        assert!(!LATEST_ENVELOPES_SQL.contains(';'));
+        assert!(LATEST_ENVELOPES_SQL.contains("LEFT JOIN artifacts"));
+        assert!(LATEST_ENVELOPES_SQL.contains("substring(rationale.content FROM 1 FOR 600)"));
+        // The digest match must stay total: no cast that can raise on a
+        // non-UTF-8 or non-JSON envelope.
+        assert!(LATEST_ENVELOPES_SQL.contains("encode(latest.envelope, 'escape')"));
+        assert!(!LATEST_ENVELOPES_SQL.contains("::jsonb"));
+        assert!(!LATEST_ENVELOPES_SQL.contains("convert_from"));
+    }
+
+    #[test]
+    fn a_byte_bounded_excerpt_drops_a_split_character() {
+        // "é" is two bytes; a 600-byte cut can land between them.
+        let mut bytes = b"# Disposition: REJECT (re-arm)\n- Gate: revi".to_vec();
+        bytes.push(0xC3);
+        assert_eq!(
+            excerpt_text(&bytes),
+            "# Disposition: REJECT (re-arm)\n- Gate: revi"
+        );
+        assert_eq!(excerpt_text("whole é text".as_bytes()), "whole é text");
+        assert_eq!(excerpt_text(&[]), "");
     }
 
     // --- MAMBO-5-04: tolerant stage-fact decode -------------------------

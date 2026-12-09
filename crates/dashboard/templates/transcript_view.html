@@ -9,7 +9,7 @@
 <p class="pipeline-strip">Execution pipeline:
   {% for stage in stages %}
   {% if !loop.first %}<span class="pipeline-arrow">→</span>{% endif %}
-  {% if let Some(attempt) = stage.attempt %}<a class="pipeline-link" href="/runs/{{ request_id|urlencode_strict }}/stages/{{ stage.stage_name }}/attempts/{{ attempt }}"><span class="badge {% if stage.current %}{{ stage.role_class }} pipeline-current{% else %}pipeline-dim{% endif %}" title="{{ stage.stage_name }}">{{ stage.role_label }}</span></a>{% else %}<span class="badge {% if stage.current %}{{ stage.role_class }} pipeline-current{% else %}pipeline-dim{% endif %}" title="{{ stage.stage_name }}">{{ stage.role_label }}</span>{% endif %}
+  {% if let Some(attempt) = stage.attempt %}<a class="pipeline-link" href="/runs/{{ request_id|urlencode_strict }}/stages/{{ stage.stage_name }}/attempts/{{ attempt }}"><span class="pill {% if stage.current %}{{ stage.role_class }} pipeline-current{% else %}pipeline-dim{% endif %}" title="{{ stage.stage_name }}">{{ stage.role_label }}</span></a>{% else %}<span class="pill {% if stage.current %}{{ stage.role_class }} pipeline-current{% else %}pipeline-dim{% endif %}" title="{{ stage.stage_name }}">{{ stage.role_label }}</span>{% endif %}
   {% endfor %}
 </p>
 {% endif %}

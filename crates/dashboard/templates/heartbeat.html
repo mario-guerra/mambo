@@ -1,6 +1,12 @@
-{# SALSA-3-41 heartbeat line: the liveness badge (state + relative
-   last-call age, existing severity colors) and an optional pre-formatted
-   summary (`text` is the caller's choice of index or detail line). #}
+{# SALSA-3-41 heartbeat line: the liveness state (state + relative
+   last-call age, existing severity emphasis) and an optional
+   pre-formatted summary (`text` is the caller's choice of index or
+   detail line).
+
+   MAMBO-8-01 D1: this is deliberately *not* a pill. The run header
+   carries exactly one status badge, which already reconciles liveness
+   with the queue row and the newest generation's recorded stop; a
+   second badge here could only repeat it or contradict it. #}
 {% macro line(beat, text) %}
-<span class="badge {{ beat.badge_class }}"{% if !beat.last_call_at.is_empty() %} title="{{ beat.last_call_at }}"{% endif %}>{{ beat.badge_label }}</span>{% if !text.is_empty() %} <span class="muted">{{ text }}</span>{% endif %}
+<span class="live-state {{ beat.badge_class }}"{% if !beat.last_call_at.is_empty() %} title="{{ beat.last_call_at }}"{% endif %}>{{ beat.badge_label }}</span>{% if !text.is_empty() %} <span class="muted">{{ text }}</span>{% endif %}
 {% endmacro %}

@@ -8,8 +8,8 @@
 {% block refresh %}{% if view.open %}<meta http-equiv="refresh" content="10">{% endif %}{% endblock %}
 
 {% block content %}
-<h1>Agent transcript — <span class="badge {{ view.role_class }}">{{ view.role_label }}</span> <span class="mono stage-raw">{{ view.stage_name }}</span> <span class="badge badge-sub">attempt {{ view.attempt }}</span>
-{% if view.open %}<span class="badge queue-in-flight">live</span>{% else %}<span class="badge queue-terminal">closed</span>{% endif %}</h1>
+<h1>Agent transcript — <span class="pill {{ view.role_class }}">{{ view.role_label }}</span> <span class="mono stage-raw">{{ view.stage_name }}</span> <span class="pill">attempt {{ view.attempt }}</span>
+{% if view.open %}<span class="pill working">live</span>{% else %}<span class="pill">closed</span>{% endif %}</h1>
 <p class="lineage">run <a class="mono" href="/runs/{{ view.request_id|urlencode_strict }}" title="{{ view.request_id }}">{{ view.request_id_short }}</a> · stage <span class="mono">{{ view.stage_id }}</span></p>
 {% call tview::pipeline(view.pipeline.as_slice(), view.request_id) %}{% endcall %}
 <p class="muted">Newest activity on top — line numbers count from the start of the window ({{ view.shown_chunks }} of {{ view.total_chunks }} chunk(s) shown).

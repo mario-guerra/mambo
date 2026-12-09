@@ -8,6 +8,20 @@
 {# MAMBO-5-12: bare segment chips — the unified pipeline strip renders
    each plane's segments with the exact chip markup the per-run strip
    uses (same states, same per-stage links). #}
+{# MAMBO-8-01: the same banner without the inline command — the focal
+   your-move card states the sentence here and renders the command once,
+   as the copyable block beneath it. Still exactly one banner. #}
+{% macro banner_bare(b) %}
+<span class="action-banner action-{{ b.family }}">{{ b.text }}{% if !b.next.is_empty() %} <span class="banner-next">{{ b.next }}</span>{% endif %}</span>
+{% endmacro %}
+
+{# MAMBO-8-01: the focal card states the sentence as its title, so the
+   banner element below it carries the guidance that follows it — or,
+   when the read model recorded none, the sub-status it does record. #}
+{% macro banner_next(b, sub_status) %}
+<span class="action-banner action-{{ b.family }}">{% if !b.next.is_empty() %}<span class="banner-next">{{ b.next }}</span>{% else %}recorded sub-status: {{ sub_status }}{% endif %}</span>
+{% endmacro %}
+
 {% macro chips(segments) %}
 <ul class="strip">
   {% for seg in segments %}
@@ -18,7 +32,7 @@
 
 {% macro strip(progress) %}
 {% if progress.resumed %}
-<span class="badge queue-in-flight">resumed</span>
+<span class="pill working">resumed</span>
 {% endif %}
 <ul class="strip">
   {% for seg in progress.segments %}
@@ -31,8 +45,8 @@
 <span class="stage-note" data-note-prefix="{{ progress.note_prefix }}" data-since="{{ progress.stage_since }}">{{ progress.stage_note }}</span>
 {% endif %}
 {% if progress.stalled %}
-<span class="badge badge-stalled">stalled — exceeds stage timeout</span>
+<span class="pill warn">stalled — exceeds stage timeout</span>
 {% else if progress.quiet %}
-<span class="badge badge-quiet">quiet — last signal {{ progress.last_signal_age }}</span>
+<span class="pill warn">quiet — last signal {{ progress.last_signal_age }}</span>
 {% endif %}
 {% endmacro %}

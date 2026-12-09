@@ -47,7 +47,9 @@
       indicator.classList.remove("reconnecting");
       if (text) {
         text.textContent =
-          "LIVE \u2014 refreshed " + fmtDur(Date.now() - lastOk) + " ago";
+          kind === "detail"
+            ? fmtDur(Date.now() - lastOk) + " ago"
+            : "live \u00b7 updated " + fmtDur(Date.now() - lastOk) + " ago";
       }
     }
     var notes = document.querySelectorAll("[data-since][data-note-prefix]");
@@ -91,10 +93,10 @@
         openIdx.push(i);
       }
     }
-    var newDepths = doc.querySelector("ul.depths");
-    var curDepths = document.querySelector("ul.depths");
-    if (newDepths && curDepths) {
-      curDepths.replaceWith(document.adoptNode(newDepths));
+    var newNav = doc.querySelector("nav.nav .chain-pill");
+    var curNav = document.querySelector("nav.nav .chain-pill");
+    if (newNav && curNav) {
+      curNav.replaceWith(document.adoptNode(newNav));
     }
     var adopted = document.adoptNode(newMain);
     curMain.replaceWith(adopted);
