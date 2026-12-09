@@ -479,6 +479,19 @@ enum EscalationCommand {
         /// defect; one grant per request.
         #[arg(long, value_name = "N")]
         grant_review_loops: Option<u32>,
+        /// Extend the REVIEW stage's own turn and wall-time caps by a
+        /// fixed 1.5x and re-run the review over the same pinned
+        /// artifacts (gap #88). Valid only with `--decision accept`, on an
+        /// escalated execute terminal at the review gate whose defects
+        /// carry a review-stage budget-stop marker (BudgetTurnCap or
+        /// BudgetWallTimeCap) and NOT a review-hold-exhaustion marker,
+        /// and only when the request has not already used its one
+        /// review-budget grant. The factor is fixed; mutually exclusive
+        /// with --grant-review-loops and --answer-clarifications. If the
+        /// extended review also dies on budget, the escalation re-fires
+        /// and is not grantable again.
+        #[arg(long)]
+        grant_review_budget: bool,
         /// Treat the disposition document as the operator's answers to a
         /// batched clarification escalation (gap #74) and resume the SAME
         /// planning run at the revise stage against a fresh checkout pin.
@@ -643,6 +656,7 @@ pub fn cli_main() -> ExitCode {
                     approver,
                     disposition_file,
                     grant_review_loops,
+                    grant_review_budget,
                     answer_clarifications,
                 },
         }) => escalation_resolve_command(
@@ -651,6 +665,7 @@ pub fn cli_main() -> ExitCode {
             &approver,
             &disposition_file,
             grant_review_loops,
+            grant_review_budget,
             answer_clarifications,
         ),
         Some(Command::Migrate { baseline }) => migrate_command(&baseline),
@@ -2371,12 +2386,14 @@ fn escalation_list_command(json_output: bool) -> ExitCode {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn escalation_resolve_command(
     request_id: &str,
     decision: EscalationDecision,
     approver: &str,
     disposition_file: &str,
     grant_review_loops: Option<u32>,
+    grant_review_budget: bool,
     answer_clarifications: bool,
 ) -> ExitCode {
     let fail = |failure: CommandFailure| {
@@ -2425,6 +2442,7 @@ fn escalation_resolve_command(
             approver,
             &disposition_bytes,
             grant_review_loops,
+            grant_review_budget,
             answer_clarifications,
             None,
         )
@@ -2465,6 +2483,14 @@ fn escalation_resolve_command(
                          invocation; watch with `mambo runs show {request_id}`"
                     );
                 }
+                Some(ResumeKind::ReviewBudget) => {
+                    println!(
+                        "submitted review-budget resume for {request_id}; the review stage \
+                         re-runs over the same pinned artifacts with its turn and wall-time \
+                         caps extended by {}; watch with `mambo runs show {request_id}`",
+                        orchestration::execution::resume::REVIEW_BUDGET_EXTENSION_LABEL
+                    );
+                }
                 Some(ResumeKind::PlanRevise) => {
                     println!(
                         "submitted answer-in-place planning resume for {request_id}; the run \
@@ -2482,7 +2508,8 @@ fn escalation_resolve_command(
 
 /// Which resume flavor an accept submitted: the SALSA-3-39 test-stage
 /// resume, the gap #73 fix-stage resume under a review-loop grant, the
-/// gap #79 re-arm of a recorded never-exercised grant, or the gap #74
+/// gap #79 re-arm of a recorded never-exercised grant, the gap #88
+/// review-stage resume under a review-budget grant, or the gap #74
 /// answer-in-place planning resume at the revise stage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResumeKind {
@@ -2498,6 +2525,10 @@ pub enum ResumeKind {
         /// The recorded grant the re-arm re-submits.
         granted_review_loops: u32,
     },
+    /// The gap #88 review-budget resume: the SAME take re-runs its review
+    /// stage over the same pinned artifacts with that stage's turn and
+    /// wall-time caps extended by the fixed grant factor.
+    ReviewBudget,
     /// The gap #74 answer-in-place planning resume at the revise stage.
     PlanRevise,
 }
@@ -2520,12 +2551,41 @@ fn validate_grant_flag(
         .map_err(CommandFailure::new)
 }
 
+/// Pure fail-closed validation of the budget-grant flag (gap #88): it
+/// pairs only with an accept and never rides with a review-loop grant —
+/// the two grants are independently capped at one each and resume
+/// DIFFERENT stages, so arming both at once has no meaning. Runs before
+/// any store is touched, so AC3(d) (`--decision reject`) is refused
+/// without a CAS write or an evidence append.
+fn validate_budget_grant_flag(
+    decision: EscalationDecision,
+    grant_review_loops: Option<u32>,
+    grant_review_budget: bool,
+) -> Result<(), CommandFailure> {
+    if !grant_review_budget {
+        return Ok(());
+    }
+    if decision != EscalationDecision::Accept {
+        return Err(CommandFailure::new(
+            "--grant-review-budget is valid only with --decision accept",
+        ));
+    }
+    if grant_review_loops.is_some() {
+        return Err(CommandFailure::new(
+            "--grant-review-budget and --grant-review-loops are mutually exclusive; a \
+             request may receive at most one of each, and they resume different stages",
+        ));
+    }
+    Ok(())
+}
+
 /// Pure fail-closed validation of the answer flag (gap #74): it pairs only
 /// with an accept and never rides with a review-loop grant (the flavors
 /// resume different workflows). Runs before any store is touched.
 fn validate_answer_flag(
     decision: EscalationDecision,
     grant_review_loops: Option<u32>,
+    grant_review_budget: bool,
     answer_clarifications: bool,
 ) -> Result<(), CommandFailure> {
     if !answer_clarifications {
@@ -2539,6 +2599,11 @@ fn validate_answer_flag(
     if grant_review_loops.is_some() {
         return Err(CommandFailure::new(
             "--answer-clarifications and --grant-review-loops are mutually exclusive",
+        ));
+    }
+    if grant_review_budget {
+        return Err(CommandFailure::new(
+            "--answer-clarifications and --grant-review-budget are mutually exclusive",
         ));
     }
     Ok(())
@@ -2578,6 +2643,24 @@ fn review_loop_grant_consumed(records: &[evidence::EvidenceRecord]) -> bool {
     orchestration::execution::resume::review_loop_grant_spent(parsed.iter(), None)
 }
 
+/// True when the chain's one-time review-budget grant (gap #88) is spent.
+/// Consumed by ARMING, not by use: any declared-v2 record carrying the
+/// grant measure spends it, so an extended review that dies on budget
+/// again is never grantable a second time. The cap is INDEPENDENT of the
+/// review-loop grant's — a request may receive at most one of each, and
+/// the two refusals fire on their own evidence.
+fn review_budget_grant_consumed(records: &[evidence::EvidenceRecord]) -> bool {
+    let parsed: Vec<EvidenceEnvelopeV2> = records
+        .iter()
+        .filter_map(|record| {
+            serde_json::from_slice::<EvidenceEnvelopeV2>(&record.envelope)
+                .ok()
+                .filter(|envelope| envelope.schema_version == EVIDENCE_SCHEMA_VERSION_V2)
+        })
+        .collect();
+    orchestration::execution::resume::review_budget_grant_spent(parsed.iter(), None)
+}
+
 /// Resolve flow (SALSA-2-14): observe the latest escalated record, persist
 /// the document CAS-first with operator-authored provenance, verify the
 /// stored row's immutable metadata exactly, then conditionally append the v2
@@ -2606,6 +2689,7 @@ pub async fn resolve_escalation_inner(
     approver: &str,
     disposition_bytes: &[u8],
     grant_review_loops: Option<u32>,
+    grant_review_budget: bool,
     answer_clarifications: bool,
     ingress_override: Option<&str>,
 ) -> Result<(String, i64, Option<ResumeKind>), CommandFailure> {
@@ -2620,7 +2704,13 @@ pub async fn resolve_escalation_inner(
     // Pure flag validation first: a malformed grant or answer flag touches
     // nothing.
     validate_grant_flag(decision, grant_review_loops)?;
-    validate_answer_flag(decision, grant_review_loops, answer_clarifications)?;
+    validate_budget_grant_flag(decision, grant_review_loops, grant_review_budget)?;
+    validate_answer_flag(
+        decision,
+        grant_review_loops,
+        grant_review_budget,
+        answer_clarifications,
+    )?;
     // N2: recording a disposition exercises resolve-escalation. The check
     // precedes every read and write — a refused resolution stores no CAS
     // document and appends no evidence.
@@ -2680,6 +2770,27 @@ pub async fn resolve_escalation_inner(
                     }
                 )));
             }
+            // Gap #88 parity: a review-budget grant is recorded on the
+            // resolution's own measures, so the durable intent — not the
+            // re-run's flag — decides the flavor; a disagreeing flag
+            // fails closed exactly like the loop grant's.
+            let recorded_budget_grant = match &latest {
+                LatestEnvelope::V2(envelope) => {
+                    orchestration::execution::resume::carries_review_budget_grant(envelope)
+                }
+                _ => false,
+            };
+            if grant_review_budget != recorded_budget_grant {
+                return Err(CommandFailure::new(format!(
+                    "this escalation was already resolved {}; re-run with a matching \
+                     invocation to re-submit its resume",
+                    if recorded_budget_grant {
+                        "with --grant-review-budget"
+                    } else {
+                        "without --grant-review-budget"
+                    }
+                )));
+            }
             let ingress_url = execution_ingress_url()?;
             // MAMBO-5-05: skew guard before the versioned re-submission.
             skew::preflight(&ingress_url).await?;
@@ -2689,7 +2800,15 @@ pub async fn resolve_escalation_inner(
             // re-arm key — the instance under the bare request-id key
             // already completed with that dead terminal.
             let rearm = rearm_resolved_escalation(&records, resolution.resolves_evidence_seq);
-            let workflow_key = if rearm {
+            // A review-budget resume (gap #88) also runs under its own
+            // deterministic key: the instance under the bare request-id
+            // key already completed with the budget-dead terminal.
+            let workflow_key = if recorded_budget_grant {
+                orchestration::execution::resume::review_budget_resume_workflow_key(
+                    request_uuid,
+                    &resolution.artifact_digest,
+                )
+            } else if rearm {
                 orchestration::execution::resume::rearm_resume_workflow_key(
                     request_uuid,
                     &resolution.artifact_digest,
@@ -2704,16 +2823,18 @@ pub async fn resolve_escalation_inner(
                 &resolution.artifact_digest,
                 latest_record.seq,
                 recorded_grant,
+                recorded_budget_grant,
             )
             .await?;
-            let kind = match (recorded_grant, rearm) {
-                (Some(granted), true) => ResumeKind::Rearm {
+            let kind = match (recorded_budget_grant, recorded_grant, rearm) {
+                (true, _, _) => ResumeKind::ReviewBudget,
+                (false, Some(granted), true) => ResumeKind::Rearm {
                     granted_review_loops: granted,
                 },
-                (Some(granted), false) => ResumeKind::Fix {
+                (false, Some(granted), false) => ResumeKind::Fix {
                     granted_review_loops: granted,
                 },
-                (None, _) => ResumeKind::Test,
+                (false, None, _) => ResumeKind::Test,
             };
             return Ok((
                 resolution.artifact_digest.clone(),
@@ -2787,6 +2908,40 @@ pub async fn resolve_escalation_inner(
             "request {request_id} already consumed its one-time review-loop grant; a \
              further escalation is not resumable — reject and resubmit the ticket instead"
         )));
+    }
+    // One review-budget grant per request (gap #88), consumed by ARMING:
+    // once any record carries the measure, the request has had its one
+    // extended review. An extended review that dies on budget again
+    // re-fires its escalation and is NOT grantable a second time. The cap
+    // is independent of the review-loop grant's, so this refusal fires on
+    // its own evidence and leaves a plain accept available.
+    if grant_review_budget && review_budget_grant_consumed(&records) {
+        return Err(CommandFailure::new(format!(
+            "request {request_id} already consumed its one-time review-budget grant; a \
+             further budget-terminal review is not grantable again — reject and resubmit \
+             the ticket instead"
+        )));
+    }
+    // Budget-grant eligibility (gap #88): the grant applies ONLY to an
+    // escalated execute terminal at the review gate whose defects carry a
+    // review-stage budget-stop marker and NOT the review-hold-exhaustion
+    // marker. A review-hold exhaustion is --grant-review-loops' subject,
+    // and a code- or fix-stage budget death escalates at its own gate;
+    // both refuse here. Fail closed before any write.
+    if grant_review_budget {
+        let grantable = match &latest {
+            LatestEnvelope::V2(envelope) => {
+                orchestration::execution::resume::grantable_review_budget_exhaustion(envelope)
+            }
+            _ => false,
+        };
+        if !grantable {
+            return Err(CommandFailure::new(
+                "--grant-review-budget applies only to escalated execute terminals at the \
+                 review gate whose defects carry a review-stage budget-stop marker \
+                 (BudgetTurnCap or BudgetWallTimeCap)",
+            ));
+        }
     }
     // Re-arm of a never-exercised grant (gap #79): the escalated terminal
     // carries the grant measure and a zero exercise count, so accepting it
@@ -2919,6 +3074,26 @@ pub async fn resolve_escalation_inner(
                      to test — reject instead"
                 )));
             }
+            if grant_review_budget {
+                // The resumed review re-reads the SAME verify report the
+                // budget-dead review consumed. It is recoverable from the
+                // escalated terminal's own checks ledger, so this is a
+                // pure read — but an unreadable one means the resume
+                // could never dispatch, and an accept must not strand the
+                // request with an acceptance it cannot honor.
+                let LatestEnvelope::V2(envelope) = &latest else {
+                    unreachable!("budget-grant eligibility established a v2 envelope above");
+                };
+                if let Err(error) =
+                    orchestration::execution::resume::latest_passing_verify_report(envelope)
+                {
+                    return Err(CommandFailure::new(format!(
+                        "granting review budget would re-run the review stage, but \
+                         {request_id} has no recoverable passing verify report ({error}); \
+                         there is nothing for the resumed review to read — reject instead"
+                    )));
+                }
+            }
             if effective_grant.is_some() {
                 // The resumed fix consumes the latest held review's
                 // findings artifact — it must already be durable.
@@ -3008,6 +3183,13 @@ pub async fn resolve_escalation_inner(
             Some(vec![
                 orchestration::plan_resume::clarification_answers_measure(&digest),
             ])
+        } else if grant_review_budget {
+            // Gap #88: the fixed extension is recorded on the resolution
+            // itself, so the chain names the grant and the disposition
+            // that authorized it before any resumed stage dispatches.
+            Some(vec![
+                orchestration::execution::resume::granted_review_budget_measure(),
+            ])
         } else {
             effective_grant.map(|granted| {
                 vec![orchestration::execution::resume::granted_review_loops_measure(granted)]
@@ -3045,7 +3227,14 @@ pub async fn resolve_escalation_inner(
         // A re-arm resume runs under its deterministic re-arm key: the
         // instance under the bare request-id key already completed with
         // the dead terminal this accept resolves (gap #79).
-        let workflow_key = if rearm_grant.is_some() {
+        let workflow_key = if grant_review_budget {
+            // Gap #88: likewise, the bare-key instance already completed
+            // with the budget-dead terminal this accept resolves.
+            orchestration::execution::resume::review_budget_resume_workflow_key(
+                request_uuid,
+                &digest,
+            )
+        } else if rearm_grant.is_some() {
             orchestration::execution::resume::rearm_resume_workflow_key(request_uuid, &digest)
         } else {
             request_uuid.to_string()
@@ -3057,16 +3246,18 @@ pub async fn resolve_escalation_inner(
             &digest,
             seq,
             effective_grant,
+            grant_review_budget,
         )
         .await?;
-        let kind = match (rearm_grant, effective_grant) {
-            (Some(granted), _) => ResumeKind::Rearm {
+        let kind = match (grant_review_budget, rearm_grant, effective_grant) {
+            (true, _, _) => ResumeKind::ReviewBudget,
+            (false, Some(granted), _) => ResumeKind::Rearm {
                 granted_review_loops: granted,
             },
-            (None, Some(granted)) => ResumeKind::Fix {
+            (false, None, Some(granted)) => ResumeKind::Fix {
                 granted_review_loops: granted,
             },
-            (None, None) => ResumeKind::Test,
+            (false, None, None) => ResumeKind::Test,
         };
         return Ok((digest, seq, Some(kind)));
     }
@@ -3244,12 +3435,14 @@ fn resume_request_uuid(request_id: &str) -> Result<Uuid, CommandFailure> {
 }
 
 /// Submits the durable resume for an accepted escalation: the test-stage
-/// resume (SALSA-3-39) or, when a review-loop grant rides along, the
-/// fix-stage resume (gap #73). The workflow key is the request id — or,
-/// for a re-armed never-exercised grant (gap #79), the deterministic
-/// re-arm key — so repeated sends attach to the same instance; a failure
-/// here leaves the disposition recorded, and re-running the command with
-/// the byte-identical document re-submits.
+/// resume (SALSA-3-39), the fix-stage resume when a review-loop grant
+/// rides along (gap #73), or the review-stage resume under a
+/// review-budget grant (gap #88). The workflow key is the request id —
+/// or, for a re-armed never-exercised grant (gap #79) or a review-budget
+/// grant, the matching deterministic key — so repeated sends attach to
+/// the same instance; a failure here leaves the disposition recorded, and
+/// re-running the command with the byte-identical document re-submits.
+#[allow(clippy::too_many_arguments)]
 async fn submit_resume(
     ingress_url: &str,
     workflow_key: &str,
@@ -3257,11 +3450,13 @@ async fn submit_resume(
     disposition_digest: &str,
     disposition_seq: i64,
     granted_review_loops: Option<u32>,
+    granted_review_budget: bool,
 ) -> Result<(), CommandFailure> {
     let request = orchestration::execution::resume::ExecutionResumeRequest {
         request_id,
         disposition_digest: disposition_digest.to_owned(),
         granted_review_loops,
+        granted_review_budget,
     };
     let url = format!(
         "{}/ExecutionResumeWorkflow/{}/resume/send",
@@ -4685,12 +4880,30 @@ fn execution_consistency_command(
             return ExitCode::FAILURE;
         }
     };
-    let report = check_execution(&ExecutionObservation {
+    let mut report = check_execution(&ExecutionObservation {
         envelope,
         claimed_result_tree: claimed,
         claimed_tree_resolves: resolves,
         mutations: &mutations,
     });
+    // SALSA-3-45: a granted resume must chain verifiably. Every
+    // review-budget grant in the chain must carry the ratified fixed
+    // factor and cite the accepted disposition that authorized it, and
+    // the one-grant cap must hold.
+    let chain: Vec<EvidenceEnvelopeV2> = records
+        .iter()
+        .filter_map(|record| {
+            serde_json::from_slice::<EvidenceEnvelopeV2>(&record.envelope)
+                .ok()
+                .filter(|parsed| parsed.schema_version == EVIDENCE_SCHEMA_VERSION_V2)
+        })
+        .collect();
+    report
+        .issues
+        .extend(consistency::execution::review_budget_grant_issues(&chain));
+    if !report.issues.is_empty() {
+        report.status = "fail";
+    }
     // The credentials section (SALSA-2-13) rides on both consistency legs:
     // publication state is bound to execution requests, and credential
     // defects must surface wherever an operator checks consistency.
@@ -7398,6 +7611,7 @@ actions = ["append-evidence"]
                     document,
                     None,
                     false,
+                    false,
                     None,
                 )
                 .await
@@ -7424,6 +7638,7 @@ actions = ["append-evidence"]
                     "operator/mario",
                     document,
                     None,
+                    false,
                     false,
                     None,
                 )
@@ -7494,6 +7709,7 @@ actions = ["append-evidence"]
                     approver,
                     disposition_file,
                     grant_review_loops: None,
+                    grant_review_budget: false,
                     answer_clarifications: false,
                 }
             }) if request_id == REQUEST_ID
@@ -7843,6 +8059,7 @@ actions = ["append-evidence"]
                     document,
                     None,
                     false,
+                    false,
                     None,
                 )
                 .await
@@ -7869,6 +8086,7 @@ actions = ["append-evidence"]
                     "operator/mario",
                     document,
                     None,
+                    false,
                     false,
                     None,
                 )
@@ -7980,6 +8198,7 @@ actions = ["append-evidence"]
                     b"# Disposition\n\nRejected: requires a new planning run.\n",
                     None,
                     false,
+                    false,
                     None,
                 )
                 .await
@@ -8018,6 +8237,7 @@ actions = ["append-evidence"]
                     "operator/mario",
                     document,
                     None,
+                    false,
                     false,
                     None,
                 )
@@ -9189,22 +9409,139 @@ actions = ["append-evidence"]
         assert!(!rearm_resolved_escalation(&records, 9), "absent record");
     }
 
+    // ---------------- review-budget grant (gap #88) ----------------
+
+    /// AC3(d) and AC4: the budget grant pairs only with an accept, and
+    /// never rides with the review-loop grant or an answer round. Every
+    /// refusal is pure — it fires before any store is touched, so a
+    /// rejected invocation writes no CAS document and appends no evidence.
+    #[test]
+    fn budget_grant_flag_pairs_only_with_accept_and_never_with_another_grant() {
+        use super::{validate_answer_flag, validate_budget_grant_flag};
+        // No flag: everything passes through untouched.
+        assert!(validate_budget_grant_flag(EscalationDecision::Accept, None, false).is_ok());
+        assert!(validate_budget_grant_flag(EscalationDecision::Reject, Some(2), false).is_ok());
+        assert!(validate_budget_grant_flag(EscalationDecision::Accept, None, true).is_ok());
+
+        // AC3(d): --decision reject refuses the grant outright.
+        let rejected =
+            validate_budget_grant_flag(EscalationDecision::Reject, None, true).unwrap_err();
+        assert!(
+            rejected.message.contains("--decision accept"),
+            "{}",
+            rejected.message
+        );
+
+        // AC4: the two grants are independently capped and resume
+        // different stages, so arming both at once is meaningless.
+        let mixed =
+            validate_budget_grant_flag(EscalationDecision::Accept, Some(1), true).unwrap_err();
+        assert!(
+            mixed.message.contains("mutually exclusive"),
+            "{}",
+            mixed.message
+        );
+
+        // The answer-in-place flag refuses it too.
+        let answered =
+            validate_answer_flag(EscalationDecision::Accept, None, true, true).unwrap_err();
+        assert!(
+            answered.message.contains("mutually exclusive"),
+            "{}",
+            answered.message
+        );
+    }
+
+    /// AC3(c) and AC4: the budget grant is consumed by ARMING anywhere in
+    /// the chain, and its cap is independent of the review-loop grant's —
+    /// a spent loop grant leaves the budget grant available, and the
+    /// reverse holds too.
+    #[test]
+    fn consumed_review_budget_grants_are_detected_independently_of_loop_grants() {
+        use super::{review_budget_grant_consumed, review_loop_grant_consumed};
+        assert!(!review_budget_grant_consumed(&[]));
+
+        let plain = grant_probe_record(1, Some(vec!["resume-basis: HumanVerdict abc".to_owned()]));
+        let mut garbage = grant_probe_record(2, None);
+        garbage.envelope = b"{not json".to_vec();
+        let budget = grant_probe_record(
+            3,
+            Some(vec![
+                "resume-basis: HumanVerdict abc".to_owned(),
+                "granted-review-budget: 1.5x".to_owned(),
+            ]),
+        );
+        assert!(!review_budget_grant_consumed(&[plain.clone(), garbage]));
+        assert!(review_budget_grant_consumed(&[
+            plain.clone(),
+            budget.clone()
+        ]));
+        // AC4: the budget grant does not spend the loop grant.
+        assert!(!review_loop_grant_consumed(&[plain.clone(), budget]));
+
+        // ...and a spent loop grant does not spend the budget grant.
+        let loops = grant_probe_record(
+            4,
+            Some(vec![
+                "resume-basis: HumanVerdict abc".to_owned(),
+                "granted-review-loops: 2".to_owned(),
+            ]),
+        );
+        assert!(review_loop_grant_consumed(&[plain.clone(), loops.clone()]));
+        assert!(!review_budget_grant_consumed(&[plain, loops]));
+    }
+
+    /// AC6: the flag's help text documents every validity condition an
+    /// operator must satisfy, so the refusal is never a surprise.
+    #[test]
+    fn budget_grant_help_documents_its_exact_validity_conditions() {
+        use clap::CommandFactory as _;
+        let help = super::Cli::command()
+            .find_subcommand_mut("escalation")
+            .expect("escalation subcommand exists")
+            .find_subcommand_mut("resolve")
+            .expect("resolve subcommand exists")
+            .render_long_help()
+            .to_string();
+        assert!(help.contains("--grant-review-budget"), "{help}");
+        for condition in [
+            "--decision accept",
+            "review gate",
+            "BudgetTurnCap",
+            "BudgetWallTimeCap",
+            "review-hold-exhaustion",
+            "1.5x",
+            "one",
+            "mutually exclusive",
+            "--grant-review-loops",
+            "--answer-clarifications",
+            "not grantable again",
+        ] {
+            assert!(
+                help.contains(condition),
+                "help text omits {condition:?}:\n{help}"
+            );
+        }
+    }
+
     // ---------------- answer-in-place resume (gap #74) ----------------
 
     #[test]
     fn answer_flag_pairs_only_with_accept_and_never_with_a_grant() {
         use super::validate_answer_flag;
         // No flag: everything passes through untouched.
-        assert!(validate_answer_flag(EscalationDecision::Accept, None, false).is_ok());
-        assert!(validate_answer_flag(EscalationDecision::Reject, Some(1), false).is_ok());
-        assert!(validate_answer_flag(EscalationDecision::Accept, None, true).is_ok());
-        let rejected = validate_answer_flag(EscalationDecision::Reject, None, true).unwrap_err();
+        assert!(validate_answer_flag(EscalationDecision::Accept, None, false, false).is_ok());
+        assert!(validate_answer_flag(EscalationDecision::Reject, Some(1), false, false).is_ok());
+        assert!(validate_answer_flag(EscalationDecision::Accept, None, false, true).is_ok());
+        let rejected =
+            validate_answer_flag(EscalationDecision::Reject, None, false, true).unwrap_err();
         assert!(
             rejected.message.contains("--decision accept"),
             "{}",
             rejected.message
         );
-        let mixed = validate_answer_flag(EscalationDecision::Accept, Some(2), true).unwrap_err();
+        let mixed =
+            validate_answer_flag(EscalationDecision::Accept, Some(2), false, true).unwrap_err();
         assert!(
             mixed.message.contains("mutually exclusive"),
             "{}",

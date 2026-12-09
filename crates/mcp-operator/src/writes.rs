@@ -646,6 +646,10 @@ impl Operator {
             &surface.principal.id,
             rationale.as_bytes(),
             grant_review_loops,
+            // SALSA-3-45: the MCP surface does not expose the
+            // review-budget grant; it is an operator-console decision
+            // made against the terminal's own evidence.
+            false,
             false,
             surface.config.ingress_url.as_deref(),
         )
@@ -661,6 +665,9 @@ impl Operator {
                     Some(mambo_cli::ResumeKind::Rearm {
                         granted_review_loops,
                     }) => json!({ "kind": "rearm", "granted_review_loops": granted_review_loops }),
+                    Some(mambo_cli::ResumeKind::ReviewBudget) => {
+                        json!({ "kind": "review-budget" })
+                    }
                     Some(mambo_cli::ResumeKind::PlanRevise) => json!({ "kind": "plan-revise" }),
                 };
                 let reason = format!(

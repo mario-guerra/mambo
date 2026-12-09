@@ -2382,6 +2382,60 @@ fn budget_refusals_map_to_the_established_taxonomy() {
     assert_eq!(error.taxonomy, FailureTaxonomy::Substantive);
 }
 
+/// Gap #88 AC1: a review-stage failure whose gateway recorded a budget
+/// stop leads with the budget cause and the served-request count; the
+/// agent exit and the stderr tail are demoted to labeled trailing
+/// context. A failure with no budget stop keeps today's exit-led message.
+/// The taxonomy mapping is unchanged in both cases.
+#[test]
+fn budget_terminal_detail_leads_with_the_stop_cause_and_consumption() {
+    let mut harness = Harness::new("review", WorkloadScript::Exit(1));
+    harness.facade.stop = FacadeStop {
+        requests_served: 12,
+        budget_stop: Some(BudgetStop::TurnCapExceeded),
+    };
+    let error = failure(harness.run().unwrap_err());
+    assert_eq!(error.taxonomy, FailureTaxonomy::BudgetTurnCap);
+    assert!(
+        error
+            .detail
+            .starts_with("turn cap exceeded after 12 gateway request(s); agent exit 1;"),
+        "budget-terminal detail must lead with the stop cause: {}",
+        error.detail
+    );
+    assert!(
+        error.detail.contains("stderr tail:"),
+        "stderr is demoted, not dropped: {}",
+        error.detail
+    );
+
+    // The wall-time variant leads with its own cause and consumption.
+    let mut harness = Harness::new("review", WorkloadScript::Exit(1));
+    harness.facade.stop = FacadeStop {
+        requests_served: 3,
+        budget_stop: Some(BudgetStop::WallTimeCapExceeded),
+    };
+    let error = failure(harness.run().unwrap_err());
+    assert_eq!(error.taxonomy, FailureTaxonomy::BudgetWallTimeCap);
+    assert!(
+        error
+            .detail
+            .starts_with("wall-time cap exceeded after 3 gateway request(s);"),
+        "wall-time detail must lead with its cause: {}",
+        error.detail
+    );
+
+    // A non-budget failure is unchanged: today's exit-led message exactly.
+    let mut harness = Harness::new("review", WorkloadScript::Exit(1));
+    let error = failure(harness.run().unwrap_err());
+    assert_eq!(error.taxonomy, FailureTaxonomy::Substantive);
+    assert!(
+        error.detail.starts_with("agent exited with 1:"),
+        "non-budget failures keep the established message: {}",
+        error.detail
+    );
+}
+
 #[test]
 fn revocation_failure_is_cleanup_bearing_but_not_primary() {
     let mut harness = Harness::new("code", WorkloadScript::CommitAndSucceed);

@@ -41,11 +41,12 @@ use super::engine::{
 use super::machine::{ExecStage, LoopLimits, NamedDigest, StageDispatch, TerminalOutcome};
 use super::persistence::ExecutionStateRepo;
 use super::resume::{
-    ExecutionResumeRequest, FixResumeFacts, ResumeFacts, admitted_ticket_digest,
-    dead_rearm_generations, fix_resume_priors, grantable_review_exhaustion,
-    latest_held_review_attempt, never_exercised_grant_terminal, recorded_review_loop_grant,
-    resumable_gate, review_loop_grant_spent, run_fix_resume, run_test_resume,
-    validate_granted_review_loops,
+    ExecutionResumeRequest, FixResumeFacts, ResumeFacts, ReviewBudgetResumeFacts,
+    admitted_ticket_digest, dead_rearm_generations, extended_review_cap, fix_resume_priors,
+    grantable_review_budget_exhaustion, grantable_review_exhaustion, latest_held_review_attempt,
+    latest_passing_verify_report, never_exercised_grant_terminal, recorded_review_loop_grant,
+    resumable_gate, review_budget_grant_spent, review_loop_grant_spent, run_fix_resume,
+    run_review_budget_resume, run_test_resume, validate_granted_review_loops,
 };
 use super::transcripts::PostgresTranscripts;
 use super::{ExecutionRequest, rearm_prior_take_findings, rearm_resume_checkpoint};
@@ -456,6 +457,11 @@ pub struct RunnerStageDriver {
     /// MAMBO-3-52: the rejected take's review-findings artifact digests a
     /// re-arm retry forwards into its code stage. Empty everywhere else.
     prior_take_findings: Vec<String>,
+    /// SALSA-3-45: armed only by a review-budget resume (gap #88). When
+    /// set, the REVIEW stage's loaded contract budgets are extended by the
+    /// fixed grant factor for this drive; every other stage, and every
+    /// other drive, runs the frozen contract unchanged.
+    extend_review_caps: bool,
 }
 
 impl RunnerStageDriver {
@@ -486,7 +492,21 @@ impl RunnerStageDriver {
             spans,
             resume_checkpoint,
             prior_take_findings,
+            extend_review_caps: false,
         }
+    }
+
+    /// SALSA-3-45: arm the fixed review-budget extension for this drive.
+    ///
+    /// The factor is not configurable and does not stack: the driver
+    /// extends the REVIEW stage's `max_agent_turns` and
+    /// `wall_time_seconds` on the loaded copy of the contract only. The
+    /// contract file on disk, the loop budgets, and every other stage are
+    /// untouched.
+    #[must_use]
+    pub const fn with_extended_review_caps(mut self) -> Self {
+        self.extend_review_caps = true;
+        self
     }
 
     async fn probabilistic_facade(
@@ -688,6 +708,16 @@ impl StageDriver for RunnerStageDriver {
         // the template ids with this execution's durable identity.
         contract.request_id = self.request_id;
         contract.stage_id = stage_id;
+        // SALSA-3-45: a review-budget grant extends ONLY the review
+        // stage's own turn and wall-time caps, by the fixed grant factor,
+        // on this loaded copy. The loop budgets are the machine's
+        // concern and stay exactly as they were.
+        if self.extend_review_caps && matches!(dispatch.stage, ExecStage::Review) {
+            contract.budgets.max_agent_turns =
+                contract.budgets.max_agent_turns.map(extended_review_cap);
+            contract.budgets.wall_time_seconds =
+                extended_review_cap(contract.budgets.wall_time_seconds);
+        }
         let inputs: BTreeMap<String, String> = dispatch
             .inputs
             .iter()
@@ -1435,6 +1465,216 @@ pub async fn drive_fix_resume(
             }
             Err(error) => Err(error),
         };
+    let result = match outcome {
+        Ok(terminal) => {
+            let status = match &terminal.outcome {
+                TerminalOutcome::Converged { .. } => "converged",
+                TerminalOutcome::Escalated { .. } => "escalated",
+            };
+            serde_json::from_slice(&terminal.envelope)
+                .map_err(|error| format!("terminal envelope is not JSON: {error}"))
+                .map(|envelope| ExecutionDispatchResponse {
+                    status: status.to_owned(),
+                    envelope,
+                    evidence_seq: terminal.evidence_seq,
+                    evidence_hash: terminal.evidence_hash,
+                })
+        }
+        Err(error) => Err(error),
+    };
+    close_pools(artifact_pool, factory_pool).await;
+    result
+}
+
+/// Recovers every fact a review-budget resume (gap #88) needs, and the
+/// target binding its driver runs against.
+///
+/// The shared chain walk establishes the accepted disposition and the
+/// escalated terminal it resolves; this adds the gap-#88 boundaries: the
+/// terminal must be a grantable review-stage budget exhaustion (review
+/// gate, review-stage budget-stop defect, no review-hold-exhaustion
+/// marker), the one-grant rule must hold (consumed by ARMING — a replay
+/// of this resume's own records cites the same disposition and passes),
+/// a completed operation must record the patch the dead review was
+/// judging, and the passing verify report that review consumed must be
+/// recoverable from the escalated terminal's own checks ledger. The
+/// ticket digest, test command and verify command recover exactly like
+/// the admitted run, so the resumed review re-reads the SAME pinned
+/// inputs.
+async fn review_budget_resume_facts(
+    request: &ExecutionResumeRequest,
+    runtime: &ExecutionRuntime,
+    config: &EngineConfig,
+    store: &ArtifactStore,
+    evidence_store: &EvidenceStore,
+    state: &ExecutionStateRepo,
+) -> Result<(ReviewBudgetResumeFacts, super::admission::TargetBinding), String> {
+    if request.granted_review_loops.is_some() {
+        return Err(format!(
+            "request {} carries both a review-budget grant and a review-loop grant; the \
+             two grants are independent and are never armed together",
+            request.request_id
+        ));
+    }
+    let (parsed, escalated) = accepted_resolution_target(request, evidence_store).await?;
+    if !grantable_review_budget_exhaustion(&escalated) {
+        return Err(format!(
+            "the accepted escalation of request {} is not grantable: a review-budget grant \
+             applies only to escalated execute terminals at the review gate whose defect is \
+             a review-stage budget stop",
+            request.request_id
+        ));
+    }
+    // One budget grant per request, consumed by ARMING (gap #88): any
+    // record carrying the measure under a DIFFERENT disposition spends
+    // it, so an extended review that dies on budget again is never
+    // grantable again. This resume's own replay cites the same
+    // disposition and passes — the appends below are idempotent.
+    if review_budget_grant_spent(parsed.iter().flatten(), Some(&request.disposition_digest)) {
+        return Err(format!(
+            "request {} already consumed its one-time review-budget grant; a further \
+             budget-terminal review is not grantable again",
+            request.request_id
+        ));
+    }
+    let ticket_digest = admitted_ticket_digest(&escalated)?;
+    let priors = fix_resume_priors(&escalated)?;
+    let verify_report_digest = latest_passing_verify_report(&escalated)?;
+    let patch_digest = state
+        .latest_completed_patch(request.request_id)
+        .await
+        .map_err(|error| format!("patch recovery failed: {error}"))?
+        .ok_or_else(|| {
+            format!(
+                "request {} escalated at gate review with no completed operation recording \
+                 a patch; there is no candidate for the resumed review to judge",
+                request.request_id
+            )
+        })?;
+    let registry_toml = std::fs::read(&runtime.test_commands_path).map_err(|error| {
+        format!(
+            "cannot read test-command registry {}: {error}",
+            runtime.test_commands_path.display()
+        )
+    })?;
+    let target_refs = escalated.provenance.target_refs.clone().unwrap_or_default();
+    let target = super::admission::parse_sole_target(&target_refs)
+        .map_err(|error| format!("target binding: {error:?}"))?;
+    let test_command_bytes =
+        super::test_commands::resolve_test_command(&registry_toml, &target.repository)
+            .map_err(|error| format!("test-command resolution failed: {error}"))?;
+    let test_command_digest = store
+        .put(
+            &test_command_bytes,
+            "application/json",
+            artifact_store::Provenance::Factory,
+        )
+        .await
+        .map_err(|error| format!("test-command persistence failed: {error}"))?;
+    let verify_registry_toml =
+        std::fs::read(&runtime.verification_profiles_path).map_err(|error| {
+            format!(
+                "cannot read verification-profile registry {}: {error}",
+                runtime.verification_profiles_path.display()
+            )
+        })?;
+    let verify_command_bytes = super::verification_profiles::resolve_verify_command(
+        &verify_registry_toml,
+        &target.repository,
+    )
+    .map_err(|error| format!("verify-command resolution failed: {error}"))?;
+    let verify_command_digest = store
+        .put(
+            &verify_command_bytes,
+            "application/json",
+            artifact_store::Provenance::Factory,
+        )
+        .await
+        .map_err(|error| format!("verify-command persistence failed: {error}"))?;
+    Ok((
+        ReviewBudgetResumeFacts {
+            escalated,
+            disposition_digest: request.disposition_digest.clone(),
+            limits: config.limits,
+            budget_usd: config.budget_usd,
+            ticket_digest,
+            test_command_digest,
+            verify_command_digest,
+            patch_digest,
+            verify_report_digest,
+            priors,
+        },
+        target,
+    ))
+}
+
+/// Drives one review-budget resume (gap #88) against production
+/// collaborators: locates the accepted disposition and the grantable
+/// review-stage budget exhaustion it resolves, recovers every dispatch
+/// input from durable sources, and re-runs the REVIEW stage over the same
+/// pinned artifacts under a driver armed with the fixed extended caps.
+/// Safe to replay: the narration append, the operation rows, the claims,
+/// and the latest-keyed terminal append are all idempotent under the
+/// durable request identity.
+pub async fn drive_review_budget_resume(
+    request: &ExecutionResumeRequest,
+    telemetry: Option<&Telemetry>,
+) -> Result<ExecutionDispatchResponse, String> {
+    let runtime = ExecutionRuntime::from_env()?;
+    let config = runtime.engine_config()?;
+
+    let spans = telemetry.and_then(|telemetry| {
+        let request_id = RequestId::from_bytes(*request.request_id.as_bytes())?;
+        let request_ref = RequestReference::new(request_id, None);
+        let workflow = telemetry.workflow_span(&request_ref);
+        Some(ExecutionSpans {
+            telemetry: telemetry.clone(),
+            request_ref,
+            workflow,
+        })
+    });
+
+    let artifact_pool = sqlx::PgPool::connect(&runtime.artifact_database_url)
+        .await
+        .map_err(|error| format!("artifact database connect failed: {error}"))?;
+    let factory_pool = sqlx::PgPool::connect(&runtime.factory_writer_database_url)
+        .await
+        .map_err(|error| format!("factory database connect failed: {error}"))?;
+    let store = ArtifactStore::new(artifact_pool.clone());
+    let evidence_store = EvidenceStore::new(factory_pool.clone());
+    let state = ExecutionStateRepo::new(factory_pool.clone());
+
+    let outcome = match review_budget_resume_facts(
+        request,
+        &runtime,
+        &config,
+        &store,
+        &evidence_store,
+        &state,
+    )
+    .await
+    {
+        Ok((facts, target)) => {
+            // SALSA-3-45: the ONLY place the extended review caps are
+            // armed. Every other drive constructs the driver unarmed.
+            let mut driver = RunnerStageDriver::new(
+                runtime,
+                store.clone(),
+                request.request_id,
+                target.pinned_ref,
+                target.repository,
+                config.budget_usd,
+                spans,
+                None,
+                Vec::new(),
+            )
+            .with_extended_review_caps();
+            run_review_budget_resume(&facts, &mut driver, &state, &store, &evidence_store)
+                .await
+                .map_err(|error| error.to_string())
+        }
+        Err(error) => Err(error),
+    };
     let result = match outcome {
         Ok(terminal) => {
             let status = match &terminal.outcome {

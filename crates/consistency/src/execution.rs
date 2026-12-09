@@ -282,6 +282,84 @@ pub fn check_execution(observation: &ExecutionObservation<'_>) -> ExecutionConsi
     }
 }
 
+/// Checks the review-budget grant grammar (SALSA-3-45, gap #88) over one
+/// request's evidence chain, oldest record first.
+///
+/// A granted resume must chain verifiably. The grammar is deliberately
+/// narrow, so an unreadable or un-cited grant is a check failure rather
+/// than a silent extension of a verification stage's budget:
+///
+/// - Every record carrying a `granted-review-budget:` measure must carry
+///   EXACTLY the ratified fixed label ([`REVIEW_BUDGET_EXTENSION_LABEL`]).
+///   The factor is not operator-chosen, so any other value is evidence
+///   that did not come from this factory's grant path.
+/// - Every such record must also carry a `resume-basis: HumanVerdict
+///   <digest>` measure naming the accepted disposition that authorized
+///   it. A grant without its citing disposition is unattributable.
+/// - At most one disposition may be cited by grant-carrying records
+///   across the whole chain: the grant is capped at one per request, and
+///   a second citing disposition means a second grant was armed.
+///
+/// Pure over the measures already read from the chain; the caller owns
+/// every read.
+#[must_use]
+pub fn review_budget_grant_issues(chain: &[EvidenceEnvelopeV2]) -> Vec<ExecutionIssue> {
+    /// The grant measure's prefix, mirroring the `granted-review-loops`
+    /// grammar. Duplicated from the orchestration crate on purpose: this
+    /// crate is plain data and depends only on `contracts`, so the check
+    /// reads the wire grammar rather than the producer's constants.
+    const GRANTED_REVIEW_BUDGET_PREFIX: &str = "granted-review-budget: ";
+    /// The only ratified extension label (fixed, non-configurable in v1).
+    const REVIEW_BUDGET_EXTENSION_LABEL: &str = "1.5x";
+    /// The resume-basis measure naming the authorizing disposition.
+    const RESUME_BASIS_PREFIX: &str = "resume-basis: HumanVerdict ";
+
+    let mut issues = Vec::new();
+    let mut cited: Vec<String> = Vec::new();
+    for envelope in chain {
+        let measures = envelope.outcome.measures.as_deref().unwrap_or_default();
+        let Some(label) = measures
+            .iter()
+            .find_map(|measure| measure.strip_prefix(GRANTED_REVIEW_BUDGET_PREFIX))
+        else {
+            continue;
+        };
+        if label != REVIEW_BUDGET_EXTENSION_LABEL {
+            push(
+                &mut issues,
+                "review-budget grant factor",
+                REVIEW_BUDGET_EXTENSION_LABEL,
+                label,
+            );
+        }
+        match measures
+            .iter()
+            .find_map(|measure| measure.strip_prefix(RESUME_BASIS_PREFIX))
+        {
+            Some(disposition) => {
+                if !cited.iter().any(|seen| seen == disposition) {
+                    cited.push(disposition.to_owned());
+                }
+            }
+            None => push(
+                &mut issues,
+                "review-budget grant basis",
+                "a resume-basis measure citing the accepted disposition",
+                "absent",
+            ),
+        }
+    }
+    if cited.len() > 1 {
+        push(
+            &mut issues,
+            "review-budget grant count",
+            "at most one cited disposition per request",
+            &cited.join(", "),
+        );
+    }
+    issues
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -550,5 +628,77 @@ mod tests {
             }],
         });
         assert!(report.is_clean(), "unexpected issues: {:?}", report.issues);
+    }
+
+    /// SALSA-3-45 AC5: a chain carrying the new measure with its citing
+    /// disposition is clean, and the grammar reads the real producer's
+    /// bytes — the measure strings come from the orchestration crate.
+    #[test]
+    fn review_budget_grant_with_its_citing_disposition_passes() {
+        let mut granted = converged_envelope(0x14);
+        granted.outcome.measures = Some(vec![
+            orchestration::execution::resume::resume_basis_measure(&digest(0x30)),
+            orchestration::execution::resume::granted_review_budget_measure(),
+        ]);
+        let plain = converged_envelope(0x15);
+        let issues = review_budget_grant_issues(&[plain, granted]);
+        assert!(issues.is_empty(), "unexpected issues: {issues:?}");
+    }
+
+    /// AC5: a grant whose record does not cite the accepted disposition
+    /// is unattributable and fails.
+    #[test]
+    fn review_budget_grant_without_a_resume_basis_fails() {
+        let mut granted = converged_envelope(0x14);
+        granted.outcome.measures = Some(vec![
+            orchestration::execution::resume::granted_review_budget_measure(),
+        ]);
+        let issues = review_budget_grant_issues(&[granted]);
+        assert_eq!(issues.len(), 1, "unexpected issues: {issues:?}");
+        assert_eq!(issues[0].field, "review-budget grant basis");
+        assert_eq!(issues[0].actual, "absent");
+    }
+
+    /// AC5: the extension factor is fixed; a record claiming any other
+    /// label did not come from this factory's grant path.
+    #[test]
+    fn review_budget_grant_with_a_foreign_factor_fails() {
+        let mut granted = converged_envelope(0x14);
+        granted.outcome.measures = Some(vec![
+            orchestration::execution::resume::resume_basis_measure(&digest(0x30)),
+            "granted-review-budget: 4x".to_owned(),
+        ]);
+        let issues = review_budget_grant_issues(&[granted]);
+        assert_eq!(issues.len(), 1, "unexpected issues: {issues:?}");
+        assert_eq!(issues[0].field, "review-budget grant factor");
+        assert_eq!(issues[0].expected, "1.5x");
+        assert_eq!(issues[0].actual, "4x");
+    }
+
+    /// AC4: the grant is capped at one per request, so grant-carrying
+    /// records citing two different dispositions are a check failure.
+    #[test]
+    fn two_cited_dispositions_exceed_the_one_grant_cap() {
+        let measure = orchestration::execution::resume::granted_review_budget_measure();
+        let mut first = converged_envelope(0x14);
+        first.outcome.measures = Some(vec![
+            orchestration::execution::resume::resume_basis_measure(&digest(0x30)),
+            measure.clone(),
+        ]);
+        let mut second = converged_envelope(0x15);
+        second.outcome.measures = Some(vec![
+            orchestration::execution::resume::resume_basis_measure(&digest(0x31)),
+            measure,
+        ]);
+        let issues = review_budget_grant_issues(&[first, second]);
+        assert_eq!(issues.len(), 1, "unexpected issues: {issues:?}");
+        assert_eq!(issues[0].field, "review-budget grant count");
+    }
+
+    /// A chain with no grant at all has nothing to say.
+    #[test]
+    fn a_chain_without_any_grant_is_clean() {
+        let issues = review_budget_grant_issues(&[converged_envelope(0x14)]);
+        assert!(issues.is_empty(), "unexpected issues: {issues:?}");
     }
 }

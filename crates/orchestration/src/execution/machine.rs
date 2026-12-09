@@ -319,6 +319,51 @@ impl ExecutionMachine {
         (machine, directive)
     }
 
+    /// Resumes the SAME take at the REVIEW stage after an operator granted
+    /// a review-budget extension (gap #88). The loop limits are UNCHANGED:
+    /// the grant extends the review STAGE's turn and wall-time caps (the
+    /// driver's concern), never the loop budgets. The durable priors
+    /// restore the counters and the pinned artifacts are the dead review's
+    /// own inputs — the latest patch (the fix output it was examining) and
+    /// the passing verify report it consumed — so the first directive
+    /// re-dispatches `review` at the next attempt number over byte-
+    /// identical inputs. The loop then continues normally (review → fix →
+    /// verify → review → … → test), and a further exhaustion escalates
+    /// through the standard defect grammar.
+    #[must_use]
+    pub fn resume_at_review(
+        limits: LoopLimits,
+        ticket_digest: &str,
+        test_command_digest: &str,
+        verify_command_digest: &str,
+        patch_digest: &str,
+        verify_report_digest: &str,
+        priors: FixResumePriors,
+    ) -> (Self, Directive) {
+        let mut machine = Self {
+            limits,
+            ticket_digest: ticket_digest.to_owned(),
+            test_command_digest: test_command_digest.to_owned(),
+            verify_command_digest: verify_command_digest.to_owned(),
+            phase: Phase::AwaitReview,
+            patch_digest: Some(patch_digest.to_owned()),
+            findings_digest: None,
+            verify_report_digest: Some(verify_report_digest.to_owned()),
+            review_holds: priors.review_holds,
+            test_fails: priors.test_fails,
+            verify_fails: priors.verify_fails,
+            attempts: [
+                priors.code_attempts,
+                priors.review_attempts,
+                priors.fix_attempts,
+                priors.test_attempts,
+                priors.verify_attempts,
+            ],
+        };
+        let directive = machine.dispatch(ExecStage::Review);
+        (machine, directive)
+    }
+
     fn attempt(&mut self, stage: ExecStage) -> u32 {
         let slot = &mut self.attempts[stage as usize];
         *slot += 1;
@@ -1133,6 +1178,104 @@ mod tests {
             ]
         );
         assert_eq!(machine.review_holds(), 3);
+    }
+
+    /// Gap #88: a review-budget resume re-enters the loop at `review` with
+    /// the durable priors restored and the LOOP limits unchanged — the
+    /// dispatch re-runs review over the same pinned ticket, the same fix
+    /// output, and the same passing verify report at the next attempt
+    /// number, and a Go then proceeds straight to the test stage.
+    #[test]
+    fn resume_at_review_redispatches_review_over_the_same_pinned_inputs() {
+        let priors = FixResumePriors {
+            review_holds: 1,
+            test_fails: 0,
+            verify_fails: 0,
+            code_attempts: 1,
+            review_attempts: 2,
+            fix_attempts: 1,
+            test_attempts: 0,
+            verify_attempts: 2,
+        };
+        let (mut machine, directive) = ExecutionMachine::resume_at_review(
+            LIMITS,
+            &digest(1),
+            &digest(2),
+            &digest(3),
+            &digest(0x30),
+            &digest(0x44),
+            priors,
+        );
+        let review = expect_dispatch(directive);
+        assert_eq!(review.stage, ExecStage::Review);
+        assert_eq!(review.attempt, 3, "continues past the dead review attempt");
+        assert_eq!(
+            review.inputs,
+            vec![
+                NamedDigest::new("ticket", &digest(1)),
+                NamedDigest::new("patch", &digest(0x30)),
+                NamedDigest::new("verify-report", &digest(0x44)),
+            ]
+        );
+        assert_eq!(machine.review_holds(), 1, "prior holds carry forward");
+        // A Go under the extended stage caps proceeds straight to test.
+        let test = expect_dispatch(
+            machine
+                .advance(completed(
+                    ExecStage::Review,
+                    StageVerdict::Go,
+                    &[(REVIEW_FINDINGS_ARTIFACT, 0x41)],
+                ))
+                .unwrap(),
+        );
+        assert_eq!(test.stage, ExecStage::Test);
+        assert_eq!(test.attempt, 1);
+        assert_eq!(
+            test.inputs,
+            vec![
+                NamedDigest::new("patch", &digest(0x30)),
+                NamedDigest::new("test-command", &digest(2)),
+            ]
+        );
+    }
+
+    /// Gap #88: the review-budget resume never touches the loop budgets —
+    /// a HOLD under the restored priors counts against the UNCHANGED
+    /// review budget and routes back into the fix loop exactly as the
+    /// normal path does.
+    #[test]
+    fn resumed_review_hold_consumes_the_unchanged_loop_budget() {
+        let priors = FixResumePriors {
+            review_holds: 1,
+            test_fails: 0,
+            verify_fails: 0,
+            code_attempts: 1,
+            review_attempts: 2,
+            fix_attempts: 1,
+            test_attempts: 0,
+            verify_attempts: 2,
+        };
+        let (mut machine, _) = ExecutionMachine::resume_at_review(
+            LIMITS,
+            &digest(1),
+            &digest(2),
+            &digest(3),
+            &digest(0x30),
+            &digest(0x44),
+            priors,
+        );
+        let fix = expect_dispatch(
+            machine
+                .advance(completed(
+                    ExecStage::Review,
+                    StageVerdict::Hold,
+                    &[(REVIEW_FINDINGS_ARTIFACT, 0x41)],
+                ))
+                .unwrap(),
+        );
+        assert_eq!(fix.stage, ExecStage::Fix);
+        assert_eq!(fix.attempt, 2);
+        assert_eq!(machine.review_holds(), 2);
     }
 
     /// Gap #73: under the extended budget the loop continues normally —

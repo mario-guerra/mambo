@@ -59,13 +59,35 @@
 //! - Once any granted loop ran, the grant is spent
 //!   ([`review_loop_grant_spent`]); a re-arm re-submits the SAME recorded
 //!   N — it never increases [`MAX_GRANTED_REVIEW_LOOPS`] and never stacks.
+//!
+//! The review-budget resume (gap #88) is the third flavor: when a review
+//! stage itself died on its own turn or wall-time cap, the work product
+//! exists and only the judgment is missing, so an accept WITH a
+//! review-budget grant resumes the SAME take at the REVIEW stage over the
+//! same pinned artifacts and the same fix output, with the review stage's
+//! turn and wall-time caps extended by the fixed, non-configurable
+//! [`REVIEW_BUDGET_EXTENSION_LABEL`] factor
+//! ([`extended_review_cap`] — the driver's concern; the LOOP budgets are
+//! untouched). Its fail-closed boundaries:
+//! - The grant applies ONLY to escalated execute terminals at the `review`
+//!   gate whose defects carry a review-stage budget-stop taxonomy and NO
+//!   review-hold-exhaustion marker ([`grantable_review_budget_exhaustion`]).
+//!   Dispatch-time refusals (admission, first-call, daily ceiling) stay
+//!   never re-armable, and a code- or fix-stage budget death escalates at
+//!   its own gate and refuses here.
+//! - One budget grant per request, consumed by ARMING
+//!   ([`review_budget_grant_spent`]): if the extended review dies on
+//!   budget again, the escalation re-fires and is NOT grantable again.
+//!   The cap is INDEPENDENT of the review-loop grant's — a request may
+//!   receive at most one of each, and the two refusals fire on their own
+//!   evidence.
 
 use contracts::{
     AcceptanceBasis, CheckResultValue, EscalationRecordV1, EvidenceEnvelopeV2, EvidenceOutcomeV2,
     EvidenceRequestTypeV1, ExceptionKind, OutcomeStatus, PolicyException, StageNameV1,
     StageVerdict,
 };
-use stage_runner::execution::{RESULT_TREE_ARTIFACT, TEST_REPORT_ARTIFACT};
+use stage_runner::execution::{RESULT_TREE_ARTIFACT, TEST_REPORT_ARTIFACT, VERIFY_REPORT_ARTIFACT};
 
 /// Re-exported for resolve-path callers that pre-check the durable
 /// findings artifact without depending on the stage runner directly.
@@ -127,6 +149,31 @@ pub fn validate_granted_review_loops(granted: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// The exact review-budget grant-measure grammar (gap #88):
+/// `granted-review-budget: 1.5x` — the same `<name>: <value>` shape as
+/// the `granted-review-loops` measure it mirrors.
+pub const GRANTED_REVIEW_BUDGET_PREFIX: &str = "granted-review-budget: ";
+
+/// The FIXED, non-configurable review-budget extension factor label (v1):
+/// the resumed review stage runs under its contract turn and wall-time
+/// caps extended by exactly this factor. Fail-closed: no operator-chosen
+/// value exists, so no record can name one.
+pub const REVIEW_BUDGET_EXTENSION_LABEL: &str = "1.5x";
+
+/// The granted-review-budget measure recording the operator's extension.
+#[must_use]
+pub fn granted_review_budget_measure() -> String {
+    format!("{GRANTED_REVIEW_BUDGET_PREFIX}{REVIEW_BUDGET_EXTENSION_LABEL}")
+}
+
+/// One stage cap extended by the fixed 1.5x review-budget factor, in
+/// saturating integer arithmetic (`cap + cap / 2` — exact for even caps,
+/// floor otherwise, never overflowing).
+#[must_use]
+pub const fn extended_review_cap(cap: u64) -> u64 {
+    cap.saturating_add(cap / 2)
+}
+
 /// The durable resume request `mambo escalation resolve` submits to the
 /// `ExecutionResumeWorkflow` after appending an accepted disposition.
 /// `deny_unknown_fields` stays on deliberately: both sender and receiver
@@ -146,6 +193,14 @@ pub struct ExecutionResumeRequest {
     /// SALSA-3-39 test-stage resume.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub granted_review_loops: Option<u32>,
+    /// Review-budget extension (gap #88): when true, the workflow resumes
+    /// the take at the REVIEW stage with the review contract's turn and
+    /// wall-time caps extended by the fixed
+    /// [`REVIEW_BUDGET_EXTENSION_LABEL`] factor instead of dispatching the
+    /// test stage. Absent (false) for every other resume flavor; mutually
+    /// exclusive with `granted_review_loops`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub granted_review_budget: bool,
 }
 
 /// The pre-test gate of a resumable escalated execution terminal, or
@@ -178,6 +233,106 @@ pub fn grantable_review_exhaustion(envelope: &EvidenceEnvelopeV2) -> bool {
                     .iter()
                     .any(|defect| defect.starts_with(REVIEW_HOLD_EXHAUSTION_MARKER))
             })
+}
+
+/// Failure taxonomies a review-budget grant (gap #88) applies to: the
+/// review stage itself died on its own turn or wall-time cap, so the work
+/// product exists and only the judgment is missing. Dispatch-time
+/// refusals (admission, first-call, daily ceiling) stay never re-armable
+/// — they are a different subject entirely — and every other taxonomy is
+/// not a budget death at all.
+const REVIEW_BUDGET_STOP_TAXONOMIES: [stage_runner::FailureTaxonomy; 2] = [
+    stage_runner::FailureTaxonomy::BudgetTurnCap,
+    stage_runner::FailureTaxonomy::BudgetWallTimeCap,
+];
+
+/// True when a defect names a stage failure whose taxonomy is a
+/// review-budget-grantable budget stop (`BudgetTurnCap` or
+/// `BudgetWallTimeCap`), compared case-insensitively against the Debug
+/// tokens the engine renders. Fail-closed: admission refusals, the daily
+/// ceiling, tooling failures, in-doubt markers, and free text all refuse.
+#[must_use]
+pub fn review_budget_stop_defect(defect: &str) -> bool {
+    let Some(rest) = defect.strip_prefix(STAGE_FAILURE_PREFIX) else {
+        return false;
+    };
+    let Some((token, _)) = rest.split_once(')') else {
+        return false;
+    };
+    REVIEW_BUDGET_STOP_TAXONOMIES
+        .iter()
+        .any(|class| token.eq_ignore_ascii_case(&format!("{class:?}")))
+}
+
+/// True when the envelope is an escalated execute terminal at the `review`
+/// gate whose defects carry a review-stage budget-stop taxonomy
+/// ([`review_budget_stop_defect`]) and NO review-hold-exhaustion marker —
+/// the ONLY escalation a review-budget grant (gap #88) applies to. The
+/// gate check pins the failing stage: a code- or fix-stage budget death
+/// escalates at its own gate and refuses here. Fail-closed.
+#[must_use]
+pub fn grantable_review_budget_exhaustion(envelope: &EvidenceEnvelopeV2) -> bool {
+    resumable_gate(envelope) == Some("review")
+        && envelope
+            .outcome
+            .escalation
+            .as_ref()
+            .is_some_and(|escalation| {
+                !escalation
+                    .defects
+                    .iter()
+                    .any(|defect| defect.starts_with(REVIEW_HOLD_EXHAUSTION_MARKER))
+                    && escalation
+                        .defects
+                        .iter()
+                        .any(|defect| review_budget_stop_defect(defect))
+            })
+}
+
+/// True when the envelope's outcome measures carry a granted-review-budget
+/// measure — the one-budget-grant-per-request guard's detection predicate.
+#[must_use]
+pub fn carries_review_budget_grant(envelope: &EvidenceEnvelopeV2) -> bool {
+    envelope.outcome.measures.as_ref().is_some_and(|measures| {
+        measures
+            .iter()
+            .any(|measure| measure.starts_with(GRANTED_REVIEW_BUDGET_PREFIX))
+    })
+}
+
+/// One review-budget grant per request (gap #88), consumed by ARMING: the
+/// moment any record carries the measure, the grant is spent — if the
+/// extended review dies on budget again, the escalation re-fires and is
+/// NOT grantable again (no exercised-count semantics, unlike the gap #79
+/// review-loop grant: the extended review provably invoked the model or it
+/// could not have exhausted the extended cap). Independent of the
+/// review-loop grant: each is capped at one per request on its own
+/// measure, so the two refusals fire on their own evidence.
+/// `ignore_disposition` excludes records citing the caller's own
+/// disposition, so a resume replay never reads its own appends as a
+/// foreign grant.
+pub fn review_budget_grant_spent<'a>(
+    envelopes: impl Iterator<Item = &'a EvidenceEnvelopeV2>,
+    ignore_disposition: Option<&str>,
+) -> bool {
+    envelopes
+        .filter(|envelope| carries_review_budget_grant(envelope))
+        .any(|envelope| match ignore_disposition {
+            Some(ignored) => cited_disposition_digest(envelope).as_deref() != Some(ignored),
+            None => true,
+        })
+}
+
+/// The Restate workflow key of a review-budget resume (gap #88). The
+/// instance under the bare request-id key may already have run to a dead
+/// terminal (a plain or grant-carrying resume), so a submission under that
+/// key would attach and never run. Deriving the key from the request id
+/// plus the accepted disposition digest mints exactly one fresh instance
+/// per budget-grant accept while keeping crash-window re-submissions
+/// idempotent — mirroring [`rearm_resume_workflow_key`].
+#[must_use]
+pub fn review_budget_resume_workflow_key(request_id: Uuid, disposition_digest: &str) -> String {
+    format!("{request_id}:review-budget:{disposition_digest}")
 }
 
 /// True when the envelope's outcome measures carry a granted-review-loops
@@ -525,6 +680,54 @@ pub fn fix_resume_priors(escalated: &EvidenceEnvelopeV2) -> Result<FixResumePrio
     })
 }
 
+/// The passing verify report the dead review consumed (gap #88), read
+/// straight from the escalated terminal's deterministic-checks ledger: the
+/// HIGHEST recorded `verify:attempt:<N>` entry must be a PASS and must
+/// carry its report digest in the MAMBO-3-49 detail grammar
+/// (`verify-report.v1=<digest>`). The machine dispatches review only after
+/// a passing verify, so that entry is exactly the report the resumed
+/// review re-consumes — a pure function of chain bytes, so replays
+/// converge. Fail-closed: a missing ledger, a trailing FAIL, or a
+/// detail-less entry refuses rather than guessing a digest.
+pub fn latest_passing_verify_report(escalated: &EvidenceEnvelopeV2) -> Result<String, String> {
+    let mut rounds: Vec<(u32, &CheckResultValue, Option<&String>)> = escalated
+        .checks
+        .as_ref()
+        .and_then(|checks| checks.deterministic.as_ref())
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|check| {
+                    let attempt: u32 = check.name.strip_prefix("verify:attempt:")?.parse().ok()?;
+                    Some((attempt, &check.result, check.detail.as_ref()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    rounds.sort_unstable_by_key(|(attempt, _, _)| *attempt);
+    let (attempt, result, detail) = rounds
+        .last()
+        .ok_or_else(|| "escalated terminal records no verify round".to_owned())?;
+    if **result != CheckResultValue::Pass {
+        return Err(format!(
+            "the escalated terminal's latest verify round (attempt {attempt}) did not \
+             pass; there is no verified candidate for the resumed review"
+        ));
+    }
+    detail
+        .and_then(|detail| {
+            detail
+                .strip_prefix(&format!("{VERIFY_REPORT_ARTIFACT}="))
+                .map(str::to_owned)
+        })
+        .ok_or_else(|| {
+            format!(
+                "verify round {attempt} records no {VERIFY_REPORT_ARTIFACT} digest; the \
+                 resumed review has nothing to consume"
+            )
+        })
+}
+
 /// The attempt number for the resumed test dispatch: one past the highest
 /// test attempt the escalated terminal records (prior test-FAIL loops may
 /// have dispatched the test stage before a later pre-test escalation).
@@ -776,6 +979,57 @@ pub fn fix_resumed_terminal_envelope(
     stages: &[CompletedStageRecord],
     outcome: &TerminalOutcome,
 ) -> EvidenceEnvelopeV2 {
+    let mut envelope = resumed_loop_base_envelope(escalated, budget_usd, stages);
+    let mut measures = resumed_loop_base_measures(escalated);
+    measures.push(resume_basis_measure(disposition_digest));
+    measures.push(granted_review_loops_measure(granted));
+    envelope.outcome = match outcome {
+        TerminalOutcome::Converged { result_tree_digest } => {
+            measures.push(format!("result-tree.v1={result_tree_digest}"));
+            EvidenceOutcomeV2 {
+                status: OutcomeStatus::Accepted,
+                acceptance_basis: Some(vec![AcceptanceBasis::AcceptanceTests]),
+                measures: Some(measures),
+                escalation: None,
+                disposition: None,
+            }
+        }
+        TerminalOutcome::Escalated {
+            gate,
+            iterations,
+            defects,
+        } => EvidenceOutcomeV2 {
+            status: OutcomeStatus::Escalated,
+            acceptance_basis: None,
+            measures: {
+                // Grants are consumed by use (gap #79): the escalated
+                // terminal states how many granted loops actually reached
+                // a probabilistic invocation, so the resolve path can tell
+                // a spent grant from one that never ran.
+                measures.push(exercised_review_loops_measure(exercised_review_loops(
+                    granted, stages, outcome,
+                )));
+                Some(measures)
+            },
+            escalation: Some(escalation_record(gate, *iterations, defects)),
+            disposition: None,
+        },
+    };
+    envelope
+}
+
+/// Shared economics and stage-ledger arithmetic of a resumed probabilistic
+/// loop's terminal (the gap #73 fix resume and the gap #88 review-budget
+/// resume): the new stage records are appended, resumed verify rounds
+/// extend the deterministic-checks ledger (MAMBO-3-49), the new metered
+/// costs add to the prior spend, and an overshoot past the budget line
+/// records the standard budget-overshoot exception exactly like the normal
+/// terminal builder.
+fn resumed_loop_base_envelope(
+    escalated: &EvidenceEnvelopeV2,
+    budget_usd: f64,
+    stages: &[CompletedStageRecord],
+) -> EvidenceEnvelopeV2 {
     let mut envelope = escalated.clone();
     for stage in stages {
         if let Some(record) = stage_record(stage) {
@@ -840,62 +1094,42 @@ pub fn fix_resumed_terminal_envelope(
                 at,
             });
     }
+    envelope
+}
+
+/// The basis terminal's measures with every prior generation's resume
+/// bookkeeping stripped: a re-armed (gap #79) or budget-granted (gap #88)
+/// resume bases itself on a DEAD resumed terminal whose measures already
+/// carry that generation's resume-basis, grant, and exercise measures;
+/// dropping them keeps each terminal citing exactly one resume basis and
+/// one grant. A first-generation basis (the original escalated terminal)
+/// carries none of these — the retain is a no-op there, so pre-existing
+/// chains replay to identical bytes.
+fn resumed_loop_base_measures(escalated: &EvidenceEnvelopeV2) -> Vec<String> {
     let mut measures = escalated.outcome.measures.clone().unwrap_or_default();
-    // A re-armed resume (gap #79) bases itself on a DEAD resumed terminal
-    // whose measures already carry that generation's resume bookkeeping;
-    // drop it so each terminal cites exactly one resume basis, one grant,
-    // and one exercise count. A first-generation basis (the original
-    // escalated terminal) carries none of these — the retain is a no-op
-    // there, so pre-existing chains replay to identical bytes.
     measures.retain(|measure| {
         !measure.starts_with(RESUME_BASIS_PREFIX)
             && !measure.starts_with(GRANTED_REVIEW_LOOPS_PREFIX)
             && !measure.starts_with(EXERCISED_REVIEW_LOOPS_PREFIX)
+            && !measure.starts_with(GRANTED_REVIEW_BUDGET_PREFIX)
     });
-    measures.push(resume_basis_measure(disposition_digest));
-    measures.push(granted_review_loops_measure(granted));
-    envelope.outcome = match outcome {
-        TerminalOutcome::Converged { result_tree_digest } => {
-            measures.push(format!("result-tree.v1={result_tree_digest}"));
-            EvidenceOutcomeV2 {
-                status: OutcomeStatus::Accepted,
-                acceptance_basis: Some(vec![AcceptanceBasis::AcceptanceTests]),
-                measures: Some(measures),
-                escalation: None,
-                disposition: None,
-            }
-        }
-        TerminalOutcome::Escalated {
-            gate,
-            iterations,
-            defects,
-        } => EvidenceOutcomeV2 {
-            status: OutcomeStatus::Escalated,
-            acceptance_basis: None,
-            measures: {
-                // Grants are consumed by use (gap #79): the escalated
-                // terminal states how many granted loops actually reached
-                // a probabilistic invocation, so the resolve path can tell
-                // a spent grant from one that never ran.
-                measures.push(exercised_review_loops_measure(exercised_review_loops(
-                    granted, stages, outcome,
-                )));
-                Some(measures)
-            },
-            escalation: Some(EscalationRecordV1 {
-                gate: gate.clone(),
-                iterations: (*iterations).max(1),
-                defects: if defects.is_empty() {
-                    vec![format!("escalation-without-named-defects: {gate}")]
-                } else {
-                    defects.clone()
-                },
-                disposition: None,
-            }),
-            disposition: None,
+    measures
+}
+
+/// The escalation record a resumed terminal carries, with the shared
+/// never-silent defect rule: an escalation without named defects still
+/// names its gate.
+fn escalation_record(gate: &str, iterations: u32, defects: &[String]) -> EscalationRecordV1 {
+    EscalationRecordV1 {
+        gate: gate.to_owned(),
+        iterations: iterations.max(1),
+        defects: if defects.is_empty() {
+            vec![format!("escalation-without-named-defects: {gate}")]
+        } else {
+            defects.to_vec()
         },
-    };
-    envelope
+        disposition: None,
+    }
 }
 
 /// Drives one fix-stage resume (gap #73) to its terminal envelope: the
@@ -964,6 +1198,178 @@ where
         &facts.escalated,
         &facts.disposition_digest,
         facts.granted_review_loops,
+        facts.budget_usd,
+        &records,
+        &terminal_outcome,
+    );
+    let bytes = serde_json::to_vec(&envelope)
+        .map_err(|error| EngineError::Protocol(format!("envelope serialization: {error}")))?;
+    let (evidence_seq, evidence_hash) = evidence
+        .append_latest_idempotent(request_id, &bytes)
+        .await
+        .map_err(EngineError::Evidence)?;
+    Ok(ExecutionTerminal {
+        outcome: terminal_outcome,
+        envelope: bytes,
+        evidence_seq,
+        evidence_hash,
+    })
+}
+
+/// Everything a review-budget resume (gap #88) dispatches, all durable:
+/// the escalated terminal (evidence chain), the accepted disposition
+/// digest, the UNEXTENDED contract limits and budget (trusted engine
+/// configuration — the 1.5x extension is the stage driver's concern, not
+/// the loop budgets'), the admitted ticket digest (binding measures), the
+/// recovered patch — the same fix output the dead review was examining
+/// (completed operation rows) — the passing verify report that review
+/// consumed (the terminal's deterministic-checks ledger), the re-derived
+/// test and verify commands (committed registries), and the prior-take
+/// counters (stage records).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReviewBudgetResumeFacts {
+    pub escalated: EvidenceEnvelopeV2,
+    pub disposition_digest: String,
+    /// Loop limits from the frozen stage contracts, UNCHANGED: the grant
+    /// extends the review stage's turn and wall-time caps, never its loop
+    /// budget.
+    pub limits: LoopLimits,
+    pub budget_usd: f64,
+    pub ticket_digest: String,
+    pub test_command_digest: String,
+    pub verify_command_digest: String,
+    pub patch_digest: String,
+    pub verify_report_digest: String,
+    pub priors: FixResumePriors,
+}
+
+/// The review-budget resume narration record: the test-resume narration
+/// shape plus the granted-review-budget measure, so the chain records BOTH
+/// the resume basis and the exact fixed extension before any resumed stage
+/// dispatches.
+#[must_use]
+pub fn review_budget_resume_narration_envelope(
+    escalated: &EvidenceEnvelopeV2,
+    disposition_digest: &str,
+) -> EvidenceEnvelopeV2 {
+    let mut envelope = resume_narration_envelope(escalated, disposition_digest);
+    if let Some(measures) = envelope.outcome.measures.as_mut() {
+        measures.push(granted_review_budget_measure());
+    }
+    envelope
+}
+
+/// The review-budget-resumed terminal envelope (gap #88): the escalated
+/// terminal's durable facts plus the resumed stage records and the new
+/// outcome, under the same resumed-loop economics as the fix resume (the
+/// resumed loop re-runs probabilistic stages). Pure function of chain
+/// bytes and durable operation rows — replays serialize identically.
+///
+/// A converged resume is accepted under `acceptance-tests` ONLY: the model
+/// review issued its own Go under the extended caps and the deterministic
+/// test passed, so no human verdict stands in for a stage — the grant
+/// itself is narrated by the resume-basis and granted-review-budget
+/// measures.
+///
+/// An ESCALATED terminal records NO exercise count: this grant is consumed
+/// by ARMING (an extended review that dies on budget again re-fires the
+/// escalation and is NOT grantable again), so there is no never-exercised
+/// re-arm shape to distinguish.
+#[must_use]
+pub fn review_budget_resumed_terminal_envelope(
+    escalated: &EvidenceEnvelopeV2,
+    disposition_digest: &str,
+    budget_usd: f64,
+    stages: &[CompletedStageRecord],
+    outcome: &TerminalOutcome,
+) -> EvidenceEnvelopeV2 {
+    let mut envelope = resumed_loop_base_envelope(escalated, budget_usd, stages);
+    let mut measures = resumed_loop_base_measures(escalated);
+    measures.push(resume_basis_measure(disposition_digest));
+    measures.push(granted_review_budget_measure());
+    envelope.outcome = match outcome {
+        TerminalOutcome::Converged { result_tree_digest } => {
+            measures.push(format!("result-tree.v1={result_tree_digest}"));
+            EvidenceOutcomeV2 {
+                status: OutcomeStatus::Accepted,
+                acceptance_basis: Some(vec![AcceptanceBasis::AcceptanceTests]),
+                measures: Some(measures),
+                escalation: None,
+                disposition: None,
+            }
+        }
+        TerminalOutcome::Escalated {
+            gate,
+            iterations,
+            defects,
+        } => EvidenceOutcomeV2 {
+            status: OutcomeStatus::Escalated,
+            acceptance_basis: None,
+            measures: Some(measures),
+            escalation: Some(escalation_record(gate, *iterations, defects)),
+            disposition: None,
+        },
+    };
+    envelope
+}
+
+/// Drives one review-budget resume (gap #88) to its terminal envelope: the
+/// grant narration is appended once, the machine resumes at the review
+/// stage over the same pinned artifacts and the same fix output with the
+/// loop budgets UNCHANGED (the caller's driver applies the fixed 1.5x turn
+/// and wall-time extension to the review stage contract), and the full
+/// loop (review → fix → verify → review → … → test) runs through the
+/// engine's shared stage loop — identical crash-safety boundaries, claims,
+/// and publish-admission rules as the normal path. The terminal lands via
+/// the latest-keyed idempotent append, so replays converge on identical
+/// bytes.
+pub async fn run_review_budget_resume<D, S, B, E>(
+    facts: &ReviewBudgetResumeFacts,
+    driver: &mut D,
+    state: &S,
+    blobs: &B,
+    evidence: &E,
+) -> Result<ExecutionTerminal, EngineError>
+where
+    D: StageDriver,
+    S: StatePort,
+    B: BlobPort,
+    E: EvidencePort,
+{
+    let request_id = facts.escalated.request_id;
+    let narration =
+        review_budget_resume_narration_envelope(&facts.escalated, &facts.disposition_digest);
+    let narration_bytes = serde_json::to_vec(&narration)
+        .map_err(|error| EngineError::Protocol(format!("narration serialization: {error}")))?;
+    evidence
+        .append_narration_once(request_id, &narration_bytes)
+        .await
+        .map_err(EngineError::Evidence)?;
+
+    let (mut machine, directive) = ExecutionMachine::resume_at_review(
+        facts.limits,
+        &facts.ticket_digest,
+        &facts.test_command_digest,
+        &facts.verify_command_digest,
+        &facts.patch_digest,
+        &facts.verify_report_digest,
+        facts.priors,
+    );
+    let mut records: Vec<CompletedStageRecord> = Vec::new();
+    let terminal_outcome = drive_machine(
+        request_id,
+        &mut machine,
+        directive,
+        &mut records,
+        driver,
+        state,
+        blobs,
+    )
+    .await?;
+
+    let envelope = review_budget_resumed_terminal_envelope(
+        &facts.escalated,
+        &facts.disposition_digest,
         facts.budget_usd,
         &records,
         &terminal_outcome,
@@ -2594,5 +3000,447 @@ mod tests {
             [&dead_envelope, &converged].into_iter(),
             None
         ));
+    }
+
+    // ---------------- review-budget grant (gap #88) ----------------
+
+    /// A budget-dead review: the take reached review attempt 2 over a fix
+    /// output that PASSED verify, and the review stage itself died on its
+    /// own turn cap. The work product exists; only the judgment is
+    /// missing.
+    fn budget_exhaustion_fixture() -> EvidenceEnvelopeV2 {
+        let mut escalated = escalated_fixture("review");
+        escalated.outcome.escalation = Some(EscalationRecordV1 {
+            gate: "review".to_owned(),
+            iterations: 2,
+            defects: vec![
+                "stage-failure (BudgetTurnCap): turn cap exceeded after 12 gateway \
+                 request(s); agent exit 1; stderr tail: failed to record rollout items"
+                    .to_owned(),
+            ],
+            disposition: None,
+        });
+        escalated.stages = vec![
+            stage_record_v1(&probabilistic_record(
+                ExecStage::Code,
+                1,
+                StageVerdict::Report,
+                (PATCH_ARTIFACT, 0x10),
+            )),
+            stage_record_v1(&probabilistic_record(
+                ExecStage::Review,
+                1,
+                StageVerdict::Hold,
+                (REVIEW_FINDINGS_ARTIFACT, 0x21),
+            )),
+            stage_record_v1(&probabilistic_record(
+                ExecStage::Fix,
+                1,
+                StageVerdict::Report,
+                (PATCH_ARTIFACT, 0x31),
+            )),
+        ];
+        escalated.checks = Some(contracts::Checks {
+            deterministic: Some(vec![contracts::CheckResult {
+                name: "verify:attempt:1".to_owned(),
+                result: CheckResultValue::Pass,
+                detail: Some(format!("{VERIFY_REPORT_ARTIFACT}={}", digest_of(0x45))),
+            }]),
+            probabilistic: None,
+            independent: None,
+        });
+        escalated
+    }
+
+    fn budget_facts() -> ReviewBudgetResumeFacts {
+        let escalated = budget_exhaustion_fixture();
+        let priors = fix_resume_priors(&escalated).expect("fixture priors derive");
+        ReviewBudgetResumeFacts {
+            escalated,
+            disposition_digest: digest_of(0xd1),
+            limits: LoopLimits {
+                review_max_loops: 3,
+                test_max_loops: 2,
+                verify_max_loops: 3,
+            },
+            budget_usd: 10.0,
+            ticket_digest: digest_of(0xb0),
+            test_command_digest: digest_of(0x20),
+            verify_command_digest: digest_of(0x25),
+            patch_digest: digest_of(0x31),
+            verify_report_digest: digest_of(0x45),
+            priors,
+        }
+    }
+
+    /// AC2: the measure grammar mirrors `granted-review-loops` exactly,
+    /// and the extension factor is fixed.
+    #[test]
+    fn budget_grant_measure_grammar_and_factor_are_exact() {
+        assert_eq!(
+            granted_review_budget_measure(),
+            "granted-review-budget: 1.5x"
+        );
+        assert_eq!(REVIEW_BUDGET_EXTENSION_LABEL, "1.5x");
+        // The driver applies the same fixed factor to whichever cap it
+        // extends; integer division rounds the half down, and the
+        // arithmetic saturates rather than wrapping.
+        assert_eq!(extended_review_cap(0), 0);
+        assert_eq!(extended_review_cap(1), 1);
+        assert_eq!(extended_review_cap(2), 3);
+        assert_eq!(extended_review_cap(12), 18);
+        assert_eq!(extended_review_cap(900), 1350);
+        assert_eq!(extended_review_cap(u64::MAX), u64::MAX);
+    }
+
+    /// AC3(a)(b): the grant is refused on a review-hold exhaustion (that
+    /// is `--grant-review-loops`' subject) and on any budget death that
+    /// did not escalate at the review gate.
+    #[test]
+    fn only_a_review_stage_budget_stop_at_the_review_gate_is_budget_grantable() {
+        assert!(grantable_review_budget_exhaustion(
+            &budget_exhaustion_fixture()
+        ));
+
+        // (a) A review-hold exhaustion carries no budget-stop defect.
+        assert!(!grantable_review_budget_exhaustion(&exhaustion_fixture()));
+
+        // (b) A code-stage budget death escalates at the code gate.
+        let mut code_budget = budget_exhaustion_fixture();
+        code_budget.outcome.escalation = Some(EscalationRecordV1 {
+            gate: "code".to_owned(),
+            iterations: 1,
+            defects: vec![
+                "stage-failure (BudgetTurnCap): turn cap exceeded after 9 gateway \
+                 request(s); agent exit 1; stderr tail: -"
+                    .to_owned(),
+            ],
+            disposition: None,
+        });
+        assert!(!grantable_review_budget_exhaustion(&code_budget));
+
+        // A review terminal carrying BOTH markers stays the loop grant's
+        // subject: the hold exhaustion is the real story.
+        let mut both = budget_exhaustion_fixture();
+        both.outcome
+            .escalation
+            .as_mut()
+            .unwrap()
+            .defects
+            .push(format!(
+                "review-hold-exhaustion: review held 3 times; latest findings {}",
+                digest_of(0x2f)
+            ));
+        assert!(!grantable_review_budget_exhaustion(&both));
+
+        // Dispatch-time refusals and tooling deaths stay never re-armable
+        // (Part C): their taxonomies are not review-stage budget stops.
+        for defect in [
+            "stage-failure (BudgetDailyCeiling): the UTC day is exhausted",
+            "stage-failure (BudgetAdmission): the request budget is exhausted",
+            "stage-failure (Tooling): the sandbox did not start",
+            "budget turn cap exceeded",
+        ] {
+            let mut foreign = budget_exhaustion_fixture();
+            foreign.outcome.escalation.as_mut().unwrap().defects = vec![defect.to_owned()];
+            assert!(
+                !grantable_review_budget_exhaustion(&foreign),
+                "unexpectedly grantable: {defect}"
+            );
+        }
+    }
+
+    /// The verify report the dead review consumed is recoverable from the
+    /// escalated terminal's own checks ledger — no database round-trip,
+    /// so the recovery is replay-stable. Fail-closed when the ledger has
+    /// nothing, when the latest round did not pass, or when the detail
+    /// does not carry a digest.
+    #[test]
+    fn the_resumed_review_recovers_its_verify_report_from_the_checks_ledger() {
+        let escalated = budget_exhaustion_fixture();
+        assert_eq!(
+            latest_passing_verify_report(&escalated).unwrap(),
+            digest_of(0x45)
+        );
+
+        let mut none = budget_exhaustion_fixture();
+        none.checks = None;
+        assert!(
+            latest_passing_verify_report(&none)
+                .unwrap_err()
+                .contains("no verify round")
+        );
+
+        // The LATEST round decides: an earlier pass does not rescue a
+        // later fail.
+        let mut failed = budget_exhaustion_fixture();
+        failed.checks = Some(contracts::Checks {
+            deterministic: Some(vec![
+                contracts::CheckResult {
+                    name: "verify:attempt:1".to_owned(),
+                    result: CheckResultValue::Pass,
+                    detail: Some(format!("{VERIFY_REPORT_ARTIFACT}={}", digest_of(0x45))),
+                },
+                contracts::CheckResult {
+                    name: "verify:attempt:2".to_owned(),
+                    result: CheckResultValue::Fail,
+                    detail: Some(format!("{VERIFY_REPORT_ARTIFACT}={}", digest_of(0x46))),
+                },
+            ]),
+            probabilistic: None,
+            independent: None,
+        });
+        let failed_error = latest_passing_verify_report(&failed).unwrap_err();
+        assert!(
+            failed_error.contains("attempt 2") && failed_error.contains("did not"),
+            "{failed_error}"
+        );
+
+        let mut detailless = budget_exhaustion_fixture();
+        detailless.checks = Some(contracts::Checks {
+            deterministic: Some(vec![contracts::CheckResult {
+                name: "verify:attempt:1".to_owned(),
+                result: CheckResultValue::Pass,
+                detail: None,
+            }]),
+            probabilistic: None,
+            independent: None,
+        });
+        assert!(
+            latest_passing_verify_report(&detailless)
+                .unwrap_err()
+                .contains("records no")
+        );
+    }
+
+    /// The resume request stays backward compatible: an absent flag
+    /// deserializes to false, the serialized form omits it, and unknown
+    /// fields are still denied.
+    #[test]
+    fn resume_request_tolerates_an_absent_budget_grant() {
+        let json = format!(
+            r#"{{"request_id":"{}","disposition_digest":"{}"}}"#,
+            Uuid::now_v7(),
+            digest_of(0xd1)
+        );
+        let parsed: ExecutionResumeRequest = serde_json::from_str(&json).unwrap();
+        assert!(!parsed.granted_review_budget);
+        assert_eq!(parsed.granted_review_loops, None);
+        let round_trip = serde_json::to_string(&parsed).unwrap();
+        assert!(
+            !round_trip.contains("granted_review_budget"),
+            "a plain resume keeps byte-identical wire bytes: {round_trip}"
+        );
+
+        let granted = ExecutionResumeRequest {
+            request_id: parsed.request_id,
+            disposition_digest: digest_of(0xd1),
+            granted_review_loops: None,
+            granted_review_budget: true,
+        };
+        let wire = serde_json::to_string(&granted).unwrap();
+        assert!(wire.contains(r#""granted_review_budget":true"#), "{wire}");
+    }
+
+    /// AC2: the narration records BOTH the resume basis and the exact
+    /// fixed extension before any resumed stage dispatches.
+    #[test]
+    fn budget_narration_carries_both_measures_exactly_and_validates() {
+        let escalated = budget_exhaustion_fixture();
+        let narration = review_budget_resume_narration_envelope(&escalated, &digest_of(0xd1));
+        assert_eq!(narration.outcome.status, OutcomeStatus::Pending);
+        assert!(narration.stages.is_empty());
+        assert_eq!(
+            narration.outcome.measures,
+            Some(vec![
+                format!("resume-basis: HumanVerdict {}", digest_of(0xd1)),
+                "granted-review-budget: 1.5x".to_owned(),
+            ])
+        );
+        let bytes = serde_json::to_vec(&narration).unwrap();
+        evidence::validate_declared(&bytes)
+            .expect("budget narration passes the declared validator");
+    }
+
+    /// AC2: an accept + budget grant resumes the SAME take at the review
+    /// stage over the same pinned artifacts, and the terminal records the
+    /// grant citing the disposition that authorized it.
+    #[tokio::test]
+    async fn budget_grant_reenters_at_review_over_the_same_pinned_inputs() {
+        let facts = budget_facts();
+        let state = FakeState::default();
+        let blobs = FakeBlobs::default();
+        let evidence_port = FakeEvidence::default();
+        let mut driver = ScriptedDriver::new(vec![
+            ok_outcome(StageVerdict::Go, &[(REVIEW_FINDINGS_ARTIFACT, 0x41)]),
+            ok_outcome(
+                StageVerdict::Pass,
+                &[(TEST_REPORT_ARTIFACT, 0x13), (RESULT_TREE_ARTIFACT, 0x14)],
+            ),
+        ]);
+        let terminal =
+            run_review_budget_resume(&facts, &mut driver, &state, &blobs, &evidence_port)
+                .await
+                .unwrap();
+        assert_eq!(
+            terminal.outcome,
+            TerminalOutcome::Converged {
+                result_tree_digest: digest_of(0x14)
+            }
+        );
+        // No fix, no re-verify: the review re-runs at the attempt that
+        // died, then the take continues into its first test.
+        assert_eq!(
+            driver.log,
+            vec![(ExecStage::Review, 2), (ExecStage::Test, 1)]
+        );
+        let claims = state.claims.lock().unwrap();
+        assert_eq!(claims.get(RESULT_TREE_CLAIM_KEY), Some(&digest_of(0x14)));
+        assert_eq!(evidence_port.narrations.lock().unwrap().len(), 1);
+        let envelope: EvidenceEnvelopeV2 = serde_json::from_slice(&terminal.envelope).unwrap();
+        assert_eq!(envelope.outcome.status, OutcomeStatus::Accepted);
+        assert_eq!(
+            envelope.outcome.acceptance_basis,
+            Some(vec![AcceptanceBasis::AcceptanceTests]),
+            "the model review issued its own Go under the extended caps"
+        );
+        assert!(carries_review_budget_grant(&envelope));
+        assert_eq!(cited_disposition_digest(&envelope), Some(digest_of(0xd1)));
+        evidence::validate_declared(&terminal.envelope)
+            .expect("budget terminal passes the declared validator");
+    }
+
+    /// AC3(c): if the extended review dies on budget again, the
+    /// escalation re-fires — shaped like a grantable budget exhaustion,
+    /// but carrying the measure that marks the one grant spent. The
+    /// resolve path refuses a second grant on exactly that evidence.
+    #[tokio::test]
+    async fn a_second_budget_death_refires_but_is_not_grantable_again() {
+        let facts = budget_facts();
+        let state = FakeState::default();
+        let blobs = FakeBlobs::default();
+        let evidence_port = FakeEvidence::default();
+        let mut driver = ScriptedDriver::new(vec![Err(DriverFailure {
+            taxonomy: "BudgetTurnCap".to_owned(),
+            detail: "turn cap exceeded after 18 gateway request(s); agent exit 1; \
+                     stderr tail: -"
+                .to_owned(),
+        })]);
+        let terminal =
+            run_review_budget_resume(&facts, &mut driver, &state, &blobs, &evidence_port)
+                .await
+                .unwrap();
+        let envelope: EvidenceEnvelopeV2 = serde_json::from_slice(&terminal.envelope).unwrap();
+        assert_eq!(envelope.outcome.status, OutcomeStatus::Escalated);
+        // The escalation re-fires at the review gate with a budget stop,
+        // so it still LOOKS grantable...
+        assert!(grantable_review_budget_exhaustion(&envelope));
+        // ...but the grant is consumed by ARMING: the measure it carries
+        // spends the one-time grant, and the refusal fires on a fresh
+        // accept (a replay of THIS resume cites the same disposition and
+        // passes through, so the appends stay idempotent).
+        assert!(carries_review_budget_grant(&envelope));
+        assert!(review_budget_grant_spent(std::iter::once(&envelope), None));
+        assert!(review_budget_grant_spent(
+            std::iter::once(&envelope),
+            Some(&digest_of(0xd2))
+        ));
+        assert!(!review_budget_grant_spent(
+            std::iter::once(&envelope),
+            Some(&digest_of(0xd1))
+        ));
+    }
+
+    /// AC4: the two grants are capped independently. A chain whose
+    /// review-loop grant is spent leaves the review-budget grant
+    /// available, and vice versa; each refusal fires on its own evidence.
+    #[test]
+    fn the_two_grant_caps_are_independent_and_fire_on_their_own_evidence() {
+        let mut loop_granted = budget_exhaustion_fixture();
+        loop_granted.outcome.measures = Some(vec![
+            resume_basis_measure(&digest_of(0xd0)),
+            granted_review_loops_measure(2),
+        ]);
+        assert!(review_loop_grant_spent(
+            std::iter::once(&loop_granted),
+            None
+        ));
+        assert!(!review_budget_grant_spent(
+            std::iter::once(&loop_granted),
+            None
+        ));
+
+        let mut budget_granted = budget_exhaustion_fixture();
+        budget_granted.outcome.measures = Some(vec![
+            resume_basis_measure(&digest_of(0xd1)),
+            granted_review_budget_measure(),
+        ]);
+        assert!(review_budget_grant_spent(
+            std::iter::once(&budget_granted),
+            None
+        ));
+        assert!(!review_loop_grant_spent(
+            std::iter::once(&budget_granted),
+            None
+        ));
+
+        // Both spent: both refusals fire, on their own measures.
+        let chain = [loop_granted, budget_granted];
+        assert!(review_loop_grant_spent(chain.iter(), None));
+        assert!(review_budget_grant_spent(chain.iter(), None));
+    }
+
+    /// The review-budget resume runs under its own deterministic workflow
+    /// key — the bare-key instance already completed with the budget-dead
+    /// terminal — and that key never collides with the gap #79 re-arm key.
+    #[test]
+    fn budget_resume_workflow_key_grammar_is_exact_and_distinct() {
+        let request_id = Uuid::now_v7();
+        let disposition = digest_of(0xd1);
+        assert_eq!(
+            review_budget_resume_workflow_key(request_id, &disposition),
+            format!("{request_id}:review-budget:{disposition}")
+        );
+        assert_ne!(
+            review_budget_resume_workflow_key(request_id, &disposition),
+            rearm_resume_workflow_key(request_id, &disposition)
+        );
+        assert_ne!(
+            review_budget_resume_workflow_key(request_id, &disposition),
+            request_id.to_string()
+        );
+    }
+
+    /// Replays converge: a re-run over the same durable facts produces
+    /// byte-identical terminal evidence.
+    #[tokio::test]
+    async fn budget_resume_replays_converge_on_identical_terminal_bytes() {
+        let facts = budget_facts();
+        let script = || {
+            vec![
+                ok_outcome(StageVerdict::Go, &[(REVIEW_FINDINGS_ARTIFACT, 0x41)]),
+                ok_outcome(
+                    StageVerdict::Pass,
+                    &[(TEST_REPORT_ARTIFACT, 0x13), (RESULT_TREE_ARTIFACT, 0x14)],
+                ),
+            ]
+        };
+        let state = FakeState::default();
+        let blobs = FakeBlobs::default();
+        let evidence_port = FakeEvidence::default();
+        let mut first = ScriptedDriver::new(script());
+        let one = run_review_budget_resume(&facts, &mut first, &state, &blobs, &evidence_port)
+            .await
+            .unwrap();
+        let mut second = ScriptedDriver::new(script());
+        let two = run_review_budget_resume(&facts, &mut second, &state, &blobs, &evidence_port)
+            .await
+            .unwrap();
+        assert_eq!(one.envelope, two.envelope);
+        assert_eq!(
+            evidence_port.narrations.lock().unwrap().len(),
+            1,
+            "the narration append is once-only"
+        );
     }
 }

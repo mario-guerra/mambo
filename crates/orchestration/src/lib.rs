@@ -289,6 +289,12 @@ impl ExecutionWorkflow {
 /// most one resume exists per request. A plain accept re-dispatches the
 /// test stage (SALSA-3-39); an accept carrying a review-loop grant resumes
 /// the take at the fix stage under the extended review budget (gap #73).
+/// An accept carrying a review-budget grant (gap #88) resumes the take at
+/// the REVIEW stage over the same pinned artifacts, under review-stage
+/// turn and wall-time caps extended by the fixed grant factor; because the
+/// original instance already completed with the budget-dead terminal, it
+/// keys its own instance from the request id plus the accepted disposition
+/// digest ([`execution::resume::review_budget_resume_workflow_key`]).
 /// One exception to the one-instance rule (gap #79): re-arming a recorded,
 /// NEVER-EXERCISED grant keys a fresh instance deterministically derived
 /// from the request id plus the new accepted disposition digest
@@ -316,15 +322,24 @@ impl ExecutionResumeWorkflow {
                     request.request_id,
                     &request.disposition_digest,
                 )
+            && ctx.key()
+                != execution::resume::review_budget_resume_workflow_key(
+                    request.request_id,
+                    &request.disposition_digest,
+                )
         {
             return Err(TerminalError::new(
-                "workflow key must equal the execution request_id or its re-arm resume key",
+                "workflow key must equal the execution request_id, its re-arm resume key, \
+                 or its review-budget resume key",
             )
             .into());
         }
         let telemetry = Arc::clone(&self.telemetry);
         ctx.run(move || async move {
-            let outcome = if request.granted_review_loops.is_some() {
+            let outcome = if request.granted_review_budget {
+                execution::wiring::drive_review_budget_resume(&request, telemetry.as_ref().as_ref())
+                    .await
+            } else if request.granted_review_loops.is_some() {
                 execution::wiring::drive_fix_resume(&request, telemetry.as_ref().as_ref()).await
             } else {
                 execution::wiring::drive_test_resume(&request, telemetry.as_ref().as_ref()).await

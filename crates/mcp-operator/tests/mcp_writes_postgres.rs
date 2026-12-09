@@ -1295,6 +1295,7 @@ async fn resolve_escalation_rationale_governance_and_cli_parity() {
                 cli_rationale.as_bytes(),
                 None,
                 false,
+                false,
                 None,
             )
             .await

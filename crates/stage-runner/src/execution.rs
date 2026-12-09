@@ -945,6 +945,55 @@ fn finalize(
     }
 }
 
+/// Gap #88 Part A: the cause-first phrase a budget-terminal defect leads
+/// with, one per [`BudgetStop`] variant — honest attribution of WHY the
+/// stage died instead of the stderr fallout the stop produced. Reading a
+/// terminal defect must never require diving into this source.
+const fn budget_stop_cause(stop: &BudgetStop) -> &'static str {
+    match stop {
+        BudgetStop::AdmissionRefused => "budget admission refused",
+        BudgetStop::FirstCallInputCostExceedsRemaining => {
+            "first-call input cost exceeded the remaining stage budget"
+        }
+        BudgetStop::FirstCallBelowMinimumUsefulOutput => {
+            "remaining stage budget fell below the minimum useful first-call output"
+        }
+        BudgetStop::MidStageInputCostExceedsRemaining => {
+            "mid-stage input cost exceeded the remaining stage budget"
+        }
+        BudgetStop::MidStageBelowMinimumUsefulOutput => {
+            "remaining stage budget fell below the minimum useful mid-stage output"
+        }
+        BudgetStop::ClampTruncation => "output clamp truncated below the useful minimum",
+        BudgetStop::TurnCapExceeded => "turn cap exceeded",
+        BudgetStop::WallTimeCapExceeded => "wall-time cap exceeded",
+        BudgetStop::DailyCeilingReached => "daily spend ceiling reached",
+    }
+}
+
+/// Gap #88 Part A: the failure detail of a probabilistic stage whose agent
+/// exited non-zero. A recorded budget stop leads with its cause and the
+/// gateway consumption it served, demoting the agent exit and the stderr
+/// tail to clearly labeled trailing context; a failure with no budget stop
+/// keeps today's exit-led message byte-for-byte.
+fn agent_failure_detail(
+    budget_stop: Option<&BudgetStop>,
+    requests_served: u64,
+    exit_code: Option<i32>,
+    stderr: &[u8],
+) -> String {
+    let exit = exit_code.map_or_else(|| "signal".to_owned(), |code| code.to_string());
+    match budget_stop {
+        Some(stop) => format!(
+            "{} after {requests_served} gateway request(s); agent exit {exit}; \
+             stderr tail: {}",
+            budget_stop_cause(stop),
+            stderr_tail(stderr)
+        ),
+        None => format!("agent exited with {exit}: {}", stderr_tail(stderr)),
+    }
+}
+
 fn stderr_tail(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
     text.lines()
@@ -1557,19 +1606,22 @@ fn execute(
     );
 
     // Probabilistic agent failure: budget-stop taxonomy when the facade
-    // recorded one, substantive otherwise.
+    // recorded one, substantive otherwise. Gap #88 Part A: a budget-
+    // terminal defect leads with the budget-stop cause and the recorded
+    // consumption — the stop is the cause, the exit and stderr are fallout.
     if !success {
         let budget_stop = lifecycle
             .revocation
             .as_ref()
             .and_then(|stop| stop.budget_stop.clone());
         let stopped_on_budget = budget_stop.is_some();
+        let requests_served = lifecycle
+            .revocation
+            .as_ref()
+            .map_or(0, |stop| stop.requests_served);
+        let mut detail =
+            agent_failure_detail(budget_stop.as_ref(), requests_served, exit_code, &stderr);
         let taxonomy = budget_stop.map_or(FailureTaxonomy::Substantive, budget_taxonomy);
-        let mut detail = format!(
-            "agent exited with {}: {}",
-            exit_code.map_or_else(|| "signal".to_owned(), |code| code.to_string()),
-            stderr_tail(&stderr)
-        );
         // MAMBO-6-04: a budget stop preserves the workspace WIP as a
         // marked checkpoint commit; the escalation detail carries the
         // checkpoint ref (or says there was nothing to preserve).
