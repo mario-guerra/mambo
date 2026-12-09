@@ -211,8 +211,9 @@ enum Command {
     },
     /// Submit an epic brief to the program layer through intake and watch
     /// the run (SALSA-3-34, ADR-0012). Subcommands: `show` renders the
-    /// decomposed ticket DAG for Gate D review (MAMBO-3-47); `publish`
-    /// re-drives the ratified DAG's ticket publication (MAMBO-3-48).
+    /// decomposed ticket plan (DAG) for plan review (Gate D) (MAMBO-3-47);
+    /// `publish` re-drives the ratified ticket plan's publication
+    /// (MAMBO-3-48).
     #[command(args_conflicts_with_subcommands = true)]
     Program {
         /// Epic markdown file inside the target repository checkout.
@@ -348,10 +349,11 @@ enum ApproveCommand {
         #[arg(long)]
         digest: Option<String>,
     },
-    /// Gate P (SALSA-3-34): ratify or reject the latest pending PRD of a
-    /// program chain. Ratification reserves, grants, and consumes the
-    /// digest-bound approval in one accountable step; rejection records the
-    /// note and re-runs the PM stage once before escalating.
+    /// Requirements review (Gate P) (SALSA-3-34): ratify or reject the
+    /// latest pending requirements document (PRD) of a program chain.
+    /// Ratification reserves, grants, and consumes the digest-bound
+    /// approval in one accountable step; rejection records the note and
+    /// re-runs the PM stage once before escalating.
     Prd {
         /// Program request UUID.
         request_id: String,
@@ -368,12 +370,12 @@ enum ApproveCommand {
         #[arg(long)]
         digest: Option<String>,
     },
-    /// Gate D (MAMBO-3-47, ADR-0012 §Decision item 5): ratify or reject
-    /// the ticket DAG the decomposition machine half parked at
-    /// awaiting-ratification. Ratification reserves, grants, and consumes
-    /// the digest-bound approval in one accountable step and writes the
-    /// program-authority record; rejection records the note and re-runs
-    /// decomposition once before escalating.
+    /// Plan review (Gate D) (MAMBO-3-47, ADR-0012 §Decision item 5): ratify
+    /// or reject the ticket plan (DAG) the decomposition machine half
+    /// parked at awaiting-ratification. Ratification reserves, grants, and
+    /// consumes the digest-bound approval in one accountable step and
+    /// writes the program-authority record; rejection records the note and
+    /// re-runs decomposition once before escalating.
     Dag {
         /// Program request UUID.
         request_id: String,
@@ -412,9 +414,9 @@ enum ApproveCommand {
 
 #[derive(Debug, Subcommand)]
 enum ProgramCommand {
-    /// Render the program's decomposed ticket DAG for Gate D review
-    /// (MAMBO-3-47): tickets, edges, tiers, allocations, P0 traceability.
-    /// Read-only.
+    /// Render the program's decomposed ticket plan (DAG) for plan review
+    /// (Gate D) (MAMBO-3-47): tickets, edges, tiers, allocations, P0
+    /// traceability. Read-only.
     Show {
         /// Program request UUID.
         request_id: String,

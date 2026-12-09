@@ -15,7 +15,7 @@ and merges itself when the evidence bar clears.*
 [![deployment](https://img.shields.io/badge/deployment-local--first-2D2A26)](docs/architecture/adr/ADR-0010-deployment-topology.md)
 [![lineage](https://img.shields.io/badge/industrializes-the_SOLO_Protocol-0B7A54)](https://marioguerra.xyz/solo-protocol/)
 
-[**mambo.build**](https://mambo.build) · [Architecture](docs/architecture/) · [Field guide](docs/software-factory-field-guide.md) · [Gap ledger](docs/enterprise-gap-ledger.md)
+[**mambo.build**](https://mambo.build) · [Architecture](docs/architecture/) · [Field guide](docs/software-factory-field-guide.md) · [Gap ledger](docs/enterprise-gap-ledger.md) · [Glossary](docs/glossary.md)
 
 </div>
 
@@ -263,7 +263,9 @@ working name, explained in [docs/naming-history.md](docs/naming-history.md).
 
 MAMBO is built *by* the protocol it industrializes: its own features are
 planned, executed, dispositioned, and published through its own pipeline, with
-every verdict and dollar on the evidence chain.
+every verdict and dollar on the evidence chain (audit log — see the
+[glossary](docs/glossary.md) for this and other internal terms in plain
+language).
 
 ## License and contributing
 

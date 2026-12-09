@@ -955,7 +955,7 @@ async fn program_show_renders_the_parked_dag() {
         assert!(stdout.contains(needle), "missing {needle:?} in:\n{stdout}");
     }
     assert!(
-        stdout.contains("awaiting Gate D ratification"),
+        stdout.contains("awaiting plan review (Gate D)"),
         "an unratified program says so: {stdout}"
     );
 

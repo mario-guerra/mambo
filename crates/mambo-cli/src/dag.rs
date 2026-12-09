@@ -1190,18 +1190,18 @@ fn render_manifest(
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "program {request_id} — ticket DAG ({}, namespace {})",
+        "program {request_id} — ticket plan (DAG) ({}, namespace {})",
         manifest.schema_version, manifest.ticket_namespace
     );
-    let _ = writeln!(out, "decomposition tree: {tree_digest}");
-    let _ = writeln!(out, "dag manifest:       {manifest_ref}");
+    let _ = writeln!(out, "decomposition tree:    {tree_digest}");
+    let _ = writeln!(out, "ticket plan manifest:  {manifest_ref}");
     let _ = writeln!(
         out,
-        "ratified:           {}",
+        "ratified:              {}",
         if ratified {
             "yes (program authority recorded)"
         } else {
-            "no (awaiting Gate D ratification)"
+            "no (awaiting plan review (Gate D))"
         }
     );
     let _ = writeln!(out, "\ntickets (build order):");
@@ -1232,7 +1232,10 @@ fn render_manifest(
     }
     let _ = writeln!(out, "\np0 coverage:");
     if manifest.p0_coverage.is_empty() {
-        let _ = writeln!(out, "  (the ratified PRD declares no P0 requirement lines)");
+        let _ = writeln!(
+            out,
+            "  (the ratified requirements document (PRD) declares no P0 requirement lines)"
+        );
     }
     for (requirement, tickets) in &manifest.p0_coverage {
         let _ = writeln!(out, "  {requirement} -> {}", tickets.join(", "));
@@ -1599,7 +1602,7 @@ mod tests {
             "total allocated $3.50 across 2 tickets",
             "MAMBO-785-02 -> MAMBO-785-01",
             "- P0: the fixture widget must exist (binary: command exits zero). -> MAMBO-785-01",
-            "no (awaiting Gate D ratification)",
+            "no (awaiting plan review (Gate D))",
         ] {
             assert!(
                 rendered.contains(needle),
@@ -1608,5 +1611,52 @@ mod tests {
         }
         let ratified = render_manifest(PROGRAM_ID, &digest(0xaa), &digest(0xcc), true, &manifest);
         assert!(ratified.contains("yes (program authority recorded)"));
+    }
+
+    /// MAMBO-3-59 AC3: `mambo program show`'s human-readable rendering uses
+    /// the plain-language labels (not the bare internal acronyms) — the
+    /// ticket's own examples, "ticket plan (DAG)" and "plan review
+    /// (Gate D)" — while the JSON output (tested elsewhere) is untouched.
+    #[test]
+    fn render_manifest_uses_plain_language_labels() {
+        let manifest: ProgramDagManifest = serde_json::from_value(serde_json::json!({
+            "schema_version": "program-dag.v0",
+            "ticket_namespace": "MAMBO-359",
+            "tickets": [],
+            "edges": [],
+            "p0_coverage": {}
+        }))
+        .expect("typed manifest");
+
+        let unratified =
+            render_manifest(PROGRAM_ID, &digest(0xaa), &digest(0xcc), false, &manifest);
+        assert!(
+            unratified.contains("ticket plan (DAG)"),
+            "program show must label the plan \"ticket plan (DAG)\": {unratified}"
+        );
+        assert!(
+            unratified.contains("awaiting plan review (Gate D)"),
+            "program show must label the pending gate \"plan review (Gate D)\": {unratified}"
+        );
+        assert!(
+            unratified.contains("ratified requirements document (PRD)"),
+            "program show must label the PRD \"requirements document (PRD)\": {unratified}"
+        );
+        // Plain-language pass forbids the bare internal acronym outside its
+        // own definition — every remaining "DAG"/"PRD" in the render must be
+        // the parenthetical itself, never a standalone mention.
+        for bare in [
+            "ticket DAG",
+            "awaiting Gate D ratification",
+            "ratified PRD declares",
+        ] {
+            assert!(
+                !unratified.contains(bare),
+                "the bare internal label {bare:?} must not survive the plain-language pass: {unratified}"
+            );
+        }
+
+        let ratified = render_manifest(PROGRAM_ID, &digest(0xaa), &digest(0xcc), true, &manifest);
+        assert!(ratified.contains("ticket plan (DAG)"));
     }
 }
