@@ -1,7 +1,8 @@
 # SALSA-3-26 — Merge-policy engine: evidence-gated autonomous merge
 
 **Sprint:** 3 / W2 · **Priority:** P0 · **Effort:** L · **Status:**
-PROPOSED
+MERGED (10b4361, 2026-12-08; exit note
+`docs/reports/phase-3/SALSA-3-26-exit-note.md`)
 
 **Depends on:** SALSA-3-24 (plan execution closure — the loop whose
 published results this engine merges; MERGED), ADR-0011 (Accepted,
