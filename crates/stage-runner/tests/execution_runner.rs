@@ -24,6 +24,7 @@ use stage_runner::execution::{
     FacadeAccess, FacadeLease, FacadeRegisterError, FacadeStop, StageSandbox, WorkloadChild,
     WorkloadSupervisor, WorkloadWait, run_execution_stage,
 };
+use stage_runner::harness_spec;
 use stage_runner::sha256_artifact_ref;
 use stage_runner::transcript::{
     REDACTION_MASK, TRANSCRIPT_CAP_BYTES, TRUNCATION_MARKER, TranscriptSink, TranscriptStore,
@@ -480,6 +481,34 @@ struct SharedWorkloadState {
     /// `.mambo-stage-input/prior-take-findings/` at workload start,
     /// file name → exact bytes (the workspace is destroyed afterwards).
     observed_prior_findings: BTreeMap<String, Vec<u8>>,
+    /// MAMBO-3-55: every workspace file (outside `.git`) present at
+    /// workload start, repo-relative path → exact bytes — the agent's own
+    /// view, captured before the sandbox is destroyed.
+    observed_workspace: BTreeMap<String, Vec<u8>>,
+}
+
+/// Recursive workspace capture (MAMBO-3-55), `.git` excluded.
+fn capture_tree(root: &Path, prefix: &str, into: &mut BTreeMap<String, Vec<u8>>) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == ".git" {
+            continue;
+        }
+        let relative = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if entry.path().is_dir() {
+            capture_tree(&entry.path(), &relative, into);
+        } else {
+            into.insert(relative, fs::read(entry.path()).unwrap());
+        }
+    }
 }
 
 struct FakeSupervisor {
@@ -508,6 +537,7 @@ impl FakeSupervisor {
                 terminated: false,
                 drained_stdout: None,
                 observed_prior_findings: BTreeMap::new(),
+                observed_workspace: BTreeMap::new(),
             })),
             agent_stdout,
         }
@@ -627,6 +657,14 @@ impl WorkloadSupervisor for FakeSupervisor {
             transcript,
         ));
         let workspace = self.workspace.borrow().clone().expect("workspace exists");
+        // MAMBO-3-55: capture the workspace exactly as the agent sees it
+        // at launch (the sandbox is destroyed before assertions run).
+        {
+            let mut state = self.state.borrow_mut();
+            let mut observed = BTreeMap::new();
+            capture_tree(&workspace, "", &mut observed);
+            state.observed_workspace = observed;
+        }
         // MAMBO-3-52: capture the forwarded findings exactly as the agent
         // would see them at launch (the sandbox destroys the workspace
         // before assertions can read it).
@@ -2954,4 +2992,321 @@ fn prior_take_findings_apply_only_to_the_code_stage() {
     let error = failure(harness.run().unwrap_err());
     assert_eq!(error.taxonomy, FailureTaxonomy::Tooling);
     assert!(error.detail.contains("not content addressed"));
+}
+
+// ---------------------------------------------------------------------------
+// MAMBO-3-55: harness-spec first planning
+// ---------------------------------------------------------------------------
+
+/// The shipped spec file: one failing test and one helper, in the dialect
+/// the activation guard reads.
+const SPEC_SOURCE: &str = "\
+//! Shipped harness spec.\n\
+\n\
+#[test]\n\
+fn widget_rejects_a_negative_size() {\n\
+    assert_eq!(demo::widget(-1), None);\n\
+}\n";
+
+const SPEC_PATH: &str = "crates/demo/tests/spec_widget.rs";
+
+/// Canonical `harness-spec.v1` bytes shipping `files`.
+fn spec_artifact(files: &[(&str, &str)]) -> Vec<u8> {
+    let specs: Vec<harness_spec::SpecFile> = files
+        .iter()
+        .map(|(path, content)| harness_spec::SpecFile {
+            path: (*path).to_owned(),
+            content: (*content).to_owned(),
+        })
+        .collect();
+    harness_spec::to_artifact_bytes(&specs)
+}
+
+/// A ticket declaring the shipped spec inside its deliverable paths.
+fn spec_ticket() -> String {
+    format!("# Ticket\n\nDeliverable paths:\n- {SPEC_PATH}\n\nHarness spec:\n- {SPEC_PATH}\n")
+}
+
+/// MAMBO-3-55 AC1: the code stage materializes a planning-shipped harness
+/// spec into the builder's workspace VERBATIM at its declared path — and
+/// keeps a byte-identical read-only copy under the stage input dir —
+/// before the agent's first token, recording the paths as an event.
+#[test]
+fn code_stage_materializes_a_shipped_harness_spec_before_the_agent_starts() {
+    let mut harness = Harness::new("code", WorkloadScript::CommitAndSucceed);
+    let digest = harness
+        .cas
+        .seed(&spec_artifact(&[(SPEC_PATH, SPEC_SOURCE)]));
+    harness.inputs.insert("harness-spec".to_owned(), digest);
+
+    harness.run().unwrap();
+
+    let state = harness.supervisor.state.borrow();
+    let workspace_copy = state
+        .observed_workspace
+        .get(SPEC_PATH)
+        .expect("the spec is in the workspace at its declared path");
+    assert_eq!(
+        workspace_copy.as_slice(),
+        SPEC_SOURCE.as_bytes(),
+        "materialized verbatim"
+    );
+    let input_copy = state
+        .observed_workspace
+        .get(&format!(".mambo-stage-input/harness-spec/{SPEC_PATH}"))
+        .expect("the spec is also a read-only stage input");
+    assert_eq!(input_copy.as_slice(), SPEC_SOURCE.as_bytes());
+    // Both copies carry exactly the artifact's content address.
+    let expected = sha256_artifact_ref(SPEC_SOURCE.as_bytes());
+    assert_eq!(sha256_artifact_ref(workspace_copy), expected);
+    assert_eq!(sha256_artifact_ref(input_copy), expected);
+    drop(state);
+
+    assert!(
+        harness.event_names().contains(&"harness_spec_materialized"),
+        "{:?}",
+        harness.event_names()
+    );
+}
+
+/// MAMBO-3-55 AC3: a ticket with no harness spec runs exactly as before —
+/// no spec event, no spec input directory, and an unchanged event
+/// sequence. Adoption is ratcheted, never retroactive.
+#[test]
+fn a_code_stage_without_a_harness_spec_is_bit_identical_to_pre_spec_runs() {
+    let mut baseline = Harness::new("code", WorkloadScript::CommitAndSucceed);
+    baseline.run().unwrap();
+    let baseline_events = baseline.event_names();
+
+    let mut harness = Harness::new("code", WorkloadScript::CommitAndSucceed);
+    harness.run().unwrap();
+
+    assert_eq!(harness.event_names(), baseline_events);
+    assert!(!harness.event_names().contains(&"harness_spec_materialized"));
+    let state = harness.supervisor.state.borrow();
+    assert!(
+        !state
+            .observed_workspace
+            .keys()
+            .any(|path| path.contains("harness-spec")),
+        "no spec directory exists"
+    );
+}
+
+/// MAMBO-3-55: a harness spec is accepted only where it is acted on. A
+/// review stage handed one fails closed at validation rather than
+/// silently ignoring a shipped contract.
+#[test]
+fn a_harness_spec_applies_only_to_the_code_and_verify_stages() {
+    let mut harness = Harness::new("review", WorkloadScript::ReviewAndSucceed);
+    let digest = harness
+        .cas
+        .seed(&spec_artifact(&[(SPEC_PATH, SPEC_SOURCE)]));
+    harness.inputs.insert("harness-spec".to_owned(), digest);
+
+    let detail = failure(harness.run().unwrap_err());
+    assert_eq!(detail.taxonomy, FailureTaxonomy::Tooling);
+    assert!(
+        detail.detail.contains("code and verify stages"),
+        "{}",
+        detail.detail
+    );
+    assert!(harness.event_names().is_empty(), "no lifecycle started");
+}
+
+/// A verify harness whose candidate commits `spec_content` at the spec
+/// path and whose stage receives the pristine shipped artifact.
+fn harness_spec_verify_harness(spec_content: &str, script: WorkloadScript) -> Harness {
+    let fixture = fixture();
+    let patch = patch_bundle_with(&fixture, &[(SPEC_PATH, spec_content)]);
+    let mut harness = verify_harness_with(script, fixture, Some(patch));
+    let digest = harness
+        .cas
+        .seed(&spec_artifact(&[(SPEC_PATH, SPEC_SOURCE)]));
+    harness.inputs.insert("harness-spec".to_owned(), digest);
+    seed_ticket(&mut harness, &spec_ticket());
+    harness
+}
+
+/// A listing script whose candidate runs the shipped spec test actively.
+fn spec_active_script() -> WorkloadScript {
+    green_verify_script(
+        "spec_widget::widget_rejects_a_negative_size: test\n",
+        "",
+        "",
+        "",
+    )
+}
+
+/// MAMBO-3-55 AC5 (positive): a candidate that keeps the shipped spec
+/// byte-for-byte and makes its test pass — the builder-equivalent
+/// outcome — passes the verify stage with no findings.
+#[test]
+fn verify_passes_a_candidate_that_honors_the_shipped_harness_spec() {
+    let mut harness = harness_spec_verify_harness(SPEC_SOURCE, spec_active_script());
+    let report = harness.run().unwrap();
+
+    assert_eq!(report.verdict, StageVerdict::Pass);
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&harness.cas.objects[&report.artifacts[0].digest]).unwrap();
+    assert_eq!(parsed["verdict"], "pass");
+    assert_eq!(parsed["guard_findings"], serde_json::json!([]));
+}
+
+/// MAMBO-3-55 AC5 (tamper): the same green candidate FAILs verify when it
+/// edited the shipped spec file, with the finding naming the exact file
+/// and the `harness-spec` rule.
+#[test]
+fn verify_fails_a_candidate_that_edited_the_shipped_harness_spec() {
+    let weakened = SPEC_SOURCE.replace("assert_eq!(demo::widget(-1), None);", "assert!(true);");
+    let mut harness = harness_spec_verify_harness(&weakened, spec_active_script());
+    let report = harness.run().unwrap();
+
+    assert_eq!(report.verdict, StageVerdict::Fail);
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&harness.cas.objects[&report.artifacts[0].digest]).unwrap();
+    // Every verification command was green: the spec guard is the failure.
+    for command in parsed["commands"].as_array().unwrap() {
+        assert_eq!(command["verdict"], "pass");
+    }
+    let findings = parsed["guard_findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0]["rule"], "harness-spec");
+    assert_eq!(findings[0]["path"], SPEC_PATH);
+    let message = findings[0]["message"].as_str().unwrap();
+    assert!(message.contains("was modified"), "{message}");
+    assert!(
+        message.contains("the shipped spec is the contract"),
+        "{message}"
+    );
+    let detail = parsed["failure"].as_str().unwrap();
+    assert!(detail.contains(SPEC_PATH), "{detail}");
+}
+
+/// MAMBO-3-55 AC5 (deletion): dropping the shipped spec file entirely
+/// FAILs verify naming the missing file — a green suite that no longer
+/// contains the contract is not a pass.
+#[test]
+fn verify_fails_a_candidate_that_deleted_the_shipped_harness_spec() {
+    let fixture = fixture();
+    let patch = patch_bundle_with(&fixture, &[("unrelated.txt", "work\n")]);
+    let mut harness = verify_harness_with(steady_green_script(), fixture, Some(patch));
+    let digest = harness
+        .cas
+        .seed(&spec_artifact(&[(SPEC_PATH, SPEC_SOURCE)]));
+    harness.inputs.insert("harness-spec".to_owned(), digest);
+    seed_ticket(&mut harness, &spec_ticket());
+
+    let report = harness.run().unwrap();
+
+    assert_eq!(report.verdict, StageVerdict::Fail);
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&harness.cas.objects[&report.artifacts[0].digest]).unwrap();
+    let findings = parsed["guard_findings"].as_array().unwrap();
+    let spec_findings: Vec<&serde_json::Value> = findings
+        .iter()
+        .filter(|finding| finding["rule"] == "harness-spec")
+        .collect();
+    assert!(
+        spec_findings
+            .iter()
+            .any(|finding| finding["path"] == SPEC_PATH
+                && finding["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("missing from the candidate")),
+        "{findings:?}"
+    );
+}
+
+/// MAMBO-3-55 AC5 (disabled): a byte-identical spec whose test the
+/// candidate `#[ignore]`s FAILs verify — the spec guard checks activation,
+/// not just bytes, so silencing the contract is caught even though the
+/// test has no base-side history for the inventory guard to compare.
+#[test]
+fn verify_fails_a_candidate_that_ignored_the_shipped_harness_spec_test() {
+    let script = green_verify_script(
+        "spec_widget::widget_rejects_a_negative_size: test\n",
+        "spec_widget::widget_rejects_a_negative_size: test\n",
+        "",
+        "",
+    );
+    let mut harness = harness_spec_verify_harness(SPEC_SOURCE, script);
+    let report = harness.run().unwrap();
+
+    assert_eq!(report.verdict, StageVerdict::Fail);
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&harness.cas.objects[&report.artifacts[0].digest]).unwrap();
+    let findings = parsed["guard_findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0]["rule"], "harness-spec");
+    assert_eq!(findings[0]["path"], SPEC_PATH);
+    let message = findings[0]["message"].as_str().unwrap();
+    assert!(
+        message.contains("widget_rejects_a_negative_size"),
+        "{message}"
+    );
+    assert!(message.contains("`#[ignore]`d"), "{message}");
+}
+
+/// MAMBO-3-55 AC5 (cfg-excluded): the spec file is intact and not ignored,
+/// but its test never reaches the harness (a `cfg` exclusion, an
+/// unregistered module, a removed target). That FAILs verify too, named
+/// distinctly from the ignore case.
+#[test]
+fn verify_fails_a_candidate_whose_shipped_spec_test_never_reaches_the_harness() {
+    let mut harness = harness_spec_verify_harness(SPEC_SOURCE, steady_green_script());
+    let report = harness.run().unwrap();
+
+    assert_eq!(report.verdict, StageVerdict::Fail);
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&harness.cas.objects[&report.artifacts[0].digest]).unwrap();
+    let findings = parsed["guard_findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0]["rule"], "harness-spec");
+    let message = findings[0]["message"].as_str().unwrap();
+    assert!(
+        message.contains("absent from the candidate's test inventory"),
+        "{message}"
+    );
+}
+
+/// MAMBO-3-55 AC2: the ticket's `Harness spec:` declaration and the
+/// shipped artifact must agree. A ticket that declares a spec no artifact
+/// shipped FAILs verify rather than quietly enforcing nothing.
+#[test]
+fn verify_fails_a_declared_harness_spec_that_never_shipped() {
+    let mut harness = verify_harness(steady_green_script());
+    seed_ticket(&mut harness, &spec_ticket());
+
+    let report = harness.run().unwrap();
+
+    assert_eq!(report.verdict, StageVerdict::Fail);
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&harness.cas.objects[&report.artifacts[0].digest]).unwrap();
+    let findings = parsed["guard_findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0]["rule"], "harness-spec");
+    assert_eq!(findings[0]["path"], SPEC_PATH);
+    let message = findings[0]["message"].as_str().unwrap();
+    assert!(
+        message.contains("no `harness-spec.v1` artifact"),
+        "{message}"
+    );
+}
+
+/// MAMBO-3-55: a malformed `harness-spec.v1` artifact is refused as a
+/// FORMAT failure before any workspace is provisioned — a spec that
+/// cannot be parsed never reaches a builder.
+#[test]
+fn a_malformed_harness_spec_artifact_fails_closed_before_provisioning() {
+    let mut harness = Harness::new("code", WorkloadScript::CommitAndSucceed);
+    let digest = harness
+        .cas
+        .seed(br#"{"schema_version": "harness-spec.v1", "files": []}"#);
+    harness.inputs.insert("harness-spec".to_owned(), digest);
+
+    let detail = failure(harness.run().unwrap_err());
+    assert_eq!(detail.taxonomy, FailureTaxonomy::Format);
+    assert!(harness.event_names().is_empty(), "no lifecycle started");
 }

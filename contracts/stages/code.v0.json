@@ -20,6 +20,10 @@
     {
       "name": "workspace",
       "artifact_ref": "workspace.v1"
+    },
+    {
+      "name": "harness-spec",
+      "artifact_ref": "harness-spec.v1"
     }
   ],
   "expected_outputs": [

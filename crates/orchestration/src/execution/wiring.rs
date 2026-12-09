@@ -371,6 +371,11 @@ fn event_attributes(event: &ExecutionEvent) -> Vec<(&'static str, AttributeValue
         ExecutionEvent::CheckpointResumeFallback { detail } => {
             vec![("detail", AttributeValue::Text(detail.clone()))]
         }
+        // MAMBO-3-55: the harness-spec paths the code stage materialized —
+        // file names only, never their content.
+        ExecutionEvent::HarnessSpecMaterialized { files } => {
+            vec![("files", AttributeValue::Text(files.join(",")))]
+        }
         _ => Vec::new(),
     }
 }

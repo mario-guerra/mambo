@@ -124,6 +124,14 @@ pub const MUTATION_POLICY_MARKER: &str = "Mutation policy:";
 /// `Mutation policy:` block (MAMBO-3-51).
 pub const MUTATION_BOUND_PREFIX: &str = "wall-time bound: ";
 
+/// The TKT017 marker line (MAMBO-3-55): opens the optional harness-spec
+/// block. Each entry names one executable specification file shipped as
+/// the `harness-spec.v1` planning artifact — a test file authored BEFORE
+/// the code stage, materialized into the take's workspace at that path,
+/// and hash-pinned by the verify stage. Tickets without the block behave
+/// exactly as before ([`harness_spec_files`]).
+pub const HARNESS_SPEC_MARKER: &str = "Harness spec:";
+
 const SPRINT: &str = "**Sprint:**";
 const PRIORITY: &str = "**Priority:**";
 const EFFORT: &str = "**Effort:**";
@@ -290,6 +298,18 @@ pub static RULES: &[Rule] = &[
                  ticket's `Deliverable paths:` block, and state any wall-time bound \
                  exactly once as `- wall-time bound: <N>s — <provenance>`",
         check: check_mutation_policy,
+    },
+    Rule {
+        id: "TKT017",
+        requirement: "A `Harness spec:` block, when present, MUST name at least one \
+                      shipped specification file; every entry MUST be a normalized \
+                      repo-relative path that maps to a registered verification \
+                      profile and lies inside the ticket's declared `Deliverable \
+                      paths:`.",
+        remedy: "list each shipped spec file as `- <repo-relative path>` under the \
+                 `Harness spec:` marker, and keep every path inside the ticket's \
+                 `Deliverable paths:` block so the verify stage can pin it",
+        check: check_harness_spec,
     },
 ];
 
@@ -1656,6 +1676,84 @@ fn check_mutation_policy(source: &TicketSource) -> Vec<Finding> {
     findings
 }
 
+/// The well-formed entries of every `Harness spec:` block in `content`
+/// (MAMBO-3-55): the exact specification files the code stage receives
+/// verbatim and the verify stage hash-pins. Malformed entries are TKT017
+/// intake findings and are never silently honored here — a spec the lint
+/// would reject is not a contract the guards enforce.
+#[must_use]
+pub fn harness_spec_files(content: &str) -> Vec<String> {
+    let source = TicketSource::parse(content);
+    declaration_blocks(&source, HARNESS_SPEC_MARKER)
+        .iter()
+        .flat_map(|block| block.entries.iter())
+        .filter(|entry| {
+            is_repo_relative_path(entry.payload)
+                && profile_for_deliverable_path(entry.payload).is_some()
+        })
+        .map(|entry| entry.payload.to_owned())
+        .collect()
+}
+
+fn check_harness_spec(source: &TicketSource) -> Vec<Finding> {
+    let deliverable_blocks = declaration_blocks(source, DELIVERABLE_PATHS_MARKER);
+    let deliverables: Vec<&str> = deliverable_blocks
+        .iter()
+        .flat_map(|block| block.entries.iter())
+        .filter(|entry| is_repo_relative_path(entry.payload))
+        .map(|entry| entry.payload)
+        .collect();
+    let covered = |path: &str| {
+        deliverables
+            .iter()
+            .any(|deliverable| path == *deliverable || path.starts_with(&format!("{deliverable}/")))
+    };
+    let mut findings = Vec::new();
+    for block in declaration_blocks(source, HARNESS_SPEC_MARKER) {
+        let mut file_count = 0usize;
+        for entry in &block.entries {
+            if !is_repo_relative_path(entry.payload)
+                || profile_for_deliverable_path(entry.payload).is_none()
+            {
+                findings.push(Finding::new(
+                    entry.line,
+                    1,
+                    format!(
+                        "{:?} is not a shipped specification file (a normalized \
+                         repo-relative path mapping to a registered verification \
+                         profile)",
+                        entry.payload
+                    ),
+                ));
+                continue;
+            }
+            file_count += 1;
+            if !covered(entry.payload) {
+                findings.push(Finding::new(
+                    entry.line,
+                    1,
+                    format!(
+                        "harness spec file {:?} lies outside the ticket's declared \
+                         `Deliverable paths:` block",
+                        entry.payload
+                    ),
+                ));
+            }
+        }
+        if file_count == 0 {
+            findings.push(Finding::new(
+                block.marker_line,
+                1,
+                format!(
+                    "`{HARNESS_SPEC_MARKER}` block names no specification file; declare \
+                     at least one shipped spec path or drop the block"
+                ),
+            ));
+        }
+    }
+    findings
+}
+
 fn check_authorized_test_removals(source: &TicketSource) -> Vec<Finding> {
     let mut findings = Vec::new();
     for block in declaration_blocks(source, AUTHORIZED_TEST_REMOVALS_MARKER) {
@@ -2456,6 +2554,19 @@ None. This fixture stubs no external boundary.
         )
     }
 
+    /// MAMBO-3-55: a ticket carrying both declaration blocks — the
+    /// deliverable paths the spec targets, and the shipped spec files.
+    fn with_harness_spec(deliverables: &str, spec: &str) -> String {
+        CONFORMING.replacen(
+            "## 4. Out of scope",
+            &format!(
+                "{DELIVERABLE_PATHS_MARKER}\n{deliverables}\n\
+                 {HARNESS_SPEC_MARKER}\n{spec}\n## 4. Out of scope"
+            ),
+            1,
+        )
+    }
+
     #[test]
     fn tkt016_accepts_a_well_formed_mutation_policy() {
         let content = with_mutation_policy(
@@ -2573,6 +2684,74 @@ None. This fixture stubs no external boundary.
         // marker in backticks never opens a block.
         assert!(mutation_policy(CONFORMING).is_none());
         assert!(mutation_policy("see the `Mutation policy:` section\n- a.rs\n").is_none());
+    }
+
+    /// MAMBO-3-55 (ticket convention): a `Harness spec:` block naming
+    /// shipped spec files inside the ticket's deliverable paths lints
+    /// clean and parses to exactly those files.
+    #[test]
+    fn tkt017_accepts_a_well_formed_harness_spec_block() {
+        let content = with_harness_spec(
+            "- crates/contracts/src/ticket_lint.rs\n- crates/demo/tests\n",
+            "- crates/demo/tests/spec_widget.rs\n- crates/demo/tests/spec_router.rs\n",
+        );
+        assert_eq!(lint_ticket(&content), Vec::new());
+        assert_eq!(
+            harness_spec_files(&content),
+            vec![
+                "crates/demo/tests/spec_widget.rs".to_owned(),
+                "crates/demo/tests/spec_router.rs".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn tkt017_refuses_malformed_undeclared_and_empty_harness_specs() {
+        let outside = with_harness_spec(
+            "- crates/contracts/src/ticket_lint.rs\n",
+            "- crates/demo/tests/spec_widget.rs\n",
+        );
+        let findings = lint_ticket(&outside);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].rule, "TKT017");
+        assert!(
+            findings[0]
+                .message
+                .contains("outside the ticket's declared"),
+            "{:?}",
+            findings[0].message
+        );
+
+        let malformed = with_harness_spec("- crates/demo/tests\n", "- ../escape.rs\n");
+        let findings = lint_ticket(&malformed);
+        assert_eq!(findings.len(), 2, "{findings:?}");
+        assert!(findings.iter().all(|finding| finding.rule == "TKT017"));
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.message.contains("names no specification file"))
+        );
+        assert!(
+            harness_spec_files(&malformed).is_empty(),
+            "a lint-refused entry is never honored as a shipped spec"
+        );
+
+        let empty = with_harness_spec("- crates/demo/tests\n", "");
+        let findings = lint_ticket(&empty);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].rule, "TKT017");
+    }
+
+    /// MAMBO-3-55 AC3 (lint half): a ticket without the section is
+    /// unchanged — no rule fires and nothing is declared.
+    #[test]
+    fn tickets_without_a_harness_spec_section_are_unaffected() {
+        assert_eq!(lint_ticket(CONFORMING), Vec::new());
+        assert!(harness_spec_files(CONFORMING).is_empty());
+        assert!(
+            harness_spec_files("see the `Harness spec:` section\n- a.rs\n").is_empty(),
+            "prose citing the marker in backticks never opens a block"
+        );
     }
 
     #[test]

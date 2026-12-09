@@ -192,8 +192,9 @@ justification.>
 
 ### Test-integrity declarations
 
-Three optional declaration blocks (MAMBO-3-50, MAMBO-3-51) carry the
-planning-time human decisions the deterministic verify stage enforces. A
+Four optional declaration blocks (MAMBO-3-50, MAMBO-3-51, MAMBO-3-55)
+carry the planning-time human decisions the deterministic verify stage
+enforces. A
 block opens with a line whose trimmed text is exactly the marker shown
 below and consists of the `- ` list items immediately following it; the
 first non-list line ends the block. Fenced code blocks never open or
@@ -236,6 +237,23 @@ is present.
   verify, and a scope run exceeding its bound fails verify with a
   `mutation-budget-exceeded` finding. No block means the mutation
   plane is skipped — adoption is ratcheted ticket by ticket.
+- **[TKT017]** A `Harness spec:` block, when present, MUST list at
+  least one entry; every entry MUST be a normalized repo-relative path
+  list item naming one test file that the ticket ships as an
+  executable `harness-spec.v1` artifact, every listed path MUST map to
+  a registered verification profile, and every listed path MUST lie
+  inside the ticket's declared `Deliverable paths:`. The block is the
+  spec-first contract: the architect writes these failing test files
+  during PLANNING, the code stage materializes them verbatim into the
+  builder's workspace before the first token, and the verify stage
+  pins each one by content hash. A candidate that modifies, moves, or
+  deletes a listed file — or that `#[ignore]`s or `cfg`-excludes a
+  test it declares — fails verify under the `harness-spec` rule even
+  when the suite is green. The ticket's declaration and the shipped
+  artifact must name exactly the same files; a mismatch in either
+  direction fails verify. No block means the stage behaves exactly as
+  it did before spec-first planning — adoption is ratcheted ticket by
+  ticket.
 
 ## 3. Guidance (not mechanically checked)
 

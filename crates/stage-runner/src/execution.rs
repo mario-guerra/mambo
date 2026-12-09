@@ -36,10 +36,11 @@ use crate::archive::ValidatedTree;
 use crate::checkpoint;
 use crate::declarations;
 use crate::gitops;
+use crate::harness_spec;
 use crate::mutation;
 use crate::transcript::{TranscriptRedactor, TranscriptStore, TranscriptTail, drain_with_tail};
 use crate::verify_guards;
-use crate::{FailureTaxonomy, RunnerConfig, budget_taxonomy, load_skill};
+use crate::{FailureTaxonomy, RunnerConfig, budget_taxonomy, load_skill, sha256_artifact_ref};
 
 /// Media types for execution-stage artifacts.
 pub const BUNDLE_MEDIA_TYPE: &str = "application/x-git-bundle";
@@ -277,6 +278,12 @@ pub enum ExecutionEvent {
     CheckpointResumeFallback {
         detail: String,
     },
+    /// MAMBO-3-55: the code stage materialized a planning-shipped
+    /// `harness-spec.v1` artifact into the builder's workspace. The
+    /// attribute is the repo-relative spec paths, never their content.
+    HarnessSpecMaterialized {
+        files: Vec<String>,
+    },
     SandboxDestroyed,
 }
 
@@ -312,6 +319,7 @@ impl ExecutionEvent {
             Self::CheckpointCommitted { .. } => "checkpoint_committed",
             Self::CheckpointResumed { .. } => "checkpoint_resumed",
             Self::CheckpointResumeFallback { .. } => "checkpoint_resume_fallback",
+            Self::HarnessSpecMaterialized { .. } => "harness_spec_materialized",
             Self::SandboxDestroyed => "sandbox_destroyed",
         }
     }
@@ -447,6 +455,10 @@ struct Prepared {
     /// and the ordered verification command list, executed strictly in
     /// order; the first non-zero exit fails the stage.
     verify_commands: Option<adapters::VerifyCommands>,
+    /// Parsed `harness-spec.v1` files (MAMBO-3-55), in canonical path
+    /// order. Empty when no spec shipped — every pre-spec behaviour is
+    /// then bit-identical.
+    harness_spec: Vec<harness_spec::SpecFile>,
     aux_inputs: BTreeMap<String, Vec<u8>>,
 }
 
@@ -638,6 +650,18 @@ fn validate(request: &ExecutionRequest<'_>) -> Result<ExecStage, ExecutionFailur
             )));
         }
     }
+    // MAMBO-3-55: a harness spec is meaningful only where it is acted
+    // on — materialized for the builder (code) and hash-pinned against
+    // the candidate (verify). Any other stage fails closed rather than
+    // silently ignoring a shipped contract.
+    if request.inputs.contains_key(harness_spec::INPUT_NAME)
+        && !matches!(stage, ExecStage::Code | ExecStage::Verify)
+    {
+        return Err(tooling(format!(
+            "harness spec applies only to the code and verify stages, not {}",
+            contract.name.as_str()
+        )));
+    }
     let declared: Vec<&str> = contract
         .inputs
         .iter()
@@ -705,6 +729,7 @@ fn prepare(
     let mut bundle = None;
     let mut test_commands = None;
     let mut verify_commands = None;
+    let mut harness_spec: Vec<harness_spec::SpecFile> = Vec::new();
     let mut aux_inputs = BTreeMap::new();
     for (name, digest) in &request.inputs {
         if name == "workspace" {
@@ -727,6 +752,13 @@ fn prepare(
                         .map_err(|error| ExecutionFailure::new(FailureTaxonomy::Format, error))?,
                 );
             }
+            // MAMBO-3-55: the planning-shipped executable harness spec.
+            // Parsed fail-closed here so a malformed artifact never
+            // reaches a workspace.
+            harness_spec::INPUT_NAME => {
+                harness_spec = harness_spec::parse(&content)
+                    .map_err(|error| ExecutionFailure::new(FailureTaxonomy::Format, error))?;
+            }
             _ => {
                 aux_inputs.insert(name.clone(), content);
             }
@@ -746,12 +778,24 @@ fn prepare(
         })?;
         aux_inputs.insert(name, content);
     }
+    // MAMBO-3-55: the code stage also receives the spec as read-only
+    // stage input, so the builder can diff what landed in the workspace
+    // against the artifact it came from.
+    if stage == ExecStage::Code {
+        for file in &harness_spec {
+            aux_inputs.insert(
+                format!("{}/{}", harness_spec::SPEC_DIR, file.path),
+                file.content.clone().into_bytes(),
+            );
+        }
+    }
     Ok(Prepared {
         stage,
         skill,
         bundle,
         test_commands,
         verify_commands,
+        harness_spec,
         aux_inputs,
     })
 }
@@ -1021,6 +1065,31 @@ fn execute(
             fs::write(&path, content)
                 .map_err(|error| tooling(format!("cannot write input {name:?}: {error}")))?;
         }
+    }
+
+    // MAMBO-3-55: materialize the shipped harness spec at its declared
+    // repo-relative paths, so the builder opens the stage against a
+    // workspace whose failing tests are already the contract. The bytes
+    // are the artifact's bytes; the verify stage re-derives the same
+    // content addresses from the candidate and fails any drift.
+    if stage == ExecStage::Code && !prepared.harness_spec.is_empty() {
+        let mut files = Vec::with_capacity(prepared.harness_spec.len());
+        for file in &prepared.harness_spec {
+            let path = workspace.join(&file.path);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|error| tooling(format!("cannot create harness-spec dir: {error}")))?;
+            }
+            fs::write(&path, file.content.as_bytes()).map_err(|error| {
+                tooling(format!(
+                    "cannot write harness-spec file {:?}: {error}",
+                    file.path
+                ))
+            })?;
+            files.push(file.path.clone());
+        }
+        deps.events
+            .record(ExecutionEvent::HarnessSpecMaterialized { files });
     }
 
     let identity = StageIdentityValues {
@@ -1915,6 +1984,43 @@ fn run_verify_guards(
 
     let mut findings = Vec::new();
 
+    // MAMBO-3-55: the harness spec is the contract. The ticket's
+    // declaration and the shipped artifact must name the same files, and
+    // every shipped file must exist in the candidate with exactly the
+    // bytes planning sealed — a modified, moved, or deleted spec file
+    // fails the stage naming the file and the rule.
+    let declared_spec: BTreeSet<String> = contracts::ticket_lint::harness_spec_files(&ticket)
+        .into_iter()
+        .collect();
+    let shipped_spec: BTreeSet<String> = prepared
+        .harness_spec
+        .iter()
+        .map(|file| file.path.clone())
+        .collect();
+    if !declared_spec.is_empty() || !shipped_spec.is_empty() {
+        findings.extend(verify_guards::spec_declaration_findings(
+            &declared_spec,
+            &shipped_spec,
+        ));
+    }
+    let expected_spec: BTreeMap<String, String> = prepared
+        .harness_spec
+        .iter()
+        .map(|file| (file.path.clone(), file.digest()))
+        .collect();
+    let candidate_spec: BTreeMap<String, String> = prepared
+        .harness_spec
+        .iter()
+        .filter_map(|file| {
+            let bytes = fs::read(workspace.join(&file.path)).ok()?;
+            Some((file.path.clone(), sha256_artifact_ref(&bytes)))
+        })
+        .collect();
+    findings.extend(verify_guards::spec_integrity_findings(
+        &expected_spec,
+        &candidate_spec,
+    ));
+
     // Diff-based guards over the materialized candidate patch.
     let diff_bytes = gitops::export_diff(workspace, &request.pinned_base)
         .map_err(|error| tooling(format!("verify guard diff export failed: {error}")))?;
@@ -2027,6 +2133,21 @@ fn run_verify_guards(
             &candidate_active,
             &candidate_full,
             &authorized,
+        ));
+        // MAMBO-3-55: a byte-identical spec is not enough — the tests it
+        // declares must be ACTIVE in the candidate's own inventory, so an
+        // `#[ignore]`, a `cfg` exclusion, or an unregistered module fails
+        // the stage even though the inventory guard sees no base-side
+        // regression.
+        let spec_tests: BTreeMap<String, BTreeSet<String>> = prepared
+            .harness_spec
+            .iter()
+            .map(|file| (file.path.clone(), file.test_names()))
+            .collect();
+        findings.extend(verify_guards::spec_activation_findings(
+            &spec_tests,
+            &candidate_active,
+            &candidate_full,
         ));
         inventory_runs = runs.into();
     }

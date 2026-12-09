@@ -20,6 +20,10 @@
     {
       "name": "verify-command",
       "artifact_ref": "verify-command.v1"
+    },
+    {
+      "name": "harness-spec",
+      "artifact_ref": "harness-spec.v1"
     }
   ],
   "expected_outputs": [

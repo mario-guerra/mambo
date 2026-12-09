@@ -19,7 +19,7 @@
 //! paths:` for the verification surface), both lint-enforced at intake by
 //! the same parsers (`contracts::ticket_lint`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::adapters::TestCommand;
@@ -40,6 +40,10 @@ pub const FIXTURE_DECLARATION_RULE: &str = "fixture-declaration";
 pub const FIXTURE_GIT_REPO_RULE: &str = "fixture-git-repo";
 /// Lint rule id: a fixture ref field that is not a 40-hex commit id.
 pub const FIXTURE_REF_RULE: &str = "fixture-ref";
+/// Guard rule id (MAMBO-3-55): a shipped harness-spec file that the
+/// candidate modified, deleted, or disabled — or a declared spec that
+/// never shipped.
+pub const HARNESS_SPEC_RULE: &str = "harness-spec";
 
 /// One machine-readable guard finding, recorded verbatim in
 /// `verify-report.v1` (`guard_findings`). Any finding fails the stage.
@@ -592,6 +596,132 @@ pub fn inventory_findings(
         .collect()
 }
 
+// ---------------------------------------------------------------------------
+// Harness-spec tamper guard (MAMBO-3-55)
+// ---------------------------------------------------------------------------
+
+/// The fix-forward sentence every harness-spec finding ends with: the
+/// spec is the contract, so the only legal repair is production code.
+const SPEC_REMEDY: &str = "the shipped spec is the contract — restore it byte-for-byte \
+                           and make it pass in production code";
+
+/// Declaration findings: the ticket's `Harness spec:` block and the
+/// shipped `harness-spec.v1` artifact must name exactly the same files.
+/// A declared-but-unshipped file means the take never saw its contract; a
+/// shipped-but-undeclared file means the ticket under-reports what the
+/// verify stage pins. Both fail closed.
+#[must_use]
+pub fn spec_declaration_findings(
+    declared: &BTreeSet<String>,
+    shipped: &BTreeSet<String>,
+) -> Vec<GuardFinding> {
+    let mut findings: Vec<GuardFinding> = declared
+        .difference(shipped)
+        .map(|path| {
+            GuardFinding::at(
+                HARNESS_SPEC_RULE,
+                path,
+                None,
+                "the ticket's `Harness spec:` block declares this file but no \
+                 `harness-spec.v1` artifact shipped it to the stage"
+                    .to_owned(),
+            )
+        })
+        .collect();
+    findings.extend(shipped.difference(declared).map(|path| {
+        GuardFinding::at(
+            HARNESS_SPEC_RULE,
+            path,
+            None,
+            "a `harness-spec.v1` artifact shipped this file but the ticket's \
+             `Harness spec:` block does not declare it"
+                .to_owned(),
+        )
+    }));
+    findings
+}
+
+/// Integrity findings: every shipped spec file must exist in the
+/// candidate at its declared path with exactly the shipped bytes.
+/// `expected` and `candidate` map a repo-relative path to the content
+/// address of its bytes; a path absent from `candidate` was deleted (or
+/// never committed). Any difference fails the stage, naming the file and
+/// the rule.
+#[must_use]
+pub fn spec_integrity_findings(
+    expected: &BTreeMap<String, String>,
+    candidate: &BTreeMap<String, String>,
+) -> Vec<GuardFinding> {
+    expected
+        .iter()
+        .filter_map(|(path, digest)| match candidate.get(path) {
+            None => Some(GuardFinding::at(
+                HARNESS_SPEC_RULE,
+                path,
+                None,
+                format!(
+                    "shipped harness-spec file is missing from the candidate \
+                     (expected {digest}); {SPEC_REMEDY}"
+                ),
+            )),
+            Some(found) if found != digest => Some(GuardFinding::at(
+                HARNESS_SPEC_RULE,
+                path,
+                None,
+                format!(
+                    "shipped harness-spec file was modified (expected {digest}, \
+                     found {found}); {SPEC_REMEDY}"
+                ),
+            )),
+            Some(_) => None,
+        })
+        .collect()
+}
+
+/// Activation findings: every test the shipped spec declares must be
+/// ACTIVE in the candidate's own test inventory. A byte-identical file
+/// whose tests the candidate `#[ignore]`s, `cfg`-excludes, or drops from
+/// the harness (an unregistered module, a removed target) is named here —
+/// the same posture [`inventory_findings`] applies to pre-existing tests,
+/// extended to tests that have no base-side history at all.
+///
+/// `spec_tests` maps each shipped spec path to the test names it
+/// declares; the inventories are the candidate's full and active listings
+/// as the harness itself enumerated them.
+#[must_use]
+pub fn spec_activation_findings(
+    spec_tests: &BTreeMap<String, BTreeSet<String>>,
+    candidate_active: &BTreeSet<String>,
+    candidate_all: &BTreeSet<String>,
+) -> Vec<GuardFinding> {
+    let listed = |inventory: &BTreeSet<String>, name: &str| {
+        inventory
+            .iter()
+            .any(|entry| entry == name || entry.ends_with(&format!("::{name}")))
+    };
+    let mut findings = Vec::new();
+    for (path, names) in spec_tests {
+        for name in names {
+            if listed(candidate_active, name) {
+                continue;
+            }
+            let fate = if listed(candidate_all, name) {
+                "is `#[ignore]`d at the candidate"
+            } else {
+                "is absent from the candidate's test inventory (removed, renamed, \
+                 cfg-excluded, or never reached the harness)"
+            };
+            findings.push(GuardFinding::at(
+                HARNESS_SPEC_RULE,
+                path,
+                None,
+                format!("shipped harness-spec test `{name}` {fate}; {SPEC_REMEDY}"),
+            ));
+        }
+    }
+    findings
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -966,6 +1096,108 @@ tests::ignored_one: test
         assert!(
             inventory_findings(&base_active, &candidate_active, &candidate_all, &authorized)
                 .is_empty()
+        );
+    }
+
+    /// MAMBO-3-55 AC2: the ticket's declaration and the shipped artifact
+    /// must agree in both directions; a mismatch names the file.
+    #[test]
+    fn spec_declaration_mismatches_fail_in_both_directions() {
+        let declared = set(&["crates/demo/tests/spec_a.rs", "crates/demo/tests/spec_b.rs"]);
+        let shipped = set(&["crates/demo/tests/spec_b.rs", "crates/demo/tests/spec_c.rs"]);
+        let findings = spec_declaration_findings(&declared, &shipped);
+        assert_eq!(findings.len(), 2);
+        assert!(findings.iter().all(|f| f.rule == HARNESS_SPEC_RULE));
+        let rendered: Vec<String> = findings.iter().map(GuardFinding::render).collect();
+        assert!(
+            rendered
+                .iter()
+                .any(|r| r.contains("spec_a.rs") && r.contains("no `harness-spec.v1` artifact")),
+            "{rendered:?}"
+        );
+        assert!(
+            rendered
+                .iter()
+                .any(|r| r.contains("spec_c.rs") && r.contains("does not declare it")),
+            "{rendered:?}"
+        );
+        assert!(spec_declaration_findings(&shipped, &shipped).is_empty());
+    }
+
+    /// MAMBO-3-55 AC2: a modified or deleted shipped spec file fails,
+    /// naming the file, the expected address, and the rule; an untouched
+    /// one passes.
+    #[test]
+    fn spec_integrity_fails_modified_and_deleted_spec_files() {
+        let expected: BTreeMap<String, String> = [
+            ("a.rs".to_owned(), "sha256:aa".to_owned()),
+            ("b.rs".to_owned(), "sha256:bb".to_owned()),
+            ("c.rs".to_owned(), "sha256:cc".to_owned()),
+        ]
+        .into_iter()
+        .collect();
+        let candidate: BTreeMap<String, String> = [
+            ("a.rs".to_owned(), "sha256:aa".to_owned()),
+            ("b.rs".to_owned(), "sha256:ff".to_owned()),
+        ]
+        .into_iter()
+        .collect();
+
+        let findings = spec_integrity_findings(&expected, &candidate);
+        assert_eq!(findings.len(), 2);
+        assert!(findings.iter().all(|f| f.rule == HARNESS_SPEC_RULE));
+        let modified = findings
+            .iter()
+            .find(|f| f.path.as_deref() == Some("b.rs"))
+            .expect("the modified file is named");
+        assert!(modified.message.contains("was modified"), "{modified:?}");
+        assert!(modified.message.contains("sha256:bb"), "{modified:?}");
+        assert!(modified.message.contains("sha256:ff"), "{modified:?}");
+        let deleted = findings
+            .iter()
+            .find(|f| f.path.as_deref() == Some("c.rs"))
+            .expect("the deleted file is named");
+        assert!(deleted.message.contains("missing"), "{deleted:?}");
+        assert!(spec_integrity_findings(&expected, &expected).is_empty());
+    }
+
+    /// MAMBO-3-55 AC2: a byte-identical spec whose tests the candidate
+    /// silenced still fails — ignored and absent are distinguished, and
+    /// the inventory is matched by qualified suffix.
+    #[test]
+    fn spec_activation_fails_ignored_and_absent_shipped_tests() {
+        let spec_tests: BTreeMap<String, BTreeSet<String>> = [(
+            "crates/demo/tests/spec.rs".to_owned(),
+            set(&["runs", "silenced", "vanished"]),
+        )]
+        .into_iter()
+        .collect();
+        let candidate_all = set(&["spec::runs", "spec::silenced"]);
+        let candidate_active = set(&["spec::runs"]);
+
+        let findings = spec_activation_findings(&spec_tests, &candidate_active, &candidate_all);
+        assert_eq!(findings.len(), 2);
+        assert!(findings.iter().all(|f| {
+            f.rule == HARNESS_SPEC_RULE && f.path.as_deref() == Some("crates/demo/tests/spec.rs")
+        }));
+        let rendered: Vec<String> = findings.iter().map(GuardFinding::render).collect();
+        assert!(
+            rendered
+                .iter()
+                .any(|r| r.contains("`silenced`") && r.contains("`#[ignore]`d")),
+            "{rendered:?}"
+        );
+        assert!(
+            rendered
+                .iter()
+                .any(|r| r.contains("`vanished`") && r.contains("absent from the candidate")),
+            "{rendered:?}"
+        );
+
+        let all_active = set(&["spec::runs", "spec::silenced", "spec::vanished"]);
+        assert!(
+            spec_activation_findings(&spec_tests, &all_active, &all_active).is_empty(),
+            "an honestly active shipped spec passes"
         );
     }
 }
