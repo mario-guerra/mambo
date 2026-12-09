@@ -23,6 +23,14 @@
 //!   both refused fail-closed, by name, with nothing written;
 //! - AC5: `mambo program show` renders the parked DAG (tickets, deps,
 //!   tiers, budget allocations, P0 coverage) from durable records alone.
+//!
+//! MAMBO-3-48 extends the same harness with a temporary local publication
+//! target (a bare repository seeded with one `main` commit, named by
+//! `MAMBO_LOCAL_PUBLISH_REPO`): ratification publishes the ratified ticket
+//! files into `docs/tickets/<program-id>/` in a factory-authored commit
+//! whose digests match the ratified artifact; `mambo program publish`
+//! re-drives an interrupted publication onto the identical commit; and a
+//! missing publication target refuses ratification before any write.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -110,6 +118,12 @@ const MIGRATIONS: &[&str] = &[
 struct Scratch {
     database: String,
     writer_url: String,
+    /// The MAMBO-3-48 local publication target: a temporary bare
+    /// repository seeded with one `main` commit, exactly the ADR-0010
+    /// local path an operator points `MAMBO_LOCAL_PUBLISH_REPO` at.
+    publish_root: std::path::PathBuf,
+    publish_repo: std::path::PathBuf,
+    publish_base: String,
 }
 
 async fn provision() -> Scratch {
@@ -134,13 +148,87 @@ async fn provision() -> Scratch {
     }
     migrate.close().await;
     let writer_url = guarded_url("MAMBO_TEST_WRITER_DATABASE_URL", &database);
+    let publish_root = workdir("publish");
+    let (publish_repo, publish_base) = seeded_publish_target(&publish_root);
     Scratch {
         database,
         writer_url,
+        publish_root,
+        publish_repo,
+        publish_base,
     }
 }
 
+/// A unique scratch directory under Cargo's integration-test tmp root.
+fn workdir(label: &str) -> std::path::PathBuf {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "dag_{label}_{}_{}",
+        std::process::id(),
+        Uuid::now_v7().simple()
+    ));
+    std::fs::create_dir_all(&dir).expect("scratch directory");
+    dir
+}
+
+fn git(dir: &std::path::Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_AUTHOR_NAME", "seed")
+        .env("GIT_AUTHOR_EMAIL", "seed@example.invalid")
+        .env("GIT_COMMITTER_NAME", "seed")
+        .env("GIT_COMMITTER_EMAIL", "seed@example.invalid")
+        .output()
+        .expect("spawn git");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+/// Reads `<rev>` out of the bare publication target.
+fn target_git(scratch: &Scratch, args: &[&str]) -> String {
+    let repository = scratch.publish_repo.to_str().expect("utf-8 target path");
+    let mut full = vec!["--git-dir", repository];
+    full.extend_from_slice(args);
+    git(&scratch.publish_repo, &full)
+}
+
+/// Seeds the bare local publication target with a `main` commit and
+/// returns `(bare path, base sha)`.
+fn seeded_publish_target(root: &std::path::Path) -> (std::path::PathBuf, String) {
+    let bare = root.join("publish.git");
+    let seed = root.join("seed");
+    std::fs::create_dir_all(&seed).expect("seed directory");
+    git(root, &["init", "-q", "--bare", bare.to_str().unwrap()]);
+    git(&seed, &["init", "-q", "--initial-branch=main"]);
+    std::fs::write(seed.join("README.md"), "# operator repository\n").expect("seed file");
+    git(&seed, &["add", "-A"]);
+    git(&seed, &["commit", "-q", "-m", "seed"]);
+    git(
+        &seed,
+        &["push", "-q", bare.to_str().unwrap(), "HEAD:refs/heads/main"],
+    );
+    git(
+        root,
+        &[
+            "--git-dir",
+            bare.to_str().unwrap(),
+            "symbolic-ref",
+            "HEAD",
+            "refs/heads/main",
+        ],
+    );
+    let base = git(&seed, &["rev-parse", "HEAD"]);
+    (bare, base)
+}
+
 async fn drop_scratch(scratch: &Scratch) {
+    std::fs::remove_dir_all(&scratch.publish_root).ok();
     let mut admin =
         PgConnection::connect(&guarded_url("MAMBO_TEST_ADMIN_DATABASE_URL", "postgres"))
             .await
@@ -168,6 +256,9 @@ fn mambo_with_ingress(scratch: &Scratch, args: &[&str], ingress_url: &str) -> Ou
         .args(args)
         .env("FACTORY_WRITER_DATABASE_URL", &scratch.writer_url)
         .env("MAMBO_RESTATE_INGRESS_URL", ingress_url)
+        // MAMBO-3-48: ratification publishes, so every invocation carries
+        // the temporary local publication target.
+        .env("MAMBO_LOCAL_PUBLISH_REPO", &scratch.publish_repo)
         .output()
         .expect("spawn mambo")
 }
@@ -877,6 +968,362 @@ async fn program_show_renders_the_parked_dag() {
     assert_eq!(
         detail["manifest"]["tickets"].as_array().map(Vec::len),
         Some(3)
+    );
+
+    pool.close().await;
+    drop_scratch(&scratch).await;
+}
+
+// ---------------------------------------------------------------------
+// MAMBO-3-48 AC1: ratification publishes the ratified ticket files into
+// docs/tickets/<program-id>/ of the local publication target, in a
+// factory-authored commit whose file digests match the ratified artifact.
+// ---------------------------------------------------------------------
+
+/// The ratified ticket bytes the fixture corpus pins, keyed by the file
+/// name they publish under.
+fn fixture_ticket_digests() -> BTreeMap<String, String> {
+    fixture_manifest()
+        .tickets
+        .iter()
+        .map(|ticket| {
+            let body = format!("# {} {}\n\nFixture ticket body.\n", ticket.id, ticket.title);
+            let name = ticket.path.rsplit('/').next().expect("ticket file name");
+            (name.to_owned(), artifact_store::digest(body.as_bytes()))
+        })
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
+async fn ratification_publishes_ratified_tickets_with_matching_digests() {
+    let scratch = provision().await;
+    let pool = fresh_pool(&scratch).await;
+    let parked = park_fixture_program(&pool).await;
+
+    let output = mambo(
+        &scratch,
+        &["approve", "dag", PROGRAM_ID, "--approver", APPROVER],
+    );
+    assert!(
+        output.status.success(),
+        "approve dag failed: {}",
+        stderr_of(&output)
+    );
+    let stdout = stdout_of(&output);
+    let published_dir = format!("docs/tickets/{PROGRAM_ID}");
+    assert!(
+        stdout.contains("published 3 ticket(s)") && stdout.contains(&published_dir),
+        "ratification reports the publication: {stdout}"
+    );
+
+    // The publication branch exists on the operator's target, parented on
+    // their own base, leaving `main` untouched.
+    let branch = format!("mambo/{PROGRAM_ID}");
+    let head = target_git(&scratch, &["rev-parse", &format!("refs/heads/{branch}")]);
+    assert_eq!(
+        target_git(&scratch, &["rev-parse", "refs/heads/main"]),
+        scratch.publish_base,
+        "the operator's main is never touched"
+    );
+    assert_eq!(
+        target_git(
+            &scratch,
+            &["rev-list", &format!("{}..{head}", scratch.publish_base)]
+        ),
+        head,
+        "exactly one publication commit on top of the base"
+    );
+
+    // Factory authorship (ADR-0010 local target identity).
+    let identity = target_git(
+        &scratch,
+        &["show", "-s", "--format=%an%n%ae%n%cn%n%ce", &head],
+    );
+    assert_eq!(
+        identity.lines().collect::<Vec<_>>(),
+        vec![
+            "mambo-factory",
+            "mambo-factory@localhost",
+            "mambo-factory",
+            "mambo-factory@localhost"
+        ],
+        "the publication commit is factory-authored"
+    );
+    let message = target_git(&scratch, &["show", "-s", "--format=%B", &head]);
+    assert!(
+        message.contains(&format!("MAMBO program publication {PROGRAM_ID}"))
+            && message.contains(&format!("ratified-tree {}", parked.tree_ref)),
+        "the commit pins the ratified tree: {message}"
+    );
+
+    // AC1: every ticket appears under docs/tickets/<program-id>/ and its
+    // published bytes hash to the ratified artifact digest.
+    let listing = target_git(&scratch, &["ls-tree", "-r", "--name-only", &head]);
+    let published: Vec<&str> = listing
+        .lines()
+        .filter(|path| path.starts_with(&format!("{published_dir}/")))
+        .collect();
+    let expected = fixture_ticket_digests();
+    assert_eq!(published.len(), expected.len(), "{listing}");
+    let artifacts = ArtifactStore::new(pool.clone());
+    for (name, ratified_digest) in &expected {
+        let path = format!("{published_dir}/{name}");
+        assert!(published.contains(&path.as_str()), "{listing}");
+        let blob = target_git(&scratch, &["cat-file", "blob", &format!("{head}:{path}")]);
+        // `target_git` trims the trailing newline the ticket body ends on.
+        let bytes = format!("{blob}\n").into_bytes();
+        assert_eq!(
+            &artifact_store::digest(&bytes),
+            ratified_digest,
+            "published {path} equals the ratified artifact byte for byte"
+        );
+        assert!(
+            artifacts
+                .get(ratified_digest)
+                .await
+                .expect("ratified ticket reads")
+                .is_some_and(|artifact| artifact.content == bytes),
+            "the ratified artifact store holds exactly the published bytes"
+        );
+    }
+
+    // The publication is evidence-linked to the program chain.
+    let records = EvidenceStore::new(pool.clone())
+        .get_by_request_id(PROGRAM_ID)
+        .await
+        .expect("chain reads");
+    let measures: Vec<String> = records
+        .iter()
+        .filter_map(|record| {
+            serde_json::from_slice::<Value>(&record.envelope)
+                .ok()?
+                .get("outcome")?
+                .get("measures")?
+                .as_array()
+                .map(|measures| {
+                    measures
+                        .iter()
+                        .filter_map(|measure| measure.as_str().map(str::to_owned))
+                        .collect::<Vec<_>>()
+                })
+        })
+        .flatten()
+        .collect();
+    assert!(
+        measures.contains(&format!("program-publication commit {head}")),
+        "the chain records the publication commit: {measures:?}"
+    );
+    assert!(
+        measures.contains(&format!("program-publication branch {branch}")),
+        "{measures:?}"
+    );
+    assert!(
+        measures.contains(&format!(
+            "program-publication ratified-tree {}",
+            parked.tree_ref
+        )),
+        "{measures:?}"
+    );
+    for (name, ratified_digest) in &expected {
+        assert!(
+            measures.contains(&format!(
+                "program-publication file {published_dir}/{name} {ratified_digest}"
+            )),
+            "every published file is narrated with its digest: {measures:?}"
+        );
+    }
+
+    pool.close().await;
+    drop_scratch(&scratch).await;
+}
+
+// ---------------------------------------------------------------------
+// MAMBO-3-48 AC3: re-driving publication after a simulated partial
+// publish converges on the identical commit, never a duplicate.
+// ---------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
+async fn publication_replay_converges_on_the_identical_commit() {
+    let scratch = provision().await;
+    let pool = fresh_pool(&scratch).await;
+    park_fixture_program(&pool).await;
+
+    let ratify = mambo(
+        &scratch,
+        &["approve", "dag", PROGRAM_ID, "--approver", APPROVER],
+    );
+    assert!(
+        ratify.status.success(),
+        "approve dag failed: {}",
+        stderr_of(&ratify)
+    );
+    let branch = format!("mambo/{PROGRAM_ID}");
+    let head = target_git(&scratch, &["rev-parse", &format!("refs/heads/{branch}")]);
+    let records_after_ratification = evidence_record_count(&pool).await;
+
+    // The crash window before the ref update: the publication was derived
+    // but never landed. Re-driving rebuilds it from durable state alone.
+    target_git(
+        &scratch,
+        &["update-ref", "-d", &format!("refs/heads/{branch}")],
+    );
+    let replay = mambo(&scratch, &["program", "publish", PROGRAM_ID]);
+    assert!(
+        replay.status.success(),
+        "program publish failed: {}",
+        stderr_of(&replay)
+    );
+    assert_eq!(
+        target_git(&scratch, &["rev-parse", &format!("refs/heads/{branch}")]),
+        head,
+        "the re-driven publication is the identical commit"
+    );
+    assert!(
+        stdout_of(&replay).contains("already on the chain"),
+        "the narration is already durable: {}",
+        stdout_of(&replay)
+    );
+
+    // The crash window after the ref update: the branch is adopted, not
+    // duplicated, and nothing new is narrated.
+    let again = mambo(&scratch, &["program", "publish", PROGRAM_ID]);
+    assert!(again.status.success(), "{}", stderr_of(&again));
+    assert_eq!(
+        target_git(&scratch, &["rev-parse", &format!("refs/heads/{branch}")]),
+        head
+    );
+    assert_eq!(
+        target_git(
+            &scratch,
+            &["rev-list", &format!("{}..{head}", scratch.publish_base)]
+        ),
+        head,
+        "never a duplicate publication commit"
+    );
+    assert_eq!(
+        evidence_record_count(&pool).await,
+        records_after_ratification,
+        "a converged replay appends no second publication record"
+    );
+
+    pool.close().await;
+    drop_scratch(&scratch).await;
+}
+
+// ---------------------------------------------------------------------
+// MAMBO-3-48: ratification publishes, so a missing publication target
+// refuses the whole command before anything is reserved.
+// ---------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
+async fn ratification_without_a_publication_target_refuses_closed() {
+    let scratch = provision().await;
+    let pool = fresh_pool(&scratch).await;
+    park_fixture_program(&pool).await;
+    let records_before = evidence_record_count(&pool).await;
+
+    let output = Command::new(env!("CARGO_BIN_EXE_mambo"))
+        .args(["approve", "dag", PROGRAM_ID, "--approver", APPROVER])
+        .env("FACTORY_WRITER_DATABASE_URL", &scratch.writer_url)
+        .env("MAMBO_RESTATE_INGRESS_URL", DEAD_INGRESS)
+        .env_remove("MAMBO_LOCAL_PUBLISH_REPO")
+        .output()
+        .expect("spawn mambo");
+    assert!(
+        !output.status.success(),
+        "ratification without a publication target must refuse"
+    );
+    assert!(
+        stderr_of(&output).contains("MAMBO_LOCAL_PUBLISH_REPO"),
+        "the refusal names the missing target: {}",
+        stderr_of(&output)
+    );
+    assert_eq!(
+        sqlx::query("SELECT count(*) FROM approvals")
+            .fetch_one(&pool)
+            .await
+            .expect("approvals count")
+            .get::<i64, _>(0),
+        0,
+        "nothing is reserved"
+    );
+    assert_eq!(
+        evidence_record_count(&pool).await,
+        records_before,
+        "nothing is written"
+    );
+
+    pool.close().await;
+    drop_scratch(&scratch).await;
+}
+
+// ---------------------------------------------------------------------
+// MAMBO-3-48 AC2: a mutated artifact byte between ratification and
+// publish is refused fail closed, with nothing published.
+// ---------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
+async fn a_mutated_ticket_artifact_refuses_the_publication_fail_closed() {
+    let scratch = provision().await;
+    let pool = fresh_pool(&scratch).await;
+    park_fixture_program(&pool).await;
+
+    let ratify = mambo(
+        &scratch,
+        &["approve", "dag", PROGRAM_ID, "--approver", APPROVER],
+    );
+    assert!(
+        ratify.status.success(),
+        "approve dag failed: {}",
+        stderr_of(&ratify)
+    );
+    let branch = format!("mambo/{PROGRAM_ID}");
+    // The crash window before the ref update: the publication has not
+    // landed yet, so the replay is what must refuse.
+    target_git(
+        &scratch,
+        &["update-ref", "-d", &format!("refs/heads/{branch}")],
+    );
+
+    // Mutate one ratified ticket's stored bytes under its pinned digest —
+    // the tamper AC2 names. Only the owning role can do this; the factory
+    // writer holds no UPDATE grant at all.
+    let ticket_digest = fixture_ticket_digests()
+        .remove("MAMBO-839-002.md")
+        .expect("fixture ticket digest");
+    let owner = PgPool::connect(&guarded_url(
+        "MAMBO_TEST_MIGRATE_DATABASE_URL",
+        &scratch.database,
+    ))
+    .await
+    .expect("owner pool");
+    sqlx::query("UPDATE artifacts SET content = $1 WHERE digest = $2")
+        .bind(b"# MAMBO-839-002 Writer wiring\n\nTampered body.\n".to_vec())
+        .bind(&ticket_digest)
+        .execute(&owner)
+        .await
+        .expect("tamper the stored ticket");
+    owner.close().await;
+
+    let publish = mambo(&scratch, &["program", "publish", PROGRAM_ID]);
+    assert!(
+        !publish.status.success(),
+        "mutated ratified bytes must never publish: {}",
+        stdout_of(&publish)
+    );
+    assert!(
+        stderr_of(&publish).contains("program publish failed"),
+        "the refusal is explicit: {}",
+        stderr_of(&publish)
+    );
+    let refs = target_git(&scratch, &["for-each-ref", "--format=%(refname)"]);
+    assert_eq!(
+        refs, "refs/heads/main",
+        "fail closed: no publication branch exists"
     );
 
     pool.close().await;

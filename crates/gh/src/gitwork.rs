@@ -141,6 +141,25 @@ pub fn ls_remote_head(
         .filter(|sha| sha.len() == 40))
 }
 
+/// The remote's default-branch head (`HEAD`), if the repository holds any
+/// commit (MAMBO-3-48). A local publication target without a single commit
+/// has no base for a publication branch, and the caller refuses closed.
+pub fn ls_remote_default_head(
+    dir: &Path,
+    remote_url: &str,
+    token: Option<&SecretToken>,
+) -> Result<Option<String>, GitError> {
+    let credential = credential_args();
+    let mut args: Vec<&str> = credential.to_vec();
+    args.extend(["ls-remote", remote_url, "HEAD"]);
+    let stdout = run_git(dir, &args, &[], token)?;
+    Ok(stdout
+        .lines()
+        .find_map(|line| line.split_whitespace().next())
+        .map(str::to_owned)
+        .filter(|sha| sha.len() == 40))
+}
+
 /// Pushes `commit` to `refs/heads/<branch>` (never force) through the
 /// credential helper.
 pub fn push_commit(
@@ -185,6 +204,49 @@ pub fn commit_worktree(
     let commit = run_git(
         dir,
         &["commit-tree", &tree, "-p", parent, "-m", message],
+        &identity,
+        None,
+    )?
+    .trim()
+    .to_owned();
+    if commit.len() != 40 {
+        return Err(GitError(format!("commit-tree produced {commit:?}")));
+    }
+    Ok(commit)
+}
+
+/// Commits `paths` *on top of* `base`'s tree instead of replacing it
+/// (MAMBO-3-48): the base tree is read into the index, the enumerated
+/// paths are staged from the work tree, and the resulting tree is
+/// committed with the given factory identity and timestamp. Pinning both
+/// git dates makes the commit a pure function of its inputs, so a crashed
+/// publication re-derived from the same durable state converges on the
+/// identical commit instead of a divergent twin. Returns the commit sha.
+pub fn commit_overlay(
+    dir: &Path,
+    base: &str,
+    paths: &[String],
+    bot_name: &str,
+    bot_email: &str,
+    message: &str,
+    timestamp: &str,
+) -> Result<String, GitError> {
+    run_git(dir, &["read-tree", base], &[], None)?;
+    for path in paths {
+        run_git(dir, &["add", "-f", "--", path], &[], None)?;
+    }
+    let tree = run_git(dir, &["write-tree"], &[], None)?.trim().to_owned();
+    let identity = [
+        ("GIT_AUTHOR_NAME", bot_name),
+        ("GIT_AUTHOR_EMAIL", bot_email),
+        ("GIT_AUTHOR_DATE", timestamp),
+        ("GIT_COMMITTER_NAME", bot_name),
+        ("GIT_COMMITTER_EMAIL", bot_email),
+        ("GIT_COMMITTER_DATE", timestamp),
+    ];
+    let commit = run_git(
+        dir,
+        &["commit-tree", &tree, "-p", base, "-m", message],
         &identity,
         None,
     )?

@@ -22,6 +22,9 @@
 //!   validated tree with the config-pinned bot identity, push the
 //!   publication branch; token delivery via a process-private environment
 //!   variable and per-invocation credential helper only.
+//! * [`program_publication`] — MAMBO-3-48 Gate D publication: the ratified
+//!   program's ticket files into `docs/tickets/<program-id>/` of the local
+//!   target, digest-checked, factory-authored, and crash-convergent.
 //! * [`publish`] — the fail-closed publication pipeline: durable-fact
 //!   admission, branch/PR/comment create-or-adopt idempotency, the
 //!   durable publication record, and guaranteed credential finalization.
@@ -38,6 +41,7 @@ pub mod config;
 pub mod credentials;
 pub mod gitwork;
 pub mod persistence;
+pub mod program_publication;
 pub mod publish;
 pub mod scan;
 

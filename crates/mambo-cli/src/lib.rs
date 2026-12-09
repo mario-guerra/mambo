@@ -210,8 +210,9 @@ enum Command {
         no_watch: bool,
     },
     /// Submit an epic brief to the program layer through intake and watch
-    /// the run (SALSA-3-34, ADR-0012). Subcommand (MAMBO-3-47): `show`
-    /// renders the decomposed ticket DAG for Gate D review.
+    /// the run (SALSA-3-34, ADR-0012). Subcommands: `show` renders the
+    /// decomposed ticket DAG for Gate D review (MAMBO-3-47); `publish`
+    /// re-drives the ratified DAG's ticket publication (MAMBO-3-48).
     #[command(args_conflicts_with_subcommands = true)]
     Program {
         /// Epic markdown file inside the target repository checkout.
@@ -420,6 +421,15 @@ enum ProgramCommand {
         /// Emit stable JSON (the typed manifest plus digests).
         #[arg(long)]
         json: bool,
+    },
+    /// Publish a ratified program's ticket files into
+    /// `docs/tickets/<program-id>/` of the local publication target
+    /// (MAMBO-3-48, ADR-0010). `mambo approve dag` already runs this on
+    /// ratification; re-running it resumes a publication a crash
+    /// interrupted, converging on the identical factory-authored commit.
+    Publish {
+        /// Program request UUID.
+        request_id: String,
     },
 }
 
@@ -683,6 +693,9 @@ pub fn cli_main() -> ExitCode {
             Some(ProgramCommand::Show { request_id, json }) => {
                 dag::program_show_command(&request_id, json)
             }
+            Some(ProgramCommand::Publish { request_id }) => {
+                dag::program_publish_command(&request_id)
+            }
             None => match epic_file {
                 Some(epic_file) => {
                     program::program_command(&epic_file, &paths, budget_usd, no_watch)
@@ -690,7 +703,7 @@ pub fn cli_main() -> ExitCode {
                 None => {
                     eprintln!(
                         "program failed: provide an epic markdown file to submit, or a \
-                         subcommand (show)"
+                         subcommand (show, publish)"
                     );
                     ExitCode::FAILURE
                 }

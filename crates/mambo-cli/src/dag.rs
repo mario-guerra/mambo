@@ -15,12 +15,22 @@
 //! Rejection buys exactly one decomposition rework run carrying the
 //! operator's note into the tickets stage input; a second rejection
 //! escalates to the operator instead of looping.
+//!
+//! MAMBO-3-48 closes the loop the factory actually reads from: once the
+//! Gate D approval is consumed, the ratified ticket files are published
+//! into `docs/tickets/<program-id>/` of the operator's local publication
+//! target (ADR-0010), digest-checked against the ratified artifact and
+//! narrated onto the program chain. Publication derives entirely from
+//! durable state — the consumed approval's digest and instant — so
+//! `mambo program publish` re-drives a crashed publication onto the
+//! identical factory-authored commit instead of a divergent twin.
 
 use std::fs;
+use std::path::Path;
 use std::process::ExitCode;
 
 use artifact_store::{ArtifactStore, Provenance};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use contracts::{
     AcceptanceBasis, EVIDENCE_SCHEMA_VERSION, EscalationRecord, EvidenceApprovalV1,
     EvidenceEnvelope, EvidenceOutcome, EvidenceSchemaVersionProbe, OutcomeStatus,
@@ -28,6 +38,9 @@ use contracts::{
     program_dag::{PROGRAM_DAG_SCHEMA_VERSION, ProgramDagManifest},
 };
 use evidence::{EvidenceRecord, EvidenceStore};
+use gh::program_publication::{
+    ProgramPublication, RatifiedTicket, program_tickets_dir, publish_program_tickets,
+};
 use identity::{Action, IdentityPolicy};
 use orchestration::decomposition::{
     DAG_MANIFEST_PATH, DECOMPOSITION_TREE_SCHEMA_VERSION, DECOMPOSITION_WORKFLOW_VERSION,
@@ -39,8 +52,9 @@ use orchestration::program_authority::{
 use serde_json::json;
 
 use crate::{
-    CommandFailure, DATABASE_URL_ENV, PRD_INGRESS_URL_ENV, ProgramRecord, assert_located_digest,
-    database_url, identity_check, recover_program_envelope,
+    CommandFailure, DATABASE_URL_ENV, LOCAL_PUBLISH_REPO_ENV, PRD_INGRESS_URL_ENV, ProgramRecord,
+    assert_located_digest, database_url, identity_check, recover_program_envelope,
+    validate_local_repository,
 };
 
 /// Workflow-key suffix of the single bounded rework run a DAG rejection
@@ -53,6 +67,10 @@ const DAG_RATIFICATION_ESCALATION_GATE: &str = "dag-ratification";
 /// mistakes an earlier PRD rejection on the same chain for a spent DAG
 /// rework.
 const DAG_REJECTION_MEASURE_PREFIX: &str = "dag rejected by ";
+/// Measure prefix of the Gate D publication record (MAMBO-3-48). The
+/// commit measure is what a replay matches on: a chain already carrying
+/// the publication of this exact commit is narrated, not re-narrated.
+const PUBLICATION_COMMIT_MEASURE_PREFIX: &str = "program-publication commit ";
 
 pub(crate) fn approve_dag_command(
     request_id: &str,
@@ -228,13 +246,13 @@ fn dag_digest(terminal: &EvidenceEnvelope) -> Result<String, String> {
         .ok_or_else(|| "the terminal tickets stage records no artifact digest".to_owned())
 }
 
-/// Loads the ratified tree index and its DAG manifest through the
+/// Loads the ratified `decomposition-tree.v1` index through the
 /// digest-verifying store path (`ArtifactStore::get` re-hashes, so any
-/// post-park tampering of the index or the manifest bytes fails closed).
-async fn load_dag_manifest(
+/// post-park tampering of the index bytes fails closed).
+async fn load_tree_index(
     artifacts: &ArtifactStore,
     tree_digest: &str,
-) -> Result<(String, ProgramDagManifest), CommandFailure> {
+) -> Result<DecompositionTreeIndex, CommandFailure> {
     let index_bytes = artifacts
         .get(tree_digest)
         .await
@@ -251,6 +269,25 @@ async fn load_dag_manifest(
             index.schema_version
         )));
     }
+    Ok(index)
+}
+
+/// Loads the ratified tree index and its DAG manifest through the
+/// digest-verifying store path (`ArtifactStore::get` re-hashes, so any
+/// post-park tampering of the index or the manifest bytes fails closed).
+async fn load_dag_manifest(
+    artifacts: &ArtifactStore,
+    tree_digest: &str,
+) -> Result<(String, ProgramDagManifest), CommandFailure> {
+    let index = load_tree_index(artifacts, tree_digest).await?;
+    load_manifest_from_index(artifacts, &index).await
+}
+
+/// The DAG manifest an already-loaded tree index names.
+async fn load_manifest_from_index(
+    artifacts: &ArtifactStore,
+    index: &DecompositionTreeIndex,
+) -> Result<(String, ProgramDagManifest), CommandFailure> {
     let manifest_ref = index.files.get(DAG_MANIFEST_PATH).cloned().ok_or_else(|| {
         CommandFailure::new(format!(
             "tree index carries no {DAG_MANIFEST_PATH} entry; the DAG manifest cannot \
@@ -273,6 +310,263 @@ async fn load_dag_manifest(
         )));
     }
     Ok((manifest_ref, manifest))
+}
+
+/// Recovers the ratified ticket files of a pinned decomposition tree
+/// (MAMBO-3-48): every path the DAG manifest declares a ticket for,
+/// resolved to the digest the tree index pins and the bytes the artifact
+/// store re-hashes on read. A ticket the index does not name fails the
+/// recovery closed — publication never invents a file.
+async fn load_ratified_tickets(
+    artifacts: &ArtifactStore,
+    tree_digest: &str,
+) -> Result<Vec<RatifiedTicket>, CommandFailure> {
+    let index = load_tree_index(artifacts, tree_digest).await?;
+    let (_, manifest) = load_manifest_from_index(artifacts, &index).await?;
+    let mut tickets = Vec::with_capacity(manifest.tickets.len());
+    for ticket in &manifest.tickets {
+        let declared_digest = index.files.get(&ticket.path).cloned().ok_or_else(|| {
+            CommandFailure::new(format!(
+                "ratified ticket {} declares file {} which the tree index does not name",
+                ticket.id, ticket.path
+            ))
+        })?;
+        let artifact = artifacts
+            .get(&declared_digest)
+            .await
+            .map_err(|error| {
+                CommandFailure::new(format!("ticket {} read failed: {error}", ticket.path))
+            })?
+            .ok_or_else(|| {
+                CommandFailure::new(format!(
+                    "ticket artifact {declared_digest} ({}) is missing",
+                    ticket.path
+                ))
+            })?;
+        tickets.push(RatifiedTicket {
+            tree_path: ticket.path.clone(),
+            declared_digest,
+            content: artifact.content,
+        });
+    }
+    Ok(tickets)
+}
+
+/// The consumed Gate D approval on the chain: the ratified tree digest and
+/// the instant its consumption was narrated. Both are durable, so a
+/// publication re-driven after a crash derives the identical commit.
+fn consumed_dag_ratification(history: &[ChainRecord]) -> Result<(String, DateTime<Utc>), String> {
+    history
+        .iter()
+        .rev()
+        .find_map(|record| match &record.envelope {
+            ChainEnvelope::Program(envelope) => envelope
+                .consumptions
+                .iter()
+                .flatten()
+                .find(|consumption| consumption.gate == DAG_APPROVAL_GATE)
+                .map(|consumption| (consumption.approved_digest.clone(), consumption.consumed_at)),
+            ChainEnvelope::Planning(_) => None,
+        })
+        .ok_or_else(|| {
+            "no consumed dag-gate approval exists on this chain; ratify the DAG with \
+             `mambo approve dag` before publishing"
+                .to_owned()
+        })
+}
+
+/// The newest decomposition terminal on the chain — the run whose
+/// provenance the publication record inherits.
+fn latest_decomposition_terminal(history: &[ChainRecord]) -> Result<&EvidenceEnvelope, String> {
+    history
+        .iter()
+        .rev()
+        .find_map(|record| match &record.envelope {
+            ChainEnvelope::Planning(envelope)
+                if envelope.provenance.workflow_version == DECOMPOSITION_WORKFLOW_VERSION =>
+            {
+                Some(envelope.as_ref())
+            }
+            _ => None,
+        })
+        .ok_or_else(|| "no decomposition run on this chain; nothing to publish".to_owned())
+}
+
+/// The seq of an existing publication record for exactly this commit, if
+/// the chain already carries one: the durable state a replay derives
+/// "nothing left to narrate" from.
+fn published_commit_seq(history: &[ChainRecord], head_sha: &str) -> Option<i64> {
+    let measure = format!("{PUBLICATION_COMMIT_MEASURE_PREFIX}{head_sha}");
+    history
+        .iter()
+        .find(|record| match &record.envelope {
+            ChainEnvelope::Program(envelope) => envelope
+                .outcome
+                .measures
+                .iter()
+                .flatten()
+                .any(|recorded| recorded == &measure),
+            ChainEnvelope::Planning(_) => false,
+        })
+        .map(|record| record.seq)
+}
+
+/// The publication record's measures: the branch, the commit, the ratified
+/// tree the bytes came from, and every published file with its digest.
+fn publication_measures(publication: &ProgramPublication, tree_digest: &str) -> Vec<String> {
+    let mut measures = vec![
+        format!(
+            "{PUBLICATION_COMMIT_MEASURE_PREFIX}{}",
+            publication.head_sha
+        ),
+        format!("program-publication branch {}", publication.branch),
+        format!("program-publication base {}", publication.base),
+        format!("program-publication ratified-tree {tree_digest}"),
+    ];
+    measures.extend(
+        publication
+            .tickets
+            .iter()
+            .map(|ticket| format!("program-publication file {} {}", ticket.path, ticket.digest)),
+    );
+    measures
+}
+
+/// Gate D publication (MAMBO-3-48), derived end to end from durable
+/// state: the consumed approval's digest and instant, the ratified ticket
+/// bytes behind that digest, and the local target's own base. The
+/// publication itself is idempotent (content-anchored create-or-adopt),
+/// and its narration is appended only when the chain does not already
+/// carry this exact commit — so a crash anywhere in the sequence converges
+/// on one factory-authored commit and one publication record.
+async fn publish_ratified_tickets(
+    pool: &sqlx::PgPool,
+    request_id: &str,
+    repository: &Path,
+) -> Result<String, CommandFailure> {
+    let evidence = EvidenceStore::new(pool.clone());
+    let records = evidence
+        .get_by_request_id(request_id)
+        .await
+        .map_err(|error| CommandFailure::new(error.to_string()))?;
+    if records.is_empty() {
+        return Err(CommandFailure::not_found(format!(
+            "evidence request id not found: {request_id}"
+        )));
+    }
+    let history = parse_mixed_chain(&records).map_err(CommandFailure::new)?;
+    let (tree_digest, ratified_at) =
+        consumed_dag_ratification(&history).map_err(CommandFailure::new)?;
+    let terminal = latest_decomposition_terminal(&history).map_err(CommandFailure::new)?;
+    let program_id = terminal.request_id;
+
+    let artifacts = ArtifactStore::new(pool.clone());
+    let tickets = load_ratified_tickets(&artifacts, &tree_digest).await?;
+    let publication =
+        publish_program_tickets(repository, program_id, &tree_digest, &tickets, ratified_at)
+            .map_err(|error| CommandFailure::new(format!("ticket publication refused: {error}")))?;
+
+    if let Some(seq) = published_commit_seq(&history, &publication.head_sha) {
+        return Ok(format!(
+            "published tickets for {request_id} are already on the chain (commit {}, \
+             branch {}, evidence seq {seq}); nothing to re-narrate",
+            publication.head_sha, publication.branch
+        ));
+    }
+    let record = dag_outcome_envelope(
+        terminal,
+        EvidenceOutcome {
+            status: OutcomeStatus::Accepted,
+            acceptance_basis: Some(vec![AcceptanceBasis::HumanVerdict]),
+            measures: Some(publication_measures(&publication, &tree_digest)),
+            escalation: None,
+        },
+        None,
+    );
+    let record_bytes = serde_json::to_vec(&record).map_err(|error| {
+        CommandFailure::new(format!(
+            "publication evidence envelope could not be encoded: {error}"
+        ))
+    })?;
+    let (seq, _) = evidence.append(&record_bytes).await.map_err(|error| {
+        CommandFailure::new(format!(
+            "the tickets are published at commit {} on branch {} but the publication \
+             evidence append failed; re-run `mambo program publish {request_id}` to \
+             narrate it: {error}",
+            publication.head_sha, publication.branch
+        ))
+    })?;
+    Ok(format!(
+        "published {} ticket(s) for {request_id} into {}/ at commit {} (branch {}, base {}); \
+         publication record seq {seq}{}",
+        publication.tickets.len(),
+        program_tickets_dir(program_id),
+        publication.head_sha,
+        publication.branch,
+        publication.base,
+        if publication.adopted {
+            " (adopted the existing publication branch)"
+        } else {
+            ""
+        }
+    ))
+}
+
+/// Resolves the local publication target the Gate D publication writes to.
+/// Validated before any ratification write so a misconfigured target
+/// refuses the whole command instead of stranding a consumed approval.
+fn publication_target() -> Result<std::path::PathBuf, CommandFailure> {
+    validate_local_repository(std::env::var(LOCAL_PUBLISH_REPO_ENV).ok().as_deref())
+        .map_err(CommandFailure::new)
+}
+
+/// `mambo program publish <program-id>` (MAMBO-3-48): re-drives the
+/// publication of an already-ratified DAG from durable state. Idempotent
+/// by construction — the normal operator use is resuming a publication a
+/// crash interrupted.
+pub(crate) fn program_publish_command(request_id: &str) -> ExitCode {
+    let database_url = match database_url() {
+        Ok(url) => url,
+        Err(_) => {
+            eprintln!("program publish failed: {DATABASE_URL_ENV} is not set");
+            return ExitCode::FAILURE;
+        }
+    };
+    let repository = match publication_target() {
+        Ok(repository) => repository,
+        Err(failure) => {
+            eprintln!("program publish failed: {}", failure.message);
+            return failure.code;
+        }
+    };
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("program publish failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = runtime.block_on(async {
+        let pool = sqlx::PgPool::connect(&database_url)
+            .await
+            .map_err(|error| CommandFailure::new(format!("database connection failed: {error}")))?;
+        let result = publish_ratified_tickets(&pool, request_id, &repository).await;
+        pool.close().await;
+        result
+    });
+    match result {
+        Ok(message) => {
+            println!("{message}");
+            ExitCode::SUCCESS
+        }
+        Err(failure) => {
+            eprintln!(
+                "program publish failed for {request_id}: {}",
+                failure.message
+            );
+            failure.code
+        }
+    }
 }
 
 /// The Gate D grant/outcome evidence record: a stage-less program envelope
@@ -337,6 +631,11 @@ async fn approve_dag_inner(
     let digest = dag_digest(terminal).map_err(CommandFailure::new)?;
     assert_located_digest(&digest, asserted_digest).map_err(CommandFailure::new)?;
     println!("dag digest: {digest}");
+
+    // MAMBO-3-48: ratification publishes, so the publication target is a
+    // prerequisite of the whole command — a misconfigured target refuses
+    // here, before anything is reserved, granted, or consumed.
+    let repository = publication_target()?;
 
     // Everything the authority record needs is recovered BEFORE the first
     // write: a missing or tampered tree index or manifest fails the whole
@@ -462,9 +761,24 @@ async fn approve_dag_inner(
                 consumed.narration.seq
             ))
         })?;
+    // MAMBO-3-48: the ratified bytes now land where the factory and every
+    // human surface read tickets from. Publication derives from the
+    // durable chain this ratification just wrote, so a crash here is
+    // resumable with `mambo program publish` onto the identical commit.
+    let published = publish_ratified_tickets(pool, request_id, &repository)
+        .await
+        .map_err(|failure| {
+            CommandFailure::new(format!(
+                "the ratification is fully recorded (program-authority record seq \
+                 {authority_seq}) but publication failed; re-run `mambo program publish \
+                 {request_id}` to converge: {}",
+                failure.message
+            ))
+        })?;
     Ok(format!(
         "ratified dag for {request_id}; grant evidence seq {seq}; consumption narration \
-         seq {}; program-authority record seq {authority_seq} ({authority_ref}, {} members)",
+         seq {}; program-authority record seq {authority_seq} ({authority_ref}, {} members); \
+         {published}",
         consumed.narration.seq,
         authority.members.len()
     ))
