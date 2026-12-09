@@ -287,6 +287,28 @@ is present.
   skeleton, means the stage behaves exactly as it did before
   skeleton-first planning — adoption is opt-in per ticket.
 
+### Guard-corpus validation
+
+- **[TKT020]** A declared list of guard source paths lives in
+  configuration (v1: `crates/gh/src/admission.rs`; adding a path is a
+  one-line change). When a ticket's `Required change` section names
+  one of these paths as a substring, the ticket MUST also carry, in
+  its `Acceptance criteria` section, a corpus-validation criterion: a
+  required unit test, named in the ticket, that enumerates the
+  tracked corpus (e.g. `git ls-files`) for the file class the guard
+  polices and asserts zero refusals/false positives on the current
+  repository. Detection is lexical and fail-closed: the guard path
+  match is a plain substring scan of the `Required change` section,
+  and the criterion match requires both the case-insensitive whole
+  word `corpus` and at least one non-empty backtick-quoted span
+  somewhere in the `Acceptance criteria` section. A guard-path ticket
+  missing either is refused, citing gap ledger row #46 — the lesson
+  of SALSA-3-27, where a deterministic publish guard proved it
+  accretes false-positive classes unless validated against the live
+  corpus it polices, and AI review alone did not catch it. A ticket
+  that only discusses a guard path outside its `Required change`
+  section is unaffected.
+
 ## 3. Guidance (not mechanically checked)
 
 - Number the `##` sections sequentially from 1.

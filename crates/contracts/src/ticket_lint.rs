@@ -151,6 +151,13 @@ pub const INVARIANT_STAMP_MARKER: &str = "Invariants:";
 /// ([`authorized_skeleton_changes`]).
 pub const AUTHORIZED_SKELETON_CHANGES_MARKER: &str = "Authorized skeleton changes:";
 
+/// Guard source paths this rule polices (SALSA-3-30, gap ledger row #46):
+/// a ticket naming one of these as a substring of its `Required change`
+/// section must also carry a corpus-validation acceptance criterion
+/// ([`check_guard_corpus_validation`]). Adding a path is the entire
+/// extension mechanism: one more string literal.
+pub static GUARD_SOURCE_PATHS: &[&str] = &["crates/gh/src/admission.rs"];
+
 const SPRINT: &str = "**Sprint:**";
 const PRIORITY: &str = "**Priority:**";
 const EFFORT: &str = "**Effort:**";
@@ -352,6 +359,18 @@ pub static RULES: &[Rule] = &[
                  shipped skeleton item per line, directly under the `Authorized \
                  skeleton changes:` marker",
         check: check_authorized_skeleton_changes,
+    },
+    Rule {
+        id: "TKT020",
+        requirement: "When a ticket's `Required change` section names a configured \
+                      guard source path, its `Acceptance criteria` section MUST \
+                      contain a corpus-validation criterion: the token `corpus` and \
+                      a backticked name for the required unit test.",
+        remedy: "in the Acceptance criteria section, state `corpus` and name in \
+                 backticks the required unit test that walks the tracked corpus \
+                 (e.g. `git ls-files`) and asserts the guard refuses none of it \
+                 (gap ledger row #46)",
+        check: check_guard_corpus_validation,
     },
 ];
 
@@ -1982,6 +2001,85 @@ fn check_deliverable_paths(source: &TicketSource) -> Vec<Finding> {
     findings
 }
 
+/// SALSA-3-30 (gap ledger row #46): a deterministic publish guard proved it
+/// accretes false-positive classes unless validated against the live
+/// corpus it polices, and AI review cannot be relied on to catch that
+/// class. Every ticket whose `Required change` section names a
+/// [`GUARD_SOURCE_PATHS`] path must therefore also declare, in its
+/// `Acceptance criteria` section, a named corpus-validation test —
+/// detected lexically and fail-closed: the literal token `corpus` plus
+/// at least one backtick-quoted name. Neither clause inspects the
+/// ticket's prose for meaning beyond that; a ticket that merely
+/// discusses a guard path (rather than naming it in scope) is
+/// unaffected because only the `Required change` section is scanned.
+fn check_guard_corpus_validation(source: &TicketSource) -> Vec<Finding> {
+    let Some((_, required_change)) = source.section_content("Required change") else {
+        return Vec::new(); // TKT006 owns a missing/duplicate section.
+    };
+    let touched = GUARD_SOURCE_PATHS.iter().find_map(|&path| {
+        required_change.iter().find_map(|line| {
+            line.text.find(path).map(|byte_offset| {
+                let column = line.text[..byte_offset].chars().count() + 1;
+                (line.number, column, path)
+            })
+        })
+    });
+    let Some((line, column, guard_path)) = touched else {
+        return Vec::new(); // No configured guard path named in scope.
+    };
+    let Some((_, criteria)) = source.section_content("Acceptance criteria") else {
+        return Vec::new(); // TKT006 owns a missing/duplicate section.
+    };
+    let has_corpus_token = criteria
+        .iter()
+        .any(|criterion| line_has_word(criterion.text, "corpus"));
+    let has_named_test = criteria.iter().any(|criterion| {
+        backtick_spans(criterion.text)
+            .iter()
+            .any(|(_, span)| !span.is_empty())
+    });
+    if has_corpus_token && has_named_test {
+        return Vec::new();
+    }
+    vec![Finding::new(
+        line,
+        column,
+        format!(
+            "scope names guard path {guard_path:?} (gap ledger row #46); the \
+             Acceptance criteria section must also state `corpus` and name, in \
+             backticks, the required unit test that asserts the guard refuses \
+             nothing in the tracked corpus"
+        ),
+    )]
+}
+
+/// Whether `word` (already lowercase ASCII) appears as a case-insensitive
+/// whole word (a maximal ASCII-alphabetic run) in `text` (TKT020's
+/// `corpus` token check).
+fn line_has_word(text: &str, word: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    let mut index = 0;
+    while index < chars.len() {
+        if !chars[index].is_ascii_alphabetic() {
+            index += 1;
+            continue;
+        }
+        let mut end = index;
+        while chars.get(end).is_some_and(char::is_ascii_alphabetic) {
+            end += 1;
+        }
+        if chars[index..end]
+            .iter()
+            .map(|c| c.to_ascii_lowercase())
+            .eq(word.chars())
+        {
+            return true;
+        }
+        index = end;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3223,5 +3321,74 @@ None. This fixture stubs no external boundary.
         let citations = cited_seams(&content);
         assert_eq!(citations.len(), 1, "{citations:?}");
         assert_eq!(citations[0].path, "a.rs");
+    }
+
+    // -- Guard-corpus lint (SALSA-3-30, gap ledger row #46) -----------------
+
+    /// A ticket whose `Required change` section names a configured guard
+    /// source path, with a caller-supplied Acceptance criteria section.
+    fn with_guard_path_in_scope(acceptance_criteria: &str) -> String {
+        CONFORMING
+            .replacen(
+                "Change `crates/contracts/src/lib.rs:1`.",
+                &format!("Change `{}`.", GUARD_SOURCE_PATHS[0]),
+                1,
+            )
+            .replacen("- [ ] One criterion.", acceptance_criteria, 1)
+    }
+
+    #[test]
+    fn tkt020_refuses_guard_path_without_corpus_criterion() {
+        for acceptance_criteria in [
+            "- [ ] One criterion.",
+            "- [ ] A corpus check happens somewhere.",
+            "- [ ] A unit test `guard_scan_probe` runs here.",
+        ] {
+            let content = with_guard_path_in_scope(acceptance_criteria);
+            let findings = lint_ticket(&content);
+            assert_eq!(findings.len(), 1, "{acceptance_criteria:?} -> {findings:?}");
+            assert_eq!(findings[0].rule, "TKT020");
+            assert!(
+                findings[0].message.contains("gap ledger row #46")
+                    && findings[0].message.contains(GUARD_SOURCE_PATHS[0]),
+                "{:?}",
+                findings[0].message
+            );
+        }
+    }
+
+    #[test]
+    fn tkt020_passes_guard_path_with_corpus_criterion() {
+        let content = with_guard_path_in_scope(
+            "- [ ] A unit test `guard_corpus_probe` walks the tracked corpus \
+             (`git ls-files`) and asserts zero refusals.",
+        );
+        assert_eq!(lint_ticket(&content), Vec::new());
+    }
+
+    #[test]
+    fn tkt020_non_guard_ticket_is_unaffected() {
+        assert!(!rules_fired(CONFORMING).contains(&"TKT020"));
+        // Mentioning "corpus" in prose with no configured guard path named
+        // in scope never triggers the rule.
+        let content = CONFORMING.replacen(
+            "Change `crates/contracts/src/lib.rs:1`.",
+            "Change `crates/contracts/src/lib.rs:1` and add a corpus fixture.",
+            1,
+        );
+        assert!(!rules_fired(&content).contains(&"TKT020"));
+    }
+
+    /// SALSA-3-30 AC3: the real SALSA-3-27 ticket text passes the rule
+    /// as-is (its `Required change` section names the guard path and its
+    /// Acceptance criteria section names a corpus-walking unit test).
+    #[test]
+    fn tkt020_real_salsa_3_27_ticket_passes_as_is() {
+        let content =
+            include_str!("../../../docs/tickets/phase-3/SALSA-3-27-literal-aware-brace-guard.md");
+        assert!(
+            !rules_fired(content).contains(&"TKT020"),
+            "SALSA-3-27's ticket text must satisfy the guard-corpus criterion as-is"
+        );
     }
 }
