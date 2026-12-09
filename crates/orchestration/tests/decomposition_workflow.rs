@@ -17,12 +17,15 @@ use orchestration::decomposition::{
     DECOMPOSITION_LINT_GATE, DECOMPOSITION_TREE_ARTIFACT, DECOMPOSITION_TREE_SCHEMA_VERSION,
     DecompositionMachine, DecompositionRequest, DecompositionStageExecutionResponse,
     DecompositionTreeIndex, GATE_D_MACHINE_GATE, GATE_D_VIOLATIONS_ARTIFACT,
-    execute_decomposition_stage, run_decomposition_local, transform_tickets_response,
+    decomposition_failed_stage, execute_decomposition_stage, run_decomposition_local,
+    transform_tickets_response,
 };
 use orchestration::workflow::TrustedRuntimeConfig;
 use serde_json::json;
 use sqlx::{PgPool, postgres::PgConnectOptions};
-use stage_runner::{GatewayReply, InvocationFailure, testing::ScriptedGateway};
+use stage_runner::{
+    AccountedGatewayInvoker, GatewayReply, InvocationFailure, testing::ScriptedGateway,
+};
 use std::{
     fs,
     path::PathBuf,
@@ -934,6 +937,226 @@ async fn gate_d_transformer_escalates_on_repeated_failure() {
     );
     orchestration::decomposition::validate_terminal_decomposition_envelope(&envelope)
         .expect("declared validation accepts the repeated-failure topology");
+    db.teardown().await;
+}
+
+/// Drives the production boundary up to and including the first Gate-D
+/// failure: the four pre-Gate-D stages, then a real tickets emission whose
+/// persisted tree member is deleted through the authorized fault-injection
+/// path, so the shared transformer records a genuine Gate-D failure and the
+/// machine requests its one authorized retry (the shared prefix of both
+/// MAMBO-3-65 §2.1 mixed histories).
+async fn drive_to_gate_d_retry(
+    db: &DisposableStore,
+    gateway: &mut ScriptedGateway,
+    fixture: &Fixture,
+    request_ref: &RequestReference,
+) -> DecompositionMachine {
+    let prd_ref = db
+        .store
+        .put(
+            ratified_prd().as_bytes(),
+            "text/markdown",
+            artifact_store::Provenance::Factory,
+        )
+        .await
+        .expect("ratified PRD persists");
+    let commit_sha = fixture.git_commit_fixture();
+    let request = fixture.gate_d_request(&prd_ref, &format!("fixture/repo@{commit_sha}"));
+    let runtime = fixture.runtime();
+    let mut machine = DecompositionMachine::new(request, &runtime).expect("machine");
+    for _ in 0..4 {
+        let (_, result) = drive_raw(&mut machine, gateway, request_ref, &db.store).await;
+        machine
+            .apply_response(DecompositionStageExecutionResponse::Completed(Box::new(
+                result,
+            )))
+            .expect("applies");
+    }
+    let (tickets_request, raw_result) =
+        drive_raw(&mut machine, gateway, request_ref, &db.store).await;
+    let tree_ref = raw_result
+        .artifacts
+        .get(DECOMPOSITION_TREE_ARTIFACT)
+        .cloned()
+        .expect("tree index artifact");
+    let index: DecompositionTreeIndex =
+        serde_json::from_slice(&db.get(&tree_ref).await.content).expect("typed tree index");
+    let (_, victim_digest) = index
+        .files
+        .iter()
+        .find(|(path, _)| path.starts_with("tickets/"))
+        .expect("at least one ticket member");
+    let deleted = db
+        .fault_inject("DELETE FROM artifacts WHERE digest = $1", victim_digest)
+        .await;
+    assert_eq!(deleted, 1);
+    let first_failure = apply_transformed(&mut machine, &tickets_request, raw_result, &db.store)
+        .await
+        .record;
+    assert!(
+        first_failure
+            .defects
+            .as_deref()
+            .is_some_and(|defects| !defects.is_empty()),
+        "the deleted member surfaces as a gate-d failure"
+    );
+    assert_eq!(
+        machine.next_stage(),
+        Some(StageName::Tickets),
+        "the one authorized retry re-requests tickets"
+    );
+    machine
+}
+
+/// Appends the terminal envelope through the production evidence chain and
+/// reads the stored record back, so every assertion below is made against
+/// the durably recorded evidence rather than the in-memory envelope.
+async fn append_and_read_back(
+    db: &DisposableStore,
+    envelope: &EvidenceEnvelope,
+) -> EvidenceEnvelope {
+    let bytes = serde_json::to_vec(envelope).expect("envelope serializes");
+    let store = EvidenceStore::new(db.writer.clone());
+    store
+        .append(&bytes)
+        .await
+        .expect("terminal evidence appends");
+    let records = store
+        .get_by_request_id(&envelope.request_id.to_string())
+        .await
+        .expect("the chain is readable");
+    let record = records.last().expect("the terminal record is on the chain");
+    serde_json::from_slice(&record.envelope).expect("the stored record is a typed envelope")
+}
+
+/// MAMBO-3-65 AC1 (`⟨fail, exhausted⟩` row): a Gate-D failure whose retry
+/// self-lint-exhausts no longer errors the workflow out. The run terminates
+/// `Escalated` at `decomposition-lint` and that terminal is durably
+/// recorded on the production evidence chain, both tickets records intact.
+#[tokio::test]
+#[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
+async fn gate_d_failure_then_exhausted_retry_records_its_escalation_on_the_chain() {
+    let db = DisposableStore::create().await;
+    let fixture = Fixture::new();
+    let program_id = uuid::Uuid::parse_str(PROGRAM_ID).expect("fixed program id");
+    let request_id = RequestId::from_bytes(*program_id.as_bytes()).expect("program id is UUIDv7");
+    let request_ref = RequestReference::new(request_id, None);
+    let mut gateway = Fixture::gateway(&[
+        verdict("REPORT"),
+        verdict("GO"),
+        ok(conforming_tree_output()),
+        // The retry emits only lint-hostile trees, so the bounded in-stage
+        // self-lint loop exhausts instead of reaching Gate D at all.
+        ok(hostile_tree_output()),
+        ok(hostile_tree_output()),
+        ok(hostile_tree_output()),
+    ]);
+    let mut machine = drive_to_gate_d_retry(&db, &mut gateway, &fixture, &request_ref).await;
+
+    let (retry_request, retry_result) =
+        drive_raw(&mut machine, &mut gateway, &request_ref, &db.store).await;
+    assert!(
+        retry_result.self_lint_exhaustion.is_some(),
+        "the retry exhausts its bounded self-lint loop"
+    );
+    apply_transformed(&mut machine, &retry_request, retry_result, &db.store).await;
+    assert!(machine.next_stage().is_none());
+
+    let envelope = machine
+        .finish()
+        .expect("the mixed ⟨fail, exhausted⟩ terminal is recorded, not refused");
+    let recorded = append_and_read_back(&db, &envelope).await;
+    assert_eq!(recorded.outcome.status, OutcomeStatus::Escalated);
+    let escalation = recorded.outcome.escalation.as_ref().expect("escalation");
+    assert_eq!(escalation.gate, DECOMPOSITION_LINT_GATE);
+    assert!(
+        escalation
+            .defects
+            .iter()
+            .any(|defect| defect.contains("TKT")),
+        "the surviving self-lint violations reach the recorded escalation: {:?}",
+        escalation.defects
+    );
+    let tickets: Vec<_> = recorded
+        .stages
+        .iter()
+        .filter(|stage| stage.name == StageName::Tickets)
+        .collect();
+    assert_eq!(tickets.len(), 2, "both tickets records are on the chain");
+    assert_eq!(
+        tickets[1].artifacts.as_deref().map(<[String]>::len),
+        Some(0),
+        "nothing refusable reaches the exhausted retry's artifact record"
+    );
+    db.teardown().await;
+}
+
+/// MAMBO-3-65 AC1 (`⟨fail, failed⟩` row): a Gate-D failure whose retry
+/// fails at the transport level — the exact branch `run_decomposition_local`
+/// takes on a stage-execution error — terminates `Abandoned` with its
+/// terminal durably recorded on the production evidence chain.
+#[tokio::test]
+#[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
+async fn gate_d_failure_then_failed_retry_records_its_abandonment_on_the_chain() {
+    let db = DisposableStore::create().await;
+    let fixture = Fixture::new();
+    let program_id = uuid::Uuid::parse_str(PROGRAM_ID).expect("fixed program id");
+    let request_id = RequestId::from_bytes(*program_id.as_bytes()).expect("program id is UUIDv7");
+    let request_ref = RequestReference::new(request_id, None);
+    let mut gateway = Fixture::gateway(&[
+        verdict("REPORT"),
+        verdict("GO"),
+        ok(conforming_tree_output()),
+        Err(InvocationFailure::Tooling(
+            "provider unavailable".to_owned(),
+        )),
+    ]);
+    let mut machine = drive_to_gate_d_retry(&db, &mut gateway, &fixture, &request_ref).await;
+
+    // The driver's failure branch, verbatim: the retry stage errors before
+    // any record exists, so the failed-stage record is synthesized from the
+    // request and applied as a Failed response.
+    let retry_request = machine.stage_request().expect("the retry is requested");
+    let error = execute_decomposition_stage(
+        retry_request.clone(),
+        &mut gateway,
+        None,
+        None,
+        &request_ref,
+        &db.store,
+    )
+    .await
+    .expect_err("the scripted transport failure surfaces");
+    let failed =
+        decomposition_failed_stage(&retry_request, error.to_string(), gateway.take_accounting())
+            .expect("failed-stage record");
+    let detail = failed.detail.clone();
+    machine
+        .apply_response(DecompositionStageExecutionResponse::Failed(failed))
+        .expect("the failed retry applies");
+    assert!(machine.next_stage().is_none());
+
+    let envelope = machine
+        .finish()
+        .expect("the mixed ⟨fail, failed⟩ terminal is recorded, not refused");
+    let recorded = append_and_read_back(&db, &envelope).await;
+    assert_eq!(recorded.outcome.status, OutcomeStatus::Abandoned);
+    assert_eq!(
+        recorded.outcome.measures.as_deref().expect("measures"),
+        [detail]
+    );
+    let tickets: Vec<_> = recorded
+        .stages
+        .iter()
+        .filter(|stage| stage.name == StageName::Tickets)
+        .collect();
+    assert_eq!(tickets.len(), 2, "both tickets records are on the chain");
+    assert_eq!(
+        tickets[1].artifacts.as_deref().map(<[String]>::len),
+        Some(0),
+        "a failed retry records no artifacts"
+    );
     db.teardown().await;
 }
 

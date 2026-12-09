@@ -1749,11 +1749,33 @@ fn tickets_gate_d_state(stage: &StageRecord) -> Result<Option<bool>, PlanningErr
     }
 }
 
+/// The two terminals a Gate-D retry that produced no Gate-D state at all
+/// may be packaged with (MAMBO-3-65 §2.1): `Escalated` at
+/// `decomposition-lint` for a self-lint-exhausted retry, `Abandoned` for
+/// a failed (transport-level) one. Both record shapes persist as empty
+/// artifacts and are therefore indistinguishable to
+/// [`tickets_gate_d_state`]; the recorded outcome is the discriminator
+/// the evidence itself carries, so the validator binds on it.
+fn no_gate_d_retry_terminal(outcome: &EvidenceOutcome) -> bool {
+    match outcome.status {
+        OutcomeStatus::Abandoned => true,
+        OutcomeStatus::Escalated => outcome
+            .escalation
+            .as_ref()
+            .is_some_and(|escalation| escalation.gate == DECOMPOSITION_LINT_GATE),
+        _ => false,
+    }
+}
+
 /// Validates the decomposition run's Gate-D retry topology
 /// independently of the machine that produced it (defense in depth):
 ///
-/// - A self-lint exhaustion (no Gate-D state) must be the run's only
-///   `tickets` record.
+/// - A `tickets` record carrying no Gate-D state (a self-lint exhaustion
+///   or a failed — transport-level — tickets stage) is either the run's
+///   only `tickets` record, or the one authorized retry immediately
+///   following a Gate-D failure, in which case the terminal it is
+///   packaged with must be the one the machine computes for it
+///   (MAMBO-3-65 §2.1).
 /// - Exactly one Gate-D `tickets` record is valid only when it passed,
 ///   with a `Pending` outcome; an unretried Gate-D failure is refused
 ///   whatever outcome it was packaged with.
@@ -1775,18 +1797,35 @@ fn validate_gate_d_topology(
             None => self_lint_indices.push(index),
         }
     }
-    // A self-lint exhaustion carries no Gate-D state at all, so it must be
-    // the run's *only* tickets record: it is never a valid Gate-D history
-    // member, whether alone alongside other self-lint records (extra
-    // self-lint records) or mixed with real Gate-D tickets records (a
-    // mixed self-lint/Gate-D history) — both are outside the permitted
-    // terminal forms this function enforces.
+    // A record with no Gate-D state at all (a self-lint exhaustion or a
+    // failed-stage tickets record) is never a Gate-D *history* member: it
+    // is admissible in exactly two shapes (MAMBO-3-65 §2.1), as the run's
+    // only tickets record, or as the one authorized retry immediately
+    // following a Gate-D failure — `⟨fail, exhausted⟩` terminating
+    // `Escalated` at `decomposition-lint` and `⟨fail, failed⟩`
+    // terminating `Abandoned`. Any other mixed or extra history (two
+    // self-lint records, a no-Gate-D record ahead of a Gate-D one, a
+    // retry of a *passing* record) stays refused, fail closed.
     if !self_lint_indices.is_empty() {
-        return if tickets_indices.len() == 1 {
+        let authorized_retry = match (
+            tickets_indices.len(),
+            gate_d_indices.as_slice(),
+            self_lint_indices.as_slice(),
+        ) {
+            (2, [failure], [retry]) => {
+                *retry == *failure + 1
+                    && tickets_gate_d_state(&envelope.stages[*failure])? == Some(false)
+                    && no_gate_d_retry_terminal(&envelope.outcome)
+            }
+            _ => false,
+        };
+        return if tickets_indices.len() == 1 || authorized_retry {
             Ok(())
         } else {
             Err(PlanningError::Validation(
-                "a self-lint-exhausted tickets record must be the run's only tickets record"
+                "a tickets record carrying no gate-d state must be the run's only tickets \
+                 record, or the authorized retry of a gate-d failure terminating abandoned \
+                 or escalated at decomposition-lint"
                     .to_owned(),
             ))
         };
@@ -3144,12 +3183,13 @@ None. The widget fixture stubs no external boundary.
         exhausted
     }
 
-    /// AC (sibling of `terminal-validator-accepts-extra-or-mixed-tickets-
-    /// histories`): `validate_gate_d_topology` must not silently drop
+    /// MAMBO-3-65 AC3: `validate_gate_d_topology` must not silently drop
     /// artifact-empty (self-lint-exhausted) tickets records before
-    /// validating count and adjacency — a self-lint record must be the
-    /// run's *only* tickets record, never one extra record alongside
-    /// other self-lint records, and never mixed into a Gate-D history.
+    /// validating count and adjacency. Outside the two authorized
+    /// mixed-retry rows of §2.1 (a no-Gate-D record *following* a Gate-D
+    /// failure), a record carrying no Gate-D state must still be the
+    /// run's *only* tickets record: never one extra record alongside
+    /// other self-lint records, and never ahead of a Gate-D record.
     #[test]
     fn terminal_validator_rejects_extra_and_mixed_tickets_histories() {
         let passing = passing_envelope();
@@ -3175,6 +3215,149 @@ None. The widget fixture stubs no external boundary.
         assert!(
             validate_terminal_decomposition_envelope(&mixed).is_err(),
             "a mixed self-lint/gate-d tickets history must be refused"
+        );
+    }
+
+    /// Drives the machine through critique GO and one fully encoded
+    /// Gate-D failure, leaving the one authorized tickets retry
+    /// outstanding — the shared prefix of both MAMBO-3-65 §2.1 rows.
+    fn machine_awaiting_gate_d_retry() -> DecompositionMachine {
+        let mut machine = machine(0.0);
+        for value in [
+            seed_result(),
+            snapshot_result(),
+            architect_result(),
+            critique_result(StageVerdict::Go),
+        ] {
+            machine.stage_request();
+            machine.apply_response(completed(value)).expect("applies");
+        }
+        machine.stage_request().expect("first tickets request");
+        machine
+            .apply_response(completed(gate_d_failed_tickets_result(vec![
+                "GATE-D: tickets/MAMBO-785-01.md:1:1 TKT001 bad title".to_owned(),
+            ])))
+            .expect("the first gate-d failure is recorded and retried");
+        assert_eq!(
+            machine.next_stage(),
+            Some(StageName::Tickets),
+            "the one authorized retry re-requests tickets"
+        );
+        machine
+    }
+
+    fn tickets_count(envelope: &contracts::EvidenceEnvelope) -> usize {
+        envelope
+            .stages
+            .iter()
+            .filter(|stage| stage.name == StageName::Tickets)
+            .count()
+    }
+
+    /// The terminal envelope of the `⟨fail, exhausted⟩` row: a Gate-D
+    /// failure whose retry self-lint-exhausts.
+    fn exhausted_retry_envelope() -> contracts::EvidenceEnvelope {
+        let mut machine = machine_awaiting_gate_d_retry();
+        machine.stage_request().expect("retry tickets request");
+        machine
+            .apply_response(completed(tickets_result(Some(SelfLintExhaustion {
+                iterations: 3,
+                defects: vec![
+                    "tickets/MAMBO-785-01.md:1:1 TKT001 bad title. Remedy: fix".to_owned(),
+                ],
+            }))))
+            .expect("the self-lint-exhausted retry applies");
+        assert!(machine.next_stage().is_none());
+        machine
+            .finish()
+            .expect("the mixed terminal is recorded, not refused")
+    }
+
+    /// MAMBO-3-65 AC1 (`⟨fail, exhausted⟩` row): a Gate-D failure whose
+    /// retry self-lint-exhausts terminates `Escalated` at
+    /// `decomposition-lint` with a durably recorded terminal envelope —
+    /// `finish()` no longer refuses the terminal its own machine computed.
+    #[test]
+    fn gate_d_failure_then_exhausted_retry_records_its_escalation() {
+        let envelope = exhausted_retry_envelope();
+        assert_eq!(envelope.outcome.status, OutcomeStatus::Escalated);
+        let escalation = envelope.outcome.escalation.as_ref().expect("escalation");
+        assert_eq!(escalation.gate, DECOMPOSITION_LINT_GATE);
+        assert_eq!(escalation.iterations, 3);
+        assert_eq!(tickets_count(&envelope), 2, "both tickets records survive");
+        validate_terminal_decomposition_envelope(&envelope)
+            .expect("the independent validator accepts the exhausted-retry topology");
+    }
+
+    /// MAMBO-3-65 AC1 (`⟨fail, failed⟩` row): a Gate-D failure whose retry
+    /// fails at the transport level terminates `Abandoned` with a durably
+    /// recorded terminal envelope carrying the failure detail.
+    #[test]
+    fn gate_d_failure_then_failed_retry_records_its_abandonment() {
+        let mut machine = machine_awaiting_gate_d_retry();
+        machine.stage_request().expect("retry tickets request");
+        // The shape `decomposition_failed_stage` records: a failing
+        // verdict, the transport detail as the only defect, and no
+        // recorded artifacts.
+        let mut failed = record(
+            StageName::Tickets,
+            StageKind::Probabilistic,
+            VerdictKind::ReportOnly,
+            StageVerdict::Report,
+            Some(vec!["provider unavailable".to_owned()]),
+        );
+        failed.artifacts = Some(Vec::new());
+        machine
+            .apply_response(DecompositionStageExecutionResponse::Failed(
+                DecompositionFailedStage {
+                    record: failed,
+                    detail: "provider unavailable".to_owned(),
+                },
+            ))
+            .expect("the failed retry applies");
+        assert!(machine.next_stage().is_none());
+        let envelope = machine
+            .finish()
+            .expect("the mixed terminal is recorded, not refused");
+        assert_eq!(envelope.outcome.status, OutcomeStatus::Abandoned);
+        assert_eq!(
+            envelope.outcome.measures.as_deref().expect("measures"),
+            ["provider unavailable"]
+        );
+        assert_eq!(tickets_count(&envelope), 2, "both tickets records survive");
+        validate_terminal_decomposition_envelope(&envelope)
+            .expect("the independent validator accepts the failed-retry topology");
+    }
+
+    /// MAMBO-3-65 AC3 (fail-closed edge of the new rows): the two
+    /// authorized mixed histories are accepted only behind the terminal
+    /// the machine computes for them — a mixed retry relabelled `Pending`
+    /// or escalated at `gate-d-machine` is still refused.
+    #[test]
+    fn terminal_validator_refuses_a_mixed_retry_with_a_foreign_terminal() {
+        let accepted = exhausted_retry_envelope();
+
+        let mut pending_bypass = accepted.clone();
+        pending_bypass.outcome = contracts::EvidenceOutcome {
+            status: OutcomeStatus::Pending,
+            acceptance_basis: None,
+            measures: None,
+            escalation: None,
+        };
+        assert!(
+            validate_terminal_decomposition_envelope(&pending_bypass).is_err(),
+            "a mixed retry history must never park at awaiting-ratification"
+        );
+
+        let mut foreign_gate = accepted;
+        foreign_gate.outcome.escalation = Some(contracts::EscalationRecord {
+            gate: GATE_D_MACHINE_GATE.to_owned(),
+            iterations: 2,
+            defects: vec!["GATE-D: a violation".to_owned()],
+        });
+        assert!(
+            validate_terminal_decomposition_envelope(&foreign_gate).is_err(),
+            "a gate-d-machine escalation requires two real gate-d failures"
         );
     }
 }

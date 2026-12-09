@@ -13,8 +13,11 @@
 (*     REFUSES (apply returns Err before any record is appended);            *)
 (*   - the single-retry rule (gate_d_retry_requested, MAMBO-3-46 S0.11):     *)
 (*     retry state is a pure function of the replayed response history;      *)
-(*   - terminal states per the MAMBO-3-46 S0.10 topology ruling, re-checked  *)
-(*     independently by validate_terminal_decomposition_envelope /           *)
+(*   - terminal states per the MAMBO-3-46 S0.10 topology ruling as           *)
+(*     superseded by MAMBO-3-65 S2.1 (a Gate-D failure followed by a         *)
+(*     self-lint-exhausted or failed retry now records its terminal          *)
+(*     durably), re-checked independently by                                 *)
+(*     validate_terminal_decomposition_envelope /                            *)
 (*     validate_gate_d_topology when finish() assembles the envelope.        *)
 (*                                                                           *)
 (* specs/tla/REFINEMENT.md maps every action and operator below to the Rust  *)
@@ -113,13 +116,31 @@ ReviseRuleOK(ss) ==
   \A i \in 1..Len(ss) :
     ss[i].name = "revise" => (i < Len(ss) /\ ss[i + 1].name = "critique")
 
+(* The two terminals a no-Gate-D retry record may be packaged with          *)
+(* (MAMBO-3-65 S2.1, no_gate_d_retry_terminal): an exhausted retry          *)
+(* escalates at "decomposition-lint", a failed one abandons. The two record *)
+(* shapes both persist as empty artifacts, so the validator — like this     *)
+(* model — discriminates them by the recorded outcome, not the record.      *)
+NoGateDRetryTerminal(oc) ==
+  \/ oc = Abandoned
+  \/ oc = Escalated("decomposition-lint")
+
 (* validate_gate_d_topology, operationally (match arms in Rust order).       *)
 GateDTopologyOK(ss, oc) ==
   LET ti   == TicketsIdx(ss)
       gd   == {i \in ti : GateDState(ss[i]) # "none"}
       noGd == ti \ gd
   IN IF noGd # {}
-     THEN Cardinality(ti) = 1 \* a no-Gate-D record must be the only one
+     \* a no-Gate-D record is the run's only tickets record, or the one
+     \* authorized retry immediately following a Gate-D failure
+     THEN \/ Cardinality(ti) = 1
+          \/ /\ Cardinality(ti) = 2
+             /\ Cardinality(gd) = 1
+             /\ LET f == Min(gd)
+                    s == Min(noGd)
+                IN /\ s = f + 1
+                   /\ GateDState(ss[f]) = "fail"
+                   /\ NoGateDRetryTerminal(oc)
      ELSE CASE Cardinality(gd) = 0 -> TRUE
             [] Cardinality(gd) = 1 ->
                  GateDState(ss[Min(gd)]) = "pass" /\ oc.status = "pending"
@@ -139,7 +160,8 @@ ValidatorAccepts(ss, oc) ==
   /\ GateDTopologyOK(ss, oc)
 
 -------------------------------------------------------------------------------
-(* The MAMBO-3-46 S0.10 topology table, encoded DECLARATIVELY over the       *)
+(* The MAMBO-3-46 S0.10 topology table as superseded by MAMBO-3-65 S2.1     *)
+(* (the two mixed-history rows), encoded DECLARATIVELY over the             *)
 (* Tickets class history — deliberately independent of the operational       *)
 (* GateDTopologyOK above, so TopologyTableChecked cross-checks the two       *)
 (* encodings against each other over every reachable terminal state.         *)
@@ -151,6 +173,10 @@ GateDTableRow(th, oc) ==
   \/ (th = <<"fail", "fail">> /\ oc = Escalated("gate-d-machine")) \* fail -> retry-fail -> Escalated
   \/ th = <<"exhausted">>                                        \* lone self-lint exhaustion
   \/ th = <<"failed">>                                           \* lone failed tickets stage (abandoned run)
+  \* MAMBO-3-65 S2.1: the two mixed histories, each with the terminal the
+  \* machine already computes for it, now durably recorded.
+  \/ (th = <<"fail", "exhausted">> /\ oc = Escalated("decomposition-lint"))
+  \/ (th = <<"fail", "failed">>    /\ oc = Abandoned)
 
 DeclarativeAccepts(ss, oc) ==
   /\ FirstTicketsRuleOK(ss)
@@ -350,6 +376,17 @@ MachineTerminalTable ==
 (* rejected).                                                                *)
 TopologyTableChecked ==
   phase = "done" => (accepted = DeclarativeAccepts(stages, outcome))
+
+(* MAMBO-3-65 S2.1: the two mixed histories the machine can reach — a       *)
+(* Gate-D failure followed by a self-lint-exhausted retry, and a Gate-D     *)
+(* failure followed by a failed (transport-level) retry — are DURABLY       *)
+(* RECORDED rather than refused: whenever such a run finishes, the          *)
+(* terminal validator accepted its envelope, so the evidence chain carries  *)
+(* the terminal the machine computed instead of a no-envelope abort.        *)
+MixedHistoryTerminalsDurable ==
+  (/\ phase = "done"
+   /\ TicketsClasses(stages) \in {<<"fail", "exhausted">>, <<"fail", "failed">>})
+     => accepted
 
 -------------------------------------------------------------------------------
 (* Liveness: under weak fairness every run reaches a terminal state —        *)
