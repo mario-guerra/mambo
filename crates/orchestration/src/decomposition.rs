@@ -190,6 +190,7 @@ pub fn decomposition_instruction(
     namespace: &str,
     envelope_budget_usd: f64,
     p0_requirements: &[String],
+    named_invariants: &[prd_lint::NamedInvariant],
     violations: Option<&str>,
     rejection_note: Option<&str>,
 ) -> String {
@@ -238,6 +239,25 @@ pub fn decomposition_instruction(
          - Every P0 requirement line below MUST map to at least one ticket in \
          p0_coverage, keyed byte-exactly:\n{p0_block}"
     );
+    if !named_invariants.is_empty() {
+        let invariant_block = named_invariants
+            .iter()
+            .map(|invariant| format!("{}: {}", invariant.id, invariant.claim))
+            .collect::<Vec<_>>()
+            .join("\n");
+        instruction.push_str(&format!(
+            "\n- INVARIANT STAMPING (MAMBO-3-66): the ratified PRD names the \
+             behavioral invariants listed below. Stamp every ticket with the ids \
+             its scope is responsible for upholding, in a block opened by a line \
+             whose text is exactly `{marker}` followed by `- INV-<N>` list items \
+             (one id per line, the id and nothing else, no claim text). Place the \
+             block in the ticket body, after the `## 2. Required change` heading. \
+             Every id listed below MUST be stamped on at least one ticket, and a \
+             ticket MUST NOT stamp an id that is not listed — both are \
+             fail-closed defects at plan review (Gate D):\n{invariant_block}",
+            marker = ticket_lint::INVARIANT_STAMP_MARKER,
+        ));
+    }
     if let Some(note) = rejection_note {
         instruction.push_str(
             "\n\nOPERATOR REJECTION NOTE (Gate D ratification, MAMBO-3-47): a human \
@@ -325,6 +345,7 @@ pub fn validate_gate_d(
     namespace: &str,
     envelope_budget_usd: f64,
     p0_requirements: &[String],
+    named_invariants: Option<&[String]>,
 ) -> Vec<String> {
     let mut findings = Vec::new();
     let index_bytes = match tree_index {
@@ -475,7 +496,68 @@ pub fn validate_gate_d(
             ));
         }
     }
+    findings.extend(invariant_stamp_findings(named_invariants, &ticket_contents));
     canonicalize(findings)
+}
+
+/// Finding id for a ticket stamp that names no invariant the ratified PRD
+/// declares (MAMBO-3-66): resolution is exact, so an unknown id is a
+/// fail-closed defect rather than a near-miss the machine repairs.
+pub const INVARIANT_STAMP_UNKNOWN_RULE: &str = "INV001";
+/// Finding id for a declared PRD invariant no ticket stamps (MAMBO-3-66):
+/// the invariant-level deepening of the P0-coverage rule.
+pub const INVARIANT_STAMP_UNCOVERED_RULE: &str = "INV002";
+
+/// The invariant-stamping half of the decomposition validation
+/// (MAMBO-3-66), shared byte-for-byte by the in-stage self-lint and the
+/// independent Gate D validator so the two halves never disagree.
+///
+/// `declared` is the ratified PRD's named-invariant ids, or `None` when
+/// the PRD declares no `Named invariants:` section at all — the recorded
+/// skip, under which this function is a no-op and a program validates
+/// exactly as it did before invariant stamping existed (opt-in rollout).
+///
+/// With a declaration present, two rules apply over the tree's ticket
+/// files: every stamped id must resolve to a declared invariant
+/// ([`INVARIANT_STAMP_UNKNOWN_RULE`]), and every declared invariant must
+/// be stamped on at least one ticket
+/// ([`INVARIANT_STAMP_UNCOVERED_RULE`]). Only stamps the frozen ticket
+/// lint accepts ([`ticket_lint::stamped_invariants`]) count, so a
+/// malformed stamp never passes as coverage.
+fn invariant_stamp_findings(
+    declared: Option<&[String]>,
+    tickets: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let Some(declared) = declared else {
+        return Vec::new();
+    };
+    let mut findings = Vec::new();
+    let mut covered: BTreeSet<String> = BTreeSet::new();
+    for (path, content) in tickets {
+        if path == DAG_MANIFEST_PATH {
+            continue;
+        }
+        for stamp in ticket_lint::stamped_invariants(content) {
+            if declared.contains(&stamp) {
+                covered.insert(stamp);
+            } else {
+                findings.push(format!(
+                    "{path}: {INVARIANT_STAMP_UNKNOWN_RULE} stamped invariant {stamp} is \
+                     not declared by the ratified PRD's `{}` section",
+                    prd_lint::NAMED_INVARIANTS_MARKER
+                ));
+            }
+        }
+    }
+    for id in declared {
+        if !covered.contains(id) {
+            findings.push(format!(
+                "TREE: {INVARIANT_STAMP_UNCOVERED_RULE} PRD invariant {id} is stamped on \
+                 no ticket; stamp it on every ticket whose scope upholds it"
+            ));
+        }
+    }
+    findings
 }
 
 /// Sorts and deduplicates a Gate-D finding list (canonical form).
@@ -562,6 +644,7 @@ pub async fn transform_tickets_response(
     let prd = String::from_utf8(prd_bytes.content)
         .map_err(|_| PlanningError::Validation("ratified PRD is not UTF-8".to_owned()))?;
     let p0_requirements = prd_lint::p0_requirements(&prd);
+    let named_invariants = declared_invariant_ids(&prd);
     let (tree_index, members) = load_gate_d_members(store, &tree_ref).await;
     let findings = validate_gate_d(
         &tree_index,
@@ -569,6 +652,7 @@ pub async fn transform_tickets_response(
         &namespace,
         envelope_budget_usd,
         &p0_requirements,
+        named_invariants.as_deref(),
     );
     // A stale `gate-d-violations.v1` key can only reach this point if a
     // caller bypassed `execute_tickets_stage`'s own consumption of the key
@@ -587,6 +671,16 @@ pub async fn transform_tickets_response(
     result.record.defects = Some(findings);
     result.record.artifacts = Some(vec![tree_ref, violations_ref]);
     Ok(result)
+}
+
+/// The ratified PRD's named-invariant ids, or `None` when the PRD
+/// declares no `Named invariants:` section (MAMBO-3-62's recorded skip):
+/// the exact opt-in signal the stamping rules key off
+/// ([`invariant_stamp_findings`]). Malformed entries are PRD004 findings
+/// at Gate P and are never honored here.
+fn declared_invariant_ids(prd: &str) -> Option<Vec<String>> {
+    prd_lint::named_invariants(prd)
+        .map(|invariants| invariants.into_iter().map(|entry| entry.id).collect())
 }
 
 /// Parses the file-block emission grammar. Returns the parsed tree or the
@@ -647,6 +741,7 @@ pub fn lint_decomposition_output(
     namespace: &str,
     envelope_budget_usd: f64,
     p0_requirements: &[String],
+    named_invariants: Option<&[String]>,
 ) -> Result<(DecompositionTree, ProgramDagManifest), Vec<String>> {
     let tree = parse_tree(output)?;
     let mut violations = Vec::new();
@@ -728,6 +823,7 @@ pub fn lint_decomposition_output(
             ));
         }
     }
+    violations.extend(invariant_stamp_findings(named_invariants, &tree.files));
     match manifest {
         Some(manifest) if violations.is_empty() => Ok((tree, manifest)),
         _ => Err(violations),
@@ -1043,6 +1139,12 @@ async fn execute_tickets_stage<G: AccountedGatewayInvoker>(
     let prd = String::from_utf8(prd_bytes.content)
         .map_err(|_| PlanningError::Validation("ratified PRD is not UTF-8".to_owned()))?;
     let p0_requirements = prd_lint::p0_requirements(&prd);
+    let named_invariants = prd_lint::named_invariants(&prd);
+    let invariant_ids: Option<Vec<String>> = named_invariants
+        .as_ref()
+        .map(|invariants| invariants.iter().map(|entry| entry.id.clone()).collect());
+    let stamping_invariants: &[prd_lint::NamedInvariant] =
+        named_invariants.as_deref().unwrap_or(&[]);
     let namespace = ticket_namespace(request.program.id);
     let envelope_budget_usd = request.program.budgets.cost_usd;
     let _span = stage_span(telemetry, workflow_span, request_ref, &contract);
@@ -1063,6 +1165,7 @@ async fn execute_tickets_stage<G: AccountedGatewayInvoker>(
                 &namespace,
                 envelope_budget_usd,
                 &p0_requirements,
+                stamping_invariants,
                 violations_context.as_deref(),
                 request.rejection_note.as_deref(),
             ),
@@ -1080,8 +1183,13 @@ async fn execute_tickets_stage<G: AccountedGatewayInvoker>(
         let output = accounted.output.ok_or_else(|| {
             PlanningError::Validation("decomposition stage has no output".to_owned())
         })?;
-        match lint_decomposition_output(&output, &namespace, envelope_budget_usd, &p0_requirements)
-        {
+        match lint_decomposition_output(
+            &output,
+            &namespace,
+            envelope_budget_usd,
+            &p0_requirements,
+            invariant_ids.as_deref(),
+        ) {
             Ok((tree, _manifest)) => {
                 let mut file_refs = BTreeMap::new();
                 for (path, content) in &tree.files {
@@ -1958,9 +2066,9 @@ mod tests {
         DECOMPOSITION_WORKFLOW_VERSION, DecompositionFailedStage, DecompositionMachine,
         DecompositionRequest, DecompositionStageExecutionResponse,
         DecompositionStageExecutionResult, DecompositionTreeIndex, GATE_D_MACHINE_GATE,
-        GATE_D_VIOLATIONS_ARTIFACT, GateDReadOutcome, SelfLintExhaustion,
-        decomposition_instruction, lint_decomposition_output, parse_tree, ticket_namespace,
-        validate_gate_d, validate_terminal_decomposition_envelope,
+        GATE_D_VIOLATIONS_ARTIFACT, GateDReadOutcome, SelfLintExhaustion, declared_invariant_ids,
+        decomposition_instruction, invariant_stamp_findings, lint_decomposition_output, parse_tree,
+        prd_lint, ticket_namespace, validate_gate_d, validate_terminal_decomposition_envelope,
     };
     use crate::workflow::TrustedRuntimeConfig;
     use chrono::Utc;
@@ -2587,7 +2695,7 @@ None. The widget fixture stubs no external boundary.
     #[test]
     fn lint_accepts_conforming_tree() {
         let (tree, manifest) =
-            lint_decomposition_output(&conforming_tree(), "MAMBO-785", 40.0, &[])
+            lint_decomposition_output(&conforming_tree(), "MAMBO-785", 40.0, &[], None)
                 .expect("conforming tree lints clean");
         assert_eq!(tree.files.len(), 2);
         assert_eq!(manifest.tickets.len(), 1);
@@ -2597,14 +2705,16 @@ None. The widget fixture stubs no external boundary.
     fn lint_refuses_missing_manifest() {
         let output =
             format!("===FILE: tickets/MAMBO-785-01.md===\n{CONFORMING_TICKET}===END FILE===\n");
-        let violations = lint_decomposition_output(&output, "MAMBO-785", 40.0, &[]).unwrap_err();
+        let violations =
+            lint_decomposition_output(&output, "MAMBO-785", 40.0, &[], None).unwrap_err();
         assert!(violations.iter().any(|v| v.contains("is missing")));
     }
 
     #[test]
     fn lint_refuses_namespace_mismatch() {
         let violations =
-            lint_decomposition_output(&conforming_tree(), "MAMBO-999", 40.0, &[]).unwrap_err();
+            lint_decomposition_output(&conforming_tree(), "MAMBO-999", 40.0, &[], None)
+                .unwrap_err();
         assert!(violations.iter().any(|v| v.contains("ticket_namespace")));
     }
 
@@ -2614,7 +2724,8 @@ None. The widget fixture stubs no external boundary.
             "# MAMBO-785-01 — Build the widget",
             "# MAMBO-785-02 — Build the widget",
         );
-        let violations = lint_decomposition_output(&output, "MAMBO-785", 40.0, &[]).unwrap_err();
+        let violations =
+            lint_decomposition_output(&output, "MAMBO-785", 40.0, &[], None).unwrap_err();
         assert!(violations.iter().any(|v| v.contains("H1 line")));
     }
 
@@ -2624,14 +2735,16 @@ None. The widget fixture stubs no external boundary.
             "{}===FILE: notes.md===\nstray\n===END FILE===\n",
             conforming_tree()
         );
-        let violations = lint_decomposition_output(&output, "MAMBO-785", 40.0, &[]).unwrap_err();
+        let violations =
+            lint_decomposition_output(&output, "MAMBO-785", 40.0, &[], None).unwrap_err();
         assert!(violations.iter().any(|v| v.contains("not declared")));
     }
 
     #[test]
     fn lint_surfaces_ticket_rule_violations_with_location() {
         let output = conforming_tree().replace("- [ ] One criterion.", "No checkbox here.");
-        let violations = lint_decomposition_output(&output, "MAMBO-785", 40.0, &[]).unwrap_err();
+        let violations =
+            lint_decomposition_output(&output, "MAMBO-785", 40.0, &[], None).unwrap_err();
         assert!(
             violations
                 .iter()
@@ -2643,7 +2756,8 @@ None. The widget fixture stubs no external boundary.
     fn lint_refuses_uncovered_p0_requirement() {
         let p0 = ["- P0: the widget must exist.".to_owned()];
         let violations =
-            lint_decomposition_output(&conforming_tree(), "MAMBO-785", 40.0, &p0).unwrap_err();
+            lint_decomposition_output(&conforming_tree(), "MAMBO-785", 40.0, &p0, None)
+                .unwrap_err();
         assert!(violations.iter().any(|v| v.contains("DAG006")));
     }
 
@@ -2653,6 +2767,7 @@ None. The widget fixture stubs no external boundary.
             "MAMBO-785",
             40.0,
             &["- P0: must exist.".to_owned()],
+            &[],
             Some("tickets/MAMBO-785-01.md:1:1 TKT001 bad title"),
             None,
         );
@@ -2672,6 +2787,7 @@ None. The widget fixture stubs no external boundary.
             "MAMBO-785",
             40.0,
             &["- P0: must exist.".to_owned()],
+            &[],
             None,
             Some("Split the parser ticket; MAMBO-785-02 hides two deliverables."),
         );
@@ -2680,6 +2796,222 @@ None. The widget fixture stubs no external boundary.
             instruction.contains("Split the parser ticket; MAMBO-785-02 hides two deliverables.")
         );
         assert!(!instruction.contains("SELF-LINT REWORK"));
+    }
+
+    /// MAMBO-3-66 AC5: the stamping directive — the marker, the entry
+    /// shape, and every declared invariant id — reaches the tickets
+    /// stage's deterministic instruction (its model prompt input).
+    #[test]
+    fn instruction_carries_the_invariant_stamping_directive() {
+        let instruction = decomposition_instruction(
+            "MAMBO-785",
+            40.0,
+            &["- P0: must exist.".to_owned()],
+            &fixture_invariants(),
+            None,
+            None,
+        );
+        assert!(instruction.contains("INVARIANT STAMPING"));
+        assert!(instruction.contains("`Invariants:`"));
+        assert!(instruction.contains("- INV-<N>"));
+        assert!(instruction.contains("INV-1: The widget never vanishes."));
+        assert!(instruction.contains("INV-2: The widget never duplicates."));
+    }
+
+    /// MAMBO-3-66 AC3 (instruction half): a program whose PRD declares no
+    /// named invariants gets byte-identically the instruction it got
+    /// before stamping existed.
+    #[test]
+    fn instruction_without_named_invariants_is_unchanged() {
+        let instruction = decomposition_instruction(
+            "MAMBO-785",
+            40.0,
+            &["- P0: must exist.".to_owned()],
+            &[],
+            None,
+            None,
+        );
+        assert!(!instruction.contains("INVARIANT STAMPING"));
+        assert!(instruction.ends_with("- P0: must exist."));
+    }
+
+    // ---- invariant stamping (MAMBO-3-66) ----
+
+    /// The two named invariants the stamping fixtures declare.
+    fn fixture_invariants() -> Vec<prd_lint::NamedInvariant> {
+        vec![
+            prd_lint::NamedInvariant {
+                line: 10,
+                id: "INV-1".to_owned(),
+                claim: "The widget never vanishes.".to_owned(),
+                from: "P0: must exist.".to_owned(),
+            },
+            prd_lint::NamedInvariant {
+                line: 11,
+                id: "INV-2".to_owned(),
+                claim: "The widget never duplicates.".to_owned(),
+                from: "P0: must exist.".to_owned(),
+            },
+        ]
+    }
+
+    /// `CONFORMING_TICKET` carrying an `Invariants:` block stamping
+    /// `stamps` (one id per line).
+    fn stamped_ticket(stamps: &[&str]) -> String {
+        let block = stamps
+            .iter()
+            .map(|id| format!("- {id}\n"))
+            .collect::<String>();
+        CONFORMING_TICKET.replacen(
+            "## 3. Acceptance criteria",
+            &format!("Invariants:\n{block}\n## 3. Acceptance criteria"),
+            1,
+        )
+    }
+
+    /// MAMBO-3-66 AC1 (machine half): a stamped, fully covering ticket set
+    /// passes Gate D, and the in-stage self-lint agrees.
+    #[test]
+    fn gate_d_accepts_a_fully_covering_stamped_ticket_set() {
+        let ticket = stamped_ticket(&["INV-1", "INV-2"]);
+        let declared = ["INV-1".to_owned(), "INV-2".to_owned()];
+        let index = GateDReadOutcome::Found(gate_d_index_for(&ticket, &conforming_manifest()));
+        let members = gate_d_members(&ticket, &conforming_manifest());
+        assert_eq!(
+            validate_gate_d(
+                &index,
+                &members,
+                "MAMBO-785",
+                40.0,
+                &[],
+                Some(&declared[..]),
+            ),
+            Vec::<String>::new()
+        );
+        let output = format!(
+            "===FILE: {TICKET_PATH}===\n{ticket}===END FILE===\n\
+             ===FILE: {DAG_MANIFEST_PATH}===\n{}\n===END FILE===\n",
+            conforming_manifest()
+        );
+        assert!(
+            lint_decomposition_output(&output, "MAMBO-785", 40.0, &[], Some(&declared[..])).is_ok(),
+            "the self-lint half agrees with Gate D"
+        );
+    }
+
+    /// MAMBO-3-66 AC2: an unknown stamped id is a fail-closed Gate D
+    /// defect naming the id.
+    #[test]
+    fn gate_d_rejects_an_unknown_stamped_invariant() {
+        let ticket = stamped_ticket(&["INV-1", "INV-9"]);
+        let declared = ["INV-1".to_owned()];
+        let index = GateDReadOutcome::Found(gate_d_index_for(&ticket, &conforming_manifest()));
+        let members = gate_d_members(&ticket, &conforming_manifest());
+        let findings = validate_gate_d(
+            &index,
+            &members,
+            "MAMBO-785",
+            40.0,
+            &[],
+            Some(&declared[..]),
+        );
+        assert!(
+            findings.iter().any(|finding| finding.contains("INV001")
+                && finding.contains("INV-9")
+                && finding.contains(TICKET_PATH)),
+            "{findings:?}"
+        );
+    }
+
+    /// MAMBO-3-66 AC2: a declared invariant no ticket stamps is a
+    /// fail-closed Gate D defect naming the id. A stamp the frozen ticket
+    /// lint refuses never counts as coverage.
+    #[test]
+    fn gate_d_rejects_an_uncovered_prd_invariant() {
+        let ticket = stamped_ticket(&["INV-1"]);
+        let declared = ["INV-1".to_owned(), "INV-2".to_owned()];
+        let index = GateDReadOutcome::Found(gate_d_index_for(&ticket, &conforming_manifest()));
+        let members = gate_d_members(&ticket, &conforming_manifest());
+        let findings = validate_gate_d(
+            &index,
+            &members,
+            "MAMBO-785",
+            40.0,
+            &[],
+            Some(&declared[..]),
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.contains("INV002") && finding.contains("INV-2")),
+            "{findings:?}"
+        );
+
+        // A malformed stamp is a TKT018 intake finding and leaves the
+        // invariant uncovered — never silently honored.
+        let malformed = stamped_ticket(&["INV-1", "INV-02"]);
+        let index = GateDReadOutcome::Found(gate_d_index_for(&malformed, &conforming_manifest()));
+        let members = gate_d_members(&malformed, &conforming_manifest());
+        let findings = validate_gate_d(
+            &index,
+            &members,
+            "MAMBO-785",
+            40.0,
+            &[],
+            Some(&declared[..]),
+        );
+        assert!(
+            findings.iter().any(|finding| finding.contains("TKT018")),
+            "{findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.contains("INV002") && finding.contains("INV-2")),
+            "{findings:?}"
+        );
+    }
+
+    /// MAMBO-3-66 AC3 (machine half): a program whose PRD declares no
+    /// named invariants validates exactly as before — the stamping rules
+    /// are a no-op, even for a tree that stamps ids nobody declared.
+    #[test]
+    fn gate_d_without_named_invariants_validates_exactly_as_before() {
+        let ticket = stamped_ticket(&["INV-7"]);
+        let index = GateDReadOutcome::Found(gate_d_index_for(&ticket, &conforming_manifest()));
+        let members = gate_d_members(&ticket, &conforming_manifest());
+        assert_eq!(
+            validate_gate_d(&index, &members, "MAMBO-785", 40.0, &[], None),
+            Vec::<String>::new()
+        );
+        let unstamped =
+            GateDReadOutcome::Found(gate_d_index_for(CONFORMING_TICKET, &conforming_manifest()));
+        let unstamped_members = gate_d_members(CONFORMING_TICKET, &conforming_manifest());
+        assert_eq!(
+            validate_gate_d(&unstamped, &unstamped_members, "MAMBO-785", 40.0, &[], None),
+            Vec::<String>::new()
+        );
+    }
+
+    /// MAMBO-3-66: the opt-in signal is the PRD's declaration itself, and
+    /// a PRD that declares the section but no well-formed entry neither
+    /// covers nor permits unknown stamps.
+    #[test]
+    fn declared_invariant_ids_distinguishes_the_recorded_skip() {
+        let without = "# PRD\n\n- P0: the widget must exist.\n";
+        assert_eq!(declared_invariant_ids(without), None);
+        let with = "# PRD\n\n- P0: the widget must exist.\n\n\
+                    Named invariants:\n\
+                    - INV-1: The widget never vanishes. (from: P0: the widget must exist.)\n";
+        assert_eq!(declared_invariant_ids(with), Some(vec!["INV-1".to_owned()]));
+        let empty_block = "# PRD\n\n- P0: the widget must exist.\n\nNamed invariants:\n\nprose\n";
+        assert_eq!(declared_invariant_ids(empty_block), Some(Vec::new()));
+        let tickets = BTreeMap::from([(TICKET_PATH.to_owned(), stamped_ticket(&["INV-1"]))]);
+        let findings = invariant_stamp_findings(Some(&[]), &tickets);
+        assert!(
+            findings.iter().any(|finding| finding.contains("INV001")),
+            "{findings:?}"
+        );
     }
 
     // ---- independent Gate-D validator ----
@@ -2727,7 +3059,7 @@ None. The widget fixture stubs no external boundary.
         let index =
             GateDReadOutcome::Found(gate_d_index_for(CONFORMING_TICKET, &conforming_manifest()));
         let members = gate_d_members(CONFORMING_TICKET, &conforming_manifest());
-        let findings = validate_gate_d(&index, &members, "MAMBO-785", 40.0, &[]);
+        let findings = validate_gate_d(&index, &members, "MAMBO-785", 40.0, &[], None);
         assert_eq!(findings, Vec::<String>::new());
     }
 
@@ -2736,7 +3068,7 @@ None. The widget fixture stubs no external boundary.
         let ticket = CONFORMING_TICKET.replace("- [ ] One criterion.", "No checkbox here.");
         let index = GateDReadOutcome::Found(gate_d_index_for(&ticket, &conforming_manifest()));
         let members = gate_d_members(&ticket, &conforming_manifest());
-        let findings = validate_gate_d(&index, &members, "MAMBO-785", 40.0, &[]);
+        let findings = validate_gate_d(&index, &members, "MAMBO-785", 40.0, &[], None);
         assert!(
             findings
                 .iter()
@@ -2799,7 +3131,7 @@ None. The widget fixture stubs no external boundary.
                 GateDReadOutcome::Found(manifest.into_bytes()),
             ),
         ]);
-        let findings = validate_gate_d(&index, &members, "MAMBO-785", 40.0, &[]);
+        let findings = validate_gate_d(&index, &members, "MAMBO-785", 40.0, &[], None);
         assert!(
             findings.iter().any(|f| f.contains("DAG004")),
             "{findings:?}"
@@ -2816,7 +3148,7 @@ None. The widget fixture stubs no external boundary.
             );
         let index = GateDReadOutcome::Found(gate_d_index_for(CONFORMING_TICKET, &manifest));
         let members = gate_d_members(CONFORMING_TICKET, &manifest);
-        let findings = validate_gate_d(&index, &members, "MAMBO-785", 40.0, &[]);
+        let findings = validate_gate_d(&index, &members, "MAMBO-785", 40.0, &[], None);
         assert!(
             findings.iter().any(|f| f.contains("DAG003")),
             "{findings:?}"
@@ -2829,7 +3161,7 @@ None. The widget fixture stubs no external boundary.
             conforming_manifest().replace(r#""budget_usd":2.0"#, r#""budget_usd":100.0"#);
         let index = GateDReadOutcome::Found(gate_d_index_for(CONFORMING_TICKET, &manifest));
         let members = gate_d_members(CONFORMING_TICKET, &manifest);
-        let findings = validate_gate_d(&index, &members, "MAMBO-785", 40.0, &[]);
+        let findings = validate_gate_d(&index, &members, "MAMBO-785", 40.0, &[], None);
         assert!(
             findings.iter().any(|f| f.contains("DAG005")),
             "{findings:?}"
@@ -2842,7 +3174,7 @@ None. The widget fixture stubs no external boundary.
             GateDReadOutcome::Found(gate_d_index_for(CONFORMING_TICKET, &conforming_manifest()));
         let members = gate_d_members(CONFORMING_TICKET, &conforming_manifest());
         let p0 = ["- P0: the widget must exist.".to_owned()];
-        let findings = validate_gate_d(&index, &members, "MAMBO-785", 40.0, &p0);
+        let findings = validate_gate_d(&index, &members, "MAMBO-785", 40.0, &p0, None);
         assert!(
             findings.iter().any(|f| f.contains("DAG006")),
             "{findings:?}"
@@ -2861,7 +3193,7 @@ None. The widget fixture stubs no external boundary.
             (TICKET_PATH.to_owned(), GateDReadOutcome::Corrupt),
             (DAG_MANIFEST_PATH.to_owned(), GateDReadOutcome::Missing),
         ]);
-        let findings = validate_gate_d(&index, &members, "MAMBO-785", 40.0, &[]);
+        let findings = validate_gate_d(&index, &members, "MAMBO-785", 40.0, &[], None);
         assert!(
             findings
                 .iter()
@@ -2885,7 +3217,7 @@ None. The widget fixture stubs no external boundary.
                 GateDReadOutcome::Found(conforming_manifest().into_bytes()),
             ),
         ]);
-        let findings = validate_gate_d(&index, &unreadable, "MAMBO-785", 40.0, &[]);
+        let findings = validate_gate_d(&index, &unreadable, "MAMBO-785", 40.0, &[], None);
         assert!(
             findings
                 .iter()
@@ -2901,7 +3233,7 @@ None. The widget fixture stubs no external boundary.
         let ticket = CONFORMING_TICKET.replace("- [ ] One criterion.", "No checkbox here.");
         let index = GateDReadOutcome::Found(gate_d_index_for(&ticket, &conforming_manifest()));
         let members = gate_d_members(&ticket, &conforming_manifest());
-        let findings = validate_gate_d(&index, &members, "MAMBO-785", 40.0, &[]);
+        let findings = validate_gate_d(&index, &members, "MAMBO-785", 40.0, &[], None);
         let mut sorted = findings.clone();
         sorted.sort();
         sorted.dedup();
@@ -2924,7 +3256,7 @@ None. The widget fixture stubs no external boundary.
             "fixture must actually mutate content"
         );
         let members = gate_d_members(&mutated_ticket, &conforming_manifest());
-        let findings = validate_gate_d(&index, &members, "MAMBO-785", 40.0, &[]);
+        let findings = validate_gate_d(&index, &members, "MAMBO-785", 40.0, &[], None);
         assert!(
             findings
                 .iter()

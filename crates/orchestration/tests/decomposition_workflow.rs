@@ -220,6 +220,46 @@ fn ratified_prd() -> String {
     format!("# PRD: Fixture widget\n\n## Requirements\n\n{P0_LINE}\n- P1: nice-to-have polish.\n")
 }
 
+/// The same ratified PRD, plus the two named invariants the stamping
+/// fixtures cover (MAMBO-3-66). Both `(from: …)` references quote the
+/// PRD's own P0 line, so both entries are well-formed under PRD004.
+fn ratified_prd_with_invariants() -> String {
+    format!(
+        "{}\nNamed invariants:\n\
+         - INV-1: The fixture widget is never created twice for one request. (from: {P0_LINE})\n\
+         - INV-2: The fixture widget never leaves the queue without an outcome. \
+         (from: {P0_LINE})\n",
+        ratified_prd()
+    )
+}
+
+/// A conforming ticket carrying the MAMBO-3-66 invariant stamp block.
+fn stamped_ticket(ordinal: u32, depends: &str, stamps: &[&str]) -> String {
+    let block = stamps
+        .iter()
+        .map(|id| format!("- {id}\n"))
+        .collect::<String>();
+    conforming_ticket(ordinal, depends).replacen(
+        "## 3. Acceptance criteria",
+        &format!("Invariants:\n{block}\n## 3. Acceptance criteria"),
+        1,
+    )
+}
+
+/// A conforming emission whose two tickets together stamp every invariant
+/// `ratified_prd_with_invariants` declares.
+fn stamped_tree_output() -> String {
+    format!(
+        "```verdict\nREPORT\n```\n\
+         ===FILE: tickets/{NAMESPACE}-01.md===\n{}===END FILE===\n\
+         ===FILE: tickets/{NAMESPACE}-02.md===\n{}===END FILE===\n\
+         ===FILE: program-dag.json===\n{}\n===END FILE===\n",
+        stamped_ticket(1, "none", &["INV-1"]),
+        stamped_ticket(2, &format!("{NAMESPACE}-01"), &["INV-2"]),
+        conforming_manifest()
+    )
+}
+
 fn conforming_ticket(ordinal: u32, depends: &str) -> String {
     format!(
         "# {NAMESPACE}-{ordinal:02} — Fixture work item {ordinal}\n\n\
@@ -387,6 +427,36 @@ impl Fixture {
             store,
         )
         .await
+    }
+    /// MAMBO-3-66 (machine seam): the same local driver against a chosen
+    /// ratified PRD, returning the terminal envelope together with every
+    /// model prompt the run issued — the MAMBO-3-47 note-propagation
+    /// precedent, applied to the PRD's named invariants.
+    async fn run_with_prd(
+        &self,
+        store: &ArtifactStore,
+        prd: &str,
+        outputs: &[Result<String, InvocationFailure>],
+    ) -> (EvidenceEnvelope, Vec<String>) {
+        let prd_ref = store
+            .put(
+                prd.as_bytes(),
+                "text/markdown",
+                artifact_store::Provenance::Factory,
+            )
+            .await
+            .expect("ratified PRD persists");
+        let mut gateway = Self::gateway(outputs);
+        let envelope = run_decomposition_local(
+            self.request(&prd_ref, 0.0),
+            &self.runtime(),
+            &mut gateway,
+            None,
+            store,
+        )
+        .await
+        .expect("decomposition run completes");
+        (envelope, gateway.prompts)
     }
     /// MAMBO-3-47 AC3 (machine seam): the same local driver, but the
     /// request carries an operator's Gate-D rejection note. Returns the
@@ -1366,5 +1436,56 @@ async fn local_driver_applies_the_shared_transformer_before_machine_application(
     let index: DecompositionTreeIndex =
         serde_json::from_slice(&db.get(tree_ref).await.content).expect("typed tree index");
     assert_eq!(index.schema_version, DECOMPOSITION_TREE_SCHEMA_VERSION);
+    db.teardown().await;
+}
+
+/// MAMBO-3-66 AC5 + AC1 (end to end): when the ratified PRD names
+/// invariants, the stamping directive and every declared id reach the
+/// tickets stage's model prompt — the MAMBO-3-47 note-propagation
+/// precedent — and a stamped, fully covering emission passes the machine
+/// half of Gate D against the live store (terminal `Pending`, no defects,
+/// no violation artifact).
+#[tokio::test]
+#[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
+async fn stamped_decomposition_carries_the_directive_and_passes_gate_d() {
+    let db = DisposableStore::create().await;
+    let (envelope, prompts) = Fixture::new()
+        .run_with_prd(
+            &db.store,
+            &ratified_prd_with_invariants(),
+            &[verdict("REPORT"), verdict("GO"), ok(stamped_tree_output())],
+        )
+        .await;
+    let tickets_prompt = prompts.last().expect("tickets prompt");
+    for needle in [
+        "INVARIANT STAMPING",
+        "`Invariants:`",
+        "- INV-<N>",
+        "INV-1: The fixture widget is never created twice for one request.",
+        "INV-2: The fixture widget never leaves the queue without an outcome.",
+    ] {
+        assert!(
+            tickets_prompt.contains(needle),
+            "the tickets prompt must carry {needle:?}:\n{tickets_prompt}"
+        );
+    }
+    for prompt in &prompts[..prompts.len() - 1] {
+        assert!(
+            !prompt.contains("INVARIANT STAMPING"),
+            "the stamping directive is tickets-stage input only"
+        );
+    }
+    assert_eq!(envelope.outcome.status, OutcomeStatus::Pending);
+    let tickets_stage = envelope.stages.last().expect("tickets stage");
+    assert_eq!(tickets_stage.name, StageName::Tickets);
+    assert!(
+        tickets_stage
+            .defects
+            .as_deref()
+            .unwrap_or_default()
+            .is_empty(),
+        "a fully covering stamped emission carries no Gate D defect: {:?}",
+        tickets_stage.defects
+    );
     db.teardown().await;
 }

@@ -537,13 +537,48 @@ struct Parked {
 /// P history and the parked decomposition terminal onto the evidence
 /// chain.
 async fn park_fixture_program(pool: &PgPool) -> Parked {
+    park_program(
+        pool,
+        "# PRD: fixture widget\n\n- P0: The factory persists durable evidence.\n",
+        |ticket| format!("# {} {}\n\nFixture ticket body.\n", ticket.id, ticket.title),
+    )
+    .await
+}
+
+/// The same parked chain, but the ratified requirements document names
+/// invariants and every ticket stamps the ones it upholds (MAMBO-3-66).
+async fn park_stamped_program(pool: &PgPool) -> Parked {
+    park_program(pool, STAMPED_PRD, |ticket| {
+        let stamp = if ticket.id == "MAMBO-839-003" {
+            "INV-2"
+        } else {
+            "INV-1"
+        };
+        format!(
+            "# {} {}\n\nInvariants:\n- {stamp}\n\nFixture ticket body.\n",
+            ticket.id, ticket.title
+        )
+    })
+    .await
+}
+
+/// A ratified requirements document naming two invariants whose `(from:)`
+/// references resolve to its own P0 line (MAMBO-3-62 shape).
+const STAMPED_PRD: &str = "# PRD: fixture widget\n\n\
+     - P0: The factory persists durable evidence.\n\n\
+     Named invariants:\n\
+     - INV-1: Evidence is never dropped. (from: P0: The factory persists durable evidence.)\n\
+     - INV-2: The plan is never ratified unseen. \
+     (from: P0: The factory persists durable evidence.)\n";
+
+async fn park_program(
+    pool: &PgPool,
+    prd: &str,
+    ticket_body: impl Fn(&DagTicket) -> String,
+) -> Parked {
     let artifacts = ArtifactStore::new(pool.clone());
     let prd_ref = artifacts
-        .put(
-            b"# PRD: fixture widget\n\n- P0: The factory persists durable evidence.\n",
-            "text/markdown",
-            ArtifactProvenance::Factory,
-        )
+        .put(prd.as_bytes(), "text/markdown", ArtifactProvenance::Factory)
         .await
         .expect("ratified PRD persists");
     let program_ref = artifacts
@@ -559,7 +594,7 @@ async fn park_fixture_program(pool: &PgPool) -> Parked {
     let manifest = fixture_manifest();
     let mut files = BTreeMap::new();
     for ticket in &manifest.tickets {
-        let body = format!("# {} {}\n\nFixture ticket body.\n", ticket.id, ticket.title);
+        let body = ticket_body(ticket);
         let ticket_ref = artifacts
             .put(
                 body.as_bytes(),
@@ -968,6 +1003,64 @@ async fn program_show_renders_the_parked_dag() {
     assert_eq!(
         detail["manifest"]["tickets"].as_array().map(Vec::len),
         Some(3)
+    );
+    // MAMBO-3-66 AC3 (review surface): a program whose requirements
+    // document names no invariants renders the stated skip and claims no
+    // coverage.
+    assert!(
+        stdout.contains("invariant coverage:")
+            && stdout.contains("(not applicable: the requirements document declares no"),
+        "an unstamped program states the skip: {stdout}"
+    );
+    assert_eq!(
+        detail["invariant_coverage"]["status"],
+        json!("not_applicable")
+    );
+
+    pool.close().await;
+    drop_scratch(&scratch).await;
+}
+
+/// MAMBO-3-66 AC1 (review surface, live): a parked plan whose tickets
+/// stamp the requirements document's named invariants renders the
+/// coverage map — invariant id to the tickets upholding it — in both the
+/// human and the machine output of `mambo program show`, read back
+/// through the digest-verifying artifact store.
+#[tokio::test]
+#[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
+async fn program_show_renders_the_invariant_coverage_map() {
+    let scratch = provision().await;
+    let pool = fresh_pool(&scratch).await;
+    park_stamped_program(&pool).await;
+
+    let output = mambo(&scratch, &["program", "show", PROGRAM_ID]);
+    assert!(
+        output.status.success(),
+        "program show failed: {}",
+        stderr_of(&output)
+    );
+    let stdout = stdout_of(&output);
+    for needle in [
+        "invariant coverage:",
+        "INV-1 -> MAMBO-839-001, MAMBO-839-002",
+        "INV-2 -> MAMBO-839-003",
+    ] {
+        assert!(stdout.contains(needle), "missing {needle:?} in:\n{stdout}");
+    }
+
+    let json_output = mambo(&scratch, &["program", "show", PROGRAM_ID, "--json"]);
+    assert!(json_output.status.success(), "{}", stderr_of(&json_output));
+    let detail: Value = serde_json::from_slice(&json_output.stdout).expect("show emits JSON");
+    assert_eq!(
+        detail["invariant_coverage"],
+        json!({
+            "status": "mapped",
+            "entries": [
+                {"id": "INV-1", "tickets": ["MAMBO-839-001", "MAMBO-839-002"]},
+                {"id": "INV-2", "tickets": ["MAMBO-839-003"]},
+            ],
+            "unknown": [],
+        })
     );
 
     pool.close().await;

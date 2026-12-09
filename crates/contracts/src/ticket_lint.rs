@@ -132,6 +132,15 @@ pub const MUTATION_BOUND_PREFIX: &str = "wall-time bound: ";
 /// exactly as before ([`harness_spec_files`]).
 pub const HARNESS_SPEC_MARKER: &str = "Harness spec:";
 
+/// The TKT018 marker line (MAMBO-3-66): opens the optional
+/// invariant-stamp block. Each entry names one `INV-<N>` id the owning
+/// program's requirements document declares under its `Named invariants:`
+/// section (MAMBO-3-62) and the ticket's scope is responsible for
+/// upholding. The Gate D machine half resolves and covers exactly the ids
+/// this lint accepts ([`stamped_invariants`]); tickets without the block
+/// behave exactly as before.
+pub const INVARIANT_STAMP_MARKER: &str = "Invariants:";
+
 const SPRINT: &str = "**Sprint:**";
 const PRIORITY: &str = "**Priority:**";
 const EFFORT: &str = "**Effort:**";
@@ -310,6 +319,18 @@ pub static RULES: &[Rule] = &[
                  `Harness spec:` marker, and keep every path inside the ticket's \
                  `Deliverable paths:` block so the verify stage can pin it",
         check: check_harness_spec,
+    },
+    Rule {
+        id: "TKT018",
+        requirement: "An `Invariants:` block, when present, MUST stamp at least one \
+                      invariant; every entry MUST be a list item carrying one \
+                      invariant id of the form `INV-<N>` (N a positive integer, \
+                      written without leading zeros) and nothing else.",
+        remedy: "stamp each invariant the ticket upholds as `- INV-<N>` under the \
+                 `Invariants:` marker, one id per line and nothing else on the line, \
+                 using the ids the program's requirements document declares under \
+                 `Named invariants:`",
+        check: check_invariant_stamps,
     },
 ];
 
@@ -1433,6 +1454,19 @@ fn is_qualified_test_path(text: &str) -> bool {
         })
 }
 
+/// `text` is one invariant id (MAMBO-3-66): `INV-` followed by a positive
+/// integer written in its canonical form, so a stamp binds to the
+/// requirements document's declared id by exact match and never through a
+/// normalization guess (`INV-01` is malformed, not a synonym of `INV-1`).
+fn is_invariant_id(text: &str) -> bool {
+    let Some(digits) = text.strip_prefix("INV-") else {
+        return false;
+    };
+    digits
+        .parse::<u32>()
+        .is_ok_and(|number| number > 0 && digits == number.to_string())
+}
+
 /// `text` is a normalized repo-relative path: non-empty `/`-separated
 /// segments, no leading `/`, no backslash, no whitespace, and no `.`/`..`
 /// traversal segments.
@@ -1509,6 +1543,23 @@ pub fn deliverable_paths(content: &str) -> Vec<String> {
         .iter()
         .flat_map(|block| block.entries.iter())
         .filter(|entry| is_repo_relative_path(entry.payload))
+        .map(|entry| entry.payload.to_owned())
+        .collect()
+}
+
+/// The well-formed entries of every `Invariants:` block in `content`
+/// (MAMBO-3-66), in source order: the exact ids the Gate D machine half
+/// resolves against the program's requirements document and covers.
+/// Malformed entries are TKT018 intake findings and are never silently
+/// honored here, so a stamp the lint would reject never counts as
+/// coverage.
+#[must_use]
+pub fn stamped_invariants(content: &str) -> Vec<String> {
+    let source = TicketSource::parse(content);
+    declaration_blocks(&source, INVARIANT_STAMP_MARKER)
+        .iter()
+        .flat_map(|block| block.entries.iter())
+        .filter(|entry| is_invariant_id(entry.payload))
         .map(|entry| entry.payload.to_owned())
         .collect()
 }
@@ -1749,6 +1800,37 @@ fn check_harness_spec(source: &TicketSource) -> Vec<Finding> {
                      at least one shipped spec path or drop the block"
                 ),
             ));
+        }
+    }
+    findings
+}
+
+fn check_invariant_stamps(source: &TicketSource) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    for block in declaration_blocks(source, INVARIANT_STAMP_MARKER) {
+        if block.entries.is_empty() {
+            findings.push(Finding::new(
+                block.marker_line,
+                1,
+                format!(
+                    "`{INVARIANT_STAMP_MARKER}` block stamps no invariant; list one \
+                     `INV-<N>` id per line or drop the block"
+                ),
+            ));
+        }
+        for entry in &block.entries {
+            if !is_invariant_id(entry.payload) {
+                findings.push(Finding::new(
+                    entry.line,
+                    1,
+                    format!(
+                        "{:?} is not an invariant id of the form `INV-<N>` \
+                         (a positive integer, no leading zeros, nothing else \
+                         on the line)",
+                        entry.payload
+                    ),
+                ));
+            }
         }
     }
     findings
@@ -2750,6 +2832,70 @@ None. This fixture stubs no external boundary.
         assert!(harness_spec_files(CONFORMING).is_empty());
         assert!(
             harness_spec_files("see the `Harness spec:` section\n- a.rs\n").is_empty(),
+            "prose citing the marker in backticks never opens a block"
+        );
+    }
+
+    /// MAMBO-3-66: a ticket carrying the optional invariant stamp block.
+    fn with_invariant_stamps(stamps: &str) -> String {
+        CONFORMING.replacen(
+            "## 4. Out of scope",
+            &format!("{INVARIANT_STAMP_MARKER}\n{stamps}\n## 4. Out of scope"),
+            1,
+        )
+    }
+
+    /// MAMBO-3-66 AC4: a well-formed `Invariants:` block lints clean and
+    /// parses to exactly the stamped ids, in source order.
+    #[test]
+    fn tkt018_accepts_a_well_formed_invariant_stamp_block() {
+        let content = with_invariant_stamps("- INV-2\n- INV-10\n");
+        assert_eq!(lint_ticket(&content), Vec::new());
+        assert_eq!(
+            stamped_invariants(&content),
+            vec!["INV-2".to_owned(), "INV-10".to_owned()]
+        );
+    }
+
+    /// MAMBO-3-66 AC4: a bad id shape and an empty block are intake
+    /// findings, and a refused entry is never honored as a stamp.
+    #[test]
+    fn tkt018_refuses_bad_id_shapes_and_an_empty_block() {
+        for bad in ["INV-0", "INV-01", "INV-", "INV-1: the claim", "inv-1", "1"] {
+            let content = with_invariant_stamps(&format!("- {bad}\n"));
+            let findings = lint_ticket(&content);
+            assert_eq!(findings.len(), 1, "{bad:?}: {findings:?}");
+            assert_eq!(findings[0].rule, "TKT018");
+            assert!(
+                findings[0].message.contains("is not an invariant id"),
+                "{:?}",
+                findings[0].message
+            );
+            assert!(
+                stamped_invariants(&content).is_empty(),
+                "{bad:?} must never be honored as a stamp"
+            );
+        }
+
+        let empty = with_invariant_stamps("");
+        let findings = lint_ticket(&empty);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].rule, "TKT018");
+        assert!(
+            findings[0].message.contains("stamps no invariant"),
+            "{:?}",
+            findings[0].message
+        );
+    }
+
+    /// MAMBO-3-66 AC3 (lint half): a ticket without the block is
+    /// unchanged — no rule fires and nothing is stamped.
+    #[test]
+    fn tickets_without_an_invariants_section_are_unaffected() {
+        assert_eq!(lint_ticket(CONFORMING), Vec::new());
+        assert!(stamped_invariants(CONFORMING).is_empty());
+        assert!(
+            stamped_invariants("see the `Invariants:` section\n- INV-1\n").is_empty(),
             "prose citing the marker in backticks never opens a block"
         );
     }

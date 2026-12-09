@@ -1140,6 +1140,7 @@ async fn program_show_inner(
         ChainEnvelope::Planning(_) => false,
     });
     let invariants = chain_named_invariants(&history, &artifacts).await;
+    let coverage = invariant_coverage(&artifacts, &tree_digest, &manifest, &invariants).await;
     if json {
         return serde_json::to_string_pretty(&program_show_json(
             request_id,
@@ -1148,6 +1149,7 @@ async fn program_show_inner(
             ratified,
             &manifest,
             &invariants,
+            &coverage,
         ))
         .map_err(|error| CommandFailure::new(format!("rendering failed: {error}")));
     }
@@ -1158,7 +1160,169 @@ async fn program_show_inner(
         ratified,
         &manifest,
         &invariants,
+        &coverage,
     ))
+}
+
+/// The Gate D invariant coverage map (MAMBO-3-66): which tickets of the
+/// shown plan stamp each invariant the requirements document names, so an
+/// operator's ratification visibly covers the assignment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum InvariantCoverageView {
+    /// There is nothing to map: the requirements document declares no
+    /// named invariants, or none could be read. Carries the stated reason.
+    NotApplicable(String),
+    /// The invariants are known but the plan's ticket stamps could not be
+    /// read. Review rendering states the reason rather than claiming
+    /// coverage it did not verify.
+    Unavailable(String),
+    /// The mapped assignment: each invariant with the tickets stamping it
+    /// (an empty list is an uncovered invariant), plus every stamp naming
+    /// an invariant the requirements document does not declare.
+    Mapped {
+        entries: Vec<(String, Vec<String>)>,
+        unknown: Vec<(String, String)>,
+    },
+}
+
+impl InvariantCoverageView {
+    /// The machine form: one object carrying the state and the mapping, so
+    /// a consumer never has to re-read the ticket files.
+    pub(crate) fn to_json(&self) -> serde_json::Value {
+        let (status, entries, unknown) = match self {
+            Self::NotApplicable(_) => ("not_applicable", &[][..], &[][..]),
+            Self::Unavailable(_) => ("unavailable", &[][..], &[][..]),
+            Self::Mapped { entries, unknown } => ("mapped", entries.as_slice(), unknown.as_slice()),
+        };
+        json!({
+            "status": status,
+            "entries": entries
+                .iter()
+                .map(|(id, tickets)| json!({"id": id, "tickets": tickets}))
+                .collect::<Vec<_>>(),
+            "unknown": unknown
+                .iter()
+                .map(|(ticket, id)| json!({"ticket": ticket, "id": id}))
+                .collect::<Vec<_>>(),
+        })
+    }
+}
+
+/// Maps declared invariants against the plan's stamps (MAMBO-3-66). Pure:
+/// `stamps` is `(ticket id, stamped ids)` in manifest (build) order, and
+/// only stamps the frozen ticket lint accepts ever reach it, so the map
+/// never honors what intake would refuse.
+fn map_invariant_coverage(
+    declared: &[contracts::prd_lint::NamedInvariant],
+    stamps: &[(String, Vec<String>)],
+) -> InvariantCoverageView {
+    let entries = declared
+        .iter()
+        .map(|invariant| {
+            let tickets = stamps
+                .iter()
+                .filter(|(_, stamped)| stamped.contains(&invariant.id))
+                .map(|(ticket, _)| ticket.clone())
+                .collect();
+            (invariant.id.clone(), tickets)
+        })
+        .collect();
+    let unknown = stamps
+        .iter()
+        .flat_map(|(ticket, stamped)| {
+            stamped
+                .iter()
+                .filter(|id| !declared.iter().any(|invariant| invariant.id == **id))
+                .map(move |id| (ticket.clone(), id.clone()))
+        })
+        .collect();
+    InvariantCoverageView::Mapped { entries, unknown }
+}
+
+/// Reads the plan's ticket stamps and maps them against the requirements
+/// document's named invariants. A plan whose requirements document names
+/// no invariants costs no extra read: the map is not applicable and the
+/// ticket files are never fetched.
+async fn invariant_coverage(
+    artifacts: &ArtifactStore,
+    tree_digest: &str,
+    manifest: &ProgramDagManifest,
+    invariants: &NamedInvariantsView,
+) -> InvariantCoverageView {
+    let declared = match invariants {
+        NamedInvariantsView::Unavailable(why) => {
+            return InvariantCoverageView::NotApplicable(format!(
+                "the named invariants are unavailable: {why}"
+            ));
+        }
+        NamedInvariantsView::Absent => {
+            return InvariantCoverageView::NotApplicable(format!(
+                "the requirements document declares no `{}` section",
+                contracts::prd_lint::NAMED_INVARIANTS_MARKER
+            ));
+        }
+        NamedInvariantsView::Declared(declared) if declared.is_empty() => {
+            return InvariantCoverageView::NotApplicable(
+                "the requirements document declares no well-formed invariant".to_owned(),
+            );
+        }
+        NamedInvariantsView::Declared(declared) => declared,
+    };
+    let tickets = match load_ratified_tickets(artifacts, tree_digest).await {
+        Ok(tickets) => tickets,
+        Err(failure) => return InvariantCoverageView::Unavailable(failure.message),
+    };
+    let ticket_id = |path: &str| {
+        manifest
+            .tickets
+            .iter()
+            .find(|ticket| ticket.path == path)
+            .map_or_else(|| path.to_owned(), |ticket| ticket.id.clone())
+    };
+    let stamps: Vec<(String, Vec<String>)> = tickets
+        .iter()
+        .map(|ticket| {
+            let stamped = match std::str::from_utf8(&ticket.content) {
+                Ok(content) => contracts::ticket_lint::stamped_invariants(content),
+                Err(_) => Vec::new(),
+            };
+            (ticket_id(&ticket.tree_path), stamped)
+        })
+        .collect();
+    map_invariant_coverage(declared, &stamps)
+}
+
+/// The invariant coverage block every plan review surface renders: which
+/// tickets uphold each named invariant, which invariant nobody claimed,
+/// and which stamp names an invariant the requirements document does not
+/// declare. Pure rendering — no IO, no truncation.
+fn render_invariant_coverage(view: &InvariantCoverageView) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from("invariant coverage:\n");
+    match view {
+        InvariantCoverageView::NotApplicable(why) => {
+            let _ = writeln!(out, "  (not applicable: {why})");
+        }
+        InvariantCoverageView::Unavailable(why) => {
+            let _ = writeln!(out, "  (unavailable: {why})");
+        }
+        InvariantCoverageView::Mapped { entries, unknown } => {
+            for (id, tickets) in entries {
+                if tickets.is_empty() {
+                    let _ = writeln!(out, "  {id} -> (no ticket stamps this invariant)");
+                } else {
+                    let _ = writeln!(out, "  {id} -> {}", tickets.join(", "));
+                }
+            }
+            for (ticket, id) in unknown {
+                let _ = writeln!(
+                    out,
+                    "  {ticket} stamps {id}, which the requirements document does not declare"
+                );
+            }
+        }
+    }
+    out.trim_end().to_owned()
 }
 
 /// The named invariants of the chain's ratified PRD (MAMBO-3-62). Review
@@ -1187,7 +1351,8 @@ async fn chain_named_invariants(
 }
 
 /// The machine form of `mambo program show` (MAMBO-3-47). MAMBO-3-62
-/// appends `named_invariants`; every pre-existing key is byte-identical.
+/// appends `named_invariants` and MAMBO-3-66 `invariant_coverage`; every
+/// pre-existing key is byte-identical.
 fn program_show_json(
     request_id: &str,
     tree_digest: &str,
@@ -1195,6 +1360,7 @@ fn program_show_json(
     ratified: bool,
     manifest: &ProgramDagManifest,
     invariants: &NamedInvariantsView,
+    coverage: &InvariantCoverageView,
 ) -> serde_json::Value {
     json!({
         "program_id": request_id,
@@ -1203,6 +1369,7 @@ fn program_show_json(
         "ratified": ratified,
         "manifest": manifest,
         "named_invariants": invariants.to_json(),
+        "invariant_coverage": coverage.to_json(),
     })
 }
 
@@ -1234,6 +1401,7 @@ fn render_manifest(
     ratified: bool,
     manifest: &ProgramDagManifest,
     invariants: &NamedInvariantsView,
+    coverage: &InvariantCoverageView,
 ) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
@@ -1290,15 +1458,17 @@ fn render_manifest(
         let _ = writeln!(out, "  {requirement} -> {}", tickets.join(", "));
     }
     let _ = writeln!(out, "\n{}", render_named_invariants(invariants));
+    let _ = writeln!(out, "\n{}", render_invariant_coverage(coverage));
     out.trim_end().to_owned()
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        ChainEnvelope, ChainRecord, DAG_REJECTION_MEASURE_PREFIX, chain_prd_ref, chain_spend_usd,
-        dag_digest, dag_ratification_eligibility, latest_dag_tree_digest, parse_mixed_chain,
-        prior_dag_rejections, program_show_json, render_manifest,
+        ChainEnvelope, ChainRecord, DAG_REJECTION_MEASURE_PREFIX, InvariantCoverageView,
+        chain_prd_ref, chain_spend_usd, dag_digest, dag_ratification_eligibility,
+        latest_dag_tree_digest, map_invariant_coverage, parse_mixed_chain, prior_dag_rejections,
+        program_show_json, render_invariant_coverage, render_manifest,
     };
     use crate::NamedInvariantsView;
     use chrono::Utc;
@@ -1645,6 +1815,12 @@ mod tests {
         .expect("typed manifest")
     }
 
+    /// The coverage view of a program whose requirements document names
+    /// no invariants: the MAMBO-3-47/3-62 rendering is unchanged under it.
+    fn not_applicable() -> InvariantCoverageView {
+        InvariantCoverageView::NotApplicable("fixture declares none".to_owned())
+    }
+
     /// The fixture program's ratified PRD: two well-formed named
     /// invariants whose `from:` references resolve to its own P0 lines.
     fn fixture_prd() -> String {
@@ -1674,6 +1850,7 @@ mod tests {
             false,
             &manifest,
             &NamedInvariantsView::Absent,
+            &not_applicable(),
         );
         for needle in [
             "namespace MAMBO-785",
@@ -1698,6 +1875,7 @@ mod tests {
             true,
             &manifest,
             &NamedInvariantsView::Absent,
+            &not_applicable(),
         );
         assert!(ratified.contains("yes (program authority recorded)"));
     }
@@ -1724,6 +1902,7 @@ mod tests {
             false,
             &manifest,
             &NamedInvariantsView::Absent,
+            &not_applicable(),
         );
         assert!(
             unratified.contains("ticket plan (DAG)"),
@@ -1758,6 +1937,7 @@ mod tests {
             true,
             &manifest,
             &NamedInvariantsView::Absent,
+            &not_applicable(),
         );
         assert!(ratified.contains("ticket plan (DAG)"));
     }
@@ -1775,6 +1955,7 @@ mod tests {
             true,
             &fixture_manifest(),
             &view,
+            &not_applicable(),
         );
         for needle in [
             "named invariants:",
@@ -1793,6 +1974,7 @@ mod tests {
             false,
             &fixture_manifest(),
             &NamedInvariantsView::Unavailable("no ratified prd".to_owned()),
+            &not_applicable(),
         );
         assert!(unavailable.contains("(unavailable: no ratified prd)"));
     }
@@ -1818,12 +2000,20 @@ mod tests {
             true,
             &manifest,
             &view,
+            &not_applicable(),
         );
         let added = actual
             .as_object_mut()
             .expect("object")
             .remove("named_invariants")
             .expect("new key present");
+        // MAMBO-3-66 appends under its own key only; strip it too and the
+        // MAMBO-3-47 document must still be byte-identical.
+        actual
+            .as_object_mut()
+            .expect("object")
+            .remove("invariant_coverage")
+            .expect("the MAMBO-3-66 key is additive");
         assert_eq!(
             serde_json::to_string_pretty(&actual).unwrap(),
             serde_json::to_string_pretty(&legacy).unwrap()
@@ -1842,8 +2032,129 @@ mod tests {
                 true,
                 &manifest,
                 &NamedInvariantsView::Absent,
+                &not_applicable(),
             )["named_invariants"],
             serde_json::json!({"status": "absent", "entries": []})
+        );
+    }
+
+    /// The fixture program's declared invariants, as the review surface
+    /// reads them from its ratified requirements document.
+    fn fixture_declared() -> Vec<contracts::prd_lint::NamedInvariant> {
+        match NamedInvariantsView::of_prd(&fixture_prd()) {
+            NamedInvariantsView::Declared(declared) => declared,
+            other => panic!("fixture PRD declares invariants: {other:?}"),
+        }
+    }
+
+    /// MAMBO-3-66 AC1 (review surface): a stamped, fully covering ticket
+    /// set renders as a coverage map naming the stamping tickets.
+    #[test]
+    fn render_carries_the_invariant_coverage_map() {
+        let coverage = map_invariant_coverage(
+            &fixture_declared(),
+            &[
+                ("MAMBO-785-01".to_owned(), vec!["INV-1".to_owned()]),
+                ("MAMBO-785-02".to_owned(), vec!["INV-1".to_owned()]),
+            ],
+        );
+        let rendered = render_manifest(
+            PROGRAM_ID,
+            &digest(0xaa),
+            &digest(0xcc),
+            true,
+            &fixture_manifest(),
+            &NamedInvariantsView::of_prd(&fixture_prd()),
+            &coverage,
+        );
+        assert!(
+            rendered.contains("invariant coverage:\n  INV-1 -> MAMBO-785-01, MAMBO-785-02"),
+            "missing the coverage map in:\n{rendered}"
+        );
+    }
+
+    /// MAMBO-3-66: the map shows an uncovered invariant and a stamp the
+    /// requirements document does not declare, rather than hiding either.
+    #[test]
+    fn render_names_uncovered_invariants_and_undeclared_stamps() {
+        let coverage = map_invariant_coverage(
+            &fixture_declared(),
+            &[("MAMBO-785-01".to_owned(), vec!["INV-4".to_owned()])],
+        );
+        let rendered = render_invariant_coverage(&coverage);
+        assert!(
+            rendered.contains("INV-1 -> (no ticket stamps this invariant)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "MAMBO-785-01 stamps INV-4, which the requirements document does not declare"
+            ),
+            "{rendered}"
+        );
+    }
+
+    /// MAMBO-3-66 AC3 (review surface): a program whose requirements
+    /// document names no invariants renders the stated skip, and the
+    /// coverage map costs no claim it did not verify.
+    #[test]
+    fn coverage_without_named_invariants_renders_the_stated_skip() {
+        for (view, needle) in [
+            (
+                InvariantCoverageView::NotApplicable(
+                    "the requirements document declares no `Named invariants:` section".to_owned(),
+                ),
+                "(not applicable: the requirements document declares no",
+            ),
+            (
+                InvariantCoverageView::Unavailable("ticket read failed".to_owned()),
+                "(unavailable: ticket read failed)",
+            ),
+        ] {
+            let rendered = render_invariant_coverage(&view);
+            assert!(rendered.contains(needle), "{rendered}");
+        }
+    }
+
+    /// MAMBO-3-66 AC1/AC3 (machine half): `invariant_coverage` carries the
+    /// mapping, the uncovered invariants, and the undeclared stamps.
+    #[test]
+    fn program_show_json_carries_the_invariant_coverage_map() {
+        let coverage = map_invariant_coverage(
+            &fixture_declared(),
+            &[(
+                "MAMBO-785-01".to_owned(),
+                vec!["INV-1".to_owned(), "INV-4".to_owned()],
+            )],
+        );
+        let document = program_show_json(
+            PROGRAM_ID,
+            &digest(0xaa),
+            &digest(0xcc),
+            true,
+            &fixture_manifest(),
+            &NamedInvariantsView::of_prd(&fixture_prd()),
+            &coverage,
+        );
+        assert_eq!(
+            document["invariant_coverage"],
+            serde_json::json!({
+                "status": "mapped",
+                "entries": [{"id": "INV-1", "tickets": ["MAMBO-785-01"]}],
+                "unknown": [{"ticket": "MAMBO-785-01", "id": "INV-4"}],
+            })
+        );
+        assert_eq!(
+            program_show_json(
+                PROGRAM_ID,
+                &digest(0xaa),
+                &digest(0xcc),
+                true,
+                &fixture_manifest(),
+                &NamedInvariantsView::Absent,
+                &not_applicable(),
+            )["invariant_coverage"]["status"],
+            "not_applicable"
         );
     }
 }

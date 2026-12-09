@@ -192,10 +192,10 @@ justification.>
 
 ### Test-integrity declarations
 
-Four optional declaration blocks (MAMBO-3-50, MAMBO-3-51, MAMBO-3-55)
-carry the planning-time human decisions the deterministic verify stage
-enforces. A
-block opens with a line whose trimmed text is exactly the marker shown
+Five optional declaration blocks (MAMBO-3-50, MAMBO-3-51, MAMBO-3-55,
+MAMBO-3-66) carry the planning-time human decisions the deterministic
+verify stage and plan review (Gate D) enforce. A block opens with a
+line whose trimmed text is exactly the marker shown
 below and consists of the `- ` list items immediately following it; the
 first non-list line ends the block. Fenced code blocks never open or
 feed a block, so prose citing a marker in backticks is inert. All blocks
@@ -254,6 +254,19 @@ is present.
   direction fails verify. No block means the stage behaves exactly as
   it did before spec-first planning — adoption is ratcheted ticket by
   ticket.
+- **[TKT018]** An `Invariants:` block, when present, MUST stamp at
+  least one invariant; every entry MUST be a list item carrying one
+  invariant id of the form `INV-<N>` — a positive integer written
+  without leading zeros (`- INV-1`), the id and nothing else on the
+  line. The stamp names an invariant the owning program's
+  requirements document declares under its `Named invariants:`
+  section (MAMBO-3-62) and this ticket's scope upholds. Resolution is
+  exact: plan review (Gate D) refuses a decomposition that stamps an
+  id the requirements document does not declare, and refuses one that
+  leaves a declared invariant stamped on no ticket. A malformed entry
+  is an intake finding and never counts as coverage. No block means
+  the ticket behaves exactly as it did before invariant stamping —
+  adoption follows the requirements document, program by program.
 
 ## 3. Guidance (not mechanically checked)
 
