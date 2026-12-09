@@ -7,6 +7,7 @@
 //! publish, and kill — identical refusal strings, identical evidence.
 
 mod autonomy;
+mod dag;
 pub mod execute;
 pub mod identity_check;
 pub mod kill;
@@ -209,10 +210,12 @@ enum Command {
         no_watch: bool,
     },
     /// Submit an epic brief to the program layer through intake and watch
-    /// the run (SALSA-3-34, ADR-0012).
+    /// the run (SALSA-3-34, ADR-0012). Subcommand (MAMBO-3-47): `show`
+    /// renders the decomposed ticket DAG for Gate D review.
+    #[command(args_conflicts_with_subcommands = true)]
     Program {
         /// Epic markdown file inside the target repository checkout.
-        epic_file: String,
+        epic_file: Option<String>,
         /// Additional repo-relative context paths to pin in the envelope.
         #[arg(long = "path", value_name = "REPO_PATH")]
         paths: Vec<String>,
@@ -222,6 +225,8 @@ enum Command {
         /// Exit immediately after admission instead of watching the run.
         #[arg(long)]
         no_watch: bool,
+        #[command(subcommand)]
+        command: Option<ProgramCommand>,
     },
     /// Ticket-contract operations (SALSA-3-10).
     Ticket {
@@ -362,6 +367,28 @@ enum ApproveCommand {
         #[arg(long)]
         digest: Option<String>,
     },
+    /// Gate D (MAMBO-3-47, ADR-0012 §Decision item 5): ratify or reject
+    /// the ticket DAG the decomposition machine half parked at
+    /// awaiting-ratification. Ratification reserves, grants, and consumes
+    /// the digest-bound approval in one accountable step and writes the
+    /// program-authority record; rejection records the note and re-runs
+    /// decomposition once before escalating.
+    Dag {
+        /// Program request UUID.
+        request_id: String,
+        /// Human principal ratifying or rejecting (v1 canonical form).
+        #[arg(long)]
+        approver: String,
+        /// Reject the DAG instead of ratifying it; requires --note-file.
+        #[arg(long, requires = "note_file")]
+        reject: bool,
+        /// Markdown rejection note naming what must change (UTF-8, non-empty).
+        #[arg(long, requires = "reject")]
+        note_file: Option<String>,
+        /// Assert the located tree-index digest matches (for scripted use).
+        #[arg(long)]
+        digest: Option<String>,
+    },
     /// Revoke a reserved approval before the factory consumes it.
     Revoke {
         /// Approval UUID printed by `mambo approve plan`.
@@ -379,6 +406,20 @@ enum ApproveCommand {
         /// Human principal granting the gate release (v1 canonical form).
         #[arg(long)]
         approver: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ProgramCommand {
+    /// Render the program's decomposed ticket DAG for Gate D review
+    /// (MAMBO-3-47): tickets, edges, tiers, allocations, P0 traceability.
+    /// Read-only.
+    Show {
+        /// Program request UUID.
+        request_id: String,
+        /// Emit stable JSON (the typed manifest plus digests).
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -545,6 +586,22 @@ pub fn cli_main() -> ExitCode {
             digest.as_deref(),
         ),
         Some(Command::Approve {
+            command:
+                ApproveCommand::Dag {
+                    request_id,
+                    approver,
+                    reject,
+                    note_file,
+                    digest,
+                },
+        }) => dag::approve_dag_command(
+            &request_id,
+            &approver,
+            reject,
+            note_file.as_deref(),
+            digest.as_deref(),
+        ),
+        Some(Command::Approve {
             command: ApproveCommand::Revoke { approval_id, by },
         }) => approve_revoke_command(&approval_id, &by),
         Some(Command::Approve {
@@ -621,7 +678,24 @@ pub fn cli_main() -> ExitCode {
             paths,
             budget_usd,
             no_watch,
-        }) => program::program_command(&epic_file, &paths, budget_usd, no_watch),
+            command,
+        }) => match command {
+            Some(ProgramCommand::Show { request_id, json }) => {
+                dag::program_show_command(&request_id, json)
+            }
+            None => match epic_file {
+                Some(epic_file) => {
+                    program::program_command(&epic_file, &paths, budget_usd, no_watch)
+                }
+                None => {
+                    eprintln!(
+                        "program failed: provide an epic markdown file to submit, or a \
+                         subcommand (show)"
+                    );
+                    ExitCode::FAILURE
+                }
+            },
+        },
         Some(Command::Ticket {
             command: TicketCommand::Lint { paths, base },
         }) => ticket::lint_command(&paths, &base),
@@ -4945,7 +5019,7 @@ mod tests {
     use super::{
         ApproveCommand, ArtifactCommand, CheckCommand, Cli, Command, CoverageOutcome,
         DISPOSITION_MEDIA_TYPE, EscalationCommand, EscalationDecision, ImportOutcome,
-        LatestEnvelope, PendingEscalation, PendingEscalationsOutput, RequestRecord,
+        LatestEnvelope, PendingEscalation, PendingEscalationsOutput, ProgramCommand, RequestRecord,
         approval_consistency_issues, approve_plan_inner, approve_revoke_inner,
         assert_located_digest, binding_approvals, consumed_digest_cas_map, coverage_report,
         disposition_document, disposition_history_issues, identity_check, import_directory,
@@ -7956,7 +8030,7 @@ actions = ["append-evidence"]
         .unwrap();
         assert!(matches!(
             program.command,
-            Some(Command::Program { epic_file, budget_usd: Some(budget), no_watch: true, .. })
+            Some(Command::Program { epic_file: Some(epic_file), budget_usd: Some(budget), no_watch: true, command: None, .. })
                 if epic_file == "examples/epic-sample.md"
                     && (budget - 25.0).abs() < f64::EPSILON
         ));
@@ -7995,6 +8069,52 @@ actions = ["append-evidence"]
             ])
             .is_err()
         );
+    }
+
+    /// MAMBO-3-47: the Gate D verbs parse — `approve dag` mirrors
+    /// `approve prd` (including the --reject/--note-file pairing) and
+    /// `program show` coexists with the bare epic-file submission form.
+    #[test]
+    fn approve_dag_and_program_show_verbs_parse() {
+        let approve =
+            Cli::try_parse_from(["mambo", "approve", "dag", "an-id", "--approver", "operator"])
+                .unwrap();
+        assert!(matches!(
+            approve.command,
+            Some(Command::Approve { command: ApproveCommand::Dag { request_id, reject: false, note_file: None, digest: None, .. } })
+                if request_id == "an-id"
+        ));
+        assert!(
+            Cli::try_parse_from([
+                "mambo",
+                "approve",
+                "dag",
+                "an-id",
+                "--approver",
+                "o",
+                "--reject"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "mambo",
+                "approve",
+                "dag",
+                "an-id",
+                "--approver",
+                "o",
+                "--note-file",
+                "note.md"
+            ])
+            .is_err()
+        );
+        let show = Cli::try_parse_from(["mambo", "program", "show", "an-id", "--json"]).unwrap();
+        assert!(matches!(
+            show.command,
+            Some(Command::Program { command: Some(ProgramCommand::Show { request_id, json: true }), .. })
+                if request_id == "an-id"
+        ));
     }
 
     #[test]

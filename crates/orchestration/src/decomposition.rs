@@ -78,6 +78,12 @@ pub struct DecompositionRequest {
     /// Model spend already accrued on this program chain by the PRD runs;
     /// the decomposition stages respect the one epic envelope.
     pub prior_model_spend_usd: f64,
+    /// Operator rejection note from a Gate D human rejection (MAMBO-3-47):
+    /// present only on the single rejection-triggered rework run, where the
+    /// tickets stage must see it verbatim in its stage input. Serde-default
+    /// so journaled pre-3-47 requests replay unchanged.
+    #[serde(default)]
+    pub rejection_note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,6 +96,11 @@ pub struct DecompositionStageExecutionRequest {
     pub artifacts: BTreeMap<String, String>,
     pub risk_tier: Option<RiskTier>,
     pub prior_model_spend_usd: f64,
+    /// Gate D human-rejection note (MAMBO-3-47), threaded verbatim from
+    /// [`DecompositionRequest::rejection_note`]; only the tickets stage
+    /// consumes it. Serde-default so journaled requests replay unchanged.
+    #[serde(default)]
+    pub rejection_note: Option<String>,
 }
 
 /// Self-lint exhaustion report: the stage ran out of bounded retries
@@ -180,6 +191,7 @@ pub fn decomposition_instruction(
     envelope_budget_usd: f64,
     p0_requirements: &[String],
     violations: Option<&str>,
+    rejection_note: Option<&str>,
 ) -> String {
     let p0_block = if p0_requirements.is_empty() {
         "(the ratified PRD declares no P0 requirement lines)".to_owned()
@@ -226,6 +238,15 @@ pub fn decomposition_instruction(
          - Every P0 requirement line below MUST map to at least one ticket in \
          p0_coverage, keyed byte-exactly:\n{p0_block}"
     );
+    if let Some(note) = rejection_note {
+        instruction.push_str(
+            "\n\nOPERATOR REJECTION NOTE (Gate D ratification, MAMBO-3-47): a human \
+             operator rejected the previously emitted ticket DAG at ratification. \
+             This run is the single authorized rework. Address every point of the \
+             note below in the re-emitted tree:\n",
+        );
+        instruction.push_str(note);
+    }
     if let Some(violations) = violations {
         instruction.push_str(
             "\n\nSELF-LINT REWORK: the previous emission was refused by the \
@@ -1043,6 +1064,7 @@ async fn execute_tickets_stage<G: AccountedGatewayInvoker>(
                 envelope_budget_usd,
                 &p0_requirements,
                 violations_context.as_deref(),
+                request.rejection_note.as_deref(),
             ),
         };
         let accounted =
@@ -1360,6 +1382,9 @@ pub struct DecompositionMachine {
     /// authorized post-stage Tickets retry has been requested; a second
     /// Gate-D failure thereafter escalates instead of retrying again.
     gate_d_retry_requested: bool,
+    /// Gate D human-rejection note (MAMBO-3-47): constant over the run,
+    /// surfaced to the tickets stage through its execution request.
+    rejection_note: Option<String>,
 }
 impl DecompositionMachine {
     pub fn new(
@@ -1388,6 +1413,7 @@ impl DecompositionMachine {
             model_spend_usd: 0.0,
             outcome: None,
             gate_d_retry_requested: false,
+            rejection_note: request.rejection_note,
         })
     }
     #[must_use]
@@ -1416,6 +1442,7 @@ impl DecompositionMachine {
             // Both stages respect the one epic envelope: admission sees the
             // chain's cumulative spend, prior runs included.
             prior_model_spend_usd: self.prior_model_spend_usd + self.model_spend_usd,
+            rejection_note: self.rejection_note.clone(),
         })
     }
     pub fn apply_response(
@@ -1942,6 +1969,7 @@ mod tests {
                 context_budget_bytes: 1_000_000,
                 prd_ref: digest(0x0d),
                 prior_model_spend_usd,
+                rejection_note: None,
             },
             &runtime,
         )
@@ -2587,11 +2615,32 @@ None. The widget fixture stubs no external boundary.
             40.0,
             &["- P0: must exist.".to_owned()],
             Some("tickets/MAMBO-785-01.md:1:1 TKT001 bad title"),
+            None,
         );
         assert!(instruction.contains("SELF-LINT REWORK"));
         assert!(instruction.contains("TKT001 bad title"));
         assert!(instruction.contains("- P0: must exist."));
         assert!(instruction.contains("MAMBO-785-01"));
+        assert!(!instruction.contains("OPERATOR REJECTION NOTE"));
+    }
+
+    /// MAMBO-3-47 AC3 seam: the Gate D rejection note appears verbatim in
+    /// the tickets stage's deterministic instruction (its stage input),
+    /// alongside — not instead of — any self-lint rework context.
+    #[test]
+    fn instruction_carries_gate_d_rejection_note() {
+        let instruction = decomposition_instruction(
+            "MAMBO-785",
+            40.0,
+            &["- P0: must exist.".to_owned()],
+            None,
+            Some("Split the parser ticket; MAMBO-785-02 hides two deliverables."),
+        );
+        assert!(instruction.contains("OPERATOR REJECTION NOTE (Gate D ratification"));
+        assert!(
+            instruction.contains("Split the parser ticket; MAMBO-785-02 hides two deliverables.")
+        );
+        assert!(!instruction.contains("SELF-LINT REWORK"));
     }
 
     // ---- independent Gate-D validator ----

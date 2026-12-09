@@ -330,6 +330,7 @@ impl Fixture {
             context_budget_bytes: 1_000_000,
             prd_ref: prd_ref.to_owned(),
             prior_model_spend_usd,
+            rejection_note: None,
         }
     }
     fn runtime(&self) -> TrustedRuntimeConfig {
@@ -383,6 +384,32 @@ impl Fixture {
             store,
         )
         .await
+    }
+    /// MAMBO-3-47 AC3 (machine seam): the same local driver, but the
+    /// request carries an operator's Gate-D rejection note. Returns the
+    /// terminal envelope together with every model prompt the run issued,
+    /// so the caller can prove the note reached the tickets-stage input.
+    async fn run_with_rejection_note(
+        &self,
+        store: &ArtifactStore,
+        note: &str,
+        outputs: &[Result<String, InvocationFailure>],
+    ) -> (EvidenceEnvelope, Vec<String>) {
+        let prd_ref = store
+            .put(
+                ratified_prd().as_bytes(),
+                "text/markdown",
+                artifact_store::Provenance::Factory,
+            )
+            .await
+            .expect("ratified PRD persists");
+        let mut request = self.request(&prd_ref, 0.0);
+        request.rejection_note = Some(note.to_owned());
+        let mut gateway = Self::gateway(outputs);
+        let envelope = run_decomposition_local(request, &self.runtime(), &mut gateway, None, store)
+            .await
+            .expect("rework run completes");
+        (envelope, gateway.prompts)
     }
 }
 
@@ -621,6 +648,7 @@ impl Fixture {
             context_budget_bytes: 1_000_000,
             prd_ref: prd_ref.to_owned(),
             prior_model_spend_usd: 0.0,
+            rejection_note: None,
         }
     }
 }
@@ -1041,6 +1069,46 @@ async fn passing_decomposition_derives_awaiting_ratification_through_runs_queue(
         detail["summary"]["queue"], "awaiting-ratification",
         "a lone unconsumed terminal Pending record derives awaiting-ratification: {detail}"
     );
+    db.teardown().await;
+}
+
+/// MAMBO-3-47 AC3 (machine side): a rework run whose request carries the
+/// operator's Gate-D rejection note surfaces that note verbatim in the
+/// tickets-stage model input — and only there; architect and critique
+/// prompts never see it.
+#[tokio::test]
+#[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
+async fn rework_run_carries_the_rejection_note_into_the_tickets_stage_input() {
+    let db = DisposableStore::create().await;
+    let note = "Split MAMBO-785-002 into schema and wiring tickets.";
+    let (envelope, prompts) = Fixture::new()
+        .run_with_rejection_note(
+            &db.store,
+            note,
+            &[
+                verdict("REPORT"),
+                verdict("GO"),
+                ok(conforming_tree_output()),
+            ],
+        )
+        .await;
+    assert_eq!(envelope.outcome.status, OutcomeStatus::Pending);
+    assert_eq!(prompts.len(), 3, "architect, critique, tickets prompts");
+    let tickets_prompt = prompts.last().expect("tickets prompt");
+    assert!(
+        tickets_prompt.contains("OPERATOR REJECTION NOTE"),
+        "the tickets prompt names the operator rejection block"
+    );
+    assert!(
+        tickets_prompt.contains(note),
+        "the tickets prompt carries the note verbatim"
+    );
+    for prompt in &prompts[..prompts.len() - 1] {
+        assert!(
+            !prompt.contains(note),
+            "the note is tickets-stage input only"
+        );
+    }
     db.teardown().await;
 }
 

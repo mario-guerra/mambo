@@ -10,6 +10,7 @@ mod member_lint;
 pub mod plan_resume;
 pub mod planning_transcripts;
 pub mod program;
+pub mod program_authority;
 pub mod workflow;
 
 use artifact_store::ArtifactStore;

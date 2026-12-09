@@ -1,0 +1,1298 @@
+//! Gate D human half (MAMBO-3-47, ADR-0012 §Decision item 5): `mambo
+//! approve dag` ratifies or rejects the ticket DAG the MAMBO-3-46 machine
+//! half parked at `awaiting-ratification`, and `mambo program show` renders
+//! that DAG for review.
+//!
+//! Ratification mirrors Gate P's one accountable command exactly: locate
+//! the pinned digest (the validated `decomposition-tree.v1` index digest,
+//! recorded first on the terminal tickets stage — MAMBO-3-46 §0.2/§0.4),
+//! reserve the approvals row under gate `dag`, append the digest-bound
+//! grant evidence record, consume through the blessed `consume_verified`
+//! path, then write the `program-authority.v1` record enumerating the
+//! member tickets and their tiers (the ADR-0012 autonomy bound: T0/T1 plan
+//! approvals later resolve from it; T2+ still require a human).
+//!
+//! Rejection buys exactly one decomposition rework run carrying the
+//! operator's note into the tickets stage input; a second rejection
+//! escalates to the operator instead of looping.
+
+use std::fs;
+use std::process::ExitCode;
+
+use artifact_store::{ArtifactStore, Provenance};
+use chrono::Utc;
+use contracts::{
+    AcceptanceBasis, EVIDENCE_SCHEMA_VERSION, EscalationRecord, EvidenceApprovalV1,
+    EvidenceEnvelope, EvidenceOutcome, EvidenceSchemaVersionProbe, OutcomeStatus,
+    PROGRAM_EVIDENCE_SCHEMA_VERSION, ProgramEvidenceEnvelope, ProgramRequestEnvelope, StageName,
+    program_dag::{PROGRAM_DAG_SCHEMA_VERSION, ProgramDagManifest},
+};
+use evidence::{EvidenceRecord, EvidenceStore};
+use identity::{Action, IdentityPolicy};
+use orchestration::decomposition::{
+    DAG_MANIFEST_PATH, DECOMPOSITION_TREE_SCHEMA_VERSION, DECOMPOSITION_WORKFLOW_VERSION,
+    DecompositionTreeIndex,
+};
+use orchestration::program_authority::{
+    DAG_APPROVAL_GATE, ProgramAuthority, authority_digest_from_measure, authority_measure,
+};
+use serde_json::json;
+
+use crate::{
+    CommandFailure, DATABASE_URL_ENV, PRD_INGRESS_URL_ENV, ProgramRecord, assert_located_digest,
+    database_url, identity_check, recover_program_envelope,
+};
+
+/// Workflow-key suffix of the single bounded rework run a DAG rejection
+/// buys (the Gate D twin of `--prd-retry-1`).
+const DECOMPOSITION_RETRY_SUFFIX: &str = "--decomposition-retry-1";
+/// Escalation gate recorded when a second rejection exhausts the retry.
+const DAG_RATIFICATION_ESCALATION_GATE: &str = "dag-ratification";
+/// Measure prefix marking a Gate D rejection record. Distinct from the
+/// Gate P marker (`prd rejected by `) so DAG rejection counting never
+/// mistakes an earlier PRD rejection on the same chain for a spent DAG
+/// rework.
+const DAG_REJECTION_MEASURE_PREFIX: &str = "dag rejected by ";
+
+pub(crate) fn approve_dag_command(
+    request_id: &str,
+    approver: &str,
+    reject: bool,
+    note_file: Option<&str>,
+    asserted_digest: Option<&str>,
+) -> ExitCode {
+    let database_url = match database_url() {
+        Ok(url) => url,
+        Err(_) => {
+            eprintln!("dag ratification failed: {DATABASE_URL_ENV} is not set");
+            return ExitCode::FAILURE;
+        }
+    };
+    // Fail closed before any store is touched: no policy, no command.
+    let policy = match identity_check::load_repository_policy() {
+        Ok(policy) => policy,
+        Err(error) => {
+            eprintln!("dag ratification failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("dag ratification failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = runtime.block_on(async {
+        let pool = sqlx::PgPool::connect(&database_url)
+            .await
+            .map_err(|error| CommandFailure::new(format!("database connection failed: {error}")))?;
+        let result = if reject {
+            let note_file = note_file.expect("clap enforces --note-file with --reject");
+            reject_dag_inner(&pool, &policy, request_id, approver, note_file).await
+        } else {
+            approve_dag_inner(&pool, &policy, request_id, approver, asserted_digest).await
+        };
+        pool.close().await;
+        result
+    });
+    match result {
+        Ok(message) => {
+            println!("{message}");
+            ExitCode::SUCCESS
+        }
+        Err(failure) => {
+            eprintln!(
+                "dag ratification failed for {request_id}: {}",
+                failure.message
+            );
+            failure.code
+        }
+    }
+}
+
+/// One record of the mixed-schema program chain: Gate P and the PM runs
+/// write `program-evidence.v0` records, while the decomposition run's
+/// terminal is an `evidence-envelope.v0` document (the frozen planning
+/// vocabulary carries `architect` and `tickets`; the frozen program
+/// vocabulary does not). Any other schema version fails the read closed.
+#[derive(Debug)]
+struct ChainRecord {
+    seq: i64,
+    envelope: ChainEnvelope,
+}
+
+#[derive(Debug)]
+enum ChainEnvelope {
+    Program(Box<ProgramEvidenceEnvelope>),
+    Planning(Box<EvidenceEnvelope>),
+}
+
+fn parse_mixed_chain(records: &[EvidenceRecord]) -> Result<Vec<ChainRecord>, String> {
+    records
+        .iter()
+        .map(|record| {
+            let probe: EvidenceSchemaVersionProbe = serde_json::from_slice(&record.envelope)
+                .map_err(|error| format!("evidence seq {}: invalid JSON: {error}", record.seq))?;
+            let envelope = if probe.schema_version == PROGRAM_EVIDENCE_SCHEMA_VERSION {
+                ChainEnvelope::Program(serde_json::from_slice(&record.envelope).map_err(
+                    |error| format!("evidence seq {}: invalid envelope: {error}", record.seq),
+                )?)
+            } else if probe.schema_version == EVIDENCE_SCHEMA_VERSION {
+                ChainEnvelope::Planning(serde_json::from_slice(&record.envelope).map_err(
+                    |error| format!("evidence seq {}: invalid envelope: {error}", record.seq),
+                )?)
+            } else {
+                return Err(format!(
+                    "evidence seq {} declares schema_version {:?}; the request is not a \
+                     program chain",
+                    record.seq, probe.schema_version
+                ));
+            };
+            Ok(ChainRecord {
+                seq: record.seq,
+                envelope,
+            })
+        })
+        .collect()
+}
+
+/// Gate D eligibility: the latest record must be the parked decomposition
+/// terminal (`program-decomposition.v1`, outcome pending) and no record on
+/// the chain may already carry a consumed `dag`-gate approval. Earlier
+/// `prd`-gate consumptions are the normal Gate P history and never block.
+fn dag_ratification_eligibility(history: &[ChainRecord]) -> Result<&EvidenceEnvelope, String> {
+    let latest = history
+        .last()
+        .ok_or_else(|| "request has no evidence records".to_owned())?;
+    let ChainEnvelope::Planning(terminal) = &latest.envelope else {
+        return Err(
+            "latest evidence record is not a decomposition terminal; nothing is awaiting \
+             DAG ratification"
+                .to_owned(),
+        );
+    };
+    if terminal.provenance.workflow_version != DECOMPOSITION_WORKFLOW_VERSION {
+        return Err(format!(
+            "latest evidence record pins workflow {:?}, expected \
+             {DECOMPOSITION_WORKFLOW_VERSION:?}",
+            terminal.provenance.workflow_version
+        ));
+    }
+    if terminal.outcome.status != OutcomeStatus::Pending {
+        return Err(format!(
+            "latest evidence outcome is {}, expected pending",
+            terminal.outcome.status.as_str()
+        ));
+    }
+    if let Some(consumed) = history.iter().find(|record| match &record.envelope {
+        ChainEnvelope::Program(envelope) => envelope
+            .consumptions
+            .iter()
+            .flatten()
+            .any(|consumption| consumption.gate == DAG_APPROVAL_GATE),
+        ChainEnvelope::Planning(_) => false,
+    }) {
+        return Err(format!(
+            "the DAG was already ratified and consumed (evidence seq {})",
+            consumed.seq
+        ));
+    }
+    Ok(terminal)
+}
+
+/// The digest Gate D binds: the validated `decomposition-tree.v1` index
+/// digest, recorded first on the terminal's last passing tickets stage
+/// (MAMBO-3-46 §0.2/§0.4 — the index, never the bare manifest).
+fn dag_digest(terminal: &EvidenceEnvelope) -> Result<String, String> {
+    let stage = terminal
+        .stages
+        .iter()
+        .rev()
+        .find(|stage| stage.name == StageName::Tickets)
+        .ok_or_else(|| "the decomposition terminal records no tickets stage".to_owned())?;
+    if stage
+        .defects
+        .as_deref()
+        .is_some_and(|defects| !defects.is_empty())
+    {
+        return Err(
+            "the terminal tickets stage records defects; the DAG is not ratifiable".to_owned(),
+        );
+    }
+    stage
+        .artifacts
+        .as_deref()
+        .and_then(|artifacts| artifacts.first())
+        .cloned()
+        .ok_or_else(|| "the terminal tickets stage records no artifact digest".to_owned())
+}
+
+/// Loads the ratified tree index and its DAG manifest through the
+/// digest-verifying store path (`ArtifactStore::get` re-hashes, so any
+/// post-park tampering of the index or the manifest bytes fails closed).
+async fn load_dag_manifest(
+    artifacts: &ArtifactStore,
+    tree_digest: &str,
+) -> Result<(String, ProgramDagManifest), CommandFailure> {
+    let index_bytes = artifacts
+        .get(tree_digest)
+        .await
+        .map_err(|error| CommandFailure::new(format!("tree index read failed: {error}")))?
+        .ok_or_else(|| {
+            CommandFailure::new(format!("tree index artifact {tree_digest} is missing"))
+        })?;
+    let index: DecompositionTreeIndex = serde_json::from_slice(&index_bytes.content)
+        .map_err(|error| CommandFailure::new(format!("stored tree index is invalid: {error}")))?;
+    if index.schema_version != DECOMPOSITION_TREE_SCHEMA_VERSION {
+        return Err(CommandFailure::new(format!(
+            "tree index declares schema_version {:?}, expected \
+             {DECOMPOSITION_TREE_SCHEMA_VERSION:?}",
+            index.schema_version
+        )));
+    }
+    let manifest_ref = index.files.get(DAG_MANIFEST_PATH).cloned().ok_or_else(|| {
+        CommandFailure::new(format!(
+            "tree index carries no {DAG_MANIFEST_PATH} entry; the DAG manifest cannot \
+             be located"
+        ))
+    })?;
+    let manifest_bytes = artifacts
+        .get(&manifest_ref)
+        .await
+        .map_err(|error| CommandFailure::new(format!("DAG manifest read failed: {error}")))?
+        .ok_or_else(|| {
+            CommandFailure::new(format!("DAG manifest artifact {manifest_ref} is missing"))
+        })?;
+    let manifest: ProgramDagManifest = serde_json::from_slice(&manifest_bytes.content)
+        .map_err(|error| CommandFailure::new(format!("stored DAG manifest is invalid: {error}")))?;
+    if manifest.schema_version != PROGRAM_DAG_SCHEMA_VERSION {
+        return Err(CommandFailure::new(format!(
+            "DAG manifest declares schema_version {:?}, expected {PROGRAM_DAG_SCHEMA_VERSION:?}",
+            manifest.schema_version
+        )));
+    }
+    Ok((manifest_ref, manifest))
+}
+
+/// The Gate D grant/outcome evidence record: a stage-less program envelope
+/// derived from the decomposition terminal it rules on, so the grant pins
+/// the exact run (workflow version, skills, target refs) it ratifies.
+fn dag_outcome_envelope(
+    terminal: &EvidenceEnvelope,
+    outcome: EvidenceOutcome,
+    approvals: Option<Vec<EvidenceApprovalV1>>,
+) -> ProgramEvidenceEnvelope {
+    ProgramEvidenceEnvelope {
+        schema_version: PROGRAM_EVIDENCE_SCHEMA_VERSION.to_owned(),
+        request_id: terminal.request_id,
+        provenance: terminal.provenance.clone(),
+        stages: Vec::new(),
+        compensations: None,
+        checks: None,
+        policy: terminal.policy.clone(),
+        economics: terminal.economics.clone(),
+        approvals,
+        consumptions: None,
+        decisions: None,
+        release: None,
+        outcome,
+    }
+}
+
+/// Grant flow, mirroring Gate P's one accountable command: locate and
+/// display the pinned tree-index digest, reserve the approvals row under
+/// gate `dag`, append the digest-bound grant record, consume through the
+/// blessed `consume_verified` path, then write the `program-authority.v1`
+/// artifact and its narration record enumerating members and tiers. A
+/// crash between writes is detection territory (`mambo check consistency`),
+/// exactly as for plans and PRDs.
+async fn approve_dag_inner(
+    pool: &sqlx::PgPool,
+    policy: &IdentityPolicy,
+    request_id: &str,
+    approver: &str,
+    asserted_digest: Option<&str>,
+) -> Result<String, CommandFailure> {
+    if !approvals::is_principal(approver) {
+        return Err(CommandFailure::new(format!(
+            "approver must be a canonical principal (v1 form): {approver}"
+        )));
+    }
+    let evidence = EvidenceStore::new(pool.clone());
+    let records = evidence
+        .get_by_request_id(request_id)
+        .await
+        .map_err(|error| CommandFailure::new(error.to_string()))?;
+    if records.is_empty() {
+        return Err(CommandFailure::not_found(format!(
+            "evidence request id not found: {request_id}"
+        )));
+    }
+    let history = parse_mixed_chain(&records).map_err(CommandFailure::new)?;
+    let terminal = dag_ratification_eligibility(&history).map_err(CommandFailure::new)?;
+    policy
+        .require(approver, Action::Approve)
+        .map_err(|error| CommandFailure::new(error.to_string()))?;
+    let digest = dag_digest(terminal).map_err(CommandFailure::new)?;
+    assert_located_digest(&digest, asserted_digest).map_err(CommandFailure::new)?;
+    println!("dag digest: {digest}");
+
+    // Everything the authority record needs is recovered BEFORE the first
+    // write: a missing or tampered tree index or manifest fails the whole
+    // command closed with nothing reserved.
+    let artifacts = ArtifactStore::new(pool.clone());
+    let (_, manifest) = load_dag_manifest(&artifacts, &digest).await?;
+
+    let store = approvals::Approvals::new(pool.clone());
+    let approval_id = store
+        .reserve(
+            policy,
+            Action::Approve,
+            request_id,
+            DAG_APPROVAL_GATE,
+            &digest,
+            approver,
+        )
+        .await
+        .map_err(|error| CommandFailure::new(error.to_string()))?;
+    println!("approval id: {approval_id}");
+
+    let grant = dag_outcome_envelope(
+        terminal,
+        EvidenceOutcome {
+            status: OutcomeStatus::Accepted,
+            acceptance_basis: Some(vec![AcceptanceBasis::HumanVerdict]),
+            measures: None,
+            escalation: None,
+        },
+        Some(vec![EvidenceApprovalV1 {
+            gate: DAG_APPROVAL_GATE.to_owned(),
+            approver: approver.to_owned(),
+            approved_digest: digest.clone(),
+            granted_at: Utc::now(),
+        }]),
+    );
+    let envelope_bytes = serde_json::to_vec(&grant).map_err(|error| {
+        CommandFailure::new(format!(
+            "grant evidence envelope could not be encoded: {error}"
+        ))
+    })?;
+    let (seq, _) = evidence.append(&envelope_bytes).await.map_err(|error| {
+        CommandFailure::new(format!(
+            "approval {approval_id} is reserved but its grant evidence append failed \
+             (mambo check consistency will report the gap): {error}"
+        ))
+    })?;
+
+    let consumer_key = format!("program:{request_id}:dag-ratification");
+    let consumed = orchestration::consumption::consume_verified(
+        &store,
+        &artifacts,
+        &evidence,
+        &approval_id,
+        &consumer_key,
+        &digest,
+    )
+    .await
+    .map_err(|error| {
+        CommandFailure::new(format!(
+            "approval {approval_id} is granted (evidence seq {seq}) but its consumption \
+             failed (mambo check consistency will report the gap): {error}"
+        ))
+    })?;
+
+    // The authority record: the durable fan-out of this one human judgment
+    // (ADR-0012 autonomy bound — T0/T1 plan approvals resolve from it).
+    let authority = ProgramAuthority::from_ratified_manifest(
+        &manifest,
+        terminal.request_id,
+        approver,
+        &approval_id,
+        &digest,
+    );
+    let authority_bytes = serde_json::to_vec(&authority).map_err(|error| {
+        CommandFailure::new(format!(
+            "program-authority record could not be encoded: {error}"
+        ))
+    })?;
+    let authority_ref = artifacts
+        .put(&authority_bytes, "application/json", Provenance::Factory)
+        .await
+        .map_err(|error| {
+            CommandFailure::new(format!(
+                "the ratification is fully recorded (consumption narration seq {}) but the \
+                 program-authority artifact put failed (mambo check consistency will report \
+                 the gap): {error}",
+                consumed.narration.seq
+            ))
+        })?;
+    let mut measures = vec![authority_measure(&authority_ref)];
+    measures.extend(authority.members.iter().map(|member| {
+        format!(
+            "program-authority member {} tier {} budget ${:.2}",
+            member.id,
+            member.risk_tier.as_str(),
+            member.budget_usd
+        )
+    }));
+    let authority_record = dag_outcome_envelope(
+        terminal,
+        EvidenceOutcome {
+            status: OutcomeStatus::Accepted,
+            acceptance_basis: Some(vec![AcceptanceBasis::HumanVerdict]),
+            measures: Some(measures),
+            escalation: None,
+        },
+        None,
+    );
+    let authority_record_bytes = serde_json::to_vec(&authority_record).map_err(|error| {
+        CommandFailure::new(format!(
+            "program-authority evidence envelope could not be encoded: {error}"
+        ))
+    })?;
+    let (authority_seq, _) = evidence
+        .append(&authority_record_bytes)
+        .await
+        .map_err(|error| {
+            CommandFailure::new(format!(
+                "the ratification is fully recorded (consumption narration seq {}) but the \
+                 program-authority evidence append failed (mambo check consistency will \
+                 report the gap): {error}",
+                consumed.narration.seq
+            ))
+        })?;
+    Ok(format!(
+        "ratified dag for {request_id}; grant evidence seq {seq}; consumption narration \
+         seq {}; program-authority record seq {authority_seq} ({authority_ref}, {} members)",
+        consumed.narration.seq,
+        authority.members.len()
+    ))
+}
+
+/// Prior Gate D rejections on the chain, counted by the DAG-specific
+/// measure marker so Gate P rejection records on the same chain never
+/// consume the single DAG rework.
+fn prior_dag_rejections(history: &[ChainRecord]) -> usize {
+    history
+        .iter()
+        .filter(|record| match &record.envelope {
+            ChainEnvelope::Program(envelope) => {
+                envelope.outcome.status == OutcomeStatus::Rejected
+                    && envelope
+                        .outcome
+                        .measures
+                        .iter()
+                        .flatten()
+                        .any(|measure| measure.starts_with(DAG_REJECTION_MEASURE_PREFIX))
+            }
+            ChainEnvelope::Planning(_) => false,
+        })
+        .count()
+}
+
+/// The ratified PRD's digest, recovered from the chain's consumed Gate P
+/// approval: the rework decomposition run must decompose the same PRD.
+fn chain_prd_ref(history: &[ChainRecord]) -> Result<String, String> {
+    history
+        .iter()
+        .rev()
+        .find_map(|record| match &record.envelope {
+            ChainEnvelope::Program(envelope) => envelope
+                .consumptions
+                .iter()
+                .flatten()
+                .find(|consumption| consumption.gate == "prd")
+                .map(|consumption| consumption.approved_digest.clone()),
+            ChainEnvelope::Planning(_) => None,
+        })
+        .ok_or_else(|| {
+            "no consumed prd-gate approval exists on the chain; the rework run cannot pin \
+             the ratified PRD"
+                .to_owned()
+        })
+}
+
+/// Model spend already accrued on the chain across both schemas; the
+/// rework run respects the one epic envelope.
+fn chain_spend_usd(history: &[ChainRecord]) -> f64 {
+    history
+        .iter()
+        .flat_map(|record| -> Box<dyn Iterator<Item = Option<f64>> + '_> {
+            match &record.envelope {
+                ChainEnvelope::Program(envelope) => Box::new(
+                    envelope
+                        .stages
+                        .iter()
+                        .flat_map(|stage| stage.model_invocations.as_deref().unwrap_or_default())
+                        .map(|invocation| invocation.cost_usd),
+                ),
+                ChainEnvelope::Planning(envelope) => Box::new(
+                    envelope
+                        .stages
+                        .iter()
+                        .flat_map(|stage| stage.model_invocations.as_deref().unwrap_or_default())
+                        .map(|invocation| invocation.cost_usd),
+                ),
+            }
+        })
+        .flatten()
+        .sum()
+}
+
+/// The program-typed records of the chain, in order, for the shared
+/// Gate P envelope-recovery helper.
+fn program_records(history: &[ChainRecord]) -> Vec<ProgramRecord> {
+    history
+        .iter()
+        .filter_map(|record| match &record.envelope {
+            ChainEnvelope::Program(envelope) => Some(ProgramRecord {
+                seq: record.seq,
+                envelope: (**envelope).clone(),
+            }),
+            ChainEnvelope::Planning(_) => None,
+        })
+        .collect()
+}
+
+/// Rejection flow (ADR-0012: one bounded rework). The accountable note is
+/// content-addressed first; the rejection evidence record names it. A
+/// first rejection dispatches the single rework decomposition run
+/// (`{id}--decomposition-retry-1`) with the note threaded into the tickets
+/// stage input; any further rejection escalates the chain to the operator
+/// instead of looping.
+async fn reject_dag_inner(
+    pool: &sqlx::PgPool,
+    policy: &IdentityPolicy,
+    request_id: &str,
+    approver: &str,
+    note_file: &str,
+) -> Result<String, CommandFailure> {
+    if !approvals::is_principal(approver) {
+        return Err(CommandFailure::new(format!(
+            "approver must be a canonical principal (v1 form): {approver}"
+        )));
+    }
+    let note = fs::read_to_string(note_file)
+        .map_err(|error| CommandFailure::new(format!("cannot read note file: {error}")))?;
+    if note.trim().is_empty() {
+        return Err(CommandFailure::new(
+            "rejection note must not be empty".to_owned(),
+        ));
+    }
+    let evidence = EvidenceStore::new(pool.clone());
+    let records = evidence
+        .get_by_request_id(request_id)
+        .await
+        .map_err(|error| CommandFailure::new(error.to_string()))?;
+    if records.is_empty() {
+        return Err(CommandFailure::not_found(format!(
+            "evidence request id not found: {request_id}"
+        )));
+    }
+    let history = parse_mixed_chain(&records).map_err(CommandFailure::new)?;
+    let terminal = dag_ratification_eligibility(&history).map_err(CommandFailure::new)?;
+    policy
+        .require(approver, Action::Approve)
+        .map_err(|error| CommandFailure::new(error.to_string()))?;
+
+    let artifacts = ArtifactStore::new(pool.clone());
+    let note_digest = artifacts
+        .put(note.as_bytes(), "text/markdown", Provenance::Factory)
+        .await
+        .map_err(|error| CommandFailure::new(format!("note artifact put failed: {error}")))?;
+    println!("rejection note: {note_digest}");
+
+    // Bounded rework: DAG rejections already on the chain count against
+    // the single retry the design grants, before this one is appended.
+    let prior_rejections = prior_dag_rejections(&history);
+    if prior_rejections >= 1 {
+        // Retry already spent: escalate to the operator, do not loop.
+        let escalated = dag_outcome_envelope(
+            terminal,
+            EvidenceOutcome {
+                status: OutcomeStatus::Escalated,
+                acceptance_basis: None,
+                measures: None,
+                escalation: Some(EscalationRecord {
+                    gate: DAG_RATIFICATION_ESCALATION_GATE.to_owned(),
+                    iterations: u32::try_from(prior_rejections + 1).unwrap_or(u32::MAX),
+                    defects: vec![format!(
+                        "dag rejected again by {approver} after the bounded rework run; \
+                         note {note_digest}"
+                    )],
+                }),
+            },
+            None,
+        );
+        let envelope_bytes = serde_json::to_vec(&escalated).map_err(|error| {
+            CommandFailure::new(format!("escalation envelope could not be encoded: {error}"))
+        })?;
+        let (seq, _) = evidence
+            .append(&envelope_bytes)
+            .await
+            .map_err(|error| CommandFailure::new(error.to_string()))?;
+        return Ok(format!(
+            "rejected dag for {request_id}; rework exhausted — escalated to the operator \
+             (gate {DAG_RATIFICATION_ESCALATION_GATE}, evidence seq {seq})"
+        ));
+    }
+
+    // Everything the rework dispatch needs is recovered BEFORE the write.
+    let program = recover_program_envelope(&program_records(&history), &artifacts).await?;
+    let target_refs = terminal
+        .provenance
+        .target_refs
+        .clone()
+        .filter(|refs| !refs.is_empty())
+        .ok_or_else(|| {
+            CommandFailure::new(
+                "the decomposition terminal records no target refs; the rework dispatch \
+                 cannot pin the checkout"
+                    .to_owned(),
+            )
+        })?;
+    let prd_ref = chain_prd_ref(&history).map_err(CommandFailure::new)?;
+    let prior_model_spend_usd = chain_spend_usd(&history);
+    let ingress_url = std::env::var(PRD_INGRESS_URL_ENV).map_err(|_| {
+        CommandFailure::new(format!(
+            "{PRD_INGRESS_URL_ENV} must be set to dispatch the rework run"
+        ))
+    })?;
+
+    let rejected = dag_outcome_envelope(
+        terminal,
+        EvidenceOutcome {
+            status: OutcomeStatus::Rejected,
+            acceptance_basis: None,
+            measures: Some(vec![format!(
+                "{DAG_REJECTION_MEASURE_PREFIX}{approver}; note {note_digest}; one \
+                 decomposition rework run dispatched"
+            )]),
+            escalation: None,
+        },
+        None,
+    );
+    let envelope_bytes = serde_json::to_vec(&rejected).map_err(|error| {
+        CommandFailure::new(format!("rejection envelope could not be encoded: {error}"))
+    })?;
+    let (seq, _) = evidence
+        .append(&envelope_bytes)
+        .await
+        .map_err(|error| CommandFailure::new(error.to_string()))?;
+
+    dispatch_decomposition_retry(
+        &ingress_url,
+        request_id,
+        &program,
+        &target_refs,
+        &prd_ref,
+        prior_model_spend_usd,
+        &note,
+    )
+    .await?;
+    Ok(format!(
+        "rejected dag for {request_id}; rejection evidence seq {seq}; rework run \
+         {request_id}{DECOMPOSITION_RETRY_SUFFIX} dispatched"
+    ))
+}
+
+/// Dispatches the single bounded rework decomposition run with the durable
+/// async send form, mirroring the Gate P dispatches exactly, plus the
+/// rejection note the tickets stage consumes in its deterministic
+/// instruction. Restate keys the workflow by `{id}--decomposition-retry-1`,
+/// so a repeat of this command after a crash is idempotent.
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_decomposition_retry(
+    ingress_url: &str,
+    request_id: &str,
+    program: &ProgramRequestEnvelope,
+    target_refs: &[String],
+    prd_ref: &str,
+    prior_model_spend_usd: f64,
+    note: &str,
+) -> Result<(), CommandFailure> {
+    // Harness-value defaults, mirroring `dispatch_decomposition`.
+    let checkout_ref = std::env::var("MAMBO_CHECKOUT_REF").unwrap_or_else(|_| "mambo".to_owned());
+    let context_budget_bytes = match std::env::var("MAMBO_CONTEXT_BUDGET_BYTES") {
+        Ok(value) => value.parse::<usize>().map_err(|_| {
+            CommandFailure::new("MAMBO_CONTEXT_BUDGET_BYTES must be a positive integer".to_owned())
+        })?,
+        Err(_) => 524_288,
+    };
+    let body = json!({
+        "request": {
+            "request": program,
+            "target_refs": target_refs,
+            "checkout_ref": checkout_ref,
+            "context_budget_bytes": context_budget_bytes,
+            "prd_ref": prd_ref,
+            "prior_model_spend_usd": prior_model_spend_usd,
+            "rejection_note": note,
+        }
+    });
+    let url = format!(
+        "{}/ProgramDecompositionWorkflow/{request_id}{DECOMPOSITION_RETRY_SUFFIX}/run/send",
+        ingress_url.trim_end_matches('/')
+    );
+    let response = reqwest::Client::new()
+        .post(&url)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|error| {
+            CommandFailure::new(format!(
+                "rework dispatch failed: {error}; the rejection is recorded — re-run this \
+                 command to retry the dispatch idempotently"
+            ))
+        })?;
+    let status = response.status();
+    // 409 with a recorded invocation is Restate's idempotent repeat of the
+    // same workflow key: the rework run already exists.
+    if !status.is_success() && status.as_u16() != 409 {
+        let body = response.text().await.unwrap_or_default();
+        return Err(CommandFailure::new(format!(
+            "rework ingress returned HTTP {status}: {body}"
+        )));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// `mambo program show` — Gate D review rendering (MAMBO-3-47).
+// ---------------------------------------------------------------------------
+
+pub(crate) fn program_show_command(request_id: &str, json: bool) -> ExitCode {
+    let database_url = match database_url() {
+        Ok(url) => url,
+        Err(_) => {
+            eprintln!("program show failed: {DATABASE_URL_ENV} is not set");
+            return ExitCode::FAILURE;
+        }
+    };
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("program show failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = runtime.block_on(async {
+        let pool = sqlx::PgPool::connect(&database_url)
+            .await
+            .map_err(|error| CommandFailure::new(format!("database connection failed: {error}")))?;
+        let result = program_show_inner(&pool, request_id, json).await;
+        pool.close().await;
+        result
+    });
+    match result {
+        Ok(rendered) => {
+            println!("{rendered}");
+            ExitCode::SUCCESS
+        }
+        Err(failure) => {
+            eprintln!("program show failed for {request_id}: {}", failure.message);
+            failure.code
+        }
+    }
+}
+
+async fn program_show_inner(
+    pool: &sqlx::PgPool,
+    request_id: &str,
+    json: bool,
+) -> Result<String, CommandFailure> {
+    let evidence = EvidenceStore::new(pool.clone());
+    let records = evidence
+        .get_by_request_id(request_id)
+        .await
+        .map_err(|error| CommandFailure::new(error.to_string()))?;
+    if records.is_empty() {
+        return Err(CommandFailure::not_found(format!(
+            "evidence request id not found: {request_id}"
+        )));
+    }
+    let history = parse_mixed_chain(&records).map_err(CommandFailure::new)?;
+    let tree_digest = latest_dag_tree_digest(&history).map_err(CommandFailure::new)?;
+    let artifacts = ArtifactStore::new(pool.clone());
+    let (manifest_ref, manifest) = load_dag_manifest(&artifacts, &tree_digest).await?;
+    let ratified = history.iter().any(|record| match &record.envelope {
+        ChainEnvelope::Program(envelope) => envelope
+            .outcome
+            .measures
+            .iter()
+            .flatten()
+            .any(|measure| authority_digest_from_measure(measure).is_some()),
+        ChainEnvelope::Planning(_) => false,
+    });
+    if json {
+        return serde_json::to_string_pretty(&json!({
+            "program_id": request_id,
+            "tree_digest": tree_digest,
+            "manifest_digest": manifest_ref,
+            "ratified": ratified,
+            "manifest": manifest,
+        }))
+        .map_err(|error| CommandFailure::new(format!("rendering failed: {error}")));
+    }
+    Ok(render_manifest(
+        request_id,
+        &tree_digest,
+        &manifest_ref,
+        ratified,
+        &manifest,
+    ))
+}
+
+/// The newest emitted ticket DAG on the chain: the last decomposition
+/// record whose tickets stage emitted a tree index. Rendering is review
+/// tooling, so unlike ratification it also renders an already-ratified or
+/// rejected DAG.
+fn latest_dag_tree_digest(history: &[ChainRecord]) -> Result<String, String> {
+    history
+        .iter()
+        .rev()
+        .find_map(|record| match &record.envelope {
+            ChainEnvelope::Planning(envelope)
+                if envelope.provenance.workflow_version == DECOMPOSITION_WORKFLOW_VERSION =>
+            {
+                dag_digest(envelope).ok()
+            }
+            _ => None,
+        })
+        .ok_or_else(|| {
+            "no decomposition run on this chain emitted a ticket DAG; nothing to show".to_owned()
+        })
+}
+
+fn render_manifest(
+    request_id: &str,
+    tree_digest: &str,
+    manifest_ref: &str,
+    ratified: bool,
+    manifest: &ProgramDagManifest,
+) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "program {request_id} — ticket DAG ({}, namespace {})",
+        manifest.schema_version, manifest.ticket_namespace
+    );
+    let _ = writeln!(out, "decomposition tree: {tree_digest}");
+    let _ = writeln!(out, "dag manifest:       {manifest_ref}");
+    let _ = writeln!(
+        out,
+        "ratified:           {}",
+        if ratified {
+            "yes (program authority recorded)"
+        } else {
+            "no (awaiting Gate D ratification)"
+        }
+    );
+    let _ = writeln!(out, "\ntickets (build order):");
+    let mut allocated = 0.0_f64;
+    for ticket in &manifest.tickets {
+        allocated += ticket.budget_usd;
+        let _ = writeln!(
+            out,
+            "  {}  tier {}  budget ${:.2}  {}  {}",
+            ticket.id,
+            ticket.risk_tier.as_str(),
+            ticket.budget_usd,
+            ticket.path,
+            ticket.title
+        );
+    }
+    let _ = writeln!(
+        out,
+        "  total allocated ${allocated:.2} across {} tickets",
+        manifest.tickets.len()
+    );
+    let _ = writeln!(out, "\nedges (from depends on to):");
+    if manifest.edges.is_empty() {
+        let _ = writeln!(out, "  (none)");
+    }
+    for edge in &manifest.edges {
+        let _ = writeln!(out, "  {} -> {}", edge.from, edge.to);
+    }
+    let _ = writeln!(out, "\np0 coverage:");
+    if manifest.p0_coverage.is_empty() {
+        let _ = writeln!(out, "  (the ratified PRD declares no P0 requirement lines)");
+    }
+    for (requirement, tickets) in &manifest.p0_coverage {
+        let _ = writeln!(out, "  {requirement} -> {}", tickets.join(", "));
+    }
+    out.trim_end().to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ChainEnvelope, ChainRecord, DAG_REJECTION_MEASURE_PREFIX, chain_prd_ref, chain_spend_usd,
+        dag_digest, dag_ratification_eligibility, latest_dag_tree_digest, parse_mixed_chain,
+        prior_dag_rejections, render_manifest,
+    };
+    use chrono::Utc;
+    use contracts::{
+        AcceptanceBasis, EVIDENCE_SCHEMA_VERSION, Economics, EvidenceConsumptionV2,
+        EvidenceEnvelope, EvidenceOutcome, OutcomeStatus, PROGRAM_EVIDENCE_SCHEMA_VERSION,
+        PolicyRecord, ProgramEvidenceEnvelope, Provenance, StageKind, StageName, StageRecord,
+        StageVerdict, VerdictKind, program_dag::ProgramDagManifest,
+    };
+    use evidence::EvidenceRecord;
+    use uuid::Uuid;
+
+    const PROGRAM_ID: &str = "01900000-0000-7000-8000-000000000347";
+
+    fn digest(seed: u8) -> String {
+        format!("sha256:{}", format!("{seed:02x}").repeat(32))
+    }
+
+    fn provenance(workflow_version: &str) -> Provenance {
+        Provenance {
+            workflow_version: workflow_version.to_owned(),
+            policy_version: "policy.v1".to_owned(),
+            skill_versions: None,
+            context_sources: None,
+            target_refs: Some(vec![
+                "fixture/repo@0123456789abcdef0123456789abcdef01234567".to_owned(),
+            ]),
+        }
+    }
+
+    fn economics() -> Economics {
+        Economics {
+            model_cost_usd: 0.25,
+            imputed_cost_usd: None,
+            execution_seconds: None,
+            human_review_seconds: None,
+            budget_utilization: 0.01,
+        }
+    }
+
+    fn policy_record() -> PolicyRecord {
+        PolicyRecord {
+            risk_tier: contracts::RiskTier::T1,
+            tier_raised: None,
+            decisions: Vec::new(),
+            exceptions: None,
+        }
+    }
+
+    fn tickets_stage(artifacts: Vec<String>, defects: Option<Vec<String>>) -> StageRecord {
+        let at = Utc::now();
+        StageRecord {
+            stage_id: Uuid::parse_str("01900000-0000-7000-8000-000000000335").unwrap(),
+            name: StageName::Tickets,
+            kind: StageKind::Probabilistic,
+            verdict_kind: VerdictKind::PassFail,
+            verdict: if defects.is_some() {
+                StageVerdict::Fail
+            } else {
+                StageVerdict::Pass
+            },
+            defects,
+            started_at: at,
+            ended_at: at,
+            attempts: 1,
+            format_repairs: None,
+            execution_plane: None,
+            artifacts: Some(artifacts),
+            pre_invocation_failure: None,
+            model_invocations: Some(vec![contracts::ModelInvocation {
+                provider: "fixture".to_owned(),
+                model: "scripted".to_owned(),
+                input_tokens: 10,
+                cached_input_tokens: None,
+                output_tokens: 10,
+                cost_usd: Some(0.25),
+                accounting: contracts::Accounting::GatewayMetered,
+                imputation_method: None,
+            }]),
+        }
+    }
+
+    fn decomposition_terminal(status: OutcomeStatus) -> EvidenceEnvelope {
+        EvidenceEnvelope {
+            schema_version: EVIDENCE_SCHEMA_VERSION.to_owned(),
+            request_id: Uuid::parse_str(PROGRAM_ID).unwrap(),
+            provenance: provenance("program-decomposition.v1"),
+            stages: vec![tickets_stage(vec![digest(0xaa), digest(0xab)], None)],
+            compensations: None,
+            checks: None,
+            policy: policy_record(),
+            economics: economics(),
+            decisions: None,
+            release: None,
+            outcome: EvidenceOutcome {
+                status,
+                acceptance_basis: None,
+                measures: None,
+                escalation: None,
+            },
+        }
+    }
+
+    fn program_record(
+        status: OutcomeStatus,
+        measures: Option<Vec<String>>,
+        consumptions: Option<Vec<EvidenceConsumptionV2>>,
+    ) -> ProgramEvidenceEnvelope {
+        ProgramEvidenceEnvelope {
+            schema_version: PROGRAM_EVIDENCE_SCHEMA_VERSION.to_owned(),
+            request_id: Uuid::parse_str(PROGRAM_ID).unwrap(),
+            provenance: provenance("program-prd.v1"),
+            stages: Vec::new(),
+            compensations: None,
+            checks: None,
+            policy: policy_record(),
+            economics: economics(),
+            approvals: None,
+            consumptions,
+            decisions: None,
+            release: None,
+            outcome: EvidenceOutcome {
+                status,
+                acceptance_basis: (status == OutcomeStatus::Accepted)
+                    .then(|| vec![AcceptanceBasis::HumanVerdict]),
+                measures,
+                escalation: None,
+            },
+        }
+    }
+
+    fn consumption(gate: &str, approved_digest: &str) -> EvidenceConsumptionV2 {
+        EvidenceConsumptionV2 {
+            approval_id: Uuid::parse_str("01900000-0000-7000-8000-00000000c0de").unwrap(),
+            gate: gate.to_owned(),
+            approved_digest: approved_digest.to_owned(),
+            consumer_key: format!("program:{PROGRAM_ID}:{gate}-ratification"),
+            consumed_at: Utc::now(),
+        }
+    }
+
+    fn record<T: serde::Serialize>(seq: i64, envelope: &T) -> EvidenceRecord {
+        EvidenceRecord {
+            seq,
+            request_id: PROGRAM_ID.to_owned(),
+            prev_record_hash: "0".repeat(64),
+            record_hash: "1".repeat(64),
+            envelope: serde_json::to_vec(envelope).expect("fixture envelope serializes"),
+        }
+    }
+
+    /// A ratifiable chain: a Gate P history (program records, one with the
+    /// consumed prd approval) followed by the parked decomposition
+    /// terminal.
+    fn parked_chain() -> Vec<ChainRecord> {
+        let records = vec![
+            record(
+                1,
+                &program_record(
+                    OutcomeStatus::Pending,
+                    None,
+                    Some(vec![consumption("prd", &digest(0x0d))]),
+                ),
+            ),
+            record(2, &decomposition_terminal(OutcomeStatus::Pending)),
+        ];
+        parse_mixed_chain(&records).expect("fixture chain parses")
+    }
+
+    #[test]
+    fn mixed_chain_parses_and_unknown_schema_versions_fail_closed() {
+        let history = parked_chain();
+        assert!(matches!(history[0].envelope, ChainEnvelope::Program(_)));
+        assert!(matches!(history[1].envelope, ChainEnvelope::Planning(_)));
+        let alien = record(
+            3,
+            &serde_json::json!({"schema_version": "evidence-envelope.v2"}),
+        );
+        let error = parse_mixed_chain(&[alien]).unwrap_err();
+        assert!(error.contains("evidence-envelope.v2"), "{error}");
+    }
+
+    #[test]
+    fn eligibility_requires_the_parked_decomposition_terminal() {
+        assert!(dag_ratification_eligibility(&parked_chain()).is_ok());
+        // Latest record is a program record: nothing is parked.
+        let history = parse_mixed_chain(&[record(
+            1,
+            &program_record(OutcomeStatus::Pending, None, None),
+        )])
+        .unwrap();
+        let error = dag_ratification_eligibility(&history).unwrap_err();
+        assert!(error.contains("not a decomposition terminal"), "{error}");
+        // Terminal escalated, not pending.
+        let history =
+            parse_mixed_chain(&[record(1, &decomposition_terminal(OutcomeStatus::Escalated))])
+                .unwrap();
+        let error = dag_ratification_eligibility(&history).unwrap_err();
+        assert!(error.contains("expected pending"), "{error}");
+        // Wrong workflow version on the latest planning record.
+        let mut wrong = decomposition_terminal(OutcomeStatus::Pending);
+        wrong.provenance.workflow_version = "planning.v1".to_owned();
+        let history = parse_mixed_chain(&[record(1, &wrong)]).unwrap();
+        let error = dag_ratification_eligibility(&history).unwrap_err();
+        assert!(error.contains("program-decomposition.v1"), "{error}");
+    }
+
+    /// The chain's Gate P consumption never blocks Gate D; a consumed
+    /// `dag`-gate approval always does.
+    #[test]
+    fn a_consumed_dag_gate_blocks_but_the_prd_gate_does_not() {
+        let records = vec![
+            record(
+                1,
+                &program_record(
+                    OutcomeStatus::Pending,
+                    None,
+                    Some(vec![consumption("prd", &digest(0x0d))]),
+                ),
+            ),
+            record(
+                2,
+                &program_record(
+                    OutcomeStatus::Pending,
+                    None,
+                    Some(vec![consumption("dag", &digest(0xaa))]),
+                ),
+            ),
+            record(3, &decomposition_terminal(OutcomeStatus::Pending)),
+        ];
+        let history = parse_mixed_chain(&records).unwrap();
+        let error = dag_ratification_eligibility(&history).unwrap_err();
+        assert!(error.contains("already ratified"), "{error}");
+        assert!(dag_ratification_eligibility(&parked_chain()).is_ok());
+    }
+
+    /// MAMBO-3-46 §0.4: the validated tree-index digest is recorded first;
+    /// a Gate-D retry terminal binds its *last* (passing) tickets stage.
+    #[test]
+    fn dag_digest_is_the_last_passing_tickets_stages_first_artifact() {
+        let terminal = decomposition_terminal(OutcomeStatus::Pending);
+        assert_eq!(dag_digest(&terminal).unwrap(), digest(0xaa));
+        let mut retry = decomposition_terminal(OutcomeStatus::Pending);
+        retry.stages = vec![
+            tickets_stage(vec![digest(0x01)], Some(vec!["DAG001 cycle".to_owned()])),
+            tickets_stage(vec![digest(0xbb)], None),
+        ];
+        assert_eq!(dag_digest(&retry).unwrap(), digest(0xbb));
+        let mut defective = decomposition_terminal(OutcomeStatus::Pending);
+        defective.stages = vec![tickets_stage(
+            vec![digest(0x01)],
+            Some(vec!["DAG001 cycle".to_owned()]),
+        )];
+        let error = dag_digest(&defective).unwrap_err();
+        assert!(error.contains("defects"), "{error}");
+        let mut bare = decomposition_terminal(OutcomeStatus::Pending);
+        bare.stages = vec![tickets_stage(Vec::new(), None)];
+        let error = dag_digest(&bare).unwrap_err();
+        assert!(error.contains("no artifact digest"), "{error}");
+    }
+
+    /// Gate P rejection records on the same chain never consume the single
+    /// DAG rework; only the DAG-specific marker counts.
+    #[test]
+    fn dag_rejection_counting_ignores_prd_rejections() {
+        let records = vec![
+            record(
+                1,
+                &program_record(
+                    OutcomeStatus::Rejected,
+                    Some(vec![format!(
+                        "prd rejected by operator/mario-guerra; note {}; one rework run \
+                         dispatched",
+                        digest(0x0e)
+                    )]),
+                    None,
+                ),
+            ),
+            record(
+                2,
+                &program_record(
+                    OutcomeStatus::Rejected,
+                    Some(vec![format!(
+                        "{DAG_REJECTION_MEASURE_PREFIX}operator/mario-guerra; note {}; one \
+                         decomposition rework run dispatched",
+                        digest(0x0f)
+                    )]),
+                    None,
+                ),
+            ),
+            record(3, &decomposition_terminal(OutcomeStatus::Pending)),
+        ];
+        let history = parse_mixed_chain(&records).unwrap();
+        assert_eq!(prior_dag_rejections(&history), 1);
+    }
+
+    #[test]
+    fn prd_ref_recovers_from_the_consumed_prd_gate_and_spend_sums_both_schemas() {
+        let history = parked_chain();
+        assert_eq!(chain_prd_ref(&history).unwrap(), digest(0x0d));
+        // One planning tickets stage invocation at $0.25; the stage-less
+        // program record contributes nothing.
+        assert!((chain_spend_usd(&history) - 0.25).abs() < f64::EPSILON);
+        let no_prd =
+            parse_mixed_chain(&[record(1, &decomposition_terminal(OutcomeStatus::Pending))])
+                .unwrap();
+        let error = chain_prd_ref(&no_prd).unwrap_err();
+        assert!(error.contains("prd-gate"), "{error}");
+    }
+
+    #[test]
+    fn show_locates_the_newest_emitted_tree_even_after_later_records() {
+        let records = vec![
+            record(1, &decomposition_terminal(OutcomeStatus::Pending)),
+            record(2, &program_record(OutcomeStatus::Accepted, None, None)),
+        ];
+        let history = parse_mixed_chain(&records).unwrap();
+        assert_eq!(latest_dag_tree_digest(&history).unwrap(), digest(0xaa));
+        let empty = parse_mixed_chain(&[record(
+            1,
+            &program_record(OutcomeStatus::Pending, None, None),
+        )])
+        .unwrap();
+        assert!(latest_dag_tree_digest(&empty).is_err());
+    }
+
+    /// AC5 rendering seam: tickets, edges, tiers, allocations, and P0
+    /// traceability all appear, from the SALSA-3-35 fixture manifest shape.
+    #[test]
+    fn render_carries_tickets_edges_tiers_allocations_and_p0_coverage() {
+        let manifest: ProgramDagManifest = serde_json::from_value(serde_json::json!({
+            "schema_version": "program-dag.v0",
+            "ticket_namespace": "MAMBO-785",
+            "tickets": [
+                {"id": "MAMBO-785-01", "path": "tickets/MAMBO-785-01.md",
+                 "title": "Fixture work item 1", "risk_tier": "T1", "budget_usd": 2.0},
+                {"id": "MAMBO-785-02", "path": "tickets/MAMBO-785-02.md",
+                 "title": "Fixture work item 2", "risk_tier": "T2", "budget_usd": 1.5}
+            ],
+            "edges": [{"from": "MAMBO-785-02", "to": "MAMBO-785-01"}],
+            "p0_coverage": {
+                "- P0: the fixture widget must exist (binary: command exits zero).":
+                    ["MAMBO-785-01"]
+            }
+        }))
+        .expect("typed manifest");
+        let rendered = render_manifest(PROGRAM_ID, &digest(0xaa), &digest(0xcc), false, &manifest);
+        for needle in [
+            "namespace MAMBO-785",
+            "MAMBO-785-01  tier T1  budget $2.00  tickets/MAMBO-785-01.md  Fixture work item 1",
+            "MAMBO-785-02  tier T2  budget $1.50",
+            "total allocated $3.50 across 2 tickets",
+            "MAMBO-785-02 -> MAMBO-785-01",
+            "- P0: the fixture widget must exist (binary: command exits zero). -> MAMBO-785-01",
+            "no (awaiting Gate D ratification)",
+        ] {
+            assert!(
+                rendered.contains(needle),
+                "missing {needle:?} in:\n{rendered}"
+            );
+        }
+        let ratified = render_manifest(PROGRAM_ID, &digest(0xaa), &digest(0xcc), true, &manifest);
+        assert!(ratified.contains("yes (program authority recorded)"));
+    }
+}
