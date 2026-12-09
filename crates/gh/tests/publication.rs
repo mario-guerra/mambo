@@ -14,6 +14,8 @@ use std::path::Path;
 use std::str::FromStr;
 use std::sync::Mutex;
 
+mod common;
+
 use artifact_store::{ArtifactStore, Provenance};
 use chrono::{Duration, TimeZone, Utc};
 use contracts::{EvidenceConsumptionV2, ModelInvocation, RiskTier, StageVerdict};
@@ -84,10 +86,12 @@ async fn disposable_db() -> Disposable {
         include_str!("../../artifact-store/migrations/0002_operator_provenance.sql"),
         include_str!("../../approvals/migrations/0001_approvals.sql"),
         include_str!("../../orchestration/migrations/0001_execution_state.sql"),
-        include_str!("../migrations/0001_credential_audit.sql"),
     ] {
         sqlx::raw_sql(sql).execute(&migrator).await.unwrap();
     }
+    // MAMBO-3-64: directory-driven, so a future gh migration cannot
+    // silently go unapplied the way 0002_publication_target.sql did.
+    common::apply_gh_migrations(&migrator).await;
     migrator.close().await;
     let writer = PgPool::connect_with(isolated_options(
         "MAMBO_TEST_WRITER_DATABASE_URL",

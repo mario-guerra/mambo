@@ -19,6 +19,8 @@ use sqlx::PgPool;
 use sqlx::postgres::PgConnectOptions;
 use uuid::Uuid;
 
+mod common;
+
 fn isolated_options(environment: &str, database: &str) -> PgConnectOptions {
     let url = std::env::var(environment).expect("explicit disposable test database URL");
     PgConnectOptions::from_str(&url).unwrap().database(database)
@@ -53,10 +55,7 @@ async fn disposable_db() -> Disposable {
     ))
     .await
     .unwrap();
-    sqlx::raw_sql(include_str!("../migrations/0001_credential_audit.sql"))
-        .execute(&migrator)
-        .await
-        .unwrap();
+    common::apply_gh_migrations(&migrator).await;
     let writer = PgPool::connect_with(isolated_options(
         "MAMBO_TEST_WRITER_DATABASE_URL",
         &database,
