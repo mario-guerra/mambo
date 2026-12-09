@@ -11,6 +11,16 @@ referenced symbols moved. File paths are workspace-relative. Any change to
 the referenced symbols must be re-checked against this map and the spec
 re-run (`make tla` from `crates/`).
 
+Run instructions (refreshed by MAMBO-3-60): `make tla` now runs the
+pure-Rust `tla-checker` by default — pinned via
+`cargo install --locked tla-checker@<version>` in `scripts/tla-check.sh`,
+no Java required. TLC remains available as an explicit cross-check
+(`TLA_CHECK_RUNNER=tlc ../scripts/tla-check.sh` from `crates/`, or
+`TLA_CHECK_RUNNER=tlc scripts/tla-check.sh` from the repository root),
+unchanged from MAMBO-3-54. The differential evaluation that established
+parity between the two runners on this spec is
+`docs/reports/phase-3/MAMBO-3-60-verified-facts.md`.
+
 ## State variables
 
 | TLA+ variable | Rust state | Reference |
