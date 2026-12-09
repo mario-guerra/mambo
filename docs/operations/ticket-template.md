@@ -192,14 +192,14 @@ justification.>
 
 ### Test-integrity declarations
 
-Two optional declaration blocks (MAMBO-3-50) carry the planning-time
-human decisions the deterministic verify stage enforces. A block opens
-with a line whose trimmed text is exactly the marker shown below and
-consists of the `- ` list items immediately following it; the first
-non-list line ends the block. Fenced code blocks never open or feed a
-block, so prose citing a marker in backticks is inert. Both blocks are
-optional — the rules below constrain their shape only when a marker is
-present.
+Three optional declaration blocks (MAMBO-3-50, MAMBO-3-51) carry the
+planning-time human decisions the deterministic verify stage enforces. A
+block opens with a line whose trimmed text is exactly the marker shown
+below and consists of the `- ` list items immediately following it; the
+first non-list line ends the block. Fenced code blocks never open or
+feed a block, so prose citing a marker in backticks is inert. All blocks
+are optional — the rules below constrain their shape only when a marker
+is present.
 
 - **[TKT014]** An `Authorized test removals:` block, when present,
   MUST list at least one entry, and every entry MUST be a list item
@@ -223,6 +223,19 @@ present.
   only authorization the verify stage's suppression guard accepts for
   a patch that touches the verification surface (the profile and
   test-command registries, toolchain pins, and lint tables).
+- **[TKT016]** A `Mutation policy:` block, when present, MUST name at
+  least one mutation scope. Each scope entry is a repo-relative `.rs`
+  source path, optionally narrowed to one named function
+  (`- crates/demo/src/lib.rs::controller`), and MUST lie inside the
+  ticket's declared `Deliverable paths:`. The block MAY additionally
+  carry at most one wall-time bound entry shaped
+  `- wall-time bound: <N>s — <provenance>` (a positive integer number
+  of seconds and the measurement it came from). The verify stage runs
+  the registry-pinned cargo-mutants over each declared scope after all
+  other verify planes pass: any surviving mutant in scope fails
+  verify, and a scope run exceeding its bound fails verify with a
+  `mutation-budget-exceeded` finding. No block means the mutation
+  plane is skipped — adoption is ratcheted ticket by ticket.
 
 ## 3. Guidance (not mechanically checked)
 

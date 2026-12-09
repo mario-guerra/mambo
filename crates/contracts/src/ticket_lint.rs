@@ -111,6 +111,19 @@ pub const AUTHORIZED_TEST_REMOVALS_MARKER: &str = "Authorized test removals:";
 /// paths as the only authorization for touching the verification surface.
 pub const DELIVERABLE_PATHS_MARKER: &str = "Deliverable paths:";
 
+/// The TKT016 marker line (MAMBO-3-51): opens the optional
+/// mutation-policy block. Each scope entry names a repo-relative `.rs`
+/// path (optionally `::function`) inside the ticket's declared
+/// deliverable paths in which zero surviving mutants are accepted; one
+/// optional `wall-time bound: <N>s — <provenance>` entry bounds each
+/// scope run. The verify stage's mutation plane honors only entries this
+/// lint accepts ([`mutation_policy`]).
+pub const MUTATION_POLICY_MARKER: &str = "Mutation policy:";
+
+/// Prefix of the single optional wall-time bound entry inside a
+/// `Mutation policy:` block (MAMBO-3-51).
+pub const MUTATION_BOUND_PREFIX: &str = "wall-time bound: ";
+
 const SPRINT: &str = "**Sprint:**";
 const PRIORITY: &str = "**Priority:**";
 const EFFORT: &str = "**Effort:**";
@@ -263,6 +276,20 @@ pub static RULES: &[Rule] = &[
                  `Deliverable paths:` marker, and keep every path inside a mapped \
                  workspace or artifact class (ADR-0013: no profile, no admission)",
         check: check_deliverable_paths,
+    },
+    Rule {
+        id: "TKT016",
+        requirement: "A `Mutation policy:` block, when present, MUST name at least \
+                      one mutation scope; every scope MUST be a repo-relative `.rs` \
+                      path (optionally `::function`) lying inside the ticket's \
+                      declared `Deliverable paths:`, and at most one \
+                      `wall-time bound: <N>s — <provenance>` entry may bound the \
+                      per-scope run.",
+        remedy: "declare each scope as `- <path.rs>` or `- <path.rs>::<function>` \
+                 under the `Mutation policy:` marker, keep every scope inside the \
+                 ticket's `Deliverable paths:` block, and state any wall-time bound \
+                 exactly once as `- wall-time bound: <N>s — <provenance>`",
+        check: check_mutation_policy,
     },
 ];
 
@@ -1466,6 +1493,169 @@ pub fn deliverable_paths(content: &str) -> Vec<String> {
         .collect()
 }
 
+/// One declared mutation scope (MAMBO-3-51): a repo-relative `.rs` path,
+/// optionally narrowed to one named function, in which zero surviving
+/// mutants are accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MutationScope {
+    pub path: String,
+    pub function: Option<String>,
+}
+
+/// The well-formed content of a ticket's `Mutation policy:` block
+/// (MAMBO-3-51): the exact scopes and optional per-scope-run wall-time
+/// bound the verify stage's mutation plane consumes. Malformed entries
+/// are TKT016 intake findings and are never silently honored here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MutationPolicy {
+    pub scopes: Vec<MutationScope>,
+    pub wall_time_secs: Option<u64>,
+}
+
+fn parse_mutation_scope(payload: &str) -> Option<MutationScope> {
+    let (path, function) = match payload.split_once("::") {
+        Some((path, function)) => (path, Some(function)),
+        None => (payload, None),
+    };
+    if !is_repo_relative_path(path) || !path.ends_with(".rs") {
+        return None;
+    }
+    if let Some(function) = function {
+        let identifier = !function.is_empty()
+            && function
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || character == '_');
+        if !identifier {
+            return None;
+        }
+    }
+    Some(MutationScope {
+        path: path.to_owned(),
+        function: function.map(str::to_owned),
+    })
+}
+
+/// Parse one `wall-time bound: <N>s — <provenance>` payload into its
+/// bound in seconds; `None` when the payload is malformed (a TKT016
+/// finding, never a silently honored bound).
+fn parse_mutation_bound(payload: &str) -> Option<u64> {
+    let rest = payload.strip_prefix(MUTATION_BOUND_PREFIX)?;
+    let (seconds, provenance) = rest.split_once(" — ")?;
+    let value: u64 = seconds.strip_suffix('s')?.parse().ok()?;
+    (value > 0 && !provenance.trim().is_empty()).then_some(value)
+}
+
+/// The well-formed mutation policy declared by `content`, or `None` when
+/// no `Mutation policy:` block exists (MAMBO-3-51: absent section =
+/// mutation plane skipped; adoption is ratcheted ticket-by-ticket).
+#[must_use]
+pub fn mutation_policy(content: &str) -> Option<MutationPolicy> {
+    let source = TicketSource::parse(content);
+    let blocks = declaration_blocks(&source, MUTATION_POLICY_MARKER);
+    if blocks.is_empty() {
+        return None;
+    }
+    let mut scopes = Vec::new();
+    let mut wall_time_secs = None;
+    for block in &blocks {
+        for entry in &block.entries {
+            if entry.payload.starts_with(MUTATION_BOUND_PREFIX) {
+                if wall_time_secs.is_none() {
+                    wall_time_secs = parse_mutation_bound(entry.payload);
+                }
+            } else if let Some(scope) = parse_mutation_scope(entry.payload) {
+                scopes.push(scope);
+            }
+        }
+    }
+    Some(MutationPolicy {
+        scopes,
+        wall_time_secs,
+    })
+}
+
+fn check_mutation_policy(source: &TicketSource) -> Vec<Finding> {
+    let deliverable_blocks = declaration_blocks(source, DELIVERABLE_PATHS_MARKER);
+    let deliverables: Vec<&str> = deliverable_blocks
+        .iter()
+        .flat_map(|block| block.entries.iter())
+        .filter(|entry| is_repo_relative_path(entry.payload))
+        .map(|entry| entry.payload)
+        .collect();
+    let covered = |path: &str| {
+        deliverables
+            .iter()
+            .any(|deliverable| path == *deliverable || path.starts_with(&format!("{deliverable}/")))
+    };
+    let mut findings = Vec::new();
+    let mut bound_seen = false;
+    for block in declaration_blocks(source, MUTATION_POLICY_MARKER) {
+        let mut scope_count = 0usize;
+        for entry in &block.entries {
+            if entry.payload.starts_with(MUTATION_BOUND_PREFIX) {
+                if parse_mutation_bound(entry.payload).is_none() {
+                    findings.push(Finding::new(
+                        entry.line,
+                        1,
+                        format!(
+                            "{:?} is not a well-formed wall-time bound \
+                             (`{MUTATION_BOUND_PREFIX}<N>s — <provenance>`)",
+                            entry.payload
+                        ),
+                    ));
+                } else if bound_seen {
+                    findings.push(Finding::new(
+                        entry.line,
+                        1,
+                        "declares a second wall-time bound; the per-scope-run bound \
+                         must be stated exactly once"
+                            .to_owned(),
+                    ));
+                } else {
+                    bound_seen = true;
+                }
+                continue;
+            }
+            match parse_mutation_scope(entry.payload) {
+                None => findings.push(Finding::new(
+                    entry.line,
+                    1,
+                    format!(
+                        "{:?} is not a mutation scope (a repo-relative `.rs` path, \
+                         optionally `::<function>`)",
+                        entry.payload
+                    ),
+                )),
+                Some(scope) => {
+                    scope_count += 1;
+                    if !covered(&scope.path) {
+                        findings.push(Finding::new(
+                            entry.line,
+                            1,
+                            format!(
+                                "mutation scope {:?} lies outside the ticket's declared \
+                                 `Deliverable paths:` block",
+                                scope.path
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        if scope_count == 0 {
+            findings.push(Finding::new(
+                block.marker_line,
+                1,
+                format!(
+                    "`{MUTATION_POLICY_MARKER}` block names no mutation scope; declare \
+                     at least one `.rs` path (optionally `::function`) or drop the block"
+                ),
+            ));
+        }
+    }
+    findings
+}
+
 fn check_authorized_test_removals(source: &TicketSource) -> Vec<Finding> {
     let mut findings = Vec::new();
     for block in declaration_blocks(source, AUTHORIZED_TEST_REMOVALS_MARKER) {
@@ -2251,6 +2441,138 @@ None. This fixture stubs no external boundary.
             )
             .is_empty()
         );
+    }
+
+    /// Ticket text whose integrity blocks also carry a mutation policy
+    /// (MAMBO-3-51), inserted before the Out-of-scope heading.
+    fn with_mutation_policy(deliverables: &str, policy: &str) -> String {
+        CONFORMING.replacen(
+            "## 4. Out of scope",
+            &format!(
+                "{DELIVERABLE_PATHS_MARKER}\n{deliverables}\n\
+                 {MUTATION_POLICY_MARKER}\n{policy}\n## 4. Out of scope"
+            ),
+            1,
+        )
+    }
+
+    #[test]
+    fn tkt016_accepts_a_well_formed_mutation_policy() {
+        let content = with_mutation_policy(
+            "- crates/contracts/src/ticket_lint.rs\n",
+            "- crates/contracts/src/ticket_lint.rs\n\
+             - crates/contracts/src/ticket_lint.rs::mutation_policy\n\
+             - wall-time bound: 300s — measured 90s locally, 3x headroom\n",
+        );
+        assert_eq!(lint_ticket(&content), Vec::new());
+        let policy = mutation_policy(&content).unwrap();
+        assert_eq!(policy.scopes.len(), 2);
+        assert_eq!(policy.scopes[0].path, "crates/contracts/src/ticket_lint.rs");
+        assert_eq!(policy.scopes[0].function, None);
+        assert_eq!(
+            policy.scopes[1].function.as_deref(),
+            Some("mutation_policy")
+        );
+        assert_eq!(policy.wall_time_secs, Some(300));
+    }
+
+    #[test]
+    fn tkt016_rejects_a_scope_outside_declared_deliverable_paths() {
+        // AC5 (first half): a policy path outside the ticket's declared
+        // deliverable paths is a fail-closed intake finding.
+        let content = with_mutation_policy(
+            "- crates/contracts/src/ticket_lint.rs\n",
+            "- crates/orchestration/src/lib.rs\n",
+        );
+        let violations = lint_ticket(&content);
+        let finding = violations.iter().find(|v| v.rule == "TKT016").unwrap();
+        assert!(
+            finding.message.contains("outside the ticket's declared"),
+            "{}",
+            finding.message
+        );
+        assert!(finding.message.contains("crates/orchestration/src/lib.rs"));
+    }
+
+    #[test]
+    fn tkt016_rejects_unparseable_scope_lines_bad_bounds_and_empty_blocks() {
+        // AC5 (second half): an unparseable scope line is an intake finding.
+        let content = with_mutation_policy(
+            "- crates/contracts/src/ticket_lint.rs\n",
+            "- not a scope at all\n\
+             - crates/contracts/src/ticket_lint.rs::not-an-identifier\n\
+             - wall-time bound: fast — trust me\n\
+             - wall-time bound: 60s — measured\n\
+             - wall-time bound: 90s — measured again\n",
+        );
+        let violations = lint_ticket(&content);
+        let messages: Vec<&str> = violations
+            .iter()
+            .filter(|v| v.rule == "TKT016")
+            .map(|v| v.message.as_str())
+            .collect();
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("not a mutation scope") && m.contains("not a scope at all")),
+            "{messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("not a mutation scope") && m.contains("not-an-identifier")),
+            "{messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("not a well-formed wall-time bound")),
+            "{messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("second wall-time bound")),
+            "{messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("names no mutation scope")),
+            "{messages:?}"
+        );
+
+        // An empty block is a finding too.
+        let empty = with_mutation_policy("- crates/contracts/src/ticket_lint.rs\n", "");
+        assert!(
+            lint_ticket(&empty)
+                .iter()
+                .any(|v| v.rule == "TKT016" && v.message.contains("names no mutation scope"))
+        );
+    }
+
+    #[test]
+    fn mutation_policy_parser_returns_only_well_formed_entries() {
+        let content = with_mutation_policy(
+            "- crates/contracts/src/ticket_lint.rs\n",
+            "- crates/contracts/src/ticket_lint.rs\n\
+             - broken entry\n\
+             - wall-time bound: nonsense\n",
+        );
+        let policy = mutation_policy(&content).unwrap();
+        assert_eq!(
+            policy.scopes.len(),
+            1,
+            "malformed entries are never honored"
+        );
+        assert_eq!(
+            policy.wall_time_secs, None,
+            "malformed bounds are never honored"
+        );
+        // Absent section parses to None (plane skipped); prose citing the
+        // marker in backticks never opens a block.
+        assert!(mutation_policy(CONFORMING).is_none());
+        assert!(mutation_policy("see the `Mutation policy:` section\n- a.rs\n").is_none());
     }
 
     #[test]

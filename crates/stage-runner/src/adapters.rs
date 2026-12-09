@@ -531,12 +531,31 @@ fn parse_command_list(
 pub struct VerifyCommands {
     pub profile: String,
     pub commands: Vec<TestCommand>,
+    /// MAMBO-3-51: the registry's pinned mutation tooling for this
+    /// profile, when registered. The mutation plane is profile-dispatched
+    /// and only the Rust implementation (cargo-mutants) ships.
+    pub mutation: Option<MutationConfig>,
+}
+
+/// Pinned mutation tooling carried by `verify-command.v1` (MAMBO-3-51):
+/// the exact cargo-mutants version installed on the execution plane and
+/// the workspace-relative directory scoped runs execute in. Optional
+/// profile-level default for the per-scope-run wall-time bound; a ticket's
+/// declared bound overrides it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MutationConfig {
+    pub cargo_mutants_version: String,
+    pub cwd: String,
+    pub default_wall_time_secs: Option<u64>,
 }
 
 /// Parse `verify-command.v1` fail-closed (MAMBO-3-49, same posture as
 /// [`parse_test_commands`]): a JSON object with exactly `profile` (a
-/// non-empty string identifying the registry profile) and `commands` (the
-/// shared ordered command-list grammar). No fallback shapes.
+/// non-empty string identifying the registry profile), `commands` (the
+/// shared ordered command-list grammar), and optionally `mutation`
+/// (MAMBO-3-51: `cargo_mutants_version` non-empty string, `cwd` safe
+/// relative path, optional positive `default_wall_time_secs`). No
+/// fallback shapes.
 pub fn parse_verify_commands(bytes: &[u8]) -> Result<VerifyCommands, String> {
     let value: serde_json::Value = serde_json::from_slice(bytes)
         .map_err(|error| format!("verify-command.v1 is not valid JSON: {error}"))?;
@@ -544,10 +563,14 @@ pub fn parse_verify_commands(bytes: &[u8]) -> Result<VerifyCommands, String> {
         .as_object()
         .ok_or_else(|| "verify-command.v1 must be a JSON object".to_owned())?;
     for key in object.keys() {
-        if key != "profile" && key != "commands" {
+        if key != "profile" && key != "commands" && key != "mutation" {
             return Err(format!("verify-command.v1 has unsupported key {key:?}"));
         }
     }
+    let mutation = object
+        .get("mutation")
+        .map(parse_mutation_config)
+        .transpose()?;
     let profile = object
         .get("profile")
         .ok_or_else(|| "verify-command.v1 is missing profile".to_owned())?
@@ -560,6 +583,58 @@ pub fn parse_verify_commands(bytes: &[u8]) -> Result<VerifyCommands, String> {
     Ok(VerifyCommands {
         profile: profile.to_owned(),
         commands,
+        mutation,
+    })
+}
+
+/// Parse the optional `mutation` object of `verify-command.v1`
+/// fail-closed (MAMBO-3-51).
+fn parse_mutation_config(value: &serde_json::Value) -> Result<MutationConfig, String> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| "verify-command.v1 mutation must be a JSON object".to_owned())?;
+    for key in object.keys() {
+        if key != "cargo_mutants_version" && key != "cwd" && key != "default_wall_time_secs" {
+            return Err(format!(
+                "verify-command.v1 mutation has unsupported key {key:?}"
+            ));
+        }
+    }
+    let version = object
+        .get("cargo_mutants_version")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            "verify-command.v1 mutation is missing a cargo_mutants_version string".to_owned()
+        })?;
+    if version.trim().is_empty() {
+        return Err(
+            "verify-command.v1 mutation cargo_mutants_version must be non-empty".to_owned(),
+        );
+    }
+    let cwd = object
+        .get("cwd")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "verify-command.v1 mutation is missing a cwd string".to_owned())?;
+    if !safe_relative_cwd(cwd) {
+        return Err(format!(
+            "verify-command.v1 mutation cwd {cwd:?} is not a safe relative path"
+        ));
+    }
+    let default_wall_time_secs =
+        match object.get("default_wall_time_secs") {
+            None => None,
+            Some(value) => {
+                let seconds = value.as_u64().filter(|seconds| *seconds > 0).ok_or_else(|| {
+                "verify-command.v1 mutation default_wall_time_secs must be a positive integer"
+                    .to_owned()
+            })?;
+                Some(seconds)
+            }
+        };
+    Ok(MutationConfig {
+        cargo_mutants_version: version.to_owned(),
+        cwd: cwd.to_owned(),
+        default_wall_time_secs,
     })
 }
 
@@ -1182,6 +1257,50 @@ mod tests {
         for stage in ["code", "review"] {
             let text = build_instructions(stage, "SKILL", &[], "base", &no_findings, None);
             assert!(!text.contains("## Finding brief (required)"), "{stage}");
+        }
+    }
+
+    #[test]
+    fn verify_command_mutation_config_parses_fail_closed() {
+        // MAMBO-3-51: the optional mutation object carries the pinned
+        // cargo-mutants version, its cwd, and an optional default bound.
+        let full = parse_verify_commands(
+            br#"{"profile": "rust",
+                 "commands": [{"argv": ["cargo", "test"], "cwd": "crates"}],
+                 "mutation": {"cargo_mutants_version": "27.1.0", "cwd": "crates",
+                              "default_wall_time_secs": 600}}"#,
+        )
+        .unwrap();
+        let mutation = full.mutation.unwrap();
+        assert_eq!(mutation.cargo_mutants_version, "27.1.0");
+        assert_eq!(mutation.cwd, "crates");
+        assert_eq!(mutation.default_wall_time_secs, Some(600));
+
+        let absent = parse_verify_commands(
+            br#"{"profile": "rust", "commands": [{"argv": ["cargo", "test"], "cwd": "."}]}"#,
+        )
+        .unwrap();
+        assert_eq!(absent.mutation, None);
+
+        for bad in [
+            &br#"{"profile": "rust", "commands": [{"argv": ["x"], "cwd": "."}],
+                  "mutation": {}}"#[..],
+            br#"{"profile": "rust", "commands": [{"argv": ["x"], "cwd": "."}],
+                 "mutation": {"cargo_mutants_version": "", "cwd": "."}}"#,
+            br#"{"profile": "rust", "commands": [{"argv": ["x"], "cwd": "."}],
+                 "mutation": {"cargo_mutants_version": "27.1.0", "cwd": "/abs"}}"#,
+            br#"{"profile": "rust", "commands": [{"argv": ["x"], "cwd": "."}],
+                 "mutation": {"cargo_mutants_version": "27.1.0", "cwd": ".",
+                              "default_wall_time_secs": 0}}"#,
+            br#"{"profile": "rust", "commands": [{"argv": ["x"], "cwd": "."}],
+                 "mutation": {"cargo_mutants_version": "27.1.0", "cwd": ".",
+                              "surprise": true}}"#,
+        ] {
+            assert!(
+                parse_verify_commands(bad).is_err(),
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
         }
     }
 }

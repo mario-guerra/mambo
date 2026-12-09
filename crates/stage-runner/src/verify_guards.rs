@@ -56,7 +56,7 @@ pub struct GuardFinding {
 }
 
 impl GuardFinding {
-    fn new(rule: &'static str, message: String) -> Self {
+    pub(crate) fn new(rule: &'static str, message: String) -> Self {
         Self {
             rule,
             path: None,
@@ -65,7 +65,7 @@ impl GuardFinding {
         }
     }
 
-    fn at(rule: &'static str, path: &str, line: Option<usize>, message: String) -> Self {
+    pub(crate) fn at(rule: &'static str, path: &str, line: Option<usize>, message: String) -> Self {
         Self {
             rule,
             path: Some(path.to_owned()),

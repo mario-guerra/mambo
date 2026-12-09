@@ -36,6 +36,7 @@ use crate::archive::ValidatedTree;
 use crate::checkpoint;
 use crate::declarations;
 use crate::gitops;
+use crate::mutation;
 use crate::transcript::{TranscriptRedactor, TranscriptStore, TranscriptTail, drain_with_tail};
 use crate::verify_guards;
 use crate::{FailureTaxonomy, RunnerConfig, budget_taxonomy, load_skill};
@@ -1148,6 +1149,12 @@ fn execute(
     // inventory listing runs recorded for the report's audit trail.
     let mut guard_findings: Vec<verify_guards::GuardFinding> = Vec::new();
     let mut inventory_runs: Vec<CommandRun> = Vec::new();
+    // MAMBO-3-51: the mutation plane's audit trail — its command runs and
+    // the report's `mutation` section (skip reasons are stated, never
+    // implied; the plane only runs after every earlier plane passed).
+    let mut mutation_runs: Vec<CommandRun> = Vec::new();
+    let mut mutation_report =
+        serde_json::json!({"status": "skipped", "reason": "prior verify planes did not pass"});
 
     if !stage.is_probabilistic() {
         let commands = if stage == ExecStage::Test {
@@ -1222,6 +1229,15 @@ fn execute(
             if stage == ExecStage::Verify && all_passed {
                 (guard_findings, inventory_runs) =
                     run_verify_guards(request, prepared, deps, &workspace, &container, deadline)?;
+                // MAMBO-3-51: the mutation plane runs last, only once the
+                // MAMBO-3-49 commands and MAMBO-3-50 guards all passed.
+                if guard_findings.is_empty() {
+                    let outcome =
+                        run_mutation_plane(prepared, deps, &workspace, &container, deadline)?;
+                    guard_findings.extend(outcome.findings);
+                    mutation_runs = outcome.runs;
+                    mutation_report = outcome.report;
+                }
             }
             deps.events.record(if stage == ExecStage::Test {
                 ExecutionEvent::TestCompleted {
@@ -1382,7 +1398,15 @@ fn execute(
             .expect("validated verify stage carries verify commands")
             .profile
             .clone();
-        return persist_verify_report(deps, &profile, &test_runs, &inventory_runs, &guard_findings);
+        return persist_verify_report(
+            deps,
+            &profile,
+            &test_runs,
+            &inventory_runs,
+            &guard_findings,
+            &mutation_runs,
+            &mutation_report,
+        );
     }
     let AgentExit {
         success,
@@ -1834,7 +1858,7 @@ fn run_guard_command(
             deps.events.record(ExecutionEvent::WorkloadExecTerminated);
             Err(ExecutionFailure::new(
                 FailureTaxonomy::BudgetWallTimeCap,
-                "stage deadline expired during a verify guard listing",
+                "stage deadline expired during a deterministic verify command",
             ))
         }
         WorkloadWait::Exited {
@@ -2010,6 +2034,187 @@ fn run_verify_guards(
     Ok((findings, inventory_runs))
 }
 
+/// MAMBO-3-51: one mutation plane pass — findings (any finding fails
+/// verify), the plane's command runs for the audit trail, and the
+/// report's `mutation` section.
+struct MutationOutcome {
+    findings: Vec<verify_guards::GuardFinding>,
+    runs: Vec<CommandRun>,
+    report: serde_json::Value,
+}
+
+/// MAMBO-3-51: the verify stage's mutation plane, run strictly after the
+/// MAMBO-3-49 commands and MAMBO-3-50 guards passed. Skipped — explicitly,
+/// in the report — when the ticket declares no `Mutation policy:` section;
+/// otherwise cargo-mutants (version-pinned by the registry, verified
+/// before any mutant runs) executes once per declared scope with its
+/// file/function filters, and every surviving mutant inside the scope is a
+/// machine-readable finding. A scope run that exceeds the declared
+/// wall-time bound is a `mutation-budget-exceeded` finding — never a
+/// partial silent pass; the overall stage deadline keeps its MAMBO-3-49
+/// budget semantics.
+fn run_mutation_plane(
+    prepared: &Prepared,
+    deps: &mut ExecutionDeps<'_>,
+    workspace: &Path,
+    container: &str,
+    deadline: Instant,
+) -> Result<MutationOutcome, ExecutionFailure> {
+    let tooling = |detail: String| ExecutionFailure::new(FailureTaxonomy::Tooling, detail);
+    let skipped = |reason: &str| MutationOutcome {
+        findings: Vec::new(),
+        runs: Vec::new(),
+        report: serde_json::json!({"status": "skipped", "reason": reason}),
+    };
+    let ticket = prepared
+        .aux_inputs
+        .get("ticket")
+        .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+        .unwrap_or_default();
+    // Adoption is ratcheted ticket-by-ticket: no declared policy, no plane.
+    let Some(policy) = contracts::ticket_lint::mutation_policy(&ticket) else {
+        return Ok(skipped("the ticket declares no `Mutation policy:` section"));
+    };
+    // Only lint-well-formed scopes are honored (TKT016); a policy whose
+    // every scope is malformed slipped intake and fails closed here.
+    if policy.scopes.is_empty() {
+        return Err(tooling(
+            "the ticket's `Mutation policy:` section names no well-formed scope \
+             (TKT016 rejects this ticket at intake)"
+                .to_owned(),
+        ));
+    }
+    let verify = prepared
+        .verify_commands
+        .as_ref()
+        .expect("validated verify stage carries verify commands");
+    // Profile-dispatched: only a registry entry that pins mutation tooling
+    // can honor a declared policy (Rust-only today). Fail closed, never
+    // silently skip a declared policy.
+    let Some(config) = verify.mutation.as_ref() else {
+        return Err(tooling(format!(
+            "the ticket declares a `Mutation policy:` but the verification-profile \
+             registry pins no mutation tooling for profile {:?}",
+            verify.profile,
+        )));
+    };
+
+    // The pinned version is verified before any mutant runs.
+    let version_run = run_guard_command(
+        deps,
+        container,
+        &mutation::version_command(config),
+        deadline,
+    )?;
+    if !version_run.success {
+        return Err(tooling(format!(
+            "cargo-mutants version probe failed with {}: {}",
+            version_run
+                .exit_code
+                .map_or_else(|| "a signal".to_owned(), |code| format!("exit code {code}")),
+            String::from_utf8_lossy(&version_run.stderr),
+        )));
+    }
+    let version_stdout = String::from_utf8_lossy(&version_run.stdout).into_owned();
+    if !mutation::version_matches(&version_stdout, &config.cargo_mutants_version) {
+        return Err(tooling(format!(
+            "execution plane carries {:?} but the registry pins cargo-mutants {}; \
+             refusing to run an unpinned mutation tool",
+            version_stdout.lines().next().unwrap_or_default(),
+            config.cargo_mutants_version,
+        )));
+    }
+    let mut runs = vec![version_run];
+
+    let bound_secs = policy.wall_time_secs.or(config.default_wall_time_secs);
+    let mut findings = Vec::new();
+    let mut scopes_json = Vec::new();
+    for (index, scope) in policy.scopes.iter().enumerate() {
+        let Some(file_filter) = mutation::scope_file_filter(&config.cwd, &scope.path) else {
+            return Err(tooling(format!(
+                "mutation scope {:?} lies outside the registered mutation cwd {:?}",
+                scope.path, config.cwd,
+            )));
+        };
+        let command = mutation::scope_command(config, scope, &file_filter, index);
+        // The declared bound tightens — never extends — the stage deadline.
+        let now = Instant::now();
+        let effective = bound_secs.map_or(deadline, |secs| {
+            deadline.min(now + Duration::from_secs(secs))
+        });
+        let bounded = effective < deadline;
+        let run = match run_guard_command(deps, container, &command, effective) {
+            Ok(run) => run,
+            Err(failure) if bounded && failure.taxonomy == FailureTaxonomy::BudgetWallTimeCap => {
+                // The scope's own bound expired while the stage budget
+                // still stood: a finding, with no partial pass recorded.
+                findings.push(mutation::budget_finding(
+                    scope,
+                    bound_secs.expect("bounded runs carry a bound"),
+                ));
+                scopes_json.push(serde_json::json!({
+                    "path": scope.path,
+                    "function": scope.function,
+                    "outcome": "budget-exceeded",
+                }));
+                break;
+            }
+            Err(failure) => return Err(failure),
+        };
+        let completed = mutation::run_completed(run.exit_code);
+        let stderr = String::from_utf8_lossy(&run.stderr).into_owned();
+        runs.push(run);
+        if !completed {
+            return Err(tooling(format!(
+                "scoped cargo-mutants run for {:?} did not complete: {stderr}",
+                scope.path,
+            )));
+        }
+        // Evidence is the run's own mutants.out — fail closed when absent.
+        let evidence_dir = workspace
+            .join(&config.cwd)
+            .join(mutation::OUTPUT_ROOT)
+            .join(index.to_string())
+            .join("mutants.out");
+        let read_evidence = |name: &str| {
+            fs::read_to_string(evidence_dir.join(name)).map_err(|error| {
+                tooling(format!(
+                    "mutation run for {:?} left no {name} evidence under {:?}: {error}",
+                    scope.path, evidence_dir,
+                ))
+            })
+        };
+        let missed = mutation::parse_missed(&read_evidence("missed.txt")?);
+        let timeouts = mutation::evidence_lines(&read_evidence("timeout.txt")?);
+        let unviable = mutation::evidence_lines(&read_evidence("unviable.txt")?);
+        findings.extend(mutation::survivor_findings(&config.cwd, &missed));
+        scopes_json.push(serde_json::json!({
+            "path": scope.path,
+            "function": scope.function,
+            "outcome": if missed.is_empty() { "clean" } else { "survivors" },
+            "missed": missed
+                .iter()
+                .map(|mutant| serde_json::json!({
+                    "path": mutant.path,
+                    "line": mutant.line,
+                    "description": mutant.description,
+                }))
+                .collect::<Vec<_>>(),
+            "timeouts": timeouts,
+            "unviable": unviable,
+        }));
+    }
+    Ok(MutationOutcome {
+        findings,
+        runs,
+        report: serde_json::json!({
+            "status": "ran",
+            "cargo_mutants_version": config.cargo_mutants_version,
+            "scopes": scopes_json,
+        }),
+    })
+}
+
 /// Persist the `verify-report.v1` stage artifact (MAMBO-3-49): the ordered
 /// per-command observations — argv, cwd, exit code, verdict, duration, the
 /// FULL captured output, and the output digests — plus an explicit
@@ -2025,6 +2230,8 @@ fn persist_verify_report(
     runs: &[CommandRun],
     inventory_runs: &[CommandRun],
     guard_findings: &[verify_guards::GuardFinding],
+    mutation_runs: &[CommandRun],
+    mutation: &serde_json::Value,
 ) -> Result<ExecutionReport, ExecutionFailure> {
     let failure = runs
         .iter()
@@ -2074,6 +2281,8 @@ fn persist_verify_report(
     let commands: Vec<serde_json::Value> = runs.iter().map(command_json).collect();
     let inventory_commands: Vec<serde_json::Value> =
         inventory_runs.iter().map(command_json).collect();
+    let mutation_commands: Vec<serde_json::Value> =
+        mutation_runs.iter().map(command_json).collect();
     // MAMBO-3-50: every guard finding is machine-readable — rule, path,
     // line, and message — alongside the human-readable failure summary.
     let findings: Vec<serde_json::Value> = guard_findings
@@ -2094,6 +2303,8 @@ fn persist_verify_report(
         "commands": commands,
         "inventory_commands": inventory_commands,
         "guard_findings": findings,
+        "mutation_commands": mutation_commands,
+        "mutation": mutation,
         "failure": failure,
     });
     let content = serde_json::to_vec(&report_json)

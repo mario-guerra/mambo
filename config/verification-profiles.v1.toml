@@ -26,3 +26,13 @@ cwd = "crates"
 [[repositories."mario-guerra/mambo".commands]]
 argv = ["cargo", "test", "--workspace"]
 cwd = "crates"
+
+# Mutation plane (MAMBO-3-51, Rust profile only): the pinned cargo-mutants
+# version installed on the execution plane (a tool installation, never a
+# workspace crate dependency) and the directory its scoped runs execute in.
+# The plane runs only when a ticket declares a `Mutation policy:` section;
+# scope and any per-run wall-time bound come from that section, not from
+# here.
+[repositories."mario-guerra/mambo".mutation]
+cargo_mutants_version = "27.1.0"
+cwd = "crates"

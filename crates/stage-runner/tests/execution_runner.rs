@@ -441,6 +441,15 @@ enum WorkloadScript {
     /// (MAMBO-3-50): lets tests script the verify guard's inventory
     /// listings, whose parsed stdout IS the test inventory.
     ExitSequenceWithStdout(&'static [(i32, &'static str)]),
+    /// `ExitSequenceWithStdout` plus workspace files seeded at every start
+    /// (MAMBO-3-51): lets tests script cargo-mutants evidence
+    /// (`mutants.out` listings) for the verify mutation plane. A start
+    /// past the end of the step table observes `DeadlineExpired` — the
+    /// shape of a scope run outliving its wall-time bound.
+    ExitSequenceWithStdoutAndFiles {
+        steps: &'static [(i32, &'static str)],
+        files: &'static [(&'static str, &'static str)],
+    },
     /// Write an untracked file outside the runner-owned directories, then
     /// exit 0: a passing test over a tree the commit cannot represent.
     TaintAndExitZero,
@@ -571,6 +580,20 @@ impl WorkloadChild for FakeChild {
                     stderr: Vec::new(),
                 })
             }
+            WorkloadScript::ExitSequenceWithStdoutAndFiles { steps, .. } => {
+                let _ = self.join_stdout();
+                match steps.get(self.index) {
+                    Some(&(code, stdout)) => Ok(WorkloadWait::Exited {
+                        success: code == 0,
+                        exit_code: Some(code),
+                        stdout: stdout.as_bytes().to_vec(),
+                        stderr: Vec::new(),
+                    }),
+                    // Starts past the script hit the supervision deadline
+                    // (MAMBO-3-51 AC4: a scope run exceeding its bound).
+                    None => Ok(WorkloadWait::DeadlineExpired),
+                }
+            }
             _ => Ok(WorkloadWait::Exited {
                 success: true,
                 exit_code: Some(0),
@@ -641,6 +664,16 @@ impl WorkloadSupervisor for FakeSupervisor {
                     b"{\"verdict\": \"MAYBE\"}",
                 )
                 .unwrap();
+            }
+            WorkloadScript::ExitSequenceWithStdoutAndFiles { files, .. } => {
+                // Seed the scripted evidence files (idempotent): the
+                // runner reads cargo-mutants' `mutants.out` listings from
+                // the workspace after each scoped run (MAMBO-3-51).
+                for (path, contents) in files {
+                    let path = workspace.join(path);
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    fs::write(path, contents).unwrap();
+                }
             }
             WorkloadScript::TaintAndExitZero => {
                 fs::write(workspace.join("stray.txt"), "untracked\n").unwrap();
@@ -1375,6 +1408,56 @@ fn steady_green_script() -> WorkloadScript {
     )
 }
 
+/// The registered verify profile WITH a pinned mutation table
+/// (MAMBO-3-51): the plane is profile-dispatched and version-pinned.
+const VERIFY_COMMANDS_MUTATION: &[u8] = br#"{"profile": "rust", "commands": [
+    {"argv": ["cargo", "fmt", "--check"], "cwd": "crates"},
+    {"argv": ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"], "cwd": "crates"},
+    {"argv": ["cargo", "test", "--workspace"], "cwd": "crates"}
+], "mutation": {"cargo_mutants_version": "27.1.0", "cwd": "crates"}}"#;
+
+/// A ticket declaring one mutation scope (a named function inside the
+/// declared deliverable paths), with an optional wall-time bound entry.
+fn mutation_ticket(bound: Option<&str>) -> String {
+    let bound_entry = bound.map_or_else(String::new, |entry| format!("- {entry}\n"));
+    format!(
+        "# Ticket\n\nDeliverable paths:\n- crates/demo/src/lib.rs\n\n\
+         Mutation policy:\n- crates/demo/src/lib.rs::controller\n{bound_entry}"
+    )
+}
+
+/// A verify harness whose stage reaches the mutation plane (MAMBO-3-51):
+/// three green commands, four steady inventory listings, the pinned
+/// cargo-mutants version probe, then the given per-scope runs — with the
+/// scripted `mutants.out` evidence seeded into the workspace. A scope run
+/// past the end of the step table observes the supervision deadline.
+fn mutation_harness(
+    scope_steps: &[(i32, &'static str)],
+    files: &'static [(&'static str, &'static str)],
+    ticket: &str,
+) -> Harness {
+    let mut steps = vec![
+        (0, ""),
+        (0, ""),
+        (0, ""),
+        (0, "alpha::keeps_working: test\n"),
+        (0, ""),
+        (0, "alpha::keeps_working: test\n"),
+        (0, ""),
+        (0, "cargo-mutants 27.1.0\n"),
+    ];
+    steps.extend_from_slice(scope_steps);
+    let script = WorkloadScript::ExitSequenceWithStdoutAndFiles {
+        steps: Vec::leak(steps),
+        files,
+    };
+    let mut harness = Harness::with_fixture("verify", script, fixture(), None);
+    let digest = harness.cas.seed(VERIFY_COMMANDS_MUTATION);
+    harness.inputs.insert("verify-command".to_owned(), digest);
+    seed_ticket(&mut harness, ticket);
+    harness
+}
+
 /// MAMBO-3-49: the deterministic verify stage runs the resolved profile's
 /// commands strictly in order with zero model interactions; a clean run
 /// (every command exits 0) persists a passing `verify-report.v1` whose
@@ -1440,6 +1523,14 @@ fn verify_stage_passes_only_when_green_and_clean_and_reports_output_digests() {
     // inventory listings as auditable command runs.
     assert_eq!(parsed["guard_findings"], serde_json::json!([]));
     assert_eq!(parsed["inventory_commands"].as_array().unwrap().len(), 4);
+    // MAMBO-3-51 AC3: a ticket with no `Mutation policy:` section skips
+    // the mutation plane, and the report says so explicitly.
+    assert_eq!(parsed["mutation"]["status"], "skipped");
+    assert_eq!(
+        parsed["mutation"]["reason"],
+        "the ticket declares no `Mutation policy:` section"
+    );
+    assert_eq!(parsed["mutation_commands"], serde_json::json!([]));
     let commands = parsed["commands"].as_array().unwrap();
     assert_eq!(commands.len(), 3);
     for command in commands {
@@ -1729,6 +1820,155 @@ fn verify_guard_fails_an_invalid_declared_fixture_with_distinct_findings() {
         .collect();
     assert!(rules.contains(&"fixture-git-repo"), "{rules:?}");
     assert!(rules.contains(&"fixture-ref"), "{rules:?}");
+}
+
+/// MAMBO-3-51 AC1: a green-and-clean candidate whose declared mutation
+/// scope leaves a surviving mutant FAILS the verify stage, with the
+/// survivor enumerated machine-readably — file, line, and mutation — in
+/// the report, after the pinned cargo-mutants runs restricted to the
+/// declared scope.
+#[test]
+fn verify_mutation_plane_fails_a_surviving_mutant_with_file_line_and_mutation() {
+    let mut harness = mutation_harness(
+        &[(2, "")],
+        &[
+            (
+                "crates/.mambo-mutants/0/mutants.out/missed.txt",
+                "demo/src/lib.rs:5:9: replace controller -> u32 with 0\n",
+            ),
+            ("crates/.mambo-mutants/0/mutants.out/timeout.txt", ""),
+            ("crates/.mambo-mutants/0/mutants.out/unviable.txt", ""),
+        ],
+        &mutation_ticket(None),
+    );
+    let report = harness.run().unwrap();
+
+    assert_eq!(report.verdict, StageVerdict::Fail);
+    // The pinned version was verified, then exactly one scoped run with
+    // the scope's file and function filters and its own output directory.
+    {
+        let state = harness.supervisor.state.borrow();
+        assert_eq!(
+            state.started_argv.len(),
+            9,
+            "7 green starts + probe + scope"
+        );
+        assert!(state.started_argv[7].contains(&"--version".to_owned()));
+        let scope_run = &state.started_argv[8];
+        assert!(scope_run.contains(&"mutants".to_owned()));
+        assert!(scope_run.contains(&"--file".to_owned()));
+        assert!(
+            scope_run.contains(&"demo/src/lib.rs".to_owned()),
+            "the scope path is relative to the mutation cwd: {scope_run:?}"
+        );
+        assert!(scope_run.contains(&"--re".to_owned()));
+        assert!(scope_run.contains(&"\\bcontroller\\b".to_owned()));
+        assert!(scope_run.contains(&".mambo-mutants/0".to_owned()));
+    }
+
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&harness.cas.objects[&report.artifacts[0].digest]).unwrap();
+    assert_eq!(parsed["verdict"], "fail");
+    // Every command stayed green — the surviving mutant is the failure.
+    for command in parsed["commands"].as_array().unwrap() {
+        assert_eq!(command["verdict"], "pass");
+    }
+    let findings = parsed["guard_findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0]["rule"], "mutant-survived");
+    assert_eq!(findings[0]["path"], "crates/demo/src/lib.rs");
+    assert_eq!(findings[0]["line"], 5);
+    let message = findings[0]["message"].as_str().unwrap();
+    assert!(
+        message.contains("replace controller -> u32 with 0"),
+        "{message}"
+    );
+    // The mutation section enumerates the survivor machine-readably.
+    assert_eq!(parsed["mutation"]["status"], "ran");
+    assert_eq!(parsed["mutation"]["cargo_mutants_version"], "27.1.0");
+    let scope = &parsed["mutation"]["scopes"][0];
+    assert_eq!(scope["path"], "crates/demo/src/lib.rs");
+    assert_eq!(scope["function"], "controller");
+    assert_eq!(scope["outcome"], "survivors");
+    assert_eq!(scope["missed"][0]["path"], "demo/src/lib.rs");
+    assert_eq!(scope["missed"][0]["line"], 5);
+    assert_eq!(
+        scope["missed"][0]["description"],
+        "demo/src/lib.rs:5:9: replace controller -> u32 with 0"
+    );
+    // The probe and the scoped run are auditable command runs.
+    assert_eq!(parsed["mutation_commands"].as_array().unwrap().len(), 2);
+    let detail = parsed["failure"].as_str().unwrap();
+    assert!(detail.contains("mutant-survived"), "{detail}");
+}
+
+/// MAMBO-3-51 AC2: the SAME declared scope with no surviving mutants
+/// PASSES, with the clean outcome recorded — and timeouts and unviable
+/// mutants reported, never silently dropped.
+#[test]
+fn verify_mutation_plane_passes_a_clean_scope_recording_zero_survivors() {
+    let mut harness = mutation_harness(
+        &[(3, "")],
+        &[
+            ("crates/.mambo-mutants/0/mutants.out/missed.txt", ""),
+            (
+                "crates/.mambo-mutants/0/mutants.out/timeout.txt",
+                "demo/src/lib.rs:9:1: replace helper -> bool with true\n",
+            ),
+            (
+                "crates/.mambo-mutants/0/mutants.out/unviable.txt",
+                "demo/src/lib.rs:12:1: replace helper -> ! with panic\n",
+            ),
+        ],
+        &mutation_ticket(None),
+    );
+    let report = harness.run().unwrap();
+
+    assert_eq!(report.verdict, StageVerdict::Pass);
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&harness.cas.objects[&report.artifacts[0].digest]).unwrap();
+    assert_eq!(parsed["verdict"], "pass");
+    assert_eq!(parsed["guard_findings"], serde_json::json!([]));
+    assert_eq!(parsed["mutation"]["status"], "ran");
+    let scope = &parsed["mutation"]["scopes"][0];
+    assert_eq!(scope["outcome"], "clean");
+    assert_eq!(scope["missed"], serde_json::json!([]), "zero survivors");
+    // Reported, never silently dropped.
+    assert_eq!(scope["timeouts"].as_array().unwrap().len(), 1);
+    assert_eq!(scope["unviable"].as_array().unwrap().len(), 1);
+}
+
+/// MAMBO-3-51 AC4: a declared scope whose run exceeds its declared
+/// wall-time bound FAILS the stage with the named `mutation-budget-exceeded`
+/// finding — never a partial silent pass.
+#[test]
+fn verify_mutation_plane_fails_a_scope_exceeding_its_declared_bound() {
+    // The step table ends before the scope run: its supervision observes
+    // the (artificially low) 1-second bound expiring.
+    let mut harness = mutation_harness(
+        &[],
+        &[],
+        &mutation_ticket(Some("wall-time bound: 1s — fixture bound")),
+    );
+    let report = harness.run().unwrap();
+
+    assert_eq!(report.verdict, StageVerdict::Fail);
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&harness.cas.objects[&report.artifacts[0].digest]).unwrap();
+    assert_eq!(parsed["verdict"], "fail");
+    let findings = parsed["guard_findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0]["rule"], "mutation-budget-exceeded");
+    assert_eq!(findings[0]["path"], "crates/demo/src/lib.rs");
+    let message = findings[0]["message"].as_str().unwrap();
+    assert!(message.contains("1s"), "{message}");
+    assert!(message.contains("never a pass"), "{message}");
+    // No partial pass is recorded for the interrupted scope.
+    let scope = &parsed["mutation"]["scopes"][0];
+    assert_eq!(scope["outcome"], "budget-exceeded");
+    assert!(scope.get("missed").is_none(), "no partial results");
+    let detail = parsed["failure"].as_str().unwrap();
+    assert!(detail.contains("mutation-budget-exceeded"), "{detail}");
 }
 
 /// SALSA-3-40 criteria 2 and 4 (gap #52, the SALSA-3-28 replay): a patch

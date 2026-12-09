@@ -6,6 +6,7 @@ pub mod checkpoint;
 pub mod declarations;
 pub mod execution;
 pub mod gitops;
+pub mod mutation;
 pub mod transcript;
 pub mod verify_guards;
 

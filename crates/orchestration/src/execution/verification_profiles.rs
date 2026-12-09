@@ -73,6 +73,18 @@ struct Registry {
 struct Entry {
     profile: String,
     commands: Vec<Command>,
+    /// MAMBO-3-51: pinned mutation tooling for this profile (Rust only).
+    #[serde(default)]
+    mutation: Option<MutationEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MutationEntry {
+    cargo_mutants_version: String,
+    cwd: String,
+    #[serde(default)]
+    default_wall_time_secs: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -117,11 +129,25 @@ pub fn resolve_verify_command(
             })
         })
         .collect();
-    let bytes = serde_json::to_vec(&serde_json::json!({
+    let mut command_object = serde_json::json!({
         "profile": entry.profile,
         "commands": commands,
-    }))
-    .map_err(|error| VerifyCommandError::Malformed(error.to_string()))?;
+    });
+    // MAMBO-3-51: the pinned mutation tooling travels beside the command
+    // list; absent registry entry = no mutation key (the runner then fails
+    // closed if a ticket declares a mutation policy anyway).
+    if let Some(mutation) = &entry.mutation {
+        let mut value = serde_json::json!({
+            "cargo_mutants_version": mutation.cargo_mutants_version,
+            "cwd": mutation.cwd,
+        });
+        if let Some(seconds) = mutation.default_wall_time_secs {
+            value["default_wall_time_secs"] = serde_json::json!(seconds);
+        }
+        command_object["mutation"] = value;
+    }
+    let bytes = serde_json::to_vec(&command_object)
+        .map_err(|error| VerifyCommandError::Malformed(error.to_string()))?;
     // Final validation through the runner's own strict parser: the exact
     // bytes persisted to CAS are the exact bytes the runner will accept.
     stage_runner::adapters::parse_verify_commands(&bytes)
@@ -300,5 +326,47 @@ cwd = "."
             assert_eq!(got_argv, argv);
             assert_eq!(command["cwd"], cwd);
         }
+        // MAMBO-3-51: the shipped registry pins the mutation plane's
+        // cargo-mutants version beside the profile entry.
+        let mutation = stage_runner::adapters::parse_verify_commands(&bytes)
+            .unwrap()
+            .mutation
+            .expect("shipped registry pins mutation tooling");
+        assert!(!mutation.cargo_mutants_version.is_empty());
+        assert_eq!(mutation.cwd, "crates");
+    }
+
+    /// MAMBO-3-51: a registry mutation table resolves into the
+    /// `verify-command.v1` mutation object; a malformed table fails closed.
+    #[test]
+    fn mutation_table_resolves_and_fails_closed_when_malformed() {
+        let registry = format!(
+            "{REGISTRY}\n[repositories.\"mario-guerra/mambo\".mutation]\n\
+             cargo_mutants_version = \"27.1.0\"\ncwd = \"crates\"\n\
+             default_wall_time_secs = 600\n"
+        );
+        let bytes = resolve_verify_command(registry.as_bytes(), "mario-guerra/mambo").unwrap();
+        let parsed = stage_runner::adapters::parse_verify_commands(&bytes).unwrap();
+        let mutation = parsed.mutation.unwrap();
+        assert_eq!(mutation.cargo_mutants_version, "27.1.0");
+        assert_eq!(mutation.cwd, "crates");
+        assert_eq!(mutation.default_wall_time_secs, Some(600));
+
+        let unknown_key = format!(
+            "{REGISTRY}\n[repositories.\"mario-guerra/mambo\".mutation]\n\
+             cargo_mutants_version = \"27.1.0\"\ncwd = \"crates\"\ntool = \"other\"\n"
+        );
+        assert!(matches!(
+            resolve_verify_command(unknown_key.as_bytes(), "mario-guerra/mambo"),
+            Err(VerifyCommandError::Malformed(_))
+        ));
+        let bad_cwd = format!(
+            "{REGISTRY}\n[repositories.\"mario-guerra/mambo\".mutation]\n\
+             cargo_mutants_version = \"27.1.0\"\ncwd = \"/abs\"\n"
+        );
+        assert!(matches!(
+            resolve_verify_command(bad_cwd.as_bytes(), "mario-guerra/mambo"),
+            Err(VerifyCommandError::InvalidCommand(_))
+        ));
     }
 }
