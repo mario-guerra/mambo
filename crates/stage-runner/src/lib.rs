@@ -8,6 +8,8 @@ pub mod execution;
 pub mod gitops;
 pub mod harness_spec;
 pub mod mutation;
+pub mod planning_artifact;
+pub mod skeleton;
 pub mod transcript;
 pub mod verify_guards;
 

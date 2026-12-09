@@ -38,6 +38,8 @@ use crate::declarations;
 use crate::gitops;
 use crate::harness_spec;
 use crate::mutation;
+use crate::planning_artifact;
+use crate::skeleton;
 use crate::transcript::{TranscriptRedactor, TranscriptStore, TranscriptTail, drain_with_tail};
 use crate::verify_guards;
 use crate::{FailureTaxonomy, RunnerConfig, budget_taxonomy, load_skill, sha256_artifact_ref};
@@ -284,6 +286,12 @@ pub enum ExecutionEvent {
     HarnessSpecMaterialized {
         files: Vec<String>,
     },
+    /// MAMBO-3-58: the code stage materialized a planning-shipped
+    /// `skeleton.v1` artifact into the builder's deliverable paths. The
+    /// attribute is the repo-relative skeleton paths, never their content.
+    SkeletonMaterialized {
+        files: Vec<String>,
+    },
     SandboxDestroyed,
 }
 
@@ -320,6 +328,7 @@ impl ExecutionEvent {
             Self::CheckpointResumed { .. } => "checkpoint_resumed",
             Self::CheckpointResumeFallback { .. } => "checkpoint_resume_fallback",
             Self::HarnessSpecMaterialized { .. } => "harness_spec_materialized",
+            Self::SkeletonMaterialized { .. } => "skeleton_materialized",
             Self::SandboxDestroyed => "sandbox_destroyed",
         }
     }
@@ -459,6 +468,10 @@ struct Prepared {
     /// order. Empty when no spec shipped — every pre-spec behaviour is
     /// then bit-identical.
     harness_spec: Vec<harness_spec::SpecFile>,
+    /// Parsed `skeleton.v1` files (MAMBO-3-58), in canonical path order.
+    /// Empty when no skeleton shipped — every pre-skeleton behaviour is
+    /// then bit-identical.
+    skeleton: Vec<skeleton::SkeletonFile>,
     aux_inputs: BTreeMap<String, Vec<u8>>,
 }
 
@@ -650,17 +663,23 @@ fn validate(request: &ExecutionRequest<'_>) -> Result<ExecStage, ExecutionFailur
             )));
         }
     }
-    // MAMBO-3-55: a harness spec is meaningful only where it is acted
-    // on — materialized for the builder (code) and hash-pinned against
-    // the candidate (verify). Any other stage fails closed rather than
-    // silently ignoring a shipped contract.
-    if request.inputs.contains_key(harness_spec::INPUT_NAME)
-        && !matches!(stage, ExecStage::Code | ExecStage::Verify)
-    {
-        return Err(tooling(format!(
-            "harness spec applies only to the code and verify stages, not {}",
-            contract.name.as_str()
-        )));
+    // MAMBO-3-55, MAMBO-3-58: a shipped planning contract — the harness
+    // spec (behavior) or the skeleton (shape) — is meaningful only where
+    // it is acted on: materialized for the builder (code) and pinned
+    // against the candidate (verify). Any other stage fails closed rather
+    // than silently ignoring it.
+    for (input, label) in [
+        (harness_spec::INPUT_NAME, "harness spec"),
+        (skeleton::INPUT_NAME, "skeleton"),
+    ] {
+        if request.inputs.contains_key(input)
+            && !matches!(stage, ExecStage::Code | ExecStage::Verify)
+        {
+            return Err(tooling(format!(
+                "{label} applies only to the code and verify stages, not {}",
+                contract.name.as_str()
+            )));
+        }
     }
     let declared: Vec<&str> = contract
         .inputs
@@ -730,6 +749,7 @@ fn prepare(
     let mut test_commands = None;
     let mut verify_commands = None;
     let mut harness_spec: Vec<harness_spec::SpecFile> = Vec::new();
+    let mut skeleton: Vec<skeleton::SkeletonFile> = Vec::new();
     let mut aux_inputs = BTreeMap::new();
     for (name, digest) in &request.inputs {
         if name == "workspace" {
@@ -759,6 +779,12 @@ fn prepare(
                 harness_spec = harness_spec::parse(&content)
                     .map_err(|error| ExecutionFailure::new(FailureTaxonomy::Format, error))?;
             }
+            // MAMBO-3-58: the planning-shipped compiling skeleton, parsed
+            // fail-closed on the same terms.
+            skeleton::INPUT_NAME => {
+                skeleton = skeleton::parse(&content)
+                    .map_err(|error| ExecutionFailure::new(FailureTaxonomy::Format, error))?;
+            }
             _ => {
                 aux_inputs.insert(name.clone(), content);
             }
@@ -781,12 +807,18 @@ fn prepare(
     // MAMBO-3-55: the code stage also receives the spec as read-only
     // stage input, so the builder can diff what landed in the workspace
     // against the artifact it came from.
+    // MAMBO-3-58: the shipped skeleton rides the same read-only path.
     if stage == ExecStage::Code {
-        for file in &harness_spec {
-            aux_inputs.insert(
-                format!("{}/{}", harness_spec::SPEC_DIR, file.path),
-                file.content.clone().into_bytes(),
-            );
+        for (directory, files) in [
+            (harness_spec::SPEC_DIR, &harness_spec),
+            (skeleton::SKELETON_DIR, &skeleton),
+        ] {
+            for file in files {
+                aux_inputs.insert(
+                    format!("{directory}/{}", file.path),
+                    file.content.clone().into_bytes(),
+                );
+            }
         }
     }
     Ok(Prepared {
@@ -796,6 +828,7 @@ fn prepare(
         test_commands,
         verify_commands,
         harness_spec,
+        skeleton,
         aux_inputs,
     })
 }
@@ -964,6 +997,32 @@ fn budget_stop_note(
     }
 }
 
+/// MAMBO-3-55, MAMBO-3-58: write one planning-shipped file set into the
+/// take's workspace at the declared repo-relative paths, verbatim, before
+/// the builder's first turn. Returns the paths written, in the artifact's
+/// canonical order, for the lifecycle event. `kind` names the artifact in
+/// any diagnostic; no file content ever reaches one.
+fn materialize_shipped_files(
+    workspace: &Path,
+    kind: &str,
+    files: &[planning_artifact::ShippedFile],
+) -> Result<Vec<String>, ExecutionFailure> {
+    let tooling = |detail: String| ExecutionFailure::new(FailureTaxonomy::Tooling, detail);
+    let mut written = Vec::with_capacity(files.len());
+    for file in files {
+        let path = workspace.join(&file.path);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|error| tooling(format!("cannot create {kind} dir: {error}")))?;
+        }
+        fs::write(&path, file.content.as_bytes()).map_err(|error| {
+            tooling(format!("cannot write {kind} file {:?}: {error}", file.path))
+        })?;
+        written.push(file.path.clone());
+    }
+    Ok(written)
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "single auditable lifecycle sequence; splitting would scatter the ordered protocol"
@@ -1067,29 +1126,32 @@ fn execute(
         }
     }
 
-    // MAMBO-3-55: materialize the shipped harness spec at its declared
-    // repo-relative paths, so the builder opens the stage against a
-    // workspace whose failing tests are already the contract. The bytes
-    // are the artifact's bytes; the verify stage re-derives the same
-    // content addresses from the candidate and fails any drift.
-    if stage == ExecStage::Code && !prepared.harness_spec.is_empty() {
-        let mut files = Vec::with_capacity(prepared.harness_spec.len());
-        for file in &prepared.harness_spec {
-            let path = workspace.join(&file.path);
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|error| tooling(format!("cannot create harness-spec dir: {error}")))?;
-            }
-            fs::write(&path, file.content.as_bytes()).map_err(|error| {
-                tooling(format!(
-                    "cannot write harness-spec file {:?}: {error}",
-                    file.path
-                ))
-            })?;
-            files.push(file.path.clone());
+    // MAMBO-3-55, MAMBO-3-58: materialize the shipped planning contracts
+    // at their declared repo-relative paths, so the builder opens the
+    // stage against a workspace whose failing tests are already the
+    // behavior contract and whose skeleton is already the architecture.
+    // The bytes are the artifacts' bytes; the verify stage re-derives the
+    // same content addresses (spec) and public surface (skeleton) from
+    // the candidate and fails any drift.
+    if stage == ExecStage::Code {
+        if !prepared.harness_spec.is_empty() {
+            let files = materialize_shipped_files(
+                &workspace,
+                harness_spec::SCHEMA_VERSION,
+                &prepared.harness_spec,
+            )?;
+            deps.events
+                .record(ExecutionEvent::HarnessSpecMaterialized { files });
         }
-        deps.events
-            .record(ExecutionEvent::HarnessSpecMaterialized { files });
+        if !prepared.skeleton.is_empty() {
+            let files = materialize_shipped_files(
+                &workspace,
+                skeleton::SCHEMA_VERSION,
+                &prepared.skeleton,
+            )?;
+            deps.events
+                .record(ExecutionEvent::SkeletonMaterialized { files });
+        }
     }
 
     let identity = StageIdentityValues {
@@ -2019,6 +2081,37 @@ fn run_verify_guards(
     findings.extend(verify_guards::spec_integrity_findings(
         &expected_spec,
         &candidate_spec,
+    ));
+
+    // MAMBO-3-58: the skeleton is the architecture. Every `pub` item the
+    // shipped skeleton declares must survive into the candidate with the
+    // same signature; bodies and private items are the builder's
+    // business. The surface is extracted from both sides by the same
+    // deterministic text pass, so a finding is reproducible from the
+    // bytes alone. The ticket's `Authorized skeleton changes:` block
+    // (TKT019) is the only escape hatch, parsed by exactly the parser
+    // intake lint enforces.
+    let expected_surface: BTreeMap<String, BTreeSet<skeleton::PublicItem>> = prepared
+        .skeleton
+        .iter()
+        .map(|file| (file.path.clone(), skeleton::public_surface(&file.content)))
+        .collect();
+    let candidate_surface: BTreeMap<String, BTreeSet<skeleton::PublicItem>> = prepared
+        .skeleton
+        .iter()
+        .filter_map(|file| {
+            let source = fs::read_to_string(workspace.join(&file.path)).ok()?;
+            Some((file.path.clone(), skeleton::public_surface(&source)))
+        })
+        .collect();
+    let authorized_changes: BTreeSet<String> =
+        contracts::ticket_lint::authorized_skeleton_changes(&ticket)
+            .into_iter()
+            .collect();
+    findings.extend(verify_guards::skeleton_surface_findings(
+        &expected_surface,
+        &candidate_surface,
+        &authorized_changes,
     ));
 
     // Diff-based guards over the materialized candidate patch.

@@ -24,6 +24,10 @@
     {
       "name": "harness-spec",
       "artifact_ref": "harness-spec.v1"
+    },
+    {
+      "name": "skeleton",
+      "artifact_ref": "skeleton.v1"
     }
   ],
   "expected_outputs": [

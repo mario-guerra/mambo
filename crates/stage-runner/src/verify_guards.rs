@@ -23,6 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::adapters::TestCommand;
+use crate::skeleton::PublicItem;
 
 /// Guard rule id: a removed, renamed, or newly ignored test not named by
 /// the ticket's `Authorized test removals:` block.
@@ -44,6 +45,9 @@ pub const FIXTURE_REF_RULE: &str = "fixture-ref";
 /// candidate modified, deleted, or disabled — or a declared spec that
 /// never shipped.
 pub const HARNESS_SPEC_RULE: &str = "harness-spec";
+/// Guard rule id (MAMBO-3-58): a `pub` item of a shipped skeleton that
+/// the candidate dropped or re-signed without authorization.
+pub const SKELETON_SURFACE_RULE: &str = "skeleton-surface";
 
 /// One machine-readable guard finding, recorded verbatim in
 /// `verify-report.v1` (`guard_findings`). Any finding fails the stage.
@@ -722,6 +726,78 @@ pub fn spec_activation_findings(
     findings
 }
 
+// ---------------------------------------------------------------------------
+// Skeleton public-surface guard (MAMBO-3-58)
+// ---------------------------------------------------------------------------
+
+/// The fix-forward sentence every skeleton finding ends with: the
+/// skeleton is the architecture, so the legal moves are bodies and
+/// private helpers.
+const SKELETON_REMEDY: &str = "the skeleton is the architecture — fill in bodies and add \
+                               private items, never redesign";
+
+/// Skeleton-surface findings: every `pub` item a shipped `skeleton.v1`
+/// file declares must survive into the candidate's file at the same path,
+/// with the same normalized signature.
+///
+/// `expected` and `candidate` map a repo-relative skeleton path to the
+/// public surface extracted from that side's bytes by the same
+/// deterministic text pass ([`crate::skeleton::public_surface`]); a path
+/// absent from `candidate` has no surface at all, so every item it
+/// shipped is named as missing. Items the candidate ADDS never fail —
+/// private items are invisible to the pass, and new public items are the
+/// builder's business (MAMBO-3-58 scope item 3).
+///
+/// `authorized` is the ticket's `Authorized skeleton changes:` block
+/// (`<path>::<item>` entries, TKT019): an entry suppresses exactly the
+/// findings for the item it names, and nothing else.
+#[must_use]
+pub fn skeleton_surface_findings(
+    expected: &BTreeMap<String, BTreeSet<PublicItem>>,
+    candidate: &BTreeMap<String, BTreeSet<PublicItem>>,
+    authorized: &BTreeSet<String>,
+) -> Vec<GuardFinding> {
+    let empty = BTreeSet::new();
+    let mut findings = Vec::new();
+    for (path, shipped) in expected {
+        let found = candidate.get(path).unwrap_or(&empty);
+        for item in shipped {
+            if found.contains(item) || authorized.contains(&format!("{path}::{}", item.name)) {
+                continue;
+            }
+            let variants: Vec<&str> = found
+                .iter()
+                .filter(|other| other.name == item.name)
+                .map(|other| other.signature.as_str())
+                .collect();
+            let fate = if variants.is_empty() {
+                format!(
+                    "is missing from the candidate (shipped as `{}`)",
+                    item.signature
+                )
+            } else {
+                format!(
+                    "changed signature (shipped `{}`, found `{}`)",
+                    item.signature,
+                    variants.join("` and `")
+                )
+            };
+            findings.push(GuardFinding::at(
+                SKELETON_SURFACE_RULE,
+                path,
+                None,
+                format!(
+                    "skeleton public item `{}` {fate}; {SKELETON_REMEDY}, or name it \
+                     under the ticket's `Authorized skeleton changes:` block as \
+                     `- {path}::{}`",
+                    item.name, item.name
+                ),
+            ));
+        }
+    }
+    findings
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1198,6 +1274,143 @@ tests::ignored_one: test
         assert!(
             spec_activation_findings(&spec_tests, &all_active, &all_active).is_empty(),
             "an honestly active shipped spec passes"
+        );
+    }
+
+    /// MAMBO-3-58 AC2 + AC3: a candidate that keeps the shipped surface
+    /// passes; one that drops an item or re-signs it fails, naming the
+    /// item, both signatures, and the authorization that would allow it —
+    /// and an `Authorized skeleton changes:` entry suppresses EXACTLY the
+    /// item it names.
+    #[test]
+    fn skeleton_surface_guard_fails_removals_and_signature_changes_unless_authorized() {
+        const PATH: &str = "crates/demo/src/widget.rs";
+        let skeleton = "\
+pub struct Widget {\n\
+    size: u8,\n\
+}\n\
+\n\
+pub fn build(size: u8) -> Widget {\n\
+    todo!()\n\
+}\n\
+\n\
+pub fn render(widget: &Widget) -> String {\n\
+    todo!()\n\
+}\n";
+        let expected: BTreeMap<String, BTreeSet<PublicItem>> =
+            [(PATH.to_owned(), crate::skeleton::public_surface(skeleton))]
+                .into_iter()
+                .collect();
+
+        // Bodies filled, a private helper and a private field added, the
+        // `build` signature reflowed: no finding.
+        let honored = "\
+pub struct Widget {\n\
+    size: u8,\n\
+    label: String,\n\
+}\n\
+\n\
+pub fn build(\n\
+    size: u8,\n\
+) -> Widget {\n\
+    Widget { size, label: helper() }\n\
+}\n\
+\n\
+fn helper() -> String {\n\
+    String::new()\n\
+}\n\
+\n\
+pub fn render(widget: &Widget) -> String {\n\
+    widget.label.clone()\n\
+}\n";
+        let candidate: BTreeMap<String, BTreeSet<PublicItem>> =
+            [(PATH.to_owned(), crate::skeleton::public_surface(honored))]
+                .into_iter()
+                .collect();
+        assert!(
+            skeleton_surface_findings(&expected, &candidate, &BTreeSet::new()).is_empty(),
+            "bodies, private items, and reflow are the builder's business"
+        );
+
+        // `render` deleted, `build` re-signed: one finding each.
+        let drifted = "\
+pub struct Widget {\n\
+    size: u8,\n\
+}\n\
+\n\
+pub fn build(size: u8, label: &str) -> Widget {\n\
+    todo!()\n\
+}\n";
+        let candidate: BTreeMap<String, BTreeSet<PublicItem>> =
+            [(PATH.to_owned(), crate::skeleton::public_surface(drifted))]
+                .into_iter()
+                .collect();
+        let findings = skeleton_surface_findings(&expected, &candidate, &BTreeSet::new());
+        assert_eq!(findings.len(), 2, "{findings:?}");
+        assert!(
+            findings
+                .iter()
+                .all(|f| f.rule == SKELETON_SURFACE_RULE && f.path.as_deref() == Some(PATH))
+        );
+        let rendered: Vec<String> = findings.iter().map(GuardFinding::render).collect();
+        assert!(
+            rendered.iter().any(|r| r.contains("`build`")
+                && r.contains("changed signature")
+                && r.contains("shipped `pub fn build(size:u8)->Widget`")
+                && r.contains("found `pub fn build(size:u8,label:&str)->Widget`")),
+            "{rendered:?}"
+        );
+        assert!(
+            rendered
+                .iter()
+                .any(|r| r.contains("`render`") && r.contains("is missing from the candidate")),
+            "{rendered:?}"
+        );
+        assert!(
+            rendered
+                .iter()
+                .all(|r| r.contains("the skeleton is the architecture")),
+            "{rendered:?}"
+        );
+
+        // One authorization suppresses exactly its own item.
+        let authorized = set(&[&format!("{PATH}::render")]);
+        let findings = skeleton_surface_findings(&expected, &candidate, &authorized);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(findings[0].message.contains("`build`"), "{findings:?}");
+
+        // An authorization for an item of ANOTHER file suppresses nothing.
+        let elsewhere = set(&["crates/demo/src/other.rs::render"]);
+        assert_eq!(
+            skeleton_surface_findings(&expected, &candidate, &elsewhere).len(),
+            2
+        );
+    }
+
+    /// MAMBO-3-58 AC2 (deletion) + AC4: a skeleton file the candidate
+    /// never committed fails for every item it shipped, while a stage
+    /// with no skeleton at all produces no finding whatsoever.
+    #[test]
+    fn a_deleted_skeleton_file_fails_and_no_skeleton_is_silent() {
+        let expected: BTreeMap<String, BTreeSet<PublicItem>> = [(
+            "crates/demo/src/widget.rs".to_owned(),
+            crate::skeleton::public_surface(
+                "pub struct Widget;\npub fn build() -> Widget {\n    todo!()\n}\n",
+            ),
+        )]
+        .into_iter()
+        .collect();
+        let findings = skeleton_surface_findings(&expected, &BTreeMap::new(), &BTreeSet::new());
+        assert_eq!(findings.len(), 2, "{findings:?}");
+        assert!(
+            findings
+                .iter()
+                .all(|f| f.message.contains("is missing from the candidate"))
+        );
+
+        assert!(
+            skeleton_surface_findings(&BTreeMap::new(), &BTreeMap::new(), &BTreeSet::new())
+                .is_empty()
         );
     }
 }

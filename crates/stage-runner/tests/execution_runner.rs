@@ -26,6 +26,7 @@ use stage_runner::execution::{
 };
 use stage_runner::harness_spec;
 use stage_runner::sha256_artifact_ref;
+use stage_runner::skeleton;
 use stage_runner::transcript::{
     REDACTION_MASK, TRANSCRIPT_CAP_BYTES, TRUNCATION_MARKER, TranscriptSink, TranscriptStore,
     TranscriptTail, drain_with_tail,
@@ -3309,4 +3310,397 @@ fn a_malformed_harness_spec_artifact_fails_closed_before_provisioning() {
     let detail = failure(harness.run().unwrap_err());
     assert_eq!(detail.taxonomy, FailureTaxonomy::Format);
     assert!(harness.event_names().is_empty(), "no lifecycle started");
+}
+
+// ---------------------------------------------------------------------------
+// MAMBO-3-58: skeleton-first code stage
+// ---------------------------------------------------------------------------
+
+/// The pilot ticket's shipped skeleton: module layout, a type, and two
+/// signatures with `todo!()` bodies — the architecture, decided at
+/// planning time.
+const SKELETON_SOURCE: &str = "\
+//! Shipped skeleton: the widget builder's architecture.\n\
+\n\
+/// The builder's product.\n\
+pub struct Widget {\n\
+    size: u8,\n\
+}\n\
+\n\
+pub fn build(size: u8) -> Widget {\n\
+    todo!()\n\
+}\n\
+\n\
+pub fn render(widget: &Widget) -> String {\n\
+    todo!()\n\
+}\n";
+
+/// The builder's candidate: every body filled, a private helper and a
+/// private field added, one signature reflowed. Nothing public moved.
+const SKELETON_FILLED: &str = "\
+//! The widget builder.\n\
+\n\
+/// The builder's product.\n\
+pub struct Widget {\n\
+    size: u8,\n\
+    label: String,\n\
+}\n\
+\n\
+fn label_for(size: u8) -> String {\n\
+    format!(\"widget-{size}\")\n\
+}\n\
+\n\
+pub fn build(\n\
+    size: u8,\n\
+) -> Widget {\n\
+    Widget { size, label: label_for(size) }\n\
+}\n\
+\n\
+pub fn render(widget: &Widget) -> String {\n\
+    widget.label.clone()\n\
+}\n";
+
+const SKELETON_PATH: &str = "crates/demo/src/widget.rs";
+
+/// Canonical `skeleton.v1` bytes shipping `files`.
+fn skeleton_artifact(files: &[(&str, &str)]) -> Vec<u8> {
+    let shipped: Vec<skeleton::SkeletonFile> = files
+        .iter()
+        .map(|(path, content)| skeleton::SkeletonFile {
+            path: (*path).to_owned(),
+            content: (*content).to_owned(),
+        })
+        .collect();
+    skeleton::to_artifact_bytes(&shipped)
+}
+
+/// The pilot ticket, optionally carrying authorized skeleton changes.
+fn skeleton_ticket(authorized: &[&str]) -> String {
+    let mut ticket = format!("# Ticket\n\nDeliverable paths:\n- {SKELETON_PATH}\n");
+    if !authorized.is_empty() {
+        ticket.push_str("\nAuthorized skeleton changes:\n");
+        for entry in authorized {
+            ticket.push_str(&format!("- {entry}\n"));
+        }
+    }
+    ticket
+}
+
+/// A verify harness whose candidate commits `candidate` at the skeleton
+/// path and whose stage receives the pristine shipped skeleton.
+fn skeleton_verify_harness(candidate: &str, authorized: &[&str]) -> Harness {
+    let fixture = fixture();
+    let patch = patch_bundle_with(&fixture, &[(SKELETON_PATH, candidate)]);
+    let mut harness = verify_harness_with(steady_green_script(), fixture, Some(patch));
+    let digest = harness
+        .cas
+        .seed(&skeleton_artifact(&[(SKELETON_PATH, SKELETON_SOURCE)]));
+    harness.inputs.insert("skeleton".to_owned(), digest);
+    seed_ticket(&mut harness, &skeleton_ticket(authorized));
+    harness
+}
+
+/// The guard findings of a finished verify stage, by rule.
+fn guard_findings(
+    harness: &Harness,
+    report: &stage_runner::execution::ExecutionReport,
+    rule: &str,
+) -> Vec<serde_json::Value> {
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&harness.cas.objects[&report.artifacts[0].digest]).unwrap();
+    parsed["guard_findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|finding| finding["rule"] == rule)
+        .cloned()
+        .collect()
+}
+
+/// MAMBO-3-58 AC1: the code stage materializes a planning-shipped
+/// skeleton into the builder's DELIVERABLE path verbatim — and keeps a
+/// byte-identical read-only copy under the stage input dir — before the
+/// agent's first token, recording the paths as an event.
+#[test]
+fn code_stage_materializes_a_shipped_skeleton_before_the_agent_starts() {
+    let mut harness = Harness::new("code", WorkloadScript::CommitAndSucceed);
+    let digest = harness
+        .cas
+        .seed(&skeleton_artifact(&[(SKELETON_PATH, SKELETON_SOURCE)]));
+    harness.inputs.insert("skeleton".to_owned(), digest);
+
+    harness.run().unwrap();
+
+    let state = harness.supervisor.state.borrow();
+    let workspace_copy = state
+        .observed_workspace
+        .get(SKELETON_PATH)
+        .expect("the skeleton is in the workspace at its deliverable path");
+    assert_eq!(
+        workspace_copy.as_slice(),
+        SKELETON_SOURCE.as_bytes(),
+        "materialized verbatim"
+    );
+    let input_copy = state
+        .observed_workspace
+        .get(&format!(".mambo-stage-input/skeleton/{SKELETON_PATH}"))
+        .expect("the skeleton is also a read-only stage input");
+    assert_eq!(input_copy.as_slice(), SKELETON_SOURCE.as_bytes());
+    // Both copies carry exactly the artifact's content address (AC1:
+    // digest-checked).
+    let expected = sha256_artifact_ref(SKELETON_SOURCE.as_bytes());
+    assert_eq!(sha256_artifact_ref(workspace_copy), expected);
+    assert_eq!(sha256_artifact_ref(input_copy), expected);
+    // It landed in the deliverable tree, not the test tree.
+    assert!(
+        state
+            .observed_workspace
+            .keys()
+            .all(|path| !path.contains("/tests/")),
+        "a skeleton ships deliverables, never tests"
+    );
+    drop(state);
+
+    assert!(
+        harness.event_names().contains(&"skeleton_materialized"),
+        "{:?}",
+        harness.event_names()
+    );
+}
+
+/// MAMBO-3-58 AC2 (passing half) and scope item 5, end to end: the
+/// skeleton the code stage materialized is the one the builder fills, and
+/// a candidate that only filled bodies and added private items passes the
+/// verify stage with no findings.
+#[test]
+fn the_pilot_skeleton_ticket_runs_from_code_stage_to_a_green_verify() {
+    // Code stage: the builder opens the take against the shipped skeleton.
+    let mut code = Harness::new("code", WorkloadScript::CommitAndSucceed);
+    let digest = code
+        .cas
+        .seed(&skeleton_artifact(&[(SKELETON_PATH, SKELETON_SOURCE)]));
+    code.inputs.insert("skeleton".to_owned(), digest);
+    code.run().unwrap();
+    let materialized =
+        String::from_utf8(code.supervisor.state.borrow().observed_workspace[SKELETON_PATH].clone())
+            .unwrap();
+
+    // The builder's candidate keeps exactly that public surface.
+    assert_eq!(
+        skeleton::public_surface(&materialized),
+        skeleton::public_surface(SKELETON_FILLED),
+        "filling bodies and adding private items leaves the architecture intact"
+    );
+
+    // Verify stage: green commands, and no guard has anything to say.
+    let mut harness = skeleton_verify_harness(SKELETON_FILLED, &[]);
+    let report = harness.run().unwrap();
+
+    assert_eq!(report.verdict, StageVerdict::Pass);
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&harness.cas.objects[&report.artifacts[0].digest]).unwrap();
+    assert_eq!(parsed["verdict"], "pass");
+    assert_eq!(parsed["guard_findings"], serde_json::json!([]));
+}
+
+/// MAMBO-3-58 AC2 (removal): a green candidate that dropped a `pub` item
+/// the skeleton declared FAILs verify, naming the item, the path, and the
+/// `skeleton-surface` rule.
+#[test]
+fn verify_fails_a_candidate_that_dropped_a_skeleton_public_item() {
+    let dropped = SKELETON_FILLED.replace("pub fn render", "fn render");
+    let mut harness = skeleton_verify_harness(&dropped, &[]);
+    let report = harness.run().unwrap();
+
+    assert_eq!(report.verdict, StageVerdict::Fail);
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&harness.cas.objects[&report.artifacts[0].digest]).unwrap();
+    // Every verification command was green: the skeleton guard is the
+    // failure.
+    for command in parsed["commands"].as_array().unwrap() {
+        assert_eq!(command["verdict"], "pass");
+    }
+    let findings = guard_findings(&harness, &report, "skeleton-surface");
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0]["path"], SKELETON_PATH);
+    let message = findings[0]["message"].as_str().unwrap();
+    assert!(message.contains("`render`"), "{message}");
+    assert!(
+        message.contains("is missing from the candidate"),
+        "{message}"
+    );
+    assert!(
+        message.contains("the skeleton is the architecture"),
+        "{message}"
+    );
+    let detail = parsed["failure"].as_str().unwrap();
+    assert!(detail.contains(SKELETON_PATH), "{detail}");
+}
+
+/// MAMBO-3-58 AC2 (signature): a green candidate that re-signed a shipped
+/// `pub` item FAILs verify with both signatures named — the redesign the
+/// plan did not call for, caught at the stage instead of three stages
+/// later.
+#[test]
+fn verify_fails_a_candidate_that_changed_a_skeleton_signature() {
+    let resigned = SKELETON_FILLED.replace(
+        "pub fn render(widget: &Widget)",
+        "pub fn render(widget: Widget)",
+    );
+    let mut harness = skeleton_verify_harness(&resigned, &[]);
+    let report = harness.run().unwrap();
+
+    assert_eq!(report.verdict, StageVerdict::Fail);
+    let findings = guard_findings(&harness, &report, "skeleton-surface");
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    let message = findings[0]["message"].as_str().unwrap();
+    assert!(message.contains("`render`"), "{message}");
+    assert!(message.contains("changed signature"), "{message}");
+    assert!(
+        message.contains("shipped `pub fn render(widget:&Widget)->String`"),
+        "{message}"
+    );
+    assert!(
+        message.contains("found `pub fn render(widget:Widget)->String`"),
+        "{message}"
+    );
+}
+
+/// MAMBO-3-58 AC3: an `Authorized skeleton changes:` entry suppresses
+/// EXACTLY the failure it names — the other drift still fails the stage.
+#[test]
+fn authorized_skeleton_changes_suppress_exactly_the_named_item() {
+    let drifted = SKELETON_FILLED
+        .replace("pub fn render", "fn render")
+        .replace("pub fn build(", "pub fn build(label: &str, ");
+
+    // Unauthorized: both the dropped item and the re-signed one fail.
+    let mut harness = skeleton_verify_harness(&drifted, &[]);
+    let report = harness.run().unwrap();
+    assert_eq!(report.verdict, StageVerdict::Fail);
+    assert_eq!(
+        guard_findings(&harness, &report, "skeleton-surface").len(),
+        2
+    );
+
+    // One authorization: exactly its own finding disappears.
+    let mut harness = skeleton_verify_harness(&drifted, &[&format!("{SKELETON_PATH}::render")]);
+    let report = harness.run().unwrap();
+    assert_eq!(report.verdict, StageVerdict::Fail);
+    let findings = guard_findings(&harness, &report, "skeleton-surface");
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(
+        findings[0]["message"].as_str().unwrap().contains("`build`"),
+        "{findings:?}"
+    );
+
+    // Both authorized: the stage passes clean.
+    let mut harness = skeleton_verify_harness(
+        &drifted,
+        &[
+            &format!("{SKELETON_PATH}::build"),
+            &format!("{SKELETON_PATH}::render"),
+        ],
+    );
+    let report = harness.run().unwrap();
+    assert_eq!(report.verdict, StageVerdict::Pass);
+    assert!(guard_findings(&harness, &report, "skeleton-surface").is_empty());
+}
+
+/// MAMBO-3-58 AC3 (fail-closed half): an authorization the ticket lint
+/// would reject (TKT019) is never honored by the guard.
+#[test]
+fn a_malformed_authorization_entry_suppresses_nothing() {
+    let dropped = SKELETON_FILLED.replace("pub fn render", "fn render");
+    let mut harness =
+        skeleton_verify_harness(&dropped, &["crates/demo/src/widget.rs::Widget::render"]);
+    let report = harness.run().unwrap();
+
+    assert_eq!(report.verdict, StageVerdict::Fail);
+    assert_eq!(
+        guard_findings(&harness, &report, "skeleton-surface").len(),
+        1
+    );
+}
+
+/// MAMBO-3-58 AC4: a ticket with no skeleton runs exactly as before — no
+/// skeleton event, no skeleton input directory, and an unchanged event
+/// sequence. Adoption is opt-in per ticket, never retroactive.
+#[test]
+fn a_code_stage_without_a_skeleton_is_bit_identical_to_pre_skeleton_runs() {
+    let mut baseline = Harness::new("code", WorkloadScript::CommitAndSucceed);
+    baseline.run().unwrap();
+    let baseline_events = baseline.event_names();
+
+    let mut harness = Harness::new("code", WorkloadScript::CommitAndSucceed);
+    harness.run().unwrap();
+
+    assert_eq!(harness.event_names(), baseline_events);
+    assert!(!harness.event_names().contains(&"skeleton_materialized"));
+    let state = harness.supervisor.state.borrow();
+    assert!(
+        !state
+            .observed_workspace
+            .keys()
+            .any(|path| path.contains("skeleton")),
+        "no skeleton directory exists"
+    );
+}
+
+/// MAMBO-3-58 AC4 (verify half): a verify stage with no skeleton input
+/// produces no skeleton finding, whatever the candidate's public items
+/// do.
+#[test]
+fn a_verify_stage_without_a_skeleton_never_reports_a_surface_finding() {
+    let fixture = fixture();
+    let patch = patch_bundle_with(&fixture, &[(SKELETON_PATH, "fn only_private() {}\n")]);
+    let mut harness = verify_harness_with(steady_green_script(), fixture, Some(patch));
+    seed_ticket(&mut harness, &skeleton_ticket(&[]));
+
+    let report = harness.run().unwrap();
+
+    assert_eq!(report.verdict, StageVerdict::Pass);
+    assert!(guard_findings(&harness, &report, "skeleton-surface").is_empty());
+}
+
+/// MAMBO-3-58: a skeleton is accepted only where it is acted on. A review
+/// stage handed one fails closed at validation rather than silently
+/// ignoring a shipped architecture.
+#[test]
+fn a_skeleton_applies_only_to_the_code_and_verify_stages() {
+    let mut harness = Harness::new("review", WorkloadScript::ReviewAndSucceed);
+    let digest = harness
+        .cas
+        .seed(&skeleton_artifact(&[(SKELETON_PATH, SKELETON_SOURCE)]));
+    harness.inputs.insert("skeleton".to_owned(), digest);
+
+    let detail = failure(harness.run().unwrap_err());
+    assert_eq!(detail.taxonomy, FailureTaxonomy::Tooling);
+    assert!(
+        detail
+            .detail
+            .contains("skeleton applies only to the code and verify stages"),
+        "{}",
+        detail.detail
+    );
+    assert!(harness.event_names().is_empty(), "no lifecycle started");
+}
+
+/// MAMBO-3-58: a malformed `skeleton.v1` artifact — including a
+/// well-formed artifact of ANOTHER kind — is refused as a FORMAT failure
+/// before any workspace is provisioned.
+#[test]
+fn a_malformed_skeleton_artifact_fails_closed_before_provisioning() {
+    for bytes in [
+        br#"{"schema_version": "skeleton.v1", "files": []}"#.to_vec(),
+        spec_artifact(&[(SKELETON_PATH, SKELETON_SOURCE)]),
+    ] {
+        let mut harness = Harness::new("code", WorkloadScript::CommitAndSucceed);
+        let digest = harness.cas.seed(&bytes);
+        harness.inputs.insert("skeleton".to_owned(), digest);
+
+        let detail = failure(harness.run().unwrap_err());
+        assert_eq!(detail.taxonomy, FailureTaxonomy::Format);
+        assert!(harness.event_names().is_empty(), "no lifecycle started");
+    }
 }

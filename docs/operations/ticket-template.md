@@ -192,10 +192,10 @@ justification.>
 
 ### Test-integrity declarations
 
-Five optional declaration blocks (MAMBO-3-50, MAMBO-3-51, MAMBO-3-55,
-MAMBO-3-66) carry the planning-time human decisions the deterministic
-verify stage and plan review (Gate D) enforce. A block opens with a
-line whose trimmed text is exactly the marker shown
+Six optional declaration blocks (MAMBO-3-50, MAMBO-3-51, MAMBO-3-55,
+MAMBO-3-66, MAMBO-3-58) carry the planning-time human decisions the
+deterministic verify stage and plan review (Gate D) enforce. A block
+opens with a line whose trimmed text is exactly the marker shown
 below and consists of the `- ` list items immediately following it; the
 first non-list line ends the block. Fenced code blocks never open or
 feed a block, so prose citing a marker in backticks is inert. All blocks
@@ -267,6 +267,25 @@ is present.
   is an intake finding and never counts as coverage. No block means
   the ticket behaves exactly as it did before invariant stamping —
   adoption follows the requirements document, program by program.
+- **[TKT019]** An `Authorized skeleton changes:` block, when present,
+  MUST list at least one entry, and every entry MUST name one shipped
+  skeleton item as `<repo-relative .rs path>::<item name>` — a
+  normalized path ending in `.rs`, `::`, and a single identifier
+  (e.g. `- crates/demo/src/widget.rs::render`) — and nothing else.
+  The block is the single human escape hatch the verify stage's
+  skeleton-surface guard honors. A `skeleton.v1` planning artifact
+  ships a COMPILING skeleton — module layout, type definitions,
+  signatures with `todo!()` bodies, stubbed trait impls — which the
+  code stage materializes verbatim into the ticket's deliverable paths
+  before the builder's first token. The verify stage then re-extracts
+  the skeleton's public surface (`pub` item names and their normalized
+  signature lines, by a deterministic text pass) from the candidate: a
+  `pub` item that is missing, renamed, visibility-narrowed, or
+  re-signed fails verify under the `skeleton-surface` rule unless this
+  block names it. Bodies and private items are always the builder's
+  business, and new public items never fail. No block, and no shipped
+  skeleton, means the stage behaves exactly as it did before
+  skeleton-first planning — adoption is opt-in per ticket.
 
 ## 3. Guidance (not mechanically checked)
 

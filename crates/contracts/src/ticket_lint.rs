@@ -141,6 +141,16 @@ pub const HARNESS_SPEC_MARKER: &str = "Harness spec:";
 /// behave exactly as before.
 pub const INVARIANT_STAMP_MARKER: &str = "Invariants:";
 
+/// The TKT019 marker line (MAMBO-3-58): opens the optional
+/// authorized-skeleton-changes block. A `skeleton.v1` planning artifact
+/// ships a compiling skeleton into the ticket's deliverable paths and the
+/// verify stage pins its public surface against the candidate; this block
+/// is the single human escape hatch that guard honors, naming one shipped
+/// `pub` item per entry as `<repo-relative .rs path>::<item name>`. Its
+/// shape is lint-enforced at intake and parsed identically by the guard
+/// ([`authorized_skeleton_changes`]).
+pub const AUTHORIZED_SKELETON_CHANGES_MARKER: &str = "Authorized skeleton changes:";
+
 const SPRINT: &str = "**Sprint:**";
 const PRIORITY: &str = "**Priority:**";
 const EFFORT: &str = "**Effort:**";
@@ -331,6 +341,17 @@ pub static RULES: &[Rule] = &[
                  using the ids the program's requirements document declares under \
                  `Named invariants:`",
         check: check_invariant_stamps,
+    },
+    Rule {
+        id: "TKT019",
+        requirement: "An `Authorized skeleton changes:` block, when present, MUST \
+                      list at least one entry, and every entry MUST name one shipped \
+                      skeleton item as `<repo-relative .rs path>::<item name>` — a \
+                      normalized path and a single identifier — and nothing else.",
+        remedy: "name each authorized change as `- <path.rs>::<pub item name>`, one \
+                 shipped skeleton item per line, directly under the `Authorized \
+                 skeleton changes:` marker",
+        check: check_authorized_skeleton_changes,
     },
 ];
 
@@ -1866,6 +1887,63 @@ fn check_authorized_test_removals(source: &TicketSource) -> Vec<Finding> {
     findings
 }
 
+/// `text` is one authorized skeleton change: a normalized repo-relative
+/// Rust source path, `::`, and the single identifier of a `pub` item the
+/// shipped skeleton declares. Split at the FIRST `::` — a repo-relative
+/// path never contains one, and the item name is one segment, so the cut
+/// is unambiguous.
+fn skeleton_change_entry(text: &str) -> Option<(&str, &str)> {
+    let (path, item) = text.split_once("::")?;
+    let named = !item.is_empty() && item.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    (is_repo_relative_path(path) && path.ends_with(".rs") && named).then_some((path, item))
+}
+
+/// The well-formed entries of every `Authorized skeleton changes:` block
+/// in `content` (MAMBO-3-58), each rendered `<path>::<item>` — the exact
+/// list the verify stage's skeleton-surface guard consumes. Malformed
+/// entries are TKT018 intake findings and are never silently honored
+/// here: the guard stays fail-closed on anything the lint would reject.
+#[must_use]
+pub fn authorized_skeleton_changes(content: &str) -> Vec<String> {
+    let source = TicketSource::parse(content);
+    declaration_blocks(&source, AUTHORIZED_SKELETON_CHANGES_MARKER)
+        .iter()
+        .flat_map(|block| block.entries.iter())
+        .filter(|entry| skeleton_change_entry(entry.payload).is_some())
+        .map(|entry| entry.payload.to_owned())
+        .collect()
+}
+
+fn check_authorized_skeleton_changes(source: &TicketSource) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    for block in declaration_blocks(source, AUTHORIZED_SKELETON_CHANGES_MARKER) {
+        if block.entries.is_empty() {
+            findings.push(Finding::new(
+                block.marker_line,
+                1,
+                format!(
+                    "`{AUTHORIZED_SKELETON_CHANGES_MARKER}` block authorizes no change; \
+                     name one shipped skeleton item per line or drop the block"
+                ),
+            ));
+        }
+        for entry in &block.entries {
+            if skeleton_change_entry(entry.payload).is_none() {
+                findings.push(Finding::new(
+                    entry.line,
+                    1,
+                    format!(
+                        "{:?} does not name a shipped skeleton item \
+                         (`<repo-relative .rs path>::<item name>`)",
+                        entry.payload
+                    ),
+                ));
+            }
+        }
+    }
+    findings
+}
+
 fn check_deliverable_paths(source: &TicketSource) -> Vec<Finding> {
     let mut findings = Vec::new();
     for block in declaration_blocks(source, DELIVERABLE_PATHS_MARKER) {
@@ -2845,6 +2923,16 @@ None. This fixture stubs no external boundary.
         )
     }
 
+    /// MAMBO-3-58: a ticket carrying the authorized-skeleton-changes
+    /// block, the escape hatch the skeleton-surface guard honors.
+    fn with_authorized_skeleton_changes(entries: &str) -> String {
+        CONFORMING.replacen(
+            "## 4. Out of scope",
+            &format!("{AUTHORIZED_SKELETON_CHANGES_MARKER}\n{entries}\n## 4. Out of scope"),
+            1,
+        )
+    }
+
     /// MAMBO-3-66 AC4: a well-formed `Invariants:` block lints clean and
     /// parses to exactly the stamped ids, in source order.
     #[test]
@@ -2896,6 +2984,75 @@ None. This fixture stubs no external boundary.
         assert!(stamped_invariants(CONFORMING).is_empty());
         assert!(
             stamped_invariants("see the `Invariants:` section\n- INV-1\n").is_empty(),
+            "prose citing the marker in backticks never opens a block"
+        );
+    }
+
+    /// MAMBO-3-58 AC3 (lint half): a block naming shipped skeleton items
+    /// lints clean and parses to exactly those entries.
+    #[test]
+    fn tkt019_accepts_well_formed_authorized_skeleton_changes() {
+        let content = with_authorized_skeleton_changes(
+            "- crates/demo/src/widget.rs::build\n- crates/demo/src/widget.rs::Widget\n",
+        );
+        assert_eq!(lint_ticket(&content), Vec::new());
+        assert_eq!(
+            authorized_skeleton_changes(&content),
+            vec![
+                "crates/demo/src/widget.rs::build".to_owned(),
+                "crates/demo/src/widget.rs::Widget".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn tkt019_refuses_malformed_and_empty_authorized_skeleton_changes() {
+        for malformed in [
+            "- crates/demo/src/widget.rs\n",
+            "- ../escape.rs::build\n",
+            "- crates/demo/src/widget.md::build\n",
+            "- crates/demo/src/widget.rs::Widget::build\n",
+            "- crates/demo/src/widget.rs::\n",
+        ] {
+            let content = with_authorized_skeleton_changes(malformed);
+            let findings = lint_ticket(&content);
+            assert_eq!(findings.len(), 1, "{malformed:?} -> {findings:?}");
+            assert_eq!(findings[0].rule, "TKT019");
+            assert!(
+                findings[0]
+                    .message
+                    .contains("does not name a shipped skeleton item"),
+                "{:?}",
+                findings[0].message
+            );
+            assert!(
+                authorized_skeleton_changes(&content).is_empty(),
+                "a lint-refused entry is never honored as an authorization"
+            );
+        }
+
+        let empty = with_authorized_skeleton_changes("");
+        let findings = lint_ticket(&empty);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].rule, "TKT019");
+        assert!(
+            findings[0].message.contains("authorizes no change"),
+            "{:?}",
+            findings[0].message
+        );
+    }
+
+    /// MAMBO-3-58 AC4 (lint half): a ticket without the section is
+    /// unchanged — no rule fires and nothing is authorized.
+    #[test]
+    fn tickets_without_an_authorized_skeleton_changes_section_are_unaffected() {
+        assert_eq!(lint_ticket(CONFORMING), Vec::new());
+        assert!(authorized_skeleton_changes(CONFORMING).is_empty());
+        assert!(
+            authorized_skeleton_changes(
+                "see the `Authorized skeleton changes:` section\n- a.rs::b\n"
+            )
+            .is_empty(),
             "prose citing the marker in backticks never opens a block"
         );
     }

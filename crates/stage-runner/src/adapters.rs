@@ -15,6 +15,7 @@ use std::path::{Component, Path};
 use model_gateway::wire_profile;
 
 use crate::harness_spec::SPEC_DIR as HARNESS_SPEC_DIR;
+use crate::skeleton::SKELETON_DIR;
 
 /// Workspace-relative directory the runner materializes non-patch inputs
 /// into before launch (ticket, review findings, prior diffs).
@@ -374,6 +375,48 @@ pub fn build_instructions(
              copies of the shipped bytes are also available under \
              {CONTAINER_WORKSPACE}/{INPUT_DIR}/{HARNESS_SPEC_DIR}/ for \
              reference.\n"
+        ));
+    }
+    // MAMBO-3-58: a planning-shipped skeleton already sits in the
+    // deliverable paths. It is the architecture — framed here so the
+    // builder fills bodies instead of redesigning the structure the plan
+    // called for.
+    let skeleton_files: Vec<&str> = input_names
+        .iter()
+        .filter_map(|name| name.strip_prefix(&format!("{SKELETON_DIR}/")))
+        .collect();
+    if !skeleton_files.is_empty() {
+        instructions.push_str(
+            "\n## Shipped skeleton (the architecture)\n\
+             This ticket ships a compiling skeleton. These files are \
+             ALREADY in your workspace at their final paths:\n",
+        );
+        for path in &skeleton_files {
+            instructions.push_str(&format!("- {path}\n"));
+        }
+        instructions.push_str(&format!(
+            "The skeleton IS the architecture: the module layout, the type \
+             definitions, the function signatures and the stubbed trait \
+             impls are decided.\n\
+             Rules, enforced mechanically by the verify stage:\n\
+             - Fill in the bodies — replace every `todo!()` with real \
+             production code.\n\
+             - You MAY add private items freely: private helpers, private \
+             types, private fields, private modules. You MAY add new public \
+             items the work needs.\n\
+             - Do NOT delete a `pub` item the skeleton declares, rename it, \
+             narrow its visibility, or change its signature. The verify \
+             stage re-extracts the skeleton's public surface from your \
+             candidate and fails the stage, naming the item, on any \
+             difference.\n\
+             - Never redesign. If the skeleton looks wrong, say so in your \
+             summary and implement it as shipped — a deliberate change is a \
+             planning decision, carried by the ticket's `Authorized \
+             skeleton changes:` block.\n\
+             - Commit these files, with bodies filled, as part of your \
+             change. Verbatim copies of the shipped bytes are also \
+             available under {CONTAINER_WORKSPACE}/{INPUT_DIR}/{SKELETON_DIR}/ \
+             for reference.\n"
         ));
     }
     if matches!(stage_name, "code" | "fix")
@@ -1224,6 +1267,56 @@ mod tests {
             None,
         );
         assert!(!bare.contains("Shipped harness spec"), "{bare}");
+    }
+
+    /// MAMBO-3-58 scope item 4: a code stage handed a skeleton is told
+    /// the skeleton is the architecture — already in the workspace, fill
+    /// the bodies, private items welcome, the public surface pinned,
+    /// never redesign — and is pointed at the authorization block for a
+    /// deliberate change. A stage with no skeleton carries no such
+    /// section.
+    #[test]
+    fn a_shipped_skeleton_is_framed_as_the_architecture() {
+        let no_findings = BTreeMap::new();
+        let inputs = vec![
+            "skeleton/crates/demo/src/widget.rs".to_owned(),
+            "ticket".to_owned(),
+        ];
+        let text = build_instructions("code", "SKILL", &inputs, "base", &no_findings, None);
+        assert!(
+            text.contains("## Shipped skeleton (the architecture)"),
+            "{text}"
+        );
+        assert!(text.contains("- crates/demo/src/widget.rs"), "{text}");
+        assert!(text.contains("ALREADY in your workspace"), "{text}");
+        assert!(text.contains("Fill in the bodies"), "{text}");
+        assert!(text.contains("`todo!()`"), "{text}");
+        assert!(text.contains("MAY add private items freely"), "{text}");
+        assert!(
+            text.contains("Do NOT delete a `pub` item the skeleton declares"),
+            "{text}"
+        );
+        assert!(text.contains("public surface"), "{text}");
+        assert!(text.contains("Never redesign"), "{text}");
+        assert!(
+            text.contains("`Authorized skeleton changes:` block"),
+            "{text}"
+        );
+        assert!(
+            text.contains("/workspace/.mambo-stage-input/skeleton/"),
+            "{text}"
+        );
+
+        // No skeleton shipped: the section is absent.
+        let bare = build_instructions(
+            "code",
+            "SKILL",
+            &["ticket".to_owned()],
+            "base",
+            &no_findings,
+            None,
+        );
+        assert!(!bare.contains("Shipped skeleton"), "{bare}");
     }
 
     /// SALSA-3-40 criterion 1: with a diff touching `tests/`, the code-stage

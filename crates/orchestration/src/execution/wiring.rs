@@ -376,6 +376,11 @@ fn event_attributes(event: &ExecutionEvent) -> Vec<(&'static str, AttributeValue
         ExecutionEvent::HarnessSpecMaterialized { files } => {
             vec![("files", AttributeValue::Text(files.join(",")))]
         }
+        // MAMBO-3-58: the skeleton paths the code stage materialized —
+        // file names only, never their content.
+        ExecutionEvent::SkeletonMaterialized { files } => {
+            vec![("files", AttributeValue::Text(files.join(",")))]
+        }
         _ => Vec::new(),
     }
 }
