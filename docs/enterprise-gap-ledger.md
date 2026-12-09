@@ -805,3 +805,29 @@ client belief and enforced reality must be surfaced, because the
 identity to the harness at launch so client-side behavior (context
 budgeting, compaction dialect) matches the enforced route. Tracked as
 a small stage-runner change, not part of MAMBO-3-53's gateway scope.
+
+---
+
+## Operator ruling — 2026-12-09: pipeline unfrozen; dogfood run ordered
+
+Ruling (operator/mario-guerra): the 2026-12-08 freeze is lifted. The
+named fix vehicles are all landed and verified: harness-first verify
+(MAMBO-3-49 `ab9c77c`, MAMBO-3-50 `2a4d8e6`, MAMBO-3-51 `c06f9ce` —
+gap #102), gateway model-pin enforcement (MAMBO-3-53 `0dbc560` — gap
+#103), cross-take findings forwarding (MAMBO-3-52 `363e8f9` — gap
+#104), and planning-plane live transcripts (MAMBO-6-01 `071db26` —
+supervision burden). Since the freeze the line also gained the formal
+program the freeze paid for: Gate D model checking (MAMBO-3-54/3-60),
+the Stateright implementation tripwire (MAMBO-3-61), named-invariant
+stamping end to end (MAMBO-3-62/3-66), the design-verify gate
+(MAMBO-3-63), skeleton-first code stages (MAMBO-3-58), the
+merge-policy engine (SALSA-3-26), kill/settlement coverage
+(MAMBO-5-07), version-skew guarding (MAMBO-5-05), and `mambo doctor`
+(MAMBO-3-67).
+
+**Resumption condition met by decree, verified by dogfood:** the
+operator judges the line ready to carry a ticket to merge without
+continuous supervision, and orders a dogfood run to prove it — the
+next open ticket is submitted to the pipeline itself rather than an
+operator-dispatched lane. Operator-minutes per merged ticket is the
+number under test.
