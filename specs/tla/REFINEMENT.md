@@ -103,3 +103,42 @@ values map onto those shapes:
   the same `apply_response` in the same order (MAMBO-3-46 §0.11), so the
   replayed machine is the same transition system; the model's single
   response sequence covers both fresh execution and replay.
+
+## The enforced link (MAMBO-3-61)
+
+This map is a *reading guide*, not a check: it is maintained by hand, so a
+behavioral change in `decomposition.rs` can silently rot the line
+references above while TLC keeps passing over the old abstraction.
+
+Since MAMBO-3-61 the mechanically **enforced** link is
+`crates/orchestration/tests/gate_d_stateright.rs` — a
+[Stateright](https://crates.io/crates/stateright) model (test-tier
+dependency of `crates/orchestration` only) whose explored state is
+produced exclusively by the production `DecompositionMachine`, driven
+through its public API (`new` → `stage_request` → `apply_response` →
+`finish`). It checks the implementation-level analog of every property in
+`GateD.cfg` — `TypeOK`, `PendingOnlyFromWellFormedPass`,
+`RejectedRunsYieldNoOutcome`, `SingleRetry`,
+`EscalationRequiresCompletedRetry`, `MachineTerminalTable`,
+`TopologyTableChecked`, `MixedHistoryTerminalsDurable`, `Termination` —
+plus `GateD_round11.cfg`'s positive round-11 check, and asserts
+distinct-state parity with TLC's `GateD.cfg` run (80 distinct states,
+depth 12). Each Rust property carries the name of the TLA+ property and
+the ADR-0012/MAMBO-3-46 §0.10 (as superseded by MAMBO-3-65 §2.1) row it
+mirrors.
+
+The link is live, not decorative: MAMBO-3-65's change of behavior — the
+two mixed histories `⟨fail, exhausted⟩` and `⟨fail, failed⟩` moving from
+refused to durably recorded — is visible to the model as a flip of
+`accepted` on two already-reachable `done` states. Running the model with
+its pre-3-65 declarative table against the post-3-65 machine fails
+`topology_table_checked` with the `⟨fail, failed⟩` counterexample path
+(transcript in `docs/reports/phase-3/MAMBO-3-61-verified-facts.md` §5b).
+Both layers were updated in lockstep and the state space is unchanged.
+
+Both layers are deliberately kept. The TLA+ spec remains the design-level
+statement (and the only layer that checks liveness under fairness and
+quantifies over the *abstraction*); the Stateright model is the one that
+fails `cargo test --workspace` when the landed machine's behavior moves.
+If the two state counts ever diverge, the layers have stopped modeling the
+same machine: re-derive this map before changing either.

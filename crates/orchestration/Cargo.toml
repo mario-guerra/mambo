@@ -30,6 +30,10 @@ uuid = { version = "1.29.3", features = ["serde", "v7"] }
 
 [dev-dependencies]
 stage-runner = { path = "../stage-runner", features = ["testing"] }
+# MAMBO-3-61: embedded (implementation-level) model checker for the Gate-D
+# machine. Test-tier only — never a `[dependencies]` entry, so the shipped
+# binary closure is unchanged (`cargo tree -e normal -p orchestration`).
+stateright = "=0.31.0"
 tempfile = "3.23.0"
 
 [lints]
