@@ -58,6 +58,19 @@ pub struct Rule {
     check: fn(&PrdSource, &LintContext) -> Vec<Finding>,
 }
 
+/// The exact (trimmed) marker line that opens a named-invariant block
+/// (MAMBO-3-62): the PRD layer's opt-in convention for distilling a
+/// behavioral requirement into one mechanically re-checkable claim.
+pub const NAMED_INVARIANTS_MARKER: &str = "Named invariants:";
+
+/// Stable rule id for named-invariant violations (MAMBO-3-62).
+pub const NAMED_INVARIANTS_RULE_ID: &str = "PRD004";
+
+const NAMED_INVARIANTS_REMEDY: &str = "list each invariant under the `Named invariants:` marker as \
+     `- INV-<N>: <single-sentence behavioral claim> (from: <requirement ref>)`, \
+     numbering them 1, 2, 3… without gaps or repeats, and citing a requirement \
+     whose text appears elsewhere in the PRD";
+
 /// Required PRD sections per `.agent/workflows/pm.md`.
 pub const REQUIRED_SECTIONS: [&str; 5] = [
     "Executive Summary",
@@ -96,6 +109,17 @@ pub static RULES: &[Rule] = &[
         remedy: "add the exact line `Budget envelope: $<amount> USD` matching the \
                  program request's declared cost_usd budget",
         check: check_budget_echo,
+    },
+    Rule {
+        id: NAMED_INVARIANTS_RULE_ID,
+        requirement: "A `Named invariants:` block, when present, MUST list at least \
+                      one entry; every entry MUST be a list item of the form \
+                      `INV-<N>: <single-sentence behavioral claim> (from: \
+                      <requirement ref>)`, the ids MUST be unique and sequential \
+                      from 1, and every `from:` reference MUST resolve to text \
+                      present elsewhere in the PRD.",
+        remedy: NAMED_INVARIANTS_REMEDY,
+        check: check_named_invariant_block,
     },
 ];
 
@@ -276,7 +300,7 @@ fn is_binary_criterion(line: &str) -> bool {
 #[must_use]
 pub fn p0_requirements(content: &str) -> Vec<String> {
     let source = PrdSource::parse(content);
-    let lines: Vec<&SourceLine> = source.scannable().collect();
+    let lines = requirement_lines(&source);
     let mut requirements = Vec::new();
     let mut index = 0;
     while index < lines.len() {
@@ -298,8 +322,20 @@ pub fn p0_requirements(content: &str) -> Vec<String> {
     requirements
 }
 
+/// The scannable lines a requirement walk may see: everything outside a
+/// `Named invariants:` block (MAMBO-3-62). An invariant entry quotes the
+/// requirement it is distilled from, so without this filter a `(from: P0:
+/// …)` citation would masquerade as a second P0 requirement.
+fn requirement_lines<'s, 'a>(source: &'s PrdSource<'a>) -> Vec<&'s SourceLine<'a>> {
+    let block_lines = block_line_numbers(&invariant_blocks(source));
+    source
+        .scannable()
+        .filter(|line| !block_lines.contains(&line.number))
+        .collect()
+}
+
 fn check_p0_binary_criteria(source: &PrdSource, _: &LintContext) -> Vec<Finding> {
-    let lines: Vec<&SourceLine> = source.scannable().collect();
+    let lines = requirement_lines(source);
     let mut findings = Vec::new();
     let mut index = 0;
     while index < lines.len() {
@@ -378,6 +414,313 @@ fn parse_dollar_amount(text: &str) -> Option<f64> {
         .take_while(|&c| c.is_ascii_digit() || c == '.')
         .collect::<String>();
     digits.parse().ok()
+}
+
+// --- named invariants (MAMBO-3-62) ------------------------------------
+//
+// The convention is the PRD twin of the ticket layer's marker-opened
+// declaration blocks (MAMBO-3-50 TKT014/TKT015): a non-fenced line whose
+// trimmed text is exactly `Named invariants:` opens the block, the block
+// is the `- ` list items that immediately follow, and the first line that
+// is not a list item closes it. Resolution of a `from:` reference follows
+// the MAMBO-3-57 seam-citation spirit exactly — existence and name match,
+// never semantics. A PRD without the marker declares no invariants and
+// the whole rule is a no-op pass: adoption is opt-in, ratcheted PRD by
+// PRD, and the explicit skip is recorded by the validation surface.
+
+/// One well-formed entry of a `Named invariants:` block: a named,
+/// mechanically re-checkable behavioral claim distilled from one
+/// requirement of the same PRD.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedInvariant {
+    /// 1-based line of the list item carrying the entry.
+    pub line: usize,
+    /// The invariant's id, e.g. `INV-1`.
+    pub id: String,
+    /// The single-sentence behavioral claim.
+    pub claim: String,
+    /// The cited requirement reference, verbatim from `(from: …)`.
+    pub from: String,
+}
+
+/// One entry of a marker-opened block: the 1-based source line and the
+/// payload after the `- ` list marker, trimmed.
+struct BlockEntry<'a> {
+    line: usize,
+    payload: &'a str,
+}
+
+/// A `Named invariants:` block: the marker's 1-based line and its list
+/// entries.
+struct InvariantBlock<'a> {
+    marker_line: usize,
+    entries: Vec<BlockEntry<'a>>,
+}
+
+/// Every `Named invariants:` block in source order. Fenced lines never
+/// open a block and never contribute entries.
+fn invariant_blocks<'a>(source: &PrdSource<'a>) -> Vec<InvariantBlock<'a>> {
+    let mut blocks = Vec::new();
+    let mut index = 0;
+    while index < source.lines.len() {
+        let line = &source.lines[index];
+        if line.fenced || line.text.trim() != NAMED_INVARIANTS_MARKER {
+            index += 1;
+            continue;
+        }
+        let mut entries = Vec::new();
+        let mut cursor = index + 1;
+        while cursor < source.lines.len() {
+            let candidate = &source.lines[cursor];
+            let Some(payload) = (!candidate.fenced)
+                .then(|| candidate.text.trim_start().strip_prefix("- "))
+                .flatten()
+            else {
+                break;
+            };
+            entries.push(BlockEntry {
+                line: candidate.number,
+                payload: payload.trim(),
+            });
+            cursor += 1;
+        }
+        blocks.push(InvariantBlock {
+            marker_line: line.number,
+            entries,
+        });
+        index = cursor;
+    }
+    blocks
+}
+
+/// One parsed entry payload: the declared number plus the claim and the
+/// cited requirement reference.
+struct ParsedEntry {
+    number: u32,
+    id: String,
+    claim: String,
+    from: String,
+}
+
+/// Parse `INV-<N>: <claim> (from: <requirement ref>)`. `None` is the
+/// single malformed-entry verdict — the finding states the full shape
+/// rather than guessing which half the author meant.
+fn parse_invariant_entry(payload: &str) -> Option<ParsedEntry> {
+    let rest = payload.strip_prefix("INV-")?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    let number: u32 = digits.parse().ok()?;
+    if number == 0 {
+        return None;
+    }
+    let body = rest[digits.len()..].strip_prefix(':')?.trim();
+    let body = body.strip_suffix(')')?;
+    let open = body.rfind("(from:")?;
+    let from = body[open + "(from:".len()..].trim();
+    let claim = body[..open].trim();
+    if claim.is_empty() || from.is_empty() {
+        return None;
+    }
+    Some(ParsedEntry {
+        number,
+        id: format!("INV-{number}"),
+        claim: claim.to_owned(),
+        from: from.to_owned(),
+    })
+}
+
+/// Does `text` start an invariant entry (`INV-<N>:`), with or without its
+/// `- ` list marker? Used to catch entries written outside the list shape.
+fn looks_like_invariant_entry(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    let candidate = trimmed.strip_prefix("- ").unwrap_or(trimmed);
+    let Some(rest) = candidate.strip_prefix("INV-") else {
+        return false;
+    };
+    let digits = rest.chars().take_while(char::is_ascii_digit).count();
+    digits > 0 && rest[digits..].starts_with(':')
+}
+
+/// Does `reference` resolve? The cited text must appear verbatim on some
+/// scannable PRD line that is not itself part of a `Named invariants:`
+/// block — existence and name match only, exactly as MAMBO-3-57 resolves
+/// seam citations.
+fn reference_resolves(source: &PrdSource, block_lines: &[usize], reference: &str) -> bool {
+    source
+        .scannable()
+        .filter(|line| !block_lines.contains(&line.number))
+        .any(|line| line.text.contains(reference))
+}
+
+/// The 1-based lines every `Named invariants:` block owns: its marker and
+/// each of its entries. A `from:` reference never resolves against them.
+fn block_line_numbers(blocks: &[InvariantBlock]) -> Vec<usize> {
+    blocks
+        .iter()
+        .flat_map(|block| {
+            std::iter::once(block.marker_line).chain(block.entries.iter().map(|entry| entry.line))
+        })
+        .collect()
+}
+
+fn check_named_invariant_block(source: &PrdSource, _: &LintContext) -> Vec<Finding> {
+    let blocks = invariant_blocks(source);
+    if blocks.is_empty() {
+        // Absent section: the explicit, recorded skip. Nothing to check.
+        return Vec::new();
+    }
+    let block_lines = block_line_numbers(&blocks);
+    let mut findings = Vec::new();
+    let mut expected = 1_u32;
+    let mut seen: Vec<u32> = Vec::new();
+    for block in &blocks {
+        if block.entries.is_empty() {
+            findings.push(Finding::new(
+                block.marker_line,
+                format!(
+                    "`{NAMED_INVARIANTS_MARKER}` block declares no invariants; list one \
+                     `- INV-<N>: <claim> (from: <requirement ref>)` per line or drop \
+                     the block"
+                ),
+            ));
+        }
+        for entry in &block.entries {
+            let Some(parsed) = parse_invariant_entry(entry.payload) else {
+                findings.push(Finding::new(
+                    entry.line,
+                    format!(
+                        "{:?} is not a named invariant of the form \
+                         `INV-<N>: <single-sentence behavioral claim> \
+                         (from: <requirement ref>)`",
+                        entry.payload
+                    ),
+                ));
+                continue;
+            };
+            if seen.contains(&parsed.number) {
+                findings.push(Finding::new(
+                    entry.line,
+                    format!("{} is declared more than once", parsed.id),
+                ));
+                continue;
+            }
+            seen.push(parsed.number);
+            if parsed.number != expected {
+                findings.push(Finding::new(
+                    entry.line,
+                    format!(
+                        "{} breaks the sequential numbering; expected INV-{expected}",
+                        parsed.id
+                    ),
+                ));
+            }
+            expected = parsed.number + 1;
+            if !reference_resolves(source, &block_lines, &parsed.from) {
+                findings.push(Finding::new(
+                    entry.line,
+                    format!(
+                        "{} cites requirement {:?}, which appears nowhere else in the PRD",
+                        parsed.id, parsed.from
+                    ),
+                ));
+            }
+        }
+    }
+    for line in source.scannable() {
+        if block_lines.contains(&line.number) || !looks_like_invariant_entry(line.text) {
+            continue;
+        }
+        findings.push(Finding::new(
+            line.number,
+            format!(
+                "named-invariant entry lies outside the `{NAMED_INVARIANTS_MARKER}` block's \
+                 `- ` list"
+            ),
+        ));
+    }
+    findings
+}
+
+/// The well-formed entries of every `Named invariants:` block in a PRD —
+/// the exact list every layer below the PRD consumes — or `None` when the
+/// PRD declares no block at all (the recorded skip).
+///
+/// Malformed entries are [`NAMED_INVARIANTS_RULE_ID`] findings and are
+/// never silently honored here: a block whose entries all fail the shape
+/// yields an empty list, never a guess.
+#[must_use]
+pub fn named_invariants(content: &str) -> Option<Vec<NamedInvariant>> {
+    let source = PrdSource::parse(content);
+    let blocks = invariant_blocks(&source);
+    if blocks.is_empty() {
+        return None;
+    }
+    let block_lines = block_line_numbers(&blocks);
+    let mut invariants = Vec::new();
+    let mut seen: Vec<u32> = Vec::new();
+    for entry in blocks.iter().flat_map(|block| block.entries.iter()) {
+        let Some(parsed) = parse_invariant_entry(entry.payload) else {
+            continue;
+        };
+        if seen.contains(&parsed.number) || !reference_resolves(&source, &block_lines, &parsed.from)
+        {
+            continue;
+        }
+        seen.push(parsed.number);
+        invariants.push(NamedInvariant {
+            line: entry.line,
+            id: parsed.id,
+            claim: parsed.claim,
+            from: parsed.from,
+        });
+    }
+    Some(invariants)
+}
+
+/// The one-line record of the convention's state for a PRD, for the
+/// deterministic validation output: either the explicit skip (no block
+/// declared — adoption is opt-in and the skip is never silent) or the
+/// well-formed ids the PRD declares.
+#[must_use]
+pub fn named_invariants_record(content: &str) -> String {
+    match named_invariants(content) {
+        None => format!(
+            "NAMED INVARIANTS: skipped — the PRD declares no `{NAMED_INVARIANTS_MARKER}` section."
+        ),
+        Some(invariants) if invariants.is_empty() => {
+            "NAMED INVARIANTS: none well-formed.".to_owned()
+        }
+        Some(invariants) => format!(
+            "NAMED INVARIANTS: {} declared ({}).",
+            invariants.len(),
+            invariants
+                .iter()
+                .map(|invariant| invariant.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+/// Check only the named-invariant convention, without the rest of the PRD
+/// contract: the fail-closed guard the Gate P reservation path runs before
+/// it reserves anything. A PRD without the block passes with no findings.
+#[must_use]
+pub fn check_named_invariants(content: &str) -> Vec<Violation> {
+    let source = PrdSource::parse(content);
+    let context = LintContext {
+        declared_budget_usd: 0.0,
+    };
+    let mut violations: Vec<Violation> = check_named_invariant_block(&source, &context)
+        .into_iter()
+        .map(|finding| Violation {
+            rule: NAMED_INVARIANTS_RULE_ID,
+            line: finding.line,
+            message: finding.message,
+            remedy: NAMED_INVARIANTS_REMEDY,
+        })
+        .collect();
+    violations.sort_by_key(|violation| violation.line);
+    violations
 }
 
 #[cfg(test)]
@@ -491,6 +834,149 @@ mod tests {
         assert_eq!(violations.len(), 1, "{violations:?}");
         assert_eq!(violations[0].rule, "PRD003");
         assert!(violations[0].message.contains("declares $25.00"));
+    }
+
+    // --- named invariants (MAMBO-3-62) --------------------------------
+
+    /// The conforming PRD plus a well-formed `Named invariants:` block.
+    /// Both `from:` references resolve to requirement text the PRD
+    /// already carries.
+    fn prd_with_invariants(entries: &str) -> String {
+        format!("{}\nNamed invariants:\n{entries}", conforming_prd())
+    }
+
+    const WELL_FORMED: &str = "- INV-1: A terminal request's chain is never rendered \
+                               with shell access. (from: P0: Browse evidence chains.)\n\
+                               - INV-2: A spend chart never reports a cost the chain \
+                               does not carry. (from: P1: Spend charts.)\n";
+
+    #[test]
+    fn well_formed_named_invariants_pass_and_parse() {
+        let prd = prd_with_invariants(WELL_FORMED);
+        assert_eq!(lint_prd(&prd, 40.0), Vec::new());
+        assert_eq!(check_named_invariants(&prd), Vec::new());
+        let invariants = named_invariants(&prd).expect("block declared");
+        assert_eq!(
+            invariants
+                .iter()
+                .map(|invariant| invariant.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["INV-1", "INV-2"]
+        );
+        assert_eq!(invariants[0].from, "P0: Browse evidence chains.");
+        assert_eq!(
+            invariants[1].claim,
+            "A spend chart never reports a cost the chain does not carry."
+        );
+    }
+
+    /// The line a finding must name: the 1-based line of `needle`.
+    fn line_of(prd: &str, needle: &str) -> usize {
+        prd.lines()
+            .position(|line| line.contains(needle))
+            .expect("fixture line present")
+            + 1
+    }
+
+    #[test]
+    fn duplicate_invariant_id_is_flagged_on_its_line() {
+        let prd = prd_with_invariants(
+            "- INV-1: A chain never renders with shell access. \
+             (from: P0: Browse evidence chains.)\n\
+             - INV-1: A spend chart never overstates cost. (from: P1: Spend charts.)\n",
+        );
+        let violations = check_named_invariants(&prd);
+        assert_eq!(violations.len(), 1, "{violations:?}");
+        assert_eq!(violations[0].rule, "PRD004");
+        assert_eq!(violations[0].line, line_of(&prd, "never overstates cost"));
+        assert!(
+            violations[0]
+                .message
+                .contains("INV-1 is declared more than once"),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn gapped_invariant_sequence_is_flagged_on_its_line() {
+        let prd = prd_with_invariants(
+            "- INV-1: A chain never renders with shell access. \
+             (from: P0: Browse evidence chains.)\n\
+             - INV-3: A spend chart never overstates cost. (from: P1: Spend charts.)\n",
+        );
+        let violations = check_named_invariants(&prd);
+        assert_eq!(violations.len(), 1, "{violations:?}");
+        assert_eq!(violations[0].line, line_of(&prd, "INV-3"));
+        assert!(
+            violations[0].message.contains("expected INV-2"),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn empty_claim_is_flagged_on_its_line() {
+        let prd = prd_with_invariants("- INV-1:  (from: P0: Browse evidence chains.)\n");
+        let violations = check_named_invariants(&prd);
+        assert_eq!(violations.len(), 1, "{violations:?}");
+        assert_eq!(violations[0].line, line_of(&prd, "INV-1:"));
+        assert!(
+            violations[0].message.contains("is not a named invariant"),
+            "{violations:?}"
+        );
+        assert!(named_invariants(&prd).expect("block declared").is_empty());
+    }
+
+    #[test]
+    fn unresolvable_from_reference_is_flagged_on_its_line() {
+        let prd = prd_with_invariants(
+            "- INV-1: A chain never renders with shell access. \
+             (from: P0: Export evidence chains.)\n",
+        );
+        let violations = check_named_invariants(&prd);
+        assert_eq!(violations.len(), 1, "{violations:?}");
+        assert_eq!(violations[0].line, line_of(&prd, "INV-1"));
+        assert!(
+            violations[0]
+                .message
+                .contains("appears nowhere else in the PRD"),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn entry_outside_the_list_shape_is_flagged_on_its_line() {
+        let prd = format!(
+            "{}\nNamed invariants:\nINV-1: A chain never renders with shell access. \
+             (from: P0: Browse evidence chains.)\n",
+            conforming_prd()
+        );
+        let violations = check_named_invariants(&prd);
+        assert_eq!(violations.len(), 2, "{violations:?}");
+        assert_eq!(violations[0].line, line_of(&prd, "Named invariants:"));
+        assert!(
+            violations[0].message.contains("declares no invariants"),
+            "{violations:?}"
+        );
+        assert_eq!(violations[1].line, line_of(&prd, "INV-1:"));
+        assert!(violations[1].message.contains("outside"), "{violations:?}");
+    }
+
+    #[test]
+    fn a_prd_without_the_block_declares_no_invariants_and_is_never_flagged() {
+        let prd = conforming_prd();
+        assert_eq!(check_named_invariants(&prd), Vec::new());
+        assert_eq!(lint_prd(&prd, 40.0), Vec::new());
+        assert_eq!(named_invariants(&prd), None);
+    }
+
+    #[test]
+    fn fenced_named_invariants_never_open_a_block() {
+        let prd = format!(
+            "{}\n```\nNamed invariants:\n- INV-7: fenced, not a declaration. (from: nothing)\n```\n",
+            conforming_prd()
+        );
+        assert_eq!(check_named_invariants(&prd), Vec::new());
+        assert_eq!(named_invariants(&prd), None);
     }
 
     #[test]

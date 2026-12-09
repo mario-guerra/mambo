@@ -164,6 +164,17 @@ fn load_prd_lint_contract(root: &Path) -> Result<StageContract, PlanningError> {
     load_program_contract(root, "prd-lint.v0.json", "prd-lint")
 }
 
+/// The worked `Named invariants:` example the PRD authoring contract
+/// carries (MAMBO-3-62). Both entries cite requirement text the example
+/// PRD in [`prd_instruction`] names verbatim, so the example is itself a
+/// conforming declaration rather than a sketch.
+pub const NAMED_INVARIANTS_EXAMPLE: &str = "\
+     Named invariants:\n\
+     - INV-1: A refund is never issued twice for the same order. \
+     (from: P0: Issue refunds)\n\
+     - INV-2: An order never leaves the queue without a terminal outcome. \
+     (from: P0: Drain the order queue)";
+
 /// The deterministic PRD document contract appended to every pm-stage
 /// prompt, mirroring the tickets grammar instruction: the hash-pinned pm
 /// skill describes the PRD shape, and this instruction communicates the
@@ -182,9 +193,26 @@ pub fn prd_instruction(budget_usd: f64) -> String {
          requirement or section begins.\n\
          - The document MUST state the program budget on a line of the exact \
          form `Budget envelope: ${budget_usd:.2} USD`.\n\
+         - NAMED INVARIANTS (optional section, strongly recommended): each \
+         behavioral P0 requirement SHOULD yield at least one named \
+         invariant — a single-sentence claim every layer below the PRD can \
+         re-check by name. Declare them in one block opened by a line whose \
+         text is exactly `{marker}`, followed by `- ` list items of the form \
+         `INV-<N>: <single-sentence behavioral claim> (from: <requirement \
+         ref>)`. Ids are unique and sequential from 1; each `(from: …)` must \
+         quote text that appears elsewhere in this PRD. Worked example:\n\
+         {NAMED_INVARIANTS_EXAMPLE}\n\
+         — where `P0: Issue refunds` and `P0: Drain the order queue` are the \
+         PRD's own requirement lines. A requirement that cannot be stated as \
+         an invariant is a requirement defect: say so in the requirement \
+         rather than inventing an unverifiable claim. The lint judges shape \
+         and reference resolution only; the operator judges coverage at the \
+         requirements gate. Omitting the section is allowed and is recorded \
+         as an explicit skip.\n\
          - If the rejection-note input is not the FIRST RUN sentinel, it \
          carries operator rejection feedback or lint findings from the \
-         previous pass; address every item it names."
+         previous pass; address every item it names.",
+        marker = prd_lint::NAMED_INVARIANTS_MARKER,
     )
 }
 
@@ -477,11 +505,18 @@ async fn execute_prd_lint(
     } else {
         StageVerdict::Fail
     };
-    let report_text = if defects.is_empty() {
+    let verdict_text = if defects.is_empty() {
         "PRD LINT: pass — no violations.".to_owned()
     } else {
         format!("PRD LINT: fail\n{}", defects.join("\n"))
     };
+    // MAMBO-3-62: the named-invariant convention is opt-in, so its state
+    // is recorded explicitly on every report — an absent section is a
+    // stated skip, never a silent one.
+    let report_text = format!(
+        "{verdict_text}\n{}",
+        prd_lint::named_invariants_record(&content)
+    );
     let report_ref = put_bytes(store, report_text.as_bytes(), MEDIA_TYPE_PLAIN).await?;
     artifacts.insert(PRD_LINT_REPORT_ARTIFACT.to_owned(), report_ref.clone());
     if !violations.is_empty() {
@@ -963,12 +998,13 @@ pub async fn run_program_local<G: AccountedGatewayInvoker>(
 #[cfg(test)]
 mod tests {
     use super::{
-        PRD_ARTIFACT, PROGRAM_WORKFLOW_VERSION, ProgramFailedStage, ProgramMachine, ProgramRequest,
-        ProgramStageExecutionResponse, ProgramStageExecutionResult, load_pm_contract,
-        prd_instruction, validate_terminal_program_envelope,
+        NAMED_INVARIANTS_EXAMPLE, PRD_ARTIFACT, PROGRAM_WORKFLOW_VERSION, ProgramFailedStage,
+        ProgramMachine, ProgramRequest, ProgramStageExecutionResponse, ProgramStageExecutionResult,
+        load_pm_contract, prd_instruction, validate_terminal_program_envelope,
     };
     use crate::workflow::TrustedRuntimeConfig;
     use chrono::Utc;
+    use contracts::prd_lint;
     use contracts::{
         OutcomeStatus, ProgramRequestEnvelope, ProgramStageName, ProgramStageRecord, StageKind,
         StageVerdict, VerdictKind,
@@ -1387,5 +1423,42 @@ mod tests {
         for needle in ["Executive Summary", "Budget envelope: $40.00 USD", "P0"] {
             assert!(instruction.contains(needle), "instruction misses {needle}");
         }
+    }
+
+    /// MAMBO-3-62: the authoring contract documents the named-invariant
+    /// convention, and its worked example is itself conforming — dropped
+    /// into a PRD that carries the two requirement lines it cites, the
+    /// deterministic lint finds nothing and both invariants parse.
+    #[test]
+    fn the_authoring_contracts_worked_invariant_example_lints_clean() {
+        let instruction = prd_instruction(40.0);
+        assert!(instruction.contains(prd_lint::NAMED_INVARIANTS_MARKER));
+        assert!(instruction.contains(NAMED_INVARIANTS_EXAMPLE));
+        let prd = format!(
+            "## Executive Summary\nA refund service.\n\n\
+             ## Problem Statement\nRefunds are manual.\n\n\
+             ## User Personas\n- Operator: issues refunds.\n\n\
+             ## User Journeys\n1. Operator refunds an order.\n\n\
+             ## Feature Requirements\n\
+             - P0: Issue refunds\n\
+             - [ ] A refunded order shows a single refund record.\n\
+             - P0: Drain the order queue\n\
+             - [ ] Every queued order reaches a terminal outcome.\n\n\
+             Budget envelope: $40.00 USD\n\n\
+             {NAMED_INVARIANTS_EXAMPLE}\n"
+        );
+        assert_eq!(prd_lint::lint_prd(&prd, 40.0), Vec::new());
+        let invariants = prd_lint::named_invariants(&prd).expect("block declared");
+        assert_eq!(
+            invariants
+                .iter()
+                .map(|invariant| invariant.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["INV-1", "INV-2"]
+        );
+        assert_eq!(
+            prd_lint::named_invariants_record(&prd),
+            "NAMED INVARIANTS: 2 declared (INV-1, INV-2)."
+        );
     }
 }

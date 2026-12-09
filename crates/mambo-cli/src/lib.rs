@@ -53,6 +53,7 @@ use contracts::{
     EvidenceOutcomeV2, EvidenceRequestTypeV1, EvidenceSchemaVersionProbe, ModelInvocation,
     OutcomeStatus, PROGRAM_EVIDENCE_SCHEMA_VERSION, ProgramEvidenceEnvelope,
     ProgramRequestEnvelope, ProgramStageName, StageContract, StageName,
+    prd_lint::{self, NamedInvariant},
 };
 use evidence::{
     ChainBreak, ChainVerification, EvidenceError, EvidenceRecord, EvidenceStore,
@@ -1341,6 +1342,118 @@ const DECOMPOSITION_RUN_SUFFIX: &str = "--decomposition-1";
 /// Escalation gate recorded when a second rejection exhausts the retry.
 const PRD_RATIFICATION_ESCALATION_GATE: &str = "prd-ratification";
 
+/// A requirements document's named invariants (MAMBO-3-62) as a review
+/// surface sees them. The three states are distinct on purpose: an
+/// absent section is an opt-in skip the operator must see stated, and an
+/// unreadable PRD is never silently rendered as "none declared".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NamedInvariantsView {
+    /// No requirements document was available to read.
+    Unavailable(String),
+    /// The PRD declares no `Named invariants:` section — the recorded skip.
+    Absent,
+    /// The well-formed invariants the PRD declares.
+    Declared(Vec<NamedInvariant>),
+}
+
+impl NamedInvariantsView {
+    /// Read one PRD's declaration. Malformed entries are never honored
+    /// here; the Gate P guard refuses to reserve against them.
+    pub(crate) fn of_prd(content: &str) -> Self {
+        match prd_lint::named_invariants(content) {
+            None => Self::Absent,
+            Some(invariants) => Self::Declared(invariants),
+        }
+    }
+
+    /// The machine form: one object carrying the state and the parsed
+    /// entries, so a consumer never has to re-parse the PRD.
+    pub(crate) fn to_json(&self) -> serde_json::Value {
+        let (status, entries) = match self {
+            Self::Unavailable(_) => ("unavailable", &[][..]),
+            Self::Absent => ("absent", &[][..]),
+            Self::Declared(invariants) => ("declared", invariants.as_slice()),
+        };
+        json!({
+            "status": status,
+            "entries": entries
+                .iter()
+                .map(|invariant| json!({
+                    "id": invariant.id,
+                    "claim": invariant.claim,
+                    "from": invariant.from,
+                    "line": invariant.line,
+                }))
+                .collect::<Vec<_>>(),
+        })
+    }
+}
+
+/// The named-invariant review block every ratification surface renders:
+/// the claims the operator's verdict covers, each with the requirement it
+/// was distilled from. Pure rendering — no IO, no truncation.
+pub(crate) fn render_named_invariants(view: &NamedInvariantsView) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from("named invariants:\n");
+    match view {
+        NamedInvariantsView::Unavailable(why) => {
+            let _ = writeln!(out, "  (unavailable: {why})");
+        }
+        NamedInvariantsView::Absent => {
+            let _ = writeln!(
+                out,
+                "  (skipped: the requirements document declares no `{}` section)",
+                prd_lint::NAMED_INVARIANTS_MARKER
+            );
+        }
+        NamedInvariantsView::Declared(invariants) if invariants.is_empty() => {
+            let _ = writeln!(out, "  (none well-formed)");
+        }
+        NamedInvariantsView::Declared(invariants) => {
+            for invariant in invariants {
+                let _ = writeln!(out, "  {}: {}", invariant.id, invariant.claim);
+                let _ = writeln!(out, "    from: {}", invariant.from);
+            }
+        }
+    }
+    out.trim_end().to_owned()
+}
+
+/// The Gate P fail-closed guard (MAMBO-3-62): a malformed `Named
+/// invariants:` section blocks the reservation, naming every bad line.
+/// A PRD without the section passes — adoption is opt-in.
+fn refuse_malformed_invariants(content: &str) -> Result<(), CommandFailure> {
+    let violations = prd_lint::check_named_invariants(content);
+    if violations.is_empty() {
+        return Ok(());
+    }
+    let findings: Vec<String> = violations
+        .iter()
+        .map(|violation| {
+            format!(
+                "{} (line {}): {} Remedy: {}",
+                violation.rule, violation.line, violation.message, violation.remedy
+            )
+        })
+        .collect();
+    Err(CommandFailure::new(format!(
+        "the requirements document's named invariants are malformed; nothing was \
+         reserved:\n{}",
+        findings.join("\n")
+    )))
+}
+
+/// Reads the PRD at `digest` as UTF-8 text for the Gate P review surface.
+async fn read_prd_text(artifacts: &ArtifactStore, digest: &str) -> Result<String, CommandFailure> {
+    let blob = artifacts
+        .get(digest)
+        .await
+        .map_err(|error| CommandFailure::new(format!("prd read failed: {error}")))?
+        .ok_or_else(|| CommandFailure::new(format!("prd artifact {digest} is missing")))?;
+    String::from_utf8(blob.content)
+        .map_err(|_| CommandFailure::new(format!("prd artifact {digest} is not valid UTF-8")))
+}
+
 fn approve_prd_command(
     request_id: &str,
     approver: &str,
@@ -1557,6 +1670,16 @@ async fn approve_prd_inner(
     // first write: a missing envelope, target refs, or ingress URL fails
     // the whole command closed with nothing reserved.
     let artifacts = ArtifactStore::new(pool.clone());
+    // MAMBO-3-62: the named invariants are checked and rendered before
+    // anything is reserved — a malformed section blocks Gate P, and a
+    // well-formed one is displayed so the ratification visibly covers the
+    // claims the layers below will re-check by name.
+    let prd_text = read_prd_text(&artifacts, &digest).await?;
+    refuse_malformed_invariants(&prd_text)?;
+    println!(
+        "{}",
+        render_named_invariants(&NamedInvariantsView::of_prd(&prd_text))
+    );
     let latest_envelope = &history
         .last()
         .expect("eligibility requires a non-empty history")
@@ -8191,6 +8314,92 @@ actions = ["append-evidence"]
             super::prd_digest(&history)
                 .unwrap_err()
                 .contains("ambiguous")
+        );
+    }
+
+    // --- MAMBO-3-62: named invariants at Gate P --------------------------
+
+    /// A fixture PRD whose requirement text the invariant entries cite.
+    fn prd_with(section: &str) -> String {
+        format!(
+            "## Executive Summary\nA refund service.\n\n\
+             ## Problem Statement\nRefunds are manual.\n\n\
+             ## User Personas\n- Operator: issues refunds.\n\n\
+             ## User Journeys\n1. Operator refunds an order.\n\n\
+             ## Feature Requirements\n\
+             - P0: Issue refunds\n\
+             - [ ] A refunded order shows a single refund record.\n\n\
+             Budget envelope: $40.00 USD\n\n{section}"
+        )
+    }
+
+    /// AC2 at the gate: a requirements document without the section
+    /// ratifies, and the skip is stated — never silently nothing.
+    #[test]
+    fn gate_p_passes_a_prd_without_the_section_and_states_the_skip() {
+        let prd = prd_with("");
+        super::refuse_malformed_invariants(&prd).expect("absent section never blocks");
+        let view = super::NamedInvariantsView::of_prd(&prd);
+        assert_eq!(view, super::NamedInvariantsView::Absent);
+        assert!(
+            super::render_named_invariants(&view).contains(
+                "(skipped: the requirements document declares no `Named invariants:` section)"
+            ),
+            "{}",
+            super::render_named_invariants(&view)
+        );
+    }
+
+    /// AC3 at the gate: the surface the operator reads while ratifying
+    /// renders every claim and the requirement it came from.
+    #[test]
+    fn gate_p_renders_the_named_invariant_block_the_ratification_covers() {
+        let prd = prd_with(
+            "Named invariants:\n\
+             - INV-1: A refund is never issued twice for the same order. \
+             (from: P0: Issue refunds)\n",
+        );
+        super::refuse_malformed_invariants(&prd).expect("well-formed section never blocks");
+        let rendered = super::render_named_invariants(&super::NamedInvariantsView::of_prd(&prd));
+        assert_eq!(
+            rendered,
+            "named invariants:\n  \
+             INV-1: A refund is never issued twice for the same order.\n    \
+             from: P0: Issue refunds"
+        );
+    }
+
+    /// A malformed section blocks the reservation outright: the refusal
+    /// names the rule, the exact line, and the remedy, and nothing has
+    /// been written when it fires.
+    #[test]
+    fn gate_p_refuses_to_reserve_against_a_malformed_section() {
+        let prd = prd_with(
+            "Named invariants:\n\
+             - INV-2: A refund is never issued twice for the same order. \
+             (from: P0: Issue refunds)\n",
+        );
+        let failure = super::refuse_malformed_invariants(&prd).unwrap_err();
+        assert!(
+            failure.message.contains("nothing was reserved"),
+            "{}",
+            failure.message
+        );
+        assert!(failure.message.contains("PRD004"), "{}", failure.message);
+        assert!(
+            failure.message.contains("expected INV-1"),
+            "{}",
+            failure.message
+        );
+        let line = prd
+            .lines()
+            .position(|line| line.contains("INV-2"))
+            .expect("fixture line")
+            + 1;
+        assert!(
+            failure.message.contains(&format!("(line {line})")),
+            "{}",
+            failure.message
         );
     }
 

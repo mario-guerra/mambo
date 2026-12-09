@@ -52,9 +52,9 @@ use orchestration::program_authority::{
 use serde_json::json;
 
 use crate::{
-    CommandFailure, DATABASE_URL_ENV, LOCAL_PUBLISH_REPO_ENV, PRD_INGRESS_URL_ENV, ProgramRecord,
-    assert_located_digest, database_url, identity_check, recover_program_envelope,
-    validate_local_repository,
+    CommandFailure, DATABASE_URL_ENV, LOCAL_PUBLISH_REPO_ENV, NamedInvariantsView,
+    PRD_INGRESS_URL_ENV, ProgramRecord, assert_located_digest, database_url, identity_check,
+    recover_program_envelope, render_named_invariants, validate_local_repository,
 };
 
 /// Workflow-key suffix of the single bounded rework run a DAG rejection
@@ -1139,14 +1139,16 @@ async fn program_show_inner(
             .any(|measure| authority_digest_from_measure(measure).is_some()),
         ChainEnvelope::Planning(_) => false,
     });
+    let invariants = chain_named_invariants(&history, &artifacts).await;
     if json {
-        return serde_json::to_string_pretty(&json!({
-            "program_id": request_id,
-            "tree_digest": tree_digest,
-            "manifest_digest": manifest_ref,
-            "ratified": ratified,
-            "manifest": manifest,
-        }))
+        return serde_json::to_string_pretty(&program_show_json(
+            request_id,
+            &tree_digest,
+            &manifest_ref,
+            ratified,
+            &manifest,
+            &invariants,
+        ))
         .map_err(|error| CommandFailure::new(format!("rendering failed: {error}")));
     }
     Ok(render_manifest(
@@ -1155,7 +1157,53 @@ async fn program_show_inner(
         &manifest_ref,
         ratified,
         &manifest,
+        &invariants,
     ))
+}
+
+/// The named invariants of the chain's ratified PRD (MAMBO-3-62). Review
+/// rendering never fails closed on them: a chain with no ratified PRD, or
+/// an unreadable one, renders the stated reason instead of nothing.
+async fn chain_named_invariants(
+    history: &[ChainRecord],
+    artifacts: &ArtifactStore,
+) -> NamedInvariantsView {
+    let prd_ref = match chain_prd_ref(history) {
+        Ok(prd_ref) => prd_ref,
+        Err(why) => return NamedInvariantsView::Unavailable(why),
+    };
+    match artifacts.get(&prd_ref).await {
+        Ok(Some(blob)) => match String::from_utf8(blob.content) {
+            Ok(content) => NamedInvariantsView::of_prd(&content),
+            Err(_) => NamedInvariantsView::Unavailable(format!(
+                "ratified prd {prd_ref} is not valid UTF-8"
+            )),
+        },
+        Ok(None) => NamedInvariantsView::Unavailable(format!("ratified prd {prd_ref} is missing")),
+        Err(error) => {
+            NamedInvariantsView::Unavailable(format!("ratified prd {prd_ref} read failed: {error}"))
+        }
+    }
+}
+
+/// The machine form of `mambo program show` (MAMBO-3-47). MAMBO-3-62
+/// appends `named_invariants`; every pre-existing key is byte-identical.
+fn program_show_json(
+    request_id: &str,
+    tree_digest: &str,
+    manifest_ref: &str,
+    ratified: bool,
+    manifest: &ProgramDagManifest,
+    invariants: &NamedInvariantsView,
+) -> serde_json::Value {
+    json!({
+        "program_id": request_id,
+        "tree_digest": tree_digest,
+        "manifest_digest": manifest_ref,
+        "ratified": ratified,
+        "manifest": manifest,
+        "named_invariants": invariants.to_json(),
+    })
 }
 
 /// The newest emitted ticket DAG on the chain: the last decomposition
@@ -1185,6 +1233,7 @@ fn render_manifest(
     manifest_ref: &str,
     ratified: bool,
     manifest: &ProgramDagManifest,
+    invariants: &NamedInvariantsView,
 ) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
@@ -1240,6 +1289,7 @@ fn render_manifest(
     for (requirement, tickets) in &manifest.p0_coverage {
         let _ = writeln!(out, "  {requirement} -> {}", tickets.join(", "));
     }
+    let _ = writeln!(out, "\n{}", render_named_invariants(invariants));
     out.trim_end().to_owned()
 }
 
@@ -1248,8 +1298,9 @@ mod tests {
     use super::{
         ChainEnvelope, ChainRecord, DAG_REJECTION_MEASURE_PREFIX, chain_prd_ref, chain_spend_usd,
         dag_digest, dag_ratification_eligibility, latest_dag_tree_digest, parse_mixed_chain,
-        prior_dag_rejections, render_manifest,
+        prior_dag_rejections, program_show_json, render_manifest,
     };
+    use crate::NamedInvariantsView;
     use chrono::Utc;
     use contracts::{
         AcceptanceBasis, EVIDENCE_SCHEMA_VERSION, Economics, EvidenceConsumptionV2,
@@ -1574,11 +1625,9 @@ mod tests {
         assert!(latest_dag_tree_digest(&empty).is_err());
     }
 
-    /// AC5 rendering seam: tickets, edges, tiers, allocations, and P0
-    /// traceability all appear, from the SALSA-3-35 fixture manifest shape.
-    #[test]
-    fn render_carries_tickets_edges_tiers_allocations_and_p0_coverage() {
-        let manifest: ProgramDagManifest = serde_json::from_value(serde_json::json!({
+    /// The SALSA-3-35 fixture manifest shape every rendering test uses.
+    fn fixture_manifest() -> ProgramDagManifest {
+        serde_json::from_value(serde_json::json!({
             "schema_version": "program-dag.v0",
             "ticket_namespace": "MAMBO-785",
             "tickets": [
@@ -1593,8 +1642,39 @@ mod tests {
                     ["MAMBO-785-01"]
             }
         }))
-        .expect("typed manifest");
-        let rendered = render_manifest(PROGRAM_ID, &digest(0xaa), &digest(0xcc), false, &manifest);
+        .expect("typed manifest")
+    }
+
+    /// The fixture program's ratified PRD: two well-formed named
+    /// invariants whose `from:` references resolve to its own P0 lines.
+    fn fixture_prd() -> String {
+        "## Executive Summary\nA fixture widget service.\n\n\
+         ## Problem Statement\nWidgets are hand-made.\n\n\
+         ## User Personas\n- Operator: makes widgets.\n\n\
+         ## User Journeys\n1. Operator makes a widget.\n\n\
+         ## Feature Requirements\n\
+         - P0: the fixture widget must exist\n\
+         - [ ] The command exits zero.\n\n\
+         Budget envelope: $40.00 USD\n\n\
+         Named invariants:\n\
+         - INV-1: A widget is never created twice for the same request. \
+         (from: P0: the fixture widget must exist)\n"
+            .to_owned()
+    }
+
+    /// AC5 rendering seam: tickets, edges, tiers, allocations, and P0
+    /// traceability all appear, from the SALSA-3-35 fixture manifest shape.
+    #[test]
+    fn render_carries_tickets_edges_tiers_allocations_and_p0_coverage() {
+        let manifest = fixture_manifest();
+        let rendered = render_manifest(
+            PROGRAM_ID,
+            &digest(0xaa),
+            &digest(0xcc),
+            false,
+            &manifest,
+            &NamedInvariantsView::Absent,
+        );
         for needle in [
             "namespace MAMBO-785",
             "MAMBO-785-01  tier T1  budget $2.00  tickets/MAMBO-785-01.md  Fixture work item 1",
@@ -1603,13 +1683,22 @@ mod tests {
             "MAMBO-785-02 -> MAMBO-785-01",
             "- P0: the fixture widget must exist (binary: command exits zero). -> MAMBO-785-01",
             "no (awaiting plan review (Gate D))",
+            "named invariants:",
+            "(skipped: the requirements document declares no `Named invariants:` section)",
         ] {
             assert!(
                 rendered.contains(needle),
                 "missing {needle:?} in:\n{rendered}"
             );
         }
-        let ratified = render_manifest(PROGRAM_ID, &digest(0xaa), &digest(0xcc), true, &manifest);
+        let ratified = render_manifest(
+            PROGRAM_ID,
+            &digest(0xaa),
+            &digest(0xcc),
+            true,
+            &manifest,
+            &NamedInvariantsView::Absent,
+        );
         assert!(ratified.contains("yes (program authority recorded)"));
     }
 
@@ -1628,8 +1717,14 @@ mod tests {
         }))
         .expect("typed manifest");
 
-        let unratified =
-            render_manifest(PROGRAM_ID, &digest(0xaa), &digest(0xcc), false, &manifest);
+        let unratified = render_manifest(
+            PROGRAM_ID,
+            &digest(0xaa),
+            &digest(0xcc),
+            false,
+            &manifest,
+            &NamedInvariantsView::Absent,
+        );
         assert!(
             unratified.contains("ticket plan (DAG)"),
             "program show must label the plan \"ticket plan (DAG)\": {unratified}"
@@ -1656,7 +1751,99 @@ mod tests {
             );
         }
 
-        let ratified = render_manifest(PROGRAM_ID, &digest(0xaa), &digest(0xcc), true, &manifest);
+        let ratified = render_manifest(
+            PROGRAM_ID,
+            &digest(0xaa),
+            &digest(0xcc),
+            true,
+            &manifest,
+            &NamedInvariantsView::Absent,
+        );
         assert!(ratified.contains("ticket plan (DAG)"));
+    }
+
+    /// MAMBO-3-62 AC3 (human half): the review output renders the
+    /// ratified PRD's named invariants as their own block, each claim
+    /// carrying the requirement it was distilled from.
+    #[test]
+    fn render_carries_the_named_invariant_block_for_a_fixture_program() {
+        let view = NamedInvariantsView::of_prd(&fixture_prd());
+        let rendered = render_manifest(
+            PROGRAM_ID,
+            &digest(0xaa),
+            &digest(0xcc),
+            true,
+            &fixture_manifest(),
+            &view,
+        );
+        for needle in [
+            "named invariants:",
+            "  INV-1: A widget is never created twice for the same request.",
+            "    from: P0: the fixture widget must exist",
+        ] {
+            assert!(
+                rendered.contains(needle),
+                "missing {needle:?} in:\n{rendered}"
+            );
+        }
+        let unavailable = render_manifest(
+            PROGRAM_ID,
+            &digest(0xaa),
+            &digest(0xcc),
+            false,
+            &fixture_manifest(),
+            &NamedInvariantsView::Unavailable("no ratified prd".to_owned()),
+        );
+        assert!(unavailable.contains("(unavailable: no ratified prd)"));
+    }
+
+    /// MAMBO-3-62 AC3 (machine half): `named_invariants` is purely
+    /// additive — strip the new key and the document is byte-identical to
+    /// the MAMBO-3-47 machine output.
+    #[test]
+    fn program_show_json_adds_named_invariants_and_leaves_every_other_key_byte_identical() {
+        let manifest = fixture_manifest();
+        let legacy = serde_json::json!({
+            "program_id": PROGRAM_ID,
+            "tree_digest": digest(0xaa),
+            "manifest_digest": digest(0xcc),
+            "ratified": true,
+            "manifest": manifest,
+        });
+        let view = NamedInvariantsView::of_prd(&fixture_prd());
+        let mut actual = program_show_json(
+            PROGRAM_ID,
+            &digest(0xaa),
+            &digest(0xcc),
+            true,
+            &manifest,
+            &view,
+        );
+        let added = actual
+            .as_object_mut()
+            .expect("object")
+            .remove("named_invariants")
+            .expect("new key present");
+        assert_eq!(
+            serde_json::to_string_pretty(&actual).unwrap(),
+            serde_json::to_string_pretty(&legacy).unwrap()
+        );
+        assert_eq!(added["status"], "declared");
+        assert_eq!(added["entries"][0]["id"], "INV-1");
+        assert_eq!(
+            added["entries"][0]["from"],
+            "P0: the fixture widget must exist"
+        );
+        assert_eq!(
+            program_show_json(
+                PROGRAM_ID,
+                &digest(0xaa),
+                &digest(0xcc),
+                true,
+                &manifest,
+                &NamedInvariantsView::Absent,
+            )["named_invariants"],
+            serde_json::json!({"status": "absent", "entries": []})
+        );
     }
 }
