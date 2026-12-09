@@ -102,6 +102,7 @@ fn healthy_input() -> CycleInput {
     CycleInput {
         chain: Ok(clean_chain()),
         invocations: Ok(vec![]),
+        merge: Ok(vec![]),
         queue: Ok(Vec::new()),
         spend: Ok(healthy_spend()),
         backup: healthy_backup(),
@@ -328,6 +329,7 @@ async fn delivery_aggregation_covers_success_failure_and_partial() {
         CycleInput {
             chain: Ok(broken_chain()),
             invocations: Ok(vec![]),
+            merge: Ok(vec![]),
             queue: Ok((0..11).map(|i| in_flight_run(&format!("r{i}"))).collect()),
             spend: Ok(healthy_spend()),
             backup: healthy_backup(),
@@ -347,6 +349,7 @@ async fn delivery_aggregation_covers_success_failure_and_partial() {
         CycleInput {
             chain: Ok(broken_chain()),
             invocations: Ok(vec![]),
+            merge: Ok(vec![]),
             queue: Ok((0..11).map(|i| in_flight_run(&format!("r{i}"))).collect()),
             spend: Ok(healthy_spend()),
             backup: healthy_backup(),
@@ -368,6 +371,7 @@ async fn delivery_aggregation_covers_success_failure_and_partial() {
         CycleInput {
             chain: Ok(broken_chain()),
             invocations: Ok(vec![]),
+            merge: Ok(vec![]),
             queue: Ok((0..11).map(|i| in_flight_run(&format!("r{i}"))).collect()),
             spend: Ok(healthy_spend()),
             backup: healthy_backup(),
@@ -466,6 +470,7 @@ async fn tri_state_regression_chain() {
         || CycleInput {
             chain: Ok(broken_chain()),
             invocations: Ok(vec![]),
+            merge: Ok(vec![]),
             queue: Ok(Vec::new()),
             spend: Ok(healthy_spend()),
             backup: healthy_backup(),
@@ -473,6 +478,7 @@ async fn tri_state_regression_chain() {
         || CycleInput {
             chain: Err("chain verification failed: <redacted>".to_owned()),
             invocations: Ok(vec![]),
+            merge: Ok(vec![]),
             queue: Ok(Vec::new()),
             spend: Ok(healthy_spend()),
             backup: healthy_backup(),
@@ -491,6 +497,7 @@ async fn tri_state_regression_queue() {
         || CycleInput {
             chain: Ok(clean_chain()),
             invocations: Ok(vec![]),
+            merge: Ok(vec![]),
             queue: Ok((0..11).map(|i| in_flight_run(&format!("r{i}"))).collect()),
             spend: Ok(healthy_spend()),
             backup: healthy_backup(),
@@ -498,6 +505,7 @@ async fn tri_state_regression_queue() {
         || CycleInput {
             chain: Ok(clean_chain()),
             invocations: Ok(vec![]),
+            merge: Ok(vec![]),
             queue: Err("runs listing failed: <redacted>".to_owned()),
             spend: Ok(healthy_spend()),
             backup: healthy_backup(),
@@ -516,6 +524,7 @@ async fn tri_state_regression_spend() {
         || CycleInput {
             chain: Ok(clean_chain()),
             invocations: Ok(vec![]),
+            merge: Ok(vec![]),
             queue: Ok(Vec::new()),
             spend: Ok(SpendReading {
                 spent_usd: 49.0,
@@ -527,6 +536,7 @@ async fn tri_state_regression_spend() {
         || CycleInput {
             chain: Ok(clean_chain()),
             invocations: Ok(vec![]),
+            merge: Ok(vec![]),
             queue: Ok(Vec::new()),
             spend: Err("daily-spend query failed: <redacted>".to_owned()),
             backup: healthy_backup(),
@@ -545,6 +555,7 @@ async fn tri_state_regression_backup() {
         || CycleInput {
             chain: Ok(clean_chain()),
             invocations: Ok(vec![]),
+            merge: Ok(vec![]),
             queue: Ok(Vec::new()),
             spend: Ok(healthy_spend()),
             backup: Ok(backup::BackupReading {
@@ -561,6 +572,7 @@ async fn tri_state_regression_backup() {
         || CycleInput {
             chain: Ok(clean_chain()),
             invocations: Ok(vec![]),
+            merge: Ok(vec![]),
             queue: Ok(Vec::new()),
             spend: Ok(healthy_spend()),
             backup: Err("backup manifest unreadable: <redacted>".to_owned()),
@@ -588,6 +600,7 @@ async fn tri_state_regression_invocations() {
                 service_key: Some("01900000-0000-7000-8000-000000000001".to_owned()),
                 error: Some("[400] unknown field granted_review_loops".to_owned()),
             }]),
+            merge: Ok(vec![]),
             queue: Ok(Vec::new()),
             spend: Ok(healthy_spend()),
             backup: healthy_backup(),
@@ -595,6 +608,7 @@ async fn tri_state_regression_invocations() {
         || CycleInput {
             chain: Ok(clean_chain()),
             invocations: Err("Restate admin query failed: <redacted>".to_owned()),
+            merge: Ok(vec![]),
             queue: Ok(Vec::new()),
             spend: Ok(healthy_spend()),
             backup: healthy_backup(),
@@ -625,6 +639,7 @@ async fn backup_staleness_fires_dedups_and_recovers_from_a_real_manifest() {
     let input_at = |now| CycleInput {
         chain: Ok(clean_chain()),
         invocations: Ok(vec![]),
+        merge: Ok(vec![]),
         queue: Ok(Vec::new()),
         spend: Ok(healthy_spend()),
         backup: checks::backup::run(&manifest_path, now),
@@ -692,6 +707,7 @@ fn assemble_reports_statuses_and_embeds_redacted_errors() {
         CycleInput {
             chain: Ok(broken_chain()),
             invocations: Ok(vec![]),
+            merge: Ok(vec![]),
             queue: Err("runs listing failed: <redacted>".to_owned()),
             spend: Ok(healthy_spend()),
             backup: healthy_backup(),

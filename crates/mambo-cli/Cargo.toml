@@ -24,6 +24,7 @@ contracts = { path = "../contracts" }
 evidence = { path = "../evidence" }
 gh = { path = "../gh" }
 identity = { path = "../identity" }
+merge = { path = "../merge" }
 model-gateway = { path = "../model-gateway" }
 orchestration = { path = "../orchestration" }
 policy = { path = "../policy" }

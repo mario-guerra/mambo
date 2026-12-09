@@ -12,6 +12,7 @@ mod doctor;
 pub mod execute;
 pub mod identity_check;
 pub mod kill;
+pub mod merge;
 mod migrate;
 pub mod operator_actions;
 pub mod plan;
@@ -188,6 +189,24 @@ enum Command {
         /// Emit stable JSON publication facts.
         #[arg(long)]
         json: bool,
+    },
+    /// Decide and act on an accepted execution result's publication
+    /// (SALSA-3-26, ADR-0011): evaluate the operator-authored evidence
+    /// bar (`config/merge-bars.v1.toml`) against the recorded evidence,
+    /// record the verdict, and merge only when the verdict says so.
+    /// Every autonomous merge stays reviewable after the fact.
+    #[command(args_conflicts_with_subcommands = true)]
+    Merge {
+        /// Evidence request UUID of the published execution.
+        request_id: Option<String>,
+        /// Evaluate and render the verdict without recording or merging.
+        #[arg(long)]
+        dry_run: bool,
+        /// Emit stable JSON merge facts.
+        #[arg(long)]
+        json: bool,
+        #[command(subcommand)]
+        command: Option<MergeCommand>,
     },
     /// GitHub App credential-audit operations.
     Gh {
@@ -443,6 +462,66 @@ enum ProgramCommand {
     },
 }
 
+/// The `mambo merge` subcommands (SALSA-3-26). The default form — no
+/// subcommand, just a request id — is the decide-and-act path; these are
+/// the human-in-the-loop surfaces around it.
+#[derive(Debug, Subcommand)]
+enum MergeCommand {
+    /// Release a parked merge on a digest-bound human approval and
+    /// perform it. The approval authorizes acting on the recorded
+    /// verdict; if re-evaluating now yields a different verdict, the
+    /// release refuses rather than acting on a stale read.
+    Approve {
+        /// Evidence request UUID of the parked merge.
+        request_id: String,
+        /// Canonical principal granting the release.
+        #[arg(long)]
+        approver: String,
+        /// The verdict digest the approver read, asserted.
+        #[arg(long)]
+        digest: Option<String>,
+        /// Emit stable JSON merge facts.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Record a human's post-hoc verdict on a sampled merge. This is the
+    /// human-sampling floor closing: a rejection demotes the cell.
+    Review {
+        /// Evidence request UUID of the sampled merge.
+        request_id: String,
+        /// Canonical principal performing the review.
+        #[arg(long)]
+        reviewer: String,
+        /// Accept the sampled merge.
+        #[arg(long, conflicts_with = "reject")]
+        accept: bool,
+        /// Reject it; requires at least one --reason.
+        #[arg(long)]
+        reject: bool,
+        /// A named defect. Required for a rejection, repeatable.
+        #[arg(long = "reason", value_name = "REASON")]
+        reason: Vec<String>,
+    },
+    /// Revert a merge the engine performed and record the revert.
+    Revert {
+        /// Evidence request UUID of the merged request.
+        request_id: String,
+        /// Why the merge is being reverted.
+        #[arg(long)]
+        reason: String,
+        /// Canonical principal ordering the revert.
+        #[arg(long)]
+        actor: String,
+    },
+    /// Show the posture the bar and the evidence chain currently
+    /// produce, per workflow and tier.
+    Status {
+        /// Emit stable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 #[derive(Debug, Subcommand)]
 enum GhCommand {
     /// Record an accountable operator disposition of one active credential
@@ -694,6 +773,42 @@ pub fn cli_main() -> ExitCode {
             dry_run,
             json,
         }) => publish_command(&request_id, target, dry_run, json),
+        Some(Command::Merge {
+            request_id,
+            dry_run,
+            json,
+            command,
+        }) => match command {
+            Some(MergeCommand::Approve {
+                request_id,
+                approver,
+                digest,
+                json,
+            }) => merge::merge_approve_command(&request_id, &approver, digest.as_deref(), json),
+            Some(MergeCommand::Review {
+                request_id,
+                reviewer,
+                accept,
+                reason,
+                reject: _,
+            }) => merge::merge_review_command(&request_id, &reviewer, accept, &reason),
+            Some(MergeCommand::Revert {
+                request_id,
+                reason,
+                actor,
+            }) => merge::merge_revert_command(&request_id, &reason, &actor),
+            Some(MergeCommand::Status { json }) => merge::merge_status_command(json),
+            None => match request_id {
+                Some(request_id) => merge::merge_command(&request_id, dry_run, json),
+                None => {
+                    eprintln!(
+                        "merge failed: provide a request id to decide, or a subcommand \
+                         (approve, review, revert, status)"
+                    );
+                    ExitCode::FAILURE
+                }
+            },
+        },
         Some(Command::Gh {
             command:
                 GhCommand::ResolveCredential {
@@ -4131,7 +4246,9 @@ fn emit_publication_facts(
                 );
             }
             println!(
-                "Merge through your normal Git workflow (e.g. git merge --no-ff {}); MAMBO never merges.",
+                "Merge with `mambo merge <request-id>` (evidence-gated; \
+                 `--dry-run` to read the verdict first), or through your \
+                 normal Git workflow (e.g. git merge --no-ff {}).",
                 record.branch
             );
         }
@@ -4321,8 +4438,9 @@ fn publication_intent_text(intent: &PublicationIntent) -> String {
                         fresh.target_identity, fresh.branch
                     ));
                     out.push_str(&format!(
-                        "Merge through your normal Git workflow (e.g. git merge --no-ff {}); \
-                         MAMBO never merges.\n",
+                        "Merge with `mambo merge <request-id>` (evidence-gated; \
+                         `--dry-run` to read the verdict first), or through your \
+                         normal Git workflow (e.g. git merge --no-ff {}).\n",
                         fresh.branch
                     ));
                 }
@@ -5598,7 +5716,7 @@ mod tests {
         ));
         assert!(text.contains("git diff main...mambo/00000000-0000-0000-0000-000000000007"));
         assert!(text.contains("git fetch /srv/targets/widgets.git"));
-        assert!(text.contains("MAMBO never merges."));
+        assert!(text.contains("mambo merge <request-id>"));
         assert!(!text.contains("Draft PR"));
     }
 

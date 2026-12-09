@@ -1,0 +1,155 @@
+# MAMBO merge evidence bars v1 (SALSA-3-26, ADR-0011).
+#
+# This file is the operator-authored evidence bar the merge-policy engine
+# evaluates. For each (workflow type x risk tier) it names:
+#
+#   * `autonomy` — the autonomy the operator has GRANTED for that cell.
+#     This is a ceiling, never a floor. The engine may lower it (automatic
+#     demotion, missing revert automation, the n=1 honesty bound) but can
+#     never raise it: promotion is a human edit of this file, which is
+#     itself a tier-3 change under docs/policies/risk-tiers.md.
+#   * `required` — the evidence predicates that must all hold before the
+#     engine will merge or sample-merge. Any unmet predicate parks the
+#     result for a human with the predicate named, whatever the autonomy.
+#
+# Changing a bar here changes a verdict with no code change — that is the
+# whole point of the file. The loader fails closed: an unknown workflow
+# type, tier, autonomy word, or predicate id refuses the entire file and
+# every merge with it.
+#
+# Closed predicate vocabulary (crates/merge/src/predicates.rs):
+#
+#   terminal-outcome-accepted    The request's terminal evidence record is
+#                                an accepted outcome.
+#   result-tree-bound            That record binds a result-tree digest.
+#   test-stage-pass              A test stage ran and passed.
+#   review-stage-go              A review stage ran and returned `go`.
+#   review-independent-of-code   The review stage's model set is non-empty
+#                                and disjoint from the code stage's, so the
+#                                reviewer is not grading its own work.
+#   budget-compliance            Budget utilization is within the declared
+#                                envelope (no overshoot).
+#   no-policy-exceptions         The record carries no policy exception.
+#   publication-digest-agreement A durable publication record exists for
+#                                the request at the same result-tree
+#                                digest the terminal record binds.
+#   chain-verified               Whole-chain verification was clean at
+#                                evaluation time.
+#   path-agreement               The actual changed paths do not classify
+#                                above the tier the request declared.
+#
+# Shipped posture (ADR-0011 decision 8, honest at n=1): no cell grants
+# `auto`. Every cell that can move at all moves to `sampled`, which merges
+# under the 10% human-sampling floor and the merge tripwires. `auto` stays
+# unspelled until the trailing-30 window justifies it AND an operator
+# edits this file; even then the engine refuses `auto` while the window is
+# short, while revert automation is unavailable, or above tier 1.
+
+version = "merge-bars.v1"
+
+# The branch the engine merges published results into.
+target_branch = "main"
+
+# --- execution-loop -----------------------------------------------------
+# The builder workflow: a plan is executed, the result is published, and
+# this engine decides whether that publication merges.
+
+[bars.execution-loop.T0]
+# Docs, config, text. Reversible, low blast radius.
+autonomy = "sampled"
+required = [
+    "terminal-outcome-accepted",
+    "result-tree-bound",
+    "chain-verified",
+    "publication-digest-agreement",
+    "path-agreement",
+    "no-policy-exceptions",
+]
+
+[bars.execution-loop.T1]
+# Tests, dev tooling, dependency manifests.
+autonomy = "sampled"
+required = [
+    "terminal-outcome-accepted",
+    "result-tree-bound",
+    "chain-verified",
+    "publication-digest-agreement",
+    "path-agreement",
+    "no-policy-exceptions",
+    "test-stage-pass",
+    "budget-compliance",
+]
+
+[bars.execution-loop.T2]
+# Production source. The n=1 honesty bound caps this cell at `sampled`
+# however this file is edited.
+autonomy = "sampled"
+required = [
+    "terminal-outcome-accepted",
+    "result-tree-bound",
+    "chain-verified",
+    "publication-digest-agreement",
+    "path-agreement",
+    "no-policy-exceptions",
+    "test-stage-pass",
+    "review-stage-go",
+    "review-independent-of-code",
+    "budget-compliance",
+]
+
+[bars.execution-loop.T3]
+# Locked paths, schemas, ADRs, policy, security surfaces. Tier 3 is
+# hard-pinned to `mandatory` in code; this entry documents the bar a human
+# reviewer is accountable for, it does not grant anything.
+autonomy = "mandatory"
+required = [
+    "terminal-outcome-accepted",
+    "result-tree-bound",
+    "chain-verified",
+    "publication-digest-agreement",
+    "path-agreement",
+    "no-policy-exceptions",
+    "test-stage-pass",
+    "review-stage-go",
+    "review-independent-of-code",
+    "budget-compliance",
+]
+
+# --- redeploy obligations ----------------------------------------------
+# Merging source is not deploying it (enterprise gap #34). When a merged
+# result touches one of these prefixes the engine records a named redeploy
+# obligation on the merge evidence record, so the operator surface can
+# show what is merged but not yet running. Longest matching prefix wins;
+# a path matching no prefix carries no obligation.
+
+[[services]]
+name = "intake"
+prefixes = ["crates/intake/"]
+
+[[services]]
+name = "orchestration"
+prefixes = ["crates/orchestration/", "crates/model-gateway/", "crates/runs/"]
+
+[[services]]
+name = "evidence"
+prefixes = ["crates/evidence/", "crates/consistency/", "crates/approvals/"]
+
+[[services]]
+name = "publication"
+prefixes = ["crates/gh/", "crates/artifact-store/"]
+
+[[services]]
+name = "merge-policy"
+prefixes = ["crates/merge/", "config/merge-bars.v1.toml"]
+
+[[services]]
+name = "alerter"
+prefixes = ["crates/alerter/"]
+
+[[services]]
+name = "cli"
+prefixes = ["crates/mambo-cli/"]
+
+[[services]]
+name = "plane-a"
+prefixes = ["infra/compose/", "infra/plane-a/"]

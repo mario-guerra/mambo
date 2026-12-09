@@ -1,0 +1,31 @@
+[package]
+name = "merge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+approvals = { path = "../approvals" }
+chrono = "0.4.45"
+consistency = { path = "../consistency" }
+contracts = { path = "../contracts" }
+evidence = { path = "../evidence" }
+gh = { path = "../gh" }
+identity = { path = "../identity" }
+intake = { path = "../intake" }
+orchestration = { path = "../orchestration" }
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.10.9"
+sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "runtime-tokio"] }
+tempfile = "3.23.0"
+toml = "0.8"
+uuid = { version = "1.29.3", features = ["serde", "v7"] }
+
+[dev-dependencies]
+artifact-store = { path = "../artifact-store" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

@@ -9,6 +9,7 @@
 pub mod backup;
 pub mod chain;
 pub mod invocations;
+pub mod merge;
 pub mod queue;
 pub mod spend;
 
@@ -17,8 +18,8 @@ use serde_json::json;
 use crate::config::Config;
 use crate::event::{AlertEvent, Check};
 use crate::event::{
-    CHECK_FAILED_BACKUP, CHECK_FAILED_CHAIN, CHECK_FAILED_INVOCATIONS, CHECK_FAILED_QUEUE,
-    CHECK_FAILED_SPEND,
+    CHECK_FAILED_BACKUP, CHECK_FAILED_CHAIN, CHECK_FAILED_INVOCATIONS, CHECK_FAILED_MERGE,
+    CHECK_FAILED_QUEUE, CHECK_FAILED_SPEND,
 };
 use crate::state::Observation;
 
@@ -41,7 +42,8 @@ impl CheckStatus {
     }
 }
 
-/// The five raw check results of one cycle. Error strings MUST be
+/// The raw check results of one cycle (five at SALSA-3-23/MAMBO-5-05;
+/// the merge tripwire appended by SALSA-3-26). Error strings MUST be
 /// pre-redacted by the caller before they enter this structure — they are
 /// embedded verbatim in `check_failed:*` payloads and the cycle log.
 #[derive(Debug)]
@@ -51,6 +53,8 @@ pub struct CycleInput {
     pub spend: Result<spend::SpendReading, String>,
     pub backup: Result<backup::BackupReading, String>,
     pub invocations: Result<Vec<invocations::FailedInvocation>, String>,
+    /// SALSA-3-26: the merge-bearing evidence records, as fetched.
+    pub merge: Result<Vec<evidence::EvidenceRecord>, String>,
 }
 
 /// One cycle's assembled observations plus per-check statuses.
@@ -62,6 +66,7 @@ pub struct CycleObservations {
     pub spend_status: CheckStatus,
     pub backup_status: CheckStatus,
     pub invocations_status: CheckStatus,
+    pub merge_status: CheckStatus,
 }
 
 fn push_check(
@@ -119,6 +124,10 @@ const fn underlying_keys(check: Check) -> &'static [&'static str] {
             crate::event::BACKUP_VERIFICATION_FAILED,
         ],
         Check::Invocations => &[crate::event::INVOCATION_FAILED],
+        Check::Merge => &[
+            crate::event::MERGE_REVERTED,
+            crate::event::MERGE_VERDICT_INCONSISTENT,
+        ],
     }
 }
 
@@ -176,6 +185,18 @@ pub fn assemble(config: &Config, input: CycleInput) -> CycleObservations {
             .map(|failed| vec![invocations::condition(failed)]),
     );
 
+    // SALSA-3-26: appended last, additive — no existing check's inputs,
+    // conditions, or ordering change.
+    let merge_status = push_check(
+        &mut observations,
+        Check::Merge,
+        CHECK_FAILED_MERGE,
+        input
+            .merge
+            .as_ref()
+            .map(|records| merge::conditions(records)),
+    );
+
     CycleObservations {
         observations,
         chain_status,
@@ -183,6 +204,7 @@ pub fn assemble(config: &Config, input: CycleInput) -> CycleObservations {
         spend_status,
         backup_status,
         invocations_status,
+        merge_status,
     }
 }
 

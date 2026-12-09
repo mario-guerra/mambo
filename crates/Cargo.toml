@@ -10,6 +10,7 @@ members = [
     "context-snapshot",
     "model-gateway",
     "gh",
+    "merge",
     "evidence",
     "consistency",
     "artifact-store",

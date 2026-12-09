@@ -168,11 +168,12 @@ async fn run_cycle(
     // concurrently bounds the cycle by the slowest check, not the sum.
     // The backup check is filesystem-only (SALSA-3-23 §9); the
     // failed-invocation check reads Restate introspection (MAMBO-5-05).
-    let (chain, queue, spend, invocations) = tokio::join!(
+    let (chain, queue, spend, invocations, merge) = tokio::join!(
         checks::chain::run(pool),
         checks::queue::run(pool),
         checks::spend::run(pool, &routing_table_path),
         checks::invocations::run(http_client, &config.restate_admin_url),
+        checks::merge::run(pool),
     );
     let backup = checks::backup::run(&config.backup_manifest_path, now);
     let input = CycleInput {
@@ -181,6 +182,7 @@ async fn run_cycle(
         spend: spend.map_err(|error| redact(&error, secrets)),
         backup: backup.map_err(|error| redact(&error, secrets)),
         invocations: invocations.map_err(|error| redact(&error, secrets)),
+        merge: merge.map_err(|error| redact(&error, secrets)),
     };
     let assembled = checks::assemble(config, input);
     let report = engine.process(now, assembled.observations, channel).await;
@@ -197,6 +199,7 @@ async fn run_cycle(
             "spend": assembled.spend_status.as_str(),
             "backup": assembled.backup_status.as_str(),
             "invocations": assembled.invocations_status.as_str(),
+            "merge": assembled.merge_status.as_str(),
         },
         "transitions": report.transitions,
         "channel": channel.kind().as_str(),

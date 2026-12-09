@@ -310,6 +310,135 @@ pub fn remote_tree_files(dir: &Path, commit: &str) -> Result<Vec<TreeFile>, GitE
     Ok(files)
 }
 
+/// Creates a true two-parent merge commit of `head` into `base` whose
+/// tree is exactly `head`'s tree (SALSA-3-26).
+///
+/// This is plumbing, not `git merge`: there is no merge driver, no index
+/// resolution, and therefore no conflict and no possibility of a merge
+/// producing content neither parent contained. It is the honest operation
+/// for the factory's own publication branches, which are built as an
+/// overlay on the pinned base — so the published tree *is* the merged
+/// tree. Callers must have already established that `base` is the current
+/// target head; a merge against a stale base is a caller-level refusal,
+/// not something to paper over here.
+///
+/// Both git dates are pinned so the commit is a pure function of its
+/// inputs, exactly as [`commit_overlay`] does. Keeping the merge commit a
+/// real two-parent commit is what makes [`revert_merge_commit`] a
+/// mechanical, conflict-free undo.
+pub fn merge_commit(
+    dir: &Path,
+    base: &str,
+    head: &str,
+    bot_name: &str,
+    bot_email: &str,
+    message: &str,
+    timestamp: &str,
+) -> Result<String, GitError> {
+    run_git(dir, &["read-tree", head], &[], None)?;
+    let tree = run_git(dir, &["write-tree"], &[], None)?.trim().to_owned();
+    let identity = [
+        ("GIT_AUTHOR_NAME", bot_name),
+        ("GIT_AUTHOR_EMAIL", bot_email),
+        ("GIT_AUTHOR_DATE", timestamp),
+        ("GIT_COMMITTER_NAME", bot_name),
+        ("GIT_COMMITTER_EMAIL", bot_email),
+        ("GIT_COMMITTER_DATE", timestamp),
+    ];
+    let commit = run_git(
+        dir,
+        &["commit-tree", &tree, "-p", base, "-p", head, "-m", message],
+        &identity,
+        None,
+    )?
+    .trim()
+    .to_owned();
+    if commit.len() != 40 {
+        return Err(GitError(format!("commit-tree produced {commit:?}")));
+    }
+    Ok(commit)
+}
+
+/// Reverts a merge commit created by [`merge_commit`] (SALSA-3-26).
+///
+/// The revert commit's tree is the merge's *first parent's* tree — the
+/// mainline the merge was taken onto — and its single parent is the merge
+/// commit itself, which is what `git revert -m 1` means. Because the tree
+/// is taken wholesale rather than diffed, this can never conflict and
+/// never half-apply: the target returns to exactly the content it had
+/// before the merge.
+///
+/// Callers must have established that `merge` is the current target head,
+/// so that nothing merged after it is silently discarded.
+pub fn revert_merge_commit(
+    dir: &Path,
+    merge: &str,
+    bot_name: &str,
+    bot_email: &str,
+    message: &str,
+    timestamp: &str,
+) -> Result<String, GitError> {
+    let mainline = format!("{merge}^1");
+    run_git(dir, &["read-tree", &mainline], &[], None)?;
+    let tree = run_git(dir, &["write-tree"], &[], None)?.trim().to_owned();
+    let identity = [
+        ("GIT_AUTHOR_NAME", bot_name),
+        ("GIT_AUTHOR_EMAIL", bot_email),
+        ("GIT_AUTHOR_DATE", timestamp),
+        ("GIT_COMMITTER_NAME", bot_name),
+        ("GIT_COMMITTER_EMAIL", bot_email),
+        ("GIT_COMMITTER_DATE", timestamp),
+    ];
+    let commit = run_git(
+        dir,
+        &["commit-tree", &tree, "-p", merge, "-m", message],
+        &identity,
+        None,
+    )?
+    .trim()
+    .to_owned();
+    if commit.len() != 40 {
+        return Err(GitError(format!("commit-tree produced {commit:?}")));
+    }
+    Ok(commit)
+}
+
+/// The tree sha of a commit, for proving a merge or revert produced
+/// exactly the content it claimed.
+pub fn tree_of(dir: &Path, commit: &str) -> Result<String, GitError> {
+    Ok(run_git(
+        dir,
+        &["rev-parse", &format!("{commit}^{{tree}}")],
+        &[],
+        None,
+    )?
+    .trim()
+    .to_owned())
+}
+
+/// The repo-relative paths whose content or mode differs between two
+/// commits, sorted (SALSA-3-26).
+///
+/// This is what a merge will *actually* change, as opposed to what the
+/// request declared it would change — the input the merge-policy engine
+/// recomputes a risk tier from.
+pub fn changed_paths(dir: &Path, base: &str, head: &str) -> Result<Vec<String>, GitError> {
+    let listing = run_git(
+        dir,
+        &["diff", "--name-only", "-z", "--no-renames", base, head],
+        &[],
+        None,
+    )?;
+    let mut paths: Vec<String> = listing
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
+        .collect();
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
+}
+
 /// `git rev-parse <rev>` in `dir`.
 pub fn rev_parse(dir: &Path, rev: &str) -> Result<String, GitError> {
     Ok(run_git(dir, &["rev-parse", rev], &[], None)?

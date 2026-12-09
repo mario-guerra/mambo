@@ -1050,7 +1050,11 @@ async fn publish_with_token(
 /// The terminal (latest) declared-v2 execute envelope of the request.
 /// Shape inference never happens: records that do not declare v2 are
 /// skipped; the newest declared execute envelope is terminal.
-fn terminal_execute_envelope(
+///
+/// Public since SALSA-3-26: the merge-policy engine decides on exactly
+/// the envelope publication admitted, so both read the same record by the
+/// same rule rather than each picking a "latest" of their own.
+pub fn terminal_execute_envelope(
     request_id: Uuid,
     evidence: &[Vec<u8>],
 ) -> Result<EvidenceEnvelopeV2, PublishError> {

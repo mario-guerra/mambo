@@ -310,6 +310,7 @@ async fn run_one_cycle(config: &Config, pool: &PgPool, engine: &mut Engine) -> V
         // failed-invocation check is covered by its unit fixtures and the
         // engine tri-state regression.
         invocations: Ok(vec![]),
+        merge: Ok(vec![]),
     };
     let assembled = checks::assemble(config, input);
     let sink = LocalJsonlSink::new(config.alerts_path.clone());
