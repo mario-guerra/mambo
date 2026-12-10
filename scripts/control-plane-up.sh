@@ -84,3 +84,11 @@ echo "==> [6/6] Smoke check"
 (cd infra/compose && ./smoke.sh)
 
 echo "OK: control plane is serving $HEAD_SHA"
+
+# A child process cannot alter the parent shell's PATH; remind instead.
+if ! command -v mambo >/dev/null 2>&1; then
+    echo
+    echo "NOTE: the mambo CLI is built but not on your PATH. Run:"
+    echo "  export PATH=\"\$PWD/crates/target/release:\$PATH\""
+    echo "or add that line to your shell profile."
+fi
