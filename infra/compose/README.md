@@ -27,10 +27,19 @@ MAMBO_MODEL_GATEWAY_API_KEY=<the operator pastes the demo key here>
 ```
 
 Never write the real key into any tracked file. After editing `.env`,
-restart the stack per the *Endpoint restart procedure* below so every
-serving process picks up the new environment. `MAMBO_ANTHROPIC_*` values
-are untouched by this swap (the Claude harness relay stays supported,
-not active).
+restart everything with one command from the repository root:
+
+```bash
+./scripts/restart-control-plane.sh
+```
+
+It rebuilds what changed, recreates the containers (a plain
+`docker compose restart` would NOT reload `.env`), restarts the host
+execution endpoint in the required order, verifies the serving build
+identity, and smoke-checks the stack. The manual steps it automates are
+the *Endpoint restart procedure* below. `MAMBO_ANTHROPIC_*` values are
+untouched by this swap (the Claude harness relay stays supported, not
+active).
 
 The builder (codex) harness never receives the provider key: the stage
 container is injected with a scoped facade lease token as
@@ -47,9 +56,10 @@ not part of any offline test suite and is the only script here that
 touches the network:
 
 ```bash
-cd crates
-MAMBO_MODEL_GATEWAY_API_KEY=<demo key> \
-  cargo run -q -p model-gateway --bin probe-openai-direct
+# Source the key from .env rather than typing it (keeps it out of
+# shell history):
+set -a; . infra/compose/.env; set +a
+cd crates && cargo run -q -p model-gateway --bin probe-openai-direct
 ```
 
 ## Bring up and check
@@ -100,13 +110,24 @@ commits made after it came up. Dispatch runs with
 
 ## Endpoint restart procedure (version-skew recovery)
 
+> **Quick path:** `./scripts/restart-control-plane.sh` from the
+> repository root performs this entire procedure — rebuild, recreate,
+> host-endpoint re-registration, identity verification, smoke check —
+> in the correct order. The manual steps below remain the authoritative
+> reference for debugging a restart that the script reports as failed.
+
 This is the single authoritative procedure for bringing every registered
 service endpoint up to the current source tree (MAMBO-5-05). Run it when
 the CLI's version-skew guard refuses a submission, when an alert reports a
 terminal failed invocation, or after pulling commits that change any wire
 shape. The guard refuses because the serving binary is older than the CLI
 on the wire-compatibility revision; restarting without rebuilding does not
-clear it.
+clear it. Two ordering rules the script encodes and manual runs MUST
+respect: (a) containers must be **recreated** (`up -d`), not restarted —
+`docker compose restart` does not reload `.env`; (b) the host execution
+endpoint (`scripts/execution-endpoint-host.sh`) must be restarted **after**
+any compose planning-endpoint restart, because the latest-registered
+deployment wins and only the host process can launch execution sandboxes.
 
 1. **Rebuild the binaries from the current checkout.** The container build
    context excludes `.git`, so the commit SHA must be passed explicitly:
