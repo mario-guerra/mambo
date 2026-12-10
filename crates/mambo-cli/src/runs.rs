@@ -308,10 +308,12 @@ fn render_event(event: &TimelineEvent, lines: &mut Vec<String>) {
             author,
             resolves_evidence_seq,
             resolves_record_hash,
+            record_status,
         } => {
             lines.push(format!(
-                "event=disposition at={} artifact_digest={} author={} resolves_evidence_seq={} resolves_record_hash={}",
+                "event=disposition at={} status={} artifact_digest={} author={} resolves_evidence_seq={} resolves_record_hash={}",
                 ts(at),
+                sanitize(record_status),
                 artifact_digest,
                 sanitize(author),
                 resolves_evidence_seq,

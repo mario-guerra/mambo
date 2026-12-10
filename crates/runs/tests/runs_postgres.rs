@@ -120,6 +120,10 @@ async fn try_in_scratch_database(
             include_str!("../../intake/migrations/0001_intake_records.sql"),
             include_str!("../../approvals/migrations/0001_approvals.sql"),
             include_str!("../../model-gateway/migrations/0001_model_attribution.sql"),
+            // MAMBO-8-01 (D11): the listing's envelope read joins the
+            // CAS for the disposition rationale, so the scratch schema
+            // carries the artifact store like every other factory one.
+            include_str!("../../artifact-store/migrations/0001_artifact_store.sql"),
         ] {
             sqlx::raw_sql(sql)
                 .execute(&migrate)
@@ -1004,6 +1008,7 @@ async fn show_renders_disposition_resolution_and_empty_attribution_total() {
                         author,
                         resolves_evidence_seq,
                         resolves_record_hash,
+                        ..
                     } => Some((
                         *at,
                         artifact_digest.clone(),
@@ -1289,6 +1294,118 @@ fn named_stage(
         "ended_at": ended_at,
         "attempts": attempts,
     })
+}
+
+/// MAMBO-8-01 (D11): the listing's one batched envelope read also brings
+/// back the head of the disposition rationale, so an index row can say
+/// *why* a run was ruled on without a read of its own. Proven here on a
+/// real database: a disposition whose document is stored returns the
+/// rationale text; a disposition whose document is absent returns empty
+/// (the preview then says `—`); and an envelope that is not even UTF-8
+/// cannot fault the query for everyone else.
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
+async fn the_listing_joins_the_disposition_rationale_for_the_floor() {
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            let stored_digest = format!("sha256:{}", "e".repeat(64));
+            let rationale = "# Disposition: MAMBO-3-46 round-11 execution take 1 — REJECT (re-arm)\n\n\
+                 - Gate: review (attempt 3 of 3 exhausted)\n\
+                 - Decision: reject\n\
+                 - Approver: operator/mario-guerra\n";
+            sqlx::query(
+                "INSERT INTO artifacts (digest, content, size_bytes, media_type, provenance) \
+                 VALUES ($1, $2, $3, 'text/markdown', 'factory')",
+            )
+            .bind(&stored_digest)
+            .bind(rationale.as_bytes())
+            .bind(i64::try_from(rationale.len()).expect("fixture fits"))
+            .execute(&db.migrate)
+            .await
+            .expect("seed: store the rationale document");
+
+            // RUN_A: disposition whose document is in the store.
+            seed_evidence(
+                &db,
+                &versioned_envelope(
+                    "evidence-envelope.v2",
+                    RUN_A,
+                    "plan",
+                    "T2",
+                    "rejected",
+                    json!({
+                        "disposition": {
+                            "artifact_digest": stored_digest,
+                            "author": "operator/mario-guerra",
+                            "resolves_evidence_seq": 1,
+                            "resolves_record_hash": "f".repeat(64),
+                        },
+                    }),
+                    json!({}),
+                ),
+                1.0,
+            )
+            .await;
+            // RUN_B: disposition whose document is not stored.
+            seed_evidence(
+                &db,
+                &versioned_envelope(
+                    "evidence-envelope.v2",
+                    RUN_B,
+                    "plan",
+                    "T2",
+                    "accepted",
+                    json!({
+                        "acceptance_basis": ["human-verdict"],
+                        "disposition": {
+                            "artifact_digest": format!("sha256:{}", "a".repeat(64)),
+                            "author": "operator/mario-guerra",
+                            "resolves_evidence_seq": 1,
+                            "resolves_record_hash": "f".repeat(64),
+                        },
+                    }),
+                    json!({}),
+                ),
+                2.0,
+            )
+            .await;
+            // RUN_C: bytes no reader can decode — the join must not care.
+            seed_unreadable(&db, 9_001, RUN_C, 3.0).await;
+
+            let store = RunsStore::new(db.writer.clone());
+            let ids = vec![RUN_A.to_owned(), RUN_B.to_owned(), RUN_C.to_owned()];
+            let facts = store
+                .latest_envelope_facts(&ids)
+                .await
+                .expect("one batched envelope read");
+
+            let ruled = facts
+                .get(RUN_A)
+                .and_then(|facts| facts.outcome.disposition.as_ref())
+                .expect("RUN_A records a disposition");
+            assert_eq!(ruled.author, "operator/mario-guerra");
+            assert!(
+                ruled.rationale.starts_with("# Disposition: MAMBO-3-46"),
+                "the rationale rides along: {:?}",
+                ruled.rationale
+            );
+            assert!(ruled.rationale.contains("- Gate: review"));
+
+            let unstored = facts
+                .get(RUN_B)
+                .and_then(|facts| facts.outcome.disposition.as_ref())
+                .expect("RUN_B records a disposition");
+            assert!(
+                unstored.rationale.is_empty(),
+                "no document, no prose — the preview says a dash"
+            );
+
+            let unreadable = facts.get(RUN_C).expect("RUN_C still has an entry");
+            assert!(unreadable.outcome.disposition.is_none());
+            assert!(unreadable.outcome.status.is_empty());
+        })
+    })
+    .await;
 }
 
 /// MAMBO-5-04: `stage_facts` decodes the newest stored envelope per run

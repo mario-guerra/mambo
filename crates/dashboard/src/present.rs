@@ -11,53 +11,63 @@ use chrono::{DateTime, Utc};
 /// Queue severity class (discovery §5.2). Exhaustive over the four
 /// frozen `Queue::as_str` spellings; anything else (impossible today)
 /// falls back to neutral.
+///
+/// MAMBO-8-01 §2.2.4: the returned value is a pill modifier under the
+/// semantic locks — amber for work and for a move the operator owes,
+/// vermilion for the refusal queue, neutral for a settled run. Nothing
+/// here may return an emerald class: a queue is never a verification.
 pub(crate) fn queue_class(queue: &str) -> &'static str {
     match queue {
-        "escalated" => "queue-escalated",
-        "in-flight" => "queue-in-flight",
-        "awaiting-ratification" => "queue-awaiting-ratification",
-        "terminal" => "queue-terminal",
-        _ => "queue-neutral",
+        "escalated" => "escalated",
+        "in-flight" => "working",
+        "awaiting-ratification" => "yourmove",
+        // Terminal and anything unknown are neutral: the sub-status, not
+        // the queue, says whether the run merged or was refused.
+        _ => "",
     }
 }
 
-/// Stage verdict class (ticket §2.5): pass/go green, hold amber,
-/// fail/error red, report and anything else neutral. (`error` is not in
+/// Stage verdict class (ticket §2.5), under the MAMBO-8-01 semantic
+/// locks: pass/go is the only emerald, hold/fail/error are refusals in
+/// vermilion, report and anything else stay neutral. (`error` is not in
 /// the frozen v0 verdict enum but the ticket names it; mapped
 /// defensively.)
 pub(crate) fn verdict_class(verdict: &str) -> &'static str {
     match verdict {
-        "pass" | "go" => "verdict-pass",
-        "hold" => "verdict-hold",
-        "fail" | "error" => "verdict-fail",
-        _ => "verdict-neutral",
+        "pass" | "go" => "pass",
+        "hold" => "hold",
+        "fail" | "error" | "no-go" => "rejected",
+        _ => "",
     }
 }
 
-/// Human role for a pipeline stage name: who is doing the work and
-/// which pipeline family it belongs to, so an operator can tell at a
-/// glance whether the planner, builder, reviewer, or fixer is active.
-/// Unknown stage names fall through to the raw name with a neutral
-/// class — the dashboard never hides a stage it cannot label.
+/// Human role for a pipeline stage name: who is doing the work, so an
+/// operator can tell at a glance whether the planner, builder, reviewer,
+/// or fixer is active. Unknown stage names fall through to the raw name
+/// — the dashboard never hides a stage it cannot label.
+///
+/// MAMBO-8-01 §2.2.4: a role is not a state, so every role pill is
+/// neutral. The returned class is the neutral `role` modifier for every
+/// stage; it stays in the signature because every call site renders it.
 pub(crate) fn stage_role(stage_name: &str) -> (String, &'static str) {
-    let (label, class) = match stage_name {
-        "intake-classify" => ("Intake", "role-plan"),
-        "context-snapshot" => ("Context snapshot", "role-plan"),
-        "pm" => ("PM", "role-plan"),
-        "prd-lint" => ("PRD lint", "role-gate"),
-        "product" => ("Product gate", "role-gate"),
-        "architect" => ("Planner", "role-plan"),
-        "critique" => ("Critic", "role-gate"),
-        "revise" => ("Planner (revise)", "role-plan"),
-        "happy-gate" => ("Happy gate", "role-gate"),
-        "tickets" => ("Ticketing", "role-plan"),
-        "code" => ("Builder", "role-build"),
-        "test" => ("Tester", "role-verify"),
-        "review" => ("Reviewer", "role-verify"),
-        "fix" => ("Fixer", "role-build"),
-        other => return (other.to_owned(), "role-neutral"),
+    let label = match stage_name {
+        "intake-classify" => "Intake",
+        "context-snapshot" => "Context snapshot",
+        "pm" => "PM",
+        "prd-lint" => "PRD lint",
+        "product" => "Product gate",
+        "architect" => "Planner",
+        "critique" => "Critic",
+        "revise" => "Planner (revise)",
+        "happy-gate" => "Happy gate",
+        "tickets" => "Ticketing",
+        "code" => "Builder",
+        "test" => "Tester",
+        "review" => "Reviewer",
+        "fix" => "Fixer",
+        other => return (other.to_owned(), "role"),
     };
-    (label.to_owned(), class)
+    (label.to_owned(), "role")
 }
 
 /// The execution pipeline order for the transcript page's position
@@ -165,6 +175,19 @@ pub(crate) fn duration_short(seconds: i64) -> String {
     }
 }
 
+/// MAMBO-8-01: the timeline's left gutter — the event's UTC wall clock
+/// as `HH:MM`. The full instant stays on the entry as a tooltip, so the
+/// compact gutter costs nothing.
+pub(crate) fn clock(instant: DateTime<Utc>) -> String {
+    instant.format("%H:%M").to_string()
+}
+
+/// MAMBO-8-01: the run header's `started` stamp — `YYYY-MM-DD HH:MM`
+/// UTC, the mockup's form. The RFC 3339 instant stays as a tooltip.
+pub(crate) fn stamp_minutes(instant: DateTime<Utc>) -> String {
+    instant.format("%Y-%m-%d %H:%M").to_string()
+}
+
 /// Money display (discovery §5.6): `$` + grouped integer part + exactly
 /// two decimals (`$1.57`, `$1,234.50`); negative values as `-$0.12`.
 pub(crate) fn format_usd(cost_usd: f64) -> String {
@@ -211,25 +234,22 @@ mod tests {
 
     #[test]
     fn queue_class_maps_every_frozen_queue_value() {
-        assert_eq!(queue_class("escalated"), "queue-escalated");
-        assert_eq!(queue_class("in-flight"), "queue-in-flight");
-        assert_eq!(
-            queue_class("awaiting-ratification"),
-            "queue-awaiting-ratification"
-        );
-        assert_eq!(queue_class("terminal"), "queue-terminal");
-        assert_eq!(queue_class("bogus"), "queue-neutral");
+        assert_eq!(queue_class("escalated"), "escalated");
+        assert_eq!(queue_class("in-flight"), "working");
+        assert_eq!(queue_class("awaiting-ratification"), "yourmove");
+        assert_eq!(queue_class("terminal"), "");
+        assert_eq!(queue_class("bogus"), "");
     }
 
     #[test]
     fn verdict_class_follows_the_ticket_mapping() {
-        assert_eq!(verdict_class("pass"), "verdict-pass");
-        assert_eq!(verdict_class("go"), "verdict-pass");
-        assert_eq!(verdict_class("hold"), "verdict-hold");
-        assert_eq!(verdict_class("fail"), "verdict-fail");
-        assert_eq!(verdict_class("error"), "verdict-fail");
-        assert_eq!(verdict_class("report"), "verdict-neutral");
-        assert_eq!(verdict_class("anything-else"), "verdict-neutral");
+        assert_eq!(verdict_class("pass"), "pass");
+        assert_eq!(verdict_class("go"), "pass");
+        assert_eq!(verdict_class("hold"), "hold");
+        assert_eq!(verdict_class("fail"), "rejected");
+        assert_eq!(verdict_class("error"), "rejected");
+        assert_eq!(verdict_class("report"), "");
+        assert_eq!(verdict_class("anything-else"), "");
     }
 
     #[test]
@@ -362,14 +382,14 @@ mod tests {
 
     #[test]
     fn stage_role_labels_every_pipeline_stage_and_passes_unknowns_through() {
-        assert_eq!(stage_role("code"), ("Builder".to_owned(), "role-build"));
-        assert_eq!(stage_role("review"), ("Reviewer".to_owned(), "role-verify"));
-        assert_eq!(stage_role("fix"), ("Fixer".to_owned(), "role-build"));
-        assert_eq!(stage_role("test"), ("Tester".to_owned(), "role-verify"));
-        assert_eq!(stage_role("architect"), ("Planner".to_owned(), "role-plan"));
-        assert_eq!(stage_role("critique"), ("Critic".to_owned(), "role-gate"));
+        assert_eq!(stage_role("code"), ("Builder".to_owned(), "role"));
+        assert_eq!(stage_role("review"), ("Reviewer".to_owned(), "role"));
+        assert_eq!(stage_role("fix"), ("Fixer".to_owned(), "role"));
+        assert_eq!(stage_role("test"), ("Tester".to_owned(), "role"));
+        assert_eq!(stage_role("architect"), ("Planner".to_owned(), "role"));
+        assert_eq!(stage_role("critique"), ("Critic".to_owned(), "role"));
         // Unknown stages keep their raw name — never hidden or mislabeled.
-        assert_eq!(stage_role("stage"), ("stage".to_owned(), "role-neutral"));
+        assert_eq!(stage_role("stage"), ("stage".to_owned(), "role"));
     }
 
     #[test]

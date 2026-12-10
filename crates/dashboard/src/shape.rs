@@ -31,6 +31,19 @@ pub(crate) struct ShapeAdvisoryView {
     pub(crate) signals: Vec<String>,
 }
 
+impl ShapeAdvisoryView {
+    /// MAMBO-8-01 D5: the recommendation token said in plain words, so
+    /// the line reads as a sentence to the operator it serves. An
+    /// unrecognized token is quoted verbatim rather than guessed at.
+    pub(crate) fn plain_shape(&self) -> String {
+        match self.recommendation.as_str() {
+            "single-pipeline" => "a single pipeline".to_owned(),
+            "program-fleet" => "a program — several pipelines run as a fleet".to_owned(),
+            other => format!("the \"{other}\" shape"),
+        }
+    }
+}
+
 /// Fetches the run's recorded ticket-shape advisory, or `None` when the
 /// schema lacks the table or the run has no shape measures.
 ///
@@ -132,5 +145,25 @@ mod tests {
         let view = view_from_measures(&measures).expect("view");
         assert_eq!(view.recommendation, "program-fleet");
         assert_eq!(view.signals, vec!["subsystem-density:5".to_owned()]);
+    }
+
+    /// MAMBO-8-01 D5: the recommendation token reads as plain English,
+    /// and a token the dashboard does not know is quoted rather than
+    /// guessed at.
+    #[test]
+    fn the_recommendation_is_said_in_plain_words() {
+        let plain = |token: &str| {
+            ShapeAdvisoryView {
+                recommendation: token.to_owned(),
+                signals: Vec::new(),
+            }
+            .plain_shape()
+        };
+        assert_eq!(plain("single-pipeline"), "a single pipeline");
+        assert_eq!(
+            plain("program-fleet"),
+            "a program — several pipelines run as a fleet"
+        );
+        assert_eq!(plain("fan-out"), "the \"fan-out\" shape");
     }
 }

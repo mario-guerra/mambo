@@ -148,7 +148,7 @@ pub(crate) struct HeartbeatView {
 pub(crate) fn heartbeat_view(groups: &[StageHeartbeat], now: DateTime<Utc>) -> HeartbeatView {
     let Some(newest) = groups.iter().max_by_key(|group| group.last_recorded_at) else {
         return HeartbeatView {
-            badge_class: "verdict-neutral",
+            badge_class: "",
             badge_label: "starting".to_owned(),
             line: String::new(),
             detail_line: String::new(),
@@ -157,9 +157,9 @@ pub(crate) fn heartbeat_view(groups: &[StageHeartbeat], now: DateTime<Utc>) -> H
         };
     };
     let (state, badge_class) = match classify(now, Some(newest.last_recorded_at)) {
-        HeartbeatState::Active => ("active", "verdict-pass"),
-        // Amber via the existing severity color system (ticket §2.4).
-        _ => ("stalled", "verdict-hold"),
+        HeartbeatState::Active => ("active", "working"),
+        // Amber: attention, not a refusal (MAMBO-8-01 §2.2.4).
+        _ => ("stalled", "warn"),
     };
     let age = present::relative_age(now, newest.last_recorded_at);
     let cost = present::format_usd(newest.cost_usd);
@@ -236,7 +236,7 @@ mod tests {
     #[test]
     fn starting_view_has_neutral_badge_and_no_summary_lines() {
         let view = heartbeat_view(&[], at(NOW));
-        assert_eq!(view.badge_class, "verdict-neutral");
+        assert_eq!(view.badge_class, "");
         assert_eq!(view.badge_label, "starting");
         assert!(view.line.is_empty());
         assert!(view.detail_line.is_empty());
@@ -253,7 +253,7 @@ mod tests {
             beat("stage-open", 2, 1.75, NOW - 12),
         ];
         let view = heartbeat_view(&groups, at(NOW));
-        assert_eq!(view.badge_class, "verdict-pass");
+        assert_eq!(view.badge_class, "working");
         assert_eq!(view.badge_label, "active 12s ago");
         assert_eq!(view.line, "2 calls · $1.75");
         assert_eq!(
@@ -267,7 +267,7 @@ mod tests {
     fn stalled_view_is_amber_with_the_age_in_the_badge() {
         let groups = [beat("stage-open", 106, 4.81, NOW - 1020)];
         let view = heartbeat_view(&groups, at(NOW));
-        assert_eq!(view.badge_class, "verdict-hold", "amber severity class");
+        assert_eq!(view.badge_class, "warn", "amber attention class");
         assert_eq!(view.badge_label, "stalled 17m ago");
         assert_eq!(view.line, "106 calls · $4.81");
     }

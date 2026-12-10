@@ -23,11 +23,11 @@
   <dt>take</dt>
   <dd>{{ current.take }}</dd>
   <dt>queue</dt>
-  <dd><span class="badge {{ current.queue_class }}">{{ current.queue }}</span></dd>
+  <dd><span class="pill {{ current.queue_class }}">{{ current.queue }}</span></dd>
   <dt>sub-status</dt>
-  <dd><span class="badge badge-sub">{{ current.sub_status }}</span></dd>
+  <dd><span class="pill">{{ current.sub_status }}</span></dd>
   <dt>latest stage</dt>
-  <dd>{{ current.stage_name }} <span class="badge {{ current.stage_verdict_class }}">{{ current.stage_verdict }}</span> (attempts: {{ current.stage_attempts }})</dd>
+  <dd>{{ current.stage_name }} <span class="pill {{ current.stage_verdict_class }}">{{ current.stage_verdict }}</span> (attempts: {{ current.stage_attempts }})</dd>
 </dl>
 {% endif %}
 <h2>Runs</h2>
@@ -55,8 +55,8 @@
       <td><a class="mono" href="/runs/{{ run.row.request_id|urlencode_strict }}" title="{{ run.row.request_id }}">{{ run.row.request_id_short }}</a></td>
       <td>{{ run.row.workflow_type }}</td>
       <td>{{ run.row.risk_tier }}</td>
-      <td><span class="badge {{ run.row.queue_class }}">{{ run.row.queue }}</span></td>
-      <td><span class="badge badge-sub">{{ run.row.sub_status }}</span></td>
+      <td><span class="pill {{ run.row.queue_class }}">{{ run.row.queue }}</span></td>
+      <td><span class="pill">{{ run.row.sub_status }}</span></td>
       <td><span title="{{ run.row.first_activity_at }}">{{ run.row.first_activity_age }}</span></td>
       <td><span title="{{ run.row.last_activity_at }}">{{ run.row.last_activity_age }}</span></td>
       <td class="num">{{ run.row.evidence_record_count }}</td>

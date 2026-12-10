@@ -417,9 +417,9 @@ pub(crate) struct FindingsView {
 
 fn severity_class(severity: &str) -> &'static str {
     match severity.to_ascii_lowercase().as_str() {
-        "blocking" | "critical" | "high" | "error" => "verdict-fail",
-        "medium" | "moderate" | "warning" | "warn" => "verdict-hold",
-        _ => "verdict-neutral",
+        "blocking" | "critical" | "high" | "error" => "rejected",
+        "medium" | "moderate" | "warning" | "warn" => "warn",
+        _ => "",
     }
 }
 
@@ -436,7 +436,7 @@ fn finding_row(entry: &serde_json::Value) -> FindingRowView {
     if !entry.is_object() {
         return FindingRowView {
             severity: "-".to_owned(),
-            severity_class: "verdict-neutral",
+            severity_class: "",
             location: "-".to_owned(),
             summary: entry.to_string(),
         };
@@ -470,7 +470,7 @@ pub(crate) fn findings_view(content: &[u8]) -> FindingsView {
         return FindingsView {
             malformed: true,
             verdict: String::new(),
-            verdict_class: "verdict-neutral",
+            verdict_class: "",
             rows: Vec::new(),
         };
     };
@@ -628,13 +628,13 @@ mod tests {
         );
         assert!(!view.malformed);
         assert_eq!(view.verdict, "HOLD");
-        assert_eq!(view.verdict_class, "verdict-hold");
+        assert_eq!(view.verdict_class, "hold");
         assert_eq!(view.rows.len(), 2);
         assert_eq!(view.rows[0].severity, "blocking");
-        assert_eq!(view.rows[0].severity_class, "verdict-fail");
+        assert_eq!(view.rows[0].severity_class, "rejected");
         assert_eq!(view.rows[0].location, "src/lib.rs");
         assert_eq!(view.rows[0].summary, "verdict is inverted");
-        assert_eq!(view.rows[1].severity_class, "verdict-neutral");
+        assert_eq!(view.rows[1].severity_class, "");
     }
 
     /// AC2 fixture 2 — the round-2 schema (title/location/blocking).
@@ -648,12 +648,12 @@ mod tests {
         );
         assert!(!view.malformed);
         assert_eq!(view.verdict, "GO");
-        assert_eq!(view.verdict_class, "verdict-pass");
+        assert_eq!(view.verdict_class, "pass");
         assert_eq!(view.rows[0].severity, "advisory");
         assert_eq!(view.rows[0].location, "crates/x/src/lib.rs:42");
         assert_eq!(view.rows[0].summary, "missing test");
         assert_eq!(view.rows[1].severity, "blocking");
-        assert_eq!(view.rows[1].severity_class, "verdict-fail");
+        assert_eq!(view.rows[1].severity_class, "rejected");
     }
 
     /// AC2 fixture 3 — malformed bytes set the honest flag; absent keys

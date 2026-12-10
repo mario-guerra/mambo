@@ -2,83 +2,116 @@
 {%- import "progress.html" as prog -%}
 {%- import "heartbeat.html" as heart -%}
 
-{# MAMBO-5-10 stage attempt history: every durable execution_operations
-   row in dispatch order with verdict and attributed cost, each linking
-   to its per-stage inspection view. Renders nothing when empty. #}
-{% macro attempts(rows) %}
-{% if !rows.is_empty() %}
-<ol class="timeline">
-  {% for row in rows %}
-  <li>
-  <section class="event event-operation">
-    <h3><span class="badge {{ row.role_class }}">{{ row.role_label }}</span> <a class="mono stage-raw" href="/runs/{{ row.request_id|urlencode_strict }}/stages/{{ row.stage_name|urlencode_strict }}/attempts/{{ row.attempt }}">{{ row.stage_name }}</a> <span class="badge badge-sub">attempt {{ row.attempt }}</span> <span class="badge {{ row.outcome_class }}">{{ row.outcome }}</span>{% if row.deterministic %} <span class="badge badge-sub">deterministic — no agent</span>{% endif %}</h3>
-    <p class="muted">dispatched <span title="{{ row.dispatched_at }}">{{ row.dispatched_age }}</span>{% if !row.completed_age.is_empty() %} · completed <span title="{{ row.completed_at }}">{{ row.completed_age }}</span>{% endif %} · cost {{ row.cost }}{% if !row.loop_note.is_empty() %} · <span class="loop-note">{{ row.loop_note }}</span>{% endif %}</p>
-  </section>
-  </li>
+{# MAMBO-8-01 §2.3 stage inspector body. Rendered server-side into the
+   no-JS evidence list AND lifted verbatim into the inspector panel by
+   floor.js, so the flow, the inspector and the evidence list can never
+   disagree about a fact. #}
+{% macro panelbody(p) %}
+<div class="insp-head">
+  <span class="insp-title">{{ p.title }}</span>
+  {% if !p.verdict.is_empty() %}<span class="pill {{ p.verdict_class }}">{{ p.verdict }}</span>{% endif %}
+  {% if !p.attempt.is_empty() %}<span class="insp-attempt">{{ p.attempt }}</span>{% endif %}
+  <span class="insp-meta">{% for fact in p.meta %}<span>{{ fact.name }} <b>{{ fact.value }}</b></span>{% endfor %}</span>
+  <button type="button" class="insp-close" aria-label="Close stage detail">✕</button>
+</div>
+<div class="insp-artifact">
+  {% for line in p.lines %}
+  {% if line.kind == "defect" %}<div class="defect"><span class="tag">{{ line.tag }}</span><span>{{ line.text }}</span></div>
+  {% else if line.kind == "resolved" %}<div class="resolved"><span class="tag">{{ line.tag }}</span><span>{{ line.text }}</span></div>
+  {% else if line.kind == "artifact" %}<p class="art"><span class="tag">{{ line.tag }}</span><span class="mono">{{ line.text }}</span></p>
+  {% else %}<p><span class="tag">{{ line.tag }}</span><span>{{ line.text }}</span></p>{% endif %}
   {% endfor %}
-</ol>
+  {% if p.lines.is_empty() %}<p class="muted">No evidence recorded for this stage yet.</p>{% endif %}
+</div>
+{% if !p.links.is_empty() %}
+<div class="insp-foot">{% for link in p.links %}<a class="linkbtn" href="{{ link.href }}">{{ link.label }}</a>{% endfor %}</div>
 {% endif %}
 {% endmacro %}
 
-{# SALSA-3-42: one link per probabilistic stage with persisted transcript
-   chunks — the live tail window. Renders nothing when empty. #}
+{# MAMBO-5-10 stage attempt row — the mockup's anatomy: stage · attempt
+   n — role on the left, the recorded verdict in the middle, duration,
+   attributed cost and the chevron on the right. The <details> wrapper is
+   the drill-down and it works with scripting off (AC5). #}
+{% macro attempt(row) %}
+<details class="attempt" id="att-{{ row.request_id }}-{{ row.stage_name }}-{{ row.attempt }}">
+  <summary>
+    <span class="stage-name">{{ row.stage_name }} · attempt {{ row.attempt }} <span class="role">— {{ row.role_label }}</span></span>
+    <span class="verdict">{% if !row.verdict_label.is_empty() %}<span class="pill {{ row.outcome_class }}">{{ row.verdict_label }}</span>{% endif %}</span>
+    <span class="dur">{{ row.dur }}</span><span class="cost">{{ row.cost }}</span><span class="chev" aria-hidden="true">›</span>
+  </summary>
+  <div class="attempt-body">
+    <div class="facts">
+      <span class="fact">dispatched <b title="{{ row.dispatched_at }}">{{ row.dispatched_age }}</b></span>
+      {% if !row.completed_age.is_empty() %}<span class="fact">completed <b title="{{ row.completed_at }}">{{ row.completed_age }}</b></span>{% endif %}
+      <span class="fact">cost <b>{{ row.cost }}</b></span>
+      {% if row.deterministic %}<span class="fact">no agent, no transcript — <b>deterministic gate</b></span>{% endif %}
+      {% if !row.loop_note.is_empty() %}<span class="fact">{{ row.loop_note }}</span>{% endif %}
+    </div>
+    {% if !row.transcript_href.is_empty() %}<a class="linkbtn" href="{{ row.transcript_href }}">Show transcript</a>{% endif %}
+    <a class="linkbtn mono stage-raw" href="/runs/{{ row.request_id|urlencode_strict }}/stages/{{ row.stage_name|urlencode_strict }}/attempts/{{ row.attempt }}">stage evidence</a>
+  </div>
+</details>
+{% endmacro %}
+
+{# SALSA-3-42: transcript links that matched no attempt row — the
+   in-row "Show transcript" button carries every other one. Renders
+   nothing when empty. #}
+{# MAMBO-8-01 D4: these rows navigate, so they are anchors wearing the
+   attempt row's anatomy — link-colored text on the left, state pills in
+   the middle, the chunk count and a chevron on the right. A clickable
+   row must never read as static text. #}
 {% macro transcripts(links) %}
 {% if !links.is_empty() %}
-<ul class="transcripts">
+<div class="transcript-rows">
   {% for link in links %}
-  <li><span class="badge {{ link.role_class }}">{{ link.role_label }}</span> <a href="/runs/{{ link.request_id|urlencode_strict }}/stages/{{ link.stage_id|urlencode_strict }}/transcript">{{ link.stage_name }} <span class="mono">attempt {{ link.attempt }}</span> transcript</a>
-    {% if link.open %}<span class="badge queue-in-flight">live</span>{% else %}<span class="badge queue-terminal">closed</span>{% endif %}
-    <span class="muted">{{ link.chunks }} chunk(s)</span></li>
+  <a class="trow" href="/runs/{{ link.request_id|urlencode_strict }}/stages/{{ link.stage_id|urlencode_strict }}/transcript">
+    <span class="stage-name">{{ link.stage_name }} · <span class="mono">attempt {{ link.attempt }}</span> transcript</span>
+    <span class="verdict"><span class="pill {{ link.role_class }}">{{ link.role_label }}</span>{% if link.open %} <span class="pill working">live</span>{% else %} <span class="pill">closed</span>{% endif %}</span>
+    <span class="dur">{{ link.chunks }} chunk(s)</span><span class="chev" aria-hidden="true">›</span>
+  </a>
   {% endfor %}
-</ul>
+</div>
 {% endif %}
 {% endmacro %}
 
-{# MAMBO-5-12 (AC3): entries are plane-tagged — on a unified pipeline
-   page each event names the plane (plan / execution generation) it came
-   from; a run without children renders no plane badges. #}
+{# MAMBO-5-12 (AC3) / MAMBO-8-01 (A4): the rail timeline — an HH:MM
+   gutter, a state node, a plane tag and the event phrase, each entry
+   opening the record behind it and deep-linking to the attempt row
+   carrying the same facts. #}
 {% macro timeline(entries) %}
 {% if entries.is_empty() %}
 <p class="empty">No timeline events.</p>
 {% else %}
-<ol class="timeline">
+<div class="tl">
   {% for entry in entries %}
-  <li>
-  <section class="event event-{{ entry.event.kind }}">
+  <div class="ev" data-kind="{{ entry.event.kind }}">
+    <span class="rail-line" aria-hidden="true"></span>
+    <span class="time" title="{{ entry.event.at }}">{{ entry.event.clock }}</span>
     {% if let Some(stage) = entry.event.stage %}
-    <h3>{% if !entry.plane.is_empty() %}<span class="badge {{ entry.plane_class }}">{{ entry.plane }}</span> {% endif %}{{ stage.name }} <span class="badge {{ stage.verdict_class }}">{{ stage.verdict }}</span></h3>
-    <p class="muted"><span class="badge badge-sub">stage</span> <span title="{{ entry.event.at }}">{{ entry.event.age }}</span> · started <span title="{{ stage.started_at }}">{{ stage.started_age }}</span> · ended <span title="{{ stage.ended_at }}">{{ stage.ended_age }}</span></p>
-    <p class="meta muted">{{ stage.meta }}</p>
-    {% if !stage.defects.is_empty() %}
-    <details class="defects">
-      <summary>defects ({{ stage.defects.len() }})</summary>
-      <ul>
-        {% for defect in stage.defects %}
-        <li>{{ defect }}</li>
-        {% endfor %}
-      </ul>
-    </details>
-    {% endif %}
-    {% if !stage.artifacts.is_empty() %}
-    <ul class="artifacts">
-      {% for artifact in stage.artifacts %}
-      <li class="mono">{% if let Some(href) = artifact.href %}<a href="{{ href }}" title="{{ artifact.full }}">{{ artifact.display }}</a>{% else %}<span title="{{ artifact.full }}">{{ artifact.display }}</span>{% endif %}</li>
-      {% endfor %}
-    </ul>
-    {% endif %}
+    <span class="node {% if stage.verdict_class == "pass" %}verified{% else if !stage.verdict_class.is_empty() %}refused{% else %}working{% endif %}" aria-hidden="true"></span>
+    <span>
+      <button type="button" class="what" aria-expanded="false">{% if !entry.plane_tag.is_empty() %}<span class="plane-tag">{{ entry.plane_tag }}</span>{% endif %}{{ stage.name }} <b>{{ stage.verdict }}</b></button>
+      <div class="ev-detail">
+        <div class="dline">started <b title="{{ stage.started_at }}">{{ stage.started_age }}</b> · ended <b title="{{ stage.ended_at }}">{{ stage.ended_age }}</b></div>
+        {% if !stage.meta.is_empty() %}<div class="dline">{{ stage.meta }}</div>{% endif %}
+        {% for defect in stage.defects %}<div class="dline">defect <b>{{ defect }}</b></div>{% endfor %}
+        {% for artifact in stage.artifacts %}<div class="dline">artifact {% if let Some(href) = artifact.href %}<a class="mono" href="{{ href }}" title="{{ artifact.full }}">{{ artifact.display }}</a>{% else %}<b class="mono" title="{{ artifact.full }}">{{ artifact.display }}</b>{% endif %}</div>{% endfor %}
+        {% if stage.attempts > 0 %}<a class="goto" href="#att-{{ entry.request_id }}-{{ stage.name }}-{{ stage.attempts }}">Open {{ stage.name }} attempt</a>{% endif %}
+      </div>
+    </span>
     {% else %}
-    <h3>{% if !entry.plane.is_empty() %}<span class="badge {{ entry.plane_class }}">{{ entry.plane }}</span> {% endif %}<span class="badge badge-sub">{{ entry.event.kind }}</span> <span title="{{ entry.event.at }}">{{ entry.event.age }}</span> <span class="muted">{{ entry.event.at }}</span></h3>
-    <dl>
-      {% for field in entry.event.fields %}
-      <dt>{{ field.name }}</dt>
-      <dd>{{ field.value }}</dd>
-      {% endfor %}
-    </dl>
+    <span class="node" aria-hidden="true"></span>
+    <span>
+      <button type="button" class="what" aria-expanded="false">{% if !entry.plane_tag.is_empty() %}<span class="plane-tag">{{ entry.plane_tag }}</span>{% endif %}<b>{{ entry.event.kind }}</b></button>
+      <div class="ev-detail">
+        <div class="dline">recorded <b title="{{ entry.event.at }}">{{ entry.event.age }}</b></div>
+        {% for field in entry.event.fields %}<div class="dline">{{ field.name }} <b>{{ field.value }}</b></div>{% endfor %}
+      </div>
+    </span>
     {% endif %}
-  </section>
-  </li>
+  </div>
   {% endfor %}
-</ol>
+</div>
 {% endif %}
 {% endmacro %}
 
@@ -88,189 +121,292 @@
    client cannot run. #}
 {% block refresh %}{% if run.refresh %}<noscript><meta http-equiv="refresh" content="30"></noscript>{% endif %}{% endblock %}
 
-{% block live %}<span id="live-indicator" class="live-indicator" data-kind="detail"><span class="live-dot"></span><span class="live-text">LIVE</span></span>{% endblock %}
+{% block crumb %}/ <a href="/">Factory Floor</a> <b class="mono">{{ run.summary.request_id_short }}</b>{% endblock %}
+
+{% block navright %}
+<span class="spend" title="not measured: the spend roll-up has no time window or cap. This pipeline, all history: {{ run.rail.total }}">today <b>—</b> / —</span>
+<span class="chain-pill {{ run.rail.chain_class }}" title="readability of the stored envelopes — the read model records no chain verification"><span class="dot{% if run.rail.chain_class.is_empty() %} pulse{% endif %}"></span>{{ run.rail.chain_label }}</span>
+{% endblock %}
 
 {% block script %}<script src="/assets/live.js" defer></script>{% endblock %}
 
 {% block content %}
-{% if let Some(stopped) = run.stopped %}
-<p class="stop-banner">{{ stopped }}</p>
-{% endif %}
-<h1 class="mono" title="{{ run.summary.request_id }}">Run {{ run.summary.request_id_short }}</h1>
-<p class="run-state" data-request-id="{{ run.summary.request_id }}" data-fingerprint="{{ run.summary.fingerprint }}">
-  <span class="badge {{ run.summary.queue_class }}">{{ run.summary.queue }}</span>
-  <span class="badge badge-sub">{{ run.summary.sub_status }}</span>
-</p>
-{# MAMBO-6-02 (gap #94): an escalated run's waiting banner links the
-   escalation detail already on this page (the timeline's escalation
-   entry with its defects). #}
-<p class="run-action">{% call prog::banner(run.summary.banner) %}{% endcall %}{% if run.summary.queue == "escalated" && run.summary.banner.family == "waiting" %} <a class="banner-link" href="#timeline">escalation detail below</a>{% endif %}</p>
-{% if !run.planes.is_empty() %}
-{# MAMBO-5-12 (AC1): the unified pipeline strip — one progress strip
-   spanning the plan plane and the newest execution generation. #}
-<section class="run-progress pipeline">
-  {% for plane in run.planes %}
-  <div class="pipeline-plane">
-    <span class="plane-label badge {% if loop.first %}plane-plan{% else %}plane-exec{% endif %}">{{ plane.label }}</span>
-    {% call prog::chips(plane.segments.as_slice()) %}{% endcall %}
+<a class="backlink" href="/">← Factory Floor</a>
+
+<div class="run-head" data-request-id="{{ run.summary.request_id }}" data-fingerprint="{{ run.summary.fingerprint }}">
+  <div class="run-ident">
+    <h1><span class="id">{{ run.summary.ticket_id }}</span> · {% if run.summary.ticket_title.is_empty() %}{{ run.summary.workflow_type }}{% else %}{{ run.summary.ticket_title }}{% endif %}</h1>
+    <div class="run-meta">
+      <span class="m">tier <b title="{{ run.summary.risk_tier }}">{{ run.meta.tier }}</b></span>
+      {# MAMBO-8-01 D8: which run of this ticket this is — the same
+         ordinal the index row renders, so a click-through confirms
+         identity rather than leaving the operator guessing. #}
+      <span class="m" title="pipelines of this ticket, oldest first">run <b>{{ run.summary.run_ordinal }} of {{ run.summary.run_total }}</b></span>
+      <span class="m">plan <b class="mono" title="{{ run.meta.plan_full }}">{{ run.meta.plan }}</b> → exec <b class="mono">{{ run.meta.exec }}</b></span>
+      <span class="m">started <b title="{{ run.meta.started_at }}">{{ run.meta.started }}</b></span>
+      <span class="m" id="live-indicator" data-kind="detail">updated <b class="live-text" title="{{ run.summary.last_activity_at }}">{{ run.meta.updated }}</b></span>
+      <span class="m" title="the read model records no evidence sequence range — {{ run.rail.records }} records are stored for this pipeline">evidence seq <b>{{ run.meta.evidence }}</b></span>
+    </div>
   </div>
-  {% endfor %}
-  <p class="muted">last evidence {{ run.summary.last_activity_age }}</p>
-</section>
-{% else %}
-{% if let Some(progress) = run.summary.progress %}
-<section class="run-progress">
-  {% call prog::strip(progress) %}{% endcall %}
-  {% if progress.show_bar %}
-  <p class="muted elapsed-note">{{ progress.elapsed_text }}</p>
-  <div class="elapsed-track" role="img" aria-label="{{ progress.elapsed_text }}"><div class="elapsed-fill" style="width: {{ progress.elapsed_pct }}%"></div></div>
-  {% endif %}
-  <p class="muted">last evidence {{ run.summary.last_activity_age }} · last durable signal {{ progress.last_signal_age }}</p>
-</section>
-{% endif %}
+  {# MAMBO-8-01 D1: exactly one status badge. The queue row, the newest
+     generation's recorded stop and the run's liveness are reconciled
+     server-side (recorded stop > stalled > quiet > working), so the
+     page can never tell two stories in the same color. #}
+  {% if run.status.merged %}<span class="stamp-merged" title="{{ run.summary.sub_status }}">MERGED</span>{% else %}<span class="pill {{ run.status.pill_class }} run-state">{% if run.status.dot %}<span class="dot{% if run.status.pulse %} pulse{% endif %}"></span>{% endif %}{{ run.status.label }}{% if !run.status.detail.is_empty() %} — {{ run.status.detail }}{% endif %}</span>{% endif %}
+</div>
+
+{% for anchor in run.child_anchors %}<span class="anchor" id="{{ anchor }}" aria-hidden="true"></span>{% endfor %}
+{% if !run.status.note.is_empty() %}
+<p class="{% if run.status.stopped %}stop-banner{% else %}run-status-note{% endif %}">{{ run.status.note }}</p>
 {% endif %}
 {% if let Some(beat) = run.summary.heartbeat %}
+{# D1: liveness is already reconciled into the one status badge above,
+   so the attribution line states its facts without a second pill. #}
 <p class="heartbeat">{% call heart::line(beat, beat.detail_line) %}{% endcall %}</p>
 {% endif %}
 {% if let Some(parent) = run.summary.parent %}
 {# MAMBO-5-12 (AC5): a resolvable parent means the request already
    redirected to the unified page, so a parent rendered here is an
    orphan's — flagged, named as plain text, never a dead link. #}
-<p class="lineage"><span class="badge queue-awaiting">orphan execution</span> Dispatched by plan run <span class="mono" title="{{ parent.request_id }}">{{ parent.request_id_short }}</span>, which is not in the run universe.</p>
-{% endif %}
-<div class="table-wrap">
-<table>
-  <tbody>
-    <tr><th>request_id</th><td class="mono">{{ run.summary.request_id }}</td></tr>
-    <tr><th>workflow</th><td>{{ run.summary.workflow_type }}</td></tr>
-    <tr><th>ticket</th><td><span title="{{ run.summary.ticket_path }}">{{ run.summary.ticket_stem }}</span></td></tr>
-    <tr><th>tier</th><td>{{ run.summary.risk_tier }}</td></tr>
-    <tr><th>first activity</th><td><span title="{{ run.summary.first_activity_at }}">{{ run.summary.first_activity_age }}</span> — {{ run.summary.first_activity_at }}</td></tr>
-    <tr><th>last activity</th><td><span title="{{ run.summary.last_activity_at }}">{{ run.summary.last_activity_age }}</span> — {{ run.summary.last_activity_at }}</td></tr>
-    <tr><th>evidence records</th><td class="num">{{ run.summary.evidence_record_count }}</td></tr>
-  </tbody>
-</table>
-</div>
-
-{% if let Some(shape) = run.shape %}
-{# MAMBO-6-07: the advisory ticket-shape classification submission
-   recorded — read-only; the classifier recommends, the operator
-   decides, and admission was not affected. #}
-<h2>Ticket shape (advisory)</h2>
-<p class="ticket-shape"><span class="badge">{{ shape.recommendation }}</span> — intake-time recommendation; the operator decides, admission was not affected.</p>
-{% if !shape.signals.is_empty() %}
-<ul class="shape-signals">
-  {% for signal in shape.signals %}
-  <li class="mono">{{ signal }}</li>
-  {% endfor %}
-</ul>
-{% endif %}
+<p class="lineage"><span class="pill">orphan execution</span> Dispatched by plan run <span class="mono" title="{{ parent.request_id }}">{{ parent.request_id_short }}</span>, which is not in the run universe.</p>
 {% endif %}
 
-<h2>Spend</h2>
-{% if let Some(pipeline) = run.pipeline_spend %}
-{# MAMBO-5-12 (AC4): pipeline spend — per-plane split plus the pipeline
-   total; each plane row is that run's own aggregate rendered verbatim. #}
-<div class="table-wrap">
-<table>
-  <thead>
-    <tr><th>plane</th><th class="num">cost_usd</th><th class="num">input_tokens</th><th class="num">cached_input_tokens</th><th class="num">output_tokens</th><th class="num">invocations</th></tr>
-  </thead>
-  <tbody>
-    <tr>
-      <th><span class="badge plane-plan">plan</span></th>
-      <td class="num">{{ pipeline.plan.cost_usd }}</td>
-      <td class="num">{{ pipeline.plan.input_tokens }}</td>
-      <td class="num">{{ pipeline.plan.cached_input_tokens }}</td>
-      <td class="num">{{ pipeline.plan.output_tokens }}</td>
-      <td class="num">{{ pipeline.plan.invocations }}</td>
-    </tr>
-    <tr>
-      <th><span class="badge plane-exec">execution</span></th>
-      <td class="num">{{ pipeline.execution.cost_usd }}</td>
-      <td class="num">{{ pipeline.execution.input_tokens }}</td>
-      <td class="num">{{ pipeline.execution.cached_input_tokens }}</td>
-      <td class="num">{{ pipeline.execution.output_tokens }}</td>
-      <td class="num">{{ pipeline.execution.invocations }}</td>
-    </tr>
-    <tr class="pipeline-total">
-      <th>pipeline total</th>
-      <td class="num">{{ pipeline.total.cost_usd }}</td>
-      <td class="num">{{ pipeline.total.input_tokens }}</td>
-      <td class="num">{{ pipeline.total.cached_input_tokens }}</td>
-      <td class="num">{{ pipeline.total.output_tokens }}</td>
-      <td class="num">{{ pipeline.total.invocations }}</td>
-    </tr>
-  </tbody>
-</table>
-</div>
-{% else %}
-<div class="table-wrap">
-<table>
-  <thead>
-    <tr><th class="num">cost_usd</th><th class="num">input_tokens</th><th class="num">cached_input_tokens</th><th class="num">output_tokens</th><th class="num">invocations</th></tr>
-  </thead>
-  <tbody>
-    <tr>
-      <td class="num">{{ run.spend.cost_usd }}</td>
-      <td class="num">{{ run.spend.input_tokens }}</td>
-      <td class="num">{{ run.spend.cached_input_tokens }}</td>
-      <td class="num">{{ run.spend.output_tokens }}</td>
-      <td class="num">{{ run.spend.invocations }}</td>
-    </tr>
-  </tbody>
-</table>
-</div>
-{% endif %}
-
-{% if !run.children.is_empty() %}
-{# MAMBO-5-12 (AC2/AC7): ONE stage-attempts section for the whole
-   pipeline — the plan plane's attempts, then every execution generation
-   (newest first), each generation a labeled, anchored group. #}
-<h2>Stage attempts</h2>
-<p class="muted">Every recorded attempt across the pipeline — plan plane first, then each execution generation (newest first); each stage links to its inspection view.</p>
-{% if !run.attempts.is_empty() %}
-<section class="plane-group">
-  <h3><span class="badge plane-plan">plan</span></h3>
-  {% call attempts(run.attempts.as_slice()) %}{% endcall %}
-</section>
-{% endif %}
-{% for child in run.children %}
-<section class="child-run" id="execution-{{ child.summary.request_id }}" data-request-id="{{ child.summary.request_id }}" data-fingerprint="{{ child.summary.fingerprint }}">
-  <h3 class="mono" title="{{ child.summary.request_id }}">
-    <span class="badge plane-exec">execution</span>
-    <span>run {{ child.summary.request_id_short }}</span>
-    <span class="badge badge-sub">generation {{ child.generation }} of {{ child.generations }}</span>
-    <span class="badge {{ child.summary.queue_class }}">{{ child.summary.queue }}</span>
-    <span class="badge badge-sub">{{ child.summary.sub_status }}</span>
-  </h3>
-  <p class="run-action">{% call prog::banner(child.summary.banner) %}{% endcall %}</p>
-  {% if let Some(beat) = child.summary.heartbeat %}
-  <p class="heartbeat">{% call heart::line(beat, beat.detail_line) %}{% endcall %}</p>
+{# MAMBO-6-02 (gap #94): the disposition this pipeline owes the operator.
+   The dashboard renders the command; it never executes anything. #}
+{% if run.summary.banner.family == "waiting" %}
+<section class="yourmove" id="yourmove-run">
+  <div>
+    <div class="eyebrow"><span class="dot"></span>Your move</div>
+    <div class="title">{{ run.summary.banner.text }}</div>
+    <div class="desc">{% call prog::banner_next(run.summary.banner, run.summary.sub_status) %}{% endcall %}{% if run.escalation.is_some() %} <a class="banner-link" href="#escalation">Open escalation detail →</a>{% else if run.summary.queue == "escalated" %} <a class="banner-link" href="#timeline">Open escalation detail →</a>{% endif %}</div>
+  </div>
+  <div class="side"></div>
+  {% if !run.summary.banner.command.is_empty() %}
+  <div class="cmd"><span class="prompt">$</span><code>{{ run.summary.banner.command }}</code><button type="button" class="copy" data-copy="{{ run.summary.banner.command }}">COPY</button></div>
+  {% else %}
+  <div class="cmd nocmd"><span class="prompt">$</span><code>—</code><span class="note">no single command disposes of this one — the recorded detail is below</span></div>
   {% endif %}
-  {% if let Some(stopped) = child.stopped %}
-  <p class="stop-banner">{{ stopped }}</p>
-  {% endif %}
-  {% call attempts(child.attempts.as_slice()) %}{% endcall %}
-  {% call transcripts(child.transcripts.as_slice()) %}{% endcall %}
 </section>
+{% else if run.summary.banner.family != "working" || !run.status.suppress_working %}
+{# D1: the "system working — …; no action needed" sentence renders only
+   when nothing contradicts it — a stopped generation or a stalled stage
+   does. Every other family (an ended run states that it ended) is a
+   statement of record and always renders. #}
+<p class="run-action">{% call prog::banner(run.summary.banner) %}{% endcall %}</p>
+{% endif %}
+
+<div class="run-grid">
+<div class="run-main">
+
+{% if let Some(esc) = run.escalation %}
+{# MAMBO-8-01 D2: what the factory actually refused to decide. Gate,
+   iteration count and the recorded defect strings verbatim — the same
+   facts the evidence envelope holds, in the mockup's defect grammar. #}
+<div class="section-head" id="escalation"><span class="micro">Escalation</span><span class="count">gate {{ esc.gate }}</span></div>
+<div class="card">
+  <div class="insp-head">
+    <span class="insp-title">Stopped at gate {{ esc.gate }}</span>
+    <span class="pill {{ esc.ruling_class }}">{{ esc.ruling }}</span>
+    <span class="insp-meta">
+      <span>iterations <b>{{ esc.iterations }}</b></span>
+      <span>defects <b>{{ esc.defects.len() }}</b></span>
+      <span>raised <b title="{{ esc.at }}">{{ esc.age }}</b></span>
+    </span>
+  </div>
+  <div class="insp-artifact">
+    {% if esc.defects.is_empty() %}
+    <p class="muted">The escalation record names the gate but lists no defect strings.</p>
+    {% else %}
+    <div class="defects">
+      {% for defect in esc.defects %}<div class="defect"><span class="tag">D{{ loop.index }}</span><span>{{ defect }}</span></div>{% endfor %}
+    </div>
+    {% endif %}
+  </div>
+  <div class="insp-foot">
+    <span class="fact">recorded at <b>{{ esc.clock }}</b></span>
+    <span class="fact">against <b class="mono">{{ esc.request_id_short }}</b></span>
+    <a class="linkbtn" href="#timeline">Timeline record</a>
+  </div>
+  {% if !esc.command.is_empty() %}
+  {# The disposition this escalation owes the operator, stated once and
+     copyable. The dashboard renders the command; it never runs it. #}
+  <div class="cmd"><span class="prompt">$</span><code>{{ esc.command }}</code><button type="button" class="copy" data-copy="{{ esc.command }}">COPY</button></div>
+  {% endif %}
+</div>
+{% endif %}
+
+{% if let Some(dis) = run.disposition %}
+{# MAMBO-8-01 D3: the decision a human recorded against the escalation
+   above, and the rationale artifact behind it. An absent artifact
+   renders an honest em dash rather than an invented reason. #}
+<div class="section-head" id="disposition"><span class="micro">Disposition</span><span class="count">{{ dis.decision }}</span></div>
+<div class="card">
+  <div class="insp-head">
+    <span class="insp-title">Recorded decision</span>
+    <span class="pill {{ dis.decision_class }}">{{ dis.decision }}</span>
+    <span class="insp-meta">
+      <span>author <b>{{ dis.author }}</b></span>
+      <span>recorded <b title="{{ dis.at }}">{{ dis.age }}</b></span>
+      <span>resolves seq <b>{{ dis.resolves_seq }}</b></span>
+    </span>
+  </div>
+  <div class="insp-artifact rationale">
+    {% if dis.rationale.is_empty() %}
+    <p class="muted">— no rationale artifact is stored for this disposition.</p>
+    {% else %}
+    {% for line in dis.rationale %}<p>{{ line }}</p>{% endfor %}
+    {% endif %}
+    {% if !dis.more.is_empty() %}<p class="muted">{{ dis.more }}</p>{% endif %}
+  </div>
+  <div class="insp-foot">
+    <span class="fact">recorded at <b>{{ dis.clock }}</b></span>
+    <span class="fact">rationale artifact <b class="mono" title="{{ dis.digest }}">{{ dis.digest_short }}</b></span>
+    {% if !dis.href.is_empty() %}<a class="linkbtn" href="{{ dis.href }}">Open full rationale</a>{% endif %}
+  </div>
+</div>
+{% endif %}
+
+{% if !run.flow.is_empty() %}
+{# MAMBO-8-01 §2.2/§2.3: the two-plane pipeline flow. Every settled
+   stage is a button into the inspector; the same facts are also
+   rendered as plain <details> below, which the stylesheet hides only
+   when scripting is on — so the page is complete either way. #}
+<div class="card flow-card">
+  <div class="flow">
+    {% for plane in run.flow %}
+    {% if !plane.bridge.is_empty() %}<div class="bridge"><span class="arrow" aria-hidden="true">→</span><span class="b-label">{{ plane.bridge }}</span></div>{% endif %}
+    <div class="plane-group">
+      <div class="plane-label"><span class="micro">{{ plane.label }}</span><span class="mono">{{ plane.id }}</span></div>
+      <div class="lane">
+        {% for stage in plane.stages %}
+        {% if stage.linked %}
+        <a class="stage linked {{ stage.state }}" title="{{ stage.tip }}" href="{{ stage.href }}" data-stage-key="{{ stage.key }}" aria-controls="inspector" aria-expanded="false">
+          <span class="track {{ stage.track }}" aria-hidden="true"></span>
+          <span class="node" aria-hidden="true">{% if stage.state == "verified" || stage.state == "done" %}<svg viewBox="0 0 10 10" fill="none" aria-hidden="true"><path d="M2 5.5L4 7.5L8 3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>{% else if stage.state == "refused" %}<svg viewBox="0 0 10 10" fill="none" aria-hidden="true"><path d="M3 3L7 7M7 3L3 7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>{% endif %}</span>
+          <span class="s-name">{{ stage.name }}</span>
+          {% if !stage.sub.is_empty() %}<span class="s-sub">{{ stage.sub }}</span>{% endif %}
+        </a>
+        {% else %}
+        <div class="stage {{ stage.state }}" title="{{ stage.tip }}">
+          <span class="track {{ stage.track }}" aria-hidden="true"></span>
+          <span class="node" aria-hidden="true"></span>
+          <span class="s-name">{{ stage.name }}</span>
+          {% if !stage.sub.is_empty() %}<span class="s-sub">{{ stage.sub }}</span>{% endif %}
+        </div>
+        {% endif %}
+        {% endfor %}
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+
+  {# The inspector is pre-populated with the stage the run is standing
+     on, so the panel is never empty and the JS has nothing to invent.
+     With scripting on it starts closed, exactly as the mockup does. #}
+  <div class="inspector" id="inspector" role="region" tabindex="-1" data-open-stage="{{ run.inspector_key }}" aria-label="Stage detail">
+    {% for plane in run.flow %}{% for stage in plane.stages %}{% if stage.key == run.inspector_key %}{% if let Some(panel) = stage.panel %}{% call panelbody(panel) %}{% endcall %}{% endif %}{% endif %}{% endfor %}{% endfor %}
+  </div>
+</div>
+
+<div class="stage-details">
+  <div class="section-head"><span class="micro">Stage evidence</span><span class="count">the same records the inspector shows</span></div>
+  {% for plane in run.flow %}{% for stage in plane.stages %}{% if let Some(panel) = stage.panel %}
+  <details class="stage-detail" id="stage-detail-{{ stage.key }}"{% if stage.key == run.inspector_key %} open{% endif %}>
+    <summary><span class="s">{{ stage.name }}</span>{% if !panel.verdict.is_empty() %}<span class="pill {{ panel.verdict_class }}">{{ panel.verdict }}</span>{% endif %}<span class="chev" aria-hidden="true">›</span></summary>
+    <div class="insp-body">{% call panelbody(panel) %}{% endcall %}</div>
+  </details>
+  {% endif %}{% endfor %}{% endfor %}
+</div>
+{% endif %}
+
+{% if !run.gens.is_empty() %}
+<div class="section-head">
+  <span class="micro">Stage attempts</span><span class="count">newest generation first</span>
+</div>
+{% for block in run.gens %}
+<div class="card gen{% if block.superseded %} superseded{% endif %}" id="{{ block.anchor }}" data-request-id="{{ block.request_id }}" data-fingerprint="{{ block.fingerprint }}">
+  {% if block.superseded %}
+  <details class="attempt" id="att-gen-{{ block.request_id }}">
+    <summary>
+      <span class="stage-name"><span class="gen-tag">{{ block.tag }}</span><span class="role">{{ block.note }}</span></span>
+      <span class="verdict"></span>
+      <span class="dur">{{ block.dur }}</span><span class="cost">{{ block.cost }}</span><span class="chev" aria-hidden="true">›</span>
+    </summary>
+    <div class="attempt-body">
+      <div class="facts">
+        {% for fact in block.facts %}<span class="fact">{{ fact.label }} <b>{{ fact.value }}</b></span>{% endfor %}
+      </div>
+      {% for row in block.rows %}{% call attempt(row) %}{% endcall %}{% endfor %}
+    </div>
+  </details>
+  {% else %}
+  <div class="gen-head">
+    <span class="gen-tag">{{ block.tag }}</span>
+    <span class="note">{{ block.note }}</span>
+  </div>
+  {% for row in block.rows %}{% call attempt(row) %}{% endcall %}{% endfor %}
+  {% endif %}
+</div>
 {% endfor %}
-{% else %}
-{% if !run.attempts.is_empty() %}
-<h2>Stage attempts</h2>
-<p class="muted">Dispatch order — every recorded attempt with its verdict and attributed cost; each stage links to its inspection view.</p>
-{% call attempts(run.attempts.as_slice()) %}{% endcall %}
-{% endif %}
 {% endif %}
 
 {% if !run.transcripts.is_empty() %}
-<h2>Agent transcripts</h2>
-{% call transcripts(run.transcripts.as_slice()) %}{% endcall %}
+<div class="section-head"><span class="micro">Agent transcripts</span><span class="count">{{ run.transcripts.len() }}</span></div>
+<div class="card">
+  {% call transcripts(run.transcripts.as_slice()) %}{% endcall %}
+</div>
 {% endif %}
 
-<h2 id="timeline">Timeline</h2>
-{% if !run.children.is_empty() %}
-<p class="muted">Merged across the pipeline — every plan and execution event in time order, newest first, labeled by plane.</p>
+{% if let Some(shape) = run.shape %}
+{# MAMBO-6-07 / MAMBO-8-01 D5: the advisory ticket-shape classification
+   recorded at intake, in plain language. It is a footnote row, not a
+   labeled block: it changed nothing about how this pipeline ran. #}
+<div class="card shape-foot">
+  <p class="ticket-shape"><span class="pill">{{ shape.recommendation }}</span> <span class="plain">At intake the classifier suggested this ticket run as {{ shape.plain_shape() }}. Advisory only — it did not affect admission.</span></p>
+  {% if !shape.signals.is_empty() %}
+  <details class="shape-signals-wrap">
+    <summary>what the classifier measured</summary>
+    <ul class="shape-signals">
+      {% for signal in shape.signals %}
+      <li class="mono">{{ signal }}</li>
+      {% endfor %}
+    </ul>
+  </details>
+  {% endif %}
+</div>
 {% endif %}
-{% call timeline(run.events.as_slice()) %}{% endcall %}
+
+</div>
+
+<aside class="rail">
+  <div class="card rail-card">
+    <span class="micro">Spend</span>
+    <div class="spend-big">{{ run.rail.total }} <span class="of">of — envelope</span></div>
+    <div class="split" role="img" aria-label="planning {{ run.rail.plan_pct }}% of pipeline spend, execution {{ run.rail.execution_pct }}%">
+      <span class="plan" style="width:{{ run.rail.plan_pct }}%"></span><span class="exec" style="width:{{ run.rail.execution_pct }}%"></span>
+    </div>
+    <div class="legend">
+      <span class="li"><span class="swatch dim" aria-hidden="true"></span><span>planning</span><span class="dots" aria-hidden="true"></span><b>{{ run.rail.plan }}</b></span>
+      <span class="li"><span class="swatch" aria-hidden="true"></span><span>execution</span><span class="dots" aria-hidden="true"></span><b>{% if run.rail.split %}{{ run.rail.execution }}{% else %}—{% endif %}</b></span>
+      <span class="li"><span class="swatch none" aria-hidden="true"></span><span>reserved</span><span class="dots" aria-hidden="true"></span><b>—</b></span>
+      <span class="li"><span class="swatch none" aria-hidden="true"></span><span>daily</span><span class="dots" aria-hidden="true"></span><b>—</b></span>
+    </div>
+    <p class="note">The read model records no budget envelope, reservation or daily cap, so those figures are not measured.</p>
+  </div>
+
+  <div class="card rail-card" id="timeline">
+    <span class="micro">Timeline</span>
+    {% call timeline(run.events.as_slice()) %}{% endcall %}
+  </div>
+
+  <div class="card rail-card evidence">
+    <span class="micro">Evidence</span>
+    <div class="chain-line {{ run.rail.chain_class }}"><span class="dot" aria-hidden="true"></span>{{ run.rail.chain_label }}</div>
+    <div class="line"><span>sequence</span><span class="dots" aria-hidden="true"></span><b>—</b></div>
+    <div class="line"><span>last verify</span><span class="dots" aria-hidden="true"></span><b>—</b></div>
+    <div class="line"><span>store</span><span class="dots" aria-hidden="true"></span><b>—</b></div>
+    <p class="note">No sequence range, verification or store claim in the read model — this pipeline holds {{ run.rail.records }} evidence record(s), last written {{ run.summary.last_activity_age }}.</p>
+  </div>
+</aside>
+</div>
 {% endblock %}

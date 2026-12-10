@@ -1,168 +1,50 @@
+{#- MAMBO-8-01 factory-floor shell. Ported from the operator-signed-off
+    mockup `docs/design/mambo-8-01-mockup.html`: the sticky instrument
+    nav, the token-driven skin served from /assets/app.css, and the
+    interaction layer served from /assets/floor.js. Every byte the page
+    references is served by this binary — no external origin. -#}
 <!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{% block title %}MAMBO dashboard{% endblock %}</title>
+<title>{% block title %}MAMBO factory floor{% endblock %}</title>
 {% block refresh %}{% endblock %}
-<style>
-  body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; margin: 1.5rem; color: #1a1a1a; background: #fafafa; line-height: 1.45; }
-  h1 { font-size: 1.35rem; margin: 0.3rem 0 0.7rem 0; }
-  h2 { font-size: 1.05rem; margin: 1.3rem 0 0.3rem 0; }
-  a { color: #1a3a6b; }
-  a:focus-visible, summary:focus-visible { outline: 3px solid #1a3a6b; outline-offset: 2px; }
-  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-  .muted { color: #666; font-size: 0.85rem; }
-  .num { text-align: right; font-variant-numeric: tabular-nums; }
-  header { border-bottom: 2px solid #1a1a1a; padding-bottom: 0.75rem; margin-bottom: 1.25rem; }
-  nav a { margin-right: 1rem; font-weight: 600; }
-  ul.depths { list-style: none; padding: 0; display: flex; flex-wrap: wrap; gap: 0.75rem; margin: 0.6rem 0 0 0; }
-  .badge { display: inline-block; padding: 0.1rem 0.55rem; border-radius: 999px; font-size: 0.8rem; font-weight: 600; white-space: nowrap; }
-  .queue-escalated { background: #fbe3e4; color: #8a1f1f; border: 1px solid #e3a6a6; }
-  .queue-in-flight { background: #e2ecf9; color: #1a3a6b; border: 1px solid #a9c4e8; }
-  .queue-awaiting-ratification { background: #fdf2d0; color: #7a5a0f; border: 1px solid #e8cf8a; }
-  .queue-terminal, .queue-neutral { background: #ededed; color: #444; border: 1px solid #ccc; }
-  .badge-sub { background: #f6f6f6; color: #555; border: 1px dashed #bbb; font-weight: 400; }
-  .verdict-pass { background: #dff2df; color: #1d5e1d; border: 1px solid #a4d4a4; }
-  .verdict-hold { background: #fdf2d0; color: #7a5a0f; border: 1px solid #e8cf8a; }
-  .verdict-fail { background: #fbe3e4; color: #8a1f1f; border: 1px solid #e3a6a6; }
-  .verdict-neutral { background: #ededed; color: #444; border: 1px solid #ccc; }
-  /* Stage role badges: who is working — planner blue, gate purple,
-     builder amber, verifier teal, unknown neutral. */
-  .role-plan { background: #e2ecf9; color: #1a3a6b; border: 1px solid #a9c4e8; }
-  .role-gate { background: #ece4f7; color: #4a2a7a; border: 1px solid #c6b2e3; }
-  .role-build { background: #fdeed0; color: #7a4a0f; border: 1px solid #e8c88a; }
-  .role-verify { background: #d8f0ec; color: #15594e; border: 1px solid #9ed4c9; }
-  .role-neutral { background: #ededed; color: #444; border: 1px solid #ccc; }
-  .stage-raw { color: #777; font-size: 0.85rem; }
-  .pipeline-strip { margin: 0.4rem 0; }
-  .pipeline-arrow { color: #999; margin: 0 0.15rem; }
-  .pipeline-current { outline: 2px solid currentColor; outline-offset: 1px; }
-  .pipeline-dim { background: #f6f6f6; color: #999; border: 1px solid #ddd; font-weight: 400; }
-  .pipeline-link { text-decoration: none; }
-  .table-wrap { overflow-x: auto; }
-  table { border-collapse: collapse; width: 100%; margin-top: 0.5rem; background: #fff; }
-  th, td { border: 1px solid #ddd; padding: 0.35rem 0.55rem; text-align: left; vertical-align: top; }
-  th { background: #f0f0f0; }
-  td.num, th.num { text-align: right; }
-  p.filters a { margin-right: 0.75rem; }
-  /* MAMBO-6-05: the standing first-pass-yield KPI line on the runs index. */
-  p.kpi { margin: 0.2rem 0 0.5rem 0; font-weight: 600; color: #1a3a6b; }
-  p.empty { color: #555; font-style: italic; background: #f6f6f6; border: 1px dashed #ccc; border-radius: 4px; padding: 0.6rem 0.8rem; }
-  p.stop-banner { background: #8a1f1f; color: #fff; font-weight: 700; padding: 0.6rem 0.9rem; border-radius: 6px; border: 2px solid #5f1111; }
-  .lineage { color: #555; font-size: 0.85em; }
-  section.child-run { margin-top: 1rem; border-left: 3px solid #bbb; padding-left: 0.9rem; }
-  section.plane-group { margin-top: 1rem; border-left: 3px solid #a9c4e8; padding-left: 0.9rem; }
-  .plane-plan { background: #e2ecf9; color: #1a3a6b; border: 1px solid #a9c4e8; }
-  .plane-exec { background: #efe5f7; color: #4b2a6b; border: 1px solid #c9aee6; }
-  .pipeline-plane { display: flex; align-items: baseline; gap: 0.5rem; margin: 0.25rem 0; flex-wrap: wrap; }
-  .pipeline-plane .plane-label { flex: 0 0 auto; }
-  .loop-note { color: #7a5a0f; font-weight: 600; }
-  tr.pipeline-total th, tr.pipeline-total td { font-weight: 700; border-top: 2px solid #1a1a1a; }
-  ol.timeline { list-style: none; margin: 0.6rem 0 0 0.35rem; padding: 0 0 0 1.1rem; border-left: 3px solid #ccc; }
-  ol.timeline > li { position: relative; margin: 0 0 0.75rem 0; }
-  ol.timeline > li::before { content: ""; position: absolute; left: -1.55rem; top: 0.5rem; width: 0.65rem; height: 0.65rem; border-radius: 50%; background: #999; border: 2px solid #fafafa; }
-  section.event { border: 1px solid #ddd; border-radius: 6px; padding: 0.5rem 0.75rem; background: #fff; }
-  section.event h3 { margin: 0 0 0.35rem 0; font-size: 1rem; }
-  section.event p.meta { margin: 0.15rem 0; }
-  dl { display: grid; grid-template-columns: max-content 1fr; gap: 0.15rem 1rem; margin: 0; }
-  dt { color: #555; }
-  dd { margin: 0; overflow-wrap: anywhere; }
-  details.defects { margin: 0.4rem 0 0.2rem 0; }
-  details.defects summary { cursor: pointer; color: #8a1f1f; font-weight: 600; font-size: 0.9rem; }
-  details.defects ul { margin: 0.3rem 0 0 0; padding-left: 1.3rem; }
-  ul.artifacts { list-style: none; margin: 0.3rem 0 0 0; padding: 0; }
-  ul.artifacts li { color: #666; font-size: 0.85rem; overflow-wrap: anywhere; }
-  tr.spend-group th { background: #e7e7e7; }
-  tr.spend-request td { background: #fff; }
-  tr.spend-grand-total th, tr.spend-grand-total td { background: #f0f0f0; font-weight: 700; border-top: 2px solid #1a1a1a; }
-  ul.strip { list-style: none; display: inline-flex; flex-wrap: wrap; gap: 0.2rem; margin: 0; padding: 0; }
-  ul.strip li { font-size: 0.72rem; padding: 0.05rem 0.4rem; border-radius: 3px; border: 1px solid #ccc; background: #ededed; color: #444; white-space: nowrap; }
-  ul.strip li a { color: inherit; }
-  .seg-done { background: #dff2df; color: #1d5e1d; border-color: #a4d4a4; }
-  .seg-active { background: #e2ecf9; color: #1a3a6b; border-color: #a9c4e8; font-weight: 600; }
-  .seg-held { background: #fdf2d0; color: #7a5a0f; border-color: #e8cf8a; }
-  .seg-escalated { background: #fbe3e4; color: #8a1f1f; border-color: #e3a6a6; }
-  .seg-pending { background: #f6f6f6; color: #888; border-color: #ddd; }
-  .seg-pulse { animation: seg-pulse 2.4s ease-in-out infinite; }
-  @keyframes seg-pulse { 50% { opacity: 0.55; } }
-  .stage-note { display: block; color: #555; font-size: 0.8rem; margin-top: 0.15rem; }
-  .heartbeat { display: block; font-size: 0.8rem; margin-top: 0.15rem; white-space: nowrap; }
-  p.heartbeat { margin: 0.3rem 0; font-size: 0.85rem; white-space: normal; }
-  .badge-quiet { background: #fdf2d0; color: #7a5a0f; border: 1px solid #e8cf8a; }
-  .badge-stalled { background: #8a1f1f; color: #fff; border: 1px solid #5f1111; }
-  /* Gap #94 action banners: three families on existing tokens — working
-     (in-flight blue), waiting on operator (ratification amber), ended
-     (terminal neutral). Calm text, no motion. */
-  .action-banner { display: inline-block; font-size: 0.8rem; padding: 0.15rem 0.55rem; border-radius: 4px; margin: 0 0 0.2rem 0; }
-  .action-banner code { background: rgba(255, 255, 255, 0.65); border: 1px solid currentColor; border-radius: 3px; padding: 0 0.3rem; font-size: 0.95em; }
-  .action-working { background: #e2ecf9; color: #1a3a6b; border: 1px solid #a9c4e8; }
-  .action-waiting { background: #fdf2d0; color: #7a5a0f; border: 1px solid #e8cf8a; font-weight: 600; }
-  .action-ended { background: #ededed; color: #555; border: 1px solid #ccc; }
-  .badge-your-move { background: #fdf2d0; color: #7a5a0f; border: 1px solid #e8cf8a; font-weight: 700; letter-spacing: 0.03em; }
-  /* MAMBO-5-10: next-step note on working banners and the per-stage
-     inspection page's inline review artifacts. */
-  .banner-next { opacity: 0.8; font-size: 0.95em; }
-  .stage-artifact { margin: 0.8rem 0; padding: 0.5rem 0.7rem; border: 1px solid #ddd; border-radius: 4px; background: #fff; }
-  .stage-artifact .artifact-digest { word-break: break-all; margin: 0.1rem 0 0.4rem 0; }
-  .md { font-size: 0.9rem; }
-  .md pre.md-code { background: #f6f6f6; border: 1px solid #ddd; border-radius: 4px; padding: 0.45rem 0.6rem; overflow-x: auto; white-space: pre-wrap; }
-  p.run-action { margin: 0.3rem 0; }
-  .live-indicator { display: none; font-size: 0.8rem; color: #555; font-weight: 400; vertical-align: middle; }
-  .live-indicator.on { display: inline-flex; align-items: center; gap: 0.35rem; }
-  .live-dot { width: 0.5rem; height: 0.5rem; border-radius: 50%; background: #1d5e1d; animation: seg-pulse 2.4s ease-in-out infinite; }
-  .live-indicator.reconnecting { color: #7a5a0f; }
-  .live-indicator.reconnecting .live-dot { background: #c9a227; animation: none; }
-  .elapsed-track { width: 100%; max-width: 22rem; height: 0.4rem; background: #ededed; border: 1px solid #ddd; border-radius: 999px; overflow: hidden; margin-top: 0.2rem; }
-  .elapsed-fill { height: 100%; background: #a9c4e8; }
-  div.transcript { display: flex; flex-direction: column; gap: 0.45rem; margin-top: 0.8rem; max-width: 72rem; }
-  .t-entry { position: relative; background: #fff; border: 1px solid #ddd; border-left: 4px solid #ccc; border-radius: 6px; padding: 0.45rem 2.8rem 0.45rem 0.75rem; }
-  .t-entry .line-no { position: absolute; top: 0.4rem; right: 0.6rem; color: #aaa; font-size: 0.72rem; }
-  .t-entry.k-text { border-left-color: #1a3a6b; }
-  .t-entry.k-think { border-left-color: #b9a7d8; background: #fcfbfe; }
-  .t-entry.k-tool { border-left-color: #c9a227; background: #fffdf4; }
-  .t-entry.k-result { border-left-color: #a4d4a4; }
-  .t-entry.k-error { border-left-color: #8a1f1f; background: #fff7f7; }
-  .t-entry.k-milestone { border-left-color: #1d5e1d; background: #f0f8f0; }
-  .t-entry p { margin: 0.15rem 0; overflow-wrap: anywhere; }
-  .t-entry p.t-li { margin-left: 1.1rem; text-indent: -0.75rem; }
-  .t-entry code { background: #f1f1ee; border: 1px solid #e3e3de; border-radius: 3px; padding: 0 0.25rem; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.86em; }
-  p.t-milestone { color: #14421f; font-weight: 600; font-size: 1rem; }
-  p.t-text { color: #1a1a1a; }
-  p.t-think { color: #777; font-style: italic; font-size: 0.88rem; }
-  p.t-tool { color: #5a4a10; font-size: 0.85rem; }
-  p.t-result { color: #1d5e1d; font-size: 0.85rem; }
-  p.t-error { color: #8a1f1f; font-size: 0.85rem; font-weight: 600; }
-  p.t-meta, p.t-raw { color: #888; font-size: 0.8rem; }
-  details.t-raw-json summary { color: #999; font-size: 0.72rem; cursor: pointer; }
-  details.t-output summary { color: #666; font-size: 0.78rem; cursor: pointer; }
-  details.t-raw-json pre, details.t-output pre, details.meta-group pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #f6f6f6; border: 1px solid #eee; border-radius: 4px; padding: 0.4rem; font-size: 0.72rem; margin: 0.25rem 0; }
-  details.t-output pre { background: #fbfbf7; font-size: 0.78rem; }
-  details.meta-group { color: #999; font-size: 0.78rem; padding: 0.05rem 0.5rem; }
-  details.meta-group summary { cursor: pointer; }
-  tr.changed, section.changed, p.changed { animation: changed-flash 1.5s ease-out 1; }
-  @keyframes changed-flash { 0% { background-color: #fdf2d0; } 100% { background-color: transparent; } }
-  @media (prefers-reduced-motion: reduce) { .seg-pulse, .live-dot, tr.changed, section.changed, p.changed { animation: none; } }
-</style>
+<link rel="stylesheet" href="/assets/app.css">
+{#- The theme bootstrap is blocking and tiny: it marks the document
+    scriptable and applies the stored choice before first paint. With
+    scripting off neither happens and the token sets fall back to
+    prefers-color-scheme. -#}
+<script>
+(function(){var r=document.documentElement;r.className+=' js';try{var t=localStorage.getItem('mambo-theme');if(t==='dark'||t==='light'){r.setAttribute('data-theme',t);}}catch(e){}})();
+</script>
 </head>
 <body>
-<header>
-  <nav>
-    <a href="/">runs</a>
-    <a href="/spend">spend</a>
-    {% block live %}{% endblock %}
-  </nav>
-  <ul class="depths">
-    {% block owed %}{% endblock %}
-    <li class="badge queue-in-flight">in-flight: {{ depths.in_flight }}</li>
-    <li class="badge queue-awaiting-ratification">awaiting-ratification: {{ depths.awaiting_ratification }}</li>
-    <li class="badge queue-escalated">escalated: {{ depths.escalated }}</li>
-    <li class="badge queue-terminal">terminal: {{ depths.terminal }}</li>
+<nav class="nav">
+  <a class="wordmark" href="/">MAMBO<span class="accent">.</span></a>
+  <span class="crumb">{% block crumb %}factory floor{% endblock %}</span>
+  <span class="spacer"></span>
+  {#- The floor and run routes carry the mockup's instrument nav (spend,
+      chain pill, theme). Every other preserved route keeps the queue
+      depths and section links it has always had. -#}
+  {% block navright %}
+  <ul class="depths" aria-label="queue depths">
+    <li><span class="pill working">in-flight: {{ depths.in_flight }}</span></li>
+    <li><span class="pill yourmove">awaiting-ratification: {{ depths.awaiting_ratification }}</span></li>
+    <li><span class="pill escalated">escalated: {{ depths.escalated }}</span></li>
+    <li><span class="pill">terminal: {{ depths.terminal }}</span></li>
   </ul>
-</header>
-<main>
+  <span class="navlinks"><a href="/">runs</a><a href="/spend">spend</a></span>
+  {% endblock %}
+  <div class="theme-toggle" role="group" aria-label="Color theme">
+    <button type="button" data-theme-set="light" aria-pressed="false" title="Light theme">&#9728;</button>
+    <button type="button" data-theme-set="dark" aria-pressed="false" title="Dark theme">&#9789;</button>
+  </div>
+</nav>
+<main class="page">
 {% block content %}{% endblock %}
 </main>
+<script src="/assets/floor.js" defer></script>
 {% block script %}{% endblock %}
 </body>
 </html>

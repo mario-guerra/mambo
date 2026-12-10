@@ -1,73 +1,139 @@
 {% extends "base.html" %}
-{%- import "progress.html" as prog -%}
-{%- import "heartbeat.html" as heart -%}
 
-{% block title %}MAMBO runs — {{ filter_label }}{% endblock %}
+{% block title %}MAMBO factory floor — {{ filter_label }}{% endblock %}
 
 {# The zero-JS fallback: the meta refresh applies only when the polling
    client cannot run. #}
 {% block refresh %}{% if depths.active() %}<noscript><meta http-equiv="refresh" content="30"></noscript>{% endif %}{% endblock %}
 
-{# MAMBO-6-02 (gap #94): the waiting-on-operator tally — how many
-   pipelines owe a human action, counted over the same unfiltered
-   snapshot as the queue depths. #}
-{% block owed %}<li class="badge badge-your-move">your move: {{ owed }}</li>{% endblock %}
+{% block crumb %}/ <b>Factory Floor</b>{% endblock %}
 
-{% block live %}<span id="live-indicator" class="live-indicator" data-kind="index"><span class="live-dot"></span><span class="live-text">LIVE</span></span>{% endblock %}
+{# The mockup's instrument nav: the daily spend readout, the chain pill
+   and the theme toggle (the toggle lives in the shell). The daily
+   figure is not measured — the read model's only spend aggregate is
+   all-history — so it renders an honest em dash and carries the figure
+   that IS measured in its tooltip. #}
+{% block navright %}
+<span class="spend" title="not measured: the spend roll-up has no time window or cap. Factory total, all history: {{ factory_spend }}">today <b>—</b> / —</span>
+<span class="chain-pill {{ chain.class }}" title="{{ chain.note }}"><span class="dot{% if chain.class.is_empty() %} pulse{% endif %}"></span>{{ chain.label }}</span>
+{% endblock %}
 
 {% block script %}<script src="/assets/live.js" defer></script>{% endblock %}
 
 {% block content %}
-<h1>Runs ({{ filter_label }})</h1>
-{% if let Some(kpi) = first_pass_yield %}
-<p class="kpi">{{ kpi }}</p>
+<div class="page-head">
+  <h1>Factory Floor</h1>
+  <span class="sub" id="live-indicator" data-kind="index"><span class="dot pulse live"></span><span class="live-text">live · updated 0s ago</span></span>
+</div>
+
+{# ---- FOCAL: the single move the operator owes right now (§2.3) ---- #}
+{% if let Some(owed_row) = your_move %}
+<section class="yourmove" data-href="/runs/{{ owed_row.request_id|urlencode_strict }}">
+  <div>
+    <div class="eyebrow"><span class="dot"></span>Needs your move</div>
+    <div class="title"><span class="id">{{ owed_row.ticket_id }}</span>{{ owed_row.ticket_title }}</div>
+    <div class="desc">{{ owed_row.text }}</div>
+  </div>
+  <div class="side">
+    <a class="btn primary" href="/runs/{{ owed_row.request_id|urlencode_strict }}">Open run →</a>
+  </div>
+  {% if !owed_row.command.is_empty() %}
+  <div class="cmd"><span class="prompt">$</span><code>{{ owed_row.command }}</code><button type="button" class="copy" data-copy="{{ owed_row.command }}">COPY</button></div>
+  {% else %}
+  <div class="cmd nocmd"><span class="prompt">$</span><code>—</code><span class="note">no single command disposes of this one — open the run for the recorded detail</span></div>
+  {% endif %}
+</section>
+{% else %}
+<section class="yourmove clear">
+  <div>
+    <div class="eyebrow"><span class="dot"></span>Needs your move</div>
+    <div class="title">Nothing is waiting on you</div>
+    <div class="desc">Every pipeline in the universe is either working or finished. The factory will say so here the moment that changes.</div>
+  </div>
+  <div class="side"></div>
+</section>
 {% endif %}
-<p class="filters">
-  <a href="/">all</a>
-  <a href="/?queue=in-flight">in-flight</a>
-  <a href="/?queue=awaiting-ratification">awaiting-ratification</a>
-  <a href="/?queue=escalated">escalated</a>
-  <a href="/?queue=terminal">terminal</a>
-</p>
+
+{# ---- the standing KPI band ---- #}
+<div class="card kpis">
+  {% for kpi in kpis %}
+  <div class="kpi {{ kpi.class }}">
+    <div class="label micro">{{ kpi.label }}</div>
+    <div class="value{% if kpi.unmeasured %} unmeasured{% endif %}">{% if kpi.dot %}<span class="dot"></span>{% endif %}{{ kpi.value }}{% if !kpi.unit.is_empty() %}<span class="unit">{{ kpi.unit }}</span>{% endif %}</div>
+    {% if kpi.track %}<div class="meter">{% if let Some(pct) = kpi.meter %}<span style="width:{{ pct }}%"></span>{% endif %}</div>{% endif %}
+    <div class="note">{{ kpi.note }}</div>
+  </div>
+  {% endfor %}
+</div>
+
+<div class="section-head">
+  <span class="micro">Pipelines</span><span class="count">{{ pipelines }}</span>
+  <span class="seg" role="group" aria-label="Filter pipelines by state">
+    {% for seg in filters %}
+    <a href="{{ seg.href }}" data-filter="{{ seg.key }}" aria-pressed="{% if seg.active %}true{% else %}false{% endif %}">{{ seg.label }}<span class="n">{{ seg.count }}</span></a>
+    {% endfor %}
+  </span>
+</div>
+<p class="sr-only" id="filter-status" aria-live="polite"></p>
+
 {% if rows.is_empty() %}
 <p class="empty">No runs in this view.</p>
 {% else %}
-<div class="table-wrap">
-<table>
-  <thead>
-    <tr>
-      <th>request_id</th>
-      <th>workflow</th>
-      <th>ticket</th>
-      <th>tier</th>
-      <th>queue</th>
-      <th>sub-status</th>
-      <th>progress</th>
-      <th>first activity</th>
-      <th>last activity</th>
-      <th class="num">records</th>
-    </tr>
-  </thead>
-  <tbody>
-    {% for row in rows %}
-    <tr data-request-id="{{ row.request_id }}" data-fingerprint="{{ row.fingerprint }}">
-      <td><a class="mono" href="/runs/{{ row.request_id|urlencode_strict }}" title="{{ row.request_id }}">{{ row.request_id_short }}</a>{% if row.orphan %}{% if let Some(parent) = row.parent %} <span class="lineage"><span class="badge queue-awaiting">orphan execution</span> of <span class="mono" title="{{ parent.request_id }}">{{ parent.request_id_short }}</span></span>{% endif %}{% endif %}{% for child in row.pipeline_children %} <span class="lineage">▸ <a class="mono" href="/runs/{{ child.request_id|urlencode_strict }}" title="{{ child.request_id }}">execution {{ child.request_id_short }}</a></span>{% endfor %}</td>
-      <td>{{ row.workflow_type }}</td>
-      <td><span title="{{ row.ticket_path }}">{{ row.ticket_stem }}</span></td>
-      <td>{{ row.risk_tier }}</td>
-      {# MAMBO-6-02 (gap #94): the owed-action marker leads the queue
-         badge — the chip answers "what now", the queue/sub-status badges
-         stay as the audit vocabulary. #}
-      <td>{% if row.banner.family == "waiting" %}<span class="badge badge-your-move">YOUR MOVE</span> {% endif %}<span class="badge {{ row.queue_class }}">{{ row.queue }}</span></td>
-      <td><span class="badge badge-sub">{{ row.sub_status }}</span></td>
-      <td>{% call prog::banner(row.banner) %}{% endcall %}{% if let Some(progress) = row.progress %}{% call prog::strip(progress) %}{% endcall %}{% endif %}{% if let Some(beat) = row.heartbeat %}<span class="heartbeat">{% call heart::line(beat, beat.line) %}{% endcall %}</span>{% endif %}</td>
-      <td><span title="{{ row.first_activity_at }}">{{ row.first_activity_age }}</span></td>
-      <td><span title="{{ row.last_activity_at }}">{{ row.last_activity_age }}</span></td>
-      <td class="num">{{ row.evidence_record_count }}</td>
-    </tr>
-    {% endfor %}
-  </tbody>
-</table>
+<div class="card table">
+  <div class="thead" role="row">
+    <span class="micro">Pipeline</span><span class="micro">Tier</span><span class="micro">Progress</span>
+    <span class="micro">State</span><span class="micro money">Spend</span>
+    <span class="micro age">Age</span><span></span>
+  </div>
+  {% for row in rows %}
+  {# MAMBO-8-01 D10: the row and its status preview. The chevron that
+     opens the preview is a <summary> OUTSIDE the row's anchor, so
+     expanding never navigates and the row's click-through is untouched.
+     Scripting-free by construction: <details> is the whole mechanism. #}
+  <div class="prow">
+  <a class="row" data-request-id="{{ row.request_id }}" data-fingerprint="{{ row.fingerprint }}" data-state="{{ row.state }}" href="/runs/{{ row.request_id|urlencode_strict }}">
+    {# MAMBO-8-01 D8: run identity — ticket, which run of that ticket this
+       is, and the plan run's short id. Same-ticket rows are never
+       indistinguishable. #}
+    <span class="name"><span class="id" title="{{ row.request_id }}">{{ row.ticket_id }} · run {{ row.run_ordinal }} · {{ row.request_id_short }}</span><div class="title" title="{{ row.ticket_path }}">{% if row.ticket_title.is_empty() %}{{ row.workflow_type }}{% else %}{{ row.ticket_title }}{% endif %}</div></span>
+    <span class="tier" title="{{ row.risk_tier }}">{{ row.tier_label }}</span>
+    <span class="strip">
+      {% for dot in row.plan_dots %}<span class="seg-dot {{ dot.state }}" data-tip="{{ dot.tip }}" tabindex="0"></span>{% endfor %}
+      {% if !row.exec_dots.is_empty() %}<span class="gap"></span>{% for dot in row.exec_dots %}<span class="seg-dot {{ dot.state }}" data-tip="{{ dot.tip }}" tabindex="0"></span>{% endfor %}{% endif %}
+    </span>
+    <span>{% if row.merged %}<span class="stamp-merged" title="{{ row.sub_status }}">MERGED</span>{% else %}<span class="pill {{ row.state_class }}" title="{% if row.orphan %}orphan execution — plan {{ row.request_id }} is not in the run universe · {% endif %}{{ row.sub_status }}{% if let Some(prog) = row.progress %}{% if !prog.stage_note.is_empty() %} · {{ prog.stage_note }}{% endif %}{% if prog.stalled %} · stalled — exceeds stage timeout{% else if prog.quiet %} · quiet — last signal {{ prog.last_signal_age }}{% endif %}{% endif %}{% if let Some(beat) = row.heartbeat %} · {{ beat.badge_label }}{% if !beat.line.is_empty() %} · {{ beat.line }}{% endif %}{% endif %}">{% if row.state_dot %}<span class="dot{% if row.state_pulse %} pulse{% endif %}"></span>{% endif %}{{ row.state_label }}</span>{% endif %}</span>
+    <span class="money" title="attributed model spend">{{ row.cost }}</span>
+    <span class="age" title="{{ row.first_activity_at }}">{{ row.first_activity_age }}</span>
+    <span class="chev" aria-hidden="true">›</span>
+  </a>
+  <details class="prow-x">
+    <summary class="prow-toggle" title="status preview"><span class="chev-x" aria-hidden="true">›</span><span class="sr-only">Status preview for {{ row.ticket_id }} run {{ row.run_ordinal }} ({{ row.request_id_short }})</span></summary>
+    <div class="prow-panel" data-preview="{{ row.preview.kind }}">
+      <div class="prow-head">
+        <span class="prow-title">{{ row.preview.title }}</span>
+        {% if !row.preview.pill.is_empty() %}<span class="pill {{ row.preview.pill_class }}">{{ row.preview.pill }}</span>{% endif %}
+        <span class="prow-meta">{% for fact in row.preview.facts %}<span class="fact">{{ fact.label }} <b>{{ fact.value }}</b></span>{% endfor %}</span>
+      </div>
+      {% if !row.preview.rationale.is_empty() %}
+      <ul class="prow-why">
+        {% for line in row.preview.rationale %}<li>{{ line }}</li>{% endfor %}
+      </ul>
+      {% endif %}
+      {% if !row.preview.defects.is_empty() %}
+      <ul class="prow-defects">
+        {% for defect in row.preview.defects %}<li><span class="tag">D{{ loop.index }}</span>{{ defect }}</li>{% endfor %}
+      </ul>
+      {% endif %}
+      {% if !row.preview.more.is_empty() %}<p class="prow-note">{{ row.preview.more }}</p>{% endif %}
+      {% if !row.preview.note.is_empty() %}<p class="prow-note">{{ row.preview.note }}</p>{% endif %}
+      {% if !row.preview.command.is_empty() %}
+      <div class="cmd"><span class="prompt">$</span><code>{{ row.preview.command }}</code><button type="button" class="copy" data-copy="{{ row.preview.command }}">COPY</button></div>
+      {% endif %}
+      <a class="prow-open" href="/runs/{{ row.request_id|urlencode_strict }}">Open run →</a>
+    </div>
+  </details>
+  </div>
+  {% endfor %}
 </div>
 {% endif %}
 {% endblock %}

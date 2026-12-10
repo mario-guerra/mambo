@@ -320,6 +320,24 @@ async fn get(router: Router, uri: &str) -> (StatusCode, String) {
     )
 }
 
+/// MAMBO-8-01: the floor's segmented control is where the snapshot's
+/// per-state tallies live (the mockup's nav carries no queue pills).
+/// `label` is the control's own word; the count is the rendered figure.
+fn segment_count(page: &str, label: &str) -> usize {
+    let needle = format!(">{label}<span class=\"n\">");
+    let figure = page
+        .split(&needle)
+        .nth(1)
+        .unwrap_or_else(|| panic!("the floor renders no `{label}` filter: {page}"))
+        .split('<')
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    figure
+        .parse()
+        .unwrap_or_else(|_| panic!("`{label}` counts `{figure}`, which is not a number"))
+}
+
 fn position(haystack: &str, needle: &str) -> usize {
     haystack
         .find(needle)
@@ -360,10 +378,19 @@ async fn index_serves_counts_and_rows_from_the_same_snapshot() {
                 .await
                 .expect("library list");
             assert_eq!(listing.len(), 3);
-            assert!(page.contains("in-flight: 1"), "{page}");
-            assert!(page.contains("awaiting-ratification: 1"), "{page}");
-            assert!(page.contains("escalated: 0"), "{page}");
-            assert!(page.contains("terminal: 1"), "{page}");
+            // The filter tallies come from that one snapshot, and they
+            // add up to it (D9: reconciled states, same source as the
+            // rows they count).
+            assert_eq!(segment_count(&page, "All"), listing.len());
+            assert_eq!(
+                segment_count(&page, "In flight")
+                    + segment_count(&page, "Your move")
+                    + segment_count(&page, "Merged")
+                    + segment_count(&page, "Terminal"),
+                listing.len(),
+                "{page}"
+            );
+            assert_eq!(segment_count(&page, "Terminal"), 1, "{page}");
 
             // Rows render in the library's order: most recent first.
             let awaiting = position(&page, RUN_AWAITING);
@@ -387,9 +414,13 @@ async fn index_serves_counts_and_rows_from_the_same_snapshot() {
     .await;
 }
 
+/// MAMBO-8-01 (D9): the filter control counts exactly the rows it
+/// renders — a tally may never contradict the listing beside it — while
+/// the owed-action figure keeps reading the whole snapshot, so the
+/// operator can still see what is owed from inside any filter.
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
-async fn filtered_view_keeps_full_header_counts_from_one_list() {
+async fn filtered_view_counts_exactly_the_rows_it_renders() {
     in_scratch_database(|db| {
         Box::pin(async move {
             seed_universe(&db).await;
@@ -398,17 +429,19 @@ async fn filtered_view_keeps_full_header_counts_from_one_list() {
             assert!(page.contains(RUN_TERMINAL));
             assert!(!page.contains(RUN_IN_FLIGHT), "filtered out");
             assert!(!page.contains(RUN_AWAITING), "filtered out");
-            // The header still counts every queue — same single snapshot.
-            assert!(page.contains("in-flight: 1"), "{page}");
-            assert!(page.contains("awaiting-ratification: 1"), "{page}");
-            assert!(page.contains("escalated: 0"), "{page}");
-            assert!(page.contains("terminal: 1"), "{page}");
+            assert_eq!(segment_count(&page, "All"), 1, "{page}");
+            assert_eq!(segment_count(&page, "Terminal"), 1, "{page}");
+            // The owed-action figure is the snapshot's, not this view's.
+            assert!(page.contains("1 pipelines owe you a move"), "{page}");
 
-            // An empty filtered view renders the empty state, counts intact.
+            // An empty filtered view renders the empty state and says so
+            // in its counts rather than borrowing another view's.
             let (status, page) = get(db.dashboard_router(), "/?queue=escalated").await;
             assert_eq!(status, StatusCode::OK);
             assert!(page.contains("No runs in this view."));
-            assert!(page.contains("terminal: 1"), "{page}");
+            assert_eq!(segment_count(&page, "All"), 0, "{page}");
+            assert_eq!(segment_count(&page, "Terminal"), 0, "{page}");
+            assert!(page.contains("1 pipelines owe you a move"), "{page}");
         })
     })
     .await;
@@ -434,7 +467,7 @@ async fn detail_page_matches_the_library_show() {
             // The stage event renders with its library-provided fields
             // (SALSA-3-22: timeline entry marker instead of the old
             // "stage — <at>" header; presentation-only change).
-            assert!(page.contains("event event-stage"), "stage event: {page}");
+            assert!(page.contains("data-kind=\"stage\""), "stage event: {page}");
             assert!(page.contains(STAGE_IMPLEMENT), "{page}");
             assert!(page.contains("pass"), "{page}");
             // Request spend total is the library aggregate (two
@@ -445,11 +478,19 @@ async fn detail_page_matches_the_library_show() {
                 "{page}"
             );
             assert!(page.contains(&grouped(detail.spend.input_tokens)));
-            // All four queue-depth counts are on the detail page too.
-            assert!(page.contains("in-flight: 1"), "{page}");
-            assert!(page.contains("awaiting-ratification: 1"), "{page}");
-            assert!(page.contains("escalated: 0"), "{page}");
-            assert!(page.contains("terminal: 1"), "{page}");
+            // MAMBO-8-01 (B4): the run page wears the mockup's
+            // instrument nav — the factory spend readout, the chain
+            // pill, the theme control — in place of the queue-depth
+            // pills, which stay on the routes that always carried them.
+            assert!(page.contains("class=\"spend\""), "{page}");
+            assert!(page.contains("class=\"chain-pill"), "{page}");
+            assert!(!page.contains("awaiting-ratification: 1"), "{page}");
+            let (status, spend) = get(db.dashboard_router(), "/spend").await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(spend.contains("in-flight: 1"), "{spend}");
+            assert!(spend.contains("awaiting-ratification: 1"), "{spend}");
+            assert!(spend.contains("escalated: 0"), "{spend}");
+            assert!(spend.contains("terminal: 1"), "{spend}");
         })
     })
     .await;
@@ -673,14 +714,21 @@ async fn heartbeat_renders_from_attribution_rows_for_open_runs_only() {
             let (status, page) = get(db.dashboard_router(), "/").await;
             assert_eq!(status, StatusCode::OK);
             // The run with attribution: call count, spend, active badge.
+            // MAMBO-8-01 (D1/B5): the floor row carries one state word;
+            // its liveness reads from the pill's own title, so the row
+            // never shows two badges telling different stories.
             assert!(page.contains("2 calls · $1.75"), "{page}");
-            assert!(page.contains(">active just now</span>"), "{page}");
+            assert!(page.contains("· active just now"), "{page}");
             // The open run with zero attribution rows is `starting`.
-            assert!(page.contains(">starting</span>"), "{page}");
+            assert!(page.contains("· starting"), "{page}");
             // Exactly the two in-flight rows grew a heartbeat: the
             // terminal run keeps its final rendering even though it has
             // attribution rows, and the awaiting run renders none.
-            assert_eq!(page.matches("class=\"heartbeat\"").count(), 2, "{page}");
+            assert_eq!(
+                page.matches("· active just now").count() + page.matches("· starting").count(),
+                2,
+                "{page}"
+            );
 
             // Detail page: the open stage's heartbeat line with model,
             // calls, spend, and tokens.
@@ -804,7 +852,10 @@ async fn detail_renders_the_stage_attempt_history_from_execution_operations() {
             let (status, page) =
                 get(db.dashboard_router(), &format!("/runs/{RUN_IN_FLIGHT}")).await;
             assert_eq!(status, StatusCode::OK);
-            assert!(page.contains("<h2>Stage attempts</h2>"), "{page}");
+            assert!(
+                page.contains("<span class=\"micro\">Stage attempts</span>"),
+                "{page}"
+            );
             // The hrefs are unique to the history rows (the banner above
             // also names the active stage, so bare names won't do).
             let architect = position(
@@ -817,12 +868,18 @@ async fn detail_renders_the_stage_attempt_history_from_execution_operations() {
             );
             assert!(architect < builder, "dispatch order, earliest first");
             assert!(page.contains("attempt 1"), "{page}");
-            assert!(page.contains("verdict-pass\">pass"), "{page}");
-            assert!(page.contains("verdict-neutral\">in progress"), "{page}");
-            assert!(page.contains("dispatched <span"), "{page}");
-            assert!(page.contains("completed <span"), "{page}");
-            assert!(page.contains("cost $1.25"), "attributed cost: {page}");
-            assert!(page.contains("cost -"), "open attempt has no cost: {page}");
+            assert!(page.contains("pill pass\">PASS"), "{page}");
+            assert!(page.contains(">IN PROGRESS</span>"), "{page}");
+            assert!(
+                page.contains("<span class=\"fact\">dispatched <b"),
+                "{page}"
+            );
+            assert!(page.contains("completed <b"), "{page}");
+            assert!(page.contains("cost <b>$1.25"), "attributed cost: {page}");
+            assert!(
+                page.contains("cost <b>-"),
+                "open attempt has no cost: {page}"
+            );
             assert!(
                 page.contains(&format!(
                     "/runs/{RUN_IN_FLIGHT}/stages/architect/attempts/1"
@@ -920,7 +977,7 @@ async fn stage_view_renders_metadata_transcript_and_inline_review_artifacts() {
             assert!(page.contains("<th>kind</th><td>probabilistic</td>"), "{page}");
             assert!(page.contains("<th>harness</th><td>codex</td>"), "{page}");
             assert!(page.contains("attempt 1"), "{page}");
-            assert!(page.contains("verdict-hold\">hold"), "{page}");
+            assert!(page.contains("pill hold\">hold"), "{page}");
             assert!(page.contains("$2.50"), "attributed cost: {page}");
             assert!(page.contains(STAGE_IMPLEMENT), "stage id shown: {page}");
             // AC3: the transcript window.
@@ -931,7 +988,7 @@ async fn stage_view_renders_metadata_transcript_and_inline_review_artifacts() {
                 page.contains("<code>src/lib.rs</code> trusts the digest"),
                 "inline code spans render: {page}"
             );
-            assert!(page.contains("verdict-hold\">HOLD"), "{page}");
+            assert!(page.contains("pill hold\">HOLD"), "{page}");
             assert!(
                 page.contains("<td>digest unchecked at the boundary</td>"),
                 "findings table: {page}"
@@ -1015,10 +1072,15 @@ async fn transcript_page_renders_the_tail_and_is_linked_from_the_detail_page() {
             let (status, detail) =
                 get(db.dashboard_router(), &format!("/runs/{RUN_IN_FLIGHT}")).await;
             assert_eq!(status, StatusCode::OK);
-            assert!(detail.contains("<h2>Agent transcripts</h2>"), "{detail}");
             let href = format!("/runs/{RUN_IN_FLIGHT}/stages/{STAGE_OPEN}/transcript");
             assert!(detail.contains(&href), "{detail}");
-            assert!(detail.contains("4 chunk(s)"), "{detail}");
+            // MAMBO-8-01 D4: the transcript is reachable through a real
+            // link affordance — its own row when no attempt claims it,
+            // otherwise the attempt's own button. Never static text.
+            assert!(
+                detail.contains("class=\"trow\"") || detail.contains(">Show transcript</a>"),
+                "the transcript link reads as a link: {detail}"
+            );
 
             // The tail page: newest line first, every class rendered.
             let (status, page) = get(db.dashboard_router(), &href).await;
@@ -1135,7 +1197,10 @@ async fn planning_stage_transcripts_render_without_an_operation_row() {
             let (status, detail) =
                 get(db.dashboard_router(), &format!("/runs/{RUN_IN_FLIGHT}")).await;
             assert_eq!(status, StatusCode::OK);
-            assert!(detail.contains("<h2>Agent transcripts</h2>"), "{detail}");
+            assert!(
+                detail.contains("<span class=\"micro\">Agent transcripts</span>"),
+                "{detail}"
+            );
             let href = format!("/runs/{RUN_IN_FLIGHT}/stages/{STAGE_PLANNING}/transcript");
             assert!(detail.contains(&href), "{detail}");
             assert!(detail.contains("2 chunk(s)"), "{detail}");
@@ -1392,8 +1457,8 @@ async fn unified_pipeline_page_spans_both_planes() {
             // AC1: the plan run's page renders both planes in one strip.
             let (status, page) = get(db.dashboard_router(), &format!("/runs/{PIPE_PLAN}")).await;
             assert_eq!(status, StatusCode::OK);
-            assert!(page.contains("plane-plan"), "{page}");
-            assert!(page.contains("plane-exec"), "{page}");
+            assert!(page.contains("Planning plane"), "{page}");
+            assert!(page.contains("Execution plane"), "{page}");
             // The plan plane spans every planning stage the run recorded,
             // including the extras outside the canonical six.
             assert!(page.contains("intake-classify"), "{page}");
@@ -1408,12 +1473,12 @@ async fn unified_pipeline_page_spans_both_planes() {
                 page.contains(&format!("id=\"execution-{PIPE_EXEC}\"")),
                 "the execution generation is an anchored section: {page}"
             );
-            assert!(page.contains("generation 1 of 1"), "{page}");
+            assert!(page.contains("GEN 1 · "), "{page}");
 
             // AC2: the deterministic test stage is first-class and the
             // two test→fix loop reads as a loop — the fix names the test
             // verdict that provoked it.
-            assert!(page.contains("deterministic — no agent"), "{page}");
+            assert!(page.contains("no agent, no transcript"), "{page}");
             assert!(
                 page.contains("debug loop — fixing test attempt 1 (fail)"),
                 "{page}"
@@ -1432,24 +1497,32 @@ async fn unified_pipeline_page_spans_both_planes() {
                 .await
                 .expect("library show")
                 .expect("execution run exists");
-            let rendered_events = page.matches("<section class=\"event event-").count();
-            // The stage-attempts history also renders `event-operation`
-            // sections; subtract the operation rows to count timeline
-            // entries alone.
-            let operation_rows = page.matches("event event-operation").count();
+            // MAMBO-8-01 (A4): the rail timeline is one `ev` row per
+            // recorded event; the stage attempts are their own rows and
+            // are no longer counted among them.
+            let rendered_events = page.matches("<div class=\"ev\"").count();
             assert_eq!(
-                rendered_events - operation_rows,
+                rendered_events,
                 plan_detail.events.len() + exec_detail.events.len(),
                 "every timeline event of both planes renders exactly once: {page}"
             );
+            // MAMBO-8-01 (A4): the mockup's timeline tags each entry
+            // with the plane it came from, in its own chip.
             assert!(
-                page.contains(">plan</span>") && page.contains(">execution</span>"),
+                page.contains("class=\"plane-tag\">PLAN<")
+                    && page.contains("class=\"plane-tag\">EXEC<"),
                 "timeline entries carry plane labels: {page}"
             );
 
-            // AC4: pipeline spend — per-plane split plus the total, each
-            // plane the library's own aggregate.
-            assert!(page.contains("pipeline total"), "{page}");
+            // AC4: pipeline spend — per-plane split plus the total,
+            // each plane the library's own aggregate. MAMBO-8-01 (C3):
+            // the mockup's SPEND card carries the total as its figure
+            // and the planes as its split.
+            assert!(page.contains("class=\"spend-big\""), "{page}");
+            assert!(
+                page.contains("<span>planning</span>") && page.contains("<span>execution</span>"),
+                "{page}"
+            );
             let plan_cost = format!("${:.2}", plan_detail.spend.cost_usd);
             let exec_cost = format!("${:.2}", exec_detail.spend.cost_usd);
             let total_cost = format!(
@@ -1500,9 +1573,19 @@ async fn index_collapses_pipelines_and_flags_orphans() {
                 !page.contains(&format!("data-request-id=\"{PIPE_EXEC}\"")),
                 "the execution run is folded into its plan row: {page}"
             );
+            // MAMBO-8-01 (B5): the mockup's row is two lines and one
+            // link — to the pipeline. The folded generation is reachable
+            // from there, anchored, never a dead end.
             assert!(
-                page.contains(&format!("href=\"/runs/{PIPE_EXEC}\"")),
-                "the collapsed row links its execution generation: {page}"
+                page.contains(&format!("href=\"/runs/{PIPE_PLAN}\"")),
+                "the collapsed row links its pipeline: {page}"
+            );
+            let (status, pipeline) =
+                get(db.dashboard_router(), &format!("/runs/{PIPE_PLAN}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(
+                pipeline.contains(&format!("id=\"execution-{PIPE_EXEC}\"")),
+                "the pipeline page anchors the folded generation: {pipeline}"
             );
             // The row carries the furthest plane's status: the dispatched
             // execution's, not the ratified plan's.
@@ -1518,12 +1601,14 @@ async fn index_collapses_pipelines_and_flags_orphans() {
                 !page.contains(&format!("href=\"/runs/{missing_plan}\"")),
                 "no dead link to the missing plan: {page}"
             );
-            // Tallies count pipelines: the universe's three runs plus the
-            // pipeline (in-flight via its execution) plus the orphan.
-            assert!(page.contains("in-flight: 3"), "{page}");
-            assert!(page.contains("awaiting-ratification: 1"), "{page}");
-            assert!(page.contains("escalated: 0"), "{page}");
-            assert!(page.contains("terminal: 1"), "{page}");
+            // Tallies count pipelines: the universe's three runs plus
+            // the pipeline (in-flight via its execution) plus the
+            // orphan — five rows, never six (MAMBO-8-01 B6/D9: the
+            // segmented control is the floor's only tally).
+            assert_eq!(segment_count(&page, "All"), 5, "{page}");
+            assert_eq!(segment_count(&page, "In flight"), 3, "{page}");
+            assert_eq!(segment_count(&page, "Your move"), 1, "{page}");
+            assert_eq!(segment_count(&page, "Terminal"), 1, "{page}");
 
             // The queue filter reads the pipeline's effective status.
             let (_, in_flight) = get(db.dashboard_router(), "/?queue=in-flight").await;
@@ -1577,8 +1662,8 @@ async fn re_armed_pipeline_groups_every_generation() {
 
             let (status, page) = get(db.dashboard_router(), &format!("/runs/{PIPE_PLAN}")).await;
             assert_eq!(status, StatusCode::OK);
-            let newest = position(&page, "generation 2 of 2");
-            let oldest = position(&page, "generation 1 of 2");
+            let newest = position(&page, "GEN 2 · ");
+            let oldest = position(&page, "GEN 1 · ");
             assert!(newest < oldest, "the newest generation leads the page");
             assert!(
                 page.contains(&format!("id=\"execution-{PIPE_EXEC}\"")),
@@ -1631,9 +1716,14 @@ fn with_escalation(envelope: Vec<u8>, gate: &str) -> Vec<u8> {
     serde_json::to_vec(&value).expect("serializable fixture")
 }
 
-/// Counts rendered action banners on a page.
-fn banner_count(page: &str) -> usize {
-    page.matches("class=\"action-banner").count()
+/// MAMBO-8-01 (D1): how many times a run page tells the operator what
+/// the run asks of them — the your-move card when something is owed,
+/// the plain "system working"/"ended" sentence when nothing is. Exactly
+/// one of them renders, never both, so the page cannot ask twice. (The
+/// stopped-generation banner is a statement of record, not a request,
+/// and is asserted where it belongs.)
+fn situation_count(page: &str) -> usize {
+    page.matches("id=\"yourmove-run\"").count() + page.matches("class=\"run-action\"").count()
 }
 
 /// MAMBO-6-02 AC1: a fixture per queue state — in-flight,
@@ -1699,7 +1789,7 @@ async fn run_pages_render_exactly_one_banner_per_queue_state() {
             let (status, page) =
                 get(db.dashboard_router(), &format!("/runs/{RUN_IN_FLIGHT}")).await;
             assert_eq!(status, StatusCode::OK);
-            assert_eq!(banner_count(&page), 1, "exactly one banner: {page}");
+            assert_eq!(situation_count(&page), 1, "exactly one banner: {page}");
             assert!(page.contains("action-banner action-working"), "{page}");
             assert!(page.contains("no action needed"), "{page}");
 
@@ -1707,8 +1797,8 @@ async fn run_pages_render_exactly_one_banner_per_queue_state() {
             // request id in the copyable execute command.
             let (status, page) = get(db.dashboard_router(), &format!("/runs/{RUN_AWAITING}")).await;
             assert_eq!(status, StatusCode::OK);
-            assert_eq!(banner_count(&page), 1, "exactly one banner: {page}");
-            assert!(page.contains("action-banner action-waiting"), "{page}");
+            assert_eq!(situation_count(&page), 1, "exactly one banner: {page}");
+            assert!(page.contains("id=\"yourmove-run\""), "{page}");
             assert!(
                 page.contains(&format!("mambo execute {RUN_AWAITING}")),
                 "the literal request id in the command: {page}"
@@ -1720,35 +1810,56 @@ async fn run_pages_render_exactly_one_banner_per_queue_state() {
             let (status, page) =
                 get(db.dashboard_router(), &format!("/runs/{RUN_ESCALATED}")).await;
             assert_eq!(status, StatusCode::OK);
-            assert_eq!(banner_count(&page), 1, "exactly one banner: {page}");
-            assert!(page.contains("action-banner action-waiting"), "{page}");
-            assert!(page.contains("escalated at gate critique"), "{page}");
+            assert_eq!(situation_count(&page), 1, "exactly one banner: {page}");
+            assert!(page.contains("id=\"yourmove-run\""), "{page}");
+            // MAMBO-8-01 D2: the gate is named in the escalation card,
+            // with the recorded defect count beside it, and the stop is
+            // stated exactly once (D1).
+            assert!(page.contains("Stopped at gate critique"), "{page}");
+            assert_eq!(
+                page.matches("class=\"stop-banner\"").count(),
+                1,
+                "the stop is stated once: {page}"
+            );
             assert!(
                 page.contains(&format!(
                     "mambo escalation resolve {RUN_ESCALATED} --decision accept|reject ..."
                 )),
                 "the literal request id in the resolve command: {page}"
             );
+            // D2: the link lands on the escalation card itself, not on
+            // the timeline the operator would then have to read.
             assert!(
-                page.contains("href=\"#timeline\"") && page.contains("id=\"timeline\""),
+                page.contains("href=\"#escalation\"") && page.contains("id=\"escalation\""),
                 "the escalated banner links the on-page escalation detail: {page}"
             );
 
-            // (b) escalated WITH an execution: the unified pipeline page
-            // renders one banner per run — the plan's own plus the
-            // escalated generation's, whose command names the child id.
+            // (b) escalated WITH an execution: the unified pipeline
+            // page never asks twice (D1 — the plan's own queue row still
+            // reads as working, so the stopped generation speaks for the
+            // pipeline), and the command it owes names the child id,
+            // stated once, in the escalation card that explains it.
             let (status, page) = get(db.dashboard_router(), &format!("/runs/{PIPE_PLAN}")).await;
             assert_eq!(status, StatusCode::OK);
+            assert!(
+                situation_count(&page) <= 1,
+                "one situation at most on the unified page: {page}"
+            );
             assert_eq!(
-                banner_count(&page),
-                2,
-                "one banner per run on the unified page: {page}"
+                page.matches("class=\"stop-banner\"").count(),
+                1,
+                "the stopped generation is stated once: {page}"
             );
             assert!(
                 page.contains(&format!(
                     "mambo escalation resolve {PIPE_EXEC} --decision accept|reject ..."
                 )),
                 "the escalated generation's command names the child id: {page}"
+            );
+            assert_eq!(
+                page.matches("<div class=\"cmd\">").count(),
+                1,
+                "the pipeline offers exactly one command block: {page}"
             );
 
             // (c) ended — published, rejected, killed.
@@ -1760,7 +1871,7 @@ async fn run_pages_render_exactly_one_banner_per_queue_state() {
                 let (status, page) = get(db.dashboard_router(), &format!("/runs/{id}")).await;
                 assert_eq!(status, StatusCode::OK);
                 assert_eq!(
-                    banner_count(&page),
+                    situation_count(&page),
                     1,
                     "exactly one banner for {id}: {page}"
                 );
@@ -1795,37 +1906,42 @@ async fn index_marks_waiting_rows_and_tallies_owed_actions() {
 
             let (status, page) = get(db.dashboard_router(), "/").await;
             assert_eq!(status, StatusCode::OK);
-            assert!(
-                page.contains("your move: 2"),
+            assert_eq!(
+                segment_count(&page, "Your move"),
+                2,
                 "the tally counts the waiting rows: {page}"
             );
-            assert_eq!(
-                page.matches(">YOUR MOVE<").count(),
-                2,
-                "one chip per waiting row: {page}"
-            );
-            for (id, marked) in [
+            // MAMBO-8-01 (B5/D9): the row's own reconciled state is the
+            // marker — the mockup's rows carry one state word, not a
+            // separate chip.
+            for (id, owed) in [
                 (RUN_AWAITING, true),
                 (RUN_ESCALATED, true),
                 (RUN_IN_FLIGHT, false),
                 (RUN_TERMINAL, false),
             ] {
                 let start = position(&page, &format!("data-request-id=\"{id}\""));
-                let end = page[start..].find("</tr>").expect("row closes") + start;
+                let end = page[start..].find('>').expect("the row anchor closes") + start;
                 assert_eq!(
-                    page[start..end].contains(">YOUR MOVE<"),
-                    marked,
-                    "owed-action marker for {id}: {page}"
+                    page[start..end].contains("data-state=\"yourmove\""),
+                    owed,
+                    "owed-action state for {id}: {page}"
                 );
             }
 
-            // The tally reads the unfiltered snapshot from any filter —
-            // the operator can scan for owed actions from every view.
+            // The owed-action figure reads the unfiltered snapshot from
+            // any filter — the operator can scan for owed actions from
+            // every view — while the filter tallies count the rows on
+            // screen (D9) and so fall to zero with them.
             let (status, filtered) = get(db.dashboard_router(), "/?queue=terminal").await;
             assert_eq!(status, StatusCode::OK);
-            assert!(filtered.contains("your move: 2"), "{filtered}");
+            assert!(
+                filtered.contains("2 pipelines owe you a move"),
+                "{filtered}"
+            );
+            assert_eq!(segment_count(&filtered, "Your move"), 0, "{filtered}");
             assert_eq!(
-                filtered.matches(">YOUR MOVE<").count(),
+                filtered.matches("data-state=\"yourmove\"").count(),
                 0,
                 "no waiting rows in the terminal view: {filtered}"
             );
@@ -1864,7 +1980,10 @@ async fn index_renders_first_pass_yield_from_first_review_verdicts() {
             // the KPI is absent (capability probe, not an error page).
             let (status, page) = get(db.dashboard_router(), "/").await;
             assert_eq!(status, StatusCode::OK);
-            assert!(!page.contains("first-pass yield"), "{page}");
+            // MAMBO-8-01 (B3): the mockup's card always holds its place;
+            // without an execution plane it says so instead of vanishing.
+            assert!(page.contains("First-pass yield"), "{page}");
+            assert!(page.contains("no execution plane in this schema"), "{page}");
 
             apply_orchestration_migrations(&db).await;
 
@@ -1873,8 +1992,8 @@ async fn index_renders_first_pass_yield_from_first_review_verdicts() {
             let (status, page) = get(db.dashboard_router(), "/").await;
             assert_eq!(status, StatusCode::OK);
             assert!(
-                page.contains("first-pass yield: n/a (0 of 0 first reviews)"),
-                "{page}"
+                page.contains("0 of 0 first reviews, all history"),
+                "an honest empty population, never a fabricated percentage: {page}"
             );
 
             // First review go, later hold: counts as a first-pass go.
@@ -1946,8 +2065,9 @@ async fn index_renders_first_pass_yield_from_first_review_verdicts() {
             // these runs is in the evidence/intake run universe).
             let (status, page) = get(db.dashboard_router(), "/").await;
             assert_eq!(status, StatusCode::OK);
+            assert!(page.contains("1 of 3 first reviews, all history"), "{page}");
             assert!(
-                page.contains("first-pass yield: 33% (1 of 3 first reviews)"),
+                page.contains("<div class=\"value\">33<span class=\"unit\">%</span>"),
                 "{page}"
             );
         })
@@ -2012,7 +2132,7 @@ async fn detail_renders_the_recorded_ticket_shape_advisory() {
             let (status, detail) =
                 get(db.dashboard_router(), &format!("/runs/{RUN_TERMINAL}")).await;
             assert_eq!(status, StatusCode::OK);
-            assert!(detail.contains("Ticket shape (advisory)"), "{detail}");
+            assert!(detail.contains("class=\"ticket-shape\""), "{detail}");
             assert!(detail.contains("program-fleet"), "{detail}");
             assert!(detail.contains("acceptance-criteria-count:10"), "{detail}");
             assert!(
@@ -2020,7 +2140,7 @@ async fn detail_renders_the_recorded_ticket_shape_advisory() {
                 "{detail}"
             );
             assert!(
-                detail.contains("the operator decides, admission was not affected"),
+                detail.contains("Advisory only — it did not affect admission."),
                 "the advisory renders as advice, not a decision: {detail}"
             );
 
@@ -2029,7 +2149,7 @@ async fn detail_renders_the_recorded_ticket_shape_advisory() {
             let (status, other) =
                 get(db.dashboard_router(), &format!("/runs/{RUN_IN_FLIGHT}")).await;
             assert_eq!(status, StatusCode::OK);
-            assert!(!other.contains("Ticket shape"), "{other}");
+            assert!(!other.contains("class=\"ticket-shape\""), "{other}");
         })
     })
     .await;
@@ -2055,7 +2175,7 @@ async fn detail_renders_a_single_pipeline_advisory_without_signal_rows() {
             let (status, detail) =
                 get(db.dashboard_router(), &format!("/runs/{RUN_TERMINAL}")).await;
             assert_eq!(status, StatusCode::OK);
-            assert!(detail.contains("Ticket shape (advisory)"), "{detail}");
+            assert!(detail.contains("class=\"ticket-shape\""), "{detail}");
             assert!(detail.contains("single-pipeline"), "{detail}");
             assert!(!detail.contains("shape-signals"), "{detail}");
         })

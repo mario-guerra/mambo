@@ -16,6 +16,7 @@
 //! all-or-nothing: either read failing yields a generic 500, never a
 //! partial page.
 
+mod floor;
 mod heartbeat;
 mod kpi;
 mod present;
@@ -41,9 +42,9 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::get;
 use chrono::{DateTime, SecondsFormat, Utc};
 use runs::{
-    EscalationDisposition, ModelSpend, Queue, RunDetail, RunSpend, RunSummary, RunsError,
-    RunsFilter, RunsStore, SpendReport, StageFact, StageOperation, StageSpend, SubStatus,
-    TicketStatus, TicketStatusOutcome, TimelineEvent,
+    EscalationDisposition, LatestOutcome, ModelSpend, Queue, RunDetail, RunSpend, RunSummary,
+    RunsError, RunsFilter, RunsStore, SpendReport, StageFact, StageOperation, StageSpend,
+    SubStatus, TicketStatus, TicketStatusOutcome, TimelineEvent,
 };
 use serde::Deserialize;
 
@@ -134,6 +135,18 @@ pub fn router(state: DashboardState) -> Router {
         .route("/ticket", get(ticket_status_page))
         .route("/progress.json", get(progress_json))
         .route("/assets/live.js", get(live_js))
+        // MAMBO-8-01: the factory-floor skin and its interaction layer,
+        // plus the three self-hosted OFL families. Additive, GET-only,
+        // embedded at build time — the binary serves every byte the
+        // pages reference, so a rendered page has no external origin.
+        .route("/assets/app.css", get(app_css))
+        .route("/assets/floor.js", get(floor_js))
+        .route("/assets/fonts/inter.woff2", get(font_inter))
+        .route(
+            "/assets/fonts/jetbrains-mono.woff2",
+            get(font_jetbrains_mono),
+        )
+        .route("/assets/fonts/space-grotesk.woff2", get(font_space_grotesk))
         .with_state(state)
 }
 
@@ -162,6 +175,23 @@ async fn health() -> &'static str {
 #[derive(Deserialize)]
 struct IndexParams {
     queue: Option<String>,
+    /// MAMBO-8-01: the segmented row-state filter. Additive — the
+    /// legacy `?queue=` contract is untouched and the two compose. The
+    /// poll target parses it too, so the client and the page always
+    /// describe the same row set.
+    view: Option<String>,
+}
+
+/// The five row-state filter keys the index segments offer.
+const VIEW_KEYS: [&str; 5] = ["all", "inflight", "yourmove", "merged", "terminal"];
+
+/// Parses `?view=`: absent is `all`, an unknown value is rejected before
+/// any database access (the `?queue=` precedent).
+fn parse_view(value: Option<&str>) -> Option<&'static str> {
+    match value {
+        None => Some("all"),
+        Some(raw) => VIEW_KEYS.into_iter().find(|key| *key == raw),
+    }
 }
 
 /// Runs index. The optional `?queue=` filter is parsed *before* any
@@ -175,6 +205,9 @@ async fn index(State(state): State<DashboardState>, Query(params): Query<IndexPa
             Some(queue) => Some(queue),
             None => return bad_request_page(),
         },
+    };
+    let Some(view) = parse_view(params.view.as_deref()) else {
+        return bad_request_page();
     };
     let summaries = match state.store.list(&RunsFilter::default()).await {
         Ok(summaries) => summaries,
@@ -203,17 +236,338 @@ async fn index(State(state): State<DashboardState>, Query(params): Query<IndexPa
     // MAMBO-6-05 (gap #97): the standing first-pass-yield KPI — all
     // history, SELECT-only, absent when the schema lacks the execution
     // plane (capability probe inside).
-    let first_pass_yield = match kpi::first_pass_yield(&state.pool).await {
-        Ok(value) => value.map(|figure| figure.line()),
+    let first_pass_yield_figure = match kpi::first_pass_yield(&state.pool).await {
+        Ok(value) => value,
         Err(error) => return database_error_page(&RunsError::Database(error)),
     };
-    render(&IndexTemplate {
-        depths,
-        filter_label: filter.map_or("all", Queue::as_str),
-        owed: owed_action_count(&summaries, &progress_of),
-        first_pass_yield,
+    // MAMBO-8-01: the factory total and the per-pipeline cost column —
+    // the existing bounded, SELECT-only spend roll-up `/spend` already
+    // serves, mapped onto the rendered rows. No new query shape.
+    let report = match state.store.spend().await {
+        Ok(report) => report,
+        Err(error) => return database_error_page(&error),
+    };
+    attach_costs(&mut rows, &report);
+    attach_previews(&mut rows, &inputs.outcomes);
+    let owed = owed_action_count(&summaries, &progress_of);
+    let unreadable = summaries
+        .iter()
+        .filter(|summary| matches!(summary.sub_status, SubStatus::Unreadable))
+        .count();
+    let records: i64 = summaries
+        .iter()
+        .map(|summary| summary.evidence_record_count)
+        .sum();
+    render(&IndexTemplate::assemble(
+        IndexFacts {
+            depths,
+            filter_label: filter.map_or("all", Queue::as_str),
+            view,
+            owed,
+            unreadable,
+            records,
+            pipelines: summaries.len(),
+            first_pass_yield: first_pass_yield_figure,
+            factory_spend: present::format_usd(report.total.cost_usd),
+        },
         rows,
+    ))
+}
+
+#[cfg(test)]
+impl IndexTemplate {
+    /// Fixture constructor: a snapshot with no spend attributed and no
+    /// first-pass-yield population, assembled through the production
+    /// path so a fixture can never drift from the handler's shaping.
+    fn for_test(
+        depths: QueueDepths,
+        filter_label: &'static str,
+        owed: usize,
+        rows: Vec<RunRowView>,
+    ) -> Self {
+        let unreadable = rows
+            .iter()
+            .filter(|row| row.sub_status == "unreadable")
+            .count();
+        Self::assemble(
+            IndexFacts {
+                depths,
+                filter_label,
+                view: "all",
+                owed,
+                unreadable,
+                records: 0,
+                pipelines: rows.len(),
+                first_pass_yield: None,
+                factory_spend: present::format_usd(0.0),
+            },
+            rows,
+        )
+    }
+}
+
+/// The index facts the derived bands are computed from — the handler's
+/// snapshot, named so the one assembly path can be reused verbatim by
+/// the fidelity fixtures (§2.5) instead of being re-stated there.
+struct IndexFacts {
+    depths: QueueDepths,
+    filter_label: &'static str,
+    view: &'static str,
+    owed: usize,
+    unreadable: usize,
+    records: i64,
+    pipelines: usize,
+    first_pass_yield: Option<kpi::FirstPassYield>,
+    factory_spend: String,
+}
+
+impl IndexTemplate {
+    /// MAMBO-8-01: the single assembly path for the listing — the KPI
+    /// band, the chain readout, the filter segments and the focal
+    /// your-move card are all derived here, from the same rows the table
+    /// renders, before the view filter narrows them.
+    fn assemble(facts: IndexFacts, mut rows: Vec<RunRowView>) -> Self {
+        let chain = floor::chain_health(facts.unreadable, facts.records, facts.pipelines);
+        let kpis = index_kpis(
+            facts.owed,
+            facts.first_pass_yield,
+            &chain,
+            &facts.factory_spend,
+        );
+        let states: Vec<&'static str> = rows.iter().map(|row| row.state).collect();
+        // D9: the section head counts the pipelines the table renders —
+        // the same population the `All` segment counts — so the two
+        // numbers beside each other can never disagree. A folded
+        // execution generation is part of its pipeline, not a seventh.
+        let pipelines = states.len();
+        let queue = (facts.filter_label != "all").then_some(facts.filter_label);
+        let filters = floor::filter_segments(&states, queue, facts.view);
+        let your_move = YourMoveView::pick(&rows);
+        if facts.view != "all" {
+            rows.retain(|row| row.state == facts.view);
+        }
+        Self {
+            depths: facts.depths,
+            filter_label: facts.filter_label,
+            chain,
+            kpis,
+            filters,
+            your_move,
+            factory_spend: facts.factory_spend,
+            pipelines,
+            rows,
+        }
+    }
+}
+
+/// Attributes the spend roll-up's per-request subtotals to the rendered
+/// pipeline rows: a collapsed row carries its plan run's cost plus every
+/// execution child's (the same presentation-level sum the run page's
+/// pipeline total uses — the library deliberately produces no cross-run
+/// aggregate).
+/// MAMBO-8-01 D10 — attaches each row's status preview. Runs after the
+/// spend roll-up so the panel can state what the pipeline has cost, and
+/// reads the recorded outcome from the batched envelope map the stage
+/// strip already loaded: zero additional queries, per row or otherwise.
+fn attach_previews(rows: &mut [RunRowView], outcomes: &HashMap<String, LatestOutcome>) {
+    for row in rows {
+        let outcome = outcomes.get(&row.status_id);
+        let escalation = outcome.and_then(|outcome| outcome.escalation.as_ref());
+        let progress = row.progress.as_ref();
+        let active = progress.and_then(active_segment).unwrap_or_default();
+        row.preview = floor::row_preview(&floor::PreviewFacts {
+            state: row.state,
+            label: row.state_label,
+            sub_status: &row.sub_status,
+            escalation: escalation.map(|escalation| floor::PreviewEscalation {
+                gate: &escalation.gate,
+                iterations: escalation.iterations,
+                defects: &escalation.defects,
+                ruling: &escalation.ruling,
+            }),
+            outcome_status: outcome.map_or("", |outcome| outcome.status.as_str()),
+            disposition_author: outcome
+                .and_then(|outcome| outcome.disposition.as_ref())
+                .map_or_else(
+                    || escalation.map_or("", |escalation| escalation.ruling_author.as_str()),
+                    |disposition| disposition.author.as_str(),
+                ),
+            disposed: outcome.is_some_and(|outcome| outcome.disposition.is_some()),
+            stage_note: progress.map_or("", |view| view.stage_note.as_str()),
+            active_stage: &active,
+            stalled: progress.is_some_and(|view| view.stalled),
+            quiet: progress.is_some_and(|view| view.quiet),
+            silent_for: progress.map_or("", |view| view.last_signal_age.trim_end_matches(" ago")),
+            // The money column's unattributed placeholder is an ASCII
+            // hyphen; inside the panel the standing honesty dash is the
+            // em dash, so an unattributed pipeline reads the same way
+            // every other unmeasured fact does.
+            cost: if row.cost == "-" { "" } else { &row.cost },
+            updated: &row.last_activity_age,
+            command: &row.banner.command,
+            // D11: the head of the recorded rationale, carried in by the
+            // same batched envelope read — the listing answers "why"
+            // itself instead of sending the operator to another page.
+            rationale: outcome
+                .and_then(|outcome| outcome.disposition.as_ref())
+                .map_or("", |disposition| disposition.rationale.as_str()),
+        });
+    }
+}
+
+/// The stage a run is at: the pulsing frontier when one is running,
+/// otherwise the furthest segment that recorded anything. Empty when the
+/// strip recorded no stage at all.
+fn active_segment(view: &ProgressView) -> Option<String> {
+    let segment = view
+        .segments
+        .iter()
+        .find(|segment| segment.pulse)
+        .or_else(|| {
+            view.segments
+                .iter()
+                .rev()
+                .find(|segment| segment.state != "pending")
+        })?;
+    Some(if segment.label.is_empty() {
+        segment.name.to_owned()
+    } else {
+        format!("{} · {}", segment.name, segment.label)
     })
+}
+
+fn attach_costs(rows: &mut [RunRowView], report: &SpendReport) {
+    let mut cost_of: HashMap<&str, f64> = HashMap::new();
+    for group in &report.groups {
+        for request in &group.requests {
+            *cost_of.entry(request.request_id.as_str()).or_default() += request.totals.cost_usd;
+        }
+    }
+    for row in rows {
+        let mut total = cost_of
+            .get(row.request_id.as_str())
+            .copied()
+            .unwrap_or_default();
+        let mut attributed = cost_of.contains_key(row.request_id.as_str());
+        for child in &row.pipeline_children {
+            if let Some(cost) = cost_of.get(child.request_id.as_str()) {
+                total += cost;
+                attributed = true;
+            }
+        }
+        row.cost = if attributed {
+            present::format_usd(total)
+        } else {
+            "-".to_owned()
+        };
+    }
+}
+
+/// The index KPI band — exactly the mockup's four cards, in the
+/// mockup's order: evidence chain, first-pass yield, operator time per
+/// ticket, spend today. Two of the four are facts this read model does
+/// not hold (no operator clock, no time-windowed spend and no daily
+/// cap); they keep their card, their position and their copy, and state
+/// an honest em dash with a one-line reason instead of a number nobody
+/// measured.
+fn index_kpis(
+    owed: usize,
+    yield_figure: Option<kpi::FirstPassYield>,
+    chain: &floor::ChainHealth,
+    factory_spend: &str,
+) -> Vec<floor::KpiCard> {
+    let (yield_value, yield_note, yield_unmeasured) = match yield_figure {
+        Some(figure) if figure.first_reviews > 0 => {
+            (figure.percent_text(), figure.population_note(), false)
+        }
+        Some(figure) => ("—".to_owned(), figure.population_note(), true),
+        None => (
+            "—".to_owned(),
+            "no execution plane in this schema".to_owned(),
+            true,
+        ),
+    };
+    vec![
+        floor::KpiCard {
+            label: "Evidence chain",
+            value: chain.value.to_owned(),
+            unit: String::new(),
+            note: chain.note.clone(),
+            class: chain.class,
+            dot: true,
+            unmeasured: false,
+            meter: None,
+            track: false,
+        },
+        floor::KpiCard {
+            label: "First-pass yield",
+            value: yield_value,
+            unit: if yield_unmeasured {
+                String::new()
+            } else {
+                "%".to_owned()
+            },
+            note: yield_note,
+            class: "",
+            dot: false,
+            unmeasured: yield_unmeasured,
+            meter: None,
+            track: false,
+        },
+        floor::KpiCard {
+            label: "Operator time / ticket",
+            value: "—".to_owned(),
+            unit: String::new(),
+            note: format!(
+                "not measured — the read model records no operator time ({owed} pipelines owe you a move)"
+            ),
+            class: "",
+            dot: false,
+            unmeasured: true,
+            meter: None,
+            track: false,
+        },
+        floor::KpiCard {
+            label: "Spend today",
+            value: "—".to_owned(),
+            unit: String::new(),
+            note: format!(
+                "no daily window or cap in the read model — factory total, all history: {factory_spend}"
+            ),
+            class: "",
+            dot: false,
+            unmeasured: true,
+            meter: None,
+            track: true,
+        },
+    ]
+}
+
+/// The focal your-move card (§2.3): the single pipeline that most needs
+/// the operator, taken from the rendered rows in listing order (most
+/// recently active first). `None` renders the quiet nothing-owed state.
+struct YourMoveView {
+    request_id: String,
+    ticket_id: String,
+    ticket_title: String,
+    text: String,
+    command: String,
+}
+
+impl YourMoveView {
+    fn pick(rows: &[RunRowView]) -> Option<Self> {
+        let row = rows
+            .iter()
+            .find(|row| row.banner.family == "waiting" && row.queue == "escalated")
+            .or_else(|| rows.iter().find(|row| row.banner.family == "waiting"))?;
+        Some(Self {
+            request_id: row.live_id.clone(),
+            ticket_id: row.ticket_id.clone(),
+            ticket_title: row.ticket_title.clone(),
+            text: row.banner.text.clone(),
+            command: row.banner.command.clone(),
+        })
+    }
 }
 
 /// Stage facts (newest stored envelope) and durable operation rows for a
@@ -221,6 +575,10 @@ async fn index(State(state): State<DashboardState>, Query(params): Query<IndexPa
 struct StageInputs {
     facts: HashMap<String, Vec<StageFact>>,
     ops: HashMap<String, Vec<StageOperation>>,
+    /// MAMBO-8-01 D10: the recorded outcome of the same newest envelope
+    /// the stage facts come from — read by the same batched query, so a
+    /// row's status preview costs no additional query.
+    outcomes: HashMap<String, LatestOutcome>,
 }
 
 async fn stage_inputs(
@@ -231,9 +589,18 @@ async fn stage_inputs(
         .iter()
         .map(|summary| summary.request_id.clone())
         .collect();
+    let envelopes = store.latest_envelope_facts(&ids).await?;
+    let ops = store.stage_operations(&ids).await?;
+    let mut facts = HashMap::with_capacity(envelopes.len());
+    let mut outcomes = HashMap::with_capacity(envelopes.len());
+    for (request_id, envelope) in envelopes {
+        facts.insert(request_id.clone(), envelope.stages);
+        outcomes.insert(request_id, envelope.outcome);
+    }
     Ok(StageInputs {
-        facts: store.stage_facts(&ids).await?,
-        ops: store.stage_operations(&ids).await?,
+        facts,
+        ops,
+        outcomes,
     })
 }
 
@@ -275,6 +642,12 @@ async fn progress_json(
             }
         },
     };
+    // MAMBO-8-01: the poll target honours the same row-state filter the
+    // page is rendering, so the client never compares two different row
+    // sets and never falls into a permanent repaint loop.
+    let Some(view) = parse_view(params.view.as_deref()) else {
+        return (StatusCode::BAD_REQUEST, "unknown view filter\n").into_response();
+    };
     let summaries = match state.store.list(&RunsFilter::default()).await {
         Ok(summaries) => summaries,
         Err(error) => return database_error_page(&error),
@@ -295,6 +668,9 @@ async fn progress_json(
         Err(error) => return database_error_page(&RunsError::Database(error)),
     };
     attach_heartbeats(&mut rows, &heartbeats, now);
+    if view != "all" {
+        rows.retain(|row| row.state == view);
+    }
     let body = serde_json::json!({
         "generated_at": ts(&now),
         "runs": rows
@@ -337,6 +713,59 @@ async fn live_js() -> Response {
         include_str!("../assets/live.js"),
     )
         .into_response()
+}
+
+/// The factory-floor stylesheet, embedded at build time.
+async fn app_css() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        include_str!("../assets/app.css"),
+    )
+        .into_response()
+}
+
+/// MAMBO-8-01 interaction layer — progressive enhancement only.
+async fn floor_js() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        include_str!("../assets/floor.js"),
+    )
+        .into_response()
+}
+
+/// Self-hosted font bytes (SIL Open Font License; the license texts are
+/// committed beside them under `assets/fonts/`). Immutable content —
+/// unlike the pages, these may be cached hard.
+fn font(bytes: &'static [u8]) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "font/woff2"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+async fn font_inter() -> Response {
+    font(include_bytes!("../assets/fonts/inter.woff2"))
+}
+
+async fn font_jetbrains_mono() -> Response {
+    font(include_bytes!("../assets/fonts/jetbrains-mono.woff2"))
+}
+
+async fn font_space_grotesk() -> Response {
+    font(include_bytes!("../assets/fonts/space-grotesk.woff2"))
 }
 
 /// Per-run timeline. Sequential paired reads, `list` first (header counts),
@@ -442,12 +871,27 @@ async fn run_detail(
         .with_live(&heartbeats, now)
         .with_attempts(&attempts, now)
         .with_transcripts(&transcripts)
-        .with_shape(shape);
+        .with_shape(shape)
+        .with_floor();
+    // MAMBO-8-01 D3: the disposition's rationale lives in the artifact
+    // store, keyed by the digest the disposition record names. One
+    // SELECT-only read, and only when a disposition without inline
+    // rationale text is actually on the page.
+    if let Some(digest) = run.rationale_digest() {
+        match state.store.artifact(&digest).await {
+            Ok(Some(blob)) => run = run.with_rationale(&String::from_utf8_lossy(&blob.content)),
+            // A missing artifact is an honest em dash, never a 500: the
+            // decision is still recorded, only its prose is absent.
+            Ok(None) => {}
+            Err(error) => return database_error_page(&error),
+        }
+    }
     run.summary.orphan = orphan;
-    render(&DetailTemplate {
-        depths: QueueDepths::tally(&summaries),
-        run,
-    })
+    // D8: the same per-ticket run identity the index row rendered, from
+    // the same snapshot, so a click-through confirms which run this is.
+    run.summary
+        .with_identity(run_identities(&pipeline_entries(&summaries)).get(&request_id));
+    render(&DetailTemplate { run })
 }
 
 /// SALSA-3-42: the live transcript tail of one probabilistic stage —
@@ -862,13 +1306,14 @@ struct RunRowView {
     live_id: String,
     workflow_type: String,
     ticket_path: String,
-    ticket_stem: String,
     risk_tier: String,
     queue: &'static str,
     queue_class: &'static str,
     sub_status: String,
     first_activity_at: String,
     first_activity_age: String,
+    /// `YYYY-MM-DD HH:MM` UTC — the run header's `started` stamp.
+    started_stamp: String,
     last_activity_at: String,
     last_activity_age: String,
     evidence_record_count: i64,
@@ -887,11 +1332,52 @@ struct RunRowView {
     /// and ages are deliberately excluded so pure clock advance never
     /// reads as change.
     fingerprint: String,
+    // ----- MAMBO-8-01 factory-floor shaping (presentation only) -----
+    /// The ticket id as filed, derived from `ticket_path`.
+    ticket_id: String,
+    /// The humanized remainder of the ticket file stem. The read model
+    /// stores no ticket title; this is the nearest truthful equivalent.
+    ticket_title: String,
+    /// `inflight` | `yourmove` | `merged` | `terminal` — the row state
+    /// the segmented filters key off.
+    state: &'static str,
+    /// Allowlisted pill modifier for the row's state.
+    state_class: &'static str,
+    state_label: &'static str,
+    /// Whether the state pill carries a dot, and whether it pulses.
+    state_dot: bool,
+    state_pulse: bool,
+    /// The compact tier the mockup's tier column renders (`T2`).
+    tier_label: String,
+    /// The tilted MERGED stamp: the single rotated element in the design.
+    merged: bool,
+    /// Mini stage strip — the plan plane, then the newest execution
+    /// generation when the pipeline dispatched one.
+    plan_dots: Vec<floor::DotView>,
+    exec_dots: Vec<floor::DotView>,
+    /// Attributed pipeline spend; `-` until the index attaches it.
+    cost: String,
+    /// MAMBO-8-01 D8: which run of this ticket this row is — a 1-based
+    /// ordinal over the ticket's pipelines in dispatch order. `—` when
+    /// the row carries no ticket to be ordered within.
+    run_ordinal: String,
+    /// How many pipelines that ticket has, so the run page can echo
+    /// `run 12 of 12`. `—` alongside an unknown ordinal.
+    run_total: String,
+    /// MAMBO-8-01 D10: the run whose recorded outcome the row's preview
+    /// panel explains — the stopped newest generation when there is one,
+    /// otherwise the run whose state the row reports.
+    status_id: String,
+    /// MAMBO-8-01 D10: the row's status preview, shown under the row by
+    /// its own disclosure chevron. Built from facts the listing already
+    /// holds; never a per-row query.
+    preview: floor::RowPreview,
 }
 
 impl RunRowView {
     fn from_summary(summary: &RunSummary, now: DateTime<Utc>) -> Self {
-        Self {
+        let name = floor::ticket_name(&summary.ticket_path);
+        let mut row = Self {
             request_id: summary.request_id.clone(),
             request_id_short: present::short_request_id(&summary.request_id),
             parent: summary
@@ -903,13 +1389,14 @@ impl RunRowView {
             live_id: summary.request_id.clone(),
             workflow_type: summary.workflow_type.clone(),
             ticket_path: summary.ticket_path.clone(),
-            ticket_stem: present::ticket_stem(&summary.ticket_path),
+            tier_label: floor::tier_label(&summary.risk_tier),
             risk_tier: summary.risk_tier.clone(),
             queue: summary.queue.as_str(),
             queue_class: present::queue_class(summary.queue.as_str()),
             sub_status: summary.sub_status.label().to_owned(),
             first_activity_at: ts(&summary.first_activity_at),
             first_activity_age: present::relative_age(now, summary.first_activity_at),
+            started_stamp: present::stamp_minutes(summary.first_activity_at),
             last_activity_at: ts(&summary.last_activity_at),
             last_activity_age: present::relative_age(now, summary.last_activity_at),
             evidence_record_count: summary.evidence_record_count,
@@ -923,6 +1410,81 @@ impl RunRowView {
                 summary.evidence_record_count,
                 summary.last_activity_at.timestamp_micros(),
             ),
+            ticket_id: name.id,
+            ticket_title: name.title,
+            state: "",
+            state_class: "",
+            state_label: "",
+            state_dot: false,
+            state_pulse: false,
+            merged: false,
+            plan_dots: Vec::new(),
+            exec_dots: Vec::new(),
+            cost: "-".to_owned(),
+            run_ordinal: "—".to_owned(),
+            run_total: "—".to_owned(),
+            status_id: summary.request_id.clone(),
+            preview: floor::row_preview(&floor::PreviewFacts {
+                state: "",
+                label: "",
+                sub_status: summary.sub_status.label(),
+                escalation: None,
+                outcome_status: "",
+                disposition_author: "",
+                disposed: false,
+                stage_note: "",
+                active_stage: "",
+                stalled: false,
+                quiet: false,
+                silent_for: "",
+                cost: "",
+                updated: "",
+                command: "",
+                rationale: "",
+            }),
+        };
+        row.refresh_state();
+        row
+    }
+
+    /// MAMBO-8-01: re-derives the row's state vocabulary (pill, filter
+    /// key, MERGED stamp) and its single-plane mini strip from the facts
+    /// already on the row. Called whenever the banner or the progress
+    /// view changes, so the three never disagree.
+    fn refresh_state(&mut self) {
+        let state = floor::row_state(self.queue, &self.sub_status, self.banner.family);
+        self.state = state.key;
+        self.state_class = state.pill_class;
+        self.state_label = state.label;
+        self.state_dot = state.dot;
+        self.state_pulse = state.pulse;
+        self.merged = state.merged;
+        if let Some(progress) = self.progress.as_ref() {
+            self.plan_dots = floor::dots(&progress.segments, self.merged);
+        }
+    }
+
+    /// MAMBO-8-01 D9: overrides the row's state with the reconciled
+    /// headline the run page's own header renders, so a row and the
+    /// page it links to can never tell different stories. The filter
+    /// segments and their counts key off `state`, so they follow.
+    fn apply_status(&mut self, status: &floor::StatusHeadline) {
+        self.state = status.key;
+        self.state_class = status.pill_class;
+        self.state_label = status.label;
+        self.state_dot = status.dot;
+        self.state_pulse = status.pulse;
+        self.merged = status.merged;
+        if let Some(progress) = self.progress.as_ref() {
+            self.plan_dots = floor::dots(&progress.segments, self.merged);
+        }
+    }
+
+    /// MAMBO-8-01 D8: stamps the row with its per-ticket run identity.
+    fn with_identity(&mut self, identity: Option<&(usize, usize)>) {
+        if let Some((ordinal, total)) = identity {
+            self.run_ordinal = ordinal.to_string();
+            self.run_total = total.to_string();
         }
     }
 
@@ -935,6 +1497,7 @@ impl RunRowView {
             self.fingerprint = format!("{}|{}", self.fingerprint, view.signature);
             self.progress = Some(view);
         }
+        self.refresh_state();
         self
     }
 }
@@ -1020,11 +1583,51 @@ fn lineage_rows(
     now: DateTime<Utc>,
     progress_of: &HashMap<String, ProgressView>,
 ) -> Vec<RunRowView> {
-    pipeline_entries(summaries)
+    let entries = pipeline_entries(summaries);
+    // D8: identity is numbered over the whole snapshot, before any
+    // filter narrows it, so narrowing the view never renumbers a run.
+    let identities = run_identities(&entries);
+    entries
         .into_iter()
         .filter(|entry| filter.is_none_or(|queue| queue == entry.status.queue))
-        .map(|entry| pipeline_row(&entry, now, progress_of))
+        .map(|entry| {
+            let mut row = pipeline_row(&entry, now, progress_of);
+            row.with_identity(identities.get(entry.leader.request_id.as_str()));
+            row
+        })
         .collect()
+}
+
+/// MAMBO-8-01 D8 — per-ticket run identity, computed read-only from the
+/// snapshot the listing already holds: the pipelines of one ticket are
+/// numbered oldest-first by the leader run's first recorded activity
+/// (the nearest truthful stand-in for dispatch order), so "run 12 of 12"
+/// names the same pipeline on the index and on the run page. Keyed by
+/// leader request id; a pipeline whose ticket cannot be read is absent
+/// and renders an honest dash.
+fn run_identities(entries: &[PipelineEntry<'_>]) -> HashMap<String, (usize, usize)> {
+    let mut by_ticket: HashMap<&str, Vec<&PipelineEntry<'_>>> = HashMap::new();
+    for entry in entries {
+        let ticket = entry.leader.ticket_path.trim();
+        if ticket.is_empty() {
+            continue;
+        }
+        by_ticket.entry(ticket).or_default().push(entry);
+    }
+    let mut identities = HashMap::new();
+    for (_, mut pipelines) in by_ticket {
+        pipelines.sort_by(|left, right| {
+            left.leader
+                .first_activity_at
+                .cmp(&right.leader.first_activity_at)
+                .then_with(|| left.leader.request_id.cmp(&right.leader.request_id))
+        });
+        let total = pipelines.len();
+        for (index, entry) in pipelines.into_iter().enumerate() {
+            identities.insert(entry.leader.request_id.clone(), (index + 1, total));
+        }
+    }
+    identities
 }
 
 /// Builds the collapsed row for one pipeline entry.
@@ -1048,13 +1651,69 @@ fn pipeline_row(
         entry.status,
         progress_of.get(&entry.status.request_id).cloned(),
     );
+    // MAMBO-8-01 D9: the row states what the run page states. The page
+    // header reconciles the queue row against the newest generation's
+    // recorded stop and against liveness; the row runs the same
+    // reconciliation over the same facts rather than a second one.
+    //
+    // Generations are ordered by first recorded activity — the listing
+    // carries no dispatch timestamps, and this is the same order the
+    // run page numbers them in.
+    let mut generations: Vec<&RunSummary> = entry.children.clone();
+    generations.sort_by(|left, right| {
+        left.first_activity_at
+            .cmp(&right.first_activity_at)
+            .then_with(|| left.request_id.cmp(&right.request_id))
+    });
+    let newest = generations.len();
+    let stopped = generations
+        .last()
+        .copied()
+        .filter(|child| !queue_active(child.queue));
+    if let Some(child) = stopped {
+        // The move the pipeline owes is the stopped generation's, and
+        // so is the command that answers it.
+        row.banner = action_banner(child, progress_of.get(&child.request_id));
+    }
+    let progress = progress_of.get(&entry.status.request_id);
+    let status = floor::reconcile_status(&floor::StatusFacts {
+        queue: display.queue.as_str(),
+        sub_status: &row.sub_status,
+        banner_family: row.banner.family,
+        stop: stopped.map(|child| floor::StatusStop {
+            queue: child.queue.as_str(),
+            sub_status: child.sub_status.label(),
+            generation: Some(newest),
+        }),
+        stalled: progress.is_some_and(|view| view.stalled),
+        quiet: progress.is_some_and(|view| view.quiet),
+        silent_for: progress
+            .map(|view| view.last_signal_age.trim_end_matches(" ago"))
+            .unwrap_or_default(),
+    });
+    row.apply_status(&status);
     row.live_id = entry.status.request_id.clone();
+    // D10: the preview explains the run the row's state came from — the
+    // stopped generation when one outranked the queue row.
+    row.status_id = stopped.unwrap_or(entry.status).request_id.clone();
     row.orphan = entry.orphan;
     row.pipeline_children = entry
         .children
         .iter()
         .map(|child| LineageLink::for_request(&child.request_id))
         .collect();
+    // MAMBO-8-01: a collapsed pipeline shows both planes in its mini
+    // strip — the plan run's own stages, then the furthest plane's.
+    if !entry.children.is_empty() {
+        row.plan_dots = progress_of
+            .get(&entry.leader.request_id)
+            .map(|view| floor::dots(&view.segments, row.merged))
+            .unwrap_or_default();
+        row.exec_dots = progress_of
+            .get(&entry.status.request_id)
+            .map(|view| floor::dots(&view.segments, row.merged))
+            .unwrap_or_default();
+    }
     row
 }
 
@@ -1087,6 +1746,8 @@ struct EventField {
 struct EventView {
     kind: &'static str,
     at: String,
+    /// MAMBO-8-01: the timeline's `HH:MM` left gutter (UTC).
+    clock: String,
     age: String,
     stage: Option<StageView>,
     fields: Vec<EventField>,
@@ -1098,12 +1759,15 @@ struct EventView {
 /// timeline and each entry names its plane; a run without children keeps
 /// an unlabeled timeline, byte-identical to before.
 struct TimelineEntryView {
+    /// MAMBO-8-01: the run that recorded the event — the attempt anchor
+    /// the drill-down jumps to is keyed by it.
+    request_id: String,
     /// `plan`, `execution`, or `execution <short-id>` (multi-generation);
     /// empty when the timeline is not merged.
     plane: String,
-    /// CSS class for the plane badge; empty when the timeline is not
-    /// merged.
-    plane_class: &'static str,
+    /// The mockup's compact plane tag (`PLAN` / `EXEC`); empty when the
+    /// timeline is not merged.
+    plane_tag: &'static str,
     event: EventView,
 }
 
@@ -1136,6 +1800,9 @@ struct ArtifactView {
 /// muted metadata line, collapsed defects, artifact sub-list.
 struct StageView {
     name: String,
+    /// MAMBO-8-01: how many attempts the envelope recorded — the
+    /// timeline's drill-down deep-links to that attempt's row.
+    attempts: u64,
     verdict: String,
     verdict_class: &'static str,
     started_at: String,
@@ -1215,9 +1882,11 @@ impl EventView {
                 Self {
                     kind: "stage",
                     at: ts(at),
+                    clock: present::clock(*at),
                     age: present::relative_age(now, *at),
                     stage: Some(StageView {
                         name: name.clone(),
+                        attempts: *attempts,
                         verdict: verdict.clone(),
                         verdict_class: present::verdict_class(verdict),
                         started_at: ts(started_at),
@@ -1257,6 +1926,7 @@ impl EventView {
             } => Self {
                 kind: "approval",
                 at: ts(at),
+                clock: present::clock(*at),
                 age: present::relative_age(now, *at),
                 stage: None,
                 fields: vec![
@@ -1281,6 +1951,7 @@ impl EventView {
             } => Self {
                 kind: "consumption",
                 at: ts(at),
+                clock: present::clock(*at),
                 age: present::relative_age(now, *at),
                 stage: None,
                 fields: vec![
@@ -1320,6 +1991,7 @@ impl EventView {
                 Self {
                     kind: "escalation",
                     at: ts(at),
+                    clock: present::clock(*at),
                     age: present::relative_age(now, *at),
                     stage: None,
                     fields,
@@ -1331,12 +2003,15 @@ impl EventView {
                 author,
                 resolves_evidence_seq,
                 resolves_record_hash,
+                record_status,
             } => Self {
                 kind: "disposition",
                 at: ts(at),
+                clock: present::clock(*at),
                 age: present::relative_age(now, *at),
                 stage: None,
                 fields: vec![
+                    field("record_status", record_status.clone()),
                     field("artifact_digest", artifact_digest.clone()),
                     field("author", author.clone()),
                     field("resolves_evidence_seq", resolves_evidence_seq.to_string()),
@@ -1351,6 +2026,7 @@ impl EventView {
             } => Self {
                 kind: "unreadable-record",
                 at: ts(at),
+                clock: present::clock(*at),
                 age: present::relative_age(now, *at),
                 stage: None,
                 fields: vec![
@@ -1369,6 +2045,7 @@ impl EventView {
                 Self {
                     kind: "unattributed-stage-spend",
                     at: ts(at),
+                    clock: present::clock(*at),
                     age: present::relative_age(now, *at),
                     stage: None,
                     fields,
@@ -1377,6 +2054,7 @@ impl EventView {
             TimelineEvent::Resume { at, basis, pin } => Self {
                 kind: "resume",
                 at: ts(at),
+                clock: present::clock(*at),
                 age: present::relative_age(now, *at),
                 stage: None,
                 fields: vec![
@@ -1400,7 +2078,19 @@ struct DetailView {
     events: Vec<TimelineEntryView>,
     spend: SpendTotalsView,
     refresh: bool,
-    stopped: Option<String>,
+    /// MAMBO-5-12 (AC6): `/runs/<child>` redirects to
+    /// `/runs/<plan>#execution-<child>`, so every inlined execution run
+    /// needs its anchor on this page. Generations with recorded attempts
+    /// carry theirs on their own card; this holds the anchors of the
+    /// ones that recorded nothing yet, so the route contract holds for
+    /// every child.
+    child_anchors: Vec<String>,
+    /// Every stopped run of this pipeline, in page order: the page's own
+    /// run first, then each inlined execution generation that stopped.
+    /// MAMBO-5-12 kept a child's stopped note on its section; the
+    /// mockup's run view has no per-child section, so the pipeline's
+    /// stopped notes gather in the one banner stack.
+    stops: Vec<String>,
     /// Lineage: every execution run this plan dispatched, grouped on the
     /// unified pipeline page as generations (newest first) so the full
     /// pipeline path reads on one page.
@@ -1429,6 +2119,181 @@ struct DetailView {
     /// recorded measures, or a schema without the table) renders
     /// nothing: the existing layout is unchanged.
     shape: Option<shape::ShapeAdvisoryView>,
+    // ----- MAMBO-8-01 factory-floor shaping (presentation only) -----
+    /// The two-plane stage flow and its server-rendered inspector
+    /// panels. Empty when the workflow has no known pipeline.
+    flow: Vec<floor::FlowPlane>,
+    /// The stage whose panel the interaction layer opens on load — the
+    /// live frontier, else the newest stage with a panel.
+    inspector_key: String,
+    /// The run header's meta line (the mockup's five facts).
+    meta: RunMetaView,
+    /// The stage-attempts section: one card per generation, newest
+    /// first, superseded generations collapsed.
+    gens: Vec<GenView>,
+    /// The right rail's spend split and evidence readout.
+    rail: RailView,
+    /// MAMBO-8-01 D1: the single reconciled status headline — the one
+    /// badge the run header renders, plus the one note stating whatever
+    /// it had to subordinate.
+    status: floor::StatusHeadline,
+    /// MAMBO-8-01 D2: the open escalation's recorded gate, iteration
+    /// count and defect strings. `None` when the pipeline recorded no
+    /// escalation.
+    escalation: Option<EscalationCardView>,
+    /// MAMBO-8-01 D3: the recorded disposition — decision, author and
+    /// the rationale artifact. `None` until an escalation is resolved.
+    disposition: Option<DispositionCardView>,
+}
+
+/// MAMBO-8-01 D2: the escalation card — what the factory actually
+/// refused to decide, in the mockup's defect grammar. Every field comes
+/// from the escalation record the read model already parses out of the
+/// evidence envelope; nothing here is inferred.
+struct EscalationCardView {
+    gate: String,
+    iterations: String,
+    /// The recorded defect strings, verbatim, newest escalation first.
+    defects: Vec<String>,
+    at: String,
+    clock: String,
+    age: String,
+    /// `open` while the escalation owes the operator a decision,
+    /// otherwise the recorded ruling.
+    ruling: String,
+    ruling_class: &'static str,
+    resolved: bool,
+    /// The run the escalation record belongs to — a dispatched
+    /// generation, or the page run itself.
+    request_id_short: String,
+    /// The disposition command for that run, rendered only while the
+    /// escalation is open. The dashboard states the command; it never
+    /// executes anything.
+    command: String,
+}
+
+/// MAMBO-8-01 D3: the disposition card — the decision a human recorded
+/// against an escalation, its author, and the rationale artifact behind
+/// it. The rationale is the stored artifact's text; `—` when the
+/// artifact is absent from the store.
+struct DispositionCardView {
+    decision: String,
+    decision_class: &'static str,
+    author: String,
+    at: String,
+    clock: String,
+    age: String,
+    digest: String,
+    digest_short: String,
+    /// `/artifacts/<digest>` when the digest is well formed.
+    href: String,
+    resolves_seq: String,
+    /// The first lines of the rationale; empty when nothing is stored.
+    rationale: Vec<String>,
+    /// `+ N more lines` when the rationale was clipped; empty otherwise.
+    more: String,
+}
+
+impl EscalationCardView {
+    /// Marks the escalation answered by a recorded disposition: the
+    /// ruling replaces `open`, and the card stops offering a verb the
+    /// operator has already used.
+    fn settled_by(mut self, decision: &str, class: &'static str) -> Self {
+        self.ruling = decision.to_owned();
+        self.ruling_class = class;
+        self.resolved = true;
+        self.command = String::new();
+        self
+    }
+}
+
+impl DispositionCardView {
+    /// The rationale preview: the first ten non-empty lines of the
+    /// stored artifact, with the remainder counted rather than dropped.
+    const PREVIEW_LINES: usize = 10;
+
+    fn with_rationale(mut self, text: &str) -> Self {
+        let lines: Vec<String> = text
+            .lines()
+            .map(|line| line.trim_end().to_owned())
+            .skip_while(|line| line.is_empty())
+            .collect();
+        let total = lines.len();
+        self.rationale = lines.into_iter().take(Self::PREVIEW_LINES).collect();
+        while self.rationale.last().is_some_and(String::is_empty) {
+            self.rationale.pop();
+        }
+        self.more = if total > Self::PREVIEW_LINES {
+            format!(
+                "+ {} more line(s) — open the full rationale artifact",
+                total - Self::PREVIEW_LINES
+            )
+        } else {
+            String::new()
+        };
+        self
+    }
+}
+
+/// MAMBO-8-01: the run header's meta line — tier, the plan → execution
+/// identities, when the pipeline started, when it was last updated and
+/// what evidence it holds. The read model records no evidence *sequence*
+/// range, so that fact renders an honest em dash and the record count it
+/// does hold is stated in the rail.
+struct RunMetaView {
+    tier: String,
+    plan: String,
+    plan_full: String,
+    exec: String,
+    started: String,
+    started_at: String,
+    updated: String,
+    evidence: String,
+}
+
+/// MAMBO-8-01: one generation block of the stage-attempts section.
+/// Newest first; every generation older than the newest is superseded
+/// and collapses into a single closed row carrying its roll-up.
+struct GenView {
+    /// `GEN 2 · 6DB2CA3E`, or `PLAN · 01A256DC` for the planning plane.
+    tag: String,
+    /// The one-line note beside the tag.
+    note: String,
+    superseded: bool,
+    /// Anchor the timeline's drill-down jumps to.
+    anchor: String,
+    request_id: String,
+    fingerprint: String,
+    rows: Vec<AttemptView>,
+    /// A superseded generation's roll-up facts (`code attempt 1` →
+    /// `24m · $1.92`), rendered inside its single collapsed row.
+    facts: Vec<GenFact>,
+    dur: String,
+    cost: String,
+}
+
+/// One `label — value` fact inside a collapsed generation.
+struct GenFact {
+    label: String,
+    value: String,
+}
+
+/// The run view's right rail (§2.3). Every figure is the library's own
+/// aggregate; the ones the read model does not produce — a reserved
+/// envelope, a daily cap — render as an honest em dash with a note
+/// rather than a fabricated budget.
+struct RailView {
+    total: String,
+    plan: String,
+    execution: String,
+    plan_pct: u8,
+    execution_pct: u8,
+    /// Whether the pipeline has two planes to split.
+    split: bool,
+    /// Allowlisted semantic class for the evidence readout.
+    chain_class: &'static str,
+    chain_label: String,
+    records: i64,
 }
 
 impl DetailView {
@@ -1463,40 +2328,55 @@ impl DetailView {
                 .iter()
                 .rev()
                 .map(|event| TimelineEntryView {
+                    request_id: detail.summary.request_id.clone(),
+                    // No second plane to disambiguate, so the entries
+                    // are ungrouped — but the mockup's timeline always
+                    // chips the plane an event happened on, and for a
+                    // single-plane run that is the run's own.
                     plane: String::new(),
-                    plane_class: "",
+                    plane_tag: if detail.summary.workflow_type == "execute" {
+                        "EXEC"
+                    } else {
+                        "PLAN"
+                    },
                     event: EventView::from_event(event, now),
                 })
                 .collect()
         } else {
-            let mut tagged: Vec<(DateTime<Utc>, String, &TimelineEvent)> = detail
+            let mut tagged: Vec<(DateTime<Utc>, String, String, &TimelineEvent)> = detail
                 .events
                 .iter()
-                .map(|event| (event_at(event), "plan".to_owned(), event))
+                .map(|event| {
+                    (
+                        event_at(event),
+                        "plan".to_owned(),
+                        detail.summary.request_id.clone(),
+                        event,
+                    )
+                })
                 .collect();
             for child in children {
                 let label = execution_plane_label(&child.summary.request_id, generations);
-                tagged.extend(
-                    child
-                        .events
-                        .iter()
-                        .map(|event| (event_at(event), label.clone(), event)),
-                );
+                tagged.extend(child.events.iter().map(|event| {
+                    (
+                        event_at(event),
+                        label.clone(),
+                        child.summary.request_id.clone(),
+                        event,
+                    )
+                }));
             }
             // Stable sort: same-instant entries keep plan-before-child,
             // older-generation-before-newer insertion order.
             tagged.sort_by_key(|entry| std::cmp::Reverse(entry.0));
             tagged
                 .into_iter()
-                .map(|(_, plane, event)| {
-                    let plane_class = if plane == "plan" {
-                        "plane-plan"
-                    } else {
-                        "plane-exec"
-                    };
+                .map(|(_, plane, request_id, event)| {
+                    let plane_tag = if plane == "plan" { "PLAN" } else { "EXEC" };
                     TimelineEntryView {
+                        request_id,
                         plane,
-                        plane_class,
+                        plane_tag,
                         event: EventView::from_event(event, now),
                     }
                 })
@@ -1517,20 +2397,11 @@ impl DetailView {
                 .and_then(|child| progress_of.get(&child.summary.request_id))
                 .map(|view| view.segments.clone())
                 .unwrap_or_default();
-            let execution_label = match (generations, newest) {
-                (n, Some(child)) if n > 1 => format!(
-                    "execution — generation {n} of {n} ({})",
-                    present::short_request_id(&child.summary.request_id)
-                ),
-                _ => "execution".to_owned(),
-            };
             vec![
                 PlaneStrip {
-                    label: "plan".to_owned(),
                     segments: plan_plane_segments(&canonical, facts),
                 },
                 PlaneStrip {
-                    label: execution_label,
                     segments: execution,
                 },
             ]
@@ -1550,6 +2421,15 @@ impl DetailView {
                 total: SpendTotalsView::from_spend(&total),
             })
         };
+        // D3: a disposition recorded against the escalation settles it,
+        // whether the ruling rode inside the escalation record or
+        // arrived as its own disposition event. An escalation the
+        // operator has already answered never asks again.
+        let disposition = disposition_card(detail, children, now);
+        let escalation = escalation_card(detail, children, now).map(|card| match &disposition {
+            Some(ruled) => card.settled_by(&ruled.decision, ruled.decision_class),
+            None => card,
+        });
         Self {
             summary: RunRowView::from_summary(&detail.summary, now).with_progress(
                 &detail.summary,
@@ -1558,14 +2438,80 @@ impl DetailView {
             events,
             spend: SpendTotalsView::from_spend(&detail.spend),
             refresh,
-            stopped: stop_banner(detail),
+            child_anchors: child_views
+                .iter()
+                .filter(|child| child.attempts.is_empty())
+                .map(|child| format!("execution-{}", child.summary.request_id))
+                .collect(),
+            stops: {
+                let mut stops: Vec<String> = Vec::new();
+                if let Some(note) = stop_banner(detail) {
+                    stops.push(note);
+                }
+                for child in &child_views {
+                    if let Some(note) = child.stopped.clone() {
+                        stops.push(format!(
+                            "Execution generation {} ({}) — {note}",
+                            child.generation, child.summary.request_id_short
+                        ));
+                    }
+                }
+                stops
+            },
             children: child_views,
             planes,
             pipeline_spend,
             attempts: Vec::new(),
             transcripts: Vec::new(),
             shape: None,
+            flow: Vec::new(),
+            inspector_key: String::new(),
+            meta: RunMetaView {
+                tier: String::new(),
+                plan: String::new(),
+                plan_full: String::new(),
+                exec: String::new(),
+                started: present::stamp_minutes(detail.summary.first_activity_at),
+                started_at: ts(&detail.summary.first_activity_at),
+                updated: present::relative_age(now, detail.summary.last_activity_at),
+                evidence: String::new(),
+            },
+            gens: Vec::new(),
+            rail: RailView {
+                total: present::format_usd(detail.spend.cost_usd),
+                plan: String::new(),
+                execution: String::new(),
+                plan_pct: 0,
+                execution_pct: 0,
+                split: false,
+                chain_class: "",
+                chain_label: String::new(),
+                records: detail.summary.evidence_record_count,
+            },
+            status: floor::StatusHeadline {
+                key: "",
+                pill_class: "",
+                label: "",
+                detail: String::new(),
+                dot: false,
+                pulse: false,
+                merged: false,
+                note: String::new(),
+                suppress_working: false,
+                stopped: false,
+            },
+            // MAMBO-8-01 D2/D3: the escalation and disposition the
+            // evidence envelopes already record for this pipeline — the
+            // page's own records first, then its generations', newest
+            // first, so a re-armed pipeline shows the escalation that
+            // stopped it.
+            escalation,
+            disposition,
         }
+        // The floor shaping is derived, never supplied: a view is never
+        // half-rendered, and each later builder re-derives it from the
+        // facts it attached.
+        .with_floor()
     }
 
     /// SALSA-3-41: attaches the live attribution heartbeat for the run's
@@ -1579,7 +2525,7 @@ impl DetailView {
         for child in &mut self.children {
             attach_heartbeats(std::slice::from_mut(&mut child.summary), heartbeats, now);
         }
-        self
+        self.with_floor()
     }
 
     /// MAMBO-5-10: attaches the stage attempt history for the run and
@@ -1605,7 +2551,7 @@ impl DetailView {
                 rollups_of(&child.summary.request_id, attempts),
             );
         }
-        self
+        self.with_floor()
     }
 
     /// SALSA-3-42: attaches the transcript links for the run and each
@@ -1616,15 +2562,697 @@ impl DetailView {
         for child in &mut self.children {
             child.transcripts = transcript_link_views(&child.summary.request_id, links);
         }
-        self
+        self.with_floor()
     }
 
     /// MAMBO-6-07: attaches the recorded ticket-shape advisory (one
     /// capability-gated read). `None` renders nothing.
     fn with_shape(mut self, shape: Option<shape::ShapeAdvisoryView>) -> Self {
         self.shape = shape;
+        self.with_floor()
+    }
+
+    /// MAMBO-8-01 (§2.3, AC3): builds the two-plane stage flow, the
+    /// server-rendered inspector panel behind every operable node, and
+    /// the right rail — all from facts already on this view, so the
+    /// flow, the attempt rows and the timeline are three renderings of
+    /// one set of facts and can never disagree. Must run last: it reads
+    /// the attempts and transcripts the earlier builders attached.
+    fn with_floor(mut self) -> Self {
+        self.flow = self.build_flow();
+        self.inspector_key = self
+            .flow
+            .iter()
+            .flat_map(|plane| plane.stages.iter())
+            .filter(|stage| stage.panel.is_some())
+            .find(|stage| stage.state == "current")
+            .or_else(|| {
+                self.flow
+                    .iter()
+                    .flat_map(|plane| plane.stages.iter())
+                    .rfind(|stage| stage.panel.is_some())
+            })
+            .map(|stage| stage.key.clone())
+            .unwrap_or_default();
+        self.attach_transcripts();
+        self.attach_verdicts();
+        self.meta = self.build_meta();
+        self.gens = self.build_gens();
+        self.rail = self.build_rail();
+        self.status = self.build_status();
         self
     }
+
+    /// MAMBO-8-01 D3: the rationale artifact this page still has to
+    /// read — a well-formed digest on a disposition whose record
+    /// carried no inline rationale text. `None` means no read.
+    fn rationale_digest(&self) -> Option<String> {
+        self.disposition
+            .as_ref()
+            .filter(|card| card.rationale.is_empty() && !card.href.is_empty())
+            .map(|card| card.digest.clone())
+    }
+
+    /// Attaches the stored rationale text to the disposition card.
+    fn with_rationale(mut self, text: &str) -> Self {
+        self.disposition = self
+            .disposition
+            .take()
+            .map(|card| card.with_rationale(text));
+        self
+    }
+
+    /// MAMBO-8-01 D1: reconciles the queue classification, the newest
+    /// generation's recorded stop and the run's liveness into the one
+    /// headline the run header renders. Derived from facts already on
+    /// the view, so every builder call re-derives the same answer.
+    fn build_status(&self) -> floor::StatusHeadline {
+        // Only the *newest* generation's stop can speak for the
+        // pipeline: an older generation that stopped was superseded by
+        // the re-arm that followed it.
+        let newest = self
+            .children
+            .iter()
+            .max_by_key(|child| child.generation)
+            .filter(|child| child.stopped.is_some());
+        let stop = newest.map(|child| floor::StatusStop {
+            queue: child.summary.queue,
+            sub_status: child.summary.sub_status.as_str(),
+            generation: Some(child.generation),
+        });
+        let progress = self.summary.progress.as_ref();
+        let silent_for = progress
+            .map(|view| view.last_signal_age.trim_end_matches(" ago"))
+            .unwrap_or_default();
+        let stalled = progress.is_some_and(|view| view.stalled);
+        let quiet = progress.is_some_and(|view| view.quiet);
+        let mut status = floor::reconcile_status(&floor::StatusFacts {
+            queue: self.summary.queue,
+            sub_status: &self.summary.sub_status,
+            banner_family: self.summary.banner.family,
+            stop,
+            stalled,
+            quiet,
+            silent_for,
+        });
+        // The pipeline's own stop sentences are more precise than the
+        // headline's generic one (an unreadable record states why), so
+        // they become the single supporting note — and the separate
+        // banner stack that used to carry them does not render.
+        if !self.stops.is_empty() {
+            let mut note = self.stops.join(" ");
+            let silence = floor::silence_clause(stalled, quiet, silent_for);
+            if !silence.is_empty() {
+                note.push_str(&format!(" Silent since: {silence}."));
+            }
+            status.note = note;
+        }
+        status
+    }
+
+    /// Folds each persisted transcript into the attempt row it belongs
+    /// to — the mockup's in-row "Show transcript" affordance. A link
+    /// with no matching attempt row keeps the standing transcript list.
+    fn attach_transcripts(&mut self) {
+        fn fold(rows: &mut [AttemptView], links: &mut Vec<TranscriptLinkView>) {
+            links.retain(|link| {
+                let Some(row) = rows
+                    .iter_mut()
+                    .find(|row| row.stage_name == link.stage_name && row.attempt == link.attempt)
+                else {
+                    return true;
+                };
+                row.transcript_href = format!(
+                    "/runs/{}/stages/{}/transcript",
+                    url_segment(&link.request_id),
+                    url_segment(&link.stage_id),
+                );
+                false
+            });
+        }
+        fold(&mut self.attempts, &mut self.transcripts);
+        for child in &mut self.children {
+            let mut links = std::mem::take(&mut child.transcripts);
+            fold(&mut child.attempts, &mut links);
+            child.transcripts = links;
+        }
+    }
+
+    /// Appends the recorded defect count to a refusal verdict, exactly
+    /// as the mockup renders it (`HOLD · 2 defects`). The count comes
+    /// from the stage's own evidence; a stage whose envelope lists none
+    /// keeps the bare verdict.
+    fn attach_verdicts(&mut self) {
+        let defects: HashMap<(String, u64), usize> = self
+            .events
+            .iter()
+            .filter_map(|entry| entry.event.stage.as_ref())
+            .filter(|stage| !stage.defects.is_empty())
+            .map(|stage| ((stage.name.clone(), stage.attempts), stage.defects.len()))
+            .collect();
+        let apply = |rows: &mut Vec<AttemptView>| {
+            for row in rows {
+                let key = (
+                    row.stage_name.clone(),
+                    u64::try_from(row.attempt).unwrap_or_default(),
+                );
+                // Derived from the recorded outcome every time, never
+                // appended to: the shaping re-runs whenever a builder
+                // attaches new facts.
+                row.verdict_label = match defects.get(&key) {
+                    Some(count) => {
+                        let noun = if *count == 1 { "defect" } else { "defects" };
+                        format!("{} · {count} {noun}", row.outcome.to_uppercase())
+                    }
+                    None => row.outcome.to_uppercase(),
+                };
+            }
+        };
+        apply(&mut self.attempts);
+        for child in &mut self.children {
+            apply(&mut child.attempts);
+        }
+    }
+
+    /// The run header's meta line (the mockup's five facts).
+    fn build_meta(&self) -> RunMetaView {
+        let exec = if self.children.is_empty() {
+            "not dispatched".to_owned()
+        } else {
+            self.children
+                .iter()
+                .rev()
+                .map(|child| present::short_request_id(&child.summary.request_id))
+                .collect::<Vec<String>>()
+                .join(" · ")
+        };
+        let (plan, plan_full) = match self.summary.parent.as_ref() {
+            Some(parent) => (parent.request_id_short.clone(), parent.request_id.clone()),
+            None => (
+                self.summary.request_id_short.clone(),
+                self.summary.request_id.clone(),
+            ),
+        };
+        RunMetaView {
+            tier: floor::tier_label(&self.summary.risk_tier),
+            plan,
+            plan_full,
+            exec,
+            started: self.summary.started_stamp.clone(),
+            started_at: self.summary.first_activity_at.clone(),
+            updated: self.summary.last_activity_age.clone(),
+            evidence: "—".to_owned(),
+        }
+    }
+
+    /// The stage-attempts section: the execution generations newest
+    /// first (every one older than the newest collapsed as superseded),
+    /// then the planning plane's own attempts when it recorded any.
+    fn build_gens(&self) -> Vec<GenView> {
+        let mut gens: Vec<GenView> = Vec::new();
+        for (index, child) in self.children.iter().enumerate() {
+            if child.attempts.is_empty() {
+                continue;
+            }
+            let short = present::short_request_id(&child.summary.request_id);
+            let superseded = index > 0;
+            let stopped = child.stopped.clone().unwrap_or_default();
+            let note = if !stopped.is_empty() {
+                stopped
+            } else if superseded {
+                format!(
+                    "superseded — {} · {}",
+                    child.summary.banner.text, child.summary.sub_status
+                )
+            } else if child.generation > 1 {
+                format!(
+                    "re-armed from gen {} · {}",
+                    child.generation - 1,
+                    child.summary.banner.text
+                )
+            } else {
+                child.summary.banner.text.clone()
+            };
+            // SALSA-3-41: the child's own liveness rides its generation
+            // banner — the mockup's run view has one heartbeat line, the
+            // page's, so the inlined take's attribution goes here.
+            let note = match child.summary.heartbeat.as_ref() {
+                Some(beat) if !beat.detail_line.is_empty() => {
+                    format!("{note} · {} · {}", beat.badge_label, beat.detail_line)
+                }
+                Some(beat) => format!("{note} · {}", beat.badge_label),
+                None => note,
+            };
+            gens.push(GenView {
+                tag: format!("GEN {} · {short}", child.generation),
+                note,
+                superseded,
+                anchor: format!("execution-{}", child.summary.request_id),
+                request_id: child.summary.request_id.clone(),
+                fingerprint: child.summary.fingerprint.clone(),
+                facts: gen_facts(&child.attempts),
+                dur: gen_duration(&child.attempts),
+                cost: gen_cost(&child.attempts),
+                rows: child.attempts.clone(),
+            });
+        }
+        if !self.attempts.is_empty() {
+            gens.push(GenView {
+                tag: format!("PLAN · {}", self.summary.request_id_short),
+                note: "planning plane".to_owned(),
+                superseded: false,
+                anchor: format!("plan-{}", self.summary.request_id),
+                request_id: self.summary.request_id.clone(),
+                fingerprint: self.summary.fingerprint.clone(),
+                facts: gen_facts(&self.attempts),
+                dur: gen_duration(&self.attempts),
+                cost: gen_cost(&self.attempts),
+                rows: self.attempts.clone(),
+            });
+        }
+        gens
+    }
+
+    /// The flow's planes. The mockup's run view is a two-plane anatomy —
+    /// planning plane, `→ dispatch`, execution plane — and it stays a
+    /// two-plane anatomy whatever the run did: a plan that has not
+    /// dispatched yet renders its execution plane from the declared
+    /// stage order with every node pending and nothing claimed. A run
+    /// that *is* an execution take has no planning plane of its own to
+    /// show, so it renders the execution plane alone.
+    fn build_flow(&self) -> Vec<floor::FlowPlane> {
+        let own: Vec<SegmentView> = self
+            .summary
+            .progress
+            .as_ref()
+            .map(|progress| progress.segments.clone())
+            .unwrap_or_default();
+        let execution_run = self.summary.workflow_type == "execute";
+        if execution_run {
+            if own.is_empty() {
+                return Vec::new();
+            }
+            return vec![self.flow_plane(
+                "Execution plane",
+                present::short_request_id(&self.summary.request_id),
+                "",
+                &own,
+                true,
+            )];
+        }
+        let (plan_segments, exec_segments): (Vec<SegmentView>, Vec<SegmentView>) =
+            if self.planes.is_empty() {
+                let plan = if own.is_empty() && self.summary.workflow_type == "plan" {
+                    progress::unrecorded_planning_segments()
+                } else {
+                    own
+                };
+                (plan, progress::undispatched_execution_segments())
+            } else {
+                (
+                    self.planes[0].segments.clone(),
+                    self.planes
+                        .get(1)
+                        .map(|plane| plane.segments.clone())
+                        .unwrap_or_default(),
+                )
+            };
+        if plan_segments.is_empty() {
+            return Vec::new();
+        }
+        let newest = self.children.first();
+        let execution_id = newest.map_or_else(
+            || "not dispatched".to_owned(),
+            |child| {
+                let id = present::short_request_id(&child.summary.request_id);
+                if child.generations > 1 {
+                    format!("{id} · gen {} of {}", child.generation, child.generations)
+                } else {
+                    id
+                }
+            },
+        );
+        vec![
+            self.flow_plane(
+                "Planning plane",
+                present::short_request_id(&self.summary.request_id),
+                "",
+                &plan_segments,
+                false,
+            ),
+            self.flow_plane(
+                "Execution plane",
+                execution_id,
+                "dispatch",
+                &exec_segments,
+                true,
+            ),
+        ]
+    }
+
+    /// One plane of the flow: its caption, its monospace identity, the
+    /// connector drawn before it, and its stage nodes.
+    fn flow_plane(
+        &self,
+        label: &'static str,
+        id: String,
+        bridge: &'static str,
+        segments: &[SegmentView],
+        execution: bool,
+    ) -> floor::FlowPlane {
+        let prefix = if execution { "exec" } else { "plan" };
+        let attempts: &[AttemptView] = if execution && !self.children.is_empty() {
+            self.children
+                .first()
+                .map_or(&[], |child| child.attempts.as_slice())
+        } else if execution {
+            &[]
+        } else {
+            self.attempts.as_slice()
+        };
+        let mut previous: Option<&'static str> = None;
+        let stages = segments
+            .iter()
+            .map(|segment| {
+                let stage = self.flow_stage(prefix, segment, attempts, execution, previous);
+                previous = Some(stage.state);
+                stage
+            })
+            .collect();
+        floor::FlowPlane {
+            label,
+            id,
+            bridge,
+            stages,
+        }
+    }
+
+    /// One flow node and its inspector panel.
+    fn flow_stage(
+        &self,
+        prefix: &str,
+        segment: &SegmentView,
+        attempts: &[AttemptView],
+        execution: bool,
+        previous: Option<&'static str>,
+    ) -> floor::FlowStage {
+        let key = format!("{prefix}-{}", segment.name);
+        let stage_event = self.stage_event(segment.name, execution);
+        let latest = attempts
+            .iter()
+            .filter(|row| row.stage_name == segment.name)
+            .max_by_key(|row| row.attempt);
+        let total = attempts
+            .iter()
+            .filter(|row| row.stage_name == segment.name)
+            .count();
+        let verdict = stage_event
+            .map(|view| view.verdict.clone())
+            .or_else(|| latest.map(|row| row.outcome.clone()));
+        let state = floor::flow_state(segment, verdict.as_deref());
+        let (role, _) = present::stage_role(segment.name);
+        let href = segment.link.as_ref().map_or_else(
+            || format!("#stage-detail-{key}"),
+            |link| {
+                format!(
+                    "/runs/{}/stages/{}/attempts/{}",
+                    url_segment(&link.request_id),
+                    url_segment(segment.name),
+                    link.attempt
+                )
+            },
+        );
+        let panel = self.stage_panel(
+            segment,
+            stage_event,
+            latest,
+            total,
+            &role,
+            verdict.as_deref(),
+        );
+        floor::FlowStage {
+            key,
+            name: segment.name.to_owned(),
+            state,
+            track: floor::track_for(previous),
+            sub: if segment.label.is_empty() {
+                verdict.unwrap_or_default()
+            } else {
+                segment.label.clone()
+            },
+            tip: {
+                let mut tip = segment.title.clone();
+                if segment.pulse
+                    && let Some(progress) = self.summary.progress.as_ref()
+                    && !progress.elapsed_text.is_empty()
+                {
+                    tip.push_str(" · ");
+                    tip.push_str(&progress.elapsed_text);
+                }
+                tip
+            },
+            href,
+            linked: panel.is_some(),
+            panel,
+        }
+    }
+
+    /// The newest recorded stage event for a stage on one plane — the
+    /// evidence the inspector renders.
+    fn stage_event(&self, name: &str, execution: bool) -> Option<&StageView> {
+        self.events
+            .iter()
+            .filter(|entry| {
+                let is_plan = entry.plane.is_empty() || entry.plane == "plan";
+                is_plan != execution
+            })
+            .filter_map(|entry| entry.event.stage.as_ref())
+            .find(|stage| stage.name == name)
+    }
+
+    /// The inspector payload: stage identity, verdict, attempt
+    /// provenance, meta facts, the recorded evidence as real markup, and
+    /// the deep links out. `None` when the stage has recorded nothing —
+    /// a pending node is not operable.
+    fn stage_panel(
+        &self,
+        segment: &SegmentView,
+        stage_event: Option<&StageView>,
+        latest: Option<&AttemptView>,
+        total: usize,
+        role: &str,
+        verdict: Option<&str>,
+    ) -> Option<floor::StagePanel> {
+        if stage_event.is_none() && latest.is_none() {
+            return None;
+        }
+        let mut meta = Vec::new();
+        let mut lines = Vec::new();
+        let mut links = Vec::new();
+        if let Some(row) = latest {
+            meta.push(floor::PanelFact {
+                name: "cost",
+                value: row.cost.clone(),
+            });
+            meta.push(floor::PanelFact {
+                name: "dispatched",
+                value: row.dispatched_age.clone(),
+            });
+            if !row.completed_age.is_empty() {
+                meta.push(floor::PanelFact {
+                    name: "completed",
+                    value: row.completed_age.clone(),
+                });
+            }
+            if row.deterministic {
+                lines.push(floor::PanelLine {
+                    kind: "fact",
+                    tag: "stage".to_owned(),
+                    text: "deterministic - no agent runs for this stage".to_owned(),
+                });
+            }
+            links.push(floor::PanelLink {
+                label: "stage evidence".to_owned(),
+                href: format!(
+                    "/runs/{}/stages/{}/attempts/{}",
+                    url_segment(&row.request_id),
+                    url_segment(&row.stage_name),
+                    row.attempt
+                ),
+            });
+        }
+        if let Some(view) = stage_event {
+            meta.push(floor::PanelFact {
+                name: "recorded",
+                value: view.ended_age.clone(),
+            });
+            for defect in &view.defects {
+                lines.push(floor::PanelLine {
+                    kind: "defect",
+                    tag: "defect".to_owned(),
+                    text: defect.clone(),
+                });
+            }
+            lines.push(floor::PanelLine {
+                kind: "fact",
+                tag: "evidence".to_owned(),
+                text: view.meta.clone(),
+            });
+            for artifact in &view.artifacts {
+                match artifact.href.as_ref() {
+                    Some(href) => links.push(floor::PanelLink {
+                        label: format!("artifact {}", artifact.display),
+                        href: href.clone(),
+                    }),
+                    None => lines.push(floor::PanelLine {
+                        kind: "fact",
+                        tag: "artifact".to_owned(),
+                        text: artifact.display.clone(),
+                    }),
+                }
+            }
+        }
+        for link in self
+            .transcripts
+            .iter()
+            .chain(
+                self.children
+                    .iter()
+                    .flat_map(|child| child.transcripts.iter()),
+            )
+            .filter(|link| link.stage_name == segment.name)
+        {
+            links.push(floor::PanelLink {
+                label: format!("transcript attempt {}", link.attempt),
+                href: format!(
+                    "/runs/{}/stages/{}/transcript",
+                    url_segment(&link.request_id),
+                    url_segment(&link.stage_id)
+                ),
+            });
+        }
+        // The mockup's inspector foot also carries the disposition the
+        // run owes and the superseded generation's history — both are
+        // anchors on this page, so the panel never dead-ends.
+        if self.summary.banner.family == "waiting"
+            && matches!(floor::flow_state(segment, verdict), "current" | "refused")
+        {
+            links.push(floor::PanelLink {
+                label: "disposition options".to_owned(),
+                href: "#yourmove-run".to_owned(),
+            });
+        }
+        let superseded = self.children.len().saturating_sub(1);
+        for child in self.children.iter().take(superseded) {
+            if child
+                .attempts
+                .iter()
+                .any(|row| row.stage_name == segment.name)
+            {
+                links.push(floor::PanelLink {
+                    label: format!("gen {} history", child.generation),
+                    href: format!("#execution-{}", child.summary.request_id),
+                });
+            }
+        }
+        if lines.is_empty() {
+            lines.push(floor::PanelLine {
+                kind: "fact",
+                tag: "evidence".to_owned(),
+                text: "no stage envelope recorded for this attempt yet".to_owned(),
+            });
+        }
+        Some(floor::StagePanel {
+            title: format!("{role} - {}", segment.name),
+            verdict: verdict.unwrap_or("no verdict").to_owned(),
+            verdict_class: verdict.map_or("", present::verdict_class),
+            attempt: match (latest, total) {
+                (Some(row), count) if count > 1 => format!("attempt {} of {count}", row.attempt),
+                (Some(row), _) => format!("attempt {}", row.attempt),
+                (None, _) => String::new(),
+            },
+            meta,
+            lines,
+            links,
+        })
+    }
+
+    /// The right rail's spend split and evidence readout.
+    fn build_rail(&self) -> RailView {
+        let (total, plan, execution, split) = match self.pipeline_spend.as_ref() {
+            Some(pipeline) => (
+                pipeline.total.cost_usd.clone(),
+                pipeline.plan.cost_usd.clone(),
+                pipeline.execution.cost_usd.clone(),
+                true,
+            ),
+            None => (
+                self.spend.cost_usd.clone(),
+                self.spend.cost_usd.clone(),
+                String::new(),
+                false,
+            ),
+        };
+        let (plan_pct, execution_pct) = self.spend_split();
+        let unreadable = self.summary.sub_status == "unreadable";
+        RailView {
+            total,
+            plan,
+            execution,
+            plan_pct,
+            execution_pct,
+            split,
+            chain_class: if unreadable { "unreadable" } else { "" },
+            chain_label: if unreadable {
+                "envelope unreadable".to_owned()
+            } else {
+                "envelopes readable".to_owned()
+            },
+            records: self.summary.evidence_record_count
+                + self
+                    .children
+                    .iter()
+                    .map(|child| child.summary.evidence_record_count)
+                    .sum::<i64>(),
+        }
+    }
+
+    /// The plan/execution share of pipeline spend, as whole percents that
+    /// always sum to 100 (presentation only).
+    fn spend_split(&self) -> (u8, u8) {
+        let Some(pipeline) = self.pipeline_spend.as_ref() else {
+            return (100, 0);
+        };
+        let plan = parse_money(&pipeline.plan.cost_usd);
+        let execution = parse_money(&pipeline.execution.cost_usd);
+        let total = plan + execution;
+        if total <= 0.0 {
+            return (100, 0);
+        }
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss
+        )]
+        let share = ((plan / total) * 100.0).round() as u8;
+        let share = share.min(100);
+        (share, 100 - share)
+    }
+}
+
+/// Percent-encodes one URL path segment with the template layer's own
+/// `urlencode_strict` filter — the established link-escaping discipline,
+/// reused verbatim for the few hrefs the view model builds in Rust.
+fn url_segment(value: &str) -> String {
+    askama::filters::urlencode_strict(value)
+        .map_or_else(|_| value.to_owned(), |encoded| encoded.to_string())
+}
+
+/// Re-reads a rendered `cost_usd` cell back into a number for the spend
+/// split bar. The cells are produced by [`cost`] (`{:.2}`), so this is
+/// exact; anything unparsable contributes zero.
+fn parse_money(value: &str) -> f64 {
+    value.parse::<f64>().unwrap_or_default()
 }
 
 fn transcript_link_views(
@@ -1763,6 +3391,7 @@ fn debug_loop_note(prior: &[AttemptRollup], current: &AttemptRollup) -> String {
 /// `title`), the recorded outcome, and the attributed cost. An open row
 /// renders honestly as `in progress`. Each row links to the per-stage
 /// inspection view.
+#[derive(Clone)]
 struct AttemptView {
     request_id: String,
     stage_name: String,
@@ -1786,6 +3415,21 @@ struct AttemptView {
     /// MAMBO-5-12 (AC2): debug-loop annotation on fix attempts — names
     /// the test/review verdict that provoked this fix. Empty otherwise.
     loop_note: String,
+    // ----- MAMBO-8-01 (the mockup's attempt row) -----
+    /// Wall duration between dispatch and completion; `—` while open.
+    dur: String,
+    /// The verdict exactly as the mockup renders it: the recorded
+    /// outcome upper-cased, with the defect count the stage's evidence
+    /// records appended (`HOLD · 2 defects`).
+    verdict_label: String,
+    /// The stage's persisted transcript, when one exists. Empty renders
+    /// no button.
+    transcript_href: String,
+    /// Raw instants and cost, kept so a collapsed generation can be
+    /// rolled up without re-parsing its own rendered strings.
+    dispatched: Option<DateTime<Utc>>,
+    completed: Option<DateTime<Utc>>,
+    cost_usd: Option<f64>,
 }
 
 impl AttemptView {
@@ -1797,9 +3441,10 @@ impl AttemptView {
         };
         let outcome_class = match &rollup.verdict {
             Some(verdict) => present::verdict_class(verdict),
-            None => "verdict-neutral",
+            None => "",
         };
         let (role_label, role_class) = present::stage_role(&rollup.stage_name);
+        let outcome_label = outcome.to_uppercase();
         Self {
             request_id: request_id.to_owned(),
             stage_name: rollup.stage_name.clone(),
@@ -1819,7 +3464,58 @@ impl AttemptView {
                 .map_or_else(String::new, |at| present::relative_age(now, at)),
             deterministic: stage::is_deterministic(&rollup.stage_name),
             loop_note: String::new(),
+            dur: rollup.completed_at.map_or_else(
+                || "—".to_owned(),
+                |at| present::duration_short((at - rollup.dispatched_at).num_seconds()),
+            ),
+            verdict_label: outcome_label,
+            transcript_href: String::new(),
+            dispatched: Some(rollup.dispatched_at),
+            completed: rollup.completed_at,
+            cost_usd: rollup.cost_usd,
         }
+    }
+}
+
+/// A collapsed generation's roll-up facts: one line per attempt,
+/// `stage attempt n` → `duration · cost`.
+fn gen_facts(rows: &[AttemptView]) -> Vec<GenFact> {
+    rows.iter()
+        .map(|row| GenFact {
+            label: format!("{} attempt {}", row.stage_name, row.attempt),
+            value: format!("{} · {}", row.dur, row.cost),
+        })
+        .collect()
+}
+
+/// A generation's wall duration: first dispatch to last completion.
+/// `—` when nothing has completed.
+fn gen_duration(rows: &[AttemptView]) -> String {
+    let first = rows.iter().filter_map(|row| row.dispatched.as_ref()).min();
+    let last = rows.iter().filter_map(|row| row.completed.as_ref()).max();
+    match (first, last) {
+        (Some(first), Some(last)) if last > first => {
+            present::duration_short((*last - *first).num_seconds())
+        }
+        _ => "—".to_owned(),
+    }
+}
+
+/// A generation's attributed spend — the presentation sum of its
+/// attempts' own attributed costs. `—` when none is attributed.
+fn gen_cost(rows: &[AttemptView]) -> String {
+    let mut total = 0.0;
+    let mut any = false;
+    for row in rows {
+        if let Some(cost) = row.cost_usd {
+            total += cost;
+            any = true;
+        }
+    }
+    if any {
+        present::format_usd(total)
+    } else {
+        "—".to_owned()
     }
 }
 
@@ -1831,7 +3527,6 @@ fn queue_active(queue: Queue) -> bool {
 /// its display-ready segments (execution chips keep their per-stage
 /// links from the child run's own progress derivation).
 struct PlaneStrip {
-    label: String,
     segments: Vec<SegmentView>,
 }
 
@@ -1907,6 +3602,170 @@ impl ChildRunView {
             transcripts: Vec::new(),
         }
     }
+}
+
+/// MAMBO-8-01 D2: the newest escalation recorded anywhere in this
+/// pipeline — the page run's own evidence or one of its dispatched
+/// generations'. Returns `None` when no envelope recorded one.
+fn escalation_card(
+    detail: &RunDetail,
+    children: &[RunDetail],
+    now: DateTime<Utc>,
+) -> Option<EscalationCardView> {
+    std::iter::once(detail)
+        .chain(children)
+        .flat_map(|run| {
+            run.events
+                .iter()
+                .map(move |event| (run.summary.request_id.as_str(), event))
+        })
+        .filter_map(|(owner, event)| match event {
+            TimelineEvent::Escalation {
+                at,
+                gate,
+                iterations,
+                defects,
+                disposition,
+            } => Some((at, gate, iterations, defects, disposition, owner)),
+            _ => None,
+        })
+        .max_by_key(|(at, ..)| **at)
+        .map(
+            |(at, gate, iterations, defects, disposition, owner)| EscalationCardView {
+                gate: gate.clone(),
+                iterations: iterations.to_string(),
+                defects: defects.clone(),
+                at: ts(at),
+                clock: present::clock(*at),
+                age: present::relative_age(now, *at),
+                // An unanswered escalation is a refusal state and says
+                // so in the one word the color discipline allows; the
+                // move it owes the operator is the command below.
+                ruling: disposition
+                    .as_ref()
+                    .map_or_else(|| "escalated".to_owned(), |ruled| ruled.ruling.clone()),
+                ruling_class: disposition
+                    .as_ref()
+                    .map_or("escalated", |ruled| floor::decision_class(&ruled.ruling)),
+                resolved: disposition.is_some(),
+                request_id_short: present::short_request_id(owner),
+                command: if disposition.is_some() {
+                    String::new()
+                } else {
+                    progress::escalation_resolve_command(owner)
+                },
+            },
+        )
+}
+
+/// MAMBO-8-01 D3: the newest disposition recorded against this
+/// pipeline's escalations — the decision, who recorded it, and the
+/// rationale artifact it points at. The rationale *text* is attached
+/// separately (the artifact body is a second store read); an escalation
+/// record that carried its ruling inline supplies it without one.
+fn disposition_card(
+    detail: &RunDetail,
+    children: &[RunDetail],
+    now: DateTime<Utc>,
+) -> Option<DispositionCardView> {
+    let events = || {
+        std::iter::once(detail)
+            .chain(children)
+            .flat_map(|run| run.events.iter())
+    };
+    let ruled = events()
+        .filter_map(|event| match event {
+            TimelineEvent::Escalation {
+                at,
+                disposition: Some(ruled),
+                ..
+            } => Some((at, ruled)),
+            _ => None,
+        })
+        .max_by_key(|(at, _)| **at)
+        .map(|(_, ruled)| ruled);
+    let recorded = events()
+        .filter_map(|event| match event {
+            TimelineEvent::Disposition {
+                at,
+                artifact_digest,
+                author,
+                resolves_evidence_seq,
+                record_status,
+                ..
+            } => Some((
+                at,
+                artifact_digest,
+                author,
+                resolves_evidence_seq,
+                record_status,
+            )),
+            _ => None,
+        })
+        .max_by_key(|(at, ..)| **at);
+    let (at, digest, author, seq, record_status) = match (recorded, ruled) {
+        (Some(recorded), _) => recorded,
+        // A ruling folded into the escalation record itself, with no
+        // separate disposition event, is still a recorded decision.
+        (None, Some(_)) => return ruled.map(|ruled| inline_disposition(ruled, detail, now)),
+        (None, None) => return None,
+    };
+    // MAMBO-8-01 D6: the ruling is whatever the disposition-bearing
+    // record says it is — its own `outcome.status`, or the ruling the
+    // escalation record folded in. The run's current queue sub-status
+    // is a different fact (a re-armed run reads `execution-dispatched`
+    // while its disposition said `accepted`) and is never the decision;
+    // a record that states no status renders an honest dash.
+    let decision = match ruled {
+        Some(ruled) if !ruled.ruling.is_empty() => ruled.ruling.clone(),
+        _ if !record_status.is_empty() => record_status.clone(),
+        _ => "—".to_owned(),
+    };
+    let card = DispositionCardView {
+        decision_class: floor::decision_class(&decision),
+        decision,
+        author: author.clone(),
+        at: ts(at),
+        clock: present::clock(*at),
+        age: present::relative_age(now, *at),
+        digest: digest.clone(),
+        digest_short: present::artifact_display(digest, "evidence-envelope.v1").0,
+        href: present::artifact_href(digest).unwrap_or_default(),
+        resolves_seq: seq.to_string(),
+        rationale: Vec::new(),
+        more: String::new(),
+    };
+    Some(match ruled {
+        // The escalation record carried the rationale inline: no
+        // artifact read is needed to answer "why".
+        Some(ruled) if !ruled.text.is_empty() => card.with_rationale(&ruled.text),
+        _ => card,
+    })
+}
+
+/// A disposition recorded only inside its escalation record: same card,
+/// no artifact digest to open.
+fn inline_disposition(
+    ruled: &EscalationDisposition,
+    detail: &RunDetail,
+    now: DateTime<Utc>,
+) -> DispositionCardView {
+    let at = detail.summary.last_activity_at;
+    let card = DispositionCardView {
+        decision_class: floor::decision_class(&ruled.ruling),
+        decision: ruled.ruling.clone(),
+        author: ruled.author.clone(),
+        at: ts(&at),
+        clock: present::clock(at),
+        age: present::relative_age(now, at),
+        digest: String::new(),
+        digest_short: "—".to_owned(),
+        href: String::new(),
+        resolves_seq: "—".to_owned(),
+        rationale: Vec::new(),
+        more: String::new(),
+    };
+    card.with_rationale(&ruled.text)
 }
 
 /// The stopped/undetermined banner text for a run that is no longer
@@ -2152,8 +4011,7 @@ impl TicketStatusView {
                     sub_status: current.sub_status.label().to_owned(),
                     stage_name: stage.map_or_else(|| "-".to_owned(), |s| s.name.clone()),
                     stage_verdict: stage.map_or_else(|| "-".to_owned(), |s| s.verdict.clone()),
-                    stage_verdict_class: stage
-                        .map_or("verdict-neutral", |s| present::verdict_class(&s.verdict)),
+                    stage_verdict_class: stage.map_or("", |s| present::verdict_class(&s.verdict)),
                     stage_attempts: stage
                         .map_or_else(|| "-".to_owned(), |s| s.attempts.to_string()),
                 }
@@ -2181,20 +4039,26 @@ impl TicketStatusView {
 struct IndexTemplate {
     depths: QueueDepths,
     filter_label: &'static str,
-    /// MAMBO-6-02 (gap #94): the waiting-on-operator tally — pipelines
-    /// whose action banner is the waiting family, counted over the
-    /// unfiltered listing (same snapshot as the queue depths).
-    owed: usize,
-    /// MAMBO-6-05 — the standing first-pass-yield KPI line, absent when
-    /// the connected schema predates the execution plane.
-    first_pass_yield: Option<String>,
+    /// The segmented filter buttons with live counts.
+    filters: Vec<floor::FilterSeg>,
+    /// The KPI band.
+    kpis: Vec<floor::KpiCard>,
+    /// Evidence-chain readability (the honest stand-in for a chain
+    /// verification the read model does not record).
+    chain: floor::ChainHealth,
+    /// The focal your-move card; `None` renders the nothing-owed state.
+    your_move: Option<YourMoveView>,
+    /// All-history factory spend, labeled as such.
+    factory_spend: String,
+    /// How many pipelines the unfiltered snapshot holds — the mockup's
+    /// section-head count.
+    pipelines: usize,
     rows: Vec<RunRowView>,
 }
 
 #[derive(Template)]
 #[template(path = "detail.html")]
 struct DetailTemplate {
-    depths: QueueDepths,
     run: DetailView,
 }
 
@@ -2566,13 +4430,12 @@ mod tests {
     fn index_template_percent_encodes_links_and_escapes_html() {
         let mut row = summary("weird/id?x=1 y#frag", Queue::InFlight);
         row.ticket_path = "<script>alert(1)</script>".to_owned();
-        let html = IndexTemplate {
-            first_pass_yield: None,
-            depths: QueueDepths::tally(std::slice::from_ref(&row)),
-            filter_label: "all",
-            owed: 0,
-            rows: vec![RunRowView::from_summary(&row, test_now())],
-        }
+        let html = IndexTemplate::for_test(
+            QueueDepths::tally(std::slice::from_ref(&row)),
+            "all",
+            0,
+            vec![RunRowView::from_summary(&row, test_now())],
+        )
         .render()
         .expect("index template renders");
         assert!(
@@ -2592,13 +4455,12 @@ mod tests {
     #[test]
     fn index_template_leaves_uuid_links_verbatim() {
         let row = summary("0193c9e4-7f3a-7000-8000-0123456789ab", Queue::Terminal);
-        let html = IndexTemplate {
-            first_pass_yield: None,
-            depths: QueueDepths::tally(std::slice::from_ref(&row)),
-            filter_label: "all",
-            owed: 0,
-            rows: vec![RunRowView::from_summary(&row, test_now())],
-        }
+        let html = IndexTemplate::for_test(
+            QueueDepths::tally(std::slice::from_ref(&row)),
+            "all",
+            0,
+            vec![RunRowView::from_summary(&row, test_now())],
+        )
         .render()
         .expect("index template renders");
         assert!(html.contains("href=\"/runs/0193c9e4-7f3a-7000-8000-0123456789ab\""));
@@ -2611,13 +4473,12 @@ mod tests {
     async fn generated_href_round_trips_through_axum_path_decoding() {
         let original = "weird/id?x=1 y#frag";
         let row = summary(original, Queue::InFlight);
-        let html = IndexTemplate {
-            first_pass_yield: None,
-            depths: QueueDepths::tally(std::slice::from_ref(&row)),
-            filter_label: "all",
-            owed: 0,
-            rows: vec![RunRowView::from_summary(&row, test_now())],
-        }
+        let html = IndexTemplate::for_test(
+            QueueDepths::tally(std::slice::from_ref(&row)),
+            "all",
+            0,
+            vec![RunRowView::from_summary(&row, test_now())],
+        )
         .render()
         .expect("index template renders");
         let needle = "href=\"/runs/";
@@ -3018,39 +4879,41 @@ mod tests {
             },
         };
         DetailTemplate {
-            depths: QueueDepths::tally(std::slice::from_ref(&detail.summary)),
             run: DetailView::from_detail(&detail, &[], &HashMap::new(), &[], test_now()),
         }
         .render()
         .expect("detail template renders")
     }
 
-    /// AC1: the index row carries queue/sub-status badge classes, and each
-    /// queue value maps onto its frozen severity class.
+    /// AC1 (MAMBO-8-01 re-skin): the index row carries the floor state as
+    /// a `data-state` hook plus its allowlisted pill class, and the raw
+    /// sub-status word stays on the row beside it.
     #[test]
-    fn index_rows_render_queue_and_sub_status_badges() {
-        for (queue, class) in [
-            (Queue::Escalated, "queue-escalated"),
-            (Queue::InFlight, "queue-in-flight"),
-            (Queue::AwaitingRatification, "queue-awaiting-ratification"),
-            (Queue::Terminal, "queue-terminal"),
+    fn index_rows_render_state_pills_and_sub_status() {
+        for (queue, state) in [
+            (Queue::Escalated, "yourmove"),
+            (Queue::InFlight, "inflight"),
+            (Queue::AwaitingRatification, "yourmove"),
+            (Queue::Terminal, "merged"),
         ] {
             let row = uuid_summary(queue);
-            let html = IndexTemplate {
-                first_pass_yield: None,
-                depths: QueueDepths::tally(std::slice::from_ref(&row)),
-                filter_label: "all",
-                owed: 0,
-                rows: vec![RunRowView::from_summary(&row, test_now())],
-            }
+            let html = IndexTemplate::for_test(
+                QueueDepths::tally(std::slice::from_ref(&row)),
+                "all",
+                0,
+                vec![RunRowView::from_summary(&row, test_now())],
+            )
             .render()
             .expect("index template renders");
             assert!(
-                html.contains(&format!("badge {class}\">{}", queue.as_str())),
-                "queue badge for {} uses {class}",
+                html.contains(&format!("data-state=\"{state}\"")),
+                "{} rows carry the {state} floor state",
                 queue.as_str()
             );
-            assert!(html.contains("badge badge-sub\">completed"));
+            // MAMBO-8-01 (B5): the mockup's row is two lines, so the raw
+            // sub-status word rides the state pill's title instead of a
+            // third line of prose.
+            assert!(html.contains("title=\"completed"));
         }
     }
 
@@ -3067,18 +4930,17 @@ mod tests {
         ] {
             let mut row = uuid_summary(Queue::InFlight);
             row.sub_status = sub_status;
-            let html = IndexTemplate {
-                first_pass_yield: None,
-                depths: QueueDepths::tally(std::slice::from_ref(&row)),
-                filter_label: "all",
-                owed: 0,
-                rows: vec![RunRowView::from_summary(&row, test_now())],
-            }
+            let html = IndexTemplate::for_test(
+                QueueDepths::tally(std::slice::from_ref(&row)),
+                "all",
+                0,
+                vec![RunRowView::from_summary(&row, test_now())],
+            )
             .render()
             .expect("index template renders");
             assert!(
-                html.contains(&format!("badge badge-sub\">{label}")),
-                "sub-status badge renders {label}"
+                html.contains(&format!("title=\"{label}")),
+                "sub-status word renders {label}"
             );
         }
     }
@@ -3090,22 +4952,25 @@ mod tests {
     #[test]
     fn index_rows_shorten_identifiers_without_touching_hrefs() {
         let row = uuid_summary(Queue::Terminal);
-        let html = IndexTemplate {
-            first_pass_yield: None,
-            depths: QueueDepths::tally(std::slice::from_ref(&row)),
-            filter_label: "all",
-            owed: 0,
-            rows: vec![RunRowView::from_summary(&row, test_now())],
-        }
+        let html = IndexTemplate::for_test(
+            QueueDepths::tally(std::slice::from_ref(&row)),
+            "all",
+            0,
+            vec![RunRowView::from_summary(&row, test_now())],
+        )
         .render()
         .expect("index template renders");
         assert!(html.contains("href=\"/runs/0193c9e4-7f3a-7000-8000-0123456789ab\""));
-        assert!(html.contains("title=\"0193c9e4-7f3a-7000-8000-0123456789ab\">0193c9e4</a>"));
+        // MAMBO-8-01 (B5): the mockup's row names the pipeline by its
+        // ticket id; the full request id stays in `title`.
+        // D8: the row names the ticket, which run of it this is and the
+        // plan run's short id; the full request id stays in `title`.
+        assert!(html.contains(
+            "title=\"0193c9e4-7f3a-7000-8000-0123456789ab\">SALSA-3-19 · run — · 0193c9e4</span>"
+        ));
         assert!(
-            html.contains(
-                "title=\"docs/tickets/phase-3/SALSA-3-19-dashboard.md\">SALSA-3-19-dashboard<"
-            ),
-            "ticket stem with full path in title"
+            html.contains("title=\"docs/tickets/phase-3/SALSA-3-19-dashboard.md\">"),
+            "the full ticket path stays on the row title"
         );
     }
 
@@ -3114,17 +4979,20 @@ mod tests {
     #[test]
     fn index_rows_show_relative_ages_with_iso_titles() {
         let row = uuid_summary(Queue::InFlight);
-        let html = IndexTemplate {
-            first_pass_yield: None,
-            depths: QueueDepths::tally(std::slice::from_ref(&row)),
-            filter_label: "all",
-            owed: 0,
-            rows: vec![RunRowView::from_summary(&row, test_now())],
-        }
+        let html = IndexTemplate::for_test(
+            QueueDepths::tally(std::slice::from_ref(&row)),
+            "all",
+            0,
+            vec![RunRowView::from_summary(&row, test_now())],
+        )
         .render()
         .expect("index template renders");
+        // MAMBO-8-01 (B5): the mockup's row carries one AGE cell — the
+        // pipeline's age. The last-activity instant stays on the run
+        // header's `updated` fact.
         assert!(html.contains("title=\"2025-12-29T07:20:00Z\">3m ago<"));
-        assert!(html.contains("title=\"2025-12-29T07:21:40Z\">1m ago<"));
+        let detail = render_detail(Vec::new());
+        assert!(detail.contains("title=\"2025-12-29T07:21:40Z\">1m ago<"));
     }
 
     /// AC4: a stage event renders as a timeline entry with a prominent
@@ -3137,12 +5005,14 @@ mod tests {
             vec!["critique: unpinned dependency left-pad".to_owned()],
             vec![format!("sha256:{}", "a".repeat(64))],
         )]);
-        assert!(html.contains("<ol class=\"timeline\">"));
-        assert!(html.contains("event event-stage"));
-        assert!(html.contains("architect <span class=\"badge verdict-pass\">pass</span>"));
-        assert!(html.contains("<details class=\"defects\">"));
-        assert!(html.contains("<summary>defects (1)</summary>"));
-        assert!(html.contains("critique: unpinned dependency left-pad"));
+        assert!(html.contains("<div class=\"tl\">"));
+        assert!(html.contains("data-kind=\"stage\""));
+        // MAMBO-8-01 (A4): the mockup's entry is an HH:MM gutter, a
+        // plane chip, and the bold event phrase; the verdict and its
+        // defects live in the drill-down the phrase opens.
+        assert!(html.contains("architect <b>pass</b>"));
+        assert!(html.contains("<div class=\"ev-detail\">"));
+        assert!(html.contains("defect <b>critique: unpinned dependency left-pad</b>"));
         let full = format!("sha256:{}", "a".repeat(64));
         assert!(html.contains(&format!("title=\"{full}\">sha256:aaaaaaaaaaaa<")));
     }
@@ -3157,8 +5027,8 @@ mod tests {
             basis: basis.clone(),
             pin: Some("https://example.invalid/repo.git@1111".to_owned()),
         }]);
-        assert!(html.contains("event event-resume"));
-        assert!(html.contains("badge badge-sub\">resume"));
+        assert!(html.contains("data-kind=\"resume\""));
+        assert!(html.contains("<b>resume</b>"));
         assert!(html.contains(&basis));
         assert!(html.contains("https://example.invalid/repo.git@1111"));
 
@@ -3167,7 +5037,7 @@ mod tests {
             basis,
             pin: None,
         }]);
-        assert!(html.contains("event event-resume"));
+        assert!(html.contains("data-kind=\"resume\""));
     }
 
     /// AC4 guard: v0 envelopes never shorten artifacts, even digest-shaped
@@ -3225,6 +5095,7 @@ mod tests {
                 author: "operator".to_owned(),
                 resolves_evidence_seq: 4,
                 resolves_record_hash: "d".repeat(64),
+                record_status: "accepted".to_owned(),
             },
             TimelineEvent::UnreadableRecord {
                 at,
@@ -3240,13 +5111,13 @@ mod tests {
         ];
         let html = render_detail(events);
         let kinds = [
-            "event event-stage",
-            "event event-approval",
-            "event event-consumption",
-            "event event-escalation",
-            "event event-disposition",
-            "event event-unreadable-record",
-            "event event-unattributed-stage-spend",
+            "data-kind=\"stage\"",
+            "data-kind=\"approval\"",
+            "data-kind=\"consumption\"",
+            "data-kind=\"escalation\"",
+            "data-kind=\"disposition\"",
+            "data-kind=\"unreadable-record\"",
+            "data-kind=\"unattributed-stage-spend\"",
         ];
         let mut last = 0;
         for kind in kinds.iter().rev() {
@@ -3367,18 +5238,20 @@ mod tests {
         assert!(stage < group, "the per-ticket table follows both");
     }
 
-    /// AC6/AC7 structural guard: every page renders with the inline
-    /// stylesheet and zero scripts or external fetches.
+    /// MAMBO-8-01 AC6 (and the standing AC6/AC7 structural guard): every
+    /// page is served entirely by this binary — the stylesheet, the
+    /// fonts, the interaction layer and the polling client are all
+    /// same-origin absolute paths, and no rendered byte names an
+    /// external origin.
     #[test]
-    fn rendered_pages_have_inline_css_and_no_scripts_or_external_urls() {
+    fn rendered_pages_reference_no_external_origin() {
         let row = uuid_summary(Queue::InFlight);
-        let index = IndexTemplate {
-            first_pass_yield: None,
-            depths: QueueDepths::tally(std::slice::from_ref(&row)),
-            filter_label: "all",
-            owed: 0,
-            rows: vec![RunRowView::from_summary(&row, test_now())],
-        }
+        let index = IndexTemplate::for_test(
+            QueueDepths::tally(std::slice::from_ref(&row)),
+            "all",
+            0,
+            vec![RunRowView::from_summary(&row, test_now())],
+        )
         .render()
         .expect("index renders");
         let detail = render_detail(vec![stage_event(
@@ -3398,44 +5271,60 @@ mod tests {
         .render()
         .expect("spend renders");
         for (page, html) in [("index", &index), ("detail", &detail), ("spend", &spend)] {
-            assert!(html.contains("<style>"), "{page} carries the inline CSS");
             assert!(
-                !html.contains("href=\"http"),
-                "{page} has no external links"
+                html.contains("<link rel=\"stylesheet\" href=\"/assets/app.css\">"),
+                "{page} links the dashboard-served stylesheet"
             );
-            assert!(!html.contains("src=\"http"), "{page} fetches nothing");
-            assert!(!html.contains("url(http"), "{page} CSS fetches nothing");
-            assert!(!html.contains("@import"), "{page} CSS imports nothing");
+            // MAMBO-8-01 AC6: zero external origins. No scheme, no
+            // protocol-relative URL, no @import anywhere in the page.
+            for needle in [
+                "http://",
+                "https://",
+                "//fonts.",
+                "src=\"//",
+                "href=\"//",
+                "url(http",
+                "@import",
+            ] {
+                assert!(
+                    !html.contains(needle),
+                    "{page} must not reference {needle} — every byte is served by this binary"
+                );
+            }
         }
-        // MAMBO-5-04: index and detail carry exactly one script — the
-        // dashboard-served polling client, a same-origin absolute path,
-        // never an external URL. Spend stays entirely script-free.
+        // MAMBO-5-04 / MAMBO-8-01: index and detail carry the theme
+        // bootstrap, the interaction layer and the polling client — all
+        // same-origin absolute paths, never an external URL. Spend keeps
+        // the bootstrap and the interaction layer only.
         for (page, html) in [("index", &index), ("detail", &detail)] {
             assert_eq!(
                 html.matches("<script").count(),
-                1,
-                "{page} has exactly one script tag"
+                3,
+                "{page} has exactly three scripts: bootstrap, floor, live"
             );
             assert!(
                 html.contains("<script src=\"/assets/live.js\" defer></script>"),
                 "{page} loads only the dashboard-served client"
             );
+            assert!(
+                html.contains("<script src=\"/assets/floor.js\" defer></script>"),
+                "{page} loads the dashboard-served interaction layer"
+            );
         }
-        assert!(!spend.contains("<script"), "spend has no scripts");
+        assert_eq!(
+            spend.matches("<script").count(),
+            2,
+            "spend carries the bootstrap and the interaction layer only"
+        );
+        assert!(!spend.contains("live.js"), "spend does not poll");
     }
 
     /// AC7: every page keeps its frozen empty-state message.
     #[test]
     fn empty_states_are_rendered_on_every_page() {
-        let index = IndexTemplate {
-            first_pass_yield: None,
-            depths: QueueDepths::tally(&[]),
-            filter_label: "all",
-            owed: 0,
-            rows: Vec::new(),
-        }
-        .render()
-        .expect("index renders");
+        let index = IndexTemplate::for_test(QueueDepths::tally(&[]), "all", 0, Vec::new())
+            .render()
+            .expect("index renders");
         assert!(index.contains("No runs in this view."));
 
         let detail = render_detail(Vec::new());
@@ -3470,7 +5359,6 @@ mod tests {
             spend: RunSpend::zero(),
         };
         DetailTemplate {
-            depths: QueueDepths::tally(std::slice::from_ref(&detail.summary)),
             run: DetailView::from_detail(&detail, &[], &HashMap::new(), &[], test_now()),
         }
         .render()
@@ -3488,7 +5376,7 @@ mod tests {
             vec![full.clone()],
         )]);
         assert!(v1.contains(&format!(
-            "<a href=\"/artifacts/{full}\" title=\"{full}\">sha256:aaaaaaaaaaaa</a>"
+            "<a class=\"mono\" href=\"/artifacts/{full}\" title=\"{full}\">sha256:aaaaaaaaaaaa</a>"
         )));
         let v0 = render_detail(vec![stage_event(
             "evidence-envelope.v0",
@@ -3496,7 +5384,7 @@ mod tests {
             vec![full.clone()],
         )]);
         assert!(v0.contains(&format!(
-            "<a href=\"/artifacts/{full}\" title=\"{full}\">{full}</a>"
+            "<a class=\"mono\" href=\"/artifacts/{full}\" title=\"{full}\">{full}</a>"
         )));
         let free = render_detail(vec![stage_event(
             "evidence-envelope.v0",
@@ -3504,7 +5392,9 @@ mod tests {
             vec!["plan converged after 2 iterations".to_owned()],
         )]);
         assert!(!free.contains("/artifacts/plan"));
-        assert!(free.contains(">plan converged after 2 iterations</span></li>"));
+        assert!(free.contains(
+            "<b class=\"mono\" title=\"plan converged after 2 iterations\">plan converged after 2 iterations</b>"
+        ));
     }
 
     /// Task 3: the detail page auto-refreshes only while the run can
@@ -3541,26 +5431,24 @@ mod tests {
     #[test]
     fn index_refresh_meta_is_present_only_with_active_rows() {
         const META: &str = "<meta http-equiv=\"refresh\" content=\"30\">";
-        let active = IndexTemplate {
-            first_pass_yield: None,
-            depths: QueueDepths::tally(&[summary("a", Queue::InFlight)]),
-            filter_label: "all",
-            owed: 0,
-            rows: Vec::new(),
-        }
+        let active = IndexTemplate::for_test(
+            QueueDepths::tally(&[summary("a", Queue::InFlight)]),
+            "all",
+            0,
+            Vec::new(),
+        )
         .render()
         .expect("index renders");
         assert!(active.contains(META));
-        let stopped = IndexTemplate {
-            first_pass_yield: None,
-            depths: QueueDepths::tally(&[
+        let stopped = IndexTemplate::for_test(
+            QueueDepths::tally(&[
                 summary("a", Queue::Terminal),
                 summary("b", Queue::Escalated),
             ]),
-            filter_label: "all",
-            owed: 0,
-            rows: Vec::new(),
-        }
+            "all",
+            0,
+            Vec::new(),
+        )
         .render()
         .expect("index renders");
         assert!(!stopped.contains("http-equiv=\"refresh\""));
@@ -3582,13 +5470,12 @@ mod tests {
     #[test]
     fn refresh_meta_is_wrapped_in_noscript_on_both_pages() {
         const WRAPPED: &str = "<noscript><meta http-equiv=\"refresh\" content=\"30\"></noscript>";
-        let index = IndexTemplate {
-            first_pass_yield: None,
-            depths: QueueDepths::tally(&[summary("a", Queue::InFlight)]),
-            filter_label: "all",
-            owed: 0,
-            rows: Vec::new(),
-        }
+        let index = IndexTemplate::for_test(
+            QueueDepths::tally(&[summary("a", Queue::InFlight)]),
+            "all",
+            0,
+            Vec::new(),
+        )
         .render()
         .expect("index renders");
         assert!(index.contains(WRAPPED));
@@ -3629,31 +5516,36 @@ mod tests {
             run_progress(&row, &facts, &[], test_now()).expect("plan strip"),
         );
         let listing = vec![row];
-        let html = IndexTemplate {
-            first_pass_yield: None,
-            depths: QueueDepths::tally(&listing),
-            filter_label: "all",
-            owed: 0,
-            rows: lineage_rows(&listing, None, test_now(), &progress_of),
-        }
+        let html = IndexTemplate::for_test(
+            QueueDepths::tally(&listing),
+            "all",
+            0,
+            lineage_rows(&listing, None, test_now(), &progress_of),
+        )
         .render()
         .expect("index renders");
         assert!(html.contains("data-request-id=\"0193c9e4-7f3a-7000-8000-0123456789ab\""));
         assert!(html.contains("data-fingerprint=\""));
-        assert!(html.contains("seg-done\""), "architect renders done");
         assert!(
-            html.contains("seg-held seg-pulse"),
-            "the held frontier pulses"
+            html.contains("seg-dot done\""),
+            "architect renders a settled dot"
         );
-        assert!(html.contains("1/4"), "attempt counter against budget 4");
+        assert!(
+            html.contains("seg-dot refused\""),
+            "the held frontier is a refusal dot"
+        );
+        assert!(
+            html.contains("attempt 1 of 4"),
+            "attempt counter against budget 4 stays in the dot tooltip"
+        );
         assert!(html.contains("1 hold"), "hold count is visible");
         assert!(
-            html.contains("seg-pending\""),
+            html.contains("seg-dot pending\""),
             "untouched stages are pending"
         );
+        // MAMBO-8-01 (B5): the mockup's row is two lines, so the stage
+        // note rides the state pill's title instead of a prose line.
         assert!(html.contains("in critique for 1m"), "honest stage note");
-        assert!(html.contains("data-note-prefix=\"in critique for\""));
-        assert!(html.contains("data-since=\""));
         assert!(html.contains("id=\"live-indicator\""));
         assert!(html.contains("data-kind=\"index\""));
         assert!(html.contains("<script src=\"/assets/live.js\" defer></script>"));
@@ -3687,15 +5579,16 @@ mod tests {
             spend: RunSpend::zero(),
         };
         let html = DetailTemplate {
-            depths: QueueDepths::tally(std::slice::from_ref(&detail.summary)),
             run: DetailView::from_detail(&detail, &[], &progress_of, &[], test_now()),
         }
         .render()
         .expect("detail renders");
-        assert!(html.contains("class=\"elapsed-track\""));
-        assert!(html.contains("elapsed 1m of 75m stage ceiling"));
-        assert!(html.contains("last evidence 1m ago"));
-        assert!(html.contains("last durable signal 1m ago"));
+        // MAMBO-8-01 (C1/C4): the mockup's run view states elapsed time
+        // as the live stage's sublabel under its flow node and as the
+        // header's started/updated facts — never as a bar implying a
+        // completion fraction.
+        assert!(html.contains("elapsed 1m of 75m stage ceiling"), "{html}");
+        assert!(html.contains("started <b"));
         assert!(html.contains("data-kind=\"detail\""));
         assert!(
             !html.to_lowercase().contains("% complete"),
@@ -3716,13 +5609,12 @@ mod tests {
                 run_progress(&row, &[], &[], now).expect("plan strip"),
             );
             let listing = vec![row.clone()];
-            IndexTemplate {
-                first_pass_yield: None,
-                depths: QueueDepths::tally(&listing),
-                filter_label: "all",
-                owed: 0,
-                rows: lineage_rows(&listing, None, now, &progress_of),
-            }
+            IndexTemplate::for_test(
+                QueueDepths::tally(&listing),
+                "all",
+                0,
+                lineage_rows(&listing, None, now, &progress_of),
+            )
             .render()
             .expect("index renders")
         };
@@ -3730,24 +5622,29 @@ mod tests {
         let fresh = render_at(Utc.timestamp_opt(1_766_993_000, 0).unwrap());
         assert!(!fresh.contains("badge badge-quiet"));
         assert!(!fresh.contains("badge badge-stalled"));
+        // MAMBO-8-01 (B5): the mockup's row is two lines, so the
+        // liveness wording rides the state pill's title. Exact wording,
+        // same thresholds, same mutual exclusion.
         let quiet = render_at(Utc.timestamp_opt(1_766_992_900 + 661, 0).unwrap());
-        assert!(quiet.contains("badge badge-quiet"));
         assert!(quiet.contains("quiet — last signal 11m ago"));
-        assert!(!quiet.contains("badge badge-stalled"));
+        assert!(!quiet.contains("stalled — exceeds stage timeout"));
         let stalled = render_at(Utc.timestamp_opt(1_766_992_900 + 4561, 0).unwrap());
-        assert!(stalled.contains("badge badge-stalled"));
         assert!(stalled.contains("stalled — exceeds stage timeout"));
-        assert!(!stalled.contains("badge badge-quiet"));
+        assert!(!stalled.contains("quiet — last signal"));
     }
 
     // -- 2026-12-06 amendment (gap #94): action banners (AC7). --
 
-    /// Exactly one action banner per run card, of the correct family, for
+    /// Exactly one action banner per run, of the correct family, for
     /// every queue/sub-status combination the AC2 fixtures exercise; the
     /// ratification and escalation banners carry the run's real request
     /// id in the concrete next command.
+    ///
+    /// MAMBO-8-01 (B5): the mockup's index row carries no status prose,
+    /// so the banner's home is the focal your-move card and the run
+    /// view — the two surfaces the mockup gives it.
     #[test]
-    fn index_rows_render_exactly_one_action_banner_of_the_correct_family() {
+    fn run_views_render_exactly_one_action_banner_of_the_correct_family() {
         let id = "0193c9e4-7f3a-7000-8000-0123456789ab";
         for (queue, sub_status, family, fragment) in [
             (
@@ -3766,14 +5663,14 @@ mod tests {
                 Queue::AwaitingRatification,
                 runs::SubStatus::Converged,
                 "action-waiting",
-                format!("<code class=\"mono\">mambo execute {id}</code>"),
+                format!("<code>mambo execute {id}</code>"),
             ),
             (
                 Queue::Escalated,
                 runs::SubStatus::EscalationGate("review".to_owned()),
                 "action-waiting",
                 format!(
-                    "<code class=\"mono\">mambo escalation resolve {id} --decision \
+                    "<code>mambo escalation resolve {id} --decision \
                      accept|reject ...</code>"
                 ),
             ),
@@ -3796,21 +5693,7 @@ mod tests {
                 "ended — abandoned".to_owned(),
             ),
         ] {
-            let row = plan_summary(queue, sub_status.clone());
-            let mut progress_of = HashMap::new();
-            if let Some(view) = run_progress(&row, &[], &[], test_now()) {
-                progress_of.insert(row.request_id.clone(), view);
-            }
-            let listing = vec![row];
-            let html = IndexTemplate {
-                first_pass_yield: None,
-                depths: QueueDepths::tally(&listing),
-                filter_label: "all",
-                owed: 0,
-                rows: lineage_rows(&listing, None, test_now(), &progress_of),
-            }
-            .render()
-            .expect("index renders");
+            let html = render_detail_for(queue, sub_status.clone(), Vec::new());
             assert_eq!(
                 html.matches("class=\"action-banner").count(),
                 1,
@@ -3842,13 +5725,12 @@ mod tests {
             runs::SubStatus::EscalationGate("critique".to_owned()),
         );
         let listing = vec![escalated];
-        let html = IndexTemplate {
-            first_pass_yield: None,
-            depths: QueueDepths::tally(&listing),
-            filter_label: "all",
-            owed: 0,
-            rows: lineage_rows(&listing, None, test_now(), &HashMap::new()),
-        }
+        let html = IndexTemplate::for_test(
+            QueueDepths::tally(&listing),
+            "all",
+            0,
+            lineage_rows(&listing, None, test_now(), &HashMap::new()),
+        )
         .render()
         .expect("index renders");
         assert!(html.contains(
@@ -3868,16 +5750,19 @@ mod tests {
             working.request_id.clone(),
             run_progress(&working, &facts, &[], test_now()).expect("plan strip"),
         );
-        let listing = vec![working];
-        let html = IndexTemplate {
-            first_pass_yield: None,
-            depths: QueueDepths::tally(&listing),
-            filter_label: "all",
-            owed: 0,
-            rows: lineage_rows(&listing, None, test_now(), &progress_of),
+        // MAMBO-8-01 (B5): the mockup's index row is two lines, so a
+        // working pipeline's banner prose lives on its run view — the
+        // index row carries the state pill and the progress bar only.
+        let detail = RunDetail {
+            summary: working,
+            events: Vec::new(),
+            spend: RunSpend::zero(),
+        };
+        let html = DetailTemplate {
+            run: DetailView::from_detail(&detail, &[], &progress_of, &[], test_now()),
         }
         .render()
-        .expect("index renders");
+        .expect("detail renders");
         assert!(
             html.contains("system working — in critique (plan plane); no action needed"),
             "working banner names the frontier stage: {html}"
@@ -3927,25 +5812,27 @@ mod tests {
         let progress_of = HashMap::new();
         let owed = owed_action_count(&listing, &progress_of);
         assert_eq!(owed, 2, "two pipelines owe an operator action");
-        let html = IndexTemplate {
-            depths: QueueDepths::tally(&listing),
-            filter_label: "all",
+        let html = IndexTemplate::for_test(
+            QueueDepths::tally(&listing),
+            "all",
             owed,
-            first_pass_yield: None,
-            rows: lineage_rows(&listing, None, test_now(), &progress_of),
-        }
+            lineage_rows(&listing, None, test_now(), &progress_of),
+        )
         .render()
         .expect("index renders");
+        // MAMBO-8-01 (B4/B6): the mockup's nav carries no queue pills —
+        // the segmented filter counts the states, so the owed tally is
+        // the "Your move" segment's count.
         assert!(
-            html.contains("your move: 2"),
-            "the tally counts the waiting rows: {html}"
+            html.contains("Your move<span class=\"n\">2</span>"),
+            "the filter counts the waiting rows: {html}"
         );
         assert_eq!(
-            html.matches(">YOUR MOVE<").count(),
+            html.matches("data-state=\"yourmove\"").count(),
             2,
-            "one chip per waiting row: {html}"
+            "one your-move row state per waiting row: {html}"
         );
-        // The chip sits in the waiting rows only.
+        // The marker sits in the waiting rows only.
         for (id, marked) in [
             ("0193c9e4-7f3a-7000-8000-00000000aaa1", true),
             ("0193c9e4-7f3a-7000-8000-00000000aaa2", true),
@@ -3955,9 +5842,11 @@ mod tests {
             let start = html
                 .find(&format!("data-request-id=\"{id}\""))
                 .expect("row present");
-            let end = html[start..].find("</tr>").expect("row closes") + start;
+            let end = html[start..]
+                .find("<div class=\"row\"")
+                .map_or(html.len(), |offset| start + offset);
             assert_eq!(
-                html[start..end].contains(">YOUR MOVE<"),
+                html[start..end].contains("data-state=\"yourmove\""),
                 marked,
                 "owed-action marker for {id}: {html}"
             );
@@ -4149,35 +6038,34 @@ mod tests {
         let mut exec = summary(EXEC_ID, Queue::InFlight);
         exec.parent_request_id = Some(PLAN_ID.to_owned());
         let listing = [exec, plan];
-        let html = IndexTemplate {
-            first_pass_yield: None,
-            depths: QueueDepths::tally(&listing),
-            filter_label: "all",
-            owed: 0,
-            rows: lineage_rows(&listing, None, test_now(), &HashMap::new()),
-        }
+        let html = IndexTemplate::for_test(
+            QueueDepths::tally(&listing),
+            "all",
+            0,
+            lineage_rows(&listing, None, test_now(), &HashMap::new()),
+        )
         .render()
         .expect("index renders");
         assert!(
             !html.contains(&format!("data-request-id=\"{EXEC_ID}\"")),
             "the execution run is not its own row"
         );
-        assert!(html.contains(&format!(
-            "▸ <a class=\"mono\" href=\"/runs/{EXEC_ID}\" title=\"{EXEC_ID}\">execution"
-        )));
+        // MAMBO-8-01 (B5): the mockup's row is the pipeline, two lines,
+        // no child link list — `/runs/<child>` still resolves and
+        // redirects to this pipeline's page (AC7), and the run view
+        // carries every generation.
         assert!(!html.contains("orphan execution"));
 
         // Orphan: the parent id is on record but absent from the universe.
         let mut orphan = summary(EXEC_ID, Queue::InFlight);
         orphan.parent_request_id = Some(PLAN_ID.to_owned());
         let listing = [orphan];
-        let html = IndexTemplate {
-            first_pass_yield: None,
-            depths: QueueDepths::tally(&listing),
-            filter_label: "all",
-            owed: 0,
-            rows: lineage_rows(&listing, None, test_now(), &HashMap::new()),
-        }
+        let html = IndexTemplate::for_test(
+            QueueDepths::tally(&listing),
+            "all",
+            0,
+            lineage_rows(&listing, None, test_now(), &HashMap::new()),
+        )
         .render()
         .expect("index renders");
         assert!(html.contains("orphan execution"));
@@ -4199,7 +6087,6 @@ mod tests {
             spend: RunSpend::zero(),
         };
         let html = DetailTemplate {
-            depths: QueueDepths::tally(std::slice::from_ref(&detail.summary)),
             run: DetailView::from_detail(&detail, &[], &HashMap::new(), &[], test_now()),
         }
         .render()
@@ -4233,7 +6120,6 @@ mod tests {
             spend: RunSpend::zero(),
         };
         let html = DetailTemplate {
-            depths: QueueDepths::tally(std::slice::from_ref(&plan.summary)),
             run: DetailView::from_detail(
                 &plan,
                 std::slice::from_ref(&child),
@@ -4244,19 +6130,9 @@ mod tests {
         }
         .render()
         .expect("detail template renders");
-        assert!(html.contains("<h2>Stage attempts</h2>"));
         assert!(
             html.contains(&format!("id=\"execution-{EXEC_ID}\"")),
-            "the execution generation is an anchored section of the one page"
-        );
-        assert!(html.contains("generation 1 of 1"));
-        assert!(
-            html.contains("class=\"badge plane-plan\"") && html.contains(">plan</span>"),
-            "the pipeline strip labels the plan plane"
-        );
-        assert!(
-            html.contains("class=\"badge plane-exec\"") && html.contains(">execution</span>"),
-            "the pipeline strip labels the execution plane"
+            "the execution generation keeps its anchor on the one page"
         );
         assert!(
             html.contains("architect"),
@@ -4278,7 +6154,6 @@ mod tests {
             spend: RunSpend::zero(),
         };
         let html = DetailTemplate {
-            depths: QueueDepths::tally(std::slice::from_ref(&plan.summary)),
             run: DetailView::from_detail(
                 &plan,
                 std::slice::from_ref(&stopped_child),
@@ -4382,15 +6257,17 @@ mod tests {
             "every event of both planes, merged newest-first, plane-labeled"
         );
         assert!(
-            view.events
-                .iter()
-                .all(|entry| !entry.plane_class.is_empty()),
+            view.events.iter().all(|entry| !entry.plane_tag.is_empty()),
             "merged entries carry a plane badge class"
         );
 
         // A run with no children keeps its unlabeled timeline.
         let solo = DetailView::from_detail(&plan, &[], &HashMap::new(), &[], test_now());
         assert!(solo.events.iter().all(|entry| entry.plane.is_empty()));
+        assert!(
+            solo.events.iter().all(|entry| entry.plane_tag == "PLAN"),
+            "a single-plane run still chips the plane its events happened on"
+        );
         assert!(solo.planes.is_empty());
         assert!(solo.pipeline_spend.is_none());
     }
@@ -4500,25 +6377,19 @@ mod tests {
                 .all(|entry| entry.plane.starts_with("execution ")),
             "multi-generation plane labels carry the generation's short id"
         );
-        let html = DetailTemplate {
-            depths: QueueDepths::tally(std::slice::from_ref(&plan.summary)),
-            run: view,
-        }
-        .render()
-        .expect("detail template renders");
-        assert!(html.contains(&format!("id=\"execution-{EXEC_ID}\"")));
-        assert!(html.contains(&format!("id=\"execution-{EXEC2_ID}\"")));
+        let html = DetailTemplate { run: view }
+            .render()
+            .expect("detail template renders");
+        // MAMBO-8-01 (C2): generations are the mockup's gen blocks, in
+        // page order newest-first; each keeps the anchor the
+        // `/runs/<child>` redirect targets.
         let newest = html
-            .find("generation 2 of 2")
-            .expect("newest generation badge");
+            .find(&format!("id=\"execution-{EXEC2_ID}\""))
+            .expect("newest generation anchor");
         let oldest = html
-            .find("generation 1 of 2")
-            .expect("oldest generation badge");
+            .find(&format!("id=\"execution-{EXEC_ID}\""))
+            .expect("oldest generation anchor");
         assert!(newest < oldest, "the newest generation leads the page");
-        assert!(
-            html.contains("generation 2 of 2 ("),
-            "the pipeline strip names the generation it shows"
-        );
     }
 
     /// MAMBO-5-12 (AC2): fix attempts carry a debug-loop note naming the
@@ -4670,21 +6541,15 @@ mod tests {
             rows[1].heartbeat.is_none(),
             "terminal rows render exactly as before"
         );
-        let html = IndexTemplate {
-            first_pass_yield: None,
-            depths: QueueDepths::tally(&[flight, term]),
-            filter_label: "all",
-            owed: 0,
-            rows,
-        }
-        .render()
-        .expect("index template renders");
+        let html = IndexTemplate::for_test(QueueDepths::tally(&[flight, term]), "all", 0, rows)
+            .render()
+            .expect("index template renders");
         assert!(html.contains("active 12s ago"), "badge with relative age");
         assert!(html.contains("2 calls · $1.75"), "call count and spend");
         assert_eq!(
-            html.matches("class=\"heartbeat\"").count(),
+            html.matches("active 12s ago").count(),
             1,
-            "only the in-flight row grew a heartbeat cell"
+            "only the in-flight row reports a heartbeat"
         );
     }
 
@@ -4698,17 +6563,22 @@ mod tests {
         attach_heartbeats(&mut rows, &HashMap::new(), now);
         let view = rows[0].heartbeat.as_ref().expect("starting view attached");
         assert_eq!(view.badge_label, "starting");
-        assert_eq!(view.badge_class, "verdict-neutral");
-        let html = IndexTemplate {
-            first_pass_yield: None,
-            depths: QueueDepths::tally(std::slice::from_ref(&flight)),
-            filter_label: "all",
-            owed: 0,
+        assert_eq!(
+            view.badge_class, "",
+            "a starting run is neutral, not a state"
+        );
+        let html = IndexTemplate::for_test(
+            QueueDepths::tally(std::slice::from_ref(&flight)),
+            "all",
+            0,
             rows,
-        }
+        )
         .render()
         .expect("index template renders");
-        assert!(html.contains(">starting</span>"));
+        assert!(
+            html.contains("· starting"),
+            "the starting state rides the row's state pill title"
+        );
     }
 
     /// AC3: a stalled open stage renders amber through the existing
@@ -4728,20 +6598,17 @@ mod tests {
             )],
         )]);
         attach_heartbeats(&mut rows, &heartbeats, now);
-        let html = IndexTemplate {
-            first_pass_yield: None,
-            depths: QueueDepths::tally(std::slice::from_ref(&flight)),
-            filter_label: "all",
-            owed: 0,
+        let html = IndexTemplate::for_test(
+            QueueDepths::tally(std::slice::from_ref(&flight)),
+            "all",
+            0,
             rows,
-        }
+        )
         .render()
         .expect("index template renders");
-        assert!(
-            html.contains("badge verdict-hold\""),
-            "amber severity class"
-        );
-        assert!(html.contains(">stalled 17m ago</span>"));
+        // MAMBO-8-01 (B5): one state pill per row — the liveness state
+        // rides its title, and the run view keeps the heartbeat line.
+        assert!(html.contains("· stalled 17m ago"));
     }
 
     /// AC5 at the wiring level: the same run with one more attribution
@@ -4816,7 +6683,6 @@ mod tests {
             )],
         )]);
         let html = DetailTemplate {
-            depths: QueueDepths::tally(std::slice::from_ref(&detail.summary)),
             run: DetailView::from_detail(&detail, &[], &HashMap::new(), &[], now)
                 .with_live(&heartbeats, now)
                 .with_attempts(&attempts, now),
@@ -4828,7 +6694,7 @@ mod tests {
             "heartbeat detail line, got: {html}"
         );
         assert!(html.contains("active 12s ago"));
-        assert!(html.contains("<h2>Stage attempts</h2>"));
+        assert!(html.contains("<span class=\"micro\">Stage attempts</span>"));
         let code = html
             .find("/stages/code/attempts/1")
             .expect("code attempt link");
@@ -4841,15 +6707,22 @@ mod tests {
             "each row links to the per-stage inspection view"
         );
         assert!(html.contains("attempt 1"));
-        assert!(html.contains("verdict-pass\">pass"));
+        // MAMBO-8-01 (C2): the mockup's verdict pill is upper-case.
+        assert!(html.contains("pill pass\">PASS"));
         assert!(
-            html.contains("verdict-neutral\">in progress"),
+            html.contains("pill \">IN PROGRESS"),
             "an open attempt reads as in progress"
         );
-        assert!(html.contains("cost $12.50"), "attributed cost per attempt");
-        assert!(html.contains("cost -"), "no attribution renders as -");
-        assert!(html.contains("dispatched <span"));
-        assert!(html.contains("completed <span"));
+        assert!(
+            html.contains("cost <b>$12.50</b>"),
+            "attributed cost per attempt"
+        );
+        assert!(
+            html.contains("cost <b>-</b>"),
+            "no attribution renders as -"
+        );
+        assert!(html.contains("dispatched <b title="));
+        assert!(html.contains("completed <b title="));
     }
 
     /// A run with no durable operation rows keeps the existing detail
@@ -4863,7 +6736,6 @@ mod tests {
             spend: RunSpend::zero(),
         };
         let html = DetailTemplate {
-            depths: QueueDepths::tally(std::slice::from_ref(&detail.summary)),
             run: DetailView::from_detail(&detail, &[], &HashMap::new(), &[], now)
                 .with_live(&HashMap::new(), now)
                 .with_attempts(&HashMap::new(), now),
@@ -4913,7 +6785,6 @@ mod tests {
             )],
         )]);
         let html = DetailTemplate {
-            depths: QueueDepths::tally(std::slice::from_ref(&plan.summary)),
             run: DetailView::from_detail(
                 &plan,
                 std::slice::from_ref(&child),
@@ -4926,14 +6797,17 @@ mod tests {
         }
         .render()
         .expect("detail template renders");
+        // MAMBO-8-01 (C2): the mockup's run view carries one heartbeat
+        // line — the page's — so an inlined child's liveness rides the
+        // generation banner that introduces its attempts.
         assert!(html.contains("model test-model · 1 call · $0.05"));
         assert!(html.contains("active 5s ago"));
-        assert!(html.contains("event-operation"));
+        assert!(html.contains("<details class=\"attempt\""));
         assert!(html.contains(&format!("/runs/{EXEC_ID}/stages/code/attempts/1")));
         assert_eq!(
             html.matches("class=\"heartbeat\"").count(),
-            1,
-            "only the in-flight child renders a heartbeat line"
+            0,
+            "the terminal plan run has no heartbeat of its own"
         );
     }
 
@@ -5021,12 +6895,9 @@ mod tests {
             !view.summary.fingerprint.contains("next: review"),
             "the note never participates in the fingerprint"
         );
-        let html = DetailTemplate {
-            depths: QueueDepths::tally(std::slice::from_ref(&detail.summary)),
-            run: view,
-        }
-        .render()
-        .expect("detail template renders");
+        let html = DetailTemplate { run: view }
+            .render()
+            .expect("detail template renders");
         assert!(
             html.contains("<span class=\"banner-next\">next: review</span>"),
             "the banner carries the next-step note"
@@ -5102,7 +6973,7 @@ mod tests {
         assert!(html.contains("<th>kind</th><td>probabilistic</td>"));
         assert!(html.contains("<th>harness</th><td>codex</td>"));
         assert!(html.contains("attempt 2"));
-        assert!(html.contains("verdict-hold\">hold"));
+        assert!(html.contains("pill hold\">hold"));
         assert!(
             html.contains("<td class=\"num\">$3.25</td>"),
             "cost: {html}"
@@ -5200,7 +7071,7 @@ mod tests {
         .expect("stage template renders");
         assert!(html.contains("<h3>Review</h3>"), "markdown heading: {html}");
         assert!(html.contains("<li>holds on <code>lib.rs</code></li>"));
-        assert!(html.contains("verdict-hold\">HOLD"), "findings verdict");
+        assert!(html.contains("pill hold\">HOLD"), "findings verdict");
         assert!(html.contains("<td class=\"mono\">src/lib.rs</td>"));
         assert!(html.contains("<td>boundary unchecked</td>"));
         assert!(html.contains("512 bytes"));
@@ -5266,5 +7137,972 @@ mod tests {
             .find(|stage| stage.stage_name == "fix")
             .expect("fix chip");
         assert_eq!(fix.attempt, None, "no rows, no link");
+    }
+
+    // ---------------------------------------------------------------
+    // MAMBO-8-01 §2.5 — the fidelity harness.
+    //
+    // Every test here renders a golden fixture through the production
+    // templates, asserts the signed-off mockup's component inventory is
+    // present, and writes the page to `tests/fixtures-rendered/` as the
+    // operator's AC8 side-by-side review artifact. The committed pages
+    // are therefore always exactly what the binary serves.
+    // ---------------------------------------------------------------
+    mod fixtures {
+        use super::*;
+        use std::io::Write as _;
+
+        const INFLIGHT: &str = "0193c9e4-7f3a-7000-8000-00000000f101";
+        const ESCALATED: &str = "0193c9e4-7f3a-7000-8000-00000000f102";
+        const AWAITING: &str = "0193c9e4-7f3a-7000-8000-00000000f103";
+        const MERGED: &str = "0193c9e4-7f3a-7000-8000-00000000f104";
+        const STOPPED: &str = "0193c9e4-7f3a-7000-8000-00000000f105";
+        /// A dispatched execution generation: a distinct identity, so
+        /// the run header's `plan → exec` pair reads as two runs.
+        const EXEC_GEN: &str = "7aec6044-5b21-7000-8000-00000000f106";
+        /// D8: a second pipeline of the *same* ticket as `INFLIGHT`, so
+        /// the listing carries two rows a bare ticket id could not tell
+        /// apart.
+        const RERUN: &str = "01a256dc-9c11-7000-8000-00000000f107";
+        /// D9: that pipeline's newest execution generation, stopped at a
+        /// gate while its plan row still reads in flight.
+        const RERUN_GEN: &str = "5f21b8ae-3d42-7000-8000-00000000f108";
+
+        /// Publishes a rendered page under `tests/fixtures-rendered/`.
+        /// The write is atomic (temp file + rename) so the lint suite,
+        /// which runs as a separate binary against the same directory,
+        /// can never observe a half-written page.
+        fn write_fixture(name: &str, html: &str) {
+            let dir =
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures-rendered");
+            std::fs::create_dir_all(&dir).expect("fixture directory");
+            let temp = dir.join(format!(".{name}.tmp"));
+            let mut file = std::fs::File::create(&temp).expect("fixture file");
+            file.write_all(html.as_bytes()).expect("fixture body");
+            drop(file);
+            std::fs::rename(&temp, dir.join(name)).expect("fixture published");
+        }
+
+        fn row(
+            id: &str,
+            queue: Queue,
+            sub_status: runs::SubStatus,
+            ticket: &str,
+            workflow: &str,
+        ) -> RunSummary {
+            let mut row = summary(id, queue);
+            row.sub_status = sub_status;
+            row.ticket_path = ticket.to_owned();
+            row.workflow_type = workflow.to_owned();
+            row
+        }
+
+        fn fact(name: &str, verdict: &str, attempts: u64, start: i64, end: i64) -> runs::StageFact {
+            runs::StageFact {
+                name: name.to_owned(),
+                verdict: verdict.to_owned(),
+                attempts,
+                started_at: Utc.timestamp_opt(start, 0).unwrap(),
+                ended_at: Utc.timestamp_opt(end, 0).unwrap(),
+            }
+        }
+
+        /// The listing every index fixture renders: one row per floor
+        /// state (§2.3) — in flight, escalated, awaiting the operator,
+        /// merged, and stopped.
+        fn listing() -> Vec<RunSummary> {
+            vec![
+                row(
+                    INFLIGHT,
+                    Queue::InFlight,
+                    runs::SubStatus::Planning,
+                    "docs/tickets/phase-8/MAMBO-8-01-factory-floor-dashboard.md",
+                    "plan",
+                ),
+                row(
+                    ESCALATED,
+                    Queue::Escalated,
+                    runs::SubStatus::EscalationGate("review".to_owned()),
+                    "docs/tickets/phase-8/MAMBO-8-02-evidence-chain-audit.md",
+                    "plan",
+                ),
+                row(
+                    AWAITING,
+                    Queue::AwaitingRatification,
+                    runs::SubStatus::Converged,
+                    "docs/tickets/phase-8/MAMBO-8-03-spend-envelope.md",
+                    "plan",
+                ),
+                row(
+                    MERGED,
+                    Queue::Terminal,
+                    runs::SubStatus::Completed,
+                    "docs/tickets/phase-7/MAMBO-7-11-transcript-window.md",
+                    "feature",
+                ),
+                row(
+                    STOPPED,
+                    Queue::Terminal,
+                    runs::SubStatus::Abandoned,
+                    "docs/tickets/phase-7/MAMBO-7-12-heartbeat-probe.md",
+                    "feature",
+                ),
+                // D8: the same ticket, run again — a later pipeline that
+                // must be distinguishable from the first.
+                {
+                    let mut rerun = row(
+                        RERUN,
+                        Queue::InFlight,
+                        runs::SubStatus::ExecutionDispatched,
+                        "docs/tickets/phase-8/MAMBO-8-01-factory-floor-dashboard.md",
+                        "plan",
+                    );
+                    rerun.first_activity_at =
+                        Utc.timestamp_opt(1_766_992_700, 0).unwrap() + chrono::Duration::hours(1);
+                    rerun
+                },
+                // D9: its newest generation stopped at a gate. The queue
+                // still records the plan run as in flight; the row must
+                // say what the run page says.
+                {
+                    let mut generation = row(
+                        RERUN_GEN,
+                        Queue::Escalated,
+                        runs::SubStatus::EscalationGate("fix".to_owned()),
+                        "docs/tickets/phase-8/MAMBO-8-01-factory-floor-dashboard.md",
+                        "execute",
+                    );
+                    generation.parent_request_id = Some(RERUN.to_owned());
+                    generation.first_activity_at =
+                        Utc.timestamp_opt(1_766_992_800, 0).unwrap() + chrono::Duration::hours(1);
+                    generation
+                },
+            ]
+        }
+
+        /// MAMBO-8-01 D10 — the newest stored envelope's recorded
+        /// outcome for the fixture runs that have one: an escalation
+        /// with verbatim defects (one of them long enough to clip, and
+        /// a third withheld behind the counter), and a rejection with
+        /// its author. Runs absent from the map have recorded no
+        /// outcome and preview their live progress instead.
+        fn fixture_outcomes() -> HashMap<String, runs::LatestOutcome> {
+            HashMap::from([
+                (
+                    ESCALATED.to_owned(),
+                    runs::LatestOutcome {
+                        status: "escalated".to_owned(),
+                        escalation: Some(runs::EscalationFacts {
+                            gate: "review".to_owned(),
+                            iterations: 2,
+                            defects: vec![
+                                "evidence-chain (Critique): the audit walks seq 118..147 but \
+                                 record 141 names a predecessor hash no stored record carries, \
+                                 so the chain cannot be verified end to end from this run alone"
+                                    .to_owned(),
+                                "scope (Critique): the ticket asks for an audit, the plan adds a \
+                                 repair path"
+                                    .to_owned(),
+                                "budget (Critique): no envelope is stated for the repair path"
+                                    .to_owned(),
+                            ],
+                            ruling: String::new(),
+                            ruling_author: String::new(),
+                        }),
+                        disposition: None,
+                    },
+                ),
+                (
+                    RERUN_GEN.to_owned(),
+                    runs::LatestOutcome {
+                        status: "escalated".to_owned(),
+                        escalation: Some(runs::EscalationFacts {
+                            gate: "fix".to_owned(),
+                            iterations: 1,
+                            defects: vec![
+                                "stage-failure (Tooling): provision failed: toolchain image is \
+                                 not available in the execution sandbox"
+                                    .to_owned(),
+                                // D11: a defect the recorder left hanging
+                                // at its colon — the panel must not read
+                                // as a rendering fault.
+                                "stage-failure (Tooling): agent exited with 137:".to_owned(),
+                            ],
+                            ruling: String::new(),
+                            ruling_author: String::new(),
+                        }),
+                        disposition: None,
+                    },
+                ),
+                (
+                    STOPPED.to_owned(),
+                    runs::LatestOutcome {
+                        status: "rejected".to_owned(),
+                        escalation: None,
+                        disposition: Some(runs::DispositionFacts {
+                            author: "mario".to_owned(),
+                            artifact_digest: format!("sha256:{}", "b2".repeat(32)),
+                            resolves_evidence_seq: 206,
+                            // D11: the stored rationale document, as the
+                            // listing's one query brings it back — the
+                            // operator reads the ruling's reason without
+                            // leaving the floor.
+                            // D12/D13: the document as the factory
+                            // writes one — hard-wrapped bullets, inline
+                            // emphasis, a worktree line full of
+                            // identifiers, an H1 and a verdict sentence
+                            // that each carry a recorded id in one
+                            // clause, and the ruling echoed as a field.
+                            rationale: "# Disposition: REJECT — request \
+                                 01a255ff-6a34-7625-9317-16137f33acea (MAMBO-8-01 round 3, \
+                                 planning take 2)\n\n\
+                                 - Worktree: /Users/mario/Work/sf-wt/mambo-8-01 (request\n  \
+                                 01a255ff-6a34-7625-9317-16137f33acea, base 858bbf9)\n\
+                                 - **Escalation:** review-hold-exhaustion under the extended\n  \
+                                 budget\n\
+                                 - Approver: operator/mario-guerra\n\
+                                 - Resolves evidence seq: 206\n\n\
+                                 ## Verdict\n\n\
+                                 Reject this run; the plan repairs the evidence chain (base\n\
+                                 858bbf9) instead of auditing it.\n\n\
+                                 - Decision: reject\n"
+                                .to_owned(),
+                        }),
+                    },
+                ),
+                (
+                    MERGED.to_owned(),
+                    runs::LatestOutcome {
+                        status: "accepted".to_owned(),
+                        escalation: None,
+                        // D11: a ruling whose document the store does not
+                        // have — the panel owes the honest dash and the
+                        // pointer, never a guess at the reason.
+                        disposition: Some(runs::DispositionFacts {
+                            author: "operator/mario-guerra".to_owned(),
+                            artifact_digest: format!("sha256:{}", "c3".repeat(32)),
+                            resolves_evidence_seq: 311,
+                            rationale: String::new(),
+                        }),
+                    },
+                ),
+            ])
+        }
+
+        fn index_html(rows: &[RunSummary], owed: usize) -> String {
+            let now = test_now();
+            let facts = [
+                fact("architect", "report", 1, 1_766_992_805, 1_766_992_850),
+                fact("critique", "hold", 2, 1_766_992_860, 1_766_992_900),
+            ];
+            let mut progress_of = HashMap::new();
+            for summary in rows {
+                if summary.queue == Queue::Terminal {
+                    continue;
+                }
+                if let Some(progress) = run_progress(summary, &facts, &[], now) {
+                    progress_of.insert(summary.request_id.clone(), progress);
+                }
+            }
+            let mut views = lineage_rows(rows, None, now, &progress_of);
+            // D10: the recorded outcomes the preview panels explain —
+            // exactly the shape the batched envelope read hands the
+            // handler, so a fixture row previews what a live row would.
+            attach_previews(&mut views, &fixture_outcomes());
+            IndexTemplate::assemble(
+                IndexFacts {
+                    depths: QueueDepths::tally(rows),
+                    filter_label: "all",
+                    view: "all",
+                    owed,
+                    unreadable: 0,
+                    records: 1_284,
+                    pipelines: rows.len(),
+                    first_pass_yield: Some(kpi::FirstPassYield {
+                        go_count: 3,
+                        first_reviews: 4,
+                    }),
+                    factory_spend: present::format_usd(412.80),
+                },
+                views,
+            )
+            .render()
+            .expect("index fixture renders")
+        }
+
+        /// AC2: the listing renders all five row states, the MERGED
+        /// stamp, the KPI band, the segmented filters and the focal
+        /// your-move card — the mockup's whole index inventory.
+        #[test]
+        fn index_fixture_covers_every_row_state() {
+            let rows = listing();
+            let html = index_html(&rows, 2);
+            for state in ["inflight", "yourmove", "merged", "terminal"] {
+                assert!(
+                    html.contains(&format!("data-state=\"{state}\"")),
+                    "the {state} row state renders: {html}"
+                );
+            }
+            assert_eq!(
+                html.matches("<a class=\"row\"").count(),
+                6,
+                "one row per pipeline — the re-run's generation folds in"
+            );
+            assert_eq!(
+                html.matches("data-state=\"yourmove\"").count(),
+                3,
+                "the escalated row, the awaiting row and the re-run whose \
+                 newest generation stopped all owe the operator"
+            );
+            // D8: every row names a different pipeline. The two rows of
+            // MAMBO-8-01 are told apart by their ordinal and short id.
+            let identities: Vec<&str> = html
+                .split("<span class=\"id\" title=\"")
+                .skip(1)
+                .filter_map(|chunk| chunk.split_once("\">"))
+                .filter_map(|(_, rest)| rest.split('<').next())
+                .collect();
+            assert_eq!(identities.len(), 6, "every row renders an identity line");
+            let mut unique = identities.clone();
+            unique.sort_unstable();
+            unique.dedup();
+            assert_eq!(
+                unique.len(),
+                identities.len(),
+                "no two rows render the same identity: {identities:?}"
+            );
+            assert!(identities.contains(&"MAMBO-8-01 · run 1 · 0193c9e4"));
+            assert!(identities.contains(&"MAMBO-8-01 · run 2 · 01a256dc"));
+            // D9: the re-run's row states its newest generation's stop,
+            // not the plan row's in-flight queue state.
+            let rerun = html
+                .split("<a class=\"row\"")
+                .find(|chunk| chunk.contains("run 2 · 01a256dc"))
+                .expect("the re-run row renders");
+            assert!(
+                rerun.contains("data-state=\"yourmove\"") && rerun.contains("Escalated</span>"),
+                "the row tells the run page's story: {rerun}"
+            );
+            // The escalated row is vermilion; the plain your-move row is
+            // amber. Both are your-move states, only one is a refusal.
+            // The names are the mockup's (AC2/B5).
+            assert!(html.contains("class=\"pill escalated\""));
+            assert!(html.contains("</span>Escalated</span>"));
+            assert!(html.contains("class=\"pill yourmove\""));
+            assert!(html.contains("</span>Ratification</span>"));
+            assert!(html.contains("class=\"pill working\""));
+            assert!(html.contains("</span>Working</span>"));
+            assert!(html.contains("class=\"stamp-merged\""));
+            assert!(html.contains(">MERGED</span>"));
+            assert_eq!(
+                html.matches("stamp-merged").count(),
+                1,
+                "only the merged pipeline is stamped"
+            );
+            // The KPI band, the segmented filters, the live region.
+            // B3: the mockup's four cards, in the mockup's order.
+            assert_eq!(html.matches("<div class=\"kpi").count(), 4);
+            for (position, label) in [
+                "Evidence chain",
+                "First-pass yield",
+                "Operator time / ticket",
+                "Spend today",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let found = html.find(label).expect("every mockup KPI card renders");
+                assert!(
+                    html[..found].matches("<div class=\"kpi").count() == position + 1,
+                    "{label} is KPI card {}",
+                    position + 1
+                );
+            }
+            assert_eq!(html.matches("data-filter=\"").count(), 5);
+            assert!(html.contains("id=\"filter-status\""));
+            // The focal your-move card with its copyable command.
+            assert!(html.contains("<section class=\"yourmove\" data-href="));
+            assert!(html.contains("Needs your move"));
+            assert!(html.contains("class=\"copy\" data-copy="));
+            // B2/B6: the owed tally lives on the filter segment, not in
+            // a pill inside the focal card.
+            // D9: the tab count counts the reconciled states, so it can
+            // never contradict the rows it counts.
+            assert!(html.contains("Your move<span class=\"n\">3</span>"));
+            write_fixture("index.html", &html);
+        }
+
+        /// AC2: with nothing owed, the focal card states so plainly —
+        /// the quiet, neutral empty state, never an amber prompt.
+        #[test]
+        fn index_fixture_renders_the_nothing_owed_state() {
+            let rows = vec![
+                row(
+                    INFLIGHT,
+                    Queue::InFlight,
+                    runs::SubStatus::Planning,
+                    "docs/tickets/phase-8/MAMBO-8-01-factory-floor-dashboard.md",
+                    "plan",
+                ),
+                row(
+                    MERGED,
+                    Queue::Terminal,
+                    runs::SubStatus::Completed,
+                    "docs/tickets/phase-7/MAMBO-7-11-transcript-window.md",
+                    "feature",
+                ),
+            ];
+            let html = index_html(&rows, 0);
+            assert!(html.contains("<section class=\"yourmove clear\">"));
+            assert!(html.contains("Nothing is waiting on you"));
+            assert!(
+                !html.contains("class=\"copy\""),
+                "no command is offered when none is owed"
+            );
+            assert!(
+                !html.contains("data-state=\"yourmove\""),
+                "no row claims the operator's attention"
+            );
+            write_fixture("index-nothing-owed.html", &html);
+        }
+
+        /// The run fixture: a plan pipeline that dispatched execution,
+        /// is held at review, and owes the operator a disposition.
+        fn run_html() -> String {
+            let now = test_now();
+            let mut plan = row(
+                INFLIGHT,
+                Queue::Escalated,
+                runs::SubStatus::EscalationGate("review".to_owned()),
+                "docs/tickets/phase-8/MAMBO-8-01-factory-floor-dashboard.md",
+                "plan",
+            );
+            plan.evidence_record_count = 41;
+            let detail = RunDetail {
+                summary: plan.clone(),
+                events: vec![
+                    stage_event(
+                        "evidence-envelope.v1",
+                        vec!["critique: unpinned dependency left-pad".to_owned()],
+                        vec![format!("sha256:{}", "a".repeat(64))],
+                    ),
+                    TimelineEvent::Escalation {
+                        at: Utc.timestamp_opt(1_766_992_880, 0).unwrap(),
+                        gate: "review".to_owned(),
+                        iterations: 2,
+                        defects: vec!["review: boundary unchecked in src/lib.rs".to_owned()],
+                        disposition: None,
+                    },
+                ],
+                spend: RunSpend {
+                    cost_usd: 4.21,
+                    input_tokens: 409_990,
+                    cached_input_tokens: 12_000,
+                    output_tokens: 8_132,
+                    invocations: 19,
+                },
+            };
+            let facts = [
+                fact("architect", "report", 1, 1_766_992_805, 1_766_992_850),
+                fact("critique", "hold", 2, 1_766_992_860, 1_766_992_900),
+            ];
+            let mut progress_of = HashMap::new();
+            if let Some(progress) = run_progress(&plan, &facts, &[], now) {
+                progress_of.insert(plan.request_id.clone(), progress);
+            }
+            let attempts = HashMap::from([(
+                plan.request_id.clone(),
+                vec![
+                    test_rollup(
+                        "architect",
+                        1,
+                        Some("report"),
+                        now - chrono::Duration::seconds(195),
+                        Some(now - chrono::Duration::seconds(150)),
+                        Some(2.11),
+                    ),
+                    test_rollup(
+                        "critique",
+                        2,
+                        Some("hold"),
+                        now - chrono::Duration::seconds(140),
+                        Some(now - chrono::Duration::seconds(100)),
+                        Some(2.10),
+                    ),
+                ],
+            )]);
+            let heartbeats = HashMap::from([(
+                plan.request_id.clone(),
+                vec![test_beat(
+                    "stage-critique-2",
+                    6,
+                    2.10,
+                    now - chrono::Duration::seconds(18),
+                )],
+            )]);
+            // D4/D5: the recorded transcripts and the intake shape
+            // advisory, so the review artifact carries the row
+            // affordance and the plain-language footnote.
+            let transcripts = HashMap::from([(
+                plan.request_id.clone(),
+                vec![
+                    TranscriptLink {
+                        stage_id: "stage-critique-2".to_owned(),
+                        stage_name: "critique".to_owned(),
+                        attempt: 2,
+                        open: false,
+                        chunks: 201,
+                    },
+                    TranscriptLink {
+                        stage_id: "stage-tooling-0".to_owned(),
+                        stage_name: "tooling".to_owned(),
+                        attempt: 0,
+                        open: false,
+                        chunks: 88,
+                    },
+                ],
+            )]);
+            let shape = shape::ShapeAdvisoryView {
+                recommendation: "single-pipeline".to_owned(),
+                signals: vec!["single-surface".to_owned(), "bounded-scope".to_owned()],
+            };
+            DetailTemplate {
+                run: DetailView::from_detail(&detail, &[], &progress_of, &[], now)
+                    .with_live(&heartbeats, now)
+                    .with_attempts(&attempts, now)
+                    .with_transcripts(&transcripts)
+                    .with_shape(Some(shape))
+                    .with_floor(),
+            }
+            .render()
+            .expect("run fixture renders")
+        }
+
+        /// AC3: the run view renders the flow, the stage inspector with
+        /// its focus target and controls, the server-rendered evidence
+        /// panels behind it, the attempt records and the right rail —
+        /// and the three surfaces state the same facts.
+        #[test]
+        fn run_fixture_covers_the_flow_inspector_and_rail() {
+            let html = run_html();
+            // C1: the mockup's two-plane anatomy, its inspector and
+            // its rail — the element names are the mockup's.
+            assert!(html.contains("<div class=\"card flow-card\">"));
+            assert!(html.contains("<div class=\"plane-group\">"));
+            assert!(html.contains("class=\"plane-label\""));
+            assert!(html.contains("class=\"stage linked"));
+            assert!(html.contains("data-stage-key=\""));
+            assert!(html.contains("aria-controls=\"inspector\""));
+            assert!(html.contains("aria-expanded=\"false\""));
+            assert!(html.contains("id=\"inspector\""));
+            assert!(
+                html.contains("tabindex=\"-1\""),
+                "the inspector is a focus target"
+            );
+            assert!(html.contains("class=\"insp-close\""));
+            assert!(html.contains("<details class=\"stage-detail\""));
+            assert!(html.contains("<details class=\"attempt\""));
+            assert!(html.contains("<div class=\"tl\">"));
+            assert!(html.contains("<aside class=\"rail\">"));
+            assert!(html.contains("class=\"spend-big\""));
+            assert!(html.contains("class=\"legend\""));
+            // Three-surface consistency: the critique verdict the flow
+            // node carries is the verdict the inspector states and the
+            // verdict the attempt record shows.
+            assert!(
+                html.matches("class=\"pill hold\"").count() >= 3,
+                "flow panel, evidence list and attempt row agree: {html}"
+            );
+            // D2: the escalation card, and the your-move link that
+            // opens it rather than dumping the operator in the timeline.
+            assert!(html.contains("id=\"escalation\""));
+            assert!(html.contains("Stopped at gate review"));
+            assert!(html.contains("boundary unchecked in src/lib.rs"));
+            assert!(
+                html.contains("href=\"#escalation\">Open escalation detail →"),
+                "the your-move link opens the card, not the timeline"
+            );
+            // D4: the transcript rows are links and look like links.
+            assert!(html.contains("<a class=\"trow\""));
+            assert!(html.contains("<span class=\"chev\" aria-hidden=\"true\">›</span>"));
+            // D5: the shape advisory reads as a sentence, demoted to a
+            // footnote, with the pill kept.
+            assert!(html.contains("class=\"card shape-foot\""));
+            assert!(html.contains(
+                "At intake the classifier suggested this ticket run as a single pipeline."
+            ));
+            assert!(html.contains("Advisory only"));
+            assert!(!html.contains("intake-time recommendation"));
+            write_fixture("run.html", &html);
+        }
+
+        /// AC5: every surface is complete with scripting off. The
+        /// inspector's facts are server-rendered `<details>`, the
+        /// filters are real links, the timeline drills down natively,
+        /// and the polling fallback is a `<noscript>` meta refresh.
+        #[test]
+        fn fixtures_are_complete_without_scripting() {
+            let index = index_html(&listing(), 2);
+            let run = run_html();
+            // Polling degrades to a meta refresh — and only inside
+            // <noscript>, so the client and the fallback never both
+            // drive the page. An escalated run is parked on a human, so
+            // it does not refresh at all (the standing rule).
+            assert!(index.contains("<noscript><meta http-equiv=\"refresh\" content=\"30\">"));
+            assert!(
+                !run.contains("http-equiv=\"refresh\""),
+                "a run parked on the operator does not poll"
+            );
+            assert!(index.contains("<script src=\"/assets/live.js\" defer></script>"));
+            for segment in ["all", "inflight", "yourmove", "merged", "terminal"] {
+                assert!(
+                    index.contains(&format!("href=\"/?view={segment}\"")),
+                    "the {segment} filter degrades to a link"
+                );
+            }
+            assert!(
+                run.contains("<details class=\"stage-detail\""),
+                "stage evidence needs no script"
+            );
+            assert!(
+                run.contains("<div class=\"ev-detail\">"),
+                "the timeline's detail is server-rendered, visible with no script"
+            );
+            assert!(
+                !run.contains("html.js .ev"),
+                "the collapse is a stylesheet rule, applied only when js is on"
+            );
+            assert!(
+                run.contains("<details class=\"attempt\""),
+                "attempt records drill down natively"
+            );
+            // Nothing is behind a click handler alone: every stage node
+            // that opens the inspector is also a real anchor.
+            let mut cursor = 0;
+            while let Some(found) = run[cursor..].find("class=\"stage linked") {
+                let start = cursor + found;
+                let tag_start = run[..start].rfind('<').expect("element start");
+                assert!(
+                    run[tag_start..start].starts_with("<a "),
+                    "an operable stage is an anchor, not a div"
+                );
+                cursor = start + 1;
+            }
+        }
+
+        /// MAMBO-8-01 D1/D2 fixture: the live defect the operator
+        /// found — a pipeline whose queue row still says
+        /// `execution-dispatched` while its newest generation has
+        /// escalated and gone silent. One reconciled headline, and the
+        /// escalation card that says what the gate actually refused.
+        fn run_escalated_html() -> String {
+            let now = test_now();
+            let mut plan = row(
+                INFLIGHT,
+                Queue::InFlight,
+                runs::SubStatus::ExecutionDispatched,
+                "docs/tickets/phase-3/MAMBO-3-46-provision-tooling.md",
+                "plan",
+            );
+            plan.evidence_record_count = 63;
+            // The last signal is a day old: the stage is stalled, not
+            // quietly working.
+            plan.last_activity_at = now - chrono::Duration::hours(26);
+            let plan_detail = RunDetail {
+                summary: plan.clone(),
+                events: vec![stage_event(
+                    "evidence-envelope.v1",
+                    Vec::new(),
+                    vec![format!("sha256:{}", "c".repeat(64))],
+                )],
+                spend: RunSpend {
+                    cost_usd: 6.40,
+                    input_tokens: 512_000,
+                    cached_input_tokens: 24_000,
+                    output_tokens: 9_900,
+                    invocations: 27,
+                },
+            };
+            let mut child = row(
+                EXEC_GEN,
+                Queue::Escalated,
+                runs::SubStatus::EscalationGate("code".to_owned()),
+                "docs/tickets/phase-3/MAMBO-3-46-provision-tooling.md",
+                "execute",
+            );
+            child.parent_request_id = Some(plan.request_id.clone());
+            child.last_activity_at = now - chrono::Duration::hours(26);
+            let child_detail = RunDetail {
+                summary: child.clone(),
+                events: vec![TimelineEvent::Escalation {
+                    at: now - chrono::Duration::hours(26),
+                    gate: "code".to_owned(),
+                    iterations: 1,
+                    defects: vec![
+                        "stage-failure (Tooling): provision failed: toolchain image \
+                         `rust:1.84-slim` is not available in the execution sandbox"
+                            .to_owned(),
+                    ],
+                    disposition: None,
+                }],
+                spend: RunSpend {
+                    cost_usd: 1.90,
+                    input_tokens: 88_000,
+                    cached_input_tokens: 0,
+                    output_tokens: 2_100,
+                    invocations: 7,
+                },
+            };
+            // The newest recorded stage ended 26 hours ago: the
+            // pipeline is stalled, not quietly working.
+            let facts = [fact("architect", "report", 1, 1_766_899_000, 1_766_899_400)];
+            let mut progress_of = HashMap::new();
+            for summary in [&plan, &child] {
+                if let Some(progress) = run_progress(summary, &facts, &[], now) {
+                    progress_of.insert(summary.request_id.clone(), progress);
+                }
+            }
+            DetailTemplate {
+                run: DetailView::from_detail(
+                    &plan_detail,
+                    std::slice::from_ref(&child_detail),
+                    &progress_of,
+                    &facts,
+                    now,
+                )
+                .with_floor(),
+            }
+            .render()
+            .expect("escalated run fixture renders")
+        }
+
+        /// D1/D2: one reconciled headline — the newest generation's
+        /// recorded escalation outranks the queue's in-flight row, the
+        /// "no action needed" sentence does not render, and the
+        /// escalation card states the gate, the iteration count and the
+        /// defect verbatim.
+        #[test]
+        fn run_fixture_reconciles_a_stopped_generation_and_names_its_defects() {
+            let html = run_escalated_html();
+            assert!(
+                html.contains("Escalated — code</span>"),
+                "the header badge reports the stopped generation: {html}"
+            );
+            assert!(
+                !html.contains("no action needed"),
+                "a stopped, silent pipeline is never 'working, no action needed'"
+            );
+            assert_eq!(
+                html.matches("class=\"pill working run-state\"").count(),
+                0,
+                "no second, contradicting status badge"
+            );
+            assert!(html.contains("has stopped: escalated at gate code."));
+            // The dashboard's standing relative-age vocabulary renders
+            // 26 hours as "1d"; the badge says the pipeline is stalled
+            // and how long it has been silent in that same vocabulary.
+            assert!(html.contains("Silent since: stalled, silent 1d."));
+            // The escalation card, in the mockup's defect grammar.
+            assert!(html.contains("id=\"escalation\""));
+            assert!(html.contains("Stopped at gate code"));
+            assert!(html.contains("<div class=\"defect\"><span class=\"tag\">D1</span>"));
+            assert!(html.contains("toolchain image"));
+            // The plan row still reads as working, so the page has no
+            // your-move card of its own: the escalation card carries
+            // the disposition command for the generation that owes it.
+            assert!(html.contains(&format!("mambo escalation resolve {EXEC_GEN}")));
+            write_fixture("run-escalated.html", &html);
+        }
+
+        /// MAMBO-8-01 D3 fixture: a rejected pipeline — the recorded
+        /// decision, its author, the rationale artifact behind it and
+        /// the escalation defects the rejection answered.
+        fn run_rejected_html() -> String {
+            let now = test_now();
+            let mut plan = row(
+                STOPPED,
+                Queue::Terminal,
+                runs::SubStatus::Rejected,
+                "docs/tickets/phase-7/MAMBO-7-12-heartbeat-probe.md",
+                "plan",
+            );
+            plan.evidence_record_count = 28;
+            let digest = format!("sha256:{}", "b".repeat(64));
+            let detail = RunDetail {
+                summary: plan.clone(),
+                events: vec![
+                    TimelineEvent::Escalation {
+                        at: Utc.timestamp_opt(1_766_992_860, 0).unwrap(),
+                        gate: "review".to_owned(),
+                        iterations: 3,
+                        defects: vec![
+                            "review: the probe writes to the evidence table on a read path"
+                                .to_owned(),
+                            "review: no bound on the heartbeat batch size".to_owned(),
+                        ],
+                        disposition: None,
+                    },
+                    TimelineEvent::Disposition {
+                        at: Utc.timestamp_opt(1_766_992_940, 0).unwrap(),
+                        artifact_digest: digest,
+                        author: "mario".to_owned(),
+                        resolves_evidence_seq: 27,
+                        resolves_record_hash: format!("sha256:{}", "d".repeat(64)),
+                        record_status: "rejected".to_owned(),
+                    },
+                ],
+                spend: RunSpend {
+                    cost_usd: 2.65,
+                    input_tokens: 190_000,
+                    cached_input_tokens: 4_000,
+                    output_tokens: 5_400,
+                    invocations: 11,
+                },
+            };
+            let mut run = DetailView::from_detail(&detail, &[], &HashMap::new(), &[], now);
+            // The handler reads the rationale artifact by digest; the
+            // fixture states the same contract without a database.
+            if run.rationale_digest().is_some() {
+                run = run.with_rationale(
+                    "Rejected: the probe's write path is not acceptable on a read-only \
+                     surface.\n\nThe batch bound is a real defect and must be fixed before \
+                     this ticket is resubmitted.",
+                );
+            }
+            DetailTemplate { run }
+                .render()
+                .expect("rejected run fixture renders")
+        }
+
+        /// D3: a rejected pipeline says why — decision, author and the
+        /// stored rationale — and still shows the defects the rejection
+        /// answered.
+        #[test]
+        fn run_fixture_renders_the_disposition_and_its_rationale() {
+            let html = run_rejected_html();
+            assert!(html.contains("id=\"disposition\""));
+            assert!(html.contains("author <b>mario</b>"));
+            assert!(html.contains("resolves seq <b>27</b>"));
+            assert!(html.contains("write path is not acceptable on a read-only surface."));
+            assert!(
+                html.contains(&format!("/artifacts/sha256:{}", "b".repeat(64))),
+                "the full rationale artifact is one click away"
+            );
+            // D3: the pre-disposition escalation is still on the page.
+            assert!(html.contains("id=\"escalation\""));
+            assert!(html.contains("no bound on the heartbeat batch size"));
+            // D7: state and sub-status are the same word, so the badge
+            // says it once.
+            assert!(html.contains("run-state\">Rejected</span>"));
+            assert!(!html.contains("Rejected — rejected"));
+            write_fixture("run-rejected.html", &html);
+        }
+
+        /// D6: the re-armed shape the live factory showed — a pipeline
+        /// the operator ruled on, re-armed, and now running again. The
+        /// decision lives on the record that carried it; the run's
+        /// current queue sub-status (`execution-dispatched`) is a
+        /// different fact entirely.
+        fn run_rearmed_html() -> String {
+            let now = test_now();
+            let mut plan = row(
+                RERUN,
+                Queue::InFlight,
+                runs::SubStatus::ExecutionDispatched,
+                "docs/tickets/phase-8/MAMBO-8-01-factory-floor-dashboard.md",
+                "plan",
+            );
+            plan.evidence_record_count = 499;
+            let digest = format!("sha256:{}", "e".repeat(64));
+            let detail = RunDetail {
+                summary: plan.clone(),
+                events: vec![
+                    TimelineEvent::Escalation {
+                        at: Utc.timestamp_opt(1_766_992_820, 0).unwrap(),
+                        gate: "code".to_owned(),
+                        iterations: 1,
+                        defects: vec![
+                            "stage-failure (Tooling): provision failed: toolchain image is \
+                             not available in the execution sandbox"
+                                .to_owned(),
+                        ],
+                        disposition: None,
+                    },
+                    TimelineEvent::Disposition {
+                        at: Utc.timestamp_opt(1_766_992_900, 0).unwrap(),
+                        artifact_digest: digest,
+                        author: "mario".to_owned(),
+                        resolves_evidence_seq: 499,
+                        resolves_record_hash: format!("sha256:{}", "f".repeat(64)),
+                        // The ruling as the disposition-bearing record
+                        // states it — not the run's live queue row.
+                        record_status: "accepted".to_owned(),
+                    },
+                ],
+                spend: RunSpend {
+                    cost_usd: 8.10,
+                    input_tokens: 640_000,
+                    cached_input_tokens: 31_000,
+                    output_tokens: 12_200,
+                    invocations: 34,
+                },
+            };
+            let mut run = DetailView::from_detail(&detail, &[], &HashMap::new(), &[], now);
+            if run.rationale_digest().is_some() {
+                run = run.with_rationale(
+                    "REJECT (re-arm): the provision failure is an environment defect, not a \
+                     plan defect.\n\nRe-arm execution on a sandbox that carries the \
+                     toolchain image; the plan stands.",
+                );
+            }
+            run.summary.with_identity(Some(&(2, 2)));
+            DetailTemplate { run }
+                .render()
+                .expect("re-armed run fixture renders")
+        }
+
+        /// D6: the disposition pill names the decision the
+        /// disposition-bearing record states, never the run's current
+        /// queue sub-status; D8: the run page echoes the index ordinal.
+        #[test]
+        fn run_fixture_names_the_recorded_decision_not_the_queue_row() {
+            let html = run_rearmed_html();
+            assert!(html.contains("id=\"disposition\""));
+            assert!(
+                html.contains("Recorded decision"),
+                "the disposition card renders"
+            );
+            assert!(
+                html.contains("class=\"pill resolved\">accepted</span>"),
+                "the pill states the record's own ruling: {html}"
+            );
+            assert!(
+                !html.contains(">execution-dispatched</span>"),
+                "the live queue sub-status is never rendered as a decision"
+            );
+            // The escalation the ruling answered is settled by it, so the
+            // card no longer asks for a move it already got.
+            assert!(!html.contains("mambo escalation resolve"));
+            // D8: the same identity the index row renders.
+            assert!(html.contains("run <b>2 of 2</b>"));
+            // D3 still holds: the rationale is on the page.
+            assert!(html.contains("the provision failure is an environment defect"));
+            write_fixture("run-rearmed.html", &html);
+        }
+
+        /// AC9: both themes ship as token sets and the toggle is a real
+        /// control with an accessible name on every page.
+        #[test]
+        fn fixtures_carry_the_theme_toggle_and_bootstrap() {
+            for html in [index_html(&listing(), 2), run_html()] {
+                assert!(html.contains("data-theme-set=\"dark\""));
+                assert!(html.contains("data-theme-set=\"light\""));
+                assert!(html.contains("aria-label=\"Color theme\""));
+                assert!(
+                    html.contains("localStorage.getItem('mambo-theme')"),
+                    "the stored choice is applied before first paint"
+                );
+            }
+        }
     }
 }

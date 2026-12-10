@@ -13,7 +13,7 @@
 {% block refresh %}{% if view.open %}<meta http-equiv="refresh" content="10">{% endif %}{% endblock %}
 
 {% block content %}
-<h1>Stage — <span class="badge {{ view.role_class }}">{{ view.role_label }}</span> <span class="mono stage-raw">{{ view.stage_name }}</span> <span class="badge badge-sub">attempt {{ view.attempt }}</span> <span class="badge {{ view.outcome_class }}">{{ view.outcome }}</span></h1>
+<h1>Stage — <span class="pill {{ view.role_class }}">{{ view.role_label }}</span> <span class="mono stage-raw">{{ view.stage_name }}</span> <span class="pill">attempt {{ view.attempt }}</span> <span class="pill {{ view.outcome_class }}">{{ view.outcome }}</span></h1>
 <p class="lineage">run <a class="mono" href="/runs/{{ view.request_id|urlencode_strict }}" title="{{ view.request_id }}">{{ view.request_id_short }}</a></p>
 <p class="run-action">{% call prog::banner(view.banner) %}{% endcall %}</p>
 {% call tview::pipeline(view.pipeline.as_slice(), view.request_id) %}{% endcall %}
@@ -21,11 +21,11 @@
 <div class="table-wrap">
 <table>
   <tbody>
-    <tr><th>stage</th><td><span class="mono">{{ view.stage_name }}</span> <span class="badge {{ view.role_class }}">{{ view.role_label }}</span></td></tr>
+    <tr><th>stage</th><td><span class="mono">{{ view.stage_name }}</span> <span class="pill {{ view.role_class }}">{{ view.role_label }}</span></td></tr>
     <tr><th>attempt</th><td class="num">{{ view.attempt }}</td></tr>
     <tr><th>kind</th><td>{{ view.kind }}</td></tr>
     <tr><th>harness</th><td>{{ view.harness }}</td></tr>
-    <tr><th>outcome</th><td><span class="badge {{ view.outcome_class }}">{{ view.outcome }}</span></td></tr>
+    <tr><th>outcome</th><td><span class="pill {{ view.outcome_class }}">{{ view.outcome }}</span></td></tr>
     <tr><th>dispatched</th><td><span title="{{ view.dispatched_at }}">{{ view.dispatched_age }}</span> — {{ view.dispatched_at }}</td></tr>
     <tr><th>completed</th><td>{% if !view.completed_age.is_empty() %}<span title="{{ view.completed_at }}">{{ view.completed_age }}</span> — {{ view.completed_at }}{% else %}-{% endif %}</td></tr>
     <tr><th>cost</th><td class="num">{{ view.cost }}</td></tr>
@@ -59,7 +59,7 @@
   <div class="md">{{ markdown|safe }}</div>
   {% endif %}
   {% if let Some(findings) = artifact.findings %}
-  <p>verdict <span class="badge {{ findings.verdict_class }}">{{ findings.verdict }}</span></p>
+  <p>verdict <span class="pill {{ findings.verdict_class }}">{{ findings.verdict }}</span></p>
   {% if findings.malformed %}
   <p class="muted">The findings payload did not match the expected shape; it is rendered best-effort below.</p>
   {% endif %}
@@ -71,7 +71,7 @@
       <tr><td colspan="3" class="empty">No findings recorded.</td></tr>
       {% else %}
       {% for row in findings.rows %}
-      <tr><td><span class="badge {{ row.severity_class }}">{{ row.severity }}</span></td><td class="mono">{{ row.location }}</td><td>{{ row.summary }}</td></tr>
+      <tr><td><span class="pill {{ row.severity_class }}">{{ row.severity }}</span></td><td class="mono">{{ row.location }}</td><td>{{ row.summary }}</td></tr>
       {% endfor %}
       {% endif %}
     </tbody>
