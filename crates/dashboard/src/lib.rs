@@ -2125,6 +2125,11 @@ struct DetailView {
     /// SALSA-3-42: one link per probabilistic stage with persisted
     /// transcript chunks. Empty renders nothing.
     transcripts: Vec<TranscriptLinkView>,
+    /// The chain's recorded stages by stage id — the label source for
+    /// transcript links whose stage wrote no `execution_operations` row
+    /// (program-chain stages): name and attempts from the stage record;
+    /// absence means the stage has not completed yet.
+    stage_lookup: HashMap<String, (String, u64)>,
     /// MAMBO-6-07: the advisory ticket-shape recommendation submission
     /// recorded as request measures, rendered read-only. `None` (no
     /// recorded measures, or a schema without the table) renders
@@ -2305,6 +2310,9 @@ struct RailView {
     execution_pct: u8,
     /// Whether the pipeline has two planes to split.
     split: bool,
+    /// A program chain spends on one chain across its phases — it has no
+    /// plan/execution planes, so the rail claims no split at all.
+    program: bool,
     /// Allowlisted semantic class for the evidence readout.
     chain_class: &'static str,
     chain_label: String,
@@ -2337,6 +2345,24 @@ impl DetailView {
         // events merge into one time-ordered timeline (newest first),
         // each entry labeled with its plane — every entry of every plane,
         // none dropped. Without children the timeline is unchanged.
+        // A program chain's events split at Gate P: everything up to and
+        // including the ratification's consumption belongs to the PRD
+        // phase, everything after it to the decomposition (DAG) phase.
+        // The consumption instant is the dispatch of the decomposition
+        // run — the chain's only consumption until Gate D.
+        let program = detail.summary.workflow_type == "program";
+        let gate_p_at: Option<DateTime<Utc>> = if program {
+            detail
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    TimelineEvent::Consumption { at, .. } => Some(*at),
+                    _ => None,
+                })
+                .min()
+        } else {
+            None
+        };
         let events: Vec<TimelineEntryView> = if children.is_empty() {
             detail
                 .events
@@ -2351,6 +2377,11 @@ impl DetailView {
                     plane: String::new(),
                     plane_tag: if detail.summary.workflow_type == "execute" {
                         "EXEC"
+                    } else if program {
+                        match gate_p_at {
+                            Some(boundary) if event_at(event) > boundary => "DAG",
+                            _ => "PRD",
+                        }
                     } else {
                         "PLAN"
                     },
@@ -2478,6 +2509,19 @@ impl DetailView {
             pipeline_spend,
             attempts: Vec::new(),
             transcripts: Vec::new(),
+            stage_lookup: detail
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    TimelineEvent::Stage {
+                        stage_id,
+                        name,
+                        attempts,
+                        ..
+                    } => Some((stage_id.clone(), (name.clone(), *attempts))),
+                    _ => None,
+                })
+                .collect(),
             shape: None,
             flow: Vec::new(),
             inspector_key: String::new(),
@@ -2499,6 +2543,7 @@ impl DetailView {
                 plan_pct: 0,
                 execution_pct: 0,
                 split: false,
+                program,
                 chain_class: "",
                 chain_label: String::new(),
                 records: detail.summary.evidence_record_count,
@@ -2573,9 +2618,13 @@ impl DetailView {
     /// inlined child (one batched read, AC5). Runs without transcript
     /// rows keep the existing layout unchanged.
     fn with_transcripts(mut self, links: &HashMap<String, Vec<TranscriptLink>>) -> Self {
-        self.transcripts = transcript_link_views(&self.summary.request_id, links);
+        self.transcripts =
+            transcript_link_views(&self.summary.request_id, links, &self.stage_lookup);
         for child in &mut self.children {
-            child.transcripts = transcript_link_views(&child.summary.request_id, links);
+            // Execution children always write operation rows, so their
+            // links carry their own labels; no chain lookup is needed.
+            child.transcripts =
+                transcript_link_views(&child.summary.request_id, links, &HashMap::new());
         }
         self.with_floor()
     }
@@ -2691,10 +2740,9 @@ impl DetailView {
     fn attach_transcripts(&mut self) {
         fn fold(rows: &mut [AttemptView], links: &mut Vec<TranscriptLinkView>) {
             links.retain(|link| {
-                let Some(row) = rows
-                    .iter_mut()
-                    .find(|row| row.stage_name == link.stage_name && row.attempt == link.attempt)
-                else {
+                let Some(row) = rows.iter_mut().find(|row| {
+                    row.stage_name == link.stage_name && Some(row.attempt) == link.attempt
+                }) else {
                     return true;
                 };
                 row.transcript_href = format!(
@@ -2874,6 +2922,41 @@ impl DetailView {
                 &own,
                 true,
             )];
+        }
+        // A program chain runs two phases on one evidence chain: PRD
+        // (intake → Gate P) and decomposition (architect → Gate D). The
+        // current phase's plane carries the live segments, events, and
+        // inspector panels; the other phase renders as plain chips — done
+        // when ratification already happened, pending when it hasn't —
+        // because the newest envelope holds no facts for it. Distinct key
+        // prefixes keep the critique/revise nodes of the two phases apart.
+        if self.summary.workflow_type == "program" {
+            if own.is_empty() {
+                return Vec::new();
+            }
+            let id = present::short_request_id(&self.summary.request_id);
+            if progress::is_decomposition_strip(&own) {
+                return vec![
+                    plain_flow_plane(
+                        "PRD plane",
+                        "ratified at Gate P".to_owned(),
+                        "",
+                        "prd",
+                        &progress::ratified_prd_segments(),
+                    ),
+                    self.flow_plane("Decomposition plane", id, "ratify", &own, false),
+                ];
+            }
+            return vec![
+                self.flow_plane("PRD plane", id, "", &own, false),
+                plain_flow_plane(
+                    "Decomposition plane",
+                    "awaiting Gate P".to_owned(),
+                    "ratify",
+                    "decomp",
+                    &progress::pending_decomposition_segments(),
+                ),
+            ];
         }
         let (plan_segments, exec_segments): (Vec<SegmentView>, Vec<SegmentView>) =
             if self.planes.is_empty() {
@@ -3138,7 +3221,10 @@ impl DetailView {
             .filter(|link| link.stage_name == segment.name)
         {
             links.push(floor::PanelLink {
-                label: format!("transcript attempt {}", link.attempt),
+                label: match link.attempt {
+                    Some(attempt) => format!("transcript attempt {attempt}"),
+                    None => "transcript".to_owned(),
+                },
                 href: format!(
                     "/runs/{}/stages/{}/transcript",
                     url_segment(&link.request_id),
@@ -3217,6 +3303,7 @@ impl DetailView {
             plan_pct,
             execution_pct,
             split,
+            program: self.summary.workflow_type == "program",
             chain_class: if unreadable { "unreadable" } else { "" },
             chain_label: if unreadable {
                 "envelope unreadable".to_owned()
@@ -3255,6 +3342,46 @@ impl DetailView {
     }
 }
 
+/// One plane of the flow with no evidence claims: plain chips carrying
+/// only the segment states — the program chain's *other* phase, whose
+/// facts the newest envelope no longer (or does not yet) hold. Nothing is
+/// linked and no inspector opens: there is no addressable evidence behind
+/// these nodes.
+fn plain_flow_plane(
+    label: &'static str,
+    id: String,
+    bridge: &'static str,
+    prefix: &str,
+    segments: &[SegmentView],
+) -> floor::FlowPlane {
+    let mut previous: Option<&'static str> = None;
+    let stages = segments
+        .iter()
+        .map(|segment| {
+            let state = floor::flow_state(segment, None);
+            let stage = floor::FlowStage {
+                key: format!("{prefix}-{}", segment.name),
+                name: segment.name.to_owned(),
+                state,
+                track: floor::track_for(previous),
+                sub: String::new(),
+                tip: segment.title.clone(),
+                href: format!("#stage-detail-{prefix}-{}", segment.name),
+                linked: false,
+                panel: None,
+            };
+            previous = Some(state);
+            stage
+        })
+        .collect();
+    floor::FlowPlane {
+        label,
+        id,
+        bridge,
+        stages,
+    }
+}
+
 /// Percent-encodes one URL path segment with the template layer's own
 /// `urlencode_strict` filter — the established link-escaping discipline,
 /// reused verbatim for the few hrefs the view model builds in Rust.
@@ -3273,12 +3400,13 @@ fn parse_money(value: &str) -> f64 {
 fn transcript_link_views(
     request_id: &str,
     links: &HashMap<String, Vec<TranscriptLink>>,
+    stage_lookup: &HashMap<String, (String, u64)>,
 ) -> Vec<TranscriptLinkView> {
     links
         .get(request_id)
         .into_iter()
         .flatten()
-        .map(|link| TranscriptLinkView::from_link(request_id, link))
+        .map(|link| TranscriptLinkView::from_link(request_id, link, stage_lookup))
         .collect()
 }
 
@@ -3292,22 +3420,57 @@ struct TranscriptLinkView {
     stage_name: String,
     role_label: String,
     role_class: &'static str,
-    attempt: i64,
+    /// `attempt N` when the attempt is known, empty otherwise — the
+    /// template renders it verbatim between separators.
+    attempt_note: String,
+    /// The operation row's attempt — the key that folds a link into its
+    /// attempt row. `None` without an operation row (program stages),
+    /// which never have attempt rows to fold into.
+    attempt: Option<i64>,
     open: bool,
     chunks: i64,
 }
 
 impl TranscriptLinkView {
-    fn from_link(request_id: &str, link: &TranscriptLink) -> Self {
-        let (role_label, role_class) = present::stage_role(&link.stage_name);
+    /// Labels one link. An operation row names the stage directly
+    /// (execution stages). Without one (program-chain stages), the
+    /// chain's own stage records resolve the id: a recorded stage
+    /// completed with that name and attempt count; an unrecorded one is
+    /// still running — never "closed", never an invented attempt 0.
+    fn from_link(
+        request_id: &str,
+        link: &TranscriptLink,
+        stage_lookup: &HashMap<String, (String, u64)>,
+    ) -> Self {
+        let (stage_name, attempt_note, open) = match &link.stage_name {
+            Some(name) => (
+                name.clone(),
+                format!("attempt {}", link.attempt.unwrap_or_default()),
+                link.open.unwrap_or_default(),
+            ),
+            None => match stage_lookup.get(&link.stage_id) {
+                Some((name, attempts)) => (
+                    name.clone(),
+                    if *attempts > 0 {
+                        format!("attempt {attempts}")
+                    } else {
+                        String::new()
+                    },
+                    false,
+                ),
+                None => ("stage".to_owned(), String::new(), true),
+            },
+        };
+        let (role_label, role_class) = present::stage_role(&stage_name);
         Self {
             request_id: request_id.to_owned(),
             stage_id: link.stage_id.clone(),
-            stage_name: link.stage_name.clone(),
+            stage_name,
             role_label,
             role_class,
+            attempt_note,
             attempt: link.attempt,
-            open: link.open,
+            open,
             chunks: link.chunks,
         }
     }
@@ -4906,6 +5069,137 @@ mod tests {
         }
         .render()
         .expect("detail template renders")
+    }
+
+    /// A mid-decomposition program chain: the timeline tags events PRD
+    /// before the Gate-P consumption and DAG after it, the flow card
+    /// carries both phase planes (the PRD plane plain and done, the
+    /// decomposition plane live), the rail claims no plan/execution
+    /// split, and transcript links without operation rows resolve their
+    /// labels from the chain's stage records — a recorded stage closes
+    /// under its name, an unrecorded one stays live.
+    #[test]
+    fn program_detail_view_is_phase_aware() {
+        let t = |offset: i64| Utc.timestamp_opt(1_766_992_800 + offset, 0).unwrap();
+        let mut program = uuid_summary(Queue::InFlight);
+        program.workflow_type = "program".to_owned();
+        program.sub_status = runs::SubStatus::Planning;
+        let stage = |stage_id: &str, name: &str, offset: i64| TimelineEvent::Stage {
+            at: t(offset),
+            stage_id: stage_id.to_owned(),
+            name: name.to_owned(),
+            stage_kind: "probabilistic".to_owned(),
+            verdict: "report".to_owned(),
+            verdict_kind: "report".to_owned(),
+            attempts: 1,
+            started_at: t(offset - 30),
+            ended_at: t(offset),
+            execution_plane: None,
+            defects: Vec::new(),
+            artifacts: Vec::new(),
+            model_invocations: Vec::new(),
+            spend: None,
+            schema_version: "evidence-envelope.v2".to_owned(),
+        };
+        let events = vec![
+            stage("sid-pm", "pm", 10),
+            TimelineEvent::Consumption {
+                at: t(50),
+                approval_id: "appr-1".to_owned(),
+                gate: "prd-ratification".to_owned(),
+                approved_digest: "sha256:abc".to_owned(),
+                consumer_key: "decomposition".to_owned(),
+                consumed_at: t(50),
+            },
+            stage("sid-architect", "architect", 80),
+        ];
+        let facts = vec![runs::StageFact {
+            name: "architect".to_owned(),
+            verdict: "report".to_owned(),
+            attempts: 1,
+            started_at: t(50),
+            ended_at: t(80),
+        }];
+        let progress = progress::run_progress(&program, &facts, &[], test_now())
+            .expect("program strip exists");
+        let progress_of = HashMap::from([(program.request_id.clone(), progress)]);
+        let detail = RunDetail {
+            summary: program.clone(),
+            events,
+            spend: RunSpend::zero(),
+        };
+        let links = HashMap::from([(
+            program.request_id.clone(),
+            vec![
+                TranscriptLink {
+                    stage_id: "sid-pm".to_owned(),
+                    stage_name: None,
+                    attempt: None,
+                    open: None,
+                    chunks: 12,
+                },
+                TranscriptLink {
+                    stage_id: "sid-live".to_owned(),
+                    stage_name: None,
+                    attempt: None,
+                    open: None,
+                    chunks: 3,
+                },
+            ],
+        )]);
+        let view = DetailView::from_detail(&detail, &[], &progress_of, &facts, test_now())
+            .with_transcripts(&links)
+            .with_floor();
+
+        // Timeline phase tags around the Gate-P consumption boundary.
+        let tag_of = |needle: &str| {
+            view.events
+                .iter()
+                .find(|entry| {
+                    entry
+                        .event
+                        .stage
+                        .as_ref()
+                        .is_some_and(|stage| stage.name == needle)
+                })
+                .expect("stage entry present")
+                .plane_tag
+        };
+        assert_eq!(tag_of("pm"), "PRD");
+        assert_eq!(tag_of("architect"), "DAG");
+
+        // Two phase planes: the ratified PRD plane is plain and done,
+        // the decomposition plane is the live one.
+        assert_eq!(view.flow.len(), 2);
+        assert_eq!(view.flow[0].label, "PRD plane");
+        assert!(view.flow[0].stages.iter().all(|node| !node.linked));
+        assert!(view.flow[0].stages.iter().all(|node| node.state == "done"));
+        assert_eq!(view.flow[1].label, "Decomposition plane");
+        let architect = view.flow[1]
+            .stages
+            .iter()
+            .find(|node| node.name == "architect")
+            .expect("architect node");
+        assert_eq!(architect.state, "done");
+
+        // The rail claims no plan/execution split for a program chain.
+        assert!(view.rail.program);
+
+        // Transcript labels resolve from the chain's stage records.
+        let pm_link = view
+            .transcripts
+            .iter()
+            .find(|link| link.stage_id == "sid-pm")
+            .expect("pm transcript link");
+        assert_eq!(pm_link.stage_name, "pm");
+        assert!(!pm_link.open, "a recorded stage reads as closed");
+        let live_link = view
+            .transcripts
+            .iter()
+            .find(|link| link.stage_id == "sid-live")
+            .expect("live transcript link");
+        assert_eq!(live_link.stage_name, "stage");
+        assert!(live_link.open, "an unrecorded stage stays live");
     }
 
     /// AC1 (MAMBO-8-01 re-skin): the index row carries the floor state as
@@ -7741,16 +8035,16 @@ mod tests {
                 vec![
                     TranscriptLink {
                         stage_id: "stage-critique-2".to_owned(),
-                        stage_name: "critique".to_owned(),
-                        attempt: 2,
-                        open: false,
+                        stage_name: Some("critique".to_owned()),
+                        attempt: Some(2),
+                        open: Some(false),
                         chunks: 201,
                     },
                     TranscriptLink {
                         stage_id: "stage-tooling-0".to_owned(),
-                        stage_name: "tooling".to_owned(),
-                        attempt: 0,
-                        open: false,
+                        stage_name: Some("tooling".to_owned()),
+                        attempt: Some(0),
+                        open: Some(false),
                         chunks: 88,
                     },
                 ],

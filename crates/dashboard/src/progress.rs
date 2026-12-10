@@ -32,6 +32,21 @@ const PLANNING_PIPELINE: [&str; 6] = [
 /// The execution loop's stage order (ticket §2.3).
 const EXECUTION_PIPELINE: [&str; 4] = ["code", "review", "fix", "test"];
 
+/// The program chain's PRD phase order (`program.v1`): the stages its
+/// planning envelope records on the way to Gate P ratification.
+const PROGRAM_PRD_PIPELINE: [&str; 6] = [
+    "intake-classify",
+    "context-snapshot",
+    "pm",
+    "critique",
+    "revise",
+    "prd-lint",
+];
+
+/// The program chain's decomposition phase order: the stages recorded
+/// between Gate P ratification and Gate D.
+const PROGRAM_DECOMPOSITION_PIPELINE: [&str; 4] = ["architect", "critique", "revise", "tickets"];
+
 /// MAMBO-5-12: the full planning plane in canonical order — the strip's
 /// six core stages plus the pipeline-adjacent stages that only some runs
 /// record (intake-classify, prd-lint, revise). The unified pipeline view
@@ -170,9 +185,44 @@ struct StageTally {
     open_since: Option<DateTime<Utc>>,
 }
 
+/// Which program-chain phase the newest stored envelope describes. The
+/// chain writes one envelope per phase, so its stage facts are always
+/// phase-homogeneous: `architect`/`tickets` facts can only come from the
+/// decomposition phase, `pm`/`prd-lint` only from the PRD phase. With no
+/// facts at all (a phase just dispatched, nothing recorded yet) the queue
+/// classification decides: a ratified or dispatched chain is past Gate P.
+pub(crate) fn program_phase(summary: &RunSummary, facts: &[StageFact]) -> ProgramPhase {
+    if facts
+        .iter()
+        .any(|fact| fact.name == "architect" || fact.name == "tickets")
+    {
+        ProgramPhase::Decomposition
+    } else if !facts.is_empty() {
+        ProgramPhase::Prd
+    } else if matches!(
+        summary.sub_status,
+        SubStatus::Ratified | SubStatus::ExecutionDispatched
+    ) {
+        ProgramPhase::Decomposition
+    } else {
+        ProgramPhase::Prd
+    }
+}
+
+/// The two phases a program chain records on one evidence chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProgramPhase {
+    /// Intake through PRD lint — everything before Gate P ratification.
+    Prd,
+    /// Architect through tickets — everything before Gate D.
+    Decomposition,
+}
+
 /// Derives the live-progress view for one run. `None` when the workflow
-/// type has no known stage pipeline (program chains, unknown) — the strip
-/// simply does not render, the quieter choice.
+/// type has no known stage pipeline (unknown workflows) — the strip
+/// simply does not render, the quieter choice. Program chains render the
+/// current phase's pipeline (the newest envelope is always exactly one
+/// phase).
 #[allow(clippy::too_many_lines)]
 pub(crate) fn run_progress(
     summary: &RunSummary,
@@ -183,6 +233,10 @@ pub(crate) fn run_progress(
     let pipeline: &[&str] = match summary.workflow_type.as_str() {
         "plan" => &PLANNING_PIPELINE,
         "execute" => &EXECUTION_PIPELINE,
+        "program" => match program_phase(summary, facts) {
+            ProgramPhase::Prd => &PROGRAM_PRD_PIPELINE,
+            ProgramPhase::Decomposition => &PROGRAM_DECOMPOSITION_PIPELINE,
+        },
         _ => return None,
     };
     let in_flight = summary.queue == Queue::InFlight;
@@ -499,6 +553,49 @@ pub(crate) fn undispatched_execution_segments() -> Vec<SegmentView> {
         .collect()
 }
 
+/// The PRD phase of a program chain rendered after Gate P: ratification
+/// is the only road into the decomposition phase, so every PRD stage
+/// completed. The newest envelope no longer carries those facts, so the
+/// chips are plain — done, unlinked, claiming only the phase outcome.
+pub(crate) fn ratified_prd_segments() -> Vec<SegmentView> {
+    PROGRAM_PRD_PIPELINE
+        .iter()
+        .map(|name| SegmentView {
+            name,
+            state: "done",
+            label: String::new(),
+            title: format!("{name}: completed — the PRD was ratified at Gate P"),
+            pulse: false,
+            link: None,
+        })
+        .collect()
+}
+
+/// The decomposition phase of a program chain before Gate P: nothing
+/// claimed about any stage.
+pub(crate) fn pending_decomposition_segments() -> Vec<SegmentView> {
+    PROGRAM_DECOMPOSITION_PIPELINE
+        .iter()
+        .map(|name| SegmentView {
+            name,
+            state: "pending",
+            label: String::new(),
+            title: format!("{name}: awaiting Gate P ratification"),
+            pulse: false,
+            link: None,
+        })
+        .collect()
+}
+
+/// Whether a program strip's segments describe the decomposition phase —
+/// the phase choice [`run_progress`] already made, read back from the
+/// segments themselves so every consumer derives the same answer.
+pub(crate) fn is_decomposition_strip(segments: &[SegmentView]) -> bool {
+    segments
+        .first()
+        .is_some_and(|segment| segment.name == "architect")
+}
+
 /// MAMBO-5-12 (AC1/AC2): the plan plane of the unified pipeline strip —
 /// the run's canonical planning segments merged, in canonical order, with
 /// every pipeline-adjacent planning stage the run actually recorded facts
@@ -597,6 +694,8 @@ pub(crate) fn action_banner(summary: &RunSummary, progress: Option<&ProgressView
             .map(|segment| segment.name)
     });
     let resumed = progress.is_some_and(|view| view.resumed);
+    let decomposition_phase = summary.workflow_type == "program"
+        && progress.is_some_and(|view| is_decomposition_strip(&view.segments));
     let request_id = summary.request_id.as_str();
     match summary.queue {
         Queue::InFlight => match &summary.sub_status {
@@ -619,9 +718,46 @@ pub(crate) fn action_banner(summary: &RunSummary, progress: Option<&ProgressView
                 command: String::new(),
                 next: String::new(),
             },
-            sub_status => working_banner(sub_status, active_stage, resumed),
+            sub_status => working_banner(
+                summary,
+                sub_status,
+                active_stage,
+                resumed,
+                decomposition_phase,
+            ),
         },
-        Queue::Escalated if resumed => working_banner(&summary.sub_status, active_stage, resumed),
+        Queue::Escalated if resumed => working_banner(
+            summary,
+            &summary.sub_status,
+            active_stage,
+            resumed,
+            decomposition_phase,
+        ),
+        // A parked program chain owes a ratification verb, not an
+        // execution one: Gate P ratifies the converged PRD, Gate D (the
+        // decomposition phase's park) ratifies the ticket DAG and is
+        // followed by the dispatch verb. A plan run owes `mambo execute`.
+        Queue::AwaitingRatification if summary.workflow_type == "program" => {
+            if decomposition_phase {
+                ActionBanner {
+                    family: "waiting",
+                    text: "waiting on operator — ticket DAG converged; ratify, then dispatch:"
+                        .to_owned(),
+                    command: format!(
+                        "mambo approve dag {request_id} --approver <principal> && \
+                         mambo program dispatch {request_id}"
+                    ),
+                    next: String::new(),
+                }
+            } else {
+                ActionBanner {
+                    family: "waiting",
+                    text: "waiting on operator — PRD converged; review and ratify:".to_owned(),
+                    command: format!("mambo approve prd {request_id} --approver <principal>"),
+                    next: String::new(),
+                }
+            }
+        }
         Queue::AwaitingRatification => ActionBanner {
             family: "waiting",
             text: match summary.sub_status {
@@ -681,14 +817,24 @@ pub(crate) fn escalation_resolve_command(request_id: &str) -> String {
 
 /// The working-family sentence names what is running: the pulsing stage
 /// (and its plane — MAMBO-6-02) when the strip knows one, otherwise the
-/// sub-status phase in plain words.
+/// sub-status phase in plain words. A program chain's ratification leads
+/// to the decomposition run, not an execution.
 fn working_banner(
+    summary: &RunSummary,
     sub_status: &SubStatus,
     active_stage: Option<&'static str>,
     resumed: bool,
+    decomposition_phase: bool,
 ) -> ActionBanner {
-    let plane = |stage: &str| {
-        if present::execution_pipeline_position(stage).is_some() {
+    let program = summary.workflow_type == "program";
+    let plane = move |stage: &str| {
+        if program {
+            if decomposition_phase {
+                "decomposition"
+            } else {
+                "PRD"
+            }
+        } else if present::execution_pipeline_position(stage).is_some() {
             "execution"
         } else {
             "plan"
@@ -702,6 +848,7 @@ fn working_banner(
             SubStatus::DispatchedAwaitingEvidence => {
                 "dispatched, awaiting first evidence".to_owned()
             }
+            SubStatus::Ratified if program => "PRD ratified, decomposition dispatched".to_owned(),
             SubStatus::Ratified => "plan ratified, dispatching execution".to_owned(),
             SubStatus::ExecutionDispatched => "execution dispatched".to_owned(),
             SubStatus::ResolutionAccepted => "escalation resolved, resuming".to_owned(),
@@ -817,11 +964,92 @@ mod tests {
     }
 
     #[test]
-    fn program_and_unknown_workflows_have_no_strip() {
-        for workflow in ["program", "unknown", "feature"] {
+    fn unknown_workflows_have_no_strip() {
+        for workflow in ["unknown", "feature"] {
             let summary = summary(workflow, Queue::InFlight, SubStatus::Planning, BASE);
             assert!(run_progress(&summary, &[], &[], at(BASE + 60)).is_none());
         }
+    }
+
+    /// A program chain mid-PRD mirrors the live shape: pm reported,
+    /// critique held once then passed after a revise, prd-lint running.
+    /// The strip renders the PRD phase pipeline with the frontier pulsing.
+    #[test]
+    fn program_prd_phase_renders_the_prd_pipeline() {
+        let summary = summary("program", Queue::InFlight, SubStatus::Planning, BASE + 900);
+        let facts = [
+            fact("intake-classify", "report", 1, BASE + 60),
+            fact("context-snapshot", "report", 1, BASE + 120),
+            fact("pm", "report", 1, BASE + 300),
+            fact("critique", "go", 2, BASE + 700),
+            fact("revise", "report", 1, BASE + 600),
+        ];
+        let view = run_progress(&summary, &facts, &[], at(BASE + 960)).expect("program strip");
+        assert!(!is_decomposition_strip(&view.segments));
+        assert_eq!(view.segments.len(), 6);
+        assert_eq!(seg(&view, "pm").state, "done");
+        assert_eq!(seg(&view, "critique").state, "done");
+        let lint = seg(&view, "prd-lint");
+        assert_eq!(lint.state, "active");
+        assert!(lint.pulse, "the frontier segment pulses");
+    }
+
+    /// After Gate P the chain's newest envelope records decomposition
+    /// stages: architect/tickets facts select the decomposition pipeline.
+    #[test]
+    fn program_decomposition_phase_renders_the_decomposition_pipeline() {
+        let summary = summary("program", Queue::InFlight, SubStatus::Planning, BASE + 600);
+        let facts = [
+            fact("architect", "report", 1, BASE + 300),
+            fact("critique", "hold", 1, BASE + 600),
+        ];
+        let view = run_progress(&summary, &facts, &[], at(BASE + 900)).expect("program strip");
+        assert!(is_decomposition_strip(&view.segments));
+        assert_eq!(view.segments.len(), 4);
+        assert_eq!(seg(&view, "architect").state, "done");
+        assert_eq!(seg(&view, "critique").state, "held");
+    }
+
+    /// A just-ratified program has an empty decomposition envelope: no
+    /// facts yet, sub-status Ratified. Phase detection must land on
+    /// decomposition, not restart the PRD strip.
+    #[test]
+    fn ratified_program_with_no_facts_is_in_the_decomposition_phase() {
+        let summary = summary("program", Queue::InFlight, SubStatus::Ratified, BASE);
+        assert_eq!(program_phase(&summary, &[]), ProgramPhase::Decomposition);
+        let view = run_progress(&summary, &[], &[], at(BASE + 60)).expect("program strip");
+        assert!(is_decomposition_strip(&view.segments));
+        assert!(view.segments.iter().all(|s| s.state == "pending"));
+    }
+
+    /// Before any evidence lands the chain is in the PRD phase.
+    #[test]
+    fn fresh_program_with_no_facts_is_in_the_prd_phase() {
+        let summary = summary("program", Queue::InFlight, SubStatus::Planning, BASE);
+        assert_eq!(program_phase(&summary, &[]), ProgramPhase::Prd);
+    }
+
+    /// Gate P parks on `mambo approve prd`; Gate D on `mambo approve dag`
+    /// followed by the dispatch verb — never `mambo execute`.
+    #[test]
+    fn program_ratification_banners_name_the_gate_verbs() {
+        let summary = summary(
+            "program",
+            Queue::AwaitingRatification,
+            SubStatus::AwaitingPrdRatification,
+            BASE,
+        );
+        let prd_facts = [fact("prd-lint", "pass", 1, BASE)];
+        let prd_progress = run_progress(&summary, &prd_facts, &[], at(BASE + 60));
+        let banner = action_banner(&summary, prd_progress.as_ref());
+        assert!(banner.command.starts_with("mambo approve prd "));
+        assert!(!banner.command.contains("mambo execute"));
+
+        let dag_facts = [fact("tickets", "report", 1, BASE)];
+        let dag_progress = run_progress(&summary, &dag_facts, &[], at(BASE + 60));
+        let banner = action_banner(&summary, dag_progress.as_ref());
+        assert!(banner.command.starts_with("mambo approve dag "));
+        assert!(banner.command.contains("mambo program dispatch"));
     }
 
     /// Fixture 1 (§3): a planning run mid-critique with one hold — the

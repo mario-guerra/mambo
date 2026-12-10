@@ -484,7 +484,16 @@ impl IntakeState {
             target_refs,
             policy_rule: format!("{}@{}", classification.rule, policy::POLICY_VERSION),
             policy_decision,
-            declared_ticket_path: None,
+            // The declared epic path (`targets[0].paths[0]`), already
+            // verified readable at the pinned commit above — the program
+            // run's declared identity, so the read model can title the
+            // run instead of rendering "unknown".
+            declared_ticket_path: request
+                .targets
+                .first()
+                .and_then(|target| target.paths.as_ref())
+                .and_then(|paths| paths.first())
+                .cloned(),
         };
         self.0
             .store
@@ -2510,8 +2519,8 @@ None. This fixture stubs no external boundary.
             request["target_refs"],
             json!([format!("{TARGET_REPO}@{expected_sha}")])
         );
-        // The durable admission record exists with no declared ticket path
-        // (the epic is not a plan ticket).
+        // The durable admission record carries the declared epic path —
+        // the program run's identity in every downstream read model.
         let record = state
             .0
             .store
@@ -2519,7 +2528,10 @@ None. This fixture stubs no external boundary.
             .await
             .expect("request store available")
             .expect("admission record persisted");
-        assert_eq!(record.declared_ticket_path, None);
+        assert_eq!(
+            record.declared_ticket_path,
+            Some("docs/epics/epic.md".to_owned())
+        );
         std::fs::remove_dir_all(repository).expect("remove fixture repo");
     }
 

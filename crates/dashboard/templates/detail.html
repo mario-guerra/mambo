@@ -65,7 +65,7 @@
 <div class="transcript-rows">
   {% for link in links %}
   <a class="trow" href="/runs/{{ link.request_id|urlencode_strict }}/stages/{{ link.stage_id|urlencode_strict }}/transcript">
-    <span class="stage-name">{{ link.stage_name }} · <span class="mono">attempt {{ link.attempt }}</span> transcript</span>
+    <span class="stage-name">{{ link.stage_name }}{% if !link.attempt_note.is_empty() %} · <span class="mono">{{ link.attempt_note }}</span>{% endif %} transcript</span>
     <span class="verdict"><span class="pill {{ link.role_class }}">{{ link.role_label }}</span>{% if link.open %} <span class="pill working">live</span>{% else %} <span class="pill">closed</span>{% endif %}</span>
     <span class="dur">{{ link.chunks }} chunk(s)</span><span class="chev" aria-hidden="true">›</span>
   </a>
@@ -386,6 +386,15 @@
   <div class="card rail-card">
     <span class="micro">Spend</span>
     <div class="spend-big">{{ run.rail.total }} <span class="of">of — envelope</span></div>
+    {% if run.rail.program %}
+    {# A program chain spends on one evidence chain across its phases —
+       no plan/execution planes exist, so the rail claims no split. #}
+    <div class="legend">
+      <span class="li"><span class="swatch dim" aria-hidden="true"></span><span>model spend</span><span class="dots" aria-hidden="true"></span><b>{{ run.rail.total }}</b></span>
+      <span class="li"><span class="swatch none" aria-hidden="true"></span><span>reserved</span><span class="dots" aria-hidden="true"></span><b>—</b></span>
+      <span class="li"><span class="swatch none" aria-hidden="true"></span><span>daily</span><span class="dots" aria-hidden="true"></span><b>—</b></span>
+    </div>
+    {% else %}
     <div class="split" role="img" aria-label="planning {{ run.rail.plan_pct }}% of pipeline spend, execution {{ run.rail.execution_pct }}%">
       <span class="plan" style="width:{{ run.rail.plan_pct }}%"></span><span class="exec" style="width:{{ run.rail.execution_pct }}%"></span>
     </div>
@@ -395,6 +404,7 @@
       <span class="li"><span class="swatch none" aria-hidden="true"></span><span>reserved</span><span class="dots" aria-hidden="true"></span><b>—</b></span>
       <span class="li"><span class="swatch none" aria-hidden="true"></span><span>daily</span><span class="dots" aria-hidden="true"></span><b>—</b></span>
     </div>
+    {% endif %}
     <p class="note">The read model records no budget envelope, reservation or daily cap, so those figures are not measured.</p>
   </div>
 

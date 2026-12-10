@@ -33,13 +33,16 @@ const CAPABILITY_SQL: &str = "SELECT \
 /// The one batched links query per detail-page render (ticket §2.6):
 /// every stage with persisted transcript chunks for the page's run ids,
 /// labeled from its `execution_operations` row when one exists (LEFT
-/// JOIN: a transcript whose operation row is missing still links).
+/// JOIN: a transcript whose operation row is missing still links, with
+/// NULL label columns — program-chain stages write no operation rows, so
+/// the view layer resolves their labels from the chain's stage records
+/// instead of this query inventing a name or a closed state).
 /// `stage_transcripts` ids are TEXT by schema design; the operation ids
 /// are UUID, so the join casts the UUID side — a cast that never fails.
 const LINKS_SQL: &str = "SELECT t.request_id, t.stage_id, \
-     COALESCE(o.stage_name, 'stage') AS stage_name, \
-     COALESCE(o.attempt, 0)::bigint AS attempt, \
-     COALESCE(o.state <> 'completed', FALSE) AS open, \
+     o.stage_name AS stage_name, \
+     o.attempt::bigint AS attempt, \
+     (o.state <> 'completed') AS open, \
      COUNT(*)::bigint AS chunks \
      FROM stage_transcripts t \
      LEFT JOIN execution_operations o \
@@ -69,13 +72,17 @@ pub async fn transcript_capability(pool: &PgPool) -> Result<bool, sqlx::Error> {
     Ok(row.try_get("has_stage_transcripts")? && row.try_get("has_execution_operations")?)
 }
 
-/// One transcript link on the run detail page.
+/// One transcript link on the run detail page. The three labeled fields
+/// come from the stage's `execution_operations` row and are `None` when
+/// no such row exists (program-chain stages): the view layer then
+/// resolves the label from the evidence chain's stage records rather
+/// than this read asserting facts it does not have.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscriptLink {
     pub stage_id: String,
-    pub stage_name: String,
-    pub attempt: i64,
-    pub open: bool,
+    pub stage_name: Option<String>,
+    pub attempt: Option<i64>,
+    pub open: Option<bool>,
     pub chunks: i64,
 }
 

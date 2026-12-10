@@ -32,9 +32,11 @@ pub struct IntakeRecord {
     pub target_refs: Vec<String>,
     pub policy_rule: String,
     pub policy_decision: PolicyDecisionValue,
-    /// The canonical ticket identity the SALSA-3-11 lint resolved at
-    /// admission (`targets[0].paths[0]`), stored verbatim for plan
-    /// requests; `None` for every other request type (SALSA-3-21).
+    /// The canonical document identity declared at admission
+    /// (`targets[0].paths[0]`): the SALSA-3-11 lint's resolved ticket
+    /// path for plan requests, the readability-verified epic path for
+    /// program requests; `None` for every other request type
+    /// (SALSA-3-21).
     pub declared_ticket_path: Option<String>,
 }
 
