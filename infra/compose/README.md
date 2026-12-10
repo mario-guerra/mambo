@@ -15,6 +15,43 @@ cp .env.example .env
 chmod 600 .env
 ```
 
+### OpenAI-direct model provider (MAMBO-8-03)
+
+Since 2026-12-10 the active model provider is api.openai.com (operator
+directive; the Azure Foundry endpoint remains supported, not active).
+The swap is environment-only — two values in `.env`:
+
+```bash
+MAMBO_MODEL_GATEWAY_BASE_URL=https://api.openai.com
+MAMBO_MODEL_GATEWAY_API_KEY=<the operator pastes the demo key here>
+```
+
+Never write the real key into any tracked file. After editing `.env`,
+restart the stack per the *Endpoint restart procedure* below so every
+serving process picks up the new environment. `MAMBO_ANTHROPIC_*` values
+are untouched by this swap (the Claude harness relay stays supported,
+not active).
+
+The builder (codex) harness never receives the provider key: the stage
+container is injected with a scoped facade lease token as
+`MAMBO_STAGE_TOKEN` at container creation, the pinned Codex runtime
+POSTs `/v1/responses` to the facade with that token, and only the
+gateway process authenticates upstream with
+`MAMBO_MODEL_GATEWAY_API_KEY`.
+
+Verify the live seam with the operator probe — ONE minimal real call per
+active path (gateway relay on a planning-class route, codex-harness mint
+shape on the builder route), printing model, usage, and attributed cost;
+it exits non-zero with a provider error classification on failure. It is
+not part of any offline test suite and is the only script here that
+touches the network:
+
+```bash
+cd crates
+MAMBO_MODEL_GATEWAY_API_KEY=<demo key> \
+  cargo run -q -p model-gateway --bin probe-openai-direct
+```
+
 ## Bring up and check
 
 Start the default stack, in which PostgreSQL and Restate are reachable only

@@ -50,6 +50,40 @@ fn routing() -> RoutingTable {
         .expect("routing table loads")
 }
 
+/// Routing for the Claude-relay tests. MAMBO-8-03 repointed every ACTIVE
+/// route at the OpenAI platform, so the shipped table no longer pins any
+/// stage to the Anthropic Messages relay — which stays supported, not
+/// active. These tests pin `code` to the relay with the pre-swap card
+/// (and keep `review` OpenAI-pinned for the cross-surface case) so the
+/// surface keeps its full coverage.
+fn claude_routing() -> RoutingTable {
+    "version = \"routing.v2\"\n\
+     safety_factor = 2.0\n\
+     [daily_ceiling]\n\
+     usd = 200.0\n\
+     [request_budget_defaults]\n\
+     planning_usd = 5.0\n\
+     execution_usd = 30.0\n\
+     [routes.code]\n\
+     provider = \"anthropic-messages\"\n\
+     model = \"claude-sonnet-5\"\n\
+     min_useful_output_tokens = 256\n\
+     input_usd_per_token = 0.000003\n\
+     cached_input_usd_per_token = 0.0000003\n\
+     output_usd_per_token = 0.000015\n\
+     expected_case_usd = 1.00\n\
+     [routes.review]\n\
+     provider = \"openai-compatible\"\n\
+     model = \"review-test-model\"\n\
+     min_useful_output_tokens = 128\n\
+     input_usd_per_token = 0.000002\n\
+     cached_input_usd_per_token = 0.0000001\n\
+     output_usd_per_token = 0.00001\n\
+     expected_case_usd = 0.30\n"
+        .parse()
+        .expect("claude test routing table")
+}
+
 /// Scripted per-connection provider behavior.
 #[derive(Clone, Copy)]
 enum Behavior {
@@ -244,7 +278,7 @@ async fn claude_harness(behaviors: Vec<Behavior>) -> Harness {
     let provider = mock_provider(behaviors).await;
     let store = Arc::new(MemoryStore::default());
     let gateway = Gateway::new(
-        routing(),
+        claude_routing(),
         OpenAiCompatibleClient::new(provider.base_url.clone(), "internal-key", TIMEOUT)
             .expect("provider client"),
         store.clone(),
@@ -1486,7 +1520,27 @@ async fn messages_route_gates_fail_closed_before_any_upstream_call() {
 /// the Claude profile.
 #[tokio::test]
 async fn messages_route_without_anthropic_upstream_is_502() {
-    let harness = harness(Vec::new()).await;
+    // An Anthropic-pinned stage (claude_routing) on the Codex-only wiring:
+    // the route pin admits the Messages surface, but no upstream exists.
+    let provider = mock_provider(Vec::new()).await;
+    let store = Arc::new(MemoryStore::default());
+    let gateway = Gateway::new(
+        claude_routing(),
+        OpenAiCompatibleClient::new(provider.base_url.clone(), "internal-key", TIMEOUT)
+            .expect("provider client"),
+        store.clone(),
+        Arc::new(NoopSpanSink),
+        Arc::new(InMemoryDailySpendLedger::default()),
+    );
+    let facade = FacadeHandle::bind(gateway, "127.0.0.1:0".parse().expect("loopback addr"))
+        .await
+        .expect("facade binds loopback");
+    let harness = Harness {
+        facade,
+        store,
+        provider,
+        client: reqwest::Client::new(),
+    };
     let registration = harness
         .facade
         .register(identity(), budget(8), 15.0, 1)
@@ -1512,7 +1566,7 @@ async fn messages_route_without_anthropic_upstream_is_502() {
 #[tokio::test]
 async fn messages_route_budget_stop_is_429_before_any_upstream_call() {
     let harness = claude_harness(Vec::new()).await;
-    let route = routing().route("code").expect("code route").clone();
+    let route = claude_routing().route("code").expect("code route").clone();
     let stage_budget = StageBudget {
         cost_usd: route.expected_case_usd,
         wall_time_seconds: 60,
@@ -1685,7 +1739,7 @@ async fn messages_model_mismatch_is_evidenced_and_attribution_uses_the_pinned_mo
         .await
         .expect("registration admits");
     let url = messages_url(&harness.facade);
-    let pinned_model = routing()
+    let pinned_model = claude_routing()
         .route(&identity.stage_name)
         .expect("pinned route")
         .model
@@ -1774,7 +1828,7 @@ async fn launch_supplied_with_the_registration_pinned_model_emits_no_mismatch() 
         .await
         .expect("registration admits");
     // The lease value IS the enforced route model: one source of truth.
-    let enforced = routing()
+    let enforced = claude_routing()
         .route(&identity.stage_name)
         .expect("pinned route")
         .model

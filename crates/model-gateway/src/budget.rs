@@ -219,8 +219,14 @@ mod tests {
         let route = route();
         let now = Instant::now();
         let input_tokens = 100;
+        // Half an output token of headroom keeps the affordable-output
+        // floor at exactly min_useful_output_tokens for ANY configured
+        // rates: without it, the subtraction round trip through
+        // record_attributed_spend can land a hair below the boundary and
+        // floor to min_useful − 1 (observed with the 2026-12-10 price
+        // cards).
         let remaining = input_tokens as f64 * route.price.input_usd_per_token
-            + route.min_useful_output_tokens as f64 * route.price.output_usd_per_token;
+            + (route.min_useful_output_tokens as f64 + 0.5) * route.price.output_usd_per_token;
         let mut session = BudgetSession::admit(
             &route,
             2.0,

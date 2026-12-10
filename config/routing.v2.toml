@@ -108,62 +108,86 @@ usd = 200.0
 # Foundry resource deploys only gpt-5.6-sol and gpt-5.6-terra today. Revisit
 # when a gpt-5.6-luna deployment exists. Per-token prices remain the original
 # operator-seeded estimates pending ADR-0006 recalibration.
+# 2026-12-10 operator directive (authorized by operator/mario-guerra,
+# ratified in MAMBO-8-03 §2.1): every active route repointed from the Azure
+# Foundry deployments to OpenAI-platform models on api.openai.com so the
+# program-20 build spend burns the client demo grant. Gates and evaluation
+# (critique, happy-gate, review) take gpt-6.2-sol; authoring (pm, product,
+# architect, revise, tickets) takes gpt-6.1-terra; code/fix take
+# gpt-5.3-codex — different-model independence holds (review gpt-6.2-sol ≠
+# code/fix gpt-5.3-codex). Price cards are operator-seeded from
+# https://openai.com/api/pricing/ (snapshot 2026-12-10, standard tier,
+# short-context rates) pending ADR-0006 recalibration; expected_case_usd
+# values carry over from the previous cards.
+
+# gpt-6.2-sol price snapshot 2026-12-10 (operator-seeded pending ADR-0006):
+# $2.00/M input, $0.10/M cached input, $10.00/M output.
 [routes.critique]
 provider = "openai-compatible"
-model = "gpt-5.6-sol"
+model = "gpt-6.2-sol"
 min_useful_output_tokens = 64
 input_usd_per_token = 0.000002
-cached_input_usd_per_token = 0.0000002
-output_usd_per_token = 0.000008
+cached_input_usd_per_token = 0.0000001
+output_usd_per_token = 0.00001
 expected_case_usd = 0.10
 
+# gpt-6.2-sol price snapshot 2026-12-10 (operator-seeded pending ADR-0006):
+# $2.00/M input, $0.10/M cached input, $10.00/M output.
 [routes.happy-gate]
 provider = "openai-compatible"
-model = "gpt-5.6-sol"
+model = "gpt-6.2-sol"
 min_useful_output_tokens = 64
 input_usd_per_token = 0.000002
-cached_input_usd_per_token = 0.0000002
-output_usd_per_token = 0.000008
+cached_input_usd_per_token = 0.0000001
+output_usd_per_token = 0.00001
 expected_case_usd = 0.10
 
 # Product front door (gap: GIGO intake). A short, judgment-heavy read of one
 # submitted ticket; standard tier, priced like the other terra-routed planning
 # stages with a smaller expected case (it reads less and writes less than the
 # architect).
+# gpt-6.1-terra price snapshot 2026-12-10 (operator-seeded pending
+# ADR-0006): $1.00/M input, $0.05/M cached input, $5.00/M output.
 [routes.product]
 provider = "openai-compatible"
-model = "gpt-5.6-terra"
+model = "gpt-6.1-terra"
 min_useful_output_tokens = 128
-input_usd_per_token = 0.000004
-cached_input_usd_per_token = 0.0000004
-output_usd_per_token = 0.000016
+input_usd_per_token = 0.000001
+cached_input_usd_per_token = 0.00000005
+output_usd_per_token = 0.000005
 expected_case_usd = 0.15
 
+# gpt-6.1-terra price snapshot 2026-12-10 (operator-seeded pending
+# ADR-0006): $1.00/M input, $0.05/M cached input, $5.00/M output.
 [routes.architect]
 provider = "openai-compatible"
-model = "gpt-5.6-terra"
+model = "gpt-6.1-terra"
 min_useful_output_tokens = 128
-input_usd_per_token = 0.000004
-cached_input_usd_per_token = 0.0000004
-output_usd_per_token = 0.000016
+input_usd_per_token = 0.000001
+cached_input_usd_per_token = 0.00000005
+output_usd_per_token = 0.000005
 expected_case_usd = 0.30
 
+# gpt-6.1-terra price snapshot 2026-12-10 (operator-seeded pending
+# ADR-0006): $1.00/M input, $0.05/M cached input, $5.00/M output.
 [routes.revise]
 provider = "openai-compatible"
-model = "gpt-5.6-terra"
+model = "gpt-6.1-terra"
 min_useful_output_tokens = 128
-input_usd_per_token = 0.000004
-cached_input_usd_per_token = 0.0000004
-output_usd_per_token = 0.000016
+input_usd_per_token = 0.000001
+cached_input_usd_per_token = 0.00000005
+output_usd_per_token = 0.000005
 expected_case_usd = 0.30
 
+# gpt-6.1-terra price snapshot 2026-12-10 (operator-seeded pending
+# ADR-0006): $1.00/M input, $0.05/M cached input, $5.00/M output.
 [routes.tickets]
 provider = "openai-compatible"
-model = "gpt-5.6-terra"
+model = "gpt-6.1-terra"
 min_useful_output_tokens = 128
-input_usd_per_token = 0.000004
-cached_input_usd_per_token = 0.0000004
-output_usd_per_token = 0.000016
+input_usd_per_token = 0.000001
+cached_input_usd_per_token = 0.00000005
+output_usd_per_token = 0.000005
 expected_case_usd = 0.30
 
 # Execution-stage routes (SALSA-2-10 N6). The contracts' model_route tiers:
@@ -189,41 +213,57 @@ expected_case_usd = 0.30
 # does not apply to the Messages relay (model splice is the only body
 # mutation). Review stays gpt-5.6-sol: different-model independence now
 # holds across vendors.
+# 2026-12-10 operator directive (authorized by operator/mario-guerra,
+# ratified in MAMBO-8-03 §2.1): code/fix move to gpt-5.3-codex on
+# api.openai.com via the OpenAI-compatible relay (the codex harness,
+# harness.v1.toml). The program-10 verifier-gaming pathology was observed
+# on gpt-5.6-terra builders; the codex-class builder is a deliberate
+# variable change, reviewed under the same gates. Review takes gpt-6.2-sol,
+# so different-model independence holds (gpt-6.2-sol ≠ gpt-5.3-codex). The
+# Anthropic Messages relay remains supported, not active.
+# gpt-5.3-codex price snapshot 2026-12-10 (operator-seeded pending
+# ADR-0006): $1.75/M input, $0.175/M cached input, $14.00/M output.
 [routes.code]
-provider = "anthropic-messages"
-model = "claude-sonnet-5"
+provider = "openai-compatible"
+model = "gpt-5.3-codex"
 min_useful_output_tokens = 256
-input_usd_per_token = 0.000003
-cached_input_usd_per_token = 0.0000003
-output_usd_per_token = 0.000015
+input_usd_per_token = 0.00000175
+cached_input_usd_per_token = 0.000000175
+output_usd_per_token = 0.000014
 expected_case_usd = 1.00
 
+# gpt-5.3-codex price snapshot 2026-12-10 (operator-seeded pending
+# ADR-0006): $1.75/M input, $0.175/M cached input, $14.00/M output.
 [routes.fix]
-provider = "anthropic-messages"
-model = "claude-sonnet-5"
+provider = "openai-compatible"
+model = "gpt-5.3-codex"
 min_useful_output_tokens = 256
-input_usd_per_token = 0.000003
-cached_input_usd_per_token = 0.0000003
-output_usd_per_token = 0.000015
+input_usd_per_token = 0.00000175
+cached_input_usd_per_token = 0.000000175
+output_usd_per_token = 0.000014
 expected_case_usd = 0.80
 
+# gpt-6.2-sol price snapshot 2026-12-10 (operator-seeded pending ADR-0006):
+# $2.00/M input, $0.10/M cached input, $10.00/M output.
 [routes.review]
 provider = "openai-compatible"
-model = "gpt-5.6-sol"
+model = "gpt-6.2-sol"
 min_useful_output_tokens = 128
 input_usd_per_token = 0.000002
-cached_input_usd_per_token = 0.0000002
-output_usd_per_token = 0.000008
+cached_input_usd_per_token = 0.0000001
+output_usd_per_token = 0.00001
 expected_case_usd = 0.30
 
 # Program layer (SALSA-3-34, ADR-0012). The PM stage is planning-class
 # authoring work: route it like the other authoring stages (architect,
-# revise) onto gpt-5.6-terra with the same operator-seeded estimates.
+# revise) onto the authoring model with the same operator-seeded estimates.
+# gpt-6.1-terra price snapshot 2026-12-10 (operator-seeded pending
+# ADR-0006): $1.00/M input, $0.05/M cached input, $5.00/M output.
 [routes.pm]
 provider = "openai-compatible"
-model = "gpt-5.6-terra"
+model = "gpt-6.1-terra"
 min_useful_output_tokens = 128
-input_usd_per_token = 0.000004
-cached_input_usd_per_token = 0.0000004
-output_usd_per_token = 0.000016
+input_usd_per_token = 0.000001
+cached_input_usd_per_token = 0.00000005
+output_usd_per_token = 0.000005
 expected_case_usd = 0.30

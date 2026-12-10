@@ -17,6 +17,16 @@ version = "harness.v1"
 # MAMBO-10-02 (0cff4ed9, a8897386, 33345dde, cb64a0ab) each failed review
 # with a mutated form of the same verifier-gaming pathology. Review stays
 # on Codex (different-model independence, gpt-5.6-sol route).
-code = "claude"
-fix = "claude"
+# 2026-12-10 operator directive (authorized by operator/mario-guerra,
+# ratified in MAMBO-8-03 §2.2): code/fix return to the Codex harness for
+# the OpenAI-direct program-20 build. The launch adapter's
+# codex_config_overrides(base_url, model) pins the pinned runtime to the
+# facade lease base URL and the ratified builder model (gpt-5.3-codex,
+# config/routing.v2.toml); the facade relays /v1/responses upstream to
+# MAMBO_MODEL_GATEWAY_BASE_URL — now https://api.openai.com, the Codex
+# CLI's native target. The Claude harness profile stays supported, not
+# active: its pinned runtime, wire profile, and MAMBO_ANTHROPIC_* relay
+# env are untouched.
+code = "codex"
+fix = "codex"
 # review = "codex" (absent = codex compatibility default)

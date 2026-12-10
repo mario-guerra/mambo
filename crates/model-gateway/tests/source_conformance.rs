@@ -22,9 +22,16 @@ fn routing_models_do_not_leak_into_workspace_source() {
     let mut files = Vec::new();
     // `site/public/evidence` publishes verbatim evidence-chain envelopes
     // (hash-pinned, byte-exact); `site/out` is the generated static build
-    // that embeds them. Both are evidence, not source.
+    // that embeds them. Both are evidence, not source. `docs/tickets` are
+    // dated, operator-ratified work orders that legitimately name models
+    // (MAMBO-8-03 carries the ratified route mapping in its own text), and
+    // `products` are delivered trees whose docs record their verified live
+    // integrations — none of them are factory source, where a routed model
+    // name must never be a literal.
     let exempt = [
         root.join("config"),
+        root.join("docs/tickets"),
+        root.join("products"),
         root.join("site/public/evidence"),
         root.join("site/out"),
     ];

@@ -973,10 +973,13 @@ mod tests {
         }
     }
 
-    /// MAMBO-3-56 AC1: the composed launch env/argv for an anthropic-pinned
-    /// stage carries the route's model identity. The identity is loaded from
-    /// `config/routing.v2.toml` — never a literal in source (the model-leak
-    /// guard scans this file too).
+    /// MAMBO-3-56 AC1: the composed launch env/argv carries the route's
+    /// model identity, loaded from `config/routing.v2.toml` — never a
+    /// shipped-model literal in source (the model-leak guard scans this
+    /// file too). MAMBO-8-03 repointed every ACTIVE route at the OpenAI
+    /// platform, so the Codex half exercises the shipped `code` route;
+    /// the Claude relay stays supported-but-unrouted, so its half uses a
+    /// test-local model name instead of a shipped route.
     #[test]
     fn composed_launch_carries_the_config_pinned_route_model() {
         let table = model_gateway::RoutingTable::load(
@@ -985,35 +988,34 @@ mod tests {
         .expect("routing table loads");
         let route = table.route("code").expect("code route");
         assert_eq!(
-            route.provider, "anthropic-messages",
-            "the code stage is the anthropic-pinned route this test exercises"
+            route.provider, "openai-compatible",
+            "MAMBO-8-03: the code stage is OpenAI-pinned and runs on the codex harness"
         );
+        // Codex harness: the model travels as a `-c model=` override.
+        let argv = codex_exec_argv(
+            "mambo-plane-a-r1-s1",
+            "http://host.docker.internal:43117/v1",
+            &route.model,
+            "do the work",
+        );
+        assert!(argv.contains(&format!("model={}", route.model)));
+        // Claude harness (supported, not currently routed): the model
+        // travels in the explicit environment.
         let identity = StageIdentityValues {
             request_id: "r1".to_owned(),
             stage_id: "s1".to_owned(),
             stage_name: "code".to_owned(),
         };
-        // Claude harness: the model travels in the explicit environment.
         let env = claude_facade_environment(
             "http://host.docker.internal:43117/v1",
             "secret-token-value",
             &identity,
-            &route.model,
+            "claude-test-model",
         );
         assert_eq!(
             env.get(&OsString::from(wire_profile::CLAUDE_MODEL_ENV)),
-            Some(&OsString::from(route.model.as_str()))
+            Some(&OsString::from("claude-test-model"))
         );
-        // Codex harness: the model travels as a `-c model=` override.
-        let review = table.route("review").expect("review route");
-        assert_eq!(review.provider, "openai-compatible");
-        let argv = codex_exec_argv(
-            "mambo-plane-a-r1-s1",
-            "http://host.docker.internal:43117/v1",
-            &review.model,
-            "do the work",
-        );
-        assert!(argv.contains(&format!("model={}", review.model)));
     }
 
     #[test]
