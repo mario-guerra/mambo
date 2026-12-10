@@ -1050,6 +1050,10 @@ async fn mint_publishable_terminal(
 const GOOD_RATIONALE: &str = "The sandbox image was missing a pinned toolchain; the defect is \
                               environmental and a fresh take is warranted.";
 
+// MAMBO-8-03: the one-line reason that rides inside the v3 evidence
+// envelope beside the ruling.
+const GOOD_SUMMARY: &str = "the sandbox image was missing a pinned toolchain";
+
 // ---------------------------------------------------------------------
 // AC6: absent or malformed verb policy refuses every write verb with a
 // policy error while read verbs keep working; refusals are audited.
@@ -1072,7 +1076,8 @@ async fn absent_or_malformed_policy_refuses_all_writes_while_reads_work() {
                 (
                     "resolve_escalation",
                     json!({ "request_id": some_id, "decision": "reject",
-                            "rationale_markdown": GOOD_RATIONALE }),
+                            "rationale_markdown": GOOD_RATIONALE,
+                            "summary": GOOD_SUMMARY }),
                 ),
                 ("publish_run", json!({ "request_id": some_id })),
                 (
@@ -1169,6 +1174,7 @@ allow_real_publish = false
                 "request_id": escalated,
                 "decision": "reject",
                 "rationale_markdown": GOOD_RATIONALE,
+                "summary": GOOD_SUMMARY,
             });
 
             let mut agent_config = write_config(&db, &work, AGENT);
@@ -1235,7 +1241,7 @@ async fn resolve_escalation_rationale_governance_and_cli_parity() {
                 &operator,
                 "resolve_escalation",
                 json!({ "request_id": mcp_request, "decision": "reject",
-                        "rationale_markdown": "   " }),
+                        "rationale_markdown": "   ", "summary": GOOD_SUMMARY }),
             )
             .await;
             assert!(
@@ -1249,7 +1255,7 @@ async fn resolve_escalation_rationale_governance_and_cli_parity() {
                     &operator,
                     "resolve_escalation",
                     json!({ "request_id": mcp_request, "decision": "reject",
-                            "rationale_markdown": "TODO" }),
+                            "rationale_markdown": "TODO", "summary": GOOD_SUMMARY }),
                 )
                 .await,
                 "placeholder rationale",
@@ -1263,7 +1269,7 @@ async fn resolve_escalation_rationale_governance_and_cli_parity() {
                 &operator,
                 "resolve_escalation",
                 json!({ "request_id": mcp_request, "decision": "reject",
-                        "rationale_markdown": rationale }),
+                        "rationale_markdown": rationale, "summary": GOOD_SUMMARY }),
             )
             .await;
             let mcp_digest = resolved["disposition_digest"].as_str().expect("digest");
@@ -1293,6 +1299,7 @@ async fn resolve_escalation_rationale_governance_and_cli_parity() {
                 mambo_cli::EscalationDecision::Reject,
                 AGENT,
                 cli_rationale.as_bytes(),
+                "the twin fixture is refused for the same recorded reason",
                 None,
                 false,
                 false,
@@ -1334,6 +1341,100 @@ async fn resolve_escalation_rationale_governance_and_cli_parity() {
                 cli_digest,
                 artifact_store::digest(cli_rationale.as_bytes()),
                 "the CLI disposition digest is the canonical CAS digest"
+            );
+            drop_workdir(&work);
+        })
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------
+// MAMBO-8-03 AC5: resolve_escalation REQUIRES `summary` with exactly the
+// CLI's validation — absent is malformed arguments, a shapeless or
+// ruling-only line is a governed refusal that states why, and a real
+// reason is recorded verbatim inside the v3 envelope.
+// ---------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
+async fn resolve_escalation_requires_a_one_line_summary() {
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            let work = workdir("resolve_summary");
+            let operator = write_operator(&db, write_config(&db, &work, AGENT));
+            let defects = json!(["review-hold: fixture defect"]);
+            let request = seed_escalated_evidence(&db.writer, "review", defects)
+                .await
+                .to_string();
+            let args = |summary: Option<&str>| {
+                let mut args = json!({
+                    "request_id": request,
+                    "decision": "reject",
+                    "rationale_markdown": GOOD_RATIONALE,
+                });
+                if let Some(summary) = summary {
+                    args["summary"] = json!(summary);
+                }
+                args
+            };
+
+            // Absent or blank: malformed arguments, nothing recorded.
+            for malformed in [None, Some("   ")] {
+                match call(&operator, "resolve_escalation", args(malformed)).await {
+                    Err(ToolFailure::InvalidParams { detail }) => {
+                        assert!(detail.contains("summary"), "{detail}");
+                    }
+                    other => panic!("expected malformed arguments, got {other:?}"),
+                }
+            }
+
+            // Multi-line, oversized, and ruling-only lines are refused,
+            // each with its own stated reason.
+            for (summary, expected) in [
+                ("the probe writes\non a read path", "single line"),
+                ("x".repeat(201).as_str(), "200"),
+                ("reject", "reason"),
+                ("Decision: reject", "reason"),
+            ] {
+                let refusal = refusal_of(
+                    call(&operator, "resolve_escalation", args(Some(summary))).await,
+                    "an unusable summary",
+                );
+                assert!(
+                    refusal.contains(expected),
+                    "refusal must say why: {refusal}"
+                );
+            }
+
+            // Nothing above resolved anything: the escalation is untouched.
+            let before = EvidenceStore::new(db.writer.clone())
+                .get_by_request_id(&request)
+                .await
+                .unwrap();
+            let latest: EvidenceEnvelopeV2 =
+                serde_json::from_slice(&before.last().unwrap().envelope).unwrap();
+            assert_eq!(latest.outcome.status, OutcomeStatus::Escalated);
+
+            // A real reason resolves, and the envelope carries the exact
+            // line the operator stated — trimmed, never reshaped.
+            let stated = "  the probe writes on a read path and the batch is unbounded  ";
+            let resolved = call_ok(&operator, "resolve_escalation", args(Some(stated))).await;
+            assert_eq!(resolved["decision"], "reject");
+            let records = EvidenceStore::new(db.writer.clone())
+                .get_by_request_id(&request)
+                .await
+                .unwrap();
+            let envelope: EvidenceEnvelopeV2 =
+                serde_json::from_slice(&records.last().unwrap().envelope).unwrap();
+            assert_eq!(envelope.schema_version, "evidence-envelope.v3");
+            assert_eq!(
+                envelope
+                    .outcome
+                    .disposition
+                    .expect("disposition recorded")
+                    .summary
+                    .as_deref(),
+                Some(stated.trim())
             );
             drop_workdir(&work);
         })
@@ -1411,6 +1512,7 @@ async fn retry_execution_enforces_server_side_rearm_eligibility() {
                     "request_id": dead_execution.to_string(),
                     "decision": "reject",
                     "rationale_markdown": GOOD_RATIONALE,
+                    "summary": GOOD_SUMMARY,
                 }),
             )
             .await;
@@ -1516,6 +1618,7 @@ async fn budget_class_rearm_requires_a_verified_budget_raise() {
                     "request_id": dead_execution.to_string(),
                     "decision": "reject",
                     "rationale_markdown": GOOD_RATIONALE,
+                    "summary": GOOD_SUMMARY,
                 }),
             )
             .await;
@@ -1688,6 +1791,7 @@ async fn budget_rearm_carries_the_dead_takes_checkpoint_into_the_dispatch() {
                     "request_id": dead_execution.to_string(),
                     "decision": "reject",
                     "rationale_markdown": GOOD_RATIONALE,
+                    "summary": GOOD_SUMMARY,
                 }),
             )
             .await;
@@ -1791,6 +1895,7 @@ async fn confirm_token_gates_real_publication_and_never_leaks() {
                     "decision": "accept",
                     "rationale_markdown":
                         "Accepted: the review finding is a false positive on inspection.",
+                    "summary": "the review finding is a false positive on inspection",
                 }),
             )
             .await;

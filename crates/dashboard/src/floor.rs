@@ -713,6 +713,10 @@ pub(crate) struct PreviewFacts<'a> {
     /// joined in by the listing's one batched query. Empty when the
     /// disposition names no artifact or the store does not have it.
     pub(crate) rationale: &'a str,
+    /// MAMBO-8-03 — `outcome.disposition.summary`: the author's own
+    /// one-line reason, carried by v3 records. Empty on pre-v3 history,
+    /// where the document excerpt is the only reason available.
+    pub(crate) summary: &'a str,
 }
 
 /// The recorded escalation a preview explains.
@@ -1457,15 +1461,28 @@ pub(crate) fn row_preview(facts: &PreviewFacts<'_>) -> RowPreview {
     let ruling = facts.outcome_status.trim();
     let disposed = facts.disposed || matches!(ruling, "accepted" | "rejected" | "abandoned");
     if disposed {
-        // D11: the panel leads with the recorded reason. Its first line
-        // is the document's own summary line, so it becomes the title;
-        // the rest follows. With no document to quote, the panel says so
-        // and points at the run, which can still fetch it.
-        let mut why = rationale_excerpt(facts.rationale, ruling);
-        let title = if why.is_empty() {
-            "Recorded decision".to_owned()
+        // MAMBO-8-03: when the record states its own reason, the panel
+        // shows THAT, verbatim — no shaping, no selection, no second
+        // guess. The document excerpt below is the pre-v3 fallback: it
+        // runs only when the record carries no summary of its own.
+        let summary = facts.summary.trim();
+        let (title, why) = if summary.is_empty() {
+            // D11: the panel leads with the recorded reason. Its first
+            // line is the document's own summary line, so it becomes
+            // the title; the rest follows. With no document to quote,
+            // the panel says so and points at the run, which can still
+            // fetch it.
+            let mut excerpt = rationale_excerpt(facts.rationale, ruling);
+            let title = if excerpt.is_empty() {
+                "Recorded decision".to_owned()
+            } else {
+                excerpt.remove(0)
+            };
+            (title, excerpt)
         } else {
-            why.remove(0)
+            // The stated reason is the whole answer: it takes the title
+            // slot and nothing is quoted beneath it.
+            (summary.to_owned(), Vec::new())
         };
         let quoted = !why.is_empty() || title != "Recorded decision";
         return RowPreview {
@@ -1882,6 +1899,7 @@ mod tests {
             updated: "",
             command: "",
             rationale: "",
+            summary: "",
         }
     }
 

@@ -32,9 +32,9 @@ use std::fmt;
 use chrono::{DateTime, Utc};
 use contracts::{
     EVIDENCE_SCHEMA_VERSION, EVIDENCE_SCHEMA_VERSION_V1, EVIDENCE_SCHEMA_VERSION_V2,
-    EvidenceConsumptionV2, EvidenceEnvelope, EvidenceEnvelopeV1, EvidenceEnvelopeV2,
-    EvidenceRequestTypeV1, EvidenceSchemaVersionProbe, ModelInvocation, OutcomeStatus,
-    PROGRAM_EVIDENCE_SCHEMA_VERSION, ProgramEvidenceEnvelope,
+    EVIDENCE_SCHEMA_VERSION_V3, EvidenceConsumptionV2, EvidenceEnvelope, EvidenceEnvelopeV1,
+    EvidenceEnvelopeV2, EvidenceRequestTypeV1, EvidenceSchemaVersionProbe, ModelInvocation,
+    OutcomeStatus, PROGRAM_EVIDENCE_SCHEMA_VERSION, ProgramEvidenceEnvelope,
 };
 use evidence::{EvidenceError, EvidenceRecord, EvidenceStore};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -436,7 +436,10 @@ impl LatestEnvelope {
             EVIDENCE_SCHEMA_VERSION_V1 => {
                 Some(Self::V1(Box::new(serde_json::from_slice(bytes).ok()?)))
             }
-            EVIDENCE_SCHEMA_VERSION_V2 => {
+            // MAMBO-8-03: v3 is v2 plus the disposition summary, so it
+            // reads through the same typed view. Dispatch stays on the
+            // declared version; shape is never inferred.
+            EVIDENCE_SCHEMA_VERSION_V2 | EVIDENCE_SCHEMA_VERSION_V3 => {
                 Some(Self::V2(Box::new(serde_json::from_slice(bytes).ok()?)))
             }
             PROGRAM_EVIDENCE_SCHEMA_VERSION => {
@@ -799,12 +802,12 @@ fn tolerate_unknown_stage_names(bytes: &[u8]) -> (Cow<'_, [u8]>, HashMap<String,
             .iter()
             .map(|name| name.as_str())
             .collect(),
-        Some(EVIDENCE_SCHEMA_VERSION_V1 | EVIDENCE_SCHEMA_VERSION_V2) => {
-            contracts::StageNameV1::ALL
-                .iter()
-                .map(|name| name.as_str())
-                .collect()
-        }
+        Some(
+            EVIDENCE_SCHEMA_VERSION_V1 | EVIDENCE_SCHEMA_VERSION_V2 | EVIDENCE_SCHEMA_VERSION_V3,
+        ) => contracts::StageNameV1::ALL
+            .iter()
+            .map(|name| name.as_str())
+            .collect(),
         Some(PROGRAM_EVIDENCE_SCHEMA_VERSION) => contracts::ProgramStageName::ALL
             .iter()
             .map(|name| name.as_str())
@@ -1998,6 +2001,9 @@ fn latest_outcome_from_envelope(bytes: &[u8]) -> LatestOutcome {
                 // Filled by the listing query's join, when the store has
                 // the document; the envelope itself carries no prose.
                 rationale: String::new(),
+                // MAMBO-8-03: the envelope DOES carry the one line that
+                // states why, on v3 records.
+                summary: resolution.summary.clone(),
             }),
     }
 }
@@ -2081,6 +2087,10 @@ pub struct DispositionFacts {
     pub artifact_digest: String,
     pub resolves_evidence_seq: u64,
     pub rationale: String,
+    /// MAMBO-8-03 — the ruling's own one-line reason, taken VERBATIM
+    /// from the v3 envelope. `None` on pre-v3 records, where the reason
+    /// was never stated and only the rationale document exists.
+    pub summary: Option<String>,
 }
 
 /// MAMBO-8-01 (D10) — everything one run's newest stored envelope tells
@@ -2269,13 +2279,18 @@ pub enum TimelineEvent {
         defects: Vec<String>,
         disposition: Option<EscalationDisposition>,
     },
-    /// Latest parseable record's v2 `outcome.disposition` (run-level).
+    /// Latest parseable record's v2/v3 `outcome.disposition` (run-level).
     Disposition {
         at: DateTime<Utc>,
         artifact_digest: String,
         author: String,
         resolves_evidence_seq: u64,
         resolves_record_hash: String,
+        /// MAMBO-8-03: the author's one-line reason, carried by v3
+        /// records only. `None` on pre-v3 history — honestly absent,
+        /// never derived from the rationale document.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
         /// MAMBO-8-01 (D6): `outcome.status` of the record that carries
         /// this disposition — the ruling as the evidence states it. A
         /// re-armed run's current queue sub-status is a different fact
@@ -2769,6 +2784,7 @@ fn parse_timeline_record(bytes: &[u8]) -> RecordParse {
         if version != EVIDENCE_SCHEMA_VERSION
             && version != EVIDENCE_SCHEMA_VERSION_V1
             && version != EVIDENCE_SCHEMA_VERSION_V2
+            && version != EVIDENCE_SCHEMA_VERSION_V3
             && version != PROGRAM_EVIDENCE_SCHEMA_VERSION
         {
             return RecordParse::Unreadable {
@@ -3007,6 +3023,7 @@ fn assemble_run_detail(
                 resolves_evidence_seq: resolution.resolves_evidence_seq,
                 resolves_record_hash: resolution.resolves_record_hash.clone(),
                 record_status: latest.outcome_status().as_str().to_owned(),
+                summary: resolution.summary.clone(),
             });
         }
     }

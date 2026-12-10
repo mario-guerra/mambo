@@ -497,6 +497,10 @@ html.js .inspector.open { display: block; }
 .insp-meta b { color: var(--text-2); font-weight: 500; }
 .insp-close { background: none; border: none; color: var(--text-3); cursor: pointer; font-size: .9375rem; line-height: 1; padding: .25rem .375rem; border-radius: .375rem; }
 .insp-close:hover { color: var(--text); background: var(--inset); }
+/* MAMBO-8-03: the disposition's stated reason — the lead line of the
+   card, set above the rationale artifact it summarizes. Neutral text:
+   the ruling's color is already worn by the pill beside it. */
+.insp-reason { margin: 0 0 .625rem; font-size: .8125rem; line-height: 1.6; color: var(--text); font-weight: 550; }
 .insp-artifact {
   background: var(--inset); border: 1px solid var(--border); border-radius: .5625rem;
   padding: .875rem 1rem; font-size: .78125rem; line-height: 1.75; color: var(--text-2);

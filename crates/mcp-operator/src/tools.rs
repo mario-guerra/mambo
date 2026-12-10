@@ -276,15 +276,36 @@ fn latest_escalation(detail: &RunDetail) -> Option<EscalationFacts<'_>> {
     })
 }
 
-fn disposition_json(disposition: Option<&runs::EscalationDisposition>) -> Value {
+/// MAMBO-8-03 — the one-line reason the resolving record states, taken
+/// from the newest disposition event of the run. `None` on pre-v3
+/// history: those rulings stated no reason, and none is invented.
+fn latest_disposition_summary(detail: &RunDetail) -> Option<&str> {
+    detail.events.iter().rev().find_map(|event| match event {
+        TimelineEvent::Disposition { summary, .. } => summary.as_deref(),
+        _ => None,
+    })
+}
+
+fn disposition_json(
+    disposition: Option<&runs::EscalationDisposition>,
+    summary: Option<&str>,
+) -> Value {
+    // The stated reason belongs to the disposition either way: a run
+    // whose escalation record folded in no inline ruling can still
+    // have a v3 resolution record that says why.
+    let summary = summary.map_or(Value::Null, |line| {
+        let (line, _) = cap_chars(line, TEXT_CHAR_CEILING);
+        Value::String(line)
+    });
     match disposition {
-        None => json!({ "state": "unresolved" }),
+        None => json!({ "state": "unresolved", "summary": summary }),
         Some(disposition) => {
             let (text, text_truncated) = cap_chars(&disposition.text, TEXT_CHAR_CEILING);
             json!({
                 "state": "resolved",
                 "ruling": disposition.ruling,
                 "author": disposition.author,
+                "summary": summary,
                 "text": text,
                 "truncated": text_truncated,
             })
@@ -518,7 +539,10 @@ impl Operator {
                 "gate": facts.gate,
                 "iterations": facts.iterations,
                 "defects": defects,
-                "disposition": disposition_json(facts.disposition),
+                "disposition": disposition_json(
+                    facts.disposition,
+                    latest_disposition_summary(&detail),
+                ),
                 "truncated": defects_truncated,
             })
         });
@@ -580,7 +604,7 @@ impl Operator {
                         "gate": summary.sub_status.label(),
                         "ticket_path": summary.ticket_path,
                         "defects": [],
-                        "disposition": { "state": "unresolved" },
+                        "disposition": { "state": "unresolved", "summary": Value::Null },
                         "last_activity_at": ts(&summary.last_activity_at),
                     }));
                 }
@@ -596,7 +620,10 @@ impl Operator {
                 "iterations": facts.iterations,
                 "ticket_path": summary.ticket_path,
                 "defects": defects,
-                "disposition": disposition_json(facts.disposition),
+                "disposition": disposition_json(
+                    facts.disposition,
+                    latest_disposition_summary(&detail),
+                ),
                 "last_activity_at": ts(&summary.last_activity_at),
             }));
         }
@@ -637,7 +664,10 @@ impl Operator {
             "stage": facts.gate,
             "iterations": facts.iterations,
             "defects": defects,
-            "disposition": disposition_json(facts.disposition),
+            "disposition": disposition_json(
+                facts.disposition,
+                latest_disposition_summary(&detail),
+            ),
             "completed_patch_exists": completed_patch,
             "rearm_eligibility": eligibility,
             "truncated": defects_truncated,

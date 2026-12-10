@@ -250,6 +250,10 @@
       <span>resolves seq <b>{{ dis.resolves_seq }}</b></span>
     </span>
   </div>
+  {# MAMBO-8-03: the ruling's own one-line reason, rendered verbatim.
+     Pre-v3 dispositions carry none and the line simply does not appear —
+     the rationale artifact below is still the full accounting. #}
+  {% if !dis.summary.is_empty() %}<p class="insp-reason">{{ dis.summary }}</p>{% endif %}
   <div class="insp-artifact rationale">
     {% if dis.rationale.is_empty() %}
     <p class="muted">— no rationale artifact is stored for this disposition.</p>

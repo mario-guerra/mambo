@@ -31,9 +31,9 @@
 use std::collections::BTreeMap;
 
 use contracts::{
-    EVIDENCE_SCHEMA_VERSION, EVIDENCE_SCHEMA_VERSION_V1, EVIDENCE_SCHEMA_VERSION_V2,
-    EvidenceApprovalV1, EvidenceConsumptionV2, EvidenceEnvelope, EvidenceEnvelopeV1,
-    EvidenceEnvelopeV2, EvidenceSchemaVersionProbe, StageName, StageNameV1, StageRecordV1,
+    EVIDENCE_SCHEMA_VERSION, EVIDENCE_SCHEMA_VERSION_V1, EvidenceApprovalV1, EvidenceConsumptionV2,
+    EvidenceEnvelope, EvidenceEnvelopeV1, EvidenceEnvelopeV2, EvidenceSchemaVersionProbe,
+    StageName, StageNameV1, StageRecordV1,
 };
 use serde::Serialize;
 
@@ -487,7 +487,7 @@ fn parse_record(seq: i64, envelope_bytes: &[u8]) -> Result<ParsedRecord, String>
             approvals: envelope.approvals.unwrap_or_default(),
             consumptions: Vec::new(),
         })
-    } else if probe.schema_version == EVIDENCE_SCHEMA_VERSION_V2 {
+    } else if contracts::declares_v2_shape(&probe.schema_version) {
         let envelope: EvidenceEnvelopeV2 =
             serde_json::from_slice(envelope_bytes).map_err(|e| error(&e))?;
         Ok(ParsedRecord {

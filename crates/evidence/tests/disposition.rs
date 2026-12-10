@@ -36,14 +36,50 @@ fn pending_v0(request_id: &str) -> Vec<u8> {
     .into_bytes()
 }
 
+/// MAMBO-8-03: a NEW disposition resolution — declared v3, carrying the
+/// author's one-line reason. This is the only shape the disposition
+/// append path accepts now.
+fn resolution_v3(request_id: &str, status: &str, seq: i64, record_hash: &str) -> Vec<u8> {
+    resolution(
+        "evidence-envelope.v3",
+        request_id,
+        status,
+        seq,
+        record_hash,
+        Some("the recorded defects were weighed and answered"),
+    )
+}
+
+/// A historical (pre-v3) resolution: declared v2, stating no reason.
+/// Still readable and still chain-verifiable; no longer appendable
+/// through the disposition path.
 fn resolution_v2(request_id: &str, status: &str, seq: i64, record_hash: &str) -> Vec<u8> {
+    resolution(
+        "evidence-envelope.v2",
+        request_id,
+        status,
+        seq,
+        record_hash,
+        None,
+    )
+}
+
+fn resolution(
+    schema_version: &str,
+    request_id: &str,
+    status: &str,
+    seq: i64,
+    record_hash: &str,
+    summary: Option<&str>,
+) -> Vec<u8> {
     let basis = if status == "accepted" {
         r#""acceptance_basis":["human-verdict"],"#
     } else {
         ""
     };
+    let summary = summary.map_or_else(String::new, |line| format!(r#","summary":"{line}""#));
     format!(
-        r#"{{"schema_version":"evidence-envelope.v2","request_id":"{request_id}","request_type":"plan","provenance":{{"workflow_version":"test","policy_version":"test"}},"stages":[],"policy":{{"risk_tier":"T2","decisions":[]}},"economics":{{"model_cost_usd":0.0,"budget_utilization":0.0}},"outcome":{{"status":"{status}",{basis}"disposition":{{"artifact_digest":"{DIGEST_A}","author":"mario","resolves_evidence_seq":{seq},"resolves_record_hash":"{record_hash}"}}}}}}"#
+        r#"{{"schema_version":"{schema_version}","request_id":"{request_id}","request_type":"plan","provenance":{{"workflow_version":"test","policy_version":"test"}},"stages":[],"policy":{{"risk_tier":"T2","decisions":[]}},"economics":{{"model_cost_usd":0.0,"budget_utilization":0.0}},"outcome":{{"status":"{status}",{basis}"disposition":{{"artifact_digest":"{DIGEST_A}","author":"mario","resolves_evidence_seq":{seq},"resolves_record_hash":"{record_hash}"{summary}}}}}}}"#
     )
     .into_bytes()
 }
@@ -103,7 +139,7 @@ async fn conditional_resolution_append_is_toctou_safe() {
                 REQUEST_A,
                 escalation_seq,
                 &escalation_hash,
-                &resolution_v2(REQUEST_A, "accepted", escalation_seq + 1, &escalation_hash),
+                &resolution_v3(REQUEST_A, "accepted", escalation_seq + 1, &escalation_hash),
             )
             .await,
         Err(EvidenceError::InvalidEnvelope(_))
@@ -114,11 +150,64 @@ async fn conditional_resolution_append_is_toctou_safe() {
                 REQUEST_B,
                 escalation_seq,
                 &escalation_hash,
-                &resolution_v2(REQUEST_A, "accepted", escalation_seq, &escalation_hash),
+                &resolution_v3(REQUEST_A, "accepted", escalation_seq, &escalation_hash),
             )
             .await,
         Err(EvidenceError::InvalidEnvelope(_))
     ));
+
+    // MAMBO-8-03: a NEW resolution that declares v2 is refused before
+    // any lock is taken — the record kind moved to v3 and the reason is
+    // no longer optional. A v3 resolution that states no reason, and one
+    // that only echoes the ruling word, are refused the same way.
+    for (envelope, expectation) in [
+        (
+            resolution_v2(REQUEST_A, "accepted", escalation_seq, &escalation_hash),
+            "a v2 resolution is no longer accepted",
+        ),
+        (
+            resolution(
+                "evidence-envelope.v3",
+                REQUEST_A,
+                "accepted",
+                escalation_seq,
+                &escalation_hash,
+                None,
+            ),
+            "a v3 resolution must carry its summary",
+        ),
+        (
+            resolution(
+                "evidence-envelope.v3",
+                REQUEST_A,
+                "accepted",
+                escalation_seq,
+                &escalation_hash,
+                Some("accepted"),
+            ),
+            "a summary that only repeats the ruling states no reason",
+        ),
+    ] {
+        assert!(
+            matches!(
+                store
+                    .append_disposition_resolution(
+                        REQUEST_A,
+                        escalation_seq,
+                        &escalation_hash,
+                        &envelope,
+                    )
+                    .await,
+                Err(EvidenceError::InvalidEnvelope(_))
+            ),
+            "{expectation}"
+        );
+    }
+    assert_eq!(
+        store.get_by_request_id(REQUEST_A).await.unwrap().len(),
+        1,
+        "every refused resolution appended nothing"
+    );
 
     // An ordinary append slips in between observation and resolution: the
     // resolution is stale, fails closed, and writes nothing.
@@ -130,7 +219,7 @@ async fn conditional_resolution_append_is_toctou_safe() {
                 REQUEST_A,
                 escalation_seq,
                 &escalation_hash,
-                &resolution_v2(REQUEST_A, "accepted", escalation_seq, &escalation_hash),
+                &resolution_v3(REQUEST_A, "accepted", escalation_seq, &escalation_hash),
             )
             .await,
     );
@@ -142,8 +231,8 @@ async fn conditional_resolution_append_is_toctou_safe() {
     // one wins and the loser is stale with no duplicate append.
     let records = store.get_by_request_id(REQUEST_A).await.unwrap();
     let latest = records.last().unwrap().clone();
-    let accept = resolution_v2(REQUEST_A, "accepted", latest.seq, &latest.record_hash);
-    let reject = resolution_v2(REQUEST_A, "rejected", latest.seq, &latest.record_hash);
+    let accept = resolution_v3(REQUEST_A, "accepted", latest.seq, &latest.record_hash);
+    let reject = resolution_v3(REQUEST_A, "rejected", latest.seq, &latest.record_hash);
     let (first_store, second_store) = (store.clone(), store.clone());
     let (expected_seq, expected_hash) = (latest.seq, latest.record_hash.clone());
     let (seq_two, hash_two) = (latest.seq, latest.record_hash.clone());
@@ -164,7 +253,7 @@ async fn conditional_resolution_append_is_toctou_safe() {
 
     // Replaying the winning resolution after commit is stale, not retried:
     // the escalation is no longer the latest record.
-    let replay = resolution_v2(REQUEST_A, "accepted", latest.seq, &latest.record_hash);
+    let replay = resolution_v3(REQUEST_A, "accepted", latest.seq, &latest.record_hash);
     assert_stale(
         store
             .append_disposition_resolution(REQUEST_A, latest.seq, &latest.record_hash, &replay)
@@ -179,10 +268,29 @@ async fn conditional_resolution_append_is_toctou_safe() {
                 REQUEST_B,
                 pending_seq,
                 &pending_hash,
-                &resolution_v2(REQUEST_B, "rejected", pending_seq, &pending_hash),
+                &resolution_v3(REQUEST_B, "rejected", pending_seq, &pending_hash),
             )
             .await,
     );
+
+    // MAMBO-8-03: history is mixed. A pre-v3 (declared v2) disposition
+    // record — the shape every resolution had before this ticket — is
+    // still appendable as an ordinary record, still readable, and still
+    // hashes into the same chain. Nothing was backfilled to reach it.
+    let (historical_seq, historical_hash) = store.append(&escalated_v0(REQUEST_B)).await.unwrap();
+    store
+        .append(&resolution_v2(
+            REQUEST_B,
+            "rejected",
+            historical_seq,
+            &historical_hash,
+        ))
+        .await
+        .unwrap();
+    let historical = store.get_by_request_id(REQUEST_B).await.unwrap();
+    let latest_historical = historical.last().unwrap();
+    evidence::validate_declared(&latest_historical.envelope)
+        .expect("a pre-v3 disposition record stays readable");
 
     // The chain stays verifiably clean: every stale path wrote nothing and
     // the one successful resolution is correctly chained.
@@ -190,7 +298,7 @@ async fn conditional_resolution_append_is_toctou_safe() {
     match verification {
         ChainVerification::Clean {
             records_checked, ..
-        } => assert_eq!(records_checked, 4),
+        } => assert_eq!(records_checked, 6),
         ChainVerification::Broken(break_point) => {
             panic!("chain broken after conditional appends: {break_point:?}")
         }

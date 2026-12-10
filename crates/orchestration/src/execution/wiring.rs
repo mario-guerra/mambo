@@ -1196,7 +1196,7 @@ async fn accepted_resolution_target(
         .map(|record| {
             serde_json::from_slice::<contracts::EvidenceEnvelopeV2>(&record.envelope)
                 .ok()
-                .filter(|envelope| envelope.schema_version == contracts::EVIDENCE_SCHEMA_VERSION_V2)
+                .filter(|envelope| contracts::declares_v2_shape(&envelope.schema_version))
         })
         .collect();
     let disposition_position = parsed

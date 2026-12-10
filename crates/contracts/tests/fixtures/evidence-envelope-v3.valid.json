@@ -1,0 +1,35 @@
+{
+  "schema_version": "evidence-envelope.v3",
+  "request_id": "018f2f0f-7b9a-7c31-8f63-123456789abc",
+  "request_type": "plan",
+  "provenance": {
+    "workflow_version": "plan.v1",
+    "policy_version": "risk-tiers.v0",
+    "context_sources": ["artifact:context"],
+    "target_refs": ["example/software-factory@abc123"]
+  },
+  "stages": [],
+  "policy": {
+    "risk_tier": "T2",
+    "tier_raised": false,
+    "decisions": [
+      { "decision": "human-approval-required", "rule": "rt.v0#t2-plan", "at": "2026-11-20T16:00:00Z" }
+    ]
+  },
+  "economics": {
+    "model_cost_usd": 0.3,
+    "execution_seconds": 720,
+    "budget_utilization": 0.6
+  },
+  "outcome": {
+    "status": "accepted",
+    "acceptance_basis": ["human-verdict"],
+    "disposition": {
+      "artifact_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "author": "mario",
+      "resolves_evidence_seq": 7,
+      "resolves_record_hash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "summary": "the plan scopes the audit the ticket asked for and stays inside its budget"
+    }
+  }
+}

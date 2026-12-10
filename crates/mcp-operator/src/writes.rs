@@ -569,10 +569,13 @@ impl Operator {
     }
 
     /// `resolve_escalation(request_id, decision, rationale_markdown,
-    /// grant_review_loops?)` — `mambo escalation resolve`. The rationale
-    /// is mandatory and non-trivial; it becomes the CAS-persisted
-    /// disposition artifact with this server's principal as approver,
-    /// exactly like the file-based CLI path.
+    /// summary, grant_review_loops?)` — `mambo escalation resolve`. The
+    /// rationale is mandatory and non-trivial; it becomes the
+    /// CAS-persisted disposition artifact with this server's principal as
+    /// approver, exactly like the file-based CLI path. MAMBO-8-03: the
+    /// one-line `summary` is mandatory too and is recorded inside the v3
+    /// evidence envelope — the document keeps the full accounting, the
+    /// summary states the reason.
     pub(crate) async fn resolve_escalation(&self, args: &JsonObject) -> Result<Value, ToolFailure> {
         let governed = self
             .govern("resolve_escalation", "resolve_escalation", args)
@@ -590,6 +593,14 @@ impl Operator {
         };
         let rationale = required_str(args, "rationale_markdown")?;
         if let Err(reason) = validate_rationale(rationale) {
+            return Err(governed.refuse(reason).await);
+        }
+        // MAMBO-8-03: the one-line reason is required here exactly as it is
+        // on `mambo escalation resolve`, validated by the same shared
+        // contracts check so both surfaces refuse the same text for the
+        // same stated reason. The trimmed line is what gets recorded.
+        let summary = required_str(args, "summary")?.trim().to_owned();
+        if let Err(reason) = mambo_cli::validate_disposition_summary(&summary) {
             return Err(governed.refuse(reason).await);
         }
         let grant_review_loops = optional_u32(args, "grant_review_loops")?;
@@ -645,6 +656,7 @@ impl Operator {
             decision,
             &surface.principal.id,
             rationale.as_bytes(),
+            &summary,
             grant_review_loops,
             // SALSA-3-45: the MCP surface does not expose the
             // review-budget grant; it is an operator-console decision

@@ -20,8 +20,7 @@ use std::path::Path;
 use artifact_store::ArtifactStore;
 use chrono::Utc;
 use contracts::{
-    EVIDENCE_SCHEMA_VERSION_V2, EvidenceEnvelopeV2, EvidenceRequestTypeV1, OutcomeStatus,
-    StageNameV1, StageVerdict,
+    EvidenceEnvelopeV2, EvidenceRequestTypeV1, OutcomeStatus, StageNameV1, StageVerdict,
 };
 use identity::{Action, IdentityPolicy};
 use orchestration::execution::admission::parse_sole_target;
@@ -1063,7 +1062,7 @@ pub fn terminal_execute_envelope(
         let Ok(envelope) = serde_json::from_slice::<EvidenceEnvelopeV2>(bytes) else {
             continue;
         };
-        if envelope.schema_version == EVIDENCE_SCHEMA_VERSION_V2
+        if contracts::declares_v2_shape(&envelope.schema_version)
             && envelope.request_type == EvidenceRequestTypeV1::Execute
             && envelope.request_id == request_id
         {
