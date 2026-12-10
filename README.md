@@ -69,14 +69,14 @@ into a conforming ticket interactively; the full operator guide is
 [docs/operations/submitting-work.md](docs/operations/submitting-work.md).
 
 ```bash
-# 1. Build the mambo binary and put it on PATH
-cd crates && cargo build --release -p mambo-cli && cd -
-export PATH="$PWD/crates/target/release:$PATH"
-
-# 2. Bring up the control plane (Restate, Postgres, services); local-first,
-#    zero GitHub required on the golden path
+# 1. Create the local environment file and fill in every value
 cp infra/compose/.env.example infra/compose/.env
-docker compose -f infra/compose/docker-compose.yml up -d
+
+# 2. Bring up the control plane (builds the mambo CLI and service binaries,
+#    recreates containers, restarts the host execution endpoint, smoke-checks);
+#    local-first, zero GitHub required on the golden path
+./scripts/control-plane-up.sh
+export PATH="$PWD/crates/target/release:$PATH"
 
 # 3. Install the pinned secret/dependency-advisory scanners, put them on
 #    PATH, then confirm every host prerequisite the golden path needs

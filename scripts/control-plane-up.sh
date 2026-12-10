@@ -30,9 +30,9 @@ COMPOSE=(docker compose -f "$REPO_ROOT/infra/compose/docker-compose.yml")
 
 HEAD_SHA=$(git rev-parse HEAD)
 
-echo "==> [1/6] Building host endpoint binary at ${HEAD_SHA}"
+echo "==> [1/6] Building host endpoint binary and mambo CLI at ${HEAD_SHA}"
 (cd crates && MAMBO_BUILD_GIT_SHA="$HEAD_SHA" \
-    cargo build --release -p orchestration --bin planning-endpoint)
+    cargo build --release -p orchestration -p mambo-cli --bin planning-endpoint --bin mambo)
 
 echo "==> [2/6] Building compose images"
 MAMBO_BUILD_GIT_SHA="$HEAD_SHA" "${COMPOSE[@]}" build planning-endpoint dashboard
