@@ -5,7 +5,7 @@
     "locale": "en",
     "quality_profile": "showcase",
     "visual_preset": "editorial",
-    "title": "MAMBO Request Lifecycle",
+    "title": "MAMBO Ticket Run Lifecycle",
     "viewBox": [
       1020,
       700
@@ -21,7 +21,7 @@
           "verified",
           "published"
         ],
-        "note": "A request progresses only after durable admission, bounded execution, and verified publication."
+        "note": "A direct ticket moves from durable admission through planning/execution to an evidence-backed delivery decision."
       },
       {
         "id": "approval",
@@ -32,18 +32,18 @@
           "published",
           "refused"
         ],
-        "note": "Policy may require digest-bound approval before delivery or merge."
+        "note": "Policy or program authority may require a digest-bound approval before delivery."
       },
       {
         "id": "fail-closed",
         "label": "Fail-closed exits",
         "focus": [
+          "received",
           "admitted",
-          "executing",
           "refused",
-          "escalated"
+          "abandoned"
         ],
-        "note": "Invalid work, exhausted gates, and unmet evidence predicates do not advance silently."
+        "note": "Admission refusals and exhausted gates produce an evidence-backed refusal or escalation, never silent advancement."
       }
     ]
   },
@@ -70,7 +70,7 @@
       "id": "received",
       "type": "start",
       "label": "Received",
-      "sublabel": "ticket or request",
+      "sublabel": "ticket submitted",
       "lane": "main",
       "col": 0,
       "step": "01"
@@ -79,7 +79,7 @@
       "id": "admitted",
       "type": "active",
       "label": "Admitted",
-      "sublabel": "durable ledger fact",
+      "sublabel": "lint + budget passed",
       "lane": "main",
       "col": 1,
       "step": "02"
@@ -87,8 +87,8 @@
     {
       "id": "executing",
       "type": "active",
-      "label": "Executing",
-      "sublabel": "bounded workflow",
+      "label": "Planning / Executing",
+      "sublabel": "durable stages",
       "lane": "main",
       "col": 2,
       "step": "03"
@@ -96,8 +96,8 @@
     {
       "id": "verified",
       "type": "decision",
-      "label": "Verified",
-      "sublabel": "evidence predicates",
+      "label": "Delivery Decision",
+      "sublabel": "verified evidence",
       "lane": "main",
       "col": 3,
       "step": "04"
@@ -105,8 +105,8 @@
     {
       "id": "published",
       "type": "success",
-      "label": "Published",
-      "sublabel": "reviewable result",
+      "label": "Published / Merged",
+      "sublabel": "policy-permitted output",
       "lane": "main",
       "col": 4,
       "step": "05"
@@ -119,15 +119,6 @@
       "lane": "authority",
       "col": 1,
       "tag": "policy outcome"
-    },
-    {
-      "id": "escalated",
-      "type": "waiting",
-      "label": "Escalated",
-      "sublabel": "named findings attached",
-      "lane": "recovery",
-      "col": 2,
-      "tag": "bounded exit"
     },
     {
       "id": "refused",
@@ -203,15 +194,6 @@
       "route": "drop",
       "fromSide": "bottom",
       "toSide": "top"
-    },
-    {
-      "from": "escalated",
-      "to": "abandoned",
-      "label": "no disposition",
-      "variant": "security",
-      "route": "drop",
-      "fromSide": "bottom",
-      "toSide": "top"
     }
   ],
   "cards": [
@@ -219,27 +201,27 @@
       "dot": "amber",
       "title": "Admission is an event",
       "items": [
-        "A request is recorded before workflow dispatch",
-        "Ticket lint and source context refusals spend no model tokens",
-        "The request ID joins every later artifact and operation"
+        "Admission is written before workflow dispatch",
+        "Ticket lint and missing source context refuse work before model spend",
+        "The request ID joins plan, execution, publication, and merge facts"
       ]
     },
     {
       "dot": "rose",
       "title": "Authority is explicit",
       "items": [
-        "Approval is a policy output, not a decorative manual step",
-        "Evidence predicates determine whether delivery or merge may proceed",
-        "Denied authority is a terminal refusal, never a retry"
+        "Approval is a policy output, not a decorative step",
+        "Gate D authority can satisfy approved low-tier program members",
+        "Delivery and merge decisions consume chain-backed evidence predicates"
       ]
     },
     {
       "dot": "emerald",
       "title": "Mostly autonomous, always auditable",
       "items": [
-        "Workflows use durable, idempotent operation facts",
-        "Escalations carry named findings rather than opaque failure",
-        "Published output remains linked to its evidence chain"
+        "Stages replay from durable, idempotent operation facts",
+        "Refusals carry named causes and perform no forbidden mutation",
+        "Published or merged output remains linked to the evidence chain"
       ]
     }
   ]

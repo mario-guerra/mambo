@@ -127,38 +127,41 @@ Snapshots of the interactive [Archify documents](architecture-artifacts/README.m
 each links to its JSON source of truth. Open the `.html` files locally for
 the guided, explorable versions.
 
-### System architecture
+### End-to-end pipeline
 
-Intent enters through intake, the policy engine classifies risk, durable
-workflows (Restate) drive stages against isolated execution planes, every
-model call flows through the metered gateway, and every step lands in the
-tamper-evident evidence store before a draft PR goes out.
+The complete high-level factory path is now captured in one diagram: program
+or direct-ticket intake → ratified design → dependency-aware dispatch →
+member plan/code/verify/review → guarded publication and evidence-gated merge.
 
-[![MAMBO system architecture](architecture-artifacts/png/factory-system.architecture.png)](architecture-artifacts/factory-system.architecture.json)
+[![MAMBO end-to-end pipeline](architecture-artifacts/png/mambo-end-to-end-pipeline.workflow.png)](architecture-artifacts/mambo-end-to-end-pipeline.workflow.json)
+
+### Control plane architecture
+
+Intent enters through intake, policy bounds authority, durable workflows
+(Restate) drive stages against isolated execution planes, the portable model
+gateway meters every call, and evidence/CAS facts drive guarded delivery,
+merge policy, and operator read models.
+
+[![MAMBO control plane architecture](architecture-artifacts/png/factory-system.architecture.png)](architecture-artifacts/factory-system.architecture.json)
 
 <details>
 <summary>Text version (terminal-friendly)</summary>
 
 ```
- intent (ticket / CLI / chat)
+ epic / direct ticket
         │
         ▼
- ┌─────────────────────────── control plane (Rust) ───────────────────────────┐
- │  intake → policy/risk engine → durable orchestration (Restate)             │
- │     │            │                    │                                    │
- │     │            │        ┌───────────┴───────────┐                        │
- │     │            │        ▼                       ▼                        │
- │     │            │   planning loop           execution loop               │
- │     │            │   architect→critique→     code→review→fix→test         │
- │     │            │   revise→happy gate       (isolated workspace)         │
- │     │            │        │                       │                        │
- │     │            ▼        ▼                       ▼                        │
- │  model gateway (routing, budgets, attribution)  evidence store             │
- └─────────────────────────────────────────────────────────────────────────────┘
-        │                                             │
-        ▼                                             ▼
- execution planes (local macOS / Linux containers)   draft PR + rendered
- running headless CLI agents with versioned skills   evidence envelope
+ intake + durable admission ──→ policy + budget ──→ Restate workflows
+        │                                                    │
+        │ program path                                       ├─ planning: PM/PRD → Gate P
+        ├────────────────────────────────────────────────────┤  → architecture → design verify
+        │                                                    │  → ticket DAG → Gate D
+        │                                                    └─ member path: plan → code → verify → review
+        ▼
+ model gateway ──→ isolated Linux / macOS stages ──→ evidence + CAS + hash chain
+                                                              │
+                                                              ▼
+                                            local review branch / GitHub PR → merge engine → result
 ```
 
 </details>

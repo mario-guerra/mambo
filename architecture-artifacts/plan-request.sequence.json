@@ -5,7 +5,7 @@
     "locale": "en",
     "quality_profile": "showcase",
     "visual_preset": "editorial",
-    "title": "MAMBO Plan Request Sequence",
+    "title": "MAMBO Direct-Ticket Planning Sequence",
     "column_fit": "spread",
     "viewBox": [
       1240,
@@ -32,7 +32,7 @@
           "runner",
           "models"
         ],
-        "note": "The workflow captures a pinned source context before independent planning stages run."
+        "note": "The workflow captures a pinned source context; the runner invokes route-pinned models through the portable gateway."
       },
       {
         "id": "proof",
@@ -139,14 +139,14 @@
       "from": "runner",
       "to": "models",
       "y": 600,
-      "label": "bounded, metered invocation",
+      "label": "route-pinned, metered invocation",
       "variant": "emphasis"
     },
     {
       "from": "models",
       "to": "runner",
       "y": 670,
-      "label": "stage result + attribution",
+      "label": "stage result + usage",
       "variant": "return"
     },
     {
@@ -194,7 +194,7 @@
       "items": [
         "Source context is pinned before agents run",
         "The runner scopes subprocess tools and execution planes",
-        "Gateway accounting records route, tokens, and actual cost"
+        "Gateway routing is provider-portable; accounting records route, tokens, and actual cost"
       ]
     },
     {

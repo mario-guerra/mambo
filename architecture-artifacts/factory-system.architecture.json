@@ -5,7 +5,7 @@
     "locale": "en",
     "quality_profile": "showcase",
     "visual_preset": "editorial",
-    "title": "MAMBO Control Plane",
+    "title": "MAMBO Control Plane and Delivery",
     "viewBox": [
       1360,
       860
@@ -20,7 +20,7 @@
           "policy",
           "orchestrator"
         ],
-        "note": "Every request is validated, admitted durably, and assigned bounded authority before dispatch."
+        "note": "Intake accepts tickets and programs, records durable admission, and assigns policy-bounded authority before dispatch."
       },
       {
         "id": "execution",
@@ -43,7 +43,7 @@
           "publish",
           "operations"
         ],
-        "note": "Evidence, artifacts, publication, and operational checks remain linked by request ID."
+        "note": "Evidence-backed publication, merge verdicts, and operator read models share request- and program-level facts."
       }
     ]
   },
@@ -65,8 +65,8 @@
     {
       "id": "intake",
       "type": "backend",
-      "label": "Intake + Admission",
-      "sublabel": "ticket lint \u00b7 durable ledger",
+      "label": "Intake + Program",
+      "sublabel": "ticket lint \u00b7 program intake",
       "pos": [
         230,
         330
@@ -94,7 +94,7 @@
       "id": "orchestrator",
       "type": "backend",
       "label": "Restate Workflows",
-      "sublabel": "planning + execution",
+      "sublabel": "plan \u00b7 program \u00b7 execution",
       "pos": [
         650,
         330
@@ -108,7 +108,7 @@
       "id": "runner",
       "type": "backend",
       "label": "Stage Runner",
-      "sublabel": "isolated agent adapter",
+      "sublabel": "stage adapter",
       "pos": [
         865,
         330
@@ -122,7 +122,7 @@
       "id": "gateway",
       "type": "cloud",
       "label": "Model Gateway",
-      "sublabel": "routes \u00b7 reserves \u00b7 meters",
+      "sublabel": "routes \u00b7 budget \u00b7 meter",
       "pos": [
         865,
         570
@@ -163,8 +163,8 @@
     {
       "id": "evidence",
       "type": "database",
-      "label": "Evidence + Artifacts",
-      "sublabel": "Postgres chain \u00b7 CAS",
+      "label": "Evidence + CAS",
+      "sublabel": "hash chain \u00b7 artifacts",
       "pos": [
         650,
         620
@@ -177,8 +177,8 @@
     {
       "id": "publish",
       "type": "external",
-      "label": "Publish + Merge",
-      "sublabel": "local branch \u00b7 GitHub opt-in",
+      "label": "Publish + Merge Engine",
+      "sublabel": "local first \u00b7 GitHub opt-in",
       "pos": [
         1080,
         680
@@ -191,8 +191,8 @@
     {
       "id": "operations",
       "type": "backend",
-      "label": "Runs + Operations",
-      "sublabel": "dashboard \u00b7 alerts \u00b7 backups",
+      "label": "Operator Surfaces",
+      "sublabel": "runs \u00b7 alerts \u00b7 backup",
       "pos": [
         420,
         670
@@ -219,7 +219,7 @@
       "pad": 24
     },
     {
-      "kind": "security-group",
+      "kind": "region",
       "label": "Execution isolation boundary",
       "wraps": [
         "plane_a",
@@ -294,14 +294,14 @@
     {
       "from": "evidence",
       "to": "publish",
-      "label": "verified result tree",
+      "label": "publication + merge facts",
       "variant": "emphasis",
       "route": "orthogonal-h"
     },
     {
       "from": "evidence",
       "to": "operations",
-      "label": "request-linked facts",
+      "label": "run + chain read models",
       "variant": "dashed",
       "route": "orthogonal-h",
       "labelAt": [
@@ -315,9 +315,9 @@
       "dot": "amber",
       "title": "Control by contract",
       "items": [
-        "Admission validates the work order before model spend",
-        "Risk, budgets, approvals, and stage authority are policy data",
-        "Restate resumes idempotent workflows from durable facts"
+        "Ticket and program admission validate work before model spend",
+        "Policy, approvals, budgets, and stage authority are versioned facts",
+        "Restate resumes idempotent plan, program, and execution workflows"
       ]
     },
     {
@@ -325,17 +325,17 @@
       "title": "Fail-closed boundaries",
       "items": [
         "Agents run in isolated planes without user credentials",
-        "The gateway reserves spend and records every model invocation",
-        "Publication guards verify the result tree before any target mutation"
+        "The gateway routes providers portably and accounts for every invocation",
+        "Verification, review, and publication guards fail closed before delivery"
       ]
     },
     {
       "dot": "emerald",
       "title": "Evidence is the product",
       "items": [
-        "Evidence envelopes, artifacts, and operations share the request ID",
-        "The default delivery target is a local review branch",
-        "GitHub draft PRs are an opt-in transport, not the system of record"
+        "Evidence envelopes, CAS artifacts, and the hash chain share durable identities",
+        "The merge engine evaluates deterministic evidence predicates",
+        "Dashboard, alerts, backup, and MCP operator tools consume read models"
       ]
     }
   ]

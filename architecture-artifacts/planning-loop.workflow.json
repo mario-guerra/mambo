@@ -5,7 +5,7 @@
     "locale": "en",
     "quality_profile": "showcase",
     "visual_preset": "editorial",
-    "title": "MAMBO Planning Loop",
+    "title": "MAMBO Ticket Planning Loop",
     "views": [
       {
         "id": "grounded-plan",
@@ -15,7 +15,7 @@
           "architect",
           "critique"
         ],
-        "note": "The request has passed deterministic admission and carries a pinned source-context snapshot before planning starts."
+        "note": "Direct tickets pass deterministic admission and carry a pinned source-context snapshot before planning starts."
       },
       {
         "id": "independent-loop",
@@ -101,7 +101,7 @@
       "lane": "request",
       "col": 0,
       "type": "frontend",
-      "label": "Plan Request",
+      "label": "Ticket Request",
       "sublabel": "admitted + pinned context",
       "width": 108
     },
@@ -144,8 +144,8 @@
       "lane": "agents",
       "col": 5,
       "type": "backend",
-      "label": "Tickets",
-      "sublabel": "execution work orders"
+      "label": "Plan Output",
+      "sublabel": "execution contract"
     },
     {
       "id": "policy",
@@ -168,7 +168,7 @@
       "lane": "evidence",
       "col": 5,
       "type": "database",
-      "label": "Plan Package",
+      "label": "Plan Evidence",
       "sublabel": "chain-recorded outputs"
     }
   ],
@@ -254,9 +254,9 @@
       "dot": "amber",
       "title": "Grounded before generative",
       "items": [
-        "Ticket lint, risk classification, and budget admission are deterministic",
-        "The context snapshot pins the checkout and bounds source context",
-        "Unadmittable work fails before model invocation"
+        "Direct-ticket admission and context capture are deterministic",
+        "Program intake uses the separate PRD \u2192 architecture \u2192 decomposition path",
+        "Unadmittable work fails before a model invocation"
       ]
     },
     {
@@ -272,9 +272,9 @@
       "dot": "emerald",
       "title": "Planning output is evidence",
       "items": [
-        "Tickets are validated execution work orders",
-        "Ratification is policy-governed and digest-bound",
-        "The planning package is append-only evidence, not a chat transcript"
+        "The converged plan becomes an execution contract",
+        "Plan approval is policy-governed and digest-bound",
+        "Program-dispatched T0/T1 members may consume Gate D authority; T2+ still park for approval"
       ]
     }
   ]

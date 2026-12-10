@@ -5,7 +5,7 @@
     "locale": "en",
     "quality_profile": "showcase",
     "visual_preset": "editorial",
-    "title": "MAMBO Evidence, Publication, and Operations",
+    "title": "MAMBO Evidence, Delivery, and Operations",
     "viewBox": [
       1068,
       760
@@ -41,7 +41,7 @@
           "publish",
           "merge"
         ],
-        "note": "Verified evidence drives publication, merge decisions, alerts, backups, and read models."
+        "note": "Verified evidence supports local/GitHub publication, deterministic merge decisions, and read models for the dashboard, alerts, and backup."
       }
     ]
   },
@@ -67,15 +67,15 @@
       "id": "request",
       "type": "frontend",
       "label": "Request Envelope",
-      "sublabel": "intent",
+      "sublabel": "ticket or epic",
       "stage": 0,
       "row": 1,
       "tag": "schema validated"
     },
     {
       "id": "admission",
-      "type": "security",
-      "label": "Admission Ledger",
+      "type": "cloud",
+      "label": "Admission Facts",
       "sublabel": "first writer",
       "stage": 0,
       "row": 3,
@@ -93,8 +93,8 @@
     {
       "id": "attribution",
       "type": "database",
-      "label": "Attribution",
-      "sublabel": "tokens + cost",
+      "label": "Gateway Attribution",
+      "sublabel": "route + tokens + cost",
       "stage": 1,
       "row": 3,
       "tag": "metered"
@@ -129,7 +129,7 @@
     {
       "id": "publish",
       "type": "external",
-      "label": "Publish Target",
+      "label": "Publication Target",
       "sublabel": "local or GitHub",
       "stage": 4,
       "row": 1,
@@ -138,8 +138,8 @@
     {
       "id": "merge",
       "type": "cloud",
-      "label": "Merge Verdict",
-      "sublabel": "evidence gated",
+      "label": "Merge Engine",
+      "sublabel": "deterministic verdict",
       "stage": 4,
       "row": 3,
       "tag": "deterministic"
@@ -233,7 +233,7 @@
       "dot": "amber",
       "title": "No ungrounded claims",
       "items": [
-        "Admission, stage, policy, and cost facts are distinct records",
+        "Request, program, stage, policy, and cost facts are distinct durable records",
         "A terminal envelope is validated before chain append",
         "Artifacts are content addressed instead of attached chat history"
       ]
@@ -243,7 +243,7 @@
       "title": "Integrity is structural",
       "items": [
         "Evidence rows are insert-only under database grants",
-        "Hash-chain metadata serializes the record order",
+        "The hash chain serializes record order; CAS anchors emitted artifacts",
         "Publication and merge consume verified facts, not a live working tree"
       ]
     },
@@ -251,9 +251,9 @@
       "dot": "emerald",
       "title": "Evidence feeds action",
       "items": [
-        "The default publish target is a local review branch",
-        "Merge policy evaluates deterministic evidence predicates",
-        "Dashboards, alerts, and backups derive from the same durable facts"
+        "Local branch publication is the default delivery target",
+        "The merge engine evaluates policy bars and ratchet evidence",
+        "Dashboard, alerts, backup, and the MCP operator consume read models"
       ]
     }
   ]

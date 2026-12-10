@@ -4,8 +4,9 @@ Interactive Archify documents grounded in the current repository architecture an
 
 | Document | Purpose | Interactive artifact | Source |
 |---|---|---|---|
-| System architecture | Control plane, execution planes, model providers, evidence, and GitHub | [HTML](./factory-system.architecture.html) | [JSON](./factory-system.architecture.json) |
-| Planning loop | Architect, critique, revise, happy-gate, policy, and planning package workflow | [HTML](./planning-loop.workflow.html) | [JSON](./planning-loop.workflow.json) |
+| End-to-end pipeline | Program/direct-ticket intake through ratification, dispatch, verified delivery, merge, and evidence | [HTML](./mambo-end-to-end-pipeline.workflow.html) | [JSON](./mambo-end-to-end-pipeline.workflow.json) |
+| System architecture | Control plane, execution planes, portable model routing, evidence/CAS, delivery, and operations | [HTML](./factory-system.architecture.html) | [JSON](./factory-system.architecture.json) |
+| Ticket planning loop | Direct-ticket architect, critique, revise, happy-gate, policy, and planning-evidence workflow | [HTML](./planning-loop.workflow.html) | [JSON](./planning-loop.workflow.json) |
 | Plan request sequence | Request normalization, policy admission, agent execution, and evidence retention | [HTML](./plan-request.sequence.html) | [JSON](./plan-request.sequence.json) |
 | Evidence data flow | Request, stage, policy, attribution, evidence storage, and downstream consumers | [HTML](./evidence-flow.dataflow.html) | [JSON](./evidence-flow.dataflow.json) |
 | Request lifecycle | Admission, governed execution, approval waits, checkpointing, and terminal outcomes | [HTML](./request-lifecycle.lifecycle.html) | [JSON](./request-lifecycle.lifecycle.json) |
@@ -46,5 +47,6 @@ These diagrams are versioned review collateral, not decoration. The rules:
 
 | Artifact | JSON | HTML |
 |---|---|---|
-| planning-loop.workflow | ✅ updated for ref-arch §12 Amendment A1 (revise always returns to critique; critique GO is the only entry to happy-gate; critique joins the independence requirement; exhaustion escalates) | ✅ regenerated from the A1 JSON (2026-11-17) |
-| all others | current | current |
+| mambo-end-to-end-pipeline.workflow | ✅ current through the landed program layer, Gate P/D ratification, dependency-aware dispatch, verification, publication, and merge-policy engine | regenerated with every review |
+| ticket planning loop | ✅ direct-ticket boundary, independent critique/happy-gate loop, and policy ratification | regenerated with every review |
+| all others | current through MAMBO-8-01; the Vertex provider remains a planned/building routing change and is not claimed as active | current |

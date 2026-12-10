@@ -1,0 +1,272 @@
+{
+  "schema_version": 2,
+  "diagram_type": "workflow",
+  "meta": {
+    "locale": "en",
+    "quality_profile": "showcase",
+    "visual_preset": "editorial",
+    "title": "MAMBO End-to-End Pipeline",
+    "views": [
+      {
+        "id": "definition",
+        "label": "Definition to design",
+        "focus": [
+          "intake",
+          "pm",
+          "gate_p",
+          "architecture",
+          "design_verify"
+        ],
+        "note": "Programs turn an admitted epic into a ratified PRD and verified architecture before work decomposition."
+      },
+      {
+        "id": "authority",
+        "label": "DAG authority",
+        "focus": [
+          "decompose",
+          "gate_d",
+          "dispatch"
+        ],
+        "note": "Gate D independently validates and ratifies the ticket DAG; durable dispatch releases only ready members."
+      },
+      {
+        "id": "delivery",
+        "label": "Member to outcome",
+        "focus": [
+          "dispatch",
+          "member",
+          "output"
+        ],
+        "note": "Each member reuses the governed ticket pipeline through publish and merge-policy evaluation."
+      }
+    ]
+  },
+  "lanes": [
+    {
+      "id": "program",
+      "label": "Program pipeline"
+    },
+    {
+      "id": "authority",
+      "label": "Ratification gates"
+    },
+    {
+      "id": "member",
+      "label": "Member execution"
+    },
+    {
+      "id": "delivery",
+      "label": "Delivery + evidence"
+    }
+  ],
+  "phases": [
+    {
+      "id": "define",
+      "label": "Define",
+      "fromCol": 0,
+      "toCol": 1
+    },
+    {
+      "id": "design",
+      "label": "Design + verify",
+      "fromCol": 2,
+      "toCol": 3,
+      "variant": "emphasis"
+    },
+    {
+      "id": "authorize",
+      "label": "Ratify + deliver",
+      "fromCol": 4,
+      "toCol": 5,
+      "variant": "security"
+    }
+  ],
+  "mainPath": [
+    "intake",
+    "pm",
+    "gate_p",
+    "architecture",
+    "design_verify",
+    "decompose",
+    "gate_d",
+    "dispatch",
+    "member",
+    "output"
+  ],
+  "nodes": [
+    {
+      "id": "intake",
+      "lane": "program",
+      "col": 0,
+      "type": "frontend",
+      "label": "Intake",
+      "sublabel": "epic or ticket"
+    },
+    {
+      "id": "pm",
+      "lane": "program",
+      "col": 1,
+      "type": "backend",
+      "label": "PM / PRD",
+      "sublabel": "requirements"
+    },
+    {
+      "id": "gate_p",
+      "lane": "authority",
+      "col": 1,
+      "type": "cloud",
+      "label": "Gate P",
+      "sublabel": "PRD ratification"
+    },
+    {
+      "id": "architecture",
+      "lane": "program",
+      "col": 2,
+      "type": "backend",
+      "label": "Architecture",
+      "sublabel": "contracts + order"
+    },
+    {
+      "id": "design_verify",
+      "lane": "program",
+      "col": 3,
+      "type": "cloud",
+      "label": "Design Verify",
+      "sublabel": "formal checks"
+    },
+    {
+      "id": "decompose",
+      "lane": "program",
+      "col": 4,
+      "type": "backend",
+      "label": "Ticket DAG",
+      "sublabel": "linted members"
+    },
+    {
+      "id": "gate_d",
+      "lane": "authority",
+      "col": 4,
+      "type": "cloud",
+      "label": "Gate D",
+      "sublabel": "DAG ratification"
+    },
+    {
+      "id": "dispatch",
+      "lane": "program",
+      "col": 5,
+      "type": "backend",
+      "label": "Dispatch",
+      "sublabel": "ready members"
+    },
+    {
+      "id": "output",
+      "lane": "delivery",
+      "col": 5,
+      "type": "database",
+      "label": "Output + Evidence",
+      "sublabel": "publish \u00b7 merge \u00b7 chain",
+      "width": 112
+    },
+    {
+      "id": "member",
+      "lane": "member",
+      "col": 5,
+      "type": "backend",
+      "label": "Member Pipeline",
+      "sublabel": "plan \u2192 execute",
+      "width": 120
+    }
+  ],
+  "edges": [
+    {
+      "from": "intake",
+      "to": "pm",
+      "label": "program path",
+      "role": "main"
+    },
+    {
+      "from": "pm",
+      "to": "gate_p",
+      "label": "PRD",
+      "variant": "emphasis",
+      "role": "branch"
+    },
+    {
+      "from": "gate_p",
+      "to": "architecture",
+      "label": "ratified",
+      "variant": "emphasis",
+      "role": "main"
+    },
+    {
+      "from": "architecture",
+      "to": "design_verify",
+      "label": "design manifest",
+      "role": "main"
+    },
+    {
+      "from": "design_verify",
+      "to": "decompose",
+      "label": "verified design",
+      "variant": "emphasis",
+      "role": "main"
+    },
+    {
+      "from": "decompose",
+      "to": "gate_d",
+      "label": "ticket DAG",
+      "variant": "emphasis",
+      "role": "branch"
+    },
+    {
+      "from": "gate_d",
+      "to": "dispatch",
+      "label": "authority",
+      "variant": "emphasis",
+      "role": "main"
+    },
+    {
+      "from": "dispatch",
+      "to": "member",
+      "label": "ready member",
+      "variant": "emphasis",
+      "role": "main"
+    },
+    {
+      "from": "member",
+      "to": "output",
+      "label": "verified output",
+      "variant": "emphasis",
+      "role": "main"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "amber",
+      "title": "Two entry paths",
+      "items": [
+        "Programs traverse PRD, architecture, design verification, and DAG ratification",
+        "Direct tickets enter the governed ticket planning loop directly",
+        "Both paths use durable admission, pinned context, and budget authority"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "Authority only moves forward on proof",
+      "items": [
+        "Gate P binds PRD approval to its digest",
+        "Gate D independently validates and ratifies the executable ticket DAG",
+        "The dispatcher derives ready members from dependency and evidence facts"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "One member pipeline, one record",
+      "items": [
+        "Every dispatched member uses plan \u2192 execute \u2192 verify \u2192 review",
+        "Publication is guarded; local branches are the default target",
+        "Merge policy evaluates deterministic evidence bars and records the outcome"
+      ]
+    }
+  ]
+}
