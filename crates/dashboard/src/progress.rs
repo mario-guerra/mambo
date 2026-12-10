@@ -162,6 +162,12 @@ pub(crate) struct ProgressView {
     pub(crate) quiet: bool,
     /// Silence past the 75-minute stage timeout (in-flight runs only).
     pub(crate) stalled: bool,
+    /// The newest persisted transcript chunk is fresh (within the quiet
+    /// threshold): agents are observably producing output right now.
+    pub(crate) streaming: bool,
+    /// Relative age of that newest chunk (`3s ago`); empty when not
+    /// streaming.
+    pub(crate) streaming_age: String,
     /// An escalated run with an OPEN operation row: a disposition resumed
     /// it and a stage is genuinely running — the row must not read as a
     /// dead escalation.
@@ -228,6 +234,7 @@ pub(crate) fn run_progress(
     summary: &RunSummary,
     facts: &[StageFact],
     ops: &[StageOperation],
+    pulse: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> Option<ProgressView> {
     let pipeline: &[&str] = match summary.workflow_type.as_str() {
@@ -377,11 +384,15 @@ pub(crate) fn run_progress(
         None => String::new(),
     };
 
-    // Liveness keys off the most recent durable timestamp of any kind.
+    // Liveness keys off the most recent durable timestamp of any kind —
+    // including the newest persisted transcript chunk (`pulse`): an agent
+    // streaming output is alive even though its phase envelope only lands
+    // when the whole phase ends.
     let last_signal_at = [
         Some(summary.last_activity_at),
         last_op_signal,
         latest_fact_ended,
+        pulse,
     ]
     .into_iter()
     .flatten()
@@ -390,6 +401,14 @@ pub(crate) fn run_progress(
     let silence = (now - last_signal_at).num_seconds();
     let quiet = live && silence > QUIET_AFTER_SECONDS;
     let stalled = live && silence > STALLED_AFTER_SECONDS;
+    // Agents are visibly producing output right now: the newest transcript
+    // chunk is fresh. This is a positive observation, never an inference.
+    let streaming =
+        live && pulse.is_some_and(|instant| (now - instant).num_seconds() <= QUIET_AFTER_SECONDS);
+    let streaming_age = match (streaming, pulse) {
+        (true, Some(instant)) => present::relative_age(now, instant),
+        _ => String::new(),
+    };
 
     // Elapsed-in-stage against the 75-minute ceiling — explicitly labeled
     // as elapsed time, never completion.
@@ -483,6 +502,8 @@ pub(crate) fn run_progress(
         "stalled"
     } else if quiet {
         "quiet"
+    } else if streaming {
+        "streaming"
     } else {
         "fresh"
     };
@@ -506,6 +527,8 @@ pub(crate) fn run_progress(
         last_signal_age: present::relative_age(now, last_signal_at),
         quiet,
         stalled,
+        streaming,
+        streaming_age,
         resumed,
         show_bar,
         elapsed_pct,
@@ -967,7 +990,7 @@ mod tests {
     fn unknown_workflows_have_no_strip() {
         for workflow in ["unknown", "feature"] {
             let summary = summary(workflow, Queue::InFlight, SubStatus::Planning, BASE);
-            assert!(run_progress(&summary, &[], &[], at(BASE + 60)).is_none());
+            assert!(run_progress(&summary, &[], &[], None, at(BASE + 60)).is_none());
         }
     }
 
@@ -984,7 +1007,8 @@ mod tests {
             fact("critique", "go", 2, BASE + 700),
             fact("revise", "report", 1, BASE + 600),
         ];
-        let view = run_progress(&summary, &facts, &[], at(BASE + 960)).expect("program strip");
+        let view =
+            run_progress(&summary, &facts, &[], None, at(BASE + 960)).expect("program strip");
         assert!(!is_decomposition_strip(&view.segments));
         assert_eq!(view.segments.len(), 6);
         assert_eq!(seg(&view, "pm").state, "done");
@@ -1003,7 +1027,8 @@ mod tests {
             fact("architect", "report", 1, BASE + 300),
             fact("critique", "hold", 1, BASE + 600),
         ];
-        let view = run_progress(&summary, &facts, &[], at(BASE + 900)).expect("program strip");
+        let view =
+            run_progress(&summary, &facts, &[], None, at(BASE + 900)).expect("program strip");
         assert!(is_decomposition_strip(&view.segments));
         assert_eq!(view.segments.len(), 4);
         assert_eq!(seg(&view, "architect").state, "done");
@@ -1017,7 +1042,7 @@ mod tests {
     fn ratified_program_with_no_facts_is_in_the_decomposition_phase() {
         let summary = summary("program", Queue::InFlight, SubStatus::Ratified, BASE);
         assert_eq!(program_phase(&summary, &[]), ProgramPhase::Decomposition);
-        let view = run_progress(&summary, &[], &[], at(BASE + 60)).expect("program strip");
+        let view = run_progress(&summary, &[], &[], None, at(BASE + 60)).expect("program strip");
         assert!(is_decomposition_strip(&view.segments));
         assert!(view.segments.iter().all(|s| s.state == "pending"));
     }
@@ -1040,13 +1065,13 @@ mod tests {
             BASE,
         );
         let prd_facts = [fact("prd-lint", "pass", 1, BASE)];
-        let prd_progress = run_progress(&summary, &prd_facts, &[], at(BASE + 60));
+        let prd_progress = run_progress(&summary, &prd_facts, &[], None, at(BASE + 60));
         let banner = action_banner(&summary, prd_progress.as_ref());
         assert!(banner.command.starts_with("mambo approve prd "));
         assert!(!banner.command.contains("mambo execute"));
 
         let dag_facts = [fact("tickets", "report", 1, BASE)];
-        let dag_progress = run_progress(&summary, &dag_facts, &[], at(BASE + 60));
+        let dag_progress = run_progress(&summary, &dag_facts, &[], None, at(BASE + 60));
         let banner = action_banner(&summary, dag_progress.as_ref());
         assert!(banner.command.starts_with("mambo approve dag "));
         assert!(banner.command.contains("mambo program dispatch"));
@@ -1062,7 +1087,7 @@ mod tests {
             fact("architect", "report", 1, BASE + 300),
             fact("critique", "hold", 1, BASE + 600),
         ];
-        let view = run_progress(&summary, &facts, &[], at(BASE + 900)).expect("plan strip");
+        let view = run_progress(&summary, &facts, &[], None, at(BASE + 900)).expect("plan strip");
         assert_eq!(view.segments.len(), 6);
         assert_eq!(seg(&view, "architect").state, "done");
         let critique = seg(&view, "critique");
@@ -1097,7 +1122,7 @@ mod tests {
             fact("happy-gate", "go", 1, BASE + 500),
             fact("product", "report", 1, BASE + 600),
         ];
-        let view = run_progress(&summary, &facts, &[], at(BASE + 7200)).expect("plan strip");
+        let view = run_progress(&summary, &facts, &[], None, at(BASE + 7200)).expect("plan strip");
         assert!(view.segments.iter().all(|segment| segment.state == "done"));
         assert!(view.segments.iter().all(|segment| !segment.pulse));
         assert_eq!(view.stage_note, "");
@@ -1124,7 +1149,7 @@ mod tests {
             op("fix", 1, Some("report"), BASE + 510, Some(BASE + 700)),
             op("review", 2, None, BASE + 710, None),
         ];
-        let view = run_progress(&summary, &facts, &ops, at(BASE + 1010)).expect("exec strip");
+        let view = run_progress(&summary, &facts, &ops, None, at(BASE + 1010)).expect("exec strip");
         assert_eq!(seg(&view, "code").state, "done");
         let review = seg(&view, "review");
         assert!(review.state == "held" || review.state == "active");
@@ -1155,7 +1180,7 @@ mod tests {
             fact("review", "hold", 2, BASE + 700),
             fact("review", "hold", 3, BASE + 900),
         ];
-        let view = run_progress(&summary, &facts, &[], at(BASE + 1200)).expect("exec strip");
+        let view = run_progress(&summary, &facts, &[], None, at(BASE + 1200)).expect("exec strip");
         let review = seg(&view, "review");
         assert_eq!(review.state, "escalated");
         assert!(!review.pulse, "escalated runs do not pulse");
@@ -1182,7 +1207,7 @@ mod tests {
             fact("review", "hold", 3, BASE + 900),
         ];
         let ops = [op("fix", 3, None, BASE + 1000, None)];
-        let view = run_progress(&summary, &facts, &ops, at(BASE + 1120)).expect("exec strip");
+        let view = run_progress(&summary, &facts, &ops, None, at(BASE + 1120)).expect("exec strip");
         assert!(view.resumed);
         let fix = seg(&view, "fix");
         assert_eq!(fix.state, "active", "the open stage is live, not escalated");
@@ -1197,7 +1222,8 @@ mod tests {
         assert!(!view.quiet);
         // Liveness applies: a silent resumed run goes quiet like an
         // in-flight one.
-        let silent = run_progress(&summary, &facts, &ops, at(BASE + 1000 + 700)).expect("strip");
+        let silent =
+            run_progress(&summary, &facts, &ops, None, at(BASE + 1000 + 700)).expect("strip");
         assert!(silent.quiet);
     }
 
@@ -1207,10 +1233,10 @@ mod tests {
     fn quiet_badge_past_ten_minutes_of_silence() {
         let summary = summary("plan", Queue::InFlight, SubStatus::Planning, BASE);
         let facts = [fact("architect", "report", 1, BASE)];
-        let view = run_progress(&summary, &facts, &[], at(BASE + 661)).expect("plan strip");
+        let view = run_progress(&summary, &facts, &[], None, at(BASE + 661)).expect("plan strip");
         assert!(view.quiet);
         assert!(!view.stalled);
-        let fresh = run_progress(&summary, &facts, &[], at(BASE + 599)).expect("plan strip");
+        let fresh = run_progress(&summary, &facts, &[], None, at(BASE + 599)).expect("plan strip");
         assert!(!fresh.quiet);
     }
 
@@ -1219,11 +1245,36 @@ mod tests {
     fn stalled_badge_past_seventy_five_minutes() {
         let summary = summary("plan", Queue::InFlight, SubStatus::Planning, BASE);
         let facts = [fact("architect", "report", 1, BASE)];
-        let view = run_progress(&summary, &facts, &[], at(BASE + 4561)).expect("plan strip");
+        let view = run_progress(&summary, &facts, &[], None, at(BASE + 4561)).expect("plan strip");
         assert!(view.stalled);
         assert!(view.quiet);
-        let not_yet = run_progress(&summary, &facts, &[], at(BASE + 4499)).expect("plan strip");
+        let not_yet =
+            run_progress(&summary, &facts, &[], None, at(BASE + 4499)).expect("plan strip");
         assert!(!not_yet.stalled);
+    }
+
+    /// A fresh transcript chunk is a durable liveness signal: agents
+    /// streaming output suppress the quiet/stalled inference outright,
+    /// and the view says so positively (`streaming` + relative age).
+    #[test]
+    fn fresh_transcript_pulse_suppresses_silence_claims() {
+        let summary = summary("plan", Queue::InFlight, SubStatus::Planning, BASE);
+        let facts = [fact("architect", "report", 1, BASE)];
+        let now = at(BASE + 4561);
+        let pulse = Some(at(BASE + 4558));
+        let view = run_progress(&summary, &facts, &[], pulse, now).expect("plan strip");
+        assert!(!view.stalled, "streaming output is never a stall");
+        assert!(!view.quiet);
+        assert!(view.streaming);
+        assert_eq!(view.streaming_age, "3s ago");
+        assert!(view.signature.contains("|streaming|"));
+        // A pulse older than the quiet threshold proves nothing extra:
+        // the silence claims stand on the newest signal of any kind.
+        let stale_pulse = Some(at(BASE + 50));
+        let stale = run_progress(&summary, &facts, &[], stale_pulse, now).expect("plan strip");
+        assert!(stale.stalled);
+        assert!(!stale.streaming);
+        assert!(stale.streaming_age.is_empty());
     }
 
     /// Refinement: a dispatched execution with zero evidence and no
@@ -1237,7 +1288,7 @@ mod tests {
             SubStatus::DispatchedAwaitingEvidence,
             BASE,
         );
-        let view = run_progress(&summary, &[], &[], at(BASE + 2700)).expect("exec strip");
+        let view = run_progress(&summary, &[], &[], None, at(BASE + 2700)).expect("exec strip");
         assert!(
             view.segments
                 .iter()
@@ -1263,7 +1314,7 @@ mod tests {
             BASE,
         );
         let ops = [op("code", 1, None, BASE + 60, None)];
-        let view = run_progress(&summary, &[], &ops, at(BASE + 2760)).expect("exec strip");
+        let view = run_progress(&summary, &[], &ops, None, at(BASE + 2760)).expect("exec strip");
         let code = seg(&view, "code");
         assert_eq!(code.state, "active");
         assert!(code.pulse);
@@ -1283,17 +1334,17 @@ mod tests {
     fn signature_tracks_material_change_only() {
         let summary = summary("plan", Queue::InFlight, SubStatus::Planning, BASE + 600);
         let facts = [fact("architect", "report", 1, BASE + 300)];
-        let first = run_progress(&summary, &facts, &[], at(BASE + 700)).expect("strip");
-        let later = run_progress(&summary, &facts, &[], at(BASE + 760)).expect("strip");
+        let first = run_progress(&summary, &facts, &[], None, at(BASE + 700)).expect("strip");
+        let later = run_progress(&summary, &facts, &[], None, at(BASE + 760)).expect("strip");
         assert_eq!(first.signature, later.signature, "clock-only advance");
         let with_hold = [
             fact("architect", "report", 1, BASE + 300),
             fact("critique", "hold", 1, BASE + 650),
         ];
-        let changed = run_progress(&summary, &with_hold, &[], at(BASE + 760)).expect("strip");
+        let changed = run_progress(&summary, &with_hold, &[], None, at(BASE + 760)).expect("strip");
         assert_ne!(first.signature, changed.signature);
         // Crossing into quiet is a material change too (the badge appears).
-        let quiet = run_progress(&summary, &facts, &[], at(BASE + 1300)).expect("strip");
+        let quiet = run_progress(&summary, &facts, &[], None, at(BASE + 1300)).expect("strip");
         assert_ne!(first.signature, quiet.signature);
     }
 
@@ -1310,7 +1361,7 @@ mod tests {
             fact("architect", "report", 1, BASE + 300),
             fact("critique", "hold", 1, BASE + 600),
         ];
-        let view = run_progress(&summary, &facts, &[], at(BASE + 900)).expect("plan strip");
+        let view = run_progress(&summary, &facts, &[], None, at(BASE + 900)).expect("plan strip");
         let banner = action_banner(&summary, Some(&view));
         assert_eq!(banner.family, "working");
         assert_eq!(
@@ -1357,7 +1408,7 @@ mod tests {
             op("code", 1, Some("report"), BASE, Some(BASE + 300)),
             op("review", 2, None, BASE + 710, None),
         ];
-        let view = run_progress(&summary, &[], &ops, at(BASE + 1010)).expect("exec strip");
+        let view = run_progress(&summary, &[], &ops, None, at(BASE + 1010)).expect("exec strip");
         let banner = action_banner(&summary, Some(&view));
         assert_eq!(banner.family, "working");
         assert_eq!(
@@ -1420,7 +1471,7 @@ mod tests {
         );
         let facts = [fact("review", "hold", 3, BASE + 900)];
         let ops = [op("fix", 3, None, BASE + 1000, None)];
-        let view = run_progress(&summary, &facts, &ops, at(BASE + 1120)).expect("exec strip");
+        let view = run_progress(&summary, &facts, &ops, None, at(BASE + 1120)).expect("exec strip");
         assert!(view.resumed);
         let banner = action_banner(&summary, Some(&view));
         assert_eq!(banner.family, "working");
@@ -1449,7 +1500,7 @@ mod tests {
             op("review", 1, Some("hold"), BASE + 310, Some(BASE + 500)),
             op("review", 2, None, BASE + 710, None),
         ];
-        let view = run_progress(&summary, &facts, &ops, at(BASE + 1010)).expect("exec strip");
+        let view = run_progress(&summary, &facts, &ops, None, at(BASE + 1010)).expect("exec strip");
         let review_link = seg(&view, "review").link.as_ref().expect("review links");
         assert_eq!(review_link.request_id, REQUEST_ID);
         assert_eq!(review_link.attempt, 2, "the latest recorded attempt");
@@ -1460,7 +1511,7 @@ mod tests {
         );
         // Facts-only stages (no durable operation row) stay unlinked:
         // there is no addressable attempt to drill into.
-        let facts_only = run_progress(&summary, &facts, &[], at(BASE + 1010)).expect("strip");
+        let facts_only = run_progress(&summary, &facts, &[], None, at(BASE + 1010)).expect("strip");
         assert!(facts_only.segments.iter().all(|s| s.link.is_none()));
     }
 
@@ -1681,7 +1732,7 @@ mod tests {
             fact("revise", "pass", 2, BASE + 120),
             fact("critique", "go", 2, BASE + 150),
         ];
-        let canonical = run_progress(&summary, &facts, &[], at(BASE + 300))
+        let canonical = run_progress(&summary, &facts, &[], None, at(BASE + 300))
             .expect("plan strip")
             .segments;
         let plane = plan_plane_segments(&canonical, &facts);
@@ -1721,7 +1772,7 @@ mod tests {
     fn plan_plane_without_extras_is_the_canonical_strip() {
         let summary = summary("plan", Queue::InFlight, SubStatus::Planning, BASE + 60);
         let facts = vec![fact("architect", "pass", 1, BASE + 60)];
-        let canonical = run_progress(&summary, &facts, &[], at(BASE + 120))
+        let canonical = run_progress(&summary, &facts, &[], None, at(BASE + 120))
             .expect("plan strip")
             .segments;
         let plane = plan_plane_segments(&canonical, &facts);

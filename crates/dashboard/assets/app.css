@@ -382,7 +382,7 @@ details[open].prow-x > summary { color: var(--text); }
 .strip { display: flex; align-items: center; gap: .25rem; flex-wrap: wrap; }
 .strip .gap { width: .375rem; height: 1px; background: var(--border-strong); margin: 0 .125rem; }
 .seg-dot { width: 1rem; height: .3125rem; border-radius: 999px; background: var(--border-strong); position: relative; }
-.seg-dot.done { background: var(--text-3); }
+.seg-dot.done { background: var(--emerald); opacity: .68; }
 .seg-dot.verified { background: var(--emerald); }
 .seg-dot.active { background: var(--amber); animation: pulse 2s ease infinite; }
 .seg-dot.refused { background: var(--verm); }
@@ -452,7 +452,7 @@ details[open].prow-x > summary { color: var(--text); }
   height: 2px; background: var(--border-strong); border-radius: 1px;
 }
 .stage:first-child .track { display: none; }
-.stage .track.done { background: var(--text-3); }
+.stage .track.done { background: var(--emerald); opacity: .55; }
 .stage .track.verified { background: var(--emerald); }
 .stage .node {
   width: 1rem; height: 1rem; border-radius: 50%; z-index: 1;
@@ -460,7 +460,7 @@ details[open].prow-x > summary { color: var(--text); }
   display: inline-flex; align-items: center; justify-content: center;
 }
 .stage .node svg { width: .5625rem; height: .5625rem; }
-.stage.done .node { background: var(--text-3); border-color: var(--text-3); color: var(--surface); }
+.stage.done .node { background: var(--emerald); border-color: var(--emerald); color: var(--surface); opacity: .82; }
 .stage.verified .node { background: var(--emerald); border-color: var(--emerald); color: var(--surface); }
 .stage.refused .node { background: var(--verm); border-color: var(--verm); color: var(--surface); }
 .stage.current .node { background: var(--amber); border-color: var(--amber); box-shadow: 0 0 0 4px var(--amber-bg); animation: ringpulse 2s ease infinite; }

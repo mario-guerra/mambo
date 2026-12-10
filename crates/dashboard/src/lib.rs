@@ -213,7 +213,7 @@ async fn index(State(state): State<DashboardState>, Query(params): Query<IndexPa
         Ok(summaries) => summaries,
         Err(error) => return database_error_page(&error),
     };
-    let inputs = match stage_inputs(&state.store, &summaries).await {
+    let inputs = match stage_inputs(&state.store, &state.pool, &summaries).await {
         Ok(inputs) => inputs,
         Err(error) => return database_error_page(&error),
     };
@@ -585,10 +585,14 @@ struct StageInputs {
     /// the stage facts come from — read by the same batched query, so a
     /// row's status preview costs no additional query.
     outcomes: HashMap<String, LatestOutcome>,
+    /// Newest persisted transcript chunk per run: the earliest honest
+    /// liveness signal while a phase's envelope has not landed yet.
+    pulse: HashMap<String, DateTime<Utc>>,
 }
 
 async fn stage_inputs(
     store: &RunsStore,
+    pool: &sqlx::PgPool,
     summaries: &[RunSummary],
 ) -> Result<StageInputs, RunsError> {
     let ids: Vec<String> = summaries
@@ -597,6 +601,9 @@ async fn stage_inputs(
         .collect();
     let envelopes = store.latest_envelope_facts(&ids).await?;
     let ops = store.stage_operations(&ids).await?;
+    let pulse = transcript::transcript_pulse(pool, &ids)
+        .await
+        .map_err(RunsError::Database)?;
     let mut facts = HashMap::with_capacity(envelopes.len());
     let mut outcomes = HashMap::with_capacity(envelopes.len());
     for (request_id, envelope) in envelopes {
@@ -607,6 +614,7 @@ async fn stage_inputs(
         facts,
         ops,
         outcomes,
+        pulse,
     })
 }
 
@@ -626,7 +634,9 @@ fn progress_map(
                 .get(&summary.request_id)
                 .unwrap_or(&empty_facts);
             let ops = inputs.ops.get(&summary.request_id).unwrap_or(&empty_ops);
-            run_progress(summary, facts, ops, now).map(|view| (summary.request_id.clone(), view))
+            let pulse = inputs.pulse.get(&summary.request_id).copied();
+            run_progress(summary, facts, ops, pulse, now)
+                .map(|view| (summary.request_id.clone(), view))
         })
         .collect()
 }
@@ -658,7 +668,7 @@ async fn progress_json(
         Ok(summaries) => summaries,
         Err(error) => return database_error_page(&error),
     };
-    let inputs = match stage_inputs(&state.store, &summaries).await {
+    let inputs = match stage_inputs(&state.store, &state.pool, &summaries).await {
         Ok(inputs) => inputs,
         Err(error) => return database_error_page(&error),
     };
@@ -827,7 +837,7 @@ async fn run_detail(
     // Live-progress inputs for this run and its inlined children only.
     let mut page_summaries: Vec<RunSummary> = vec![detail.summary.clone()];
     page_summaries.extend(children.iter().map(|child| child.summary.clone()));
-    let inputs = match stage_inputs(&state.store, &page_summaries).await {
+    let inputs = match stage_inputs(&state.store, &state.pool, &page_summaries).await {
         Ok(inputs) => inputs,
         Err(error) => return database_error_page(&error),
     };
@@ -876,7 +886,7 @@ async fn run_detail(
     let mut run = DetailView::from_detail(&detail, &children, &progress_of, facts, now)
         .with_live(&heartbeats, now)
         .with_attempts(&attempts, now)
-        .with_transcripts(&transcripts)
+        .with_transcripts(&transcripts, now)
         .with_shape(shape)
         .with_floor();
     // MAMBO-8-01 D3: the disposition's rationale lives in the artifact
@@ -1002,7 +1012,7 @@ async fn stage_view(
     // The run banner travels with the drill-down (ticket §2.5): the same
     // progress inputs the run detail uses, scoped to this one run.
     let page_summaries = vec![summary.clone()];
-    let inputs = match stage_inputs(&state.store, &page_summaries).await {
+    let inputs = match stage_inputs(&state.store, &state.pool, &page_summaries).await {
         Ok(inputs) => inputs,
         Err(error) => return database_error_page(&error),
     };
@@ -1189,7 +1199,18 @@ fn attach_heartbeats(
         let groups = heartbeats
             .get(&row.live_id)
             .map_or(&[] as &[StageHeartbeat], Vec::as_slice);
-        let view = heartbeat::heartbeat_view(groups, now);
+        let mut view = heartbeat::heartbeat_view(groups, now);
+        // The heartbeat only sees *completed* model calls, so one long
+        // in-flight call reads as "stalled" — but a fresh transcript
+        // chunk proves the agent is mid-call and producing output. The
+        // positive observation outranks the inferred stall.
+        if view.badge_class == "warn"
+            && let Some(progress) = row.progress.as_ref().filter(|progress| progress.streaming)
+        {
+            view.badge_class = "working";
+            view.badge_label = format!("streaming — output {}", progress.streaming_age);
+            view.signature.push_str(":streaming");
+        }
         row.fingerprint = format!("{}|{}", row.fingerprint, view.signature);
         row.heartbeat = Some(view);
     }
@@ -2617,14 +2638,18 @@ impl DetailView {
     /// SALSA-3-42: attaches the transcript links for the run and each
     /// inlined child (one batched read, AC5). Runs without transcript
     /// rows keep the existing layout unchanged.
-    fn with_transcripts(mut self, links: &HashMap<String, Vec<TranscriptLink>>) -> Self {
+    fn with_transcripts(
+        mut self,
+        links: &HashMap<String, Vec<TranscriptLink>>,
+        now: DateTime<Utc>,
+    ) -> Self {
         self.transcripts =
-            transcript_link_views(&self.summary.request_id, links, &self.stage_lookup);
+            transcript_link_views(&self.summary.request_id, links, &self.stage_lookup, now);
         for child in &mut self.children {
             // Execution children always write operation rows, so their
             // links carry their own labels; no chain lookup is needed.
             child.transcripts =
-                transcript_link_views(&child.summary.request_id, links, &HashMap::new());
+                transcript_link_views(&child.summary.request_id, links, &HashMap::new(), now);
         }
         self.with_floor()
     }
@@ -3401,12 +3426,13 @@ fn transcript_link_views(
     request_id: &str,
     links: &HashMap<String, Vec<TranscriptLink>>,
     stage_lookup: &HashMap<String, (String, u64)>,
+    now: DateTime<Utc>,
 ) -> Vec<TranscriptLinkView> {
     links
         .get(request_id)
         .into_iter()
         .flatten()
-        .map(|link| TranscriptLinkView::from_link(request_id, link, stage_lookup))
+        .map(|link| TranscriptLinkView::from_link(request_id, link, stage_lookup, now))
         .collect()
 }
 
@@ -3429,6 +3455,15 @@ struct TranscriptLinkView {
     attempt: Option<i64>,
     open: bool,
     chunks: i64,
+    /// UTC wall clock (`HH:MM`) of the first captured chunk — the rows
+    /// render in this order, so the clock makes the order visible.
+    started_clock: String,
+    /// Full RFC 3339 instant of the first chunk, as the clock's tooltip.
+    started_at: String,
+    /// Relative age of the newest captured chunk (`output 3s ago`).
+    updated_age: String,
+    /// Full RFC 3339 instant of the newest chunk, as the age's tooltip.
+    updated_at: String,
 }
 
 impl TranscriptLinkView {
@@ -3441,6 +3476,7 @@ impl TranscriptLinkView {
         request_id: &str,
         link: &TranscriptLink,
         stage_lookup: &HashMap<String, (String, u64)>,
+        now: DateTime<Utc>,
     ) -> Self {
         let (stage_name, attempt_note, open) = match &link.stage_name {
             Some(name) => (
@@ -3472,6 +3508,14 @@ impl TranscriptLinkView {
             attempt: link.attempt,
             open,
             chunks: link.chunks,
+            started_clock: present::clock(link.first_captured_at),
+            started_at: link
+                .first_captured_at
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            updated_age: present::relative_age(now, link.last_captured_at),
+            updated_at: link
+                .last_captured_at
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         }
     }
 }
@@ -5120,7 +5164,7 @@ mod tests {
             started_at: t(50),
             ended_at: t(80),
         }];
-        let progress = progress::run_progress(&program, &facts, &[], test_now())
+        let progress = progress::run_progress(&program, &facts, &[], None, test_now())
             .expect("program strip exists");
         let progress_of = HashMap::from([(program.request_id.clone(), progress)]);
         let detail = RunDetail {
@@ -5137,6 +5181,8 @@ mod tests {
                     attempt: None,
                     open: None,
                     chunks: 12,
+                    first_captured_at: t(12),
+                    last_captured_at: t(40),
                 },
                 TranscriptLink {
                     stage_id: "sid-live".to_owned(),
@@ -5144,11 +5190,13 @@ mod tests {
                     attempt: None,
                     open: None,
                     chunks: 3,
+                    first_captured_at: t(85),
+                    last_captured_at: t(95),
                 },
             ],
         )]);
         let view = DetailView::from_detail(&detail, &[], &progress_of, &facts, test_now())
-            .with_transcripts(&links)
+            .with_transcripts(&links, test_now())
             .with_floor();
 
         // Timeline phase tags around the Gate-P consumption boundary.
@@ -5200,6 +5248,18 @@ mod tests {
             .expect("live transcript link");
         assert_eq!(live_link.stage_name, "stage");
         assert!(live_link.open, "an unrecorded stage stays live");
+        // Each transcript row states when it started and how fresh its
+        // newest output is, so the list's order and recency are visible.
+        assert_eq!(pm_link.started_clock, present::clock(t(12)));
+        assert_eq!(
+            pm_link.updated_age,
+            present::relative_age(test_now(), t(40))
+        );
+        assert_eq!(live_link.started_clock, present::clock(t(85)));
+        assert_eq!(
+            live_link.updated_age,
+            present::relative_age(test_now(), t(95))
+        );
     }
 
     /// AC1 (MAMBO-8-01 re-skin): the index row carries the floor state as
@@ -5831,7 +5891,7 @@ mod tests {
         let mut progress_of = HashMap::new();
         progress_of.insert(
             row.request_id.clone(),
-            run_progress(&row, &facts, &[], test_now()).expect("plan strip"),
+            run_progress(&row, &facts, &[], None, test_now()).expect("plan strip"),
         );
         let listing = vec![row];
         let html = IndexTemplate::for_test(
@@ -5889,7 +5949,7 @@ mod tests {
         let mut progress_of = HashMap::new();
         progress_of.insert(
             row.request_id.clone(),
-            run_progress(&row, &facts, &[], test_now()).expect("plan strip"),
+            run_progress(&row, &facts, &[], None, test_now()).expect("plan strip"),
         );
         let detail = RunDetail {
             summary: row,
@@ -5924,7 +5984,7 @@ mod tests {
             let mut progress_of = HashMap::new();
             progress_of.insert(
                 row.request_id.clone(),
-                run_progress(&row, &[], &[], now).expect("plan strip"),
+                run_progress(&row, &[], &[], None, now).expect("plan strip"),
             );
             let listing = vec![row.clone()];
             IndexTemplate::for_test(
@@ -6066,7 +6126,7 @@ mod tests {
         let mut progress_of = HashMap::new();
         progress_of.insert(
             working.request_id.clone(),
-            run_progress(&working, &facts, &[], test_now()).expect("plan strip"),
+            run_progress(&working, &facts, &[], None, test_now()).expect("plan strip"),
         );
         // MAMBO-8-01 (B5): the mockup's index row is two lines, so a
         // working pipeline's banner prose lives on its run view — the
@@ -6196,7 +6256,7 @@ mod tests {
         let mut progress_of = HashMap::new();
         progress_of.insert(
             escalated.request_id.clone(),
-            run_progress(&escalated, &[], &ops, test_now()).expect("exec strip"),
+            run_progress(&escalated, &[], &ops, None, test_now()).expect("exec strip"),
         );
         assert_eq!(
             owed_action_count(std::slice::from_ref(&escalated), &progress_of),
@@ -6929,6 +6989,42 @@ mod tests {
         assert!(html.contains("· stalled 17m ago"));
     }
 
+    /// A heartbeat that only counts *completed* model calls reads one
+    /// long in-flight call as a stall — but a fresh transcript chunk is
+    /// positive proof the agent is producing output, and that observation
+    /// outranks the inference.
+    #[test]
+    fn streaming_transcripts_outrank_a_stalled_heartbeat() {
+        let now = test_now();
+        let mut flight = summary("flight", Queue::InFlight);
+        flight.workflow_type = "plan".to_owned();
+        let progress = progress::run_progress(
+            &flight,
+            &[],
+            &[],
+            Some(now - chrono::Duration::seconds(3)),
+            now,
+        )
+        .expect("plan strip");
+        assert!(progress.streaming);
+        let mut rows =
+            vec![RunRowView::from_summary(&flight, now).with_progress(&flight, Some(progress))];
+        let heartbeats = HashMap::from([(
+            "flight".to_owned(),
+            vec![test_beat(
+                "stage-open",
+                3,
+                0.38,
+                now - chrono::Duration::seconds(840),
+            )],
+        )]);
+        attach_heartbeats(&mut rows, &heartbeats, now);
+        let beat = rows[0].heartbeat.as_ref().expect("heartbeat attached");
+        assert_eq!(beat.badge_class, "working");
+        assert_eq!(beat.badge_label, "streaming — output 3s ago");
+        assert!(beat.signature.ends_with(":streaming"));
+    }
+
     /// AC5 at the wiring level: the same run with one more attribution
     /// row produces a different row fingerprint.
     #[test]
@@ -7155,7 +7251,7 @@ mod tests {
                 dispatched_at: test_now() - chrono::Duration::seconds(30),
                 completed_at: None,
             }];
-            run_progress(&summary, &[], &ops, test_now()).expect("execution strip")
+            run_progress(&summary, &[], &ops, None, test_now()).expect("execution strip")
         };
         let progress = segments("review");
         let fix_history = vec![test_rollup(
@@ -7736,7 +7832,7 @@ mod tests {
                 if summary.queue == Queue::Terminal {
                     continue;
                 }
-                if let Some(progress) = run_progress(summary, &facts, &[], now) {
+                if let Some(progress) = run_progress(summary, &facts, &[], None, now) {
                     progress_of.insert(summary.request_id.clone(), progress);
                 }
             }
@@ -7994,7 +8090,7 @@ mod tests {
                 fact("critique", "hold", 2, 1_766_992_860, 1_766_992_900),
             ];
             let mut progress_of = HashMap::new();
-            if let Some(progress) = run_progress(&plan, &facts, &[], now) {
+            if let Some(progress) = run_progress(&plan, &facts, &[], None, now) {
                 progress_of.insert(plan.request_id.clone(), progress);
             }
             let attempts = HashMap::from([(
@@ -8039,6 +8135,8 @@ mod tests {
                         attempt: Some(2),
                         open: Some(false),
                         chunks: 201,
+                        first_captured_at: now - chrono::Duration::seconds(400),
+                        last_captured_at: now - chrono::Duration::seconds(130),
                     },
                     TranscriptLink {
                         stage_id: "stage-tooling-0".to_owned(),
@@ -8046,6 +8144,8 @@ mod tests {
                         attempt: Some(0),
                         open: Some(false),
                         chunks: 88,
+                        first_captured_at: now - chrono::Duration::seconds(900),
+                        last_captured_at: now - chrono::Duration::seconds(820),
                     },
                 ],
             )]);
@@ -8057,7 +8157,7 @@ mod tests {
                 run: DetailView::from_detail(&detail, &[], &progress_of, &[], now)
                     .with_live(&heartbeats, now)
                     .with_attempts(&attempts, now)
-                    .with_transcripts(&transcripts)
+                    .with_transcripts(&transcripts, now)
                     .with_shape(Some(shape))
                     .with_floor(),
             }
@@ -8245,7 +8345,7 @@ mod tests {
             let facts = [fact("architect", "report", 1, 1_766_899_000, 1_766_899_400)];
             let mut progress_of = HashMap::new();
             for summary in [&plan, &child] {
-                if let Some(progress) = run_progress(summary, &facts, &[], now) {
+                if let Some(progress) = run_progress(summary, &facts, &[], None, now) {
                     progress_of.insert(summary.request_id.clone(), progress);
                 }
             }

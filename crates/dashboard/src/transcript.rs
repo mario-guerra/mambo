@@ -15,6 +15,7 @@
 
 use std::collections::HashMap;
 
+use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Row};
 
 /// Transcript tail window: the page renders at most this many of the
@@ -43,7 +44,9 @@ const LINKS_SQL: &str = "SELECT t.request_id, t.stage_id, \
      o.stage_name AS stage_name, \
      o.attempt::bigint AS attempt, \
      (o.state <> 'completed') AS open, \
-     COUNT(*)::bigint AS chunks \
+     COUNT(*)::bigint AS chunks, \
+     (EXTRACT(epoch FROM MIN(t.captured_at)) * 1000000)::bigint AS first_captured_at_us, \
+     (EXTRACT(epoch FROM MAX(t.captured_at)) * 1000000)::bigint AS last_captured_at_us \
      FROM stage_transcripts t \
      LEFT JOIN execution_operations o \
        ON o.request_id::text = t.request_id AND o.stage_id::text = t.stage_id \
@@ -84,6 +87,12 @@ pub struct TranscriptLink {
     pub attempt: Option<i64>,
     pub open: Option<bool>,
     pub chunks: i64,
+    /// When the first chunk of this stage's transcript was captured —
+    /// the rows render in this order, so the instant makes it visible.
+    pub first_captured_at: DateTime<Utc>,
+    /// When the newest chunk was captured: the transcript's own liveness
+    /// signal, genuine agent output rather than an inferred state.
+    pub last_captured_at: DateTime<Utc>,
 }
 
 /// Fetches the transcript links for `request_ids`, grouped by run id.
@@ -110,10 +119,62 @@ pub async fn transcript_links(
             attempt: row.try_get("attempt")?,
             open: row.try_get("open")?,
             chunks: row.try_get("chunks")?,
+            first_captured_at: instant(row.try_get("first_captured_at_us")?, &request_id)?,
+            last_captured_at: instant(row.try_get("last_captured_at_us")?, &request_id)?,
         };
         grouped.entry(request_id).or_default().push(link);
     }
     Ok(grouped)
+}
+
+/// Decodes an epoch-microseconds aggregate back into an instant (the
+/// `heartbeat` read's precedent — the pool is built without the chrono
+/// codec). Out-of-range values (impossible for real clocks) are a decode
+/// error, never a silently wrong timestamp.
+fn instant(epoch_us: i64, request_id: &str) -> Result<DateTime<Utc>, sqlx::Error> {
+    DateTime::from_timestamp_micros(epoch_us).ok_or_else(|| {
+        sqlx::Error::Decode(
+            format!("captured_at out of chrono range for request {request_id}").into(),
+        )
+    })
+}
+
+/// The newest transcript chunk instant per run — one batched aggregate
+/// over exactly the given run ids. A streaming agent writes chunks long
+/// before its phase envelope lands, so this instant is the earliest
+/// honest liveness signal the dashboard has. Capability-gated like every
+/// other transcript read: schemas without the table yield an empty map.
+const PULSE_SQL: &str = "SELECT request_id, \
+     (EXTRACT(epoch FROM MAX(captured_at)) * 1000000)::bigint AS last_captured_at_us \
+     FROM stage_transcripts WHERE request_id = ANY($1) GROUP BY request_id";
+
+const PULSE_CAPABILITY_SQL: &str =
+    "SELECT (pg_catalog.to_regclass('public.stage_transcripts') IS NOT NULL) AS has";
+
+/// Fetches the newest transcript-chunk instant for each of `request_ids`
+/// that has any persisted chunks. Zero queries when the set is empty.
+pub async fn transcript_pulse(
+    pool: &PgPool,
+    request_ids: &[String],
+) -> Result<HashMap<String, DateTime<Utc>>, sqlx::Error> {
+    if request_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let probe = sqlx::query(PULSE_CAPABILITY_SQL).fetch_one(pool).await?;
+    if !probe.try_get::<bool, _>("has")? {
+        return Ok(HashMap::new());
+    }
+    let rows = sqlx::query(PULSE_SQL)
+        .bind(request_ids)
+        .fetch_all(pool)
+        .await?;
+    let mut pulses = HashMap::with_capacity(rows.len());
+    for row in &rows {
+        let request_id: String = row.try_get("request_id")?;
+        let at = instant(row.try_get("last_captured_at_us")?, &request_id)?;
+        pulses.insert(request_id, at);
+    }
+    Ok(pulses)
 }
 
 /// The transcript page's data: the stage label/state and the tail window

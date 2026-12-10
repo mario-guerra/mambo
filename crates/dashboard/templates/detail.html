@@ -67,7 +67,7 @@
   <a class="trow" href="/runs/{{ link.request_id|urlencode_strict }}/stages/{{ link.stage_id|urlencode_strict }}/transcript">
     <span class="stage-name">{{ link.stage_name }}{% if !link.attempt_note.is_empty() %} · <span class="mono">{{ link.attempt_note }}</span>{% endif %} transcript</span>
     <span class="verdict"><span class="pill {{ link.role_class }}">{{ link.role_label }}</span>{% if link.open %} <span class="pill working">live</span>{% else %} <span class="pill">closed</span>{% endif %}</span>
-    <span class="dur">{{ link.chunks }} chunk(s)</span><span class="chev" aria-hidden="true">›</span>
+    <span class="dur">started <b class="mono" title="{{ link.started_at }}">{{ link.started_clock }}</b> · output <b title="{{ link.updated_at }}">{{ link.updated_age }}</b> · {{ link.chunks }} chunk(s)</span><span class="chev" aria-hidden="true">›</span>
   </a>
   {% endfor %}
 </div>

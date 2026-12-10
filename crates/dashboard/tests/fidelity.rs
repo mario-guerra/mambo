@@ -27,7 +27,7 @@ use std::path::PathBuf;
 
 /// Class names that are allowed to carry **emerald** — each one names a
 /// verified or passing state, never an artifact.
-const EMERALD_STATES: [&str; 6] = [
+const EMERALD_STATES: [&str; 7] = [
     "verified",
     "pass",
     "merged",
@@ -38,6 +38,11 @@ const EMERALD_STATES: [&str; 6] = [
     // is the one emerald that names a connection rather than a verdict.
     // It is licensed here by name so it cannot spread.
     "live",
+    // Operator palette decision (2026-12): a completed stage reads
+    // green at a glance — green means done, amber means working,
+    // vermilion means stopped. `done` renders *dimmed* emerald so the
+    // full-strength tone stays reserved for verified claims.
+    "done",
 ];
 
 /// Class names that are allowed to carry **vermilion** — each one names

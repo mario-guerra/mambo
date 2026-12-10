@@ -8,7 +8,10 @@
 //! vocabulary that mockup renders.
 //!
 //! Semantic locks (§2.2.4): the only class names this module can emit on
-//! emerald surfaces are verified states (`pass`, `verified`, `merged`),
+//! emerald surfaces are verified states (`pass`, `verified`, `merged`)
+//! plus the dimmed `done` (completed work — operator palette decision
+//! 2026-12: green means done, amber means working, vermilion means
+//! stopped; full-strength emerald stays reserved for verified claims),
 //! and on vermilion surfaces refusals (`hold`, `rejected`, `escalated`,
 //! `refused`, `unreadable`). `tests/fidelity.rs` lints that invariant
 //! against the stylesheet, the templates and this file's mapping tables.
@@ -324,7 +327,9 @@ pub(crate) fn reconcile_status(facts: &StatusFacts<'_>) -> StatusHeadline {
             false,
             false,
             format!(
-                "The queue still records {}, but no evidence has been written since then.",
+                "The queue still records {}, but no evidence has been written since then. No \
+                 operator gate is open — check the newest agent transcript for the last output \
+                 before intervening.",
                 facts.sub_status
             ),
             false,

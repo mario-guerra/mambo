@@ -48,5 +48,7 @@
 <span class="pill warn">stalled — exceeds stage timeout</span>
 {% else if progress.quiet %}
 <span class="pill warn">quiet — last signal {{ progress.last_signal_age }}</span>
+{% else if progress.streaming %}
+<span class="pill working">agents streaming — output {{ progress.streaming_age }}</span>
 {% endif %}
 {% endmacro %}
