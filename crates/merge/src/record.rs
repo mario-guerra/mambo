@@ -636,7 +636,7 @@ pub fn scan_events(records: &[EvidenceRecord]) -> Vec<ScannedEvent> {
         let Ok(envelope) = serde_json::from_slice::<EvidenceEnvelopeV2>(&record.envelope) else {
             continue;
         };
-        if envelope.schema_version != EVIDENCE_SCHEMA_VERSION_V2 {
+        if !contracts::declares_v2_shape(&envelope.schema_version) {
             continue;
         }
         let Some(event) = event_of(&envelope) else {

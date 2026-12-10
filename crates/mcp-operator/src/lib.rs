@@ -590,10 +590,11 @@ pub fn catalog() -> Vec<Tool> {
             "Records the accountable disposition of an escalated run, exactly as `mambo \
              escalation resolve`: the mandatory rationale_markdown (non-trivial; empty or \
              placeholder bodies refuse) is CAS-persisted as the disposition artifact with \
-             this server's principal as approver, then the v2 resolution record is appended \
-             under the chain-head lock. An accept of a resumable escalation submits its \
-             resume. Agent principals are bounded by the policy's grant and daily-acceptance \
-             ceilings. Governed and audit-recorded.",
+             this server's principal as approver, then the v3 resolution record — carrying \
+             the mandatory one-line summary — is appended under the chain-head lock. An \
+             accept of a resumable escalation submits its resume. Agent principals are \
+             bounded by the policy's grant and daily-acceptance ceilings. Governed and \
+             audit-recorded.",
             object_schema(
                 json!({
                     "request_id": { "type": "string",
@@ -602,11 +603,13 @@ pub fn catalog() -> Vec<Tool> {
                                   "description": "The accountable verdict." },
                     "rationale_markdown": { "type": "string",
                                             "description": "The disposition document (markdown). Mandatory and substantive." },
+                    "summary": { "type": "string", "minLength": 1, "maxLength": 200,
+                                 "description": "MAMBO-8-03, mandatory: your own one-line reason for this ruling, recorded in the evidence envelope itself. ONE physical line of plain text (no newlines, no markdown), 1-200 characters, non-blank. It must say more than the ruling word — \"reject\" or \"Decision: reject\" is refused; state what was wrong, or what made this acceptable. Never derived from rationale_markdown: the document keeps the full accounting, this line states the reason." },
                     "grant_review_loops": { "type": "integer", "minimum": 1, "maximum": 3,
                                             "description": "Review-loop grant for an accept (gap #73), bounded for agents." },
                     "confirm_token": { "type": "string", "description": CONFIRM_TOKEN_SCHEMA },
                 }),
-                &["request_id", "decision", "rationale_markdown"],
+                &["request_id", "decision", "rationale_markdown", "summary"],
             ),
         ),
         write_tool(

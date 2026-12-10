@@ -49,13 +49,17 @@ use consistency::{
         terminal_result_tree,
     },
 };
+/// MAMBO-8-03: the one disposition-summary validator, re-exported so the
+/// MCP operator server refuses exactly what `mambo escalation resolve`
+/// refuses — one implementation, two operator surfaces (MAMBO-5-09).
+pub use contracts::validate_disposition_summary;
 use contracts::{
     AcceptanceBasis, Accounting, DispositionResolutionV2, EVIDENCE_SCHEMA_VERSION_V1,
-    EVIDENCE_SCHEMA_VERSION_V2, EscalationRecord, EscalationRecordV1, EvidenceApprovalV1,
-    EvidenceEnvelope, EvidenceEnvelopeV1, EvidenceEnvelopeV2, EvidenceOutcome, EvidenceOutcomeV1,
-    EvidenceOutcomeV2, EvidenceRequestTypeV1, EvidenceSchemaVersionProbe, ModelInvocation,
-    OutcomeStatus, PROGRAM_EVIDENCE_SCHEMA_VERSION, ProgramEvidenceEnvelope,
-    ProgramRequestEnvelope, ProgramStageName, StageContract, StageName,
+    EscalationRecord, EscalationRecordV1, EvidenceApprovalV1, EvidenceEnvelope, EvidenceEnvelopeV1,
+    EvidenceEnvelopeV2, EvidenceOutcome, EvidenceOutcomeV1, EvidenceOutcomeV2,
+    EvidenceRequestTypeV1, EvidenceSchemaVersionProbe, ModelInvocation, OutcomeStatus,
+    PROGRAM_EVIDENCE_SCHEMA_VERSION, ProgramEvidenceEnvelope, ProgramRequestEnvelope,
+    ProgramStageName, StageContract, StageName,
     prd_lint::{self, NamedInvariant},
 };
 use evidence::{
@@ -579,6 +583,14 @@ enum EscalationCommand {
         /// Plain-language Markdown disposition document (UTF-8, non-empty).
         #[arg(long)]
         disposition_file: String,
+        /// MAMBO-8-03 (required): the author's own one-line reason for this
+        /// ruling, recorded in the evidence envelope itself so every read
+        /// surface can state *why* without scraping the document. One line
+        /// of plain text, 1-200 characters, and more than the ruling word —
+        /// "reject" alone is refused. Never derived from the document: the
+        /// explicit reason is the point.
+        #[arg(long)]
+        summary: String,
         /// Extend the review-hold budget by N (1..=3) and resume the take
         /// at the fix stage (gap #73). Valid only with `--decision accept`
         /// on a review-gate escalation carrying a review-hold-exhaustion
@@ -761,6 +773,7 @@ pub fn cli_main() -> ExitCode {
                     decision,
                     approver,
                     disposition_file,
+                    summary,
                     grant_review_loops,
                     grant_review_budget,
                     answer_clarifications,
@@ -770,6 +783,7 @@ pub fn cli_main() -> ExitCode {
             decision,
             &approver,
             &disposition_file,
+            &summary,
             grant_review_loops,
             grant_review_budget,
             answer_clarifications,
@@ -2544,6 +2558,7 @@ fn escalation_resolve_command(
     decision: EscalationDecision,
     approver: &str,
     disposition_file: &str,
+    summary: &str,
     grant_review_loops: Option<u32>,
     grant_review_budget: bool,
     answer_clarifications: bool,
@@ -2565,6 +2580,11 @@ fn escalation_resolve_command(
         Ok(bytes) => bytes,
         Err(failure) => return fail(failure),
     };
+    // MAMBO-8-03: the stated reason is validated here too, so a malformed
+    // one costs nothing — no CAS write, no database connection.
+    if let Err(reason) = contracts::validate_disposition_summary(summary) {
+        return fail(CommandFailure::new(reason));
+    }
     // Fail closed before any store is touched: no policy, no command.
     let policy = match identity_check::load_repository_policy() {
         Ok(policy) => policy,
@@ -2593,6 +2613,7 @@ fn escalation_resolve_command(
             decision,
             approver,
             &disposition_bytes,
+            summary,
             grant_review_loops,
             grant_review_budget,
             answer_clarifications,
@@ -2609,6 +2630,9 @@ fn escalation_resolve_command(
                  evidence seq {seq}",
                 decision.as_str()
             );
+            // MAMBO-8-03: the reason as it was recorded, echoed back so
+            // the operator sees the line the evidence now carries.
+            println!("recorded reason: {}", summary.trim());
             match resume {
                 Some(ResumeKind::Test) => {
                     println!(
@@ -2770,7 +2794,7 @@ fn clarification_answers_consumed(records: &[evidence::EvidenceRecord]) -> bool 
         .filter_map(|record| {
             serde_json::from_slice::<EvidenceEnvelopeV2>(&record.envelope)
                 .ok()
-                .filter(|envelope| envelope.schema_version == EVIDENCE_SCHEMA_VERSION_V2)
+                .filter(|envelope| contracts::declares_v2_shape(&envelope.schema_version))
         })
         .any(|envelope| orchestration::plan_resume::carries_clarification_answers(&envelope))
 }
@@ -2789,7 +2813,7 @@ fn review_loop_grant_consumed(records: &[evidence::EvidenceRecord]) -> bool {
         .filter_map(|record| {
             serde_json::from_slice::<EvidenceEnvelopeV2>(&record.envelope)
                 .ok()
-                .filter(|envelope| envelope.schema_version == EVIDENCE_SCHEMA_VERSION_V2)
+                .filter(|envelope| contracts::declares_v2_shape(&envelope.schema_version))
         })
         .collect();
     orchestration::execution::resume::review_loop_grant_spent(parsed.iter(), None)
@@ -2807,7 +2831,7 @@ fn review_budget_grant_consumed(records: &[evidence::EvidenceRecord]) -> bool {
         .filter_map(|record| {
             serde_json::from_slice::<EvidenceEnvelopeV2>(&record.envelope)
                 .ok()
-                .filter(|envelope| envelope.schema_version == EVIDENCE_SCHEMA_VERSION_V2)
+                .filter(|envelope| contracts::declares_v2_shape(&envelope.schema_version))
         })
         .collect();
     orchestration::execution::resume::review_budget_grant_spent(parsed.iter(), None)
@@ -2840,6 +2864,7 @@ pub async fn resolve_escalation_inner(
     decision: EscalationDecision,
     approver: &str,
     disposition_bytes: &[u8],
+    summary: &str,
     grant_review_loops: Option<u32>,
     grant_review_budget: bool,
     answer_clarifications: bool,
@@ -2853,8 +2878,12 @@ pub async fn resolve_escalation_inner(
         Some(url) => Ok(url.to_owned()),
         None => plan_resume_ingress_url(),
     };
-    // Pure flag validation first: a malformed grant or answer flag touches
-    // nothing.
+    // Pure validation first: a malformed grant, answer flag or stated
+    // reason touches nothing. MAMBO-8-03 — the summary is checked by the
+    // same shared validator the envelope and the MCP tool use, and the
+    // trimmed line is what gets recorded.
+    let summary = summary.trim();
+    contracts::validate_disposition_summary(summary).map_err(CommandFailure::new)?;
     validate_grant_flag(decision, grant_review_loops)?;
     validate_budget_grant_flag(decision, grant_review_loops, grant_review_budget)?;
     validate_answer_flag(
@@ -3353,9 +3382,12 @@ pub async fn resolve_escalation_inner(
             author: approver.to_owned(),
             resolves_evidence_seq,
             resolves_record_hash: latest_record.record_hash.clone(),
+            // MAMBO-8-03: the author's stated reason, recorded inside the
+            // hash-chained envelope beside the ruling it explains.
+            summary: Some(summary.to_owned()),
         }),
     };
-    let envelope = serde_json::to_vec(&latest.derived_v2(outcome)).map_err(|error| {
+    let envelope = serde_json::to_vec(&latest.derived_v3(outcome)).map_err(|error| {
         CommandFailure::new(format!(
             "disposition resolution envelope could not be encoded: {error}"
         ))
@@ -3433,7 +3465,7 @@ fn resumable_resolved_escalation(
         .and_then(|record| {
             serde_json::from_slice::<EvidenceEnvelopeV2>(&record.envelope)
                 .ok()
-                .filter(|envelope| envelope.schema_version == EVIDENCE_SCHEMA_VERSION_V2)
+                .filter(|envelope| contracts::declares_v2_shape(&envelope.schema_version))
         })
         .is_some_and(|envelope| {
             orchestration::execution::resume::resumable_gate(&envelope).is_some()
@@ -3455,7 +3487,7 @@ fn rearm_resolved_escalation(
         .and_then(|record| {
             serde_json::from_slice::<EvidenceEnvelopeV2>(&record.envelope)
                 .ok()
-                .filter(|envelope| envelope.schema_version == EVIDENCE_SCHEMA_VERSION_V2)
+                .filter(|envelope| contracts::declares_v2_shape(&envelope.schema_version))
         })
         .is_some_and(|envelope| {
             orchestration::execution::resume::never_exercised_grant_terminal(&envelope)
@@ -5050,7 +5082,7 @@ fn execution_consistency_command(
         .filter_map(|record| {
             serde_json::from_slice::<EvidenceEnvelopeV2>(&record.envelope)
                 .ok()
-                .filter(|parsed| parsed.schema_version == EVIDENCE_SCHEMA_VERSION_V2)
+                .filter(|parsed| contracts::declares_v2_shape(&parsed.schema_version))
         })
         .collect();
     report
@@ -7764,6 +7796,7 @@ actions = ["append-evidence"]
                     EscalationDecision::Accept,
                     "operator/approve-only",
                     document,
+                    "the defects named in the escalation were addressed",
                     None,
                     false,
                     false,
@@ -7792,6 +7825,7 @@ actions = ["append-evidence"]
                     EscalationDecision::Accept,
                     "operator/mario",
                     document,
+                    "the defects named in the escalation were addressed",
                     None,
                     false,
                     false,
@@ -7853,6 +7887,8 @@ actions = ["append-evidence"]
             "operator/mario",
             "--disposition-file",
             "disposition.md",
+            "--summary",
+            "the revision addressed every defect the critique named",
         ])
         .unwrap();
         assert!(matches!(
@@ -7863,6 +7899,7 @@ actions = ["append-evidence"]
                     decision: EscalationDecision::Accept,
                     approver,
                     disposition_file,
+                    summary,
                     grant_review_loops: None,
                     grant_review_budget: false,
                     answer_clarifications: false,
@@ -7870,6 +7907,7 @@ actions = ["append-evidence"]
             }) if request_id == REQUEST_ID
                 && approver == "operator/mario"
                 && disposition_file == "disposition.md"
+                && summary == "the revision addressed every defect the critique named"
         ));
         let granted = Cli::try_parse_from([
             "mambo",
@@ -7882,6 +7920,8 @@ actions = ["append-evidence"]
             "operator/mario",
             "--disposition-file",
             "disposition.md",
+            "--summary",
+            "the fix stage gets two more loops to land the review",
             "--grant-review-loops",
             "2",
         ])
@@ -7906,6 +7946,8 @@ actions = ["append-evidence"]
             "operator/mario",
             "--disposition-file",
             "disposition.md",
+            "--summary",
+            "the plan repairs the chain instead of auditing it",
         ])
         .unwrap();
         assert!(matches!(
@@ -8030,7 +8072,7 @@ actions = ["append-evidence"]
     /// The v2 resolution envelope the resolve command constructs is
     /// schema-valid under the evidence store's declared-version validation.
     #[test]
-    fn derived_v2_resolution_envelope_passes_declared_validation() {
+    fn derived_v3_resolution_envelope_passes_declared_validation() {
         let escalated = v0_latest("", &escalated_outcome());
         for (decision, status, basis) in [
             (
@@ -8051,10 +8093,12 @@ actions = ["append-evidence"]
                     author: "operator/mario".to_owned(),
                     resolves_evidence_seq: 7,
                     resolves_record_hash: record_hash_fixture(7),
+                    // MAMBO-8-03: a new resolution states its reason.
+                    summary: Some("the defects the critique named are addressed".to_owned()),
                 }),
             };
-            let envelope = escalated.derived_v2(outcome);
-            assert_eq!(envelope.schema_version, "evidence-envelope.v2");
+            let envelope = escalated.derived_v3(outcome);
+            assert_eq!(envelope.schema_version, "evidence-envelope.v3");
             assert!(envelope.stages.is_empty());
             assert!(envelope.outcome.escalation.is_none());
             let bytes = serde_json::to_vec(&envelope).unwrap();
@@ -8212,6 +8256,7 @@ actions = ["append-evidence"]
                     EscalationDecision::Accept,
                     "operator/mario",
                     document,
+                    "the revision addressed every defect the critique named",
                     None,
                     false,
                     false,
@@ -8240,6 +8285,7 @@ actions = ["append-evidence"]
                     EscalationDecision::Accept,
                     "operator/mario",
                     document,
+                    "the revision addressed every defect the critique named",
                     None,
                     false,
                     false,
@@ -8351,6 +8397,7 @@ actions = ["append-evidence"]
                     EscalationDecision::Reject,
                     "operator/mario",
                     b"# Disposition\n\nRejected: requires a new planning run.\n",
+                    "the plan needs a fresh run against the amended ticket",
                     None,
                     false,
                     false,
@@ -8391,6 +8438,7 @@ actions = ["append-evidence"]
                     EscalationDecision::Accept,
                     "operator/mario",
                     document,
+                    "the defects are addressed and the budget held",
                     None,
                     false,
                     false,
@@ -8435,7 +8483,7 @@ actions = ["append-evidence"]
                     .await
                     .unwrap();
                 let stale_envelope =
-                    serde_json::to_vec(&latest.derived_v2(super::EvidenceOutcomeV2 {
+                    serde_json::to_vec(&latest.derived_v3(super::EvidenceOutcomeV2 {
                         status: OutcomeStatus::Accepted,
                         acceptance_basis: Some(vec![AcceptanceBasis::HumanVerdict]),
                         measures: None,
@@ -8445,6 +8493,10 @@ actions = ["append-evidence"]
                             author: "operator/mario".to_owned(),
                             resolves_evidence_seq: u64::try_from(observed.seq).unwrap(),
                             resolves_record_hash: observed.record_hash.clone(),
+                            summary: Some(
+                                "the raced escalation is accepted on its recorded evidence"
+                                    .to_owned(),
+                            ),
                         }),
                     }))
                     .unwrap();
@@ -9378,7 +9430,7 @@ actions = ["append-evidence"]
 
     fn grant_probe_record(seq: i64, measures: Option<Vec<String>>) -> evidence::EvidenceRecord {
         let envelope = contracts::EvidenceEnvelopeV2 {
-            schema_version: super::EVIDENCE_SCHEMA_VERSION_V2.to_owned(),
+            schema_version: contracts::EVIDENCE_SCHEMA_VERSION_V2.to_owned(),
             request_id: uuid::Uuid::now_v7(),
             request_type: contracts::EvidenceRequestTypeV1::Execute,
             provenance: contracts::Provenance {

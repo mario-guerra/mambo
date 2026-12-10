@@ -5,9 +5,10 @@
 use chrono::{DateTime, Utc};
 use contracts::{
     AcceptanceBasis, DispositionResolutionV2, EVIDENCE_SCHEMA_VERSION, EVIDENCE_SCHEMA_VERSION_V1,
-    EVIDENCE_SCHEMA_VERSION_V2, EvidenceApprovalV1, EvidenceEnvelope, EvidenceEnvelopeV1,
-    EvidenceEnvelopeV2, EvidenceOutcomeV1, EvidenceOutcomeV2, EvidenceRequestTypeV1,
-    EvidenceSchemaVersionProbe, OutcomeStatus, RiskTier, StageName, StageNameV1, StageRecordV1,
+    EVIDENCE_SCHEMA_VERSION_V2, EVIDENCE_SCHEMA_VERSION_V3, EvidenceApprovalV1, EvidenceEnvelope,
+    EvidenceEnvelopeV1, EvidenceEnvelopeV2, EvidenceEnvelopeV3, EvidenceOutcomeV1,
+    EvidenceOutcomeV3, EvidenceRequestTypeV1, EvidenceSchemaVersionProbe, OutcomeStatus, RiskTier,
+    StageName, StageNameV1, StageRecordV1,
 };
 use evidence::EvidenceRecord;
 
@@ -33,7 +34,12 @@ impl LatestEnvelope {
             let envelope: EvidenceEnvelopeV1 = serde_json::from_slice(envelope_bytes)
                 .map_err(|error| format!("latest evidence envelope is invalid: {error}"))?;
             Ok(Self::V1(Box::new(envelope)))
-        } else if probe.schema_version == EVIDENCE_SCHEMA_VERSION_V2 {
+        } else if probe.schema_version == EVIDENCE_SCHEMA_VERSION_V2
+            || probe.schema_version == EVIDENCE_SCHEMA_VERSION_V3
+        {
+            // MAMBO-8-03: v3 is v2 plus `outcome.disposition.summary`, so
+            // both decode into the one typed view; the record keeps its
+            // own declared `schema_version` string either way.
             let envelope: EvidenceEnvelopeV2 = serde_json::from_slice(envelope_bytes)
                 .map_err(|error| format!("latest evidence envelope is invalid: {error}"))?;
             Ok(Self::V2(Box::new(envelope)))
@@ -238,20 +244,24 @@ impl LatestEnvelope {
         }
     }
 
-    /// Builds the v2 disposition-resolution envelope for the same request,
+    /// Builds the v3 disposition-resolution envelope for the same request,
     /// mirroring `derived_v1`: provenance, policy, and economics carry
     /// forward; `stages` is empty (the record narrates the human disposition,
     /// never re-asserts planning stages); the resolved escalation is
-    /// identified only by the explicit v2 linkage fields in `outcome`.
-    pub fn derived_v2(&self, outcome: EvidenceOutcomeV2) -> EvidenceEnvelopeV2 {
+    /// identified only by the explicit linkage fields in `outcome`.
+    ///
+    /// MAMBO-8-03: new resolutions declare `evidence-envelope.v3`, whose
+    /// disposition carries the author's one-line summary. Historical v2
+    /// resolutions stay exactly as they were written.
+    pub fn derived_v3(&self, outcome: EvidenceOutcomeV3) -> EvidenceEnvelopeV3 {
         let base = self.derived_v1(EvidenceOutcomeV1 {
             status: outcome.status,
             acceptance_basis: None,
             measures: None,
             escalation: None,
         });
-        EvidenceEnvelopeV2 {
-            schema_version: EVIDENCE_SCHEMA_VERSION_V2.to_owned(),
+        EvidenceEnvelopeV3 {
+            schema_version: EVIDENCE_SCHEMA_VERSION_V3.to_owned(),
             request_id: base.request_id,
             request_type: base.request_type,
             provenance: base.provenance,

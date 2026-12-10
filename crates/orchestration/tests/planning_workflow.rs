@@ -896,7 +896,7 @@ async fn answered_clarification_resumes_the_same_run_at_revise() {
         .await
         .expect("answers document persists");
     let latest = LatestEnvelope::parse(&escalated_bytes).expect("declared v0 parses");
-    let resolution = latest.derived_v2(EvidenceOutcomeV2 {
+    let resolution = latest.derived_v3(EvidenceOutcomeV2 {
         status: OutcomeStatus::Accepted,
         acceptance_basis: Some(vec![AcceptanceBasis::HumanVerdict]),
         measures: Some(vec![clarification_answers_measure(&answers_digest)]),
@@ -906,6 +906,8 @@ async fn answered_clarification_resumes_the_same_run_at_revise() {
             author: "operator/mario-guerra".to_owned(),
             resolves_evidence_seq: u64::try_from(escalation_seq).expect("valid seq"),
             resolves_record_hash: escalation_hash.clone(),
+            // MAMBO-8-03: a new disposition states its reason.
+            summary: Some("the answers name the OIDC provider the plan was missing".to_owned()),
         }),
     });
     evidence

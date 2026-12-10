@@ -6,11 +6,11 @@ use std::{collections::HashSet, error::Error as StdError, fmt};
 
 use contracts::{
     AcceptanceBasis, Accounting, EVIDENCE_SCHEMA_VERSION, EVIDENCE_SCHEMA_VERSION_V1,
-    EVIDENCE_SCHEMA_VERSION_V2, EvidenceConsumptionV2, EvidenceEnvelope, EvidenceEnvelopeV1,
-    EvidenceEnvelopeV2, EvidenceOutcome, EvidenceOutcomeV1, EvidenceOutcomeV2,
-    EvidenceRequestTypeV1, EvidenceSchemaVersionProbe, ExceptionKind, OutcomeStatus,
-    PROGRAM_EVIDENCE_SCHEMA_VERSION, ProgramEvidenceEnvelope, ProgramStageName, ProgramStageRecord,
-    StageKind, StageName, StageRecord, StageVerdict, VerdictKind,
+    EVIDENCE_SCHEMA_VERSION_V2, EVIDENCE_SCHEMA_VERSION_V3, EvidenceConsumptionV2,
+    EvidenceEnvelope, EvidenceEnvelopeV1, EvidenceEnvelopeV2, EvidenceOutcome, EvidenceOutcomeV1,
+    EvidenceOutcomeV2, EvidenceRequestTypeV1, EvidenceSchemaVersionProbe, ExceptionKind,
+    OutcomeStatus, PROGRAM_EVIDENCE_SCHEMA_VERSION, ProgramEvidenceEnvelope, ProgramStageName,
+    ProgramStageRecord, StageKind, StageName, StageRecord, StageVerdict, VerdictKind,
 };
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Row, Transaction, types::Json};
@@ -227,9 +227,15 @@ impl EvidenceStore {
         Ok(result)
     }
 
-    /// Appends a prevalidated v2 disposition-resolution envelope if and only
+    /// Appends a prevalidated v3 disposition-resolution envelope if and only
     /// if the named escalation is still the request's latest record
     /// (SALSA-2-14 §4.4, the observe-then-append TOCTOU fix).
+    ///
+    /// MAMBO-8-03: a **new** disposition resolution must declare
+    /// `evidence-envelope.v3` and carry the author's one-line summary —
+    /// v2 is no longer accepted for this record kind. Reading and chain
+    /// verification stay version-agnostic: historical v2 resolutions are
+    /// untouched and never backfilled.
     ///
     /// In one transaction: (1) take the same global `chain_head` row lock
     /// every append path uses; (2) take a transaction-scoped advisory lock
@@ -250,14 +256,19 @@ impl EvidenceStore {
         expected_escalation_record_hash: &str,
         envelope_bytes: &[u8],
     ) -> Result<(i64, String), EvidenceError> {
-        // Full declared-version validation first: only an explicit v2
+        // Full declared-version validation first: only an explicit v3
         // disposition-resolution envelope for this exact escalation is
         // eligible; anything else fails closed before any lock is taken.
         let probe = Json::<EvidenceSchemaVersionProbe>::decode_from_bytes(envelope_bytes)
             .map_err(|error| EvidenceError::InvalidEnvelope(error.to_string()))?
             .0;
-        if probe.schema_version != EVIDENCE_SCHEMA_VERSION_V2 {
-            return invalid("disposition resolution must declare evidence-envelope.v2");
+        if probe.schema_version != EVIDENCE_SCHEMA_VERSION_V3 {
+            return invalid(format!(
+                "a new disposition resolution must declare {EVIDENCE_SCHEMA_VERSION_V3} and \
+                 carry outcome.disposition.summary; {:?} is no longer accepted for this \
+                 record kind",
+                probe.schema_version
+            ));
         }
         let envelope = Json::<EvidenceEnvelopeV2>::decode_from_bytes(envelope_bytes)
             .map_err(|error| EvidenceError::InvalidEnvelope(error.to_string()))?
@@ -642,7 +653,9 @@ fn validate_declared_envelope(envelope_bytes: &[u8]) -> Result<String, EvidenceE
             .0;
         validate_v1_contract(&envelope)?;
         Ok(envelope.request_id.to_string())
-    } else if probe.schema_version == EVIDENCE_SCHEMA_VERSION_V2 {
+    } else if probe.schema_version == EVIDENCE_SCHEMA_VERSION_V2
+        || probe.schema_version == EVIDENCE_SCHEMA_VERSION_V3
+    {
         let envelope = Json::<EvidenceEnvelopeV2>::decode_from_bytes(envelope_bytes)
             .map_err(|error| EvidenceError::InvalidEnvelope(error.to_string()))?
             .0;
@@ -919,8 +932,14 @@ fn validate_v1_contract(envelope: &EvidenceEnvelopeV1) -> Result<(), EvidenceErr
     Ok(())
 }
 
-/// Complete coded validation for `evidence-envelope.v2` (SALSA-2-14, E2-16;
-/// consumptions added by SALSA-2-08, E2-18).
+/// Complete coded validation for `evidence-envelope.v2` and
+/// `evidence-envelope.v3` (SALSA-2-14, E2-16; consumptions added by
+/// SALSA-2-08, E2-18; the disposition summary by MAMBO-8-03).
+///
+/// v3 is v2 plus `outcome.disposition.summary`, so the two share this
+/// validator and one typed view; what differs is decided by the *declared*
+/// version alone — a v3 disposition must carry a valid summary and a v2
+/// one must not carry the field at all.
 ///
 /// v2 is v1 plus two authorized additions — `outcome.disposition` and the
 /// top-level `consumptions` array — so every shared rule is checked by
@@ -934,9 +953,11 @@ fn validate_v1_contract(envelope: &EvidenceEnvelopeV1) -> Result<(), EvidenceErr
 /// named seq/hash, immediately preceding) requires history and is enforced
 /// by the conditional append and the read-side interpreters.
 fn validate_v2_contract(envelope: &EvidenceEnvelopeV2) -> Result<(), EvidenceError> {
-    if envelope.schema_version != EVIDENCE_SCHEMA_VERSION_V2 {
+    if envelope.schema_version != EVIDENCE_SCHEMA_VERSION_V2
+        && envelope.schema_version != EVIDENCE_SCHEMA_VERSION_V3
+    {
         return invalid(format!(
-            "schema_version must be {EVIDENCE_SCHEMA_VERSION_V2}"
+            "schema_version must be {EVIDENCE_SCHEMA_VERSION_V2} or {EVIDENCE_SCHEMA_VERSION_V3}"
         ));
     }
     let v1_view = EvidenceEnvelopeV1 {
@@ -1001,6 +1022,34 @@ fn validate_v2_contract(envelope: &EvidenceEnvelopeV2) -> Result<(), EvidenceErr
         }
         if !is_record_hash(&disposition.resolves_record_hash) {
             return invalid("disposition resolves_record_hash must be 64 lowercase hex characters");
+        }
+        // MAMBO-8-03: the single v3 addition, enforced by declared version
+        // alone. A v3 disposition states its reason; a v2 one never carries
+        // the field (additionalProperties stays false in v2), and no
+        // historical record is ever backfilled to acquire it.
+        match (
+            envelope.schema_version.as_str(),
+            disposition.summary.as_deref(),
+        ) {
+            (EVIDENCE_SCHEMA_VERSION_V3, Some(summary)) => {
+                if let Err(reason) = contracts::validate_disposition_summary(summary) {
+                    return invalid(reason);
+                }
+            }
+            (EVIDENCE_SCHEMA_VERSION_V3, None) => {
+                return invalid(
+                    "an evidence-envelope.v3 disposition must carry outcome.disposition.summary: \
+                     state, in one line, why this ruling was made",
+                );
+            }
+            (_, Some(_)) => {
+                return invalid(format!(
+                    "outcome.disposition.summary exists only on {EVIDENCE_SCHEMA_VERSION_V3} \
+                     records; this record declares {}",
+                    envelope.schema_version
+                ));
+            }
+            (_, None) => {}
         }
         let claims_human_verdict = envelope
             .outcome
@@ -1589,7 +1638,9 @@ fn declared_outcome_status(envelope_bytes: &[u8]) -> Result<OutcomeStatus, Evide
             .map_err(|error| EvidenceError::InvalidEnvelope(error.to_string()))?
             .0;
         Ok(envelope.outcome.status)
-    } else if probe.schema_version == EVIDENCE_SCHEMA_VERSION_V2 {
+    } else if probe.schema_version == EVIDENCE_SCHEMA_VERSION_V2
+        || probe.schema_version == EVIDENCE_SCHEMA_VERSION_V3
+    {
         let envelope = Json::<EvidenceEnvelopeV2>::decode_from_bytes(envelope_bytes)
             .map_err(|error| EvidenceError::InvalidEnvelope(error.to_string()))?
             .0;

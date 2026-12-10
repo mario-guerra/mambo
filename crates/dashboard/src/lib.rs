@@ -411,6 +411,12 @@ fn attach_previews(rows: &mut [RunRowView], outcomes: &HashMap<String, LatestOut
             rationale: outcome
                 .and_then(|outcome| outcome.disposition.as_ref())
                 .map_or("", |disposition| disposition.rationale.as_str()),
+            // MAMBO-8-03: the ruling's own stated reason, when the
+            // record carries one. Shown verbatim; never derived.
+            summary: outcome
+                .and_then(|outcome| outcome.disposition.as_ref())
+                .and_then(|disposition| disposition.summary.as_deref())
+                .unwrap_or_default(),
         });
     }
 }
@@ -1441,6 +1447,7 @@ impl RunRowView {
                 updated: "",
                 command: "",
                 rationale: "",
+                summary: "",
             }),
         };
         row.refresh_state();
@@ -2004,6 +2011,7 @@ impl EventView {
                 resolves_evidence_seq,
                 resolves_record_hash,
                 record_status,
+                summary,
             } => Self {
                 kind: "disposition",
                 at: ts(at),
@@ -2012,6 +2020,9 @@ impl EventView {
                 stage: None,
                 fields: vec![
                     field("record_status", record_status.clone()),
+                    // MAMBO-8-03: the stated reason, verbatim; an honest
+                    // dash on the records that never carried one.
+                    field("summary", summary.clone().unwrap_or_else(|| "-".to_owned())),
                     field("artifact_digest", artifact_digest.clone()),
                     field("author", author.clone()),
                     field("resolves_evidence_seq", resolves_evidence_seq.to_string()),
@@ -2188,6 +2199,10 @@ struct DispositionCardView {
     /// `/artifacts/<digest>` when the digest is well formed.
     href: String,
     resolves_seq: String,
+    /// MAMBO-8-03 — the ruling's own one-line reason, rendered VERBATIM
+    /// from the v3 record. Empty on pre-v3 dispositions, which stated
+    /// no reason of their own; nothing is ever derived to fill it.
+    summary: String,
     /// The first lines of the rationale; empty when nothing is stored.
     rationale: Vec<String>,
     /// `+ N more lines` when the rationale was clipped; empty otherwise.
@@ -3692,6 +3707,7 @@ fn disposition_card(
                 author,
                 resolves_evidence_seq,
                 record_status,
+                summary,
                 ..
             } => Some((
                 at,
@@ -3699,11 +3715,12 @@ fn disposition_card(
                 author,
                 resolves_evidence_seq,
                 record_status,
+                summary,
             )),
             _ => None,
         })
         .max_by_key(|(at, ..)| **at);
-    let (at, digest, author, seq, record_status) = match (recorded, ruled) {
+    let (at, digest, author, seq, record_status, summary) = match (recorded, ruled) {
         (Some(recorded), _) => recorded,
         // A ruling folded into the escalation record itself, with no
         // separate disposition event, is still a recorded decision.
@@ -3732,6 +3749,9 @@ fn disposition_card(
         digest_short: present::artifact_display(digest, "evidence-envelope.v1").0,
         href: present::artifact_href(digest).unwrap_or_default(),
         resolves_seq: seq.to_string(),
+        // MAMBO-8-03: the reason the ruling itself states. Shown as
+        // written — the document below keeps the full accounting.
+        summary: summary.clone().unwrap_or_default(),
         rationale: Vec::new(),
         more: String::new(),
     };
@@ -3762,6 +3782,9 @@ fn inline_disposition(
         digest_short: "—".to_owned(),
         href: String::new(),
         resolves_seq: "—".to_owned(),
+        // A ruling folded into the escalation record predates v3 and
+        // states no summary of its own.
+        summary: String::new(),
         rationale: Vec::new(),
         more: String::new(),
     };
@@ -5096,6 +5119,7 @@ mod tests {
                 resolves_evidence_seq: 4,
                 resolves_record_hash: "d".repeat(64),
                 record_status: "accepted".to_owned(),
+                summary: Some("the plan matches the ticket and the chain verifies".to_owned()),
             },
             TimelineEvent::UnreadableRecord {
                 at,
@@ -7343,6 +7367,11 @@ mod tests {
                             author: "mario".to_owned(),
                             artifact_digest: format!("sha256:{}", "b2".repeat(32)),
                             resolves_evidence_seq: 206,
+                            // MAMBO-8-03: a PRE-v3 disposition — it
+                            // states no reason of its own, so the
+                            // document excerpt below is still the only
+                            // answer the floor can quote.
+                            summary: None,
                             // D11: the stored rationale document, as the
                             // listing's one query brings it back — the
                             // operator reads the ruling's reason without
@@ -7383,6 +7412,7 @@ mod tests {
                             artifact_digest: format!("sha256:{}", "c3".repeat(32)),
                             resolves_evidence_seq: 311,
                             rationale: String::new(),
+                            summary: None,
                         }),
                     },
                 ),
@@ -7390,6 +7420,18 @@ mod tests {
         }
 
         fn index_html(rows: &[RunSummary], owed: usize) -> String {
+            index_html_with(rows, owed, &fixture_outcomes())
+        }
+
+        /// The same listing with a caller-chosen set of recorded
+        /// outcomes, so a fixture can put a v3 disposition (one that
+        /// states its own reason) and a pre-v3 one (whose reason must
+        /// still be excerpted from the document) on one page.
+        fn index_html_with(
+            rows: &[RunSummary],
+            owed: usize,
+            outcomes: &HashMap<String, runs::LatestOutcome>,
+        ) -> String {
             let now = test_now();
             let facts = [
                 fact("architect", "report", 1, 1_766_992_805, 1_766_992_850),
@@ -7408,7 +7450,7 @@ mod tests {
             // D10: the recorded outcomes the preview panels explain —
             // exactly the shape the batched envelope read hands the
             // handler, so a fixture row previews what a live row would.
-            attach_previews(&mut views, &fixture_outcomes());
+            attach_previews(&mut views, outcomes);
             IndexTemplate::assemble(
                 IndexFacts {
                     depths: QueueDepths::tally(rows),
@@ -7530,6 +7572,57 @@ mod tests {
             // never contradict the rows it counts.
             assert!(html.contains("Your move<span class=\"n\">3</span>"));
             write_fixture("index.html", &html);
+        }
+
+        /// MAMBO-8-03: a floor carrying both histories at once. The
+        /// accepted pipeline's record states its own reason, so the
+        /// preview shows THAT line verbatim and quotes nothing beneath
+        /// it; the rejected pipeline predates v3, so its panel still
+        /// leads with the excerpt shaped from the rationale document.
+        /// The two paths are visibly different and neither invents a
+        /// reason the record did not state.
+        #[test]
+        fn index_fixture_shows_a_stated_reason_verbatim_and_still_excerpts_pre_v3() {
+            const STATED: &str =
+                "Accepted: the plan matches the ticket and the evidence chain verifies clean.";
+            let mut outcomes = fixture_outcomes();
+            let merged = outcomes
+                .get_mut(MERGED)
+                .expect("the merged pipeline records a disposition");
+            let disposition = merged
+                .disposition
+                .as_mut()
+                .expect("the merged pipeline records a disposition");
+            disposition.summary = Some(STATED.to_owned());
+            let rows = listing();
+            let html = index_html_with(&rows, 2, &outcomes);
+            // The stated reason stands in the title slot, character for
+            // character — no shaping, no clipping, no added label.
+            assert!(
+                html.contains(&format!("<span class=\"prow-title\">{STATED}</span>")),
+                "the v3 preview renders the recorded reason verbatim: {html}"
+            );
+            // The pre-v3 row still answers from its document.
+            assert!(
+                html.contains("Reject this run; the plan repairs the evidence chain"),
+                "the pre-v3 preview still excerpts the rationale document: {html}"
+            );
+            // A stated reason answers on its own: the panel neither
+            // falls back to the label nor sends the operator away.
+            let panel = html
+                .split("<div class=\"prow-panel\"")
+                .find(|chunk| chunk.contains(STATED))
+                .expect("the stated-reason panel renders");
+            let panel = panel.split("</details>").next().unwrap_or_default();
+            assert!(
+                !panel.contains("Recorded decision"),
+                "a record that states its reason never falls back to the label: {panel}"
+            );
+            assert!(
+                !panel.contains("open the run for the full rationale"),
+                "the question is answered; the operator is not sent away: {panel}"
+            );
+            write_fixture("index-stated-reason.html", &html);
         }
 
         /// AC2: with nothing owed, the focal card states so plainly —
@@ -7917,7 +8010,7 @@ mod tests {
         /// MAMBO-8-01 D3 fixture: a rejected pipeline — the recorded
         /// decision, its author, the rationale artifact behind it and
         /// the escalation defects the rejection answered.
-        fn run_rejected_html() -> String {
+        fn run_rejected_html(summary: Option<&str>) -> String {
             let now = test_now();
             let mut plan = row(
                 STOPPED,
@@ -7949,6 +8042,7 @@ mod tests {
                         resolves_evidence_seq: 27,
                         resolves_record_hash: format!("sha256:{}", "d".repeat(64)),
                         record_status: "rejected".to_owned(),
+                        summary: summary.map(ToOwned::to_owned),
                     },
                 ],
                 spend: RunSpend {
@@ -7979,7 +8073,7 @@ mod tests {
         /// answered.
         #[test]
         fn run_fixture_renders_the_disposition_and_its_rationale() {
-            let html = run_rejected_html();
+            let html = run_rejected_html(None);
             assert!(html.contains("id=\"disposition\""));
             assert!(html.contains("author <b>mario</b>"));
             assert!(html.contains("resolves seq <b>27</b>"));
@@ -7996,6 +8090,41 @@ mod tests {
             assert!(html.contains("run-state\">Rejected</span>"));
             assert!(!html.contains("Rejected — rejected"));
             write_fixture("run-rejected.html", &html);
+        }
+
+        /// MAMBO-8-03: the run page of a v3 disposition — the ruling's
+        /// own one-line reason leads the card, and the full rationale
+        /// artifact is still right beneath it. The reason is rendered as
+        /// written; the document is not asked to stand in for it.
+        #[test]
+        fn run_fixture_renders_the_rulings_stated_reason() {
+            const STATED: &str =
+                "Rejected: the probe writes on a read path and the batch size is unbounded.";
+            let html = run_rejected_html(Some(STATED));
+            assert!(html.contains("id=\"disposition\""));
+            assert!(
+                html.contains(&format!("<p class=\"insp-reason\">{STATED}</p>")),
+                "the recorded reason renders verbatim: {html}"
+            );
+            // The document keeps the full accounting; the summary did
+            // not replace it.
+            assert!(html.contains("write path is not acceptable on a read-only surface."));
+            assert!(html.contains(&format!("/artifacts/sha256:{}", "b".repeat(64))));
+            write_fixture("run-rejected-stated-reason.html", &html);
+        }
+
+        /// MAMBO-8-03: a pre-v3 disposition states no reason of its own,
+        /// and the page invents none — the reason line simply is not
+        /// there, and the rationale artifact remains the whole answer.
+        #[test]
+        fn run_fixture_invents_no_reason_for_a_pre_v3_disposition() {
+            let html = run_rejected_html(None);
+            assert!(html.contains("id=\"disposition\""));
+            assert!(
+                !html.contains("class=\"insp-reason\""),
+                "no reason line is rendered where the record stated none: {html}"
+            );
+            assert!(html.contains("write path is not acceptable on a read-only surface."));
         }
 
         /// D6: the re-armed shape the live factory showed — a pipeline
@@ -8037,6 +8166,9 @@ mod tests {
                         // The ruling as the disposition-bearing record
                         // states it — not the run's live queue row.
                         record_status: "accepted".to_owned(),
+                        // A pre-v3 record: it stated no reason of its
+                        // own, and none is ever invented for it.
+                        summary: None,
                     },
                 ],
                 spend: RunSpend {

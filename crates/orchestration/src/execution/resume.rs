@@ -2389,6 +2389,7 @@ mod tests {
             author: "operator/mario".to_owned(),
             resolves_evidence_seq: 1,
             resolves_record_hash: "hash".to_owned(),
+            summary: Some("the provision failure is an environment defect".to_owned()),
         });
         assert_eq!(cited_disposition_digest(&resolution), Some(digest_of(0xd1)));
         assert!(!carries_review_loop_grant(&exhaustion_fixture()));

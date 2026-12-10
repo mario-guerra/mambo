@@ -20,6 +20,9 @@ pub const STAGE_SCHEMA_VERSION: &str = "stage-contract.v0";
 pub const EVIDENCE_SCHEMA_VERSION: &str = "evidence-envelope.v0";
 pub const EVIDENCE_SCHEMA_VERSION_V1: &str = "evidence-envelope.v1";
 pub const EVIDENCE_SCHEMA_VERSION_V2: &str = "evidence-envelope.v2";
+/// MAMBO-8-03: v2 plus exactly one addition — `outcome.disposition.summary`,
+/// the author's one-line reason, required on every v3 disposition.
+pub const EVIDENCE_SCHEMA_VERSION_V3: &str = "evidence-envelope.v3";
 
 macro_rules! string_enum {
     ($name:ident { $($variant:ident => $wire:literal),+ $(,)? }) => {
@@ -875,6 +878,13 @@ pub struct EvidenceOutcomeV2 {
 /// the store's chain columns). Resolution semantics (same request, escalated
 /// outcome, immediately preceding record, fail closed on any mismatch) are
 /// enforced by the coded validator and the store's conditional append.
+///
+/// MAMBO-8-03 adds `summary` — the author's own one-line reason, required
+/// on every `evidence-envelope.v3` disposition and absent from every
+/// earlier one. `None` therefore means *pre-v3 record*, never "the author
+/// declined to say why": historical dispositions are never backfilled.
+/// The declared schema version decides which of the two is legal; the
+/// typed view carries both because v3 is v2 plus this one field.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DispositionResolutionV2 {
@@ -882,6 +892,109 @@ pub struct DispositionResolutionV2 {
     pub author: String,
     pub resolves_evidence_seq: u64,
     pub resolves_record_hash: String,
+    /// `Some` exactly on v3 records (required there); `None` on v2.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+/// The typed view of an `evidence-envelope.v3` record. v3 is v2 plus
+/// `outcome.disposition.summary`, so the shapes are one type; dispatch is
+/// by the declared `schema_version` string alone, never by shape.
+pub type EvidenceEnvelopeV3 = EvidenceEnvelopeV2;
+
+/// The v3 outcome — the v2 outcome, whose disposition now carries the
+/// author's one-line summary.
+pub type EvidenceOutcomeV3 = EvidenceOutcomeV2;
+
+/// The v3 disposition-resolution linkage (see [`DispositionResolutionV2`]);
+/// on a v3 record its `summary` is required.
+pub type DispositionResolutionV3 = DispositionResolutionV2;
+
+/// Whether a declared `schema_version` is read through the v2 typed
+/// envelope view. v3 is v2 plus one additive field, so both declared
+/// versions parse into [`EvidenceEnvelopeV2`] — readers that already
+/// understood v2 keep working on v3 records instead of going blind.
+/// Dispatch stays on the declared string: shape is never inferred, and
+/// an unknown future version still falls through.
+#[must_use]
+pub fn declares_v2_shape(schema_version: &str) -> bool {
+    schema_version == EVIDENCE_SCHEMA_VERSION_V2 || schema_version == EVIDENCE_SCHEMA_VERSION_V3
+}
+
+/// The longest disposition summary a v3 record may carry (MAMBO-8-03
+/// §2.1), in characters.
+pub const DISPOSITION_SUMMARY_MAX_CHARS: usize = 200;
+
+/// Words that only restate the ruling the record already carries, plus
+/// the labels an author puts in front of one. A summary made of nothing
+/// but these says why nothing (MAMBO-8-03 §2.2's semantic floor).
+const RULING_ONLY_WORDS: [&str; 16] = [
+    "accept",
+    "accepted",
+    "accepts",
+    "approve",
+    "approved",
+    "abandon",
+    "abandoned",
+    "reject",
+    "rejected",
+    "rejects",
+    "decision",
+    "disposition",
+    "outcome",
+    "ruling",
+    "status",
+    "verdict",
+];
+
+/// MAMBO-8-03 §2.1/§2.2 — the shape and the honesty floor of a v3
+/// disposition summary, shared by every writer and by the envelope
+/// validator so the CLI, the MCP tool and the evidence store refuse the
+/// same text for the same stated reason.
+///
+/// Shape: one physical line of plain text (no line breaks, no control
+/// characters), at most [`DISPOSITION_SUMMARY_MAX_CHARS`] characters, and
+/// not blank once trimmed. Floor: it must say more than the ruling —
+/// `"reject"` or `"Decision: reject"` carry no reason, and a record that
+/// repeats its own verdict in the reason slot is refused.
+///
+/// # Errors
+///
+/// Returns the operator-facing message explaining what to fix.
+pub fn validate_disposition_summary(summary: &str) -> Result<(), String> {
+    let trimmed = summary.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "disposition summary must not be empty: state, in one line, why this \
+                    ruling was made"
+                .to_owned(),
+        );
+    }
+    if summary.chars().any(char::is_control) {
+        return Err(
+            "disposition summary must be a single line of plain text: remove the line \
+             breaks and keep the reason to one sentence"
+                .to_owned(),
+        );
+    }
+    let length = summary.chars().count();
+    if length > DISPOSITION_SUMMARY_MAX_CHARS {
+        return Err(format!(
+            "disposition summary must be at most {DISPOSITION_SUMMARY_MAX_CHARS} characters, \
+             not {length}: the full accounting belongs in the rationale document"
+        ));
+    }
+    let says_more_than_the_ruling = trimmed
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .any(|word| !RULING_ONLY_WORDS.contains(&word.to_lowercase().as_str()));
+    if !says_more_than_the_ruling {
+        return Err(format!(
+            "disposition summary {trimmed:?} only repeats the ruling: state the reason \
+             (what was wrong, or what made this acceptable), not the decision"
+        ));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

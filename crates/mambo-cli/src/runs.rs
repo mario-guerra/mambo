@@ -309,6 +309,7 @@ fn render_event(event: &TimelineEvent, lines: &mut Vec<String>) {
             resolves_evidence_seq,
             resolves_record_hash,
             record_status,
+            summary,
         } => {
             lines.push(format!(
                 "event=disposition at={} status={} artifact_digest={} author={} resolves_evidence_seq={} resolves_record_hash={}",
@@ -319,6 +320,12 @@ fn render_event(event: &TimelineEvent, lines: &mut Vec<String>) {
                 resolves_evidence_seq,
                 resolves_record_hash,
             ));
+            // MAMBO-8-03: the ruling's own reason, as written. Pre-v3
+            // records stated none and the line is simply absent — the
+            // view never fabricates one.
+            if let Some(summary) = summary {
+                lines.push(format!("  disposition_summary={}", sanitize(summary)));
+            }
         }
         TimelineEvent::UnreadableRecord {
             at,

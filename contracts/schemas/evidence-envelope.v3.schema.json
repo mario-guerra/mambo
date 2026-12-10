@@ -1,0 +1,531 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://software-fab.dev/schemas/evidence-envelope.v3.schema.json",
+  "title": "EvidenceEnvelope",
+  "description": "What actually happened for one request, version 3 (MAMBO-8-03, T3 authorization in docs/tickets/phase-8/MAMBO-8-03-disposition-summary.md: additive versioning, no rewrites — v0, v1 and v2 stay frozen and v0/v1/v2/v3 records coexist in one version-agnostic chain). v3 is v2 plus exactly one authorized addition: outcome.disposition.summary, the author's own one-line reason for the ruling, required on every v3 disposition. The ruling, its author and the rationale artifact were already structured; the reason was not, so every read surface had to scrape prose. Because the summary lives inside the hash-chained envelope it is tamper-evident like every other disposition fact. Every other v2 shape and invariant carries forward unchanged, consumptions included. A record validates as v3 only when it explicitly declares schema_version evidence-envelope.v3 — never by shape inference; v2 records keep additionalProperties false and therefore never carry a summary. Historical v2 dispositions are never backfilled: the chain is append-only and they simply have no summary. Chain metadata (seq, prev_record_hash, record_hash) remain store columns, deliberately NOT fields of this schema (ADR-0007). There is no artifact identity other than the digest.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "request_id", "request_type", "provenance", "stages", "policy", "economics", "outcome"],
+  "$defs": {
+    "stageName": {
+      "type": "string",
+      "enum": [
+        "intake-classify",
+        "context-snapshot",
+        "architect",
+        "critique",
+        "revise",
+        "happy-gate",
+        "tickets",
+        "code",
+        "review",
+        "fix",
+        "test"
+      ],
+      "description": "v1 intentionally narrows the vocabulary (SALSA-2-01 Amendment 1): the 7 planning names plus the 4 ratified execution-loop names (D3 scope: code → review → fix → test). The four dropped v0 names (scaffold, security-review, package-pr, policy-decision) were Phase 0 speculative vocabulary never used by any record; a future phase needing a new name bumps the envelope version. Execution names are valid only when request_type is \"execute\" (top-level conditional)."
+    },
+    "planningStageName": {
+      "type": "string",
+      "enum": [
+        "intake-classify",
+        "context-snapshot",
+        "architect",
+        "critique",
+        "revise",
+        "happy-gate",
+        "tickets"
+      ],
+      "description": "The subset of stageName legal on a plan envelope."
+    },
+    "checkResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "result"],
+      "properties": {
+        "name": { "type": "string" },
+        "result": { "type": "string", "enum": ["pass", "fail"] },
+        "detail": { "type": "string" }
+      }
+    },
+    "uuidv7": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-7[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"
+    },
+    "digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "description": "The only artifact identity in v1: sha256: plus 64 lowercase hex characters. No artifact_id or equivalent stable identifier exists anywhere in v1."
+    },
+    "principal": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]*(/[a-z0-9][a-z0-9-]*)?$",
+      "description": "Canonical principal form, compared by byte equality only — no aliasing, no normalization beyond the pattern. Membership against config/identity.v1.toml is enforced by SALSA-2-06, not this schema."
+    },
+    "actor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["performer", "accountable"],
+      "description": "Who did the work vs who answers for it: performer is what executed (e.g. a model); accountable is the principal answerable for the output. All identity rules bind on accountable, never on performer.",
+      "properties": {
+        "performer": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "id"],
+          "properties": {
+            "kind": { "type": "string", "enum": ["model", "human", "service"] },
+            "id": { "type": "string" }
+          }
+        },
+        "accountable": { "$ref": "#/$defs/principal" }
+      }
+    }
+  },
+  "properties": {
+    "schema_version": { "const": "evidence-envelope.v3" },
+    "request_id": { "$ref": "#/$defs/uuidv7" },
+    "request_type": {
+      "type": "string",
+      "enum": ["plan", "execute"],
+      "description": "Structural scope discriminator: all execution-only requirements are JSON Schema conditionals keyed on it, never prose conventions."
+    },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["workflow_version", "policy_version"],
+      "properties": {
+        "workflow_version": { "type": "string" },
+        "policy_version": { "type": "string" },
+        "skill_versions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "content_hash"],
+            "properties": {
+              "path": { "type": "string" },
+              "content_hash": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+            }
+          }
+        },
+        "context_sources": { "type": "array", "items": { "type": "string" } },
+        "target_refs": { "type": "array", "items": { "type": "string" }, "description": "repo@sha pins at intake." }
+      }
+    },
+    "stages": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["stage_id", "name", "kind", "verdict_kind", "verdict", "started_at", "ended_at", "attempts"],
+        "properties": {
+          "stage_id": { "$ref": "#/$defs/uuidv7", "description": "Unique within an envelope — a v1 invariant JSON Schema cannot express; enforced by the coded validator (crates/evidence) and covered by a Rust rejecting test." },
+          "name": { "$ref": "#/$defs/stageName" },
+          "kind": { "type": "string", "enum": ["deterministic", "probabilistic"] },
+          "actor": { "$ref": "#/$defs/actor", "description": "Required on every probabilistic stage (conditional below); optional on deterministic." },
+          "verdict_kind": { "type": "string", "enum": ["pass-fail", "go-hold", "report-only"], "description": "Copied from the stage contract's verdict_spec.kind; constrains which verdict values are legal (conditionals below)." },
+          "verdict": { "type": "string", "enum": ["pass", "fail", "go", "hold", "report"] },
+          "defects": { "type": "array", "items": { "type": "string" } },
+          "started_at": { "type": "string", "format": "date-time" },
+          "ended_at": { "type": "string", "format": "date-time" },
+          "attempts": { "type": "integer", "minimum": 1 },
+          "format_repairs": { "type": "integer", "minimum": 0, "description": "Corrective re-prompts consumed for output-parse failures (stage contract max_format_repairs)." },
+          "execution_plane": { "type": "string" },
+          "inputs": {
+            "type": "array",
+            "items": { "$ref": "#/$defs/digest" },
+            "description": "The artifact inputs the stage consumed, completing the type contract."
+          },
+          "artifacts": {
+            "type": "array",
+            "items": { "$ref": "#/$defs/digest" },
+            "description": "Intentional v1 tightening (not an inherited rule): v0 permits arbitrary strings; v1 constrains every element to a digest."
+          },
+          "digest_lineage": {
+            "type": "array",
+            "description": "Defect-4 resolution: any post-digest mutation re-digests with lineage.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["current_digest", "previous_digest", "reason"],
+              "properties": {
+                "current_digest": { "$ref": "#/$defs/digest" },
+                "previous_digest": { "$ref": "#/$defs/digest" },
+                "reason": { "type": "string" }
+              }
+            }
+          },
+          "pre_invocation_failure": {
+            "type": "string",
+            "enum": ["budget-admission-refused", "credential-mint-failed", "dispatch-timeout"],
+            "description": "Typed record of a probabilistic stage that ended before its first model call (ADR-0006). Present ⇒ failing verdict and zero invocations; absent ⇒ a probabilistic stage must record ≥1 invocation. Closed enum: a new pre-invocation class is a schema change, not a free string."
+          },
+          "model_invocations": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["provider", "model", "input_tokens", "output_tokens", "accounting"],
+              "properties": {
+                "provider": { "type": "string" },
+                "model": { "type": "string" },
+                "input_tokens": { "type": "integer", "minimum": 0 },
+                "cached_input_tokens": { "type": "integer", "minimum": 0, "description": "Provider-reported KV-cache-hit tokens; cache-hit rate = cached/input (ADR-0008)." },
+                "output_tokens": { "type": "integer", "minimum": 0 },
+                "cost_usd": { "type": "number", "minimum": 0 },
+                "accounting": {
+                  "type": "string",
+                  "enum": ["gateway-metered", "agent-reconciled", "subscription-imputed"],
+                  "description": "gateway-metered: preventive, exact. agent-reconciled: post-hoc from agent usage report. subscription-imputed: flat-rate tooling with cost estimated by stated method; never presented as metered spend (ADR-0006)."
+                },
+                "imputation_method": { "type": "string", "description": "Required when accounting=subscription-imputed: formula/rate card used." }
+              },
+              "if": { "properties": { "accounting": { "const": "subscription-imputed" } } },
+              "then": { "required": ["provider", "model", "input_tokens", "output_tokens", "accounting", "imputation_method"] },
+              "else": { "required": ["provider", "model", "input_tokens", "output_tokens", "accounting", "cost_usd"] }
+            }
+          }
+        },
+        "allOf": [
+          {
+            "description": "Every probabilistic stage must name its actor; all identity rules bind on actor.accountable.",
+            "if": { "properties": { "kind": { "const": "probabilistic" } } },
+            "then": { "required": ["actor"] }
+          },
+          {
+            "description": "Deterministic stages invoke no models and never consume format repairs — the evidence record is held to the same constraints as the contract.",
+            "if": { "properties": { "kind": { "const": "deterministic" } } },
+            "then": {
+              "properties": {
+                "model_invocations": false,
+                "format_repairs": { "const": 0 },
+                "pre_invocation_failure": false
+              }
+            }
+          },
+          {
+            "description": "Probabilistic stages must record at least one model invocation unless the stage carries a typed pre_invocation_failure (next conditional): the evaluator-independence check must never pass vacuously on an empty set, but ADR-0006's budget admission refusal legitimately ends a probabilistic stage with zero invocations.",
+            "if": {
+              "properties": { "kind": { "const": "probabilistic" } },
+              "not": { "required": ["pre_invocation_failure"] }
+            },
+            "then": {
+              "required": ["model_invocations"],
+              "properties": {
+                "model_invocations": { "type": "array", "minItems": 1 }
+              }
+            }
+          },
+          {
+            "description": "A pre-invocation failure cannot dress up as success or coexist with spend: a budget refusal cannot be recorded as success (v0 invariant carried forward).",
+            "if": { "required": ["pre_invocation_failure"] },
+            "then": {
+              "properties": {
+                "model_invocations": false,
+                "format_repairs": { "const": 0 },
+                "verdict": { "enum": ["fail", "hold", "report"] }
+              }
+            }
+          },
+          {
+            "description": "Verdict values must match the stage's verdict kind.",
+            "if": { "properties": { "verdict_kind": { "const": "pass-fail" } } },
+            "then": { "properties": { "verdict": { "enum": ["pass", "fail"] } } }
+          },
+          {
+            "if": { "properties": { "verdict_kind": { "const": "go-hold" } } },
+            "then": { "properties": { "verdict": { "enum": ["go", "hold"] } } }
+          },
+          {
+            "if": { "properties": { "verdict_kind": { "const": "report-only" } } },
+            "then": { "properties": { "verdict": { "const": "report" } } }
+          }
+        ]
+      }
+    },
+    "compensations": {
+      "type": "array",
+      "description": "Compensation records for mutations that could not be completed or had to be undone (ref-arch F7): what was half-applied, what compensating action ran, and its result.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["stage_id", "mutation_ref", "action", "result", "at"],
+        "properties": {
+          "stage_id": { "$ref": "#/$defs/uuidv7" },
+          "mutation_ref": { "type": "string", "description": "What was mutated: branch/PR/comment URL or marker (ADR-0001)." },
+          "action": { "type": "string", "description": "Compensating action taken (e.g., delete-branch, close-pr, revert-commit)." },
+          "result": { "type": "string", "enum": ["compensated", "failed", "manual-intervention-required"] },
+          "detail": { "type": "string" },
+          "at": { "type": "string", "format": "date-time" }
+        }
+      }
+    },
+    "checks": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "deterministic": { "type": "array", "items": { "$ref": "#/$defs/checkResult" }, "description": "e.g. cargo check, clippy, tests, schema conformance." },
+        "probabilistic": { "type": "array", "items": { "$ref": "#/$defs/checkResult" }, "description": "Model-performed checks (critique/review findings)." },
+        "independent": { "type": "array", "items": { "$ref": "#/$defs/checkResult" }, "description": "Checks by a principal independent of the generator (happy-gate, adversarial review)." }
+      }
+    },
+    "policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["risk_tier", "decisions"],
+      "properties": {
+        "risk_tier": { "type": "string", "enum": ["T0", "T1", "T2", "T3"] },
+        "tier_raised": { "type": "boolean", "default": false },
+        "decisions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["decision", "rule", "at"],
+            "properties": {
+              "decision": { "type": "string", "enum": ["auto-proceed", "sampled-review", "human-approval-required", "denied", "escalated"] },
+              "rule": { "type": "string", "description": "Policy rule id + version that produced the decision." },
+              "at": { "type": "string", "format": "date-time" }
+            }
+          }
+        },
+        "exceptions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "detail", "at"],
+            "properties": {
+              "kind": { "type": "string", "enum": ["budget-overshoot", "policy-waiver", "manual-override", "tooling-defect", "other"], "description": "Typed so conditionals can bind consequences to the right exception class — a lint waiver cannot license a budget overshoot." },
+              "detail": { "type": "string", "minLength": 1 },
+              "at": { "type": "string", "format": "date-time" }
+            }
+          }
+        }
+      }
+    },
+    "economics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["model_cost_usd", "budget_utilization"],
+      "properties": {
+        "model_cost_usd": { "type": "number", "minimum": 0, "description": "Sum of metered + reconciled costs; imputed costs are reported separately and never blended in." },
+        "imputed_cost_usd": { "type": "number", "minimum": 0 },
+        "execution_seconds": { "type": "integer", "minimum": 0 },
+        "human_review_seconds": { "type": "integer", "minimum": 0 },
+        "budget_utilization": { "type": "number", "minimum": 0, "maximum": 2, "description": "Spend ÷ budget ceiling. Required — omitting it must not be a way to dodge the overshoot conditional. Hard bound 2.0: anything beyond that is a broken meter, not a measurement." }
+      }
+    },
+    "decisions": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "v1 removes v0's decisions.approvals — the top-level digest-bound approvals[] is its sole successor. A v1 envelope carrying decisions.approvals is invalid (additionalProperties stays false).",
+      "properties": {
+        "sampling": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "sampled": { "type": "boolean" },
+            "verdict": { "type": "string", "enum": ["accept", "reject"] },
+            "reasons": { "type": "array", "items": { "type": "string" } }
+          }
+        }
+      }
+    },
+    "approvals": {
+      "type": "array",
+      "description": "One approval shape for all approvals, always digest-bound (defect-8 three-way binding); there is no separate planning-approval variant. Invariant (producers never approve their own output): for every approval, approver ≠ the actor.accountable of any stage whose artifacts contain approved_digest — schema-inexpressible, enforced by the coded validator (crates/evidence) and covered by Rust tests.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["gate", "approver", "approved_digest", "granted_at"],
+        "properties": {
+          "gate": { "type": "string" },
+          "approver": { "$ref": "#/$defs/principal" },
+          "approved_digest": { "$ref": "#/$defs/digest" },
+          "granted_at": { "type": "string", "format": "date-time" }
+        }
+      }
+    },
+    "consumptions": {
+      "type": "array",
+      "description": "SALSA-2-08, T3 authorization E2-18 (additive amendment): the consumption leg of the defect-8 three-way digest binding. Each entry narrates that one reserved approval was consumed against the exact approved digest. approval_id is the immutable consumption-event identity: exactly one semantic narration exists per consumed approval_id across the request's chain (append-or-return; conflicting reuse of an approval_id with a differing gate, digest, or consumer key is an integrity failure) — schema-inexpressible, enforced by the coded validator and the event-scoped append in crates/evidence. Records without consumptions remain valid; the approvals row stays authoritative for consumption state.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["approval_id", "gate", "approved_digest", "consumer_key", "consumed_at"],
+        "properties": {
+          "approval_id": { "$ref": "#/$defs/uuidv7" },
+          "gate": { "type": "string" },
+          "approved_digest": { "$ref": "#/$defs/digest" },
+          "consumer_key": { "type": "string", "minLength": 1 },
+          "consumed_at": { "type": "string", "format": "date-time" }
+        }
+      }
+    },
+    "pull_request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repo", "number", "url"],
+      "description": "Permitted only when request_type is \"execute\" (top-level conditional). url is a plain non-empty string on both the schema and Rust sides — deliberately no format keyword (SALSA-2-01 Formats ruling).",
+      "properties": {
+        "repo": { "type": "string", "minLength": 1 },
+        "number": { "type": "integer", "minimum": 1 },
+        "url": { "type": "string", "minLength": 1 }
+      }
+    },
+    "release": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "strategy": { "type": "string", "enum": ["plan-only", "draft-pr", "merged", "auto-merged"] },
+        "pr_url": { "type": "string", "format": "uri" },
+        "rollback_status": { "type": "string", "enum": ["not-needed", "reverted", "compensated"] }
+      }
+    },
+    "outcome": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status"],
+      "properties": {
+        "status": { "type": "string", "enum": ["pending", "accepted", "rejected", "abandoned", "escalated"] },
+        "acceptance_basis": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "enum": ["human-verdict", "merged-unmodified", "no-revert-window", "ci-green", "acceptance-tests"] },
+          "description": "Components backing an accepted status; schema-required (non-empty) whenever status=accepted."
+        },
+        "measures": { "type": "array", "items": { "type": "string" } },
+        "escalation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["gate", "iterations", "defects"],
+          "properties": {
+            "gate": { "type": "string" },
+            "iterations": { "type": "integer", "minimum": 1 },
+            "defects": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+            "disposition": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["text", "author", "ruling", "defect_digests"],
+              "description": "The Seed 3 escalation-disposition protocol as a schema shape (consumed by SALSA-2-14): a plain-language disposition by its author with an approve/reject ruling over digest-identified defect artifacts.",
+              "properties": {
+                "text": { "type": "string" },
+                "author": { "$ref": "#/$defs/principal" },
+                "ruling": { "type": "string", "enum": ["approve", "reject"] },
+                "defect_digests": { "type": "array", "items": { "$ref": "#/$defs/digest" } }
+              }
+            }
+          },
+          "description": "Diagnosis material for a terminal escalated outcome (ref-arch §12 Amendment A1). Required exactly when status=escalated; forbidden otherwise."
+        },
+        "disposition": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["artifact_digest", "author", "resolves_evidence_seq", "resolves_record_hash", "summary"],
+          "description": "SALSA-2-14 (§4.3, E2-16): the disposition-resolution linkage. The disposition document itself lives in the CAS under artifact_digest with operator-authored provenance; the envelope carries only the digest, the authoring principal, the exact escalated evidence record this disposition resolves (global sequence number plus record hash) and — MAMBO-8-03, the single v3 addition — the author's one-line summary of the reason. Resolution semantics — same request, escalated outcome, immediately preceding record, fail-closed on any mismatch — are enforced by the coded validator and the evidence store's conditional append.",
+          "properties": {
+            "artifact_digest": { "$ref": "#/$defs/digest" },
+            "author": { "$ref": "#/$defs/principal" },
+            "summary": { "type": "string", "minLength": 1, "maxLength": 200, "pattern": "^[^\\n\\r]*[^\\s][^\\n\\r]*$", "description": "MAMBO-8-03: the author's own one-line reason for this ruling, stated at resolution time and never derived from the rationale document. One physical line of plain text (no newline, not Markdown), 1-200 characters, non-blank after trimming (writers store the trimmed line), and more than the bare ruling word — a summary that only repeats the decision (\"reject\", \"Decision: reject\") is semantic, not expressible here, and is refused by the coded validator in crates/contracts." },
+            "resolves_evidence_seq": { "type": "integer", "minimum": 1, "description": "Global evidence-chain sequence number of the escalated record this disposition resolves." },
+            "resolves_record_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "record_hash of the escalated record this disposition resolves (64 lowercase hex, no prefix — chain hashes are stored unprefixed)." }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "status": { "const": "accepted" } } },
+          "then": { "required": ["status", "acceptance_basis"] }
+        },
+        {
+          "if": { "properties": { "status": { "const": "escalated" } } },
+          "then": { "required": ["status", "escalation"] },
+          "else": { "not": { "required": ["escalation"] } }
+        },
+        {
+          "description": "outcome.disposition is valid only on accepted or rejected disposition-resolution outcomes (E2-16); any other status must not carry it.",
+          "if": { "required": ["disposition"] },
+          "then": { "properties": { "status": { "enum": ["accepted", "rejected"] } } }
+        },
+        {
+          "description": "An accepted disposition-resolution record claims acceptance on the human verdict.",
+          "if": {
+            "allOf": [
+              { "required": ["disposition"] },
+              { "properties": { "status": { "const": "accepted" } }, "required": ["status"] }
+            ]
+          },
+          "then": {
+            "properties": { "acceptance_basis": { "type": "array", "contains": { "const": "human-verdict" } } },
+            "required": ["acceptance_basis"]
+          }
+        },
+        {
+          "description": "A rejected disposition-resolution record does not claim human-verdict acceptance.",
+          "if": {
+            "allOf": [
+              { "required": ["disposition"] },
+              { "properties": { "status": { "const": "rejected" } }, "required": ["status"] }
+            ]
+          },
+          "then": {
+            "not": {
+              "properties": { "acceptance_basis": { "type": "array", "contains": { "const": "human-verdict" } } },
+              "required": ["acceptance_basis"]
+            }
+          }
+        }
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "description": "Execution-only requirements are structural, keyed on request_type: a plan envelope may use only planning stage names and may not carry pull_request.",
+      "if": { "properties": { "request_type": { "const": "plan" } }, "required": ["request_type"] },
+      "then": {
+        "properties": {
+          "pull_request": false,
+          "stages": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": { "name": { "$ref": "#/$defs/planningStageName" } }
+            }
+          }
+        }
+      }
+    },
+    {
+      "description": "Budget overshoot (utilization > 1.0) is only representable alongside a recorded policy exception (v0 invariant carried forward).",
+      "if": {
+        "properties": {
+          "economics": {
+            "type": "object",
+            "properties": { "budget_utilization": { "type": "number", "exclusiveMinimum": 1 } },
+            "required": ["budget_utilization"]
+          }
+        },
+        "required": ["economics"]
+      },
+      "then": {
+        "properties": {
+          "policy": {
+            "type": "object",
+            "properties": {
+              "exceptions": {
+                "type": "array",
+                "minItems": 1,
+                "contains": {
+                  "type": "object",
+                  "properties": { "kind": { "const": "budget-overshoot" } },
+                  "required": ["kind"]
+                }
+              }
+            },
+            "required": ["exceptions"]
+          }
+        }
+      }
+    }
+  ]
+}

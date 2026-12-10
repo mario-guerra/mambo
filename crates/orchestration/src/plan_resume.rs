@@ -41,8 +41,8 @@ use crate::workflow::{
 };
 use artifact_store::ArtifactStore;
 use contracts::{
-    EVIDENCE_SCHEMA_VERSION, EVIDENCE_SCHEMA_VERSION_V2, EvidenceEnvelope, EvidenceEnvelopeV2,
-    OutcomeStatus, RequestEnvelope, StageName,
+    EVIDENCE_SCHEMA_VERSION, EvidenceEnvelope, EvidenceEnvelopeV2, OutcomeStatus, RequestEnvelope,
+    StageName,
 };
 use evidence::EvidenceStore;
 use serde::{Deserialize, Serialize};
@@ -240,7 +240,7 @@ pub fn clarification_resume_target(
         .map(|(_, bytes)| {
             serde_json::from_slice::<EvidenceEnvelopeV2>(bytes)
                 .ok()
-                .filter(|envelope| envelope.schema_version == EVIDENCE_SCHEMA_VERSION_V2)
+                .filter(|envelope| contracts::declares_v2_shape(&envelope.schema_version))
         })
         .collect();
     let resolution = parsed_v2

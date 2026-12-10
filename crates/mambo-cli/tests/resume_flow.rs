@@ -731,6 +731,8 @@ async fn accepted_review_escalation_resumes_test_and_publish_admits_inner() {
             APPROVER,
             "--disposition-file",
             disposition_path.to_str().unwrap(),
+            "--summary",
+            "the review finding is a false positive on inspection",
         ],
         &[("MAMBO_RESTATE_INGRESS_URL", &ingress.url)],
     );
@@ -819,6 +821,13 @@ async fn accepted_review_escalation_resumes_test_and_publish_admits_inner() {
     assert_eq!(parsed[1].outcome.status, OutcomeStatus::Accepted);
     let resolution = parsed[1].outcome.disposition.as_ref().unwrap();
     assert_eq!(resolution.artifact_digest, disposition_digest);
+    // MAMBO-8-03: the resolution record declares v3 and carries the
+    // operator's own one-line reason, verbatim beside the ruling.
+    assert_eq!(parsed[1].schema_version, "evidence-envelope.v3");
+    assert_eq!(
+        resolution.summary.as_deref(),
+        Some("the review finding is a false positive on inspection")
+    );
     assert_eq!(
         resolution.resolves_evidence_seq,
         u64::try_from(records[0].seq).unwrap()
@@ -903,6 +912,8 @@ async fn failing_resumed_test_escalates_at_test_gate_and_publish_refuses_inner()
             APPROVER,
             "--disposition-file",
             disposition_path.to_str().unwrap(),
+            "--summary",
+            "the failing test asserts obsolete behavior",
         ],
         &[("MAMBO_RESTATE_INGRESS_URL", &ingress.url)],
     );
@@ -978,6 +989,8 @@ async fn failing_resumed_test_escalates_at_test_gate_and_publish_refuses_inner()
             APPROVER,
             "--disposition-file",
             second_path.to_str().unwrap(),
+            "--summary",
+            "the test failure is environmental, not a defect",
         ],
         &[],
     );
@@ -990,6 +1003,129 @@ async fn failing_resumed_test_escalates_at_test_gate_and_publish_refuses_inner()
         !stdout_of(&second).contains("submitted test-stage resume"),
         "a test-gate accept must not resume"
     );
+
+    pool.close().await;
+    drop_workdir(&work);
+    drop_scratch(&scratch).await;
+}
+
+// ---------------------------------------------------------------------
+// MAMBO-8-03 AC4: `escalation resolve` REQUIRES `--summary`. A missing
+// flag is a usage error, an unusable line is refused with the reason
+// stated, and a real line is recorded verbatim in the v3 envelope.
+// ---------------------------------------------------------------------
+
+#[test]
+#[ignore = "requires MAMBO_TEST_*_DATABASE_URL (disposable scratch PostgreSQL)"]
+fn escalation_resolve_requires_a_stated_reason() {
+    let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+    runtime.block_on(escalation_resolve_requires_a_stated_reason_inner());
+}
+
+async fn escalation_resolve_requires_a_stated_reason_inner() {
+    let scratch = provision().await;
+    let pool = fresh_pool(&scratch).await;
+    let work = workdir("summary");
+    let base_sha = "b".repeat(40);
+    let fixture = seed_escalated_execution(&pool, &base_sha, "test").await;
+    let request_id = fixture.request_id.to_string();
+    let (disposition_path, _) = disposition_file(
+        &work,
+        "# Disposition\n\nRejected: the probe writes on a read path.\n",
+    );
+    let disposition_path = disposition_path.to_str().unwrap().to_owned();
+    let resolve_with = |summary: Option<&str>| {
+        let mut args = vec![
+            "escalation",
+            "resolve",
+            &request_id,
+            "--decision",
+            "reject",
+            "--approver",
+            APPROVER,
+            "--disposition-file",
+            &disposition_path,
+        ];
+        if let Some(summary) = summary {
+            args.push("--summary");
+            args.push(summary);
+        }
+        mambo(&scratch, &args, &[])
+    };
+
+    // Missing flag: clap refuses the invocation and names what is owed.
+    let missing = resolve_with(None);
+    assert!(
+        !missing.status.success(),
+        "a resolve without a reason must fail"
+    );
+    let usage = stderr_of(&missing);
+    assert!(usage.contains("--summary"), "{usage}");
+
+    // Unusable lines: refused with the reason stated, nothing appended.
+    let oversized = "x".repeat(201);
+    for (summary, expected) in [
+        ("   ", "must not be empty"),
+        ("the probe writes\non a read path", "single line"),
+        (oversized.as_str(), "200"),
+        ("reject", "reason"),
+        ("Decision: reject", "reason"),
+    ] {
+        let refused = resolve_with(Some(summary));
+        assert!(
+            !refused.status.success(),
+            "`{summary}` must be refused, not recorded"
+        );
+        let message = format!("{}{}", stderr_of(&refused), stdout_of(&refused));
+        assert!(
+            message.contains(expected),
+            "the refusal must say why: {message}"
+        );
+    }
+    assert_eq!(
+        EvidenceStore::new(pool.clone())
+            .get_by_request_id(&request_id)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "every refused resolve appended nothing"
+    );
+
+    // A stated reason resolves, is echoed back to the operator, and is
+    // recorded verbatim (trimmed) inside the v3 envelope.
+    let stated = "  the probe writes on a read path and the batch is unbounded  ";
+    let resolved = resolve_with(Some(stated));
+    assert!(
+        resolved.status.success(),
+        "a stated reason resolves: {}",
+        stderr_of(&resolved)
+    );
+    assert!(
+        stdout_of(&resolved).contains(stated.trim()),
+        "the CLI echoes the recorded reason: {}",
+        stdout_of(&resolved)
+    );
+    let records = EvidenceStore::new(pool.clone())
+        .get_by_request_id(&request_id)
+        .await
+        .unwrap();
+    let envelope: EvidenceEnvelopeV2 =
+        serde_json::from_slice(&records.last().unwrap().envelope).unwrap();
+    assert_eq!(envelope.schema_version, "evidence-envelope.v3");
+    assert_eq!(
+        envelope
+            .outcome
+            .disposition
+            .expect("the disposition is recorded")
+            .summary
+            .as_deref(),
+        Some(stated.trim())
+    );
+
+    // The chain still verifies with the new record kind in it.
+    let verify = mambo(&scratch, &["verify-chain"], &[]);
+    assert!(verify.status.success(), "{}", stderr_of(&verify));
 
     pool.close().await;
     drop_workdir(&work);
@@ -1034,6 +1170,8 @@ async fn post_test_accept_does_not_rerun_test_and_killed_accept_fails_closed_inn
             APPROVER,
             "--disposition-file",
             disposition_path.to_str().unwrap(),
+            "--summary",
+            "the review finding is a false positive on inspection",
         ],
         &[],
     );
@@ -1085,6 +1223,8 @@ async fn post_test_accept_does_not_rerun_test_and_killed_accept_fails_closed_inn
             APPROVER,
             "--disposition-file",
             patchless_path.to_str().unwrap(),
+            "--summary",
+            "the execution produced no patch to resume from",
         ],
         &[("MAMBO_RESTATE_INGRESS_URL", &ingress.url)],
     );
@@ -1144,6 +1284,8 @@ async fn post_test_accept_does_not_rerun_test_and_killed_accept_fails_closed_inn
             APPROVER,
             "--disposition-file",
             killed_path.to_str().unwrap(),
+            "--summary",
+            "the run was killed before the gate could be rerun",
         ],
         &[],
     );
