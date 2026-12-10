@@ -30,7 +30,7 @@ Never write the real key into any tracked file. After editing `.env`,
 restart everything with one command from the repository root:
 
 ```bash
-./scripts/restart-control-plane.sh
+./scripts/control-plane-up.sh
 ```
 
 It rebuilds what changed, recreates the containers (a plain
@@ -110,11 +110,14 @@ commits made after it came up. Dispatch runs with
 
 ## Endpoint restart procedure (version-skew recovery)
 
-> **Quick path:** `./scripts/restart-control-plane.sh` from the
-> repository root performs this entire procedure — rebuild, recreate,
-> host-endpoint re-registration, identity verification, smoke check —
-> in the correct order. The manual steps below remain the authoritative
-> reference for debugging a restart that the script reports as failed.
+> **Quick path:** `./scripts/control-plane-up.sh` from the
+> repository root performs this entire procedure in the correct order —
+> rebuild, recreate, host-endpoint re-registration, identity
+> verification, smoke check. It serves cold start and restart alike
+> (verified for both; a first-ever boot on empty volumes additionally
+> needs the one-time steps under *Configure*). The manual steps below
+> remain the authoritative reference for debugging a run the script
+> reports as failed.
 
 This is the single authoritative procedure for bringing every registered
 service endpoint up to the current source tree (MAMBO-5-05). Run it when
@@ -187,8 +190,11 @@ from clone to a reviewable local branch with zero GitHub credentials.
 2. **Configure the model endpoint secret** in `.env` (the
    `MAMBO_MODEL_GATEWAY_API_KEY` placeholder), as described under
    *Configure* above.
-3. **Start the Compose stack**: `docker compose --profile dev up -d` and
-   `./smoke.sh`.
+3. **Start the control plane**: `./scripts/control-plane-up.sh` from the
+   repository root. One command builds the binaries, starts every
+   container, starts and registers the host execution endpoint (without
+   which nothing can execute), verifies the serving identity, and runs
+   the smoke check.
 4. **Submit work** through intake and the planning dispatch flow described
    under *Planning dispatch services*; drive the request through its
    stages until it converges with an accepted result tree.
