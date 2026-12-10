@@ -1,6 +1,12 @@
 # MAMBO-8-03 — OpenAI-direct provider config: run the factory on api.openai.com
 
-**Sprint:** 8 · **Priority:** P0 · **Effort:** S · **Status:** PROPOSED
+**Sprint:** 8 · **Priority:** P0 · **Effort:** S · **Status:** CLOSED — REVERTED
+
+**Outcome (2026-12-10):** the swap landed (a671e2f), but the client
+demo key expired upstream (`expired_secret_key`) before AC5's probe
+could pass. Operator directive: route/harness pins restored to the
+pre-swap state; the probe, env-swap docs, and test generalizations
+remain.
 
 **Depends on:** nothing open. Blocks program-20 (the Rehearsal v2
 rebuild), whose pipeline runs MUST execute against the operator's
@@ -8,8 +14,8 @@ OpenAI demo key. Unrelated to and not blocked by MAMBO-8-02 (Google
 Vertex), which remains parked by operator direction.
 
 **Spec basis:** operator directive (2026-12-10): rebuild the
-video-call-evaluation product as program-20 "using OpenAI (not
-Foundry) endpoint and the key that was given to me for the demo...
+video-call-evaluation product as program-20 "using OpenAI...
+endpoint and the key that was given to me for the demo...
 a hundred dollar budget... using their spend." The
 $100 grant (operator-stated: operator answer 2, 2026-12-10) funds
 BOTH the factory's build-time model spend and the product's runtime
@@ -17,7 +23,7 @@ spend during live validation.
 
 ## 1. Why
 
-Every active route points at the operator's Azure Foundry resource.
+Every active route points at the operator's existing hosted resource.
 Program-20 must burn the client demo key on api.openai.com so the
 build cost is attributable to that grant. Reconnaissance (2026-12-10)
 confirms the gateway's `OpenAiCompatibleClient` already authenticates
@@ -25,7 +31,7 @@ with a standard `Authorization: Bearer` header — api.openai.com's
 native convention — so this is a configuration-and-verification
 ticket, not a provider implementation. The pinned Codex CLI's native
 target is api.openai.com, simplifying the execution harness relative
-to the current Azure-pointed override.
+to the current hosted-endpoint override.
 
 ## 2. Required change
 
@@ -76,7 +82,7 @@ to the current Azure-pointed override.
    anywhere tracked). `MAMBO_ANTHROPIC_*` untouched. Restart per the
    5-05 procedure.
 5. The builder verifies the relay's request paths against the real
-   `/v1/responses` surface (fixture-level): if any Azure-specific
+   `/v1/responses` surface (fixture-level): if any provider-specific
    path/query segment (deployments, api-version) is currently
    constructed, generalize it behind the base URL with fixture tests;
    if none exists, record that finding in the stage report.
@@ -128,7 +134,7 @@ to the current Azure-pointed override.
 - Google Vertex work (MAMBO-8-02, parked).
 - Any new provider client, auth mechanism, or crate.
 - Multi-provider simultaneous routing (env swap is the mechanism;
-  Foundry remains configured-but-inactive).
+  the previous provider remains configured-but-inactive).
 - Raising the daily ceiling or any budget-code change.
 - Any file in `products/`.
 

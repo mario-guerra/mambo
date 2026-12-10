@@ -92,9 +92,24 @@ async fn main() -> ExitCode {
         eprintln!("probe:gateway-relay FAILED — {reason}");
         failed = true;
     }
-    if let Err(reason) = probe_codex_mint(&client, &base, &api_key, &table).await {
-        eprintln!("probe:codex-mint FAILED — {reason}");
-        failed = true;
+    // The codex-mint leg exercises the OpenAI responses surface; it only
+    // applies while the builder route is OpenAI-pinned. With the builder
+    // on the Anthropic Messages relay, the leg is skipped — not failed —
+    // so the probe stays honest under either active provider.
+    match table.route(BUILDER_ROUTE) {
+        Ok(route) if route.provider != "openai-compatible" => {
+            println!(
+                "probe:codex-mint SKIPPED — builder route `{BUILDER_ROUTE}` is pinned to \
+                 provider `{}`, not an OpenAI responses path",
+                route.provider
+            );
+        }
+        _ => {
+            if let Err(reason) = probe_codex_mint(&client, &base, &api_key, &table).await {
+                eprintln!("probe:codex-mint FAILED — {reason}");
+                failed = true;
+            }
+        }
     }
     if failed {
         ExitCode::FAILURE

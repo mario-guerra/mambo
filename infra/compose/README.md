@@ -15,18 +15,19 @@ cp .env.example .env
 chmod 600 .env
 ```
 
-### OpenAI-direct model provider (MAMBO-8-03)
+### Model provider
 
-Since 2026-12-10 the active model provider is api.openai.com (operator
-directive; the Azure Foundry endpoint remains supported, not active).
-The swap is environment-only — two values in `.env`:
+The model provider is selected by two values in `.env` — an
+OpenAI-compatible base URL (the gateway appends `/v1/chat/completions`
+and `/v1/responses`) and its key. `MAMBO_ANTHROPIC_*` configures the
+Anthropic Messages relay used by the claude builder harness.
 
 ```bash
-MAMBO_MODEL_GATEWAY_BASE_URL=https://api.openai.com
-MAMBO_MODEL_GATEWAY_API_KEY=<the operator pastes the demo key here>
+MAMBO_MODEL_GATEWAY_BASE_URL=<provider base URL>
+MAMBO_MODEL_GATEWAY_API_KEY=<provider key>
 ```
 
-Never write the real key into any tracked file. After editing `.env`,
+Never write a real key into any tracked file. After editing `.env`,
 restart everything with one command from the repository root:
 
 ```bash
@@ -37,23 +38,21 @@ It rebuilds what changed, recreates the containers (a plain
 `docker compose restart` would NOT reload `.env`), restarts the host
 execution endpoint in the required order, verifies the serving build
 identity, and smoke-checks the stack. The manual steps it automates are
-the *Endpoint restart procedure* below. `MAMBO_ANTHROPIC_*` values are
-untouched by this swap (the Claude harness relay stays supported, not
-active).
+the *Endpoint restart procedure* below.
 
-The builder (codex) harness never receives the provider key: the stage
-container is injected with a scoped facade lease token as
-`MAMBO_STAGE_TOKEN` at container creation, the pinned Codex runtime
-POSTs `/v1/responses` to the facade with that token, and only the
-gateway process authenticates upstream with
-`MAMBO_MODEL_GATEWAY_API_KEY`.
+No harness ever receives a provider key: the stage container is injected
+with a scoped facade lease token as `MAMBO_STAGE_TOKEN` at container
+creation, the pinned agent runtime calls the facade with that token, and
+only the gateway process authenticates upstream with the provider
+credentials.
 
 Verify the live seam with the operator probe — ONE minimal real call per
-active path (gateway relay on a planning-class route, codex-harness mint
-shape on the builder route), printing model, usage, and attributed cost;
-it exits non-zero with a provider error classification on failure. It is
-not part of any offline test suite and is the only script here that
-touches the network:
+applicable path (gateway relay on a planning-class route always; the
+codex-mint shape only while the builder route is OpenAI-pinned,
+otherwise that leg reports SKIPPED), printing model, usage, and
+attributed cost; it exits non-zero with a provider error classification
+on failure. It is not part of any offline test suite and is the only
+script here that touches the network:
 
 ```bash
 # Source the key from .env rather than typing it (keeps it out of

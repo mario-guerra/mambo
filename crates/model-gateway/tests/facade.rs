@@ -50,12 +50,12 @@ fn routing() -> RoutingTable {
         .expect("routing table loads")
 }
 
-/// Routing for the Claude-relay tests. MAMBO-8-03 repointed every ACTIVE
-/// route at the OpenAI platform, so the shipped table no longer pins any
-/// stage to the Anthropic Messages relay — which stays supported, not
-/// active. These tests pin `code` to the relay with the pre-swap card
-/// (and keep `review` OpenAI-pinned for the cross-surface case) so the
-/// surface keeps its full coverage.
+/// Routing for the Claude-relay tests: a self-contained table that pins
+/// `code` to the Anthropic Messages relay (and keeps `review`
+/// OpenAI-pinned for the cross-surface case) so this surface keeps full
+/// coverage regardless of which provider the SHIPPED table currently
+/// routes. Model names are test-local — never routed identifiers (the
+/// model-leak guard enforces this).
 fn claude_routing() -> RoutingTable {
     "version = \"routing.v2\"\n\
      safety_factor = 2.0\n\
@@ -66,7 +66,7 @@ fn claude_routing() -> RoutingTable {
      execution_usd = 30.0\n\
      [routes.code]\n\
      provider = \"anthropic-messages\"\n\
-     model = \"claude-sonnet-5\"\n\
+     model = \"claude-test-model\"\n\
      min_useful_output_tokens = 256\n\
      input_usd_per_token = 0.000003\n\
      cached_input_usd_per_token = 0.0000003\n\

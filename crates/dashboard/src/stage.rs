@@ -568,13 +568,13 @@ mod tests {
         assert!(!is_deterministic("unknown"));
     }
 
-    /// The registry declares codex for code and fix (MAMBO-8-03,
-    /// OpenAI-direct); review falls back to the codex compatibility
-    /// default; the deterministic test stage launches no agent at all.
+    /// The registry declares claude for code and fix; review falls back
+    /// to the codex compatibility default; the deterministic test stage
+    /// launches no agent at all.
     #[test]
     fn harness_labels_follow_the_embedded_registry() {
-        assert_eq!(harness_label("code").as_deref(), Some("codex"));
-        assert_eq!(harness_label("fix").as_deref(), Some("codex"));
+        assert_eq!(harness_label("code").as_deref(), Some("claude"));
+        assert_eq!(harness_label("fix").as_deref(), Some("claude"));
         assert_eq!(harness_label("review").as_deref(), Some("codex"));
         assert_eq!(harness_label("test"), None);
         assert_eq!(harness_label("architect"), None);

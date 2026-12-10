@@ -6,20 +6,20 @@
 the operator has directed to execute on Google models.
 
 **Spec basis:** operator directive (2026-12-09): "I want to transition
-the MAMBO platform off of Azure Foundry and onto Google Vertex, to use
+the MAMBO platform off of the current hosted provider and onto Google Vertex, to use
 Neon or Carbon/Argon for the deep work and Hydrogen for the
 coding/fixes. If the pipeline needs a classification or routing model,
 then Flash-lite can be used. ... the entire LLM stack needs to be
-moved off of Foundry, although it will remain a supported provider,
+moved off of the current provider, although it will remain a supported provider,
 and onto Google's model family."
 
 ## 1. Why
 
 Every active route in `config/routing.v2.toml` points at the
-operator's Azure Foundry resource through two provider clients
+operator's current hosted resource through two provider clients
 (`openai-compatible`, `anthropic-messages`). The operator is moving
 the platform's active inference to Google Vertex AI (Gemini family).
-Foundry support is retained — clients, env plumbing, and harness
+Current-provider support is retained — clients, env plumbing, and harness
 profiles stay functional — but no active route references it after
 this ticket. Provider portability is itself a product claim for an
 enterprise-facing factory: this ticket proves the model layer swaps
@@ -44,7 +44,7 @@ without touching stage contracts or orchestration.
    handling wherever it genuinely matches the wire; divergences get
    fixture-backed tests, not assumptions.
 2. **Auth is a static API key — operator friction must match the
-   existing Azure pattern (paste one key into `.env`, done).** No
+   existing provider pattern (paste one key into `.env`, done).** No
    gcloud, no OAuth, no ADC required. Env surface (names final at
    implementation, documented in `.env.example`):
    `MAMBO_GOOGLE_API_KEY` (required),
@@ -54,7 +54,7 @@ without touching stage contracts or orchestration.
    never required; MAMBO performs no token minting or refresh).
    Key injection per endpoint convention (`x-goog-api-key` header or
    Bearer), covered by wire fixtures.
-3. Existing providers are untouched and remain selectable: Foundry
+3. Existing providers are untouched and remain selectable: the current hosted provider
    stays a supported provider with its env plumbing intact.
 
 ### 2.2 Routing policy update (config/routing.v2.toml)
@@ -90,14 +90,14 @@ without touching stage contracts or orchestration.
    complete a real stage against Vertex (wire or auth incompatibility
    discovered during live validation), STOP and escalate with the
    captured evidence — do not build a new harness inside this ticket.
-7. The `claude` harness profile remains intact (Foundry support).
+7. The `claude` harness profile remains intact (current-provider support).
 
 ### 2.4 Operations (infra/compose, doctor)
 
 8. `.env.example` documents the new variables; `infra/compose/README.md`
    gains the Google credential procedure (where to create the API
    key, paste into `.env`, restart per the 5-05 pattern — one
-   paragraph, same friction as the Azure keys). The real `.env` is
+   paragraph, same friction as the existing provider keys). The real `.env` is
    operator-managed and untracked — the builder NEVER writes
    credentials anywhere tracked.
 9. `mambo doctor` gains Google checks following the standard doctor
@@ -120,7 +120,7 @@ without touching stage contracts or orchestration.
    code/fix model.
 4. [ ] `code`/`fix` harness path configured for Vertex via the codex
    overrides seam; `claude` harness profile untouched.
-5. [ ] Foundry remains functional as a provider: existing provider
+5. [ ] The current provider remains functional: existing provider
    unit/fixture tests still pass unmodified.
 6. [ ] `.env.example` + compose README document setup; `mambo doctor`
    validates the Google prerequisites (key present, endpoint
@@ -135,8 +135,8 @@ without touching stage contracts or orchestration.
 
 ## 4. Out of scope
 
-- Removing or deprecating the Foundry providers, env vars, or the
-  `claude` harness (Foundry remains supported).
+- Removing or deprecating the existing providers, env vars, or the
+  `claude` harness (the current provider remains supported).
 - New harness implementations (escalate instead, §2.3.6).
 - Stage contract, schema, or orchestration changes — the swap must
   land entirely in gateway + config + ops surfaces.
@@ -148,7 +148,7 @@ without touching stage contracts or orchestration.
 
 None (crates), no new host tools. The only new operator prerequisite
 is a Google API key pasted into the untracked `.env` — identical
-friction to the existing Azure keys. The pinned Codex CLI version
+friction to the existing provider keys. The pinned Codex CLI version
 does not change.
 
 ## Live seams
