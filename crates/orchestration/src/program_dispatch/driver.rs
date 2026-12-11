@@ -17,10 +17,12 @@ use artifact_store::ArtifactStore;
 use chrono::Utc;
 use contracts::{
     AcceptanceBasis, EscalationRecord, EvidenceOutcome, OutcomeStatus,
-    PROGRAM_EVIDENCE_SCHEMA_VERSION, ProgramEvidenceEnvelope, REQUEST_SCHEMA_VERSION,
-    RequestBudgets, RequestEnvelope, RequestRisk, RequestType, Requester, RiskTier,
+    PROGRAM_EVIDENCE_SCHEMA_VERSION, PolicyDecisionValue, ProgramEvidenceEnvelope,
+    REQUEST_SCHEMA_VERSION, RequestBudgets, RequestEnvelope, RequestRisk, RequestType, Requester,
+    RiskTier,
 };
 use evidence::EvidenceStore;
+use intake::{IntakeRecord, IntakeStore};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -186,9 +188,9 @@ async fn await_step(
     let submission = if submitted {
         None
     } else {
-        Some(DurablePlanRequest {
-            request: member_plan_request(context, member_id, planning_request_id)?,
-        })
+        let request = member_plan_request(context, member_id, planning_request_id)?;
+        record_member_intake(pool, &request).await?;
+        Some(DurablePlanRequest { request })
     };
     let detail = if submitted {
         format!("member {member_id} is in flight as plan {planning_request_id}")
@@ -219,6 +221,9 @@ async fn dispatch_step(
     member_tier: RiskTier,
 ) -> Result<ProgramDispatchStep, String> {
     let request = member_plan_request(context, member_id, planning_request_id)?;
+    // The admission record must be durable BEFORE anything narrates or
+    // submits the member (E3-01's fail-closed order, applied here).
+    record_member_intake(pool, &request).await?;
     let measure = lineage_measure(member_id, attempt, planning_request_id);
     // A narration, not an acceptance: the program's own outcome stays
     // pending until every member has merged.
@@ -502,6 +507,61 @@ pub fn member_plan_request(
     })
 }
 
+/// Builds the member's durable admission record. Members never pass the
+/// intake HTTP surface — the dispatch driver submits their plan workflows
+/// directly — but execution dispatch derives its pinned targets from
+/// `intake_records.target_refs` (the durable target authority), so the
+/// driver owes every member the same fail-closed admission record a
+/// `mambo submit` writes. The tier and pins come from the ratified
+/// authority and the driver's own repin rather than a fresh path
+/// classification, and the recorded rule names that provenance.
+fn member_intake_record(request: &PlanningRequest) -> Result<IntakeRecord, String> {
+    let envelope = &request.request;
+    let canonical = serde_json::to_string(envelope)
+        .map_err(|error| format!("member envelope is unserializable: {error}"))?;
+    let digest = {
+        use sha2::{Digest, Sha256};
+        format!("sha256:{:x}", Sha256::digest(canonical.as_bytes()))
+    };
+    Ok(IntakeRecord {
+        request_id: envelope.id.to_string(),
+        ticket_digest: digest,
+        requester_principal: envelope.requester.principal.clone(),
+        submitted_at: envelope.created_at,
+        risk_tier: envelope.risk.tier,
+        target_refs: request.target_refs.clone(),
+        policy_rule: format!(
+            "program-dispatch.member-authority@{}",
+            policy::POLICY_VERSION
+        ),
+        policy_decision: if envelope.risk.tier == RiskTier::T3 {
+            PolicyDecisionValue::HumanApprovalRequired
+        } else {
+            PolicyDecisionValue::AutoProceed
+        },
+        declared_ticket_path: envelope
+            .targets
+            .first()
+            .and_then(|target| target.paths.as_ref())
+            .and_then(|paths| paths.first())
+            .cloned(),
+    })
+}
+
+/// Persists the member's admission record through the same
+/// conflict-tolerant store intake uses: a crash replay or concurrent
+/// driver re-insert is a no-op, and the first durable row stays the
+/// authority for the member's pins.
+async fn record_member_intake(
+    pool: &sqlx::PgPool,
+    request: &PlanningRequest,
+) -> Result<(), String> {
+    IntakeStore::Postgres(pool.clone())
+        .insert_record(&member_intake_record(request)?)
+        .await
+        .map_err(|error| format!("member intake record write failed: {error}"))
+}
+
 /// Repins every `<repo>@<sha>` target ref to the given commit. Programs
 /// publish into the same repository their targets name, so every ref
 /// moves together; a ref without the `@` separator is left untouched.
@@ -756,6 +816,66 @@ mod tests {
                 "docs/tickets/program-20/epic.md".to_owned(),
             ]
         );
+    }
+
+    /// A member's admission record carries the ratified authority's tier,
+    /// the driver's repinned targets, and the published ticket as its
+    /// declared path — the durable target authority execution dispatch
+    /// later derives its pins from (`planning_target_refs`).
+    #[test]
+    fn member_intake_record_carries_authority_tier_pins_and_ticket_path() {
+        let program: contracts::ProgramRequestEnvelope =
+            serde_json::from_value(serde_json::json!({
+                "schema_version": "program-request.v0",
+                "id": PROGRAM,
+                "created_at": "2026-12-02T12:00:00Z",
+                "type": "program",
+                "requester": {"principal": "operator/fixture", "kind": "human"},
+                "purpose": "Produce a PRD",
+                "targets": [{
+                    "repo": "fixture/repo",
+                    "ref": "HEAD",
+                    "paths": ["docs/tickets/program-20/epic.md"],
+                }],
+                "outcome": "A ratified PRD",
+                "risk": {"tier": "T1", "reversibility": "reversible"},
+                "authority": {"max_credential_ttl_seconds": 300},
+                "budgets": {"wall_time_seconds": 3600, "cost_usd": 40.0},
+                "execution_profile": {"plane_requirements": ["linux-container"]},
+                "rollout_profile": "plan-only",
+            }))
+            .expect("typed program envelope");
+        let member = AuthorityMember {
+            id: "MAMBO-1-01".to_owned(),
+            path: "docs/tickets/program/MAMBO-1-01.md".to_owned(),
+            title: "First member".to_owned(),
+            risk_tier: RiskTier::T2,
+            budget_usd: 5.0,
+        };
+        let planning_id = Uuid::parse_str("01900000-0000-7000-8000-000000000338").expect("id");
+        let request = PlanningRequest {
+            request: member_envelope(
+                &program,
+                &member,
+                "docs/tickets/program/MAMBO-1-01.md",
+                planning_id,
+            ),
+            target_refs: vec![format!("fixture/repo@{}", "b".repeat(40))],
+            checkout_ref: "HEAD".to_owned(),
+            context_budget_bytes: 1024,
+            operator_guidance: None,
+        };
+        let record = member_intake_record(&request).expect("record");
+        assert_eq!(record.request_id, planning_id.to_string());
+        assert_eq!(record.risk_tier, RiskTier::T2);
+        assert_eq!(record.target_refs, request.target_refs);
+        assert_eq!(
+            record.declared_ticket_path.as_deref(),
+            Some("docs/tickets/program/MAMBO-1-01.md")
+        );
+        assert_eq!(record.policy_decision, PolicyDecisionValue::AutoProceed);
+        assert!(record.ticket_digest.starts_with("sha256:"));
+        assert!(record.policy_rule.ends_with(policy::POLICY_VERSION));
     }
 
     /// Only a parked or complete program lets the dispatch workflow stop.
