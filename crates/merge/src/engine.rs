@@ -377,8 +377,34 @@ impl Engine {
         // more fact that only the target can answer: is the base the
         // publication was built on still the head? If not, the published
         // tree is not the tree merging would produce, so the engine
-        // refuses rather than inventing a resolution.
+        // refuses rather than inventing a resolution — unless the
+        // operator already merged the publication through the documented
+        // normal git workflow, in which case the engine adopts and
+        // records that merge instead of denying it happened.
         if decided.pinned_base != decided.target_head {
+            if let Some(facts) = self.adopt_operator_merge(&decided)? {
+                let mut verdict = decided.verdict.clone();
+                verdict.reasons.push(format!(
+                    "merge.adopted-operator-merge:{}",
+                    facts.merge_commit
+                ));
+                let merge_envelope = record::merge_envelope(
+                    &decided.terminal,
+                    &verdict,
+                    &facts,
+                    decided.ci_green,
+                    now,
+                );
+                let (merge_seq, _) = self.append(&merge_envelope).await?;
+                return Ok(MergeReport {
+                    verdict,
+                    verdict_seq,
+                    merged: Some(facts),
+                    merge_seq: Some(merge_seq),
+                    track_record: decided.track_record,
+                    execution_refusal: None,
+                });
+            }
             let detail = format!(
                 "publication {} was built on base {}, but {} is now at {}; republish against the \
                  current head",
@@ -484,6 +510,83 @@ impl Engine {
         })
     }
 
+    /// Detects and verifies a merge the operator already performed
+    /// through the documented normal git workflow, so the engine can
+    /// record it instead of refusing on base drift.
+    ///
+    /// Adoption demands two facts of the target, both fail-closed:
+    /// 1. the publication head is an ancestor of the target head (the
+    ///    merge is in the target's history, not merely claimed), and
+    /// 2. for every changed path of the publication delta, the target
+    ///    head carries exactly the publication's content — except
+    ///    submodule gitlink paths, which no validated archive can carry
+    ///    and which stay operator-owned (see `remote_tree_gitlinks`).
+    ///
+    /// Returns `None` when the publication was simply never merged;
+    /// refuses when it is in the history but its content was dropped or
+    /// altered (an `-s ours`-shaped merge must never satisfy a
+    /// dependency edge).
+    fn adopt_operator_merge(&self, decided: &Decided) -> Result<Option<MergeFacts>, EngineError> {
+        let remote = self.repository.to_string_lossy().into_owned();
+        let branch = self.bars.target_branch().to_owned();
+        let work = tempfile::tempdir().map_err(|error| failed(error.to_string()))?;
+        gitwork::init_repo(work.path()).map_err(|error| failed(error.to_string()))?;
+        gitwork::fetch(work.path(), &remote, &format!("refs/heads/{branch}"), None)
+            .map_err(|error| failed(error.to_string()))?;
+        let publication = publication_branch(decided.request_id);
+        gitwork::fetch(
+            work.path(),
+            &remote,
+            &format!("refs/heads/{publication}"),
+            None,
+        )
+        .map_err(|error| failed(error.to_string()))?;
+        if !gitwork::is_ancestor(work.path(), &decided.publication_head, &decided.target_head)
+            .map_err(|error| failed(error.to_string()))?
+        {
+            return Ok(None);
+        }
+        for path in &decided.changed_paths {
+            let published = gitwork::tree_entry(work.path(), &decided.publication_head, path)
+                .map_err(|error| failed(error.to_string()))?;
+            let target = gitwork::tree_entry(work.path(), &decided.target_head, path)
+                .map_err(|error| failed(error.to_string()))?;
+            let is_gitlink = |entry: &Option<(String, String, String)>| {
+                entry.as_ref().is_some_and(|(_, kind, _)| kind == "commit")
+            };
+            if is_gitlink(&published) || is_gitlink(&target) {
+                continue;
+            }
+            if published != target {
+                return Err(refused(format!(
+                    "publication {} is in the history of {branch}, but its content at {path:?} \
+                     is not what {branch} carries; an operator merge that drops published \
+                     content cannot be adopted",
+                    decided.publication_head
+                )));
+            }
+        }
+        let merge_commit = gitwork::first_connecting_merge(
+            work.path(),
+            &decided.publication_head,
+            &decided.target_head,
+        )
+        .map_err(|error| failed(error.to_string()))?
+        .unwrap_or_else(|| decided.target_head.clone());
+        let merged_tree = gitwork::tree_of(work.path(), &merge_commit)
+            .map_err(|error| failed(error.to_string()))?;
+        Ok(Some(MergeFacts {
+            merge_commit,
+            publication_head: decided.publication_head.clone(),
+            target_branch: branch,
+            target: decided.publication.target.as_str().to_owned(),
+            merged_tree,
+            result_tree_digest: decided.result_tree_digest.clone(),
+            changed_paths: decided.changed_paths.clone(),
+            redeploy_obligations: self.bars.redeploy_obligations(&decided.changed_paths),
+        }))
+    }
+
     /// Releases a parked merge on a human's digest-bound approval and
     /// performs it.
     ///
@@ -585,15 +688,28 @@ impl Engine {
             .await
             .map_err(|error| failed(error.to_string()))?;
 
-        if decided.pinned_base != decided.target_head {
-            return Err(refused(format!(
-                "approval {approval_id} is consumed but the merge refused: publication {} was \
-                 built on base {}, which is no longer the head of {}",
-                decided.publication_head,
-                decided.pinned_base,
-                self.bars.target_branch()
-            )));
-        }
+        // Base drift normally refuses — unless the operator already
+        // merged the publication through the documented normal git
+        // workflow, in which case the approval releases the *record* of
+        // that merge instead of performing a second one.
+        let adopted = if decided.pinned_base != decided.target_head {
+            let Some(facts) = self.adopt_operator_merge(&decided)? else {
+                return Err(refused(format!(
+                    "approval {approval_id} is consumed but the merge refused: publication {} was \
+                     built on base {}, which is no longer the head of {}",
+                    decided.publication_head,
+                    decided.pinned_base,
+                    self.bars.target_branch()
+                )));
+            };
+            decided.verdict.reasons.push(format!(
+                "merge.adopted-operator-merge:{}",
+                facts.merge_commit
+            ));
+            Some(facts)
+        } else {
+            None
+        };
 
         // The recorded decision for an approved release is the human's,
         // not the engine's: the verdict stands as written, and the merge
@@ -601,7 +717,10 @@ impl Engine {
         decided.verdict.reasons.push(format!(
             "merge.released-by-approval:{approver} approval={approval_id}"
         ));
-        let facts = self.perform_merge(&decided, now)?;
+        let facts = match adopted {
+            Some(facts) => facts,
+            None => self.perform_merge(&decided, now)?,
+        };
         let mut envelope = record::merge_envelope(
             &decided.terminal,
             &decided.verdict,

@@ -520,6 +520,77 @@ pub fn rev_parse(dir: &Path, rev: &str) -> Result<String, GitError> {
         .to_owned())
 }
 
+/// Whether `ancestor` is an ancestor of (or equal to) `descendant`.
+pub fn is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> Result<bool, GitError> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("HOME", dir)
+        .env("XDG_CONFIG_HOME", dir)
+        .output()
+        .map_err(|error| GitError(format!("spawning git merge-base: {error}")))?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(GitError(format!(
+            "git merge-base --is-ancestor {ancestor} {descendant} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))),
+    }
+}
+
+/// One tree entry (`<mode> <kind> <oid>`) of `commit` at `path`, or
+/// `None` when the path is absent from the commit's tree.
+pub fn tree_entry(
+    dir: &Path,
+    commit: &str,
+    path: &str,
+) -> Result<Option<(String, String, String)>, GitError> {
+    let listing = run_git(dir, &["ls-tree", "-z", commit, "--", path], &[], None)?;
+    for entry in listing.split('\0').filter(|entry| !entry.is_empty()) {
+        let (meta, entry_path) = entry
+            .split_once('\t')
+            .ok_or_else(|| GitError(format!("malformed ls-tree entry {entry:?}")))?;
+        if entry_path != path {
+            continue;
+        }
+        let mut fields = meta.split(' ');
+        let mode = fields.next().unwrap_or_default().to_owned();
+        let kind = fields.next().unwrap_or_default().to_owned();
+        let oid = fields.next().unwrap_or_default().to_owned();
+        return Ok(Some((mode, kind, oid)));
+    }
+    Ok(None)
+}
+
+/// The earliest merge commit on the ancestry path from `ancestor` to
+/// `descendant` — the commit that brought `ancestor` into `descendant`'s
+/// first-parent history — or `None` when the connection was fast-forward.
+pub fn first_connecting_merge(
+    dir: &Path,
+    ancestor: &str,
+    descendant: &str,
+) -> Result<Option<String>, GitError> {
+    let listing = run_git(
+        dir,
+        &[
+            "rev-list",
+            "--ancestry-path",
+            "--merges",
+            &format!("{ancestor}..{descendant}"),
+        ],
+        &[],
+        None,
+    )?;
+    Ok(listing
+        .split_whitespace()
+        .last()
+        .map(|commit| commit.to_owned()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -824,6 +895,79 @@ mod tests {
             canonical_tree_digest(&tree.files),
             "blob content must still equal the validated archive"
         );
+    }
+
+    /// The operator-merge adoption facts: ancestry, per-path tree
+    /// entries, and the merge commit that connected the publication to
+    /// the target history.
+    #[test]
+    fn ancestry_tree_entry_and_connecting_merge_describe_an_operator_merge() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        init_repo(&repo).unwrap();
+        let identity = [
+            ("GIT_AUTHOR_NAME", "seed"),
+            ("GIT_AUTHOR_EMAIL", "seed@example.invalid"),
+            ("GIT_COMMITTER_NAME", "seed"),
+            ("GIT_COMMITTER_EMAIL", "seed@example.invalid"),
+        ];
+        let commit_on = |parent: Option<&str>, message: &str| -> String {
+            run_git(&repo, &["add", "-A"], &[], None).unwrap();
+            let tree = run_git(&repo, &["write-tree"], &[], None)
+                .unwrap()
+                .trim()
+                .to_owned();
+            let mut args = vec!["commit-tree", tree.as_str()];
+            if let Some(parent) = parent {
+                args.extend(["-p", parent]);
+            }
+            args.extend(["-m", message]);
+            run_git(&repo, &args, &identity, None)
+                .unwrap()
+                .trim()
+                .to_owned()
+        };
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        let base = commit_on(None, "base");
+        run_git(&repo, &["update-ref", "refs/heads/main", &base], &[], None).unwrap();
+
+        // The publication: one file on top of the base.
+        std::fs::write(repo.join("published.txt"), "published\n").unwrap();
+        let publication = commit_on(Some(&base), "publication");
+
+        // Main moves past the base, then the operator merges.
+        run_git(&repo, &["checkout", "-q", "main"], &[], None).unwrap();
+        std::fs::write(repo.join("drift.txt"), "drift\n").unwrap();
+        let drift = commit_on(Some(&base), "drift");
+        run_git(&repo, &["update-ref", "refs/heads/main", &drift], &[], None).unwrap();
+        run_git(&repo, &["checkout", "-q", "main"], &[], None).unwrap();
+        run_git(
+            &repo,
+            &["merge", "--no-ff", "-m", "operator merge", &publication],
+            &identity,
+            None,
+        )
+        .unwrap();
+        let merged = rev_parse(&repo, "main").unwrap();
+
+        assert!(is_ancestor(&repo, &publication, &merged).unwrap());
+        assert!(!is_ancestor(&repo, &merged, &publication).unwrap());
+        assert_eq!(
+            first_connecting_merge(&repo, &publication, &merged).unwrap(),
+            Some(merged.clone())
+        );
+        assert_eq!(first_connecting_merge(&repo, &drift, &drift).unwrap(), None);
+
+        let (mode, kind, _) = tree_entry(&repo, &merged, "published.txt")
+            .unwrap()
+            .expect("published file is in the merged tree");
+        assert_eq!((mode.as_str(), kind.as_str()), ("100644", "blob"));
+        assert_eq!(
+            tree_entry(&repo, &merged, "published.txt").unwrap(),
+            tree_entry(&repo, &publication, "published.txt").unwrap()
+        );
+        assert_eq!(tree_entry(&repo, &base, "published.txt").unwrap(), None);
     }
 
     #[test]
