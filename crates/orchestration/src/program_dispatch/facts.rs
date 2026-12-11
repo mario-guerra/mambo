@@ -32,7 +32,9 @@ use crate::autonomy::assemble_plan_facts;
 use crate::decomposition::{
     DAG_MANIFEST_PATH, DECOMPOSITION_TREE_SCHEMA_VERSION, DecompositionTreeIndex,
 };
-use crate::execution::closure::{self, ClosureDecision, EscalationDisposition};
+use crate::execution::closure::{
+    self, ClosureDecision, EscalationDisposition, MemberExecution, MemberOutcome,
+};
 use crate::program_authority::{
     PlanApprovalResolution, load_chain_authority, resolve_member_plan_approval,
 };
@@ -623,18 +625,44 @@ fn chain_disposition_digest(records: &[EvidenceRecord]) -> Option<String> {
         })
 }
 
-/// Whether every execution of a member lineage carries a performed-merge
-/// record on its chain. "MERGED per the evidence chain" is the only thing
-/// that satisfies a dependency edge.
+/// The executions of a member lineage that owe a performed-merge record:
+/// every converged take. Rejected escalations are dead and superseded by
+/// a re-armed take (gap #62), so they owe nothing; an execution still in
+/// flight or parked means the lineage cannot count as merged at all
+/// (`None`). An empty obligation list also returns `None`: a member with
+/// nothing merged satisfies no dependency edge.
+fn merge_obligations(executions: &[MemberExecution]) -> Option<Vec<&MemberExecution>> {
+    let mut obligations = Vec::new();
+    for execution in executions {
+        match &execution.outcome {
+            Some(MemberOutcome::Converged { .. }) => obligations.push(execution),
+            Some(MemberOutcome::Escalated {
+                disposition: EscalationDisposition::Rejected,
+                ..
+            }) => {}
+            _ => return None,
+        }
+    }
+    if obligations.is_empty() {
+        None
+    } else {
+        Some(obligations)
+    }
+}
+
+/// Whether every converged execution of a member lineage carries a
+/// performed-merge record on its chain. "MERGED per the evidence chain"
+/// is the only thing that satisfies a dependency edge; takes that were
+/// resolve-rejected and re-armed are superseded, not unmerged.
 async fn member_merge_commit(
     evidence: &EvidenceStore,
-    executions: &[closure::MemberExecution],
+    executions: &[MemberExecution],
 ) -> Result<(bool, Option<(i64, String)>), String> {
-    if executions.is_empty() {
+    let Some(obligations) = merge_obligations(executions) else {
         return Ok((false, None));
-    }
+    };
     let mut newest: Option<(i64, String)> = None;
-    for execution in executions {
+    for execution in obligations {
         let records = evidence
             .get_by_request_id(&execution.request_id.to_string())
             .await
@@ -660,8 +688,6 @@ async fn member_merge_commit(
                 newest = Some((record.seq, commit.to_owned()));
             }
         }
-        // Every execution of the lineage must be merged for the member to
-        // count as merged — the original all-or-nothing semantics.
         if !merged {
             return Ok((false, None));
         }
@@ -692,6 +718,52 @@ mod tests {
             prev_record_hash: format!("hash-{}", seq - 1),
             record_hash: format!("hash-{seq}"),
         }
+    }
+
+    fn execution(take: u32, outcome: Option<MemberOutcome>) -> MemberExecution {
+        MemberExecution {
+            request_id: uuid::Uuid::from_u128(take.into()),
+            ticket_index: 1,
+            asserted_plan_digest: "sha256:plan".to_owned(),
+            outcome,
+        }
+    }
+
+    /// Rejected (re-armed) takes are superseded, not unmerged: only
+    /// converged takes owe a merge record, while an in-flight or parked
+    /// take blocks the lineage outright.
+    #[test]
+    fn merge_obligations_skip_rejected_takes_and_block_on_live_ones() {
+        let converged = MemberOutcome::Converged {
+            result_tree_digest: "sha256:tree".to_owned(),
+        };
+        let rejected = MemberOutcome::Escalated {
+            gate: "test".to_owned(),
+            disposition: EscalationDisposition::Rejected,
+        };
+        let unresolved = MemberOutcome::Escalated {
+            gate: "test".to_owned(),
+            disposition: EscalationDisposition::Unresolved,
+        };
+
+        // A re-armed lineage: three rejected takes, one converged.
+        let lineage = vec![
+            execution(6, Some(rejected.clone())),
+            execution(7, Some(rejected.clone())),
+            execution(8, Some(rejected.clone())),
+            execution(9, Some(converged.clone())),
+        ];
+        let obligations = merge_obligations(&lineage).expect("the converged take owes a merge");
+        assert_eq!(obligations.len(), 1);
+        assert_eq!(obligations[0].request_id, uuid::Uuid::from_u128(9));
+
+        // An in-flight take (no terminal) blocks the lineage.
+        assert!(merge_obligations(&[execution(1, None)]).is_none());
+        // A parked escalation blocks the lineage.
+        assert!(merge_obligations(&[execution(1, Some(unresolved))]).is_none());
+        // Nothing converged satisfies no dependency edge.
+        assert!(merge_obligations(&[execution(1, Some(rejected))]).is_none());
+        assert!(merge_obligations(&[]).is_none());
     }
 
     /// Dispatch narration must be readable off every evidence schema the
