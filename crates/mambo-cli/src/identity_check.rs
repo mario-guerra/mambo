@@ -84,6 +84,10 @@ fn stages_v1(envelope: &LatestEnvelope) -> &[StageRecordV1] {
         LatestEnvelope::V0(_) => &[],
         LatestEnvelope::V1(envelope) => &envelope.stages,
         LatestEnvelope::V2(envelope) => &envelope.stages,
+        // Program stage records use their own vocabulary
+        // (`ProgramStageRecord`); the program workflow's identity rules are
+        // enforced at append time, not by this v1/v2 stage scan.
+        LatestEnvelope::Program(_) => &[],
     }
 }
 

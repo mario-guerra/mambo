@@ -511,6 +511,9 @@ fn tickets_stage_digest(terminal: &LatestEnvelope) -> Result<String, String> {
             .ok_or_else(|| "planning terminal has no tickets stage".to_owned())?,
         LatestEnvelope::V1(envelope) => tickets_stage_v1(&envelope.stages)?,
         LatestEnvelope::V2(envelope) => tickets_stage_v1(&envelope.stages)?,
+        LatestEnvelope::Program(_) => {
+            return Err("planning terminal is a program-layer record with no tickets stage".into());
+        }
     };
     let artifacts = artifacts.unwrap_or_default();
     let [digest] = artifacts else {
@@ -542,6 +545,7 @@ fn consumption_entries(envelope: &LatestEnvelope) -> &[EvidenceConsumptionV2] {
     match envelope {
         LatestEnvelope::V0(_) | LatestEnvelope::V1(_) => &[],
         LatestEnvelope::V2(envelope) => envelope.consumptions.as_deref().unwrap_or_default(),
+        LatestEnvelope::Program(envelope) => envelope.consumptions.as_deref().unwrap_or_default(),
     }
 }
 
@@ -551,6 +555,9 @@ fn outcome_measures(envelope: &LatestEnvelope) -> &[String] {
         LatestEnvelope::V0(envelope) => envelope.outcome.measures.as_deref().unwrap_or_default(),
         LatestEnvelope::V1(envelope) => envelope.outcome.measures.as_deref().unwrap_or_default(),
         LatestEnvelope::V2(envelope) => envelope.outcome.measures.as_deref().unwrap_or_default(),
+        LatestEnvelope::Program(envelope) => {
+            envelope.outcome.measures.as_deref().unwrap_or_default()
+        }
     }
 }
 
@@ -1001,6 +1008,67 @@ mod tests {
             serde_json::json!([DIGEST_A, DIGEST_B])
         )]));
         assert!(tickets_stage_digest(&two).is_err());
+    }
+
+    /// A `program-evidence.v0` terminal (a PM-phase escalation, e.g.
+    /// prd-lint) is readable by the operator verbs: it parses, exposes its
+    /// escalation diagnosis, and derives a v3 disposition resolution that
+    /// carries forward the program request's identity, policy, and
+    /// economics. Before this, `escalation resolve`/`list` failed with
+    /// "unsupported schema_version \"program-evidence.v0\"".
+    #[test]
+    fn a_program_evidence_terminal_is_readable_and_resolvable() {
+        let value = serde_json::json!({
+            "schema_version": "program-evidence.v0",
+            "request_id": "01900000-0000-7000-8000-00000000cccc",
+            "provenance": {"workflow_version": "test", "policy_version": "test"},
+            "stages": [{
+                "stage_id": "01900000-0000-7000-8000-000000000003",
+                "name": "pm",
+                "kind": "probabilistic",
+                "verdict_kind": "go-hold",
+                "verdict": "hold",
+                "started_at": "2026-11-20T12:00:00Z",
+                "ended_at": "2026-11-20T12:00:01Z",
+                "attempts": 1
+            }],
+            "policy": {"risk_tier": "T0", "decisions": []},
+            "economics": {"model_cost_usd": 0.5, "budget_utilization": 0.01},
+            "outcome": {"status": "escalated", "escalation": {
+                "gate": "prd-lint",
+                "iterations": 2,
+                "defects": ["D1PRD003: budget envelope mismatch"]
+            }}
+        });
+        let envelope = LatestEnvelope::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(matches!(envelope, LatestEnvelope::Program(_)));
+        assert_eq!(
+            envelope.outcome_status(),
+            contracts::OutcomeStatus::Escalated
+        );
+        let (gate, iterations, defects) = envelope.escalation_diagnosis().unwrap();
+        assert_eq!(gate, "prd-lint");
+        assert_eq!(iterations, 2);
+        assert_eq!(defects.len(), 1);
+        // A program record never carries a plan; the boundary scan skips it
+        // and the plan accessors fail closed instead of panicking.
+        assert!(!envelope.has_plan_producing_stage());
+        assert!(!envelope.has_tickets_stage());
+        assert!(envelope.plan_digest().is_err());
+        assert!(envelope.plan_producer_accountable().is_none());
+        let resolution = envelope.derived_v3(contracts::EvidenceOutcomeV3 {
+            status: contracts::OutcomeStatus::Rejected,
+            acceptance_basis: None,
+            measures: None,
+            escalation: None,
+            disposition: None,
+        });
+        assert_eq!(
+            resolution.request_id.to_string(),
+            "01900000-0000-7000-8000-00000000cccc"
+        );
+        assert_eq!(resolution.policy.risk_tier, contracts::RiskTier::T0);
+        assert!((resolution.economics.model_cost_usd - 0.5).abs() < f64::EPSILON);
     }
 
     /// Criterion 4 underpinning: every driver derives the same UUIDv7-

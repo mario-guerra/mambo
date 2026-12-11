@@ -7,8 +7,9 @@ use contracts::{
     AcceptanceBasis, DispositionResolutionV2, EVIDENCE_SCHEMA_VERSION, EVIDENCE_SCHEMA_VERSION_V1,
     EVIDENCE_SCHEMA_VERSION_V2, EVIDENCE_SCHEMA_VERSION_V3, EvidenceApprovalV1, EvidenceEnvelope,
     EvidenceEnvelopeV1, EvidenceEnvelopeV2, EvidenceEnvelopeV3, EvidenceOutcomeV1,
-    EvidenceOutcomeV3, EvidenceRequestTypeV1, EvidenceSchemaVersionProbe, OutcomeStatus, RiskTier,
-    StageName, StageNameV1, StageRecordV1,
+    EvidenceOutcomeV3, EvidenceRequestTypeV1, EvidenceSchemaVersionProbe, OutcomeStatus,
+    PROGRAM_EVIDENCE_SCHEMA_VERSION, ProgramEvidenceEnvelope, RiskTier, StageName, StageNameV1,
+    StageRecordV1,
 };
 use evidence::EvidenceRecord;
 
@@ -20,6 +21,10 @@ pub enum LatestEnvelope {
     V0(Box<EvidenceEnvelope>),
     V1(Box<EvidenceEnvelopeV1>),
     V2(Box<EvidenceEnvelopeV2>),
+    /// A program-layer terminal (`program-evidence.v0`): the PM phase of a
+    /// program run records its escalations here, and the operator verbs
+    /// (escalation list/resolve) must read them like any other terminal.
+    Program(Box<ProgramEvidenceEnvelope>),
 }
 
 impl LatestEnvelope {
@@ -43,6 +48,10 @@ impl LatestEnvelope {
             let envelope: EvidenceEnvelopeV2 = serde_json::from_slice(envelope_bytes)
                 .map_err(|error| format!("latest evidence envelope is invalid: {error}"))?;
             Ok(Self::V2(Box::new(envelope)))
+        } else if probe.schema_version == PROGRAM_EVIDENCE_SCHEMA_VERSION {
+            let envelope: ProgramEvidenceEnvelope = serde_json::from_slice(envelope_bytes)
+                .map_err(|error| format!("latest evidence envelope is invalid: {error}"))?;
+            Ok(Self::Program(Box::new(envelope)))
         } else {
             Err(format!(
                 "latest evidence envelope declares unsupported schema_version {:?}",
@@ -56,6 +65,7 @@ impl LatestEnvelope {
             Self::V0(envelope) => envelope.outcome.status,
             Self::V1(envelope) => envelope.outcome.status,
             Self::V2(envelope) => envelope.outcome.status,
+            Self::Program(envelope) => envelope.outcome.status,
         }
     }
 
@@ -68,6 +78,7 @@ impl LatestEnvelope {
             Self::V0(envelope) => envelope.policy.risk_tier,
             Self::V1(envelope) => envelope.policy.risk_tier,
             Self::V2(envelope) => envelope.policy.risk_tier,
+            Self::Program(envelope) => envelope.policy.risk_tier,
         }
     }
 
@@ -75,7 +86,7 @@ impl LatestEnvelope {
     /// accepted/rejected resolution record. v0/v1 records never carry one.
     pub fn disposition(&self) -> Option<&DispositionResolutionV2> {
         match self {
-            Self::V0(_) | Self::V1(_) => None,
+            Self::V0(_) | Self::V1(_) | Self::Program(_) => None,
             Self::V2(envelope) => envelope.outcome.disposition.as_ref(),
         }
     }
@@ -88,6 +99,7 @@ impl LatestEnvelope {
             Self::V0(envelope) => &envelope.economics,
             Self::V1(envelope) => &envelope.economics,
             Self::V2(envelope) => &envelope.economics,
+            Self::Program(envelope) => &envelope.economics,
         }
     }
 
@@ -110,6 +122,11 @@ impl LatestEnvelope {
                 .escalation
                 .as_ref()
                 .map(|record| (record.gate.as_str(), record.iterations, &record.defects[..])),
+            Self::Program(envelope) => envelope
+                .outcome
+                .escalation
+                .as_ref()
+                .map(|record| (record.gate.as_str(), record.iterations, &record.defects[..])),
         }
     }
 
@@ -119,6 +136,7 @@ impl LatestEnvelope {
             Self::V0(_) => &[],
             Self::V1(envelope) => envelope.approvals.as_deref().unwrap_or_default(),
             Self::V2(envelope) => envelope.approvals.as_deref().unwrap_or_default(),
+            Self::Program(envelope) => envelope.approvals.as_deref().unwrap_or_default(),
         }
     }
 
@@ -134,6 +152,9 @@ impl LatestEnvelope {
                 .any(|stage| matches!(stage.name, StageName::Architect | StageName::Revise)),
             Self::V1(envelope) => has_plan_producing_stage_v1(&envelope.stages),
             Self::V2(envelope) => has_plan_producing_stage_v1(&envelope.stages),
+            // Program stage vocabulary (pm, prd-lint, …) never produces a
+            // plan; the boundary scan keeps scanning past these records.
+            Self::Program(_) => false,
         }
     }
 
@@ -151,6 +172,7 @@ impl LatestEnvelope {
                 .any(|stage| matches!(stage.name, StageName::Tickets)),
             Self::V1(envelope) => has_tickets_stage_v1(&envelope.stages),
             Self::V2(envelope) => has_tickets_stage_v1(&envelope.stages),
+            Self::Program(_) => false,
         }
     }
 
@@ -172,6 +194,12 @@ impl LatestEnvelope {
                 })?,
             Self::V1(envelope) => last_plan_producing_stage_v1(&envelope.stages)?,
             Self::V2(envelope) => last_plan_producing_stage_v1(&envelope.stages)?,
+            Self::Program(_) => {
+                return Err(
+                    "latest evidence envelope is a program-layer record and carries no plan"
+                        .to_owned(),
+                );
+            }
         };
         let artifacts = artifacts.unwrap_or_default();
         let [digest] = artifacts else {
@@ -194,7 +222,7 @@ impl LatestEnvelope {
     /// identity rules bind on `actor.accountable`, never on `performer`.
     pub fn plan_producer_accountable(&self) -> Option<String> {
         match self {
-            Self::V0(_) => None,
+            Self::V0(_) | Self::Program(_) => None,
             Self::V1(envelope) => plan_producer_accountable_v1(&envelope.stages),
             Self::V2(envelope) => plan_producer_accountable_v1(&envelope.stages),
         }
@@ -220,6 +248,12 @@ impl LatestEnvelope {
                 envelope.economics.clone(),
             ),
             Self::V2(envelope) => (
+                envelope.request_id,
+                envelope.provenance.clone(),
+                envelope.policy.clone(),
+                envelope.economics.clone(),
+            ),
+            Self::Program(envelope) => (
                 envelope.request_id,
                 envelope.provenance.clone(),
                 envelope.policy.clone(),
@@ -395,7 +429,7 @@ pub fn validate_disposition_linkage(
             .acceptance_basis
             .as_ref()
             .is_some_and(|basis| basis.contains(&AcceptanceBasis::HumanVerdict)),
-        LatestEnvelope::V0(_) | LatestEnvelope::V1(_) => false,
+        LatestEnvelope::V0(_) | LatestEnvelope::V1(_) | LatestEnvelope::Program(_) => false,
     };
     match status {
         OutcomeStatus::Accepted if !claims_human_verdict => {
