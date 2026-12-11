@@ -174,7 +174,7 @@ impl PinnedTlcChecker {
                 Ok(Some(status)) => break Some(status),
                 Ok(None) => {}
                 Err(error) => {
-                    break_process_group(child.id());
+                    break_process_group(&mut child);
                     let _ = child.wait();
                     return Err(format!(
                         "waiting on the pinned checker for {component} failed: {error}"
@@ -182,7 +182,7 @@ impl PinnedTlcChecker {
                 }
             }
             if std::time::Instant::now() >= deadline {
-                break_process_group(child.id());
+                break_process_group(&mut child);
                 let _ = child.wait();
                 break None;
             }
@@ -205,13 +205,24 @@ impl PinnedTlcChecker {
     }
 }
 
-/// Kills the process group rooted at `pid` (spawned with `process_group(0)`,
-/// so the group id equals the child pid). Via `kill(1)` to stay
-/// dependency-free; best-effort by design.
-fn break_process_group(pid: u32) {
+/// Kills the process group rooted at the child (spawned with
+/// `process_group(0)`, so the group id equals the child pid). Via `kill(1)`
+/// to stay dependency-free, in the form `-KILL -- -<pgid>`: procps-ng
+/// misparses the shorthand `kill -KILL -<pid>` for multi-digit pids into a
+/// signal-everything — inside a stage container that SIGKILLed every
+/// workload process including the agent ("agent exited with 137"), and in
+/// other runs delivered nothing, leaving the budget unenforced. The `--`
+/// disambiguates the negative pid as an operand on both procps-ng and BSD
+/// kill; the seemingly-cleaner `-s KILL -- -<pgid>` is rejected outright
+/// by procps-ng (usage error), so it must not be used here. `Child::kill`
+/// is the fork-free backstop: it is a direct syscall on the immediate
+/// child, so the `wait` that follows always returns promptly even if
+/// spawning `kill(1)` itself fails (for example under memory pressure).
+fn break_process_group(child: &mut std::process::Child) {
     let _ = std::process::Command::new("kill")
-        .args(["-KILL", &format!("-{pid}")])
+        .args(["-KILL", "--", &format!("-{}", child.id())])
         .status();
+    let _ = child.kill();
 }
 
 impl DesignChecker for PinnedTlcChecker {
