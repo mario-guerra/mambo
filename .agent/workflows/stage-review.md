@@ -20,7 +20,7 @@ review and a machine-readable verdict. Nothing else counts.
 - Follow the "Output protocol" exactly: write BOTH output files, make
   `review-findings.json` a JSON object with ONLY the keys `verdict`
   (`"GO"` or `"HOLD"`) and `findings` (an array), and **do not commit**.
-- Directories named `.salsa-stage-input` and `.salsa-stage-output` are stage
+- Directories named `.mambo-stage-input` and `.mambo-stage-output` are stage
   plumbing; write only the two protocol files into the output directory.
 - You have a bounded turn, time, and cost budget. Be decisive and thorough
   on the first pass.

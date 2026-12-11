@@ -20,7 +20,7 @@ product is **git commits in the workspace** — nothing else counts.
   **you MUST commit your remediation directly.** Commits beyond the pinned
   base are the only stage output; the review stage re-inspects them
   afterward. Do not wait for review before committing.
-- Directories named `.salsa-stage-input` and `.salsa-stage-output` are stage
+- Directories named `.mambo-stage-input` and `.mambo-stage-output` are stage
   plumbing: never modify, delete, or commit them.
 - You have a bounded turn, time, and cost budget. Be decisive: read, fix,
   validate, commit.

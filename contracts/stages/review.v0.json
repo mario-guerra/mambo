@@ -6,7 +6,7 @@
   "kind": "probabilistic",
   "skill_ref": {
     "path": ".agent/workflows/stage-review.md",
-    "content_hash": "sha256:92cce9507bc8d5a6d092547b976a1dc6a4dcfaea95b4a920805d778ac4692266"
+    "content_hash": "sha256:6376a2c0ee08980aff7c8a8cb6d5f0528db01a9f65cf4c2f44381e17a61b03cf"
   },
   "model_route": {
     "tier": "strong",

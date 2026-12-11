@@ -77,9 +77,7 @@ Produce exactly this shape; every rule below is checked by
 ```
 
 - Title: literal `# MAMBO-`, numeric phase and ticket number, a **spaced em
-  dash** (` — `), non-empty title. (Historical tickets use `SALSA-`; that
-  prefix is immutable history — never use it for new tickets. See
-  `docs/naming-history.md`.)
+  dash** (` — `), non-empty title.
 - Prelude keys in exactly this order, each exactly once: `**Sprint:**`,
   `**Priority:**`, `**Effort:**`, `**Status:**`, then `**Depends on:**`,
   then `**Spec basis:**`.

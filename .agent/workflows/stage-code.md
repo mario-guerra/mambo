@@ -18,7 +18,7 @@ questions, and nothing you print is read by a person. Your work product is
   **you MUST commit your completed changes directly.** Commits beyond the
   pinned base are the only stage output; the pipeline's own review stage
   inspects them afterward. Do not wait for review before committing.
-- Directories named `.salsa-stage-input` and `.salsa-stage-output` are stage
+- Directories named `.mambo-stage-input` and `.mambo-stage-output` are stage
   plumbing: never modify, delete, or commit them.
 - You have a bounded turn, time, and cost budget. Be decisive: read what you
   need, implement, validate, commit. Do not re-read files idly or restate
