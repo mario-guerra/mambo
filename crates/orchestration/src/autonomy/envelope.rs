@@ -158,17 +158,40 @@ impl LatestEnvelope {
         }
     }
 
-    /// Whether this record asserts work: a non-empty stage list marks a
-    /// staged terminal, while narrations, grants, dispositions, and merge
-    /// events carry empty stage lists by house convention. Program-layer
-    /// records never carry planning/execution stages.
-    pub fn asserts_work(&self) -> bool {
+    /// The record's `outcome.measures`, empty when absent. Every schema
+    /// version carries the same optional structure.
+    pub fn measures(&self) -> &[String] {
         match self {
-            Self::V0(envelope) => !envelope.stages.is_empty(),
-            Self::V1(envelope) => !envelope.stages.is_empty(),
-            Self::V2(envelope) => !envelope.stages.is_empty(),
-            Self::Program(_) => false,
+            Self::V0(envelope) => envelope.outcome.measures.as_deref().unwrap_or_default(),
+            Self::V1(envelope) => envelope.outcome.measures.as_deref().unwrap_or_default(),
+            Self::V2(envelope) => envelope.outcome.measures.as_deref().unwrap_or_default(),
+            Self::Program(envelope) => envelope.outcome.measures.as_deref().unwrap_or_default(),
         }
+    }
+
+    /// Whether this record asserts its request's terminal outcome, as
+    /// opposed to an annex record appended behind one: a disposition
+    /// resolution, a merge verdict/record (the merge engine stamps those
+    /// with `merge.event=` measures), or a pending narration (grants,
+    /// resume markers, consumption narrations). Stage count is NOT the
+    /// discriminator — a take that escalates before completing any stage
+    /// (e.g. an admission refusal) records an honest empty stage list, and
+    /// that record is still the chain's live terminal. Program-layer
+    /// records never terminate a planning/execution request.
+    pub fn is_terminal_assertion(&self) -> bool {
+        if matches!(self, Self::Program(_)) {
+            return false;
+        }
+        if self.disposition().is_some() {
+            return false;
+        }
+        if self.outcome_status() == contracts::OutcomeStatus::Pending {
+            return false;
+        }
+        !self
+            .measures()
+            .iter()
+            .any(|measure| measure.starts_with("merge.event="))
     }
 
     /// Whether this record carries a `tickets` stage — the mark of the
@@ -416,16 +439,17 @@ pub fn parse_request_records(records: &[EvidenceRecord]) -> Result<Vec<RequestRe
 }
 
 /// The index of a request chain's live terminal: the NEWEST record that
-/// asserts work. For a straight-through run that is the first record
-/// (`append_idempotent` invariant), but a resume — answer-clarifications
-/// (gap #74) on a plan chain, or a review-loop grant (gap #73) on an
-/// execution chain — appends the converged terminal AFTER the escalated
-/// one, so readers must scan backward, never assume position.
+/// asserts a terminal outcome (see `is_terminal_assertion`). For a
+/// straight-through run that is the first record (`append_idempotent`
+/// invariant), but a resume — answer-clarifications (gap #74) on a plan
+/// chain, or a review-loop grant (gap #73) on an execution chain —
+/// appends the converged terminal AFTER the escalated one, so readers
+/// must scan backward, never assume position.
 #[must_use]
 pub fn live_terminal_index(history: &[RequestRecord]) -> Option<usize> {
     history
         .iter()
-        .rposition(|record| record.envelope.asserts_work())
+        .rposition(|record| record.envelope.is_terminal_assertion())
 }
 
 /// The §4.3 fail-closed linkage algorithm for the disposition-resolution

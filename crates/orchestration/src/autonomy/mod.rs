@@ -455,12 +455,12 @@ async fn execution_outcome(
     let history = parse_request_records(&records).map_err(|error| {
         DriverFailure::new(format!("execution {execution_request_id}: {error}"))
     })?;
-    // The live terminal is the NEWEST staged record: a review-loop grant
-    // (gap #73) resumes the SAME execution request and appends its
+    // The live terminal is the NEWEST terminal assertion: a review-loop
+    // grant (gap #73) resumes the SAME execution request and appends its
     // converged terminal behind the escalated one, so position zero may
     // be superseded history, not the outcome.
     let Some(terminal_index) = live_terminal_index(&history) else {
-        // Only narrations exist so far: the execution is in-doubt.
+        // Only annex narrations exist so far: the execution is in-doubt.
         return Ok(None);
     };
     let terminal = &history[terminal_index].envelope;
@@ -1017,14 +1017,20 @@ mod tests {
         assert!(tickets_stage_digest(&two).is_err());
     }
 
-    /// The live terminal is the NEWEST staged record. A review-loop grant
-    /// (gap #73) resumes the same execution request, appending an accepted
-    /// terminal behind the escalated one and its disposition; the old
-    /// first-record read misreported the member as still escalated, which
-    /// silently re-parked program dispatch after the member had merged.
+    /// The live terminal is the NEWEST terminal assertion, skipping annex
+    /// records (dispositions, merge verdicts/records, pending narrations).
+    /// A review-loop grant (gap #73) resumes the same execution request,
+    /// appending an accepted terminal behind the escalated one and its
+    /// disposition; the old first-record read misreported the member as
+    /// still escalated, which silently re-parked program dispatch after
+    /// the member had merged. And a take that escalates before completing
+    /// any stage records an honest empty stage list — that record is
+    /// still the chain's live terminal (the stage-count heuristic
+    /// misread it as a narration and refused dispatch with a phantom
+    /// duplicate-lineage conflict).
     #[test]
-    fn live_terminal_is_the_newest_staged_record_not_the_first() {
-        let record = |seq: i64, status: &str, staged: bool| {
+    fn live_terminal_is_the_newest_terminal_assertion_not_the_first() {
+        let record = |seq: i64, status: &str, staged: bool, annex: Option<&str>| {
             let stages = if staged {
                 serde_json::json!([{
                     "stage_id": "01900000-0000-7000-8000-000000000002",
@@ -1039,6 +1045,22 @@ mod tests {
             } else {
                 serde_json::json!([])
             };
+            let mut outcome = serde_json::json!({"status": status});
+            match annex {
+                Some("disposition") => {
+                    outcome["disposition"] = serde_json::json!({
+                        "artifact_digest": format!("sha256:{}", "a".repeat(64)),
+                        "author": "operator/test",
+                        "resolves_evidence_seq": 630,
+                        "resolves_record_hash": "1".repeat(64),
+                    });
+                }
+                Some("merge") => {
+                    outcome["measures"] =
+                        serde_json::json!(["merge.event=performed", "merge.commit=abc"]);
+                }
+                _ => {}
+            }
             let envelope = serde_json::json!({
                 "schema_version": "evidence-envelope.v2",
                 "request_id": "01900000-0000-7000-8000-00000000bbbb",
@@ -1047,7 +1069,7 @@ mod tests {
                 "stages": stages,
                 "policy": {"risk_tier": "T1", "decisions": []},
                 "economics": {"model_cost_usd": 0.0, "budget_utilization": 0.0},
-                "outcome": {"status": status}
+                "outcome": outcome
             });
             evidence::EvidenceRecord {
                 seq,
@@ -1059,23 +1081,40 @@ mod tests {
         };
         // The real seq 630-637 chain shape: escalated terminal, stage-less
         // disposition and resume narrations, accepted resumed terminal,
-        // stage-less merge records.
+        // stage-less merge verdict and merge record.
         let records = vec![
-            record(630, "escalated", true),
-            record(632, "accepted", false),
-            record(633, "pending", false),
-            record(634, "accepted", true),
-            record(637, "accepted", false),
+            record(630, "escalated", true, None),
+            record(632, "accepted", false, Some("disposition")),
+            record(633, "pending", false, None),
+            record(634, "accepted", true, None),
+            record(636, "escalated", false, Some("merge")),
+            record(637, "accepted", false, Some("merge")),
         ];
         let history = parse_request_records(&records).expect("chain parses");
-        let index = live_terminal_index(&history).expect("a staged record exists");
+        let index = live_terminal_index(&history).expect("a terminal exists");
         assert_eq!(history[index].seq, 634);
         assert_eq!(
             history[index].envelope.outcome_status(),
             contracts::OutcomeStatus::Accepted
         );
-        // Narration-only histories have no live terminal at all.
-        let narrations = parse_request_records(&[record(1, "accepted", false)]).unwrap();
+        // The real seq 544-546 chain shape: an admission-phase escalation
+        // that completed no stage, then its rejected disposition. The
+        // stage-less escalated record IS the live terminal; it must not be
+        // skipped, or the dead take reads as in-doubt and dispatch refuses
+        // with a phantom duplicate-lineage conflict.
+        let pre_stage = vec![
+            record(544, "escalated", false, None),
+            record(546, "rejected", false, Some("disposition")),
+        ];
+        let history = parse_request_records(&pre_stage).expect("chain parses");
+        let index = live_terminal_index(&history).expect("a terminal exists");
+        assert_eq!(history[index].seq, 544);
+        assert_eq!(
+            history[index].envelope.outcome_status(),
+            contracts::OutcomeStatus::Escalated
+        );
+        // Annex-only histories have no live terminal at all.
+        let narrations = parse_request_records(&[record(1, "pending", false, None)]).unwrap();
         assert_eq!(live_terminal_index(&narrations), None);
     }
 
