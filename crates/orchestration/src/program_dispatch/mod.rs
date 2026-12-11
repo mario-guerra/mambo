@@ -116,6 +116,13 @@ pub struct ProgramDispatchFacts {
     pub spent_usd: f64,
     /// Whether the newest control record paused the program.
     pub paused: bool,
+    /// Operator retry grants, member id → extra attempts. Each REJECTED
+    /// disposition resolving a retry-exhausted park on the program chain
+    /// buys the named member exactly one more attempt: the retry stays
+    /// bounded, but by recorded human decisions instead of only the
+    /// hardcoded ceiling (ticket §2.4 — the bound is the invariant, not
+    /// the constant).
+    pub retry_grants: BTreeMap<String, u32>,
 }
 
 /// Why the program parked. Every variant names the operator-actionable
@@ -686,7 +693,8 @@ fn member_status(
             // lineage; the rejected lineage is left terminal.
             EscalationDisposition::Rejected => {
                 let attempts = lineage.attempt + 1;
-                if attempts >= MAX_MEMBER_ATTEMPTS {
+                let granted = facts.retry_grants.get(member_id).copied().unwrap_or(0);
+                if attempts >= MAX_MEMBER_ATTEMPTS.saturating_add(granted) {
                     MemberStatus::RetryExhausted { attempts }
                 } else {
                     MemberStatus::Retryable {
@@ -964,6 +972,7 @@ mod tests {
             envelope_budget_usd: 100.0,
             spent_usd: 0.0,
             paused: false,
+            retry_grants: BTreeMap::new(),
         }
     }
 
@@ -1196,6 +1205,31 @@ mod tests {
                 blocked: vec!["EPIC-02".to_owned(), "EPIC-03".to_owned()],
             }
         );
+    }
+
+    /// An operator retry grant (a rejected disposition on the program's
+    /// retry-exhausted park) buys the named member exactly one more
+    /// attempt; the retry stays bounded by recorded human decisions.
+    #[test]
+    fn a_retry_grant_extends_the_member_bound_by_one_attempt() {
+        let rejected = MemberLineageState::Escalated {
+            gate: "test".to_owned(),
+            disposition: EscalationDisposition::Rejected,
+        };
+        let mut facts = facts(vec![
+            lineage("EPIC-01", 0, rejected.clone()),
+            lineage("EPIC-01", 1, rejected),
+        ]);
+        facts.retry_grants.insert("EPIC-01".to_owned(), 1);
+        let decision = derive(&facts).expect("derives");
+        let ProgramDispatchDecision::Dispatch {
+            member_id, attempt, ..
+        } = decision
+        else {
+            panic!("expected a dispatch, got {decision:?}")
+        };
+        assert_eq!(member_id, "EPIC-01");
+        assert_eq!(attempt, MAX_MEMBER_ATTEMPTS);
     }
 
     /// AC5: the envelope is checked before the dispatch, and the park

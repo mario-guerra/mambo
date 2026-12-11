@@ -25,7 +25,8 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use super::{
-    DispatchControl, MemberLineage, MemberLineageState, ProgramDispatchFacts, parse_lineage_measure,
+    DispatchControl, MemberLineage, MemberLineageState, ProgramDispatchFacts,
+    parse_lineage_measure, parse_park_measure,
 };
 use crate::autonomy::assemble_plan_facts;
 use crate::decomposition::{
@@ -147,6 +148,52 @@ fn chain_publication(records: &[EvidenceRecord]) -> Option<PublicationFacts> {
     })
 }
 
+/// Operator retry grants read off the program chain. A retry-exhausted
+/// park names its member in the park measure; the operator's REJECTED
+/// disposition resolving that exact park record grants the member one
+/// more attempt (`ProgramDispatchFacts::retry_grants`). Accepted or
+/// unresolved parks grant nothing.
+fn chain_retry_grants(records: &[EvidenceRecord]) -> BTreeMap<String, u32> {
+    let mut parked_member_by_seq: BTreeMap<i64, String> = BTreeMap::new();
+    let mut grants: BTreeMap<String, u32> = BTreeMap::new();
+    for record in records {
+        let Ok(probe) = serde_json::from_slice::<TerminalProbe>(&record.envelope) else {
+            continue;
+        };
+        match probe.outcome.status.as_deref() {
+            Some("escalated") => {
+                let measures = serde_json::from_slice::<MeasureProbe>(&record.envelope)
+                    .ok()
+                    .and_then(|measure_probe| measure_probe.outcome.measures)
+                    .unwrap_or_default();
+                for measure in &measures {
+                    if let Some((code, member_id)) = parse_park_measure(measure)
+                        && code == "retry-exhausted"
+                    {
+                        parked_member_by_seq.insert(record.seq, member_id);
+                    }
+                }
+            }
+            Some("rejected") => {
+                let Some(resolved_seq) = probe
+                    .outcome
+                    .disposition
+                    .as_ref()
+                    .and_then(|disposition| disposition.get("resolves_evidence_seq"))
+                    .and_then(serde_json::Value::as_i64)
+                else {
+                    continue;
+                };
+                if let Some(member_id) = parked_member_by_seq.get(&resolved_seq) {
+                    *grants.entry(member_id.clone()).or_default() += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    grants
+}
+
 /// Assembles every durable fact for one program: the ratified authority,
 /// the ratified dependency edges, the narrated member lineages with their
 /// live member-chain state, the epic envelope, the attributed spend, and
@@ -225,6 +272,7 @@ pub async fn assemble_program_dispatch_facts(
             envelope_budget_usd: program.budgets.cost_usd,
             spent_usd,
             paused,
+            retry_grants: chain_retry_grants(&records),
         },
         program,
         target_refs,
@@ -680,6 +728,44 @@ mod tests {
             Some("docs/tickets/p/EPIC-02.md")
         );
         assert!(chain_publication(&records[..0]).is_none());
+    }
+
+    /// A rejected disposition resolving a retry-exhausted park grants the
+    /// named member one more attempt; accepted resolutions and parks for
+    /// other reasons grant nothing.
+    #[test]
+    fn retry_grants_count_rejected_resolutions_of_retry_exhausted_parks() {
+        let park = |member: &str| {
+            serde_json::json!({
+                "outcome": {"status": "escalated", "measures": [
+                    format!("program-dispatch parked retry-exhausted {member}")
+                ]}
+            })
+        };
+        let resolution = |status: &str, resolves: i64| {
+            serde_json::json!({
+                "outcome": {"status": status,
+                            "disposition": {"resolves_evidence_seq": resolves}}
+            })
+        };
+        let records = vec![
+            record(1, park("EPIC-01")),
+            record(2, resolution("rejected", 1)),
+            record(3, park("EPIC-01")),
+            record(4, resolution("accepted", 3)),
+            record(
+                5,
+                serde_json::json!({
+                    "outcome": {"status": "escalated", "measures": [
+                        "program-dispatch parked budget-envelope EPIC-02"
+                    ]}
+                }),
+            ),
+            record(6, resolution("rejected", 5)),
+        ];
+        let grants = chain_retry_grants(&records);
+        assert_eq!(grants.get("EPIC-01").copied(), Some(1));
+        assert_eq!(grants.get("EPIC-02"), None, "budget parks grant nothing");
     }
 
     /// The newest control record decides; an earlier pause does not
