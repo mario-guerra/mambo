@@ -34,7 +34,7 @@ use orchestration::{
         RETRY_MEASURE_PRIOR_TAKE_FINDING,
         checkpoint::{CheckpointRef, parse_checkpoint_note},
         closure::{self, ClosureDecision, EscalationDisposition},
-        resume::REVIEW_HOLD_EXHAUSTION_MARKER,
+        resume::{REVIEW_HOLD_EXHAUSTION_MARKER, TEST_FAIL_EXHAUSTION_MARKER},
     },
 };
 use uuid::Uuid;
@@ -664,8 +664,10 @@ enum RearmLane {
 /// case-insensitively because some wiring fallbacks lowercase them.
 /// Exhaustive over one defect set with an explicit refusing default:
 /// - `Tooling` → environment lane (exactly as today);
-/// - `Substantive`/`Format` and `review-hold-exhaustion:` defects →
-///   quality lane;
+/// - `Substantive`/`Format`, `review-hold-exhaustion:`, and
+///   `test-fail-exhaustion:` defects → quality lane (both exhaustion
+///   markers impeach the take at a gate, never the converged plan; a
+///   fresh take with full budgets re-enters both lanes);
 /// - in-doubt markers, admission refusals, an absent diagnosis, any
 ///   unrecognized taxonomy token, and free-text defects each refuse with
 ///   their own message — an unclassifiable defect re-arms nothing.
@@ -693,7 +695,9 @@ fn rearm_defect_class(dead_execution_id: Uuid, defects: &[String]) -> Result<Rea
     }
     let mut lane = RearmLane::Environment;
     for defect in defects {
-        if defect.starts_with(REVIEW_HOLD_EXHAUSTION_MARKER) {
+        if defect.starts_with(REVIEW_HOLD_EXHAUSTION_MARKER)
+            || defect.starts_with(TEST_FAIL_EXHAUSTION_MARKER)
+        {
             lane = RearmLane::Quality;
             continue;
         }
@@ -736,9 +740,9 @@ fn rearm_defect_class(dead_execution_id: Uuid, defects: &[String]) -> Result<Rea
         }
         return Err(format!(
             "cannot re-arm: execution {dead_execution_id} defect is neither an environment \
-             (Tooling) nor a quality (Substantive/Format/review-hold-exhaustion) failure: \
-             {defect}; re-arm applies only to environment and quality faults; resubmit the \
-             ticket instead"
+             (Tooling) nor a quality (Substantive/Format/review-hold-exhaustion/\
+             test-fail-exhaustion) failure: {defect}; re-arm applies only to environment \
+             and quality faults; resubmit the ticket instead"
         ));
     }
     Ok(lane)
@@ -1546,6 +1550,7 @@ mod tests {
             "stage-failure (Format): diff did not apply".to_owned(),
             "stage-failure (format): diff did not apply".to_owned(),
             "review-hold-exhaustion: review loops exhausted at attempt 3".to_owned(),
+            "test-fail-exhaustion: test failed 2 times; latest report sha256:abc".to_owned(),
         ] {
             assert_eq!(
                 rearm_defect_class(dead, std::slice::from_ref(&quality)),

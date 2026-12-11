@@ -129,6 +129,11 @@ pub const GRANTED_REVIEW_LOOPS_PREFIX: &str = "granted-review-loops: ";
 /// times; latest findings <digest>`).
 pub const REVIEW_HOLD_EXHAUSTION_MARKER: &str = "review-hold-exhaustion:";
 
+/// The defect marker a test-fail-exhaustion escalation carries (the
+/// machine's standard grammar: `test-fail-exhaustion: test failed N
+/// times; latest report <digest>`).
+pub const TEST_FAIL_EXHAUSTION_MARKER: &str = "test-fail-exhaustion:";
+
 /// The largest review-loop extension an operator may grant.
 pub const MAX_GRANTED_REVIEW_LOOPS: u32 = 3;
 
