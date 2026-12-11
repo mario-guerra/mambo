@@ -412,14 +412,22 @@ pub async fn plan_resume_facts(
         .map_err(|error| format!("answered-findings persistence failed: {error}"))?;
 
     // Fresh pin: the resumed run plans against the product repository's
-    // CURRENT head, not the stale pin the escalated run used.
+    // CURRENT head, not the stale pin the escalated run used — the
+    // operator may have amended the ticket since the escalation. Program
+    // MEMBERS are the exception: their tickets are ratified and live at
+    // the Gate D publication commit, not at the floating head, so a
+    // member resume keeps the pin its dispatch derived.
     let mut target_refs = escalated.provenance.target_refs.clone().unwrap_or_default();
     let primary = target_refs
         .first()
         .cloned()
         .ok_or_else(|| "the escalated terminal records no target_refs entry".to_owned())?;
-    let pinned_checkout = runtime.checkout_root.join(&environment.checkout_ref);
-    let fresh_ref = fresh_head_target_ref(&pinned_checkout, &primary)?;
+    let fresh_ref = if request_envelope.requester.parent_request_id.is_some() {
+        primary.clone()
+    } else {
+        let pinned_checkout = runtime.checkout_root.join(&environment.checkout_ref);
+        fresh_head_target_ref(&pinned_checkout, &primary)?
+    };
     target_refs[0] = fresh_ref.clone();
 
     Ok(PlanResumeFacts {
