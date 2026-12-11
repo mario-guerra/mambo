@@ -284,6 +284,64 @@ pub async fn planning_target_refs(
     decode_target_refs(&json_text).map_err(DriverFailure::new)
 }
 
+/// The performed-merge markers the merge engine stamps on an execution
+/// chain (`merge::record` vocabulary; same literals as the program
+/// dispatch facts reader).
+const MERGE_PERFORMED_MEASURE: &str = "merge.event=performed";
+const MERGE_COMMIT_MEASURE_PREFIX: &str = "merge.commit=";
+
+/// The newest performed-merge commit across a lineage's execution chains,
+/// if any: the base a multi-ticket plan's NEXT ticket must build atop.
+/// Unlike the program-dispatch merge check this does not require every
+/// obligation merged — mid-lineage, later tickets are still pending by
+/// definition.
+async fn newest_lineage_merge_commit(
+    pool: &sqlx::PgPool,
+    executions: &[MemberExecution],
+) -> Result<Option<String>, DriverFailure> {
+    let evidence = EvidenceStore::new(pool.clone());
+    let mut newest: Option<(i64, String)> = None;
+    for execution in executions {
+        let records = evidence
+            .get_by_request_id(&execution.request_id.to_string())
+            .await
+            .map_err(|error| DriverFailure::new(error.to_string()))?;
+        if let Some((seq, commit)) = newest_merge_commit_in(&records)
+            && newest
+                .as_ref()
+                .is_none_or(|(newest_seq, _)| seq > *newest_seq)
+        {
+            newest = Some((seq, commit));
+        }
+    }
+    Ok(newest.map(|(_, commit)| commit))
+}
+
+/// The newest `(seq, commit)` of a performed-merge record in one chain.
+fn newest_merge_commit_in(records: &[evidence::EvidenceRecord]) -> Option<(i64, String)> {
+    let mut newest: Option<(i64, String)> = None;
+    for record in records {
+        let Ok(envelope) = LatestEnvelope::parse(&record.envelope) else {
+            continue;
+        };
+        let measures = envelope.measures();
+        if !measures
+            .iter()
+            .any(|measure| measure == MERGE_PERFORMED_MEASURE)
+        {
+            continue;
+        }
+        if let Some(commit) = measures
+            .iter()
+            .find_map(|measure| measure.strip_prefix(MERGE_COMMIT_MEASURE_PREFIX))
+            && newest.as_ref().is_none_or(|(seq, _)| record.seq > *seq)
+        {
+            newest = Some((record.seq, commit.to_owned()));
+        }
+    }
+    newest
+}
+
 /// Decodes the `target_refs` JSONB column: a JSON array of strings.
 pub fn decode_target_refs(json_text: &str) -> Result<Vec<String>, String> {
     let value: serde_json::Value = serde_json::from_str(json_text)
@@ -675,9 +733,24 @@ pub async fn prepare_member_dispatch(
     let approval_id =
         select_reserved_dispatch_approval(&rows, PLAN_APPROVAL_GATE, &context.facts.plan_digest)?;
 
-    let target_refs = planning_target_refs(pool, &context.planning_request_id).await?;
-    parse_sole_target(&target_refs)
+    let mut target_refs = planning_target_refs(pool, &context.planning_request_id).await?;
+    let binding = parse_sole_target(&target_refs)
         .map_err(|error| DriverFailure::new(format!("invalid pinned targets: {error}")))?;
+    // A later ticket of a multi-ticket plan builds atop its predecessors'
+    // MERGED work, not the plan's intake pin — that pin predates those
+    // merges, and a workload pinned behind its own dependency tree cannot
+    // produce the integration it was dispatched for (it sees a tree
+    // without the module it must integrate and honestly commits nothing).
+    // Re-pin the sole target to the lineage's newest performed-merge
+    // commit; the first ticket has none and keeps the intake pin.
+    if let Some(commit) = newest_lineage_merge_commit(pool, &context.facts.executions).await? {
+        target_refs = vec![format!("{}@{commit}", binding.repository)];
+        parse_sole_target(&target_refs).map_err(|error| {
+            DriverFailure::new(format!(
+                "lineage merge commit {commit:?} does not form a valid pinned target: {error}"
+            ))
+        })?;
+    }
 
     let request = ExecutionRequest {
         request_id: execution_request_id,
@@ -1116,6 +1189,51 @@ mod tests {
         // Annex-only histories have no live terminal at all.
         let narrations = parse_request_records(&[record(1, "pending", false, None)]).unwrap();
         assert_eq!(live_terminal_index(&narrations), None);
+    }
+
+    /// A multi-ticket plan's next dispatch re-pins atop the lineage's
+    /// newest performed-merge commit. Ticket 02-02 of the first
+    /// multi-ticket member was dispatched on the plan's intake pin, which
+    /// predates ticket 02-01's merge — the workload saw a tree without
+    /// the module it was told to integrate and honestly committed nothing.
+    #[test]
+    fn the_newest_performed_merge_commit_is_read_from_the_chain() {
+        let record = |seq: i64, measures: serde_json::Value| {
+            let envelope = serde_json::json!({
+                "schema_version": "evidence-envelope.v2",
+                "request_id": "01900000-0000-7000-8000-00000000dddd",
+                "request_type": "execute",
+                "provenance": {"workflow_version": "test", "policy_version": "test"},
+                "stages": [],
+                "policy": {"risk_tier": "T1", "decisions": []},
+                "economics": {"model_cost_usd": 0.0, "budget_utilization": 0.0},
+                "outcome": {"status": "accepted", "measures": measures}
+            });
+            evidence::EvidenceRecord {
+                seq,
+                request_id: "01900000-0000-7000-8000-00000000dddd".to_owned(),
+                prev_record_hash: "0".repeat(64),
+                record_hash: "1".repeat(64),
+                envelope: serde_json::to_vec(&envelope).unwrap(),
+            }
+        };
+        let records = vec![
+            // A merge verdict narrates without performing: not a base.
+            record(635, serde_json::json!(["merge.event=verdict"])),
+            record(
+                637,
+                serde_json::json!([
+                    "merge.event=performed",
+                    format!("merge.commit={}", "d".repeat(40)),
+                ]),
+            ),
+        ];
+        assert_eq!(
+            newest_merge_commit_in(&records),
+            Some((637, "d".repeat(40)))
+        );
+        // No performed merge, no re-pin.
+        assert_eq!(newest_merge_commit_in(&records[..1]), None);
     }
 
     /// A `program-evidence.v0` terminal (a PM-phase escalation, e.g.
