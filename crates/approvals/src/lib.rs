@@ -148,14 +148,19 @@ impl fmt::Display for ApprovalsError {
                 "digest mismatch: approval binds {approved_digest} but the \
                  consumer asserted {asserted_digest}"
             ),
+            // One source of truth for the denial text (including the
+            // operator remedy naming the identity roster): the identity
+            // crate's own Display.
             Self::Denied {
                 principal,
                 action,
                 rule,
-            } => write!(
-                formatter,
-                "identity denial: principal={principal} action={action} rule={rule}"
-            ),
+            } => AuthorizationError::Denied {
+                principal: principal.clone(),
+                action: *action,
+                rule,
+            }
+            .fmt(formatter),
             Self::Corrupt(message) => formatter.write_str(message),
             Self::Database(error) => error.fmt(formatter),
         }

@@ -192,7 +192,25 @@ impl fmt::Display for AuthorizationError {
         write!(
             formatter,
             "identity denial: principal={principal} action={action} rule={rule}"
-        )
+        )?;
+        // Operator remedy: the denial names the roster and the fix, so a
+        // first-time user is not left guessing where principals live.
+        // Principal names match byte-for-byte — no aliasing or inference.
+        if *rule == RULE_PRINCIPAL_NOT_DECLARED {
+            write!(
+                formatter,
+                "; principal {principal:?} is not declared in the identity roster \
+                 (config/identity.v1.toml) — declare it there or pass a declared \
+                 principal (names match byte-for-byte, e.g. operator/<name>)"
+            )?;
+        } else if *rule == RULE_ACTION_NOT_GRANTED {
+            write!(
+                formatter,
+                "; principal {principal:?} is declared but has no grant for \
+                 {action} — grant the action in config/identity.v1.toml"
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -530,6 +548,16 @@ actions = ["append-evidence"]
         assert!(denial.contains("principal=agent/builder"));
         assert!(denial.contains("action=revoke"));
         assert!(denial.contains("rule=action_not_granted"));
+        // The denial carries an operator remedy naming the roster file, so
+        // a first-time user learns where principals and grants live.
+        assert!(denial.contains("config/identity.v1.toml"));
+        let undeclared = policy
+            .require("operator/ghost", Action::Approve)
+            .unwrap_err()
+            .to_string();
+        assert!(undeclared.contains("not declared in the identity roster"));
+        assert!(undeclared.contains("config/identity.v1.toml"));
+        assert!(undeclared.contains("byte-for-byte"));
     }
 
     #[test]
