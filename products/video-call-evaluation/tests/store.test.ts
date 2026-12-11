@@ -594,7 +594,9 @@ describe("Start New Session (T16)", () => {
     // minted by one route is unknown to every other route, driving the
     // client fail-closed on its first usage submission.
     const { sessionId, capability } = createSession();
-    const otherInstance = (await import("../src/store?store-singleton-regression")) as typeof import("../src/store");
+    // Aliased (not relative) so the tests/query-imports.d.ts wildcard
+    // declaration covers it; Vite resolves "@/src/store" to the same file.
+    const otherInstance = (await import("@/src/store?store-singleton-regression")) as typeof import("../src/store");
     expect(otherInstance.sessionExists(sessionId)).toBe(true);
     expect(otherInstance.capabilityMatches(sessionId, capability)).toBe(true);
   });
