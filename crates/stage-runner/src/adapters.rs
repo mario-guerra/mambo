@@ -451,6 +451,23 @@ pub fn build_instructions(
              what changed \u{2192} how it was verified. Do not skip or merge \
              findings: every handed finding gets its own line in the map.\n",
         );
+        // Takes repeatedly escalated on commit-count defects: fix agents
+        // stacked remediation commits (one even `--allow-empty`) on top of
+        // the candidate, violating tickets that require exactly one
+        // deliverable commit, and review correctly held each time. State
+        // the shape rule as a hard protocol, not a conditional hint.
+        instructions.push_str(
+            "\n## Candidate commit shape (hard invariant)\nThe candidate must \
+             keep exactly the commit shape the ticket requires \u{2014} for \
+             most tickets exactly ONE commit beyond the pinned base. Fold \
+             your remediation into the existing candidate commit (`git \
+             commit --amend`, or soft-reset to the pinned base and recommit \
+             as one). NEVER stack a remediation commit on top of the \
+             candidate and NEVER use `git commit --allow-empty`: if your \
+             remediation changes no files, exit without committing. Before \
+             yielding, verify the shape with `git rev-list --count` against \
+             the pinned base.\n",
+        );
     }
     match stage_name {
         "review" => {
@@ -1439,6 +1456,26 @@ mod tests {
         for stage in ["code", "review"] {
             let text = build_instructions(stage, "SKILL", &[], "base", &no_findings, None);
             assert!(!text.contains("## Finding brief (required)"), "{stage}");
+        }
+    }
+
+    /// Fix instructions state the candidate-commit-shape rule as a hard
+    /// protocol (amend/squash, no stacked or `--allow-empty` commits); it is
+    /// a fix-only section.
+    #[test]
+    fn fix_instructions_state_the_candidate_commit_shape_invariant() {
+        let no_findings = BTreeMap::new();
+        let fix = build_instructions("fix", "SKILL", &[], "base", &no_findings, None);
+        assert!(fix.contains("## Candidate commit shape (hard invariant)"));
+        assert!(fix.contains("git commit --amend"));
+        assert!(fix.contains("NEVER use `git commit --allow-empty`"));
+        assert!(fix.contains("exit without committing"));
+        for stage in ["code", "review"] {
+            let text = build_instructions(stage, "SKILL", &[], "base", &no_findings, None);
+            assert!(
+                !text.contains("## Candidate commit shape (hard invariant)"),
+                "{stage}"
+            );
         }
     }
 
