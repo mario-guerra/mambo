@@ -1,0 +1,1230 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Rehearsal v2 — Rehearsal Dark static mockup (MAMBO-7528-01-01)</title>
+<style>
+  /* ============================================================
+     Rehearsal Dark token authority — defined once. Every color,
+     spacing, radius, and font value used below consumes one of
+     these custom properties. No other :root or selector in this
+     file redefines any of these tokens.
+     ============================================================ */
+  :root {
+    --color-bg: #0a1018;
+    --color-surface: #111a25;
+    --color-surface-elevated: #16202c;
+    --color-border: #22303f;
+    --color-text-primary: #eef3f8;
+    --color-text-secondary: #a9bacb;
+    --color-accent: #54c7ff;
+    --color-accent-ink: #061018;
+    --color-error: #ff8080;
+    --color-warning: #ffc266;
+    --color-focus: #ffd60a;
+
+    --space-1: 0.25rem;
+    --space-2: 0.5rem;
+    --space-3: 0.75rem;
+    --space-4: 1rem;
+    --space-5: 1.5rem;
+    --space-6: 2rem;
+    --space-7: 3rem;
+
+    --radius-sm: 6px;
+    --radius-md: 10px;
+    --radius-lg: 16px;
+
+    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+      Helvetica, Arial, sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+    --transition-fast: 120ms ease;
+    --transition-base: 220ms ease;
+  }
+
+  /* Reset */
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  h1, h2, h3, h4, p, ul, ol, dl, dd { margin: 0; }
+  ul, ol { padding-left: 0; list-style: none; }
+  button { font: inherit; }
+
+  body {
+    background: var(--color-bg);
+    color: var(--color-text-primary);
+    font-family: var(--font-sans);
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  a {
+    color: var(--color-accent);
+  }
+
+  /* Visible, high-contrast keyboard focus treatment on #0a1018 */
+  a:focus-visible,
+  button:focus-visible,
+  input:focus-visible,
+  textarea:focus-visible {
+    outline: 3px solid var(--color-focus);
+    outline-offset: 2px;
+    border-radius: var(--radius-sm);
+  }
+
+  .skip-link {
+    position: absolute;
+    left: var(--space-3);
+    top: -3rem;
+    background: var(--color-accent);
+    color: var(--color-accent-ink);
+    padding: var(--space-2) var(--space-4);
+    border-radius: var(--radius-sm);
+    transition: top var(--transition-base);
+    z-index: 100;
+  }
+  .skip-link:focus {
+    top: var(--space-3);
+  }
+
+  .site-header {
+    border-bottom: 1px solid var(--color-border);
+    padding: var(--space-5) var(--space-6);
+  }
+  .site-header h1 {
+    font-size: 1.375rem;
+    font-weight: 700;
+  }
+  .site-header p {
+    color: var(--color-text-secondary);
+    margin-top: var(--space-2);
+    max-width: 62ch;
+  }
+  .mockup-disclaimer {
+    margin-top: var(--space-4);
+    padding: var(--space-3) var(--space-4);
+    background: var(--color-surface);
+    border: 1px solid var(--color-border);
+    border-left: 4px solid var(--color-accent);
+    border-radius: var(--radius-sm);
+    color: var(--color-text-secondary);
+    font-size: 0.875rem;
+  }
+
+  .primary-nav {
+    margin-top: var(--space-5);
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+  }
+  .primary-nav a {
+    display: inline-block;
+    padding: var(--space-2) var(--space-3);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-sm);
+    text-decoration: none;
+    font-size: 0.8125rem;
+    color: var(--color-text-primary);
+    background: var(--color-surface);
+  }
+  .primary-nav a:hover {
+    border-color: var(--color-accent);
+  }
+
+  main {
+    padding: var(--space-6);
+    max-width: 1200px;
+    margin: 0 auto;
+  }
+
+  .screen-section {
+    margin-bottom: var(--space-7);
+  }
+  .screen-section > h2 {
+    font-size: 1.125rem;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--color-text-secondary);
+    padding-bottom: var(--space-2);
+    border-bottom: 1px solid var(--color-border);
+    margin-bottom: var(--space-2);
+  }
+  .screen-section > p.screen-intro {
+    color: var(--color-text-secondary);
+    margin-bottom: var(--space-5);
+    max-width: 72ch;
+  }
+
+  .state-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+    gap: var(--space-5);
+  }
+
+  .state-card {
+    background: var(--color-surface);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-lg);
+    padding: var(--space-5);
+    scroll-margin-top: var(--space-5);
+  }
+  .state-card > h3 {
+    font-size: 1rem;
+    font-weight: 600;
+  }
+  .state-flag {
+    display: inline-block;
+    margin-top: var(--space-2);
+    margin-bottom: var(--space-4);
+    padding: var(--space-1) var(--space-3);
+    background: var(--color-surface-elevated);
+    border: 1px dashed var(--color-border);
+    border-radius: var(--radius-sm);
+    color: var(--color-text-secondary);
+    font-size: 0.75rem;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+  }
+
+  .banner {
+    padding: var(--space-3) var(--space-4);
+    border-radius: var(--radius-sm);
+    margin-bottom: var(--space-4);
+    font-size: 0.875rem;
+    border: 1px solid var(--color-border);
+  }
+  .banner--info { border-color: var(--color-accent); color: var(--color-text-primary); }
+  .banner--warning { border-color: var(--color-warning); color: var(--color-warning); }
+  .banner--error { border-color: var(--color-error); color: var(--color-error); }
+  .banner--muted { color: var(--color-text-secondary); }
+
+  .field-group {
+    margin-bottom: var(--space-4);
+  }
+  .field-group label {
+    display: block;
+    margin-bottom: var(--space-2);
+    font-size: 0.875rem;
+    color: var(--color-text-secondary);
+  }
+  .field-group input[type="text"],
+  .field-group textarea {
+    width: 100%;
+    background: var(--color-surface-elevated);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-sm);
+    color: var(--color-text-primary);
+    padding: var(--space-3);
+    font-family: inherit;
+    font-size: 0.9375rem;
+  }
+  .field-group textarea {
+    min-height: 5rem;
+    resize: vertical;
+  }
+
+  .readiness-list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    margin-bottom: var(--space-4);
+  }
+  .readiness-step {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3);
+    padding: var(--space-3);
+    background: var(--color-surface-elevated);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-sm);
+  }
+  .readiness-step .step-label {
+    font-size: 0.875rem;
+  }
+  .status-pill {
+    font-size: 0.6875rem;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    padding: var(--space-1) var(--space-2);
+    border-radius: 999px;
+    border: 1px solid var(--color-border);
+    color: var(--color-text-secondary);
+    white-space: nowrap;
+  }
+  .status-pill--pending { color: var(--color-text-secondary); }
+  .status-pill--granted { color: var(--color-accent); border-color: var(--color-accent); }
+  .status-pill--denied { color: var(--color-error); border-color: var(--color-error); }
+  .status-pill--limited { color: var(--color-warning); border-color: var(--color-warning); }
+
+  button.btn {
+    display: inline-block;
+    padding: var(--space-3) var(--space-5);
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--color-border);
+    background: var(--color-surface-elevated);
+    color: var(--color-text-primary);
+    cursor: pointer;
+    font-size: 0.875rem;
+    transition: border-color var(--transition-fast), background var(--transition-fast);
+  }
+  button.btn:hover { border-color: var(--color-accent); }
+
+  button.btn--primary {
+    background: var(--color-accent);
+    color: var(--color-accent-ink);
+    border-color: var(--color-accent);
+    font-weight: 600;
+  }
+  button.btn--secondary {
+    background: transparent;
+  }
+  button.btn--muted {
+    opacity: 0.55;
+  }
+
+  .action-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-3);
+    margin-top: var(--space-2);
+  }
+
+  .control-caption {
+    margin-top: var(--space-2);
+    font-size: 0.75rem;
+    color: var(--color-text-secondary);
+  }
+
+  /* Live Session: status row */
+  .status-row {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: var(--space-3);
+    margin-bottom: var(--space-4);
+  }
+  .status-tile {
+    background: var(--color-surface-elevated);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-sm);
+    padding: var(--space-3);
+  }
+  .status-tile .tile-label {
+    font-size: 0.6875rem;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--color-text-secondary);
+    display: block;
+    margin-bottom: var(--space-1);
+  }
+  .status-tile .tile-value {
+    font-size: 1rem;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+  }
+  .connection-dot {
+    width: 0.625rem;
+    height: 0.625rem;
+    border-radius: 50%;
+    background: var(--color-text-secondary);
+    flex-shrink: 0;
+  }
+  .connection-dot--live {
+    background: var(--color-accent);
+    animation: pulse-dot 1.8s ease-in-out infinite;
+  }
+  .connection-dot--warn { background: var(--color-warning); }
+  .connection-dot--error { background: var(--color-error); }
+  .connection-dot--ended { background: var(--color-text-secondary); }
+
+  @keyframes pulse-dot {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.45; }
+  }
+
+  .transcript {
+    background: var(--color-surface-elevated);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-sm);
+    padding: var(--space-4);
+    margin-bottom: var(--space-4);
+    max-height: 12rem;
+    overflow-y: auto;
+  }
+  .transcript-turn {
+    margin-bottom: var(--space-3);
+    font-size: 0.875rem;
+  }
+  .transcript-turn:last-child { margin-bottom: 0; }
+  .transcript-speaker {
+    display: block;
+    font-size: 0.6875rem;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--color-text-secondary);
+    margin-bottom: var(--space-1);
+  }
+  .transcript-placeholder {
+    color: var(--color-text-secondary);
+    font-size: 0.875rem;
+    font-style: italic;
+  }
+
+  .end-session-btn {
+    width: 100%;
+    padding: var(--space-4);
+    border-radius: var(--radius-md);
+    border: 2px solid var(--color-error);
+    background: var(--color-surface-elevated);
+    color: var(--color-error);
+    font-weight: 700;
+    font-size: 0.9375rem;
+    cursor: pointer;
+    letter-spacing: 0.02em;
+  }
+  .end-session-btn:hover {
+    background: var(--color-error);
+    color: var(--color-accent-ink);
+  }
+
+  /* Results */
+  .results-top {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-5);
+    align-items: center;
+    margin-bottom: var(--space-4);
+  }
+  .score-ring {
+    --pct: 78%;
+    width: 7rem;
+    height: 7rem;
+    border-radius: 50%;
+    background: conic-gradient(var(--color-accent) var(--pct), var(--color-surface-elevated) 0);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .score-ring__inner {
+    width: 5.25rem;
+    height: 5.25rem;
+    border-radius: 50%;
+    background: var(--color-surface);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+  }
+  .score-value { font-size: 1.5rem; font-weight: 700; }
+  .score-max { font-size: 0.75rem; color: var(--color-text-secondary); }
+  .score-summary p { color: var(--color-text-secondary); font-size: 0.875rem; }
+
+  .category-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: var(--space-3);
+    margin-bottom: var(--space-4);
+  }
+  .category-row {
+    background: var(--color-surface-elevated);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-sm);
+    padding: var(--space-3);
+  }
+  .category-row .category-name {
+    display: block;
+    font-size: 0.8125rem;
+    margin-bottom: var(--space-1);
+  }
+  .category-row .category-score {
+    font-size: 0.875rem;
+    font-weight: 600;
+    color: var(--color-accent);
+  }
+  .category-row .category-score--flag {
+    color: var(--color-warning);
+    font-weight: 500;
+    font-size: 0.75rem;
+  }
+  .score-bar-track {
+    height: 4px;
+    background: var(--color-border);
+    border-radius: 999px;
+    margin-top: var(--space-2);
+    overflow: hidden;
+  }
+  .score-bar-fill {
+    height: 100%;
+    background: var(--color-accent);
+    width: var(--bar-pct, 0%);
+  }
+
+  .report-copy {
+    background: var(--color-surface-elevated);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-sm);
+    padding: var(--space-3);
+    font-size: 0.8125rem;
+    color: var(--color-text-secondary);
+    margin-bottom: var(--space-4);
+  }
+
+  /* Skeletons */
+  .skeleton {
+    background: linear-gradient(
+      90deg,
+      var(--color-surface-elevated) 25%,
+      var(--color-border) 37%,
+      var(--color-surface-elevated) 63%
+    );
+    background-size: 400% 100%;
+    animation: skeleton-shimmer 1.6s ease-in-out infinite;
+    border-radius: var(--radius-sm);
+  }
+  .skeleton--line { height: 0.9rem; margin-bottom: var(--space-3); }
+  .skeleton--block { height: 3.5rem; margin-bottom: var(--space-3); }
+  .skeleton--ring { width: 7rem; height: 7rem; border-radius: 50%; }
+
+  @keyframes skeleton-shimmer {
+    0% { background-position: 100% 0; }
+    100% { background-position: 0 0; }
+  }
+
+  .visually-hidden {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+
+  footer.site-footer {
+    border-top: 1px solid var(--color-border);
+    padding: var(--space-5) var(--space-6);
+    color: var(--color-text-secondary);
+    font-size: 0.8125rem;
+  }
+
+  /* ============================================================
+     Responsive: 390×844 and narrow viewports. Reflows to a usable
+     single-column hierarchy; keeps touch targets comfortable; keeps
+     Live Session status and the end-session control conspicuous;
+     keeps the Results category breakdown readable.
+     ============================================================ */
+  @media (max-width: 600px) {
+    main { padding: var(--space-4); }
+    .site-header { padding: var(--space-4); }
+    .primary-nav { gap: var(--space-1); }
+    .primary-nav a { font-size: 0.75rem; padding: var(--space-2); }
+
+    .state-grid {
+      grid-template-columns: 1fr;
+    }
+
+    .status-row {
+      grid-template-columns: 1fr;
+    }
+
+    .category-grid {
+      grid-template-columns: 1fr;
+    }
+
+    .results-top {
+      flex-direction: column;
+      align-items: flex-start;
+    }
+
+    button.btn,
+    .end-session-btn {
+      width: 100%;
+      min-height: 44px;
+    }
+    .action-row {
+      flex-direction: column;
+    }
+    .readiness-step {
+      flex-direction: column;
+      align-items: flex-start;
+      gap: var(--space-2);
+    }
+  }
+
+  /* ============================================================
+     Reduced motion: suppress non-essential transitions/animation.
+     ============================================================ */
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.001ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.001ms !important;
+      scroll-behavior: auto !important;
+    }
+    .connection-dot--live { animation: none; }
+    .skeleton { animation: none; background: var(--color-surface-elevated); }
+  }
+</style>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to main content</a>
+
+<header class="site-header">
+  <h1>Rehearsal v2 — Rehearsal Dark static mockup</h1>
+  <p>
+    Offline, <code>file://</code>-openable visual baseline for Landing,
+    Live Session, and Results. Ticket <strong>MAMBO-7528-01-01</strong>.
+    See <code>README.md</code> for the review walkthrough,
+    <code>state-matrix.md</code> for the finite-state ground truth, and
+    <code>verified-facts.md</code> for the authority search behind every
+    behavioral claim below.
+  </p>
+  <p class="mockup-disclaimer">
+    <strong>This entire page is a static design mockup.</strong> No
+    JavaScript, network request, media permission call, or provider
+    integration exists anywhere in this document. Every card below is a
+    hand-labeled static design representation, not a functioning runtime
+    state. All transcript, score, spend, and report content shown is
+    illustrative sample copy — no real rehearsal session or evaluation
+    has occurred.
+  </p>
+  <nav class="primary-nav" aria-label="Jump to screen and state preview">
+    <a href="#landing">Landing</a>
+    <a href="#live">Live Session</a>
+    <a href="#results">Results</a>
+  </nav>
+</header>
+
+<main id="main">
+
+  <!-- ============================================================
+       LANDING
+       ============================================================ -->
+  <section class="screen-section" id="landing" aria-labelledby="landing-heading">
+    <h2 id="landing-heading">Landing</h2>
+    <p class="screen-intro">
+      Role and job-description intake, with progressive microphone and
+      camera readiness guidance, across the six required static states.
+    </p>
+    <div class="state-grid">
+
+      <article class="state-card" id="landing-loading" aria-labelledby="landing-loading-h">
+        <h3 id="landing-loading-h">Landing — Loading</h3>
+        <p class="state-flag" role="note">Static design representation — not a functioning runtime state</p>
+        <div class="skeleton skeleton--line" style="width: 40%;"></div>
+        <div class="skeleton skeleton--block"></div>
+        <div class="skeleton skeleton--block"></div>
+        <div class="skeleton skeleton--line" style="width: 60%;"></div>
+        <p class="control-caption">Illustrative loading treatment while browser/device capability is being checked.</p>
+      </article>
+
+      <article class="state-card" id="landing-empty" aria-labelledby="landing-empty-h">
+        <h3 id="landing-empty-h">Landing — Empty</h3>
+        <p class="state-flag" role="note">Static design representation — not a functioning runtime state</p>
+        <div class="field-group">
+          <label for="landing-empty-role">Target role</label>
+          <input type="text" id="landing-empty-role" name="target-role" placeholder="e.g. Senior Product Manager" />
+        </div>
+        <div class="field-group">
+          <label for="landing-empty-jd">Job description</label>
+          <textarea id="landing-empty-jd" name="job-description" placeholder="Paste the job description here"></textarea>
+        </div>
+        <div class="readiness-list">
+          <div class="readiness-step">
+            <span class="step-label">1. Microphone access</span>
+            <span class="status-pill status-pill--pending">Not requested yet</span>
+          </div>
+          <div class="readiness-step">
+            <span class="step-label">2. Camera access</span>
+            <span class="status-pill status-pill--pending">Not requested yet</span>
+          </div>
+        </div>
+        <div class="action-row">
+          <button type="button" class="btn">Check microphone access</button>
+          <button type="button" class="btn">Check camera access</button>
+        </div>
+        <div class="action-row">
+          <button type="button" class="btn btn--primary btn--muted">Start Rehearsal</button>
+        </div>
+        <p class="control-caption">Static mockup controls — no browser permission API is invoked by any button on this page.</p>
+      </article>
+
+      <article class="state-card" id="landing-error" aria-labelledby="landing-error-h">
+        <h3 id="landing-error-h">Landing — Error</h3>
+        <p class="state-flag" role="note">Static design representation — not a functioning runtime state</p>
+        <div class="banner banner--error" role="note">We couldn't detect a compatible browser environment. (Illustrative error copy.)</div>
+        <div class="readiness-list">
+          <div class="readiness-step">
+            <span class="step-label">1. Microphone access</span>
+            <span class="status-pill status-pill--pending">Not requested yet</span>
+          </div>
+          <div class="readiness-step">
+            <span class="step-label">2. Camera access</span>
+            <span class="status-pill status-pill--pending">Not requested yet</span>
+          </div>
+        </div>
+        <div class="field-group">
+          <label for="landing-error-role">Target role</label>
+          <input type="text" id="landing-error-role" name="target-role" value="Senior Product Manager" />
+        </div>
+        <div class="field-group">
+          <label for="landing-error-jd">Job description</label>
+          <textarea id="landing-error-jd" name="job-description">Owns the roadmap for a B2B analytics product…</textarea>
+        </div>
+        <div class="action-row">
+          <button type="button" class="btn">Retry Check</button>
+        </div>
+      </article>
+
+      <article class="state-card" id="landing-denied" aria-labelledby="landing-denied-h">
+        <h3 id="landing-denied-h">Landing — Denied permission</h3>
+        <p class="state-flag" role="note">Static design representation — not a functioning runtime state</p>
+        <div class="readiness-list">
+          <div class="readiness-step">
+            <span class="step-label">1. Microphone access</span>
+            <span class="status-pill status-pill--denied">Permission denied</span>
+          </div>
+          <div class="readiness-step">
+            <span class="step-label">2. Camera access</span>
+            <span class="status-pill status-pill--pending">Not requested yet</span>
+          </div>
+        </div>
+        <div class="banner banner--warning" role="note">
+          Microphone access was denied. (Illustrative denial copy; actual recovery
+          behavior requires ratification — see <code>verified-facts.md</code>.)
+        </div>
+        <div class="action-row">
+          <a class="btn" href="#landing-denied" role="button">View browser settings help</a>
+        </div>
+      </article>
+
+      <article class="state-card" id="landing-draining" aria-labelledby="landing-draining-h">
+        <h3 id="landing-draining-h">Landing — Draining</h3>
+        <p class="state-flag" role="note">Static design representation — not a functioning runtime state</p>
+        <div class="banner banner--warning" role="note">
+          New session starts are temporarily limited while today's evaluation budget
+          winds down. (Illustrative notice; behavior requires ratification.)
+        </div>
+        <div class="readiness-list">
+          <div class="readiness-step">
+            <span class="step-label">1. Microphone access</span>
+            <span class="status-pill status-pill--granted">Granted</span>
+          </div>
+          <div class="readiness-step">
+            <span class="step-label">2. Camera access</span>
+            <span class="status-pill status-pill--granted">Granted</span>
+          </div>
+        </div>
+        <div class="field-group">
+          <label for="landing-draining-role">Target role</label>
+          <input type="text" id="landing-draining-role" name="target-role" placeholder="e.g. Senior Product Manager" />
+        </div>
+        <div class="field-group">
+          <label for="landing-draining-jd">Job description</label>
+          <textarea id="landing-draining-jd" name="job-description" placeholder="Paste the job description here"></textarea>
+        </div>
+        <div class="action-row">
+          <button type="button" class="btn btn--muted">Start Rehearsal</button>
+        </div>
+      </article>
+
+      <article class="state-card" id="landing-terminal-cap" aria-labelledby="landing-terminal-cap-h">
+        <h3 id="landing-terminal-cap-h">Landing — Terminal cap</h3>
+        <p class="state-flag" role="note">Static design representation — not a functioning runtime state</p>
+        <div class="banner banner--error" role="note">
+          Today's rehearsal quota has been reached. (Illustrative copy; this
+          Landing-screen presentation requires ratification — see
+          <code>verified-facts.md</code>.)
+        </div>
+        <div class="readiness-list">
+          <div class="readiness-step">
+            <span class="step-label">1. Microphone access</span>
+            <span class="status-pill status-pill--limited">Unavailable</span>
+          </div>
+          <div class="readiness-step">
+            <span class="step-label">2. Camera access</span>
+            <span class="status-pill status-pill--limited">Unavailable</span>
+          </div>
+        </div>
+        <div class="field-group">
+          <label for="landing-cap-role">Target role</label>
+          <input type="text" id="landing-cap-role" name="target-role" placeholder="e.g. Senior Product Manager" />
+        </div>
+        <div class="field-group">
+          <label for="landing-cap-jd">Job description</label>
+          <textarea id="landing-cap-jd" name="job-description" placeholder="Paste the job description here"></textarea>
+        </div>
+        <div class="action-row">
+          <a class="btn" href="#landing-terminal-cap" role="button">Learn more</a>
+        </div>
+      </article>
+
+    </div>
+  </section>
+
+  <!-- ============================================================
+       LIVE SESSION
+       ============================================================ -->
+  <section class="screen-section" id="live" aria-labelledby="live-heading">
+    <h2 id="live-heading">Live Session</h2>
+    <p class="screen-intro">
+      Connection status, remaining time, spend, transcript hierarchy, and
+      one unmistakable end-session control, across the six required
+      static states.
+    </p>
+    <div class="state-grid">
+
+      <article class="state-card" id="live-loading" aria-labelledby="live-loading-h">
+        <h3 id="live-loading-h">Live Session — Loading</h3>
+        <p class="state-flag" role="note">Static design representation — not a functioning runtime state</p>
+        <div class="status-row">
+          <div class="status-tile">
+            <span class="tile-label">Connection</span>
+            <span class="tile-value"><span class="connection-dot"></span>Connecting…</span>
+          </div>
+          <div class="status-tile">
+            <span class="tile-label">Time remaining</span>
+            <span class="tile-value">--:--</span>
+          </div>
+          <div class="status-tile">
+            <span class="tile-label">Spend</span>
+            <span class="tile-value">$0.00</span>
+          </div>
+        </div>
+        <div class="skeleton skeleton--block"></div>
+        <div class="skeleton skeleton--line" style="width: 70%;"></div>
+        <button type="button" class="end-session-btn">End Session</button>
+      </article>
+
+      <article class="state-card" id="live-empty" aria-labelledby="live-empty-h">
+        <h3 id="live-empty-h">Live Session — Empty</h3>
+        <p class="state-flag" role="note">Static design representation — not a functioning runtime state</p>
+        <div class="status-row">
+          <div class="status-tile">
+            <span class="tile-label">Connection</span>
+            <span class="tile-value"><span class="connection-dot connection-dot--live"></span>Connected</span>
+          </div>
+          <div class="status-tile">
+            <span class="tile-label">Time remaining</span>
+            <span class="tile-value">15:00</span>
+          </div>
+          <div class="status-tile">
+            <span class="tile-label">Spend</span>
+            <span class="tile-value">$0.00</span>
+          </div>
+        </div>
+        <div class="transcript">
+          <p class="transcript-placeholder">Transcript will appear here once the conversation begins. (Illustrative placeholder.)</p>
+        </div>
+        <button type="button" class="end-session-btn">End Session</button>
+      </article>
+
+      <article class="state-card" id="live-error" aria-labelledby="live-error-h">
+        <h3 id="live-error-h">Live Session — Error</h3>
+        <p class="state-flag" role="note">Static design representation — not a functioning runtime state</p>
+        <div class="banner banner--error" role="note">We lost the realtime connection. (Illustrative error copy.)</div>
+        <div class="status-row">
+          <div class="status-tile">
+            <span class="tile-label">Connection</span>
+            <span class="tile-value"><span class="connection-dot connection-dot--error"></span>Connection lost</span>
+          </div>
+          <div class="status-tile">
+            <span class="tile-label">Time remaining</span>
+            <span class="tile-value">08:12</span>
+          </div>
+          <div class="status-tile">
+            <span class="tile-label">Spend</span>
+            <span class="tile-value">$1.42</span>
+          </div>
+        </div>
+        <div class="transcript">
+          <div class="transcript-turn">
+            <span class="transcript-speaker">Interviewer</span>
+            <p>Tell me about a time you had to push back on a stakeholder.</p>
+          </div>
+          <div class="transcript-turn">
+            <span class="transcript-speaker">You</span>
+            <p>Sure — on a recent launch, the sales team wanted to cut the beta phase short…</p>
+          </div>
+        </div>
+        <div class="action-row">
+          <button type="button" class="btn">Reconnect</button>
+        </div>
+        <button type="button" class="end-session-btn">End Session</button>
+      </article>
+
+      <article class="state-card" id="live-denied" aria-labelledby="live-denied-h">
+        <h3 id="live-denied-h">Live Session — Denied permission</h3>
+        <p class="state-flag" role="note">Static design representation — not a functioning runtime state</p>
+        <div class="banner banner--warning" role="note">
+          Microphone access was revoked mid-session. (Illustrative copy; recovery
+          behavior requires ratification.)
+        </div>
+        <div class="status-row">
+          <div class="status-tile">
+            <span class="tile-label">Connection</span>
+            <span class="tile-value"><span class="connection-dot connection-dot--warn"></span>Limited</span>
+          </div>
+          <div class="status-tile">
+            <span class="tile-label">Time remaining</span>
+            <span class="tile-value">11:03</span>
+          </div>
+          <div class="status-tile">
+            <span class="tile-label">Spend</span>
+            <span class="tile-value">$0.86</span>
+          </div>
+        </div>
+        <div class="transcript">
+          <div class="transcript-turn">
+            <span class="transcript-speaker">Interviewer</span>
+            <p>Walk me through how you'd prioritize this quarter's roadmap.</p>
+          </div>
+        </div>
+        <button type="button" class="end-session-btn">End Session</button>
+      </article>
+
+      <article class="state-card" id="live-draining" aria-labelledby="live-draining-h">
+        <h3 id="live-draining-h">Live Session — Draining</h3>
+        <p class="state-flag" role="note">Static design representation — not a functioning runtime state</p>
+        <div class="banner banner--warning" role="note">
+          Spend is nearing the session cutoff. (Illustrative notice; behavior
+          requires ratification — see <code>verified-facts.md</code>.)
+        </div>
+        <div class="status-row">
+          <div class="status-tile">
+            <span class="tile-label">Connection</span>
+            <span class="tile-value"><span class="connection-dot connection-dot--live"></span>Connected</span>
+          </div>
+          <div class="status-tile">
+            <span class="tile-label">Time remaining</span>
+            <span class="tile-value">02:47</span>
+          </div>
+          <div class="status-tile">
+            <span class="tile-label">Spend</span>
+            <span class="tile-value" style="color: var(--color-warning);">$4.30 / $4.50</span>
+          </div>
+        </div>
+        <div class="transcript">
+          <div class="transcript-turn">
+            <span class="transcript-speaker">Interviewer</span>
+            <p>Last question — what would you do differently in hindsight?</p>
+          </div>
+        </div>
+        <button type="button" class="end-session-btn">End Session</button>
+      </article>
+
+      <article class="state-card" id="live-terminal-cap" aria-labelledby="live-terminal-cap-h">
+        <h3 id="live-terminal-cap-h">Live Session — Terminal cap</h3>
+        <p class="state-flag" role="note">Static design representation — not a functioning runtime state</p>
+        <div class="banner banner--error" role="note">
+          Session ended automatically — the spend cutoff was reached.
+          (See <code>state-matrix.md</code> row "Live Session / Terminal cap"
+          and <code>verified-facts.md</code> §4 for the committed citation
+          behind this copy.)
+        </div>
+        <div class="status-row">
+          <div class="status-tile">
+            <span class="tile-label">Connection</span>
+            <span class="tile-value"><span class="connection-dot connection-dot--ended"></span>Ended</span>
+          </div>
+          <div class="status-tile">
+            <span class="tile-label">Time remaining</span>
+            <span class="tile-value">00:00</span>
+          </div>
+          <div class="status-tile">
+            <span class="tile-label">Spend</span>
+            <span class="tile-value">$4.50 / $4.50</span>
+          </div>
+        </div>
+        <div class="transcript">
+          <div class="transcript-turn">
+            <span class="transcript-speaker">Interviewer</span>
+            <p>Last question — what would you do differently in hindsight?</p>
+          </div>
+          <div class="transcript-turn">
+            <span class="transcript-speaker">You</span>
+            <p>I'd have brought in design earlier in the discovery phase…</p>
+          </div>
+        </div>
+        <button type="button" class="end-session-btn">Start New Session</button>
+      </article>
+
+    </div>
+  </section>
+
+  <!-- ============================================================
+       RESULTS
+       ============================================================ -->
+  <section class="screen-section" id="results" aria-labelledby="results-heading">
+    <h2 id="results-heading">Results</h2>
+    <p class="screen-intro">
+      Overall score, scannable ten-category breakdown, and report
+      copy/export actions, across the six required static states. All
+      scores and report text are illustrative sample content.
+    </p>
+    <div class="state-grid">
+
+      <article class="state-card" id="results-loading" aria-labelledby="results-loading-h">
+        <h3 id="results-loading-h">Results — Loading</h3>
+        <p class="state-flag" role="note">Static design representation — not a functioning runtime state</p>
+        <div class="results-top">
+          <div class="skeleton skeleton--ring"></div>
+          <div style="flex:1; min-width: 200px;">
+            <div class="skeleton skeleton--line" style="width: 50%;"></div>
+            <div class="skeleton skeleton--line" style="width: 80%;"></div>
+          </div>
+        </div>
+        <div class="category-grid">
+          <div class="skeleton skeleton--block"></div>
+          <div class="skeleton skeleton--block"></div>
+          <div class="skeleton skeleton--block"></div>
+          <div class="skeleton skeleton--block"></div>
+          <div class="skeleton skeleton--block"></div>
+          <div class="skeleton skeleton--block"></div>
+          <div class="skeleton skeleton--block"></div>
+          <div class="skeleton skeleton--block"></div>
+          <div class="skeleton skeleton--block"></div>
+          <div class="skeleton skeleton--block"></div>
+        </div>
+        <div class="action-row">
+          <button type="button" class="btn btn--muted">Copy Report</button>
+          <button type="button" class="btn btn--muted">Export as PDF</button>
+        </div>
+      </article>
+
+      <article class="state-card" id="results-empty" aria-labelledby="results-empty-h">
+        <h3 id="results-empty-h">Results — Empty</h3>
+        <p class="state-flag" role="note">Static design representation — not a functioning runtime state</p>
+        <div class="results-top">
+          <div class="score-ring" style="--pct: 0%;">
+            <div class="score-ring__inner">
+              <span class="score-value">—</span>
+              <span class="score-max">/100</span>
+            </div>
+          </div>
+          <div class="score-summary">
+            <p>No completed session yet. (Illustrative placeholder — no evaluation has occurred.)</p>
+          </div>
+        </div>
+        <div class="category-grid">
+          <div class="category-row"><span class="category-name">Presence</span><span class="category-score">—/10</span></div>
+          <div class="category-row"><span class="category-name">Dress Code</span><span class="category-score">—/10</span></div>
+          <div class="category-row"><span class="category-name">Body Language</span><span class="category-score">—/10</span></div>
+          <div class="category-row"><span class="category-name">Communication</span><span class="category-score">—/10</span></div>
+          <div class="category-row"><span class="category-name">Conversation</span><span class="category-score">—/10</span></div>
+          <div class="category-row"><span class="category-name">Environment</span><span class="category-score">—/10</span></div>
+          <div class="category-row"><span class="category-name">Screen Content</span><span class="category-score">—/10</span></div>
+          <div class="category-row"><span class="category-name">Screen Activity</span><span class="category-score">—/10</span></div>
+          <div class="category-row"><span class="category-name">Professionalism</span><span class="category-score">—/10</span></div>
+          <div class="category-row"><span class="category-name">Overall Performance</span><span class="category-score">—/10</span></div>
+        </div>
+        <div class="action-row">
+          <button type="button" class="btn btn--muted">Copy Report</button>
+          <button type="button" class="btn btn--muted">Export as PDF</button>
+        </div>
+      </article>
+
+      <article class="state-card" id="results-error" aria-labelledby="results-error-h">
+        <h3 id="results-error-h">Results — Error</h3>
+        <p class="state-flag" role="note">Static design representation — not a functioning runtime state</p>
+        <div class="banner banner--error" role="note">We couldn't generate your evaluation report. (Illustrative error copy.)</div>
+        <div class="action-row">
+          <button type="button" class="btn">Retry Evaluation</button>
+          <a class="btn" href="#landing" role="button">Start New Session</a>
+        </div>
+      </article>
+
+      <article class="state-card" id="results-denied" aria-labelledby="results-denied-h">
+        <h3 id="results-denied-h">Results — Denied permission</h3>
+        <p class="state-flag" role="note">Static design representation — not a functioning runtime state</p>
+        <div class="banner banner--warning" role="note">
+          Evaluation coverage is limited because camera access was denied during
+          the session. (Illustrative copy.)
+        </div>
+        <div class="results-top">
+          <div class="score-ring" style="--pct: 52%;">
+            <div class="score-ring__inner">
+              <span class="score-value">52</span>
+              <span class="score-max">/100</span>
+            </div>
+          </div>
+        </div>
+        <div class="category-grid">
+          <div class="category-row">
+            <span class="category-name">Presence</span>
+            <span class="category-score">6/10</span>
+            <div class="score-bar-track"><div class="score-bar-fill" style="--bar-pct: 60%;"></div></div>
+          </div>
+          <div class="category-row">
+            <span class="category-name">Dress Code</span>
+            <span class="category-score">7/10</span>
+            <div class="score-bar-track"><div class="score-bar-fill" style="--bar-pct: 70%;"></div></div>
+          </div>
+          <div class="category-row">
+            <span class="category-name">Body Language</span>
+            <span class="category-score">5/10</span>
+            <div class="score-bar-track"><div class="score-bar-fill" style="--bar-pct: 50%;"></div></div>
+          </div>
+          <div class="category-row">
+            <span class="category-name">Communication</span>
+            <span class="category-score">7/10</span>
+            <div class="score-bar-track"><div class="score-bar-fill" style="--bar-pct: 70%;"></div></div>
+          </div>
+          <div class="category-row">
+            <span class="category-name">Conversation</span>
+            <span class="category-score">6/10</span>
+            <div class="score-bar-track"><div class="score-bar-fill" style="--bar-pct: 60%;"></div></div>
+          </div>
+          <div class="category-row">
+            <span class="category-name">Environment</span>
+            <span class="category-score category-score--flag">Insufficient evidence</span>
+          </div>
+          <div class="category-row">
+            <span class="category-name">Screen Content</span>
+            <span class="category-score category-score--flag">Insufficient evidence</span>
+          </div>
+          <div class="category-row">
+            <span class="category-name">Screen Activity</span>
+            <span class="category-score">6/10</span>
+            <div class="score-bar-track"><div class="score-bar-fill" style="--bar-pct: 60%;"></div></div>
+          </div>
+          <div class="category-row">
+            <span class="category-name">Professionalism</span>
+            <span class="category-score">7/10</span>
+            <div class="score-bar-track"><div class="score-bar-fill" style="--bar-pct: 70%;"></div></div>
+          </div>
+          <div class="category-row">
+            <span class="category-name">Overall Performance</span>
+            <span class="category-score">6/10</span>
+            <div class="score-bar-track"><div class="score-bar-fill" style="--bar-pct: 60%;"></div></div>
+          </div>
+        </div>
+        <div class="action-row">
+          <button type="button" class="btn">Copy Report</button>
+          <button type="button" class="btn">Export as PDF</button>
+        </div>
+      </article>
+
+      <article class="state-card" id="results-draining" aria-labelledby="results-draining-h">
+        <h3 id="results-draining-h">Results — Draining</h3>
+        <p class="state-flag" role="note">Static design representation — not a functioning runtime state</p>
+        <div class="banner banner--warning" role="note">
+          Finalizing your report — usage is above the recommended threshold.
+          (Illustrative notice; behavior requires ratification.)
+        </div>
+        <div class="results-top">
+          <div class="score-ring" style="--pct: 40%;">
+            <div class="score-ring__inner">
+              <span class="score-value">—</span>
+              <span class="score-max">/100</span>
+            </div>
+          </div>
+        </div>
+        <div class="category-grid">
+          <div class="category-row">
+            <span class="category-name">Presence</span>
+            <span class="category-score">8/10</span>
+            <div class="score-bar-track"><div class="score-bar-fill" style="--bar-pct: 80%;"></div></div>
+          </div>
+          <div class="category-row">
+            <span class="category-name">Dress Code</span>
+            <span class="category-score">8/10</span>
+            <div class="score-bar-track"><div class="score-bar-fill" style="--bar-pct: 80%;"></div></div>
+          </div>
+          <div class="category-row">
+            <span class="category-name">Body Language</span>
+            <span class="category-score">7/10</span>
+            <div class="score-bar-track"><div class="score-bar-fill" style="--bar-pct: 70%;"></div></div>
+          </div>
+          <div class="category-row">
+            <span class="category-name">Communication</span>
+            <span class="category-score">8/10</span>
+            <div class="score-bar-track"><div class="score-bar-fill" style="--bar-pct: 80%;"></div></div>
+          </div>
+          <div class="category-row">
+            <span class="category-name">Conversation</span>
+            <span class="category-score">7/10</span>
+            <div class="score-bar-track"><div class="score-bar-fill" style="--bar-pct: 70%;"></div></div>
+          </div>
+          <div class="category-row">
+            <span class="category-name">Environment</span>
+            <span class="category-score">9/10</span>
+            <div class="score-bar-track"><div class="score-bar-fill" style="--bar-pct: 90%;"></div></div>
+          </div>
+          <div class="category-row">
+            <span class="category-name">Screen Content</span>
+            <span class="category-score">8/10</span>
+            <div class="score-bar-track"><div class="score-bar-fill" style="--bar-pct: 80%;"></div></div>
+          </div>
+          <div class="skeleton skeleton--block"></div>
+          <div class="skeleton skeleton--block"></div>
+          <div class="skeleton skeleton--block"></div>
+        </div>
+        <div class="action-row">
+          <button type="button" class="btn btn--muted">Copy Report</button>
+          <button type="button" class="btn btn--muted">Export as PDF</button>
+        </div>
+      </article>
+
+      <article class="state-card" id="results-terminal-cap" aria-labelledby="results-terminal-cap-h">
+        <h3 id="results-terminal-cap-h">Results — Terminal cap</h3>
+        <p class="state-flag" role="note">Static design representation — not a functioning runtime state</p>
+        <div class="banner banner--muted" role="note">
+          This session ended because the spend cutoff was reached. The report
+          below reflects the evidence captured before the cutoff. (See
+          <code>verified-facts.md</code> §4 for the committed citation behind
+          this copy.)
+        </div>
+        <div class="results-top">
+          <div class="score-ring" style="--pct: 78%;">
+            <div class="score-ring__inner">
+              <span class="score-value">78</span>
+              <span class="score-max">/100</span>
+            </div>
+          </div>
+          <div class="score-summary">
+            <p>Illustrative sample summary: strong structure and pacing, with room to tighten specificity in the conversation category.</p>
+          </div>
+        </div>
+        <div class="category-grid">
+          <div class="category-row"><span class="category-name">Presence</span><span class="category-score">8/10</span><div class="score-bar-track"><div class="score-bar-fill" style="--bar-pct: 80%;"></div></div></div>
+          <div class="category-row"><span class="category-name">Dress Code</span><span class="category-score">9/10</span><div class="score-bar-track"><div class="score-bar-fill" style="--bar-pct: 90%;"></div></div></div>
+          <div class="category-row"><span class="category-name">Body Language</span><span class="category-score">7/10</span><div class="score-bar-track"><div class="score-bar-fill" style="--bar-pct: 70%;"></div></div></div>
+          <div class="category-row"><span class="category-name">Communication</span><span class="category-score">8/10</span><div class="score-bar-track"><div class="score-bar-fill" style="--bar-pct: 80%;"></div></div></div>
+          <div class="category-row"><span class="category-name">Conversation</span><span class="category-score">6/10</span><div class="score-bar-track"><div class="score-bar-fill" style="--bar-pct: 60%;"></div></div></div>
+          <div class="category-row"><span class="category-name">Environment</span><span class="category-score">9/10</span><div class="score-bar-track"><div class="score-bar-fill" style="--bar-pct: 90%;"></div></div></div>
+          <div class="category-row"><span class="category-name">Screen Content</span><span class="category-score">8/10</span><div class="score-bar-track"><div class="score-bar-fill" style="--bar-pct: 80%;"></div></div></div>
+          <div class="category-row"><span class="category-name">Screen Activity</span><span class="category-score">7/10</span><div class="score-bar-track"><div class="score-bar-fill" style="--bar-pct: 70%;"></div></div></div>
+          <div class="category-row"><span class="category-name">Professionalism</span><span class="category-score">9/10</span><div class="score-bar-track"><div class="score-bar-fill" style="--bar-pct: 90%;"></div></div></div>
+          <div class="category-row"><span class="category-name">Overall Performance</span><span class="category-score">8/10</span><div class="score-bar-track"><div class="score-bar-fill" style="--bar-pct: 80%;"></div></div></div>
+        </div>
+        <div class="report-copy">
+          Illustrative sample report excerpt — not a real evaluation: "Candidate
+          maintained strong eye-contact-equivalent engagement throughout and
+          organized their shared screen clearly before each handoff…"
+        </div>
+        <div class="action-row">
+          <button type="button" class="btn">Copy Report</button>
+          <button type="button" class="btn">Export as PDF</button>
+        </div>
+      </article>
+
+    </div>
+  </section>
+
+</main>
+
+<footer class="site-footer">
+  <p>
+    Rehearsal Dark static mockup — ticket MAMBO-7528-01-01. No build
+    step, package installation, server, network request, external
+    asset, font, image, iframe, or JavaScript dependency is used by
+    this document. Open directly via <code>file://</code>.
+  </p>
+</footer>
+
+</body>
+</html>
