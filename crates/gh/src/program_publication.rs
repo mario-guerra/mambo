@@ -35,7 +35,7 @@ use uuid::Uuid;
 
 use crate::gitwork::{
     GitError, commit_overlay, fetch, init_repo, ls_remote_default_head, ls_remote_head,
-    push_commit, remote_tree_files, rev_parse,
+    push_commit, remote_tree_files_skipping_gitlinks, rev_parse,
 };
 use crate::publish::{LOCAL_BOT_EMAIL, LOCAL_BOT_NAME, publication_branch};
 
@@ -304,7 +304,10 @@ fn enumerate_published(
     program_id: Uuid,
 ) -> Result<BTreeMap<String, Vec<u8>>, ProgramPublicationError> {
     let prefix = format!("{}/", program_tickets_dir(program_id));
-    let files = remote_tree_files(work, commit).map_err(|error| {
+    // Gitlink-skipping: overlay commits sit on the operator's base tree,
+    // which may carry submodule pointers; only docs/tickets/** blobs are
+    // compared here.
+    let files = remote_tree_files_skipping_gitlinks(work, commit).map_err(|error| {
         ProgramPublicationError::Conflict(format!(
             "existing publication {commit} cannot be content-verified: {error}"
         ))

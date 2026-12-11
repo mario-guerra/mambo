@@ -279,6 +279,29 @@ pub fn commit_identity(
 /// [`TreeFile`]s. Non-blob entries and non-canonical modes refuse the
 /// enumeration: such a tree can never equal a validated archive.
 pub fn remote_tree_files(dir: &Path, commit: &str) -> Result<Vec<TreeFile>, GitError> {
+    enumerate_tree_files(dir, commit, false)
+}
+
+/// Enumerates a fetched commit's tree as [`TreeFile`]s, SKIPPING submodule
+/// gitlink (`commit`) entries. For guard evaluation and prefix-filtered
+/// content verification over a base the operator owns: `git archive` (the
+/// canonical result-tree export) structurally omits gitlinks, so a
+/// submodule pointer can never appear on the result side and carries no
+/// blob content for any guard to compare. Never use this for
+/// adoption-equality against a validated archive — that comparison stays
+/// on the strict [`remote_tree_files`].
+pub fn remote_tree_files_skipping_gitlinks(
+    dir: &Path,
+    commit: &str,
+) -> Result<Vec<TreeFile>, GitError> {
+    enumerate_tree_files(dir, commit, true)
+}
+
+fn enumerate_tree_files(
+    dir: &Path,
+    commit: &str,
+    skip_gitlinks: bool,
+) -> Result<Vec<TreeFile>, GitError> {
     let listing = run_git(dir, &["ls-tree", "-r", "-z", commit], &[], None)?;
     let mut files = Vec::new();
     for entry in listing.split('\0').filter(|entry| !entry.is_empty()) {
@@ -290,6 +313,9 @@ pub fn remote_tree_files(dir: &Path, commit: &str) -> Result<Vec<TreeFile>, GitE
         let mode_text = fields.next().unwrap_or_default();
         let kind = fields.next().unwrap_or_default();
         let oid = fields.next().unwrap_or_default();
+        if skip_gitlinks && kind == "commit" {
+            continue;
+        }
         if kind != "blob" {
             return Err(GitError(format!(
                 "remote tree contains non-blob entry {path:?} ({kind})"
@@ -655,6 +681,56 @@ mod tests {
         let commit = commit_in(&repo, "with symlink");
         let error = remote_tree_files(&repo, &commit).unwrap_err();
         assert!(error.0.contains("non-canonical mode"), "{error}");
+    }
+
+    /// A submodule gitlink refuses the strict enumeration but is skipped
+    /// by the guard-side variant, which still returns every blob.
+    #[test]
+    fn gitlink_refused_strictly_but_skipped_for_guards() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        init_repo(&repo).unwrap();
+        std::fs::write(repo.join("real.txt"), "x").unwrap();
+        run_git(&repo, &["add", "."], &[], None).unwrap();
+        // A gitlink entry without a live submodule: mode 160000 cacheinfo.
+        // Committed via write-tree directly — `git add -A` would drop the
+        // index entry for the absent worktree path.
+        run_git(
+            &repo,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                "160000,0000000000000000000000000000000000000001,site",
+            ],
+            &[],
+            None,
+        )
+        .unwrap();
+        let tree = run_git(&repo, &["write-tree"], &[], None).unwrap();
+        let identity = [
+            ("GIT_AUTHOR_NAME", "seed"),
+            ("GIT_AUTHOR_EMAIL", "seed@example.invalid"),
+            ("GIT_COMMITTER_NAME", "seed"),
+            ("GIT_COMMITTER_EMAIL", "seed@example.invalid"),
+        ];
+        let commit = run_git(
+            &repo,
+            &["commit-tree", tree.trim(), "-m", "with gitlink"],
+            &identity,
+            None,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+
+        let error = remote_tree_files(&repo, &commit).unwrap_err();
+        assert!(error.0.contains("non-blob entry"), "{error}");
+
+        let files = remote_tree_files_skipping_gitlinks(&repo, &commit).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "real.txt");
     }
 
     #[test]

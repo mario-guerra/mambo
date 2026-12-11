@@ -38,6 +38,7 @@ use crate::config::GitHubAppConfig;
 use crate::credentials::{MintError, RevocationOutcome, finalize_credential, mint_credential};
 use crate::gitwork::{
     GitError, commit_worktree, fetch, init_repo, ls_remote_head, push_commit, remote_tree_files,
+    remote_tree_files_skipping_gitlinks,
 };
 use crate::persistence::{
     CredentialLedger, GhStoreError, PublicationLedger, PublicationRecord, PublicationTarget,
@@ -531,7 +532,10 @@ fn plan_branch_in(
             "pinned base {pinned_base} could not be fetched for guard evaluation: {error}"
         ))
     })?;
-    let base_files = remote_tree_files(work, pinned_base).map_err(|error| {
+    // Gitlink-skipping: the operator's base may carry submodule pointers
+    // (e.g. `site`); `git archive` omits them from every result tree, so
+    // they can never appear on the result side of any guard comparison.
+    let base_files = remote_tree_files_skipping_gitlinks(work, pinned_base).map_err(|error| {
         PublishError::Admission(format!(
             "cannot enumerate pinned base for guard evaluation: {error}"
         ))
