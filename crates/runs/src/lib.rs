@@ -20,7 +20,9 @@
 //!   dispatch-time `execution_dispatches.ticket_path` (itself copied from
 //!   the planning run's declared value at dispatch; SALSA-3-33) — never
 //!   derived from pins, artifacts, target refs, or filenames. Absent
-//!   column/table, absent row, NULL, or empty ⇒ `"unknown"`.
+//!   column/table, absent row, NULL, or empty ⇒ `"unknown"`. The workflow
+//!   type of a no-evidence run reads the same way from the admission's
+//!   recorded `policy_rule` (`intake.<kind>.…`) — declared, never guessed.
 //! - **Deterministic order.** Most recent activity first, then request id
 //!   ascending as the tie-break; the ordering is produced by SQL and
 //!   preserved verbatim by consumers.
@@ -344,6 +346,7 @@ fn runs_query(ticket_path_projection: &str, with_dispatches: bool) -> String {
          COALESCE(agg.evidence_record_count, 0)::bigint AS evidence_record_count, \
          latest.envelope AS latest_envelope, \
          i.risk_tier AS intake_risk_tier, \
+         i.policy_rule AS intake_policy_rule, \
          {ticket_path_projection}, \
          (i.request_id IS NOT NULL) AS has_intake, \
          {fields} \
@@ -924,6 +927,7 @@ struct RunRow {
     evidence_record_count: i64,
     latest_envelope: Option<Vec<u8>>,
     intake_risk_tier: Option<String>,
+    intake_policy_rule: Option<String>,
     ticket_path: Option<String>,
     has_intake: bool,
     dispatch_ticket_path: Option<String>,
@@ -941,6 +945,7 @@ impl RunRow {
             evidence_record_count: row.try_get("evidence_record_count")?,
             latest_envelope: row.try_get("latest_envelope")?,
             intake_risk_tier: row.try_get("intake_risk_tier")?,
+            intake_policy_rule: row.try_get("intake_policy_rule")?,
             ticket_path: row.try_get("ticket_path")?,
             has_intake: row.try_get("has_intake")?,
             dispatch_ticket_path: row.try_get("dispatch_ticket_path")?,
@@ -974,6 +979,17 @@ fn ticket_path_value(ticket_path: Option<String>) -> String {
     }
 }
 
+/// Classifies a no-evidence intake run from the admission's recorded
+/// policy rule (`intake.<kind>.<...>@<policy>`), the only declared
+/// submission-time source of the workflow kind. An unrecognized rule
+/// stays unclassified (`None` ⇒ `"unknown"`) — never guessed.
+fn intake_workflow_type(policy_rule: &str) -> Option<String> {
+    match policy_rule.strip_prefix("intake.")?.split('.').next()? {
+        kind @ ("program" | "plan") => Some(kind.to_owned()),
+        _ => None,
+    }
+}
+
 /// Picks the first non-empty declared ticket path: intake, then dispatch.
 fn declared_ticket_path(intake: Option<String>, dispatch: Option<String>) -> Option<String> {
     intake
@@ -1003,8 +1019,16 @@ fn summarize_run(row: RunRow, approvals: &[ApprovalRecord]) -> Result<RunSummary
     let (queue, sub_status, workflow_type, envelope_risk_tier) = if row.evidence_record_count == 0 {
         if row.has_intake {
             // E3: admitted at intake, no evidence yet — planning has not
-            // produced its first record.
-            (Queue::InFlight, SubStatus::Planning, None, None)
+            // produced its first record. The workflow type still reads
+            // from a declared value: the admission's own recorded policy
+            // rule names the submission kind, so a fresh run classifies
+            // (and the dashboard renders its pipeline) before the first
+            // envelope lands.
+            let workflow_type = row
+                .intake_policy_rule
+                .as_deref()
+                .and_then(intake_workflow_type);
+            (Queue::InFlight, SubStatus::Planning, workflow_type, None)
         } else if row.has_dispatch {
             // SALSA-3-33: dispatched for execution, no evidence yet — the
             // workflow's terminal record has not landed.
@@ -2343,6 +2367,7 @@ fn show_run_query(ticket_path_projection: &str, with_dispatches: bool) -> String
          COALESCE(agg.record_count, 0)::bigint AS evidence_record_count, \
          latest.envelope AS latest_envelope, \
          i.risk_tier AS intake_risk_tier, \
+         i.policy_rule AS intake_policy_rule, \
          {ticket_path_projection}, \
          (i.request_id IS NOT NULL) AS has_intake, \
          {fields} \
@@ -3198,6 +3223,7 @@ mod tests {
             evidence_record_count,
             latest_envelope: latest,
             intake_risk_tier: None,
+            intake_policy_rule: None,
             ticket_path: None,
             has_intake,
             dispatch_ticket_path: None,
@@ -3217,6 +3243,26 @@ mod tests {
         assert_eq!(summary.sub_status, SubStatus::Planning);
         assert_eq!(summary.workflow_type, UNKNOWN);
         assert_eq!(summary.risk_tier, UNKNOWN);
+    }
+
+    /// A fresh admission classifies from its own recorded policy rule
+    /// before the first envelope lands — a program run renders as a
+    /// program (pipeline strip and all) from the moment it is admitted.
+    #[test]
+    fn intake_policy_rule_classifies_a_fresh_run() {
+        for (rule, expected) in [
+            ("intake.program.declared-paths.t0@risk-tiers.v0", "program"),
+            ("intake.plan.declared-paths.t2@risk-tiers.v0", "plan"),
+            ("intake.other.rule@risk-tiers.v0", UNKNOWN),
+            ("not-an-intake-rule", UNKNOWN),
+        ] {
+            let mut row = run_row(0, None, true);
+            row.intake_policy_rule = Some(rule.to_owned());
+            let summary = summarize_run(row, &[]).expect("classifies");
+            assert_eq!(summary.workflow_type, expected, "rule {rule:?}");
+            assert_eq!(summary.queue, Queue::InFlight);
+            assert_eq!(summary.sub_status, SubStatus::Planning);
+        }
     }
 
     #[test]
