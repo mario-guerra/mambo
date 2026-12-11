@@ -20,8 +20,8 @@ use contracts::{
 };
 use contracts::{CheckResult, CheckResultValue, Checks};
 use stage_runner::execution::{
-    PATCH_ARTIFACT, RESULT_TREE_ARTIFACT, REVIEW_FINDINGS_ARTIFACT, TEST_REPORT_ARTIFACT,
-    VERIFY_REPORT_ARTIFACT,
+    PATCH_ARTIFACT, PATCH_DIFF_ARTIFACT, RESULT_TREE_ARTIFACT, REVIEW_FINDINGS_ARTIFACT,
+    TEST_REPORT_ARTIFACT, VERIFY_REPORT_ARTIFACT,
 };
 use uuid::Uuid;
 
@@ -243,6 +243,15 @@ pub struct ExecutionMachine {
     /// Latest PASSING verify report (MAMBO-3-49 AC2): the reviewer consumes
     /// it alongside the ticket and the patch.
     verify_report_digest: Option<String>,
+    /// The findings the LAST fix round addressed (review hold or failure
+    /// transformer). A re-review consumes them as `prior-findings` so it
+    /// verifies resolution instead of blind-sampling the whole patch — the
+    /// review-round-inflation root cause (contract `review.v0` declares the
+    /// input; this is the wiring it was waiting for).
+    prior_findings_digest: Option<String>,
+    /// The `patch-diff.v1` the last fix stage exported; a re-review
+    /// consumes it as `fix-diff` alongside `prior-findings`.
+    fix_diff_digest: Option<String>,
     review_holds: u32,
     test_fails: u32,
     /// CONSECUTIVE verify FAILs; resets to zero on a verify PASS (AC3).
@@ -269,6 +278,8 @@ impl ExecutionMachine {
             patch_digest: None,
             findings_digest: None,
             verify_report_digest: None,
+            prior_findings_digest: None,
+            fix_diff_digest: None,
             review_holds: 0,
             test_fails: 0,
             verify_fails: 0,
@@ -303,6 +314,10 @@ impl ExecutionMachine {
             phase: Phase::AwaitFix,
             patch_digest: Some(patch_digest.to_owned()),
             findings_digest: Some(findings_digest.to_owned()),
+            // The resumed fix addresses these findings; the re-review
+            // after it verifies their resolution.
+            prior_findings_digest: Some(findings_digest.to_owned()),
+            fix_diff_digest: None,
             verify_report_digest: None,
             review_holds: priors.review_holds,
             test_fails: priors.test_fails,
@@ -348,6 +363,10 @@ impl ExecutionMachine {
             phase: Phase::AwaitReview,
             patch_digest: Some(patch_digest.to_owned()),
             findings_digest: None,
+            // Prior-take findings are unknown across a resume boundary;
+            // the resumed review degrades to a full fresh look (fail-open).
+            prior_findings_digest: None,
+            fix_diff_digest: None,
             verify_report_digest: Some(verify_report_digest.to_owned()),
             review_holds: priors.review_holds,
             test_fails: priors.test_fails,
@@ -374,16 +393,29 @@ impl ExecutionMachine {
         let attempt = self.attempt(stage);
         let inputs = match stage {
             ExecStage::Code => vec![NamedDigest::new("ticket", &self.ticket_digest)],
-            ExecStage::Review => vec![
-                NamedDigest::new("ticket", &self.ticket_digest),
-                NamedDigest::new("patch", self.patch()),
-                NamedDigest::new(
-                    "verify-report",
-                    self.verify_report_digest
-                        .as_deref()
-                        .expect("review dispatch follows a passing verify"),
-                ),
-            ],
+            ExecStage::Review => {
+                let mut inputs = vec![
+                    NamedDigest::new("ticket", &self.ticket_digest),
+                    NamedDigest::new("patch", self.patch()),
+                    NamedDigest::new(
+                        "verify-report",
+                        self.verify_report_digest
+                            .as_deref()
+                            .expect("review dispatch follows a passing verify"),
+                    ),
+                ];
+                // A re-review verifies that the last fix resolved the prior
+                // findings instead of blind-sampling the whole patch; both
+                // inputs are declared by `contracts/stages/review.v0.json`
+                // and omitted when absent (first review, resume boundary).
+                if let Some(prior) = self.prior_findings_digest.as_deref() {
+                    inputs.push(NamedDigest::new("prior-findings", prior));
+                }
+                if let Some(diff) = self.fix_diff_digest.as_deref() {
+                    inputs.push(NamedDigest::new("fix-diff", diff));
+                }
+                inputs
+            }
             ExecStage::Fix => vec![
                 NamedDigest::new("ticket", &self.ticket_digest),
                 NamedDigest::new("patch", self.patch()),
@@ -524,6 +556,7 @@ impl ExecutionMachine {
                             )],
                         ));
                     }
+                    self.prior_findings_digest = Some(findings.clone());
                     self.findings_digest = Some(findings);
                     Ok(self.dispatch(ExecStage::Fix))
                 }
@@ -541,6 +574,10 @@ impl ExecutionMachine {
                 },
             ) => {
                 self.patch_digest = Some(require(&artifacts, "fix", PATCH_ARTIFACT)?);
+                // The exported fix diff rides to the next re-review as
+                // `fix-diff`; a fix without one degrades that review to
+                // prior-findings only (fail-open).
+                self.fix_diff_digest = optional(&artifacts, PATCH_DIFF_ARTIFACT);
                 self.findings_digest = None;
                 Ok(self.dispatch(ExecStage::Verify))
             }
@@ -588,6 +625,7 @@ impl ExecutionMachine {
                 Phase::AwaitFindings | Phase::AwaitVerifyFindings,
                 MachineEvent::FindingsReady { digest },
             ) => {
+                self.prior_findings_digest = Some(digest.clone());
                 self.findings_digest = Some(digest);
                 Ok(self.dispatch(ExecStage::Fix))
             }
@@ -615,6 +653,13 @@ impl ExecutionMachine {
     pub const fn verify_fails(&self) -> u32 {
         self.verify_fails
     }
+}
+
+fn optional(artifacts: &[NamedDigest], name: &str) -> Option<String> {
+    artifacts
+        .iter()
+        .find(|artifact| artifact.name == name)
+        .map(|artifact| artifact.digest.clone())
 }
 
 fn require(
@@ -1061,14 +1106,17 @@ mod tests {
             ]
         );
 
-        // Fix produces a NEW patch; it re-verifies (attempt 2) and review
-        // attempt 2 consumes the new patch plus the new verify report.
+        // Fix produces a NEW patch plus its exported diff; it re-verifies
+        // (attempt 2) and review attempt 2 consumes the new patch, the new
+        // verify report, AND the resolution context — the findings the fix
+        // addressed plus the fix's diff — so it verifies resolution instead
+        // of blind-sampling (review.v0's prior-findings/fix-diff inputs).
         let reverify = expect_dispatch(
             machine
                 .advance(completed(
                     ExecStage::Fix,
                     StageVerdict::Report,
-                    &[(PATCH_ARTIFACT, 0x30)],
+                    &[(PATCH_ARTIFACT, 0x30), (PATCH_DIFF_ARTIFACT, 0x31)],
                 ))
                 .unwrap(),
         );
@@ -1083,9 +1131,100 @@ mod tests {
                 NamedDigest::new("ticket", &digest(1)),
                 NamedDigest::new("patch", &digest(0x30)),
                 NamedDigest::new("verify-report", &digest(0x15)),
+                NamedDigest::new("prior-findings", &digest(0x20)),
+                NamedDigest::new("fix-diff", &digest(0x31)),
             ]
         );
         assert_eq!(machine.review_holds(), 1);
+    }
+
+    #[test]
+    fn rereview_degrades_to_prior_findings_only_when_the_fix_exported_no_diff() {
+        let (mut machine, _) = ExecutionMachine::new(LIMITS, &digest(1), &digest(2), &digest(3));
+        machine
+            .advance(completed(
+                ExecStage::Code,
+                StageVerdict::Report,
+                &[(PATCH_ARTIFACT, 0x10)],
+            ))
+            .unwrap();
+        verify_passed(&mut machine, 0x14);
+        machine
+            .advance(completed(
+                ExecStage::Review,
+                StageVerdict::Hold,
+                &[(REVIEW_FINDINGS_ARTIFACT, 0x20)],
+            ))
+            .unwrap();
+        machine
+            .advance(completed(
+                ExecStage::Fix,
+                StageVerdict::Report,
+                &[(PATCH_ARTIFACT, 0x30)],
+            ))
+            .unwrap();
+        let review = expect_dispatch(verify_passed(&mut machine, 0x15));
+        assert_eq!(review.stage, ExecStage::Review);
+        assert_eq!(
+            review.inputs,
+            vec![
+                NamedDigest::new("ticket", &digest(1)),
+                NamedDigest::new("patch", &digest(0x30)),
+                NamedDigest::new("verify-report", &digest(0x15)),
+                NamedDigest::new("prior-findings", &digest(0x20)),
+            ]
+        );
+    }
+
+    #[test]
+    fn rereview_after_a_transformed_test_failure_carries_the_transformer_findings() {
+        let (mut machine, _) = ExecutionMachine::new(LIMITS, &digest(1), &digest(2), &digest(3));
+        machine
+            .advance(completed(
+                ExecStage::Code,
+                StageVerdict::Report,
+                &[(PATCH_ARTIFACT, 0x10)],
+            ))
+            .unwrap();
+        verify_passed(&mut machine, 0x14);
+        machine
+            .advance(completed(
+                ExecStage::Review,
+                StageVerdict::Go,
+                &[(REVIEW_FINDINGS_ARTIFACT, 0x11)],
+            ))
+            .unwrap();
+        machine
+            .advance(completed(
+                ExecStage::Test,
+                StageVerdict::Fail,
+                &[(TEST_REPORT_ARTIFACT, 0x40)],
+            ))
+            .unwrap();
+        machine
+            .advance(MachineEvent::FindingsReady {
+                digest: digest(0x41),
+            })
+            .unwrap();
+        machine
+            .advance(completed(
+                ExecStage::Fix,
+                StageVerdict::Report,
+                &[(PATCH_ARTIFACT, 0x42), (PATCH_DIFF_ARTIFACT, 0x43)],
+            ))
+            .unwrap();
+        let review = expect_dispatch(verify_passed(&mut machine, 0x16));
+        assert_eq!(review.stage, ExecStage::Review);
+        assert_eq!(
+            review.inputs,
+            vec![
+                NamedDigest::new("ticket", &digest(1)),
+                NamedDigest::new("patch", &digest(0x42)),
+                NamedDigest::new("verify-report", &digest(0x16)),
+                NamedDigest::new("prior-findings", &digest(0x41)),
+                NamedDigest::new("fix-diff", &digest(0x43)),
+            ]
+        );
     }
 
     #[test]
