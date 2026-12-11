@@ -183,6 +183,7 @@ pub fn commit_worktree(
     dir: &Path,
     parent: &str,
     files: &[TreeFile],
+    preserved_gitlinks: &[GitLink],
     bot_name: &str,
     bot_email: &str,
     message: &str,
@@ -193,6 +194,23 @@ pub fn commit_worktree(
     // tracked-but-ignored paths without promoting ignored worktree residue.
     for file in files {
         run_git(dir, &["add", "-f", "--", &file.path], &[], None)?;
+    }
+    // Submodule gitlinks cannot travel through a `git archive` result
+    // tree, so a validated tree never carries them; re-pin the base's
+    // gitlinks verbatim so a publication never silently deletes an
+    // operator-owned submodule pointer.
+    for link in preserved_gitlinks {
+        run_git(
+            dir,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{},{}", link.oid, link.path),
+            ],
+            &[],
+            None,
+        )?;
     }
     let tree = run_git(dir, &["write-tree"], &[], None)?.trim().to_owned();
     let identity = [
@@ -295,6 +313,36 @@ pub fn remote_tree_files_skipping_gitlinks(
     commit: &str,
 ) -> Result<Vec<TreeFile>, GitError> {
     enumerate_tree_files(dir, commit, true)
+}
+
+/// A submodule pointer in a git tree: path plus the pinned commit oid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitLink {
+    pub path: String,
+    pub oid: String,
+}
+
+/// Enumerates the submodule gitlink entries of a fetched commit's tree,
+/// for re-pinning them verbatim into a publication commit.
+pub fn remote_tree_gitlinks(dir: &Path, commit: &str) -> Result<Vec<GitLink>, GitError> {
+    let listing = run_git(dir, &["ls-tree", "-r", "-z", commit], &[], None)?;
+    let mut links = Vec::new();
+    for entry in listing.split('\0').filter(|entry| !entry.is_empty()) {
+        let (meta, path) = entry
+            .split_once('\t')
+            .ok_or_else(|| GitError(format!("malformed ls-tree entry {entry:?}")))?;
+        let mut fields = meta.split(' ');
+        let _mode = fields.next().unwrap_or_default();
+        let kind = fields.next().unwrap_or_default();
+        let oid = fields.next().unwrap_or_default();
+        if kind == "commit" {
+            links.push(GitLink {
+                path: path.to_owned(),
+                oid: oid.to_owned(),
+            });
+        }
+    }
+    Ok(links)
 }
 
 fn enumerate_tree_files(
@@ -569,6 +617,7 @@ mod tests {
             &work,
             &base,
             &tree.files,
+            &[],
             "fab-mambo[bot]",
             "1+fab-mambo[bot]@users.noreply.github.com",
             "MAMBO publication test",
@@ -648,6 +697,7 @@ mod tests {
             &work,
             &base,
             &tree.files,
+            &[],
             "bot",
             "bot@example.invalid",
             "test",
@@ -731,6 +781,49 @@ mod tests {
         let files = remote_tree_files_skipping_gitlinks(&repo, &commit).unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, "real.txt");
+
+        let links = remote_tree_gitlinks(&repo, &commit).unwrap();
+        assert_eq!(
+            links,
+            vec![GitLink {
+                path: "site".to_owned(),
+                oid: "0000000000000000000000000000000000000001".to_owned(),
+            }]
+        );
+
+        // A publication commit on this base re-pins the gitlink verbatim:
+        // the submodule pointer survives even though no validated archive
+        // can carry it.
+        run_git(
+            &repo,
+            &["update-ref", "refs/heads/base", &commit],
+            &[],
+            None,
+        )
+        .unwrap();
+        let work = root.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        init_repo(&work).unwrap();
+        fetch(&work, repo.to_str().unwrap(), "refs/heads/base", None).unwrap();
+        let tree = sample_tree();
+        materialize(&tree, &work).unwrap();
+        let published = commit_worktree(
+            &work,
+            &commit,
+            &tree.files,
+            &links,
+            "bot",
+            "bot@example.invalid",
+            "publication with preserved gitlink",
+        )
+        .unwrap();
+        assert_eq!(remote_tree_gitlinks(&work, &published).unwrap(), links);
+        let published_files = remote_tree_files_skipping_gitlinks(&work, &published).unwrap();
+        assert_eq!(
+            canonical_tree_digest(&published_files),
+            canonical_tree_digest(&tree.files),
+            "blob content must still equal the validated archive"
+        );
     }
 
     #[test]

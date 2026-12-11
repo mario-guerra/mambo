@@ -37,8 +37,8 @@ use crate::archive::{
 use crate::config::GitHubAppConfig;
 use crate::credentials::{MintError, RevocationOutcome, finalize_credential, mint_credential};
 use crate::gitwork::{
-    GitError, commit_worktree, fetch, init_repo, ls_remote_head, push_commit, remote_tree_files,
-    remote_tree_files_skipping_gitlinks,
+    GitError, commit_worktree, fetch, init_repo, ls_remote_head, push_commit,
+    remote_tree_files_skipping_gitlinks, remote_tree_gitlinks,
 };
 use crate::persistence::{
     CredentialLedger, GhStoreError, PublicationLedger, PublicationRecord, PublicationTarget,
@@ -552,11 +552,15 @@ fn plan_branch_in(
     {
         Some(remote_head) => {
             fetch(work, remote_url, &remote_head, token).map_err(PublishError::Git)?;
-            let remote_files = remote_tree_files(work, &remote_head).map_err(|error| {
-                PublishError::Conflict(format!(
-                    "existing branch {branch} cannot be content-verified: {error}"
-                ))
-            })?;
+            // Gitlink-skipping: a publication commit re-pins the base's
+            // submodule pointers (which no validated archive can carry),
+            // so content equality is over blobs only.
+            let remote_files =
+                remote_tree_files_skipping_gitlinks(work, &remote_head).map_err(|error| {
+                    PublishError::Conflict(format!(
+                        "existing branch {branch} cannot be content-verified: {error}"
+                    ))
+                })?;
             let remote_digest = canonical_tree_digest(&remote_files);
             if remote_digest != tree_digest {
                 return Err(PublishError::Conflict(format!(
@@ -647,10 +651,15 @@ pub fn admit_and_push_branch(
                 )))
             })?;
             materialize(tree, work).map_err(|error| PublishError::Io(error.to_string()))?;
+            // Re-pin the base's submodule pointers: `git archive` omits
+            // gitlinks, so without this the publication would silently
+            // delete every operator-owned submodule.
+            let gitlinks = remote_tree_gitlinks(work, pinned_base).map_err(PublishError::Git)?;
             let commit = commit_worktree(
                 work,
                 pinned_base,
                 &tree.files,
+                &gitlinks,
                 bot_name,
                 bot_email,
                 &publication_commit_message(request_id, claimed_digest),
