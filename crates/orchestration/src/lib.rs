@@ -824,9 +824,11 @@ impl ProgramDispatchWorkflow {
         let mut steps = 0u32;
         loop {
             let artifact_url = artifact_database_url.clone();
+            let repository_root = self.runtime.repository_root.clone();
             let Json(step) = ctx
                 .run(move || {
                     let artifact_url = artifact_url.clone();
+                    let repository_root = repository_root.clone();
                     async move {
                         let writer_url =
                             std::env::var("FACTORY_WRITER_DATABASE_URL").map_err(|_| {
@@ -836,6 +838,7 @@ impl ProgramDispatchWorkflow {
                             &writer_url,
                             &artifact_url,
                             program_id,
+                            Some(&repository_root),
                         )
                         .await
                         .map(Json)
@@ -854,6 +857,19 @@ impl ProgramDispatchWorkflow {
                 let key = submission.request.request.id.to_string();
                 ctx.workflow_client::<PlanWorkflowClient>(key)
                     .plan(Json(submission))
+                    .send();
+            }
+            // Intra-member progression: the await step prepared the
+            // in-flight member's next ticket (its predecessors are
+            // accepted and merged, and policy permitted the approval).
+            // The ExecutionWorkflow is keyed by the deterministic request
+            // id, so a replayed or repeated submission attaches to the
+            // running execution instead of double-dispatching — the same
+            // one-way shape the plan-convergence hook uses.
+            if let Some(request) = step.execution_submission {
+                let key = request.request_id.to_string();
+                ctx.workflow_client::<ExecutionWorkflowClient>(key)
+                    .execute(Json(request))
                     .send();
             }
             if step.state.is_terminal() {

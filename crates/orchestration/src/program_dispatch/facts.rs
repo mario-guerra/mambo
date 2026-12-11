@@ -814,8 +814,10 @@ fn merge_obligations(executions: &[MemberExecution]) -> Option<Vec<&MemberExecut
 /// Whether every converged execution of a member lineage carries a
 /// performed-merge record on its chain. "MERGED per the evidence chain"
 /// is the only thing that satisfies a dependency edge; takes that were
-/// resolve-rejected and re-armed are superseded, not unmerged.
-async fn member_merge_commit(
+/// resolve-rejected and re-armed are superseded, not unmerged. Shared
+/// with the driver's intra-member progression probe, which uses the same
+/// merged-lineage truth to gate the next ticket's dispatch.
+pub(crate) async fn member_merge_commit(
     evidence: &EvidenceStore,
     executions: &[MemberExecution],
 ) -> Result<(bool, Option<(i64, String)>), String> {

@@ -13,6 +13,8 @@
 //! re-submits under the identical workflow key, which Restate attaches to
 //! rather than double-running.
 
+use std::path::Path;
+
 use artifact_store::ArtifactStore;
 use chrono::Utc;
 use contracts::{
@@ -32,6 +34,9 @@ use super::{
     ProgramDispatchDecision, derive, derive_queue, lineage_measure, park_measure,
 };
 use crate::DurablePlanRequest;
+use crate::autonomy::{self, AutonomyStep};
+use crate::execution::ExecutionRequest;
+use crate::execution::closure::{self, ClosureDecision};
 use crate::plan_resume::{
     PlanRevisionBasis, REVISION_PLATEAU_LIMIT, revision_basis_measure, revision_plateau_measure,
 };
@@ -100,15 +105,38 @@ pub struct ProgramDispatchStep {
     /// appended one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub evidence_seq: Option<i64>,
+    /// The in-flight member's NEXT ticket, prepared by the intra-member
+    /// progression probe: submit it one-way to the `ExecutionWorkflow`
+    /// keyed by its deterministic request id, exactly as the plan-
+    /// convergence hook does. Absent on every other step, and absent on
+    /// journaled steps from before the field existed (serde default).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_submission: Option<ExecutionRequest>,
     pub detail: String,
 }
 
 /// Performs exactly one dispatch step for a program, under the program's
-/// advisory lock so two drivers cannot both narrate a lineage.
+/// advisory lock so two drivers cannot both narrate a lineage. Without a
+/// repository root there is no identity policy, so the intra-member
+/// progression probe stays off — exactly the pre-probe behavior.
 pub async fn program_dispatch_step(
     pool: &sqlx::PgPool,
     artifacts: &ArtifactStore,
     program_id: Uuid,
+) -> Result<ProgramDispatchStep, String> {
+    program_dispatch_step_with_autonomy(pool, artifacts, program_id, None).await
+}
+
+/// [`program_dispatch_step`] plus the intra-member progression probe: the
+/// repository root locates the identity policy the probe's plan-autonomy
+/// step enforces, so the await branch can approve (where risk-tiers.v0
+/// permits a machine principal) and dispatch the in-flight member's next
+/// ticket once its predecessors are accepted AND merged.
+pub async fn program_dispatch_step_with_autonomy(
+    pool: &sqlx::PgPool,
+    artifacts: &ArtifactStore,
+    program_id: Uuid,
+    repository_root: Option<&Path>,
 ) -> Result<ProgramDispatchStep, String> {
     let mut lock_tx = pool
         .begin()
@@ -119,7 +147,7 @@ pub async fn program_dispatch_step(
         .execute(lock_tx.as_mut())
         .await
         .map_err(|error| format!("advisory lock failed: {error}"))?;
-    let result = program_dispatch_step_locked(pool, artifacts, program_id).await;
+    let result = program_dispatch_step_locked(pool, artifacts, program_id, repository_root).await;
     // The lock transaction writes nothing; the rollback only releases it.
     let _ = lock_tx.rollback().await;
     result
@@ -129,6 +157,7 @@ async fn program_dispatch_step_locked(
     pool: &sqlx::PgPool,
     artifacts: &ArtifactStore,
     program_id: Uuid,
+    repository_root: Option<&Path>,
 ) -> Result<ProgramDispatchStep, String> {
     let context = assemble_program_dispatch_facts(pool, artifacts, program_id).await?;
     let decision = derive(&context.facts).map_err(|refusal| refusal.to_string())?;
@@ -139,6 +168,7 @@ async fn program_dispatch_step_locked(
             planning_request_id: None,
             submission: None,
             evidence_seq: None,
+            execution_submission: None,
             detail: format!(
                 "program {program_id} is paused; `mambo program resume {program_id}` \
                  releases it"
@@ -147,7 +177,16 @@ async fn program_dispatch_step_locked(
         ProgramDispatchDecision::Await {
             member_id,
             planning_request_id,
-        } => await_step(pool, &context, &member_id, planning_request_id).await,
+        } => {
+            await_step(
+                pool,
+                &context,
+                &member_id,
+                planning_request_id,
+                repository_root,
+            )
+            .await
+        }
         ProgramDispatchDecision::Complete => complete_step(pool, &context, program_id).await,
         ProgramDispatchDecision::Park { reason } => {
             park_step(pool, &context, program_id, &reason).await
@@ -172,15 +211,21 @@ async fn program_dispatch_step_locked(
     }
 }
 
-/// A member is in flight. The one thing the driver still owes is
-/// convergence: a lineage narrated with an empty member chain means a
-/// crash landed between the narration and the submission, so the
-/// submission is handed back for an idempotent repeat.
+/// A member is in flight. The driver owes two things here. Convergence:
+/// a lineage narrated with an empty member chain means a crash landed
+/// between the narration and the submission, so the submission is handed
+/// back for an idempotent repeat. And intra-member progression: once the
+/// member's own plan closure names its next ticket and every converged
+/// predecessor carries a performed-merge record, one plan-autonomy step
+/// approves (where policy permits a machine principal) and prepares the
+/// dispatch, so a multi-ticket member no longer waits for a human
+/// `mambo approve plan` + `mambo execute` between its own tickets.
 async fn await_step(
     pool: &sqlx::PgPool,
     context: &ProgramDispatchContext,
     member_id: &str,
     planning_request_id: Uuid,
+    repository_root: Option<&Path>,
 ) -> Result<ProgramDispatchStep, String> {
     let evidence = EvidenceStore::new(pool.clone());
     let submitted = !evidence
@@ -222,7 +267,14 @@ async fn await_step(
         record_member_intake(pool, &request).await?;
         Some(DurablePlanRequest { request, revision })
     };
-    let detail = if submitted {
+    // The intra-member progression probe runs only for a submitted member
+    // and only when the caller supplied a repository root (no root, no
+    // identity policy, no autonomy — the pre-probe behavior).
+    let (execution_submission, progression) = match (submitted, repository_root) {
+        (true, Some(root)) => intra_member_progression_probe(pool, root, planning_request_id).await,
+        _ => (None, None),
+    };
+    let mut detail = if submitted {
         format!("member {member_id} is in flight as plan {planning_request_id}")
     } else {
         format!(
@@ -230,14 +282,192 @@ async fn await_step(
              evidence; re-submitting under the same derived key"
         )
     };
+    if let Some(progression) = progression {
+        detail.push_str("; ");
+        detail.push_str(&progression);
+    }
     Ok(ProgramDispatchStep {
         state: DispatchState::Await,
         member_id: Some(member_id.to_owned()),
         planning_request_id: Some(planning_request_id),
         submission,
         evidence_seq: None,
+        execution_submission,
         detail,
     })
+}
+
+/// What the intra-member progression probe may do for the in-flight
+/// member, derived purely from the member plan's closure decision and
+/// whether every converged take in its lineage already carries a
+/// performed-merge record. Progression never outruns the merge engine:
+/// ticket N+1 builds atop ticket N's MERGED work (the b309e58 re-pin), so
+/// an unmerged predecessor holds — which is also what keeps every
+/// merge-bars hold (sampled routing, unmet predicates, demotion, T3
+/// mandatory) authoritative here without this module reading the bars at
+/// all: no performed-merge record, no next ticket.
+#[derive(Debug, PartialEq, Eq)]
+enum IntraMemberEligibility {
+    /// Closure names the next ticket and every predecessor is merged:
+    /// drive one plan-autonomy step.
+    DriveNextTicket,
+    /// Nothing to drive this poll; the optional sentence narrates why in
+    /// the operator-facing step detail.
+    Hold(Option<String>),
+}
+
+fn intra_member_eligibility(
+    decision: &ClosureDecision,
+    lineage_merged: bool,
+) -> IntraMemberEligibility {
+    match decision {
+        ClosureDecision::NextMember {
+            ticket_index,
+            member_id,
+        } => {
+            if lineage_merged {
+                IntraMemberEligibility::DriveNextTicket
+            } else if *ticket_index == 0 {
+                // The first dispatch belongs to the plan-convergence hook
+                // (and, for T2+ members, to ADR-0012's fresh-human-approval
+                // bound enforced by the lineage reader); the await loop
+                // never fronts it.
+                IntraMemberEligibility::Hold(None)
+            } else {
+                IntraMemberEligibility::Hold(Some(format!(
+                    "ticket {member_id} (index {ticket_index}) waits for its predecessors' \
+                     performed merges"
+                )))
+            }
+        }
+        ClosureDecision::PublicationParked {
+            member_id,
+            execution_request_id,
+            ..
+        } => IntraMemberEligibility::Hold(Some(format!(
+            "ticket {member_id} awaits publication of execution {execution_request_id} \
+             (`mambo publish {execution_request_id}`)"
+        ))),
+        ClosureDecision::GateParked {
+            member_id, gate, ..
+        } => IntraMemberEligibility::Hold(Some(format!(
+            "ticket {member_id} awaits its {gate} gate-GO release"
+        ))),
+        ClosureDecision::Complete => {
+            if lineage_merged {
+                // Fully merged: the next facts assembly reads the member
+                // as Merged and cross-member dispatch takes over.
+                IntraMemberEligibility::Hold(None)
+            } else {
+                IntraMemberEligibility::Hold(Some(
+                    "every ticket is accepted; awaiting the final performed merge".to_owned(),
+                ))
+            }
+        }
+        // Escalations and in-doubt executions already park through the
+        // lineage state and the program park derivation.
+        ClosureDecision::EscalationParked { .. } | ClosureDecision::InDoubt { .. } => {
+            IntraMemberEligibility::Hold(None)
+        }
+    }
+}
+
+/// One fail-open intra-member progression probe for the in-flight member:
+/// when the member plan's own closure names the next ticket AND every
+/// converged predecessor carries a performed-merge record, drive exactly
+/// one [`autonomy::plan_autonomy_step`] — the same policy-gated
+/// approve-and-dispatch machinery the plan-convergence hook and the CLI
+/// verbs run — and hand back the prepared request for one-way submission.
+/// Anything else (plan still planning, publication or merge pending, a
+/// bars hold, T3 awaiting its human, a sequencer refusal) holds until the
+/// next poll. The probe NEVER fails the await step: a progression defect
+/// must park progression, not kill the program's dispatch workflow, and
+/// every write it can cause is idempotent (reserved-approval reconcile,
+/// deterministic execution id, `ON CONFLICT DO NOTHING` visibility), so
+/// a crashed poll simply re-derives.
+async fn intra_member_progression_probe(
+    pool: &sqlx::PgPool,
+    repository_root: &Path,
+    planning_request_id: Uuid,
+) -> (Option<ExecutionRequest>, Option<String>) {
+    let key = planning_request_id.to_string();
+    // No converged plan yet (or a rejected take awaiting re-arm): the
+    // ordinary await case, nothing to narrate.
+    let Ok(context) = autonomy::assemble_plan_facts(pool, &key).await else {
+        return (None, None);
+    };
+    let decision = match closure::derive(&context.facts) {
+        Ok(decision) => decision,
+        Err(refusal) => {
+            return (
+                None,
+                Some(format!("intra-member progression held: {refusal}")),
+            );
+        }
+    };
+    let evidence = EvidenceStore::new(pool.clone());
+    let lineage_merged =
+        match super::facts::member_merge_commit(&evidence, &context.facts.executions).await {
+            Ok((merged, _)) => merged,
+            Err(error) => {
+                return (
+                    None,
+                    Some(format!("intra-member progression held: {error}")),
+                );
+            }
+        };
+    match intra_member_eligibility(&decision, lineage_merged) {
+        IntraMemberEligibility::Hold(reason) => (None, reason),
+        IntraMemberEligibility::DriveNextTicket => {
+            let identity = match autonomy::load_identity_policy(repository_root) {
+                Ok(identity) => identity,
+                Err(error) => {
+                    return (
+                        None,
+                        Some(format!("intra-member progression held: {error}")),
+                    );
+                }
+            };
+            // The locked autonomy step re-derives everything from durable
+            // records; the eligibility gate above was only this probe's
+            // reason to spend the step.
+            match autonomy::plan_autonomy_step(pool, &identity, &key).await {
+                Ok(AutonomyStep::Dispatch {
+                    tier,
+                    request,
+                    member_id,
+                    ticket_index,
+                }) => {
+                    let detail = format!(
+                        "auto-dispatching ticket {member_id} (index {ticket_index}, tier {}) \
+                         as execution {}",
+                        tier.as_str(),
+                        request.request_id
+                    );
+                    (Some(request), Some(detail))
+                }
+                Ok(AutonomyStep::AwaitingHuman { tier }) => (
+                    None,
+                    Some(format!(
+                        "next ticket awaits an accountable human: tier {} requires \
+                         `mambo approve plan` and `mambo execute` per {}",
+                        tier.as_str(),
+                        policy::POLICY_VERSION
+                    )),
+                ),
+                // A concurrent driver advanced the plan between the gate
+                // and the locked step; the durable records govern.
+                Ok(AutonomyStep::Parked { .. }) => (None, None),
+                Err(failure) => (
+                    None,
+                    Some(format!(
+                        "intra-member progression held: {}",
+                        failure.message
+                    )),
+                ),
+            }
+        }
+    }
 }
 
 /// Narrates the member's lineage BEFORE the submission exists, so the next
@@ -291,6 +521,7 @@ async fn dispatch_step(
         planning_request_id: Some(planning_request_id),
         submission: Some(DurablePlanRequest { request, revision }),
         evidence_seq: Some(seq),
+        execution_submission: None,
         detail: format!(
             "dispatching member {member_id} ({}) as plan {planning_request_id} \
              (attempt {attempt}, {mode})",
@@ -399,6 +630,7 @@ async fn park_step(
         planning_request_id: None,
         submission: None,
         evidence_seq: seq,
+        execution_submission: None,
         detail,
     })
 }
@@ -445,6 +677,7 @@ async fn complete_step(
         planning_request_id: None,
         submission: None,
         evidence_seq: seq,
+        execution_submission: None,
         detail: format!(
             "program {program_id} is complete: all {} member(s) merged per the evidence chain",
             context.facts.authority.members.len()
@@ -839,12 +1072,14 @@ fn program_envelopes(
     Ok(envelopes)
 }
 
-/// Convenience for callers outside the workflow (the CLI): one dispatch
-/// step against freshly connected pools.
+/// Convenience for callers outside the facts assembly (the workflow): one
+/// dispatch step against freshly connected pools. The repository root,
+/// when given, arms the intra-member progression probe.
 pub async fn dispatch_once(
     writer_database_url: &str,
     artifact_database_url: &str,
     program_id: Uuid,
+    repository_root: Option<&Path>,
 ) -> Result<ProgramDispatchStep, String> {
     let pool = sqlx::PgPool::connect(writer_database_url)
         .await
@@ -853,7 +1088,8 @@ pub async fn dispatch_once(
         .await
         .map_err(|error| format!("artifact database connect failed: {error}"))?;
     let artifacts = ArtifactStore::new(artifact_pool);
-    let result = program_dispatch_step(&pool, &artifacts, program_id).await;
+    let result =
+        program_dispatch_step_with_autonomy(&pool, &artifacts, program_id, repository_root).await;
     pool.close().await;
     result
 }
@@ -1048,5 +1284,128 @@ mod tests {
         assert!(!DispatchState::Paused.is_terminal());
         assert!(!DispatchState::Await.is_terminal());
         assert!(!DispatchState::Dispatch.is_terminal());
+    }
+
+    /// The intra-member progression gate drives EXACTLY when closure names
+    /// the next ticket and every converged predecessor is merged. An
+    /// unmerged predecessor holds (merge bars and sampled holds stay
+    /// authoritative: no performed-merge record, no next ticket), the
+    /// first dispatch stays with the plan-convergence hook, publication
+    /// and gate parks hold with the operator verb narrated, and
+    /// escalated/in-doubt lineages hold silently because the lineage state
+    /// already parks them.
+    #[test]
+    fn intra_member_eligibility_gates_on_next_ticket_and_merged_lineage() {
+        let execution = Uuid::parse_str(PROGRAM).expect("fixture");
+        let next = |ticket_index: u32| ClosureDecision::NextMember {
+            ticket_index,
+            member_id: format!("MAMBO-1-02-T{ticket_index}"),
+        };
+
+        // Next ticket named, predecessors merged: drive.
+        assert_eq!(
+            intra_member_eligibility(&next(1), true),
+            IntraMemberEligibility::DriveNextTicket
+        );
+        // Next ticket named, a predecessor still unmerged: hold, narrated.
+        match intra_member_eligibility(&next(1), false) {
+            IntraMemberEligibility::Hold(Some(reason)) => {
+                assert!(reason.contains("performed merges"), "{reason}");
+            }
+            other => panic!("expected a narrated hold, got {other:?}"),
+        }
+        // Ticket 0 never dispatches from the await loop, merged or not
+        // (an empty lineage derives unmerged by construction).
+        assert_eq!(
+            intra_member_eligibility(&next(0), false),
+            IntraMemberEligibility::Hold(None)
+        );
+        // A publication park narrates the exact operator verb.
+        let publication = ClosureDecision::PublicationParked {
+            ticket_index: 0,
+            member_id: "MAMBO-1-02-T0".to_owned(),
+            execution_request_id: execution,
+            result_tree_digest: format!("sha256:{}", "a".repeat(64)),
+        };
+        match intra_member_eligibility(&publication, false) {
+            IntraMemberEligibility::Hold(Some(reason)) => {
+                assert!(
+                    reason.contains(&format!("mambo publish {execution}")),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected a narrated hold, got {other:?}"),
+        }
+        // A gate park names the gate.
+        let gate = ClosureDecision::GateParked {
+            ticket_index: 0,
+            member_id: "MAMBO-1-02-T0".to_owned(),
+            gate: "design-review".to_owned(),
+            execution_request_id: execution,
+            result_tree_digest: format!("sha256:{}", "a".repeat(64)),
+            expected_consumer_key: "gate-go:x".to_owned(),
+        };
+        match intra_member_eligibility(&gate, false) {
+            IntraMemberEligibility::Hold(Some(reason)) => {
+                assert!(reason.contains("design-review"), "{reason}");
+            }
+            other => panic!("expected a narrated hold, got {other:?}"),
+        }
+        // Complete but the final ticket is unmerged: hold, narrated.
+        match intra_member_eligibility(&ClosureDecision::Complete, false) {
+            IntraMemberEligibility::Hold(Some(reason)) => {
+                assert!(reason.contains("final performed merge"), "{reason}");
+            }
+            other => panic!("expected a narrated hold, got {other:?}"),
+        }
+        // Complete and fully merged: silent — cross-member dispatch owns it.
+        assert_eq!(
+            intra_member_eligibility(&ClosureDecision::Complete, true),
+            IntraMemberEligibility::Hold(None)
+        );
+        // Escalated and in-doubt lineages hold silently; the lineage
+        // state and the park derivation already narrate them.
+        let escalated = ClosureDecision::EscalationParked {
+            ticket_index: 0,
+            member_id: "MAMBO-1-02-T0".to_owned(),
+            execution_request_id: execution,
+            gate: "test".to_owned(),
+            disposition: closure::EscalationDisposition::Unresolved,
+        };
+        assert_eq!(
+            intra_member_eligibility(&escalated, false),
+            IntraMemberEligibility::Hold(None)
+        );
+        let in_doubt = ClosureDecision::InDoubt {
+            ticket_index: 0,
+            member_id: "MAMBO-1-02-T0".to_owned(),
+            execution_request_id: execution,
+        };
+        assert_eq!(
+            intra_member_eligibility(&in_doubt, false),
+            IntraMemberEligibility::Hold(None)
+        );
+    }
+
+    /// Journal compatibility: a `ProgramDispatchStep` recorded before the
+    /// `execution_submission` field existed replays (deserializes) and a
+    /// step without one serializes without the key, so in-flight dispatch
+    /// workflows survive the upgrade.
+    #[test]
+    fn program_dispatch_step_journal_entries_round_trip_without_the_new_field() {
+        let journaled = serde_json::json!({
+            "state": "await",
+            "member_id": "MAMBO-1-02",
+            "planning_request_id": PROGRAM,
+            "detail": "member MAMBO-1-02 is in flight",
+        });
+        let step: ProgramDispatchStep =
+            serde_json::from_value(journaled).expect("pre-upgrade journal entry deserializes");
+        assert!(step.execution_submission.is_none());
+        let reserialized = serde_json::to_value(&step).expect("serializes");
+        assert!(
+            reserialized.get("execution_submission").is_none(),
+            "an absent submission writes no key"
+        );
     }
 }
