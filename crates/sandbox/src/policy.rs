@@ -203,6 +203,7 @@ code = ["github.com", "crates.io"]
 review = ["host.docker.internal"]
 fix = ["github.com"]
 test = ["crates.io"]
+verify = ["crates.io"]
 "#
         );
         let config = parse_config(&source, Path::new("/repo")).expect("config");

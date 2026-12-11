@@ -8,10 +8,12 @@ use crate::error::SandboxError;
 pub const SUPPORTED_CONFIG_VERSION: &str = "plane-a.v1";
 
 /// Recognized execution-stage vocabulary (SALSA-2-02: the Plane A
-/// execution loop is `code → review → fix → test`). Planning stages run
-/// in-process and never reach Plane A. `config/plane-a.toml` must carry an
-/// explicit allowlist for every one of these names and for nothing else.
-pub const EXECUTION_STAGE_NAMES: [&str; 4] = ["code", "fix", "review", "test"];
+/// execution loop is `code → review → fix → test`, plus the MAMBO-3-50
+/// deterministic `verify` arbiter — `contracts/stages/verify.v0.json`).
+/// Planning stages run in-process and never reach Plane A.
+/// `config/plane-a.toml` must carry an explicit allowlist for every one
+/// of these names and for nothing else.
+pub const EXECUTION_STAGE_NAMES: [&str; 5] = ["code", "fix", "review", "test", "verify"];
 
 /// Validated, immutable Plane A configuration (`config/plane-a.toml`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -489,6 +491,7 @@ code = ["host.docker.internal", "github.com"]
 review = ["host.docker.internal"]
 fix = ["github.com"]
 test = ["crates.io"]
+verify = ["crates.io"]
 
 [gateway]
 sandbox_host = "host.docker.internal"

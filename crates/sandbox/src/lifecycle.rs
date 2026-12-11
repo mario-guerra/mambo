@@ -1258,6 +1258,7 @@ code = ["host.docker.internal", "github.com"]
 review = ["host.docker.internal"]
 fix = ["github.com"]
 test = ["crates.io"]
+verify = ["crates.io"]
 "#
         );
         let config = parse_config(&source, &root).expect("config");

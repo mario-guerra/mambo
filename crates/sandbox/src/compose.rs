@@ -121,6 +121,7 @@ code = ["github.com"]
 review = ["host.docker.internal"]
 fix = ["github.com"]
 test = ["crates.io"]
+verify = ["crates.io"]
 "#
         );
         parse_config(&source, Path::new("/repo")).expect("config")

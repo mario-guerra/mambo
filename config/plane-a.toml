@@ -64,7 +64,9 @@ policy_template = "infra/plane-a/squid-policy.conf.tmpl"
 
 # Per-stage-name domain allowlists. Keys are the execution-stage names
 # from the frozen stage-contract vocabulary (SALSA-2-02: code, review,
-# fix, test). Entries are exact DNS hostnames — no schemes, paths,
+# fix, test; MAMBO-3-50 added the deterministic verify arbiter,
+# contracts/stages/verify.v0.json). Entries are exact DNS hostnames — no
+# schemes, paths,
 # wildcards, ports, or IP literals. Minimal by default; rationale per
 # host:
 #   host.docker.internal  — the model gateway runs in-process in the
@@ -95,6 +97,9 @@ review = ["host.docker.internal", "crates.io", "index.crates.io", "static.crates
 fix = ["host.docker.internal", "github.com", "crates.io", "index.crates.io", "static.crates.io", "registry.npmjs.org"]
 # test: deterministic arbiter; no model traffic, dependency hosts only.
 test = ["crates.io", "index.crates.io", "static.crates.io", "registry.npmjs.org"]
+# verify: deterministic test-integrity arbiter (MAMBO-3-50); same needs
+# as test — no model traffic, dependency hosts only.
+verify = ["crates.io", "index.crates.io", "static.crates.io", "registry.npmjs.org"]
 
 # Model-gateway reachability (SALSA-2-21, E2-20 option (a)): the hostname
 # at which stage containers — always via the stage proxy — reach factory
