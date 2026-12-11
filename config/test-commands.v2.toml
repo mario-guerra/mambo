@@ -36,9 +36,14 @@ cwd = "products/video-call-evaluation"
 argv = ["npm", "test"]
 cwd = "products/video-call-evaluation"
 
-[[repositories."mario-guerra/mambo".commands]]
-argv = ["npm", "run", "lint"]
-cwd = "products/video-call-evaluation"
+# TEMPORARILY REMOVED (2026-12-11): ["npm", "run", "lint"] in
+# products/video-call-evaluation. The v1 lint (`tsc --noEmit`) fails at
+# program 01a262c5's pinned base with five pre-existing TS2307 errors on
+# vitest `?query` cache-busting imports — broken before any candidate,
+# unfixable within any member's scope (v2-only, one-commit tickets), so
+# the gate failed every take regardless of its diff. Fixed on main in
+# e8938f6; RE-ADD this entry once no in-flight program pins a base older
+# than e8938f6. npm test and npm run build still guard v1 in-gate.
 
 [[repositories."mario-guerra/mambo".commands]]
 argv = ["npm", "run", "build"]
