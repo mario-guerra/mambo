@@ -36,7 +36,11 @@ compose_file = "infra/plane-a/docker-compose.yml"
 # the baked CARGO_TARGET_DIR (/opt/mambo/cargo-target); build.sh prints
 # the staged lockfile's SHA-256 so the operator can audit which revision
 # an image digest carries.
-reference = "127.0.0.1:5010/mambo/plane-a-sandbox@sha256:3cdaf75ccbbb72b912a226c2bfdfc9e364e8568cdbf7aa9dc425e500268bb20c"
+# 2026-12-11 re-pinned: the previously pinned image was evicted from the
+# local Docker daemon (execution d32e817d failed its sandbox launch);
+# rebuilt from the same Dockerfile.sandbox via build.sh — a fresh build
+# yields a new manifest digest even for identical inputs.
+reference = "127.0.0.1:5010/mambo/plane-a-sandbox@sha256:7a9b4d8d0a93fec3e5bc02a19d2395c6dcebb88a39fab3933dbface7af2f6080"
 
 [proxy]
 # ubuntu/squid 6.6-24.04 (mature, widely deployed forward proxy), pinned
