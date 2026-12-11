@@ -451,10 +451,17 @@ fn dispatch_event_envelope(
 }
 
 /// Builds one member's planning request from the program request and the
-/// ratified authority entry. The member inherits the program's pinned
-/// targets, authority, and execution profile; it carries the member's own
-/// risk tier, cost allocation, and ticket path, and names the program as
-/// its parent so `mambo evidence` joins the two levels (AC1).
+/// ratified authority entry. The member inherits the program's authority
+/// and execution profile; it carries the member's own risk tier, cost
+/// allocation, and ticket path, and names the program as its parent so
+/// `mambo evidence` joins the two levels (AC1).
+///
+/// The member is NOT pinned to the program's own refs: those predate the
+/// Gate D publication, so a checkout at them cannot contain the ticket
+/// the member must implement. Each member is pinned to the newest merged
+/// member's commit — so it builds atop its merged dependencies — or to
+/// the publication commit when nothing has merged yet, and its declared
+/// ticket path is the member's PUBLISHED path at that commit.
 pub fn member_plan_request(
     context: &ProgramDispatchContext,
     member_id: &str,
@@ -467,9 +474,21 @@ pub fn member_plan_request(
         .iter()
         .find(|member| member.id == member_id)
         .ok_or_else(|| format!("member {member_id} is not enumerated by the ratified authority"))?;
+    let publication = context.publication.as_ref().ok_or_else(|| {
+        "the program chain narrates no Gate D publication; members cannot be \
+         pinned to their published tickets"
+            .to_owned()
+    })?;
+    let ticket_path = publication.member_paths.get(member_id).ok_or_else(|| {
+        format!("the Gate D publication names no published file for member {member_id}")
+    })?;
+    let pin_commit = context
+        .latest_merge_commit
+        .as_deref()
+        .unwrap_or(&publication.commit);
     Ok(PlanningRequest {
-        request: member_envelope(&context.program, member, planning_request_id),
-        target_refs: context.target_refs.clone(),
+        request: member_envelope(&context.program, member, ticket_path, planning_request_id),
+        target_refs: repin(&context.target_refs, pin_commit),
         checkout_ref: std::env::var("MAMBO_CHECKOUT_REF")
             .unwrap_or_else(|_| DEFAULT_CHECKOUT_REF.to_owned()),
         context_budget_bytes: std::env::var("MAMBO_CONTEXT_BUDGET_BYTES")
@@ -479,9 +498,37 @@ pub fn member_plan_request(
     })
 }
 
+/// Repins every `<repo>@<sha>` target ref to the given commit. Programs
+/// publish into the same repository their targets name, so every ref
+/// moves together; a ref without the `@` separator is left untouched.
+fn repin(target_refs: &[String], commit: &str) -> Vec<String> {
+    target_refs
+        .iter()
+        .map(|pin| match pin.rsplit_once('@') {
+            Some((repo, _)) => format!("{repo}@{commit}"),
+            None => pin.clone(),
+        })
+        .collect()
+}
+
+/// The member's declared targets: the program's targets with the first
+/// target's paths replaced by the member's published ticket path — the
+/// path intake lints and the planner briefs the architect from.
+fn member_targets(
+    program: &contracts::ProgramRequestEnvelope,
+    ticket_path: &str,
+) -> Vec<contracts::RequestTarget> {
+    let mut targets = program.targets.clone();
+    if let Some(first) = targets.first_mut() {
+        first.paths = Some(vec![ticket_path.to_owned()]);
+    }
+    targets
+}
+
 fn member_envelope(
     program: &contracts::ProgramRequestEnvelope,
     member: &AuthorityMember,
+    ticket_path: &str,
     planning_request_id: Uuid,
 ) -> RequestEnvelope {
     RequestEnvelope {
@@ -496,12 +543,12 @@ fn member_envelope(
             parent_request_id: Some(program.id),
         },
         purpose: format!("{} — {}", member.id, member.title),
-        targets: program.targets.clone(),
+        targets: member_targets(program, ticket_path),
         outcome: format!(
             "{} implemented and merged per its ticket at {}",
-            member.id, member.path
+            member.id, ticket_path
         ),
-        spec_ref: Some(member.path.clone()),
+        spec_ref: Some(ticket_path.to_owned()),
         acceptance_refs: None,
         risk: RequestRisk {
             tier: member.risk_tier,
@@ -642,6 +689,19 @@ mod tests {
         let second = Uuid::parse_str("01900000-0000-7000-8000-000000000338").expect("fixture");
         assert_eq!(dispatch_lock_key(first), dispatch_lock_key(first));
         assert_ne!(dispatch_lock_key(first), dispatch_lock_key(second));
+    }
+
+    /// Members are pinned to the commit that CONTAINS their ticket, never
+    /// to the program's pre-publication refs.
+    #[test]
+    fn repin_moves_every_repo_ref_to_the_given_commit() {
+        let refs = vec![
+            format!("owner/repo@{}", "a".repeat(40)),
+            "malformed-no-separator".to_owned(),
+        ];
+        let repinned = repin(&refs, &"b".repeat(40));
+        assert_eq!(repinned[0], format!("owner/repo@{}", "b".repeat(40)));
+        assert_eq!(repinned[1], "malformed-no-separator");
     }
 
     /// Only a parked or complete program lets the dispatch workflow stop.

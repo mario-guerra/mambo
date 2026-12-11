@@ -13,7 +13,7 @@
 //! identical across all of them and is the only field dispatch narration
 //! uses.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use artifact_store::ArtifactStore;
 use contracts::{
@@ -41,6 +41,17 @@ use crate::program_authority::{
 /// crate cannot link it, exactly as [`crate::autonomy`] reads the
 /// publication ledger by raw query rather than linking `gh`.
 const MERGE_PERFORMED_MEASURE: &str = "merge.event=performed";
+
+/// The measure that names a performed merge's resulting commit, stamped
+/// by the same engine record. Matched literally for the same
+/// no-reverse-dependency reason as [`MERGE_PERFORMED_MEASURE`].
+const MERGE_COMMIT_MEASURE_PREFIX: &str = "merge.commit=";
+
+/// Measure prefixes of the Gate D publication narration (`mambo approve
+/// dag` stamps them). Matched literally: the CLI depends on this crate,
+/// not the reverse.
+const PUBLICATION_COMMIT_MEASURE_PREFIX: &str = "program-publication commit ";
+const PUBLICATION_FILE_MEASURE_PREFIX: &str = "program-publication file ";
 
 /// A schema-agnostic view of the one envelope field dispatch narration
 /// reads. Every evidence schema in the factory carries `outcome.measures`
@@ -80,6 +91,60 @@ pub struct ProgramDispatchContext {
     pub facts: ProgramDispatchFacts,
     pub program: ProgramRequestEnvelope,
     pub target_refs: Vec<String>,
+    /// The Gate D publication, when the chain records one. Members are
+    /// pinned to its commit so their checkouts contain their tickets.
+    pub publication: Option<PublicationFacts>,
+    /// The newest performed member merge's resulting commit, so each
+    /// subsequent member builds atop its merged dependencies rather than
+    /// atop the bare publication commit.
+    pub latest_merge_commit: Option<String>,
+}
+
+/// The Gate D publication read back off the program chain: the commit
+/// that holds the ratified tickets and each member's published path.
+#[derive(Debug, Clone)]
+pub struct PublicationFacts {
+    pub commit: String,
+    /// Member id → repository-relative published ticket path.
+    pub member_paths: BTreeMap<String, String>,
+}
+
+/// The newest publication narrated on the chain. Newest wins on purpose:
+/// a re-driven publication narrates the same derived commit again, and a
+/// fresh ratification narrates a new one.
+fn chain_publication(records: &[EvidenceRecord]) -> Option<PublicationFacts> {
+    let all = chain_measures(records);
+    let measures = all.iter().rev().find(|measures| {
+        measures
+            .iter()
+            .any(|measure| measure.starts_with(PUBLICATION_COMMIT_MEASURE_PREFIX))
+    })?;
+    let commit = measures
+        .iter()
+        .find_map(|measure| measure.strip_prefix(PUBLICATION_COMMIT_MEASURE_PREFIX))?
+        .to_owned();
+    let mut member_paths = BTreeMap::new();
+    for measure in measures {
+        let Some(rest) = measure.strip_prefix(PUBLICATION_FILE_MEASURE_PREFIX) else {
+            continue;
+        };
+        let Some((path, _digest)) = rest.rsplit_once(' ') else {
+            continue;
+        };
+        // The published file's stem is the member id by the publication
+        // layout contract (docs/tickets/<program-id>/<member-id>.md).
+        let Some(member_id) = std::path::Path::new(path)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+        else {
+            continue;
+        };
+        member_paths.insert(member_id.to_owned(), path.to_owned());
+    }
+    Some(PublicationFacts {
+        commit,
+        member_paths,
+    })
 }
 
 /// Assembles every durable fact for one program: the ratified authority,
@@ -128,11 +193,19 @@ pub async fn assemble_program_dispatch_facts(
 
     let mut lineages = Vec::with_capacity(narrated.len());
     let mut spend_ids: BTreeSet<String> = BTreeSet::new();
+    let mut latest_merge: Option<(i64, String)> = None;
     for (member_id, attempt, planning_request_id) in narrated {
         let resolution = resolve_member_plan_approval(&authority, &member_id)?;
         let assessment = assess_member_lineage(pool, planning_request_id, &resolution).await?;
         spend_ids.insert(planning_request_id.to_string());
         spend_ids.extend(assessment.spend_ids);
+        if let Some((seq, commit)) = assessment.merge_commit
+            && latest_merge
+                .as_ref()
+                .is_none_or(|(latest, _)| seq > *latest)
+        {
+            latest_merge = Some((seq, commit));
+        }
         lineages.push(MemberLineage {
             member_id,
             attempt,
@@ -141,6 +214,7 @@ pub async fn assemble_program_dispatch_facts(
         });
     }
     let spent_usd = attributed_spend(pool, &spend_ids).await?;
+    let publication = chain_publication(&records);
 
     Ok(ProgramDispatchContext {
         facts: ProgramDispatchFacts {
@@ -154,6 +228,8 @@ pub async fn assemble_program_dispatch_facts(
         },
         program,
         target_refs,
+        publication,
+        latest_merge_commit: latest_merge.map(|(_, commit)| commit),
     })
 }
 
@@ -285,6 +361,9 @@ async fn attributed_spend(
 struct LineageAssessment {
     state: MemberLineageState,
     spend_ids: Vec<String>,
+    /// The newest performed merge's `(evidence seq, commit)` when this
+    /// lineage is merged, so dispatch can pin later members atop it.
+    merge_commit: Option<(i64, String)>,
 }
 
 /// Derives one member lineage's state from that member's OWN chains:
@@ -307,6 +386,7 @@ async fn assess_member_lineage(
         return Ok(LineageAssessment {
             state: MemberLineageState::Running,
             spend_ids: Vec::new(),
+            merge_commit: None,
         });
     }
     if let Some(gate) = escalated_gate(&records) {
@@ -316,6 +396,7 @@ async fn assess_member_lineage(
                 disposition: chain_disposition(&records),
             },
             spend_ids: Vec::new(),
+            merge_commit: None,
         });
     }
 
@@ -326,6 +407,7 @@ async fn assess_member_lineage(
             return Ok(LineageAssessment {
                 state: MemberLineageState::Running,
                 spend_ids: Vec::new(),
+                merge_commit: None,
             });
         }
     };
@@ -345,12 +427,17 @@ async fn assess_member_lineage(
         return Ok(LineageAssessment {
             state: MemberLineageState::AwaitingHumanApproval,
             spend_ids,
+            merge_commit: None,
         });
     }
 
+    let mut merge_commit = None;
     let state = match closure::derive(&context.facts) {
         Ok(ClosureDecision::Complete) => {
-            if member_is_merged(&evidence, &context.facts.executions).await? {
+            let (merged, newest) =
+                member_merge_commit(&evidence, &context.facts.executions).await?;
+            if merged {
+                merge_commit = newest;
                 MemberLineageState::Merged
             } else {
                 // Converged and published, merge not yet recorded: the
@@ -367,7 +454,11 @@ async fn assess_member_lineage(
             return Err(format!("member plan {key} has invalid lineage: {refusal}"));
         }
     };
-    Ok(LineageAssessment { state, spend_ids })
+    Ok(LineageAssessment {
+        state,
+        spend_ids,
+        merge_commit,
+    })
 }
 
 /// A probe for the fields that distinguish a terminal from a narration.
@@ -439,27 +530,47 @@ fn chain_disposition(records: &[EvidenceRecord]) -> EscalationDisposition {
 /// Whether every execution of a member lineage carries a performed-merge
 /// record on its chain. "MERGED per the evidence chain" is the only thing
 /// that satisfies a dependency edge.
-async fn member_is_merged(
+async fn member_merge_commit(
     evidence: &EvidenceStore,
     executions: &[closure::MemberExecution],
-) -> Result<bool, String> {
+) -> Result<(bool, Option<(i64, String)>), String> {
     if executions.is_empty() {
-        return Ok(false);
+        return Ok((false, None));
     }
+    let mut newest: Option<(i64, String)> = None;
     for execution in executions {
         let records = evidence
             .get_by_request_id(&execution.request_id.to_string())
             .await
             .map_err(|error| error.to_string())?;
-        let merged = chain_measures(&records)
-            .iter()
-            .flatten()
-            .any(|measure| measure == MERGE_PERFORMED_MEASURE);
+        let mut merged = false;
+        for record in &records {
+            let measures = serde_json::from_slice::<MeasureProbe>(&record.envelope)
+                .ok()
+                .and_then(|probe| probe.outcome.measures)
+                .unwrap_or_default();
+            if !measures
+                .iter()
+                .any(|measure| measure == MERGE_PERFORMED_MEASURE)
+            {
+                continue;
+            }
+            merged = true;
+            if let Some(commit) = measures
+                .iter()
+                .find_map(|measure| measure.strip_prefix(MERGE_COMMIT_MEASURE_PREFIX))
+                && newest.as_ref().is_none_or(|(seq, _)| record.seq > *seq)
+            {
+                newest = Some((record.seq, commit.to_owned()));
+            }
+        }
+        // Every execution of the lineage must be merged for the member to
+        // count as merged — the original all-or-nothing semantics.
         if !merged {
-            return Ok(false);
+            return Ok((false, None));
         }
     }
-    Ok(true)
+    Ok((true, newest))
 }
 
 /// The status word of a chain's newest record, for operator rendering.
@@ -527,6 +638,48 @@ mod tests {
             .collect();
         assert_eq!(lineages.len(), 1);
         assert_eq!(lineages[0].0, "EPIC-01");
+    }
+
+    /// The newest publication narration wins, and member ids are derived
+    /// from the published file stems so dispatch can brief each member
+    /// with its OWN published ticket.
+    #[test]
+    fn chain_publication_reads_the_newest_narration_and_maps_member_paths() {
+        let records = vec![
+            record(
+                1,
+                serde_json::json!({
+                    "schema_version": "program-evidence.v0",
+                    "outcome": {"status": "accepted", "measures": [
+                        "program-publication commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "program-publication file docs/tickets/p/EPIC-01.md sha256:old"
+                    ]}
+                }),
+            ),
+            record(
+                2,
+                serde_json::json!({
+                    "schema_version": "program-evidence.v0",
+                    "outcome": {"status": "accepted", "measures": [
+                        "program-publication commit bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        "program-publication branch mambo/p",
+                        "program-publication file docs/tickets/p/EPIC-01.md sha256:one",
+                        "program-publication file docs/tickets/p/EPIC-02.md sha256:two"
+                    ]}
+                }),
+            ),
+        ];
+        let publication = chain_publication(&records).expect("publication");
+        assert_eq!(publication.commit, "b".repeat(40));
+        assert_eq!(
+            publication.member_paths.get("EPIC-01").map(String::as_str),
+            Some("docs/tickets/p/EPIC-01.md")
+        );
+        assert_eq!(
+            publication.member_paths.get("EPIC-02").map(String::as_str),
+            Some("docs/tickets/p/EPIC-02.md")
+        );
+        assert!(chain_publication(&records[..0]).is_none());
     }
 
     /// The newest control record decides; an earlier pause does not

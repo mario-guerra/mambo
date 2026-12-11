@@ -87,8 +87,9 @@ for _ in $(seq 1 60); do
         2??|409)
             echo "deployment $URI registered (HTTP $status)"
             for service in ExecutionWorkflow ExecutionResumeWorkflow \
-                PlanningStageService PlanWorkflow \
-                ProgramWorkflow ProgramDecompositionWorkflow ProgramStageService; do
+                PlanningStageService PlanWorkflow PlanResumeWorkflow \
+                ProgramWorkflow ProgramDecompositionWorkflow ProgramStageService \
+                ProgramDispatchWorkflow EvidenceAppendService; do
                 ts=$(curl -s -o /dev/null -w '%{http_code}' \
                     -X PATCH "$ADMIN/services/$service" \
                     -H 'Content-Type: application/json' \
