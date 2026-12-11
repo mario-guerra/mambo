@@ -134,6 +134,42 @@ ENV CARGO_BUILD_JOBS=4
 ENV CARGO_INCREMENTAL=0
 ENV CARGO_PROFILE_DEV_DEBUG=0
 
+# kill(1) compat shim (2026-12-11). procps-ng 4.0.2 misparses the
+# shorthand `kill -<SIGNAME> -<pid>` when the pid has several digits:
+# instead of signalling process group <pid> it signals everything the
+# caller may signal (kill(-1) semantics, sparing only namespace init).
+# Candidate checkouts pinned before the orchestration fix still emit that
+# shorthand from the design-verify budget test; inside a stage container
+# the misparse SIGKILLed the entire workload including the agent ("agent
+# exited with 137"), or in other runs delivered nothing and left the
+# budget unenforced. The shim normalizes exactly that shape — an alpha
+# signal name followed by a single negative pid — to the disambiguated
+# form `-<SIG> -- -<pid>` and passes every other invocation through
+# untouched. (`-s <SIG> -- -<pid>` is NOT used: procps-ng rejects that
+# combination with a usage error.) /usr/local/bin precedes /usr/bin on
+# PATH for every exec path, and shells still use their builtin kill.
+RUN set -eux; \
+    printf '%s\n' \
+      '#!/bin/sh' \
+      '# MAMBO shim: normalize `kill -SIG -<pid>` (see Dockerfile.sandbox).' \
+      'case "$1" in' \
+      '  -[A-Za-z]*)' \
+      '    sig="$1"; shift;' \
+      '    case "$#:$1" in' \
+      '      1:-[0-9]*) exec /usr/bin/kill "$sig" -- "$1" ;;' \
+      '    esac;' \
+      '    exec /usr/bin/kill "$sig" "$@" ;;' \
+      'esac' \
+      'exec /usr/bin/kill "$@"' \
+      > /usr/local/bin/kill; \
+    chmod 0755 /usr/local/bin/kill; \
+    # Probe the exact historical shape: group-targeted (the victim leads
+    # its own group via setsid), successful, and the victim is gone or a
+    # zombie afterwards — not the procps kill-everything misparse.
+    setsid sleep 5 & p=$!; sleep 1; \
+    /usr/local/bin/kill -KILL "-$p"; sleep 1; \
+    { [ ! -e "/proc/$p/status" ] || grep -q '^State:.*Z' "/proc/$p/status"; }
+
 # Node.js ecosystem toolchain (gap #61: the execution plane was Rust-only
 # and every npm fetch died in a human egress disposition). Node.js LTS,
 # pinned by exact release version AND per-architecture SHA-256 taken from
