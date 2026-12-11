@@ -35,6 +35,12 @@ services:
   restate:
     image: restatedev/restate:1.8.1
     command: ["--node-name", "${RESTATE_NODE_NAME:-mambo-control-plane}"]
+    environment:
+      # Planning-stage handlers currently hold the SDK connection driver
+      # through synchronous model calls, so unanswered h2 keepalive pings
+      # must not kill the connection before a long call returns (observed
+      # live: program-20 decomposition wedged at the default 20s timeout).
+      RESTATE_WORKER__INVOKER__HTTP2_KEEP_ALIVE_TIMEOUT: "15m"
     volumes:
       - restate-data:/restate-data
     ports:

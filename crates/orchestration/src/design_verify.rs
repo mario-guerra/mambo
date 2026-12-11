@@ -82,6 +82,14 @@ pub trait DesignChecker: Send {
     fn check(&mut self, component: &str, spec: &ComponentSpec) -> Result<CheckerOutcome, String>;
 }
 
+/// The default wall-clock budget for one component's TLC run. A sound,
+/// bounded design spec checks in seconds; a spec whose state space is
+/// unbounded (an unconstrained counter, a missing state constraint) never
+/// terminates, and without a budget the whole decomposition run wedges
+/// behind an immortal checker process. Override per deployment with
+/// `MAMBO_DESIGN_VERIFY_BUDGET_SECS`.
+pub const DEFAULT_CHECK_BUDGET_SECS: u64 = 600;
+
 /// The production checker: the pinned, SHA-256-verified MAMBO-3-54 TLC
 /// toolchain, invoked headlessly through [`PINNED_RUNNER`]. Constructing
 /// one runs nothing; only [`DesignChecker::check`] spawns the runner, and
@@ -89,14 +97,28 @@ pub trait DesignChecker: Send {
 #[derive(Debug, Clone)]
 pub struct PinnedTlcChecker {
     repository_root: PathBuf,
+    budget: std::time::Duration,
 }
 
 impl PinnedTlcChecker {
-    /// Binds the checker to a repository root. No IO.
+    /// Binds the checker to a repository root. No IO beyond reading the
+    /// optional `MAMBO_DESIGN_VERIFY_BUDGET_SECS` override.
     pub fn new(repository_root: impl Into<PathBuf>) -> Self {
+        let budget_secs = std::env::var("MAMBO_DESIGN_VERIFY_BUDGET_SECS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(DEFAULT_CHECK_BUDGET_SECS);
         Self {
             repository_root: repository_root.into(),
+            budget: std::time::Duration::from_secs(budget_secs),
         }
+    }
+
+    /// Overrides the wall-clock budget for one component's checker run.
+    #[must_use]
+    pub fn with_budget(mut self, budget: std::time::Duration) -> Self {
+        self.budget = budget;
+        self
     }
 
     /// The pinned runner this checker invokes — the MAMBO-3-54 script, and
@@ -116,6 +138,80 @@ impl PinnedTlcChecker {
             module.to_owned(),
         ]
     }
+
+    /// Runs the pinned runner under the wall-clock budget, in its own
+    /// process group so an overrun kills TLC itself, not just the wrapper
+    /// script. Returns the exit status (`None` iff killed by a signal) and
+    /// the combined transcript. An overrun is an `Err` — "could not run to
+    /// a verdict" — never "the properties hold".
+    fn run_bounded(
+        &self,
+        component: &str,
+        spec_dir: &Path,
+        module: &str,
+    ) -> Result<(Option<i32>, String), String> {
+        use std::os::unix::process::CommandExt as _;
+        let argv = self.argv(spec_dir, module);
+        let stdout_path = spec_dir.join("runner-stdout.log");
+        let stderr_path = spec_dir.join("runner-stderr.log");
+        let open = |path: &Path| {
+            std::fs::File::create(path)
+                .map_err(|error| format!("checker transcript file for {component} failed: {error}"))
+        };
+        let mut child = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .stdin(std::process::Stdio::null())
+            .stdout(open(&stdout_path)?)
+            .stderr(open(&stderr_path)?)
+            .process_group(0)
+            .spawn()
+            .map_err(|error| {
+                format!("the pinned checker {PINNED_RUNNER} did not start: {error}")
+            })?;
+        let deadline = std::time::Instant::now() + self.budget;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) => {}
+                Err(error) => {
+                    break_process_group(child.id());
+                    let _ = child.wait();
+                    return Err(format!(
+                        "waiting on the pinned checker for {component} failed: {error}"
+                    ));
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                break_process_group(child.id());
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        };
+        let mut transcript =
+            std::fs::read_to_string(&stdout_path).unwrap_or_else(|_| String::new());
+        transcript
+            .push_str(&std::fs::read_to_string(&stderr_path).unwrap_or_else(|_| String::new()));
+        match status {
+            Some(status) => Ok((status.code(), transcript)),
+            None => Err(format!(
+                "the pinned checker exceeded its {}s budget for component {component:?} without \
+                 reaching a verdict. The spec's state space is likely unbounded: give every \
+                 monotonically growing variable a CONSTANT bound or add a state constraint, so \
+                 TLC explores a finite space.",
+                self.budget.as_secs()
+            )),
+        }
+    }
+}
+
+/// Kills the process group rooted at `pid` (spawned with `process_group(0)`,
+/// so the group id equals the child pid). Via `kill(1)` to stay
+/// dependency-free; best-effort by design.
+fn break_process_group(pid: u32) {
+    let _ = std::process::Command::new("kill")
+        .args(["-KILL", &format!("-{pid}")])
+        .status();
 }
 
 impl DesignChecker for PinnedTlcChecker {
@@ -132,32 +228,20 @@ impl DesignChecker for PinnedTlcChecker {
         };
         let outcome = write(format!("{}.tla", spec.module), &spec.tla)
             .and_then(|()| write(format!("{}.cfg", spec.module), &spec.cfg))
-            .and_then(|()| {
-                let argv = self.argv(&spec_dir, &spec.module);
-                std::process::Command::new(&argv[0])
-                    .args(&argv[1..])
-                    .output()
-                    .map_err(|error| {
-                        format!("the pinned checker {PINNED_RUNNER} did not start: {error}")
-                    })
-            })
-            .and_then(|output| {
-                let mut transcript = String::from_utf8_lossy(&output.stdout).into_owned();
-                transcript.push_str(&String::from_utf8_lossy(&output.stderr));
-                match output.status.code() {
-                    Some(0) => Ok(CheckerOutcome {
-                        holds: true,
-                        transcript,
-                    }),
-                    Some(code) if code == VIOLATION_EXIT_CODE => Ok(CheckerOutcome {
-                        holds: false,
-                        transcript,
-                    }),
-                    other => Err(format!(
-                        "the pinned checker exited {} without a verdict:\n{transcript}",
-                        other.map_or_else(|| "on a signal".to_owned(), |code| code.to_string())
-                    )),
-                }
+            .and_then(|()| self.run_bounded(component, &spec_dir, &spec.module))
+            .and_then(|(status, transcript)| match status {
+                Some(0) => Ok(CheckerOutcome {
+                    holds: true,
+                    transcript,
+                }),
+                Some(code) if code == VIOLATION_EXIT_CODE => Ok(CheckerOutcome {
+                    holds: false,
+                    transcript,
+                }),
+                other => Err(format!(
+                    "the pinned checker exited {} without a verdict:\n{transcript}",
+                    other.map_or_else(|| "on a signal".to_owned(), |code| code.to_string())
+                )),
             });
         let _ = std::fs::remove_dir_all(&spec_dir);
         outcome
@@ -713,5 +797,44 @@ mod tests {
             .join("../..")
             .canonicalize()
             .expect("repository root")
+    }
+
+    /// An unbounded spec must not wedge the stage behind an immortal
+    /// checker: the budget kills the runner's whole process group and
+    /// reports "could not run to a verdict" with the bounding remedy. The
+    /// runner here is a stand-in that sleeps far past the budget — no real
+    /// TLC, no Java, nothing pipeline-flaky on `cargo test`'s path.
+    #[test]
+    fn the_checker_budget_fails_closed_on_an_unbounded_run() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = repository_root().join(".tmp").join(format!(
+            "design-verify-budget-test-{}",
+            uuid::Uuid::now_v7()
+        ));
+        let scripts = root.join("scripts");
+        std::fs::create_dir_all(&scripts).expect("test workspace");
+        let runner = scripts.join("design-verify.sh");
+        std::fs::write(&runner, "#!/bin/sh\nsleep 60\n").expect("stand-in runner");
+        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755))
+            .expect("executable stand-in");
+        let mut checker =
+            PinnedTlcChecker::new(&root).with_budget(std::time::Duration::from_millis(300));
+        let started = std::time::Instant::now();
+        let outcome = checker.check(
+            "ledger",
+            &crate::design_manifest::ComponentSpec {
+                module: "Unbounded".to_owned(),
+                tla: "---- MODULE Unbounded ----\n====".to_owned(),
+                cfg: "SPECIFICATION Spec".to_owned(),
+            },
+        );
+        let error = outcome.expect_err("an overrun is never a verdict");
+        assert!(error.contains("budget"), "{error}");
+        assert!(error.contains("state constraint"), "{error}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "the budget bounds the wall clock"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -89,6 +89,23 @@ struct EvidenceAppendResponse {
     hash: String,
 }
 
+/// Runs a long-lived handler body on its own spawned task. The SDK polls
+/// the handler future from the same task that drives the h2 connection, so
+/// a body that blocks the thread (the sync model-call bridge, the pinned
+/// design checker) starves PING acks and window updates until the control
+/// plane kills the connection and retries already-paid work. Spawning
+/// detaches the body from the connection driver: the handler's await
+/// yields while the body makes progress on another worker.
+async fn run_detached<T, F>(body: F) -> Result<T, TerminalError>
+where
+    F: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::spawn(body)
+        .await
+        .map_err(|error| TerminalError::new(format!("detached stage body failed: {error}")))
+}
+
 /// Owns the process-wide artifact store handle (one pool, created in
 /// [`serve`]); stage requests stay pure serialized data.
 struct PlanningStageService {
@@ -104,10 +121,14 @@ impl PlanningStageService {
     ) -> HandlerResult<Json<StageExecutionResponse>> {
         let name = request.name.as_str().to_owned();
         let store = self.store.clone();
-        ctx.run(move || async move { Ok(Json(execute_landed_stage(request, store).await)) })
-            .name(format!("stage:{name}"))
-            .await
-            .map_err(Into::into)
+        ctx.run(move || async move {
+            Ok(Json(
+                run_detached(execute_landed_stage(request, store)).await?,
+            ))
+        })
+        .name(format!("stage:{name}"))
+        .await
+        .map_err(Into::into)
     }
 }
 
@@ -126,10 +147,14 @@ impl ProgramStageService {
     ) -> HandlerResult<Json<ProgramStageExecutionResponse>> {
         let name = request.name.as_str().to_owned();
         let store = self.store.clone();
-        ctx.run(move || async move { Ok(Json(execute_landed_program_stage(request, store).await)) })
-            .name(format!("stage:{name}"))
-            .await
-            .map_err(Into::into)
+        ctx.run(move || async move {
+            Ok(Json(
+                run_detached(execute_landed_program_stage(request, store)).await?,
+            ))
+        })
+        .name(format!("stage:{name}"))
+        .await
+        .map_err(Into::into)
     }
 
     /// Decomposition-run twin (SALSA-3-35): one handler invocation per
@@ -144,7 +169,7 @@ impl ProgramStageService {
         let store = self.store.clone();
         ctx.run(move || async move {
             Ok(Json(
-                execute_landed_decomposition_stage(request, store).await,
+                run_detached(execute_landed_decomposition_stage(request, store)).await?,
             ))
         })
         .name(format!("stage:{name}"))
@@ -275,11 +300,13 @@ impl ExecutionWorkflow {
         }
         let telemetry = Arc::clone(&self.telemetry);
         ctx.run(move || async move {
-            execution::wiring::drive_execution(&request, telemetry.as_ref().as_ref())
-                .await
-                .map(Json)
-                .map_err(TerminalError::new)
-                .map_err(Into::into)
+            run_detached(async move {
+                execution::wiring::drive_execution(&request, telemetry.as_ref().as_ref()).await
+            })
+            .await?
+            .map(Json)
+            .map_err(TerminalError::new)
+            .map_err(Into::into)
         })
         .name("execution")
         .await
@@ -339,18 +366,24 @@ impl ExecutionResumeWorkflow {
         }
         let telemetry = Arc::clone(&self.telemetry);
         ctx.run(move || async move {
-            let outcome = if request.granted_review_budget {
-                execution::wiring::drive_review_budget_resume(&request, telemetry.as_ref().as_ref())
+            run_detached(async move {
+                if request.granted_review_budget {
+                    execution::wiring::drive_review_budget_resume(
+                        &request,
+                        telemetry.as_ref().as_ref(),
+                    )
                     .await
-            } else if request.granted_review_loops.is_some() {
-                execution::wiring::drive_fix_resume(&request, telemetry.as_ref().as_ref()).await
-            } else {
-                execution::wiring::drive_test_resume(&request, telemetry.as_ref().as_ref()).await
-            };
-            outcome
-                .map(Json)
-                .map_err(TerminalError::new)
-                .map_err(Into::into)
+                } else if request.granted_review_loops.is_some() {
+                    execution::wiring::drive_fix_resume(&request, telemetry.as_ref().as_ref()).await
+                } else {
+                    execution::wiring::drive_test_resume(&request, telemetry.as_ref().as_ref())
+                        .await
+                }
+            })
+            .await?
+            .map(Json)
+            .map_err(TerminalError::new)
+            .map_err(Into::into)
         })
         .name("execution-resume")
         .await

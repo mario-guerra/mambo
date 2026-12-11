@@ -14,9 +14,12 @@ use stage_runner::transcript::{TranscriptSink, TranscriptStore};
 
 /// One redacted chunk insert. `request_id`/`stage_id` are TEXT by schema
 /// design (matching `model_gateway_attribution`); `captured_at` defaults
-/// to the database clock.
+/// to the database clock. Idempotent under the (request, stage, seq) key:
+/// a control-plane retry of the same stage attempt replays the same
+/// chunks, and observability rows must never fail the retry.
 const APPEND_SQL: &str = "INSERT INTO stage_transcripts \
-     (request_id, stage_id, seq, content) VALUES ($1, $2, $3, $4)";
+     (request_id, stage_id, seq, content) VALUES ($1, $2, $3, $4) \
+     ON CONFLICT (request_id, stage_id, seq) DO NOTHING";
 
 /// The production transcript store: connects per opened stage sink using
 /// the factory-writer URL the execution runtime already resolved.
