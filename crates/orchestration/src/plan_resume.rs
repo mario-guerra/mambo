@@ -75,6 +75,102 @@ pub fn resume_pin_measure(target_ref: &str) -> String {
     format!("{RESUME_PIN_PREFIX}{target_ref}")
 }
 
+/// Plan-time quality gates whose REJECTED defect-exhaustion escalations
+/// arm the next member take as a revision of the rejected draft instead of
+/// a fresh generation (hill climbing). Product-clarification bounces carry
+/// no plan and stay resubmit-only.
+pub const PLAN_REVISABLE_GATES: &[&str] = &["critique", "happy-gate"];
+
+/// Measure grammar narrating which rejected terminal a revision take
+/// consumed: `revision-basis: sha256:<hex>` citing the content hash of the
+/// rejected terminal's stored envelope bytes. One revision per terminal:
+/// an arming narration already citing a terminal consumes it, and the
+/// dispatch driver refuses to arm a second revision from the same basis.
+pub const REVISION_BASIS_PREFIX: &str = "revision-basis: ";
+
+/// Measure grammar narrating a plateau restart: `revision-plateau: <N>`
+/// records that N consecutive revision takes were rejected, so this take
+/// is a fresh generation by policy rather than a revision.
+pub const REVISION_PLATEAU_PREFIX: &str = "revision-plateau: ";
+
+/// Consecutive rejected revision takes that trigger a fresh-generation
+/// restart (the anchoring escape hatch): revise by default, restart on
+/// plateau.
+pub const REVISION_PLATEAU_LIMIT: u32 = 2;
+
+/// The measure citing the consumed rejected terminal.
+#[must_use]
+pub fn revision_basis_measure(terminal_digest: &str) -> String {
+    format!("{REVISION_BASIS_PREFIX}{terminal_digest}")
+}
+
+/// The measure narrating a plateau-forced fresh generation.
+#[must_use]
+pub fn revision_plateau_measure(consecutive_rejections: u32) -> String {
+    format!("{REVISION_PLATEAU_PREFIX}{consecutive_rejections}")
+}
+
+/// True when the envelope is an escalated v0 planning terminal whose
+/// exhaustion a REJECTING disposition can seed as a revision take: the
+/// escalating gate is a plan-time quality gate over an existing draft
+/// (critique or happy-gate). Defect content is irrelevant — clarification
+/// and defect exhaustions alike revise against the operator's rulings.
+/// Fail-closed: anything else (product bounces, lint gates, non-escalated
+/// terminals) refuses and the lineage restarts fresh, exactly today's
+/// behavior.
+#[must_use]
+pub fn plan_rejection_resumable(envelope: &EvidenceEnvelope) -> bool {
+    envelope.outcome.status == OutcomeStatus::Escalated
+        && envelope
+            .outcome
+            .escalation
+            .as_ref()
+            .is_some_and(|escalation| PLAN_REVISABLE_GATES.contains(&escalation.gate.as_str()))
+}
+
+/// The final gate findings digest of a revisable terminal: the sole
+/// verbatim artifact of the LAST critique or happy-gate stage — which is
+/// the escalating gate's own final iteration, since the terminal escalated
+/// there. Verified against live terminals (take 5, seq 609): both gates
+/// record exactly one artifact per iteration.
+pub fn final_gate_findings_digest(escalated: &EvidenceEnvelope) -> Result<String, String> {
+    sole_stage_artifact(
+        escalated,
+        &[StageName::Critique, StageName::HappyGate],
+        "quality-gate",
+    )
+}
+
+/// The deterministic rejection-basis document a revision take's revise
+/// stage consumes as `gate-findings.v1`. Honestly framed: the gate
+/// exhausted its budget and the operator REJECTED the take with rulings —
+/// never the answered-questions framing of gap #74. Opens with the world
+/// delta so the revise stage is explicitly briefed when the ground moved
+/// under the draft (sibling merge, ticket republication) instead of
+/// silently trusting the draft's stale assumptions.
+#[must_use]
+pub fn rejection_basis_document(
+    gate: &str,
+    findings: &str,
+    rulings: &str,
+    disposition_digest: &str,
+    prior_pin: &str,
+    current_pin: &str,
+) -> String {
+    format!(
+        "REVISION BASIS: the prior take planned against {prior_pin}; this revision is \
+         pinned to {current_pin}. The current context snapshot and the current ticket \
+         are authoritative; the prior plan is only the draft being revised against \
+         them.\n\nGATE FINDINGS from the {gate} stage (verbatim evaluator output \
+         follows):\n\n{findings}\n\n---\n\nREJECTED BY OPERATOR: the {gate} gate \
+         exhausted its loop budget with the defects above, and the operator rejected \
+         the take with the rulings below (rulings document {disposition_digest}). \
+         Treat every ruling as binding. Revise the plan to resolve the defects the \
+         rulings address; preserve the parts of the draft no finding or ruling \
+         names:\n\n{rulings}"
+    )
+}
+
 /// The caller-supplied plan-resume request. `deny_unknown_fields`: a
 /// malformed or future-shaped request fails closed at the boundary instead
 /// of silently dropping fields (SALSA-3-39 request-type precedent).
@@ -311,6 +407,184 @@ pub struct PlanResumeFacts {
     pub seed: PlanResumeSeed,
 }
 
+/// The revision basis a dispatched member retry carries when the newest
+/// rejected take is revisable: which lineage holds the rejected draft and
+/// which rejecting disposition rules it. `deny_unknown_fields` per the
+/// SALSA-3-39 boundary precedent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanRevisionBasis {
+    /// The rejected take's planning request id (the draft's lineage).
+    pub rejected_planning_request_id: Uuid,
+    /// CAS digest of the operator's REJECTING rulings disposition.
+    pub disposition_digest: String,
+}
+
+/// Locates the rejected revisable terminal a revision take consumes,
+/// fail-closed at every step: a REJECTED v2 resolution citing exactly the
+/// submitted disposition digest must exist, the record it resolves must be
+/// a declared v0 planning terminal, and that terminal must have escalated
+/// at a revisable quality gate. Returns the terminal and the content hash
+/// of its stored envelope bytes — the identity the `revision-basis:`
+/// arming measure cites. Pure over `(seq, envelope bytes)` pairs so every
+/// refusal is unit-testable without a database.
+pub fn rejection_resume_target(
+    records: &[(i64, Vec<u8>)],
+    disposition_digest: &str,
+) -> Result<(EvidenceEnvelope, String), String> {
+    let resolution = records
+        .iter()
+        .find_map(|(_, bytes)| {
+            serde_json::from_slice::<EvidenceEnvelopeV2>(bytes)
+                .ok()
+                .filter(|envelope| contracts::declares_v2_shape(&envelope.schema_version))
+                .filter(|envelope| {
+                    envelope.outcome.status == OutcomeStatus::Rejected
+                        && envelope
+                            .outcome
+                            .disposition
+                            .as_ref()
+                            .is_some_and(|disposition| {
+                                disposition.artifact_digest == disposition_digest
+                            })
+                })
+        })
+        .ok_or_else(|| {
+            format!("no rejected disposition citing {disposition_digest} exists on the lineage")
+        })?;
+    let resolves_seq = resolution
+        .outcome
+        .disposition
+        .as_ref()
+        .expect("matched resolution carries a disposition")
+        .resolves_evidence_seq;
+    let (_, escalated_bytes) = records
+        .iter()
+        .find(|(seq, _)| u64::try_from(*seq) == Ok(resolves_seq))
+        .ok_or_else(|| {
+            format!("disposition resolves evidence seq {resolves_seq}, which is not in the chain")
+        })?;
+    let escalated = serde_json::from_slice::<EvidenceEnvelope>(escalated_bytes)
+        .ok()
+        .filter(|envelope| envelope.schema_version == EVIDENCE_SCHEMA_VERSION)
+        .ok_or_else(|| {
+            format!(
+                "the rejected record at seq {resolves_seq} is not a declared v0 planning \
+                 envelope; only plan-gate exhaustions arm revision takes"
+            )
+        })?;
+    if !plan_rejection_resumable(&escalated) {
+        return Err(format!(
+            "the rejected terminal at seq {resolves_seq} did not escalate at a revisable \
+             quality gate ({}); the retry restarts fresh",
+            PLAN_REVISABLE_GATES.join(", ")
+        ));
+    }
+    let terminal_digest = {
+        use sha2::{Digest, Sha256};
+        format!("sha256:{:x}", Sha256::digest(escalated_bytes))
+    };
+    Ok((escalated, terminal_digest))
+}
+
+/// Assembles the durable facts for one revision take (hill climbing): the
+/// DRAFT and the FINDINGS come from the rejected take's terminal, the
+/// RULINGS from the rejecting disposition, and everything else — request
+/// envelope, ticket, pins, risk tier — from the freshly derived request
+/// the dispatch driver built against CURRENT state. The new envelope is
+/// persisted to CAS (insert-only; replays converge on the same digest) and
+/// `prior_model_spend_usd` seeds ZERO: the ancestry already attributed its
+/// own spend under its own request ids, and program accounting sums
+/// per-request records.
+pub async fn plan_revision_facts(
+    request: PlanningRequest,
+    basis: &PlanRevisionBasis,
+    store: &ArtifactStore,
+    evidence_store: &EvidenceStore,
+) -> Result<PlanResumeFacts, String> {
+    let records = evidence_store
+        .get_by_request_id(&basis.rejected_planning_request_id.to_string())
+        .await
+        .map_err(|error| format!("evidence read failed: {error}"))?;
+    let pairs: Vec<(i64, Vec<u8>)> = records
+        .into_iter()
+        .map(|record| (record.seq, record.envelope))
+        .collect();
+    let (escalated, terminal_digest) = rejection_resume_target(&pairs, &basis.disposition_digest)?;
+    let gate = escalated
+        .outcome
+        .escalation
+        .as_ref()
+        .map(|escalation| escalation.gate.clone())
+        .unwrap_or_default();
+
+    let plan_digest = prior_plan_digest(&escalated)?;
+    let findings_digest = final_gate_findings_digest(&escalated)?;
+    let findings =
+        String::from_utf8(fetch_artifact(store, &findings_digest, "gate findings").await?)
+            .map_err(|_| "stored gate findings are not valid UTF-8".to_owned())?;
+    let rulings = String::from_utf8(
+        fetch_artifact(store, &basis.disposition_digest, "rulings disposition").await?,
+    )
+    .map_err(|_| "stored rulings disposition is not valid UTF-8".to_owned())?;
+
+    let prior_pin = escalated
+        .provenance
+        .target_refs
+        .as_ref()
+        .and_then(|refs| refs.first())
+        .cloned()
+        .unwrap_or_else(|| "<unrecorded>".to_owned());
+    let current_pin =
+        request.target_refs.first().cloned().ok_or_else(|| {
+            "the derived revision request carries no target_refs entry".to_owned()
+        })?;
+
+    let basis_document = rejection_basis_document(
+        &gate,
+        &findings,
+        &rulings,
+        &basis.disposition_digest,
+        &prior_pin,
+        &current_pin,
+    );
+    let basis_digest = store
+        .put(
+            basis_document.as_bytes(),
+            MEDIA_TYPE_PLAIN,
+            artifact_store::Provenance::Factory,
+        )
+        .await
+        .map_err(|error| format!("rejection-basis persistence failed: {error}"))?;
+
+    let envelope_bytes = serde_json::to_vec(&request.request)
+        .map_err(|error| format!("derived request envelope is unserializable: {error}"))?;
+    let envelope_digest = store
+        .put(
+            &envelope_bytes,
+            "application/json",
+            artifact_store::Provenance::Factory,
+        )
+        .await
+        .map_err(|error| format!("request-envelope persistence failed: {error}"))?;
+
+    let risk_tier = request.request.risk.tier;
+    Ok(PlanResumeFacts {
+        seed: PlanResumeSeed {
+            plan_digest,
+            request_envelope_digest: envelope_digest,
+            answered_findings_digest: basis_digest,
+            risk_tier,
+            prior_model_spend_usd: 0.0,
+            resume_measures: vec![
+                revision_basis_measure(&terminal_digest),
+                resume_pin_measure(&current_pin),
+            ],
+        },
+        request,
+    })
+}
+
 async fn fetch_artifact(
     store: &ArtifactStore,
     digest: &str,
@@ -454,6 +728,33 @@ pub async fn plan_resume_facts(
     })
 }
 
+/// Revision-facts assembly against production collaborators, mirroring
+/// [`plan_resume_facts_from_env`].
+pub async fn plan_revision_facts_from_env(
+    request: PlanningRequest,
+    basis: &PlanRevisionBasis,
+    runtime: &TrustedRuntimeConfig,
+) -> Result<PlanResumeFacts, String> {
+    let factory_url = std::env::var("FACTORY_WRITER_DATABASE_URL")
+        .map_err(|_| "FACTORY_WRITER_DATABASE_URL is not set".to_owned())?;
+    let artifact_pool = sqlx::PgPool::connect(&runtime.artifact_database_url)
+        .await
+        .map_err(|error| format!("artifact database connect failed: {error}"))?;
+    let factory_pool = match sqlx::PgPool::connect(&factory_url).await {
+        Ok(pool) => pool,
+        Err(error) => {
+            artifact_pool.close().await;
+            return Err(format!("evidence database connect failed: {error}"));
+        }
+    };
+    let store = ArtifactStore::new(artifact_pool.clone());
+    let evidence_store = EvidenceStore::new(factory_pool.clone());
+    let result = plan_revision_facts(request, basis, &store, &evidence_store).await;
+    artifact_pool.close().await;
+    factory_pool.close().await;
+    result
+}
+
 /// Facts assembly against production collaborators: pools are connected
 /// from the trusted runtime configuration and the factory writer
 /// environment, exactly like the evidence-append step the planning
@@ -493,11 +794,13 @@ pub async fn plan_resume_facts_from_env(
 #[cfg(test)]
 mod tests {
     use super::{
-        CLARIFICATION_ANSWERS_PREFIX, PlanResumeRequest, RESUME_PIN_PREFIX,
-        answered_findings_document, carries_clarification_answers, clarification_answers_measure,
-        clarification_resume_target, final_critique_output_digest, plan_clarification_escalation,
-        prior_plan_digest, recorded_clarification_answers, request_envelope_digest,
-        resume_pin_measure,
+        CLARIFICATION_ANSWERS_PREFIX, PlanResumeRequest, RESUME_PIN_PREFIX, REVISION_BASIS_PREFIX,
+        REVISION_PLATEAU_PREFIX, answered_findings_document, carries_clarification_answers,
+        clarification_answers_measure, clarification_resume_target, final_critique_output_digest,
+        final_gate_findings_digest, plan_clarification_escalation, plan_rejection_resumable,
+        prior_plan_digest, recorded_clarification_answers, rejection_basis_document,
+        rejection_resume_target, request_envelope_digest, resume_pin_measure,
+        revision_basis_measure, revision_plateau_measure,
     };
     use contracts::{EVIDENCE_SCHEMA_VERSION, EvidenceEnvelope, EvidenceEnvelopeV2};
     use serde_json::json;
@@ -764,5 +1067,166 @@ mod tests {
             recorded_clarification_answers(&resolution).as_deref(),
             Some("sha256:answers")
         );
+    }
+
+    // ── Revision takes (hill climbing) ──────────────────────────────
+
+    /// A v2 resolution REJECTING the escalation at `resolves_seq`.
+    fn v2_rejection(digest: &str, resolves_seq: u64) -> serde_json::Value {
+        let mut value = v2_resolution(digest, resolves_seq, None);
+        value["outcome"]["status"] = json!("rejected");
+        value
+    }
+
+    /// A revisable happy-gate terminal whose last gate iteration recorded
+    /// the final findings artifact.
+    fn happy_gate_terminal() -> serde_json::Value {
+        v0_escalated(
+            "happy-gate",
+            vec!["the walkthrough omits rollback"],
+            Some(vec!["request-envelope: sha256:envelope".to_owned()]),
+            json!([
+                stage("architect", "report", json!(["sha256:plan-v1"])),
+                stage("critique", "pass", json!(["sha256:critique-pass"])),
+                stage("happy-gate", "hold", json!(["sha256:happy-1"])),
+                stage("revise", "report", json!(["sha256:plan-v3"])),
+                stage("happy-gate", "hold", json!(["sha256:happy-final"])),
+            ]),
+        )
+    }
+
+    #[test]
+    fn revision_measure_grammar_is_stable() {
+        assert_eq!(
+            revision_basis_measure("sha256:terminal"),
+            "revision-basis: sha256:terminal"
+        );
+        assert!(revision_basis_measure("x").starts_with(REVISION_BASIS_PREFIX));
+        assert_eq!(revision_plateau_measure(2), "revision-plateau: 2");
+        assert!(revision_plateau_measure(1).starts_with(REVISION_PLATEAU_PREFIX));
+    }
+
+    #[test]
+    fn rejection_predicate_accepts_only_quality_gate_escalations() {
+        let critique: EvidenceEnvelope = serde_json::from_value(v0_escalated(
+            "critique",
+            vec!["the plan omits rollback"],
+            None,
+            json!([]),
+        ))
+        .unwrap();
+        assert!(plan_rejection_resumable(&critique));
+        let happy: EvidenceEnvelope = serde_json::from_value(happy_gate_terminal()).unwrap();
+        assert!(plan_rejection_resumable(&happy));
+        // Clarification-marked critique exhaustions are revisable too: the
+        // predicate is gate-scoped, and a REJECTION (not an answer-accept)
+        // armed this path.
+        let clarification: EvidenceEnvelope =
+            serde_json::from_value(clarification_terminal()).unwrap();
+        assert!(plan_rejection_resumable(&clarification));
+        // Product-clarification bounces restart fresh: the draft never
+        // reached a quality gate.
+        let product: EvidenceEnvelope = serde_json::from_value(v0_escalated(
+            "product-clarification",
+            vec!["needs-clarification: who is the user?"],
+            None,
+            json!([]),
+        ))
+        .unwrap();
+        assert!(!plan_rejection_resumable(&product));
+    }
+
+    #[test]
+    fn final_gate_findings_come_from_the_escalating_gate() {
+        let critique: EvidenceEnvelope = serde_json::from_value(clarification_terminal()).unwrap();
+        assert_eq!(
+            final_gate_findings_digest(&critique).unwrap(),
+            "sha256:critique-final"
+        );
+        let happy: EvidenceEnvelope = serde_json::from_value(happy_gate_terminal()).unwrap();
+        assert_eq!(
+            final_gate_findings_digest(&happy).unwrap(),
+            "sha256:happy-final"
+        );
+        let gateless: EvidenceEnvelope =
+            serde_json::from_value(v0_escalated("critique", vec!["defect"], None, json!([])))
+                .unwrap();
+        assert!(final_gate_findings_digest(&gateless).is_err());
+    }
+
+    #[test]
+    fn rejection_target_requires_a_rejected_resolution_citing_the_digest() {
+        let terminal = happy_gate_terminal();
+        let records = vec![
+            (7, bytes(&terminal)),
+            (9, bytes(&v2_rejection("sha256:rulings", 7))),
+        ];
+        let (escalated, terminal_digest) =
+            rejection_resume_target(&records, "sha256:rulings").expect("target");
+        assert!(plan_rejection_resumable(&escalated));
+        assert_eq!(terminal_digest, {
+            use sha2::{Digest, Sha256};
+            format!("sha256:{:x}", Sha256::digest(bytes(&terminal)))
+        });
+        // An ACCEPTED resolution never arms a revision.
+        let accepted = vec![
+            (7, bytes(&terminal)),
+            (9, bytes(&v2_resolution("sha256:rulings", 7, None))),
+        ];
+        let error =
+            rejection_resume_target(&accepted, "sha256:rulings").expect_err("refuses accepts");
+        assert!(error.contains("no rejected disposition"), "{error}");
+        // A rejection citing a different digest does not match.
+        let error =
+            rejection_resume_target(&records, "sha256:other").expect_err("refuses mismatches");
+        assert!(error.contains("no rejected disposition"), "{error}");
+    }
+
+    #[test]
+    fn rejection_target_refuses_missing_or_non_revisable_terminals() {
+        // The cited seq is absent from the chain.
+        let dangling = vec![(9, bytes(&v2_rejection("sha256:rulings", 7)))];
+        let error = rejection_resume_target(&dangling, "sha256:rulings").expect_err("refuses");
+        assert!(error.contains("not in the chain"), "{error}");
+        // The resolved record is not a v0 planning terminal.
+        let wrong_shape = vec![
+            (7, bytes(&v2_rejection("sha256:other", 1))),
+            (9, bytes(&v2_rejection("sha256:rulings", 7))),
+        ];
+        let error = rejection_resume_target(&wrong_shape, "sha256:rulings").expect_err("refuses");
+        assert!(error.contains("not a declared v0"), "{error}");
+        // A product-gate bounce is rejected-but-not-revisable.
+        let bounce = v0_escalated(
+            "product-clarification",
+            vec!["needs-clarification: who is the user?"],
+            None,
+            json!([]),
+        );
+        let records = vec![
+            (7, bytes(&bounce)),
+            (9, bytes(&v2_rejection("sha256:rulings", 7))),
+        ];
+        let error = rejection_resume_target(&records, "sha256:rulings").expect_err("refuses");
+        assert!(error.contains("revisable"), "{error}");
+    }
+
+    #[test]
+    fn rejection_basis_document_is_honest_and_carries_the_world_delta() {
+        let document = rejection_basis_document(
+            "happy-gate",
+            "the walkthrough omits rollback",
+            "Ruling 1: rollback is mandatory.",
+            "sha256:rulings",
+            "fixture/repo@aaaa",
+            "fixture/repo@bbbb",
+        );
+        assert!(document.starts_with("REVISION BASIS"));
+        assert!(document.contains("fixture/repo@aaaa"));
+        assert!(document.contains("fixture/repo@bbbb"));
+        assert!(document.contains("REJECTED BY OPERATOR"));
+        assert!(document.contains("sha256:rulings"));
+        assert!(document.contains("Ruling 1: rollback is mandatory."));
+        // Never the answered-questions framing of gap #74.
+        assert!(!document.contains("RESOLVED BY OPERATOR"));
     }
 }

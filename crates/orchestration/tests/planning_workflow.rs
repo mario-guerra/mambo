@@ -1081,6 +1081,198 @@ async fn answered_clarification_resumes_the_same_run_at_revise() {
     db.teardown().await;
 }
 
+/// Hill climbing: a critique exhaustion REJECTED by the operator arms a
+/// REVISION take — a NEW planning request whose machine resumes at Revise
+/// against the rejected draft, briefed by the rejection-basis document
+/// (gate findings + binding rulings + world delta). The gates themselves
+/// stay blind: the resumed run drives the standard stage sequence, and the
+/// terminal lands on the NEW lineage with the revision-basis measure.
+#[tokio::test]
+#[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
+async fn rejected_exhaustion_arms_a_revision_take_on_a_new_lineage() {
+    use contracts::{DispositionResolutionV2, EvidenceOutcomeV2};
+    use evidence::EvidenceStore;
+    use orchestration::autonomy::LatestEnvelope;
+    use orchestration::plan_resume::{
+        PlanRevisionBasis, plan_revision_facts, revision_basis_measure,
+    };
+    use orchestration::workflow::run_resume_local;
+
+    let db = DisposableStore::create().await;
+    let migrator = PgPool::connect_with(isolated_options(
+        "MAMBO_TEST_MIGRATE_DATABASE_URL",
+        &db.database,
+    ))
+    .await
+    .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../../evidence/migrations/0001_evidence_store.sql"
+    ))
+    .execute(&migrator)
+    .await
+    .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../../artifact-store/migrations/0002_operator_provenance.sql"
+    ))
+    .execute(&migrator)
+    .await
+    .unwrap();
+    migrator.close().await;
+    let evidence = EvidenceStore::new(db.writer.clone());
+
+    let fixture = Fixture::new();
+
+    // Take 1: plain critique-defect exhaustion — no clarification anywhere,
+    // so gap #74's answer-in-place path can never claim this terminal.
+    let escalated = fixture
+        .run(
+            &db.store,
+            &[
+                ok("```verdict\nGO\n```"),
+                ok("```verdict\nREPORT\n```"),
+                ok("```verdict\nHOLD\n```\nDEFECT: the plan omits rollback"),
+                ok("```verdict\nREPORT\n```"),
+                ok("```verdict\nHOLD\n```\nDEFECT: the plan omits rollback"),
+                ok("```verdict\nREPORT\n```"),
+                ok("```verdict\nHOLD\n```\nDEFECT: the plan omits rollback"),
+                ok("```verdict\nREPORT\n```"),
+                ok("```verdict\nHOLD\n```\nDEFECT: the plan omits rollback"),
+            ],
+        )
+        .await
+        .expect("critique exhaustion");
+    assert_eq!(escalated.outcome.status, OutcomeStatus::Escalated);
+    let escalated_bytes = serde_json::to_vec(&escalated).expect("encodable");
+    let (escalation_seq, escalation_hash) = evidence
+        .append_idempotent(&escalated_bytes)
+        .await
+        .expect("escalated terminal appends");
+
+    // The operator REJECTS the take with binding rulings.
+    let rulings_digest = db
+        .store
+        .put(
+            b"Ruling 1: rollback is mandatory; add a rollback section.\n",
+            "text/markdown",
+            artifact_store::Provenance::OperatorAuthored,
+        )
+        .await
+        .expect("rulings document persists");
+    let latest = LatestEnvelope::parse(&escalated_bytes).expect("declared v0 parses");
+    let resolution = latest.derived_v3(EvidenceOutcomeV2 {
+        status: OutcomeStatus::Rejected,
+        acceptance_basis: None,
+        measures: None,
+        escalation: None,
+        disposition: Some(DispositionResolutionV2 {
+            artifact_digest: rulings_digest.clone(),
+            author: "operator/mario-guerra".to_owned(),
+            resolves_evidence_seq: u64::try_from(escalation_seq).expect("valid seq"),
+            resolves_record_hash: escalation_hash.clone(),
+            summary: Some("rulings recorded; the retry revises the draft".to_owned()),
+        }),
+    });
+    evidence
+        .append_disposition_resolution(
+            &escalated.request_id.to_string(),
+            escalation_seq,
+            &escalation_hash,
+            &serde_json::to_vec(&resolution).expect("encodable"),
+        )
+        .await
+        .expect("rejection disposition appends");
+
+    // The dispatch driver derives a FRESH request under a NEW planning
+    // request id, carrying the revision basis.
+    let mut revision_request = fixture.request();
+    let new_id = uuid::Uuid::now_v7();
+    revision_request.request.id = new_id;
+    let basis = PlanRevisionBasis {
+        rejected_planning_request_id: escalated.request_id,
+        disposition_digest: rulings_digest.clone(),
+    };
+    let facts = plan_revision_facts(revision_request, &basis, &db.store, &evidence)
+        .await
+        .expect("revision facts assemble");
+    assert_eq!(facts.request.request.id, new_id, "a NEW lineage");
+    assert_eq!(
+        facts.seed.prior_model_spend_usd, 0.0,
+        "ancestry spend is already attributed under its own request ids"
+    );
+    assert_ne!(
+        Some(facts.seed.request_envelope_digest.clone()),
+        orchestration::plan_resume::request_envelope_digest(&escalated).ok(),
+        "the revision plans under a FRESH envelope, never the rejected take's"
+    );
+    let expected_basis_measure = revision_basis_measure(&{
+        use sha2::{Digest, Sha256};
+        format!("sha256:{:x}", Sha256::digest(&escalated_bytes))
+    });
+    assert!(
+        facts.seed.resume_measures.contains(&expected_basis_measure),
+        "the seed narrates the consumed terminal: {:?}",
+        facts.seed.resume_measures
+    );
+    // The revise briefing is the honest rejection-basis document.
+    let briefing = db.get(&facts.seed.answered_findings_digest).await;
+    let briefing = String::from_utf8(briefing.content).expect("utf8 basis");
+    assert!(briefing.starts_with("REVISION BASIS"), "{briefing}");
+    assert!(briefing.contains("REJECTED BY OPERATOR"), "{briefing}");
+    assert!(briefing.contains("Ruling 1: rollback is mandatory"));
+    assert!(briefing.contains("the plan omits rollback"));
+
+    // The revision take runs the STANDARD stage sequence from Revise: the
+    // gates are blind to how the run was armed.
+    let revised = run_resume_local(
+        facts.request,
+        facts.seed,
+        &fixture.runtime(),
+        &mut Fixture::gateway(&[
+            ok("```verdict\nREPORT\n```"),
+            ok("```verdict\nGO\n```"),
+            ok("```verdict\nGO\n```"),
+            ok(CONFORMANT_TICKETS),
+        ]),
+        None,
+        &db.store,
+    )
+    .await
+    .expect("revision take converges");
+    assert_eq!(
+        revised.request_id, new_id,
+        "terminal lands on the new lineage"
+    );
+    assert_eq!(revised.outcome.status, OutcomeStatus::Pending);
+    assert_eq!(
+        sequence(&revised),
+        [
+            StageName::ContextSnapshot,
+            StageName::Revise,
+            StageName::Critique,
+            StageName::HappyGate,
+            StageName::Tickets
+        ],
+        "resumes at revise, then the ordinary gate run"
+    );
+    let measures = revised.outcome.measures.as_ref().expect("measures");
+    assert!(
+        measures.contains(&expected_basis_measure),
+        "the terminal narrates its revision basis: {measures:?}"
+    );
+    assert!(
+        (revised.economics.model_cost_usd - 0.40).abs() < 1e-9,
+        "the new lineage accounts only its own four invocations: {}",
+        revised.economics.model_cost_usd
+    );
+    // A fresh-keyed lineage appends through the ordinary first-record path.
+    let revised_bytes = serde_json::to_vec(&revised).expect("encodable");
+    evidence
+        .append_idempotent(&revised_bytes)
+        .await
+        .expect("the new lineage's first record appends plainly");
+    db.teardown().await;
+}
+
 #[test]
 fn removed_artifact_root_variable_is_absent_from_sources_and_scripts() {
     let needle = format!("MAMBO_ARTIFACT_{}", "ROOT");

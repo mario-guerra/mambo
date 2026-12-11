@@ -32,6 +32,9 @@ use super::{
     ProgramDispatchDecision, derive, derive_queue, lineage_measure, park_measure,
 };
 use crate::DurablePlanRequest;
+use crate::plan_resume::{
+    PlanRevisionBasis, REVISION_PLATEAU_LIMIT, revision_basis_measure, revision_plateau_measure,
+};
 use crate::program_authority::AuthorityMember;
 use crate::workflow::PlanningRequest;
 
@@ -188,9 +191,36 @@ async fn await_step(
     let submission = if submitted {
         None
     } else {
-        let request = member_plan_request(context, member_id, planning_request_id)?;
+        // A crash-window re-submission must converge on the SAME shape the
+        // arming narration promised: a take narrated with a
+        // `revision-basis:` measure is rebuilt as a revision take.
+        let revision = match context.narrated_revision_bases.get(&planning_request_id) {
+            None => None,
+            Some(narrated_digest) => {
+                let candidate = context
+                    .revision_candidates
+                    .get(member_id)
+                    .filter(|candidate| candidate.terminal_digest == *narrated_digest)
+                    .ok_or_else(|| {
+                        format!(
+                            "member {member_id} was narrated as a revision of terminal \
+                             {narrated_digest}, but the member's newest rejected take no \
+                             longer derives that basis; refusing to converge on a \
+                             different draft"
+                        )
+                    })?;
+                Some(PlanRevisionBasis {
+                    rejected_planning_request_id: candidate.rejected_planning_request_id,
+                    disposition_digest: candidate.disposition_digest.clone(),
+                })
+            }
+        };
+        let mut request = member_plan_request(context, member_id, planning_request_id)?;
+        if revision.is_some() {
+            request.operator_guidance = None;
+        }
         record_member_intake(pool, &request).await?;
-        Some(DurablePlanRequest { request })
+        Some(DurablePlanRequest { request, revision })
     };
     let detail = if submitted {
         format!("member {member_id} is in flight as plan {planning_request_id}")
@@ -220,11 +250,30 @@ async fn dispatch_step(
     planning_request_id: Uuid,
     member_tier: RiskTier,
 ) -> Result<ProgramDispatchStep, String> {
-    let request = member_plan_request(context, member_id, planning_request_id)?;
+    let mut request = member_plan_request(context, member_id, planning_request_id)?;
+    let arming = member_revision_arming(context, member_id);
+    let mut measures = vec![lineage_measure(member_id, attempt, planning_request_id)];
+    let (revision, mode) = match arming {
+        RevisionArming::Revise {
+            basis,
+            terminal_digest,
+        } => {
+            // The basis document briefs the revision with the rejecting
+            // rulings; carrying the disposition AGAIN as operator
+            // guidance would double-inject it.
+            request.operator_guidance = None;
+            measures.push(revision_basis_measure(&terminal_digest));
+            (Some(basis), "revision take")
+        }
+        RevisionArming::Plateau { consecutive } => {
+            measures.push(revision_plateau_measure(consecutive));
+            (None, "fresh take (revision plateau)")
+        }
+        RevisionArming::Fresh => (None, "fresh take"),
+    };
     // The admission record must be durable BEFORE anything narrates or
     // submits the member (E3-01's fail-closed order, applied here).
     record_member_intake(pool, &request).await?;
-    let measure = lineage_measure(member_id, attempt, planning_request_id);
     // A narration, not an acceptance: the program's own outcome stays
     // pending until every member has merged.
     let seq = append_program_record(
@@ -232,7 +281,7 @@ async fn dispatch_step(
         context,
         OutcomeStatus::Pending,
         None,
-        Some(vec![measure]),
+        Some(measures),
         None,
     )
     .await?;
@@ -240,14 +289,73 @@ async fn dispatch_step(
         state: DispatchState::Dispatch,
         member_id: Some(member_id.to_owned()),
         planning_request_id: Some(planning_request_id),
-        submission: Some(DurablePlanRequest { request }),
+        submission: Some(DurablePlanRequest { request, revision }),
         evidence_seq: Some(seq),
         detail: format!(
             "dispatching member {member_id} ({}) as plan {planning_request_id} \
-             (attempt {attempt})",
+             (attempt {attempt}, {mode})",
             member_tier.as_str()
         ),
     })
+}
+
+/// How the next take for a member should be armed. Revision is the
+/// default whenever the newest rejected take escalated at a revisable
+/// quality gate (hill climbing); fresh generation returns on plateau —
+/// consecutive rejected revisions mean the draft's trajectory has stalled
+/// and anchoring on it would repeat the stall.
+enum RevisionArming {
+    Revise {
+        basis: PlanRevisionBasis,
+        terminal_digest: String,
+    },
+    Plateau {
+        consecutive: u32,
+    },
+    Fresh,
+}
+
+fn member_revision_arming(context: &ProgramDispatchContext, member_id: &str) -> RevisionArming {
+    revision_arming(
+        context.revision_candidates.get(member_id),
+        &context.consumed_revision_bases,
+        context
+            .consecutive_revision_rejections
+            .get(member_id)
+            .copied()
+            .unwrap_or(0),
+    )
+}
+
+/// The pure arming rule over one member's derived revision facts.
+fn revision_arming(
+    candidate: Option<&super::facts::RevisionCandidate>,
+    consumed_bases: &std::collections::BTreeSet<String>,
+    consecutive_revision_rejections: u32,
+) -> RevisionArming {
+    let Some(candidate) = candidate else {
+        return RevisionArming::Fresh;
+    };
+    if !candidate.resumable {
+        return RevisionArming::Fresh;
+    }
+    // One revision per rejected terminal: an already-consumed basis means
+    // this rejection has been revised once already.
+    if consumed_bases.contains(&candidate.terminal_digest) {
+        return RevisionArming::Fresh;
+    }
+    if consecutive_revision_rejections >= REVISION_PLATEAU_LIMIT {
+        return RevisionArming::Plateau {
+            consecutive: consecutive_revision_rejections,
+        };
+    }
+    RevisionArming::Revise {
+        basis: PlanRevisionBasis {
+            rejected_planning_request_id: candidate.rejected_planning_request_id,
+            disposition_digest: candidate.disposition_digest.clone(),
+        },
+        terminal_digest: candidate.terminal_digest.clone(),
+    }
 }
 
 /// Parks the program with an escalation, so it lands in the existing
@@ -876,6 +984,60 @@ mod tests {
         assert_eq!(record.policy_decision, PolicyDecisionValue::AutoProceed);
         assert!(record.ticket_digest.starts_with("sha256:"));
         assert!(record.policy_rule.ends_with(policy::POLICY_VERSION));
+    }
+
+    /// The arming rule: revision by default on a revisable rejection,
+    /// fresh on non-revisable or consumed bases, fresh-with-narration on
+    /// plateau.
+    #[test]
+    fn revision_arming_defaults_to_revise_and_degrades_fail_safe() {
+        use super::super::facts::RevisionCandidate;
+        use std::collections::BTreeSet;
+
+        let candidate = RevisionCandidate {
+            rejected_planning_request_id: Uuid::parse_str(PROGRAM).expect("fixture"),
+            disposition_digest: "sha256:rulings".to_owned(),
+            terminal_digest: "sha256:terminal".to_owned(),
+            resumable: true,
+        };
+        let empty = BTreeSet::new();
+
+        // No rejected take yet: fresh.
+        assert!(matches!(
+            revision_arming(None, &empty, 0),
+            RevisionArming::Fresh
+        ));
+        // Revisable rejection, unconsumed, below plateau: revise.
+        match revision_arming(Some(&candidate), &empty, 1) {
+            RevisionArming::Revise {
+                basis,
+                terminal_digest,
+            } => {
+                assert_eq!(basis.disposition_digest, "sha256:rulings");
+                assert_eq!(terminal_digest, "sha256:terminal");
+            }
+            _ => panic!("expected a revision take"),
+        }
+        // Non-revisable terminal (e.g. product bounce): fresh.
+        let bounce = RevisionCandidate {
+            resumable: false,
+            ..candidate.clone()
+        };
+        assert!(matches!(
+            revision_arming(Some(&bounce), &empty, 0),
+            RevisionArming::Fresh
+        ));
+        // Already-consumed basis: fresh (one revision per terminal).
+        let consumed: BTreeSet<String> = ["sha256:terminal".to_owned()].into();
+        assert!(matches!(
+            revision_arming(Some(&candidate), &consumed, 0),
+            RevisionArming::Fresh
+        ));
+        // Plateau reached: fresh generation, narrated as such.
+        assert!(matches!(
+            revision_arming(Some(&candidate), &empty, REVISION_PLATEAU_LIMIT),
+            RevisionArming::Plateau { consecutive: 2 }
+        ));
     }
 
     /// Only a parked or complete program lets the dispatch workflow stop.

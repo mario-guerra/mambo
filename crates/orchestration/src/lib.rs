@@ -10,6 +10,7 @@ pub mod design_verify;
 pub mod execution;
 mod member_lint;
 pub mod plan_resume;
+pub mod planning_ops;
 pub mod planning_transcripts;
 pub mod program;
 pub mod program_authority;
@@ -52,6 +53,11 @@ use workflow::{
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct DurablePlanRequest {
     pub request: PlanningRequest,
+    /// When present, this take revises the cited rejected draft instead of
+    /// generating fresh (hill climbing). Default keeps every existing
+    /// journaled submission deserializable.
+    #[serde(default)]
+    pub revision: Option<plan_resume::PlanRevisionBasis>,
 }
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct DurablePlanResponse {
@@ -408,8 +414,29 @@ impl PlanWorkflow {
         let request_ref = RequestReference::new(request_id, None);
         let telemetry = self.telemetry.as_ref().as_ref();
         let workflow_span = telemetry.map(|value| value.workflow_span(&request_ref));
-        let mut machine = PlanningMachine::new(request.request, &self.runtime)
-            .map_err(|error| TerminalError::new(error.to_string()))?;
+        // A revision take (hill climbing) resumes the planning machine at
+        // the Revise phase against the rejected draft and its rulings; a
+        // fresh take starts the machine from Product. Facts assembly is
+        // one durable step, exactly like PlanResumeWorkflow's.
+        let mut machine = if let Some(basis) = request.revision.clone() {
+            let runtime = Arc::clone(&self.runtime);
+            let planning_request = request.request.clone();
+            let Json(facts) = ctx
+                .run(move || async move {
+                    plan_resume::plan_revision_facts_from_env(planning_request, &basis, &runtime)
+                        .await
+                        .map(Json)
+                        .map_err(TerminalError::new)
+                        .map_err(Into::into)
+                })
+                .name("plan-revision-facts")
+                .await?;
+            PlanningMachine::resume(facts.request, &self.runtime, facts.seed)
+                .map_err(|error| TerminalError::new(error.to_string()))?
+        } else {
+            PlanningMachine::new(request.request, &self.runtime)
+                .map_err(|error| TerminalError::new(error.to_string()))?
+        };
         while let Some(stage_request) = machine.stage_request() {
             let Json(response) = ctx
                 .service_client::<PlanningStageServiceClient>()
@@ -863,6 +890,14 @@ async fn execute_landed_stage(
             .await
             .map_err(|error| (error.to_string(), gateway.take_accounting()))
     } else {
+        // B1 (hill-climbing plan): a probabilistic stage whose identity
+        // (request_id, stage_name, sequence, input digests) was already
+        // paid for reuses the recorded completion instead of re-buying
+        // the model call. Fail-open at every step: no store, no row, or
+        // divergent inputs all degrade to plain execution.
+        if let Some(recorded) = recall_landed_stage(&request).await {
+            return recorded;
+        }
         match landed_gateway_invoker(&request).await {
             Ok(mut gateway) => execute_with_gateway(request.clone(), &mut gateway, &store)
                 .await
@@ -873,14 +908,58 @@ async fn execute_landed_stage(
     match result {
         Ok(result) => {
             let _ = audit_stage(&result.record);
-            StageExecutionResponse::Completed(result)
+            let response = StageExecutionResponse::Completed(result);
+            if !is_deterministic(&request) {
+                record_landed_stage(&request, &response).await;
+            }
+            response
         }
         Err((detail, accounting)) => {
             let failure = failed_stage(&request, detail.clone(), accounting)
                 .unwrap_or_else(|_| fallback_failed_stage(&request, detail));
             let _ = audit_stage(&failure.record);
+            // Failures are never recorded: a retry must retry.
             StageExecutionResponse::Failed(failure)
         }
+    }
+}
+
+/// Connects the planning-operation store from the factory writer
+/// environment, or `None` when unset (local harnesses) or unreachable —
+/// the stage path never gates on it.
+async fn planning_operation_store() -> Option<planning_ops::PlanningOperationStore> {
+    let url = env::var("FACTORY_WRITER_DATABASE_URL").ok()?;
+    let pool = sqlx::PgPool::connect(&url).await.ok()?;
+    Some(planning_ops::PlanningOperationStore::new(pool))
+}
+
+async fn recall_landed_stage(request: &StageExecutionRequest) -> Option<StageExecutionResponse> {
+    let store = planning_operation_store().await?;
+    match store.recall(request).await {
+        Ok(recorded) => recorded,
+        Err(error) => {
+            // Same degraded-capture posture as the transcript sinks.
+            eprintln!(
+                "planning-operation recall degraded to re-execution \
+                 (stage {} sequence {}): {error}",
+                request.name.as_str(),
+                request.sequence
+            );
+            None
+        }
+    }
+}
+
+async fn record_landed_stage(request: &StageExecutionRequest, response: &StageExecutionResponse) {
+    let Some(store) = planning_operation_store().await else {
+        return;
+    };
+    if let Err(error) = store.record(request, response).await {
+        eprintln!(
+            "planning-operation record skipped (stage {} sequence {}): {error}",
+            request.name.as_str(),
+            request.sequence
+        );
     }
 }
 async fn execute_with_gateway<G: AccountedGatewayInvoker>(

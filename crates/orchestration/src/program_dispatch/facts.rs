@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use artifact_store::ArtifactStore;
 use contracts::{
-    ProgramRequestEnvelope,
+    EvidenceEnvelope, ProgramRequestEnvelope,
     program_dag::{DagEdge, ProgramDagManifest},
 };
 use evidence::{EvidenceRecord, EvidenceStore};
@@ -35,6 +35,7 @@ use crate::decomposition::{
 use crate::execution::closure::{
     self, ClosureDecision, EscalationDisposition, MemberExecution, MemberOutcome,
 };
+use crate::plan_resume::{REVISION_BASIS_PREFIX, plan_rejection_resumable};
 use crate::program_authority::{
     PlanApprovalResolution, load_chain_authority, resolve_member_plan_approval,
 };
@@ -105,6 +106,35 @@ pub struct ProgramDispatchContext {
     /// that member's newest attempt, so a retry is briefed with the
     /// recorded guidance instead of re-raising settled questions.
     pub rejected_dispositions: BTreeMap<String, String>,
+    /// Member id → the revision candidate derived from that member's
+    /// newest rejected take, when one exists (hill climbing).
+    pub revision_candidates: BTreeMap<String, RevisionCandidate>,
+    /// Every rejected-terminal digest an arming narration already
+    /// consumed (`revision-basis:` measures): one revision per terminal.
+    pub consumed_revision_bases: BTreeSet<String>,
+    /// Member id → consecutive trailing takes that were BOTH armed as
+    /// revisions AND rejected — the plateau signal.
+    pub consecutive_revision_rejections: BTreeMap<String, u32>,
+    /// Narrated planning request id → the `revision-basis:` digest its
+    /// arming narration carried, so a crash-window re-submission rebuilds
+    /// the same revision-shaped request.
+    pub narrated_revision_bases: BTreeMap<Uuid, String>,
+}
+
+/// The durable facts of one member's newest rejected take, assessed for
+/// revision-take arming: the lineage holding the draft, the rejecting
+/// rulings disposition, the terminal's content identity, and whether the
+/// terminal escalated at a revisable quality gate.
+#[derive(Debug, Clone)]
+pub struct RevisionCandidate {
+    pub rejected_planning_request_id: Uuid,
+    pub disposition_digest: String,
+    /// sha256 of the rejected terminal's stored envelope bytes — the
+    /// identity the `revision-basis:` arming measure cites.
+    pub terminal_digest: String,
+    /// True when the terminal escalated at a revisable gate
+    /// ([`crate::plan_resume::plan_rejection_resumable`]).
+    pub resumable: bool,
 }
 
 /// The Gate D publication read back off the program chain: the commit
@@ -238,17 +268,42 @@ pub async fn assemble_program_dispatch_facts(
         .next_back()
         .is_some_and(|control| control == DispatchControl::Pause);
 
-    let narrated: Vec<(String, u32, Uuid)> = measures
+    // Lineage narrations grouped per record: a take armed as a revision
+    // carries its `revision-basis:` measure in the SAME narration record
+    // as its lineage measure (hill climbing).
+    let narrated: Vec<(String, u32, Uuid, Option<String>)> = measures
         .iter()
-        .flatten()
-        .filter_map(|measure| parse_lineage_measure(measure))
+        .flat_map(|group| {
+            let basis = group
+                .iter()
+                .find_map(|measure| measure.strip_prefix(REVISION_BASIS_PREFIX))
+                .map(str::to_owned);
+            group
+                .iter()
+                .filter_map(|measure| parse_lineage_measure(measure))
+                .map(move |(member, attempt, id)| (member, attempt, id, basis.clone()))
+        })
         .collect();
 
     let mut lineages = Vec::with_capacity(narrated.len());
     let mut spend_ids: BTreeSet<String> = BTreeSet::new();
     let mut latest_merge: Option<(i64, String)> = None;
-    let mut newest_rejected: BTreeMap<String, (u32, String)> = BTreeMap::new();
-    for (member_id, attempt, planning_request_id) in narrated {
+    // A member's newest rejected take: attempt, disposition digest, the
+    // take's planning request id, and the terminal envelope bytes (when
+    // the staged ESCALATED record was readable).
+    struct NewestRejected {
+        attempt: u32,
+        disposition_digest: String,
+        planning_request_id: Uuid,
+        terminal_bytes: Option<Vec<u8>>,
+    }
+    let mut newest_rejected: BTreeMap<String, NewestRejected> = BTreeMap::new();
+    let mut consumed_revision_bases: BTreeSet<String> = BTreeSet::new();
+    let mut narrated_revision_bases: BTreeMap<Uuid, String> = BTreeMap::new();
+    // Member id → takes in attempt order as (attempt, revision-armed,
+    // rejected), the plateau-counting history.
+    let mut take_history: BTreeMap<String, Vec<(u32, bool, bool)>> = BTreeMap::new();
+    for (member_id, attempt, planning_request_id, basis) in narrated {
         let resolution = resolve_member_plan_approval(&authority, &member_id)?;
         let assessment = assess_member_lineage(pool, planning_request_id, &resolution).await?;
         spend_ids.insert(planning_request_id.to_string());
@@ -260,12 +315,36 @@ pub async fn assemble_program_dispatch_facts(
         {
             latest_merge = Some((seq, commit));
         }
+        if let Some(basis_digest) = basis {
+            consumed_revision_bases.insert(basis_digest.clone());
+            narrated_revision_bases.insert(planning_request_id, basis_digest);
+        }
+        let rejected = matches!(
+            assessment.state,
+            MemberLineageState::Escalated {
+                disposition: EscalationDisposition::Rejected,
+                ..
+            }
+        );
+        take_history.entry(member_id.clone()).or_default().push((
+            attempt,
+            narrated_revision_bases.contains_key(&planning_request_id),
+            rejected,
+        ));
         if let Some(digest) = assessment.rejected_disposition_digest
             && newest_rejected
                 .get(&member_id)
-                .is_none_or(|(newest, _)| attempt > *newest)
+                .is_none_or(|newest| attempt > newest.attempt)
         {
-            newest_rejected.insert(member_id.clone(), (attempt, digest));
+            newest_rejected.insert(
+                member_id.clone(),
+                NewestRejected {
+                    attempt,
+                    disposition_digest: digest,
+                    planning_request_id,
+                    terminal_bytes: assessment.rejected_terminal,
+                },
+            );
         }
         lineages.push(MemberLineage {
             member_id,
@@ -274,13 +353,47 @@ pub async fn assemble_program_dispatch_facts(
             state: assessment.state,
         });
     }
+
+    // Trailing consecutive takes that were BOTH revision-armed AND
+    // rejected — the plateau signal. Any newer take (fresh, live,
+    // converged, or accepted-escalation) resets the count to zero.
+    let consecutive_revision_rejections: BTreeMap<String, u32> = take_history
+        .into_iter()
+        .map(|(member_id, takes)| (member_id, trailing_revision_rejections(takes)))
+        .collect();
+
+    // Revision candidates from each member's newest rejected take: the
+    // arming decision is advisory here — the planning workflow re-derives
+    // the basis fail-closed from the lineage chain before resuming.
+    let mut revision_candidates = BTreeMap::new();
+    for (member_id, newest) in &newest_rejected {
+        let Some(bytes) = &newest.terminal_bytes else {
+            continue;
+        };
+        let resumable = serde_json::from_slice::<EvidenceEnvelope>(bytes)
+            .is_ok_and(|envelope| plan_rejection_resumable(&envelope));
+        let terminal_digest = {
+            use sha2::{Digest, Sha256};
+            format!("sha256:{:x}", Sha256::digest(bytes))
+        };
+        revision_candidates.insert(
+            member_id.clone(),
+            RevisionCandidate {
+                rejected_planning_request_id: newest.planning_request_id,
+                disposition_digest: newest.disposition_digest.clone(),
+                terminal_digest,
+                resumable,
+            },
+        );
+    }
     let mut rejected_dispositions = BTreeMap::new();
-    for (member_id, (_, digest)) in newest_rejected {
-        let Some(artifact) = artifacts.get(&digest).await.map_err(|e| e.to_string())? else {
+    for (member_id, newest) in &newest_rejected {
+        let digest = &newest.disposition_digest;
+        let Some(artifact) = artifacts.get(digest).await.map_err(|e| e.to_string())? else {
             continue; // fail open: guidance is an aid, never a dispatch gate
         };
         if let Ok(text) = String::from_utf8(artifact.content) {
-            rejected_dispositions.insert(member_id, text);
+            rejected_dispositions.insert(member_id.clone(), text);
         }
     }
     let spent_usd = attributed_spend(pool, &spend_ids).await?;
@@ -302,6 +415,10 @@ pub async fn assemble_program_dispatch_facts(
         publication,
         latest_merge_commit: latest_merge.map(|(_, commit)| commit),
         rejected_dispositions,
+        revision_candidates,
+        consumed_revision_bases,
+        consecutive_revision_rejections,
+        narrated_revision_bases,
     })
 }
 
@@ -440,6 +557,10 @@ struct LineageAssessment {
     /// lineage's chain, so a retry can be briefed with the operator's
     /// recorded guidance instead of re-raising the same questions.
     rejected_disposition_digest: Option<String>,
+    /// The stored envelope bytes of this lineage's escalated planning
+    /// terminal when its escalation was REJECTED — the revision-take
+    /// basis (hill climbing).
+    rejected_terminal: Option<Vec<u8>>,
 }
 
 /// Derives one member lineage's state from that member's OWN chains:
@@ -464,18 +585,24 @@ async fn assess_member_lineage(
             spend_ids: Vec::new(),
             merge_commit: None,
             rejected_disposition_digest: None,
+            rejected_terminal: None,
         });
     }
     if let Some(gate) = escalated_gate(&records) {
         let disposition = chain_disposition(&records);
-        let rejected_disposition_digest = (disposition == EscalationDisposition::Rejected)
+        let rejected = disposition == EscalationDisposition::Rejected;
+        let rejected_disposition_digest = rejected
             .then(|| chain_disposition_digest(&records))
+            .flatten();
+        let rejected_terminal = rejected
+            .then(|| escalated_terminal_bytes(&records))
             .flatten();
         return Ok(LineageAssessment {
             state: MemberLineageState::Escalated { gate, disposition },
             spend_ids: Vec::new(),
             merge_commit: None,
             rejected_disposition_digest,
+            rejected_terminal,
         });
     }
 
@@ -488,6 +615,7 @@ async fn assess_member_lineage(
                 spend_ids: Vec::new(),
                 merge_commit: None,
                 rejected_disposition_digest: None,
+                rejected_terminal: None,
             });
         }
     };
@@ -509,6 +637,7 @@ async fn assess_member_lineage(
             spend_ids,
             merge_commit: None,
             rejected_disposition_digest: None,
+            rejected_terminal: None,
         });
     }
 
@@ -540,6 +669,7 @@ async fn assess_member_lineage(
         spend_ids,
         merge_commit,
         rejected_disposition_digest: None,
+        rejected_terminal: None,
     })
 }
 
@@ -589,6 +719,37 @@ fn escalated_gate(records: &[EvidenceRecord]) -> Option<String> {
             .and_then(|block| block.gate)
             .unwrap_or_else(|| "unspecified".to_owned()),
     )
+}
+
+/// The plateau count: trailing consecutive takes of one member — in
+/// attempt order — that were BOTH revision-armed AND rejected. Any newer
+/// take in a different state (fresh-armed, live, converged, or an
+/// accepted escalation) resets the count to zero.
+fn trailing_revision_rejections(mut takes: Vec<(u32, bool, bool)>) -> u32 {
+    takes.sort_by_key(|(attempt, ..)| *attempt);
+    let count = takes
+        .iter()
+        .rev()
+        .take_while(|(_, revision_armed, rejected)| *revision_armed && *rejected)
+        .count();
+    u32::try_from(count).unwrap_or(u32::MAX)
+}
+
+/// The stored envelope bytes of the chain's escalated planning terminal
+/// (the newest staged record), mirroring `escalated_gate`'s read, so a
+/// revision take can be seeded from the exact bytes the operator rejected.
+fn escalated_terminal_bytes(records: &[EvidenceRecord]) -> Option<Vec<u8>> {
+    records
+        .iter()
+        .rev()
+        .find(|record| {
+            serde_json::from_slice::<TerminalProbe>(&record.envelope)
+                .ok()
+                .is_some_and(|probe| {
+                    !probe.stages.is_empty() && probe.outcome.status.as_deref() == Some("escalated")
+                })
+        })
+        .map(|record| record.envelope.clone())
 }
 
 /// The accountable disposition of a chain's escalation: the newest
@@ -848,6 +1009,120 @@ mod tests {
             Some("docs/tickets/p/EPIC-02.md")
         );
         assert!(chain_publication(&records[..0]).is_none());
+    }
+
+    /// The plateau counter reads trailing takes in attempt order: only an
+    /// unbroken revision-and-rejected tail counts, and any newer take in a
+    /// different state resets it.
+    #[test]
+    fn plateau_counts_only_the_trailing_revision_rejections() {
+        // (attempt, revision-armed, rejected)
+        assert_eq!(trailing_revision_rejections(vec![]), 0);
+        // Fresh rejected take: no revision yet.
+        assert_eq!(trailing_revision_rejections(vec![(0, false, true)]), 0);
+        // Fresh rejection then one rejected revision.
+        assert_eq!(
+            trailing_revision_rejections(vec![(0, false, true), (1, true, true)]),
+            1
+        );
+        // Two rejected revisions in a row — out-of-order input is sorted.
+        assert_eq!(
+            trailing_revision_rejections(vec![(2, true, true), (0, false, true), (1, true, true)]),
+            2
+        );
+        // A live (unrejected) revision take at the tail resets the count.
+        assert_eq!(
+            trailing_revision_rejections(vec![(0, true, true), (1, true, false)]),
+            0
+        );
+        // A fresh take after a plateau resets the count.
+        assert_eq!(
+            trailing_revision_rejections(vec![(0, true, true), (1, true, true), (2, false, true)]),
+            0
+        );
+    }
+
+    /// A revision-armed take carries its `revision-basis:` measure in the
+    /// SAME narration record as its lineage measure; group-scoped parsing
+    /// must bind them together and never bleed a basis across records.
+    #[test]
+    fn revision_basis_measures_bind_to_their_own_narration_group() {
+        let records = vec![
+            record(
+                1,
+                serde_json::json!({
+                    "schema_version": "program-evidence.v0",
+                    "outcome": {"status": "pending", "measures": [
+                        "program-dispatch lineage EPIC-01 0 \
+                         01900000-0000-7000-8000-000000000101"
+                    ]}
+                }),
+            ),
+            record(
+                2,
+                serde_json::json!({
+                    "schema_version": "program-evidence.v0",
+                    "outcome": {"status": "pending", "measures": [
+                        "program-dispatch lineage EPIC-01 1 \
+                         01900000-0000-7000-8000-000000000102",
+                        "revision-basis: sha256:terminal"
+                    ]}
+                }),
+            ),
+        ];
+        let measures = chain_measures(&records);
+        let narrated: Vec<(String, u32, Uuid, Option<String>)> = measures
+            .iter()
+            .flat_map(|group| {
+                let basis = group
+                    .iter()
+                    .find_map(|measure| measure.strip_prefix(REVISION_BASIS_PREFIX))
+                    .map(str::to_owned);
+                group
+                    .iter()
+                    .filter_map(|measure| parse_lineage_measure(measure))
+                    .map(move |(member, attempt, id)| (member, attempt, id, basis.clone()))
+            })
+            .collect();
+        assert_eq!(narrated.len(), 2);
+        assert_eq!(narrated[0].1, 0);
+        assert_eq!(narrated[0].3, None);
+        assert_eq!(narrated[1].1, 1);
+        assert_eq!(narrated[1].3.as_deref(), Some("sha256:terminal"));
+    }
+
+    /// The revision basis is the exact bytes of the ESCALATED terminal —
+    /// never a disposition or narration record.
+    #[test]
+    fn escalated_terminal_bytes_find_the_staged_escalated_record() {
+        let terminal = serde_json::json!({
+            "schema_version": "evidence-envelope.v0",
+            "stages": [{"name": "critique"}],
+            "outcome": {"status": "escalated"}
+        });
+        let records = vec![
+            record(
+                1,
+                serde_json::json!({
+                    "schema_version": "evidence-envelope.v0",
+                    "stages": [],
+                    "outcome": {"status": "pending"}
+                }),
+            ),
+            record(2, terminal.clone()),
+            record(
+                3,
+                serde_json::json!({
+                    "schema_version": "evidence-envelope.v2",
+                    "stages": [],
+                    "outcome": {"status": "rejected"}
+                }),
+            ),
+        ];
+        let bytes = escalated_terminal_bytes(&records).expect("terminal bytes");
+        assert_eq!(bytes, serde_json::to_vec(&terminal).expect("fixture"));
+        // A chain whose staged records never escalated yields nothing.
+        assert!(escalated_terminal_bytes(&records[..1]).is_none());
     }
 
     /// A rejected disposition resolving a retry-exhausted park grants the
