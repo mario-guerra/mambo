@@ -48,3 +48,26 @@ cwd = "products/video-call-evaluation"
 [[repositories."mario-guerra/mambo".commands]]
 argv = ["npm", "run", "build"]
 cwd = "products/video-call-evaluation"
+
+# video-call-evaluation-v2 (program 01a262c5 / MAMBO-7528): entries added
+# 2026-12-11 after MAMBO-7528-02 merged the product's npm scaffolding
+# (publication mambo/8f1ecb79…, merge daf1300). All four commands were
+# validated green against the merged tree before being armed here; adding
+# them earlier would have failed every take closed on a missing
+# package.json (same sequencing rule as the MAMBO-10-05 note above).
+
+[[repositories."mario-guerra/mambo".commands]]
+argv = ["npm", "ci"]
+cwd = "products/video-call-evaluation-v2"
+
+[[repositories."mario-guerra/mambo".commands]]
+argv = ["npm", "test"]
+cwd = "products/video-call-evaluation-v2"
+
+[[repositories."mario-guerra/mambo".commands]]
+argv = ["npm", "run", "lint"]
+cwd = "products/video-call-evaluation-v2"
+
+[[repositories."mario-guerra/mambo".commands]]
+argv = ["npm", "run", "build"]
+cwd = "products/video-call-evaluation-v2"
