@@ -26,7 +26,7 @@ mod envelope;
 
 pub use envelope::{
     ApprovalPath, LatestEnvelope, RequestRecord, approval_eligibility, assert_located_digest,
-    parse_request_records, plan_digest_at_or_before, plan_grant_envelope,
+    live_terminal_index, parse_request_records, plan_digest_at_or_before, plan_grant_envelope,
     plan_producer_accountable_at_or_before, validate_disposition_linkage,
 };
 
@@ -455,10 +455,15 @@ async fn execution_outcome(
     let history = parse_request_records(&records).map_err(|error| {
         DriverFailure::new(format!("execution {execution_request_id}: {error}"))
     })?;
-    let terminal = &history
-        .first()
-        .expect("non-empty history has a first record")
-        .envelope;
+    // The live terminal is the NEWEST staged record: a review-loop grant
+    // (gap #73) resumes the SAME execution request and appends its
+    // converged terminal behind the escalated one, so position zero may
+    // be superseded history, not the outcome.
+    let Some(terminal_index) = live_terminal_index(&history) else {
+        // Only narrations exist so far: the execution is in-doubt.
+        return Ok(None);
+    };
+    let terminal = &history[terminal_index].envelope;
     match terminal.outcome_status() {
         contracts::OutcomeStatus::Accepted => {
             let digest = result_tree_measure(outcome_measures(terminal)).ok_or_else(|| {
@@ -475,10 +480,12 @@ async fn execution_outcome(
             let gate = terminal
                 .escalation_diagnosis()
                 .map_or_else(|| "(unrecorded)".to_owned(), |(gate, _, _)| gate.to_owned());
-            // The latest disposition-resolution record carries the
-            // accountable human decision: accepted still parks the plan;
-            // rejected marks the execution dead and re-armable (gap #62).
-            let disposition = history
+            // The latest disposition-resolution record AFTER the live
+            // terminal carries the accountable human decision: accepted
+            // still parks the plan; rejected marks the execution dead and
+            // re-armable (gap #62). Dispositions of superseded terminals
+            // sit before the live one and never speak for it.
+            let disposition = history[terminal_index..]
                 .iter()
                 .rev()
                 .find(|record| record.envelope.disposition().is_some())
@@ -1008,6 +1015,68 @@ mod tests {
             serde_json::json!([DIGEST_A, DIGEST_B])
         )]));
         assert!(tickets_stage_digest(&two).is_err());
+    }
+
+    /// The live terminal is the NEWEST staged record. A review-loop grant
+    /// (gap #73) resumes the same execution request, appending an accepted
+    /// terminal behind the escalated one and its disposition; the old
+    /// first-record read misreported the member as still escalated, which
+    /// silently re-parked program dispatch after the member had merged.
+    #[test]
+    fn live_terminal_is_the_newest_staged_record_not_the_first() {
+        let record = |seq: i64, status: &str, staged: bool| {
+            let stages = if staged {
+                serde_json::json!([{
+                    "stage_id": "01900000-0000-7000-8000-000000000002",
+                    "name": "test",
+                    "kind": "deterministic",
+                    "verdict_kind": "pass-fail",
+                    "verdict": "pass",
+                    "started_at": "2026-11-20T12:00:00Z",
+                    "ended_at": "2026-11-20T12:00:01Z",
+                    "attempts": 1
+                }])
+            } else {
+                serde_json::json!([])
+            };
+            let envelope = serde_json::json!({
+                "schema_version": "evidence-envelope.v2",
+                "request_id": "01900000-0000-7000-8000-00000000bbbb",
+                "request_type": "execute",
+                "provenance": {"workflow_version": "test", "policy_version": "test"},
+                "stages": stages,
+                "policy": {"risk_tier": "T1", "decisions": []},
+                "economics": {"model_cost_usd": 0.0, "budget_utilization": 0.0},
+                "outcome": {"status": status}
+            });
+            evidence::EvidenceRecord {
+                seq,
+                request_id: "01900000-0000-7000-8000-00000000bbbb".to_owned(),
+                prev_record_hash: "0".repeat(64),
+                record_hash: "1".repeat(64),
+                envelope: serde_json::to_vec(&envelope).unwrap(),
+            }
+        };
+        // The real seq 630-637 chain shape: escalated terminal, stage-less
+        // disposition and resume narrations, accepted resumed terminal,
+        // stage-less merge records.
+        let records = vec![
+            record(630, "escalated", true),
+            record(632, "accepted", false),
+            record(633, "pending", false),
+            record(634, "accepted", true),
+            record(637, "accepted", false),
+        ];
+        let history = parse_request_records(&records).expect("chain parses");
+        let index = live_terminal_index(&history).expect("a staged record exists");
+        assert_eq!(history[index].seq, 634);
+        assert_eq!(
+            history[index].envelope.outcome_status(),
+            contracts::OutcomeStatus::Accepted
+        );
+        // Narration-only histories have no live terminal at all.
+        let narrations = parse_request_records(&[record(1, "accepted", false)]).unwrap();
+        assert_eq!(live_terminal_index(&narrations), None);
     }
 
     /// A `program-evidence.v0` terminal (a PM-phase escalation, e.g.

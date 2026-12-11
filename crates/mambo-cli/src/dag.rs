@@ -145,6 +145,12 @@ struct ChainRecord {
 enum ChainEnvelope {
     Program(Box<ProgramEvidenceEnvelope>),
     Planning(Box<EvidenceEnvelope>),
+    /// A later-schema planning-family record on the program chain — the
+    /// escalation-resolution tooling appends `evidence-envelope.v1/v2/v3`
+    /// disposition records next to the v0 decomposition terminals. They
+    /// carry no DAG facts, so the program views skip them rather than
+    /// refuse the whole chain.
+    Resolution,
 }
 
 fn parse_mixed_chain(records: &[EvidenceRecord]) -> Result<Vec<ChainRecord>, String> {
@@ -161,6 +167,11 @@ fn parse_mixed_chain(records: &[EvidenceRecord]) -> Result<Vec<ChainRecord>, Str
                 ChainEnvelope::Planning(serde_json::from_slice(&record.envelope).map_err(
                     |error| format!("evidence seq {}: invalid envelope: {error}", record.seq),
                 )?)
+            } else if probe.schema_version == contracts::EVIDENCE_SCHEMA_VERSION_V1
+                || probe.schema_version == contracts::EVIDENCE_SCHEMA_VERSION_V2
+                || probe.schema_version == contracts::EVIDENCE_SCHEMA_VERSION_V3
+            {
+                ChainEnvelope::Resolution
             } else {
                 return Err(format!(
                     "evidence seq {} declares schema_version {:?}; the request is not a \
@@ -210,7 +221,7 @@ fn dag_ratification_eligibility(history: &[ChainRecord]) -> Result<&EvidenceEnve
             .iter()
             .flatten()
             .any(|consumption| consumption.gate == DAG_APPROVAL_GATE),
-        ChainEnvelope::Planning(_) => false,
+        ChainEnvelope::Planning(_) | ChainEnvelope::Resolution => false,
     }) {
         return Err(format!(
             "the DAG was already ratified and consumed (evidence seq {})",
@@ -367,7 +378,7 @@ fn consumed_dag_ratification(history: &[ChainRecord]) -> Result<(String, DateTim
                 .flatten()
                 .find(|consumption| consumption.gate == DAG_APPROVAL_GATE)
                 .map(|consumption| (consumption.approved_digest.clone(), consumption.consumed_at)),
-            ChainEnvelope::Planning(_) => None,
+            ChainEnvelope::Planning(_) | ChainEnvelope::Resolution => None,
         })
         .ok_or_else(|| {
             "no consumed dag-gate approval exists on this chain; ratify the DAG with \
@@ -407,7 +418,7 @@ fn published_commit_seq(history: &[ChainRecord], head_sha: &str) -> Option<i64> 
                 .iter()
                 .flatten()
                 .any(|recorded| recorded == &measure),
-            ChainEnvelope::Planning(_) => false,
+            ChainEnvelope::Planning(_) | ChainEnvelope::Resolution => false,
         })
         .map(|record| record.seq)
 }
@@ -801,7 +812,7 @@ fn prior_dag_rejections(history: &[ChainRecord]) -> usize {
                         .flatten()
                         .any(|measure| measure.starts_with(DAG_REJECTION_MEASURE_PREFIX))
             }
-            ChainEnvelope::Planning(_) => false,
+            ChainEnvelope::Planning(_) | ChainEnvelope::Resolution => false,
         })
         .count()
 }
@@ -819,7 +830,7 @@ fn chain_prd_ref(history: &[ChainRecord]) -> Result<String, String> {
                 .flatten()
                 .find(|consumption| consumption.gate == "prd")
                 .map(|consumption| consumption.approved_digest.clone()),
-            ChainEnvelope::Planning(_) => None,
+            ChainEnvelope::Planning(_) | ChainEnvelope::Resolution => None,
         })
         .ok_or_else(|| {
             "no consumed prd-gate approval exists on the chain; the rework run cannot pin \
@@ -849,6 +860,9 @@ fn chain_spend_usd(history: &[ChainRecord]) -> f64 {
                         .flat_map(|stage| stage.model_invocations.as_deref().unwrap_or_default())
                         .map(|invocation| invocation.cost_usd),
                 ),
+                // Disposition records carry no stages; their spend is
+                // accounted on the chain they resolve.
+                ChainEnvelope::Resolution => Box::new(std::iter::empty()),
             }
         })
         .flatten()
@@ -865,7 +879,7 @@ fn program_records(history: &[ChainRecord]) -> Vec<ProgramRecord> {
                 seq: record.seq,
                 envelope: (**envelope).clone(),
             }),
-            ChainEnvelope::Planning(_) => None,
+            ChainEnvelope::Planning(_) | ChainEnvelope::Resolution => None,
         })
         .collect()
 }
@@ -1138,7 +1152,7 @@ async fn program_show_inner(
             .iter()
             .flatten()
             .any(|measure| authority_digest_from_measure(measure).is_some()),
-        ChainEnvelope::Planning(_) => false,
+        ChainEnvelope::Planning(_) | ChainEnvelope::Resolution => false,
     });
     let invariants = chain_named_invariants(&history, &artifacts).await;
     let coverage = invariant_coverage(&artifacts, &tree_digest, &manifest, &invariants).await;
@@ -1810,10 +1824,39 @@ mod tests {
         assert!(matches!(history[1].envelope, ChainEnvelope::Planning(_)));
         let alien = record(
             3,
-            &serde_json::json!({"schema_version": "evidence-envelope.v2"}),
+            &serde_json::json!({"schema_version": "evidence-envelope.v9"}),
         );
         let error = parse_mixed_chain(&[alien]).unwrap_err();
-        assert!(error.contains("evidence-envelope.v2"), "{error}");
+        assert!(error.contains("evidence-envelope.v9"), "{error}");
+    }
+
+    /// The escalation-resolution tooling appends `evidence-envelope.v3`
+    /// disposition records onto the program chain; the program views skip
+    /// them instead of refusing the whole read (the seq-532 regression).
+    #[test]
+    fn mixed_chain_tolerates_planning_family_resolution_records() {
+        for version in [
+            "evidence-envelope.v1",
+            "evidence-envelope.v2",
+            "evidence-envelope.v3",
+        ] {
+            let records = vec![
+                record(
+                    1,
+                    &program_record(
+                        OutcomeStatus::Pending,
+                        None,
+                        Some(vec![consumption("prd", &digest(0x0d))]),
+                    ),
+                ),
+                record(2, &serde_json::json!({"schema_version": version})),
+                record(3, &decomposition_terminal(OutcomeStatus::Pending)),
+            ];
+            let history = parse_mixed_chain(&records).expect("resolution records are tolerated");
+            assert!(matches!(history[1].envelope, ChainEnvelope::Resolution));
+            // The chain's DAG facts are unaffected by the skipped record.
+            assert!(dag_ratification_eligibility(&history).is_ok());
+        }
     }
 
     #[test]

@@ -9130,7 +9130,19 @@ actions = ["append-evidence"]
                     "request_id": execution_request_id,
                     "request_type": "execute",
                     "provenance": { "workflow_version": "test", "policy_version": "test" },
-                    "stages": [],
+                    // A real terminal asserts work with a non-empty stage
+                    // list; the live-terminal scan skips stage-less records
+                    // as narrations, so the fixture must carry one stage.
+                    "stages": [{
+                        "stage_id": "01900000-0000-7000-8000-000000000777",
+                        "name": "test",
+                        "kind": "deterministic",
+                        "verdict_kind": "pass-fail",
+                        "verdict": "pass",
+                        "started_at": "2026-11-20T12:00:00Z",
+                        "ended_at": "2026-11-20T12:00:01Z",
+                        "attempts": 1
+                    }],
                     "policy": { "risk_tier": "T0", "decisions": [] },
                     "economics": { "model_cost_usd": 0.0, "budget_utilization": 0.0 },
                     "outcome": { "status": "accepted", "acceptance_basis": ["ci-green"],

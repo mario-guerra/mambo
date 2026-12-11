@@ -158,6 +158,19 @@ impl LatestEnvelope {
         }
     }
 
+    /// Whether this record asserts work: a non-empty stage list marks a
+    /// staged terminal, while narrations, grants, dispositions, and merge
+    /// events carry empty stage lists by house convention. Program-layer
+    /// records never carry planning/execution stages.
+    pub fn asserts_work(&self) -> bool {
+        match self {
+            Self::V0(envelope) => !envelope.stages.is_empty(),
+            Self::V1(envelope) => !envelope.stages.is_empty(),
+            Self::V2(envelope) => !envelope.stages.is_empty(),
+            Self::Program(_) => false,
+        }
+    }
+
     /// Whether this record carries a `tickets` stage — the mark of the
     /// plan-producing terminal that published a verified decomposition.
     /// For a straight-through run that is the request's first record
@@ -400,6 +413,19 @@ pub fn parse_request_records(records: &[EvidenceRecord]) -> Result<Vec<RequestRe
             })
         })
         .collect()
+}
+
+/// The index of a request chain's live terminal: the NEWEST record that
+/// asserts work. For a straight-through run that is the first record
+/// (`append_idempotent` invariant), but a resume — answer-clarifications
+/// (gap #74) on a plan chain, or a review-loop grant (gap #73) on an
+/// execution chain — appends the converged terminal AFTER the escalated
+/// one, so readers must scan backward, never assume position.
+#[must_use]
+pub fn live_terminal_index(history: &[RequestRecord]) -> Option<usize> {
+    history
+        .iter()
+        .rposition(|record| record.envelope.asserts_work())
 }
 
 /// The §4.3 fail-closed linkage algorithm for the disposition-resolution

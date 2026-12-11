@@ -40,6 +40,7 @@ use orchestration::{
 use uuid::Uuid;
 
 use crate::{CommandFailure, DATABASE_URL_ENV, identity_check, parse_request_records};
+use orchestration::autonomy::live_terminal_index;
 
 /// The Restate ingress URL every dispatch submits through.
 pub const INGRESS_URL_ENV: &str = "MAMBO_RESTATE_INGRESS_URL";
@@ -534,10 +535,12 @@ pub async fn dead_execution_diagnosis(
     }
     let history = parse_request_records(&records)
         .map_err(|error| CommandFailure::new(format!("execution {dead_execution_id}: {error}")))?;
-    let terminal = &history
-        .first()
-        .expect("non-empty history has a first record")
-        .envelope;
+    // The dead take's facts live on its NEWEST staged terminal: a
+    // review-loop grant (gap #73) resumes the same request, so a later
+    // escalated terminal supersedes the first one.
+    let Some(terminal) = live_terminal_index(&history).map(|index| &history[index].envelope) else {
+        return Ok(None);
+    };
     Ok(terminal
         .escalation_diagnosis()
         .map(|(gate, _, defects)| (gate.to_owned(), defects.to_vec())))
@@ -560,7 +563,8 @@ async fn forwarded_prior_take_findings(
         .map_err(|error| CommandFailure::new(error.to_string()))?;
     let history = parse_request_records(&records)
         .map_err(|error| CommandFailure::new(format!("execution {dead_execution_id}: {error}")))?;
-    let Some(terminal) = history.first() else {
+    // Newest staged terminal: see `dead_execution_diagnosis`.
+    let Some(terminal) = live_terminal_index(&history).map(|index| &history[index]) else {
         return Ok(Vec::new());
     };
     let rounds = sealed_review_artifact_digests(&terminal.envelope);
@@ -791,8 +795,10 @@ async fn dead_execution_budget_position(
         .map_err(|error| CommandFailure::new(error.to_string()))?;
     let history = parse_request_records(&records)
         .map_err(|error| CommandFailure::new(format!("execution {dead_execution_id}: {error}")))?;
-    let economics = history
-        .first()
+    // Newest staged terminal: see `dead_execution_diagnosis`. A resumed
+    // take's terminal carries the whole take's accumulated economics.
+    let economics = live_terminal_index(&history)
+        .map(|index| &history[index])
         .ok_or_else(|| {
             CommandFailure::not_found(format!(
                 "execution {dead_execution_id} has no evidence records"
