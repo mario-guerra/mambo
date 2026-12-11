@@ -99,6 +99,10 @@ pub struct ProgramDispatchContext {
     /// subsequent member builds atop its merged dependencies rather than
     /// atop the bare publication commit.
     pub latest_merge_commit: Option<String>,
+    /// Member id → the operator's newest REJECTED disposition text for
+    /// that member's newest attempt, so a retry is briefed with the
+    /// recorded guidance instead of re-raising settled questions.
+    pub rejected_dispositions: BTreeMap<String, String>,
 }
 
 /// The Gate D publication read back off the program chain: the commit
@@ -241,6 +245,7 @@ pub async fn assemble_program_dispatch_facts(
     let mut lineages = Vec::with_capacity(narrated.len());
     let mut spend_ids: BTreeSet<String> = BTreeSet::new();
     let mut latest_merge: Option<(i64, String)> = None;
+    let mut newest_rejected: BTreeMap<String, (u32, String)> = BTreeMap::new();
     for (member_id, attempt, planning_request_id) in narrated {
         let resolution = resolve_member_plan_approval(&authority, &member_id)?;
         let assessment = assess_member_lineage(pool, planning_request_id, &resolution).await?;
@@ -253,12 +258,28 @@ pub async fn assemble_program_dispatch_facts(
         {
             latest_merge = Some((seq, commit));
         }
+        if let Some(digest) = assessment.rejected_disposition_digest
+            && newest_rejected
+                .get(&member_id)
+                .is_none_or(|(newest, _)| attempt > *newest)
+        {
+            newest_rejected.insert(member_id.clone(), (attempt, digest));
+        }
         lineages.push(MemberLineage {
             member_id,
             attempt,
             planning_request_id,
             state: assessment.state,
         });
+    }
+    let mut rejected_dispositions = BTreeMap::new();
+    for (member_id, (_, digest)) in newest_rejected {
+        let Some(artifact) = artifacts.get(&digest).await.map_err(|e| e.to_string())? else {
+            continue; // fail open: guidance is an aid, never a dispatch gate
+        };
+        if let Ok(text) = String::from_utf8(artifact.content) {
+            rejected_dispositions.insert(member_id, text);
+        }
     }
     let spent_usd = attributed_spend(pool, &spend_ids).await?;
     let publication = chain_publication(&records);
@@ -278,6 +299,7 @@ pub async fn assemble_program_dispatch_facts(
         target_refs,
         publication,
         latest_merge_commit: latest_merge.map(|(_, commit)| commit),
+        rejected_dispositions,
     })
 }
 
@@ -412,6 +434,10 @@ struct LineageAssessment {
     /// The newest performed merge's `(evidence seq, commit)` when this
     /// lineage is merged, so dispatch can pin later members atop it.
     merge_commit: Option<(i64, String)>,
+    /// The artifact digest of the newest REJECTED disposition on this
+    /// lineage's chain, so a retry can be briefed with the operator's
+    /// recorded guidance instead of re-raising the same questions.
+    rejected_disposition_digest: Option<String>,
 }
 
 /// Derives one member lineage's state from that member's OWN chains:
@@ -435,16 +461,19 @@ async fn assess_member_lineage(
             state: MemberLineageState::Running,
             spend_ids: Vec::new(),
             merge_commit: None,
+            rejected_disposition_digest: None,
         });
     }
     if let Some(gate) = escalated_gate(&records) {
+        let disposition = chain_disposition(&records);
+        let rejected_disposition_digest = (disposition == EscalationDisposition::Rejected)
+            .then(|| chain_disposition_digest(&records))
+            .flatten();
         return Ok(LineageAssessment {
-            state: MemberLineageState::Escalated {
-                gate,
-                disposition: chain_disposition(&records),
-            },
+            state: MemberLineageState::Escalated { gate, disposition },
             spend_ids: Vec::new(),
             merge_commit: None,
+            rejected_disposition_digest,
         });
     }
 
@@ -456,6 +485,7 @@ async fn assess_member_lineage(
                 state: MemberLineageState::Running,
                 spend_ids: Vec::new(),
                 merge_commit: None,
+                rejected_disposition_digest: None,
             });
         }
     };
@@ -476,6 +506,7 @@ async fn assess_member_lineage(
             state: MemberLineageState::AwaitingHumanApproval,
             spend_ids,
             merge_commit: None,
+            rejected_disposition_digest: None,
         });
     }
 
@@ -506,6 +537,7 @@ async fn assess_member_lineage(
         state,
         spend_ids,
         merge_commit,
+        rejected_disposition_digest: None,
     })
 }
 
@@ -572,6 +604,22 @@ fn chain_disposition(records: &[EvidenceRecord]) -> EscalationDisposition {
                 Some("rejected") => EscalationDisposition::Rejected,
                 _ => EscalationDisposition::Unresolved,
             }
+        })
+}
+
+/// The artifact digest carried by the chain's newest disposition record,
+/// mirroring `chain_disposition`'s newest-wins read.
+fn chain_disposition_digest(records: &[EvidenceRecord]) -> Option<String> {
+    records
+        .iter()
+        .rev()
+        .filter_map(|record| serde_json::from_slice::<TerminalProbe>(&record.envelope).ok())
+        .find_map(|probe| probe.outcome.disposition)
+        .and_then(|disposition| {
+            disposition
+                .get("artifact_digest")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
         })
 }
 
@@ -870,6 +918,27 @@ mod tests {
                 record(3, resolution("accepted"))
             ]),
             EscalationDisposition::Accepted
+        );
+    }
+
+    /// The guidance digest follows the same newest-wins read as the
+    /// disposition decision itself.
+    #[test]
+    fn disposition_digest_reads_the_newest_resolution_record() {
+        let resolution = |digest: &str| {
+            serde_json::json!({
+                "stages": [],
+                "outcome": {"status": "rejected",
+                            "disposition": {"artifact_digest": digest}}
+            })
+        };
+        assert_eq!(chain_disposition_digest(&[]), None);
+        assert_eq!(
+            chain_disposition_digest(&[
+                record(1, resolution("sha256:old")),
+                record(2, resolution("sha256:new"))
+            ]),
+            Some("sha256:new".to_owned())
         );
     }
 }

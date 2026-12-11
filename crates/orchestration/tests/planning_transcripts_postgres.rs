@@ -177,6 +177,7 @@ impl Fixture {
             target_refs: vec![format!("fixture/repo@{}", self.pinned_sha)],
             checkout_ref: "fixture".to_owned(),
             context_budget_bytes: 1_000_000,
+            operator_guidance: None,
         }
     }
 

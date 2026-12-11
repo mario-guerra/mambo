@@ -436,6 +436,9 @@ pub async fn plan_resume_facts(
             target_refs,
             checkout_ref: environment.checkout_ref.clone(),
             context_budget_bytes: environment.context_budget_bytes,
+            // A resume re-enters at the critique gate, past the product
+            // front door the guidance instruction addresses.
+            operator_guidance: None,
         },
         seed: PlanResumeSeed {
             plan_digest,

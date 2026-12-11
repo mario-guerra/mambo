@@ -1481,6 +1481,7 @@ mod tests {
                     target_refs: vec!["fixture/repo@0123456789abcdef".to_owned()],
                     checkout_ref: "fixture".to_owned(),
                     context_budget_bytes: 1_000_000,
+                    operator_guidance: None,
                 },
                 pinned_checkout: root.join("fixture"),
                 repository_root: root.clone(),

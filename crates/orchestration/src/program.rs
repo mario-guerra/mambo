@@ -708,6 +708,7 @@ impl ProgramMachine {
             target_refs: request.target_refs,
             checkout_ref: request.checkout_ref,
             context_budget_bytes: request.context_budget_bytes,
+            operator_guidance: None,
         };
         Ok(Self {
             invocation: runtime.resolve(&planning)?,

@@ -75,6 +75,13 @@ pub struct PlanningRequest {
     pub target_refs: Vec<String>,
     pub checkout_ref: String,
     pub context_budget_bytes: usize,
+    /// Operator guidance threaded from a prior attempt's REJECTED
+    /// disposition (program-dispatch member retries). Appended to the
+    /// product front door's prompt so a retry does not re-raise questions
+    /// the operator has already answered on the evidence chain. The text
+    /// itself is already content-addressed by the disposition record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator_guidance: Option<String>,
 }
 
 /// Trusted endpoint configuration, never deserialized from the workflow request.
@@ -914,6 +921,21 @@ fn critique_clarification_instruction() -> String {
         .to_owned()
 }
 
+/// The operator-guidance instruction appended to a product-stage prompt on a
+/// member retry: the operator's REJECTED disposition from the prior attempt,
+/// framed as binding clarifications so the front door does not bounce the
+/// same questions again (same runtime-instruction precedent as the tickets
+/// grammar and clarification batching).
+fn operator_guidance_instruction(guidance: &str) -> String {
+    format!(
+        "\n\nOPERATOR GUIDANCE (binding; recorded on the evidence chain as the prior \
+         attempt's disposition):\n\
+         The operator has already ruled on the questions answered below. Treat these \
+         answers as authoritative clarifications of the request. Do NOT raise a \
+         clarification question that these answers settle.\n\n{guidance}"
+    )
+}
+
 /// Appends a deterministic instruction to each stage prompt while delegating
 /// accounting untouched (tickets grammar, SALSA-2-15; clarification
 /// batching, gap #74).
@@ -1061,6 +1083,12 @@ pub async fn execute_stage<G: AccountedGatewayInvoker>(
             let instruction = match request.name {
                 StageName::Tickets => parent_ticket.as_deref().map(tickets_grammar_instruction),
                 StageName::Critique => Some(critique_clarification_instruction()),
+                StageName::Product => request
+                    .invocation
+                    .request
+                    .operator_guidance
+                    .as_deref()
+                    .map(operator_guidance_instruction),
                 _ => None,
             };
             let accounted = if let Some(instruction) = instruction {
@@ -1806,6 +1834,7 @@ mod tests {
                     target_refs: vec!["fixture/repo@0123456789abcdef".to_owned()],
                     checkout_ref: "fixture".to_owned(),
                     context_budget_bytes: 1_000_000,
+                    operator_guidance: None,
                 },
                 pinned_checkout: PathBuf::new(),
                 repository_root: PathBuf::new(),
@@ -2378,6 +2407,7 @@ mod tests {
                     target_refs: vec!["fixture/repo@0123456789abcdef".to_owned()],
                     checkout_ref: "fixture".to_owned(),
                     context_budget_bytes: 1_000_000,
+                    operator_guidance: None,
                 },
                 pinned_checkout: root.join("fixture"),
                 repository_root: root.clone(),

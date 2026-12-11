@@ -495,6 +495,10 @@ pub fn member_plan_request(
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
             .unwrap_or(DEFAULT_CONTEXT_BUDGET_BYTES),
+        // A retry is briefed with the operator's recorded answers from the
+        // prior attempt's rejected disposition, so it never re-raises the
+        // questions that disposition settled.
+        operator_guidance: context.rejected_dispositions.get(member_id).cloned(),
     })
 }
 
