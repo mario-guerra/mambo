@@ -512,15 +512,26 @@ fn repin(target_refs: &[String], commit: &str) -> Vec<String> {
 }
 
 /// The member's declared targets: the program's targets with the first
-/// target's paths replaced by the member's published ticket path — the
-/// path intake lints and the planner briefs the architect from.
+/// target's paths set to the member's published ticket FOLLOWED by the
+/// program's own declared paths. Path order is load-bearing: `paths[0]`
+/// is the canonical declared ticket (lint, N7a parent derivation), while
+/// the program paths — the epic and whatever else the operator declared —
+/// ride along so the member's source context carries the program's
+/// ratified ground truth instead of bouncing every contextual question
+/// back to the operator.
 fn member_targets(
     program: &contracts::ProgramRequestEnvelope,
     ticket_path: &str,
 ) -> Vec<contracts::RequestTarget> {
     let mut targets = program.targets.clone();
     if let Some(first) = targets.first_mut() {
-        first.paths = Some(vec![ticket_path.to_owned()]);
+        let mut paths = vec![ticket_path.to_owned()];
+        for path in first.paths.iter().flatten() {
+            if path != ticket_path {
+                paths.push(path.clone());
+            }
+        }
+        first.paths = Some(paths);
     }
     targets
 }
@@ -702,6 +713,45 @@ mod tests {
         let repinned = repin(&refs, &"b".repeat(40));
         assert_eq!(repinned[0], format!("owner/repo@{}", "b".repeat(40)));
         assert_eq!(repinned[1], "malformed-no-separator");
+    }
+
+    /// A member's declared paths lead with its published ticket and then
+    /// carry the program's own declared paths, deduplicated, so the
+    /// member's source context includes the program's ground truth.
+    #[test]
+    fn member_targets_lead_with_the_ticket_and_append_program_paths() {
+        let program: contracts::ProgramRequestEnvelope =
+            serde_json::from_value(serde_json::json!({
+                "schema_version": "program-request.v0",
+                "id": PROGRAM,
+                "created_at": "2026-12-02T12:00:00Z",
+                "type": "program",
+                "requester": {"principal": "operator", "kind": "human"},
+                "purpose": "Produce a PRD",
+                "targets": [{
+                    "repo": "fixture/repo",
+                    "ref": "HEAD",
+                    "paths": [
+                        "docs/tickets/program-20/epic.md",
+                        "docs/tickets/program/MAMBO-1-01.md",
+                    ],
+                }],
+                "outcome": "A ratified PRD",
+                "risk": {"tier": "T1", "reversibility": "reversible"},
+                "authority": {"max_credential_ttl_seconds": 300},
+                "budgets": {"wall_time_seconds": 3600, "cost_usd": 40.0},
+                "execution_profile": {"plane_requirements": ["linux-container"]},
+                "rollout_profile": "plan-only",
+            }))
+            .expect("typed program envelope");
+        let targets = member_targets(&program, "docs/tickets/program/MAMBO-1-01.md");
+        assert_eq!(
+            targets[0].paths.as_deref().expect("paths"),
+            [
+                "docs/tickets/program/MAMBO-1-01.md".to_owned(),
+                "docs/tickets/program-20/epic.md".to_owned(),
+            ]
+        );
     }
 
     /// Only a parked or complete program lets the dispatch workflow stop.
