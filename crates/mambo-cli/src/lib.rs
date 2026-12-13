@@ -2670,6 +2670,22 @@ fn escalation_resolve_command(
                          with `mambo runs show {request_id}`"
                     );
                 }
+                Some(ResumeKind::DecompositionRework) => {
+                    println!(
+                        "dispatched the one bounded decomposition rework run {}; the \
+                         disposition is threaded as the rejection note; watch with \
+                         `mambo runs show {request_id}`",
+                        dag::decomposition_rework_run_key(request_id)
+                    );
+                }
+                Some(ResumeKind::DecompositionReworkExhausted) => {
+                    println!(
+                        "the one bounded decomposition rework run {} was already spent; \
+                         the resolution is recorded and nothing dispatches — resubmit the \
+                         program with a revised epic",
+                        dag::decomposition_rework_run_key(request_id)
+                    );
+                }
                 None => {}
             }
             ExitCode::SUCCESS
@@ -2703,6 +2719,15 @@ pub enum ResumeKind {
     ReviewBudget,
     /// The gap #74 answer-in-place planning resume at the revise stage.
     PlanRevise,
+    /// The bounded decomposition rework run a rejected critique-gate
+    /// decomposition escalation dispatches, with the disposition threaded
+    /// as the rejection note (same run Gate D rejection would dispatch).
+    DecompositionRework,
+    /// A rejected decomposition escalation whose one bounded rework run
+    /// was already spent: the resolution is recorded (the escalation is
+    /// closed) but nothing dispatches — the remedy is resubmitting the
+    /// program with a revised epic.
+    DecompositionReworkExhausted,
 }
 
 /// Pure fail-closed validation of the grant flag (gap #73): it pairs only
@@ -3053,6 +3078,46 @@ pub async fn resolve_escalation_inner(
                 ));
             }
         }
+        // Crash-window recovery for the decomposition rework: a rejected
+        // resolution citing exactly this document that resolves a
+        // critique-gate decomposition escalation means a prior run appended
+        // the resolution but may have died before enqueuing the bounded
+        // rework run. Re-enqueue it (the run key is deterministic, so a
+        // duplicate enqueue attaches to the existing run) instead of
+        // refusing.
+        if decision == EscalationDecision::Reject
+            && status == OutcomeStatus::Rejected
+            && let Some(resolution) = latest.disposition()
+            && resolution.artifact_digest == artifact_store::digest(disposition_bytes)
+            && decomposition_resolved_escalation(&records, resolution.resolves_evidence_seq)
+        {
+            // A rework-exhausted resolution recorded no dispatch intent:
+            // the re-run must not dispatch either (the spent run key would
+            // only be attached to, never executed).
+            let exhausted = match &latest {
+                LatestEnvelope::V2(envelope) => {
+                    envelope.outcome.measures.iter().flatten().any(|measure| {
+                        measure.starts_with(DECOMPOSITION_REWORK_EXHAUSTED_MEASURE_PREFIX)
+                    })
+                }
+                _ => false,
+            };
+            if exhausted {
+                return Ok((
+                    resolution.artifact_digest.clone(),
+                    latest_record.seq,
+                    Some(ResumeKind::DecompositionReworkExhausted),
+                ));
+            }
+            let inputs = dag::prepare_decomposition_rework(pool, &records).await?;
+            let note = decomposition_rework_note(disposition_bytes)?;
+            dag::dispatch_decomposition_rework(pool, request_id, &inputs, note).await?;
+            return Ok((
+                resolution.artifact_digest.clone(),
+                latest_record.seq,
+                Some(ResumeKind::DecompositionRework),
+            ));
+        }
         return Err(CommandFailure::new(format!(
             "latest evidence outcome is {}, expected escalated; nothing to resolve",
             status.as_str()
@@ -3277,6 +3342,60 @@ pub async fn resolve_escalation_inner(
         None => None,
     };
 
+    // A critique-gate decomposition escalation parks no DAG, so Gate D's
+    // rejection verb cannot reach it. A reject here dispatches the same
+    // single bounded rework run a Gate D rejection would, with the
+    // disposition threaded as the rejection note; an accept has nothing to
+    // resume and fails closed. Every durable input the dispatch needs is
+    // recovered BEFORE the CAS write: a chain that cannot supply them must
+    // refuse rather than strand a recorded rejection it cannot honor.
+    let decomposition_rework_inputs = match &latest {
+        LatestEnvelope::V0(envelope)
+            if envelope.provenance.workflow_version
+                == orchestration::decomposition::DECOMPOSITION_WORKFLOW_VERSION =>
+        {
+            if decision == EscalationDecision::Accept {
+                return Err(CommandFailure::new(
+                    "an escalated decomposition terminal has nothing to resume — reject it \
+                     with a rework disposition instead (one bounded rework run follows)",
+                ));
+            }
+            let rework_spent = dag::decomposition_rework_dispatched(&records)
+                .map_err(CommandFailure::new)?
+                || records.iter().any(|record| {
+                    serde_json::from_slice::<EvidenceEnvelopeV2>(&record.envelope)
+                        .ok()
+                        .filter(|envelope| contracts::declares_v2_shape(&envelope.schema_version))
+                        .and_then(|envelope| {
+                            envelope
+                                .outcome
+                                .disposition
+                                .map(|disposition| (envelope.outcome.status, disposition))
+                        })
+                        .is_some_and(|(status, disposition)| {
+                            status == OutcomeStatus::Rejected
+                                && decomposition_resolved_escalation(
+                                    &records,
+                                    disposition.resolves_evidence_seq,
+                                )
+                        })
+                });
+            decomposition_rework_note(disposition_bytes)?;
+            if rework_spent {
+                // The one bounded rework is spent: the resolution is still
+                // recorded (an escalation always gets its accountable
+                // disposition, mirroring Gate D's second rejection), but
+                // nothing dispatches — the remedy is program resubmission.
+                Some(DecompositionReworkPlan::Exhausted)
+            } else {
+                Some(DecompositionReworkPlan::Dispatch(Box::new(
+                    dag::prepare_decomposition_rework(pool, &records).await?,
+                )))
+            }
+        }
+        _ => None,
+    };
+
     // CAS first. The store is insert-only: identical bytes already stored
     // under a different provenance or media type keep their original row, so
     // the read-back must verify exact content, text/markdown, and
@@ -3337,6 +3456,21 @@ pub async fn resolve_escalation_inner(
             Some(vec![
                 orchestration::execution::resume::granted_review_budget_measure(),
             ])
+        } else if let Some(plan) = &decomposition_rework_inputs {
+            // The rework disposition is recorded on the resolution itself,
+            // so the chain names what this rejection bought: the one
+            // bounded run, or its exhaustion.
+            Some(vec![match plan {
+                DecompositionReworkPlan::Dispatch(_) => format!(
+                    "decomposition rework dispatched: one bounded run {}",
+                    dag::decomposition_rework_run_key(request_id)
+                ),
+                DecompositionReworkPlan::Exhausted => format!(
+                    "{DECOMPOSITION_REWORK_EXHAUSTED_MEASURE_PREFIX}the one bounded run {} \
+                     was already dispatched; resubmit the program",
+                    dag::decomposition_rework_run_key(request_id)
+                ),
+            }])
         } else {
             effective_grant.map(|granted| {
                 vec![orchestration::execution::resume::granted_review_loops_measure(granted)]
@@ -3415,7 +3549,64 @@ pub async fn resolve_escalation_inner(
         submit_plan_resume(pool, request_uuid, &digest, seq).await?;
         return Ok((digest, seq, Some(ResumeKind::PlanRevise)));
     }
+    match &decomposition_rework_inputs {
+        Some(DecompositionReworkPlan::Dispatch(inputs)) => {
+            let note = decomposition_rework_note(disposition_bytes)?;
+            dag::dispatch_decomposition_rework(pool, request_id, inputs, note).await?;
+            return Ok((digest, seq, Some(ResumeKind::DecompositionRework)));
+        }
+        Some(DecompositionReworkPlan::Exhausted) => {
+            return Ok((digest, seq, Some(ResumeKind::DecompositionReworkExhausted)));
+        }
+        None => {}
+    }
     Ok((digest, seq, None))
+}
+
+/// What a rejected decomposition escalation buys: the one bounded rework
+/// dispatch, or — when that run was already spent — a recorded resolution
+/// with nothing to dispatch.
+enum DecompositionReworkPlan {
+    Dispatch(Box<dag::DecompositionReworkInputs>),
+    Exhausted,
+}
+
+/// The measure prefix a rework-exhausted resolution records, read back by
+/// the crash-window recovery so a re-run never re-dispatches a spent run.
+const DECOMPOSITION_REWORK_EXHAUSTED_MEASURE_PREFIX: &str = "decomposition rework exhausted: ";
+
+/// True when the record at `resolves_evidence_seq` is a declared-v0
+/// escalated decomposition terminal — the crash-window recovery predicate
+/// for re-submitting the bounded decomposition rework run after a reject
+/// whose dispatch died between the evidence append and the enqueue.
+fn decomposition_resolved_escalation(
+    records: &[evidence::EvidenceRecord],
+    resolves_evidence_seq: u64,
+) -> bool {
+    records
+        .iter()
+        .find(|record| u64::try_from(record.seq) == Ok(resolves_evidence_seq))
+        .and_then(|record| {
+            serde_json::from_slice::<EvidenceEnvelope>(&record.envelope)
+                .ok()
+                .filter(|envelope| envelope.schema_version == contracts::EVIDENCE_SCHEMA_VERSION)
+        })
+        .is_some_and(|envelope| {
+            envelope.outcome.status == OutcomeStatus::Escalated
+                && envelope.provenance.workflow_version
+                    == orchestration::decomposition::DECOMPOSITION_WORKFLOW_VERSION
+        })
+}
+
+/// The disposition document as the rework run's rejection note: the
+/// tickets stage consumes it as text, so it must be UTF-8.
+fn decomposition_rework_note(disposition_bytes: &[u8]) -> Result<&str, CommandFailure> {
+    std::str::from_utf8(disposition_bytes).map_err(|_| {
+        CommandFailure::new(
+            "the disposition document must be UTF-8 text; the rework run threads it as \
+             the rejection note",
+        )
+    })
 }
 
 /// True when the record at `resolves_evidence_seq` is a declared-v2

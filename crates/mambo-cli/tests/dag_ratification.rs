@@ -39,10 +39,10 @@ use artifact_store::{ArtifactStore, Provenance as ArtifactProvenance};
 use chrono::Utc;
 use contracts::program_dag::{DagEdge, DagTicket, PROGRAM_DAG_SCHEMA_VERSION, ProgramDagManifest};
 use contracts::{
-    EVIDENCE_SCHEMA_VERSION, Economics, EvidenceConsumptionV2, EvidenceEnvelope, EvidenceOutcome,
-    OutcomeStatus, PROGRAM_EVIDENCE_SCHEMA_VERSION, PolicyRecord, ProgramEvidenceEnvelope,
-    ProgramStageName, ProgramStageRecord, Provenance, RiskTier, StageKind, StageName, StageRecord,
-    StageVerdict, VerdictKind,
+    EVIDENCE_SCHEMA_VERSION, Economics, EscalationRecord, EvidenceConsumptionV2, EvidenceEnvelope,
+    EvidenceOutcome, OutcomeStatus, PROGRAM_EVIDENCE_SCHEMA_VERSION, PolicyRecord,
+    ProgramEvidenceEnvelope, ProgramStageName, ProgramStageRecord, Provenance, RiskTier, StageKind,
+    StageName, StageRecord, StageVerdict, VerdictKind,
 };
 use evidence::EvidenceStore;
 use orchestration::decomposition::{
@@ -484,24 +484,60 @@ async fn park_fixture_program(pool: &PgPool) -> Parked {
         pool,
         "# PRD: fixture widget\n\n- P0: The factory persists durable evidence.\n",
         |ticket| format!("# {} {}\n\nFixture ticket body.\n", ticket.id, ticket.title),
+        parked_terminal,
     )
     .await
+}
+
+/// The same durable Gate P history, but the decomposition terminal
+/// ESCALATED at the critique gate — nothing parked, no DAG to ratify.
+async fn escalated_fixture_program(pool: &PgPool) -> Parked {
+    park_program(
+        pool,
+        "# PRD: fixture widget\n\n- P0: The factory persists durable evidence.\n",
+        |ticket| format!("# {} {}\n\nFixture ticket body.\n", ticket.id, ticket.title),
+        escalated_terminal,
+    )
+    .await
+}
+
+/// A decomposition terminal that escalated at the critique gate after the
+/// bounded revise loop plateaued — the fixture for the escalation-resolve
+/// rework path.
+fn escalated_terminal(tree_ref: &str) -> EvidenceEnvelope {
+    let mut terminal = parked_terminal(tree_ref);
+    terminal.outcome = EvidenceOutcome {
+        status: OutcomeStatus::Escalated,
+        acceptance_basis: None,
+        measures: None,
+        escalation: Some(EscalationRecord {
+            gate: "critique".to_owned(),
+            iterations: 4,
+            defects: vec!["formal models prove invariants by construction".to_owned()],
+        }),
+    };
+    terminal
 }
 
 /// The same parked chain, but the ratified requirements document names
 /// invariants and every ticket stamps the ones it upholds (MAMBO-3-66).
 async fn park_stamped_program(pool: &PgPool) -> Parked {
-    park_program(pool, STAMPED_PRD, |ticket| {
-        let stamp = if ticket.id == "MAMBO-839-003" {
-            "INV-2"
-        } else {
-            "INV-1"
-        };
-        format!(
-            "# {} {}\n\nInvariants:\n- {stamp}\n\nFixture ticket body.\n",
-            ticket.id, ticket.title
-        )
-    })
+    park_program(
+        pool,
+        STAMPED_PRD,
+        |ticket| {
+            let stamp = if ticket.id == "MAMBO-839-003" {
+                "INV-2"
+            } else {
+                "INV-1"
+            };
+            format!(
+                "# {} {}\n\nInvariants:\n- {stamp}\n\nFixture ticket body.\n",
+                ticket.id, ticket.title
+            )
+        },
+        parked_terminal,
+    )
     .await
 }
 
@@ -518,6 +554,7 @@ async fn park_program(
     pool: &PgPool,
     prd: &str,
     ticket_body: impl Fn(&DagTicket) -> String,
+    terminal: impl Fn(&str) -> EvidenceEnvelope,
 ) -> Parked {
     let artifacts = ArtifactStore::new(pool.clone());
     let prd_ref = artifacts
@@ -583,9 +620,9 @@ async fn park_program(
         .await
         .expect("gate p history appends");
     evidence
-        .append(&serde_json::to_vec(&parked_terminal(&tree_ref)).expect("terminal serializes"))
+        .append(&serde_json::to_vec(&terminal(&tree_ref)).expect("terminal serializes"))
         .await
-        .expect("parked terminal appends");
+        .expect("decomposition terminal appends");
     Parked { prd_ref, tree_ref }
 }
 
@@ -832,6 +869,172 @@ async fn rejection_buys_one_noted_rework_run_then_escalates() {
     assert!(stdout.contains("dag-ratification"), "{stdout}");
 
     std::fs::remove_file(&note_path).ok();
+    pool.close().await;
+    drop_scratch(&scratch).await;
+}
+
+// ---------------------------------------------------------------------
+// A critique-gate decomposition escalation parks no DAG: rejecting it via
+// `mambo escalation resolve` dispatches the same one bounded rework run a
+// Gate D rejection would, with the disposition threaded as the note; an
+// accept has nothing to resume and fails closed; and a crash between the
+// resolution append and the enqueue is recoverable by re-running the
+// identical resolve.
+// ---------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
+async fn rejected_decomposition_escalation_dispatches_the_bounded_rework() {
+    let scratch = provision().await;
+    let pool = fresh_pool(&scratch).await;
+    let escalated = escalated_fixture_program(&pool).await;
+
+    let disposition_path = std::env::temp_dir().join(format!(
+        "mambo-decomp-disposition-{}-{}.md",
+        std::process::id(),
+        Uuid::now_v7().simple()
+    ));
+    let disposition =
+        "# Disposition\n\nModel the violating inputs; prove the behavior rejects them.\n";
+    std::fs::write(&disposition_path, disposition).expect("disposition file");
+    let records_before = evidence_record_count(&pool).await;
+
+    // Accept has nothing to resume: refused fail-closed, nothing written.
+    let accepted = mambo(
+        &scratch,
+        &[
+            "escalation",
+            "resolve",
+            PROGRAM_ID,
+            "--decision",
+            "accept",
+            "--approver",
+            APPROVER,
+            "--disposition-file",
+            disposition_path.to_str().unwrap(),
+            "--summary",
+            "the generated models are acceptable as-is",
+        ],
+    );
+    assert!(
+        !accepted.status.success(),
+        "accepting an escalated decomposition terminal must fail closed"
+    );
+    assert!(
+        stderr_of(&accepted).contains("nothing to resume"),
+        "{}",
+        stderr_of(&accepted)
+    );
+    assert_eq!(evidence_record_count(&pool).await, records_before);
+
+    // Reject records the resolution and dispatches the one bounded rework.
+    let reject_args = [
+        "escalation",
+        "resolve",
+        PROGRAM_ID,
+        "--decision",
+        "reject",
+        "--approver",
+        APPROVER,
+        "--disposition-file",
+        disposition_path.to_str().unwrap(),
+        "--summary",
+        "the formal models prove their invariants by construction",
+    ];
+    let output = mambo(&scratch, &reject_args);
+    assert!(
+        output.status.success(),
+        "reject resolve failed: {}",
+        stderr_of(&output)
+    );
+    let stdout = stdout_of(&output);
+    assert!(
+        stdout.contains("--decomposition-retry-1"),
+        "the rework dispatch is named: {stdout}"
+    );
+    assert_eq!(evidence_record_count(&pool).await, records_before + 1);
+    let rework_key = format!("{PROGRAM_ID}--decomposition-retry-1");
+    let rework = run_state::RunStateStore::Postgres(pool.clone())
+        .find(&rework_key)
+        .await
+        .expect("run-state read")
+        .expect("the rework run is enqueued");
+    assert_eq!(
+        rework.workflow,
+        run_state::WorkflowKind::ProgramDecomposition
+    );
+    assert_eq!(
+        rework.payload["request"]["rejection_note"],
+        json!(disposition),
+        "the disposition rides the rework request as the rejection note"
+    );
+    assert_eq!(
+        rework.payload["request"]["prd_ref"],
+        json!(escalated.prd_ref)
+    );
+    assert_eq!(
+        rework.payload["request"]["target_refs"],
+        json!([TARGET_REF])
+    );
+    assert_eq!(
+        rework.payload["request"]["request"]["id"],
+        json!(PROGRAM_ID),
+        "the dispatch starts from the recovered program envelope"
+    );
+
+    // Crash-window recovery: the resolution was appended but the enqueue
+    // died. Re-running the identical resolve re-dispatches idempotently
+    // and appends no further evidence.
+    sqlx::query("DELETE FROM run_state WHERE run_key = $1")
+        .bind(&rework_key)
+        .execute(&pool)
+        .await
+        .expect("simulate the lost enqueue");
+    let rerun = mambo(&scratch, &reject_args);
+    assert!(
+        rerun.status.success(),
+        "crash-window re-run failed: {}",
+        stderr_of(&rerun)
+    );
+    assert!(
+        stdout_of(&rerun).contains("--decomposition-retry-1"),
+        "{}",
+        stdout_of(&rerun)
+    );
+    assert_eq!(evidence_record_count(&pool).await, records_before + 1);
+    assert!(
+        run_state::RunStateStore::Postgres(pool.clone())
+            .find(&rework_key)
+            .await
+            .expect("run-state read")
+            .is_some(),
+        "the rework run is re-enqueued"
+    );
+
+    // The rework run escalates again: the one bounded run is spent. A
+    // further reject still records its accountable resolution (the
+    // escalation closes) but dispatches nothing, and says so.
+    EvidenceStore::new(pool.clone())
+        .append(
+            &serde_json::to_vec(&escalated_terminal(&escalated.tree_ref))
+                .expect("terminal serializes"),
+        )
+        .await
+        .expect("second escalation appends");
+    let exhausted = mambo(&scratch, &reject_args);
+    assert!(
+        exhausted.status.success(),
+        "rework-exhausted reject failed: {}",
+        stderr_of(&exhausted)
+    );
+    let stdout = stdout_of(&exhausted);
+    assert!(
+        stdout.contains("already spent") && stdout.contains("resubmit the program"),
+        "{stdout}"
+    );
+    assert_eq!(evidence_record_count(&pool).await, records_before + 3);
+
+    std::fs::remove_file(&disposition_path).ok();
     pool.close().await;
     drop_scratch(&scratch).await;
 }

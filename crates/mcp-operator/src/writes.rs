@@ -660,6 +660,12 @@ impl Operator {
                         json!({ "kind": "review-budget" })
                     }
                     Some(mambo_cli::ResumeKind::PlanRevise) => json!({ "kind": "plan-revise" }),
+                    Some(mambo_cli::ResumeKind::DecompositionRework) => {
+                        json!({ "kind": "decomposition-rework" })
+                    }
+                    Some(mambo_cli::ResumeKind::DecompositionReworkExhausted) => {
+                        json!({ "kind": "decomposition-rework-exhausted" })
+                    }
                 };
                 let reason = format!(
                     "{} escalation of {request_id}; disposition {artifact_digest}",

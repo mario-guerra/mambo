@@ -1134,6 +1134,105 @@ async fn reject_dag_inner(
     ))
 }
 
+/// Everything the bounded decomposition rework dispatch needs, recovered
+/// from the durable chain BEFORE any evidence write — a chain that cannot
+/// supply these must refuse the rework instead of stranding a recorded
+/// rejection it cannot honor.
+pub(crate) struct DecompositionReworkInputs {
+    program: ProgramRequestEnvelope,
+    target_refs: Vec<String>,
+    prd_ref: String,
+    prior_model_spend_usd: f64,
+}
+
+/// Recovers the rework-dispatch inputs from the chain's durable records:
+/// the admitted program envelope (Gate P history), the latest
+/// decomposition terminal's target refs, the consumed ratified-PRD digest,
+/// and the spend already accrued. Shared by Gate D rejection (parked DAG)
+/// and the escalation-resolve rework path (critique-gate escalation, which
+/// parks nothing).
+pub(crate) async fn prepare_decomposition_rework(
+    pool: &sqlx::PgPool,
+    records: &[EvidenceRecord],
+) -> Result<DecompositionReworkInputs, CommandFailure> {
+    let history = parse_mixed_chain(records).map_err(CommandFailure::new)?;
+    let terminal = history
+        .iter()
+        .rev()
+        .find_map(|record| match &record.envelope {
+            ChainEnvelope::Planning(envelope)
+                if envelope.provenance.workflow_version == DECOMPOSITION_WORKFLOW_VERSION =>
+            {
+                Some(envelope.as_ref())
+            }
+            ChainEnvelope::Planning(_) | ChainEnvelope::Program(_) | ChainEnvelope::Resolution => {
+                None
+            }
+        })
+        .ok_or_else(|| {
+            CommandFailure::new(
+                "the chain records no decomposition terminal; there is no rework to dispatch"
+                    .to_owned(),
+            )
+        })?;
+    let target_refs = terminal
+        .provenance
+        .target_refs
+        .clone()
+        .filter(|refs| !refs.is_empty())
+        .ok_or_else(|| {
+            CommandFailure::new(
+                "the decomposition terminal records no target refs; the rework dispatch \
+                 cannot pin the checkout"
+                    .to_owned(),
+            )
+        })?;
+    let artifacts = ArtifactStore::new(pool.clone());
+    let program = recover_program_envelope(&program_records(&history), &artifacts).await?;
+    let prd_ref = chain_prd_ref(&history).map_err(CommandFailure::new)?;
+    let prior_model_spend_usd = chain_spend_usd(&history);
+    Ok(DecompositionReworkInputs {
+        program,
+        target_refs,
+        prd_ref,
+        prior_model_spend_usd,
+    })
+}
+
+/// True when the chain already spent its one bounded decomposition rework:
+/// a prior Gate D rejection record dispatched it (its run key is taken),
+/// so a further dispatch could only attach to that run and never execute.
+pub(crate) fn decomposition_rework_dispatched(records: &[EvidenceRecord]) -> Result<bool, String> {
+    let history = parse_mixed_chain(records)?;
+    Ok(prior_dag_rejections(&history) >= 1)
+}
+
+/// Dispatches the single bounded rework decomposition run from recovered
+/// inputs. The run key is `{id}--decomposition-retry-1`, so a repeat after
+/// a crash is idempotent (the admission write's uniqueness).
+pub(crate) async fn dispatch_decomposition_rework(
+    pool: &sqlx::PgPool,
+    request_id: &str,
+    inputs: &DecompositionReworkInputs,
+    note: &str,
+) -> Result<crate::run_submit::SubmitDisposition, CommandFailure> {
+    dispatch_decomposition_retry(
+        pool,
+        request_id,
+        &inputs.program,
+        &inputs.target_refs,
+        &inputs.prd_ref,
+        inputs.prior_model_spend_usd,
+        note,
+    )
+    .await
+}
+
+/// The rework run key for `request_id` — named in operator-facing messages.
+pub(crate) fn decomposition_rework_run_key(request_id: &str) -> String {
+    format!("{request_id}{DECOMPOSITION_RETRY_SUFFIX}")
+}
+
 /// Enqueues the single bounded rework decomposition run for the run-state
 /// engine, mirroring the Gate P dispatch payloads exactly, plus the
 /// rejection note the tickets stage consumes in its deterministic
