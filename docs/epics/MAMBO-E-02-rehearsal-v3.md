@@ -32,10 +32,18 @@ passed review. v3's defining requirement is therefore:
    on every subsequent member. No member after 01 may merge on
    probabilistic review alone. (v2 lesson: the v2 product's 91 tests never
    ran deterministically because registration happened after the fact.)
-3. **A designated final member performs live validation:** scripted live
-   probes against the real realtime provider plus an operator-run checklist
-   (camera, mic, screen-share, cost cutoff, failure surfaces), with results
-   committed as evidence. The program is not done until this member merges.
+3. **A designated final member delivers live validation — commit-only.**
+   The member's deliverable is the validation *tooling*: scripted live
+   probes against the real realtime provider (credentials supplied by the
+   operator via environment at run time, never required for merge), an
+   operator runbook, and a checklist covering camera, mic, screen-share,
+   cost cutoff, and failure surfaces. Its acceptance criteria must be
+   satisfiable entirely by committed files and commands runnable in the
+   execution plane (probe tooling verified via dry-run/mock mode); no
+   acceptance criterion may depend on operator-held credentials, physical
+   hardware, or out-of-band participation. The operator then executes the
+   runbook and commits the results to `docs/reports/rehearsal-v3/`; the
+   program's completion claim rests on that committed evidence.
 4. **Shared-artifact ownership:** the product README and any cross-member
    artifact have a named owning member per phase; the final member's
    checklist includes verifying the README truthfully describes the shipped
@@ -58,6 +66,32 @@ richest statement of personas, risks, and UX requirements; the v3 PM stage
 should treat it as prior art — inherit what was ratified, improve where
 v2's Gate D rulings pointed, and re-state (not reference) anything
 load-bearing.
+
+## Architect guidance (binding; from program 01a2716e escalations)
+
+A prior decomposition of this epic escalated twice at the critique gate.
+These rulings are binding on the next decomposition:
+
+1. **Formal models must exercise failure paths.** A model whose constants
+   or state domains make violating states unreachable (e.g. a request
+   generator that never produces an oversized request, a config fixed to
+   valid values, a tautological conjunct) verifies nothing. The state
+   space must include the violating inputs; the invariant must hold
+   because the modeled behavior *rejects* them. `formal: required` is
+   never downgraded.
+2. **Spend lifecycle must make evaluation reachable.** Define the
+   settlement of the realtime reservation explicitly: session end releases
+   or settles the reservation *before* evaluation runs, from a trusted
+   usage source; the nominal interview flow must terminate with an
+   evaluation report. Model the stuck-reservation failure path formally.
+3. **Capability chains must survive their own contract.** If evaluation
+   retry requires a continuation capability, session end must return that
+   successor (or a recovery endpoint must reissue the chain head). Define
+   client recovery for a consumed-nonce/lost-response window — the server
+   must offer a path to rediscover the current chain head. Model the
+   lost-response path formally.
+4. **Live validation is commit-only** per non-negotiable 3 above: tooling
+   and runbook merge; the operator executes and commits results.
 
 ## Constraints for decomposition
 
