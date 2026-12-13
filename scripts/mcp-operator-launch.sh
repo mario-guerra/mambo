@@ -44,8 +44,8 @@ export FACTORY_WRITER_DATABASE_URL="postgres://factory_writer:${FACTORY_WRITER_P
 # Principal must match a declared id in config/identity.v1.toml.
 export MAMBO_OPERATOR_PRINCIPAL="${MAMBO_OPERATOR_PRINCIPAL:-operator/mario-guerra}"
 export MAMBO_ROUTING_TABLE_PATH="${MAMBO_ROUTING_TABLE_PATH:-$REPO_ROOT/config/routing.v2.toml}"
-# Write verbs that dispatch through Restate (retry_execution etc.).
-export MAMBO_RESTATE_INGRESS_URL="${MAMBO_RESTATE_INGRESS_URL:-http://127.0.0.1:8080}"
+# Write verbs (retry_execution etc.) enqueue run_state rows directly via
+# the writer database URL above (ADR-0014 S2); no ingress URL is needed.
 
 # config/ and checkout-root resolution derive from the server's cwd.
 cd "$REPO_ROOT"

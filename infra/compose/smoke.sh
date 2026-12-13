@@ -25,7 +25,8 @@ retry "factory_writer cannot connect" \
   docker compose exec -T postgres sh -ec \
   'PGPASSWORD="$FACTORY_WRITER_PASSWORD" psql -h 127.0.0.1 -U factory_writer -d factory -Atqc "SELECT current_user" | grep -qx factory_writer'
 
-retry "Restate admin API did not answer" \
-  docker compose exec -T postgres wget -qO /dev/null http://restate:9070/health
+retry "run_state table is unreachable (run mambo migrate?)" \
+  docker compose exec -T postgres sh -ec \
+  'PGPASSWORD="$FACTORY_WRITER_PASSWORD" psql -h 127.0.0.1 -U factory_writer -d factory -Atqc "SELECT count(*) >= 0 FROM run_state" | grep -qx t'
 
 echo "control-plane smoke check passed"

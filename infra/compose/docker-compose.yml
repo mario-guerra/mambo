@@ -32,30 +32,12 @@ services:
     networks:
       - control-plane
 
-  restate:
-    image: restatedev/restate:1.8.1
-    command: ["--node-name", "${RESTATE_NODE_NAME:-mambo-control-plane}"]
-    environment:
-      # Planning-stage handlers currently hold the SDK connection driver
-      # through synchronous model calls, so unanswered h2 keepalive pings
-      # must not kill the connection before a long call returns (observed
-      # live: program-20 decomposition wedged at the default 20s timeout).
-      RESTATE_WORKER__INVOKER__HTTP2_KEEP_ALIVE_TIMEOUT: "15m"
-    volumes:
-      - restate-data:/restate-data
-    ports:
-      - "127.0.0.1:8080:8080"
-      - "127.0.0.1:9070:9070"
-    healthcheck:
-      test: ["CMD", "curl", "-sf", "http://127.0.0.1:9070/health"]
-      interval: 2s
-      timeout: 3s
-      retries: 30
-    networks:
-      - control-plane
+  # Restate was decommissioned 2026-12-13 per ADR-0014 §S2: the Postgres
+  # run-state table + mambo-engine resume loop replaced it. The final
+  # restate-data volume is archived at .tmp/archives/restate-data-final-*.tar.gz.
 
   # Persistent admission service (SALSA-2-12 N2): admits envelopes and
-  # initiates the plan workflow on Restate in the same atomic step.
+  # enqueues the run row in the same transaction (ADR-0014 S2).
   intake:
     build:
       context: ../..
@@ -65,7 +47,6 @@ services:
       MAMBO_REPOSITORY_SLUG: ${MAMBO_REPOSITORY_SLUG:-mario-guerra/mambo}
       MAMBO_REPOSITORY_PATH: /srv/repo
       MAMBO_CONFIG_ROOT: /srv/repo
-      MAMBO_RESTATE_INGRESS_URL: http://restate:8080
       MAMBO_INTAKE_BIND_ADDR: 0.0.0.0
       MAMBO_INTAKE_PORT: "3000"
       # SALSA-3-12: durable admission records via the runtime writer role.
@@ -83,8 +64,6 @@ services:
       timeout: 3s
       retries: 30
     depends_on:
-      restate:
-        condition: service_healthy
       postgres:
         condition: service_healthy
     networks:
@@ -148,8 +127,9 @@ services:
       MAMBO_ALERTER_SPEND_WARN_FRACTION: ${MAMBO_ALERTER_SPEND_WARN_FRACTION:-}
       MAMBO_ALERTER_BACKUP_MANIFEST_PATH: ${MAMBO_ALERTER_BACKUP_MANIFEST_PATH:-}
       MAMBO_ALERTER_BACKUP_MAX_AGE_SECS: ${MAMBO_ALERTER_BACKUP_MAX_AGE_SECS:-}
-      # MAMBO-5-05: the failed-invocation check reads Restate introspection.
-      MAMBO_ALERTER_RESTATE_ADMIN_URL: http://restate:9070
+      # ADR-0014 S2: the stuck-run check reads the run_state table via the
+      # database URL above; the Restate introspection hook is retired.
+      MAMBO_ALERTER_STUCK_RUN_THRESHOLD_SECS: ${MAMBO_ALERTER_STUCK_RUN_THRESHOLD_SECS:-}
     volumes:
       - ../..:/srv/repo:ro
       - alerter-alerts:/var/lib/mambo/alerts
@@ -235,8 +215,6 @@ networks:
 volumes:
   postgres-data:
     name: fab-control-plane_postgres-data  # pre-rename volume; holds the P1 evidence chain — never recreate
-  restate-data:
-    name: fab-control-plane_restate-data
   verification-logs:
     name: fab-control-plane_verification-logs
   # Alerter state journal and local alerts sink (new in SALSA-3-20).

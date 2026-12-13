@@ -1,12 +1,14 @@
 # Control-plane development stack
 
 This Compose project starts the control-plane dependencies: PostgreSQL 16
-and Restate, plus the intake, verify-chain, alerter, backup, and dashboard
-services. The workflow endpoint itself is a supervised **host process**
-(ADR-0014 S1), not a container — see *Host endpoint supervision (launchd)*
-below. The diagnostics trace plane (Jaeger + OTel collector) was cut per
-ADR-0014 S3; OTLP export stays compiled in and re-enables by setting
-`MAMBO_OTLP_ENDPOINT` and pointing it at any OTLP/HTTP collector.
+plus the intake, verify-chain, alerter, backup, and dashboard services.
+The workflow engine itself is a supervised **host process** (ADR-0014
+S1+S2), not a container — see *Host engine supervision (launchd)* below.
+Restate was decommissioned per ADR-0014 S2 in favor of the Postgres
+`run_state` table and the `mambo-engine` resume loop. The diagnostics
+trace plane (Jaeger + OTel collector) was cut per ADR-0014 S3; OTLP export
+stays compiled in and re-enables by setting `MAMBO_OTLP_ENDPOINT` and
+pointing it at any OTLP/HTTP collector.
 
 ## Configure
 
@@ -39,9 +41,9 @@ restart everything with one command from the repository root:
 
 It rebuilds what changed, recreates the containers (a plain
 `docker compose restart` would NOT reload `.env`), restarts the host
-execution endpoint in the required order, verifies the serving build
-identity, and smoke-checks the stack. The manual steps it automates are
-the *Endpoint restart procedure* below.
+workflow engine in the required order, verifies engine liveness, and
+smoke-checks the stack. The manual steps it automates are the *Engine
+restart procedure* below.
 
 No harness ever receives a provider key: the stage container is injected
 with a scoped facade lease token as `MAMBO_STAGE_TOKEN` at container
@@ -66,8 +68,8 @@ cd crates && cargo run -q -p model-gateway --bin probe-openai-direct
 
 ## Bring up and check
 
-Start the default stack, in which PostgreSQL and Restate are reachable only
-inside the Compose network:
+Start the default stack, in which PostgreSQL is reachable only inside the
+Compose network:
 
 ```bash
 docker compose up -d
@@ -86,7 +88,6 @@ docker compose --profile dev up -d
 | Endpoint | Address | Exposure |
 |---|---|---|
 | PostgreSQL (`dev` only) | `127.0.0.1:15432` | Loopback |
-| Restate ingress/admin | `127.0.0.1:8080` / `127.0.0.1:9070` | Loopback |
 | Intake (`POST /requests`) | `127.0.0.1:3000` | Loopback |
 | Dashboard (`GET /`) | `http://127.0.0.1:8088` | Loopback |
 
@@ -98,108 +99,100 @@ only; their precise object grants are applied with the evidence-store schema.
 
 `intake` (SALSA-2-12) makes operator dispatch persistent: it admits request
 envelopes on `127.0.0.1:3000` (bearer `MAMBO_OPERATOR_TOKEN` from `.env`)
-and initiates the plan workflow on Restate in the same atomic step, with
-the repository mounted read-only at `/srv/repo`. The workflow itself is
-served by THE host endpoint (`scripts/execution-endpoint-host.sh`,
-ADR-0014 S1), which registers its deployment with the Restate admin API
-automatically and idempotently on every start. The host endpoint pins its
-working checkouts to the repository `HEAD` at startup; restart it to plan
-commits landed after it came up. Dispatch runs with
-`mambo plan <ticket-file>`.
+and enqueues the run row in the `run_state` table in the same transaction
+(ADR-0014 S2), with the repository mounted read-only at `/srv/repo`. The
+workflow itself is driven by THE host engine (`scripts/engine-host.sh`
+running `mambo-engine`, ADR-0014 S1+S2), a resume loop that polls
+`run_state` and claims a Postgres advisory lock for liveness — there is no
+registration step. The host engine pins its working checkouts to the
+repository `HEAD` at startup; restart it to plan commits landed after it
+came up. Dispatch runs with `mambo plan <ticket-file>`.
 
-## Host endpoint supervision (launchd)
+## Host engine supervision (launchd)
 
-The host endpoint must survive crashes and reboots without a manual step.
-`infra/host/com.mambo.endpoint.plist` is a launchd template that runs
-`scripts/execution-endpoint-host.sh` at login and restarts it on any exit
-(10 s throttle), logging to `.tmp/host-endpoint.log` in the repository.
+The host engine must survive crashes and reboots without a manual step.
+`infra/host/com.mambo.engine.plist` is a launchd template that runs
+`scripts/engine-host.sh` at login and restarts it on any exit
+(10 s throttle), logging to `.tmp/host-engine.log` in the repository.
 
-**Install** (one time, after building the endpoint binary — see
-*Endpoint restart procedure* step 1):
+**Install** (one time, after building the engine binary — see
+*Engine restart procedure* step 1):
 
 ```bash
 REPO_ROOT="$(pwd)"   # run from the repository root
 mkdir -p "$REPO_ROOT/.tmp"
-sed "s|__REPO_ROOT__|$REPO_ROOT|g" infra/host/com.mambo.endpoint.plist \
-  > ~/Library/LaunchAgents/com.mambo.endpoint.plist
-launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.mambo.endpoint.plist
-launchctl print "gui/$(id -u)/com.mambo.endpoint" | grep state
+sed "s|__REPO_ROOT__|$REPO_ROOT|g" infra/host/com.mambo.engine.plist \
+  > ~/Library/LaunchAgents/com.mambo.engine.plist
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.mambo.engine.plist
+launchctl print "gui/$(id -u)/com.mambo.engine" | grep state
 ```
 
 **Restart with a rebuilt binary** (also what `control-plane-up.sh` does
 when the job is installed):
 
 ```bash
-launchctl kickstart -k "gui/$(id -u)/com.mambo.endpoint"
+launchctl kickstart -k "gui/$(id -u)/com.mambo.engine"
 ```
 
 **Uninstall:**
 
 ```bash
-launchctl bootout "gui/$(id -u)/com.mambo.endpoint"
-rm ~/Library/LaunchAgents/com.mambo.endpoint.plist
+launchctl bootout "gui/$(id -u)/com.mambo.engine"
+rm ~/Library/LaunchAgents/com.mambo.engine.plist
 ```
 
-If the stack is down when the job starts, registration fails and launchd
-retries on its throttle interval until Restate answers — no ordering step
-for the operator to remember.
+If the stack is down when the job starts, the database connection fails
+and launchd retries on its throttle interval until Postgres answers — no
+ordering step for the operator to remember. Exactly one engine runs per
+factory: a second instance exits immediately because the Postgres advisory
+lock is already held.
 
-## Endpoint restart procedure (version-skew recovery)
+## Engine restart procedure (version-skew recovery)
 
 > **Quick path:** `./scripts/control-plane-up.sh` from the
 > repository root performs this entire procedure in the correct order —
-> rebuild, recreate, host-endpoint restart, identity verification, smoke
+> rebuild, recreate, host-engine restart, liveness verification, smoke
 > check. It serves cold start and restart alike (a first-ever boot on
 > empty volumes additionally needs the one-time steps under *Configure*
 > and the launchd install above). The manual steps below remain the
 > authoritative reference for debugging a run the script reports as
 > failed.
 
-This is the single authoritative procedure for bringing the registered
-endpoint up to the current source tree (MAMBO-5-05). Run it when the
-CLI's version-skew guard refuses a submission, when an alert reports a
-terminal failed invocation, or after pulling commits that change any wire
-shape. The guard refuses because the serving binary is older than the CLI
-on the wire-compatibility revision; restarting without rebuilding does not
-clear it. One rule the script encodes and manual runs MUST respect:
-containers must be **recreated** (`up -d`), not restarted —
-`docker compose restart` does not reload `.env`.
+This is the single authoritative procedure for bringing the engine up to
+the current source tree. Run it after pulling commits that change workflow
+behavior or any run payload shape, or when `mambo doctor` reports the
+engine lock free. Restarting without rebuilding serves the old binary. One
+rule the script encodes and manual runs MUST respect: containers must be
+**recreated** (`up -d`), not restarted — `docker compose restart` does not
+reload `.env`.
 
-1. **Rebuild the endpoint binary from the current checkout:**
+1. **Rebuild the engine binary from the current checkout:**
 
    ```bash
    cd crates && MAMBO_BUILD_GIT_SHA=$(git -C .. rev-parse HEAD) \
-     cargo build --release -p orchestration --bin planning-endpoint && cd ..
+     cargo build --release -p orchestration --bin mambo-engine && cd ..
    ```
 
-2. **Restart the host endpoint** so the rebuilt binary is the one serving
-   (re-registration is idempotent — an unchanged URI re-registers without
-   error):
+2. **Restart the host engine** so the rebuilt binary is the one running
+   (the advisory lock releases with the old process's connection; the new
+   process claims it on start):
 
    ```bash
-   launchctl kickstart -k "gui/$(id -u)/com.mambo.endpoint"
+   launchctl kickstart -k "gui/$(id -u)/com.mambo.engine"
    ```
 
    Without the launchd job, stop the old process and re-run
-   `./scripts/execution-endpoint-host.sh` by hand.
+   `./scripts/engine-host.sh` by hand.
 
-3. **Verify the serving build identity before declaring the restart
-   complete.** The identity handler is read-only; compare `build_sha` with
-   the SHA you built in step 1:
+3. **Verify liveness before declaring the restart complete.** The engine
+   logs `engine: resume loop up` to `.tmp/host-engine.log` once polling,
+   and `mambo doctor` confirms the run-state table is reachable and the
+   engine advisory lock is held:
 
    ```bash
-   # No Content-Type header: the handler takes no input and the ingress
-   # rejects a non-empty content type on empty-input calls.
-   curl -s -X POST http://127.0.0.1:8080/EndpointIdentity/identity | jq .
-   git rev-parse HEAD
+   tail -5 .tmp/host-engine.log
+   mambo doctor
    ```
-
-   The restart is complete only when `build_sha` equals `git rev-parse
-   HEAD` (a binary built without `MAMBO_BUILD_GIT_SHA` reports `unknown`,
-   which never verifies — rebuild with the arg) and
-   `wire_compat_revision` is at least the CLI's (the CLI prints both in
-   its refusal message). The endpoint also logs the serving identity
-   after registration (`.tmp/host-endpoint.log`).
 
 ## The local golden path (publish without GitHub)
 
@@ -381,10 +374,12 @@ back with `docker compose rm -sf dashboard` — it owns no factory state.
 
 ## Preserved pre-rename volumes
 
-The Compose project is now `mambo-control-plane`, but its three top-level
-volumes are pinned to the existing `fab-control-plane_*` names. Those volumes
-contain the Phase 1 evidence chain, Restate state, and verification logs; never
-recreate or reinitialize them during the rename.
+The Compose project is now `mambo-control-plane`, but its top-level volumes
+are pinned to the existing `fab-control-plane_*` names. Those volumes contain
+the Phase 1 evidence chain and verification logs; never recreate or
+reinitialize them during the rename. (The retired `fab-control-plane_restate-data`
+volume is archived at `.tmp/archives/restate-data-final-*.tar.gz` per
+ADR-0014 S2.)
 
 ### Operator transition procedure
 

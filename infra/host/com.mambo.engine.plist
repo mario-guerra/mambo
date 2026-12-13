@@ -1,40 +1,40 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  launchd supervision for THE workflow endpoint (ADR-0014 S1):
-  scripts/execution-endpoint-host.sh restarted on crash, started at login.
+  launchd supervision for THE workflow engine (ADR-0014 S1+S2):
+  scripts/engine-host.sh restarted on crash, started at login.
 
   This is a TEMPLATE: replace every __REPO_ROOT__ with the absolute path of
   your checkout before installing. Install/uninstall procedure:
-  infra/compose/README.md §"Host endpoint supervision (launchd)".
+  infra/compose/README.md §"Host engine supervision (launchd)".
 
   Contains NO secrets: the script sources gitignored infra/compose/.env.
 -->
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>com.mambo.endpoint</string>
+    <string>com.mambo.engine</string>
     <key>ProgramArguments</key>
     <array>
-        <string>__REPO_ROOT__/scripts/execution-endpoint-host.sh</string>
+        <string>__REPO_ROOT__/scripts/engine-host.sh</string>
     </array>
     <key>WorkingDirectory</key>
     <string>__REPO_ROOT__</string>
     <!-- Restart whenever the process exits, for any reason (crash,
-         registration failure while compose is still booting, kill). -->
+         database unreachable while compose is still booting, kill). -->
     <key>KeepAlive</key>
     <true/>
     <key>RunAtLoad</key>
     <true/>
-    <!-- Back off between restarts so a boot-time registration failure
-         (Restate not up yet) cannot busy-loop. -->
+    <!-- Back off between restarts so a boot-time failure (Postgres not up
+         yet) cannot busy-loop. -->
     <key>ThrottleInterval</key>
     <integer>10</integer>
     <key>StandardOutPath</key>
-    <string>__REPO_ROOT__/.tmp/host-endpoint.log</string>
+    <string>__REPO_ROOT__/.tmp/host-engine.log</string>
     <key>StandardErrorPath</key>
-    <string>__REPO_ROOT__/.tmp/host-endpoint.log</string>
-    <!-- launchd jobs get a minimal PATH; the script needs git and curl. -->
+    <string>__REPO_ROOT__/.tmp/host-engine.log</string>
+    <!-- launchd jobs get a minimal PATH; the script needs git and docker. -->
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key>
