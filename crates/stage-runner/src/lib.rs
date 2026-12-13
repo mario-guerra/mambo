@@ -6,6 +6,7 @@ pub mod checkpoint;
 pub mod declarations;
 pub mod execution;
 pub mod gitops;
+pub mod grounding;
 pub mod harness_spec;
 pub mod mutation;
 pub mod planning_artifact;

@@ -449,7 +449,12 @@ pub fn build_instructions(
             "\n## Finding brief (required)\nAddress each handed review finding \
              by its id. Your closing output must map each finding id \u{2192} \
              what changed \u{2192} how it was verified. Do not skip or merge \
-             findings: every handed finding gets its own line in the map.\n",
+             findings: every handed finding gets its own line in the map.\n\
+             EXCEPTION: a finding carrying an `ungrounded` marker was \
+             disqualified by the deterministic citation-grounding gate (its \
+             cited file or line range does not exist in the reviewed tree). \
+             It is preserved for evidence only: make no change for it and \
+             map it as `ungrounded \u{2014} no action`.\n",
         );
         // Takes repeatedly escalated on commit-count defects: fix agents
         // stacked remediation commits (one even `--allow-empty`) on top of

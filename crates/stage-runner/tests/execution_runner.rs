@@ -431,6 +431,9 @@ enum WorkloadScript {
     CommitAndSucceed,
     /// Write valid review outputs, then exit successfully.
     ReviewAndSucceed,
+    /// Write valid review prose plus the given findings JSON, then exit
+    /// successfully (citation-grounding tests).
+    ReviewWithFindings(&'static str),
     /// Write malformed review findings, then exit successfully.
     BadReviewAndSucceed,
     /// Exit with the given status without touching the workspace.
@@ -693,6 +696,12 @@ impl WorkloadSupervisor for FakeSupervisor {
                     br#"{"verdict": "HOLD", "findings": [{"id": 1}]}"#,
                 )
                 .unwrap();
+            }
+            WorkloadScript::ReviewWithFindings(findings) => {
+                let out = workspace.join(".mambo-stage-output");
+                fs::create_dir_all(&out).unwrap();
+                fs::write(out.join("review.md"), "## Review\nAudited.\n").unwrap();
+                fs::write(out.join("review-findings.json"), findings).unwrap();
             }
             WorkloadScript::BadReviewAndSucceed => {
                 let out = workspace.join(".mambo-stage-output");
@@ -1178,6 +1187,69 @@ fn review_persists_two_exact_artifacts_and_routes_the_verdict() {
     assert_eq!(
         harness.cas.media_types,
         vec!["text/markdown", "application/json"]
+    );
+}
+
+/// Citation grounding (the `.lockedfiles:19-48` incident shape): a HOLD
+/// whose blocking findings cite a nonexistent file and a phantom line
+/// range in a real one-line file is demoted to GO; the findings artifact
+/// preserves both findings verbatim under explicit `ungrounded` markers
+/// and the demotion is an observable lifecycle event.
+#[test]
+fn phantom_cited_hold_is_demoted_to_go_with_marked_findings() {
+    // The reviewed tree (fixture base + patch commit) contains exactly
+    // `base.txt` (1 line) and `patch.txt` (1 line).
+    let findings = r#"{"verdict": "HOLD", "findings": [
+        {"severity": "blocking", "file": "phantom/config.rs", "location": "19-48", "issue": "invented file"},
+        {"severity": "blocking", "file": "patch.txt", "location": "19-48", "issue": "invented lines"}
+    ]}"#;
+    let mut harness = Harness::new("review", WorkloadScript::ReviewWithFindings(findings));
+    let report = harness.run().unwrap();
+
+    // All blocking findings are ungrounded: go-equivalent, no hold burned.
+    assert_eq!(report.verdict, StageVerdict::Go);
+    assert_eq!(report.artifacts[1].name, "review-findings.v1");
+    let persisted = harness.cas.objects[&report.artifacts[1].digest].clone();
+    let value: serde_json::Value = serde_json::from_slice(&persisted).unwrap();
+    // The reviewer's literal verdict stays in evidence; both findings are
+    // preserved (original fields intact) under the explicit marker.
+    assert_eq!(value["verdict"], "HOLD");
+    for (index, detail) in [(0, "invented file"), (1, "invented lines")] {
+        let finding = &value["findings"][index];
+        assert_eq!(finding["issue"], detail);
+        assert!(
+            finding["ungrounded"].as_str().unwrap().contains("demoted"),
+            "finding {index} must carry the ungrounded marker: {finding}"
+        );
+    }
+    // The pathology is observable as a lifecycle event (counts only).
+    assert!(harness.events.0.iter().any(|event| matches!(
+        event,
+        ExecutionEvent::ReviewFindingsUngrounded {
+            blocking: 2,
+            ungrounded: 2,
+            verdict_demoted: true,
+        }
+    )));
+}
+
+/// A grounded HOLD is untouched by citation grounding: same verdict, the
+/// exact findings bytes, and no demotion event.
+#[test]
+fn grounded_hold_passes_citation_grounding_byte_identical() {
+    let findings = r#"{"verdict": "HOLD", "findings": [{"severity": "blocking", "file": "patch.txt", "line": 1, "issue": "real defect"}]}"#;
+    let mut harness = Harness::new("review", WorkloadScript::ReviewWithFindings(findings));
+    let report = harness.run().unwrap();
+
+    assert_eq!(report.verdict, StageVerdict::Hold);
+    assert_eq!(
+        harness.cas.objects[&report.artifacts[1].digest],
+        findings.as_bytes()
+    );
+    assert!(
+        !harness
+            .event_names()
+            .contains(&"review_findings_ungrounded")
     );
 }
 

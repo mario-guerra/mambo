@@ -36,6 +36,7 @@ use crate::archive::ValidatedTree;
 use crate::checkpoint;
 use crate::declarations;
 use crate::gitops;
+use crate::grounding;
 use crate::harness_spec;
 use crate::mutation;
 use crate::planning_artifact;
@@ -212,6 +213,16 @@ pub enum ExecutionEvent {
     VerifyCompleted {
         success: bool,
     },
+    /// Review citation grounding demoted one or more blocking findings
+    /// whose file citations do not exist in the reviewed tree (see
+    /// `crate::grounding`). Counts and the verdict decision only — the
+    /// demoted findings themselves stay verbatim (marked) in the persisted
+    /// `review-findings.v1` artifact, never in an event.
+    ReviewFindingsUngrounded {
+        blocking: u64,
+        ungrounded: u64,
+        verdict_demoted: bool,
+    },
     WorkloadExecTimeout,
     WorkloadExecTerminated,
     SandboxQuiesced {
@@ -312,6 +323,7 @@ impl ExecutionEvent {
             Self::AgentCompleted { .. } => "agent_completed",
             Self::TestCompleted { .. } => "test_completed",
             Self::VerifyCompleted { .. } => "verify_completed",
+            Self::ReviewFindingsUngrounded { .. } => "review_findings_ungrounded",
             Self::WorkloadExecTimeout => "workload_exec_timeout",
             Self::WorkloadExecTerminated => "workload_exec_terminated",
             Self::SandboxQuiesced { .. } => "sandbox_quiesced",
@@ -1662,7 +1674,13 @@ fn execute(
                 requests_served,
             })
         }
-        ExecStage::Review => persist_review_outputs(contract, &workspace, deps, requests_served),
+        ExecStage::Review => persist_review_outputs(
+            contract,
+            &workspace,
+            &checkpoint_baseline,
+            deps,
+            requests_served,
+        ),
         ExecStage::Test | ExecStage::Verify => unreachable!("handled above"),
     }
 }
@@ -1762,6 +1780,7 @@ fn best_effort_export(
 fn persist_review_outputs(
     contract: &StageContract,
     workspace: &Path,
+    reviewed_commit: &str,
     deps: &mut ExecutionDeps<'_>,
     requests_served: u64,
 ) -> Result<ExecutionReport, ExecutionFailure> {
@@ -1773,14 +1792,38 @@ fn persist_review_outputs(
     }
     let outputs = adapters::read_review_outputs(workspace)
         .map_err(|error| ExecutionFailure::new(FailureTaxonomy::Format, error))?;
+    // Deterministic citation grounding (`crate::grounding`): verify each
+    // blocking finding's file citations against the workload tree at the
+    // reviewed commit (the materialized patch head) BEFORE the verdict is
+    // reported to the routing machine. Fabricated citations demote the
+    // finding (marked, preserved verbatim in the persisted artifact); a
+    // HOLD whose blocking findings are ALL ungrounded demotes to GO. The
+    // probe reads committed bytes (`git show <commit>:<path>`), never the
+    // working tree, and fails open on git trouble.
+    let grounded =
+        grounding::ground_review_findings(&outputs.findings_json, outputs.verdict, &mut |path| {
+            match gitops::show_file(workspace, reviewed_commit, path) {
+                Ok(Some(content)) => grounding::FileProbe::Lines(grounding::count_lines(&content)),
+                Ok(None) => grounding::FileProbe::Missing,
+                Err(_) => grounding::FileProbe::Unknown,
+            }
+        });
+    if grounded.ungrounded_findings > 0 {
+        deps.events
+            .record(ExecutionEvent::ReviewFindingsUngrounded {
+                blocking: grounded.blocking_findings,
+                ungrounded: grounded.ungrounded_findings,
+                verdict_demoted: grounded.verdict_demoted,
+            });
+    }
     let review = put_artifact(deps, REVIEW_ARTIFACT, &outputs.review_md, REVIEW_MEDIA_TYPE)?;
     let findings = put_artifact(
         deps,
         REVIEW_FINDINGS_ARTIFACT,
-        &outputs.findings_json,
+        &grounded.findings_json,
         JSON_MEDIA_TYPE,
     )?;
-    let verdict = match outputs.verdict {
+    let verdict = match grounded.verdict {
         adapters::ReviewVerdict::Go => StageVerdict::Go,
         adapters::ReviewVerdict::Hold => StageVerdict::Hold,
     };

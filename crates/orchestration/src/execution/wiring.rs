@@ -308,6 +308,24 @@ fn event_attributes(event: &ExecutionEvent) -> Vec<(&'static str, AttributeValue
         ExecutionEvent::SandboxQuiesced { timed_out } => {
             vec![("timed_out", AttributeValue::Flag(*timed_out))]
         }
+        // Review citation grounding (hallucinated-finding hardening):
+        // counts and the verdict decision only — the demoted findings stay
+        // (marked) in the persisted `review-findings.v1` artifact.
+        ExecutionEvent::ReviewFindingsUngrounded {
+            blocking,
+            ungrounded,
+            verdict_demoted,
+        } => vec![
+            (
+                "blocking",
+                AttributeValue::Integer(i64::try_from(*blocking).unwrap_or(i64::MAX)),
+            ),
+            (
+                "ungrounded",
+                AttributeValue::Integer(i64::try_from(*ungrounded).unwrap_or(i64::MAX)),
+            ),
+            ("verdict_demoted", AttributeValue::Flag(*verdict_demoted)),
+        ],
         ExecutionEvent::ArtifactExported { name } => {
             vec![("name", AttributeValue::Text(name.clone()))]
         }
