@@ -978,6 +978,75 @@ async fn record_landed_stage(request: &StageExecutionRequest, response: &StageEx
         );
     }
 }
+
+/// B1 completion reuse for the program and decomposition planes: the same
+/// fail-open recall/record posture as [`recall_landed_stage`], over the
+/// generic keyed store API (the stage families share the one table under
+/// plane-namespaced stage names).
+async fn recall_recorded_completion<T: serde::de::DeserializeOwned>(
+    key: &planning_ops::CompletionKey,
+    inputs: &serde_json::Value,
+) -> Option<T> {
+    let store = planning_operation_store().await?;
+    match store.recall_completion(key, inputs).await {
+        Ok(recorded) => recorded,
+        Err(error) => {
+            // Same degraded-capture posture as the transcript sinks.
+            eprintln!(
+                "stage-completion recall degraded to re-execution \
+                 (stage {} sequence {}): {error}",
+                key.stage_name, key.sequence
+            );
+            None
+        }
+    }
+}
+
+async fn record_recorded_completion<T: serde::Serialize>(
+    key: &planning_ops::CompletionKey,
+    inputs: &serde_json::Value,
+    response: &T,
+) {
+    let Some(store) = planning_operation_store().await else {
+        return;
+    };
+    if let Err(error) = store.record_completion(key, inputs, response).await {
+        eprintln!(
+            "stage-completion record skipped (stage {} sequence {}): {error}",
+            key.stage_name, key.sequence
+        );
+    }
+}
+
+fn program_completion_identity(
+    request: &ProgramStageExecutionRequest,
+) -> (planning_ops::CompletionKey, serde_json::Value) {
+    (
+        planning_ops::program_completion_key(
+            request.program.id,
+            request.name.as_str(),
+            request.sequence,
+        ),
+        planning_ops::program_stage_inputs(&request.artifacts, request.rejection_note.as_deref()),
+    )
+}
+
+fn decomposition_completion_identity(
+    request: &DecompositionStageExecutionRequest,
+) -> (planning_ops::CompletionKey, serde_json::Value) {
+    (
+        planning_ops::decomposition_completion_key(
+            request.program.id,
+            request.name.as_str(),
+            request.sequence,
+        ),
+        planning_ops::decomposition_stage_inputs(
+            &request.artifacts,
+            &request.prd_ref,
+            request.rejection_note.as_deref(),
+        ),
+    )
+}
 async fn execute_with_gateway<G: AccountedGatewayInvoker>(
     request: StageExecutionRequest,
     gateway: &mut G,
@@ -1006,6 +1075,16 @@ async fn execute_landed_program_stage(
             .await
             .map_err(|error| (error.to_string(), gateway.take_accounting()))
     } else {
+        // B1 (hill-climbing plan): same completion reuse as the member
+        // planning plane — a probabilistic program stage already paid for
+        // under this identity (program_id, stage, sequence, inputs)
+        // replays its recorded completion instead of re-buying the model
+        // call. No gateway call happens on recall, so no spend is
+        // attributed twice. Fail-open at every step.
+        let (key, inputs) = program_completion_identity(&request);
+        if let Some(recorded) = recall_recorded_completion(&key, &inputs).await {
+            return recorded;
+        }
         match landed_program_gateway_invoker(&request).await {
             Ok(mut gateway) => execute_program_with_gateway(request.clone(), &mut gateway, &store)
                 .await
@@ -1016,7 +1095,12 @@ async fn execute_landed_program_stage(
     match result {
         Ok(result) => {
             let _ = audit_stage_name(result.record.name.as_str());
-            ProgramStageExecutionResponse::Completed(result)
+            let response = ProgramStageExecutionResponse::Completed(result);
+            if !deterministic {
+                let (key, inputs) = program_completion_identity(&request);
+                record_recorded_completion(&key, &inputs, &response).await;
+            }
+            response
         }
         Err((detail, accounting)) => {
             let failure = program_failed_stage(&request, detail.clone(), accounting)
@@ -1051,6 +1135,15 @@ async fn execute_landed_decomposition_stage(
             .await
             .map_err(|error| (error.to_string(), gateway.take_accounting()))
     } else {
+        // B1 (hill-climbing plan): same completion reuse as the member
+        // planning plane. The recorded response is the POST-transform
+        // completion, so a recall replays the Gate-D-transformed result
+        // (its CAS artifacts are durable) without re-buying the model
+        // call — and without re-attributing its spend.
+        let (key, inputs) = decomposition_completion_identity(&request);
+        if let Some(recorded) = recall_recorded_completion(&key, &inputs).await {
+            return recorded;
+        }
         match landed_decomposition_gateway_invoker(&request).await {
             Ok(mut gateway) => {
                 execute_decomposition_with_gateway(request.clone(), &mut gateway, &store)
@@ -1070,7 +1163,15 @@ async fn execute_landed_decomposition_stage(
             match decomposition::transform_tickets_response(&request, result, &store).await {
                 Ok(result) => {
                     let _ = audit_stage_name(result.record.name.as_str());
-                    DecompositionStageExecutionResponse::Completed(Box::new(result))
+                    // Self-lint-exhausted completions are escalation-bound:
+                    // like failures, a retry must retry, never reuse.
+                    let reusable = !deterministic && result.self_lint_exhaustion.is_none();
+                    let response = DecompositionStageExecutionResponse::Completed(Box::new(result));
+                    if reusable {
+                        let (key, inputs) = decomposition_completion_identity(&request);
+                        record_recorded_completion(&key, &inputs, &response).await;
+                    }
+                    response
                 }
                 Err(error) => {
                     let failure = decomposition_fallback_failed_stage(&request, error.to_string());
