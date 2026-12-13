@@ -52,7 +52,7 @@ pub struct CycleInput {
     pub queue: Result<Vec<runs::RunSummary>, String>,
     pub spend: Result<spend::SpendReading, String>,
     pub backup: Result<backup::BackupReading, String>,
-    pub invocations: Result<Vec<invocations::FailedInvocation>, String>,
+    pub invocations: Result<Vec<invocations::StuckRun>, String>,
     /// SALSA-3-26: the merge-bearing evidence records, as fetched.
     pub merge: Result<Vec<evidence::EvidenceRecord>, String>,
 }

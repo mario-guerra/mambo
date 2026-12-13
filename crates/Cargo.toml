@@ -20,6 +20,7 @@ members = [
     "identity",
     "mcp-operator",
     "runs",
+    "run-state",
     "dashboard",
     "mambo-cli",
     "sandbox",

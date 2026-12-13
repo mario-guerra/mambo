@@ -8,6 +8,7 @@
 //! wire-compat revision through a read-only Restate service handler bound
 //! alongside the workflow services in [`crate::serve`].
 
+#[cfg(feature = "restate-endpoint")]
 use restate_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -65,8 +66,10 @@ pub fn build_identity() -> BuildIdentity {
 /// Read-only identity service: one handler, no state, no side effects.
 /// Bound in [`crate::serve`] so every serving build — container or host
 /// process — answers for itself.
+#[cfg(feature = "restate-endpoint")]
 pub(crate) struct EndpointIdentity;
 
+#[cfg(feature = "restate-endpoint")]
 #[service(name = "EndpointIdentity")]
 impl EndpointIdentity {
     #[handler(name = "identity")]

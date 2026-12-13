@@ -1,0 +1,17 @@
+[package]
+name = "run-state"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.154"
+sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "runtime-tokio"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

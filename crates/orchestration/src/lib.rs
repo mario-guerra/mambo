@@ -1,4 +1,10 @@
-//! Restate adapters for the durable planning workflow.
+//! Durable workflow drivers for the planning/program/execution planes.
+//!
+//! ADR-0014 §S2: the production driver is the Postgres run-state machine
+//! plus resume loop in [`engine`]. The retired Restate adapters stay
+//! compiling behind the default `restate-endpoint` feature until the
+//! cutover lane removes the Restate service from the stack; the stage
+//! logic both drivers share is engine-idiom-free by ADR-0001 convention.
 
 pub mod autonomy;
 pub mod build_identity;
@@ -7,6 +13,7 @@ pub mod consumption;
 pub mod decomposition;
 pub mod design_manifest;
 pub mod design_verify;
+pub mod engine;
 pub mod execution;
 mod member_lint;
 pub mod plan_resume;
@@ -19,14 +26,17 @@ pub mod workflow;
 
 use artifact_store::ArtifactStore;
 use contracts::{EvidenceEnvelope, StageContract};
+#[cfg(feature = "restate-endpoint")]
+use decomposition::{DecompositionMachine, validate_terminal_decomposition_envelope};
 use decomposition::{
-    DecompositionMachine, DecompositionRequest, DecompositionStageExecutionRequest,
-    DecompositionStageExecutionResponse, decomposition_failed_stage,
-    decomposition_fallback_failed_stage, validate_terminal_decomposition_envelope,
+    DecompositionRequest, DecompositionStageExecutionRequest, DecompositionStageExecutionResponse,
+    decomposition_failed_stage, decomposition_fallback_failed_stage,
 };
+use evidence::telemetry::{RequestId, RequestReference, Telemetry};
+#[cfg(feature = "restate-endpoint")]
 use evidence::{
     EvidenceStore,
-    telemetry::{RequestId, RequestReference, StageId, StageReference, Telemetry},
+    telemetry::{StageId, StageReference},
 };
 use model_gateway::{
     ContextArtifactUsage, ContextSegment, DynamicSegment, Gateway, GatewayError, GatewayRequest,
@@ -34,10 +44,13 @@ use model_gateway::{
     PromptAssembly, RoutingTable, SchemaSegment, StageBudget, StaticSegment,
 };
 use planning_transcripts::{PlanningTranscriptTee, TranscribingGateway};
+#[cfg(feature = "restate-endpoint")]
+use program::{ProgramMachine, validate_terminal_program_envelope};
 use program::{
-    ProgramMachine, ProgramRequest, ProgramStageExecutionRequest, ProgramStageExecutionResponse,
-    program_failed_stage, program_fallback_failed_stage, validate_terminal_program_envelope,
+    ProgramRequest, ProgramStageExecutionRequest, ProgramStageExecutionResponse,
+    program_failed_stage, program_fallback_failed_stage,
 };
+#[cfg(feature = "restate-endpoint")]
 use restate_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
 use stage_runner::{
@@ -45,9 +58,11 @@ use stage_runner::{
     adapters::StageIdentityValues,
 };
 use std::{collections::BTreeMap, env, fs, str::FromStr, sync::Arc, time::Duration};
+#[cfg(feature = "restate-endpoint")]
+use workflow::{PlanningMachine, TrustedRuntimeConfig, validate_terminal_envelope};
 use workflow::{
-    PlanningMachine, PlanningRequest, StageExecutionRequest, StageExecutionResponse,
-    TrustedRuntimeConfig, failed_stage, fallback_failed_stage, validate_terminal_envelope,
+    PlanningRequest, StageExecutionRequest, StageExecutionResponse, failed_stage,
+    fallback_failed_stage,
 };
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -85,10 +100,12 @@ pub struct DurableDecompositionResponse {
     pub evidence_seq: i64,
     pub evidence_hash: String,
 }
+#[cfg(feature = "restate-endpoint")]
 #[derive(Debug, Clone, Deserialize, Serialize)]
 struct EvidenceAppendRequest {
     envelope: Vec<u8>,
 }
+#[cfg(feature = "restate-endpoint")]
 #[derive(Debug, Clone, Deserialize, Serialize)]
 struct EvidenceAppendResponse {
     seq: i64,
@@ -102,6 +119,7 @@ struct EvidenceAppendResponse {
 /// plane kills the connection and retries already-paid work. Spawning
 /// detaches the body from the connection driver: the handler's await
 /// yields while the body makes progress on another worker.
+#[cfg(feature = "restate-endpoint")]
 async fn run_detached<T, F>(body: F) -> Result<T, TerminalError>
 where
     F: std::future::Future<Output = T> + Send + 'static,
@@ -114,9 +132,11 @@ where
 
 /// Owns the process-wide artifact store handle (one pool, created in
 /// [`serve`]); stage requests stay pure serialized data.
+#[cfg(feature = "restate-endpoint")]
 struct PlanningStageService {
     store: ArtifactStore,
 }
+#[cfg(feature = "restate-endpoint")]
 #[service(name = "PlanningStageService")]
 impl PlanningStageService {
     #[handler(name = "execute")]
@@ -140,9 +160,11 @@ impl PlanningStageService {
 
 /// Program-stage twin of [`PlanningStageService`]: one handler invocation
 /// per program stage, sharing the process-wide artifact store.
+#[cfg(feature = "restate-endpoint")]
 struct ProgramStageService {
     store: ArtifactStore,
 }
+#[cfg(feature = "restate-endpoint")]
 #[service(name = "ProgramStageService")]
 impl ProgramStageService {
     #[handler(name = "execute")]
@@ -184,7 +206,9 @@ impl ProgramStageService {
     }
 }
 
+#[cfg(feature = "restate-endpoint")]
 struct EvidenceAppendService;
+#[cfg(feature = "restate-endpoint")]
 #[service(name = "EvidenceAppendService")]
 impl EvidenceAppendService {
     #[handler(name = "append")]
@@ -288,9 +312,11 @@ impl EvidenceAppendService {
 /// terminal envelope is a pure function of durable rows appended
 /// idempotently — a retry converges on byte-identical evidence instead of
 /// re-running verified work.
+#[cfg(feature = "restate-endpoint")]
 struct ExecutionWorkflow {
     telemetry: Arc<Option<Telemetry>>,
 }
+#[cfg(feature = "restate-endpoint")]
 #[workflow(name = "ExecutionWorkflow")]
 impl ExecutionWorkflow {
     #[handler(name = "execute")]
@@ -341,9 +367,11 @@ impl ExecutionWorkflow {
 /// execution workflow: every effect behind it (narration append, operation
 /// rows, claims, terminal append) is idempotent under the durable request
 /// identity, so a retry converges on byte-identical evidence.
+#[cfg(feature = "restate-endpoint")]
 struct ExecutionResumeWorkflow {
     telemetry: Arc<Option<Telemetry>>,
 }
+#[cfg(feature = "restate-endpoint")]
 #[workflow(name = "ExecutionResumeWorkflow")]
 impl ExecutionResumeWorkflow {
     #[handler(name = "resume")]
@@ -397,10 +425,12 @@ impl ExecutionResumeWorkflow {
     }
 }
 
+#[cfg(feature = "restate-endpoint")]
 struct PlanWorkflow {
     runtime: Arc<TrustedRuntimeConfig>,
     telemetry: Arc<Option<Telemetry>>,
 }
+#[cfg(feature = "restate-endpoint")]
 #[workflow(name = "PlanWorkflow")]
 impl PlanWorkflow {
     #[handler(name = "plan")]
@@ -518,10 +548,12 @@ impl PlanWorkflow {
 /// persistence, fresh pin) runs as one durable step; the resumed machine
 /// then drives the standard stage service from the revise phase and
 /// appends the terminal through the same evidence service as a first run.
+#[cfg(feature = "restate-endpoint")]
 struct PlanResumeWorkflow {
     runtime: Arc<TrustedRuntimeConfig>,
     telemetry: Arc<Option<Telemetry>>,
 }
+#[cfg(feature = "restate-endpoint")]
 #[workflow(name = "PlanResumeWorkflow")]
 impl PlanResumeWorkflow {
     #[handler(name = "resume")]
@@ -628,10 +660,12 @@ impl PlanResumeWorkflow {
 /// P dispatches after a rejection (`{id}--prd-retry-1`), so both runs stay
 /// durable under distinct workflow identities while sharing one evidence
 /// chain.
+#[cfg(feature = "restate-endpoint")]
 struct ProgramWorkflow {
     runtime: Arc<TrustedRuntimeConfig>,
     telemetry: Arc<Option<Telemetry>>,
 }
+#[cfg(feature = "restate-endpoint")]
 #[workflow(name = "ProgramWorkflow")]
 impl ProgramWorkflow {
     #[handler(name = "run")]
@@ -703,10 +737,12 @@ impl ProgramWorkflow {
 /// dispatches (`{id}--decomposition-1`), appending its terminal envelope
 /// to the same program evidence chain through the latest-idempotent
 /// program append.
+#[cfg(feature = "restate-endpoint")]
 struct ProgramDecompositionWorkflow {
     runtime: Arc<TrustedRuntimeConfig>,
     telemetry: Arc<Option<Telemetry>>,
 }
+#[cfg(feature = "restate-endpoint")]
 #[workflow(name = "ProgramDecompositionWorkflow")]
 impl ProgramDecompositionWorkflow {
     #[handler(name = "run")]
@@ -797,15 +833,19 @@ pub struct ProgramDispatchWorkflowResponse {
 /// loop is bounded: the dispatch is a long-lived driver, not an immortal
 /// one, and an exhausted poll budget returns for an operator to re-run
 /// rather than growing the journal without limit.
+#[cfg(feature = "restate-endpoint")]
 struct ProgramDispatchWorkflow {
     runtime: Arc<TrustedRuntimeConfig>,
 }
 
 /// Interval between derivations while a member is in flight.
+#[cfg(feature = "restate-endpoint")]
 const DISPATCH_POLL_INTERVAL: Duration = Duration::from_secs(30);
 /// Bounded poll budget (~16h at the interval above).
+#[cfg(feature = "restate-endpoint")]
 const DISPATCH_POLL_BUDGET: u32 = 2_000;
 
+#[cfg(feature = "restate-endpoint")]
 #[workflow(name = "ProgramDispatchWorkflow")]
 impl ProgramDispatchWorkflow {
     #[handler(name = "run")]
@@ -1509,8 +1549,10 @@ fn telemetry_from_env() -> Result<Option<Telemetry>, String> {
 /// admin-API patches proved mutable state that a revision bump silently
 /// reset to defaults (the MAMBO-10-02 fix-stage in-doubt escalation,
 /// 2026-12-03).
+#[cfg(feature = "restate-endpoint")]
 const SERVICE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(75 * 60);
 
+#[cfg(feature = "restate-endpoint")]
 fn long_running(
     definition: impl restate_sdk::service::IntoServiceDefinition,
 ) -> restate_sdk::service::ServiceDefinition {
@@ -1521,6 +1563,7 @@ fn long_running(
     )
 }
 
+#[cfg(feature = "restate-endpoint")]
 pub async fn serve(address: std::net::SocketAddr, runtime: TrustedRuntimeConfig) {
     let telemetry = Arc::new(
         telemetry_from_env()

@@ -123,13 +123,6 @@ async fn run_loop(
         );
     }
 
-    // MAMBO-5-05: the failed-invocation check queries Restate
-    // introspection over HTTP; one client is reused across cycles.
-    let http_client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|error| format!("http client setup failed: {error}"))?;
-
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(config.interval_secs));
     interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut sigterm =
@@ -142,7 +135,7 @@ async fn run_loop(
         tokio::select! {
             _ = interval.tick() => {
                 cycle += 1;
-                run_cycle(cycle, config, pool, &http_client, channel, &mut engine, &secrets).await;
+                run_cycle(cycle, config, pool, channel, &mut engine, &secrets).await;
             }
             _ = sigterm.recv() => return Ok(()),
             _ = sigint.recv() => return Ok(()),
@@ -157,7 +150,6 @@ async fn run_cycle(
     cycle: u64,
     config: &Config,
     pool: &PgPool,
-    http_client: &reqwest::Client,
     channel: &dyn AlertChannel,
     engine: &mut Engine,
     secrets: &[&str],
@@ -166,13 +158,13 @@ async fn run_cycle(
     let routing_table_path = config.routing_table_path();
     // The five checks are independent (§12.2); running the remote checks
     // concurrently bounds the cycle by the slowest check, not the sum.
-    // The backup check is filesystem-only (SALSA-3-23 §9); the
-    // failed-invocation check reads Restate introspection (MAMBO-5-05).
+    // The backup check is filesystem-only (SALSA-3-23 §9); the stuck-run
+    // check reads the run-state projection (MAMBO-5-05, ADR-0014 §S2).
     let (chain, queue, spend, invocations, merge) = tokio::join!(
         checks::chain::run(pool),
         checks::queue::run(pool),
         checks::spend::run(pool, &routing_table_path),
-        checks::invocations::run(http_client, &config.restate_admin_url),
+        checks::invocations::run(pool, config.stuck_run_threshold_secs),
         checks::merge::run(pool),
     );
     let backup = checks::backup::run(&config.backup_manifest_path, now);

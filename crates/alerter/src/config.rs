@@ -23,12 +23,15 @@ pub const ENV_SPEND_WARN_FRACTION: &str = "MAMBO_ALERTER_SPEND_WARN_FRACTION";
 pub const ENV_CONFIG_ROOT: &str = "MAMBO_ALERTER_CONFIG_ROOT";
 pub const ENV_BACKUP_MANIFEST_PATH: &str = "MAMBO_ALERTER_BACKUP_MANIFEST_PATH";
 pub const ENV_BACKUP_MAX_AGE_SECS: &str = "MAMBO_ALERTER_BACKUP_MAX_AGE_SECS";
-pub const ENV_RESTATE_ADMIN_URL: &str = "MAMBO_ALERTER_RESTATE_ADMIN_URL";
+pub const ENV_STUCK_RUN_THRESHOLD_SECS: &str = "MAMBO_ALERTER_STUCK_RUN_THRESHOLD_SECS";
 
 const DEFAULT_ALERTS_PATH: &str = "/var/lib/mambo/alerts/alerts.jsonl";
 const DEFAULT_STATE_PATH: &str = "/var/lib/mambo/alerts/state.jsonl";
 const DEFAULT_BACKUP_MANIFEST_PATH: &str = "/var/lib/mambo/backups/manifest.jsonl";
-const DEFAULT_RESTATE_ADMIN_URL: &str = "http://127.0.0.1:9070";
+/// 2 h: comfortably above the longest legitimate single derivation (the
+/// retired endpoint's 75-minute stage wall budget), so a stuck run means
+/// the engine is down or wedged, not merely slow.
+const DEFAULT_STUCK_RUN_THRESHOLD_SECS: u64 = 7_200;
 const READY_MARKER_NAME: &str = "alerter-ready";
 
 /// Exactly one notification backend is instantiated per process.
@@ -78,7 +81,7 @@ pub struct Config {
     pub config_root: PathBuf,
     pub backup_manifest_path: PathBuf,
     pub backup_max_age_secs: u64,
-    pub restate_admin_url: String,
+    pub stuck_run_threshold_secs: u64,
 }
 
 impl Config {
@@ -190,15 +193,15 @@ impl Config {
             )));
         }
 
-        // MAMBO-5-05: the failed-invocation check reads Restate
-        // introspection over the admin API.
-        let restate_admin_url = get(ENV_RESTATE_ADMIN_URL)
-            .unwrap_or(DEFAULT_RESTATE_ADMIN_URL)
-            .to_owned();
-        if !(restate_admin_url.starts_with("http://") || restate_admin_url.starts_with("https://"))
-        {
+        // MAMBO-5-05 re-based by ADR-0014 §S2: the stuck-run check reads
+        // the run-state projection over the existing database pool.
+        let stuck_run_threshold_secs = parse_u64(
+            ENV_STUCK_RUN_THRESHOLD_SECS,
+            DEFAULT_STUCK_RUN_THRESHOLD_SECS,
+        )?;
+        if stuck_run_threshold_secs < 1 {
             return Err(ConfigError(format!(
-                "{ENV_RESTATE_ADMIN_URL} must be an http(s) URL"
+                "{ENV_STUCK_RUN_THRESHOLD_SECS} must be >= 1"
             )));
         }
 
@@ -219,7 +222,7 @@ impl Config {
                 get(ENV_BACKUP_MANIFEST_PATH).unwrap_or(DEFAULT_BACKUP_MANIFEST_PATH),
             ),
             backup_max_age_secs,
-            restate_admin_url,
+            stuck_run_threshold_secs,
         })
     }
 
@@ -294,7 +297,7 @@ mod tests {
             PathBuf::from(DEFAULT_BACKUP_MANIFEST_PATH)
         );
         assert_eq!(config.backup_max_age_secs, 86_400);
-        assert_eq!(config.restate_admin_url, DEFAULT_RESTATE_ADMIN_URL);
+        assert_eq!(config.stuck_run_threshold_secs, 7_200);
         assert_eq!(
             config.ready_marker_path(),
             PathBuf::from("/var/lib/mambo/alerts/alerter-ready")
@@ -370,18 +373,15 @@ mod tests {
     }
 
     #[test]
-    fn restate_admin_url_is_overridable_and_must_be_http() {
+    fn stuck_run_threshold_is_overridable_and_must_be_positive() {
         let mut vars = base_vars();
-        vars.insert(
-            ENV_RESTATE_ADMIN_URL.to_owned(),
-            "http://restate:9070".to_owned(),
-        );
+        vars.insert(ENV_STUCK_RUN_THRESHOLD_SECS.to_owned(), "3600".to_owned());
         let config = Config::from_vars(&vars).unwrap();
-        assert_eq!(config.restate_admin_url, "http://restate:9070");
+        assert_eq!(config.stuck_run_threshold_secs, 3_600);
 
-        vars.insert(ENV_RESTATE_ADMIN_URL.to_owned(), "restate:9070".to_owned());
+        vars.insert(ENV_STUCK_RUN_THRESHOLD_SECS.to_owned(), "0".to_owned());
         let error = Config::from_vars(&vars).unwrap_err();
-        assert!(error.to_string().contains(ENV_RESTATE_ADMIN_URL));
+        assert!(error.to_string().contains(ENV_STUCK_RUN_THRESHOLD_SECS));
     }
 
     #[test]

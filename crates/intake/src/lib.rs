@@ -31,7 +31,7 @@ use utoipa::{OpenApi, ToSchema};
 
 mod store;
 
-pub use store::{IntakeRecord, IntakeStore, MemoryStore, StoreError};
+pub use store::{IntakeRecord, IntakeStore, MemoryStore, RunEnqueue, StoreError};
 
 const REQUEST_SCHEMA: &str =
     include_str!("../../../contracts/schemas/request-envelope.v0.schema.json");
@@ -46,12 +46,24 @@ pub const DEFAULT_CONTEXT_BUDGET_BYTES: usize = 524_288;
 /// How an admitted request's plan workflow is initiated (SALSA-2-12 N1).
 #[derive(Clone)]
 pub enum WorkflowInitiator {
-    /// Test-only: admits without contacting Restate and reports a fixed
+    /// Test-only: admits without dispatching anywhere and reports a fixed
     /// invocation id. Production configuration never constructs this.
     Stub,
-    /// Durable async send to the Restate ingress; admission fails closed
-    /// when the send is not accepted.
+    /// Direct run-state enqueue (ADR-0014 §S2): admission writes the run
+    /// row in the same transaction as the admission record, and the
+    /// engine's resume loop drives it. The production initiator.
+    Engine(EngineInitiator),
+    /// Durable async send to the retired Restate ingress; admission fails
+    /// closed when the send is not accepted. Kept compiling until the
+    /// cutover lane removes the Restate service.
     Restate(RestateInitiator),
+}
+
+/// Configuration for the direct run-state enqueue (ADR-0014 §S2).
+#[derive(Clone)]
+pub struct EngineInitiator {
+    pub checkout_ref: String,
+    pub context_budget_bytes: usize,
 }
 
 /// Configuration for the durable async send to the Restate ingress.
@@ -278,8 +290,8 @@ impl IntakeState {
     }
 
     /// Builds the production state from the environment: bearer token from
-    /// `MAMBO_OPERATOR_TOKEN`, Restate ingress from `MAMBO_RESTATE_INGRESS_URL`
-    /// (required, fail-closed), the durable record store from
+    /// `MAMBO_OPERATOR_TOKEN`, the durable record store (which also carries
+    /// the run-state enqueue; ADR-0014 §S2) from
     /// `FACTORY_WRITER_DATABASE_URL` (required, fail-closed; SALSA-3-12),
     /// workflow inputs from `MAMBO_CHECKOUT_REF` and
     /// `MAMBO_CONTEXT_BUDGET_BYTES` (harness-value defaults), and the trusted
@@ -296,9 +308,6 @@ impl IntakeState {
                 IntakeError::Environment(format!("invalid FACTORY_WRITER_DATABASE_URL: {error}"))
             })?;
         let store = IntakeStore::Postgres(pool);
-        let ingress_url = env::var("MAMBO_RESTATE_INGRESS_URL").map_err(|_| {
-            IntakeError::Environment("MAMBO_RESTATE_INGRESS_URL must be set".to_owned())
-        })?;
         let checkout_ref =
             env::var("MAMBO_CHECKOUT_REF").unwrap_or_else(|_| DEFAULT_CHECKOUT_REF.to_owned());
         let context_budget_bytes = match env::var("MAMBO_CONTEXT_BUDGET_BYTES") {
@@ -309,8 +318,7 @@ impl IntakeState {
             })?,
             Err(_) => DEFAULT_CONTEXT_BUDGET_BYTES,
         };
-        let initiator = WorkflowInitiator::Restate(RestateInitiator {
-            ingress_url,
+        let initiator = WorkflowInitiator::Engine(EngineInitiator {
             checkout_ref,
             context_budget_bytes,
         });
@@ -404,10 +412,13 @@ impl IntakeState {
         };
         // Fail-closed (E3-01): the admission record must be durable BEFORE
         // any dispatch. A write failure refuses the request outright, so no
-        // invocation can ever exist without a record.
+        // invocation can ever exist without a record. With the engine
+        // initiator the run-state enqueue rides in the SAME transaction
+        // (ADR-0014 §S2): exactly-once is this write's uniqueness.
+        let run = self.plan_run_enqueue(&id, &request, &record.target_refs);
         self.0
             .store
-            .insert_record(&record)
+            .insert_record_with_run(&record, run.as_ref())
             .await
             .map_err(store_error)?;
         // A concurrent duplicate may have inserted first (the insert is
@@ -423,8 +434,8 @@ impl IntakeState {
         if authoritative.ticket_digest != ticket_digest {
             return Err(duplicate_conflict(&id));
         }
-        // Restate keys the workflow by the request id, so a concurrent or
-        // repeated send converges on one invocation.
+        // The workflow is keyed by the request id, so a concurrent or
+        // repeated dispatch converges on one invocation.
         let invocation_id = self
             .initiate_workflow(&id, &request, &authoritative.target_refs)
             .await?;
@@ -495,9 +506,12 @@ impl IntakeState {
                 .and_then(|paths| paths.first())
                 .cloned(),
         };
+        // ADR-0014 §S2: the program run-state enqueue rides in the same
+        // transaction as the admission record, like the plan path.
+        let run = self.program_run_enqueue(&id, &request, &record.target_refs);
         self.0
             .store
-            .insert_record(&record)
+            .insert_record_with_run(&record, run.as_ref())
             .await
             .map_err(store_error)?;
         let authoritative = self
@@ -555,8 +569,62 @@ impl IntakeState {
         Ok(submission_response(&existing, invocation_id))
     }
 
-    /// Submits the program workflow invocation with the durable async send
-    /// form (`POST {ingress}/ProgramWorkflow/{request_id}/run/send`).
+    /// The run-state enqueue rider for a plan admission under the engine
+    /// initiator: the SAME durable request body the Restate ingress
+    /// carried (`DurablePlanRequest`), keyed by the request id. `None`
+    /// under every other initiator.
+    fn plan_run_enqueue(
+        &self,
+        request_id: &str,
+        envelope: &RequestEnvelope,
+        target_refs: &[String],
+    ) -> Option<RunEnqueue> {
+        let WorkflowInitiator::Engine(initiator) = &self.0.initiator else {
+            return None;
+        };
+        Some(RunEnqueue {
+            run_key: request_id.to_owned(),
+            workflow: run_state::WorkflowKind::Plan,
+            payload: json!({
+                "request": {
+                    "request": envelope,
+                    "target_refs": target_refs,
+                    "checkout_ref": initiator.checkout_ref,
+                    "context_budget_bytes": initiator.context_budget_bytes,
+                }
+            }),
+        })
+    }
+
+    /// Program twin of [`Self::plan_run_enqueue`] (`DurableProgramRequest`).
+    fn program_run_enqueue(
+        &self,
+        request_id: &str,
+        envelope: &ProgramRequestEnvelope,
+        target_refs: &[String],
+    ) -> Option<RunEnqueue> {
+        let WorkflowInitiator::Engine(initiator) = &self.0.initiator else {
+            return None;
+        };
+        Some(RunEnqueue {
+            run_key: request_id.to_owned(),
+            workflow: run_state::WorkflowKind::Program,
+            payload: json!({
+                "request": {
+                    "request": envelope,
+                    "target_refs": target_refs,
+                    "checkout_ref": initiator.checkout_ref,
+                    "context_budget_bytes": initiator.context_budget_bytes,
+                    "rejection_note": Value::Null,
+                }
+            }),
+        })
+    }
+
+    /// Submits the program workflow invocation: a direct idempotent
+    /// run-state enqueue under the engine initiator, the durable async
+    /// send form (`POST {ingress}/ProgramWorkflow/{request_id}/run/send`)
+    /// under the retired Restate one.
     async fn initiate_program_workflow(
         &self,
         request_id: &str,
@@ -565,6 +633,13 @@ impl IntakeState {
     ) -> Result<String, ApiError> {
         let initiator = match &self.0.initiator {
             WorkflowInitiator::Stub => return Ok("stub-invocation".to_owned()),
+            WorkflowInitiator::Engine(_) => {
+                let run = self
+                    .program_run_enqueue(request_id, envelope, target_refs)
+                    .expect("engine initiator builds a program run enqueue");
+                self.0.store.enqueue_run(&run).await.map_err(store_error)?;
+                return Ok(format!("run-state:{request_id}"));
+            }
             WorkflowInitiator::Restate(initiator) => initiator,
         };
         let body = json!({
@@ -623,10 +698,11 @@ impl IntakeState {
         Ok(submission_response(&existing, invocation_id))
     }
 
-    /// Submits the plan workflow invocation with the durable async send form
-    /// (`POST {ingress}/PlanWorkflow/{request_id}/plan/send`). Restate keys
-    /// the workflow by the request id: a repeated send does not start a
-    /// second workflow and its idempotent response is surfaced verbatim.
+    /// Submits the plan workflow invocation: a direct idempotent run-state
+    /// enqueue under the engine initiator (the row is keyed by the request
+    /// id, so a repeated dispatch converges on one run), the durable async
+    /// send form (`POST {ingress}/PlanWorkflow/{request_id}/plan/send`)
+    /// under the retired Restate one.
     async fn initiate_workflow(
         &self,
         request_id: &str,
@@ -635,6 +711,13 @@ impl IntakeState {
     ) -> Result<String, ApiError> {
         let initiator = match &self.0.initiator {
             WorkflowInitiator::Stub => return Ok("stub-invocation".to_owned()),
+            WorkflowInitiator::Engine(_) => {
+                let run = self
+                    .plan_run_enqueue(request_id, envelope, target_refs)
+                    .expect("engine initiator builds a plan run enqueue");
+                self.0.store.enqueue_run(&run).await.map_err(store_error)?;
+                return Ok(format!("run-state:{request_id}"));
+            }
             WorkflowInitiator::Restate(initiator) => initiator,
         };
         let body = json!({
@@ -1307,8 +1390,8 @@ mod tests {
     use tower::ServiceExt;
 
     use super::{
-        IntakeState, IntakeStore, MemoryStore, RestateInitiator, WorkflowInitiator,
-        classify_request, load_locked_globs, openapi_document, router,
+        EngineInitiator, IntakeState, IntakeStore, MemoryStore, RestateInitiator,
+        WorkflowInitiator, classify_request, load_locked_globs, openapi_document, router,
     };
 
     const REQUEST_ID: &str = "018f47a1-7b6c-7abc-8def-0123456789ab";
@@ -1677,6 +1760,60 @@ None. This fixture stubs no external boundary.
         assert_eq!(status.body["status"], "pending");
         assert_eq!(status.body["risk_tier"], "T2");
         assert!(status.body["evidence_ref"].is_null());
+
+        std::fs::remove_dir_all(repository).expect("remove fixture repo");
+    }
+
+    /// ADR-0014 §S2: under the engine initiator, admission enqueues the
+    /// run-state row directly — same key (the request id) and durable body
+    /// the Restate ingress carried — alongside the admission record, and
+    /// the 202 invocation id is the run-state correlation. A resubmission
+    /// converges on the same row and correlation (exactly-once = the
+    /// admission write's uniqueness).
+    #[test]
+    fn engine_admission_enqueues_the_run_row_at_admission() {
+        let (repository, expected_sha) = fixture_repository();
+        let memory = MemoryStore::new();
+        let state = state_with_parts(
+            repository.clone(),
+            WorkflowInitiator::Engine(EngineInitiator {
+                checkout_ref: "mambo".to_owned(),
+                context_budget_bytes: 524_288,
+            }),
+            IntakeStore::Memory(memory.clone()),
+        );
+        let app = router(state);
+
+        let body = valid_request().to_string();
+        let accepted = request(app.clone(), "POST", "/requests", Some(body.clone()));
+        assert_eq!(accepted.status, StatusCode::ACCEPTED);
+        assert_eq!(
+            accepted.body["invocation_id"],
+            format!("run-state:{REQUEST_ID}")
+        );
+
+        let (workflow, payload) = memory
+            .enqueued_run(REQUEST_ID)
+            .expect("the run row is enqueued with the admission record");
+        assert_eq!(workflow, run_state::WorkflowKind::Plan);
+        assert_eq!(payload["request"]["request"]["id"], REQUEST_ID);
+        assert_eq!(payload["request"]["checkout_ref"], "mambo");
+        assert_eq!(payload["request"]["context_budget_bytes"], 524_288);
+        assert_eq!(
+            payload["request"]["target_refs"],
+            json!([format!("{TARGET_REPO}@{expected_sha}")])
+        );
+        // The enqueued body carries intake's authoritative overrides, not
+        // the requester's claims — exactly what the ingress body carried.
+        assert_eq!(payload["request"]["request"]["risk"]["tier"], "T2");
+        assert_eq!(
+            payload["request"]["request"]["execution_profile"]["plane_requirements"],
+            json!(["linux-container"])
+        );
+
+        let duplicate = request(app, "POST", "/requests", Some(body));
+        assert_eq!(duplicate.status, StatusCode::ACCEPTED);
+        assert_eq!(duplicate.body, accepted.body);
 
         std::fs::remove_dir_all(repository).expect("remove fixture repo");
     }

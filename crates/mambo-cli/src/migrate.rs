@@ -70,6 +70,11 @@ const REGISTRY: &[EmbeddedMigration] = &[
         identity: "intake/0002_declared_ticket_path.sql",
         sql: include_str!("../../intake/migrations/0002_declared_ticket_path.sql"),
     },
+    // ADR-0014 §S2: the run-state projection the resume loop scans.
+    EmbeddedMigration {
+        identity: "run-state/0001_run_state.sql",
+        sql: include_str!("../../run-state/migrations/0001_run_state.sql"),
+    },
     // Identity strings are frozen history: they key rows already recorded
     // in the live `factory_schema_migrations` table, so they keep the
     // pre-rebrand `salsa-cli/` prefix even though the crate is `mambo-cli`.

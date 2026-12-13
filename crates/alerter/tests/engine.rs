@@ -582,10 +582,10 @@ async fn tri_state_regression_backup() {
     .await;
 }
 
-/// MAMBO-5-05: a terminal failed invocation on a factory workflow
-/// service fires `invocation_failed`, an unreachable admin API fires
+/// MAMBO-5-05 (re-based by ADR-0014 §S2): a stuck in-flight run fires
+/// `invocation_failed`, an unreadable run-state projection fires
 /// `check_failed:invocations` without recovering the underlying
-/// condition, and an empty introspection result recovers exactly once.
+/// condition, and an empty stuck-run result recovers exactly once.
 #[tokio::test]
 async fn tri_state_regression_invocations() {
     tri_state_sequence(
@@ -594,11 +594,13 @@ async fn tri_state_regression_invocations() {
         CHECK_FAILED_INVOCATIONS,
         || CycleInput {
             chain: Ok(clean_chain()),
-            invocations: Ok(vec![checks::invocations::FailedInvocation {
-                id: "inv-dead".to_owned(),
-                service: "ExecutionResumeWorkflow".to_owned(),
-                service_key: Some("01900000-0000-7000-8000-000000000001".to_owned()),
-                error: Some("[400] unknown field granted_review_loops".to_owned()),
+            invocations: Ok(vec![checks::invocations::StuckRun {
+                run_key: "01900000-0000-7000-8000-000000000001".to_owned(),
+                workflow: "execution-resume".to_owned(),
+                step: "enqueued".to_owned(),
+                attempts: 4,
+                last_error: Some("[400] unknown field granted_review_loops".to_owned()),
+                stalled_secs: 9_000,
             }]),
             merge: Ok(vec![]),
             queue: Ok(Vec::new()),
@@ -607,7 +609,7 @@ async fn tri_state_regression_invocations() {
         },
         || CycleInput {
             chain: Ok(clean_chain()),
-            invocations: Err("Restate admin query failed: <redacted>".to_owned()),
+            invocations: Err("run-state stuck query failed: <redacted>".to_owned()),
             merge: Ok(vec![]),
             queue: Ok(Vec::new()),
             spend: Ok(healthy_spend()),

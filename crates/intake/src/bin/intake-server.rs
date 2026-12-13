@@ -1,7 +1,7 @@
 //! Persistent intake server (SALSA-2-12 N2): the promoted serve example.
 //!
 //! Required environment: `MAMBO_OPERATOR_TOKEN`, `MAMBO_REPOSITORY_SLUG`,
-//! `MAMBO_REPOSITORY_PATH`, `MAMBO_RESTATE_INGRESS_URL`. Optional:
+//! `MAMBO_REPOSITORY_PATH`, `FACTORY_WRITER_DATABASE_URL`. Optional:
 //! `MAMBO_INTAKE_BIND_ADDR` (default 127.0.0.1 — safe), `MAMBO_INTAKE_PORT`
 //! (default 3000), `MAMBO_CHECKOUT_REF`, `MAMBO_CONTEXT_BUDGET_BYTES`,
 //! `MAMBO_CONFIG_ROOT` (trusted `.lockedfiles` root inside the container).
