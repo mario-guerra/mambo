@@ -28,13 +28,4 @@ retry "factory_writer cannot connect" \
 retry "Restate admin API did not answer" \
   docker compose exec -T postgres wget -qO /dev/null http://restate:9070/health
 
-retry "OTLP collector did not accept a trace payload" \
-  docker compose exec -T postgres wget -qO /dev/null \
-  --header='Content-Type: application/json' \
-  --post-data='{"resourceSpans":[]}' \
-  http://otel-collector:4318/v1/traces
-
-retry "Jaeger trace UI did not answer" \
-  docker compose exec -T postgres wget -qO /dev/null http://jaeger:16686/
-
 echo "control-plane smoke check passed"

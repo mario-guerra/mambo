@@ -7,13 +7,13 @@
 # serving identity at the end. Safe to run repeatedly.
 #
 #   1. Rebuild the host endpoint binary at HEAD.
-#   2. Rebuild the compose images that serve code (planning-endpoint,
-#      dashboard) with the HEAD sha baked in.
+#   2. Rebuild the compose images that serve code (dashboard) with the
+#      HEAD sha baked in.
 #   3. Recreate the containers ("docker compose restart" does NOT reload
 #      .env — recreation does).
-#   4. Restart the host execution endpoint LAST so it re-registers as the
-#      latest deployment version (the compose planning-endpoint cannot
-#      launch sandboxes; execution must route to the host process).
+#   4. Restart THE host workflow endpoint (ADR-0014 S1: the sole
+#      deployment) so it serves the rebuilt binary. Uses launchd when the
+#      com.mambo.endpoint job is installed, nohup otherwise.
 #   5. Verify the serving build identity equals HEAD.
 #   6. Smoke-check the stack.
 set -euo pipefail
@@ -35,26 +35,38 @@ echo "==> [1/6] Building host endpoint binary and mambo CLI at ${HEAD_SHA}"
     cargo build --release -p orchestration -p mambo-cli --bin planning-endpoint --bin mambo)
 
 echo "==> [2/6] Building compose images"
-MAMBO_BUILD_GIT_SHA="$HEAD_SHA" "${COMPOSE[@]}" build planning-endpoint dashboard
+MAMBO_BUILD_GIT_SHA="$HEAD_SHA" "${COMPOSE[@]}" build dashboard
 
 echo "==> [3/6] Recreating containers (loads current .env)"
 "${COMPOSE[@]}" --profile dev up -d
 
-echo "==> [4/6] Restarting host execution endpoint (registers last, on purpose)"
-port="${MAMBO_HOST_ENDPOINT_PORT:-9082}"
-old_pid=$(lsof -nP -tiTCP:"$port" -sTCP:LISTEN || true)
-if [[ -n "$old_pid" ]]; then
-    echo "    stopping previous endpoint (pid $old_pid)"
-    kill "$old_pid"
-    for _ in $(seq 1 10); do
-        kill -0 "$old_pid" 2>/dev/null || break
-        sleep 1
-    done
-fi
+echo "==> [4/6] Restarting host workflow endpoint"
 mkdir -p .tmp
 log=".tmp/host-endpoint.log"
-: > "$log"
-nohup ./scripts/execution-endpoint-host.sh > "$log" 2>&1 &
+launchd_target="gui/$(id -u)/com.mambo.endpoint"
+if launchctl print "$launchd_target" >/dev/null 2>&1; then
+    # Supervised deployment (infra/host/com.mambo.endpoint.plist): launchd
+    # owns the process; kickstart -k replaces it with the rebuilt binary
+    # and keeps restart-on-crash in force.
+    echo "    supervised by launchd ($launchd_target); kickstarting"
+    : > "$log"
+    launchctl kickstart -k "$launchd_target"
+else
+    port="${MAMBO_HOST_ENDPOINT_PORT:-9082}"
+    old_pid=$(lsof -nP -tiTCP:"$port" -sTCP:LISTEN || true)
+    if [[ -n "$old_pid" ]]; then
+        echo "    stopping previous endpoint (pid $old_pid)"
+        kill "$old_pid"
+        for _ in $(seq 1 10); do
+            kill -0 "$old_pid" 2>/dev/null || break
+            sleep 1
+        done
+    fi
+    : > "$log"
+    echo "    NOTE: no launchd job installed; starting unsupervised (see"
+    echo "    infra/compose/README.md §'Host endpoint supervision (launchd)')"
+    nohup ./scripts/execution-endpoint-host.sh > "$log" 2>&1 &
+fi
 registered=""
 for _ in $(seq 1 90); do
     if grep -q "deployment .* registered" "$log" 2>/dev/null; then

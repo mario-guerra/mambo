@@ -1,9 +1,12 @@
 # Control-plane development stack
 
-This Compose project starts the Phase 1 dependencies: PostgreSQL 16, Restate,
-an OpenTelemetry collector, and a Jaeger trace UI. Jaeger is used instead of
-Tempo plus Grafana because it provides the required local trace UI with one
-lighter-weight container.
+This Compose project starts the control-plane dependencies: PostgreSQL 16
+and Restate, plus the intake, verify-chain, alerter, backup, and dashboard
+services. The workflow endpoint itself is a supervised **host process**
+(ADR-0014 S1), not a container — see *Host endpoint supervision (launchd)*
+below. The diagnostics trace plane (Jaeger + OTel collector) was cut per
+ADR-0014 S3; OTLP export stays compiled in and re-enables by setting
+`MAMBO_OTLP_ENDPOINT` and pointing it at any OTLP/HTTP collector.
 
 ## Configure
 
@@ -83,8 +86,6 @@ docker compose --profile dev up -d
 | Endpoint | Address | Exposure |
 |---|---|---|
 | PostgreSQL (`dev` only) | `127.0.0.1:15432` | Loopback |
-| OTLP/HTTP | `127.0.0.1:4318` | Loopback |
-| Jaeger UI | `http://127.0.0.1:16686` | Loopback |
 | Restate ingress/admin | `127.0.0.1:8080` / `127.0.0.1:9070` | Loopback |
 | Intake (`POST /requests`) | `127.0.0.1:3000` | Loopback |
 | Dashboard (`GET /`) | `http://127.0.0.1:8088` | Loopback |
@@ -95,72 +96,94 @@ only; their precise object grants are applied with the evidence-store schema.
 
 ## Planning dispatch services
 
-`intake` and `planning-endpoint` (SALSA-2-12) make operator dispatch
-persistent. Intake admits request envelopes on `127.0.0.1:3000` (bearer
-`MAMBO_OPERATOR_TOKEN` from `.env`) and initiates the plan workflow on
-Restate in the same atomic step; the planning-endpoint serves the workflow
-and registers its deployment with the Restate admin API automatically and
-idempotently on every start. Both mount the repository read-only at
-`/srv/repo`. The planning-endpoint pins its working checkout (in the
-`planning-checkouts` volume) to the repository `HEAD` at container start;
-restart the service (`docker compose restart planning-endpoint`) to plan
-commits made after it came up. Dispatch runs with
+`intake` (SALSA-2-12) makes operator dispatch persistent: it admits request
+envelopes on `127.0.0.1:3000` (bearer `MAMBO_OPERATOR_TOKEN` from `.env`)
+and initiates the plan workflow on Restate in the same atomic step, with
+the repository mounted read-only at `/srv/repo`. The workflow itself is
+served by THE host endpoint (`scripts/execution-endpoint-host.sh`,
+ADR-0014 S1), which registers its deployment with the Restate admin API
+automatically and idempotently on every start. The host endpoint pins its
+working checkouts to the repository `HEAD` at startup; restart it to plan
+commits landed after it came up. Dispatch runs with
 `mambo plan <ticket-file>`.
+
+## Host endpoint supervision (launchd)
+
+The host endpoint must survive crashes and reboots without a manual step.
+`infra/host/com.mambo.endpoint.plist` is a launchd template that runs
+`scripts/execution-endpoint-host.sh` at login and restarts it on any exit
+(10 s throttle), logging to `.tmp/host-endpoint.log` in the repository.
+
+**Install** (one time, after building the endpoint binary — see
+*Endpoint restart procedure* step 1):
+
+```bash
+REPO_ROOT="$(pwd)"   # run from the repository root
+mkdir -p "$REPO_ROOT/.tmp"
+sed "s|__REPO_ROOT__|$REPO_ROOT|g" infra/host/com.mambo.endpoint.plist \
+  > ~/Library/LaunchAgents/com.mambo.endpoint.plist
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.mambo.endpoint.plist
+launchctl print "gui/$(id -u)/com.mambo.endpoint" | grep state
+```
+
+**Restart with a rebuilt binary** (also what `control-plane-up.sh` does
+when the job is installed):
+
+```bash
+launchctl kickstart -k "gui/$(id -u)/com.mambo.endpoint"
+```
+
+**Uninstall:**
+
+```bash
+launchctl bootout "gui/$(id -u)/com.mambo.endpoint"
+rm ~/Library/LaunchAgents/com.mambo.endpoint.plist
+```
+
+If the stack is down when the job starts, registration fails and launchd
+retries on its throttle interval until Restate answers — no ordering step
+for the operator to remember.
 
 ## Endpoint restart procedure (version-skew recovery)
 
 > **Quick path:** `./scripts/control-plane-up.sh` from the
 > repository root performs this entire procedure in the correct order —
-> rebuild, recreate, host-endpoint re-registration, identity
-> verification, smoke check. It serves cold start and restart alike
-> (verified for both; a first-ever boot on empty volumes additionally
-> needs the one-time steps under *Configure*). The manual steps below
-> remain the authoritative reference for debugging a run the script
-> reports as failed.
+> rebuild, recreate, host-endpoint restart, identity verification, smoke
+> check. It serves cold start and restart alike (a first-ever boot on
+> empty volumes additionally needs the one-time steps under *Configure*
+> and the launchd install above). The manual steps below remain the
+> authoritative reference for debugging a run the script reports as
+> failed.
 
-This is the single authoritative procedure for bringing every registered
-service endpoint up to the current source tree (MAMBO-5-05). Run it when
-the CLI's version-skew guard refuses a submission, when an alert reports a
+This is the single authoritative procedure for bringing the registered
+endpoint up to the current source tree (MAMBO-5-05). Run it when the
+CLI's version-skew guard refuses a submission, when an alert reports a
 terminal failed invocation, or after pulling commits that change any wire
 shape. The guard refuses because the serving binary is older than the CLI
 on the wire-compatibility revision; restarting without rebuilding does not
-clear it. Two ordering rules the script encodes and manual runs MUST
-respect: (a) containers must be **recreated** (`up -d`), not restarted —
-`docker compose restart` does not reload `.env`; (b) the host execution
-endpoint (`scripts/execution-endpoint-host.sh`) must be restarted **after**
-any compose planning-endpoint restart, because the latest-registered
-deployment wins and only the host process can launch execution sandboxes.
+clear it. One rule the script encodes and manual runs MUST respect:
+containers must be **recreated** (`up -d`), not restarted —
+`docker compose restart` does not reload `.env`.
 
-1. **Rebuild the binaries from the current checkout.** The container build
-   context excludes `.git`, so the commit SHA must be passed explicitly:
+1. **Rebuild the endpoint binary from the current checkout:**
 
    ```bash
-   cd crates && cargo build --release && cd ..
-   MAMBO_BUILD_GIT_SHA=$(git rev-parse HEAD) \
-     docker compose -f infra/compose/docker-compose.yml build planning-endpoint
+   cd crates && MAMBO_BUILD_GIT_SHA=$(git -C .. rev-parse HEAD) \
+     cargo build --release -p orchestration --bin planning-endpoint && cd ..
    ```
 
-2. **Enumerate every registered deployment** so no stale endpoint survives
-   the restart. The compose `planning-endpoint` is one; any host-process
-   endpoints (e.g. an execution endpoint started from a shell) are listed
-   alongside it:
+2. **Restart the host endpoint** so the rebuilt binary is the one serving
+   (re-registration is idempotent — an unchanged URI re-registers without
+   error):
 
    ```bash
-   curl -s http://127.0.0.1:9070/deployments | jq '.deployments[].uri'
+   launchctl kickstart -k "gui/$(id -u)/com.mambo.endpoint"
    ```
 
-3. **Restart each deployment with the rebuilt binary.** For the compose
-   service:
+   Without the launchd job, stop the old process and re-run
+   `./scripts/execution-endpoint-host.sh` by hand.
 
-   ```bash
-   docker compose -f infra/compose/docker-compose.yml up -d planning-endpoint
-   ```
-
-   For every host-process deployment from step 2: stop the old process and
-   start the freshly built binary in its place. Re-registration is
-   idempotent (an unchanged URI re-registers without error).
-
-4. **Verify the serving build identity before declaring the restart
+3. **Verify the serving build identity before declaring the restart
    complete.** The identity handler is read-only; compare `build_sha` with
    the SHA you built in step 1:
 
@@ -172,12 +195,11 @@ deployment wins and only the host process can launch execution sandboxes.
    ```
 
    The restart is complete only when `build_sha` equals `git rev-parse
-   HEAD` (a container built without `MAMBO_BUILD_GIT_SHA` reports
-   `unknown`, which never verifies — rebuild with the arg) and
+   HEAD` (a binary built without `MAMBO_BUILD_GIT_SHA` reports `unknown`,
+   which never verifies — rebuild with the arg) and
    `wire_compat_revision` is at least the CLI's (the CLI prints both in
-   its refusal message). The planning-endpoint entrypoint also logs the
-   serving identity after registration (`docker compose logs
-   planning-endpoint`).
+   its refusal message). The endpoint also logs the serving identity
+   after registration (`.tmp/host-endpoint.log`).
 
 ## The local golden path (publish without GitHub)
 

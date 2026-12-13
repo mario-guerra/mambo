@@ -1,20 +1,16 @@
 #!/usr/bin/env bash
-# Host-process planning/execution endpoint (runbook: infra/compose/README.md
-# §"Endpoint restart procedure", host-process deployments).
+# THE workflow endpoint runner (ADR-0014 S1; runbook: infra/compose/README.md
+# §"Host endpoint supervision" and §"Endpoint restart procedure").
 #
-# WHY THIS EXISTS: the compose planning-endpoint container has no Docker CLI
-# and no Docker socket, so ExecutionWorkflow cannot launch the Plane A
-# sandbox from inside it. Running the same binary as a host process gives
-# execution the host Docker daemon while serving the identical workflow
-# surface. Registration makes this the latest deployment version; new
-# invocations route here, in-flight ones drain on the container.
+# The factory's sole planning/execution endpoint is this host process: it
+# serves every workflow and has the host Docker daemon, so execution can
+# launch the Plane A sandbox. The former compose planning-endpoint container
+# (which could not execute) is gone — there is exactly one deployment, one
+# registration story, one restart verb. Supervise this script with launchd
+# (infra/host/com.mambo.endpoint.plist) so it survives crashes and reboots.
 #
-# CAVEATS:
-#   - The pinned checkout is synced to repo HEAD at startup; restart after
-#     landing commits that a run must see.
-#   - A compose planning-endpoint restart re-registers the container as the
-#     latest version (which cannot execute). Re-run this script after any
-#     compose planning-endpoint restart.
+# NOTE: the pinned checkout is synced to repo HEAD at startup; restart after
+# landing commits that a run must see.
 #
 # Contains NO secrets: credentials come from gitignored infra/compose/.env.
 set -euo pipefail
@@ -36,7 +32,8 @@ BIN="$REPO_ROOT/crates/target/release/planning-endpoint"
     exit 1
 }
 
-# Pinned checkout sync (mirrors planning-endpoint-entrypoint.sh).
+# Pinned checkout sync: the workflow reads the checkout as-is (it never
+# fetches), so a restart is what picks up new commits.
 checkout="$CHECKOUT_ROOT/mambo"
 mkdir -p "$CHECKOUT_ROOT"
 if [[ ! -d "$checkout/.git" ]]; then
@@ -63,7 +60,9 @@ echo "checkout $repo_checkout pinned to $head"
 export MAMBO_ATTRIBUTION_DATABASE_URL="postgresql://factory_writer:${FACTORY_WRITER_PASSWORD}@127.0.0.1:15432/factory"
 export FACTORY_WRITER_DATABASE_URL="$MAMBO_ATTRIBUTION_DATABASE_URL"
 export MAMBO_ARTIFACT_DATABASE_URL="$MAMBO_ATTRIBUTION_DATABASE_URL"
-export MAMBO_OTLP_ENDPOINT="${MAMBO_OTLP_ENDPOINT:-http://127.0.0.1:4318/v1/traces}"
+# MAMBO_OTLP_ENDPOINT is optional — diagnostics trace plane deferred per
+# ADR-0014 S3. Leave it unset for no tracing; set it (e.g. in .env) to an
+# OTLP/HTTP traces URL to re-enable export with zero code changes.
 export MAMBO_CHECKOUT_ROOT="$CHECKOUT_ROOT"
 export MAMBO_REPOSITORY_ROOT="$REPO_ROOT"
 export MAMBO_STAGE_CONTRACT_ROOT="$REPO_ROOT/contracts/stages"

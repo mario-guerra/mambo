@@ -238,8 +238,9 @@ before any autonomy decision
 ([ADR-0007](docs/architecture/adr/ADR-0007-observability.md)).
 
 **Observability: traces, attribution, and audit are one fabric.** Every
-stage emits OpenTelemetry spans (GenAI semantic conventions; Jaeger in the
-dev stack); every model invocation writes an attribution row (tokens, cost,
+stage can emit OpenTelemetry spans (GenAI semantic conventions; OTLP
+export is optional config, deferred by default per ADR-0014 §S3); every
+model invocation writes an attribution row (tokens, cost,
 model, routing-table version); consistency tests join evidence ↔ spans ↔
 attribution so the three stories cannot diverge silently. Cost per accepted
 outcome is computed from attribution actuals, not estimated

@@ -90,66 +90,15 @@ services:
     networks:
       - control-plane
 
-  # Persistent planning deployment (SALSA-2-12 N3): serves the PlanWorkflow
-  # and self-registers with the Restate admin API on startup (idempotent).
-  planning-endpoint:
-    build:
-      context: ../..
-      dockerfile: infra/compose/Dockerfile.planning-endpoint
-      # MAMBO-5-05: the context has no .git, so the build identity SHA is
-      # passed explicitly — build with
-      # `MAMBO_BUILD_GIT_SHA=$(git rev-parse HEAD) docker compose build`.
-      args:
-        MAMBO_BUILD_GIT_SHA: ${MAMBO_BUILD_GIT_SHA:-}
-    environment:
-      MAMBO_MODEL_GATEWAY_BASE_URL: ${MAMBO_MODEL_GATEWAY_BASE_URL:?set MAMBO_MODEL_GATEWAY_BASE_URL in .env}
-      MAMBO_MODEL_GATEWAY_API_KEY: ${MAMBO_MODEL_GATEWAY_API_KEY:?set MAMBO_MODEL_GATEWAY_API_KEY in .env}
-      MAMBO_ATTRIBUTION_DATABASE_URL: postgresql://factory_writer:${FACTORY_WRITER_PASSWORD}@postgres:5432/factory
-      FACTORY_WRITER_DATABASE_URL: postgresql://factory_writer:${FACTORY_WRITER_PASSWORD}@postgres:5432/factory
-      MAMBO_ARTIFACT_DATABASE_URL: postgresql://factory_writer:${FACTORY_WRITER_PASSWORD}@postgres:5432/factory
-      MAMBO_OTLP_ENDPOINT: http://otel-collector:4318/v1/traces
-      MAMBO_CHECKOUT_ROOT: /var/lib/mambo/checkouts
-      MAMBO_REPOSITORY_ROOT: /srv/repo
-      MAMBO_STAGE_CONTRACT_ROOT: /srv/repo/contracts/stages
-      MAMBO_PLANNING_ENDPOINT_BIND: 0.0.0.0:9081
-    volumes:
-      - ../..:/srv/repo:ro
-      - planning-checkouts:/var/lib/mambo/checkouts
-    healthcheck:
-      # Healthy only after the entrypoint registered the deployment.
-      test: ["CMD", "test", "-f", "/tmp/deployment-registered"]
-      interval: 2s
-      timeout: 3s
-      retries: 60
-    depends_on:
-      restate:
-        condition: service_healthy
-      postgres:
-        condition: service_healthy
-    networks:
-      - control-plane
-
-  otel-collector:
-    image: otel/opentelemetry-collector-contrib:0.113.0
-    command: ["--config=/etc/otelcol-contrib/config.yml"]
-    volumes:
-      - ./otel-collector.yml:/etc/otelcol-contrib/config.yml:ro
-    ports:
-      - "127.0.0.1:4318:4318"
-    depends_on:
-      - jaeger
-    networks:
-      - control-plane
-
-  # Jaeger is lighter than the Tempo + Grafana combination for the Phase 1 trace UI.
-  jaeger:
-    image: jaegertracing/all-in-one:1.62.0
-    environment:
-      COLLECTOR_OTLP_ENABLED: "true"
-    ports:
-      - "127.0.0.1:16686:16686"
-    networks:
-      - control-plane
+  # The workflow endpoint is a supervised HOST process (ADR-0014 S1), not a
+  # compose service: `scripts/execution-endpoint-host.sh` under launchd (see
+  # infra/host/com.mambo.endpoint.plist). The former `planning-endpoint`
+  # container could not reach the Docker daemon and caused the dual-endpoint
+  # stale-deployment incident class.
+  #
+  # The diagnostics trace plane (jaeger + otel-collector) is cut per
+  # ADR-0014 S3: OTLP export is optional config (MAMBO_OTLP_ENDPOINT unset =
+  # tracing layer not installed); reinstatement is config + compose only.
 
   verify-chain:
     build:
@@ -290,7 +239,5 @@ volumes:
     name: fab-control-plane_restate-data
   verification-logs:
     name: fab-control-plane_verification-logs
-  # Post-rename volume (new in SALSA-2-12); holds disposable pinned checkouts.
-  planning-checkouts:
   # Alerter state journal and local alerts sink (new in SALSA-3-20).
   alerter-alerts:
