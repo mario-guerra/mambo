@@ -8,7 +8,7 @@
 //! informational only (needed solely for `make tla`) and never affects
 //! the exit code.
 
-use std::io::{Read, Write};
+use std::io::Read;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
@@ -16,11 +16,9 @@ use std::time::{Duration, Instant};
 
 use gh::scan::{CARGO_DENY_VERSION, GITLEAKS_VERSION};
 
-use crate::identity_check;
+use crate::{DATABASE_URL_ENV, identity_check};
 
-/// The compose stack's fixed host bindings (`infra/compose/docker-compose.yml`).
-const RESTATE_HEALTH_ADDR: &str = "127.0.0.1:9070";
-const RESTATE_HEALTH_PATH: &str = "/health";
+/// The compose stack's fixed host binding (`infra/compose/docker-compose.yml`).
 const POSTGRES_COMPOSE_ADDR: &str = "127.0.0.1:15432";
 
 const COMPOSE_ENV_RELATIVE_PATH: &str = "infra/compose/.env";
@@ -94,7 +92,8 @@ pub fn doctor_command() -> ExitCode {
 fn run_checks(repo_root: &Path) -> Vec<CheckOutcome> {
     vec![
         docker_daemon_check(),
-        restate_check(),
+        run_state_check(),
+        engine_check(),
         postgres_check(),
         compose_env_check(repo_root),
         scanner_check(
@@ -155,22 +154,131 @@ fn docker_daemon_check() -> CheckOutcome {
     }
 }
 
-fn restate_check() -> CheckOutcome {
-    match http_ok(RESTATE_HEALTH_ADDR, RESTATE_HEALTH_PATH, CHECK_TIMEOUT) {
-        Ok(()) => pass(
+/// ADR-0014 §S2: the engine's durable queue replaces the Restate health
+/// endpoint — the table being readable is the new "orchestrator substrate
+/// is up" check.
+fn run_state_check() -> CheckOutcome {
+    classify_run_state(probe_run_state())
+}
+
+/// Pure classification of the run-state reachability probe, split out so
+/// tests never need a live database.
+fn classify_run_state(probe: Result<i64, String>) -> CheckOutcome {
+    match probe {
+        Ok(rows) => pass(
             true,
-            format!("Restate is reachable at http://{RESTATE_HEALTH_ADDR}{RESTATE_HEALTH_PATH}"),
+            format!("run_state table is reachable via {DATABASE_URL_ENV} ({rows} run row(s))"),
         ),
         Err(error) => fail(
             true,
             format!(
-                "Restate is not reachable at http://{RESTATE_HEALTH_ADDR}{RESTATE_HEALTH_PATH} \
-                 ({error}); fix: run \
-                 `docker compose -f infra/compose/docker-compose.yml up -d` and wait for the \
-                 restate container to report healthy"
+                "run_state table is not reachable ({error}); fix: set {DATABASE_URL_ENV}, run \
+                 `docker compose -f infra/compose/docker-compose.yml up -d`, and apply the \
+                 run-state migration (crates/run-state/migrations)"
             ),
         ),
     }
+}
+
+/// Engine liveness via the resume loop's session advisory lock
+/// (`run_state::ENGINE_LOCK_KEY`): a running `mambo-engine` holds the lock
+/// for its lifetime, so the probe FAILING to acquire it means the engine
+/// is up. If the probe does acquire it (engine down), it releases the lock
+/// immediately and reports the failure.
+fn engine_check() -> CheckOutcome {
+    classify_engine_lock(probe_engine_lock())
+}
+
+/// Pure classification of the advisory-lock probe: `Ok(true)` means the
+/// probe acquired (and already released) the lock — no engine holds it.
+fn classify_engine_lock(probe: Result<bool, String>) -> CheckOutcome {
+    match probe {
+        Ok(false) => pass(
+            true,
+            format!(
+                "mambo-engine is running (advisory lock {} is held by another session)",
+                run_state::ENGINE_LOCK_KEY
+            ),
+        ),
+        Ok(true) => fail(
+            true,
+            format!(
+                "mambo-engine is not running (advisory lock {} was free; the probe acquired \
+                 and immediately released it); fix: start the engine (`mambo-engine` binary \
+                 from crates/orchestration)",
+                run_state::ENGINE_LOCK_KEY
+            ),
+        ),
+        Err(error) => fail(
+            true,
+            format!(
+                "engine liveness probe failed ({error}); fix: set {DATABASE_URL_ENV} and \
+                 ensure the factory database is up"
+            ),
+        ),
+    }
+}
+
+/// Counts `run_state` rows over a bounded, dedicated connection.
+fn probe_run_state() -> Result<i64, String> {
+    with_database_connection(|connection| {
+        Box::pin(async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM run_state")
+                .fetch_one(connection)
+                .await
+                .map_err(|error| error.to_string())
+        })
+    })
+}
+
+/// Tries the engine's advisory lock on a dedicated connection; on
+/// acquisition the lock is released before the connection closes so the
+/// probe can never shadow a starting engine.
+fn probe_engine_lock() -> Result<bool, String> {
+    with_database_connection(|connection| {
+        Box::pin(async move {
+            let acquired = run_state::try_engine_lock(connection)
+                .await
+                .map_err(|error| error.to_string())?;
+            if acquired {
+                sqlx::query("SELECT pg_advisory_unlock($1)")
+                    .bind(run_state::ENGINE_LOCK_KEY)
+                    .execute(connection)
+                    .await
+                    .map_err(|error| format!("advisory-lock release failed: {error}"))?;
+            }
+            Ok(acquired)
+        })
+    })
+}
+
+/// Runs one bounded database operation on a fresh connection built from
+/// the CLI's writer URL; every failure mode is a message, never a hang.
+fn with_database_connection<T>(
+    operation: impl for<'c> FnOnce(
+        &'c mut sqlx::PgConnection,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<T, String>> + Send + 'c>,
+    >,
+) -> Result<T, String> {
+    use sqlx::Connection as _;
+    let url =
+        std::env::var(DATABASE_URL_ENV).map_err(|_| format!("{DATABASE_URL_ENV} is not set"))?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("cannot build probe runtime: {error}"))?;
+    runtime.block_on(async {
+        let mut connection = tokio::time::timeout(CHECK_TIMEOUT, sqlx::PgConnection::connect(&url))
+            .await
+            .map_err(|_| format!("connect exceeded the {}s timeout", CHECK_TIMEOUT.as_secs()))?
+            .map_err(|error| format!("connect failed: {error}"))?;
+        let result = tokio::time::timeout(CHECK_TIMEOUT, operation(&mut connection))
+            .await
+            .map_err(|_| format!("probe exceeded the {}s timeout", CHECK_TIMEOUT.as_secs()))?;
+        let _ = connection.close().await;
+        result
+    })
 }
 
 fn postgres_check() -> CheckOutcome {
@@ -321,37 +429,6 @@ fn tcp_reachable(addr: &str, timeout: Duration) -> Result<(), String> {
     let socket_addr = resolve_one(addr)?;
     TcpStream::connect_timeout(&socket_addr, timeout).map_err(|error| error.to_string())?;
     Ok(())
-}
-
-/// A minimal, dependency-free HTTP/1.1 GET used only to read a health
-/// endpoint's status line; the compose services' health checks already
-/// use the same style of probe (see `docker-compose.yml`).
-fn http_ok(addr: &str, path: &str, timeout: Duration) -> Result<(), String> {
-    let socket_addr = resolve_one(addr)?;
-    let mut stream =
-        TcpStream::connect_timeout(&socket_addr, timeout).map_err(|error| error.to_string())?;
-    stream
-        .set_read_timeout(Some(timeout))
-        .map_err(|error| error.to_string())?;
-    stream
-        .set_write_timeout(Some(timeout))
-        .map_err(|error| error.to_string())?;
-    let request = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
-    stream
-        .write_all(request.as_bytes())
-        .map_err(|error| error.to_string())?;
-    let mut response = Vec::new();
-    stream
-        .read_to_end(&mut response)
-        .map_err(|error| error.to_string())?;
-    let text = String::from_utf8_lossy(&response);
-    let status_line = text.lines().next().unwrap_or_default();
-    let code = status_line.split_whitespace().nth(1).unwrap_or_default();
-    if code.starts_with('2') {
-        Ok(())
-    } else {
-        Err(format!("unexpected response: {status_line:?}"))
-    }
 }
 
 fn resolve_one(addr: &str) -> Result<std::net::SocketAddr, String> {
@@ -628,36 +705,56 @@ mod tests {
     }
 
     #[test]
-    fn http_ok_passes_on_200_and_fails_on_non_2xx() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let handle = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 1024];
-            let _ = stream.read(&mut buf);
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
-                .unwrap();
-        });
-        assert!(http_ok(&addr.to_string(), "/health", Duration::from_secs(2)).is_ok());
-        handle.join().unwrap();
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let handle = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 1024];
-            let _ = stream.read(&mut buf);
-            stream
-                .write_all(b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n")
-                .unwrap();
-        });
-        assert!(http_ok(&addr.to_string(), "/health", Duration::from_secs(2)).is_err());
-        handle.join().unwrap();
-    }
-
-    #[test]
     fn java_check_is_never_required() {
         assert!(!java_check().required);
+    }
+
+    // -- engine liveness / run-state classification (ADR-0014 §S2) ----------
+
+    #[test]
+    fn run_state_reachability_classifies_rows_and_errors() {
+        let up = classify_run_state(Ok(7));
+        assert!(up.passed, "{}", up.message);
+        assert!(up.required);
+        assert!(up.message.contains("7 run row(s)"), "{}", up.message);
+
+        let down = classify_run_state(Err("connect failed: refused".to_owned()));
+        assert!(!down.passed);
+        assert!(down.required);
+        assert!(down.message.contains("connect failed: refused"));
+        assert!(down.message.contains(DATABASE_URL_ENV), "{}", down.message);
+    }
+
+    /// The advisory-lock probe semantics: a HELD lock (probe could not
+    /// acquire) means the engine is running; a FREE lock (probe acquired,
+    /// then released) means it is down.
+    #[test]
+    fn engine_liveness_reads_the_advisory_lock_backwards() {
+        let running = classify_engine_lock(Ok(false));
+        assert!(running.passed, "{}", running.message);
+        assert!(running.required);
+        assert!(
+            running
+                .message
+                .contains(&run_state::ENGINE_LOCK_KEY.to_string()),
+            "{}",
+            running.message
+        );
+
+        let down = classify_engine_lock(Ok(true));
+        assert!(!down.passed);
+        assert!(down.message.contains("not running"), "{}", down.message);
+        assert!(
+            down.message.contains("immediately released"),
+            "the probe must document that it released the lock it acquired"
+        );
+
+        let broken = classify_engine_lock(Err("connect failed".to_owned()));
+        assert!(!broken.passed);
+        assert!(
+            broken.message.contains("probe failed"),
+            "{}",
+            broken.message
+        );
     }
 }

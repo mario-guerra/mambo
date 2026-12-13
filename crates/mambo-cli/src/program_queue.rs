@@ -8,9 +8,10 @@
 //! everything holding it, and why the operator's act is auditable after
 //! the fact.
 //!
-//! `mambo program dispatch` starts the durable driver through the Restate
-//! ingress under the program's own id, so a repeat of the command after a
-//! crash attaches to the running driver instead of starting a second one.
+//! `mambo program dispatch` starts the durable driver by enqueuing the
+//! dispatch run in the run-state table under the program's deterministic
+//! `{id}--dispatch-1` key, so a repeat of the command after a crash
+//! attaches to the running driver instead of starting a second one.
 
 use std::process::ExitCode;
 
@@ -20,7 +21,12 @@ use orchestration::program_dispatch::driver::{QueueView, program_queue_view, rec
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::{CommandFailure, DATABASE_URL_ENV, PRD_INGRESS_URL_ENV, database_url};
+use crate::{CommandFailure, DATABASE_URL_ENV, database_url, run_submit};
+
+/// Run-key suffix of the dependency-aware dispatch driver: deterministic
+/// per program (the `--decomposition-1` convention), and distinct from the
+/// bare program id, which already names the PRD run itself.
+const DISPATCH_RUN_SUFFIX: &str = "--dispatch-1";
 
 /// `mambo program pause <id>` — hold the program before its next dispatch.
 pub(crate) fn program_pause_command(request_id: &str) -> ExitCode {
@@ -91,12 +97,9 @@ pub(crate) fn program_dispatch_command(request_id: &str) -> ExitCode {
         eprintln!("program dispatch failed: {request_id} is not a UUID");
         return ExitCode::FAILURE;
     };
-    let ingress_url = match std::env::var(PRD_INGRESS_URL_ENV) {
-        Ok(url) => url,
-        Err(_) => {
-            eprintln!("program dispatch failed: {PRD_INGRESS_URL_ENV} is not set");
-            return ExitCode::FAILURE;
-        }
+    let Ok(url) = database_url() else {
+        eprintln!("program dispatch failed: {DATABASE_URL_ENV} is not set");
+        return ExitCode::FAILURE;
     };
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
@@ -105,7 +108,15 @@ pub(crate) fn program_dispatch_command(request_id: &str) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(dispatch_program(&ingress_url, program_id)) {
+    let result = runtime.block_on(async {
+        let pool = sqlx::PgPool::connect(&url)
+            .await
+            .map_err(|error| CommandFailure::new(format!("database connection failed: {error}")))?;
+        let result = dispatch_program(&pool, program_id).await;
+        pool.close().await;
+        result
+    });
+    match result {
         Ok(()) => {
             println!(
                 "program {program_id} dispatch running; watch it with `mambo program show \
@@ -123,27 +134,23 @@ pub(crate) fn program_dispatch_command(request_id: &str) -> ExitCode {
     }
 }
 
-async fn dispatch_program(ingress_url: &str, program_id: Uuid) -> Result<(), CommandFailure> {
-    let url = format!(
-        "{}/ProgramDispatchWorkflow/{program_id}/run/send",
-        ingress_url.trim_end_matches('/')
-    );
-    let response = reqwest::Client::new()
-        .post(&url)
-        .json(&json!({ "program_id": program_id }))
-        .send()
-        .await
-        .map_err(|error| CommandFailure::new(format!("dispatch ingress unreachable: {error}")))?;
-    let status = response.status();
-    // 409 is Restate's idempotent repeat under the same workflow key: the
-    // driver is already running for this program, which is the outcome the
-    // operator asked for.
-    if !status.is_success() && status.as_u16() != 409 {
-        let body = response.text().await.unwrap_or_default();
-        return Err(CommandFailure::new(format!(
-            "dispatch ingress returned HTTP {status}: {body}"
-        )));
-    }
+/// The dispatch-driver run payload — exactly the JSON the engine
+/// deserializes as `ProgramDispatchWorkflowRequest`.
+pub(crate) fn dispatch_run_payload(program_id: Uuid) -> Value {
+    json!({ "program_id": program_id })
+}
+
+async fn dispatch_program(pool: &sqlx::PgPool, program_id: Uuid) -> Result<(), CommandFailure> {
+    // An already-existing run under the same key is the idempotent repeat
+    // (the old ingress 409): the driver already exists for this program,
+    // which is the outcome the operator asked for.
+    run_submit::submit_run(
+        &run_submit::store_for(pool),
+        &format!("{program_id}{DISPATCH_RUN_SUFFIX}"),
+        run_state::WorkflowKind::ProgramDispatch,
+        &dispatch_run_payload(program_id),
+    )
+    .await?;
     Ok(())
 }
 
@@ -281,5 +288,16 @@ mod tests {
         let json = queue_json(&unavailable);
         assert_eq!(json["available"], json!(false));
         assert_eq!(json["reason"], json!("program is not ratified"));
+    }
+
+    /// ADR-0014 §S2 payload parity: the dispatch run payload is exactly
+    /// what the engine deserializes as `ProgramDispatchWorkflowRequest`.
+    #[test]
+    fn dispatch_run_payload_matches_the_engine_request_shape() {
+        let program_id = Uuid::parse_str("01900000-0000-7000-8000-000000000313").unwrap();
+        let decoded: orchestration::ProgramDispatchWorkflowRequest =
+            serde_json::from_value(dispatch_run_payload(program_id))
+                .expect("the engine deserializes the payload");
+        assert_eq!(decoded.program_id, program_id);
     }
 }

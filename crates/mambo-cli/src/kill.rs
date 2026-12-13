@@ -1,20 +1,20 @@
 //! `mambo kill` — the operator kill switch (SALSA-3-03, audit row 1.6).
 //!
 //! Kills one request (or, with `--all --yes`, every request with a
-//! non-terminal invocation): fences its durable Restate invocation(s)
-//! through the admin API's probe-verified `PATCH /invocations/{id}/cancel`
-//! surface, best-effort stops every live sandbox container labeled with the
-//! request id, and appends one terminal `evidence-envelope.v2` record
-//! (`outcome.status: "abandoned"`) carrying the operator approval and one
-//! compensation entry per fenced invocation and per attempted container
-//! stop.
+//! non-terminal run): fences its durable run-state run(s) by parking them
+//! with a recorded operator reason (ADR-0014 §S2 — the engine's resume
+//! loop never picks a parked run back up), best-effort stops every live
+//! sandbox container labeled with the request id, and appends one terminal
+//! `evidence-envelope.v2` record (`outcome.status: "abandoned"`) carrying
+//! the operator approval and one compensation entry per parked run and per
+//! attempted container stop.
 //!
-//! Discovery and correlation never consult intake's in-memory state:
-//! Restate itself is the durable invocation store (`POST /query` over
-//! `sys_invocation`; `target_service_key` equals the request UUID for the
-//! `PlanWorkflow`/`ExecutionWorkflow` roots), and the request envelope is
+//! Discovery and correlation never consult intake's in-memory state: the
+//! run-state table itself is the durable run store (the run key equals the
+//! request UUID for plan/program/execution roots, or a derived
+//! `{uuid}--suffix`/`{uuid}:flavor:…` key), and the request envelope is
 //! reconstructed from the CAS where `intake-classify` persisted it. A known
-//! durable request whose query returns zero correlated invocations is a
+//! durable request whose scan returns zero correlated runs is a
 //! fail-closed correlation error, never "terminal".
 
 use std::{
@@ -44,19 +44,14 @@ use crate::{DATABASE_URL_ENV, NOT_FOUND_EXIT_CODE, identity_check::load_reposito
 /// `requester.principal`; the kill approval is recorded under the same
 /// resolved identity.
 const OPERATOR_PRINCIPAL_ENV: &str = "MAMBO_OPERATOR_PRINCIPAL";
-/// Restate admin API base; `infra/compose/docker-compose.yml` binds the
-/// pinned `restatedev/restate:1.8.1` admin port host-side at 127.0.0.1:9070.
-pub(crate) const RESTATE_ADMIN_URL_ENV: &str = "MAMBO_RESTATE_ADMIN_URL";
-pub(crate) const DEFAULT_RESTATE_ADMIN_URL: &str = "http://127.0.0.1:9070";
-/// Bounded admin-API timeout (existing CLI HTTP use sets explicit bounds;
-/// every admin call is small and local).
-const ADMIN_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bounded Docker subprocess deadline; expired children are killed and
 /// reaped, mirroring the sandbox crate's deadline supervision.
 const DOCKER_TIMEOUT: Duration = Duration::from_secs(30);
-/// The sole terminal `sys_invocation.status` value observed on the pinned
-/// Restate 1.8.1 stack; every other status is fence-eligible (fail-safe).
-const TERMINAL_INVOCATION_STATUS: &str = "completed";
+/// The sole terminal `run_state.status` value; every other status is
+/// fence-eligible (fail-safe).
+const TERMINAL_RUN_STATUS: &str = "terminal";
+/// The step a parked run shows after an operator kill.
+const KILL_STEP: &str = "operator-kill";
 /// Evidence approval gate for the kill record (architect ruling).
 const OPERATOR_KILL_GATE: &str = "operator-kill";
 /// Request-identity Docker label emitted by `sandbox::names::StageIdentity`
@@ -80,36 +75,35 @@ const EXECUTION_POLICY_VERSION: &str = "policy.v1";
 // Internal (non-contract) result model — SALSA-3-03-02
 // ---------------------------------------------------------------------------
 
-/// One correlated `sys_invocation` row (only the fields the kill needs).
+/// One correlated `run_state` row (only the fields the kill needs).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct InvocationRow {
-    pub id: String,
+pub(crate) struct RunRef {
+    /// The primary run key (`run_state.run_key`).
+    pub run_key: String,
     pub status: String,
-    /// `target_service_key`; present on keyed (root workflow) targets.
-    pub service_key: Option<String>,
 }
 
-impl InvocationRow {
+impl RunRef {
     fn is_terminal(&self) -> bool {
-        self.status == TERMINAL_INVOCATION_STATUS
+        self.status == TERMINAL_RUN_STATUS
     }
 }
 
-/// The outcome of one invocation fence attempt.
+/// The outcome of one run fence attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FenceResult {
-    /// The cancel was acknowledged (HTTP 200/202).
-    Cancelled,
-    /// HTTP 409: the invocation completed between discovery and the fence —
-    /// an idempotent terminal race, recorded as a successful compensation.
+    /// The run was parked with the operator reason recorded.
+    Parked,
+    /// The run completed between discovery and the fence — an idempotent
+    /// terminal race, recorded as a successful compensation.
     AlreadyTerminal,
-    /// Timeout, transport error, or any other HTTP failure (sanitized).
+    /// A database or store failure (sanitized).
     Failed(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FenceAttempt {
-    pub invocation_id: String,
+    pub run_key: String,
     pub result: FenceResult,
     pub at: DateTime<Utc>,
 }
@@ -142,7 +136,7 @@ pub(crate) enum ContainerCleanup {
 /// Aggregate kill disposition (plan guardrail precedence).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AggregateOutcome {
-    /// Every fence succeeded (including idempotent 409 races), enumeration
+    /// Every fence succeeded (including idempotent terminal races), enumeration
     /// succeeded, and every discovered container stop succeeded.
     Compensated,
     /// At least one compensation succeeded and any attempted operation
@@ -156,15 +150,15 @@ pub(crate) enum AggregateOutcome {
 #[derive(Debug)]
 pub(crate) enum RequestKillReport {
     /// No durable request envelope exists in the CAS: refused before any
-    /// Restate or Docker mutation.
+    /// run-state or Docker mutation.
     Unknown,
-    /// Durably known request with zero correlated Restate invocations:
+    /// Durably known request with zero correlated run-state runs:
     /// fail-closed correlation error — never treated as terminal, no
     /// mutation, no evidence.
     CorrelationFailure,
-    /// Every correlated invocation was already terminal: a successful
+    /// Every correlated run was already terminal: a successful
     /// no-op; nothing fenced, nothing stopped, nothing appended.
-    AlreadyTerminal { invocations: usize },
+    AlreadyTerminal { runs: usize },
     /// An active kill was attempted; evidence carries the append result
     /// and settlement carries the released reservation amount (gap #80).
     Killed {
@@ -185,7 +179,7 @@ pub(crate) fn aggregate_outcome(
     let mut failures = 0_usize;
     for fence in fences {
         match fence.result {
-            FenceResult::Cancelled | FenceResult::AlreadyTerminal => successes += 1,
+            FenceResult::Parked | FenceResult::AlreadyTerminal => successes += 1,
             FenceResult::Failed(_) => failures += 1,
         }
     }
@@ -248,13 +242,13 @@ pub(crate) trait ContextPort {
     fn resolve(&self, request_id: Uuid) -> Result<Option<RequestContext>, String>;
 }
 
-pub(crate) trait RestatePort {
-    /// All invocations whose `target_service_key` equals the request id.
-    fn invocations_for_request(&self, request_id: Uuid) -> Result<Vec<InvocationRow>, String>;
-    /// All invocations with a non-terminal status (for `--all`).
-    fn non_terminal_invocations(&self) -> Result<Vec<InvocationRow>, String>;
-    /// Fences one invocation with the probe-selected cancel operation.
-    fn cancel(&self, invocation_id: &str) -> FenceResult;
+pub(crate) trait RunStatePort {
+    /// All runs whose run key is the request id or derives from it.
+    fn runs_for_request(&self, request_id: Uuid) -> Result<Vec<RunRef>, String>;
+    /// All runs with a non-terminal status (for `--all`).
+    fn non_terminal_runs(&self) -> Result<Vec<RunRef>, String>;
+    /// Fences one run by parking it with the recorded operator reason.
+    fn park(&self, run_key: &str) -> FenceResult;
 }
 
 pub(crate) trait ContainerPort {
@@ -287,7 +281,7 @@ pub(crate) fn kill_one(
     request_id: Uuid,
     principal: &str,
     context: &dyn ContextPort,
-    restate: &dyn RestatePort,
+    run_state: &dyn RunStatePort,
     containers: &dyn ContainerPort,
     evidence: &dyn EvidencePort,
     settlement: &dyn SettlementPort,
@@ -296,26 +290,24 @@ pub(crate) fn kill_one(
     let Some(request_context) = context.resolve(request_id)? else {
         return Ok(RequestKillReport::Unknown);
     };
-    // 2. Discover correlated invocations from Restate (durable store).
-    let rows = restate.invocations_for_request(request_id)?;
+    // 2. Discover correlated runs from the run-state table (durable store).
+    let rows = run_state.runs_for_request(request_id)?;
     // 3. Known durable request + zero rows = correlation error, fail closed.
     if rows.is_empty() {
         return Ok(RequestKillReport::CorrelationFailure);
     }
     // 4. Initially terminal request: successful no-op, nothing appended.
-    let active: Vec<&InvocationRow> = rows.iter().filter(|row| !row.is_terminal()).collect();
+    let active: Vec<&RunRef> = rows.iter().filter(|row| !row.is_terminal()).collect();
     if active.is_empty() {
-        return Ok(RequestKillReport::AlreadyTerminal {
-            invocations: rows.len(),
-        });
+        return Ok(RequestKillReport::AlreadyTerminal { runs: rows.len() });
     }
-    // 5. Fence every initially active invocation; one failure never stops
+    // 5. Fence every initially active run; one failure never stops
     //    the remaining attempts.
     let fences: Vec<FenceAttempt> = active
         .iter()
         .map(|row| FenceAttempt {
-            invocation_id: row.id.clone(),
-            result: restate.cancel(&row.id),
+            run_key: row.run_key.clone(),
+            result: run_state.park(&row.run_key),
             at: Utc::now(),
         })
         .collect();
@@ -359,26 +351,37 @@ pub(crate) fn kill_one(
 }
 
 /// Strictly correlates `--all` discovery rows: request ids come only from
-/// parseable UUIDv7 `target_service_key` values (deduplicated); every other
-/// non-terminal row is an uncorrelatable target reported as a failure and
-/// never acted on.
-pub(crate) fn correlate_all_targets(rows: &[InvocationRow]) -> (BTreeSet<Uuid>, Vec<String>) {
+/// run keys whose leading segment (before any `--suffix` or `:flavor`
+/// derivation) parses as a UUIDv7 (deduplicated); every other non-terminal
+/// row is an uncorrelatable target reported as a failure and never acted
+/// on.
+pub(crate) fn correlate_all_targets(rows: &[RunRef]) -> (BTreeSet<Uuid>, Vec<String>) {
     let mut request_ids = BTreeSet::new();
     let mut uncorrelated = Vec::new();
     for row in rows {
-        match row
-            .service_key
-            .as_deref()
-            .and_then(|key| Uuid::parse_str(key).ok())
-            .filter(|uuid| uuid.get_version_num() == 7)
-        {
+        match run_key_request_id(&row.run_key) {
             Some(uuid) => {
                 request_ids.insert(uuid);
             }
-            None => uncorrelated.push(row.id.clone()),
+            None => uncorrelated.push(row.run_key.clone()),
         }
     }
     (request_ids, uncorrelated)
+}
+
+/// The owning request id of one run key: the key itself, or its leading
+/// segment before the first `--` (dispatch/rework suffix convention) or
+/// `:` (resume flavor convention) — accepted only as a UUIDv7.
+pub(crate) fn run_key_request_id(run_key: &str) -> Option<Uuid> {
+    let cut = run_key
+        .find("--")
+        .into_iter()
+        .chain(run_key.find(':'))
+        .min()
+        .unwrap_or(run_key.len());
+    Uuid::parse_str(&run_key[..cut])
+        .ok()
+        .filter(|uuid| uuid.get_version_num() == 7)
 }
 
 // ---------------------------------------------------------------------------
@@ -402,24 +405,24 @@ pub(crate) fn build_kill_envelope(
     cleanup: &ContainerCleanup,
 ) -> Result<Vec<u8>, String> {
     let now = Utc::now();
-    // Compensation entries for invocation fences carry the kill-operation
+    // Compensation entries for run fences carry the kill-operation
     // stage id (a fresh UUIDv7 — the kill itself is not a workflow stage);
     // container entries carry their own stage label when available.
     let kill_op_id = Uuid::now_v7();
     let mut compensations = Vec::new();
     for fence in fences {
         let (result, detail) = match &fence.result {
-            FenceResult::Cancelled => (CompensationResult::Compensated, None),
+            FenceResult::Parked => (CompensationResult::Compensated, None),
             FenceResult::AlreadyTerminal => (
                 CompensationResult::Compensated,
-                Some("already terminal (idempotent 409 terminal race)".to_owned()),
+                Some("already terminal (idempotent terminal race)".to_owned()),
             ),
             FenceResult::Failed(detail) => (CompensationResult::Failed, Some(detail.clone())),
         };
         compensations.push(CompensationRecord {
             stage_id: kill_op_id,
-            mutation_ref: format!("restate-invocation:{}", fence.invocation_id),
-            action: "cancel-invocation".to_owned(),
+            mutation_ref: format!("run-state:{}", fence.run_key),
+            action: "park-run".to_owned(),
             result,
             detail,
             at: fence.at,
@@ -567,130 +570,63 @@ pub(crate) fn build_kill_envelope(
 // Production ports — SALSA-3-03-03 / -04 / -05
 // ---------------------------------------------------------------------------
 
-/// Restate admin client over the existing `reqwest` capability with
-/// explicit bounded timeouts; only the probe-selected `cancel` operation
-/// is implemented (no unverified fallback).
-pub(crate) struct HttpRestatePort<'rt> {
+/// Run-state port over the shared [`run_state::RunStateStore`]: discovery
+/// scans the durable `run_state` table; the fence parks the run with the
+/// operator reason recorded in `last_error` (an explained intervention,
+/// never a silent row flip — the kill evidence envelope narrates it too).
+pub(crate) struct RunStateKillPort<'rt> {
     runtime: &'rt tokio::runtime::Runtime,
-    client: reqwest::Client,
-    admin_url: String,
+    store: run_state::RunStateStore,
+    reason: String,
 }
 
-impl<'rt> HttpRestatePort<'rt> {
+impl<'rt> RunStateKillPort<'rt> {
     pub(crate) fn new(
         runtime: &'rt tokio::runtime::Runtime,
-        admin_url: &str,
-        timeout: Duration,
-    ) -> Result<Self, String> {
-        let client = reqwest::Client::builder()
-            .timeout(timeout)
-            .build()
-            .map_err(|error| format!("cannot build HTTP client: {error}"))?;
-        Ok(Self {
+        store: run_state::RunStateStore,
+        principal: &str,
+    ) -> Self {
+        Self {
             runtime,
-            client,
-            admin_url: admin_url.trim_end_matches('/').to_owned(),
-        })
+            store,
+            reason: format!("operator kill by {principal}"),
+        }
     }
+}
 
-    fn query(&self, sql: &str) -> Result<Vec<Value>, String> {
-        // Futures are built inside the async block: reqwest's timeout
-        // machinery needs the runtime context even at future construction.
-        let (status, body) = self
+fn run_ref(row: &run_state::RunRow) -> RunRef {
+    RunRef {
+        run_key: row.run_key.clone(),
+        status: row.status.as_str().to_owned(),
+    }
+}
+
+impl RunStatePort for RunStateKillPort<'_> {
+    fn runs_for_request(&self, request_id: Uuid) -> Result<Vec<RunRef>, String> {
+        let rows = self
             .runtime
-            .block_on(async {
-                let response = self
-                    .client
-                    .post(format!("{}/query", self.admin_url))
-                    .header("accept", "application/json")
-                    .json(&serde_json::json!({ "query": sql }))
-                    .send()
-                    .await?;
-                let status = response.status();
-                let body = response.text().await?;
-                Ok::<_, reqwest::Error>((status, body))
-            })
-            .map_err(|error| format!("Restate admin query failed: {error}"))?;
-        if !status.is_success() {
-            return Err(format!(
-                "Restate admin query returned HTTP {status}: {}",
-                truncated(&body)
-            ));
-        }
-        let value: Value = serde_json::from_str(&body)
-            .map_err(|error| format!("Restate admin query returned invalid JSON: {error}"))?;
-        match value.get("rows").and_then(Value::as_array) {
-            Some(rows) => Ok(rows.clone()),
-            None => Err("Restate admin query response has no rows array".to_owned()),
-        }
-    }
-}
-
-fn invocation_row(value: &Value) -> Result<InvocationRow, String> {
-    let field = |name: &str| {
-        value
-            .get(name)
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .ok_or_else(|| format!("sys_invocation row lacks a string {name}"))
-    };
-    Ok(InvocationRow {
-        id: field("id")?,
-        status: field("status")?,
-        service_key: value
-            .get("target_service_key")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    })
-}
-
-impl RestatePort for HttpRestatePort<'_> {
-    fn invocations_for_request(&self, request_id: Uuid) -> Result<Vec<InvocationRow>, String> {
-        // `request_id` is a validated UUID rendered by `Uuid::to_string`,
-        // so the interpolation below cannot carry SQL metacharacters.
-        let rows = self.query(&format!(
-            "SELECT id, target_service_key, status FROM sys_invocation \
-             WHERE target_service_key = '{request_id}'"
-        ))?;
-        rows.iter().map(invocation_row).collect()
+            .block_on(self.store.runs_for_request(&request_id.to_string()))
+            .map_err(|error| format!("run-state scan failed: {error}"))?;
+        Ok(rows.iter().map(run_ref).collect())
     }
 
-    fn non_terminal_invocations(&self) -> Result<Vec<InvocationRow>, String> {
-        let rows = self.query(&format!(
-            "SELECT id, target_service_key, status FROM sys_invocation \
-             WHERE status != '{TERMINAL_INVOCATION_STATUS}'"
-        ))?;
-        rows.iter().map(invocation_row).collect()
+    fn non_terminal_runs(&self) -> Result<Vec<RunRef>, String> {
+        let rows = self
+            .runtime
+            .block_on(self.store.non_terminal())
+            .map_err(|error| format!("run-state scan failed: {error}"))?;
+        Ok(rows.iter().map(run_ref).collect())
     }
 
-    fn cancel(&self, invocation_id: &str) -> FenceResult {
-        let response = self.runtime.block_on(async {
-            let response = self
-                .client
-                .patch(format!(
-                    "{}/invocations/{invocation_id}/cancel",
-                    self.admin_url
-                ))
-                .send()
-                .await?;
-            let status = response.status();
-            let body = response
-                .text()
-                .await
-                .unwrap_or_else(|error| format!("(unreadable body: {error})"));
-            Ok::<_, reqwest::Error>((status, body))
-        });
-        match response {
-            Ok((status, body)) => {
-                if status.is_success() {
-                    FenceResult::Cancelled
-                } else if status.as_u16() == 409 {
-                    FenceResult::AlreadyTerminal
-                } else {
-                    FenceResult::Failed(format!("HTTP {status}: {}", truncated(&body)))
-                }
-            }
-            Err(error) => FenceResult::Failed(format!("cancel request failed: {error}")),
+    fn park(&self, run_key: &str) -> FenceResult {
+        match self
+            .runtime
+            .block_on(self.store.park(run_key, KILL_STEP, &self.reason))
+        {
+            Ok(Some(run_state::RunStatus::Terminal)) => FenceResult::AlreadyTerminal,
+            Ok(Some(_)) => FenceResult::Parked,
+            Ok(None) => FenceResult::Failed("run vanished between discovery and fence".to_owned()),
+            Err(error) => FenceResult::Failed(format!("park failed: {error}")),
         }
     }
 }
@@ -1057,7 +993,7 @@ impl SettlementPort for LedgerSettlementPort<'_> {
 // ---------------------------------------------------------------------------
 
 /// Resolves and authorizes the operator principal before any credential,
-/// Restate, Docker, or evidence operation: canonical form plus the
+/// run-state, Docker, or evidence operation: canonical form plus the
 /// `approve` grant in the repository identity policy — the closed action
 /// vocabulary is not widened for the kill verb.
 fn resolve_operator_principal() -> Result<String, String> {
@@ -1107,13 +1043,15 @@ pub fn kill_request_blocking(
     principal: &str,
     database_url: &str,
 ) -> Result<KillRunOutcome, String> {
-    let admin_url = std::env::var(RESTATE_ADMIN_URL_ENV)
-        .unwrap_or_else(|_| DEFAULT_RESTATE_ADMIN_URL.to_owned());
     let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
     let pool = runtime
         .block_on(sqlx::PgPool::connect(database_url))
         .map_err(|error| format!("database connect failed: {error}"))?;
-    let restate = HttpRestatePort::new(&runtime, &admin_url, ADMIN_HTTP_TIMEOUT)?;
+    let run_state = RunStateKillPort::new(
+        &runtime,
+        run_state::RunStateStore::Postgres(pool.clone()),
+        principal,
+    );
     let context = PostgresContextPort::new(&runtime, pool.clone());
     let containers = DockerContainerPort;
     let evidence = ChainEvidencePort::new(&runtime, pool.clone());
@@ -1122,7 +1060,7 @@ pub fn kill_request_blocking(
         request_id,
         principal,
         &context,
-        &restate,
+        &run_state,
         &containers,
         &evidence,
         &settlement,
@@ -1154,19 +1092,19 @@ fn kill_run_outcome(request_id: Uuid, report: &RequestKillReport) -> KillRunOutc
                 "request_id": request_id,
                 "disposition": "correlation-failure",
                 "detail": format!(
-                    "request {request_id} is durably known but Restate returned zero \
-                     correlated invocations; refusing to treat it as terminal \
+                    "request {request_id} is durably known but the run-state table has zero \
+                     correlated runs; refusing to treat it as terminal \
                      (fail-closed correlation error; nothing was fenced)"
                 ),
             }),
             success: false,
             not_found: false,
         },
-        RequestKillReport::AlreadyTerminal { invocations } => KillRunOutcome {
+        RequestKillReport::AlreadyTerminal { runs } => KillRunOutcome {
             report: json!({
                 "request_id": request_id,
                 "disposition": "already-terminal",
-                "invocations": invocations,
+                "runs": runs,
                 "detail": "no-op: nothing fenced, nothing stopped, no evidence appended",
             }),
             success: true,
@@ -1183,9 +1121,9 @@ fn kill_run_outcome(request_id: Uuid, report: &RequestKillReport) -> KillRunOutc
                 .iter()
                 .map(|fence| {
                     json!({
-                        "invocation_id": fence.invocation_id,
+                        "run_key": fence.run_key,
                         "result": match &fence.result {
-                            FenceResult::Cancelled => json!("cancelled"),
+                            FenceResult::Parked => json!("parked"),
                             FenceResult::AlreadyTerminal => json!("already-terminal"),
                             FenceResult::Failed(detail) => json!({ "failed": detail }),
                         },
@@ -1272,8 +1210,6 @@ pub(crate) fn kill_command(request_id: Option<&str>, all: bool, yes: bool) -> Ex
             return ExitCode::FAILURE;
         }
     };
-    let admin_url = std::env::var(RESTATE_ADMIN_URL_ENV)
-        .unwrap_or_else(|_| DEFAULT_RESTATE_ADMIN_URL.to_owned());
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
         Err(error) => {
@@ -1288,13 +1224,11 @@ pub(crate) fn kill_command(request_id: Option<&str>, all: bool, yes: bool) -> Ex
             return ExitCode::FAILURE;
         }
     };
-    let restate = match HttpRestatePort::new(&runtime, &admin_url, ADMIN_HTTP_TIMEOUT) {
-        Ok(port) => port,
-        Err(error) => {
-            eprintln!("kill failed: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let run_state = RunStateKillPort::new(
+        &runtime,
+        run_state::RunStateStore::Postgres(pool.clone()),
+        &principal,
+    );
     let context = PostgresContextPort::new(&runtime, pool.clone());
     let containers = DockerContainerPort;
     let evidence = ChainEvidencePort::new(&runtime, pool.clone());
@@ -1310,7 +1244,7 @@ pub(crate) fn kill_command(request_id: Option<&str>, all: bool, yes: bool) -> Ex
         kill_all_requests(
             &principal,
             &context,
-            &restate,
+            &run_state,
             &containers,
             &evidence,
             &settlement,
@@ -1326,7 +1260,7 @@ pub(crate) fn kill_command(request_id: Option<&str>, all: bool, yes: bool) -> Ex
                 request_id,
                 &principal,
                 &context,
-                &restate,
+                &run_state,
                 &containers,
                 &evidence,
                 &settlement,
@@ -1354,13 +1288,13 @@ fn kill_single(
     request_id: Uuid,
     principal: &str,
     context: &dyn ContextPort,
-    restate: &dyn RestatePort,
+    run_state: &dyn RunStatePort,
     containers: &dyn ContainerPort,
     evidence: &dyn EvidencePort,
     settlement: &dyn SettlementPort,
 ) -> ExitCode {
     match kill_one(
-        request_id, principal, context, restate, containers, evidence, settlement,
+        request_id, principal, context, run_state, containers, evidence, settlement,
     ) {
         Ok(report) => render_report(request_id, &report),
         Err(error) => {
@@ -1373,12 +1307,12 @@ fn kill_single(
 fn kill_all_requests(
     principal: &str,
     context: &dyn ContextPort,
-    restate: &dyn RestatePort,
+    run_state: &dyn RunStatePort,
     containers: &dyn ContainerPort,
     evidence: &dyn EvidencePort,
     settlement: &dyn SettlementPort,
 ) -> ExitCode {
-    let rows = match restate.non_terminal_invocations() {
+    let rows = match run_state.non_terminal_runs() {
         Ok(rows) => rows,
         Err(error) => {
             eprintln!("kill --all failed: {error} (nothing was fenced)");
@@ -1387,9 +1321,9 @@ fn kill_all_requests(
     };
     let (request_ids, uncorrelated) = correlate_all_targets(&rows);
     let mut failures = 0_usize;
-    for invocation_id in &uncorrelated {
+    for run_key in &uncorrelated {
         eprintln!(
-            "kill --all: invocation {invocation_id} has no correlatable request key; \
+            "kill --all: run {run_key} has no correlatable request key; \
              skipped (no mutation, no evidence)"
         );
         failures += 1;
@@ -1397,7 +1331,7 @@ fn kill_all_requests(
     if request_ids.is_empty() {
         println!(
             "kill --all: no non-terminal correlated requests found ({} uncorrelatable \
-             invocation(s) reported)",
+             run(s) reported)",
             uncorrelated.len()
         );
         return if failures == 0 {
@@ -1412,7 +1346,7 @@ fn kill_all_requests(
     );
     for request_id in request_ids {
         let code = kill_single(
-            request_id, principal, context, restate, containers, evidence, settlement,
+            request_id, principal, context, run_state, containers, evidence, settlement,
         );
         if code != ExitCode::SUCCESS {
             failures += 1;
@@ -1437,16 +1371,16 @@ fn render_report(request_id: Uuid, report: &RequestKillReport) -> ExitCode {
         }
         RequestKillReport::CorrelationFailure => {
             eprintln!(
-                "kill failed: request {request_id} is durably known but Restate returned \
-                 zero correlated invocations; refusing to treat it as terminal \
+                "kill failed: request {request_id} is durably known but the run-state table \
+                 has zero correlated runs; refusing to treat it as terminal \
                  (fail-closed correlation error; nothing was fenced)"
             );
             ExitCode::FAILURE
         }
-        RequestKillReport::AlreadyTerminal { invocations } => {
+        RequestKillReport::AlreadyTerminal { runs } => {
             println!(
-                "request {request_id}: already terminal ({invocations} correlated \
-                 invocation(s), all completed); no-op — nothing fenced, nothing stopped, \
+                "request {request_id}: already terminal ({runs} correlated \
+                 run(s), all terminal); no-op — nothing fenced, nothing stopped, \
                  no evidence appended"
             );
             ExitCode::SUCCESS
@@ -1460,19 +1394,18 @@ fn render_report(request_id: Uuid, report: &RequestKillReport) -> ExitCode {
         } => {
             for fence in fences {
                 match &fence.result {
-                    FenceResult::Cancelled => println!(
-                        "fenced restate-invocation:{} (cancel acknowledged; cancellation \
-                         propagates to child invocations and is asynchronous)",
-                        fence.invocation_id
+                    FenceResult::Parked => println!(
+                        "fenced run-state:{} (parked with the operator reason recorded; \
+                         the resume loop never picks a parked run back up)",
+                        fence.run_key
                     ),
                     FenceResult::AlreadyTerminal => println!(
-                        "fenced restate-invocation:{} (already terminal — idempotent 409 race)",
-                        fence.invocation_id
+                        "fenced run-state:{} (already terminal — idempotent race)",
+                        fence.run_key
                     ),
-                    FenceResult::Failed(detail) => eprintln!(
-                        "fence FAILED for restate-invocation:{}: {detail}",
-                        fence.invocation_id
-                    ),
+                    FenceResult::Failed(detail) => {
+                        eprintln!("fence FAILED for run-state:{}: {detail}", fence.run_key)
+                    }
                 }
             }
             match cleanup {
@@ -1561,7 +1494,7 @@ fn render_report(request_id: Uuid, report: &RequestKillReport) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, collections::BTreeMap, io::Write as _, net::TcpListener};
+    use std::{cell::RefCell, collections::BTreeMap};
 
     use chrono::Utc;
     use serde_json::{Value, json};
@@ -1569,9 +1502,9 @@ mod tests {
 
     use super::*;
 
-    fn fence(invocation_id: &str, result: FenceResult) -> FenceAttempt {
+    fn fence(run_key: &str, result: FenceResult) -> FenceAttempt {
         FenceAttempt {
-            invocation_id: invocation_id.to_owned(),
+            run_key: run_key.to_owned(),
             result,
             at: Utc::now(),
         }
@@ -1593,7 +1526,7 @@ mod tests {
     #[test]
     fn all_success_is_compensated() {
         let fences = vec![
-            fence("inv-1", FenceResult::Cancelled),
+            fence("inv-1", FenceResult::Parked),
             fence("inv-2", FenceResult::AlreadyTerminal),
         ];
         let cleanup = ContainerCleanup::Enumerated(vec![stop("c1", Ok(()))]);
@@ -1604,7 +1537,7 @@ mod tests {
     }
 
     #[test]
-    fn terminal_race_409_counts_as_successful_compensation() {
+    fn terminal_race_counts_as_successful_compensation() {
         let fences = vec![fence("inv-1", FenceResult::AlreadyTerminal)];
         let cleanup = ContainerCleanup::Enumerated(Vec::new());
         assert_eq!(
@@ -1615,7 +1548,7 @@ mod tests {
 
     #[test]
     fn no_matching_containers_preserves_compensated() {
-        let fences = vec![fence("inv-1", FenceResult::Cancelled)];
+        let fences = vec![fence("inv-1", FenceResult::Parked)];
         let cleanup = ContainerCleanup::Enumerated(Vec::new());
         assert_eq!(
             aggregate_outcome(&fences, &cleanup),
@@ -1625,7 +1558,7 @@ mod tests {
 
     #[test]
     fn enumeration_failure_with_a_fence_success_is_manual_intervention() {
-        let fences = vec![fence("inv-1", FenceResult::Cancelled)];
+        let fences = vec![fence("inv-1", FenceResult::Parked)];
         let cleanup = ContainerCleanup::EnumerationFailed {
             detail: "docker unreachable".to_owned(),
             at: Utc::now(),
@@ -1638,7 +1571,7 @@ mod tests {
 
     #[test]
     fn partial_stop_failure_is_manual_intervention() {
-        let fences = vec![fence("inv-1", FenceResult::Cancelled)];
+        let fences = vec![fence("inv-1", FenceResult::Parked)];
         let cleanup = ContainerCleanup::Enumerated(vec![
             stop("c1", Ok(())),
             stop("c2", Err("timeout".to_owned())),
@@ -1685,26 +1618,26 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct FakeRestate {
-        rows: Vec<InvocationRow>,
-        cancel_results: RefCell<BTreeMap<String, FenceResult>>,
-        cancelled: RefCell<Vec<String>>,
+    struct FakeRunState {
+        rows: Vec<RunRef>,
+        park_results: RefCell<BTreeMap<String, FenceResult>>,
+        parked: RefCell<Vec<String>>,
     }
 
-    impl RestatePort for FakeRestate {
-        fn invocations_for_request(&self, _request_id: Uuid) -> Result<Vec<InvocationRow>, String> {
+    impl RunStatePort for FakeRunState {
+        fn runs_for_request(&self, _request_id: Uuid) -> Result<Vec<RunRef>, String> {
             Ok(self.rows.clone())
         }
-        fn non_terminal_invocations(&self) -> Result<Vec<InvocationRow>, String> {
+        fn non_terminal_runs(&self) -> Result<Vec<RunRef>, String> {
             Ok(self.rows.clone())
         }
-        fn cancel(&self, invocation_id: &str) -> FenceResult {
-            self.cancelled.borrow_mut().push(invocation_id.to_owned());
-            self.cancel_results
+        fn park(&self, run_key: &str) -> FenceResult {
+            self.parked.borrow_mut().push(run_key.to_owned());
+            self.park_results
                 .borrow()
-                .get(invocation_id)
+                .get(run_key)
                 .cloned()
-                .unwrap_or(FenceResult::Cancelled)
+                .unwrap_or(FenceResult::Parked)
         }
     }
 
@@ -1847,11 +1780,10 @@ mod tests {
         }
     }
 
-    fn row(id: &str, status: &str, key: Option<&str>) -> InvocationRow {
-        InvocationRow {
-            id: id.to_owned(),
+    fn row(run_key: &str, status: &str) -> RunRef {
+        RunRef {
+            run_key: run_key.to_owned(),
             status: status.to_owned(),
-            service_key: key.map(str::to_owned),
         }
     }
 
@@ -1860,7 +1792,7 @@ mod tests {
     #[test]
     fn unknown_request_refuses_before_any_mutation() {
         let request_id = Uuid::now_v7();
-        let restate = FakeRestate::default();
+        let run_state = FakeRunState::default();
         let containers = FakeContainers::empty();
         let evidence = FakeEvidence::new();
         let settlement = FakeSettlement::released(0.0);
@@ -1868,14 +1800,14 @@ mod tests {
             request_id,
             "operator/mario-guerra",
             &FakeContext { context: None },
-            &restate,
+            &run_state,
             &containers,
             &evidence,
             &settlement,
         )
         .expect("coordinator runs");
         assert!(matches!(report, RequestKillReport::Unknown));
-        assert!(restate.cancelled.borrow().is_empty());
+        assert!(run_state.parked.borrow().is_empty());
         assert!(containers.stopped.borrow().is_empty());
         assert!(evidence.appended.borrow().is_empty());
         assert!(settlement.settled.borrow().is_empty());
@@ -1884,7 +1816,7 @@ mod tests {
     #[test]
     fn known_request_with_zero_rows_fails_closed_before_docker_and_evidence() {
         let request_id = Uuid::now_v7();
-        let restate = FakeRestate::default();
+        let run_state = FakeRunState::default();
         let containers = FakeContainers::empty();
         let evidence = FakeEvidence::new();
         let settlement = FakeSettlement::released(0.0);
@@ -1894,14 +1826,14 @@ mod tests {
             &FakeContext {
                 context: Some(context(request_id, 0.0)),
             },
-            &restate,
+            &run_state,
             &containers,
             &evidence,
             &settlement,
         )
         .expect("coordinator runs");
         assert!(matches!(report, RequestKillReport::CorrelationFailure));
-        assert!(restate.cancelled.borrow().is_empty());
+        assert!(run_state.parked.borrow().is_empty());
         assert!(containers.stopped.borrow().is_empty());
         assert!(evidence.appended.borrow().is_empty());
         assert!(settlement.settled.borrow().is_empty());
@@ -1910,9 +1842,9 @@ mod tests {
     #[test]
     fn initially_terminal_request_is_a_no_op_with_no_evidence() {
         let request_id = Uuid::now_v7();
-        let restate = FakeRestate {
-            rows: vec![row("inv-1", "completed", None)],
-            ..FakeRestate::default()
+        let run_state = FakeRunState {
+            rows: vec![row("inv-1", "terminal")],
+            ..FakeRunState::default()
         };
         let containers = FakeContainers::empty();
         let evidence = FakeEvidence::new();
@@ -1923,7 +1855,7 @@ mod tests {
             &FakeContext {
                 context: Some(context(request_id, 0.0)),
             },
-            &restate,
+            &run_state,
             &containers,
             &evidence,
             &settlement,
@@ -1931,9 +1863,9 @@ mod tests {
         .expect("coordinator runs");
         assert!(matches!(
             report,
-            RequestKillReport::AlreadyTerminal { invocations: 1 }
+            RequestKillReport::AlreadyTerminal { runs: 1 }
         ));
-        assert!(restate.cancelled.borrow().is_empty());
+        assert!(run_state.parked.borrow().is_empty());
         assert!(containers.stopped.borrow().is_empty());
         assert!(evidence.appended.borrow().is_empty());
         assert!(
@@ -1943,16 +1875,16 @@ mod tests {
     }
 
     #[test]
-    fn active_request_fences_every_active_invocation_and_appends_once() {
+    fn active_request_fences_every_active_run_and_appends_once() {
         let request_id = Uuid::now_v7();
         let stage_id = Uuid::now_v7();
-        let restate = FakeRestate {
+        let run_state = FakeRunState {
             rows: vec![
-                row("inv-1", "running", None),
-                row("inv-2", "suspended", None),
-                row("inv-3", "completed", None),
+                row("inv-1", "in_flight"),
+                row("inv-2", "in_flight"),
+                row("inv-3", "terminal"),
             ],
-            ..FakeRestate::default()
+            ..FakeRunState::default()
         };
         let containers = FakeContainers {
             list_result: Ok(vec![ContainerRow {
@@ -1970,14 +1902,14 @@ mod tests {
             &FakeContext {
                 context: Some(context(request_id, 1.25)),
             },
-            &restate,
+            &run_state,
             &containers,
             &evidence,
             &settlement,
         )
         .expect("coordinator runs");
-        // Only the two active invocations are fenced; the terminal one is not.
-        assert_eq!(*restate.cancelled.borrow(), vec!["inv-1", "inv-2"]);
+        // Only the two active runs are fenced; the terminal one is not.
+        assert_eq!(*run_state.parked.borrow(), vec!["inv-1", "inv-2"]);
         assert_eq!(*containers.stopped.borrow(), vec!["c1"]);
         let appended = evidence.appended.borrow();
         assert_eq!(appended.len(), 1);
@@ -1987,8 +1919,8 @@ mod tests {
         assert_eq!(record["stages"], json!([]));
         let compensations = record["compensations"].as_array().expect("compensations");
         assert_eq!(compensations.len(), 3);
-        assert_eq!(compensations[0]["mutation_ref"], "restate-invocation:inv-1");
-        assert_eq!(compensations[0]["action"], "cancel-invocation");
+        assert_eq!(compensations[0]["mutation_ref"], "run-state:inv-1");
+        assert_eq!(compensations[0]["action"], "park-run");
         assert_eq!(compensations[0]["result"], "compensated");
         assert_eq!(compensations[2]["mutation_ref"], "container:c1");
         assert_eq!(compensations[2]["action"], "stop-container");
@@ -2025,9 +1957,9 @@ mod tests {
     #[test]
     fn one_stop_failure_does_not_stop_remaining_containers() {
         let request_id = Uuid::now_v7();
-        let restate = FakeRestate {
-            rows: vec![row("inv-1", "running", None)],
-            ..FakeRestate::default()
+        let run_state = FakeRunState {
+            rows: vec![row("inv-1", "in_flight")],
+            ..FakeRunState::default()
         };
         let containers = FakeContainers {
             list_result: Ok(vec![
@@ -2051,7 +1983,7 @@ mod tests {
             &FakeContext {
                 context: Some(context(request_id, 0.0)),
             },
-            &restate,
+            &run_state,
             &containers,
             &evidence,
             &settlement,
@@ -2069,9 +2001,9 @@ mod tests {
     #[test]
     fn evidence_append_failure_is_carried_in_the_report() {
         let request_id = Uuid::now_v7();
-        let restate = FakeRestate {
-            rows: vec![row("inv-1", "running", None)],
-            ..FakeRestate::default()
+        let run_state = FakeRunState {
+            rows: vec![row("inv-1", "in_flight")],
+            ..FakeRunState::default()
         };
         let containers = FakeContainers::empty();
         let evidence = FakeEvidence {
@@ -2085,7 +2017,7 @@ mod tests {
             &FakeContext {
                 context: Some(context(request_id, 0.0)),
             },
-            &restate,
+            &run_state,
             &containers,
             &evidence,
             &settlement,
@@ -2105,9 +2037,9 @@ mod tests {
     #[test]
     fn settlement_failure_is_carried_in_the_report() {
         let request_id = Uuid::now_v7();
-        let restate = FakeRestate {
-            rows: vec![row("inv-1", "running", None)],
-            ..FakeRestate::default()
+        let run_state = FakeRunState {
+            rows: vec![row("inv-1", "in_flight")],
+            ..FakeRunState::default()
         };
         let containers = FakeContainers::empty();
         let evidence = FakeEvidence::new();
@@ -2118,7 +2050,7 @@ mod tests {
             &FakeContext {
                 context: Some(context(request_id, 0.0)),
             },
-            &restate,
+            &run_state,
             &containers,
             &evidence,
             &settlement,
@@ -2145,9 +2077,9 @@ mod tests {
     fn execution_kill_cites_the_execution_digest_and_settles() {
         let request_id = Uuid::now_v7();
         let planning_request_id = Uuid::now_v7();
-        let restate = FakeRestate {
-            rows: vec![row("inv-1", "running", None)],
-            ..FakeRestate::default()
+        let run_state = FakeRunState {
+            rows: vec![row("inv-1", "in_flight")],
+            ..FakeRunState::default()
         };
         let containers = FakeContainers::empty();
         let evidence = FakeEvidence::new();
@@ -2158,7 +2090,7 @@ mod tests {
             &FakeContext {
                 context: Some(execution_context(request_id, planning_request_id)),
             },
-            &restate,
+            &run_state,
             &containers,
             &evidence,
             &settlement,
@@ -2239,7 +2171,7 @@ mod tests {
     fn kill_envelope_passes_the_frozen_v2_validator() {
         let request_id = Uuid::now_v7();
         let fences = vec![
-            fence("inv-1", FenceResult::Cancelled),
+            fence("inv-1", FenceResult::Parked),
             fence("inv-2", FenceResult::AlreadyTerminal),
             fence(
                 "inv-3",
@@ -2263,7 +2195,7 @@ mod tests {
         let record: Value = serde_json::from_slice(&bytes).expect("valid JSON");
         let compensations = record["compensations"].as_array().expect("compensations");
         assert_eq!(compensations.len(), 5);
-        assert_eq!(compensations[1]["result"], "compensated"); // 409 race
+        assert_eq!(compensations[1]["result"], "compensated"); // terminal race
         assert_eq!(compensations[2]["result"], "failed");
         assert_eq!(compensations[4]["result"], "failed");
         assert_eq!(record["request_type"], "plan");
@@ -2277,7 +2209,7 @@ mod tests {
     #[test]
     fn enumeration_failure_is_a_distinct_manual_intervention_compensation() {
         let request_id = Uuid::now_v7();
-        let fences = vec![fence("inv-1", FenceResult::Cancelled)];
+        let fences = vec![fence("inv-1", FenceResult::Parked)];
         let cleanup = ContainerCleanup::EnumerationFailed {
             detail: "docker unreachable".to_owned(),
             at: Utc::now(),
@@ -2299,7 +2231,7 @@ mod tests {
     #[test]
     fn budget_overshoot_at_kill_time_records_the_required_exception() {
         let request_id = Uuid::now_v7();
-        let fences = vec![fence("inv-1", FenceResult::Cancelled)];
+        let fences = vec![fence("inv-1", FenceResult::Parked)];
         let cleanup = ContainerCleanup::Enumerated(Vec::new());
         // Budget in the fixture is 20.0; spend 50.0 ⇒ utilization 2.5,
         // clamped to the schema cap with the observed ratio in the detail.
@@ -2326,21 +2258,46 @@ mod tests {
         let a = Uuid::now_v7();
         let b = Uuid::now_v7();
         let rows = vec![
-            row("inv-1", "running", Some(&a.to_string())),
-            row("inv-2", "running", Some(&a.to_string())), // duplicate key
-            row("inv-3", "suspended", Some(&b.to_string())),
-            row("inv-4", "running", None), // keyless child invocation
-            row("inv-5", "running", Some("not-a-uuid")),
+            row(&a.to_string(), "in_flight"),
+            // Derived keys correlate back to the owning request (dedup).
+            row(&format!("{a}--decomposition-1"), "in_flight"),
+            row(&format!("{b}:resume:{}", "7c".repeat(32)), "in_flight"),
+            row("not-a-uuid", "in_flight"),
             // UUID but not v7: not a factory request id.
-            row(
-                "inv-6",
-                "running",
-                Some("8f14e45f-ceea-4e7c-9acd-9f0e8ca0dead"),
-            ),
+            row("8f14e45f-ceea-4e7c-9acd-9f0e8ca0dead", "in_flight"),
         ];
         let (request_ids, uncorrelated) = correlate_all_targets(&rows);
         assert_eq!(request_ids, BTreeSet::from([a, b]));
-        assert_eq!(uncorrelated, vec!["inv-4", "inv-5", "inv-6"]);
+        assert_eq!(
+            uncorrelated,
+            vec!["not-a-uuid", "8f14e45f-ceea-4e7c-9acd-9f0e8ca0dead"]
+        );
+    }
+
+    #[test]
+    fn run_key_request_ids_parse_every_derivation_convention() {
+        let id = Uuid::now_v7();
+        assert_eq!(run_key_request_id(&id.to_string()), Some(id));
+        assert_eq!(
+            run_key_request_id(&format!("{id}--decomposition-1")),
+            Some(id)
+        );
+        assert_eq!(run_key_request_id(&format!("{id}--prd-retry-1")), Some(id));
+        assert_eq!(run_key_request_id(&format!("{id}--dispatch-1")), Some(id));
+        assert_eq!(
+            run_key_request_id(&format!("{id}:resume:{}", "ab".repeat(32))),
+            Some(id)
+        );
+        assert_eq!(
+            run_key_request_id(&format!("{id}:plan-resume:{}", "ab".repeat(32))),
+            Some(id)
+        );
+        assert_eq!(run_key_request_id("not-a-uuid"), None);
+        assert_eq!(
+            run_key_request_id("8f14e45f-ceea-4e7c-9acd-9f0e8ca0dead"),
+            None,
+            "non-v7 UUIDs are not factory request ids"
+        );
     }
 
     #[test]
@@ -2535,106 +2492,117 @@ mod tests {
         });
     }
 
-    // -- integration: query/cancel shapes against a fake admin server -------
+    // -- integration: the production port over the shared memory store -----
 
-    /// A minimal single-use HTTP server: answers each accepted connection
-    /// with the paired canned response and records the request head+body.
-    fn fake_admin(responses: Vec<(u16, String)>) -> (String, std::thread::JoinHandle<Vec<String>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let address = listener.local_addr().expect("addr");
-        let handle = std::thread::spawn(move || {
-            let mut seen = Vec::new();
-            for (status, body) in responses {
-                let (mut stream, _) = listener.accept().expect("accept");
-                let mut buffer = vec![0_u8; 65536];
-                let mut filled = 0;
-                let request = loop {
-                    let read = stream.read(&mut buffer[filled..]).expect("read");
-                    filled += read;
-                    let text = String::from_utf8_lossy(&buffer[..filled]).into_owned();
-                    if let Some(split) = text.find("\r\n\r\n") {
-                        let content_length = text
-                            .lines()
-                            .find_map(|line| {
-                                line.to_ascii_lowercase()
-                                    .strip_prefix("content-length:")
-                                    .map(|value| value.trim().parse::<usize>().unwrap_or(0))
-                            })
-                            .unwrap_or(0);
-                        if filled >= split + 4 + content_length {
-                            break text;
-                        }
-                    }
-                    if read == 0 {
-                        break text;
-                    }
-                };
-                seen.push(request);
-                let reason = if status == 200 { "OK" } else { "X" };
-                let response = format!(
-                    "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\n\
-                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                stream.write_all(response.as_bytes()).expect("write");
-            }
-            seen
-        });
-        (format!("http://{address}"), handle)
+    fn memory_store() -> run_state::RunStateStore {
+        run_state::RunStateStore::Memory(run_state::MemoryRuns::default())
     }
 
     #[test]
-    fn restate_port_sends_the_expected_query_and_decodes_rows() {
+    fn run_state_port_discovers_derived_runs_and_parks_with_the_reason() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let store = memory_store();
         let request_id = Uuid::now_v7();
-        let rows = json!({"rows": [
-            {"id": "inv-1", "target_service_key": request_id.to_string(), "status": "running"},
-            {"id": "inv-2", "target_service_key": request_id.to_string(), "status": "completed"},
-        ]});
-        let (url, handle) = fake_admin(vec![(200, rows.to_string())]);
-        let runtime = tokio::runtime::Runtime::new().expect("runtime");
-        let port = HttpRestatePort::new(&runtime, &url, Duration::from_secs(5)).expect("port");
-        let decoded = port.invocations_for_request(request_id).expect("rows");
-        assert_eq!(decoded.len(), 2);
-        assert_eq!(decoded[0].id, "inv-1");
-        assert_eq!(decoded[0].status, "running");
-        assert_eq!(decoded[1].status, "completed");
-        let seen = handle.join().expect("server");
-        assert!(seen[0].starts_with("POST /query HTTP/1.1"));
-        let lowercase = seen[0].to_ascii_lowercase();
-        assert!(lowercase.contains("content-type: application/json"));
-        assert!(lowercase.contains("accept: application/json"));
-        assert!(seen[0].contains(&format!("WHERE target_service_key = '{request_id}'")));
+        let other_request = Uuid::now_v7();
+        runtime.block_on(async {
+            store
+                .enqueue(
+                    &request_id.to_string(),
+                    run_state::WorkflowKind::Execution,
+                    &json!({}),
+                )
+                .await
+                .expect("enqueue");
+            store
+                .enqueue(
+                    &format!("{request_id}--decomposition-1"),
+                    run_state::WorkflowKind::ProgramDecomposition,
+                    &json!({}),
+                )
+                .await
+                .expect("enqueue");
+            store
+                .enqueue(
+                    &other_request.to_string(),
+                    run_state::WorkflowKind::Plan,
+                    &json!({}),
+                )
+                .await
+                .expect("enqueue");
+        });
+        let port = RunStateKillPort::new(&runtime, store.clone(), "operator/mario-guerra");
+        // Discovery finds the root run and its derived runs, never the
+        // unrelated request's run.
+        let mut keys: Vec<String> = port
+            .runs_for_request(request_id)
+            .expect("scan runs")
+            .into_iter()
+            .map(|run| run.run_key)
+            .collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec![
+                request_id.to_string(),
+                format!("{request_id}--decomposition-1"),
+            ]
+        );
+        assert_eq!(port.non_terminal_runs().expect("scan runs").len(), 3);
+        // The fence parks the run with the operator reason recorded.
+        assert_eq!(port.park(&request_id.to_string()), FenceResult::Parked);
+        let parked = runtime
+            .block_on(store.find(&request_id.to_string()))
+            .expect("find runs")
+            .expect("row exists");
+        assert_eq!(parked.status, run_state::RunStatus::Parked);
+        assert_eq!(parked.step, KILL_STEP);
+        assert_eq!(
+            parked.last_error.as_deref(),
+            Some("operator kill by operator/mario-guerra"),
+            "the intervention is explained, never a silent row flip"
+        );
     }
 
     #[test]
-    fn cancel_maps_success_terminal_race_and_server_failure() {
-        let (url, handle) = fake_admin(vec![
-            (202, String::new()),
-            (409, json!({"message": "was already completed"}).to_string()),
-            (503, "upstream unavailable".to_owned()),
-        ]);
+    fn park_maps_terminal_races_and_vanished_runs() {
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
-        let port = HttpRestatePort::new(&runtime, &url, Duration::from_secs(5)).expect("port");
-        assert_eq!(port.cancel("inv-1"), FenceResult::Cancelled);
-        assert_eq!(port.cancel("inv-1"), FenceResult::AlreadyTerminal);
-        match port.cancel("inv-1") {
-            FenceResult::Failed(detail) => assert!(detail.contains("503")),
-            other => panic!("expected failure, got {other:?}"),
-        }
-        let seen = handle.join().expect("server");
-        assert!(seen[0].starts_with("PATCH /invocations/inv-1/cancel HTTP/1.1"));
-    }
-
-    #[test]
-    fn transport_failure_is_a_failed_fence_not_a_panic() {
-        // Nothing listens on this port (bound then dropped).
-        let url = {
-            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-            format!("http://{}", listener.local_addr().expect("addr"))
-        };
-        let runtime = tokio::runtime::Runtime::new().expect("runtime");
-        let port = HttpRestatePort::new(&runtime, &url, Duration::from_secs(1)).expect("port");
-        assert!(matches!(port.cancel("inv-1"), FenceResult::Failed(_)));
-        assert!(port.invocations_for_request(Uuid::now_v7()).is_err());
+        let store = memory_store();
+        let request_id = Uuid::now_v7();
+        runtime.block_on(async {
+            store
+                .enqueue(
+                    &request_id.to_string(),
+                    run_state::WorkflowKind::Plan,
+                    &json!({}),
+                )
+                .await
+                .expect("enqueue");
+            store
+                .complete(
+                    &request_id.to_string(),
+                    run_state::RunStatus::Terminal,
+                    "plan-accepted",
+                )
+                .await
+                .expect("complete");
+        });
+        let port = RunStateKillPort::new(&runtime, store.clone(), "operator/mario-guerra");
+        // A run that reached terminal between discovery and the fence is an
+        // idempotent race, and its terminal row is never reopened.
+        assert_eq!(
+            port.park(&request_id.to_string()),
+            FenceResult::AlreadyTerminal
+        );
+        let row = runtime
+            .block_on(store.find(&request_id.to_string()))
+            .expect("find runs")
+            .expect("row exists");
+        assert_eq!(row.status, run_state::RunStatus::Terminal);
+        assert_eq!(row.step, "plan-accepted");
+        // A run that vanished is a failed fence, not a panic.
+        assert!(matches!(
+            port.park(&Uuid::now_v7().to_string()),
+            FenceResult::Failed(_)
+        ));
     }
 }

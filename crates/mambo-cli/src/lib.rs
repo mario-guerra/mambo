@@ -19,9 +19,9 @@ pub mod plan;
 mod program;
 mod program_queue;
 mod resume_watch;
+mod run_submit;
 mod runs;
 pub mod shape;
-mod skew;
 mod status;
 mod ticket;
 mod version;
@@ -263,14 +263,14 @@ enum Command {
         #[command(subcommand)]
         command: TicketCommand,
     },
-    /// Kill a request: cancel its durable Restate invocation(s), stop its
-    /// labeled sandbox containers, and append a terminal kill evidence
-    /// record (SALSA-3-03).
+    /// Kill a request: park its durable run(s) on the run-state engine,
+    /// stop its labeled sandbox containers, and append a terminal kill
+    /// evidence record (SALSA-3-03).
     Kill {
         /// Evidence request UUID of the run to kill.
         #[arg(required_unless_present = "all", conflicts_with = "all")]
         request_id: Option<String>,
-        /// Kill every request with a non-terminal Restate invocation.
+        /// Kill every request with a non-terminal engine run.
         #[arg(long)]
         all: bool,
         /// Explicit confirmation; required by --all (and only valid there).
@@ -1850,8 +1850,8 @@ async fn approve_prd_inner(
     println!("prd digest: {digest}");
 
     // Everything the decomposition dispatch needs is recovered BEFORE the
-    // first write: a missing envelope, target refs, or ingress URL fails
-    // the whole command closed with nothing reserved.
+    // first write: a missing envelope or missing target refs fails the
+    // whole command closed with nothing reserved.
     let artifacts = ArtifactStore::new(pool.clone());
     // MAMBO-3-62: the named invariants are checked and rendered before
     // anything is reserved — a malformed section blocks Gate P, and a
@@ -1869,11 +1869,6 @@ async fn approve_prd_inner(
         .envelope;
     let program = recover_program_envelope(&history, &artifacts).await?;
     let target_refs = chain_target_refs(latest_envelope)?;
-    let ingress_url = std::env::var(PRD_INGRESS_URL_ENV).map_err(|_| {
-        CommandFailure::new(format!(
-            "{PRD_INGRESS_URL_ENV} must be set to dispatch the decomposition run"
-        ))
-    })?;
     let prior_model_spend_usd = chain_model_spend_usd(&history);
 
     let store = approvals::Approvals::new(pool.clone());
@@ -1940,9 +1935,9 @@ async fn approve_prd_inner(
     // The approval is fully recorded; now turn ratified intent into work.
     // A dispatch failure here is detection territory exactly like a crash
     // between writes: the command reports it, and a re-run of the dispatch
-    // repeats idempotently on the `{id}--decomposition-1` workflow key.
-    dispatch_decomposition(
-        &ingress_url,
+    // repeats idempotently on the `{id}--decomposition-1` run key.
+    let disposition = dispatch_decomposition(
+        pool,
         request_id,
         &program,
         &target_refs,
@@ -1952,8 +1947,9 @@ async fn approve_prd_inner(
     .await?;
     Ok(format!(
         "ratified prd for {request_id}; grant evidence seq {seq}; consumption narration \
-         seq {}; decomposition run {request_id}{DECOMPOSITION_RUN_SUFFIX} dispatched",
-        consumed.narration.seq
+         seq {}; decomposition run {request_id}{DECOMPOSITION_RUN_SUFFIX} {}",
+        consumed.narration.seq,
+        disposition.describe()
     ))
 }
 
@@ -2051,11 +2047,6 @@ async fn reject_prd_inner(
     // intake-classify stage artifact (its durable submission copy).
     let program = recover_program_envelope(&history, &artifacts).await?;
     let target_refs = chain_target_refs(latest)?;
-    let ingress_url = std::env::var(PRD_INGRESS_URL_ENV).map_err(|_| {
-        CommandFailure::new(format!(
-            "{PRD_INGRESS_URL_ENV} must be set to dispatch the rework run"
-        ))
-    })?;
 
     let rejected = prd_outcome_envelope(
         latest,
@@ -2077,16 +2068,13 @@ async fn reject_prd_inner(
         .await
         .map_err(|error| CommandFailure::new(error.to_string()))?;
 
-    dispatch_prd_retry(&ingress_url, request_id, &program, &target_refs, &note).await?;
+    let disposition = dispatch_prd_retry(pool, request_id, &program, &target_refs, &note).await?;
     Ok(format!(
         "rejected prd for {request_id}; rejection evidence seq {seq}; rework run \
-         {request_id}{PRD_RETRY_SUFFIX} dispatched"
+         {request_id}{PRD_RETRY_SUFFIX} {}",
+        disposition.describe()
     ))
 }
-
-/// Restate ingress for the Gate P rework dispatch (same variable the
-/// execute verb uses).
-const PRD_INGRESS_URL_ENV: &str = "MAMBO_RESTATE_INGRESS_URL";
 
 /// Recovers the verbatim program envelope from the chain's first
 /// intake-classify stage artifact (its durable submission copy); both Gate
@@ -2151,118 +2139,125 @@ fn chain_model_spend_usd(history: &[ProgramRecord]) -> f64 {
         .sum()
 }
 
-/// Dispatches the decomposition run with the durable async send form,
-/// mirroring the rework dispatch exactly. Restate keys the workflow by
-/// `{id}--decomposition-1`, so a repeat of this command after a crash is
-/// idempotent.
+/// The dispatch context intake also defaults: the pinned checkout ref
+/// (`MAMBO_CHECKOUT_REF`, default `mambo`) and the per-stage context
+/// budget (`MAMBO_CONTEXT_BUDGET_BYTES`, default 524 288 bytes).
+fn dispatch_context() -> Result<(String, usize), CommandFailure> {
+    let checkout_ref = std::env::var("MAMBO_CHECKOUT_REF").unwrap_or_else(|_| "mambo".to_owned());
+    let context_budget_bytes = match std::env::var("MAMBO_CONTEXT_BUDGET_BYTES") {
+        Ok(value) => value.parse::<usize>().map_err(|_| {
+            CommandFailure::new("MAMBO_CONTEXT_BUDGET_BYTES must be a positive integer".to_owned())
+        })?,
+        Err(_) => 524_288,
+    };
+    Ok((checkout_ref, context_budget_bytes))
+}
+
+/// The decomposition run payload — exactly the JSON the engine
+/// deserializes as `DurableDecompositionRequest` (the shape the Restate
+/// ingress used to carry). `rejection_note` is present only on the
+/// bounded decomposition rework (Gate D).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decomposition_run_payload(
+    program: &ProgramRequestEnvelope,
+    target_refs: &[String],
+    checkout_ref: &str,
+    context_budget_bytes: usize,
+    prd_ref: &str,
+    prior_model_spend_usd: f64,
+    rejection_note: Option<&str>,
+) -> serde_json::Value {
+    let mut request = json!({
+        "request": program,
+        "target_refs": target_refs,
+        "checkout_ref": checkout_ref,
+        "context_budget_bytes": context_budget_bytes,
+        "prd_ref": prd_ref,
+        "prior_model_spend_usd": prior_model_spend_usd,
+    });
+    if let Some(note) = rejection_note {
+        request["rejection_note"] = json!(note);
+    }
+    json!({ "request": request })
+}
+
+/// The program (PRD) run payload — exactly the JSON the engine
+/// deserializes as `DurableProgramRequest`, mirroring intake's admission
+/// dispatch body plus the rejection note the PM stage consumes as
+/// `rejection-note.v1`.
+pub(crate) fn program_run_payload(
+    program: &ProgramRequestEnvelope,
+    target_refs: &[String],
+    checkout_ref: &str,
+    context_budget_bytes: usize,
+    rejection_note: &str,
+) -> serde_json::Value {
+    json!({
+        "request": {
+            "request": program,
+            "target_refs": target_refs,
+            "checkout_ref": checkout_ref,
+            "context_budget_bytes": context_budget_bytes,
+            "rejection_note": rejection_note,
+        }
+    })
+}
+
+/// Enqueues the decomposition run for the run-state engine under the
+/// `{id}--decomposition-1` key, so a repeat of this command after a crash
+/// is idempotent (the admission write's uniqueness).
 async fn dispatch_decomposition(
-    ingress_url: &str,
+    pool: &sqlx::PgPool,
     request_id: &str,
     program: &ProgramRequestEnvelope,
     target_refs: &[String],
     prd_ref: &str,
     prior_model_spend_usd: f64,
-) -> Result<(), CommandFailure> {
-    let checkout_ref = std::env::var("MAMBO_CHECKOUT_REF").unwrap_or_else(|_| "mambo".to_owned());
-    let context_budget_bytes = match std::env::var("MAMBO_CONTEXT_BUDGET_BYTES") {
-        Ok(value) => value.parse::<usize>().map_err(|_| {
-            CommandFailure::new("MAMBO_CONTEXT_BUDGET_BYTES must be a positive integer".to_owned())
-        })?,
-        Err(_) => 524_288,
-    };
-    let body = json!({
-        "request": {
-            "request": program,
-            "target_refs": target_refs,
-            "checkout_ref": checkout_ref,
-            "context_budget_bytes": context_budget_bytes,
-            "prd_ref": prd_ref,
-            "prior_model_spend_usd": prior_model_spend_usd,
-        }
-    });
-    let url = format!(
-        "{}/ProgramDecompositionWorkflow/{request_id}{DECOMPOSITION_RUN_SUFFIX}/run/send",
-        ingress_url.trim_end_matches('/')
+) -> Result<run_submit::SubmitDisposition, CommandFailure> {
+    let (checkout_ref, context_budget_bytes) = dispatch_context()?;
+    let payload = decomposition_run_payload(
+        program,
+        target_refs,
+        &checkout_ref,
+        context_budget_bytes,
+        prd_ref,
+        prior_model_spend_usd,
+        None,
     );
-    let response = reqwest::Client::new()
-        .post(&url)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|error| {
-            CommandFailure::new(format!(
-                "decomposition dispatch failed: {error}; the ratification is fully \
-                 recorded; repeat the dispatch against the same workflow key \
-                 ({request_id}{DECOMPOSITION_RUN_SUFFIX}) to recover idempotently"
-            ))
-        })?;
-    let status = response.status();
-    // 409 with a recorded invocation is Restate's idempotent repeat of the
-    // same workflow key: the decomposition run already exists.
-    if !status.is_success() && status.as_u16() != 409 {
-        let body = response.text().await.unwrap_or_default();
-        return Err(CommandFailure::new(format!(
-            "decomposition ingress returned HTTP {status}: {body}"
-        )));
-    }
-    Ok(())
+    run_submit::submit_run(
+        &run_submit::store_for(pool),
+        &format!("{request_id}{DECOMPOSITION_RUN_SUFFIX}"),
+        run_state::WorkflowKind::ProgramDecomposition,
+        &payload,
+    )
+    .await
 }
 
-/// Dispatches the single bounded rework run with the durable async send
-/// form, mirroring intake's admission dispatch body exactly, plus the
-/// rejection note the PM stage consumes as `rejection-note.v1`. Restate
-/// keys the workflow by `{id}--prd-retry-1`, so a repeat of this command
-/// after a crash is idempotent.
+/// Enqueues the single bounded rework run for the run-state engine under
+/// the `{id}--prd-retry-1` key, so a repeat of this command after a crash
+/// is idempotent (the admission write's uniqueness).
 async fn dispatch_prd_retry(
-    ingress_url: &str,
+    pool: &sqlx::PgPool,
     request_id: &str,
     program: &ProgramRequestEnvelope,
     target_refs: &[String],
     note: &str,
-) -> Result<(), CommandFailure> {
-    // Harness-value defaults, mirroring intake's admission dispatch
-    // (`intake::DEFAULT_CHECKOUT_REF` / `DEFAULT_CONTEXT_BUDGET_BYTES`).
-    let checkout_ref = std::env::var("MAMBO_CHECKOUT_REF").unwrap_or_else(|_| "mambo".to_owned());
-    let context_budget_bytes = match std::env::var("MAMBO_CONTEXT_BUDGET_BYTES") {
-        Ok(value) => value.parse::<usize>().map_err(|_| {
-            CommandFailure::new("MAMBO_CONTEXT_BUDGET_BYTES must be a positive integer".to_owned())
-        })?,
-        Err(_) => 524_288,
-    };
-    let body = json!({
-        "request": {
-            "request": program,
-            "target_refs": target_refs,
-            "checkout_ref": checkout_ref,
-            "context_budget_bytes": context_budget_bytes,
-            "rejection_note": note,
-        }
-    });
-    let url = format!(
-        "{}/ProgramWorkflow/{request_id}{PRD_RETRY_SUFFIX}/run/send",
-        ingress_url.trim_end_matches('/')
+) -> Result<run_submit::SubmitDisposition, CommandFailure> {
+    let (checkout_ref, context_budget_bytes) = dispatch_context()?;
+    let payload = program_run_payload(
+        program,
+        target_refs,
+        &checkout_ref,
+        context_budget_bytes,
+        note,
     );
-    let response = reqwest::Client::new()
-        .post(&url)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|error| {
-            CommandFailure::new(format!(
-                "rework dispatch failed: {error}; the rejection is recorded — re-run this \
-                 command to retry the dispatch idempotently"
-            ))
-        })?;
-    let status = response.status();
-    // 409 with a recorded invocation is Restate's idempotent repeat of the
-    // same workflow key: the rework run already exists.
-    if !status.is_success() && status.as_u16() != 409 {
-        let body = response.text().await.unwrap_or_default();
-        return Err(CommandFailure::new(format!(
-            "rework ingress returned HTTP {status}: {body}"
-        )));
-    }
-    Ok(())
+    run_submit::submit_run(
+        &run_submit::store_for(pool),
+        &format!("{request_id}{PRD_RETRY_SUFFIX}"),
+        run_state::WorkflowKind::Program,
+        &payload,
+    )
+    .await
 }
 
 fn approve_revoke_command(approval_id: &str, by: &str) -> ExitCode {
@@ -2619,7 +2614,6 @@ fn escalation_resolve_command(
             grant_review_loops,
             grant_review_budget,
             answer_clarifications,
-            None,
         )
         .await;
         pool.close().await;
@@ -2854,10 +2848,6 @@ fn review_budget_grant_consumed(records: &[evidence::EvidenceRecord]) -> bool {
 /// returned option reports which resume flavor, if any, was submitted: a
 /// plain accept submits the test-stage resume, while an accept carrying a
 /// review-loop grant (gap #73) submits the fix-stage resume.
-///
-/// `ingress_override` supplies the Restate ingress URL directly (the MCP
-/// server's captured configuration); `None` keeps the CLI's environment
-/// read with its exact refusal messages.
 #[allow(clippy::too_many_arguments)]
 pub async fn resolve_escalation_inner(
     pool: &sqlx::PgPool,
@@ -2870,16 +2860,7 @@ pub async fn resolve_escalation_inner(
     grant_review_loops: Option<u32>,
     grant_review_budget: bool,
     answer_clarifications: bool,
-    ingress_override: Option<&str>,
 ) -> Result<(String, i64, Option<ResumeKind>), CommandFailure> {
-    let execution_ingress_url = || match ingress_override {
-        Some(url) => Ok(url.to_owned()),
-        None => resume_ingress_url(),
-    };
-    let planning_ingress_url = || match ingress_override {
-        Some(url) => Ok(url.to_owned()),
-        None => plan_resume_ingress_url(),
-    };
     // Pure validation first: a malformed grant, answer flag or stated
     // reason touches nothing. MAMBO-8-03 — the summary is checked by the
     // same shared validator the envelope and the MCP tool use, and the
@@ -2916,10 +2897,11 @@ pub async fn resolve_escalation_inner(
         // Crash-window recovery (SALSA-3-39): an accepted disposition citing
         // exactly this document that resolves a resumable pre-test execute
         // escalation means a prior run appended the resolution but may have
-        // died before submitting the resume. Re-submit it (the workflow is
-        // keyed by request id, so a duplicate send attaches to the existing
-        // instance) instead of refusing. Every other non-escalated latest
-        // record keeps the stable refusal below.
+        // died before enqueuing the resume. Re-enqueue it (the run key is
+        // derived from the request id and the disposition digest, so a
+        // duplicate enqueue attaches to the existing run) instead of
+        // refusing. Every other non-escalated latest record keeps the
+        // stable refusal below.
         if decision == EscalationDecision::Accept
             && status == OutcomeStatus::Accepted
             && let Some(resolution) = latest.disposition()
@@ -2974,18 +2956,13 @@ pub async fn resolve_escalation_inner(
                     }
                 )));
             }
-            let ingress_url = execution_ingress_url()?;
-            // MAMBO-5-05: skew guard before the versioned re-submission.
-            skew::preflight(&ingress_url).await?;
             let request_uuid = resume_request_uuid(request_id)?;
             // A re-arm resolution (gap #79) resolves a never-exercised
             // grant terminal: its resume runs under the deterministic
-            // re-arm key — the instance under the bare request-id key
-            // already completed with that dead terminal.
+            // re-arm key. Every flavor's key is digest-scoped — in the
+            // run-state table one key names one run, and the bare
+            // request-id key already names the execution run itself.
             let rearm = rearm_resolved_escalation(&records, resolution.resolves_evidence_seq);
-            // A review-budget resume (gap #88) also runs under its own
-            // deterministic key: the instance under the bare request-id
-            // key already completed with the budget-dead terminal.
             let workflow_key = if recorded_budget_grant {
                 orchestration::execution::resume::review_budget_resume_workflow_key(
                     request_uuid,
@@ -2997,10 +2974,13 @@ pub async fn resolve_escalation_inner(
                     &resolution.artifact_digest,
                 )
             } else {
-                request_uuid.to_string()
+                orchestration::execution::resume::resume_run_key(
+                    request_uuid,
+                    &resolution.artifact_digest,
+                )
             };
             submit_resume(
-                &ingress_url,
+                pool,
                 &workflow_key,
                 request_uuid,
                 &resolution.artifact_digest,
@@ -3028,8 +3008,9 @@ pub async fn resolve_escalation_inner(
         // Crash-window recovery for the gap #74 answer-in-place resume: an
         // accepted resolution citing exactly this document, recorded with
         // the clarification-answers measure and resolving a plan-gate
-        // clarification escalation, re-submits the planning resume (the
-        // workflow is keyed by request id, so a duplicate send attaches).
+        // clarification escalation, re-enqueues the planning resume (the
+        // run key is derived from the request id and the answers digest,
+        // so a duplicate enqueue attaches to the existing run).
         // A re-run whose answer flag disagrees with the record fails
         // closed; a plain accepted plan resolution keeps the stable
         // refusal below.
@@ -3057,12 +3038,9 @@ pub async fn resolve_escalation_inner(
                 )));
             }
             if recorded_answers {
-                let ingress_url = planning_ingress_url()?;
-                // MAMBO-5-05: skew guard before the versioned re-submission.
-                skew::preflight(&ingress_url).await?;
                 let request_uuid = resume_request_uuid(request_id)?;
                 submit_plan_resume(
-                    &ingress_url,
+                    pool,
                     request_uuid,
                     &resolution.artifact_digest,
                     latest_record.seq,
@@ -3192,14 +3170,7 @@ pub async fn resolve_escalation_inner(
                 )));
             }
         }
-        let ingress_url = planning_ingress_url()?;
-        // MAMBO-5-05: the version-skew guard runs before the CAS write,
-        // alongside the reachable-by-configuration ingress rule — an accept
-        // whose resume a stale endpoint would refuse must not record a
-        // disposition.
-        skew::preflight(&ingress_url).await?;
-        let request_uuid = resume_request_uuid(request_id)?;
-        Some((ingress_url, request_uuid))
+        Some(resume_request_uuid(request_id)?)
     } else {
         None
     };
@@ -3225,10 +3196,9 @@ pub async fn resolve_escalation_inner(
     // Resume eligibility: an accept of an escalated execute terminal at a
     // pre-test gate resumes the test stage (SALSA-3-39), or the fix stage
     // when a review-loop grant rides along (gap #73). Fail closed before
-    // the CAS write: the ingress must be reachable-by-configuration and the
-    // durable inputs the resume dispatches must already exist, otherwise
-    // the accept would strand the request with an acceptance it cannot
-    // honor — reject instead.
+    // the CAS write: the durable inputs the resume dispatches must already
+    // exist, otherwise the accept would strand the request with an
+    // acceptance it cannot honor — reject instead.
     let resume_gate = match (&decision, &latest) {
         (EscalationDecision::Accept, LatestEnvelope::V2(envelope)) => {
             orchestration::execution::resume::resumable_gate(envelope).map(str::to_owned)
@@ -3237,12 +3207,6 @@ pub async fn resolve_escalation_inner(
     };
     let resume_context = match &resume_gate {
         Some(gate) => {
-            let ingress_url = execution_ingress_url()?;
-            // MAMBO-5-05: the version-skew guard runs before the CAS
-            // write, alongside the reachable-by-configuration ingress rule
-            // — an accept whose resume a stale endpoint would refuse must
-            // not record a disposition.
-            skew::preflight(&ingress_url).await?;
             let request_uuid = resume_request_uuid(request_id)?;
             let state =
                 orchestration::execution::persistence::ExecutionStateRepo::new(pool.clone());
@@ -3308,7 +3272,7 @@ pub async fn resolve_escalation_inner(
                     )));
                 }
             }
-            Some((ingress_url, request_uuid))
+            Some(request_uuid)
         }
         None => None,
     };
@@ -3409,13 +3373,13 @@ pub async fn resolve_escalation_inner(
             ),
             other => CommandFailure::new(other.to_string()),
         })?;
-    if let Some((ingress_url, request_uuid)) = resume_context {
-        // A re-arm resume runs under its deterministic re-arm key: the
-        // instance under the bare request-id key already completed with
-        // the dead terminal this accept resolves (gap #79).
+    if let Some(request_uuid) = resume_context {
+        // A re-arm resume runs under its deterministic re-arm key (gap
+        // #79); a review-budget resume likewise (gap #88). Every flavor's
+        // key is digest-scoped — in the run-state table one key names one
+        // run, and the bare request-id key already names the execution
+        // run itself.
         let workflow_key = if grant_review_budget {
-            // Gap #88: likewise, the bare-key instance already completed
-            // with the budget-dead terminal this accept resolves.
             orchestration::execution::resume::review_budget_resume_workflow_key(
                 request_uuid,
                 &digest,
@@ -3423,10 +3387,10 @@ pub async fn resolve_escalation_inner(
         } else if rearm_grant.is_some() {
             orchestration::execution::resume::rearm_resume_workflow_key(request_uuid, &digest)
         } else {
-            request_uuid.to_string()
+            orchestration::execution::resume::resume_run_key(request_uuid, &digest)
         };
         submit_resume(
-            &ingress_url,
+            pool,
             &workflow_key,
             request_uuid,
             &digest,
@@ -3447,8 +3411,8 @@ pub async fn resolve_escalation_inner(
         };
         return Ok((digest, seq, Some(kind)));
     }
-    if let Some((ingress_url, request_uuid)) = plan_resume_context {
-        submit_plan_resume(&ingress_url, request_uuid, &digest, seq).await?;
+    if let Some(request_uuid) = plan_resume_context {
+        submit_plan_resume(pool, request_uuid, &digest, seq).await?;
         return Ok((digest, seq, Some(ResumeKind::PlanRevise)));
     }
     Ok((digest, seq, None))
@@ -3517,25 +3481,13 @@ fn clarification_resolved_escalation(
         })
 }
 
-/// The ingress URL an answer-in-place planning resume requires, resolved
-/// fail-closed before any write (gap #74 counterpart of
-/// [`resume_ingress_url`]).
-fn plan_resume_ingress_url() -> Result<String, CommandFailure> {
-    std::env::var(execute::INGRESS_URL_ENV).map_err(|_| {
-        CommandFailure::new(format!(
-            "accepting with --answer-clarifications resumes the planning run, which requires \
-             {} to be set; set it or reject instead",
-            execute::INGRESS_URL_ENV
-        ))
-    })
-}
-
-/// Submits the durable answer-in-place planning resume (gap #74). The
-/// workflow is keyed by the request id, so repeated sends attach to the
-/// same instance; a failure here leaves the disposition recorded, and
-/// re-running the command with the byte-identical document re-submits.
+/// Enqueues the durable answer-in-place planning resume (gap #74). The
+/// run key is derived from the request id and the answers digest, so
+/// repeated enqueues attach to the same run; a failure here leaves the
+/// disposition recorded, and re-running the command with the
+/// byte-identical document re-enqueues.
 async fn submit_plan_resume(
-    ingress_url: &str,
+    pool: &sqlx::PgPool,
     request_id: Uuid,
     disposition_digest: &str,
     disposition_seq: i64,
@@ -3544,74 +3496,49 @@ async fn submit_plan_resume(
         request_id,
         disposition_digest: disposition_digest.to_owned(),
     };
-    let url = format!(
-        "{}/PlanResumeWorkflow/{}/resume/send",
-        ingress_url.trim_end_matches('/'),
-        request_id
-    );
-    let response = reqwest::Client::new()
-        .post(&url)
-        .json(&request)
-        .send()
-        .await
-        .map_err(|error| {
-            CommandFailure::new(format!(
-                "the disposition is recorded at evidence seq {disposition_seq}, but the \
-                 resume submission failed: {error}; re-run this command with the \
-                 same document to re-submit the resume"
-            ))
-        })?;
-    let status = response.status();
-    if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        return Err(CommandFailure::new(format!(
-            "the disposition is recorded at evidence seq {disposition_seq}, but the resume \
-             ingress returned HTTP {status}: {body}; re-run this command with the same \
-             document to re-submit the resume"
-        )));
-    }
-    // MAMBO-5-05 (gap #76): ingress acceptance of a fire-and-forget `/send`
-    // is not success. Poll the invocation through Restate introspection for
-    // a short bounded window and report a terminal failure legibly instead
-    // of narrating success; a still-running invocation keeps today's watch
-    // narration. The durable disposition record is unaffected either way.
-    let source = resume_watch::HttpIntrospectionSource::from_env()
-        .map_err(|error| eprintln!("resume outcome watch unavailable: {error}"))
-        .ok();
-    if let Some(source) = source
-        && let Some(failure) = resume_watch::watch_for_terminal_failure(
-            &source,
-            request_id,
-            resume_watch::WATCH_WINDOW,
-            resume_watch::POLL_INTERVAL,
-        )
-        .await
+    let run_key = orchestration::plan_resume::plan_resume_run_key(request_id, disposition_digest);
+    let payload = serde_json::to_value(&request).map_err(|error| {
+        CommandFailure::new(format!("resume request serialization failed: {error}"))
+    })?;
+    let store = run_submit::store_for(pool);
+    run_submit::submit_run(
+        &store,
+        &run_key,
+        run_state::WorkflowKind::PlanResume,
+        &payload,
+    )
+    .await
+    .map_err(|failure| {
+        CommandFailure::new(format!(
+            "the disposition is recorded at evidence seq {disposition_seq}, but the \
+             resume enqueue failed: {}; re-run this command with the same document to \
+             re-submit the resume",
+            failure.message
+        ))
+    })?;
+    // MAMBO-5-05 (gap #76) carried over: a successful enqueue is not
+    // success. Watch the run row for a short bounded window and report a
+    // parked run legibly instead of narrating success; a still-pending run
+    // keeps today's watch narration. The durable disposition record is
+    // unaffected either way.
+    if let Some(failure) = resume_watch::watch_for_parked_run(
+        &store,
+        &run_key,
+        resume_watch::WATCH_WINDOW,
+        resume_watch::POLL_INTERVAL,
+    )
+    .await
     {
         return Err(CommandFailure::new(format!(
             "the disposition is recorded at evidence seq {disposition_seq} and the resume \
-             was accepted by ingress, but invocation {} failed terminally: {}; the serving \
-             endpoint is likely stale — run the endpoint restart procedure in \
-             infra/compose/README.md, then inspect the invocation before re-submitting",
-            failure.invocation_id, failure.error
+             was enqueued, but run {} parked: {}; inspect the run before re-submitting",
+            failure.run_key, failure.error
         )));
     }
     Ok(())
 }
 
-/// The ingress URL a test-stage resume requires, resolved fail-closed
-/// before any write: an accept that cannot submit its resume must not
-/// record a disposition.
-fn resume_ingress_url() -> Result<String, CommandFailure> {
-    std::env::var(execute::INGRESS_URL_ENV).map_err(|_| {
-        CommandFailure::new(format!(
-            "accepting a pre-test execution escalation resumes the test stage, which requires \
-             {} to be set; set it or reject instead",
-            execute::INGRESS_URL_ENV
-        ))
-    })
-}
-
-/// The execution request id as the UUID the resume workflow is keyed by.
+/// The execution request id as the UUID the resume run key derives from.
 fn resume_request_uuid(request_id: &str) -> Result<Uuid, CommandFailure> {
     Uuid::parse_str(request_id).map_err(|error| {
         CommandFailure::new(format!(
@@ -3620,17 +3547,16 @@ fn resume_request_uuid(request_id: &str) -> Result<Uuid, CommandFailure> {
     })
 }
 
-/// Submits the durable resume for an accepted escalation: the test-stage
+/// Enqueues the durable resume for an accepted escalation: the test-stage
 /// resume (SALSA-3-39), the fix-stage resume when a review-loop grant
 /// rides along (gap #73), or the review-stage resume under a
-/// review-budget grant (gap #88). The workflow key is the request id —
-/// or, for a re-armed never-exercised grant (gap #79) or a review-budget
-/// grant, the matching deterministic key — so repeated sends attach to
-/// the same instance; a failure here leaves the disposition recorded, and
-/// re-running the command with the byte-identical document re-submits.
+/// review-budget grant (gap #88). Every flavor's run key derives from the
+/// request id and the disposition digest, so repeated enqueues attach to
+/// the same run; a failure here leaves the disposition recorded, and
+/// re-running the command with the byte-identical document re-enqueues.
 #[allow(clippy::too_many_arguments)]
 async fn submit_resume(
-    ingress_url: &str,
+    pool: &sqlx::PgPool,
     workflow_key: &str,
     request_id: Uuid,
     disposition_digest: &str,
@@ -3644,32 +3570,24 @@ async fn submit_resume(
         granted_review_loops,
         granted_review_budget,
     };
-    let url = format!(
-        "{}/ExecutionResumeWorkflow/{}/resume/send",
-        ingress_url.trim_end_matches('/'),
-        workflow_key
-    );
-    let response = reqwest::Client::new()
-        .post(&url)
-        .json(&request)
-        .send()
-        .await
-        .map_err(|error| {
-            CommandFailure::new(format!(
-                "the disposition is recorded at evidence seq {disposition_seq}, but the \
-                 resume submission failed: {error}; re-run this command with the \
-                 same document to re-submit the resume"
-            ))
-        })?;
-    let status = response.status();
-    if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        return Err(CommandFailure::new(format!(
-            "the disposition is recorded at evidence seq {disposition_seq}, but the resume \
-             ingress returned HTTP {status}: {body}; re-run this command with the same \
-             document to re-submit the resume"
-        )));
-    }
+    let payload = serde_json::to_value(&request).map_err(|error| {
+        CommandFailure::new(format!("resume request serialization failed: {error}"))
+    })?;
+    run_submit::submit_run(
+        &run_submit::store_for(pool),
+        workflow_key,
+        run_state::WorkflowKind::ExecutionResume,
+        &payload,
+    )
+    .await
+    .map_err(|failure| {
+        CommandFailure::new(format!(
+            "the disposition is recorded at evidence seq {disposition_seq}, but the \
+             resume enqueue failed: {}; re-run this command with the same document to \
+             re-submit the resume",
+            failure.message
+        ))
+    })?;
     Ok(())
 }
 
@@ -7787,7 +7705,6 @@ actions = ["append-evidence"]
                     None,
                     false,
                     false,
-                    None,
                 )
                 .await
                 .expect_err("ungranted resolution is refused");
@@ -7816,7 +7733,6 @@ actions = ["append-evidence"]
                     None,
                     false,
                     false,
-                    None,
                 )
                 .await
                 .expect("granted resolution succeeds");
@@ -8247,7 +8163,6 @@ actions = ["append-evidence"]
                     None,
                     false,
                     false,
-                    None,
                 )
                 .await
                 .expect("resolution succeeds");
@@ -8276,7 +8191,6 @@ actions = ["append-evidence"]
                     None,
                     false,
                     false,
-                    None,
                 )
                 .await
                 .expect_err("replay after commit fails closed");
@@ -8388,7 +8302,6 @@ actions = ["append-evidence"]
                     None,
                     false,
                     false,
-                    None,
                 )
                 .await
                 .expect("rejection succeeds");
@@ -8429,7 +8342,6 @@ actions = ["append-evidence"]
                     None,
                     false,
                     false,
-                    None,
                 )
                 .await
                 .expect_err("pre-existing non-operator provenance fails closed");
@@ -9838,5 +9750,134 @@ actions = ["append-evidence"]
             record_hash: "1".repeat(64),
             envelope: serde_json::to_vec(&envelope).unwrap(),
         }
+    }
+
+    // -- run-state payload parity (ADR-0014 §S2) -----------------------------
+    //
+    // The hand-assembled dispatch payloads must deserialize into the exact
+    // request types the engine drives (`crates/orchestration/src/engine.rs`);
+    // a drift here would park every enqueued run at its first derivation.
+
+    /// The typed program envelope every Gate P/D dispatch starts from
+    /// (after `orchestration::decomposition`'s fixture).
+    fn parity_program_envelope() -> contracts::ProgramRequestEnvelope {
+        serde_json::from_value(json!({
+            "schema_version": "program-request.v0",
+            "id": "01900000-0000-7000-8000-000000000311",
+            "created_at": "2026-12-02T12:00:00Z",
+            "type": "program",
+            "requester": {"principal": "operator", "kind": "human"},
+            "purpose": "Produce a PRD",
+            "targets": [{"repo": "fixture/repo", "ref": "HEAD", "paths": ["docs/epics/epic.md"]}],
+            "outcome": "A ratified PRD",
+            "risk": {"tier": "T1", "reversibility": "reversible"},
+            "authority": {"max_credential_ttl_seconds": 300},
+            "budgets": {"wall_time_seconds": 3600, "cost_usd": 40.0},
+            "execution_profile": {"plane_requirements": ["linux-container"]},
+            "rollout_profile": "plan-only"
+        }))
+        .expect("typed program envelope")
+    }
+
+    /// The decomposition dispatch payload (`{id}--decomposition-1` and the
+    /// `--decomposition-retry-1` rework) is byte-for-byte what the engine
+    /// deserializes as `DurableDecompositionRequest`.
+    #[test]
+    fn decomposition_run_payload_matches_the_engine_request_shape() {
+        let program = parity_program_envelope();
+        let targets = vec!["fixture/repo@0123456789abcdef0123456789abcdef01234567".to_owned()];
+        let prd_ref = format!("sha256:{}", "0d".repeat(32));
+        let payload = super::decomposition_run_payload(
+            &program,
+            &targets,
+            "fixture",
+            1_000_000,
+            &prd_ref,
+            12.5,
+            Some("Split the schema ticket."),
+        );
+        let decoded: orchestration::DurableDecompositionRequest =
+            serde_json::from_value(payload).expect("the engine deserializes the payload");
+        assert_eq!(decoded.request.request.id, program.id);
+        assert_eq!(decoded.request.target_refs, targets);
+        assert_eq!(decoded.request.checkout_ref, "fixture");
+        assert_eq!(decoded.request.context_budget_bytes, 1_000_000);
+        assert_eq!(decoded.request.prd_ref, prd_ref);
+        assert!((decoded.request.prior_model_spend_usd - 12.5).abs() < f64::EPSILON);
+        assert_eq!(
+            decoded.request.rejection_note.as_deref(),
+            Some("Split the schema ticket.")
+        );
+
+        // The fresh (non-rework) dispatch carries no note.
+        let fresh = super::decomposition_run_payload(
+            &program, &targets, "fixture", 1_000_000, &prd_ref, 0.0, None,
+        );
+        let decoded: orchestration::DurableDecompositionRequest =
+            serde_json::from_value(fresh).expect("the engine deserializes the payload");
+        assert_eq!(decoded.request.rejection_note, None);
+    }
+
+    /// The PRD rework dispatch payload (`{id}--prd-retry-1`) is exactly
+    /// the engine's `DurableProgramRequest`.
+    #[test]
+    fn program_run_payload_matches_the_engine_request_shape() {
+        let program = parity_program_envelope();
+        let targets = vec!["fixture/repo@0123456789abcdef0123456789abcdef01234567".to_owned()];
+        let payload = super::program_run_payload(
+            &program,
+            &targets,
+            "fixture",
+            524_288,
+            "Tighten the rollout invariants.",
+        );
+        let decoded: orchestration::DurableProgramRequest =
+            serde_json::from_value(payload).expect("the engine deserializes the payload");
+        assert_eq!(decoded.request.request.id, program.id);
+        assert_eq!(decoded.request.target_refs, targets);
+        assert_eq!(decoded.request.checkout_ref, "fixture");
+        assert_eq!(decoded.request.context_budget_bytes, 524_288);
+        assert_eq!(
+            decoded.request.rejection_note.as_deref(),
+            Some("Tighten the rollout invariants.")
+        );
+    }
+
+    /// The resume enqueues serialize the engine's own request types, and
+    /// their digest-scoped run keys match the orchestration derivations
+    /// (one key names one run; the bare id names the run itself).
+    #[test]
+    fn resume_payloads_and_run_keys_match_the_engine_expectations() {
+        let request_id = uuid::Uuid::parse_str("01900000-0000-7000-8000-000000000312").unwrap();
+        let digest = format!("sha256:{}", "ab".repeat(32));
+
+        let execution = orchestration::execution::resume::ExecutionResumeRequest {
+            request_id,
+            disposition_digest: digest.clone(),
+            granted_review_loops: Some(2),
+            granted_review_budget: false,
+        };
+        let round: orchestration::execution::resume::ExecutionResumeRequest =
+            serde_json::from_value(serde_json::to_value(&execution).unwrap())
+                .expect("the engine deserializes the payload");
+        assert_eq!(round.request_id, request_id);
+        assert_eq!(round.disposition_digest, digest);
+        assert_eq!(
+            orchestration::execution::resume::resume_run_key(request_id, &digest),
+            format!("{request_id}:resume:{digest}")
+        );
+
+        let plan = orchestration::plan_resume::PlanResumeRequest {
+            request_id,
+            disposition_digest: digest.clone(),
+        };
+        let round: orchestration::plan_resume::PlanResumeRequest =
+            serde_json::from_value(serde_json::to_value(&plan).unwrap())
+                .expect("the engine deserializes the payload");
+        assert_eq!(round.request_id, request_id);
+        assert_eq!(
+            orchestration::plan_resume::plan_resume_run_key(request_id, &digest),
+            format!("{request_id}:plan-resume:{digest}")
+        );
     }
 }

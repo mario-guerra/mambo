@@ -18,9 +18,9 @@
 //!
 //! Admission-side effects (dispatch-approval consumption under the
 //! execution consumer key, execution terminal evidence) are simulated
-//! through the same library seams the Restate admission/machine code calls,
-//! because no live Restate runtime exists in this harness. Live dispatch is
-//! operator-controlled and out of scope (plan T6).
+//! through the same library seams the engine's admission/machine code
+//! calls, because no live run-state engine loop runs in this harness. Live
+//! dispatch is operator-controlled and out of scope (plan T6).
 
 use std::process::{Command, Output};
 
@@ -43,10 +43,6 @@ use uuid::Uuid;
 const APPROVER: &str = "operator/mario-guerra";
 const DISPATCH_GATE: &str = "happy-gate";
 const MEMBER_GATE: &str = "merge-window";
-/// An unreachable ingress: no flow below that uses it may reach a
-/// submission (a flow that did would refuse at the MAMBO-5-05 skew
-/// preflight, fail-closed, never silently).
-const DEAD_INGRESS: &str = "http://127.0.0.1:9";
 
 // ---------------------------------------------------------------------
 // Scratch-database harness (after crates/mambo-cli/tests/runs_cli.rs).
@@ -109,6 +105,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../artifact-store/migrations/0002_operator_provenance.sql"),
     include_str!("../../gh/migrations/0001_credential_audit.sql"),
     include_str!("../../gh/migrations/0002_publication_target.sql"),
+    include_str!("../../run-state/migrations/0001_run_state.sql"),
 ];
 
 struct Scratch {
@@ -173,72 +170,11 @@ fn repository_policy() -> IdentityPolicy {
 
 /// Spawns the real `mambo` binary — a fresh process, i.e. a restart.
 fn mambo(scratch: &Scratch, args: &[&str]) -> Output {
-    mambo_with_ingress(scratch, args, DEAD_INGRESS)
-}
-
-/// Spawns the real `mambo` binary against an explicit ingress URL.
-fn mambo_with_ingress(scratch: &Scratch, args: &[&str], ingress_url: &str) -> Output {
     Command::new(env!("CARGO_BIN_EXE_mambo"))
         .args(args)
         .env("FACTORY_WRITER_DATABASE_URL", &scratch.writer_url)
-        .env("MAMBO_RESTATE_INGRESS_URL", ingress_url)
         .output()
         .expect("spawn mambo")
-}
-
-/// A two-shot stub ingress for the uncertain-submission path: the first
-/// request — the MAMBO-5-05 identity preflight — succeeds with a revision
-/// equal to this test binary's, and the second — the execute submission
-/// itself — is severed without a response, forcing the uncertain-outcome
-/// reconciliation guidance.
-fn identity_then_severed_ingress() -> (String, std::thread::JoinHandle<()>) {
-    use std::io::{Read, Write};
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stub ingress");
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let read_headers = |stream: &mut std::net::TcpStream| {
-        let mut buffer = [0u8; 8192];
-        let mut collected = Vec::new();
-        while !collected.windows(4).any(|window| window == b"\r\n\r\n") {
-            match stream.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(read) => collected.extend_from_slice(&buffer[..read]),
-                Err(_) => break,
-            }
-        }
-        String::from_utf8_lossy(&collected)
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .to_owned()
-    };
-    let handle = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept identity preflight");
-        let line = read_headers(&mut stream);
-        assert!(
-            line.starts_with("POST /EndpointIdentity/identity"),
-            "first request is the skew preflight: {line}"
-        );
-        let body = format!(
-            r#"{{"build_sha":"stub","wire_compat_revision":{}}}"#,
-            orchestration::build_identity::WIRE_COMPAT_REVISION
-        );
-        let response = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
-             content-length: {}\r\n\r\n{body}",
-            body.len()
-        );
-        stream.write_all(response.as_bytes()).ok();
-        drop(stream);
-        // Second connection: the submission, severed before any response.
-        let (mut stream, _) = listener.accept().expect("accept submission");
-        let line = read_headers(&mut stream);
-        assert!(
-            line.contains("/ExecutionWorkflow/"),
-            "second request is the execute submission: {line}"
-        );
-        drop(stream);
-    });
-    (url, handle)
 }
 
 fn stdout_of(output: &Output) -> String {
@@ -663,37 +599,70 @@ fn restart_safe_progression_publication_and_gate_barriers() {
         0
     );
 
-    // Step 1 — a reserved dispatch approval makes `mambo execute` eligible;
-    // an ingress that passes the skew preflight and then severs the
-    // submission forces the uncertain-submission path: the durable request
-    // identity is printed BEFORE submission and the refusal carries the
-    // reconciliation guidance (never re-dispatch blindly).
+    // Step 1 — a reserved dispatch approval makes `mambo execute` eligible:
+    // the CLI narrates the durable identities, then enqueues the prepared
+    // `ExecutionRequest` as a run-state row the engine drives (ADR-0014
+    // §S2) — no ingress hop. A resubmission attaches to the existing run
+    // and reports it honestly instead of dispatching twice.
     let approval_0 = runtime.block_on(async {
         let pool = fresh_pool(&scratch).await;
         let id = reserve_dispatch(&pool, &fixture).await;
         pool.close().await;
         id
     });
-    let (severed_url, severed_handle) = identity_then_severed_ingress();
-    let output = mambo_with_ingress(&scratch, &["execute", &planning.to_string()], &severed_url);
-    severed_handle.join().expect("severed ingress stub thread");
-    assert_eq!(output.status.code(), Some(1), "severed submission fails");
+    let output = mambo(&scratch, &["execute", &planning.to_string(), "--no-watch"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "enqueue succeeds: {}",
+        stderr_of(&output)
+    );
     let stdout = stdout_of(&output);
     assert!(
         stdout.contains("(index 0)"),
         "dispatches member 0: {stdout}"
     );
+    let enqueued_id = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("request id:"))
+        .expect("identity printed before the enqueue")
+        .trim()
+        .to_owned();
     assert!(
-        stdout.contains("request id:"),
-        "identity printed pre-submit"
+        stdout.contains("disposition:      dispatched to the run-state engine"),
+        "{stdout}"
     );
-    let stderr = stderr_of(&output);
+    // The run row carries the exact prepared request for the engine.
+    runtime.block_on(async {
+        let pool = fresh_pool(&scratch).await;
+        let row = run_state::RunStateStore::Postgres(pool.clone())
+            .find(&enqueued_id)
+            .await
+            .expect("run-state read")
+            .expect("the execution run row was enqueued");
+        assert_eq!(row.workflow, run_state::WorkflowKind::Execution);
+        assert_eq!(
+            row.payload["request_id"].as_str(),
+            Some(enqueued_id.as_str()),
+            "the payload is the prepared ExecutionRequest"
+        );
+        pool.close().await;
+    });
+    // Resubmission: the deterministic member identity converges on the
+    // same run key, nothing is consumed — the approval stays reserved and
+    // the sequencer still derives member 0.
+    let output = mambo(&scratch, &["execute", &planning.to_string(), "--no-watch"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "resubmission reports, never errors: {}",
+        stderr_of(&output)
+    );
+    let stdout = stdout_of(&output);
     assert!(
-        stderr.contains("the submission outcome is uncertain"),
-        "reconciliation guidance: {stderr}"
+        stdout.contains("already in flight (step enqueued)"),
+        "honest resubmission report: {stdout}"
     );
-    // The CLI consumed nothing: the approval is still reserved and the
-    // sequencer still derives member 0.
     assert_eq!(
         next_member_index(&runtime.block_on(restarted_derivation(&scratch, planning))),
         0

@@ -5,9 +5,9 @@
 //!
 //! Each test drives the real seams end to end:
 //! - the real `mambo escalation resolve` binary records the disposition and
-//!   submits the resume to a local stub ingress (the Restate runtime itself
-//!   is out of scope here; `drive_test_resume` recovers the identical facts
-//!   from the same durable rows);
+//!   enqueues the resume as a run-state row (the engine loop itself is out
+//!   of scope here; `drive_test_resume` recovers the identical facts from
+//!   the same durable rows);
 //! - the resumed test dispatch runs through the production
 //!   [`run_test_resume`] protocol against the production
 //!   [`ExecutionStateRepo`] and [`EvidenceStore`], with only the stage
@@ -18,7 +18,6 @@
 //!   changed set is empty and the secret/dependency guards short-circuit
 //!   without spawning scanner binaries (after `gh/tests/dry_run.rs`).
 
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -46,8 +45,6 @@ use sqlx::{Connection, PgConnection, PgPool};
 use uuid::Uuid;
 
 const APPROVER: &str = "operator/mario-guerra";
-/// An unreachable ingress for flows that must not submit a resume.
-const DEAD_INGRESS: &str = "http://127.0.0.1:9";
 
 // ---------------------------------------------------------------------
 // Scratch-database harness (after crates/mambo-cli/tests/closure_flow.rs).
@@ -108,6 +105,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../artifact-store/migrations/0002_operator_provenance.sql"),
     include_str!("../../gh/migrations/0001_credential_audit.sql"),
     include_str!("../../gh/migrations/0002_publication_target.sql"),
+    include_str!("../../run-state/migrations/0001_run_state.sql"),
 ];
 
 struct Scratch {
@@ -171,15 +169,14 @@ fn repo_root() -> PathBuf {
 }
 
 /// Spawns the real `mambo` binary — a fresh process, i.e. a restart.
-/// `extra` sets additional environment variables (e.g. the ingress URL or
-/// the local publish repository).
+/// `extra` sets additional environment variables (e.g. the local publish
+/// repository).
 fn mambo(scratch: &Scratch, args: &[&str], extra: &[(&str, &str)]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_mambo"));
     command
         .args(args)
         .current_dir(repo_root())
-        .env("FACTORY_WRITER_DATABASE_URL", &scratch.writer_url)
-        .env("MAMBO_RESTATE_INGRESS_URL", DEAD_INGRESS);
+        .env("FACTORY_WRITER_DATABASE_URL", &scratch.writer_url);
     for (key, value) in extra {
         command.env(key, value);
     }
@@ -194,105 +191,20 @@ fn stderr_of(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
-// ---------------------------------------------------------------------
-// Stub ingress: accepts HTTP POSTs and records their request lines.
-// ---------------------------------------------------------------------
-
-struct StubIngress {
-    url: String,
-    requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-    shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    handle: Option<std::thread::JoinHandle<()>>,
+/// The run-state row an accept enqueued (ADR-0014 §S2), by exact run key.
+async fn resume_run_row(pool: &PgPool, run_key: &str) -> Option<run_state::RunRow> {
+    run_state::RunStateStore::Postgres(pool.clone())
+        .find(run_key)
+        .await
+        .expect("run-state read")
 }
 
-impl StubIngress {
-    fn start() -> Self {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stub ingress");
-        listener
-            .set_nonblocking(true)
-            .expect("nonblocking listener");
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let thread_requests = std::sync::Arc::clone(&requests);
-        let thread_shutdown = std::sync::Arc::clone(&shutdown);
-        let handle = std::thread::spawn(move || {
-            while !thread_shutdown.load(std::sync::atomic::Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        // On macOS the accepted socket inherits the
-                        // listener's non-blocking flag: restore blocking
-                        // reads so an early read cannot see WouldBlock,
-                        // answer an unread request, and reset the client.
-                        stream.set_nonblocking(false).ok();
-                        stream
-                            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
-                            .ok();
-                        let mut buffer = [0u8; 8192];
-                        let mut collected = Vec::new();
-                        // Read until the headers complete; the body may
-                        // follow in the same segment.
-                        while !collected.windows(4).any(|window| window == b"\r\n\r\n") {
-                            match stream.read(&mut buffer) {
-                                Ok(0) => break,
-                                Ok(read) => collected.extend_from_slice(&buffer[..read]),
-                                Err(_) => break,
-                            }
-                        }
-                        let text = String::from_utf8_lossy(&collected);
-                        let line = text.lines().next().unwrap_or_default().to_owned();
-                        if line.starts_with("POST /EndpointIdentity/identity") {
-                            // MAMBO-5-05 skew-guard traffic: answer with a
-                            // revision equal to this test binary's so the
-                            // guard passes; identity reads are not resume
-                            // submissions and are not recorded.
-                            let body = format!(
-                                r#"{{"build_sha":"stub","wire_compat_revision":{}}}"#,
-                                orchestration::build_identity::WIRE_COMPAT_REVISION
-                            );
-                            let response = format!(
-                                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
-                                 content-length: {}\r\n\r\n{body}",
-                                body.len()
-                            );
-                            stream.write_all(response.as_bytes()).ok();
-                        } else {
-                            if !line.is_empty() {
-                                thread_requests.lock().unwrap().push(line);
-                            }
-                            stream
-                                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
-                                .ok();
-                        }
-                    }
-                    Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-        Self {
-            url,
-            requests,
-            shutdown,
-            handle: Some(handle),
-        }
-    }
-
-    fn request_lines(&self) -> Vec<String> {
-        self.requests.lock().unwrap().clone()
-    }
-}
-
-impl Drop for StubIngress {
-    fn drop(&mut self) {
-        self.shutdown
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        if let Some(handle) = self.handle.take() {
-            handle.join().ok();
-        }
-    }
+/// How many runs of any kind exist — zero proves a flow enqueued nothing.
+async fn run_count(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM run_state")
+        .fetch_one(pool)
+        .await
+        .expect("run-state count")
 }
 
 // ---------------------------------------------------------------------
@@ -712,9 +624,8 @@ async fn accepted_review_escalation_resumes_test_and_publish_admits_inner() {
     let fixture = seed_escalated_execution(&pool, &base_sha, "review").await;
     let request_id = fixture.request_id.to_string();
 
-    // Operator accepts via the real binary; the stub ingress receives the
-    // resume submission.
-    let ingress = StubIngress::start();
+    // Operator accepts via the real binary; the resume run lands in the
+    // run-state table for the engine to drive.
     let (disposition_path, disposition_digest) = disposition_file(
         &work,
         "# Disposition\n\nAccepted: the review finding is a false positive.\n",
@@ -734,7 +645,7 @@ async fn accepted_review_escalation_resumes_test_and_publish_admits_inner() {
             "--summary",
             "the review finding is a false positive on inspection",
         ],
-        &[("MAMBO_RESTATE_INGRESS_URL", &ingress.url)],
+        &[],
     );
     assert!(
         resolve.status.success(),
@@ -746,15 +657,21 @@ async fn accepted_review_escalation_resumes_test_and_publish_admits_inner() {
         resolve_stdout.contains("submitted test-stage resume"),
         "resolve must report the resume submission: {resolve_stdout}"
     );
-    let lines = ingress.request_lines();
-    assert_eq!(lines.len(), 1, "exactly one resume submission: {lines:?}");
-    assert!(
-        lines[0].contains(&format!(
-            "/ExecutionResumeWorkflow/{request_id}/resume/send"
-        )),
-        "the submission targets the resume workflow: {lines:?}"
+    assert_eq!(run_count(&pool).await, 1, "exactly one resume run enqueued");
+    let resume_key = format!("{request_id}:resume:{disposition_digest}");
+    let row = resume_run_row(&pool, &resume_key)
+        .await
+        .expect("the accept enqueued the digest-scoped execution resume");
+    assert_eq!(
+        row.workflow,
+        run_state::WorkflowKind::ExecutionResume,
+        "the enqueued run targets the resume workflow"
     );
-    drop(ingress);
+    assert_eq!(
+        row.payload["request_id"].as_str(),
+        Some(request_id.as_str()),
+        "the resume payload names the escalated execution"
+    );
 
     // The resumed test passes with the valid result tree in CAS.
     let claimed_digest = ArtifactStore::new(pool.clone())
@@ -895,7 +812,6 @@ async fn failing_resumed_test_escalates_at_test_gate_and_publish_refuses_inner()
     let fixture = seed_escalated_execution(&pool, &base_sha, "code").await;
     let request_id = fixture.request_id.to_string();
 
-    let ingress = StubIngress::start();
     let (disposition_path, disposition_digest) = disposition_file(
         &work,
         "# Disposition\n\nAccepted: ship the recorded patch as-is.\n",
@@ -915,14 +831,13 @@ async fn failing_resumed_test_escalates_at_test_gate_and_publish_refuses_inner()
             "--summary",
             "the failing test asserts obsolete behavior",
         ],
-        &[("MAMBO_RESTATE_INGRESS_URL", &ingress.url)],
+        &[],
     );
     assert!(
         resolve.status.success(),
         "resolve failed: {}",
         stderr_of(&resolve)
     );
-    drop(ingress);
 
     // The resumed test fails.
     let report_digest = format!("sha256:{}", "4".repeat(64));
@@ -972,7 +887,7 @@ async fn failing_resumed_test_escalates_at_test_gate_and_publish_refuses_inner()
     assert!(verify.status.success(), "{}", stderr_of(&verify));
 
     // The fresh test-gate escalation is itself not resumable: a second
-    // accept records a disposition and submits nothing (dead ingress).
+    // accept records a disposition and enqueues nothing.
     let (second_path, _) = disposition_file(
         &work.join("seed"),
         "# Disposition\n\nAccepted: the test failure is environmental.\n",
@@ -996,7 +911,7 @@ async fn failing_resumed_test_escalates_at_test_gate_and_publish_refuses_inner()
     );
     assert!(
         second.status.success(),
-        "accept of the test-gate escalation needs no ingress: {}",
+        "accept of the test-gate escalation needs no resume: {}",
         stderr_of(&second)
     );
     assert!(
@@ -1150,8 +1065,8 @@ async fn post_test_accept_does_not_rerun_test_and_killed_accept_fails_closed_inn
     let base_sha = "a".repeat(40);
 
     // A post-test escalation (gate `test`): accept records the disposition
-    // only — no resume submission is required (the ingress is dead), no
-    // narration or terminal is appended, and no test operation appears.
+    // only — no resume run is enqueued, no narration or terminal is
+    // appended, and no test operation appears.
     let fixture = seed_escalated_execution(&pool, &base_sha, "test").await;
     let request_id = fixture.request_id.to_string();
     let (disposition_path, _) = disposition_file(
@@ -1206,7 +1121,6 @@ async fn post_test_accept_does_not_rerun_test_and_killed_accept_fails_closed_inn
     // A pre-test accept with no recorded patch fails closed before any
     // write: the disposition must not strand an acceptance it cannot honor.
     let patchless = seed_escalated(&pool, &base_sha, "review", false).await;
-    let ingress = StubIngress::start();
     let (patchless_path, _) = disposition_file(
         &work.join("patchless-dir-create"),
         "# Disposition\n\nAccepted: resume without a patch.\n",
@@ -1226,7 +1140,7 @@ async fn post_test_accept_does_not_rerun_test_and_killed_accept_fails_closed_inn
             "--summary",
             "the execution produced no patch to resume from",
         ],
-        &[("MAMBO_RESTATE_INGRESS_URL", &ingress.url)],
+        &[],
     );
     assert!(!refused.status.success(), "patchless accept must refuse");
     let refused_stderr = stderr_of(&refused);
@@ -1234,9 +1148,10 @@ async fn post_test_accept_does_not_rerun_test_and_killed_accept_fails_closed_inn
         refused_stderr.contains("no completed operation records a patch"),
         "{refused_stderr}"
     );
-    assert!(
-        ingress.request_lines().is_empty(),
-        "a refused accept submits nothing"
+    assert_eq!(
+        run_count(&pool).await,
+        0,
+        "a refused accept enqueues nothing"
     );
     let patchless_records = EvidenceStore::new(pool.clone())
         .get_by_request_id(&patchless.request_id.to_string())
@@ -1247,7 +1162,6 @@ async fn post_test_accept_does_not_rerun_test_and_killed_accept_fails_closed_inn
         1,
         "the refusal precedes the CAS write and the evidence append"
     );
-    drop(ingress);
 
     // A killed request fails closed: the latest record is the abandonment,
     // not an escalation, so there is nothing to resolve (SALSA-3-21

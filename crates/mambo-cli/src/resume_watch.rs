@@ -1,97 +1,95 @@
-//! Resume-outcome visibility (MAMBO-5-05, gap #76).
+//! Resume-outcome visibility (MAMBO-5-05, gap #76), over the run-state
+//! table (ADR-0014 §S2).
 //!
-//! The escalation-resolve resume submits through a fire-and-forget ingress
-//! `/send`: ingress acceptance proves nothing about the invocation, which
-//! can complete-as-failed in milliseconds inside Restate (the gap-#76
-//! incident: `[400] unknown field granted_review_loops` on a stale serving
-//! build, invisible for 45+ minutes). After the send is accepted, the CLI
-//! polls the invocation's status via Restate introspection (`POST
-//! {admin}/query` over `sys_invocation`) for a short bounded window and
-//! reports a terminal failure with the invocation id and error text; a
-//! still-running invocation at window end keeps today's watch narration.
+//! The escalation-resolve resume is a fire-and-forget enqueue: a
+//! successful insert proves nothing about the run, which the engine's
+//! resume loop can pick up and park in milliseconds (the gap-#76 incident
+//! class: a terminal deserialization failure invisible for 45+ minutes).
+//! After the enqueue, the CLI polls the run row for a short bounded window
+//! and reports a parked run with its run key and recorded error; a run
+//! still pending or in flight at window end keeps today's watch narration.
 //! Narration only — the durable disposition record is never touched here.
 
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
-use uuid::Uuid;
+use run_state::{RunStateStore, RunStatus};
 
-/// The workflow service the escalation-resolve resume targets.
-const RESUME_SERVICE: &str = "ExecutionResumeWorkflow";
-/// The sole terminal `sys_invocation.status` on the pinned Restate 1.8.1
-/// stack (shared with the kill flow's probe-verified observation).
-const TERMINAL_STATUS: &str = "completed";
-/// `sys_invocation.completion_result` value of a failed completion.
-const COMPLETION_FAILURE: &str = "failure";
-/// The bounded post-send watch window and its poll cadence. The incident
-/// failure landed in 30 ms; ten seconds is generous without stalling the
-/// operator when the resume genuinely runs long.
+/// The bounded post-enqueue watch window and its poll cadence. The
+/// incident class fails within the engine's first derivation attempt; ten
+/// seconds is generous without stalling the operator when the resume
+/// genuinely runs long.
 pub(crate) const WATCH_WINDOW: Duration = Duration::from_secs(10);
 pub(crate) const POLL_INTERVAL: Duration = Duration::from_secs(1);
-/// Consecutive introspection errors before the watch gives up early (an
-/// unreachable admin API must not add a silent full-window stall).
+/// Consecutive read errors before the watch gives up early (an unreachable
+/// database must not add a silent full-window stall).
 const MAX_SOURCE_ERRORS: u32 = 3;
 
-/// One `sys_invocation` row of the resume workflow, reduced to the fields
-/// the outcome classification needs.
+/// One run-state row, reduced to the fields the outcome classification
+/// needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct InvocationStatusRow {
-    pub id: String,
-    pub status: String,
-    pub completion_result: Option<String>,
-    pub completion_failure: Option<String>,
+pub(crate) struct RunSnapshot {
+    pub status: RunStatus,
+    pub last_error: Option<String>,
 }
 
-/// A terminal invocation failure observed within the watch window.
+/// A parked resume run observed within the watch window.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TerminalFailure {
-    pub invocation_id: String,
+pub(crate) struct RunFailure {
+    pub run_key: String,
     pub error: String,
 }
 
-/// The introspection read the watch polls — stubbed in tests, HTTP against
-/// the Restate admin API in production.
-pub(crate) trait IntrospectionSource {
-    async fn resume_invocations(
-        &self,
-        request_id: Uuid,
-    ) -> Result<Vec<InvocationStatusRow>, String>;
+/// The run-row read the watch polls — stubbed in tests, the run-state
+/// store in production.
+pub(crate) trait RunSource {
+    async fn resume_run(&self, run_key: &str) -> Result<Option<RunSnapshot>, String>;
 }
 
-/// Pure outcome classification: the first row that completed with a
-/// failure result is the reported terminal failure.
-pub(crate) fn terminal_failure(rows: &[InvocationStatusRow]) -> Option<TerminalFailure> {
-    rows.iter()
-        .find(|row| {
-            row.status == TERMINAL_STATUS
-                && row.completion_result.as_deref() == Some(COMPLETION_FAILURE)
-        })
-        .map(|row| TerminalFailure {
-            invocation_id: row.id.clone(),
-            error: row
-                .completion_failure
+impl RunSource for RunStateStore {
+    async fn resume_run(&self, run_key: &str) -> Result<Option<RunSnapshot>, String> {
+        Ok(self
+            .find(run_key)
+            .await
+            .map_err(|error| format!("run-state read failed: {error}"))?
+            .map(|row| RunSnapshot {
+                status: row.status,
+                last_error: row.last_error,
+            }))
+    }
+}
+
+/// Pure outcome classification: a parked run is the reported failure —
+/// the engine exhausted its attempts (or an operator intervened) and
+/// recorded why in `last_error`.
+pub(crate) fn parked_failure(run_key: &str, snapshot: Option<&RunSnapshot>) -> Option<RunFailure> {
+    snapshot
+        .filter(|snapshot| snapshot.status == RunStatus::Parked)
+        .map(|snapshot| RunFailure {
+            run_key: run_key.to_owned(),
+            error: snapshot
+                .last_error
                 .clone()
                 .unwrap_or_else(|| "(no error text recorded)".to_owned()),
         })
 }
 
-/// Bounded post-send watch: polls the source until a terminal failure is
-/// observed, the window elapses, or the source errors repeatedly. `None`
-/// means "not known to have failed" — the caller narrates exactly as
-/// before this guard existed.
-pub(crate) async fn watch_for_terminal_failure<S: IntrospectionSource>(
+/// Bounded post-enqueue watch: polls the source until the run parks, the
+/// window elapses, or the source errors repeatedly. `None` means "not
+/// known to have failed" — the caller narrates exactly as before this
+/// guard existed.
+pub(crate) async fn watch_for_parked_run<S: RunSource>(
     source: &S,
-    request_id: Uuid,
+    run_key: &str,
     window: Duration,
     poll_interval: Duration,
-) -> Option<TerminalFailure> {
+) -> Option<RunFailure> {
     let deadline = Instant::now() + window;
     let mut source_errors = 0_u32;
     loop {
-        match source.resume_invocations(request_id).await {
-            Ok(rows) => {
+        match source.resume_run(run_key).await {
+            Ok(snapshot) => {
                 source_errors = 0;
-                if let Some(failure) = terminal_failure(&rows) {
+                if let Some(failure) = parked_failure(run_key, snapshot.as_ref()) {
                     return Some(failure);
                 }
             }
@@ -109,207 +107,112 @@ pub(crate) async fn watch_for_terminal_failure<S: IntrospectionSource>(
     }
 }
 
-/// Restate admin introspection over the CLI's existing `reqwest`
-/// capability, mirroring the kill flow's probe-verified `/query` surface.
-pub(crate) struct HttpIntrospectionSource {
-    client: reqwest::Client,
-    admin_url: String,
-}
-
-impl HttpIntrospectionSource {
-    /// Builds the source against the admin URL the kill flow already uses
-    /// (`MAMBO_RESTATE_ADMIN_URL`, default `http://127.0.0.1:9070`).
-    pub(crate) fn from_env() -> Result<Self, String> {
-        let admin_url = std::env::var(crate::kill::RESTATE_ADMIN_URL_ENV)
-            .unwrap_or_else(|_| crate::kill::DEFAULT_RESTATE_ADMIN_URL.to_owned());
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|error| format!("cannot build HTTP client: {error}"))?;
-        Ok(Self {
-            client,
-            admin_url: admin_url.trim_end_matches('/').to_owned(),
-        })
-    }
-}
-
-impl IntrospectionSource for HttpIntrospectionSource {
-    async fn resume_invocations(
-        &self,
-        request_id: Uuid,
-    ) -> Result<Vec<InvocationStatusRow>, String> {
-        // `request_id` is a validated UUID rendered by `Uuid::to_string`,
-        // so the interpolation cannot carry SQL metacharacters.
-        let query = format!(
-            "SELECT id, status, completion_result, completion_failure FROM sys_invocation \
-             WHERE target_service_name = '{RESUME_SERVICE}' \
-             AND target_service_key = '{request_id}'"
-        );
-        let response = self
-            .client
-            .post(format!("{}/query", self.admin_url))
-            .header("accept", "application/json")
-            .json(&serde_json::json!({ "query": query }))
-            .send()
-            .await
-            .map_err(|error| format!("Restate admin query failed: {error}"))?;
-        let status = response.status();
-        let body = response
-            .text()
-            .await
-            .map_err(|error| format!("Restate admin query body unreadable: {error}"))?;
-        if !status.is_success() {
-            return Err(format!("Restate admin query returned HTTP {status}"));
-        }
-        let value: Value = serde_json::from_str(&body)
-            .map_err(|error| format!("Restate admin query returned invalid JSON: {error}"))?;
-        let rows = value
-            .get("rows")
-            .and_then(Value::as_array)
-            .ok_or_else(|| "Restate admin query response has no rows array".to_owned())?;
-        Ok(rows
-            .iter()
-            .filter_map(|row| {
-                Some(InvocationStatusRow {
-                    id: row.get("id")?.as_str()?.to_owned(),
-                    status: row.get("status")?.as_str()?.to_owned(),
-                    completion_result: row
-                        .get("completion_result")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                    completion_failure: row
-                        .get("completion_failure")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                })
-            })
-            .collect())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
 
     use super::*;
 
-    fn running(id: &str) -> InvocationStatusRow {
-        InvocationStatusRow {
-            id: id.to_owned(),
-            status: "running".to_owned(),
-            completion_result: None,
-            completion_failure: None,
+    fn in_flight() -> RunSnapshot {
+        RunSnapshot {
+            status: RunStatus::InFlight,
+            last_error: None,
         }
     }
 
-    fn failed(id: &str, error: &str) -> InvocationStatusRow {
-        InvocationStatusRow {
-            id: id.to_owned(),
-            status: "completed".to_owned(),
-            completion_result: Some("failure".to_owned()),
-            completion_failure: Some(error.to_owned()),
+    fn parked(error: Option<&str>) -> RunSnapshot {
+        RunSnapshot {
+            status: RunStatus::Parked,
+            last_error: error.map(str::to_owned),
         }
     }
 
-    fn succeeded(id: &str) -> InvocationStatusRow {
-        InvocationStatusRow {
-            id: id.to_owned(),
-            status: "completed".to_owned(),
-            completion_result: Some("success".to_owned()),
-            completion_failure: None,
+    fn terminal() -> RunSnapshot {
+        RunSnapshot {
+            status: RunStatus::Terminal,
+            last_error: None,
         }
     }
 
-    /// Scripted introspection stub: each poll pops the next canned result.
+    /// Scripted run-source stub: each poll pops the next canned result.
     struct StubSource {
-        script: Mutex<Vec<Result<Vec<InvocationStatusRow>, String>>>,
+        script: Mutex<Vec<Result<Option<RunSnapshot>, String>>>,
     }
 
     impl StubSource {
-        fn new(script: Vec<Result<Vec<InvocationStatusRow>, String>>) -> Self {
+        fn new(script: Vec<Result<Option<RunSnapshot>, String>>) -> Self {
             Self {
                 script: Mutex::new(script),
             }
         }
     }
 
-    impl IntrospectionSource for StubSource {
-        async fn resume_invocations(
-            &self,
-            _request_id: Uuid,
-        ) -> Result<Vec<InvocationStatusRow>, String> {
+    impl RunSource for StubSource {
+        async fn resume_run(&self, _run_key: &str) -> Result<Option<RunSnapshot>, String> {
             let mut script = self.script.lock().expect("script lock");
             if script.is_empty() {
-                Ok(vec![])
+                Ok(None)
             } else {
                 script.remove(0)
             }
         }
     }
 
-    fn watch(source: &StubSource, window: Duration) -> Option<TerminalFailure> {
+    fn watch(source: &StubSource, window: Duration) -> Option<RunFailure> {
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
-        runtime.block_on(watch_for_terminal_failure(
+        runtime.block_on(watch_for_parked_run(
             source,
-            Uuid::now_v7(),
+            "resume-run-key",
             window,
             Duration::from_millis(1),
         ))
     }
 
     #[test]
-    fn a_terminal_failure_is_reported_with_id_and_error_text() {
-        // The incident shape: accepted by ingress, then completed-as-failed
-        // in milliseconds with a terminal 400.
+    fn a_parked_run_is_reported_with_key_and_error_text() {
+        // The incident shape: enqueued cleanly, then parked by the engine
+        // in milliseconds with a terminal deserialization error.
         let source = StubSource::new(vec![
-            Ok(vec![running("inv-resume")]),
-            Ok(vec![failed(
-                "inv-resume",
-                "[400] unknown field granted_review_loops",
-            )]),
+            Ok(Some(in_flight())),
+            Ok(Some(parked(Some(
+                "invalid execution-resume payload: unknown field granted_review_loops",
+            )))),
         ]);
-        let failure = watch(&source, Duration::from_secs(1)).expect("terminal failure observed");
-        assert_eq!(failure.invocation_id, "inv-resume");
-        assert_eq!(failure.error, "[400] unknown field granted_review_loops");
+        let failure = watch(&source, Duration::from_secs(1)).expect("parked run observed");
+        assert_eq!(failure.run_key, "resume-run-key");
+        assert_eq!(
+            failure.error,
+            "invalid execution-resume payload: unknown field granted_review_loops"
+        );
     }
 
     #[test]
-    fn a_still_running_invocation_at_window_end_is_not_a_failure() {
-        let source = StubSource::new(vec![Ok(vec![running("inv-resume")])]);
+    fn a_still_in_flight_run_at_window_end_is_not_a_failure() {
+        let source = StubSource::new(vec![Ok(Some(in_flight()))]);
         assert_eq!(watch(&source, Duration::ZERO), None);
     }
 
     #[test]
-    fn a_successful_completion_is_not_a_failure() {
-        let source = StubSource::new(vec![Ok(vec![succeeded("inv-resume")])]);
+    fn a_terminal_run_is_not_a_failure() {
+        let source = StubSource::new(vec![Ok(Some(terminal()))]);
         assert_eq!(watch(&source, Duration::ZERO), None);
     }
 
     #[test]
     fn repeated_source_errors_end_the_watch_without_a_false_report() {
         let source = StubSource::new(vec![
-            Err("admin unreachable".to_owned()),
-            Err("admin unreachable".to_owned()),
-            Err("admin unreachable".to_owned()),
+            Err("database unreachable".to_owned()),
+            Err("database unreachable".to_owned()),
+            Err("database unreachable".to_owned()),
         ]);
         assert_eq!(watch(&source, Duration::from_secs(30)), None);
     }
 
     #[test]
-    fn classification_ignores_other_rows_and_missing_error_text() {
-        let rows = vec![
-            running("inv-a"),
-            succeeded("inv-b"),
-            InvocationStatusRow {
-                id: "inv-c".to_owned(),
-                status: "completed".to_owned(),
-                completion_result: Some("failure".to_owned()),
-                completion_failure: None,
-            },
-        ];
-        let failure = terminal_failure(&rows).expect("failure row found");
-        assert_eq!(failure.invocation_id, "inv-c");
+    fn classification_tolerates_a_missing_row_and_missing_error_text() {
+        assert_eq!(parked_failure("key", None), None);
+        assert_eq!(parked_failure("key", Some(&in_flight())), None);
+        let failure = parked_failure("key", Some(&parked(None))).expect("parked is a failure");
         assert_eq!(failure.error, "(no error text recorded)");
-        assert_eq!(terminal_failure(&[running("inv-a")]), None);
     }
 }

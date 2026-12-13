@@ -582,6 +582,18 @@ pub fn rearm_resume_workflow_key(request_id: Uuid, disposition_digest: &str) -> 
     format!("{request_id}:rearm:{disposition_digest}")
 }
 
+/// The run-state key of a plain (test- or fix-stage) resume. Under Restate
+/// the resume workflow shared the bare request-id key with its own
+/// service; in the run-state table one key names one run, and the bare key
+/// already names the execution run itself — so the plain resume derives
+/// its key from the request id plus the accepted disposition digest,
+/// keeping crash-window re-enqueues idempotent exactly like
+/// [`rearm_resume_workflow_key`].
+#[must_use]
+pub fn resume_run_key(request_id: Uuid, disposition_digest: &str) -> String {
+    format!("{request_id}:resume:{disposition_digest}")
+}
+
 /// The admission binding measure prefix carrying the admitted ticket
 /// digest (E-03) on every execution terminal.
 const TICKET_DIGEST_MEASURE_PREFIX: &str = "admission.ticket_digest=";

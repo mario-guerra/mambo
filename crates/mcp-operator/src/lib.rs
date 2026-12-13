@@ -176,8 +176,8 @@ impl Operator {
     /// refuses to start untyped) and [`WRITER_URL_ENV`] (required so every
     /// write attempt can be audit-recorded). The remaining write
     /// configuration is captured here once: the verb and identity policy
-    /// paths under the resolved checkout root, the Restate ingress URL,
-    /// intake URL/token/slug, and the local publication target.
+    /// paths under the resolved checkout root, intake URL/token/slug, and
+    /// the local publication target.
     ///
     /// # Errors
     ///
@@ -224,7 +224,6 @@ impl Operator {
             identity_policy_path: config_root.join("config/identity.v1.toml"),
             checkout_root,
             writer_url,
-            ingress_url: std::env::var(writes::INGRESS_URL_ENV).ok(),
             intake_url: std::env::var(mambo_cli::plan::INTAKE_URL_ENV)
                 .unwrap_or_else(|_| mambo_cli::plan::DEFAULT_INTAKE_URL.to_owned()),
             intake_token: std::env::var(mambo_cli::plan::OPERATOR_TOKEN_ENV).ok(),
@@ -552,7 +551,8 @@ pub fn catalog() -> Vec<Tool> {
             false,
             "Dispatches the next eligible member of a converged plan, exactly as `mambo \
              execute`: deterministic member identity, exact pre-reserved dispatch approval, \
-             one ExecutionRequest to the Restate ingress. Refuses non-eligible lineages \
+             one ExecutionRequest run enqueued on the run-state engine. Refuses non-eligible \
+             lineages \
              with the sequencer's own diagnosis. Governed and audit-recorded.",
             object_schema(
                 json!({

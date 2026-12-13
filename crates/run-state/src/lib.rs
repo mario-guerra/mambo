@@ -457,6 +457,135 @@ impl RunStateStore {
         }
     }
 
+    /// Parks a run by operator intervention, recording the step that
+    /// parked it and the stated reason as `last_error`. A terminal run is
+    /// never reopened. Returns the status the row held BEFORE the park
+    /// (`None` when no row exists under the key).
+    ///
+    /// # Errors
+    ///
+    /// The underlying update failing or a row with an unknown status.
+    pub async fn park(
+        &self,
+        run_key: &str,
+        step: &str,
+        reason: &str,
+    ) -> Result<Option<RunStatus>, RunStateError> {
+        match self {
+            Self::Memory(store) => {
+                let mut runs = store
+                    .runs
+                    .lock()
+                    .map_err(|_| RunStateError("memory store is poisoned".to_owned()))?;
+                let Some(run) = runs.get_mut(run_key) else {
+                    return Ok(None);
+                };
+                let prior = run.row.status;
+                if prior != RunStatus::Terminal {
+                    run.row.status = RunStatus::Parked;
+                    run.row.step = step.to_owned();
+                    run.row.last_error = Some(reason.to_owned());
+                    run.updated_at = SystemTime::now();
+                }
+                Ok(Some(prior))
+            }
+            Self::Postgres(pool) => {
+                let prior: Option<String> = sqlx::query_scalar(
+                    "WITH prior AS (SELECT run_key, status FROM run_state \
+                     WHERE run_key = $1 FOR UPDATE), \
+                     parked AS (UPDATE run_state SET status = 'parked', step = $2, \
+                     last_error = $3, updated_at = clock_timestamp() \
+                     FROM prior WHERE run_state.run_key = prior.run_key \
+                     AND prior.status <> 'terminal') \
+                     SELECT status FROM prior",
+                )
+                .bind(run_key)
+                .bind(step)
+                .bind(reason)
+                .fetch_optional(pool)
+                .await?;
+                prior
+                    .map(|status| {
+                        RunStatus::parse(&status)
+                            .ok_or_else(|| RunStateError(format!("unknown run status: {status}")))
+                    })
+                    .transpose()
+            }
+        }
+    }
+
+    /// Every run correlated to one factory request key: the exact key
+    /// itself plus the derived keys the CLI mints under it (the
+    /// `{key}--suffix` dispatch/rework convention and the `{key}:flavor`
+    /// resume convention).
+    ///
+    /// # Errors
+    ///
+    /// The underlying select failing or a row with unknown discriminators.
+    pub async fn runs_for_request(&self, request_key: &str) -> Result<Vec<RunRow>, RunStateError> {
+        match self {
+            Self::Memory(store) => {
+                let runs = store
+                    .runs
+                    .lock()
+                    .map_err(|_| RunStateError("memory store is poisoned".to_owned()))?;
+                Ok(runs
+                    .values()
+                    .filter(|run| {
+                        let key = run.row.run_key.as_str();
+                        key == request_key
+                            || key.starts_with(&format!("{request_key}--"))
+                            || key.starts_with(&format!("{request_key}:"))
+                    })
+                    .map(|run| run.row.clone())
+                    .collect())
+            }
+            Self::Postgres(pool) => {
+                let rows = sqlx::query(&format!(
+                    "SELECT {ROW_COLUMNS} FROM run_state \
+                     WHERE run_key = $1 OR run_key LIKE $2 OR run_key LIKE $3 \
+                     ORDER BY run_key"
+                ))
+                .bind(request_key)
+                .bind(format!("{request_key}--%"))
+                .bind(format!("{request_key}:%"))
+                .fetch_all(pool)
+                .await?;
+                rows.iter().map(row_from_pg).collect()
+            }
+        }
+    }
+
+    /// Every non-terminal run (the kill switch's `--all` discovery scan).
+    ///
+    /// # Errors
+    ///
+    /// The underlying select failing or a row with unknown discriminators.
+    pub async fn non_terminal(&self) -> Result<Vec<RunRow>, RunStateError> {
+        match self {
+            Self::Memory(store) => {
+                let runs = store
+                    .runs
+                    .lock()
+                    .map_err(|_| RunStateError("memory store is poisoned".to_owned()))?;
+                Ok(runs
+                    .values()
+                    .filter(|run| run.row.status != RunStatus::Terminal)
+                    .map(|run| run.row.clone())
+                    .collect())
+            }
+            Self::Postgres(pool) => {
+                let rows = sqlx::query(&format!(
+                    "SELECT {ROW_COLUMNS} FROM run_state WHERE status <> 'terminal' \
+                     ORDER BY run_key"
+                ))
+                .fetch_all(pool)
+                .await?;
+                rows.iter().map(row_from_pg).collect()
+            }
+        }
+    }
+
     /// In-flight runs that have not advanced within `threshold_secs` —
     /// the alerter's stuck-run condition (ADR-0014 §S2 item 5).
     ///
@@ -627,6 +756,113 @@ mod tests {
         assert_eq!(stuck[0].workflow, "plan");
         // A generous threshold reports nothing.
         assert!(store.stuck(3600).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn park_records_the_reason_and_never_reopens_a_terminal_run() {
+        let store = memory();
+        store
+            .enqueue("r-1", WorkflowKind::Execution, &json!({}))
+            .await
+            .unwrap();
+        // Parking an in-flight run records the step and the stated reason.
+        assert_eq!(
+            store
+                .park(
+                    "r-1",
+                    "operator-kill",
+                    "operator kill by operator/mario-guerra"
+                )
+                .await
+                .unwrap(),
+            Some(RunStatus::InFlight)
+        );
+        let row = store.find("r-1").await.unwrap().expect("row");
+        assert_eq!(row.status, RunStatus::Parked);
+        assert_eq!(row.step, "operator-kill");
+        assert_eq!(
+            row.last_error.as_deref(),
+            Some("operator kill by operator/mario-guerra")
+        );
+        // Parking again is idempotent and reports the prior parked status.
+        assert_eq!(
+            store.park("r-1", "operator-kill", "again").await.unwrap(),
+            Some(RunStatus::Parked)
+        );
+        // A terminal run is never reopened.
+        store
+            .complete("r-1", RunStatus::Terminal, "converged")
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .park("r-1", "operator-kill", "too late")
+                .await
+                .unwrap(),
+            Some(RunStatus::Terminal)
+        );
+        let row = store.find("r-1").await.unwrap().expect("row");
+        assert_eq!(row.status, RunStatus::Terminal);
+        assert_eq!(row.step, "converged");
+        // An absent run parks nothing.
+        assert_eq!(
+            store.park("missing", "operator-kill", "n/a").await.unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn runs_for_request_correlates_exact_and_derived_keys_only() {
+        let store = memory();
+        let request = "0194e100-0000-7000-8000-000000000001";
+        let other = "0194e100-0000-7000-8000-000000000002";
+        for (key, kind) in [
+            (request.to_owned(), WorkflowKind::Plan),
+            (
+                format!("{request}--decomposition-1"),
+                WorkflowKind::ProgramDecomposition,
+            ),
+            (
+                format!("{request}:rearm:sha256:aa"),
+                WorkflowKind::ExecutionResume,
+            ),
+            (other.to_owned(), WorkflowKind::Plan),
+        ] {
+            store.enqueue(&key, kind, &json!({})).await.unwrap();
+        }
+        let correlated = store.runs_for_request(request).await.unwrap();
+        let keys: Vec<&str> = correlated.iter().map(|row| row.run_key.as_str()).collect();
+        assert_eq!(correlated.len(), 3);
+        assert!(keys.contains(&request));
+        assert!(!keys.contains(&other));
+    }
+
+    #[tokio::test]
+    async fn non_terminal_reports_every_status_except_terminal() {
+        let store = memory();
+        for (key, status) in [
+            ("in-flight", None),
+            ("awaiting", Some(RunStatus::AwaitingHuman)),
+            ("parked", Some(RunStatus::Parked)),
+            ("done", Some(RunStatus::Terminal)),
+        ] {
+            store
+                .enqueue(key, WorkflowKind::Plan, &json!({}))
+                .await
+                .unwrap();
+            if let Some(status) = status {
+                store.complete(key, status, "step").await.unwrap();
+            }
+        }
+        let keys: Vec<String> = store
+            .non_terminal()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.run_key)
+            .collect();
+        assert_eq!(keys.len(), 3);
+        assert!(!keys.contains(&"done".to_owned()));
     }
 
     #[test]

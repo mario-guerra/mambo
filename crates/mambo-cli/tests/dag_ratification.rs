@@ -15,9 +15,9 @@
 //!   `resolve_plan_approval_on_chain` auto-grants a T0 member's plan
 //!   approval from it without further operator action while a T2 member
 //!   still requires a human;
-//! - AC3: the first `--reject` records the rejection and dispatches exactly
+//! - AC3: the first `--reject` records the rejection and enqueues exactly
 //!   one rework run whose request carries the operator note (asserted
-//!   against a stub ingress); the second rejection escalates instead of
+//!   against the run-state row); the second rejection escalates instead of
 //!   looping;
 //! - AC4: an undeclared approver and a declared-but-ungranted approver are
 //!   both refused fail-closed, by name, with nothing written;
@@ -33,7 +33,6 @@
 //! missing publication target refuses ratification before any write.
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
 use std::process::{Command, Output};
 
 use artifact_store::{ArtifactStore, Provenance as ArtifactProvenance};
@@ -56,8 +55,6 @@ use uuid::Uuid;
 
 const PROGRAM_ID: &str = "01900000-0000-7000-8000-000000000347";
 const APPROVER: &str = "operator/mario-guerra";
-/// An unreachable ingress for flows that must never dispatch.
-const DEAD_INGRESS: &str = "http://127.0.0.1:9";
 
 // ---------------------------------------------------------------------
 // Scratch-database harness (after crates/mambo-cli/tests/closure_flow.rs).
@@ -113,6 +110,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../approvals/migrations/0001_approvals.sql"),
     include_str!("../../artifact-store/migrations/0001_artifact_store.sql"),
     include_str!("../../artifact-store/migrations/0002_operator_provenance.sql"),
+    include_str!("../../run-state/migrations/0001_run_state.sql"),
 ];
 
 struct Scratch {
@@ -248,14 +246,9 @@ async fn fresh_pool(scratch: &Scratch) -> PgPool {
 
 /// Spawns the real `mambo` binary — a fresh process, i.e. a restart.
 fn mambo(scratch: &Scratch, args: &[&str]) -> Output {
-    mambo_with_ingress(scratch, args, DEAD_INGRESS)
-}
-
-fn mambo_with_ingress(scratch: &Scratch, args: &[&str], ingress_url: &str) -> Output {
     Command::new(env!("CARGO_BIN_EXE_mambo"))
         .args(args)
         .env("FACTORY_WRITER_DATABASE_URL", &scratch.writer_url)
-        .env("MAMBO_RESTATE_INGRESS_URL", ingress_url)
         // MAMBO-3-48: ratification publishes, so every invocation carries
         // the temporary local publication target.
         .env("MAMBO_LOCAL_PUBLISH_REPO", &scratch.publish_repo)
@@ -269,56 +262,6 @@ fn stdout_of(output: &Output) -> String {
 
 fn stderr_of(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
-}
-
-/// A one-shot stub ingress: accepts a single HTTP request, captures its
-/// request line and body, and replies 200. Returns the captured request
-/// through the join handle.
-fn one_shot_ingress() -> (String, std::thread::JoinHandle<(String, String)>) {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stub ingress");
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let handle = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept rework dispatch");
-        let mut collected = Vec::new();
-        let mut buffer = [0u8; 8192];
-        // Read headers.
-        let header_end = loop {
-            if let Some(position) = collected
-                .windows(4)
-                .position(|window| window == b"\r\n\r\n")
-            {
-                break position + 4;
-            }
-            match stream.read(&mut buffer) {
-                Ok(0) => break collected.len(),
-                Ok(read) => collected.extend_from_slice(&buffer[..read]),
-                Err(_) => break collected.len(),
-            }
-        };
-        let headers = String::from_utf8_lossy(&collected[..header_end]).into_owned();
-        let request_line = headers.lines().next().unwrap_or_default().to_owned();
-        let content_length = headers
-            .lines()
-            .find_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                name.eq_ignore_ascii_case("content-length")
-                    .then(|| value.trim().parse::<usize>().ok())?
-            })
-            .unwrap_or(0);
-        while collected.len() < header_end + content_length {
-            match stream.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(read) => collected.extend_from_slice(&buffer[..read]),
-                Err(_) => break,
-            }
-        }
-        let body = String::from_utf8_lossy(&collected[header_end..]).into_owned();
-        let response = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
-                        content-length: 2\r\n\r\n{}";
-        stream.write_all(response.as_bytes()).ok();
-        (request_line, body)
-    });
-    (url, handle)
 }
 
 // ---------------------------------------------------------------------
@@ -803,10 +746,9 @@ async fn rejection_buys_one_noted_rework_run_then_escalates() {
     let note = "Split MAMBO-839-002 into schema and wiring tickets.";
     std::fs::write(&note_path, note).expect("note file");
 
-    // First rejection: recorded, and exactly one rework run dispatched
-    // carrying the note and the recovered PRD digest.
-    let (ingress, capture) = one_shot_ingress();
-    let output = mambo_with_ingress(
+    // First rejection: recorded, and exactly one rework run enqueued for
+    // the run-state engine, carrying the note and the recovered PRD digest.
+    let output = mambo(
         &scratch,
         &[
             "approve",
@@ -818,7 +760,6 @@ async fn rejection_buys_one_noted_rework_run_then_escalates() {
             "--note-file",
             note_path.to_str().unwrap(),
         ],
-        &ingress,
     );
     assert!(
         output.status.success(),
@@ -827,17 +768,20 @@ async fn rejection_buys_one_noted_rework_run_then_escalates() {
     );
     let stdout = stdout_of(&output);
     assert!(
-        stdout.contains("--decomposition-retry-1 dispatched"),
+        stdout.contains("--decomposition-retry-1 dispatched to the run-state engine"),
         "{stdout}"
     );
-    let (request_line, body) = capture.join().expect("dispatch captured");
-    assert!(
-        request_line.starts_with(&format!(
-            "POST /ProgramDecompositionWorkflow/{PROGRAM_ID}--decomposition-retry-1/run/send"
-        )),
-        "the rework run is keyed for exactly one retry: {request_line}"
+    let rework = run_state::RunStateStore::Postgres(pool.clone())
+        .find(&format!("{PROGRAM_ID}--decomposition-retry-1"))
+        .await
+        .expect("run-state read")
+        .expect("the rework run is keyed for exactly one retry");
+    assert_eq!(
+        rework.workflow,
+        run_state::WorkflowKind::ProgramDecomposition,
+        "the rework run re-enters at the decomposition stage"
     );
-    let dispatched: Value = serde_json::from_str(&body).expect("dispatch body is JSON");
+    let dispatched = rework.payload;
     assert_eq!(
         dispatched["request"]["rejection_note"],
         json!(note),
@@ -860,7 +804,7 @@ async fn rejection_buys_one_noted_rework_run_then_escalates() {
     assert_eq!(approvals_count, 0, "rejection reserves nothing");
 
     // The rework run parks again; a second rejection escalates instead of
-    // looping (no ingress is needed — nothing may dispatch).
+    // looping (nothing may dispatch).
     park_rework_terminal(&pool, &parked.tree_ref).await;
     let second = mambo(
         &scratch,
@@ -1321,7 +1265,6 @@ async fn ratification_without_a_publication_target_refuses_closed() {
     let output = Command::new(env!("CARGO_BIN_EXE_mambo"))
         .args(["approve", "dag", PROGRAM_ID, "--approver", APPROVER])
         .env("FACTORY_WRITER_DATABASE_URL", &scratch.writer_url)
-        .env("MAMBO_RESTATE_INGRESS_URL", DEAD_INGRESS)
         .env_remove("MAMBO_LOCAL_PUBLISH_REPO")
         .output()
         .expect("spawn mambo");

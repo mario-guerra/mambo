@@ -8,9 +8,11 @@
 //! Nothing here persists progression state.
 //!
 //! Boundaries (ticket §6 Amendment + discovery §§3–5):
-//! - `execute` submits directly to the existing `ExecutionWorkflow`
-//!   Restate ingress (`POST …/execute/send`), the SALSA-2-15 precedent;
-//!   it never routes through intake and never creates a workflow type.
+//! - `execute` enqueues the execution run directly in the run-state table
+//!   the engine's resume loop drives (ADR-0014 §S2, keyed by the request
+//!   id — the SALSA-2-15 exactly-once precedent, now the admission
+//!   write's uniqueness); it never routes through intake and never
+//!   creates a workflow type.
 //! - The CLI never reserves, consumes, or self-authorizes a dispatch
 //!   approval — execution admission owns consumption.
 //! - `approve gate` reserves and consumes a distinct gate-GO approval
@@ -30,7 +32,7 @@ use orchestration::{
     },
     consumption::consume_verified,
     execution::{
-        ExecutionRequest, RETRY_MEASURE_CHECKPOINT, RETRY_MEASURE_CHECKPOINT_BRANCH,
+        RETRY_MEASURE_CHECKPOINT, RETRY_MEASURE_CHECKPOINT_BRANCH,
         RETRY_MEASURE_PRIOR_TAKE_FINDING,
         checkpoint::{CheckpointRef, parse_checkpoint_note},
         closure::{self, ClosureDecision, EscalationDisposition},
@@ -41,9 +43,6 @@ use uuid::Uuid;
 
 use crate::{CommandFailure, DATABASE_URL_ENV, identity_check, parse_request_records};
 use orchestration::autonomy::live_terminal_index;
-
-/// The Restate ingress URL every dispatch submits through.
-pub const INGRESS_URL_ENV: &str = "MAMBO_RESTATE_INGRESS_URL";
 
 /// The stage-contract directory (the server driver's existing
 /// `MAMBO_STAGE_CONTRACT_ROOT` convention). The budget-class re-arm
@@ -80,13 +79,6 @@ pub(crate) fn execute_command(request_id: &str, no_watch: bool, retry: bool) -> 
             return ExitCode::FAILURE;
         }
     };
-    let ingress_url = match std::env::var(INGRESS_URL_ENV) {
-        Ok(url) => url,
-        Err(_) => {
-            eprintln!("execute failed: {INGRESS_URL_ENV} must be set");
-            return ExitCode::FAILURE;
-        }
-    };
     // The retry path can mint a policy approval, so it fails closed
     // before any store is touched when no identity policy loads.
     let identity = if retry {
@@ -118,14 +110,13 @@ pub(crate) fn execute_command(request_id: &str, no_watch: bool, retry: bool) -> 
                 execute_retry_inner(
                     &pool,
                     identity,
-                    &ingress_url,
                     request_id,
                     contract_root.as_deref(),
                     &mut narrate,
                 )
                 .await
             }
-            None => execute_inner(&pool, &ingress_url, request_id, &mut narrate)
+            None => execute_inner(&pool, request_id, &mut narrate)
                 .await
                 .map(RetryOutcome::Dispatched),
         };
@@ -166,11 +157,10 @@ pub(crate) fn execute_command(request_id: &str, no_watch: bool, retry: bool) -> 
 }
 
 /// Derives the next eligible member, selects the exact pre-reserved
-/// dispatch approval, and submits one `ExecutionRequest` to the Restate
-/// ingress. Returns the minted execution request id.
+/// dispatch approval, and enqueues one `ExecutionRequest` run for the
+/// run-state engine. Returns the minted execution request id.
 pub async fn execute_inner(
     pool: &sqlx::PgPool,
-    ingress_url: &str,
     request_id: &str,
     narrate: NarrationSink<'_>,
 ) -> Result<Uuid, CommandFailure> {
@@ -184,8 +174,8 @@ pub async fn execute_inner(
         Err(refusal) => return Err(CommandFailure::new(format!("invalid lineage: {refusal}"))),
     };
     // The deterministic member identity (MAMBO-5-03): the manual verb
-    // converges on the same Restate workflow key as the server-side
-    // driver, so `execute` against an already-driven run is a no-op.
+    // converges on the same run-state key as the server-side driver, so
+    // `execute` against an already-driven run is a no-op.
     let evidence = EvidenceStore::new(pool.clone());
     let execution_request_id = member_execution_request_id(
         &evidence,
@@ -196,7 +186,6 @@ pub async fn execute_inner(
     .await?;
     dispatch_member(
         pool,
-        ingress_url,
         &context,
         ticket_index,
         &member_id,
@@ -210,15 +199,14 @@ pub async fn execute_inner(
 
 /// The CLI tail of `execute` and `execute --retry`: the shared driver
 /// prepares the request (exact approval selection, pinned-target
-/// validation, dispatch-time visibility), then this submits it to the
-/// Restate ingress and narrates each durable identity. `retry_of`
+/// validation, dispatch-time visibility), then this enqueues it for the
+/// run-state engine and narrates each durable identity. `retry_of`
 /// threads gap #62 lineage into the request so the execution terminal
 /// carries `execution.retry_of=<id>`; `retry_measures` threads the
 /// gap #93 budget-raise facts in beside it as free-form measures.
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_member(
     pool: &sqlx::PgPool,
-    ingress_url: &str,
     context: &PlanClosureContext,
     ticket_index: u32,
     member_id: &str,
@@ -250,15 +238,23 @@ async fn dispatch_member(
     // reconciles under this durable identity instead of re-dispatching.
     narrate(format!("request id:       {execution_request_id}"));
 
-    submit(ingress_url, &request).await?;
-    narrate("disposition:      submitted to ExecutionWorkflow ingress".to_owned());
+    let payload = serde_json::to_value(&request)
+        .map_err(|error| CommandFailure::new(format!("request serialization failed: {error}")))?;
+    let disposition = crate::run_submit::submit_run(
+        &crate::run_submit::store_for(pool),
+        &execution_request_id.to_string(),
+        run_state::WorkflowKind::Execution,
+        &payload,
+    )
+    .await?;
+    narrate(format!("disposition:      {}", disposition.describe()));
     Ok(execution_request_id)
 }
 
 /// The disposition of one `execute` / `execute --retry` invocation.
 #[derive(Debug)]
 pub enum RetryOutcome {
-    /// An execution request was submitted to the ingress.
+    /// An execution run was enqueued for the run-state engine.
     Dispatched(Uuid),
     /// risk-tiers.v0 requires a human grant before the re-arm proceeds.
     AwaitingHuman {
@@ -275,7 +271,7 @@ pub enum RetryOutcome {
 /// risk-tiers.v0 rules as initial auto-approval, and dispatches a new
 /// execution whose request id is derived deterministically from the dead
 /// execution id so a concurrent second re-arm converges on the same
-/// Restate workflow key. Every lane dispatches the identical fresh
+/// run-state key. Every lane dispatches the identical fresh
 /// request: a quality re-arm is a new code take against the same
 /// converged plan with a FULL review-hold budget, not a continuation of
 /// the dead one; a budget re-arm additionally requires the exhausted
@@ -285,7 +281,6 @@ pub enum RetryOutcome {
 pub async fn execute_retry_inner(
     pool: &sqlx::PgPool,
     identity: &identity::IdentityPolicy,
-    ingress_url: &str,
     request_id: &str,
     stage_contract_root: Option<&std::path::Path>,
     narrate: NarrationSink<'_>,
@@ -384,7 +379,7 @@ pub async fn execute_retry_inner(
     // Idempotency is derived from the dead execution request id: the same
     // dead execution always re-arms to the same v7 request id, so a second
     // concurrent re-arm either trips this lineage guard or attaches to the
-    // identical Restate workflow key instead of double-dispatching.
+    // identical run-state key instead of double-dispatching.
     let retry_id = retry_execution_request_id(dead_execution_id);
     let lineage: Vec<Uuid> = context
         .facts
@@ -427,7 +422,6 @@ pub async fn execute_retry_inner(
 
     let dispatched = dispatch_member(
         pool,
-        ingress_url,
         &context,
         ticket_index,
         &member_id,
@@ -931,7 +925,7 @@ fn verify_budget_raise(
 
 /// The deterministic re-arm request id: a UUIDv7-shaped digest of the dead
 /// execution request id. One dead execution maps to exactly one retry id,
-/// so concurrent re-arms collide on the Restate workflow key instead of
+/// so concurrent re-arms collide on the run-state key instead of
 /// double-dispatching, and the lineage guard can detect a completed
 /// re-arm durably.
 fn retry_execution_request_id(dead_execution_id: Uuid) -> Uuid {
@@ -959,41 +953,6 @@ fn ensure_first_rearm(
              {retry_id}; a dead execution is re-armed at most once; inspect it with `mambo \
              evidence {retry_id}`"
         ));
-    }
-    Ok(())
-}
-
-/// Submits the request to the durable async ingress form. Restate keys the
-/// workflow by the request id, so resubmitting the identical body is
-/// idempotent; the handler rejects any body/key mismatch (discovery §3).
-/// MAMBO-5-05: the version-skew guard runs first — `ExecutionRequest` is a
-/// versioned ingress shape, and a wire-newer CLI refuses fail-closed.
-async fn submit(ingress_url: &str, request: &ExecutionRequest) -> Result<(), CommandFailure> {
-    crate::skew::preflight(ingress_url).await?;
-    let url = format!(
-        "{}/ExecutionWorkflow/{}/execute/send",
-        ingress_url.trim_end_matches('/'),
-        request.request_id
-    );
-    let response = reqwest::Client::new()
-        .post(&url)
-        .json(request)
-        .send()
-        .await
-        .map_err(|error| {
-            CommandFailure::new(format!(
-                "ingress submission failed: {error}; the submission outcome is uncertain — \
-                 wait for the consumption narration (`mambo runs show {}`) before re-running \
-                 execute; never dispatch a replacement request",
-                request.planning_request_id
-            ))
-        })?;
-    let status = response.status();
-    if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        return Err(CommandFailure::new(format!(
-            "ingress returned HTTP {status}: {body}"
-        )));
     }
     Ok(())
 }
@@ -1618,8 +1577,8 @@ mod tests {
     /// SAME pure pipeline as the environment lane — eligibility via
     /// [`rearm_target`], the deterministic retry identity, and the
     /// at-most-once lineage guard — and never touches planning: the only
-    /// submission URL in this module is the `ExecutionWorkflow` ingress
-    /// (see `submit`), so no planning re-run can occur (gap #62
+    /// submission in this module enqueues an Execution run (see
+    /// `dispatch_member`), so no planning re-run can occur (gap #62
     /// precedent).
     #[test]
     fn quality_rearm_shares_the_environment_rearm_machinery() {
@@ -1639,7 +1598,7 @@ mod tests {
 
     /// Gap #62 invariant 4 (first half): the retry request id is a pure
     /// function of the dead execution id with UUIDv7 shape, so concurrent
-    /// re-arms converge on one Restate workflow key and admission accepts
+    /// re-arms converge on one run-state key and admission accepts
     /// the id.
     #[test]
     fn retry_request_id_is_deterministic_and_v7_shaped() {

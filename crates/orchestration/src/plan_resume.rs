@@ -184,6 +184,17 @@ pub struct PlanResumeRequest {
     pub disposition_digest: String,
 }
 
+/// The run-state key of an answer-in-place planning resume. Under Restate
+/// the resume workflow shared the bare request-id key with its own
+/// service; in the run-state table one key names one run, and the bare key
+/// already names the plan run itself — so the resume derives its key from
+/// the request id plus the accepted answers digest, keeping crash-window
+/// re-enqueues idempotent (the execution resume keys' convention).
+#[must_use]
+pub fn plan_resume_run_key(request_id: Uuid, disposition_digest: &str) -> String {
+    format!("{request_id}:plan-resume:{disposition_digest}")
+}
+
 /// True when the envelope is an escalated v0 planning terminal at the
 /// critique gate whose defects carry at least one `needs-clarification:`
 /// question — the ONLY escalation an answer-accept resumes. Fail-closed:

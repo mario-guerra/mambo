@@ -1,7 +1,7 @@
 //! `mambo plan <ticket-file>` — the operator dispatch verb (SALSA-2-12 N4).
 //!
 //! Constructs a `request-envelope.v0` exactly as the planning harness does,
-//! submits it to intake (which initiates the Restate workflow at admission),
+//! submits it to intake (which enqueues the engine run at admission),
 //! and watches attribution progress until the terminal evidence record for
 //! the request appears in the evidence store.
 
@@ -170,22 +170,6 @@ fn run(
         .enable_all()
         .build()
         .map_err(|error| error.to_string())?;
-    // MAMBO-5-05: version-skew guard — the admitted envelope dispatches the
-    // PlanWorkflow on the serving endpoint, so a wire-newer CLI refuses
-    // fail-closed before intake admission; an unverifiable serving build
-    // refuses with its own distinct message.
-    let guard_ingress_url = std::env::var(crate::execute::INGRESS_URL_ENV).map_err(|_| {
-        format!(
-            "version-skew guard could not run: {} must be set so the CLI can read the \
-             serving endpoint's build identity before submitting; set it (the compose \
-             ingress is http://127.0.0.1:8080) or run the endpoint restart procedure in \
-             infra/compose/README.md",
-            crate::execute::INGRESS_URL_ENV
-        )
-    })?;
-    runtime
-        .block_on(crate::skew::preflight(&guard_ingress_url))
-        .map_err(|failure| failure.message)?;
     let admission = match runtime.block_on(submit(&env.intake_url, &env.token, &prepared.envelope))
     {
         Ok(admission) => admission,

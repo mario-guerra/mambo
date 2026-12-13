@@ -27,10 +27,6 @@ use crate::governance::{
 };
 use crate::{JsonObject, Operator, ToolFailure};
 
-/// The environment variable naming the single-request Restate ingress
-/// URL, exactly as the CLI reads it.
-pub const INGRESS_URL_ENV: &str = mambo_cli::execute::INGRESS_URL_ENV;
-
 /// The write-surface configuration the server captures once at startup
 /// (environment in production, injected in tests — tool calls never read
 /// the process environment for these).
@@ -46,9 +42,6 @@ pub struct WriteConfig {
     /// The writer database URL (a secret; used by blocking verbs that
     /// build their own connections, exactly as the CLI does).
     pub writer_url: String,
-    /// The Restate ingress URL for dispatch/retry; absent refuses those
-    /// verbs with the CLI's own message.
-    pub ingress_url: Option<String>,
     /// The intake base URL for `submit_work`.
     pub intake_url: String,
     /// The intake bearer token (a secret); absent refuses `submit_work`.
@@ -428,19 +421,12 @@ impl Operator {
         let request_id = required_str(args, "planning_request_id")?;
         crate::tools::validate_uuid(request_id)?;
         let surface = governed.surface;
-        let Some(ingress_url) = surface.config.ingress_url.clone() else {
-            return Err(governed
-                .refuse(format!("{INGRESS_URL_ENV} must be set"))
-                .await);
-        };
         let mut narration: Vec<String> = Vec::new();
-        let dispatched = mambo_cli::execute::execute_inner(
-            &surface.writer,
-            &ingress_url,
-            request_id,
-            &mut |line| narration.push(line),
-        )
-        .await;
+        let dispatched =
+            mambo_cli::execute::execute_inner(&surface.writer, request_id, &mut |line| {
+                narration.push(line)
+            })
+            .await;
         match dispatched {
             Ok(execution_request_id) => {
                 let reason = format!("dispatched execution {execution_request_id}");
@@ -472,11 +458,6 @@ impl Operator {
         let request_id = required_str(args, "planning_request_id")?;
         crate::tools::validate_uuid(request_id)?;
         let surface = governed.surface;
-        let Some(ingress_url) = surface.config.ingress_url.clone() else {
-            return Err(governed
-                .refuse(format!("{INGRESS_URL_ENV} must be set"))
-                .await);
-        };
         // Eligibility first (§2.4): find the dead execution the plan's
         // closure parks on, then run the decision tree over its own
         // durable diagnosis.
@@ -527,7 +508,6 @@ impl Operator {
         let outcome = mambo_cli::execute::execute_retry_inner(
             &surface.writer,
             &identity_policy,
-            &ingress_url,
             request_id,
             surface.config.stage_contract_root.as_deref(),
             &mut |line| narration.push(line),
@@ -663,7 +643,6 @@ impl Operator {
             // made against the terminal's own evidence.
             false,
             false,
-            surface.config.ingress_url.as_deref(),
         )
         .await;
         match resolved {

@@ -64,21 +64,6 @@ fn mock_intake(
     (url, handle)
 }
 
-/// A one-shot stub ingress whose `EndpointIdentity/identity` handler
-/// answers with a revision equal to this test binary's compiled-in
-/// wire-compat revision, so the MAMBO-5-05 skew guard passes and the plan
-/// submission proceeds to the mock intake under test.
-fn mock_identity_ingress() -> (String, thread::JoinHandle<String>) {
-    let body: &'static str = Box::leak(
-        format!(
-            r#"{{"build_sha":"stub","wire_compat_revision":{}}}"#,
-            orchestration::build_identity::WIRE_COMPAT_REVISION
-        )
-        .into_boxed_str(),
-    );
-    mock_intake("HTTP/1.1 200 OK", body)
-}
-
 /// A git repository containing one committed ticket file; returns the
 /// ticket's absolute path.
 fn ticket_in_repository(test: &str) -> PathBuf {
@@ -114,28 +99,18 @@ fn ticket_with_content(test: &str, content: &str) -> PathBuf {
 }
 
 fn run_plan(ticket: &Path, intake_url: &str) -> Output {
-    // The skew guard (MAMBO-5-05) runs before the intake submission; a
-    // revision-equal stub identity lets it proceed.
-    let (ingress_url, identity_handle) = mock_identity_ingress();
-    let output = Command::new(env!("CARGO_BIN_EXE_mambo"))
+    Command::new(env!("CARGO_BIN_EXE_mambo"))
         .arg("plan")
         .arg(ticket)
         .args(["--budget-usd", "1.0", "--no-watch"])
         .env("MAMBO_INTAKE_URL", intake_url)
-        .env("MAMBO_RESTATE_INGRESS_URL", &ingress_url)
         .env("MAMBO_OPERATOR_PRINCIPAL", "operator")
         .env("MAMBO_OPERATOR_TOKEN", "secret")
         // MAMBO-6-07: deterministic advisory recording path — without a
         // writer database the CLI warns and still succeeds.
         .env_remove("FACTORY_WRITER_DATABASE_URL")
         .output()
-        .expect("run mambo plan");
-    let identity_request = identity_handle.join().expect("identity stub thread");
-    assert!(
-        identity_request.starts_with("POST /EndpointIdentity/identity "),
-        "{identity_request}"
-    );
-    output
+        .expect("run mambo plan")
 }
 
 #[test]

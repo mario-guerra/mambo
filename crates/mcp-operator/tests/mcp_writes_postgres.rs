@@ -156,6 +156,7 @@ async fn try_in_scratch_database(
             include_str!("../../gh/migrations/0002_publication_target.sql"),
             include_str!("../../intake/migrations/0001_intake_records.sql"),
             include_str!("../../intake/migrations/0002_declared_ticket_path.sql"),
+            include_str!("../../run-state/migrations/0001_run_state.sql"),
             include_str!("../../mambo-cli/migrations/0001_operator_actions.sql"),
             include_str!("../../mambo-cli/migrations/0002_request_measures.sql"),
         ] {
@@ -285,7 +286,6 @@ fn write_config(db: &ScratchDb, dir: &Path, principal: &str) -> WriteConfig {
         identity_policy_path: test_identity_policy(dir),
         checkout_root: None,
         writer_url: db.writer_url.clone(),
-        ingress_url: None,
         intake_url: "http://127.0.0.1:9".to_owned(),
         intake_token: None,
         repository_slug: "example/repo".to_owned(),
@@ -547,142 +547,19 @@ async fn seed_parked_execution_with_economics(
 }
 
 // ---------------------------------------------------------------------
-// Stub ingress (resume_flow.rs precedent): accepts HTTP POSTs and
-// records their request lines.
+// Run-state assertions (ADR-0014 §S2): dispatch/resume verbs enqueue run
+// rows the engine drives; the tests read them back where they used to
+// capture stub-ingress submissions.
 // ---------------------------------------------------------------------
 
-struct StubIngress {
-    url: String,
-    requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-    bodies: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-    shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    handle: Option<std::thread::JoinHandle<()>>,
-}
-
-impl StubIngress {
-    fn start() -> Self {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stub ingress");
-        listener
-            .set_nonblocking(true)
-            .expect("nonblocking listener");
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let thread_requests = std::sync::Arc::clone(&requests);
-        let thread_bodies = std::sync::Arc::clone(&bodies);
-        let thread_shutdown = std::sync::Arc::clone(&shutdown);
-        let handle = std::thread::spawn(move || {
-            while !thread_shutdown.load(std::sync::atomic::Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        // On macOS the accepted socket inherits the
-                        // listener's non-blocking flag: restore blocking
-                        // reads so an early read cannot see WouldBlock,
-                        // answer an unread request, and reset the client.
-                        stream.set_nonblocking(false).ok();
-                        stream
-                            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
-                            .ok();
-                        let mut buffer = [0u8; 8192];
-                        let mut collected = Vec::new();
-                        while !collected.windows(4).any(|window| window == b"\r\n\r\n") {
-                            match stream.read(&mut buffer) {
-                                Ok(0) => break,
-                                Ok(read) => collected.extend_from_slice(&buffer[..read]),
-                                Err(_) => break,
-                            }
-                        }
-                        let text = String::from_utf8_lossy(&collected);
-                        let line = text.lines().next().unwrap_or_default().to_owned();
-                        if line.starts_with("POST /EndpointIdentity/identity") {
-                            // MAMBO-5-05 skew-guard traffic (resume_flow.rs
-                            // precedent): answer with a revision equal to
-                            // this test binary's so the guard passes;
-                            // identity reads are not submissions and are
-                            // not recorded.
-                            let body = format!(
-                                r#"{{"build_sha":"stub","wire_compat_revision":{}}}"#,
-                                orchestration::build_identity::WIRE_COMPAT_REVISION
-                            );
-                            let response = format!(
-                                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
-                                 content-length: {}\r\n\r\n{body}",
-                                body.len()
-                            );
-                            stream.write_all(response.as_bytes()).ok();
-                        } else {
-                            if !line.is_empty() {
-                                thread_requests.lock().unwrap().push(line);
-                                // The submission body (the serialized
-                                // ExecutionRequest): read to the declared
-                                // content-length so the gap #93 raise
-                                // measures can be asserted at the wire.
-                                let header_end = collected
-                                    .windows(4)
-                                    .position(|window| window == b"\r\n\r\n")
-                                    .map_or(collected.len(), |at| at + 4);
-                                let declared = text
-                                    .lines()
-                                    .find_map(|header| {
-                                        header
-                                            .to_ascii_lowercase()
-                                            .strip_prefix("content-length:")
-                                            .map(|value| value.trim().parse::<usize>())
-                                    })
-                                    .and_then(Result::ok)
-                                    .unwrap_or(0);
-                                let mut body = collected[header_end..].to_vec();
-                                while body.len() < declared {
-                                    match stream.read(&mut buffer) {
-                                        Ok(0) => break,
-                                        Ok(read) => body.extend_from_slice(&buffer[..read]),
-                                        Err(_) => break,
-                                    }
-                                }
-                                thread_bodies
-                                    .lock()
-                                    .unwrap()
-                                    .push(String::from_utf8_lossy(&body).into_owned());
-                            }
-                            stream
-                                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
-                                .ok();
-                        }
-                    }
-                    Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-        Self {
-            url,
-            requests,
-            bodies,
-            shutdown,
-            handle: Some(handle),
-        }
-    }
-
-    fn request_lines(&self) -> Vec<String> {
-        self.requests.lock().unwrap().clone()
-    }
-
-    fn request_bodies(&self) -> Vec<String> {
-        self.bodies.lock().unwrap().clone()
-    }
-}
-
-impl Drop for StubIngress {
-    fn drop(&mut self) {
-        self.shutdown
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        if let Some(handle) = self.handle.take() {
-            handle.join().ok();
-        }
-    }
+/// The run row a dispatch/resume verb enqueued, read over the scratch
+/// writer (the same pool the shared library wrote through).
+async fn run_row(db: &ScratchDb, run_key: &str) -> run_state::RunRow {
+    run_state::RunStateStore::Postgres(db.writer.clone())
+        .find(run_key)
+        .await
+        .expect("run-state read")
+        .unwrap_or_else(|| panic!("run {run_key} was enqueued"))
 }
 
 // ---------------------------------------------------------------------
@@ -1303,7 +1180,6 @@ async fn resolve_escalation_rationale_governance_and_cli_parity() {
                 None,
                 false,
                 false,
-                None,
             )
             .await
             .expect("the CLI path resolves the twin fixture");
@@ -1456,9 +1332,7 @@ async fn retry_execution_enforces_server_side_rearm_eligibility() {
     in_scratch_database(|db| {
         Box::pin(async move {
             let work = workdir("retry_eligibility");
-            let ingress = StubIngress::start();
-            let mut config = write_config(&db, &work, AGENT);
-            config.ingress_url = Some(ingress.url.clone());
+            let config = write_config(&db, &work, AGENT);
             let identity_policy =
                 identity::IdentityPolicy::load(&config.identity_policy_path).unwrap();
             let operator = write_operator(&db, config);
@@ -1494,8 +1368,8 @@ async fn retry_execution_enforces_server_side_rearm_eligibility() {
             assert!(refusal.contains("resubmi"), "{refusal}");
 
             // Literal Tooling fixture: resolve the escalation REJECT (the
-            // re-armable disposition), then the retry dispatches through
-            // the shared driver to the stub ingress.
+            // re-armable disposition), then the retry enqueues the
+            // superseding execution run through the shared driver.
             let tooling_plan = seed_plan(&db.writer).await;
             let dead_execution = seed_parked_execution(
                 &db.writer,
@@ -1531,11 +1405,16 @@ async fn retry_execution_enforces_server_side_rearm_eligibility() {
             let execution_request_id = retried["execution_request_id"]
                 .as_str()
                 .expect("dispatched execution id");
-            let lines = ingress.request_lines();
-            assert_eq!(lines.len(), 1, "exactly one dispatch submission: {lines:?}");
-            assert!(
-                lines[0].contains(execution_request_id),
-                "the submission names the re-armed execution: {lines:?}"
+            let row = run_row(&db, execution_request_id).await;
+            assert_eq!(
+                row.workflow,
+                run_state::WorkflowKind::Execution,
+                "the enqueued run is the re-armed execution"
+            );
+            assert_eq!(
+                row.payload["request_id"].as_str(),
+                Some(execution_request_id),
+                "the enqueued payload names the re-armed execution"
             );
 
             // Both attempts are in the audit: the refused budget re-arm
@@ -1589,9 +1468,7 @@ async fn budget_class_rearm_requires_a_verified_budget_raise() {
             let work = workdir("budget_rearm");
             let contract_dir = work.join("stages");
             std::fs::create_dir_all(&contract_dir).unwrap();
-            let ingress = StubIngress::start();
             let mut config = write_config(&db, &work, AGENT);
-            config.ingress_url = Some(ingress.url.clone());
             config.stage_contract_root = Some(contract_dir.clone());
             let identity_policy =
                 identity::IdentityPolicy::load(&config.identity_policy_path).unwrap();
@@ -1648,7 +1525,6 @@ async fn budget_class_rearm_requires_a_verified_budget_raise() {
             let cli_refusal = mambo_cli::execute::execute_retry_inner(
                 &db.writer,
                 &identity_policy,
-                &ingress.url,
                 &plan.planning_id.to_string(),
                 Some(&contract_dir),
                 &mut |_| {},
@@ -1690,16 +1566,18 @@ async fn budget_class_rearm_requires_a_verified_budget_raise() {
             let execution_request_id = retried["execution_request_id"]
                 .as_str()
                 .expect("dispatched execution id");
-            let lines = ingress.request_lines();
-            assert_eq!(lines.len(), 1, "exactly one dispatch submission: {lines:?}");
-            assert!(
-                lines[0].contains(execution_request_id),
-                "the submission names the re-armed execution: {lines:?}"
+            let row = run_row(&db, execution_request_id).await;
+            assert_eq!(
+                row.workflow,
+                run_state::WorkflowKind::Execution,
+                "the enqueued run is the re-armed execution"
             );
-            let bodies = ingress.request_bodies();
-            assert_eq!(bodies.len(), 1, "{bodies:?}");
-            let request: Value =
-                serde_json::from_str(&bodies[0]).expect("submitted ExecutionRequest JSON");
+            let request = row.payload;
+            assert_eq!(
+                request["request_id"].as_str(),
+                Some(execution_request_id),
+                "the enqueued payload names the re-armed execution"
+            );
             let measures: Vec<&str> = request["retry_measures"]
                 .as_array()
                 .expect("retry_measures recorded in the dispatched request")
@@ -1759,9 +1637,7 @@ async fn budget_rearm_carries_the_dead_takes_checkpoint_into_the_dispatch() {
             let work = workdir("budget_rearm_checkpoint");
             let contract_dir = work.join("stages");
             std::fs::create_dir_all(&contract_dir).unwrap();
-            let ingress = StubIngress::start();
             let mut config = write_config(&db, &work, AGENT);
-            config.ingress_url = Some(ingress.url.clone());
             config.stage_contract_root = Some(contract_dir.clone());
             let identity_policy =
                 identity::IdentityPolicy::load(&config.identity_policy_path).unwrap();
@@ -1820,10 +1696,10 @@ async fn budget_rearm_carries_the_dead_takes_checkpoint_into_the_dispatch() {
                 ))),
                 "{narration:?}"
             );
-            let bodies = ingress.request_bodies();
-            assert_eq!(bodies.len(), 1, "{bodies:?}");
-            let request: Value =
-                serde_json::from_str(&bodies[0]).expect("submitted ExecutionRequest JSON");
+            let execution_request_id = retried["execution_request_id"]
+                .as_str()
+                .expect("dispatched execution id");
+            let request = run_row(&db, execution_request_id).await.payload;
             let measures: Vec<&str> = request["retry_measures"]
                 .as_array()
                 .expect("retry_measures recorded in the dispatched request")
@@ -1872,9 +1748,7 @@ async fn confirm_token_gates_real_publication_and_never_leaks() {
             let fixture = seed_escalated_execution(&db.writer, &base_sha).await;
             let request_id = fixture.request_id.to_string();
 
-            let ingress = StubIngress::start();
             let mut config = write_config(&db, &work, AGENT);
-            config.ingress_url = Some(ingress.url.clone());
             config.local_publish_repository =
                 Some(bare.to_str().expect("utf-8 bare path").to_owned());
             let operator = write_operator(&db, config);
@@ -1884,9 +1758,9 @@ async fn confirm_token_gates_real_publication_and_never_leaks() {
             let mut outputs: Vec<String> = Vec::new();
 
             // Accept the pre-test escalation through the MCP verb: the
-            // shared library records the disposition and submits the
-            // test-stage resume to the configured ingress (AC1: the exact
-            // CLI behavior, one implementation).
+            // shared library records the disposition and enqueues the
+            // test-stage resume run for the engine (AC1: the exact CLI
+            // behavior, one implementation).
             let resolved = call_ok(
                 &operator,
                 "resolve_escalation",
@@ -1905,13 +1779,17 @@ async fn confirm_token_gates_real_publication_and_never_leaks() {
                 .expect("digest")
                 .to_owned();
             outputs.push(resolved.to_string());
-            let lines = ingress.request_lines();
-            assert_eq!(lines.len(), 1, "exactly one resume submission: {lines:?}");
-            assert!(
-                lines[0].contains(&format!(
-                    "/ExecutionResumeWorkflow/{request_id}/resume/send"
-                )),
-                "{lines:?}"
+            let resume_key = format!("{request_id}:resume:{disposition_digest}");
+            let resume_row = run_row(&db, &resume_key).await;
+            assert_eq!(
+                resume_row.workflow,
+                run_state::WorkflowKind::ExecutionResume,
+                "the accept enqueued the digest-scoped execution resume"
+            );
+            assert_eq!(
+                resume_row.payload["request_id"].as_str(),
+                Some(request_id.as_str()),
+                "the resume payload names the escalated execution"
             );
 
             // The resumed test passes and mints the publishable claim.

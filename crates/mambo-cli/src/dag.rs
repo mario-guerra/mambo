@@ -54,12 +54,12 @@ use orchestration::program_authority::{
 use serde_json::json;
 
 use crate::{
-    CommandFailure, DATABASE_URL_ENV, LOCAL_PUBLISH_REPO_ENV, NamedInvariantsView,
-    PRD_INGRESS_URL_ENV, ProgramRecord, assert_located_digest, database_url, identity_check,
-    recover_program_envelope, render_named_invariants, validate_local_repository,
+    CommandFailure, DATABASE_URL_ENV, LOCAL_PUBLISH_REPO_ENV, NamedInvariantsView, ProgramRecord,
+    assert_located_digest, database_url, identity_check, recover_program_envelope,
+    render_named_invariants, validate_local_repository,
 };
 
-/// Workflow-key suffix of the single bounded rework run a DAG rejection
+/// Run-key suffix of the single bounded rework run a DAG rejection
 /// buys (the Gate D twin of `--prd-retry-1`).
 const DECOMPOSITION_RETRY_SUFFIX: &str = "--decomposition-retry-1";
 /// Escalation gate recorded when a second rejection exhausts the retry.
@@ -1095,11 +1095,6 @@ async fn reject_dag_inner(
         })?;
     let prd_ref = chain_prd_ref(&history).map_err(CommandFailure::new)?;
     let prior_model_spend_usd = chain_spend_usd(&history);
-    let ingress_url = std::env::var(PRD_INGRESS_URL_ENV).map_err(|_| {
-        CommandFailure::new(format!(
-            "{PRD_INGRESS_URL_ENV} must be set to dispatch the rework run"
-        ))
-    })?;
 
     let rejected = dag_outcome_envelope(
         terminal,
@@ -1122,8 +1117,8 @@ async fn reject_dag_inner(
         .await
         .map_err(|error| CommandFailure::new(error.to_string()))?;
 
-    dispatch_decomposition_retry(
-        &ingress_url,
+    let disposition = dispatch_decomposition_retry(
+        pool,
         request_id,
         &program,
         &target_refs,
@@ -1134,69 +1129,43 @@ async fn reject_dag_inner(
     .await?;
     Ok(format!(
         "rejected dag for {request_id}; rejection evidence seq {seq}; rework run \
-         {request_id}{DECOMPOSITION_RETRY_SUFFIX} dispatched"
+         {request_id}{DECOMPOSITION_RETRY_SUFFIX} {}",
+        disposition.describe()
     ))
 }
 
-/// Dispatches the single bounded rework decomposition run with the durable
-/// async send form, mirroring the Gate P dispatches exactly, plus the
+/// Enqueues the single bounded rework decomposition run for the run-state
+/// engine, mirroring the Gate P dispatch payloads exactly, plus the
 /// rejection note the tickets stage consumes in its deterministic
-/// instruction. Restate keys the workflow by `{id}--decomposition-retry-1`,
-/// so a repeat of this command after a crash is idempotent.
+/// instruction. The run key is `{id}--decomposition-retry-1`, so a repeat
+/// of this command after a crash is idempotent.
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_decomposition_retry(
-    ingress_url: &str,
+    pool: &sqlx::PgPool,
     request_id: &str,
     program: &ProgramRequestEnvelope,
     target_refs: &[String],
     prd_ref: &str,
     prior_model_spend_usd: f64,
     note: &str,
-) -> Result<(), CommandFailure> {
-    // Harness-value defaults, mirroring `dispatch_decomposition`.
-    let checkout_ref = std::env::var("MAMBO_CHECKOUT_REF").unwrap_or_else(|_| "mambo".to_owned());
-    let context_budget_bytes = match std::env::var("MAMBO_CONTEXT_BUDGET_BYTES") {
-        Ok(value) => value.parse::<usize>().map_err(|_| {
-            CommandFailure::new("MAMBO_CONTEXT_BUDGET_BYTES must be a positive integer".to_owned())
-        })?,
-        Err(_) => 524_288,
-    };
-    let body = json!({
-        "request": {
-            "request": program,
-            "target_refs": target_refs,
-            "checkout_ref": checkout_ref,
-            "context_budget_bytes": context_budget_bytes,
-            "prd_ref": prd_ref,
-            "prior_model_spend_usd": prior_model_spend_usd,
-            "rejection_note": note,
-        }
-    });
-    let url = format!(
-        "{}/ProgramDecompositionWorkflow/{request_id}{DECOMPOSITION_RETRY_SUFFIX}/run/send",
-        ingress_url.trim_end_matches('/')
+) -> Result<crate::run_submit::SubmitDisposition, CommandFailure> {
+    let (checkout_ref, context_budget_bytes) = crate::dispatch_context()?;
+    let payload = crate::decomposition_run_payload(
+        program,
+        target_refs,
+        &checkout_ref,
+        context_budget_bytes,
+        prd_ref,
+        prior_model_spend_usd,
+        Some(note),
     );
-    let response = reqwest::Client::new()
-        .post(&url)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|error| {
-            CommandFailure::new(format!(
-                "rework dispatch failed: {error}; the rejection is recorded — re-run this \
-                 command to retry the dispatch idempotently"
-            ))
-        })?;
-    let status = response.status();
-    // 409 with a recorded invocation is Restate's idempotent repeat of the
-    // same workflow key: the rework run already exists.
-    if !status.is_success() && status.as_u16() != 409 {
-        let body = response.text().await.unwrap_or_default();
-        return Err(CommandFailure::new(format!(
-            "rework ingress returned HTTP {status}: {body}"
-        )));
-    }
-    Ok(())
+    crate::run_submit::submit_run(
+        &crate::run_submit::store_for(pool),
+        &format!("{request_id}{DECOMPOSITION_RETRY_SUFFIX}"),
+        run_state::WorkflowKind::ProgramDecomposition,
+        &payload,
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------
