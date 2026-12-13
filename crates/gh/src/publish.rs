@@ -22,10 +22,9 @@ use chrono::Utc;
 use contracts::{
     EvidenceEnvelopeV2, EvidenceRequestTypeV1, OutcomeStatus, StageNameV1, StageVerdict,
 };
+use execution_state::target::parse_sole_target;
+use execution_state::{ExecutionStateRepo, ORCHESTRATION_PRINCIPAL, RESULT_TREE_CLAIM_KEY};
 use identity::{Action, IdentityPolicy};
-use orchestration::execution::admission::parse_sole_target;
-use orchestration::execution::machine::{ORCHESTRATION_PRINCIPAL, RESULT_TREE_CLAIM_KEY};
-use orchestration::execution::persistence::ExecutionStateRepo;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -325,7 +324,7 @@ async fn admit_publication(
     //    does not contain it fails closed below).
     let target_refs = envelope.provenance.target_refs.clone().unwrap_or_default();
     let target = parse_sole_target(&target_refs)
-        .map_err(|error| PublishError::Admission(format!("target binding: {error:?}")))?;
+        .map_err(|error| PublishError::Admission(format!("target binding: {error}")))?;
     if let Some(repository) = configured_github_repository
         && target.repository != repository
     {

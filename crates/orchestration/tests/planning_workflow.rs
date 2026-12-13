@@ -193,6 +193,7 @@ impl Fixture {
             // consumed by the serving entry point.
             artifact_database_url: std::env::var("MAMBO_TEST_WRITER_DATABASE_URL")
                 .unwrap_or_default(),
+            local_publish_repository: None,
         }
     }
     fn gateway(outputs: &[Result<&str, InvocationFailure>]) -> ScriptedGateway {

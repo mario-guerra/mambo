@@ -88,7 +88,9 @@ pub const DATABASE_URL_ENV: &str = "FACTORY_WRITER_DATABASE_URL";
 const MIGRATE_DATABASE_URL_ENV: &str = "FACTORY_MIGRATE_DATABASE_URL";
 /// Names the local Git repository (bare or working clone) that the
 /// default `mambo publish` target pushes to (SALSA-3-08, ADR-0010).
-const LOCAL_PUBLISH_REPO_ENV: &str = "MAMBO_LOCAL_PUBLISH_REPO";
+/// Shared with the delivery pipeline, which the program-dispatch await
+/// loop drives under the same variable.
+const LOCAL_PUBLISH_REPO_ENV: &str = delivery::LOCAL_PUBLISH_REPO_ENV;
 const JAEGER_QUERY_URL_ENV: &str = "MAMBO_JAEGER_QUERY_URL";
 const DEFAULT_JAEGER_QUERY_URL: &str = "http://127.0.0.1:16686";
 const NOT_FOUND_EXIT_CODE: u8 = 2;
@@ -4210,25 +4212,10 @@ pub fn publish_run_blocking(
 
 /// Resolves and validates the local publication target (SALSA-3-08):
 /// MAMBO_LOCAL_PUBLISH_REPO must be set and must name an existing
-/// directory — a bare repository or a working clone.
-fn validate_local_repository(raw: Option<&str>) -> Result<std::path::PathBuf, String> {
-    let raw = raw.ok_or_else(|| {
-        format!(
-            "{LOCAL_PUBLISH_REPO_ENV} is not set; the local publication target needs the path \
-             of a local Git repository (bare or working clone)"
-        )
-    })?;
-    if raw.trim().is_empty() {
-        return Err(format!("{LOCAL_PUBLISH_REPO_ENV} is set but empty"));
-    }
-    let path = std::path::PathBuf::from(raw);
-    if !path.is_dir() {
-        return Err(format!(
-            "{LOCAL_PUBLISH_REPO_ENV}={raw} does not name an existing directory"
-        ));
-    }
-    Ok(path)
-}
+/// directory — a bare repository or a working clone. The check itself
+/// lives in the shared delivery crate so the CLI and the autonomous
+/// delivery probe refuse identically.
+pub(crate) use delivery::validate_local_repository;
 
 /// Writes the rendered evidence envelope of a fresh local publication to
 /// `mambo-publication-<request-id>.md` in the operator's working

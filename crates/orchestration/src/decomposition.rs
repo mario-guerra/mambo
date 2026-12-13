@@ -2415,6 +2415,7 @@ mod tests {
             repository_root: root.clone(),
             contract_root: root.join("contracts/stages"),
             artifact_database_url: String::new(),
+            local_publish_repository: None,
         };
         DecompositionMachine::new(
             DecompositionRequest {

@@ -11,6 +11,8 @@ members = [
     "model-gateway",
     "gh",
     "merge",
+    "delivery",
+    "execution-state",
     "evidence",
     "consistency",
     "artifact-store",

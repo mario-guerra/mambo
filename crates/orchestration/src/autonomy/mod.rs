@@ -57,8 +57,10 @@ use crate::execution::{
 pub const PLAN_APPROVAL_GATE: &str = "happy-gate";
 
 /// Where the reviewable identity policy lives relative to the repository
-/// root (SALSA-2-06): exactly `config/identity.v1.toml`.
-pub const IDENTITY_CONFIG_RELATIVE_PATH: &str = "config/identity.v1.toml";
+/// root (SALSA-2-06): exactly `config/identity.v1.toml`. Owned by the
+/// `delivery` crate (shared with the CLI surfaces), re-exported at its
+/// historical path.
+pub use delivery::IDENTITY_CONFIG_RELATIVE_PATH;
 
 /// A driver failure: its message plus whether the subject was not found
 /// (the CLI maps that flag to its distinct not-found exit code).
@@ -94,8 +96,7 @@ impl std::fmt::Display for DriverFailure {
 /// CLI loads via `git rev-parse` (`identity_check::load_repository_policy`);
 /// the server side receives the root from its trusted runtime configuration.
 pub fn load_identity_policy(repository_root: &Path) -> Result<IdentityPolicy, String> {
-    let path = repository_root.join(IDENTITY_CONFIG_RELATIVE_PATH);
-    IdentityPolicy::load(&path).map_err(|error| error.to_string())
+    delivery::load_identity_policy(repository_root)
 }
 
 /// Durable facts assembled for one converged plan, ready for the pure

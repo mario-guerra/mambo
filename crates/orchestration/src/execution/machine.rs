@@ -25,10 +25,11 @@ use stage_runner::execution::{
 };
 use uuid::Uuid;
 
-/// The accountable principal for every execution stage (`config/identity.v1.toml`).
-pub const ORCHESTRATION_PRINCIPAL: &str = "service/orchestration";
-/// The literal final-result claim key (ticket N3).
-pub const RESULT_TREE_CLAIM_KEY: &str = "request:result-tree:v1";
+/// The accountable principal for every execution stage and the literal
+/// final-result claim key (ticket N3) — both owned by `execution-state`
+/// (the crate `gh` and `delivery` share), re-exported at their
+/// historical paths.
+pub use execution_state::{ORCHESTRATION_PRINCIPAL, RESULT_TREE_CLAIM_KEY};
 /// v2 envelope schema version literal.
 pub const EVIDENCE_SCHEMA_VERSION_V2: &str = "evidence-envelope.v2";
 

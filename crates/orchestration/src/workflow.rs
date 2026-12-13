@@ -92,6 +92,12 @@ pub struct TrustedRuntimeConfig {
     pub contract_root: PathBuf,
     /// Writer-role connection string for the content-addressed artifact store.
     pub artifact_database_url: String,
+    /// The local publication target (`MAMBO_LOCAL_PUBLISH_REPO`), threaded
+    /// exactly like `repository_root`: present, the program-dispatch await
+    /// loop may publish accepted executions and drive bars-gated merges
+    /// through the `delivery` crate; absent, publish and merge stay
+    /// operator verbs (the pre-delivery behavior), fail-open to the CLI.
+    pub local_publish_repository: Option<PathBuf>,
 }
 impl TrustedRuntimeConfig {
     pub fn from_env() -> Result<Self, PlanningError> {
@@ -104,6 +110,10 @@ impl TrustedRuntimeConfig {
             repository_root: required("MAMBO_REPOSITORY_ROOT")?.into(),
             contract_root: required("MAMBO_STAGE_CONTRACT_ROOT")?.into(),
             artifact_database_url: required("MAMBO_ARTIFACT_DATABASE_URL")?,
+            local_publish_repository: std::env::var(delivery::LOCAL_PUBLISH_REPO_ENV)
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .map(PathBuf::from),
         })
     }
 
@@ -2213,6 +2223,7 @@ mod tests {
             repository_root: PathBuf::from("/tmp/repository"),
             contract_root: PathBuf::from("/tmp/contracts"),
             artifact_database_url: "postgres://unused/unused".to_owned(),
+            local_publish_repository: None,
         };
         let request = PlanningRequest {
             request: envelope_with_ticket_path("src/lib.rs"),

@@ -868,6 +868,44 @@ pub(crate) async fn member_merge_commit(
     Ok((true, newest))
 }
 
+/// The converged executions of a member lineage that still owe a
+/// performed-merge record, in take order — the delivery probe's work
+/// queue. Empty when the lineage has no obligations yet (a take is in
+/// flight, parked, or nothing converged) or when everything owed is
+/// merged; the same obligation rule as [`member_merge_commit`].
+pub(crate) async fn unmerged_merge_obligations(
+    evidence: &EvidenceStore,
+    executions: &[MemberExecution],
+) -> Result<Vec<uuid::Uuid>, String> {
+    let Some(obligations) = merge_obligations(executions) else {
+        return Ok(Vec::new());
+    };
+    let mut unmerged = Vec::new();
+    for execution in obligations {
+        let records = evidence
+            .get_by_request_id(&execution.request_id.to_string())
+            .await
+            .map_err(|error| error.to_string())?;
+        if !records_carry_performed_merge(&records) {
+            unmerged.push(execution.request_id);
+        }
+    }
+    Ok(unmerged)
+}
+
+/// Whether any record on one execution's chain carries the
+/// performed-merge measure — the pure heart of the obligation check.
+fn records_carry_performed_merge(records: &[EvidenceRecord]) -> bool {
+    records.iter().any(|record| {
+        serde_json::from_slice::<MeasureProbe>(&record.envelope)
+            .ok()
+            .and_then(|probe| probe.outcome.measures)
+            .unwrap_or_default()
+            .iter()
+            .any(|measure| measure == MERGE_PERFORMED_MEASURE)
+    })
+}
+
 /// The status word of a chain's newest record, for operator rendering.
 #[must_use]
 pub fn latest_status(records: &[EvidenceRecord]) -> Option<String> {
@@ -900,6 +938,34 @@ mod tests {
             asserted_plan_digest: "sha256:plan".to_owned(),
             outcome,
         }
+    }
+
+    /// The performed-merge probe keys on the exact `merge.event=performed`
+    /// measure the merge engine records — the same shape
+    /// [`member_merge_commit`] and the delivery probe's work queue read.
+    #[test]
+    fn performed_merge_probe_keys_on_the_recorded_measure() {
+        let merged = record(
+            2,
+            serde_json::json!({
+                "outcome": {"measures": ["merge.event=performed", "merge.commit=abc123"]}
+            }),
+        );
+        let verdict_only = record(
+            1,
+            serde_json::json!({
+                "outcome": {"measures": ["merge.event=verdict", "decision=hold-for-human"]}
+            }),
+        );
+        let unrelated = record(0, serde_json::json!({"outcome": {"status": "accepted"}}));
+
+        assert!(records_carry_performed_merge(&[
+            unrelated.clone(),
+            verdict_only.clone(),
+            merged
+        ]));
+        assert!(!records_carry_performed_merge(&[unrelated, verdict_only]));
+        assert!(!records_carry_performed_merge(&[]));
     }
 
     /// Rejected (re-armed) takes are superseded, not unmerged: only

@@ -509,6 +509,7 @@ impl GateDModel {
                 repository_root: root.clone(),
                 contract_root: root.join("contracts/stages"),
                 artifact_database_url: String::new(),
+                local_publish_repository: None,
             },
             program: serde_json::from_value(serde_json::json!({
                 "schema_version": "program-request.v0",

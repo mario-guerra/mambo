@@ -11,7 +11,9 @@ artifact-store = { path = "../artifact-store" }
 chrono = "0.4.45"
 context-snapshot = { path = "../context-snapshot" }
 contracts = { path = "../contracts" }
+delivery = { path = "../delivery" }
 evidence = { path = "../evidence" }
+execution-state = { path = "../execution-state" }
 identity = { path = "../identity" }
 intake = { path = "../intake" }
 model-gateway = { path = "../model-gateway" }

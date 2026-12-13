@@ -124,19 +124,25 @@ pub async fn program_dispatch_step(
     artifacts: &ArtifactStore,
     program_id: Uuid,
 ) -> Result<ProgramDispatchStep, String> {
-    program_dispatch_step_with_autonomy(pool, artifacts, program_id, None).await
+    program_dispatch_step_with_autonomy(pool, artifacts, program_id, None, None).await
 }
 
 /// [`program_dispatch_step`] plus the intra-member progression probe: the
 /// repository root locates the identity policy the probe's plan-autonomy
 /// step enforces, so the await branch can approve (where risk-tiers.v0
 /// permits a machine principal) and dispatch the in-flight member's next
-/// ticket once its predecessors are accepted AND merged.
+/// ticket once its predecessors are accepted AND merged. The local
+/// publication repository (`MAMBO_LOCAL_PUBLISH_REPO`, threaded from the
+/// trusted runtime config exactly like the repository root) additionally
+/// arms the delivery probe: accepted executions are published and their
+/// merges driven through the bars-governed engine; absent, publish and
+/// merge stay operator verbs — the pre-delivery behavior.
 pub async fn program_dispatch_step_with_autonomy(
     pool: &sqlx::PgPool,
     artifacts: &ArtifactStore,
     program_id: Uuid,
     repository_root: Option<&Path>,
+    local_publish_repository: Option<&Path>,
 ) -> Result<ProgramDispatchStep, String> {
     let mut lock_tx = pool
         .begin()
@@ -147,7 +153,14 @@ pub async fn program_dispatch_step_with_autonomy(
         .execute(lock_tx.as_mut())
         .await
         .map_err(|error| format!("advisory lock failed: {error}"))?;
-    let result = program_dispatch_step_locked(pool, artifacts, program_id, repository_root).await;
+    let result = program_dispatch_step_locked(
+        pool,
+        artifacts,
+        program_id,
+        repository_root,
+        local_publish_repository,
+    )
+    .await;
     // The lock transaction writes nothing; the rollback only releases it.
     let _ = lock_tx.rollback().await;
     result
@@ -158,6 +171,7 @@ async fn program_dispatch_step_locked(
     artifacts: &ArtifactStore,
     program_id: Uuid,
     repository_root: Option<&Path>,
+    local_publish_repository: Option<&Path>,
 ) -> Result<ProgramDispatchStep, String> {
     let context = assemble_program_dispatch_facts(pool, artifacts, program_id).await?;
     let decision = derive(&context.facts).map_err(|refusal| refusal.to_string())?;
@@ -184,6 +198,7 @@ async fn program_dispatch_step_locked(
                 &member_id,
                 planning_request_id,
                 repository_root,
+                local_publish_repository,
             )
             .await
         }
@@ -226,6 +241,7 @@ async fn await_step(
     member_id: &str,
     planning_request_id: Uuid,
     repository_root: Option<&Path>,
+    local_publish_repository: Option<&Path>,
 ) -> Result<ProgramDispatchStep, String> {
     let evidence = EvidenceStore::new(pool.clone());
     let submitted = !evidence
@@ -271,7 +287,15 @@ async fn await_step(
     // and only when the caller supplied a repository root (no root, no
     // identity policy, no autonomy — the pre-probe behavior).
     let (execution_submission, progression) = match (submitted, repository_root) {
-        (true, Some(root)) => intra_member_progression_probe(pool, root, planning_request_id).await,
+        (true, Some(root)) => {
+            intra_member_progression_probe(
+                pool,
+                root,
+                local_publish_repository,
+                planning_request_id,
+            )
+            .await
+        }
         _ => (None, None),
     };
     let mut detail = if submitted {
@@ -372,6 +396,180 @@ fn intra_member_eligibility(
     }
 }
 
+/// What the delivery probe may do for the in-flight member this poll,
+/// derived purely from the closure decision and the merged-lineage fact —
+/// the same two inputs as [`intra_member_eligibility`], read one hold
+/// earlier: a `PublicationParked` closure is exactly an accepted
+/// execution missing its publication record, and a merged-lineage hold
+/// behind a named next ticket (or behind completion) is exactly a
+/// performed merge the engine still owes.
+#[derive(Debug, PartialEq, Eq)]
+enum DeliveryEligibility {
+    /// An accepted execution awaits its publication record: publish it.
+    Publish(Uuid),
+    /// Converged takes owe performed merges: drive the merge engine for
+    /// the first unmerged obligation.
+    Merge,
+    /// Nothing delivery can move this poll (gate releases, escalations,
+    /// in-doubt executions, and the first dispatch stay where they are).
+    Nothing,
+}
+
+fn delivery_eligibility(decision: &ClosureDecision, lineage_merged: bool) -> DeliveryEligibility {
+    match decision {
+        ClosureDecision::PublicationParked {
+            execution_request_id,
+            ..
+        } => DeliveryEligibility::Publish(*execution_request_id),
+        // Index 0 has no predecessors to merge; its dispatch belongs to
+        // the plan-convergence hook, not to delivery.
+        ClosureDecision::NextMember { ticket_index, .. }
+            if *ticket_index > 0 && !lineage_merged =>
+        {
+            DeliveryEligibility::Merge
+        }
+        ClosureDecision::Complete if !lineage_merged => DeliveryEligibility::Merge,
+        _ => DeliveryEligibility::Nothing,
+    }
+}
+
+/// The merge step owed for the first unmerged obligation: decide fresh,
+/// or — when a verdict is already on the chain and the merge still is
+/// not — await the human release that verdict demands. Re-deciding a
+/// parked request would append a duplicate verdict every poll, so an
+/// existing verdict always parks here; `mambo merge approve` (digest-
+/// bound) is the only release.
+#[derive(Debug, PartialEq, Eq)]
+enum MergeStep {
+    Decide(Uuid),
+    AwaitRelease {
+        request_id: Uuid,
+        verdict_digest: String,
+    },
+}
+
+fn merge_step(first_unmerged: Option<(Uuid, Option<String>)>) -> Option<MergeStep> {
+    match first_unmerged {
+        None => None,
+        Some((request_id, None)) => Some(MergeStep::Decide(request_id)),
+        Some((request_id, Some(verdict_digest))) => Some(MergeStep::AwaitRelease {
+            request_id,
+            verdict_digest,
+        }),
+    }
+}
+
+/// The first converged-but-unmerged obligation of the lineage, paired
+/// with its already-recorded verdict digest when one exists.
+async fn first_unmerged_obligation(
+    pool: &sqlx::PgPool,
+    executions: &[crate::execution::closure::MemberExecution],
+) -> Result<Option<MergeStep>, String> {
+    let evidence = EvidenceStore::new(pool.clone());
+    let unmerged = super::facts::unmerged_merge_obligations(&evidence, executions).await?;
+    let Some(first) = unmerged.first().copied() else {
+        return Ok(None);
+    };
+    let verdict = delivery::recorded_merge_verdict(pool, first).await?;
+    Ok(merge_step(Some((first, verdict))))
+}
+
+/// Publishes one accepted execution through the shared delivery
+/// pipeline and narrates the outcome. Never fails the step: a refusal
+/// (broken chain, missing scanner, policy denial) becomes a narrated
+/// hold naming the operator CLI fallback — fail-open to the human.
+async fn deliver_publication(
+    pool: &sqlx::PgPool,
+    repository_root: &Path,
+    publish_repository: &Path,
+    execution: Uuid,
+) -> String {
+    match delivery::publish_execution(pool, repository_root, publish_repository, execution).await {
+        Ok(published) if published.reused => format!(
+            "adopted the existing publication of execution {execution} on {} (head {})",
+            published.branch, published.head_sha
+        ),
+        Ok(published) => format!(
+            "published execution {execution} to {} (head {})",
+            published.branch, published.head_sha
+        ),
+        Err(error) => format!(
+            "autonomous publish held: {error}; `mambo publish {execution}` remains available"
+        ),
+    }
+}
+
+/// Drives the owed merge step through the shared delivery pipeline and
+/// narrates the outcome. The bars stay authoritative: a GO merges, a
+/// sampled GO merges and queues its post-hoc review, and every hold
+/// parks with the digest-bound approve verb — never bypassed.
+async fn deliver_merge(
+    pool: &sqlx::PgPool,
+    repository_root: &Path,
+    publish_repository: &Path,
+    step: MergeStep,
+) -> String {
+    match step {
+        MergeStep::AwaitRelease {
+            request_id,
+            verdict_digest,
+        } => format!(
+            "merge of execution {request_id} awaits a human release of verdict \
+             {verdict_digest}: `mambo merge approve {request_id} --approver <id> --digest \
+             {verdict_digest}`"
+        ),
+        MergeStep::Decide(request_id) => {
+            match delivery::decide_merge(
+                pool,
+                repository_root,
+                publish_repository,
+                request_id,
+                Utc::now(),
+            )
+            .await
+            {
+                Ok(report) => narrate_merge_report(request_id, &report),
+                Err(error) => format!(
+                    "autonomous merge held: {error}; `mambo merge {request_id}` remains available"
+                ),
+            }
+        }
+    }
+}
+
+/// One sentence per merge outcome, in the probe's hold-narration voice.
+fn narrate_merge_report(request_id: Uuid, report: &delivery::MergeReport) -> String {
+    if let Some(facts) = &report.merged {
+        let mut sentence = format!(
+            "merged execution {request_id} as {} into {}",
+            facts.merge_commit, facts.target_branch
+        );
+        if report.verdict.sampled {
+            sentence.push_str(&format!(
+                "; sampled for post-hoc review (`mambo merge review {request_id} --reviewer \
+                 <id> --accept|--reject`)"
+            ));
+        }
+        return sentence;
+    }
+    if let Some(refusal) = &report.execution_refusal {
+        return format!(
+            "merge of execution {request_id} parked after its verdict: {refusal}; `mambo merge \
+             {request_id}` remains available once resolved"
+        );
+    }
+    format!(
+        "merge of execution {request_id} held for a human ({}); release with `mambo merge \
+         approve {request_id} --approver <id> --digest {}`",
+        if report.verdict.reasons.is_empty() {
+            "bars hold".to_owned()
+        } else {
+            report.verdict.reasons.join(", ")
+        },
+        report.verdict.verdict_digest
+    )
+}
+
 /// One fail-open intra-member progression probe for the in-flight member:
 /// when the member plan's own closure names the next ticket AND every
 /// converged predecessor carries a performed-merge record, drive exactly
@@ -388,6 +586,7 @@ fn intra_member_eligibility(
 async fn intra_member_progression_probe(
     pool: &sqlx::PgPool,
     repository_root: &Path,
+    local_publish_repository: Option<&Path>,
     planning_request_id: Uuid,
 ) -> (Option<ExecutionRequest>, Option<String>) {
     let key = planning_request_id.to_string();
@@ -416,6 +615,46 @@ async fn intra_member_progression_probe(
                 );
             }
         };
+    // The delivery probe fronts the eligibility hold: when the member's
+    // own closure is waiting on a publication or a merge and the caller
+    // supplied the local publication target, this is the poll that moves
+    // it — one delivery action per poll, narrated, never failing the
+    // step. No target, no delivery — publish and merge stay operator
+    // verbs, exactly the pre-delivery behavior.
+    if let Some(publish_repository) = local_publish_repository {
+        match delivery_eligibility(&decision, lineage_merged) {
+            DeliveryEligibility::Publish(execution) => {
+                return (
+                    None,
+                    Some(
+                        deliver_publication(pool, repository_root, publish_repository, execution)
+                            .await,
+                    ),
+                );
+            }
+            DeliveryEligibility::Merge => {
+                match first_unmerged_obligation(pool, &context.facts.executions).await {
+                    Ok(Some(step)) => {
+                        return (
+                            None,
+                            Some(
+                                deliver_merge(pool, repository_root, publish_repository, step)
+                                    .await,
+                            ),
+                        );
+                    }
+                    // Nothing owed yet (or everything owed is merged and
+                    // the lineage read raced): fall through to the
+                    // ordinary hold narration.
+                    Ok(None) => {}
+                    Err(error) => {
+                        return (None, Some(format!("delivery held: {error}")));
+                    }
+                }
+            }
+            DeliveryEligibility::Nothing => {}
+        }
+    }
     match intra_member_eligibility(&decision, lineage_merged) {
         IntraMemberEligibility::Hold(reason) => (None, reason),
         IntraMemberEligibility::DriveNextTicket => {
@@ -1094,6 +1333,7 @@ pub async fn dispatch_once(
     artifact_database_url: &str,
     program_id: Uuid,
     repository_root: Option<&Path>,
+    local_publish_repository: Option<&Path>,
 ) -> Result<ProgramDispatchStep, String> {
     let pool = sqlx::PgPool::connect(writer_database_url)
         .await
@@ -1102,8 +1342,14 @@ pub async fn dispatch_once(
         .await
         .map_err(|error| format!("artifact database connect failed: {error}"))?;
     let artifacts = ArtifactStore::new(artifact_pool);
-    let result =
-        program_dispatch_step_with_autonomy(&pool, &artifacts, program_id, repository_root).await;
+    let result = program_dispatch_step_with_autonomy(
+        &pool,
+        &artifacts,
+        program_id,
+        repository_root,
+        local_publish_repository,
+    )
+    .await;
     pool.close().await;
     result
 }
@@ -1415,6 +1661,111 @@ mod tests {
         assert_eq!(
             intra_member_eligibility(&in_doubt, false),
             IntraMemberEligibility::Hold(None)
+        );
+    }
+
+    /// The delivery probe moves exactly the two holds it owns: a
+    /// publication park publishes, and an unmerged lineage behind a named
+    /// next ticket (or behind completion) drives the merge engine. The
+    /// first dispatch, gate releases, escalations, in-doubt lineages, and
+    /// already-merged lineages are not delivery's to touch.
+    #[test]
+    fn delivery_eligibility_owns_publication_and_merge_holds_only() {
+        let execution = Uuid::parse_str(PROGRAM).expect("fixture");
+        let next = |ticket_index: u32| ClosureDecision::NextMember {
+            ticket_index,
+            member_id: format!("MAMBO-1-02-T{ticket_index}"),
+        };
+        let publication = ClosureDecision::PublicationParked {
+            ticket_index: 0,
+            member_id: "MAMBO-1-02-T0".to_owned(),
+            execution_request_id: execution,
+            result_tree_digest: format!("sha256:{}", "a".repeat(64)),
+        };
+
+        // An accepted execution missing its publication: publish it,
+        // merged lineage or not (publication precedes merge).
+        assert_eq!(
+            delivery_eligibility(&publication, false),
+            DeliveryEligibility::Publish(execution)
+        );
+        // A named next ticket behind an unmerged predecessor: merge.
+        assert_eq!(
+            delivery_eligibility(&next(1), false),
+            DeliveryEligibility::Merge
+        );
+        // Completion behind the final unmerged take: merge.
+        assert_eq!(
+            delivery_eligibility(&ClosureDecision::Complete, false),
+            DeliveryEligibility::Merge
+        );
+        // Merged lineages have nothing owed.
+        assert_eq!(
+            delivery_eligibility(&next(1), true),
+            DeliveryEligibility::Nothing
+        );
+        assert_eq!(
+            delivery_eligibility(&ClosureDecision::Complete, true),
+            DeliveryEligibility::Nothing
+        );
+        // Ticket 0 belongs to the plan-convergence hook.
+        assert_eq!(
+            delivery_eligibility(&next(0), false),
+            DeliveryEligibility::Nothing
+        );
+        // Gates, escalations, and in-doubt lineages stay with their
+        // existing park machinery.
+        let gate = ClosureDecision::GateParked {
+            ticket_index: 0,
+            member_id: "MAMBO-1-02-T0".to_owned(),
+            gate: "design-review".to_owned(),
+            execution_request_id: execution,
+            result_tree_digest: format!("sha256:{}", "a".repeat(64)),
+            expected_consumer_key: "gate-go:x".to_owned(),
+        };
+        assert_eq!(
+            delivery_eligibility(&gate, false),
+            DeliveryEligibility::Nothing
+        );
+        let escalated = ClosureDecision::EscalationParked {
+            ticket_index: 0,
+            member_id: "MAMBO-1-02-T0".to_owned(),
+            execution_request_id: execution,
+            gate: "test".to_owned(),
+            disposition: closure::EscalationDisposition::Unresolved,
+        };
+        assert_eq!(
+            delivery_eligibility(&escalated, false),
+            DeliveryEligibility::Nothing
+        );
+        let in_doubt = ClosureDecision::InDoubt {
+            ticket_index: 0,
+            member_id: "MAMBO-1-02-T0".to_owned(),
+            execution_request_id: execution,
+        };
+        assert_eq!(
+            delivery_eligibility(&in_doubt, false),
+            DeliveryEligibility::Nothing
+        );
+    }
+
+    /// A recorded verdict always parks the request for its digest-bound
+    /// human release — re-deciding would append a duplicate verdict every
+    /// poll. Only a verdict-free unmerged obligation decides fresh.
+    #[test]
+    fn merge_step_never_redecides_a_recorded_verdict() {
+        let request = Uuid::parse_str(PROGRAM).expect("fixture");
+        assert_eq!(merge_step(None), None);
+        assert_eq!(
+            merge_step(Some((request, None))),
+            Some(MergeStep::Decide(request))
+        );
+        assert_eq!(
+            merge_step(Some((request, Some("sha256:v".to_owned())))),
+            Some(MergeStep::AwaitRelease {
+                request_id: request,
+                verdict_digest: "sha256:v".to_owned()
+            })
         );
     }
 

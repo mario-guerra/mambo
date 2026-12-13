@@ -825,10 +825,12 @@ impl ProgramDispatchWorkflow {
         loop {
             let artifact_url = artifact_database_url.clone();
             let repository_root = self.runtime.repository_root.clone();
+            let local_publish_repository = self.runtime.local_publish_repository.clone();
             let Json(step) = ctx
                 .run(move || {
                     let artifact_url = artifact_url.clone();
                     let repository_root = repository_root.clone();
+                    let local_publish_repository = local_publish_repository.clone();
                     async move {
                         let writer_url =
                             std::env::var("FACTORY_WRITER_DATABASE_URL").map_err(|_| {
@@ -839,6 +841,7 @@ impl ProgramDispatchWorkflow {
                             &artifact_url,
                             program_id,
                             Some(&repository_root),
+                            local_publish_repository.as_deref(),
                         )
                         .await
                         .map(Json)

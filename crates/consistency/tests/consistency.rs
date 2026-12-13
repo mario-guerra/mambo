@@ -59,6 +59,7 @@ impl Fixture {
             repository_root: root.clone(),
             contract_root: root.join("contracts/stages"),
             artifact_database_url,
+            local_publish_repository: None,
         }
     }
 }
