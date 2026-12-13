@@ -56,6 +56,7 @@ const MERGE_COMMIT_MEASURE_PREFIX: &str = "merge.commit=";
 /// not the reverse.
 const PUBLICATION_COMMIT_MEASURE_PREFIX: &str = "program-publication commit ";
 const PUBLICATION_FILE_MEASURE_PREFIX: &str = "program-publication file ";
+const PUBLICATION_SPEC_MEASURE_PREFIX: &str = "program-publication spec ";
 
 /// A schema-agnostic view of the one envelope field dispatch narration
 /// reads. Every evidence schema in the factory carries `outcome.measures`
@@ -144,6 +145,9 @@ pub struct PublicationFacts {
     pub commit: String,
     /// Member id → repository-relative published ticket path.
     pub member_paths: BTreeMap<String, String>,
+    /// Repository-relative path of the co-published architect-stage spec,
+    /// absent on publications made before the spec rode along.
+    pub spec_path: Option<String>,
 }
 
 /// The newest publication narrated on the chain. Newest wins on purpose:
@@ -160,6 +164,11 @@ fn chain_publication(records: &[EvidenceRecord]) -> Option<PublicationFacts> {
         .iter()
         .find_map(|measure| measure.strip_prefix(PUBLICATION_COMMIT_MEASURE_PREFIX))?
         .to_owned();
+    let spec_path = measures
+        .iter()
+        .find_map(|measure| measure.strip_prefix(PUBLICATION_SPEC_MEASURE_PREFIX))
+        .and_then(|rest| rest.rsplit_once(' '))
+        .map(|(path, _digest)| path.to_owned());
     let mut member_paths = BTreeMap::new();
     for measure in measures {
         let Some(rest) = measure.strip_prefix(PUBLICATION_FILE_MEASURE_PREFIX) else {
@@ -181,6 +190,7 @@ fn chain_publication(records: &[EvidenceRecord]) -> Option<PublicationFacts> {
     Some(PublicationFacts {
         commit,
         member_paths,
+        spec_path,
     })
 }
 
@@ -995,7 +1005,8 @@ mod tests {
                         "program-publication commit bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
                         "program-publication branch mambo/p",
                         "program-publication file docs/tickets/p/EPIC-01.md sha256:one",
-                        "program-publication file docs/tickets/p/EPIC-02.md sha256:two"
+                        "program-publication file docs/tickets/p/EPIC-02.md sha256:two",
+                        "program-publication spec docs/tickets/p/spec.md sha256:spec"
                     ]}
                 }),
             ),
@@ -1010,6 +1021,13 @@ mod tests {
             publication.member_paths.get("EPIC-02").map(String::as_str),
             Some("docs/tickets/p/EPIC-02.md")
         );
+        // The spec rides its own measure, never a `file` measure: member
+        // paths stay members-only and the spec path is reported apart.
+        assert_eq!(
+            publication.spec_path.as_deref(),
+            Some("docs/tickets/p/spec.md")
+        );
+        assert!(!publication.member_paths.contains_key("spec"));
         assert!(chain_publication(&records[..0]).is_none());
     }
 

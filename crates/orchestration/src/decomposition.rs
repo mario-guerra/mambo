@@ -56,6 +56,17 @@ pub const ARCHITECTURE_SPEC_ARTIFACT: &str = "architecture-spec.v1";
 /// Logical artifact carrying the decomposition tree index: a JSON map
 /// from tree path to the CAS reference of that file's bytes.
 pub const DECOMPOSITION_TREE_ARTIFACT: &str = "decomposition-tree.v1";
+
+/// The ratified architecture spec digest of a decomposition terminal: the
+/// LAST architect-or-revise stage's sole artifact. The architect stage
+/// records exactly the spec document ([`execute_architecture_stage`]
+/// records `vec![output_ref]`), and every revise iteration re-emits the
+/// spec as its one `plan.v1` artifact — the identical convention the
+/// planning-loop resume extractor reads, which this delegates to. Gate D
+/// publication co-publishes these exact bytes next to the member tickets.
+pub fn architecture_spec_digest(terminal: &EvidenceEnvelope) -> Result<String, String> {
+    crate::plan_resume::prior_plan_digest(terminal)
+}
 /// Path of the DAG manifest within the decomposition artifact tree.
 pub const DAG_MANIFEST_PATH: &str = "program-dag.json";
 /// Escalation gate recorded when the self-lint loop exhausts its retries.

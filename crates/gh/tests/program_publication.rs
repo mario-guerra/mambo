@@ -9,8 +9,9 @@ use std::path::Path;
 
 use chrono::{TimeZone, Utc};
 use gh::program_publication::{
-    ProgramPublicationError, RatifiedTicket, program_publication_commit_message,
-    program_tickets_dir, publish_program_tickets,
+    ProgramPublicationError, RatifiedSpec, RatifiedTicket, StandingRuling,
+    program_publication_commit_message, program_spec_path, program_tickets_dir,
+    publish_program_tickets,
 };
 use gh::publish::publication_branch;
 use uuid::Uuid;
@@ -153,6 +154,8 @@ fn ratified_tickets_are_published_factory_authored_with_matching_digests() {
         program_id(),
         "sha256:ratified-tree",
         &tickets,
+        None,
+        &[],
         ratified_at(),
     )
     .expect("the ratified tickets publish");
@@ -285,6 +288,8 @@ fn a_mutated_ticket_byte_refuses_the_publication_with_nothing_written() {
         program_id(),
         "sha256:ratified-tree",
         &tickets,
+        None,
+        &[],
         ratified_at(),
     )
     .expect_err("mutated ratified bytes are refused");
@@ -343,6 +348,8 @@ fn re_driving_publication_converges_on_the_identical_commit() {
             program_id(),
             "sha256:ratified-tree",
             &tickets,
+            None,
+            &[],
             ratified_at(),
         )
         .expect("publication")
@@ -396,37 +403,176 @@ fn re_driving_publication_converges_on_the_identical_commit() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+// ---------------------------------------------------------------------
+// A5 (spec co-publication): the ratified architect-stage spec lands at
+// docs/tickets/<program-id>/spec.md, byte-identical to the stage
+// artifact, in the same factory-authored commit as the tickets.
+// ---------------------------------------------------------------------
+
 #[test]
-fn a_divergent_publication_branch_refuses_instead_of_overwriting() {
-    let root = workdir("divergent");
+fn the_architect_spec_is_co_published_verbatim_beside_the_tickets() {
+    let root = workdir("spec");
     let (bare, _) = seeded_target(&root);
+    let tickets = ratified_tickets();
+    let spec_body = "# Architecture spec\n\nThe ratified design the tickets implement.\n";
+    let spec = RatifiedSpec {
+        digest: artifact_store::digest(spec_body.as_bytes()),
+        content: spec_body.as_bytes().to_vec(),
+    };
+
+    let publication = publish_program_tickets(
+        &bare,
+        program_id(),
+        "sha256:ratified-tree",
+        &tickets,
+        Some(&spec),
+        &[],
+        ratified_at(),
+    )
+    .expect("the tickets and spec publish");
+
+    let published = published_in(&bare, &publication.head_sha);
+    assert_eq!(published.len(), tickets.len() + 1);
+    let spec_at = program_spec_path(program_id());
+    assert_eq!(
+        format!("{}\n", published.get(&spec_at).expect("spec published")),
+        spec_body,
+        "the published spec is the verbatim stage artifact"
+    );
+    assert_eq!(
+        publication.spec.as_ref().map(|spec| spec.path.as_str()),
+        Some(spec_at.as_str())
+    );
+    assert_eq!(
+        publication.spec.as_ref().map(|published| &published.digest),
+        Some(&spec.digest),
+        "the narrated spec digest is the CAS digest of the stage artifact"
+    );
+
+    // A re-drive with the identical surface adopts, never duplicates.
+    let replayed = publish_program_tickets(
+        &bare,
+        program_id(),
+        "sha256:ratified-tree",
+        &tickets,
+        Some(&spec),
+        &[],
+        ratified_at(),
+    )
+    .expect("the re-drive adopts");
+    assert!(replayed.adopted);
+    assert_eq!(replayed.head_sha, publication.head_sha);
+
+    std::fs::remove_dir_all(&root).ok();
+}
+
+// ---------------------------------------------------------------------
+// A5 (standing rulings): republication with rulings EXTENDS the
+// publication branch with a new commit whose member tickets carry the
+// rulings verbatim; the originally ratified bytes stay in the branch
+// history and the operator's base is never rewritten.
+// ---------------------------------------------------------------------
+
+#[test]
+fn republication_folds_standing_rulings_and_extends_the_branch() {
+    let root = workdir("rulings");
+    let (bare, base) = seeded_target(&root);
     let tickets = ratified_tickets();
     let first = publish_program_tickets(
         &bare,
         program_id(),
         "sha256:ratified-tree",
         &tickets,
+        None,
+        &[],
         ratified_at(),
     )
-    .expect("publication");
+    .expect("the initial publication");
 
-    // A different ratified corpus under the same program: the published
-    // content no longer matches, so publication refuses the branch.
-    let mut divergent = tickets.clone();
-    divergent[0].content = b"# MAMBO-839-001\n\nA different body.\n".to_vec();
-    divergent[0].declared_digest = artifact_store::digest(&divergent[0].content);
+    // An operator REJECTED disposition lands for member 002; the
+    // republication folds it into that member's published ticket.
+    let ruling_text = "Do not re-raise question 3: the schema is frozen; extend the adapter.\n";
+    let ruling = StandingRuling {
+        member_id: "MAMBO-839-002".to_owned(),
+        disposition_digest: artifact_store::digest(ruling_text.as_bytes()),
+        text: ruling_text.to_owned(),
+    };
 
-    let error = publish_program_tickets(
+    let second = publish_program_tickets(
         &bare,
         program_id(),
         "sha256:ratified-tree",
-        &divergent,
+        &tickets,
+        None,
+        std::slice::from_ref(&ruling),
         ratified_at(),
     )
-    .expect_err("a divergent publication branch is refused");
-    assert!(
-        matches!(error, ProgramPublicationError::Conflict(_)),
-        "expected a conflict refusal, got {error}"
+    .expect("the republication");
+
+    // A changed surface is a NEW commit extending the branch — never a
+    // force-write, never a refusal of the operator's standing rulings.
+    assert!(!second.adopted);
+    assert_ne!(second.head_sha, first.head_sha);
+    assert_eq!(
+        second.base, first.head_sha,
+        "the republication extends the existing publication"
+    );
+    let parent = git(
+        &bare,
+        &[
+            "--git-dir",
+            bare.to_str().unwrap(),
+            "rev-parse",
+            &format!("{}^", second.head_sha),
+        ],
+    );
+    assert_eq!(parent, first.head_sha, "branch history is preserved");
+
+    // The folded ticket quotes the ruling verbatim with its digest; the
+    // other members are byte-identical to the ratified artifact.
+    let published = published_in(&bare, &second.head_sha);
+    let folded_path = format!("{}/MAMBO-839-002.md", program_tickets_dir(program_id()));
+    let folded = published.get(&folded_path).expect("folded ticket");
+    assert!(folded.starts_with("# MAMBO-839-002\n\nFixture ticket body."));
+    assert!(folded.contains("## Standing rulings"));
+    assert!(folded.contains(ruling_text.trim_end()));
+    assert!(folded.contains(&ruling.disposition_digest));
+    let untouched_path = format!("{}/MAMBO-839-001.md", program_tickets_dir(program_id()));
+    assert_eq!(
+        artifact_store::digest(format!("{}\n", published[&untouched_path]).as_bytes()),
+        tickets[0].declared_digest,
+        "members without rulings stay ratified-byte-identical"
+    );
+
+    // The publication report cites the fold's provenance.
+    assert_eq!(second.rulings.len(), 1);
+    assert_eq!(second.rulings[0].member_id, "MAMBO-839-002");
+    assert_eq!(
+        second.rulings[0].disposition_digest,
+        ruling.disposition_digest
+    );
+
+    // Re-driving the SAME republication adopts the extended head.
+    let replayed = publish_program_tickets(
+        &bare,
+        program_id(),
+        "sha256:ratified-tree",
+        &tickets,
+        None,
+        std::slice::from_ref(&ruling),
+        ratified_at(),
+    )
+    .expect("the re-drive adopts");
+    assert!(replayed.adopted);
+    assert_eq!(replayed.head_sha, second.head_sha);
+
+    // The ratified bytes remain reachable in the branch history, and the
+    // operator's main never moved.
+    let original = published_in(&bare, &first.head_sha);
+    assert_eq!(
+        artifact_store::digest(format!("{}\n", original[&folded_path]).as_bytes()),
+        tickets[1].declared_digest,
+        "the pre-fold ratified surface stays in history"
     );
     assert_eq!(
         git(
@@ -435,11 +581,11 @@ fn a_divergent_publication_branch_refuses_instead_of_overwriting() {
                 "--git-dir",
                 bare.to_str().unwrap(),
                 "rev-parse",
-                &format!("refs/heads/{}", first.branch)
+                "refs/heads/main"
             ]
         ),
-        first.head_sha,
-        "the existing publication is untouched"
+        base,
+        "the operator's main is never touched"
     );
 
     std::fs::remove_dir_all(&root).ok();

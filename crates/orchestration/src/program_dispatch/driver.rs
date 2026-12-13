@@ -833,7 +833,13 @@ pub fn member_plan_request(
         .as_deref()
         .unwrap_or(&publication.commit);
     Ok(PlanningRequest {
-        request: member_envelope(&context.program, member, ticket_path, planning_request_id),
+        request: member_envelope(
+            &context.program,
+            member,
+            ticket_path,
+            publication.spec_path.as_deref(),
+            planning_request_id,
+        ),
         target_refs: repin(&context.target_refs, pin_commit),
         checkout_ref: std::env::var("MAMBO_CHECKOUT_REF")
             .unwrap_or_else(|_| DEFAULT_CHECKOUT_REF.to_owned()),
@@ -918,21 +924,28 @@ fn repin(target_refs: &[String], commit: &str) -> Vec<String> {
 
 /// The member's declared targets: the program's targets with the first
 /// target's paths set to the member's published ticket FOLLOWED by the
+/// co-published architect spec (when the publication carries one) and the
 /// program's own declared paths. Path order is load-bearing: `paths[0]`
 /// is the canonical declared ticket (lint, N7a parent derivation), while
-/// the program paths — the epic and whatever else the operator declared —
-/// ride along so the member's source context carries the program's
-/// ratified ground truth instead of bouncing every contextual question
-/// back to the operator.
+/// the spec and program paths — the ratified architecture, the epic, and
+/// whatever else the operator declared — ride along so the member's
+/// source context carries the program's ratified ground truth instead of
+/// bouncing every contextual question back to the operator.
 fn member_targets(
     program: &contracts::ProgramRequestEnvelope,
     ticket_path: &str,
+    spec_path: Option<&str>,
 ) -> Vec<contracts::RequestTarget> {
     let mut targets = program.targets.clone();
     if let Some(first) = targets.first_mut() {
         let mut paths = vec![ticket_path.to_owned()];
+        if let Some(spec) = spec_path
+            && spec != ticket_path
+        {
+            paths.push(spec.to_owned());
+        }
         for path in first.paths.iter().flatten() {
-            if path != ticket_path {
+            if !paths.iter().any(|seen| seen == path) {
                 paths.push(path.clone());
             }
         }
@@ -945,6 +958,7 @@ fn member_envelope(
     program: &contracts::ProgramRequestEnvelope,
     member: &AuthorityMember,
     ticket_path: &str,
+    spec_path: Option<&str>,
     planning_request_id: Uuid,
 ) -> RequestEnvelope {
     RequestEnvelope {
@@ -959,7 +973,7 @@ fn member_envelope(
             parent_request_id: Some(program.id),
         },
         purpose: format!("{} — {}", member.id, member.title),
-        targets: member_targets(program, ticket_path),
+        targets: member_targets(program, ticket_path, spec_path),
         outcome: format!(
             "{} implemented and merged per its ticket at {}",
             member.id, ticket_path
@@ -1123,9 +1137,10 @@ mod tests {
         assert_eq!(repinned[1], "malformed-no-separator");
     }
 
-    /// A member's declared paths lead with its published ticket and then
-    /// carry the program's own declared paths, deduplicated, so the
-    /// member's source context includes the program's ground truth.
+    /// A member's declared paths lead with its published ticket, then the
+    /// co-published architect spec, then the program's own declared
+    /// paths, deduplicated, so the member's source context includes the
+    /// program's ground truth.
     #[test]
     fn member_targets_lead_with_the_ticket_and_append_program_paths() {
         let program: contracts::ProgramRequestEnvelope =
@@ -1152,11 +1167,26 @@ mod tests {
                 "rollout_profile": "plan-only",
             }))
             .expect("typed program envelope");
-        let targets = member_targets(&program, "docs/tickets/program/MAMBO-1-01.md");
+        let targets = member_targets(&program, "docs/tickets/program/MAMBO-1-01.md", None);
         assert_eq!(
             targets[0].paths.as_deref().expect("paths"),
             [
                 "docs/tickets/program/MAMBO-1-01.md".to_owned(),
+                "docs/tickets/program-20/epic.md".to_owned(),
+            ]
+        );
+        // With a co-published spec the ticket STAYS paths[0] — the lint
+        // and N7a contracts read it there — and the spec rides second.
+        let targets = member_targets(
+            &program,
+            "docs/tickets/program/MAMBO-1-01.md",
+            Some("docs/tickets/program/spec.md"),
+        );
+        assert_eq!(
+            targets[0].paths.as_deref().expect("paths"),
+            [
+                "docs/tickets/program/MAMBO-1-01.md".to_owned(),
+                "docs/tickets/program/spec.md".to_owned(),
                 "docs/tickets/program-20/epic.md".to_owned(),
             ]
         );
@@ -1202,6 +1232,7 @@ mod tests {
                 &program,
                 &member,
                 "docs/tickets/program/MAMBO-1-01.md",
+                None,
                 planning_id,
             ),
             target_refs: vec![format!("fixture/repo@{}", "b".repeat(40))],

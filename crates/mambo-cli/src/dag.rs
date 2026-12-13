@@ -39,12 +39,13 @@ use contracts::{
 };
 use evidence::{EvidenceRecord, EvidenceStore};
 use gh::program_publication::{
-    ProgramPublication, RatifiedTicket, program_tickets_dir, publish_program_tickets,
+    ProgramPublication, RatifiedSpec, RatifiedTicket, StandingRuling, program_tickets_dir,
+    publish_program_tickets,
 };
 use identity::{Action, IdentityPolicy};
 use orchestration::decomposition::{
     DAG_MANIFEST_PATH, DECOMPOSITION_TREE_SCHEMA_VERSION, DECOMPOSITION_WORKFLOW_VERSION,
-    DecompositionTreeIndex,
+    DecompositionTreeIndex, architecture_spec_digest,
 };
 use orchestration::design_manifest::DesignVerifyReport;
 use orchestration::program_authority::{
@@ -364,6 +365,83 @@ async fn load_ratified_tickets(
     Ok(tickets)
 }
 
+/// The ratified architecture spec of the decomposition terminal: the
+/// architect-stage artifact the member tickets implement, digest-addressed
+/// from CAS so the published spec is the VERBATIM stage artifact, never a
+/// re-synthesis. Fails OPEN to `None` when the terminal records no
+/// architect-or-revise stage (chains and fixtures predating spec
+/// co-publication publish tickets exactly as before); fails CLOSED when
+/// the stage pins a digest the store cannot produce — a missing spec
+/// artifact is an integrity defect, not a degradation.
+async fn load_ratified_spec(
+    artifacts: &ArtifactStore,
+    terminal: &EvidenceEnvelope,
+) -> Result<Option<RatifiedSpec>, CommandFailure> {
+    let Ok(digest) = architecture_spec_digest(terminal) else {
+        return Ok(None);
+    };
+    let artifact = artifacts
+        .get(&digest)
+        .await
+        .map_err(|error| CommandFailure::new(format!("architecture spec read failed: {error}")))?
+        .ok_or_else(|| {
+            CommandFailure::new(format!(
+                "architecture spec artifact {digest} is pinned by the decomposition \
+                 terminal but missing from the artifact store"
+            ))
+        })?;
+    Ok(Some(RatifiedSpec {
+        digest,
+        content: artifact.content,
+    }))
+}
+
+/// Standing operator rulings per member: each member's newest REJECTED
+/// disposition text, read back through the dispatch facts assembly (the
+/// same cumulative-ruling view a retry's `operator_guidance` is briefed
+/// with) and keyed by its CAS digest for provenance. A chain that narrates
+/// no member-dispatch lineage — the `approve dag` initial publication —
+/// has no rulings by construction, so the facts assembly (which expects a
+/// dispatched program's intake records) is skipped entirely.
+async fn standing_rulings(
+    pool: &sqlx::PgPool,
+    history: &[ChainRecord],
+    program_id: uuid::Uuid,
+) -> Result<Vec<StandingRuling>, CommandFailure> {
+    let dispatched = history.iter().any(|record| match &record.envelope {
+        ChainEnvelope::Program(envelope) => {
+            envelope.outcome.measures.iter().flatten().any(|measure| {
+                orchestration::program_dispatch::parse_lineage_measure(measure).is_some()
+            })
+        }
+        ChainEnvelope::Planning(_) | ChainEnvelope::Resolution => false,
+    });
+    if !dispatched {
+        return Ok(Vec::new());
+    }
+    let artifacts = ArtifactStore::new(pool.clone());
+    let context = orchestration::program_dispatch::facts::assemble_program_dispatch_facts(
+        pool, &artifacts, program_id,
+    )
+    .await
+    .map_err(|error| {
+        CommandFailure::new(format!(
+            "standing rulings could not be assembled for republication: {error}"
+        ))
+    })?;
+    Ok(context
+        .rejected_dispositions
+        .into_iter()
+        .map(|(member_id, text)| StandingRuling {
+            // The disposition artifact is content-addressed, so its CAS
+            // digest is exactly the hash of the text read back from it.
+            disposition_digest: artifact_store::digest(text.as_bytes()),
+            member_id,
+            text,
+        })
+        .collect())
+}
+
 /// The consumed Gate D approval on the chain: the ratified tree digest and
 /// the instant its consumption was narrated. Both are durable, so a
 /// publication re-driven after a crash derives the identical commit.
@@ -441,6 +519,22 @@ fn publication_measures(publication: &ProgramPublication, tree_digest: &str) -> 
             .iter()
             .map(|ticket| format!("program-publication file {} {}", ticket.path, ticket.digest)),
     );
+    // The co-published spec rides its own measure — never a `file`
+    // measure, whose stems dispatch reads as member ids.
+    if let Some(spec) = &publication.spec {
+        measures.push(format!(
+            "program-publication spec {} {}",
+            spec.path, spec.digest
+        ));
+    }
+    // Each folded standing ruling, cited by the disposition digest whose
+    // verbatim text the published ticket now carries.
+    measures.extend(publication.rulings.iter().map(|ruling| {
+        format!(
+            "program-publication rulings {} {}",
+            ruling.member_id, ruling.disposition_digest
+        )
+    }));
     measures
 }
 
@@ -474,9 +568,18 @@ async fn publish_ratified_tickets(
 
     let artifacts = ArtifactStore::new(pool.clone());
     let tickets = load_ratified_tickets(&artifacts, &tree_digest).await?;
-    let publication =
-        publish_program_tickets(repository, program_id, &tree_digest, &tickets, ratified_at)
-            .map_err(|error| CommandFailure::new(format!("ticket publication refused: {error}")))?;
+    let spec = load_ratified_spec(&artifacts, terminal).await?;
+    let rulings = standing_rulings(pool, &history, program_id).await?;
+    let publication = publish_program_tickets(
+        repository,
+        program_id,
+        &tree_digest,
+        &tickets,
+        spec.as_ref(),
+        &rulings,
+        ratified_at,
+    )
+    .map_err(|error| CommandFailure::new(format!("ticket publication refused: {error}")))?;
 
     if let Some(seq) = published_commit_seq(&history, &publication.head_sha) {
         return Ok(format!(
@@ -509,9 +612,18 @@ async fn publish_ratified_tickets(
         ))
     })?;
     Ok(format!(
-        "published {} ticket(s) for {request_id} into {}/ at commit {} (branch {}, base {}); \
-         publication record seq {seq}{}",
+        "published {} ticket(s){}{} for {request_id} into {}/ at commit {} (branch {}, \
+         base {}); publication record seq {seq}{}",
         publication.tickets.len(),
+        match &publication.spec {
+            Some(spec) => format!(" and the architecture spec ({})", spec.path),
+            None => " (no architect-stage spec on this terminal)".to_owned(),
+        },
+        if publication.rulings.is_empty() {
+            String::new()
+        } else {
+            format!(", folding {} standing ruling(s)", publication.rulings.len())
+        },
         program_tickets_dir(program_id),
         publication.head_sha,
         publication.branch,
