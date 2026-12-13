@@ -121,7 +121,7 @@
    client cannot run. #}
 {% block refresh %}{% if run.refresh %}<noscript><meta http-equiv="refresh" content="30"></noscript>{% endif %}{% endblock %}
 
-{% block crumb %}/ <a href="/">Factory Floor</a> <b class="mono">{{ run.summary.request_id_short }}</b>{% endblock %}
+{% block crumb %}/ <a href="/runs">Factory Floor</a> <b class="mono">{{ run.summary.request_id_short }}</b>{% endblock %}
 
 {% block navright %}
 <span class="spend" title="not measured: the spend roll-up has no time window or cap. This pipeline, all history: {{ run.rail.total }}">today <b>—</b> / —</span>
@@ -131,7 +131,7 @@
 {% block script %}<script src="/assets/live.js" defer></script>{% endblock %}
 
 {% block content %}
-<a class="backlink" href="/">← Factory Floor</a>
+<a class="backlink" href="/runs">← Factory Floor</a>
 
 <div class="run-head" data-request-id="{{ run.summary.request_id }}" data-fingerprint="{{ run.summary.fingerprint }}">
   <div class="run-ident">

@@ -368,7 +368,7 @@ async fn index_serves_counts_and_rows_from_the_same_snapshot() {
     in_scratch_database(|db| {
         Box::pin(async move {
             seed_universe(&db).await;
-            let (status, page) = get(db.dashboard_router(), "/").await;
+            let (status, page) = get(db.dashboard_router(), "/runs").await;
             assert_eq!(status, StatusCode::OK);
 
             // Header counts match the library's unfiltered list (including
@@ -424,7 +424,7 @@ async fn filtered_view_counts_exactly_the_rows_it_renders() {
     in_scratch_database(|db| {
         Box::pin(async move {
             seed_universe(&db).await;
-            let (status, page) = get(db.dashboard_router(), "/?queue=terminal").await;
+            let (status, page) = get(db.dashboard_router(), "/runs?queue=terminal").await;
             assert_eq!(status, StatusCode::OK);
             assert!(page.contains(RUN_TERMINAL));
             assert!(!page.contains(RUN_IN_FLIGHT), "filtered out");
@@ -436,7 +436,7 @@ async fn filtered_view_counts_exactly_the_rows_it_renders() {
 
             // An empty filtered view renders the empty state and says so
             // in its counts rather than borrowing another view's.
-            let (status, page) = get(db.dashboard_router(), "/?queue=escalated").await;
+            let (status, page) = get(db.dashboard_router(), "/runs?queue=escalated").await;
             assert_eq!(status, StatusCode::OK);
             assert!(page.contains("No runs in this view."));
             assert_eq!(segment_count(&page, "All"), 0, "{page}");
@@ -517,7 +517,7 @@ async fn index_links_resolve_to_the_matching_detail_page() {
     in_scratch_database(|db| {
         Box::pin(async move {
             seed_universe(&db).await;
-            let (status, index) = get(db.dashboard_router(), "/").await;
+            let (status, index) = get(db.dashboard_router(), "/runs").await;
             assert_eq!(status, StatusCode::OK);
 
             // Every fixture row renders the detail URL for its exact id.
@@ -711,7 +711,7 @@ async fn heartbeat_renders_from_attribution_rows_for_open_runs_only() {
             seed_attribution(&db, RUN_IN_FLIGHT2, STAGE_OPEN, 1000, 200, 1.25).await;
             seed_attribution(&db, RUN_IN_FLIGHT2, STAGE_OPEN, 500, 100, 0.50).await;
 
-            let (status, page) = get(db.dashboard_router(), "/").await;
+            let (status, page) = get(db.dashboard_router(), "/runs").await;
             assert_eq!(status, StatusCode::OK);
             // The run with attribution: call count, spend, active badge.
             // MAMBO-8-01 (D1/B5): the floor row carries one state word;
@@ -1563,7 +1563,7 @@ async fn index_collapses_pipelines_and_flags_orphans() {
             let missing_plan = Uuid::now_v7().to_string();
             seed_dispatch(&db, ORPHAN_EXEC, &missing_plan, 70.0).await;
 
-            let (status, page) = get(db.dashboard_router(), "/").await;
+            let (status, page) = get(db.dashboard_router(), "/runs").await;
             assert_eq!(status, StatusCode::OK);
             assert!(
                 page.contains(&format!("data-request-id=\"{PIPE_PLAN}\"")),
@@ -1611,13 +1611,13 @@ async fn index_collapses_pipelines_and_flags_orphans() {
             assert_eq!(segment_count(&page, "Terminal"), 1, "{page}");
 
             // The queue filter reads the pipeline's effective status.
-            let (_, in_flight) = get(db.dashboard_router(), "/?queue=in-flight").await;
+            let (_, in_flight) = get(db.dashboard_router(), "/runs?queue=in-flight").await;
             assert!(
                 in_flight.contains(&format!("data-request-id=\"{PIPE_PLAN}\"")),
                 "the pipeline is in-flight because its execution is: {in_flight}"
             );
             assert!(!in_flight.contains(&format!("data-request-id=\"{RUN_TERMINAL}\"")));
-            let (_, terminal) = get(db.dashboard_router(), "/?queue=terminal").await;
+            let (_, terminal) = get(db.dashboard_router(), "/runs?queue=terminal").await;
             assert!(
                 !terminal.contains(&format!("data-request-id=\"{PIPE_PLAN}\"")),
                 "a pipeline whose execution is moving is not terminal: {terminal}"
@@ -1904,7 +1904,7 @@ async fn index_marks_waiting_rows_and_tallies_owed_actions() {
             )
             .await;
 
-            let (status, page) = get(db.dashboard_router(), "/").await;
+            let (status, page) = get(db.dashboard_router(), "/runs").await;
             assert_eq!(status, StatusCode::OK);
             assert_eq!(
                 segment_count(&page, "Your move"),
@@ -1933,7 +1933,7 @@ async fn index_marks_waiting_rows_and_tallies_owed_actions() {
             // any filter — the operator can scan for owed actions from
             // every view — while the filter tallies count the rows on
             // screen (D9) and so fall to zero with them.
-            let (status, filtered) = get(db.dashboard_router(), "/?queue=terminal").await;
+            let (status, filtered) = get(db.dashboard_router(), "/runs?queue=terminal").await;
             assert_eq!(status, StatusCode::OK);
             assert!(
                 filtered.contains("2 pipelines owe you a move"),
@@ -1978,7 +1978,7 @@ async fn index_renders_first_pass_yield_from_first_review_verdicts() {
         Box::pin(async move {
             // Schema without the execution plane: the index renders and
             // the KPI is absent (capability probe, not an error page).
-            let (status, page) = get(db.dashboard_router(), "/").await;
+            let (status, page) = get(db.dashboard_router(), "/runs").await;
             assert_eq!(status, StatusCode::OK);
             // MAMBO-8-01 (B3): the mockup's card always holds its place;
             // without an execution plane it says so instead of vanishing.
@@ -1989,7 +1989,7 @@ async fn index_renders_first_pass_yield_from_first_review_verdicts() {
 
             // Execution plane present, zero reviews: an honest empty
             // population, never a fabricated percentage.
-            let (status, page) = get(db.dashboard_router(), "/").await;
+            let (status, page) = get(db.dashboard_router(), "/runs").await;
             assert_eq!(status, StatusCode::OK);
             assert!(
                 page.contains("0 of 0 first reviews, all history"),
@@ -2063,7 +2063,7 @@ async fn index_renders_first_pass_yield_from_first_review_verdicts() {
 
             // 1 go of 3 first reviews = 33%, over all history (none of
             // these runs is in the evidence/intake run universe).
-            let (status, page) = get(db.dashboard_router(), "/").await;
+            let (status, page) = get(db.dashboard_router(), "/runs").await;
             assert_eq!(status, StatusCode::OK);
             assert!(page.contains("1 of 3 first reviews, all history"), "{page}");
             assert!(

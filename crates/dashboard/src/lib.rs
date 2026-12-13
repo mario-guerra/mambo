@@ -121,7 +121,13 @@ impl DashboardState {
 pub fn router(state: DashboardState) -> Router {
     Router::new()
         .route("/health", get(health))
-        .route("/", get(index))
+        // Dashboard front door: `/` renders the ticket-centric program
+        // board (the same handler as `/board`), because "where is ticket
+        // X?" is the operator's first question. The legacy factory-floor
+        // overview keeps its full contract (including `?queue=`/`?view=`)
+        // at `/runs`.
+        .route("/", get(board::board_page))
+        .route("/runs", get(index))
         .route("/runs/{request_id}", get(run_detail))
         .route(
             "/runs/{request_id}/stages/{stage_id}/transcript",
@@ -4758,6 +4764,7 @@ mod tests {
         for path in [
             "/",
             "/health",
+            "/runs",
             "/runs/some-id",
             "/spend",
             "/ticket",
@@ -4808,7 +4815,9 @@ mod tests {
     async fn invalid_queue_filter_is_a_400_before_any_database_access() {
         let (status, body) = send(
             offline_router(),
-            Request::get("/?queue=bogus").body(Body::empty()).unwrap(),
+            Request::get("/runs?queue=bogus")
+                .body(Body::empty())
+                .unwrap(),
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -4997,7 +5006,8 @@ mod tests {
     async fn database_failures_are_all_or_nothing_500s() {
         for uri in [
             "/",
-            "/?queue=terminal",
+            "/runs",
+            "/runs?queue=terminal",
             "/runs/0193c9e4-7f3a-7000-8000-0123456789ab",
             "/spend",
             "/ticket?ticket=SALSA-3-33",
@@ -8250,7 +8260,7 @@ mod tests {
             assert!(index.contains("<script src=\"/assets/live.js\" defer></script>"));
             for segment in ["all", "inflight", "yourmove", "merged", "terminal"] {
                 assert!(
-                    index.contains(&format!("href=\"/?view={segment}\"")),
+                    index.contains(&format!("href=\"/runs?view={segment}\"")),
                     "the {segment} filter degrades to a link"
                 );
             }

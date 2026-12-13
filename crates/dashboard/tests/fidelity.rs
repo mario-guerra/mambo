@@ -513,12 +513,16 @@ fn the_typefaces_are_self_hosted_with_their_licenses() {
 /// still exists, still as a GET; the three additions are static assets.
 /// The dashboard-rethink MVP adds the three program-board routes
 /// (`/board`, `/board.json`, `/assets/board.js`) — additive, GET-only.
+/// The board-as-front-door change adds `/runs`: the legacy factory-floor
+/// overview (with its `?queue=`/`?view=` contract) moved there, and `/`
+/// now serves the program board — still one GET per URL, nothing removed.
 #[test]
 fn every_route_is_preserved_and_read_only() {
     let source = read("src/lib.rs");
-    const ROUTES: [&str; 18] = [
+    const ROUTES: [&str; 19] = [
         "\"/health\"",
         "\"/\"",
+        "\"/runs\"",
         "\"/runs/{request_id}\"",
         "\"/runs/{request_id}/stages/{stage_id}/transcript\"",
         "\"/runs/{request_id}/stages/{stage_name}/attempts/{attempt}\"",

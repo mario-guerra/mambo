@@ -424,7 +424,7 @@ pub(crate) fn filter_segments(
             } else {
                 states.iter().filter(|state| **state == key).count()
             };
-            let mut href = String::from("/?");
+            let mut href = String::from("/runs?");
             if let Some(queue) = queue_filter {
                 href.push_str("queue=");
                 href.push_str(queue);
@@ -1817,8 +1817,8 @@ mod tests {
         assert!(segments[2].active);
         assert_eq!(segments[3].count, 1);
         assert_eq!(segments[4].count, 0);
-        assert_eq!(segments[2].href, "/?queue=escalated&view=yourmove");
-        assert_eq!(segments[0].href, "/?queue=escalated&view=all");
+        assert_eq!(segments[2].href, "/runs?queue=escalated&view=yourmove");
+        assert_eq!(segments[0].href, "/runs?queue=escalated&view=all");
     }
 
     #[test]

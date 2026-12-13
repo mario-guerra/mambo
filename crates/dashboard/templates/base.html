@@ -34,8 +34,11 @@
     <li><span class="pill escalated">escalated: {{ depths.escalated }}</span></li>
     <li><span class="pill">terminal: {{ depths.terminal }}</span></li>
   </ul>
-  <span class="navlinks"><a href="/">runs</a><a href="/spend">spend</a></span>
   {% endblock %}
+  {#- The one consistent nav strip, shared by every page (outside the
+      instrument block, so overriding pages keep it): the board is the
+      front door, the factory-floor overview lives at /runs. -#}
+  <span class="navlinks"><a href="/">board</a><a href="/runs">runs</a><a href="/spend">spend</a></span>
   <div class="theme-toggle" role="group" aria-label="Color theme">
     <button type="button" data-theme-set="light" aria-pressed="false" title="Light theme">&#9728;</button>
     <button type="button" data-theme-set="dark" aria-pressed="false" title="Dark theme">&#9789;</button>

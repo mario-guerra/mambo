@@ -13,10 +13,9 @@
     the polling client. -#}
 {% block refresh %}<noscript><meta http-equiv="refresh" content="30"></noscript>{% endblock %}
 
-{#- This page has no queue-depth context; keep the nav links only. -#}
-{% block navright %}
-<span class="navlinks"><a href="/">runs</a><a href="/spend">spend</a><a href="/board">board</a></span>
-{% endblock %}
+{#- This page has no queue-depth context; the shared nav strip in the
+    shell is all the navigation it needs. -#}
+{% block navright %}{% endblock %}
 
 {% block content %}
 <div id="board" data-board-fingerprint="{{ view.fingerprint }}" data-board-program="{{ view.program_id }}">
@@ -50,7 +49,7 @@
   <dt>purpose</dt>
   <dd>{{ view.purpose }}</dd>
   <dt>dispatch</dt>
-  <dd>{% if view.paused %}<span class="pill escalated">paused</span>{% else %}<span class="pill working">running</span>{% endif %}</dd>
+  <dd>{% if view.wound_down %}<span class="pill" title="paused with every member rejection-terminal, merged or never started — no further action">wound down</span>{% else %}{% if view.paused %}<span class="pill escalated">paused</span>{% else %}<span class="pill working">running</span>{% endif %}{% endif %}</dd>
   <dt>spend</dt>
   <dd>{{ view.spent }} of {{ view.budget }} envelope</dd>
 </dl>
@@ -99,7 +98,7 @@
         {{ row.waiting_who }}
         {% if !row.waiting_age.is_empty() %}<span class="dim">(last evidence {{ row.waiting_age }})</span>{% endif %}
         {% else %}
-        <span class="dim">—</span>
+        <span class="dim">{{ row.waiting_who }}</span>
         {% endif %}{% endif %}{% endif %}
       </td>
       <td>

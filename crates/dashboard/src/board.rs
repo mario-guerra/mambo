@@ -78,6 +78,55 @@ pub(crate) enum WaitingOn {
     Machine { what: String },
     /// Terminal — nothing is waited on.
     Done,
+    /// The program is wound down (paused, every member resting at a
+    /// rejection-terminal, merged or never-started position) — nothing
+    /// is waited on and no verb is owed. Rendering the usual resume or
+    /// retry duty here would be a lie: the operator already ended it.
+    WoundDown,
+}
+
+/// Whether a position is a rejection-terminal rest: the member's newest
+/// take ended through a REJECTED escalation disposition — directly
+/// (`Escalated (rejected)`), via the driver's re-arm queue
+/// (`RetryQueued`, which exists only after a rejection), or with the
+/// bounded retry budget spent (`RetryExhausted`).
+fn rests_rejected(position: &BoardPosition) -> bool {
+    matches!(
+        position,
+        BoardPosition::Escalated {
+            disposition: EscalationDisposition::Rejected,
+            ..
+        } | BoardPosition::RetryQueued { .. }
+            | BoardPosition::RetryExhausted { .. }
+    )
+}
+
+/// Dead-state honesty: a PAUSED program whose members all rest at a
+/// rejection-terminal, merged or never-started position is wound down —
+/// its escalations were rejected and dispatch is held, so no duty shown
+/// for it will ever be acted on. At least one rejection-terminal rest is
+/// required: a freshly ratified program that was merely paused is
+/// "paused", never "wound down". Any live or human-parked member keeps
+/// the program out of this state — those duties are real.
+pub(crate) fn is_wound_down<'a, I>(paused: bool, positions: I) -> bool
+where
+    I: IntoIterator<Item = &'a BoardPosition>,
+{
+    if !paused {
+        return false;
+    }
+    let mut any_rejected = false;
+    for position in positions {
+        if rests_rejected(position) {
+            any_rejected = true;
+        } else if !matches!(
+            position,
+            BoardPosition::Merged { .. } | BoardPosition::Queued { .. }
+        ) {
+            return false;
+        }
+    }
+    any_rejected
 }
 
 /// Maps a board position to its "waiting on" value — the presentation
@@ -85,7 +134,20 @@ pub(crate) enum WaitingOn {
 /// own derivation. `paused` wins over every machine-dispatch state
 /// because a held program dispatches nothing. The exact CLI spellings
 /// are the ones `mambo-cli` parses (verified against its own tests).
-pub(crate) fn waiting_on(row: &BoardRow, paused: bool, program_id: Uuid) -> WaitingOn {
+pub(crate) fn waiting_on(
+    row: &BoardRow,
+    paused: bool,
+    wound_down: bool,
+    program_id: Uuid,
+) -> WaitingOn {
+    if wound_down {
+        // The wind-down case: merged members are simply done; every
+        // other rest reads "wound down", never an eternal operator duty.
+        return match row.position {
+            BoardPosition::Merged { .. } => WaitingOn::Done,
+            _ => WaitingOn::WoundDown,
+        };
+    }
     let planning = row
         .planning_request_id
         .map_or_else(|| "<planning-request-id>".to_owned(), |id| id.to_string());
@@ -303,6 +365,10 @@ pub(crate) struct BoardView {
     pub(crate) program_id_short: String,
     pub(crate) purpose: String,
     pub(crate) paused: bool,
+    /// Dead-state honesty: paused with every member resting at a
+    /// rejection-terminal, merged or never-started position (see
+    /// [`is_wound_down`]).
+    pub(crate) wound_down: bool,
     pub(crate) budget: String,
     pub(crate) spent: String,
     pub(crate) rows: Vec<BoardRowView>,
@@ -456,6 +522,7 @@ fn board_fingerprint(view: &BoardView) -> String {
     let mut hasher = DefaultHasher::new();
     view.program_id.hash(&mut hasher);
     view.paused.hash(&mut hasher);
+    view.wound_down.hash(&mut hasher);
     view.spent.hash(&mut hasher);
     view.error.hash(&mut hasher);
     for row in &view.rows {
@@ -509,13 +576,17 @@ async fn assemble_view(
             .first()
             .and_then(|summary| Uuid::parse_str(&summary.request_id).ok()),
     };
+    // The picker lists EVERY program chain the runs read model knows
+    // (newest activity first, the list's own order), each with a human
+    // label: program name, short id, status word.
     let programs: Vec<ProgramChoiceView> = program_runs
         .iter()
         .map(|summary| ProgramChoiceView {
             label: format!(
-                "{} — {}",
+                "{} — {} ({})",
+                ticket_stem(&summary.ticket_path),
                 short_request_id(&summary.request_id),
-                ticket_stem(&summary.ticket_path)
+                summary.queue
             ),
             selected: selected.is_some_and(|id| id.to_string() == summary.request_id),
             request_id: summary.request_id.clone(),
@@ -527,6 +598,7 @@ async fn assemble_view(
             program_id_short: String::new(),
             purpose: String::new(),
             paused: false,
+            wound_down: false,
             budget: String::new(),
             spent: String::new(),
             rows: Vec::new(),
@@ -553,6 +625,7 @@ async fn assemble_view(
                 program_id_short: short_request_id(&program_id.to_string()),
                 purpose: String::new(),
                 paused: false,
+                wound_down: false,
                 budget: String::new(),
                 spent: String::new(),
                 rows: Vec::new(),
@@ -607,6 +680,7 @@ async fn view_of_board(
         .await
         .map_err(db)?;
 
+    let wound_down = is_wound_down(board.paused, board.rows.iter().map(|row| &row.position));
     let mut rows = Vec::with_capacity(board.rows.len());
     let mut needs_move = Vec::new();
     for row in &board.rows {
@@ -625,13 +699,20 @@ async fn view_of_board(
                 evidence.max(beat)
             })
             .max();
-        let waiting = waiting_on(row, board.paused, board.program_id);
-        let stuck = is_stuck(&row.position, now, last_evidence);
+        let waiting = waiting_on(row, board.paused, wound_down, board.program_id);
+        // A wound-down program runs no machine work, so evidence silence
+        // is its natural terminal state, never "stuck".
+        let stuck = !wound_down && is_stuck(&row.position, now, last_evidence);
         let (waiting_kind, waiting_who, waiting_action) = match &waiting {
             WaitingOn::Human { who, action } => ("human", who.clone(), action.clone()),
             WaitingOn::Machine { what } if stuck => ("stuck", what.clone(), String::new()),
             WaitingOn::Machine { what } => ("machine", what.clone(), String::new()),
             WaitingOn::Done => ("done", "—".to_owned(), String::new()),
+            WaitingOn::WoundDown => (
+                "done",
+                "wound down — no further action".to_owned(),
+                String::new(),
+            ),
         };
         if let WaitingOn::Human { who, action } = &waiting {
             needs_move.push((row.member_id.clone(), who.clone(), action.clone()));
@@ -681,6 +762,7 @@ async fn view_of_board(
         program_id_short: short_request_id(&board.program_id.to_string()),
         purpose: board.purpose.clone(),
         paused: board.paused,
+        wound_down,
         budget: format_usd(board.envelope_budget_usd),
         spent: format_usd(board.spent_usd),
         rows,
@@ -809,7 +891,12 @@ mod tests {
 
     #[test]
     fn every_human_parked_position_names_the_exact_cli_verb() {
-        let approve = waiting_on(&row(BoardPosition::PlanApproval), false, program_id());
+        let approve = waiting_on(
+            &row(BoardPosition::PlanApproval),
+            false,
+            false,
+            program_id(),
+        );
         assert_eq!(
             human_action(&approve),
             format!("mambo approve plan {PLANNING} --approver <principal>")
@@ -818,6 +905,7 @@ mod tests {
             &row(BoardPosition::AwaitingPublish {
                 execution_request_id: execution_id(),
             }),
+            false,
             false,
             program_id(),
         );
@@ -830,6 +918,7 @@ mod tests {
                 execution_request_id: execution_id(),
             }),
             false,
+            false,
             program_id(),
         );
         assert_eq!(
@@ -841,11 +930,13 @@ mod tests {
                 execution_request_id: Some(execution_id()),
             }),
             false,
+            false,
             program_id(),
         );
         assert_eq!(human_action(&merge), format!("mambo merge {EXECUTION}"));
         let exhausted = waiting_on(
             &row(BoardPosition::RetryExhausted { attempts: 2 }),
+            false,
             false,
             program_id(),
         );
@@ -864,6 +955,7 @@ mod tests {
                 resolve_request_id: execution_id(),
             }),
             false,
+            false,
             program_id(),
         );
         assert_eq!(
@@ -877,6 +969,7 @@ mod tests {
                 resolve_request_id: execution_id(),
             }),
             false,
+            false,
             program_id(),
         );
         assert_eq!(
@@ -889,6 +982,7 @@ mod tests {
                 disposition: EscalationDisposition::Rejected,
                 resolve_request_id: execution_id(),
             }),
+            false,
             false,
             program_id(),
         );
@@ -904,6 +998,7 @@ mod tests {
             machine_what(&waiting_on(
                 &row(BoardPosition::Queued { ready: true }),
                 false,
+                false,
                 program_id()
             )),
             "program dispatch sequencer (next in build order)"
@@ -911,12 +1006,13 @@ mod tests {
         let mut blocked = row(BoardPosition::Queued { ready: false });
         blocked.blocked_on = vec!["MAMBO-T-00".to_owned()];
         assert_eq!(
-            machine_what(&waiting_on(&blocked, false, program_id())),
+            machine_what(&waiting_on(&blocked, false, false, program_id())),
             "upstream merges: MAMBO-T-00"
         );
         assert_eq!(
             machine_what(&waiting_on(
                 &row(BoardPosition::Planning),
+                false,
                 false,
                 program_id()
             )),
@@ -928,6 +1024,7 @@ mod tests {
                     execution_request_id: execution_id()
                 }),
                 false,
+                false,
                 program_id()
             )),
             format!("stage agents on execution {}", short_request_id(EXECUTION))
@@ -935,6 +1032,7 @@ mod tests {
         assert!(matches!(
             waiting_on(
                 &row(BoardPosition::Merged { commit: None }),
+                false,
                 false,
                 program_id()
             ),
@@ -950,15 +1048,90 @@ mod tests {
             BoardPosition::Planning,
             BoardPosition::RetryQueued { next_attempt: 1 },
         ] {
-            let waiting = waiting_on(&row(position), true, program_id());
+            let waiting = waiting_on(&row(position), true, false, program_id());
             assert_eq!(
                 human_action(&waiting),
                 format!("mambo program resume {PROGRAM}")
             );
         }
         // Human-parked states keep their own action under pause.
-        let approve = waiting_on(&row(BoardPosition::PlanApproval), true, program_id());
+        let approve = waiting_on(&row(BoardPosition::PlanApproval), true, false, program_id());
         assert!(human_action(&approve).starts_with("mambo approve plan"));
+    }
+
+    fn rejected() -> BoardPosition {
+        BoardPosition::Escalated {
+            gate: "verify".to_owned(),
+            disposition: EscalationDisposition::Rejected,
+            resolve_request_id: execution_id(),
+        }
+    }
+
+    #[test]
+    fn a_paused_program_resting_on_rejections_is_wound_down() {
+        // The wind-down case: paused, every member rejection-terminal,
+        // merged or never started — with at least one rejection.
+        let positions = [
+            rejected(),
+            BoardPosition::RetryQueued { next_attempt: 1 },
+            BoardPosition::RetryExhausted { attempts: 2 },
+            BoardPosition::Merged { commit: None },
+            BoardPosition::Queued { ready: false },
+        ];
+        assert!(is_wound_down(true, positions.iter()));
+        // The same rests without the pause are a live program.
+        assert!(!is_wound_down(false, positions.iter()));
+        // A pause alone (no rejection anywhere) is "paused", not wound
+        // down — resuming is a real duty.
+        let fresh = [
+            BoardPosition::Queued { ready: true },
+            BoardPosition::Merged { commit: None },
+        ];
+        assert!(!is_wound_down(true, fresh.iter()));
+        assert!(!is_wound_down(true, [].iter()));
+        // Any live or human-parked member keeps the duties real.
+        for live in [
+            BoardPosition::Building {
+                execution_request_id: execution_id(),
+            },
+            BoardPosition::PlanApproval,
+            BoardPosition::Escalated {
+                gate: "verify".to_owned(),
+                disposition: EscalationDisposition::Unresolved,
+                resolve_request_id: execution_id(),
+            },
+        ] {
+            let positions = [rejected(), live];
+            assert!(!is_wound_down(true, positions.iter()));
+        }
+    }
+
+    #[test]
+    fn wound_down_waits_on_nobody() {
+        // No eternal "waiting on operator": a wound-down program's
+        // non-merged rests read wound-down, merged members are done.
+        assert!(matches!(
+            waiting_on(&row(rejected()), true, true, program_id()),
+            WaitingOn::WoundDown
+        ));
+        assert!(matches!(
+            waiting_on(
+                &row(BoardPosition::RetryQueued { next_attempt: 1 }),
+                true,
+                true,
+                program_id()
+            ),
+            WaitingOn::WoundDown
+        ));
+        assert!(matches!(
+            waiting_on(
+                &row(BoardPosition::Merged { commit: None }),
+                true,
+                true,
+                program_id()
+            ),
+            WaitingOn::Done
+        ));
     }
 
     #[test]
@@ -1041,6 +1214,7 @@ mod tests {
             program_id_short: short_request_id(PROGRAM),
             purpose: "p".to_owned(),
             paused: false,
+            wound_down: false,
             budget: "$100.00".to_owned(),
             spent: "$1.00".to_owned(),
             rows: vec![BoardRowView {
