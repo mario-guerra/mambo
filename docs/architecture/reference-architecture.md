@@ -267,3 +267,29 @@ Exempt from substitution: `docs/critiques/*` (verbatim historical
 records — they critiqued a system then named SOLO Factory); references
 to the **SOLO Protocol** (the operator's prior manual protocol, which
 keeps its name as lineage).
+
+### A3 — 2026-12-13 — Orchestration engine replaced; diagnostics plane deferred (ADR-0014)
+
+Operator-directed (T3). Two material changes after two production program
+runs, recorded in full in ADR-0014:
+
+1. **§4/§8 orchestration substrate.** Restate is replaced by a Postgres
+   run-state projection plus a single resume loop, entered through the
+   `orchestration` port boundary §11 already reserves for orchestrator
+   substitution (ADR-0001 is superseded, not rewritten). The N1 recovery
+   requirement (§8) is unchanged in meaning — control-plane restart loses
+   no accepted request — and is re-validated under the new engine by the
+   same fault-injection acceptance framing before cutover. Exactly-once
+   workflow starts move from ingress dedup to intake's durable admission
+   write. Idempotent side effects (completion reuse keyed on request,
+   stage, and attempt) bound the worst case per crash to one stage's
+   re-spend.
+2. **§9 diagnostics plane.** The OpenTelemetry trace plane (and its
+   Tempo/Jaeger backend) is deferred until a workload demonstrably needs
+   it: across every production incident to date it was consulted zero
+   times, while the audit plane (evidence store) and economics plane
+   (attribution rows) resolved all of them. §9's "three separated data
+   products" reads as two live (audit, economics) and one deferred
+   (diagnostics); OTLP export remains compiled in behind optional
+   configuration so reinstatement is config-only. The audit and economics
+   planes are untouched.
