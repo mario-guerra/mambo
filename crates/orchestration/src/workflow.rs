@@ -293,6 +293,13 @@ pub struct PlanningMachine {
 struct ResumeState {
     answered_findings_digest: String,
     measures: Vec<String>,
+    /// The fresh snapshot's first-review sentinel digests `(gate findings,
+    /// plan diff)`, stashed when the basis document overrides the gate
+    /// findings and restored once the first revise completes — so the first
+    /// critique of a resumed run sees exactly what a fresh run's first
+    /// critique sees (hill-climbing A4: gates stay blind; only the revise
+    /// stage sees the basis document).
+    first_review_sentinels: Option<(String, String)>,
 }
 
 /// Durable facts seeding a resumed planning machine (gap #74): every field
@@ -374,6 +381,7 @@ impl PlanningMachine {
             resume: Some(ResumeState {
                 answered_findings_digest: seed.answered_findings_digest,
                 measures: seed.resume_measures,
+                first_review_sentinels: None,
             }),
         })
     }
@@ -464,11 +472,19 @@ impl PlanningMachine {
         self.phase = match expected {
             StageName::IntakeClassify => Phase::Snapshot,
             StageName::ContextSnapshot => {
-                if let Some(resume) = &self.resume {
+                if let Some(resume) = &mut self.resume {
                     // Gap #74: the fresh snapshot seeded the first-review
                     // sentinel; a resumed run revises against the answered
                     // findings instead, so the override must land after the
-                    // snapshot artifacts extend the map.
+                    // snapshot artifacts extend the map. The sentinels are
+                    // stashed first: they return once the revise stage has
+                    // consumed the basis document, keeping the gates blind
+                    // (hill-climbing A4).
+                    resume.first_review_sentinels = self
+                        .artifacts
+                        .get(GATE_FINDINGS_ARTIFACT)
+                        .cloned()
+                        .zip(self.artifacts.get(PLAN_DIFF_ARTIFACT).cloned());
                     self.artifacts.insert(
                         GATE_FINDINGS_ARTIFACT.to_owned(),
                         resume.answered_findings_digest.clone(),
@@ -492,7 +508,21 @@ impl PlanningMachine {
                 }
             }
             StageName::Architect => Phase::Critique,
-            StageName::Revise => Phase::Critique,
+            StageName::Revise => {
+                // Hill-climbing A4: only the revise stage sees the basis
+                // document. Once the resumed run's first revise has consumed
+                // it, the first-review sentinels return, so the first
+                // critique's scoped re-review inputs are identical to a
+                // fresh run's — a full review with no lineage markers.
+                if let Some(resume) = &mut self.resume
+                    && let Some((findings, diff)) = resume.first_review_sentinels.take()
+                {
+                    self.artifacts
+                        .insert(GATE_FINDINGS_ARTIFACT.to_owned(), findings);
+                    self.artifacts.insert(PLAN_DIFF_ARTIFACT.to_owned(), diff);
+                }
+                Phase::Critique
+            }
             StageName::Tickets => {
                 // Gap #56: a plan containing members whose acceptance
                 // criteria cannot be satisfied by workspace commits is
@@ -1624,11 +1654,11 @@ pub fn validate_terminal_envelope(envelope: &EvidenceEnvelope) -> Result<Vec<u8>
 mod tests {
     use super::{
         EVIDENCE_SCHEMA_VERSION, Economics, EvidenceEnvelope, EvidenceOutcome, ExceptionKind,
-        OutcomeStatus, POLICY_VERSION, Phase, PlanningError, PlanningMachine, PlanningRequest,
-        PolicyRecord, Provenance, RequestEnvelope, ResolvedPlanningInvocation, RiskTier,
-        StageExecutionResult, StageKind, StageRecord, StageVerdict, VerdictKind, WORKFLOW_VERSION,
-        budget_overshoot_exceptions, ensure_expected_digest, escalated, line_diff,
-        stage_output_media_type, validate_terminal_envelope,
+        OutcomeStatus, POLICY_VERSION, Phase, PlanResumeSeed, PlanningError, PlanningMachine,
+        PlanningRequest, PolicyRecord, Provenance, RequestEnvelope, ResolvedPlanningInvocation,
+        RiskTier, StageExecutionResult, StageKind, StageRecord, StageVerdict, TrustedRuntimeConfig,
+        VerdictKind, WORKFLOW_VERSION, budget_overshoot_exceptions, ensure_expected_digest,
+        escalated, line_diff, stage_output_media_type, validate_terminal_envelope,
     };
     use chrono::{DateTime, Utc};
     use contracts::StageName;
@@ -2051,6 +2081,7 @@ mod tests {
         machine.resume = Some(super::ResumeState {
             answered_findings_digest: "sha256:answered".to_owned(),
             measures: vec!["resume-basis: HumanVerdict sha256:disposition".to_owned()],
+            first_review_sentinels: None,
         });
         let mut result = stage_result(StageName::ContextSnapshot, StageVerdict::Pass, None);
         result.record.kind = StageKind::Deterministic;
@@ -2091,6 +2122,7 @@ mod tests {
                 "resume-basis: HumanVerdict sha256:disposition".to_owned(),
                 "resume-pin: fixture/repo@feedfeedfeedfeed".to_owned(),
             ],
+            first_review_sentinels: None,
         });
         let mut result = stage_result(
             StageName::Critique,
@@ -2122,6 +2154,171 @@ mod tests {
                 "resume-pin: fixture/repo@feedfeedfeedfeed".to_owned(),
             ])
         );
+    }
+
+    /// A deterministic snapshot result shaped exactly the way
+    /// `execute_stage` returns it: repomap, source context, and BOTH
+    /// first-review sentinels seeded.
+    fn snapshot_result() -> StageExecutionResult {
+        let mut result = stage_result(StageName::ContextSnapshot, StageVerdict::Pass, None);
+        result.record.kind = StageKind::Deterministic;
+        result.record.verdict_kind = VerdictKind::PassFail;
+        for (key, digest) in [
+            ("repomap.v2", "sha256:repomap"),
+            ("source-context.v1", "sha256:source-context"),
+            ("gate-findings.v1", "sha256:first-review-findings"),
+            ("plan-diff.v1", "sha256:first-review-diff"),
+        ] {
+            result.artifacts.insert(key.to_owned(), digest.to_owned());
+        }
+        result
+    }
+
+    /// Hill-climbing A4 (plan §3): a revision take's critique input is
+    /// identical in shape to a fresh take's. The comparison surface is the
+    /// critique CONTRACT's declared inputs (what the stage can actually
+    /// read), resolved against each machine's artifact map at the first
+    /// critique: every input resolves in both, the scoped re-review inputs
+    /// are the SAME first-review sentinels (full review — no lineage
+    /// markers), only the plan under review differs, and the
+    /// rejection-basis document is visible to the revise stage ONLY.
+    #[test]
+    fn revision_take_critique_input_is_identical_in_shape_to_a_fresh_takes() {
+        // Fresh take driven to its first critique: snapshot → product GO →
+        // architect, artifacts shaped the way `execute_stage` inserts them.
+        let mut fresh = machine_at_phase(Phase::Snapshot);
+        fresh.artifacts.insert(
+            "request-envelope.v0".to_owned(),
+            "sha256:fresh-envelope".to_owned(),
+        );
+        fresh.apply(snapshot_result()).expect("snapshot applies");
+        let mut product = stage_result(StageName::Product, StageVerdict::Go, None);
+        product
+            .artifacts
+            .insert("product-brief.v1".to_owned(), "sha256:brief".to_owned());
+        fresh.apply(product).expect("product GO applies");
+        let mut architect = stage_result(StageName::Architect, StageVerdict::Report, None);
+        architect.record.verdict_kind = VerdictKind::ReportOnly;
+        architect
+            .artifacts
+            .insert("plan.v1".to_owned(), "sha256:fresh-plan".to_owned());
+        fresh.apply(architect).expect("architect applies");
+        let fresh_critique = fresh.stage_request().expect("fresh critique request");
+        assert_eq!(fresh_critique.name, StageName::Critique);
+
+        // Revision take: a machine resumed from a rejected draft's seed,
+        // through the public constructor the PlanWorkflow uses.
+        let runtime = TrustedRuntimeConfig {
+            checkout_root: PathBuf::from("/tmp/checkouts"),
+            repository_root: PathBuf::from("/tmp/repository"),
+            contract_root: PathBuf::from("/tmp/contracts"),
+            artifact_database_url: "postgres://unused/unused".to_owned(),
+        };
+        let request = PlanningRequest {
+            request: envelope_with_ticket_path("src/lib.rs"),
+            target_refs: vec!["fixture/repo@bbbbbbbbbbbbbbbb".to_owned()],
+            checkout_ref: "fixture".to_owned(),
+            context_budget_bytes: 1_000_000,
+            operator_guidance: None,
+        };
+        let seed = PlanResumeSeed {
+            plan_digest: "sha256:rejected-draft".to_owned(),
+            request_envelope_digest: "sha256:revision-envelope".to_owned(),
+            answered_findings_digest: "sha256:rejection-basis".to_owned(),
+            risk_tier: RiskTier::T0,
+            prior_model_spend_usd: 0.0,
+            resume_measures: vec![
+                "revision-basis: sha256:rejected-terminal".to_owned(),
+                "resume-pin: fixture/repo@bbbbbbbbbbbbbbbb".to_owned(),
+            ],
+        };
+        let mut revision =
+            PlanningMachine::resume(request, &runtime, seed).expect("resumed machine");
+        revision.apply(snapshot_result()).expect("snapshot applies");
+        // ONLY the revise stage sees the basis document.
+        let revise = revision.stage_request().expect("revise request");
+        assert_eq!(revise.name, StageName::Revise);
+        assert_eq!(
+            revise.artifacts.get("gate-findings.v1").map(String::as_str),
+            Some("sha256:rejection-basis"),
+            "the revise stage is briefed with the rejection basis"
+        );
+        let mut revised = stage_result(StageName::Revise, StageVerdict::Report, None);
+        revised.record.verdict_kind = VerdictKind::ReportOnly;
+        revised
+            .artifacts
+            .insert("plan.v1".to_owned(), "sha256:revised-plan".to_owned());
+        revised.artifacts.insert(
+            "plan-diff.v1".to_owned(),
+            "sha256:real-revision-diff".to_owned(),
+        );
+        revision.apply(revised).expect("revise applies");
+        let revision_critique = revision.stage_request().expect("revision critique request");
+        assert_eq!(revision_critique.name, StageName::Critique);
+
+        // The critique stage's input surface is its contract's declared
+        // inputs; read the REAL pinned contract so this test and the stage
+        // can never disagree about what critique consumes.
+        let contract: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../contracts/stages/critique.v0.json"),
+            )
+            .expect("critique contract reads"),
+        )
+        .expect("critique contract parses");
+        let input_keys: Vec<&str> = contract["inputs"]
+            .as_array()
+            .expect("contract inputs")
+            .iter()
+            .map(|input| input["artifact_ref"].as_str().expect("artifact_ref"))
+            .collect();
+        assert!(
+            input_keys.contains(&"gate-findings.v1") && input_keys.contains(&"plan-diff.v1"),
+            "the critique contract consumes the scoped re-review inputs: {input_keys:?}"
+        );
+        for key in &input_keys {
+            let fresh_digest = fresh_critique.artifacts.get(*key);
+            let revision_digest = revision_critique.artifacts.get(*key);
+            assert!(
+                fresh_digest.is_some() && revision_digest.is_some(),
+                "both machines must supply critique input {key}"
+            );
+            if *key == "plan.v1" {
+                continue; // the draft under review legitimately differs
+            }
+            assert_eq!(
+                fresh_digest, revision_digest,
+                "critique input {key} must be identical across fresh and revision takes"
+            );
+        }
+        // The scoped re-review inputs are the standard first-review
+        // sentinels: a full review, never the basis document or a
+        // revision-revealing diff.
+        assert_eq!(
+            revision_critique
+                .artifacts
+                .get("gate-findings.v1")
+                .map(String::as_str),
+            Some("sha256:first-review-findings")
+        );
+        assert_eq!(
+            revision_critique
+                .artifacts
+                .get("plan-diff.v1")
+                .map(String::as_str),
+            Some("sha256:first-review-diff")
+        );
+        // The basis document is unreachable on the critique surface, and a
+        // revision take's stage requests attribute no ancestry spend.
+        assert!(
+            !revision_critique
+                .artifacts
+                .values()
+                .any(|digest| digest == "sha256:rejection-basis"),
+            "no critique input may resolve to the rejection-basis document"
+        );
+        assert_eq!(revision_critique.prior_model_spend_usd, 0.0);
     }
 
     #[test]

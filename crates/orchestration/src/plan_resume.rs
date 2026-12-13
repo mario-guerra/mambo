@@ -1136,6 +1136,26 @@ mod tests {
         assert!(!plan_rejection_resumable(&product));
     }
 
+    /// The truth table's legacy row: terminals that never escalated — a
+    /// converged (accepted) take, or a record whose escalated status carries
+    /// no escalation block (pre-grammar legacy shapes) — are never
+    /// resumable; the lineage restarts fresh, exactly today's behavior.
+    #[test]
+    fn rejection_predicate_refuses_legacy_and_non_escalated_terminals() {
+        // A converged terminal: there is no rejection to revise against.
+        let mut converged = v0_escalated("critique", vec!["stale defect"], None, json!([]));
+        converged["outcome"]["status"] = json!("accepted");
+        converged["outcome"]["escalation"] = json!(null);
+        let converged: EvidenceEnvelope = serde_json::from_value(converged).unwrap();
+        assert!(!plan_rejection_resumable(&converged));
+        // A legacy escalated terminal recording no escalation block: the
+        // gate is unknowable, so the predicate fails closed.
+        let mut legacy = v0_escalated("critique", vec![], None, json!([]));
+        legacy["outcome"]["escalation"] = json!(null);
+        let legacy: EvidenceEnvelope = serde_json::from_value(legacy).unwrap();
+        assert!(!plan_rejection_resumable(&legacy));
+    }
+
     #[test]
     fn final_gate_findings_come_from_the_escalating_gate() {
         let critique: EvidenceEnvelope = serde_json::from_value(clarification_terminal()).unwrap();
