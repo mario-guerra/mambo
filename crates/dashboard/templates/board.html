@@ -1,0 +1,145 @@
+{#- Ticket-centric program board (dashboard rethink MVP). Every position
+    and waiting-on value is the orchestration read model's own output
+    (orchestration::program_dispatch::board) — this template renders, it
+    never derives. Q1 default: prior takes collapsed in <details>.
+    Q2 default: links out to /runs/{id}, no embedded drill-down. -#}
+{% extends "base.html" %}
+
+{% block title %}MAMBO program board{% endblock %}
+
+{% block crumb %}program board{% endblock %}
+
+{#- Noscript fallback: a 30s meta refresh keeps the board honest without
+    the polling client. -#}
+{% block refresh %}<noscript><meta http-equiv="refresh" content="30"></noscript>{% endblock %}
+
+{#- This page has no queue-depth context; keep the nav links only. -#}
+{% block navright %}
+<span class="navlinks"><a href="/">runs</a><a href="/spend">spend</a><a href="/board">board</a></span>
+{% endblock %}
+
+{% block content %}
+<div id="board" data-board-fingerprint="{{ view.fingerprint }}" data-board-program="{{ view.program_id }}">
+
+<h1>Program board</h1>
+
+{% if !view.programs.is_empty() %}
+<p class="board-picker">program:
+  {% for choice in view.programs %}
+  {% if choice.selected %}
+  <span class="pill working mono">{{ choice.label }}</span>
+  {% else %}
+  <a class="mono" href="/board?program={{ choice.request_id|urlencode_strict }}">{{ choice.label }}</a>
+  {% endif %}
+  {% endfor %}
+</p>
+{% endif %}
+
+{% if let Some(error) = view.error %}
+<div class="banner escalated">
+  <strong>board unavailable for this chain:</strong> {{ error }}
+  {% if !view.program_id.is_empty() %}
+  — <a class="mono" href="/runs/{{ view.program_id|urlencode_strict }}">run detail {{ view.program_id_short }}</a>
+  {% endif %}
+</div>
+{% else %}
+
+<dl class="board-rollup">
+  <dt>program</dt>
+  <dd><a class="mono" href="/runs/{{ view.program_id|urlencode_strict }}" title="{{ view.program_id }}">{{ view.program_id_short }}</a></dd>
+  <dt>purpose</dt>
+  <dd>{{ view.purpose }}</dd>
+  <dt>dispatch</dt>
+  <dd>{% if view.paused %}<span class="pill escalated">paused</span>{% else %}<span class="pill working">running</span>{% endif %}</dd>
+  <dt>spend</dt>
+  <dd>{{ view.spent }} of {{ view.budget }} envelope</dd>
+</dl>
+
+{% if !view.needs_move.is_empty() %}
+<div class="banner yourmove" id="needs-your-move">
+  <strong>needs your move ({{ view.needs_move.len() }})</strong>
+  <ul>
+    {% for (member, who, action) in view.needs_move %}
+    <li><span class="mono">{{ member }}</span> — {{ who }}: <code>{{ action }}</code></li>
+    {% endfor %}
+  </ul>
+</div>
+{% endif %}
+
+<h2>Tickets</h2>
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr>
+      <th>ticket</th>
+      <th>position</th>
+      <th>waiting on</th>
+      <th>take</th>
+      <th class="num">spent / budget</th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for row in view.rows %}
+    <tr>
+      <td>
+        <span class="mono">{{ row.member_id }}</span><br>
+        <span class="dim">{{ row.title }}</span>
+      </td>
+      <td>
+        <span class="pill {{ row.position_class }}">{{ row.position }}</span>
+        {% if !row.blocked_on.is_empty() %}<br><span class="dim">blocked on: {{ row.blocked_on }}</span>{% endif %}
+      </td>
+      <td>
+        {% if row.waiting_kind == "human" %}
+        <strong>{{ row.waiting_who }}</strong> — <code>{{ row.waiting_action }}</code>
+        {% else %}{% if row.waiting_kind == "stuck" %}
+        <span class="pill escalated">&#9888; stuck</span> {{ row.waiting_who }}
+        {% if !row.waiting_age.is_empty() %}<span class="dim">(last evidence {{ row.waiting_age }})</span>{% endif %}
+        {% else %}{% if row.waiting_kind == "machine" %}
+        {{ row.waiting_who }}
+        {% if !row.waiting_age.is_empty() %}<span class="dim">(last evidence {{ row.waiting_age }})</span>{% endif %}
+        {% else %}
+        <span class="dim">—</span>
+        {% endif %}{% endif %}{% endif %}
+      </td>
+      <td>
+        {% if !row.planning_request_id.is_empty() %}
+        <a class="mono" href="/runs/{{ row.planning_request_id|urlencode_strict }}" title="{{ row.planning_request_id }}">{{ row.planning_request_id_short }}</a>
+        <span class="dim">{{ row.attempt }}</span>
+        {% endif %}
+        {% if !row.prior_takes.is_empty() %}
+        <details>
+          <summary>{{ row.prior_takes.len() }} prior take{% if row.prior_takes.len() != 1 %}s{% endif %}</summary>
+          <ul>
+            {% for take in row.prior_takes %}
+            <li><a class="mono" href="/runs/{{ take.request_id|urlencode_strict }}" title="{{ take.request_id }}">{{ take.request_id_short }}</a> take {{ take.attempt }} — {{ take.state }}</li>
+            {% endfor %}
+          </ul>
+        </details>
+        {% endif %}
+      </td>
+      <td class="num">{{ row.spent }} / {{ row.budget }}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+</div>
+
+<h2>Recent activity</h2>
+{% if view.feed.is_empty() %}
+<p class="empty">No evidence recorded yet.</p>
+{% else %}
+<ul class="board-feed">
+  {% for line in view.feed %}
+  <li><span class="dim">{{ line.age }}</span> <span class="mono">{{ line.member }}</span> — {{ line.line }} <a class="mono" href="/runs/{{ line.request_id|urlencode_strict }}" title="{{ line.request_id }}">{{ line.request_id_short }}</a></li>
+  {% endfor %}
+</ul>
+{% endif %}
+
+{% endif %}
+
+<p class="dim">generated {{ view.generated_at }}</p>
+</div>
+{% endblock %}
+
+{% block script %}<script src="/assets/board.js" defer></script>{% endblock %}

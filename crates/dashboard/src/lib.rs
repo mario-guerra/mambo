@@ -16,6 +16,7 @@
 //! all-or-nothing: either read failing yields a generic 500, never a
 //! partial page.
 
+mod board;
 mod floor;
 mod heartbeat;
 mod kpi;
@@ -135,6 +136,12 @@ pub fn router(state: DashboardState) -> Router {
         .route("/ticket", get(ticket_status_page))
         .route("/progress.json", get(progress_json))
         .route("/assets/live.js", get(live_js))
+        // Dashboard rethink MVP: the ticket-centric program board —
+        // additive (new routes only), rendered from orchestration's own
+        // program-dispatch read model, polled on the same 5s pattern.
+        .route("/board", get(board::board_page))
+        .route("/board.json", get(board::board_json))
+        .route("/assets/board.js", get(board::board_js))
         // MAMBO-8-01: the factory-floor skin and its interaction layer,
         // plus the three self-hosted OFL families. Additive, GET-only,
         // embedded at build time — the binary serves every byte the

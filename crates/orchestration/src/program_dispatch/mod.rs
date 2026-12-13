@@ -22,6 +22,7 @@
 //! two live lineages are a fail-closed refusal rather than a tolerated
 //! race.
 
+pub mod board;
 pub mod driver;
 pub mod facts;
 

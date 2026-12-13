@@ -24,6 +24,7 @@ use evidence::{EvidenceRecord, EvidenceStore};
 use serde::Deserialize;
 use uuid::Uuid;
 
+use super::board::{BoardPosition, TakeFacts, position_for_decision};
 use super::{
     DispatchControl, MemberLineage, MemberLineageState, ProgramDispatchFacts,
     parse_lineage_measure, parse_park_measure,
@@ -120,6 +121,11 @@ pub struct ProgramDispatchContext {
     /// arming narration carried, so a crash-window re-submission rebuilds
     /// the same revision-shaped request.
     pub narrated_revision_bases: BTreeMap<Uuid, String>,
+    /// Narrated planning request id → that take's ClosureDecision-fidelity
+    /// board facts (dashboard rethink MVP) — produced by the SAME
+    /// [`assess_member_lineage`] call that derives the lineage state, so
+    /// the board can never disagree with the sequencer.
+    pub takes: BTreeMap<Uuid, TakeFacts>,
 }
 
 /// The durable facts of one member's newest rejected take, assessed for
@@ -313,9 +319,21 @@ pub async fn assemble_program_dispatch_facts(
     // Member id → takes in attempt order as (attempt, revision-armed,
     // rejected), the plateau-counting history.
     let mut take_history: BTreeMap<String, Vec<(u32, bool, bool)>> = BTreeMap::new();
+    let mut takes: BTreeMap<Uuid, TakeFacts> = BTreeMap::new();
     for (member_id, attempt, planning_request_id, basis) in narrated {
         let resolution = resolve_member_plan_approval(&authority, &member_id)?;
         let assessment = assess_member_lineage(pool, planning_request_id, &resolution).await?;
+        // The board read model (dashboard rethink MVP): the same
+        // assessment that derived the lineage state publishes its
+        // ClosureDecision-fidelity position, so board and sequencer can
+        // never disagree.
+        takes.insert(
+            planning_request_id,
+            TakeFacts {
+                position: assessment.position.clone(),
+                execution_request_ids: assessment.execution_request_ids.clone(),
+            },
+        );
         spend_ids.insert(planning_request_id.to_string());
         spend_ids.extend(assessment.spend_ids);
         if let Some((seq, commit)) = assessment.merge_commit
@@ -429,6 +447,7 @@ pub async fn assemble_program_dispatch_facts(
         consumed_revision_bases,
         consecutive_revision_rejections,
         narrated_revision_bases,
+        takes,
     })
 }
 
@@ -559,6 +578,13 @@ async fn attributed_spend(
 /// attributed to the program.
 struct LineageAssessment {
     state: MemberLineageState,
+    /// The take's ClosureDecision-fidelity board position, derived from
+    /// the SAME match that produced `state` (dashboard rethink MVP) —
+    /// one derivation, two fidelities.
+    position: BoardPosition,
+    /// Execution request ids in the take's lineage, oldest first — the
+    /// evidence chains that date this take's liveness on the board.
+    execution_request_ids: Vec<Uuid>,
     spend_ids: Vec<String>,
     /// The newest performed merge's `(evidence seq, commit)` when this
     /// lineage is merged, so dispatch can pin later members atop it.
@@ -592,6 +618,8 @@ async fn assess_member_lineage(
         // keyed by this same derived id, so the driver converges on it.
         return Ok(LineageAssessment {
             state: MemberLineageState::Running,
+            position: BoardPosition::Dispatched,
+            execution_request_ids: Vec::new(),
             spend_ids: Vec::new(),
             merge_commit: None,
             rejected_disposition_digest: None,
@@ -608,7 +636,15 @@ async fn assess_member_lineage(
             .then(|| escalated_terminal_bytes(&records))
             .flatten();
         return Ok(LineageAssessment {
+            // A planning-chain escalation resolves on the planning chain
+            // itself, so the board's resolve target is this request id.
+            position: BoardPosition::Escalated {
+                gate: gate.clone(),
+                disposition,
+                resolve_request_id: planning_request_id,
+            },
             state: MemberLineageState::Escalated { gate, disposition },
+            execution_request_ids: Vec::new(),
             spend_ids: Vec::new(),
             merge_commit: None,
             rejected_disposition_digest,
@@ -622,6 +658,8 @@ async fn assess_member_lineage(
         Err(_) => {
             return Ok(LineageAssessment {
                 state: MemberLineageState::Running,
+                position: BoardPosition::Planning,
+                execution_request_ids: Vec::new(),
                 spend_ids: Vec::new(),
                 merge_commit: None,
                 rejected_disposition_digest: None,
@@ -629,12 +667,13 @@ async fn assess_member_lineage(
             });
         }
     };
-    let spend_ids: Vec<String> = context
+    let execution_request_ids: Vec<Uuid> = context
         .facts
         .executions
         .iter()
-        .map(|execution| execution.request_id.to_string())
+        .map(|execution| execution.request_id)
         .collect();
+    let spend_ids: Vec<String> = execution_request_ids.iter().map(Uuid::to_string).collect();
 
     // ADR-0012's autonomy bound is stricter than the risk-tiers.v0 plan
     // table: a T2+ member's converged plan waits for a FRESH human
@@ -644,6 +683,8 @@ async fn assess_member_lineage(
     {
         return Ok(LineageAssessment {
             state: MemberLineageState::AwaitingHumanApproval,
+            position: BoardPosition::PlanApproval,
+            execution_request_ids,
             spend_ids,
             merge_commit: None,
             rejected_disposition_digest: None,
@@ -651,31 +692,49 @@ async fn assess_member_lineage(
         });
     }
 
+    let newest_execution = execution_request_ids.last().copied();
     let mut merge_commit = None;
-    let state = match closure::derive(&context.facts) {
-        Ok(ClosureDecision::Complete) => {
+    let (state, position) = match closure::derive(&context.facts) {
+        Ok(decision @ ClosureDecision::Complete) => {
             let (merged, newest) =
                 member_merge_commit(&evidence, &context.facts.executions).await?;
+            let commit = newest.as_ref().map(|(_, commit)| commit.clone());
+            let position = position_for_decision(&decision, merged, commit, newest_execution);
             if merged {
                 merge_commit = newest;
-                MemberLineageState::Merged
+                (MemberLineageState::Merged, position)
             } else {
                 // Converged and published, merge not yet recorded: the
                 // merge-policy engine owns it. Dependents stay blocked
                 // until the merge record exists.
-                MemberLineageState::Running
+                (MemberLineageState::Running, position)
             }
         }
-        Ok(ClosureDecision::EscalationParked {
-            gate, disposition, ..
-        }) => MemberLineageState::Escalated { gate, disposition },
-        Ok(_) => MemberLineageState::Running,
+        Ok(decision @ ClosureDecision::EscalationParked { .. }) => {
+            let position = position_for_decision(&decision, false, None, newest_execution);
+            let ClosureDecision::EscalationParked {
+                gate, disposition, ..
+            } = decision
+            else {
+                unreachable!("matched EscalationParked above");
+            };
+            (
+                MemberLineageState::Escalated { gate, disposition },
+                position,
+            )
+        }
+        Ok(decision) => (
+            MemberLineageState::Running,
+            position_for_decision(&decision, false, None, newest_execution),
+        ),
         Err(refusal) => {
             return Err(format!("member plan {key} has invalid lineage: {refusal}"));
         }
     };
     Ok(LineageAssessment {
         state,
+        position,
+        execution_request_ids,
         spend_ids,
         merge_commit,
         rejected_disposition_digest: None,

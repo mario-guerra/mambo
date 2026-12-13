@@ -511,10 +511,12 @@ fn the_typefaces_are_self_hosted_with_their_licenses() {
 
 /// AC7 — the route contract. Every URL the previous dashboard answered
 /// still exists, still as a GET; the three additions are static assets.
+/// The dashboard-rethink MVP adds the three program-board routes
+/// (`/board`, `/board.json`, `/assets/board.js`) — additive, GET-only.
 #[test]
 fn every_route_is_preserved_and_read_only() {
     let source = read("src/lib.rs");
-    const ROUTES: [&str; 15] = [
+    const ROUTES: [&str; 18] = [
         "\"/health\"",
         "\"/\"",
         "\"/runs/{request_id}\"",
@@ -524,6 +526,9 @@ fn every_route_is_preserved_and_read_only() {
         "\"/spend\"",
         "\"/ticket\"",
         "\"/progress.json\"",
+        "\"/board\"",
+        "\"/board.json\"",
+        "\"/assets/board.js\"",
         "\"/assets/live.js\"",
         "\"/assets/app.css\"",
         "\"/assets/floor.js\"",
