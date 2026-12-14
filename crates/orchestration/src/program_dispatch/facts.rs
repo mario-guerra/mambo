@@ -703,6 +703,7 @@ async fn assess_member_lineage(
 
     let newest_execution = execution_request_ids.last().copied();
     let mut merge_commit = None;
+    let mut rejected_disposition_digest = None;
     let (state, position) = match closure::derive(&context.facts) {
         Ok(decision @ ClosureDecision::Complete) => {
             let (merged, newest) =
@@ -722,11 +723,28 @@ async fn assess_member_lineage(
         Ok(decision @ ClosureDecision::EscalationParked { .. }) => {
             let position = position_for_decision(&decision, false, None, newest_execution);
             let ClosureDecision::EscalationParked {
-                gate, disposition, ..
+                gate,
+                disposition,
+                execution_request_id,
+                ..
             } = decision
             else {
                 unreachable!("matched EscalationParked above");
             };
+            // The rejecting rulings live on the EXECUTION chain — the
+            // operator disposed the execution's escalation there, and the
+            // planning chain never saw the document. Read the retry
+            // briefing from that chain so the next take is armed with the
+            // NEWEST rulings instead of a stale planning-era disposition.
+            // An operator kill carries no disposition and contributes
+            // nothing, leaving older rulings as the newest guidance.
+            if disposition == EscalationDisposition::Rejected {
+                let execution_records = evidence
+                    .get_by_request_id(&execution_request_id.to_string())
+                    .await
+                    .map_err(|error| error.to_string())?;
+                rejected_disposition_digest = chain_disposition_digest(&execution_records);
+            }
             (
                 MemberLineageState::Escalated { gate, disposition },
                 position,
@@ -746,7 +764,10 @@ async fn assess_member_lineage(
         execution_request_ids,
         spend_ids,
         merge_commit,
-        rejected_disposition_digest: None,
+        rejected_disposition_digest,
+        // An execution-stage rejection briefs the next take through the
+        // disposition document alone: the converged plan was never the
+        // defect, so there is no planning terminal to revise against.
         rejected_terminal: None,
     })
 }

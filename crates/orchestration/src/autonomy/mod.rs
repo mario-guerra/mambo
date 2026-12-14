@@ -496,10 +496,18 @@ pub async fn assemble_plan_facts(
     })
 }
 
+/// The synthetic gate under which an operator kill reads as a rejected
+/// escalation: the kill record is the accountable human rejection of the
+/// attempt, so the take is dead (the gap #62 shape) and ordinary
+/// retry/park accounting takes over.
+pub(crate) const OPERATOR_KILL_GATE: &str = "operator-kill";
+
 /// The durable terminal outcome of one dispatched execution: `None` while
 /// no evidence exists yet (in-doubt), `Converged` with the exact accepted
-/// result-tree digest, or `Escalated` with its gate. Any other terminal
-/// (killed, rejected) fails closed as an explicit refusal.
+/// result-tree digest, `Escalated` with its gate — including an operator
+/// kill, which reads as a rejected escalation at [`OPERATOR_KILL_GATE`].
+/// Any other terminal (rejected without escalation) fails closed as an
+/// explicit refusal.
 async fn execution_outcome(
     evidence: &EvidenceStore,
     execution_request_id: Uuid,
@@ -522,6 +530,17 @@ async fn execution_outcome(
         // Only annex narrations exist so far: the execution is in-doubt.
         return Ok(None);
     };
+    terminal_member_outcome(&history, terminal_index, execution_request_id).map(Some)
+}
+
+/// Maps one live terminal to its [`MemberOutcome`] — the pure half of
+/// [`execution_outcome`], split out so the status mapping is testable
+/// against fixture chains.
+fn terminal_member_outcome(
+    history: &[RequestRecord],
+    terminal_index: usize,
+    execution_request_id: Uuid,
+) -> Result<MemberOutcome, DriverFailure> {
     let terminal = &history[terminal_index].envelope;
     match terminal.outcome_status() {
         contracts::OutcomeStatus::Accepted => {
@@ -531,9 +550,9 @@ async fn execution_outcome(
                      result-tree.v1 measure"
                 ))
             })?;
-            Ok(Some(MemberOutcome::Converged {
+            Ok(MemberOutcome::Converged {
                 result_tree_digest: digest,
-            }))
+            })
         }
         contracts::OutcomeStatus::Escalated => {
             let gate = terminal
@@ -555,8 +574,17 @@ async fn execution_outcome(
                         _ => EscalationDisposition::Unresolved,
                     }
                 });
-            Ok(Some(MemberOutcome::Escalated { gate, disposition }))
+            Ok(MemberOutcome::Escalated { gate, disposition })
         }
+        // An operator kill appends an abandoned terminal with the recorded
+        // reason; the kill IS the accountable human rejection of this
+        // attempt. Reading it as a dead take (the gap #62 rejected shape)
+        // hands the member back to ordinary retry/park accounting instead
+        // of waiting forever on a review verdict that can never arrive.
+        contracts::OutcomeStatus::Abandoned => Ok(MemberOutcome::Escalated {
+            gate: OPERATOR_KILL_GATE.to_owned(),
+            disposition: EscalationDisposition::Rejected,
+        }),
         other => Err(DriverFailure::new(format!(
             "execution {execution_request_id} has terminal outcome {}; plan closure cannot \
              proceed past it",
@@ -1190,6 +1218,30 @@ mod tests {
         // Annex-only histories have no live terminal at all.
         let narrations = parse_request_records(&[record(1, "pending", false, None)]).unwrap();
         assert_eq!(live_terminal_index(&narrations), None);
+        // An operator kill (abandoned terminal) reads as a dead take: a
+        // rejected escalation at the operator-kill gate — never a closure
+        // refusal, which would wedge the member at dispatch-await waiting
+        // on a review verdict that can never arrive.
+        let killed = vec![
+            record(727, "pending", false, None),
+            record(728, "abandoned", false, None),
+        ];
+        let history = parse_request_records(&killed).expect("chain parses");
+        let index = live_terminal_index(&history).expect("the kill record is the terminal");
+        assert_eq!(history[index].seq, 728);
+        let outcome = terminal_member_outcome(
+            &history,
+            index,
+            Uuid::parse_str("01900000-0000-7000-8000-00000000bbbb").expect("fixture"),
+        )
+        .expect("a killed execution maps to an outcome");
+        assert_eq!(
+            outcome,
+            MemberOutcome::Escalated {
+                gate: OPERATOR_KILL_GATE.to_owned(),
+                disposition: EscalationDisposition::Rejected,
+            }
+        );
     }
 
     /// A multi-ticket plan's next dispatch re-pins atop the lineage's
