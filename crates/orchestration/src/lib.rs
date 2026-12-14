@@ -1489,7 +1489,18 @@ impl GatewayInvoker for LandedGatewayInvoker {
                 DynamicSegment::new(prompt),
             ),
             actual_input_tokens: u64::try_from(prompt.len().div_ceil(4)).unwrap_or(u64::MAX),
-            max_output_tokens: 16_384,
+            // Sized for the largest single-stage artifact: a full
+            // decomposition plan (~60KB ≈ 15K visible tokens) PLUS the
+            // reasoning tokens that OpenAI bills against the same
+            // completion cap — at reasoning_effort "high" the old 16_384
+            // ceiling truncated plans mid-document (chain-3 retry,
+            // evidence seq 668: TLA+ models cut at `"invariants`, three
+            // design-verify parse failures). The budget clamp
+            // (ADR-0006 mechanism 2) still bounds actual spend: the
+            // gateway grants min(this, affordable_output_tokens).
+            // 64_000, not 65_536: the Anthropic-path routes cap
+            // max_tokens at exactly 64_000 and reject larger requests.
+            max_output_tokens: 64_000,
             input_artifacts: self.input_artifacts.clone(),
         };
         // The runner's invoker trait is synchronous while the gateway is

@@ -229,7 +229,16 @@ fn design_manifest_instruction() -> String {
          actually checks, and every id MUST be one the requirements declare.\n\
          - Declaring `\"formal\": \"none\"` for every component is permitted when \
          it is true; the justifications are recorded as an explicit, audited \
-         skip."
+         skip.\n\
+         - Every spec MUST have a finite, small state space: bound every \
+         variable's domain through CONSTANT assignments or a state constraint \
+         in the `cfg` (no unbounded counters, sequences, or clocks). The \
+         checker kills a spec that has not reached a verdict within its time \
+         budget and the component is refused, exactly like a violation. Keep \
+         the bounds small but include the boundary values that could violate \
+         each invariant, and make every action reachable: the checker also \
+         refuses a spec whose coverage report shows an action that never \
+         fired."
     )
 }
 
