@@ -979,16 +979,50 @@ async fn latest_park_measure(
         .get_by_request_id(&program_id.to_string())
         .await
         .map_err(|error| error.to_string())?;
-    Ok(records.iter().rev().find_map(|record| {
-        let envelope: ProgramEvidenceEnvelope = serde_json::from_slice(&record.envelope).ok()?;
-        envelope
+    Ok(newest_unresolved_park(&records))
+}
+
+/// Deserialize-only probe for the park scan: a program chain interleaves
+/// program records with operator disposition-resolution records, and only
+/// the outcome's measures and disposition annex distinguish them here.
+#[derive(serde::Deserialize)]
+struct ParkProbe {
+    #[serde(default)]
+    outcome: ParkProbeOutcome,
+}
+
+#[derive(Default, serde::Deserialize)]
+struct ParkProbeOutcome {
+    #[serde(default)]
+    measures: Option<Vec<String>>,
+    #[serde(default)]
+    disposition: Option<serde_json::Value>,
+}
+
+/// The newest park measure that is still the chain's live escalated state.
+/// A disposition-resolution record newer than a park CONSUMED that park
+/// (the operator already ruled on it), so an identical later park must
+/// append fresh evidence — otherwise the re-park is silent and there is no
+/// head record for the operator's next ruling to resolve.
+fn newest_unresolved_park(records: &[evidence::EvidenceRecord]) -> Option<(i64, String)> {
+    for record in records.iter().rev() {
+        let Ok(probe) = serde_json::from_slice::<ParkProbe>(&record.envelope) else {
+            continue;
+        };
+        if probe.outcome.disposition.is_some() {
+            return None;
+        }
+        if let Some(measure) = probe
             .outcome
             .measures
             .iter()
             .flatten()
             .find(|measure| measure.starts_with(PARK_MEASURE_PREFIX))
-            .map(|measure| (record.seq, measure.clone()))
-    }))
+        {
+            return Some((record.seq, measure.clone()));
+        }
+    }
+    None
 }
 
 /// Appends one program-chain event record, inheriting provenance, policy,
@@ -1421,6 +1455,52 @@ mod tests {
         let repinned = repin(&refs, &"b".repeat(40));
         assert_eq!(repinned[0], format!("owner/repo@{}", "b".repeat(40)));
         assert_eq!(repinned[1], "malformed-no-separator");
+    }
+
+    /// A park is deduplicated only while it is the chain's live escalated
+    /// state: a disposition-resolution newer than the park CONSUMED it, so
+    /// re-parking for the same reason must append fresh evidence — the
+    /// operator's next ruling needs a head record to resolve.
+    #[test]
+    fn a_resolved_park_never_satisfies_the_park_dedup() {
+        let record = |seq: i64, measures: Option<&str>, disposition: bool| {
+            let mut outcome = serde_json::json!({"status": "escalated"});
+            if let Some(measure) = measures {
+                outcome["measures"] = serde_json::json!([measure]);
+            }
+            if disposition {
+                outcome["status"] = serde_json::json!("rejected");
+                outcome["disposition"] = serde_json::json!({
+                    "artifact_digest": format!("sha256:{}", "a".repeat(64)),
+                    "author": "operator/test",
+                    "resolves_evidence_seq": seq - 1,
+                    "resolves_record_hash": "1".repeat(64),
+                });
+            }
+            evidence::EvidenceRecord {
+                seq,
+                request_id: PROGRAM.to_owned(),
+                prev_record_hash: "0".repeat(64),
+                record_hash: "1".repeat(64),
+                envelope: serde_json::to_vec(&serde_json::json!({
+                    "schema_version": "program-evidence.v1",
+                    "request_id": PROGRAM,
+                    "outcome": outcome
+                }))
+                .unwrap(),
+            }
+        };
+        let park = format!("{PARK_MEASURE_PREFIX}retry-exhausted M-01");
+        // A live park dedups, even behind a later narration.
+        let live = vec![record(722, Some(&park), false), record(724, None, false)];
+        assert_eq!(newest_unresolved_park(&live), Some((722, park.clone())));
+        // A park consumed by a newer disposition never dedups.
+        let consumed = vec![
+            record(722, Some(&park), false),
+            record(723, None, true),
+            record(724, None, false),
+        ];
+        assert_eq!(newest_unresolved_park(&consumed), None);
     }
 
     /// A member's declared paths lead with its published ticket, then the
