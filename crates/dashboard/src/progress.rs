@@ -978,7 +978,7 @@ mod tests {
 
     #[test]
     fn budgets_come_from_the_frozen_contracts() {
-        assert_eq!(attempt_budget("critique"), Some(4));
+        assert_eq!(attempt_budget("critique"), Some(5));
         assert_eq!(attempt_budget("happy-gate"), Some(3));
         assert_eq!(attempt_budget("review"), Some(3));
         assert_eq!(attempt_budget("test"), Some(2));
@@ -1079,7 +1079,7 @@ mod tests {
 
     /// Fixture 1 (§3): a planning run mid-critique with one hold — the
     /// critique segment is amber, pulsing, counts its hold and shows the
-    /// attempt counter against the contract budget of 4.
+    /// attempt counter against the contract budget of 5.
     #[test]
     fn planning_run_mid_critique_with_one_hold() {
         let summary = summary("plan", Queue::InFlight, SubStatus::Planning, BASE + 600);
@@ -1093,8 +1093,8 @@ mod tests {
         let critique = seg(&view, "critique");
         assert_eq!(critique.state, "held");
         assert!(critique.pulse, "the frontier segment pulses");
-        assert_eq!(critique.label, "1/4 · 1 hold");
-        assert!(critique.title.contains("attempt 1 of 4"));
+        assert_eq!(critique.label, "1/5 · 1 hold");
+        assert!(critique.title.contains("attempt 1 of 5"));
         assert!(critique.title.contains("1 hold"));
         for pending in ["pm", "tickets", "happy-gate", "product"] {
             assert_eq!(seg(&view, pending).state, "pending");

@@ -22,7 +22,8 @@ precede the architect. Then the loop is
 A revised plan always returns to critique; there is no `revise -> happy-gate`
 edge. Happy-gate is entered only after critique returns GO. A critique HOLD
 routes to revise, and a happy-gate HOLD routes to revise; each gate bounds its
-own re-entries with `max_loops: 3`, after which the workflow escalates.
+own re-entries with its contract's `max_loops` (critique 5, happy-gate 3),
+after which the workflow escalates.
 
 Critique and happy-gate pin the `strong` model tier, distinct from the
 `standard` tier pinned by architect and revise, and both declare

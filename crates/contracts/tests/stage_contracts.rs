@@ -205,8 +205,11 @@ fn planning_loop_gates_route_to_revise_with_independent_model_tiers() {
             "{evaluator} must declare evaluator independence"
         );
         assert_eq!(contract["verdict_spec"]["route_on_hold"], "revise");
-        // E2-06: critique gets one extra loop; happy-gate keeps the original cap.
-        let expected_loops = if evaluator == "critique" { 4 } else { 3 };
+        // E2-06 gave critique one extra loop over happy-gate's cap; the
+        // Rehearsal v3 decomposition takes (seq 659) showed defect sets
+        // converging monotonically but plateauing one round short, so the
+        // operator approved a second extra loop.
+        let expected_loops = if evaluator == "critique" { 5 } else { 3 };
         assert_eq!(contract["verdict_spec"]["max_loops"], expected_loops);
 
         // E2-08 convergence wiring: evaluators publish their findings for the

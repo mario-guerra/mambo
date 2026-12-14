@@ -5930,8 +5930,8 @@ mod tests {
             "the held frontier is a refusal dot"
         );
         assert!(
-            html.contains("attempt 1 of 4"),
-            "attempt counter against budget 4 stays in the dot tooltip"
+            html.contains("attempt 1 of 5"),
+            "attempt counter against budget 5 stays in the dot tooltip"
         );
         assert!(html.contains("1 hold"), "hold count is visible");
         assert!(
