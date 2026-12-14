@@ -1,0 +1,37 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/*
+ * Rehearsal v3 readiness-foundation design tokens. Every color used
+ * anywhere in this product is defined once here as a CSS custom property;
+ * Tailwind's theme (see tailwind.config.ts) only references these
+ * properties. No raw UI hex value is introduced outside this file. The
+ * font family is a locally bundled system-font stack only -- no remote
+ * font is fetched at build or runtime.
+ */
+:root {
+  --color-bg: #0a1018;
+  --color-surface: #11192a;
+  --color-border: #2a3a52;
+  --color-text: #e7edf6;
+  --color-text-muted: #8da0bd;
+  --color-danger: #e0665f;
+
+  --font-sans: system-ui, -apple-system, "Segoe UI", sans-serif;
+
+  --radius-md: 8px;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background: var(--color-bg);
+  color: var(--color-text);
+  font-family: var(--font-sans);
+}
+
+* {
+  box-sizing: border-box;
+}
