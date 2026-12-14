@@ -228,6 +228,29 @@ fn break_process_group(child: &mut std::process::Child) {
     let _ = child.kill();
 }
 
+/// Composes the no-verdict checker error, appending a diagnostic hint for
+/// TLC failure modes whose raw message reliably misleads the revise loop.
+/// The known case: an unparenthesized `IF/THEN/ELSE` in a primed-variable
+/// assignment swallows every following `/\` conjunct into the ELSE branch,
+/// so TLC reports the swallowed assignments as "not assigned" even though
+/// they are present in the action text.
+fn no_verdict_detail(status: Option<i32>, transcript: &str) -> String {
+    let mut detail = format!(
+        "the pinned checker exited {} without a verdict:\n{transcript}",
+        status.map_or_else(|| "on a signal".to_owned(), |code| code.to_string())
+    );
+    if transcript.contains("not completely specified by action") {
+        detail.push_str(
+            "\n\nHint: if the named action does assign the listed variables, check for an \
+             unparenthesized IF/THEN/ELSE inside the action: the ELSE branch extends as far \
+             right as possible and swallows every following /\\ conjunct, so those assignments \
+             parse as part of the ELSE expression. Wrap the whole IF expression in parentheses, \
+             e.g. `x' = (IF guard THEN a ELSE b) /\\ y' = y`.",
+        );
+    }
+    detail
+}
+
 impl DesignChecker for PinnedTlcChecker {
     fn check(&mut self, component: &str, spec: &ComponentSpec) -> Result<CheckerOutcome, String> {
         let spec_dir = self
@@ -252,10 +275,7 @@ impl DesignChecker for PinnedTlcChecker {
                     holds: false,
                     transcript,
                 }),
-                other => Err(format!(
-                    "the pinned checker exited {} without a verdict:\n{transcript}",
-                    other.map_or_else(|| "on a signal".to_owned(), |code| code.to_string())
-                )),
+                other => Err(no_verdict_detail(other, &transcript)),
             });
         let _ = std::fs::remove_dir_all(&spec_dir);
         outcome
@@ -850,5 +870,21 @@ mod tests {
             "the budget bounds the wall clock"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The incomplete-successor TLC failure carries the IF/THEN/ELSE
+    /// precedence hint; other no-verdict failures stay verbatim.
+    #[test]
+    fn incomplete_successor_failures_carry_the_precedence_hint() {
+        let hinted = super::no_verdict_detail(
+            Some(1),
+            "Error: Successor state is not completely specified by action Complete of the \
+             next-state relation. The following variables are not assigned: head.",
+        );
+        assert!(hinted.contains("exited 1 without a verdict"), "{hinted}");
+        assert!(hinted.contains("unparenthesized IF/THEN/ELSE"), "{hinted}");
+
+        let plain = super::no_verdict_detail(Some(1), "Parsing or semantic analysis failed.");
+        assert!(!plain.contains("IF/THEN/ELSE"), "{plain}");
     }
 }
