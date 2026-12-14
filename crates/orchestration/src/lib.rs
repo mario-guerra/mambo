@@ -41,7 +41,7 @@ use evidence::{
 use model_gateway::{
     ContextArtifactUsage, ContextSegment, DynamicSegment, Gateway, GatewayError, GatewayRequest,
     NoopSpanSink, OpenAiCompatibleClient, PostgresAttributionStore, PostgresDailySpendLedger,
-    PromptAssembly, RoutingTable, SchemaSegment, StageBudget, StaticSegment,
+    PromptAssembly, ProviderError, RoutingTable, SchemaSegment, StageBudget, StaticSegment,
 };
 use planning_transcripts::{PlanningTranscriptTee, TranscribingGateway};
 #[cfg(feature = "restate-endpoint")]
@@ -1460,6 +1460,15 @@ fn route_class(contract: &StageContract) -> Result<String, String> {
         ))
     }
 }
+/// Backoff schedule between transport-class retry attempts of one
+/// planning-stage gateway invocation: four attempts total, ~65s of
+/// cumulative waiting, sized to ride out a provider endpoint blip
+/// without stalling a stage for minutes.
+const TRANSPORT_RETRY_BACKOFF: [std::time::Duration; 3] = [
+    std::time::Duration::from_secs(5),
+    std::time::Duration::from_secs(15),
+    std::time::Duration::from_secs(45),
+];
 struct LandedGatewayInvoker {
     gateway: Gateway,
     handle: tokio::runtime::Handle,
@@ -1507,8 +1516,34 @@ impl GatewayInvoker for LandedGatewayInvoker {
         // async; this landed bridge parks the worker (block_in_place) before
         // re-entering the runtime so the multi-thread Restate executor never
         // deadlocks. It exists only here, at the gateway boundary.
-        let reply =
-            tokio::task::block_in_place(|| self.handle.block_on(self.gateway.invoke(request)));
+        //
+        // Transport-class provider failures (connection refused, DNS, a
+        // provider endpoint blip, timeouts) are retried with bounded
+        // backoff before surfacing: a planning-stage invocation failure
+        // abandons the whole decomposition dispatch (chain 8, evidence
+        // seq 686 — one `error sending request` at the architect stage
+        // terminated the run with zero spend). A failed attempt records
+        // no spend, and each retry re-enters the gateway's own budget
+        // admission, so the ADR-0006 clamp still bounds every attempt.
+        // All other errors surface unchanged on first occurrence.
+        let reply = tokio::task::block_in_place(|| {
+            let mut backoff = TRANSPORT_RETRY_BACKOFF.iter();
+            loop {
+                let outcome = self.handle.block_on(self.gateway.invoke(request.clone()));
+                match outcome {
+                    Err(GatewayError::Provider(
+                        error @ (ProviderError::Transport(_) | ProviderError::Timeout),
+                    )) => {
+                        if let Some(delay) = backoff.next() {
+                            std::thread::sleep(*delay);
+                        } else {
+                            break Err(GatewayError::Provider(error));
+                        }
+                    }
+                    other => break other,
+                }
+            }
+        });
         match reply {
             Ok(response) => {
                 let output = response.response().content.clone();
