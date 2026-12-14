@@ -83,6 +83,16 @@ while IFS= read -r member; do
     cp "${member_manifest}" "${SKELETON_DIR}/${member}/Cargo.toml"
     : > "${SKELETON_DIR}/${member}/src/lib.rs"
     printf 'fn main() {}\n' > "${SKELETON_DIR}/${member}/src/main.rs"
+    # Stub every explicit [[bin]]/[[example]] path target too (e.g. the
+    # orchestration engine bin): cargo refuses to plan a build whose
+    # declared target files are missing, and the generic src/main.rs stub
+    # covers only the default bin.
+    while IFS= read -r target_path; do
+        [[ -n "${target_path}" ]] || continue
+        mkdir -p "${SKELETON_DIR}/${member}/$(dirname "${target_path}")"
+        printf 'fn main() {}\n' > "${SKELETON_DIR}/${member}/${target_path}"
+    done < <(awk '/^\[\[(bin|example)\]\]/{intarget=1;next} /^\[/{intarget=0} intarget' "${member_manifest}" \
+        | sed -n 's/^path = "\(.*\)"$/\1/p')
     # Copy convention-discovered build.rs verbatim (no member declares a
     # `build = ...` path override): these scripts shell out to `git` with
     # no [build-dependencies], so including them keeps the baked graph's
