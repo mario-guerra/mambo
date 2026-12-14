@@ -440,9 +440,17 @@ mod tests {
     }
 
     #[test]
-    fn shipped_table_has_one_route_per_probabilistic_stage_all_low_effort() {
+    fn shipped_table_has_one_route_per_probabilistic_stage_with_ruled_efforts() {
         let table: RoutingTable = SHIPPED_TABLE.parse().expect("shipped table parses");
-        for class in ["architect", "critique", "happy-gate", "revise", "tickets"] {
+        // 2026-12-13 operator ruling: the authoring routes (architect,
+        // revise) run at high effort after three v3 decomposition takes
+        // showed low-effort authoring losing whack-a-mole to the strong
+        // critique; every other planning route keeps the low default.
+        for class in ["architect", "revise"] {
+            let route = table.route(class).expect("per-stage route");
+            assert_eq!(route.reasoning_effort, "high", "{class} authors at high");
+        }
+        for class in ["critique", "happy-gate", "tickets"] {
             let route = table.route(class).expect("per-stage route");
             assert_eq!(route.reasoning_effort, "low", "{class} stays at low");
         }

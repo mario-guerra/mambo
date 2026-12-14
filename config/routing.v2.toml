@@ -139,23 +139,38 @@ cached_input_usd_per_token = 0.0000004
 output_usd_per_token = 0.000016
 expected_case_usd = 0.15
 
+# 2026-12-13 operator ruling (authorized by operator/mario-guerra),
+# exercising the 2026-11-19 reserved right to raise effort per route:
+# architect and revise move to reasoning_effort = "high". Three
+# consecutive Rehearsal v3 decomposition takes exhausted their critique
+# budgets (evidence seq 652, 659, and the retry at 6 holds) in a
+# whack-a-mole pattern: each low-effort revision fixed the named defects
+# while introducing new ones (vacuous TLA+ models, then transient
+# invariant violations, then an unreachable retry path and a
+# self-contradictory replay contract). The strong-tier critique found
+# real defects every round; the authoring stages are the binding
+# constraint. Same isolated-variable precedent as the 2026-12-03
+# builder-model swap. expected_case_usd raised with the effort bump
+# pending ADR-0006 recalibration.
 [routes.architect]
 provider = "openai-compatible"
 model = "gpt-5.6-terra"
+reasoning_effort = "high"
 min_useful_output_tokens = 128
 input_usd_per_token = 0.000004
 cached_input_usd_per_token = 0.0000004
 output_usd_per_token = 0.000016
-expected_case_usd = 0.30
+expected_case_usd = 0.60
 
 [routes.revise]
 provider = "openai-compatible"
 model = "gpt-5.6-terra"
+reasoning_effort = "high"
 min_useful_output_tokens = 128
 input_usd_per_token = 0.000004
 cached_input_usd_per_token = 0.0000004
 output_usd_per_token = 0.000016
-expected_case_usd = 0.30
+expected_case_usd = 0.60
 
 [routes.tickets]
 provider = "openai-compatible"
