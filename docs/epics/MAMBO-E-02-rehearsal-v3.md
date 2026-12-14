@@ -70,8 +70,8 @@ load-bearing.
 ## Architect guidance (binding; from program 01a2716e escalations)
 
 Prior decompositions of this epic escalated at the critique gate across
-five program chains (01a2716e, 01a271a1, 01a27206, 01a27259, 01a2727f).
-These rulings are binding on the next decomposition:
+six program chains (01a2716e, 01a271a1, 01a27206, 01a27259, 01a2727f,
+01a27288). These rulings are binding on the next decomposition:
 
 1. **Formal models must exercise failure paths.** A model whose constants
    or state domains make violating states unreachable (e.g. a request
@@ -129,6 +129,14 @@ These rulings are binding on the next decomposition:
    documentation of the required settings and operator procedure, and
    deterministic tests for check and gate — no live credentials in any
    committed acceptance path (chain-5 PRD defect, evidence seq 677/678).
+9. **No live capture before provider verification.** Every journey and
+   acceptance criterion must order the provider-contract and
+   configuration gates strictly before any browser media acquisition:
+   `getUserMedia`/`getDisplayMedia` (and any permission prompt that can
+   create live tracks) may run only after supported-and-fresh provider
+   verification passes. Unsupported or unverifiable providers are
+   rejected before any capture exists (chain-6 PRD defect, evidence
+   seq 679).
 
 ## Constraints for decomposition
 
