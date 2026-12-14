@@ -3205,6 +3205,23 @@ pub async fn resolve_escalation_inner(
              ticket instead"
         )));
     }
+    // A plain accept on a plan clarification escalation records a
+    // resolution that resolves nothing (gap #74): the dispatch read model
+    // holds an accepted critique-gate escalation forever and no resume is
+    // armed, so the member bricks silently. Fail closed before any write —
+    // the operator either answers in place or rejects with guidance.
+    if decision == EscalationDecision::Accept
+        && !answer_clarifications
+        && plain_accept_bricks_clarification(&latest)
+    {
+        return Err(CommandFailure::new(
+            "accepting a plan clarification escalation without --answer-clarifications \
+             records a resolution that resolves nothing: no resume is armed and the \
+             member parks forever. Re-run with --answer-clarifications to resume the \
+             plan with this document as the answers, or reject to arm a fresh take \
+             briefed with it",
+        ));
+    }
     // Answer eligibility (gap #74): the flag applies only to escalated plan
     // terminals at the critique gate whose defects carry the
     // needs-clarification marker, and every durable fact the resume
@@ -3670,6 +3687,20 @@ fn clarification_resolved_escalation(
         .is_some_and(|envelope| {
             orchestration::plan_resume::plan_clarification_escalation(&envelope)
         })
+}
+
+/// True when the chain's latest record is a plan clarification escalation,
+/// so a plain accept (no `--answer-clarifications`) would record a
+/// resolution that resolves nothing: the dispatch read model holds an
+/// accepted critique-gate escalation forever and no resume is armed
+/// (gap #74). The resolve verb fails closed on this before any write.
+fn plain_accept_bricks_clarification(latest: &LatestEnvelope) -> bool {
+    match latest {
+        LatestEnvelope::V0(envelope) => {
+            orchestration::plan_resume::plan_clarification_escalation(envelope)
+        }
+        _ => false,
+    }
 }
 
 /// Enqueues the durable answer-in-place planning resume (gap #74). The
@@ -9911,6 +9942,39 @@ actions = ["append-evidence"]
         assert!(!clarification_resolved_escalation(&[plain], 7));
         let v2 = grant_probe_record(7, None);
         assert!(!clarification_resolved_escalation(&[v2], 7));
+    }
+
+    /// Gap #74 foot-gun guard: a plain accept bricks only when the latest
+    /// record is a plan clarification escalation; plain critique
+    /// exhaustion and non-v0 records resolve normally.
+    #[test]
+    fn plain_accept_bricks_only_a_plan_clarification_escalation() {
+        use super::plain_accept_bricks_clarification;
+        let clarification = seeded_v0_record(
+            7,
+            "escalated",
+            Some(json!({
+                "gate": "critique",
+                "iterations": 4,
+                "defects": ["DEFECT: needs-clarification: AC2 is ambiguous"]
+            })),
+        );
+        let latest = LatestEnvelope::parse(&clarification.envelope).unwrap();
+        assert!(plain_accept_bricks_clarification(&latest));
+        let plain = seeded_v0_record(
+            7,
+            "escalated",
+            Some(json!({
+                "gate": "critique",
+                "iterations": 4,
+                "defects": ["DEFECT: the plan omits rollback"]
+            })),
+        );
+        let latest = LatestEnvelope::parse(&plain.envelope).unwrap();
+        assert!(!plain_accept_bricks_clarification(&latest));
+        let v2 = grant_probe_record(7, None);
+        let latest = LatestEnvelope::parse(&v2.envelope).unwrap();
+        assert!(!plain_accept_bricks_clarification(&latest));
     }
 
     /// A declared-v0 evidence record with the given outcome status and
