@@ -357,6 +357,26 @@ pub(crate) struct ProgramChoiceView {
     pub(crate) selected: bool,
 }
 
+/// One planning-plane run of the selected program family — the PRD chain
+/// or a decomposition take, rendered verbatim from its `run_state` row.
+/// This lane exists because everything before Gate D has no ticket-board
+/// representation: without it a chain mid-PRD or mid-decomposition shows
+/// only "no ratified program-authority record".
+pub(crate) struct PlanningRowView {
+    /// Human name for the run key's role in the family (pure suffix
+    /// mapping, never a derivation): "PRD", "PRD retry 1",
+    /// "decomposition", "decomposition rework 1".
+    pub(crate) label: String,
+    pub(crate) run_key: String,
+    pub(crate) workflow: String,
+    pub(crate) status: String,
+    pub(crate) step: String,
+    /// Pill class for the status/step pair.
+    pub(crate) state_class: &'static str,
+    /// Relative age of the row's last transition (`updated_at`).
+    pub(crate) age: String,
+}
+
 /// The complete board page view. `error` renders an honest failure block
 /// (e.g. "no ratified program-authority record") instead of a guessed
 /// board — the read model fails closed and so does the page.
@@ -375,6 +395,9 @@ pub(crate) struct BoardView {
     pub(crate) needs_move: Vec<(String, String, String)>,
     pub(crate) feed: Vec<FeedLineView>,
     pub(crate) programs: Vec<ProgramChoiceView>,
+    /// The pre-Gate-D planning plane (PRD chain + decomposition takes),
+    /// shown whether or not a ratified ticket board exists.
+    pub(crate) planning: Vec<PlanningRowView>,
     pub(crate) error: Option<String>,
     pub(crate) fingerprint: String,
     pub(crate) generated_at: String,
@@ -414,6 +437,88 @@ const FEED_SQL: &str = "SELECT request_id::text AS request_id, envelope, \
      (EXTRACT(epoch FROM inserted_at) * 1000000)::bigint AS inserted_us \
      FROM evidence_records WHERE request_id::text = ANY($1) \
      ORDER BY seq DESC LIMIT $2";
+
+/// Every run of the selected program family: the program chain itself
+/// plus suffixed planning runs (`--prd-retry-N`, `--decomposition-N`,
+/// `--decomposition-retry-N`), dispatch order.
+const PLANNING_SQL: &str = "SELECT run_key, workflow, status, step, \
+     (EXTRACT(epoch FROM updated_at) * 1000000)::bigint AS updated_us \
+     FROM run_state WHERE run_key = $1 OR run_key LIKE $1 || '--%' \
+     ORDER BY enqueued_at";
+
+/// Names a planning run key's role in its program family — a pure suffix
+/// mapping of the engine's own run-key conventions, never a derivation.
+fn planning_label(run_key: &str, program_id: &str) -> String {
+    let Some(suffix) = run_key
+        .strip_prefix(program_id)
+        .and_then(|rest| rest.strip_prefix("--"))
+    else {
+        return "PRD".to_owned();
+    };
+    if let Some(n) = suffix.strip_prefix("prd-retry-") {
+        return format!("PRD retry {n}");
+    }
+    if let Some(n) = suffix.strip_prefix("decomposition-retry-") {
+        return format!("decomposition rework {n}");
+    }
+    if suffix.strip_prefix("decomposition-").is_some() {
+        return "decomposition".to_owned();
+    }
+    suffix.to_owned()
+}
+
+/// Pill class for a planning run's status/step pair. Non-terminal
+/// machine work renders as working; anything a human owes or that rests
+/// at a failure terminal renders as escalated; clean terminals as done.
+fn planning_state_class(status: &str, step: &str) -> &'static str {
+    match status {
+        "in_flight" => "working",
+        "awaiting_human" | "parked" => "escalated",
+        _ => {
+            if ["escalated", "abandoned", "exhausted", "failed"]
+                .iter()
+                .any(|word| step.contains(word))
+            {
+                "escalated"
+            } else {
+                "done"
+            }
+        }
+    }
+}
+
+/// Fetches the planning lane for one program family (see
+/// [`PLANNING_SQL`]). Rendered verbatim: label, workflow, status, step,
+/// last-transition age.
+async fn planning_rows(
+    pool: &PgPool,
+    program_id: &str,
+    now: DateTime<Utc>,
+) -> Result<Vec<PlanningRowView>, sqlx::Error> {
+    let rows = sqlx::query(PLANNING_SQL)
+        .bind(program_id)
+        .fetch_all(pool)
+        .await?;
+    let mut lane = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let run_key: String = row.try_get("run_key")?;
+        let workflow: String = row.try_get("workflow")?;
+        let status: String = row.try_get("status")?;
+        let step: String = row.try_get("step")?;
+        let us: i64 = row.try_get("updated_us")?;
+        lane.push(PlanningRowView {
+            label: planning_label(&run_key, program_id),
+            state_class: planning_state_class(&status, &step),
+            age: DateTime::from_timestamp_micros(us)
+                .map_or_else(String::new, |at| relative_age(now, at)),
+            run_key,
+            workflow,
+            status,
+            step,
+        });
+    }
+    Ok(lane)
+}
 
 async fn evidence_newest(
     pool: &PgPool,
@@ -538,6 +643,11 @@ fn board_fingerprint(view: &BoardView) -> String {
         line.request_id.hash(&mut hasher);
         line.line.hash(&mut hasher);
     }
+    for run in &view.planning {
+        run.run_key.hash(&mut hasher);
+        run.status.hash(&mut hasher);
+        run.step.hash(&mut hasher);
+    }
     format!("{:016x}", hasher.finish())
 }
 
@@ -605,6 +715,7 @@ async fn assemble_view(
             needs_move: Vec::new(),
             feed: Vec::new(),
             programs,
+            planning: Vec::new(),
             error: Some("no program runs recorded yet".to_owned()),
             fingerprint: String::new(),
             generated_at: ts(&now),
@@ -613,13 +724,20 @@ async fn assemble_view(
         return Ok(view);
     };
 
+    // The planning plane renders for every selected program — before
+    // Gate D it is the ONLY live representation of the chain.
+    let planning = planning_rows(&state.pool, &program_id.to_string(), now)
+        .await
+        .map_err(|error| Box::new(database_error_page(&RunsError::Database(error))))?;
+
     // The read model — the dispatch sequencer's own derivation chain.
     let artifacts = ArtifactStore::new(state.pool.clone());
     let board = match assemble_program_board(&state.pool, &artifacts, program_id).await {
         Ok(board) => board,
         Err(message) => {
             // Fail closed and say so: an honest error block, never a
-            // guessed board.
+            // guessed board — with the planning lane still shown, so a
+            // pre-ratification chain is visible rather than a bare error.
             let mut view = BoardView {
                 program_id: program_id.to_string(),
                 program_id_short: short_request_id(&program_id.to_string()),
@@ -632,6 +750,7 @@ async fn assemble_view(
                 needs_move: Vec::new(),
                 feed: Vec::new(),
                 programs,
+                planning,
                 error: Some(message),
                 fingerprint: String::new(),
                 generated_at: ts(&now),
@@ -641,7 +760,7 @@ async fn assemble_view(
         }
     };
 
-    view_of_board(state, &board, programs, now).await
+    view_of_board(state, &board, programs, planning, now).await
 }
 
 /// Renders an assembled [`ProgramBoard`] plus its presentational rollups.
@@ -649,6 +768,7 @@ async fn view_of_board(
     state: &DashboardState,
     board: &ProgramBoard,
     programs: Vec<ProgramChoiceView>,
+    planning: Vec<PlanningRowView>,
     now: DateTime<Utc>,
 ) -> Result<BoardView, Box<Response>> {
     // Every chain the board's liveness/feed/spend reads: the program
@@ -769,6 +889,7 @@ async fn view_of_board(
         needs_move,
         feed,
         programs,
+        planning,
         error: None,
         fingerprint: String::new(),
         generated_at: ts(&now),
@@ -1237,6 +1358,7 @@ mod tests {
             needs_move: Vec::new(),
             feed: Vec::new(),
             programs: Vec::new(),
+            planning: Vec::new(),
             error: None,
             fingerprint: String::new(),
             generated_at: "2026-01-01T00:00:00Z".to_owned(),
@@ -1253,6 +1375,67 @@ mod tests {
         aged.rows[0].waiting_age = "3m ago".to_owned();
         aged.generated_at = "2026-01-01T00:01:00Z".to_owned();
         assert_eq!(base, board_fingerprint(&aged));
+        // A planning-lane transition IS material: the lane must repaint
+        // when a run's status or step moves.
+        let mut planned = view("Building", "stage agents");
+        planned.planning.push(PlanningRowView {
+            label: "decomposition".to_owned(),
+            run_key: format!("{PROGRAM}--decomposition-1"),
+            workflow: "program-decomposition".to_owned(),
+            status: "in_flight".to_owned(),
+            step: "enqueued".to_owned(),
+            state_class: "working",
+            age: "1m ago".to_owned(),
+        });
+        let planned_base = board_fingerprint(&planned);
+        assert_ne!(base, planned_base);
+        planned.planning[0].step = "decomposition-escalated".to_owned();
+        assert_ne!(planned_base, board_fingerprint(&planned));
+        // But its rendered age is presentational only.
+        planned.planning[0].step = "enqueued".to_owned();
+        planned.planning[0].age = "9m ago".to_owned();
+        assert_eq!(planned_base, board_fingerprint(&planned));
+    }
+
+    /// The planning lane's label and pill class are pure mappings of the
+    /// engine's run-key and status/step conventions.
+    #[test]
+    fn planning_rows_name_run_keys_and_classify_states() {
+        assert_eq!(planning_label(PROGRAM, PROGRAM), "PRD");
+        assert_eq!(
+            planning_label(&format!("{PROGRAM}--prd-retry-1"), PROGRAM),
+            "PRD retry 1"
+        );
+        assert_eq!(
+            planning_label(&format!("{PROGRAM}--decomposition-1"), PROGRAM),
+            "decomposition"
+        );
+        assert_eq!(
+            planning_label(&format!("{PROGRAM}--decomposition-retry-1"), PROGRAM),
+            "decomposition rework 1"
+        );
+        // Unknown suffixes render verbatim — never guessed.
+        assert_eq!(
+            planning_label(&format!("{PROGRAM}--surprise-2"), PROGRAM),
+            "surprise-2"
+        );
+
+        assert_eq!(planning_state_class("in_flight", "enqueued"), "working");
+        assert_eq!(planning_state_class("awaiting_human", "any"), "escalated");
+        assert_eq!(planning_state_class("parked", "any"), "escalated");
+        assert_eq!(
+            planning_state_class("terminal", "decomposition-escalated"),
+            "escalated"
+        );
+        assert_eq!(
+            planning_state_class("terminal", "decomposition-abandoned"),
+            "escalated"
+        );
+        assert_eq!(planning_state_class("terminal", "program-pending"), "done");
+        assert_eq!(
+            planning_state_class("terminal", "decomposition-planned"),
+            "done"
+        );
     }
 
     #[test]

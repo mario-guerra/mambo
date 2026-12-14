@@ -34,9 +34,45 @@
 </p>
 {% endif %}
 
+{% if !view.planning.is_empty() %}
+<h2>Planning</h2>
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr>
+      <th>phase</th>
+      <th>workflow</th>
+      <th>state</th>
+      <th>last transition</th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for run in view.planning %}
+    <tr>
+      <td>
+        <strong>{{ run.label }}</strong><br>
+        <span class="dim mono" title="{{ run.run_key }}">{{ run.run_key }}</span>
+      </td>
+      <td><span class="mono">{{ run.workflow }}</span></td>
+      <td>
+        <span class="pill {{ run.state_class }}">{{ run.status }}</span>
+        <span class="mono">{{ run.step }}</span>
+      </td>
+      <td><span class="dim">{{ run.age }}</span></td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+</div>
+{% endif %}
+
 {% if let Some(error) = view.error %}
-<div class="banner escalated">
+<div class="banner {% if view.planning.is_empty() %}escalated{% endif %}">
+  {% if !view.planning.is_empty() %}
+  <strong>no ticket board yet:</strong> {{ error }} — tickets appear after the plan is ratified at Gate&nbsp;D; the planning lane above is this chain's live state.
+  {% else %}
   <strong>board unavailable for this chain:</strong> {{ error }}
+  {% endif %}
   {% if !view.program_id.is_empty() %}
   — <a class="mono" href="/runs/{{ view.program_id|urlencode_strict }}">run detail {{ view.program_id_short }}</a>
   {% endif %}
