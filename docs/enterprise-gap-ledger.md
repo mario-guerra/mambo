@@ -831,3 +831,62 @@ continuous supervision, and orders a dogfood run to prove it — the
 next open ticket is submitted to the pipeline itself rather than an
 operator-dispatched lane. Operator-minutes per merged ticket is the
 number under test.
+
+## Gap #105 — Member dispatch is strictly serial even where the ticket DAG permits parallelism (2026-12-14)
+
+**Observed:** Program chain MAMBO-69249 (rehearsal v3, 9 members).
+After member 01 merged (`bf3cb248`), members 03 and 04 both depend
+only on 02 and could run concurrently once it lands; instead the
+program dispatcher will run them one at a time. The dispatch queue
+models at most one in-flight member
+(`program_dispatch/driver.rs`: `in_flight: Option<(String, Uuid)>`),
+so sibling eligibility in the decomposed DAG is never exploited. On
+this chain the serial penalty is roughly four member-slots of wall
+clock across the 03‖04 and 05–08 windows.
+
+**Why serial was right for v1:** every member pins the delivery-trunk
+head and merges back to the same trunk. Under serial dispatch each
+member is planned, built, reviewed, and tested against the exact tree
+it lands on — the evidence chain's result-tree attestation is airtight
+and pin staleness cannot occur between siblings. The 2026-12-14
+shakedown spent a full day exterminating one stale-pin class
+(publication-branch topology); parallel merges would have multiplied
+that class, not shrunk it.
+
+**What batch parallelism actually requires (not git mechanics —
+sandboxes already give every member an isolated checkout):**
+
+1. **Batch eligibility proof.** The decomposition already declares
+   deliverable paths per ticket; the scheduler batches siblings only
+   when their declared path sets are disjoint (shared manifests such
+   as a product `package-lock.json` force membership in the same
+   batch slot or serialization).
+2. **Barrier semantics.** All members of a batch pin the same trunk
+   head; merges are held until every member of the batch reaches its
+   terminal, then land in deterministic order.
+3. **Batch integration-verify.** The combined tree after the last
+   merge is a tree no sandbox built and no reviewer saw; per-member
+   evidence binds to per-member trees only. A new deterministic stage
+   must build and test the merged tree and append a batch-level
+   evidence record before the batch counts as delivered — without it,
+   the merge bar's result-tree attestation is silently voided by the
+   first two-member batch.
+4. **Partial-failure policy.** When one member of a batch exhausts
+   retries, holding its siblings hostage forfeits the wall-clock win;
+   the degenerate policy — merge finished members solo, re-pin
+   stragglers on the advanced trunk — is exactly today's serial
+   behavior, so the feature degrades gracefully to v1 semantics.
+
+**Enterprise lesson:** parallel agent dispatch is a merge-attestation
+problem, not a worktree problem. Isolation is free; what costs is
+keeping "the tree that passed is the tree that landed" true when the
+landed tree is a composition. Any multi-agent factory that merges
+unverified compositions has traded its central guarantee for
+throughput.
+
+**Fix vehicle:** two-ticket feature, deliberately deferred until after
+the rehearsal-v3 chain ships: (a) dispatcher — multi-slot queue,
+path-disjoint batch formation, barrier hold, partial-failure re-pin;
+(b) merge engine — batch integration-verify stage and batch evidence
+record consumed by the merge bar. Not scheduled; revisit when a
+program's DAG offers wider parallel windows than this chain's.
