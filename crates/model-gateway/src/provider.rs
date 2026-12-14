@@ -519,7 +519,18 @@ fn map_reqwest_error(error: reqwest::Error) -> ProviderError {
     if error.is_timeout() {
         ProviderError::Timeout
     } else {
-        ProviderError::Transport(error.to_string())
+        // `reqwest::Error`'s Display hides the underlying cause ("error
+        // sending request for url (...)"), so walk the source chain to keep
+        // the actual transport fault (connection reset, dns, tls) in the
+        // recorded evidence.
+        let mut detail = error.to_string();
+        let mut source = std::error::Error::source(&error);
+        while let Some(cause) = source {
+            detail.push_str(": ");
+            detail.push_str(&cause.to_string());
+            source = cause.source();
+        }
+        ProviderError::Transport(detail)
     }
 }
 
