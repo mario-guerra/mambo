@@ -299,7 +299,20 @@ pub fn decomposition_instruction(
          - Each ticket's budget_usd MUST be positive and the sum over all \
          tickets MUST NOT exceed the epic envelope of ${envelope_budget_usd:.2}.\n\
          - Every P0 requirement line below MUST map to at least one ticket in \
-         p0_coverage, keyed byte-exactly:\n{p0_block}"
+         p0_coverage, keyed byte-exactly:\n{p0_block}\n\
+         - VERIFICATION-SURFACE AUTHORIZATION: the execution verify stage \
+         fail-closes any patch touching the verification surface — \
+         `config/test-commands.v2.toml`, `config/verification-profiles.v1.toml`, \
+         anything under `.cargo/`, any `rust-toolchain*` file, or `deny.toml` — \
+         unless the ticket declares that exact file in a `Deliverable paths:` \
+         block (a line whose text is exactly `Deliverable paths:` followed by \
+         `- <repo-relative path>` list items, placed in the ticket body after \
+         the `## 2. Required change` heading). Whenever a ticket's required \
+         change or acceptance criteria direct the implementer to register, \
+         edit, or remove entries in one of these files (for example wiring new \
+         deterministic test commands), the ticket MUST carry that block naming \
+         each such file; a ticket that demands a surface edit without declaring \
+         it is undeliverable as written."
     );
     if !named_invariants.is_empty() {
         let invariant_block = named_invariants
@@ -3327,7 +3340,27 @@ None. The widget fixture stubs no external boundary.
             None,
         );
         assert!(!instruction.contains("INVARIANT STAMPING"));
-        assert!(instruction.ends_with("- P0: must exist."));
+        assert!(instruction.ends_with("undeliverable as written."));
+    }
+
+    /// Pipeline gap: a ticket whose acceptance criteria demand a
+    /// verification-surface edit (test-command registration) without
+    /// declaring the file under `Deliverable paths:` is undeliverable —
+    /// the execution guard fail-closes the patch. The instruction must
+    /// teach the decomposer the authorization rule.
+    #[test]
+    fn instruction_carries_the_verification_surface_authorization() {
+        let instruction = decomposition_instruction(
+            "MAMBO-785",
+            40.0,
+            &["- P0: must exist.".to_owned()],
+            &[],
+            None,
+            None,
+        );
+        assert!(instruction.contains("VERIFICATION-SURFACE AUTHORIZATION"));
+        assert!(instruction.contains("`config/test-commands.v2.toml`"));
+        assert!(instruction.contains("`Deliverable paths:`"));
     }
 
     // ---- invariant stamping (MAMBO-3-66) ----
