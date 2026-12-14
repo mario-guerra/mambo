@@ -112,7 +112,7 @@ pub(crate) fn program_dispatch_command(request_id: &str) -> ExitCode {
         let pool = sqlx::PgPool::connect(&url)
             .await
             .map_err(|error| CommandFailure::new(format!("database connection failed: {error}")))?;
-        let result = dispatch_program(&pool, program_id).await;
+        let result = dispatch_program(&run_submit::store_for(&pool), program_id).await;
         pool.close().await;
         result
     });
@@ -140,17 +140,39 @@ pub(crate) fn dispatch_run_payload(program_id: Uuid) -> Value {
     json!({ "program_id": program_id })
 }
 
-async fn dispatch_program(pool: &sqlx::PgPool, program_id: Uuid) -> Result<(), CommandFailure> {
+async fn dispatch_program(
+    store: &run_state::RunStateStore,
+    program_id: Uuid,
+) -> Result<(), CommandFailure> {
     // An already-existing run under the same key is the idempotent repeat
     // (the old ingress 409): the driver already exists for this program,
     // which is the outcome the operator asked for.
-    run_submit::submit_run(
-        &run_submit::store_for(pool),
-        &format!("{program_id}{DISPATCH_RUN_SUFFIX}"),
+    let run_key = format!("{program_id}{DISPATCH_RUN_SUFFIX}");
+    let disposition = run_submit::submit_run(
+        store,
+        &run_key,
         run_state::WorkflowKind::ProgramDispatch,
         &dispatch_run_payload(program_id),
     )
     .await?;
+    // A park is an operator intervention point, not the program's end: once
+    // the blocking escalation is resolved, the SAME command re-arms the
+    // parked driver so the next derivation reads the resolution. Guarded in
+    // the store — only a terminal `dispatch-parked` row re-arms; a complete
+    // program stays complete.
+    if let run_submit::SubmitDisposition::AlreadyExists {
+        status: run_state::RunStatus::Terminal,
+        step,
+    } = disposition
+        && step == "dispatch-parked"
+    {
+        store
+            .rearm_terminal(&run_key, "dispatch-parked", "dispatch-rearmed")
+            .await
+            .map_err(|error| {
+                CommandFailure::new(format!("parked dispatch run re-arm failed: {error}"))
+            })?;
+    }
     Ok(())
 }
 
@@ -288,6 +310,50 @@ mod tests {
         let json = queue_json(&unavailable);
         assert_eq!(json["available"], json!(false));
         assert_eq!(json["reason"], json!("program is not ratified"));
+    }
+
+    /// A parked dispatch driver is an intervention point, not the end:
+    /// after the operator resolves the blocker, repeating
+    /// `mambo program dispatch` re-arms the terminal `dispatch-parked` run
+    /// so the engine derives again.
+    #[tokio::test]
+    async fn redispatch_rearms_a_parked_driver_run() {
+        let store = run_state::RunStateStore::Memory(run_state::MemoryRuns::default());
+        let program_id = Uuid::parse_str("01900000-0000-7000-8000-000000000414").unwrap();
+        let run_key = format!("{program_id}{DISPATCH_RUN_SUFFIX}");
+        dispatch_program(&store, program_id).await.expect("enqueue");
+        store
+            .complete(&run_key, run_state::RunStatus::Terminal, "dispatch-parked")
+            .await
+            .expect("park");
+
+        dispatch_program(&store, program_id).await.expect("re-arm");
+        let row = store.find(&run_key).await.expect("find").expect("row");
+        assert_eq!(row.status, run_state::RunStatus::InFlight);
+        assert_eq!(row.step, "dispatch-rearmed");
+    }
+
+    /// A completed program stays complete: re-dispatch is the idempotent
+    /// no-op, never a restart.
+    #[tokio::test]
+    async fn redispatch_leaves_a_complete_driver_run_terminal() {
+        let store = run_state::RunStateStore::Memory(run_state::MemoryRuns::default());
+        let program_id = Uuid::parse_str("01900000-0000-7000-8000-000000000415").unwrap();
+        let run_key = format!("{program_id}{DISPATCH_RUN_SUFFIX}");
+        dispatch_program(&store, program_id).await.expect("enqueue");
+        store
+            .complete(
+                &run_key,
+                run_state::RunStatus::Terminal,
+                "dispatch-complete",
+            )
+            .await
+            .expect("complete");
+
+        dispatch_program(&store, program_id).await.expect("no-op");
+        let row = store.find(&run_key).await.expect("find").expect("row");
+        assert_eq!(row.status, run_state::RunStatus::Terminal);
+        assert_eq!(row.step, "dispatch-complete");
     }
 
     /// ADR-0014 §S2 payload parity: the dispatch run payload is exactly

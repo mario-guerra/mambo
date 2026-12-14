@@ -374,6 +374,57 @@ impl RunStateStore {
         }
     }
 
+    /// Re-arms a TERMINAL run at the given step so the engine polls it
+    /// again: status back to in-flight, attempts reset, error cleared.
+    /// Guarded — only a terminal row at `expected_step` re-arms (the
+    /// deterministic-run-key resume for parked drivers whose underlying
+    /// blocker an operator has since resolved); any other state returns
+    /// `false` and changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// The underlying update failing.
+    pub async fn rearm_terminal(
+        &self,
+        run_key: &str,
+        expected_step: &str,
+        step: &str,
+    ) -> Result<bool, RunStateError> {
+        match self {
+            Self::Memory(store) => {
+                let mut runs = store
+                    .runs
+                    .lock()
+                    .map_err(|_| RunStateError("memory store is poisoned".to_owned()))?;
+                let Some(run) = runs.get_mut(run_key) else {
+                    return Ok(false);
+                };
+                if run.row.status != RunStatus::Terminal || run.row.step != expected_step {
+                    return Ok(false);
+                }
+                run.row.status = RunStatus::InFlight;
+                run.row.step = step.to_owned();
+                run.row.attempts = 0;
+                run.row.last_error = None;
+                run.updated_at = SystemTime::now();
+                Ok(true)
+            }
+            Self::Postgres(pool) => {
+                let result = sqlx::query(
+                    "UPDATE run_state SET status = 'in_flight', step = $3, attempts = 0, \
+                     last_error = NULL, updated_at = clock_timestamp() \
+                     WHERE run_key = $1 AND status = 'terminal' AND step = $2",
+                )
+                .bind(run_key)
+                .bind(expected_step)
+                .bind(step)
+                .execute(pool)
+                .await?;
+                Ok(result.rows_affected() == 1)
+            }
+        }
+    }
+
     /// Records progress on a still-in-flight run (the dispatch driver's
     /// non-terminal derivation steps), bumping `updated_at` so the stuck
     /// check sees a live run.
@@ -711,6 +762,48 @@ mod tests {
         let row = store.find("r-1").await.unwrap().expect("row");
         assert_eq!(row.status, RunStatus::Terminal);
         assert_eq!(row.step, "converged");
+    }
+
+    /// Re-arm is guarded: only a terminal row at the expected step reopens;
+    /// a live run and a differently-terminal run both stay untouched.
+    #[tokio::test]
+    async fn rearm_terminal_reopens_only_the_expected_terminal_step() {
+        let store = memory();
+        store
+            .enqueue("r-1", WorkflowKind::ProgramDispatch, &json!({}))
+            .await
+            .unwrap();
+        assert!(
+            !store
+                .rearm_terminal("r-1", "dispatch-parked", "dispatch-rearmed")
+                .await
+                .unwrap()
+        );
+        store
+            .complete("r-1", RunStatus::Terminal, "dispatch-complete")
+            .await
+            .unwrap();
+        assert!(
+            !store
+                .rearm_terminal("r-1", "dispatch-parked", "dispatch-rearmed")
+                .await
+                .unwrap()
+        );
+        store
+            .complete("r-1", RunStatus::Terminal, "dispatch-parked")
+            .await
+            .unwrap();
+        assert!(
+            store
+                .rearm_terminal("r-1", "dispatch-parked", "dispatch-rearmed")
+                .await
+                .unwrap()
+        );
+        let row = store.find("r-1").await.unwrap().expect("row");
+        assert_eq!(row.status, RunStatus::InFlight);
+        assert_eq!(row.step, "dispatch-rearmed");
+        assert_eq!(row.attempts, 0);
+        assert!(row.last_error.is_none());
     }
 
     #[tokio::test]
