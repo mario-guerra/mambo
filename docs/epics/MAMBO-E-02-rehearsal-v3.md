@@ -69,8 +69,9 @@ load-bearing.
 
 ## Architect guidance (binding; from program 01a2716e escalations)
 
-A prior decomposition of this epic escalated twice at the critique gate.
-These rulings are binding on the next decomposition:
+Prior decompositions of this epic escalated at the critique gate across
+two program chains (01a2716e, 01a271a1). These rulings are binding on the
+next decomposition:
 
 1. **Formal models must exercise failure paths.** A model whose constants
    or state domains make violating states unreachable (e.g. a request
@@ -92,6 +93,20 @@ These rulings are binding on the next decomposition:
    lost-response path formally.
 4. **Live validation is commit-only** per non-negotiable 3 above: tooling
    and runbook merge; the operator executes and commits results.
+5. **Every consumable action's successor must be reachable on the nominal
+   path.** If a capability-gated action (e.g. evaluation retry) requires a
+   preceding state (e.g. `ended`) and chain head (e.g. `successor`), the
+   nominal flow must contain the transitions that produce both — a
+   terminal state only reachable through failure actions does not count.
+   State this reachability as a checked property, not an assumption.
+6. **Acknowledgement recovery must not depend on consumed credentials.**
+   Replaying an accepted operation to recover a lost acknowledgement must
+   be authenticated by the session's *current* valid capability chain head
+   (the same recovery mechanism as the lost-response window), never by
+   the consumed producer capability. Consumed-capability rejection and
+   acknowledgement recovery are disjoint operations; a contract where the
+   only replay credential is one the acceptance itself consumed is
+   self-contradictory.
 
 ## Constraints for decomposition
 
