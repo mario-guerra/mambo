@@ -64,10 +64,15 @@ tla2tools_resolve() {
 # tla2tools_run_tlc <spec-dir> <metadir> <config> <spec>
 #
 # One headless TLC run of the pinned jar. Stdout/stderr are the caller's
-# transcript; the exit status is TLC's own.
+# transcript; the exit status is TLC's own. `-coverage 1` makes TLC print
+# per-action coverage statistics: an action reported with zero occurrences
+# never fired in the checked state space, which is how design-verify
+# detects a vacuous model whose required failure paths are unreachable
+# (the defect class behind evidence seq 652, 659, and 661 — invariants
+# that "hold" only because the violating transition can never execute).
 tla2tools_run_tlc() {
     local spec_dir="$1" metadir="$2" config="$3" spec="$4"
     (cd "${spec_dir}" && java -XX:+UseParallelGC -cp "${TLA2TOOLS_JAR}" \
         tlc2.TLC -workers auto -metadir "${metadir}" -nowarning \
-        -config "${config}" "${spec}")
+        -coverage 1 -config "${config}" "${spec}")
 }

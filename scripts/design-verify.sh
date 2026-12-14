@@ -15,9 +15,14 @@
 # through a fake checker instead.
 #
 # Exit status, which the caller binds on:
-#   0  every checked property holds ("No error has been found")
-#   2  a checked property is violated; stdout carries the verbatim
-#      counterexample trace, which is the revise loop's input
+#   0  every checked property holds ("No error has been found") AND every
+#      action in the module fired at least once in the checked state space
+#   2  a design finding; stdout carries the remedy input — either the
+#      verbatim counterexample trace of a violated property, or the list
+#      of unreachable (zero-coverage) actions. An action that never fires
+#      is a vacuity finding: any invariant "protected" by that action
+#      holds only because the violating path cannot execute (the defect
+#      class behind evidence seq 652, 659, and 661).
 #   1  the checker could not run to a verdict (no Java, digest mismatch,
 #      missing spec, TLC parse error) — never read as "the properties hold"
 set -uo pipefail
@@ -48,6 +53,21 @@ if [[ ${status} -eq 0 ]]; then
         echo "design-verify: TLC exited zero without confirming a clean run" >&2
         exit 1
     }
+    # A clean property verdict is not a clean design when part of the
+    # model never executed. TLC's coverage block reports each action as
+    # `<Name line .. of module M>: distinct:total`; zero occurrences mean
+    # the action is unreachable, so every property it could violate was
+    # checked against a state space that excludes it.
+    unreachable="$(echo "${out}" \
+        | grep -E '^<[A-Za-z0-9_]+ line .+>: 0(:0)?[[:space:]]*$' \
+        | sed -E 's/^<([A-Za-z0-9_]+) line.*/  \1/' \
+        | sort -u)"
+    if [[ -n "${unreachable}" ]]; then
+        echo "design-verify: unreachable actions — zero coverage in the checked state space:"
+        echo "${unreachable}"
+        echo "design-verify: a required failure path that cannot execute verifies nothing; add the transitions (or inputs) that make each listed action reachable"
+        exit 2
+    fi
     exit 0
 fi
 

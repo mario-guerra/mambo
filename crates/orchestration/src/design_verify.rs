@@ -58,8 +58,11 @@ pub const DESIGN_VERIFY_GATE: &str = "design-verify";
 /// repository root. Never a crate dependency, never on `cargo test`'s
 /// execution path.
 pub const PINNED_RUNNER: &str = "scripts/design-verify.sh";
-/// Exit status the pinned runner reserves for "a checked property is
-/// violated" (as opposed to "the checker could not run").
+/// Exit status the pinned runner reserves for a design finding — a
+/// checked property is violated, or the model contains unreachable
+/// (zero-coverage) actions whose failure paths were therefore never
+/// exercised — as opposed to "the checker could not run". The transcript
+/// names which finding it is.
 pub const VIOLATION_EXIT_CODE: i32 = 2;
 
 /// What the pinned checker reported for one component's spec.
