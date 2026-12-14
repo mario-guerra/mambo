@@ -293,10 +293,10 @@ fn is_binary_criterion(line: &str) -> bool {
 }
 
 /// Extracts the PRD's P0 requirement lines, verbatim (SALSA-3-35): the
-/// scannable lines that open a P0 requirement block under exactly the
-/// walk `check_p0_binary_criteria` uses, so the decomposition DAG's
-/// traceability keys and this lint agree on what counts as a P0
-/// requirement.
+/// Feature Requirements section's scannable lines that open a P0
+/// requirement block under exactly the walk `check_p0_binary_criteria`
+/// uses, so the decomposition DAG's traceability keys and this lint
+/// agree on what counts as a P0 requirement.
 #[must_use]
 pub fn p0_requirements(content: &str) -> Vec<String> {
     let source = PrdSource::parse(content);
@@ -322,16 +322,65 @@ pub fn p0_requirements(content: &str) -> Vec<String> {
     requirements
 }
 
-/// The scannable lines a requirement walk may see: everything outside a
-/// `Named invariants:` block (MAMBO-3-62). An invariant entry quotes the
-/// requirement it is distilled from, so without this filter a `(from: P0:
-/// …)` citation would masquerade as a second P0 requirement.
+/// The scannable lines a requirement walk may see: the body of the
+/// `Feature Requirements` section — PRD002's normative sentence and the
+/// PM skill both scope P0 requirements to that section, so prose that
+/// merely mentions "P0" elsewhere in the document is not a requirement —
+/// minus any `Named invariants:` block (MAMBO-3-62). An invariant entry
+/// quotes the requirement it is distilled from, so without that filter a
+/// `(from: P0: …)` citation would masquerade as a second P0 requirement.
+///
+/// The section runs from its marker to the next marker of another
+/// required section or, when the marker is a `#` heading, the next
+/// heading at the same or a shallower level. A missing section yields no
+/// requirement lines; PRD001 reports the absence.
 fn requirement_lines<'s, 'a>(source: &'s PrdSource<'a>) -> Vec<&'s SourceLine<'a>> {
     let block_lines = block_line_numbers(&invariant_blocks(source));
-    source
+    let scannable: Vec<&SourceLine<'_>> = source
         .scannable()
         .filter(|line| !block_lines.contains(&line.number))
-        .collect()
+        .collect();
+    let Some(start) = scannable
+        .iter()
+        .position(|line| is_section_marker(line.text, FEATURE_REQUIREMENTS_SECTION))
+    else {
+        return Vec::new();
+    };
+    let section_level = heading_level(scannable[start].text);
+    let body = &scannable[start + 1..];
+    let end = body
+        .iter()
+        .position(|line| closes_feature_requirements(line.text, section_level))
+        .unwrap_or(body.len());
+    body[..end].to_vec()
+}
+
+/// The required section PRD002 scopes P0 requirements to.
+const FEATURE_REQUIREMENTS_SECTION: &str = "Feature Requirements";
+
+/// `## Heading` → `Some(2)`; non-heading lines (including bold section
+/// markers) → `None`.
+fn heading_level(line: &str) -> Option<usize> {
+    let trimmed = line.trim_start();
+    let hashes = trimmed.chars().take_while(|&c| c == '#').count();
+    ((1..=6).contains(&hashes) && trimmed[hashes..].starts_with(' ')).then_some(hashes)
+}
+
+/// Whether `line` ends the Feature Requirements section: another required
+/// section starts, or (for a `#`-heading section) a heading at the same
+/// or a shallower level begins.
+fn closes_feature_requirements(line: &str, section_level: Option<usize>) -> bool {
+    let other_section = REQUIRED_SECTIONS
+        .iter()
+        .filter(|section| **section != FEATURE_REQUIREMENTS_SECTION)
+        .any(|section| is_section_marker(line, section));
+    if other_section {
+        return true;
+    }
+    match (section_level, heading_level(line)) {
+        (Some(section), Some(level)) => level <= section,
+        _ => false,
+    }
 }
 
 fn check_p0_binary_criteria(source: &PrdSource, _: &LintContext) -> Vec<Finding> {
@@ -797,6 +846,35 @@ mod tests {
             "1. **Executive Summary:** the summary.",
         );
         assert_eq!(lint_prd(&prd, 40.0), Vec::new());
+    }
+
+    #[test]
+    fn p0_prose_outside_feature_requirements_is_not_a_requirement() {
+        let prd = conforming_prd().replace(
+            "## Executive Summary\n",
+            "## Release contract\n\
+             The sole P0 realtime provider is fixed and must not change.\n\
+             \n\
+             ## Executive Summary\n",
+        );
+        assert_eq!(lint_prd(&prd, 40.0), Vec::new());
+        assert_eq!(
+            p0_requirements(&prd),
+            vec!["- P0: Browse evidence chains.".to_owned()]
+        );
+    }
+
+    #[test]
+    fn heading_after_feature_requirements_closes_the_section() {
+        let prd = format!(
+            "{}\n## Appendix\nAppendix prose citing P0 without a criterion.\n",
+            conforming_prd()
+        );
+        assert_eq!(lint_prd(&prd, 40.0), Vec::new());
+        assert_eq!(
+            p0_requirements(&prd),
+            vec!["- P0: Browse evidence chains.".to_owned()]
+        );
     }
 
     #[test]
