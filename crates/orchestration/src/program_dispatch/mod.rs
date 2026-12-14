@@ -691,17 +691,17 @@ fn member_status(
         },
         MemberLineageState::Escalated { gate, disposition } => match disposition {
             // Ticket §2.4: the operated retry protocol is a FRESH plan
-            // lineage; the rejected lineage is left terminal.
-            EscalationDisposition::Rejected => {
-                let attempts = lineage.attempt + 1;
-                let granted = facts.retry_grants.get(member_id).copied().unwrap_or(0);
-                if attempts >= MAX_MEMBER_ATTEMPTS.saturating_add(granted) {
-                    MemberStatus::RetryExhausted { attempts }
-                } else {
-                    MemberStatus::Retryable {
-                        next_attempt: attempts,
-                    }
-                }
+            // lineage; the resolved lineage is left terminal. A
+            // disposition on a product-clarification bounce arms the
+            // retry whichever way it was decided — the document answers
+            // the bounce's questions and no resume flavor serves the
+            // product front door, so an accepted bounce held here would
+            // park the member forever.
+            EscalationDisposition::Rejected => retryable_member(facts, member_id, lineage),
+            EscalationDisposition::Accepted
+                if gate == crate::workflow::PRODUCT_CLARIFICATION_GATE =>
+            {
+                retryable_member(facts, member_id, lineage)
             }
             EscalationDisposition::Unresolved | EscalationDisposition::Accepted => {
                 MemberStatus::Escalated {
@@ -712,6 +712,24 @@ fn member_status(
             }
         },
     })
+}
+
+/// The retry arm of a disposed member escalation: a fresh take follows
+/// unless the attempt budget (plus any operator retry grants) is spent.
+fn retryable_member(
+    facts: &ProgramDispatchFacts,
+    member_id: &str,
+    lineage: &MemberLineage,
+) -> MemberStatus {
+    let attempts = lineage.attempt + 1;
+    let granted = facts.retry_grants.get(member_id).copied().unwrap_or(0);
+    if attempts >= MAX_MEMBER_ATTEMPTS.saturating_add(granted) {
+        MemberStatus::RetryExhausted { attempts }
+    } else {
+        MemberStatus::Retryable {
+            next_attempt: attempts,
+        }
+    }
 }
 
 /// `member -> its direct dependencies`, with acyclicity enforced.
@@ -1179,6 +1197,54 @@ mod tests {
             derive(&facts).expect("derives"),
             ProgramDispatchDecision::Complete
         );
+    }
+
+    /// A disposition on a product-clarification bounce arms the retry
+    /// whichever way it was decided: the document answers the bounce's
+    /// questions and no resume flavor serves the product front door, so
+    /// an accepted bounce must dispatch a fresh take, never hold the
+    /// member (and its dependents) forever.
+    #[test]
+    fn an_accepted_product_clarification_bounce_arms_the_retry() {
+        let facts = facts(vec![lineage(
+            "EPIC-01",
+            0,
+            MemberLineageState::Escalated {
+                gate: crate::workflow::PRODUCT_CLARIFICATION_GATE.to_owned(),
+                disposition: EscalationDisposition::Accepted,
+            },
+        )]);
+        let decision = derive(&facts).expect("derives");
+        let ProgramDispatchDecision::Dispatch {
+            member_id, attempt, ..
+        } = decision
+        else {
+            panic!("expected a fresh dispatch, got {decision:?}")
+        };
+        assert_eq!(member_id, "EPIC-01");
+        assert_eq!(attempt, 1);
+    }
+
+    /// The accepted-disposition hold stands everywhere else: only the
+    /// product-clarification gate has the answers-arm-a-retry semantics.
+    #[test]
+    fn an_accepted_escalation_at_any_other_gate_still_parks() {
+        let mut facts = facts(vec![lineage(
+            "EPIC-01",
+            0,
+            MemberLineageState::Escalated {
+                gate: "critique".to_owned(),
+                disposition: EscalationDisposition::Accepted,
+            },
+        )]);
+        facts
+            .lineages
+            .push(lineage("EPIC-04", 0, MemberLineageState::Merged));
+        let ProgramDispatchDecision::Park { reason } = derive(&facts).expect("derives") else {
+            panic!("expected a park")
+        };
+        assert_eq!(reason.code(), "member-escalated");
+        assert_eq!(reason.member_id(), "EPIC-01");
     }
 
     /// Ticket §2.4: the per-member retry is bounded; exhaustion parks the

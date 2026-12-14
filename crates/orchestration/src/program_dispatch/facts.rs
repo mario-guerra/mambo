@@ -628,11 +628,20 @@ async fn assess_member_lineage(
     }
     if let Some(gate) = escalated_gate(&records) {
         let disposition = chain_disposition(&records);
-        let rejected = disposition == EscalationDisposition::Rejected;
-        let rejected_disposition_digest = rejected
+        // A disposition on a product-clarification bounce arms the retry
+        // whichever way it was decided: the bounce asks questions, the
+        // disposition document answers them, and the only forward path
+        // either way is a fresh take briefed with that document. No
+        // resume flavor serves the product front door (gap #74 is
+        // critique-only), so holding an accepted bounce would park the
+        // member forever on a resolution that resolved nothing.
+        let retry_armed = disposition == EscalationDisposition::Rejected
+            || (disposition == EscalationDisposition::Accepted
+                && gate == crate::workflow::PRODUCT_CLARIFICATION_GATE);
+        let rejected_disposition_digest = retry_armed
             .then(|| chain_disposition_digest(&records))
             .flatten();
-        let rejected_terminal = rejected
+        let rejected_terminal = retry_armed
             .then(|| escalated_terminal_bytes(&records))
             .flatten();
         return Ok(LineageAssessment {
