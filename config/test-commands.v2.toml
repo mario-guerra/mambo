@@ -71,3 +71,31 @@ cwd = "products/video-call-evaluation-v2"
 [[repositories."mario-guerra/mambo".commands]]
 argv = ["npm", "run", "build"]
 cwd = "products/video-call-evaluation-v2"
+
+# video-call-evaluation-v3 (program 01a272c9 / MAMBO-69249): entries added
+# 2026-12-14 by the operator BEFORE the scaffolding merge — a deliberate
+# exception to the post-merge sequencing rule above. MAMBO-69249-01's
+# acceptance criteria require in-take registration, but the verification-
+# surface guard (stage-runner verify_guards) rightly forbids the member
+# from editing this file without a ticket `Deliverable paths:` block,
+# which the decomposition did not emit; the member's take review-held to
+# exhaustion on that deadlock. The only in-flight program is 01a272c9 and
+# its next take carries the v3 scaffolding, so no live take can fail
+# closed on a missing package.json. If a take WITHOUT the v3 product ever
+# runs before the merge, these four entries are why it failed.
+
+[[repositories."mario-guerra/mambo".commands]]
+argv = ["npm", "ci"]
+cwd = "products/video-call-evaluation-v3"
+
+[[repositories."mario-guerra/mambo".commands]]
+argv = ["npm", "test"]
+cwd = "products/video-call-evaluation-v3"
+
+[[repositories."mario-guerra/mambo".commands]]
+argv = ["npm", "run", "lint"]
+cwd = "products/video-call-evaluation-v3"
+
+[[repositories."mario-guerra/mambo".commands]]
+argv = ["npm", "run", "build"]
+cwd = "products/video-call-evaluation-v3"
