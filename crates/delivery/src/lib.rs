@@ -28,7 +28,7 @@ use identity::IdentityPolicy;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-pub use merge::{Engine, EngineError, MergeReport};
+pub use merge::{Engine, EngineError, MergeBars, MergeReport};
 
 /// The environment variable naming the local publication target — the
 /// same repository `mambo publish --target local` pushes to and

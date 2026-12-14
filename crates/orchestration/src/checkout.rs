@@ -129,6 +129,46 @@ pub(crate) fn fresh_head_target_ref(
     Ok(format!("{repo}@{sha}"))
 }
 
+/// The current head of `refs/heads/<branch>` in the local publication
+/// repository, when that head is a strict DESCENDANT of `evidence_pin` —
+/// so a member take builds atop operator-assist commits already landed on
+/// the delivery trunk (pipeline bug #4 companion: a repair the operator
+/// records on the trunk between takes is invisible to a take pinned at
+/// the Gate D publication commit, and a ticket requirement that repair
+/// satisfies re-fails forever). Fail-open by returning `None`: a missing
+/// branch, a malformed head, a trunk equal to the pin, a diverged trunk,
+/// or any git failure leaves the evidence-derived pin governing.
+pub(crate) fn merged_trunk_head(
+    publish_repository: &Path,
+    branch: &str,
+    evidence_pin: &str,
+) -> Option<String> {
+    let output = run_git(
+        publish_repository,
+        "resolve the delivery trunk head",
+        &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
+    )
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let head = stdout.trim();
+    if head.len() != 40 || !head.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    if head == evidence_pin {
+        return None;
+    }
+    let ancestry = run_git(
+        publish_repository,
+        "verify the evidence pin is contained in the trunk",
+        &["merge-base", "--is-ancestor", evidence_pin, head],
+    )
+    .ok()?;
+    ancestry.status.success().then(|| head.to_owned())
+}
+
 /// Extracts the pinned 40-hex commit sha from the primary (first)
 /// `target_refs` entry, rejecting anything that is not `<repo>@<40-hex-sha>`.
 fn pinned_sha(target_refs: &[String]) -> Result<&str, String> {
@@ -183,7 +223,7 @@ fn run_git(pinned_checkout: &Path, operation: &str, args: &[&str]) -> Result<Out
 
 #[cfg(test)]
 mod tests {
-    use super::{align_pinned_checkout, fresh_head_target_ref};
+    use super::{align_pinned_checkout, fresh_head_target_ref, merged_trunk_head};
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -368,5 +408,43 @@ mod tests {
         assert!(short.contains("40-hex"), "{short}");
         let empty = align_pinned_checkout(&clone, &[]).expect_err("empty target_refs");
         assert!(empty.contains("no target_refs"), "{empty}");
+    }
+
+    /// A repository on an explicitly named trunk branch, for the
+    /// trunk-head probe (host git may default `init` to any branch name).
+    fn trunk_repo() -> (PathBuf, String) {
+        let repo = unique_dir("trunk");
+        run_git(&repo, ["init", "-q", "-b", "main"]);
+        run_git(&repo, ["config", "user.name", "Trunk Test"]);
+        run_git(
+            &repo,
+            ["config", "user.email", "trunk-test@example.invalid"],
+        );
+        let first = commit_file(&repo, "lib.rs", "pub fn v1() {}\n", "v1");
+        (repo, first)
+    }
+
+    /// The trunk head is adopted only when it strictly descends from the
+    /// evidence pin: an operator-assist commit on the trunk fast-forwards
+    /// the pin, an up-to-date pin returns None, and a diverged pin (a
+    /// commit the trunk does not contain) returns None.
+    #[test]
+    fn trunk_head_fast_forwards_only_a_contained_pin() {
+        let (repo, first) = trunk_repo();
+        // Pin == head: nothing to fast-forward.
+        assert_eq!(merged_trunk_head(&repo, "main", &first), None);
+        // An operator-assist commit lands on the trunk after the pin.
+        let second = commit_file(&repo, "lib.rs", "pub fn v2() {}\n", "operator assist");
+        assert_eq!(
+            merged_trunk_head(&repo, "main", &first),
+            Some(second.clone())
+        );
+        // A pin the trunk does not contain never fast-forwards.
+        run_git(&repo, ["checkout", "-qb", "side", &first]);
+        let diverged = commit_file(&repo, "lib.rs", "pub fn v3() {}\n", "diverged");
+        run_git(&repo, ["checkout", "-q", "main"]);
+        assert_eq!(merged_trunk_head(&repo, "main", &diverged), None);
+        // A branch the repository does not have fails open.
+        assert_eq!(merged_trunk_head(&repo, "no-such-branch", &first), None);
     }
 }

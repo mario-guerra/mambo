@@ -220,6 +220,8 @@ async fn program_dispatch_step_locked(
                 attempt,
                 planning_request_id,
                 member_tier,
+                repository_root,
+                local_publish_repository,
             )
             .await
         }
@@ -276,7 +278,13 @@ async fn await_step(
                 })
             }
         };
-        let mut request = member_plan_request(context, member_id, planning_request_id)?;
+        let mut request = member_plan_request(
+            context,
+            member_id,
+            planning_request_id,
+            repository_root,
+            local_publish_repository,
+        )?;
         if revision.is_some() {
             request.operator_guidance = None;
         }
@@ -711,6 +719,7 @@ async fn intra_member_progression_probe(
 
 /// Narrates the member's lineage BEFORE the submission exists, so the next
 /// derivation sees it whatever happens next.
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_step(
     pool: &sqlx::PgPool,
     context: &ProgramDispatchContext,
@@ -718,8 +727,16 @@ async fn dispatch_step(
     attempt: u32,
     planning_request_id: Uuid,
     member_tier: RiskTier,
+    repository_root: Option<&Path>,
+    local_publish_repository: Option<&Path>,
 ) -> Result<ProgramDispatchStep, String> {
-    let mut request = member_plan_request(context, member_id, planning_request_id)?;
+    let mut request = member_plan_request(
+        context,
+        member_id,
+        planning_request_id,
+        repository_root,
+        local_publish_repository,
+    )?;
     let arming = member_revision_arming(context, member_id);
     let mut measures = vec![lineage_measure(member_id, attempt, planning_request_id)];
     let (revision, mode) = match arming {
@@ -1046,11 +1063,20 @@ fn dispatch_event_envelope(
 /// the member must implement. Each member is pinned to the newest merged
 /// member's commit — so it builds atop its merged dependencies — or to
 /// the publication commit when nothing has merged yet, and its declared
-/// ticket path is the member's PUBLISHED path at that commit.
+/// ticket path is the member's PUBLISHED path at that commit. When the
+/// delivery trunk (the bars file's `target_branch` in the local
+/// publication repository) has moved STRICTLY AHEAD of that pin, the pin
+/// fast-forwards to the trunk head: operator-assist repairs recorded on
+/// the trunk between takes (e.g. a verification-surface registration the
+/// stage guard forbids a member to make itself) must be visible to the
+/// take, or the requirement they satisfy re-fails forever. A trunk that
+/// does not contain the evidence-derived pin never substitutes it.
 pub fn member_plan_request(
     context: &ProgramDispatchContext,
     member_id: &str,
     planning_request_id: Uuid,
+    repository_root: Option<&Path>,
+    local_publish_repository: Option<&Path>,
 ) -> Result<PlanningRequest, String> {
     let member = context
         .facts
@@ -1067,10 +1093,24 @@ pub fn member_plan_request(
     let ticket_path = publication.member_paths.get(member_id).ok_or_else(|| {
         format!("the Gate D publication names no published file for member {member_id}")
     })?;
-    let pin_commit = context
+    let evidence_pin = context
         .latest_merge_commit
         .as_deref()
         .unwrap_or(&publication.commit);
+    let trunk_pin =
+        match (repository_root, local_publish_repository) {
+            (Some(root), Some(repository)) => delivery::MergeBars::load_from_root(root)
+                .ok()
+                .and_then(|bars| {
+                    crate::checkout::merged_trunk_head(
+                        repository,
+                        bars.target_branch(),
+                        evidence_pin,
+                    )
+                }),
+            _ => None,
+        };
+    let pin_commit = trunk_pin.as_deref().unwrap_or(evidence_pin);
     Ok(PlanningRequest {
         request: member_envelope(
             &context.program,
