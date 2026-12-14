@@ -70,8 +70,8 @@ load-bearing.
 ## Architect guidance (binding; from program 01a2716e escalations)
 
 Prior decompositions of this epic escalated at the critique gate across
-four program chains (01a2716e, 01a271a1, 01a27206, 01a27259). These
-rulings are binding on the next decomposition:
+five program chains (01a2716e, 01a271a1, 01a27206, 01a27259, 01a2727f).
+These rulings are binding on the next decomposition:
 
 1. **Formal models must exercise failure paths.** A model whose constants
    or state domains make violating states unreachable (e.g. a request
@@ -119,6 +119,16 @@ rulings are binding on the next decomposition:
    while leaving the phase unchanged (chain-4 rework defect, evidence
    seq 675). The checker's coverage gate independently requires every
    action on this path to fire.
+8. **Provider-configuration verification is an operator action.**
+   Execution-plane acceptance rests only on what a member can commit and
+   a reviewer can deterministically check. Verifying the actual deployed
+   provider project's settings (e.g. retention controls) belongs in the
+   post-merge operator procedure. The implementation member commits the
+   configuration check itself, a fail-closed runtime gate that refuses
+   live behavior until the check passes against the deployed project,
+   documentation of the required settings and operator procedure, and
+   deterministic tests for check and gate — no live credentials in any
+   committed acceptance path (chain-5 PRD defect, evidence seq 677/678).
 
 ## Constraints for decomposition
 
