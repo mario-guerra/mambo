@@ -70,8 +70,8 @@ load-bearing.
 ## Architect guidance (binding; from program 01a2716e escalations)
 
 Prior decompositions of this epic escalated at the critique gate across
-two program chains (01a2716e, 01a271a1). These rulings are binding on the
-next decomposition:
+four program chains (01a2716e, 01a271a1, 01a27206, 01a27259). These
+rulings are binding on the next decomposition:
 
 1. **Formal models must exercise failure paths.** A model whose constants
    or state domains make violating states unreachable (e.g. a request
@@ -107,6 +107,18 @@ next decomposition:
    acknowledgement recovery are disjoint operations; a contract where the
    only replay credential is one the acceptance itself consumed is
    self-contradictory.
+7. **The nominal lifecycle must be checked as reachability, not labeled.**
+   The session model's accepted `end` action must actually transition the
+   session out of its active phase into an ended/settling state; settlement
+   must be enabled only by that transition; evaluation authorization and
+   completion must follow settlement. The property that a completed
+   evaluation report is reachable through exactly this path must be
+   machine-checked as a temporal property in the spec's `cfg` (with the
+   fairness assumptions it needs) — never a state invariant that holds
+   vacuously and never a transition that merely labels an action `"end"`
+   while leaving the phase unchanged (chain-4 rework defect, evidence
+   seq 675). The checker's coverage gate independently requires every
+   action on this path to fire.
 
 ## Constraints for decomposition
 
