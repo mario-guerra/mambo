@@ -24,7 +24,7 @@ use contracts::{
     AcceptanceBasis, EVIDENCE_SCHEMA_VERSION_V2, EvidenceApprovalV1, EvidenceEnvelopeV2,
     EvidenceOutcomeV2, EvidenceRequestTypeV1, OutcomeStatus, PolicyDecision, PolicyDecisionValue,
     Release, ReleaseStrategy, RiskTier, RollbackStatus, SamplingDecision, SamplingVerdict,
-    StageNameV1, StageVerdict,
+    StageNameV1, StageRecordV1, StageVerdict,
 };
 use evidence::EvidenceRecord;
 use uuid::Uuid;
@@ -176,14 +176,26 @@ fn has_stage(envelope: &EvidenceEnvelopeV2, name: StageNameV1, verdict: StageVer
         .any(|stage| stage.name == name && stage.verdict == verdict)
 }
 
-/// The opaque identity set behind a stage: its accountable principal plus
-/// an identity string per recorded invocation. The strings are compared,
-/// never interpreted — the engine only asks whether two sets overlap.
+/// The opaque identity set behind a stage: the model set that performed
+/// it (one identity string per recorded invocation), per the bar file's
+/// documented `review-independent-of-code` semantics. Only when a stage
+/// recorded no model invocations does its accountable principal stand in,
+/// so a service-performed stage still fails closed against itself. The
+/// accountable principal is never mixed into a model-performed stage's
+/// set: every stage is accountable to the same orchestration service, so
+/// including it would make distinct-model review indistinguishable from
+/// self-review. The strings are compared, never interpreted — the engine
+/// only asks whether two sets overlap.
 fn stage_identities(envelope: &EvidenceEnvelopeV2, name: StageNameV1) -> BTreeSet<String> {
+    named_stage_identities(&envelope.stages, name)
+}
+
+fn named_stage_identities(stages: &[StageRecordV1], name: StageNameV1) -> BTreeSet<String> {
     let mut identities = BTreeSet::new();
-    for stage in envelope.stages.iter().filter(|stage| stage.name == name) {
+    let mut accountable = BTreeSet::new();
+    for stage in stages.iter().filter(|stage| stage.name == name) {
         if let Some(actor) = &stage.actor {
-            identities.insert(format!("actor:{}", actor.accountable));
+            accountable.insert(format!("actor:{}", actor.accountable));
         }
         for invocation in stage.model_invocations.iter().flatten() {
             identities.insert(format!(
@@ -191,6 +203,9 @@ fn stage_identities(envelope: &EvidenceEnvelopeV2, name: StageNameV1) -> BTreeSe
                 invocation.provider, invocation.model
             ));
         }
+    }
+    if identities.is_empty() {
+        return accountable;
     }
     identities
 }
@@ -813,4 +828,132 @@ pub fn with_release_approval(
 #[must_use]
 pub const fn is_execute(envelope: &EvidenceEnvelopeV2) -> bool {
     matches!(envelope.request_type, EvidenceRequestTypeV1::Execute)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::{
+        EvidenceActorV1, ModelInvocation, PerformerKindV1, PerformerV1, StageKind, VerdictKind,
+    };
+
+    fn stage(
+        name: StageNameV1,
+        verdict: StageVerdict,
+        accountable: &str,
+        models: &[(&str, &str)],
+    ) -> StageRecordV1 {
+        let now = Utc::now();
+        StageRecordV1 {
+            stage_id: Uuid::new_v4(),
+            name,
+            kind: StageKind::Probabilistic,
+            actor: Some(EvidenceActorV1 {
+                performer: PerformerV1 {
+                    kind: PerformerKindV1::Model,
+                    id: models
+                        .first()
+                        .map_or("service", |(_, model)| model)
+                        .to_owned(),
+                },
+                accountable: accountable.to_owned(),
+            }),
+            verdict_kind: VerdictKind::ReportOnly,
+            verdict,
+            defects: None,
+            started_at: now,
+            ended_at: now,
+            attempts: 1,
+            format_repairs: None,
+            execution_plane: None,
+            inputs: None,
+            artifacts: None,
+            digest_lineage: None,
+            pre_invocation_failure: None,
+            model_invocations: Some(
+                models
+                    .iter()
+                    .map(|(provider, model)| ModelInvocation {
+                        provider: (*provider).to_owned(),
+                        model: (*model).to_owned(),
+                        input_tokens: 1,
+                        cached_input_tokens: None,
+                        output_tokens: 1,
+                        cost_usd: None,
+                        accounting: contracts::Accounting::GatewayMetered,
+                        imputation_method: None,
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    #[test]
+    fn distinct_models_under_one_accountable_service_are_disjoint() {
+        // Both stages are accountable to the orchestration service — the
+        // shared principal must not alias a distinct-model review into
+        // self-review (the predicate compares model sets, per the bar file).
+        let stages = vec![
+            stage(
+                StageNameV1::Code,
+                StageVerdict::Report,
+                "service/orchestration",
+                &[("provider-a", "model-alpha")],
+            ),
+            stage(
+                StageNameV1::Review,
+                StageVerdict::Go,
+                "service/orchestration",
+                &[("provider-b", "model-beta")],
+            ),
+        ];
+        let code = named_stage_identities(&stages, StageNameV1::Code);
+        let review = named_stage_identities(&stages, StageNameV1::Review);
+        assert!(!review.is_empty());
+        assert!(review.is_disjoint(&code));
+    }
+
+    #[test]
+    fn the_same_model_reviewing_its_own_code_still_overlaps() {
+        let stages = vec![
+            stage(
+                StageNameV1::Code,
+                StageVerdict::Report,
+                "service/orchestration",
+                &[("provider-a", "model-alpha")],
+            ),
+            stage(
+                StageNameV1::Review,
+                StageVerdict::Go,
+                "service/orchestration",
+                &[("provider-a", "model-alpha")],
+            ),
+        ];
+        let code = named_stage_identities(&stages, StageNameV1::Code);
+        let review = named_stage_identities(&stages, StageNameV1::Review);
+        assert!(!review.is_disjoint(&code));
+    }
+
+    #[test]
+    fn a_stage_without_invocations_falls_back_to_its_accountable_principal() {
+        let mut review = stage(
+            StageNameV1::Review,
+            StageVerdict::Go,
+            "service/orchestration",
+            &[],
+        );
+        review.model_invocations = None;
+        let code = stage(
+            StageNameV1::Code,
+            StageVerdict::Report,
+            "service/orchestration",
+            &[("provider-a", "model-alpha")],
+        );
+        let stages = vec![code, review];
+        let review_ids = named_stage_identities(&stages, StageNameV1::Review);
+        assert_eq!(
+            review_ids.into_iter().collect::<Vec<_>>(),
+            vec!["actor:service/orchestration".to_owned()]
+        );
+    }
 }

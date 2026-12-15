@@ -890,3 +890,43 @@ path-disjoint batch formation, barrier hold, partial-failure re-pin;
 (b) merge engine — batch integration-verify stage and batch evidence
 record consumed by the merge bar. Not scheduled; revisit when a
 program's DAG offers wider parallel windows than this chain's.
+
+## Gap #106 — Member plans declare ticket-document paths, not deliverable paths, so `path-agreement` is structurally unmet (2026-12-14)
+
+**Observed:** every product-member merge in the rehearsal-v3 chain held
+for a human on the `path-agreement` predicate, even when all other
+predicates passed. Member 01 and member 02 both raised T0→T2 at merge
+time and tripped the predicate identically.
+
+**Root cause:** declaration fidelity. The intake classifier
+(`path_tier`) is shared between planning and merge, but it is fed
+different inputs at each end. At intake, the plan's declared paths are
+the ticket documents (`docs/…` → T0). At merge, the engine classifies
+the actually-changed paths (product source → T2). The predicate
+compares declared tier against actual tier, so for any member whose
+deliverable is production source it is unmet by construction — it
+measures a gap in how plans are *written*, not a dishonest change.
+
+**Harm contained by:** the engine independently raises the effective
+tier to match the actual changed paths and applies the stricter bar for
+that tier, so the substantive protection (right bar for the paths that
+really changed) survives without the predicate. The hold it forced was
+pure operator latency, not added safety.
+
+**Interim decision (operator, 2026-12-14):** `path-agreement` removed
+from the T2 cell of `config/merge-bars.v1.toml` only. T0, T1, and T3
+cells keep it. Rationale recorded in the bars file itself: tier-raise
+already selects the stricter bar, and the n=1 honesty bound caps T2 at
+`sampled` regardless.
+
+**Proper fix:** member planning should declare the deliverable paths
+the ticket names (product source trees), not the ticket document that
+describes them. Once plans declare what will actually change,
+`path-agreement` becomes meaningful at T2 and should be restored to the
+cell. This is a planner prompt/contract change, not an engine change.
+
+**Enterprise lesson:** a predicate that is false for every honest
+change is not a control, it is a human-latency tax. Controls must be
+measured against the population they gate; one that never passes
+teaches operators to rubber-stamp, which is worse than removing it and
+recording why.
