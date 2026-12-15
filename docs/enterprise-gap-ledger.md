@@ -1025,3 +1025,105 @@ not sufficient. Every in-doubt state a system can enter needs a
 corresponding operator reconciliation path with evidence requirements —
 otherwise the safety mechanism silently converts routine operator
 actions into the most expensive failure mode the system has.
+
+**Remediation landed (2026-12-15, partial):** fix (a) is in. The engine
+resume loop traps SIGTERM/SIGINT and honors the request strictly
+*between* rows: the row being driven always finishes its drive and its
+row update before the stop is observed, and unstarted rows wait for the
+next boot's startup pass (`run_once_guarded_with` in
+`orchestration/src/engine.rs`). The launchd template gained
+`ExitTimeOut 5400` so `launchctl kickstart -k` or a reboot sends SIGTERM
+and then *waits out the running stage* instead of SIGKILLing
+mid-completion. A SIGKILL or power loss can still orphan a finished
+stage, so fix (b) — the evidence-backed `reconcile` verb — remains open.
+
+## Gap #109 — The epic budget envelope is frozen at ratification with no sanctioned raise path (2026-12-15)
+
+**Observed:** program MAMBO-69249's spend crossed its $150 intake
+envelope mid-member ($164.90 after an overage-finishing take), with
+$70+ of ratified member allocations still undelivered. The envelope
+constant lives in the ratified intake artifact; `mambo program` ships no
+envelope verb, and a budget-envelope park granted nothing — the program
+was permanently parked with no path forward short of hand-editing
+hash-chained evidence (forbidden) or abandoning the remaining members.
+
+**Root cause:** the envelope check treated the intake constant as the
+invariant. The codebase's own retry protocol already embodies the right
+principle ("the bound is the invariant, not the constant"): a
+retry-exhausted park rejected by an accountable operator buys exactly
+one more attempt. Budget had no equivalent.
+
+**Remediation landed (2026-12-15):** operator budget grants, mirroring
+retry grants. Each REJECTED disposition resolving a *budget-envelope*
+park on the program chain extends the effective envelope by exactly the
+named member's ratified allocation (`budget_grants` in
+`program_dispatch`): tranche-sized raises, each an accountable recorded
+human decision on the evidence chain, each bounded by the ratified DAG's
+own allocations. The board reports the effective envelope so spend
+arithmetic stays truthful.
+
+**Enterprise lesson:** every hard limit a pipeline enforces needs a
+bounded, recorded, human-accountable extension protocol designed in from
+the start — otherwise the first real-world overrun forces a choice
+between abandoning work and tampering with the audit trail.
+
+## Gap #110 — Review acceptance basis is not pinned to the ratified ticket standards (2026-12-15)
+
+**Observed:** the MAMBO-69249-03 retake was held to exhaustion partly
+for "the prohibited in-memory authority" — yet ratified ticket
+MAMBO-69249-04 explicitly permits "an in-memory repository" as the
+production store, and the already-MERGED MAMBO-69249-04-01 delivered
+exactly that (`src/sessions/productionSingletons.ts`). The reviewer
+applied an external-durability standard the program never adopted,
+converting sanctioned, merged architecture into a blocking defect and
+burning a full take.
+
+**Root cause:** the review stage's acceptance basis is the reviewer
+model's judgment over ticket+spec+code, but nothing binds that judgment
+to the ratified scope declarations (permitted dependencies, sanctioned
+patterns, out-of-scope lists) of the ticket under review *and its
+DAG-siblings whose deliverables it consumes*. A reviewer can therefore
+invent a stricter standard than the program ratified, and the fix loop
+cannot satisfy it without violating the ticket.
+
+**Operator recovery (applied):** Operator Ruling #2
+(`docs/operations/operator-rulings.md`) harmonizes the standard with the
+ratified text, and the ticket was amended to cite it; review-hold
+findings that conflict with ratified scope are overridden by recorded
+operator ruling.
+
+**Fix direction:** the review stage contract should classify a finding
+that contradicts the ratified ticket's explicit permissions as advisory
+(escalatable) rather than blocking, and review inputs should include the
+scope/permission declarations of DAG-predecessor tickets whose
+deliverables the change consumes.
+
+## Gap #111 — The ratified DAG encodes narrative dependencies, not interface couplings, and has no post-ratification correction path (2026-12-15)
+
+**Observed:** tickets MAMBO-69249-03 (consumes authoritative session
+status) and MAMBO-69249-04 (owns session authority) were ratified with
+no edge between them — both depend only on -02. The coupling surfaced
+the expensive way: -03's take bound media-status to session state whose
+owning member was only 1/3 delivered, and the review argued about what
+"authoritative" meant (gap #110) instead of the DAG having said "-03
+builds after -04's authority seam exists."
+
+**Root cause:** program decomposition derives edges from the epic
+narrative, not from a producer/consumer analysis of the seams each
+ticket names (who OWNS `sessionService`, who BINDS to it). No validation
+pass checks that every interface a ticket consumes is delivered by one
+of its DAG ancestors. And once ratified, the DAG is frozen with no
+operator verb to add a discovered edge — the park protocol then forces
+members into build order even when the operator knows a better order.
+
+**Fix direction:** (a) decomposition should emit, per ticket, the seams
+it provides and the seams it consumes, and a deterministic check should
+require every consumed seam to be provided by a DAG ancestor;
+(b) an operator `program amend-edge` verb recording a discovered
+dependency as an accountable evidence event, re-deriving dispatch order
+without re-ratifying the whole program.
+
+**Enterprise lesson:** dependency graphs produced by model judgment need
+the same treatment as model-produced code — a structural validator and a
+recorded human correction path — or the first missed edge costs multiple
+member-takes of thrash disguised as quality failures.
