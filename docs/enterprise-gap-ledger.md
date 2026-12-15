@@ -930,3 +930,98 @@ change is not a control, it is a human-latency tax. Controls must be
 measured against the population they gate; one that never passes
 teaches operators to rubber-stamp, which is worse than removing it and
 recording why.
+
+## Gap #107 — A docker-exec guard wait on a vanished container wedges the entire engine main loop (2026-12-15)
+
+**Observed:** after the factory's first autonomous merge (request
+`e8b93188`, commit `7e54953`), the engine went silent for roughly an
+hour: the next member's planning run sat `enqueued` with zero attempts
+and the engine log stopped growing, while `launchctl` still reported the
+service healthy. A thread sample showed the main resume loop blocked in
+`stage_runner::execution::run_verify_guards` →
+`DockerExecChild::wait_until` → `std::thread::sleep`, waiting on a
+docker-exec child whose sandbox container no longer existed. `docker ps
+-a` confirmed no matching container.
+
+**Root cause:** the guard wait polls the exec child with a sleep loop
+that has no liveness check against the container and no overall
+deadline. When the container disappears out from under an in-flight
+`docker exec` (daemon reap, crash, external cleanup), the wait can spin
+forever. Because the stage driver runs under `block_in_place` on the
+engine's main drive loop, one stuck guard starves every other run —
+single-workload failure, whole-factory outage.
+
+**Why existing defenses missed it:** the earlier kill-wedge fix
+addressed terminating workloads on run cancellation; this is the inverse
+direction (infrastructure vanishing under a healthy wait). The
+auto-advance watchdog (gap #106 interim work) re-arms the dispatcher,
+but the dispatcher was fine — the engine beneath it was frozen, which no
+current monitor detects.
+
+**Operator recovery (sanctioned, applied):** `launchctl kickstart -k`
+the engine; durable runs resume from `run_state` and the planning run
+was claimed within one poll cycle. No evidence was lost; the hash chain
+was unaffected.
+
+**Fix direction:** (a) bound every guard/exec wait with a deadline and a
+container-existence probe, failing the stage honestly ("infrastructure
+lost") so the run takes its normal retry/park path; (b) keep blocking
+stage work off the single drive loop so one wedged workload cannot
+freeze sibling runs; (c) add an engine-liveness heartbeat (log line or
+DB row per poll cycle) that an external watchdog can alarm on.
+
+**Enterprise lesson:** supervision that checks "process exists" is not
+liveness. A factory's driver must prove forward progress per cycle, and
+every wait on external infrastructure needs a deadline plus an honest
+failure path — otherwise one lost container converts autonomous
+operation back into silent downtime.
+
+## Gap #108 — An engine restart between stage completion and its durable record converts finished work into an unrecoverable in-doubt operation (2026-12-15)
+
+**Observed:** member 04's review stage (attempt 1, stage
+`01a277e0-40f5-7019-af2c-e356cb39534e`, execution `24b8b21c`) ran to a
+full clean verdict — the workload transcript closed with every review
+criterion holding, ~35 minutes and $7.78 of model spend — but an
+interactive `launchctl kickstart` SIGTERMed the engine at the exact
+moment between the transcript closing and the engine writing
+`complete_operation` to the database. On resume, replay found the
+operation row still `dispatched`, declared it in-doubt
+(`in-doubt-operation: review attempt 1 … was dispatched but never
+completed; refusing to redispatch`), and escalated the execution.
+
+**Root cause:** stage completion is not atomic with stage work. The
+durable record is written by the engine *after* the sandbox workload
+returns, so any engine death in that window — operator kickstart, crash,
+host reboot — orphans a finished stage. The in-doubt ledger is
+deliberately fail-closed (correct: the engine must never guess whether
+unrecorded work happened), but there is **no reconcile path at all**:
+the CLI's re-arm lane refuses in-doubt defects outright ("nothing may be
+re-armed until the in-doubt operation is reconciled") while shipping no
+reconcile verb, so the only sanctioned remedy is rejecting the
+escalation and burning a full fresh take — code, review, everything —
+even when the completed transcript sits in the engine log.
+
+**Aggravating factor:** operators have no signal that a restart is
+unsafe. `launchctl kickstart -k` is the documented recovery for a wedged
+engine (gap #107), so a human restarting a silent-looking engine during
+a long quiet review is behaving exactly as trained.
+
+**Operator recovery (sanctioned, applied):** resolve the escalation
+with `--decision reject`; a rejected disposition buys exactly one fresh
+take for the member lineage, which the dispatch watchdog re-arms
+automatically. Cost: the entire member take is redone.
+
+**Fix direction:** (a) SIGTERM grace — trap the signal, finish any
+in-flight `complete_operation` write, then exit (the window is
+milliseconds; a 5-second grace closes nearly all of it); (b) an operator
+`reconcile` verb for in-doubt operations that can attest a completed
+transcript (digest-matched against the stage's recorded dispatch) or
+void the operation explicitly, instead of forcing a whole-take retake;
+(c) make stage work and its completion record converge faster — write a
+completion-intent row before the workload starts tearing down.
+
+**Enterprise lesson:** fail-closed in-doubt handling is necessary but
+not sufficient. Every in-doubt state a system can enter needs a
+corresponding operator reconciliation path with evidence requirements —
+otherwise the safety mechanism silently converts routine operator
+actions into the most expensive failure mode the system has.
