@@ -124,6 +124,38 @@ pub struct ProgramDispatchFacts {
     /// hardcoded ceiling (ticket §2.4 — the bound is the invariant, not
     /// the constant).
     pub retry_grants: BTreeMap<String, u32>,
+    /// Operator budget grants, member id → grant count. Each REJECTED
+    /// disposition resolving a budget-envelope park on the program chain
+    /// extends the epic envelope by exactly the named member's ratified
+    /// budget allocation: the envelope stays bounded, but by recorded
+    /// human decisions instead of only the intake constant (the same
+    /// §2.4 principle — the bound is the invariant, not the constant).
+    pub budget_grants: BTreeMap<String, u32>,
+}
+
+impl ProgramDispatchFacts {
+    /// The envelope extension purchased by recorded operator budget
+    /// grants: each grant adds the named member's ratified allocation.
+    #[must_use]
+    pub fn granted_budget_usd(&self) -> f64 {
+        self.budget_grants
+            .iter()
+            .map(|(member_id, grants)| {
+                self.authority
+                    .members
+                    .iter()
+                    .find(|member| &member.id == member_id)
+                    .map_or(0.0, |member| f64::from(*grants) * member.budget_usd)
+            })
+            .sum()
+    }
+
+    /// The intake envelope plus every recorded operator budget grant —
+    /// the bound every dispatch is actually checked against.
+    #[must_use]
+    pub fn effective_envelope_usd(&self) -> f64 {
+        self.envelope_budget_usd + self.granted_budget_usd()
+    }
 }
 
 /// Why the program parked. Every variant names the operator-actionable
@@ -569,13 +601,16 @@ pub fn derive(
             .expect("ready members come from the authority roster");
         // Ticket §2.5: the envelope is checked BEFORE every dispatch, so a
         // would-exceed dispatch parks the program instead of truncating.
-        if facts.spent_usd + member.budget_usd > facts.envelope_budget_usd {
+        // The bound is the intake envelope plus every recorded operator
+        // budget grant (a rejected disposition on a budget-envelope park).
+        let effective_envelope_usd = facts.effective_envelope_usd();
+        if facts.spent_usd + member.budget_usd > effective_envelope_usd {
             return Ok(ProgramDispatchDecision::Park {
                 reason: ParkReason::BudgetEnvelope {
                     member_id: member_id.clone(),
                     member_budget_usd: member.budget_usd,
                     spent_usd: facts.spent_usd,
-                    envelope_budget_usd: facts.envelope_budget_usd,
+                    envelope_budget_usd: effective_envelope_usd,
                 },
             });
         }
@@ -992,6 +1027,7 @@ mod tests {
             spent_usd: 0.0,
             paused: false,
             retry_grants: BTreeMap::new(),
+            budget_grants: BTreeMap::new(),
         }
     }
 
@@ -1325,6 +1361,43 @@ mod tests {
             derive(&facts).expect("derives"),
             ProgramDispatchDecision::Dispatch { .. }
         ));
+    }
+
+    /// An operator budget grant (a rejected disposition on the program's
+    /// budget-envelope park) extends the envelope by exactly the named
+    /// member's ratified allocation; the park reports the effective
+    /// envelope so the arithmetic stays truthful.
+    #[test]
+    fn a_budget_grant_extends_the_envelope_by_the_member_allocation() {
+        let mut facts = facts(Vec::new());
+        facts.envelope_budget_usd = 5.0;
+        facts.spent_usd = 4.0;
+        // One grant for EPIC-01 (budget $2.00): envelope 5 + 2 = 7, so the
+        // $4 + $2 dispatch fits.
+        facts.budget_grants.insert("EPIC-01".to_owned(), 1);
+        assert_eq!(facts.effective_envelope_usd(), 7.0);
+        assert!(matches!(
+            derive(&facts).expect("derives"),
+            ProgramDispatchDecision::Dispatch { .. }
+        ));
+        // Still bounded: more spend re-parks against the effective
+        // envelope, and the park names the extended figure.
+        facts.spent_usd = 6.0;
+        let ProgramDispatchDecision::Park { reason } = derive(&facts).expect("derives") else {
+            panic!("expected a park")
+        };
+        assert_eq!(
+            reason,
+            ParkReason::BudgetEnvelope {
+                member_id: "EPIC-01".to_owned(),
+                member_budget_usd: 2.0,
+                spent_usd: 6.0,
+                envelope_budget_usd: 7.0,
+            }
+        );
+        // A grant for an unknown member extends nothing.
+        facts.budget_grants.insert("EPIC-99".to_owned(), 3);
+        assert_eq!(facts.effective_envelope_usd(), 7.0);
     }
 
     /// Ticket §2.6: a recorded pause suppresses dispatch without losing

@@ -400,7 +400,7 @@ pub async fn assemble_program_board(
         program_id,
         purpose: context.program.purpose.clone(),
         paused: context.facts.paused,
-        envelope_budget_usd: context.facts.envelope_budget_usd,
+        envelope_budget_usd: context.facts.effective_envelope_usd(),
         spent_usd: context.facts.spent_usd,
         rows,
     })
@@ -465,6 +465,7 @@ mod tests {
             spent_usd: 0.0,
             paused: false,
             retry_grants: std::collections::BTreeMap::new(),
+            budget_grants: std::collections::BTreeMap::new(),
         }
     }
 

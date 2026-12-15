@@ -200,12 +200,15 @@ fn chain_publication(records: &[EvidenceRecord]) -> Option<PublicationFacts> {
     })
 }
 
-/// Operator retry grants read off the program chain. A retry-exhausted
-/// park names its member in the park measure; the operator's REJECTED
-/// disposition resolving that exact park record grants the member one
-/// more attempt (`ProgramDispatchFacts::retry_grants`). Accepted or
-/// unresolved parks grant nothing.
-fn chain_retry_grants(records: &[EvidenceRecord]) -> BTreeMap<String, u32> {
+/// Operator grants read off the program chain for one park code. A park
+/// names its member in the park measure; the operator's REJECTED
+/// disposition resolving that exact park record grants the named member
+/// once. `retry-exhausted` grants buy one more attempt
+/// (`ProgramDispatchFacts::retry_grants`); `budget-envelope` grants
+/// extend the epic envelope by the member's ratified allocation
+/// (`ProgramDispatchFacts::budget_grants`). Accepted or unresolved parks
+/// grant nothing.
+fn chain_park_grants(records: &[EvidenceRecord], park_code: &str) -> BTreeMap<String, u32> {
     let mut parked_member_by_seq: BTreeMap<i64, String> = BTreeMap::new();
     let mut grants: BTreeMap<String, u32> = BTreeMap::new();
     for record in records {
@@ -220,7 +223,7 @@ fn chain_retry_grants(records: &[EvidenceRecord]) -> BTreeMap<String, u32> {
                     .unwrap_or_default();
                 for measure in &measures {
                     if let Some((code, member_id)) = parse_park_measure(measure)
-                        && code == "retry-exhausted"
+                        && code == park_code
                     {
                         parked_member_by_seq.insert(record.seq, member_id);
                     }
@@ -436,7 +439,8 @@ pub async fn assemble_program_dispatch_facts(
             envelope_budget_usd: program.budgets.cost_usd,
             spent_usd,
             paused,
-            retry_grants: chain_retry_grants(&records),
+            retry_grants: chain_park_grants(&records, "retry-exhausted"),
+            budget_grants: chain_park_grants(&records, "budget-envelope"),
         },
         program,
         target_refs,
@@ -1333,9 +1337,16 @@ mod tests {
             ),
             record(6, resolution("rejected", 5)),
         ];
-        let grants = chain_retry_grants(&records);
+        let grants = chain_park_grants(&records, "retry-exhausted");
         assert_eq!(grants.get("EPIC-01").copied(), Some(1));
-        assert_eq!(grants.get("EPIC-02"), None, "budget parks grant nothing");
+        assert_eq!(grants.get("EPIC-02"), None, "budget parks grant no retries");
+        let budget_grants = chain_park_grants(&records, "budget-envelope");
+        assert_eq!(budget_grants.get("EPIC-02").copied(), Some(1));
+        assert_eq!(
+            budget_grants.get("EPIC-01"),
+            None,
+            "retry parks grant no budget"
+        );
     }
 
     /// The newest control record decides; an earlier pause does not
