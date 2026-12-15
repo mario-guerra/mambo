@@ -129,6 +129,71 @@ See `docs/mambo-69249-03-verified-facts.md` for the repository-fact
 inspection, exact seam citations, and command-evidence this member's
 implementation rests on.
 
+## Production media acquisition and the trusted-interaction boundary (MAMBO-69249-03-02)
+
+- Typed media-source/source-state contracts (`src/media/types.ts`):
+  `MediaSourceKind` (`"microphone" | "camera" | "screen"`) and the full
+  independent per-source `SourceState` domain (`not_requested`,
+  `requesting`, `active`, `denied`, `ended`, `unavailable`, `blocked`).
+- `src/media/browserMediaAdapter.ts`: the sole production
+  `BrowserMediaAdapter`, requesting exactly the platform media each
+  source needs (`getUserMedia({audio:true,video:false})` for
+  microphone, `getUserMedia({audio:false,video:true})` for camera,
+  `getDisplayMedia({video:true})` for screen) and stopping every track
+  of a stream idempotently.
+- `src/media/acquisitionErrorClassification.ts`: verified
+  `DOMException`-name classification (MDN-cited) into exactly one of
+  `denied` / `unavailable` / `abort` / `unknown`.
+- `src/media/mediaCaptureController.ts`: the guarded, independent
+  per-source state machine. Requires a selected source and
+  `capturePermitted === true` before ever calling the adapter; maps
+  `denied → "denied"`, `unavailable → "unavailable"`,
+  `abort → "not_requested"` (unless a concurrent terminal transition —
+  an explicit stop — has already superseded it, in which case the
+  stale resolution is dropped entirely), and `unknown → "blocked"`.
+- `src/media/productionMediaCaptureController.ts`: the one production
+  wiring point (`createMediaCaptureController(createBrowserMediaAdapter())`);
+  no other product module imports `createBrowserMediaAdapter`
+  (`tests/media/adapterSoleCaller.test.ts` statically sweeps the
+  committed source tree to enforce this).
+- `app/components/CaptureSetup.tsx`'s `SourceSelectionControls` now
+  additionally renders one independent, accessible (`role="status"`,
+  `aria-live="polite"`) state label plus a request-access button per
+  source. Each button's click handler is the trusted-interaction
+  boundary: it inspects `event.nativeEvent.isTrusted` — the real,
+  original browser event, never a caller-supplied boolean — and returns
+  before calling the controller (and therefore before any adapter or
+  platform-media call) unless that native event is genuinely trusted.
+  No alternate, trust-bypassing capture entry point exists anywhere in
+  this product.
+- `app/page.tsx`'s `playwrightOnlyPermittedOverride()`: the real
+  participant-facing production setup route still calls
+  `readinessEnvelope()` unconditionally in every real deployment (no
+  part of the fail-closed verification pipeline is touched); only when
+  a dedicated, non-request-derived server-process variable
+  (`REHEARSAL_V3_ENABLE_PLAYWRIGHT_HARNESS=1`, set only by
+  `playwright.config.ts`'s `webServer`) is present does this route
+  substitute a repository-controlled-response `capturePermitted: true`
+  fixture at this one presentation boundary, needed because this
+  product's real provider-verification pipeline is, by design, always
+  fail-closed (see that function's docstring for the full rationale).
+- `tests/browser/captureControl.spec.ts` (`playwright.config.ts`, `npm
+  run test:browser`): a real-Chromium integration check (operator
+  Ruling #1, `docs/operations/operator-rulings.md`) that mounts the
+  real production setup route (`/`), stubs
+  `navigator.mediaDevices.getUserMedia`/`getDisplayMedia` beneath the
+  real, unmodified production adapter, then proves a genuine trusted
+  `page.click()` reaches that stubbed platform boundary (and the
+  resulting source state is presented as `active`) while an untrusted,
+  script-dispatched synthetic click never does. Runs against this
+  product's real, committed production build (`next build` then `next
+  start`), not the development server. `@playwright/test` is a
+  development-only dependency (operator amendment, Ruling #1).
+
+See `docs/mambo-69249-03-02-verified-facts.md` for the repository-fact
+inspection, exact seam citations, and command-evidence this member's
+implementation rests on.
+
 ## Commands
 
 ```bash
@@ -137,11 +202,18 @@ npm audit --audit-level=high
 npm test
 npm run lint
 npm run build
+npm run test:browser
 ```
 
-All five commands must succeed with no provider credential, remote
-asset, browser media access, or live service call. `npm test` also runs
-the formal provider-gate model runner (`scripts/run-formal-model.mjs`)
-before `vitest`: a pure, local, offline computation with no credential
-or network access. `npm run dev` / `npm run start` run the real Next.js
-dev/production servers locally.
+All six commands must succeed with no provider credential, remote
+asset, uncontrolled browser media access, or live service call. `npm
+test` also runs the formal provider-gate model runner
+(`scripts/run-formal-model.mjs`) before `vitest`: a pure, local, offline
+computation with no credential or network access. `npm run
+test:browser` runs this product's real production build in a real,
+local, headless Chromium browser (`@playwright/test`, pinned to match
+this environment's prebuilt browser binary); every platform media call
+it exercises is stubbed at `navigator.mediaDevices` by the test itself,
+so it never requests a real microphone/camera/screen or talks to any
+live service either. `npm run dev` / `npm run start` run the real
+Next.js dev/production servers locally.

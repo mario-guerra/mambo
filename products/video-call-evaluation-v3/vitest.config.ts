@@ -1,4 +1,4 @@
-import { defineConfig } from "vitest/config";
+import { defineConfig, configDefaults } from "vitest/config";
 import path from "node:path";
 import react from "@vitejs/plugin-react";
 
@@ -8,7 +8,15 @@ export default defineConfig({
   // handler directly and must never require a DOM. Only the rendered-page
   // test opts into jsdom, per-file, via a `// @vitest-environment jsdom`
   // docblock. Mirrors products/video-call-evaluation/vitest.config.ts.
-  test: { environment: "node" },
+  test: {
+    environment: "node",
+    // `tests/browser/**` holds this product's Playwright real-browser
+    // suite (MAMBO-69249-03-02, `playwright.config.ts`'s own `testDir`),
+    // which imports `@playwright/test`'s `test`/`expect`, not Vitest's:
+    // Vitest's default include glob (`**/*.{test,spec}.*`) would
+    // otherwise also try to collect and run those files itself.
+    exclude: [...configDefaults.exclude, "tests/browser/**"],
+  },
   // Narrowly required so the jsdom page-render test (which renders
   // `app/page.tsx` through `@testing-library/react`) gets a working JSX
   // transform; Vitest's default esbuild transform does not inject the
