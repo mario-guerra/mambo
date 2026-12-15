@@ -1,10 +1,17 @@
 import { describe, it, expect, vi } from "vitest";
+import { NextRequest } from "next/server";
 import { GET } from "@/app/api/readiness/route";
 
 const ISO_8601_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 
+/**
+ * Builds a real `NextRequest` (not a bare `Request`): the route's handler
+ * signature is `NextRequest` (MAMBO-69249-04-01 added the admission-
+ * bootstrap `request.cookies` read), so these tests must exercise the
+ * actual production request type, not a structurally looser stand-in.
+ */
 function buildRequest(init: { url?: string; headers?: Record<string, string>; method?: string; body?: string } = {}) {
-  return new Request(init.url ?? "https://rehearsal.example/api/readiness", {
+  return new NextRequest(init.url ?? "https://rehearsal.example/api/readiness", {
     method: init.method ?? "GET",
     headers: init.headers,
     body: init.body,

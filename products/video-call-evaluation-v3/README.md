@@ -58,6 +58,41 @@ for the prior member) for the repository-fact inspection, dependency-
 audit result, and capability classification this member's implementation
 rests on.
 
+## Session admission, capability, and recovery authority (MAMBO-69249-04-01)
+
+- A new server-side session domain (`src/sessions/*.ts`): schema-versioned
+  `CreateSessionRequest` validation (`requestValidation.ts`), non-negative
+  safe-integer USD-cent validation (`money.ts`), the full `SessionPhase`/
+  `ReservationStatus`/`LimitState`/`SessionSnapshot`/`CapabilityScope`/
+  `CapabilityRecord`/`RecoveryAuthorityRecord`/`LifecycleAuditEvent` domain
+  types (`types.ts`), server-side session admission that derives its
+  decision only through MAMBO-69249-02's `verifyReadiness`
+  (`admission.ts`), a protected versioned derivation-key seam and
+  deterministic HMAC-based capability/recovery-cookie derivation
+  (`credentialAuthority.ts`), an atomic in-memory repository
+  (`repository.ts`) that is the sole boundary for session creation,
+  capability consumption/transition/successor issuance, and non-consuming
+  recovery, and a browser-session admission-subject authority
+  (`browserAdmission.ts`) bootstrapped only from `GET /api/readiness`.
+- `POST /api/sessions` (`app/api/sessions/route.ts`) and
+  `GET /api/sessions/{id}/recovery`
+  (`app/api/sessions/[id]/recovery/route.ts`): thin adapters over
+  `src/sessions/sessionService.ts`, which owns every ordering/
+  authorization rule. `GET /api/readiness` additionally bootstraps (mints
+  or reuses) the opaque `__Host-`-prefixed browser-session admission
+  cookie; the readiness decision itself is unchanged.
+- Only capability/recovery-cookie *hashes* and non-secret derivation
+  metadata are ever persisted; no committed production derivation-key
+  secret exists yet (same documented-absence discipline as
+  `loadLiveProviderFacts`/`loadRuntimeAttestation`), so production
+  capability issuance — already unreachable today because
+  `loadLiveProviderFacts`/`loadRuntimeAttestation` are still always
+  absent — would itself additionally fail closed.
+
+See `docs/mambo-69249-04-verified-facts.md` for the repository-fact
+inspection, exact seam citations, and command-evidence this member's
+implementation rests on.
+
 ## Commands
 
 ```bash

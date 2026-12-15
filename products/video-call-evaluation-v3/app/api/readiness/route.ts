@@ -1,36 +1,56 @@
-import { NextResponse } from "next/server";
-import { readinessEnvelope, verificationUnavailableEnvelope } from "@/src/readiness";
+import { NextRequest, NextResponse } from "next/server";
+import { readinessEnvelope, systemClock, verificationUnavailableEnvelope } from "@/src/readiness";
+import { BROWSER_ADMISSION_COOKIE_NAME, bootstrapBrowserAdmissionSubject } from "@/src/sessions";
+import { productionDependencies } from "@/src/sessions/productionSingletons";
 
 /**
  * GET /api/readiness — a thin adapter over the shared readiness-envelope
- * domain factory. This route makes no provider call, reads no credential,
- * performs no persistence or media operation, and makes no external
- * network request: it is a pure function of the current instant, computed
- * entirely by the local readiness domain module. It must not reconstruct
- * `schemaVersion` or any `ReadinessStatus` field independently of
- * `readinessEnvelope`.
+ * domain factory, now additionally the browser-session admission
+ * bootstrap boundary (MAMBO-69249-04-01 Technical step 8): the first
+ * public, unauthenticated endpoint the browser calls (`spec.md`'s
+ * "Readiness and Capture Flow" step 2), and therefore the only existing
+ * place `POST /api/sessions` can rely on having minted an admission
+ * subject before session creation ever runs. `POST /api/sessions` itself
+ * never mints one (see `src/sessions/sessionService.ts`).
  *
- * `request` is accepted (so the real Next.js route signature and any
- * caller-supplied query parameters, headers, or cookies are structurally
- * present) but deliberately never read: no client-controlled input of any
- * kind may influence this route's decision. The canonical verification
- * function (`verifyReadiness`) and the production sources it is wired to
- * (`src/readiness/liveFacts.ts`, `src/readiness/capturePolicy.ts`) are the
- * only inputs to the decision, and they read nothing from `request`.
- *
- * `readinessEnvelope()` is called inside a failure boundary: if the
- * verification pipeline itself throws (a production source, the
- * signature adapter, or the revocation lookup raising a defect the pure
- * verification function did not already map to `verification_unavailable`),
- * this route must not let that exception escape as an unversioned,
- * unparseable error response. It falls back to the same canonical
- * schema-versioned blocked envelope (`verificationUnavailableEnvelope`)
- * every other failure path in this domain already uses.
+ * The readiness *decision* itself is completely unchanged by this: it is
+ * still computed with no client-controlled input of any kind, inside the
+ * same failure boundary as before. Admission-subject bootstrapping is a
+ * second, independent concern layered on top of the same response, in
+ * its own failure boundary: a bootstrap failure (e.g. a malformed
+ * presented cookie that cannot be read) must never turn the readiness
+ * response itself into an unparseable error.
  */
-export async function GET(_request: Request) {
+export async function GET(request: NextRequest) {
+  let response: NextResponse;
   try {
-    return NextResponse.json(readinessEnvelope());
+    response = NextResponse.json(readinessEnvelope());
   } catch {
-    return NextResponse.json(verificationUnavailableEnvelope());
+    response = NextResponse.json(verificationUnavailableEnvelope());
   }
+
+  try {
+    const presented = request.cookies.get(BROWSER_ADMISSION_COOKIE_NAME)?.value;
+    const bootstrap = bootstrapBrowserAdmissionSubject(
+      presented,
+      productionDependencies.browserAdmissionRepository,
+      systemClock,
+    );
+    if (bootstrap.minted) {
+      response.cookies.set(BROWSER_ADMISSION_COOKIE_NAME, bootstrap.cookieValue, {
+        httpOnly: true,
+        secure: true,
+        sameSite: "strict",
+        path: "/",
+        expires: new Date(bootstrap.expiresAt),
+      });
+    }
+  } catch {
+    // See docstring: a bootstrap failure never affects the readiness
+    // response above. A browser presenting no/invalid admission subject
+    // on a later `POST /api/sessions` simply gets the documented
+    // `unauthenticated_admission` rejection, not a broken readiness page.
+  }
+
+  return response;
 }
