@@ -7,7 +7,12 @@ export type {
   ProviderContractManifest,
   RevocationLookup,
 } from "./types";
-export { READINESS_SCHEMA_VERSION } from "./types";
+export { READINESS_SCHEMA_VERSION, ALL_VERIFICATION_REASONS } from "./types";
+export {
+  evaluateRuntimeReadiness,
+  type RuntimeReadinessEnvelope,
+  type EvaluatedReadiness,
+} from "./runtimeContract";
 export { blockedReadiness, readinessEnvelope, verificationUnavailableEnvelope } from "./readiness";
 export { systemClock, createFixedClock } from "./clock";
 export type { Clock } from "./clock";

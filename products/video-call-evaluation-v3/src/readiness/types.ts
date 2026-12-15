@@ -78,6 +78,34 @@ export type VerificationReason =
   | "insufficient_remaining_freshness";
 
 /**
+ * Every `VerificationReason` literal, in the exact order declared above.
+ * This exists so a runtime boundary that receives an untyped/unknown
+ * value (e.g. a mocked module in a test, or any future network
+ * boundary) can validate that a candidate reason string is one of the
+ * architecture-defined reasons without re-declaring the list a second
+ * time (MAMBO-69249-03-01: "fail closed for ... malformed ... readiness
+ * decisions"). Kept directly beside the `VerificationReason` union so
+ * the two can never silently drift apart; `readinessRuntimeContract.test.ts`
+ * asserts the count matches the union's own declared cardinality.
+ */
+export const ALL_VERIFICATION_REASONS = [
+  "missing_attestation",
+  "live_provider_facts_absent",
+  "invalid_timestamp",
+  "invalid_signature",
+  "binding_mismatch",
+  "privacy_mismatch",
+  "unsupported_contract",
+  "verification_unavailable",
+  "future_issued",
+  "stale",
+  "expired",
+  "credential_lifetime_exceeded",
+  "revoked",
+  "insufficient_remaining_freshness",
+] as const satisfies readonly VerificationReason[];
+
+/**
  * The canonical verification decision. Only `verifyReadiness` (see
  * `verify.ts`) may construct a value of this type: the route, UI, and
  * tests must treat `supported`, `fresh`, `capturePermitted`, and `state`

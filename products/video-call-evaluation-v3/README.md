@@ -93,6 +93,42 @@ See `docs/mambo-69249-04-verified-facts.md` for the repository-fact
 inspection, exact seam citations, and command-evidence this member's
 implementation rests on.
 
+## Disclosure-first readiness setup (MAMBO-69249-03-01)
+
+- `src/readiness/runtimeContract.ts`: `evaluateRuntimeReadiness`, the
+  sole runtime boundary that turns an untyped readiness envelope into a
+  trusted `ReadinessStatus` or rejects it. It fails closed for a
+  non-object envelope/`data`, a wrong-typed field, an unrecognized
+  schema version, an unrecognized reason code, and — independently of
+  shape validity — for any payload whose fields are not mutually
+  coherent with `verifyReadiness`'s own invariants (a `capturePermitted:
+  true` claim is only ever trusted when `state`, `supported`, `fresh`,
+  `reasons`, and `expiresAt` are all simultaneously consistent with a
+  genuinely ready decision).
+- `app/components/CaptureSetup.tsx`: the disclosure-first setup surface,
+  added to the existing root page (`app/page.tsx`) alongside the
+  unchanged `ReadinessNotice`. Always renders the six required
+  disclosures (microphone, camera, screen sharing, provider destination,
+  application retention, provider data-control posture) before any
+  capture-source control. Mounts the interactive camera/screen
+  selection controls only when `evaluateRuntimeReadiness` reports a
+  coherently `capturePermitted: true` decision; otherwise renders a
+  blocked/unavailable notice and no interactive control at all — the
+  strictest reading of "capture controls disabled." Selecting a source
+  only records participant intent (`MediaSelection`, `src/sessions/types.ts`)
+  for an upcoming session; it never represents a source as active, calls
+  `getUserMedia`/`getDisplayMedia`, or writes to any browser storage API.
+- No readiness network client, authenticated session-status polling, or
+  relay-input boundary is introduced by this member: it continues
+  consuming `readinessEnvelope()` the same way `app/page.tsx` already
+  did, and only inspects (does not call) the MAMBO-69249-04-01
+  authenticated recovery contract (`GET /api/sessions/{id}/recovery`)
+  that a later member will bind session-status reconciliation to.
+
+See `docs/mambo-69249-03-verified-facts.md` for the repository-fact
+inspection, exact seam citations, and command-evidence this member's
+implementation rests on.
+
 ## Commands
 
 ```bash
