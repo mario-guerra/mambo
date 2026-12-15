@@ -10,9 +10,11 @@ afterEach(() => {
 /**
  * Renders the real root page component (`app/page.tsx`), unmodified and
  * undriven by any mock: it computes its readiness decision directly from
- * the shared `blockedReadiness` domain factory, so these assertions would
- * fail if the page stopped rendering that decision, rendered a different
- * one, or ever added a control that implied live capability.
+ * the shared `blockedReadiness` domain factory (the real production
+ * verification pipeline, with every live-facts/attestation/policy source
+ * absent), so these assertions would fail if the page stopped rendering
+ * that decision, rendered a different one, or ever added a control that
+ * implied live capability.
  */
 describe("real page render boundary — baseline blocked readiness", () => {
   it("renders participant-readable blocked messaging", () => {
@@ -22,12 +24,10 @@ describe("real page render boundary — baseline blocked readiness", () => {
     expect(screen.getByText(/Blocked/i)).toBeTruthy();
   });
 
-  it("renders the missing_attestation reason", () => {
+  it("renders the live_provider_facts_absent reason, derived solely from the server-provided reasons list", () => {
     render(<Page />);
 
-    expect(screen.getByTestId("readiness-reasons").textContent).toContain(
-      "missing_attestation",
-    );
+    expect(screen.getByTestId("readiness-reasons").textContent).toContain("live_provider_facts_absent");
   });
 
   it("does not claim capture or interview capability is available", () => {
@@ -60,5 +60,15 @@ describe("real page render boundary — baseline blocked readiness", () => {
     expect(body).not.toMatch(/turn on (your )?(camera|microphone)/i);
     expect(body).not.toMatch(/share (your )?screen/i);
     expect(body).not.toMatch(/grant (camera|microphone) (access|permission)/i);
+  });
+
+  it("never exposes a signature, attestation payload, or public-key body in the rendered page", () => {
+    render(<Page />);
+
+    const body = document.body.textContent ?? "";
+    expect(body).not.toMatch(/signature/i);
+    expect(body).not.toMatch(/publicKey/i);
+    expect(body.toLowerCase()).not.toContain("api_key");
+    expect(body.toLowerCase()).not.toContain("credential");
   });
 });

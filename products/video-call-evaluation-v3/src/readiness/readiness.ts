@@ -1,40 +1,69 @@
-import type { ApiResponse, ReadinessStatus } from "./types";
+import { READINESS_SCHEMA_VERSION, type ApiResponse, type ReadinessStatus } from "./types";
 import { systemClock, type Clock } from "./clock";
+import { createEd25519SignatureVerificationAdapter } from "./signature";
+import { loadLiveProviderFacts, loadRuntimeAttestation } from "./liveFacts";
+import { loadServerCapturePolicy } from "./capturePolicy";
+import { createProductionVerificationInput, verifyReadiness, type VerificationInput } from "./verify";
 
 /**
- * The stateless, fail-closed baseline readiness decision. This member
- * integrates no provider attestation source, so the only decision it can
- * ever truthfully report is fully blocked: no supported provider contract
- * has been verified, the decision is not fresh, and capture is not
- * permitted. `checkedAt` is generated through the injected `Clock` seam
- * (defaulting to real wall-clock time) and never reads or exposes any
- * provider state, credential, or persisted value.
- *
- * Downstream members (provider attestation, media capture) replace this
- * factory's call sites with a real verification decision; they must not
- * synthesize a `ready`/`capturePermitted: true` result without that
- * verified evidence.
+ * Computes the canonical readiness decision using this product's
+ * production sources: every source (`liveFacts`, the presented
+ * attestation, the server capture policy) is read exclusively from this
+ * product's always-absent runtime sources (`liveFacts.ts`,
+ * `capturePolicy.ts`), never from request input, so this always yields
+ * the fail-closed `live_provider_facts_absent` baseline until a later
+ * member commits live deployment authority. `clock` defaults to real
+ * wall-clock time; tests may inject a fixed clock directly, but no
+ * request-derived value may ever substitute for it in production.
  */
 export function blockedReadiness(clock: Clock = systemClock): ReadinessStatus {
-  return {
-    state: "blocked",
-    supported: false,
-    fresh: false,
-    capturePermitted: false,
-    reasons: ["missing_attestation"],
-    checkedAt: clock.nowIso(),
-  };
+  return verifyReadiness(
+    createProductionVerificationInput(
+      createEd25519SignatureVerificationAdapter(),
+      loadLiveProviderFacts,
+      loadRuntimeAttestation,
+      loadServerCapturePolicy,
+      clock,
+    ),
+  );
 }
 
 /**
  * Wraps a readiness decision in this product's versioned response
  * envelope. Every API route in this product must consume this factory
- * (or `blockedReadiness` directly, re-wrapped here) rather than
- * reconstructing the envelope or decision fields independently.
+ * rather than reconstructing the envelope or decision fields
+ * independently. Accepts an optional pre-computed `VerificationInput` so
+ * tests can exercise the same envelope wrapper the production route
+ * uses with an injected verification scenario; defaults to the
+ * production (always fail-closed) decision.
  */
-export function readinessEnvelope(clock: Clock = systemClock): ApiResponse<ReadinessStatus> {
+export function readinessEnvelope(input?: VerificationInput): ApiResponse<ReadinessStatus> {
   return {
-    schemaVersion: "rehearsal-v3.v1",
-    data: blockedReadiness(clock),
+    schemaVersion: READINESS_SCHEMA_VERSION,
+    data: input === undefined ? blockedReadiness() : verifyReadiness(input),
+  };
+}
+
+/**
+ * The canonical fallback envelope for when the verification pipeline
+ * itself fails unexpectedly (a live-facts/attestation/policy source or
+ * the signature/revocation adapters throwing a defect the pure
+ * verification function did not already map to `verification_unavailable`).
+ * Route callers must never let such a failure escape as an unversioned,
+ * unparseable error: this returns the same schema-stable envelope shape
+ * as every other decision, fail-closed, with `verification_unavailable`
+ * as the sole reason.
+ */
+export function verificationUnavailableEnvelope(clock: Clock = systemClock): ApiResponse<ReadinessStatus> {
+  return {
+    schemaVersion: READINESS_SCHEMA_VERSION,
+    data: {
+      state: "blocked",
+      supported: false,
+      fresh: false,
+      capturePermitted: false,
+      reasons: ["verification_unavailable"],
+      checkedAt: clock.nowIso(),
+    },
   };
 }
