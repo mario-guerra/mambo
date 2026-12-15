@@ -1127,3 +1127,59 @@ without re-ratifying the whole program.
 the same treatment as model-produced code — a structural validator and a
 recorded human correction path — or the first missed edge costs multiple
 member-takes of thrash disguised as quality failures.
+
+## Gap #112 — Plane-A stages re-fetch dependencies on every sandbox build; no shared read-only cache layer (2026-12-15)
+
+**Observed:** every plane-A stage container starts from the pinned image
+and a fresh checkout, so each stage (and each take) re-runs full
+dependency installation (`npm ci`, registry downloads, toolchain pulls).
+For MAMBO-69249-03 takes this dominates wall-clock ahead of actual code
+or review work.
+
+**Constraint:** the per-stage ephemeral sandbox is load-bearing
+(ADR-0005: a stage's compromise must not outlive the stage; review
+verdicts must be a function of pinned inputs). Reusing mutable sandbox
+state across stages is NOT an acceptable optimization.
+
+**Fix direction:** share immutable artifacts, never mutable state:
+(a) package-manager caches mounted as read-only volumes (content-addressed
+by lockfile hash), (b) toolchain layers baked into the pinned stage
+image, (c) copy-on-write checkout snapshots. Captures most of the waste
+with no trust-boundary change; cache poisoning is excluded by mounting
+read-only and keying strictly on lockfile digests.
+
+**Enterprise lesson:** isolation and speed trade off only when state is
+shared mutably; content-addressed read-only caches give both.
+
+## Gap #113 — No autonomous merge-perform after an accepted verdict; publication push also blocked by a dirty operator working tree (2026-12-15)
+
+**Observed:** take `0a8b75a9` (MAMBO-69249-03 sub-ticket 1) was review-
+accepted and its merge verdict recorded (`sample-merge`, seq 802), but no
+performed-merge event followed. The member sat wedged at `dispatch-await`
+for ~7 hours: the progression probe correctly refuses to advance without
+a performed-merge record, yet nothing in the loop performs merges — the
+merge engine's only caller is the operator CLI verb (`mambo merge`).
+When the operator ran the verb, the publication push into the local
+publish repo (`receive.denyCurrentBranch=updateInstead`) was rejected
+because the working tree held unstaged tracked changes unrelated to the
+product.
+
+**Held as designed:** the engine's ordering contract ("a crash after the
+verdict append leaves a recorded decision with no merge — visible,
+re-runnable") worked exactly as documented; re-running `mambo merge`
+appended a fresh verdict (seq 805) and performed the merge (seq 806),
+and the dispatcher submitted the next sub-ticket within 60 seconds.
+
+**Fix direction:** (a) a merge-perform recovery lane in the watchdog or
+engine: detect accepted-converged takes lacking a performed-merge record
+and invoke the merge engine, gated on the same merge-bars autonomy policy
+that produced the verdict — no new approval surface; (b) treat the local
+publish repo as a factory surface: publication pushes must not depend on
+the operator's working-tree hygiene (publish via a dedicated worktree or
+bare mirror, or pre-flight-check and surface a named refusal instead of a
+git transport error).
+
+**Enterprise lesson:** every verdict that authorizes an action needs an
+owner for performing the action; an accepted decision with no executor is
+a stall indistinguishable from a failure. And publication targets shared
+with humans inherit human mess — isolate them.

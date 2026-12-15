@@ -44,3 +44,23 @@ durable (non-process-local) store is a legitimate future upgrade and
 requires its own ticket.
 
 Operator: operator/mario-guerra.
+
+## Ruling #3 — Pre-approved budget grants up to a $250 program envelope for MAMBO-69249 (2026-12-15)
+
+**Context:** program MAMBO-69249 was ratified with a $150 envelope;
+operator-granted extensions (gap #109 protocol) took the effective
+envelope to $180, with spend at ~$174 and four of nine members not yet
+started. Pausing a healthy member mid-flight to wait for a human
+budget rejection is the dominant source of multi-hour stalls.
+
+**Ruling:** the operator pre-approves budget-envelope grants for this
+program up to an effective envelope of **$250**. The auto-advance
+watchdog may execute these grants autonomously: each budget-envelope
+park is rejected with a disposition citing this ruling, granting the
+parked member's ratified allocation, provided the effective envelope
+before the grant is below $250. Parks at or above the ceiling — and
+every non-budget park — remain exclusively human-dispositioned. Each
+automated grant is still an individually recorded, accountable
+evidence event naming the member, amounts, and this ruling.
+
+Operator: operator/mario-guerra.
