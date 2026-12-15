@@ -1183,3 +1183,55 @@ git transport error).
 owner for performing the action; an accepted decision with no executor is
 a stall indistinguishable from a failure. And publication targets shared
 with humans inherit human mess — isolate them.
+
+## Gap #114 — Operational commits to trunk mid-take cause base drift that parks the member's merge (2026-12-15)
+
+**Observed:** while take `90c5aa4e` (MAMBO-69249-03 sub-ticket 2) was
+executing, the operator landed an unrelated operational commit
+(`498e78b`, watchdog + rulings) on `main`. The take built and was
+accepted, but its publication was pinned to the pre-commit head, so the
+merge engine correctly refused with base drift and downgraded to
+hold-for-human ("republish against the current head"). The sanctioned
+adopt-operator-merge lane recovered it (operator `git merge --no-ff` of
+the publication branch, then `mambo merge` recorded the adoption,
+seq 812-813), but the member lost ~40 minutes to a stall the factory
+inflicted on itself.
+
+**Fix direction:** (a) operator discipline, immediately: no commits to
+the publish repo's target branch while a take is in flight — batch
+operational commits into dispatch gaps; (b) structurally: an automatic
+republish lane — on base drift where changed paths do not intersect the
+drift, rebase the publication branch onto the current head and re-run
+the merge decision, recording the republish as evidence. This is the
+same primitive batch-parallel dispatch (gap #105) needs, so building it
+pays twice.
+
+**Enterprise lesson:** a factory whose trunk is also a human workspace
+will stall on its own operators; either sequester the publish target or
+make republish-on-drift a first-class recovery verb.
+
+## Gap #115 — The dashboard classified chains by their NEWEST record, so operator dispositions made the live program vanish from the board (2026-12-15)
+
+**Observed:** the runs read model derived `workflow_type` from the latest
+evidence record's schema. Operator dispositions (escalation resolutions,
+budget grants) land on a program chain in the generic envelope schema, so
+each resolution silently reclassified the live program from "program" to
+"plan". The program board's picker filters on `workflow_type == program`
+— the active program disappeared, and the board defaulted to a long-
+parked older program with a stale "needs your move" banner. The operator
+could not self-serve pipeline status from the dashboard at all, while the
+pipeline itself ran fine underneath.
+
+**Fix (landed):** the chain's KIND is pinned by its FIRST record — the
+intake record that declared what the chain is — while queue/sub-status
+still read the newest record. The run-universe queries now carry the
+first record's envelope alongside the latest.
+
+**Residual:** the picker's status word still reads the newest record, so
+a program whose latest event is a rejected disposition shows "(terminal)"
+while its dispatcher is running; queue semantics for program chains with
+dispositions deserve the same chain-aware treatment.
+
+**Enterprise lesson:** read models that classify an aggregate by its most
+recent event confuse "what happened last" with "what this is"; identity
+facts must come from identity records.

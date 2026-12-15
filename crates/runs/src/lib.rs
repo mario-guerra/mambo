@@ -345,14 +345,16 @@ fn runs_query(ticket_path_projection: &str, with_dispatches: bool) -> String {
          (extract(epoch FROM {last}) * 1000000)::bigint AS last_activity_at_us, \
          COALESCE(agg.evidence_record_count, 0)::bigint AS evidence_record_count, \
          latest.envelope AS latest_envelope, \
+         first_record.envelope AS first_envelope, \
          i.risk_tier AS intake_risk_tier, \
          i.policy_rule AS intake_policy_rule, \
          {ticket_path_projection}, \
          (i.request_id IS NOT NULL) AS has_intake, \
          {fields} \
          FROM (SELECT request_id FROM evidence_records UNION SELECT request_id FROM intake_records{union}) AS u \
-         LEFT JOIN (SELECT request_id, min(inserted_at) AS first_activity_at, max(inserted_at) AS last_activity_at, count(*)::bigint AS evidence_record_count, max(seq) AS latest_seq FROM evidence_records GROUP BY request_id) AS agg ON agg.request_id = u.request_id \
+         LEFT JOIN (SELECT request_id, min(inserted_at) AS first_activity_at, max(inserted_at) AS last_activity_at, count(*)::bigint AS evidence_record_count, max(seq) AS latest_seq, min(seq) AS first_seq FROM evidence_records GROUP BY request_id) AS agg ON agg.request_id = u.request_id \
          LEFT JOIN evidence_records AS latest ON latest.seq = agg.latest_seq \
+         LEFT JOIN evidence_records AS first_record ON first_record.seq = agg.first_seq \
          LEFT JOIN intake_records AS i ON i.request_id = u.request_id \
          {join}\
          ORDER BY {last} DESC NULLS LAST, u.request_id ASC",
@@ -926,6 +928,7 @@ struct RunRow {
     last_activity_at_us: Option<i64>,
     evidence_record_count: i64,
     latest_envelope: Option<Vec<u8>>,
+    first_envelope: Option<Vec<u8>>,
     intake_risk_tier: Option<String>,
     intake_policy_rule: Option<String>,
     ticket_path: Option<String>,
@@ -944,6 +947,7 @@ impl RunRow {
             last_activity_at_us: row.try_get("last_activity_at_us")?,
             evidence_record_count: row.try_get("evidence_record_count")?,
             latest_envelope: row.try_get("latest_envelope")?,
+            first_envelope: row.try_get("first_envelope")?,
             intake_risk_tier: row.try_get("intake_risk_tier")?,
             intake_policy_rule: row.try_get("intake_policy_rule")?,
             ticket_path: row.try_get("ticket_path")?,
@@ -988,6 +992,14 @@ fn intake_workflow_type(policy_rule: &str) -> Option<String> {
         kind @ ("program" | "plan") => Some(kind.to_owned()),
         _ => None,
     }
+}
+
+/// Whether envelope bytes carry the program evidence schema — a cheap
+/// version probe, never a full parse (used on the chain's FIRST record to
+/// pin the workflow kind for the chain's whole life).
+fn is_program_envelope(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<EvidenceSchemaVersionProbe>(bytes)
+        .is_ok_and(|probe| probe.schema_version == PROGRAM_EVIDENCE_SCHEMA_VERSION)
 }
 
 /// Picks the first non-empty declared ticket path: intake, then dispatch.
@@ -1052,10 +1064,26 @@ fn summarize_run(row: RunRow, approvals: &[ApprovalRecord]) -> Result<RunSummary
             )));
         };
         let classification = classify_envelope(envelope, approvals);
+        // A chain's KIND is declared by its first record, not its newest:
+        // operator dispositions (escalation resolutions, budget grants)
+        // land on a program chain in the generic envelope schema, and
+        // classifying by the latest record silently reclassified a live
+        // program as "plan" — dropping it from the dashboard's program
+        // picker (gap #115). Queue and sub-status still read the latest
+        // record; only the workflow kind is chain-stable.
+        let workflow_type = if row
+            .first_envelope
+            .as_deref()
+            .is_some_and(is_program_envelope)
+        {
+            Some("program".to_owned())
+        } else {
+            classification.workflow_type
+        };
         (
             classification.queue,
             classification.sub_status,
-            classification.workflow_type,
+            workflow_type,
             classification.risk_tier,
         )
     };
@@ -2366,6 +2394,7 @@ fn show_run_query(ticket_path_projection: &str, with_dispatches: bool) -> String
          (extract(epoch FROM {last}) * 1000000)::bigint AS last_activity_at_us, \
          COALESCE(agg.record_count, 0)::bigint AS evidence_record_count, \
          latest.envelope AS latest_envelope, \
+         first_record.envelope AS first_envelope, \
          i.risk_tier AS intake_risk_tier, \
          i.policy_rule AS intake_policy_rule, \
          {ticket_path_projection}, \
@@ -2375,9 +2404,10 @@ fn show_run_query(ticket_path_projection: &str, with_dispatches: bool) -> String
          UNION SELECT request_id FROM intake_records WHERE request_id = $1::uuid{union}) AS u \
          LEFT JOIN (SELECT request_id, min(inserted_at) AS first_activity_at, \
          max(inserted_at) AS last_activity_at, count(*)::bigint AS record_count, \
-         max(seq) AS latest_seq FROM evidence_records WHERE request_id = $1::uuid \
+         max(seq) AS latest_seq, min(seq) AS first_seq FROM evidence_records WHERE request_id = $1::uuid \
          GROUP BY request_id) AS agg ON agg.request_id = u.request_id \
          LEFT JOIN evidence_records AS latest ON latest.seq = agg.latest_seq \
+         LEFT JOIN evidence_records AS first_record ON first_record.seq = agg.first_seq \
          LEFT JOIN intake_records AS i ON i.request_id = u.request_id \
          {join}",
         first = legs.first_activity,
@@ -3222,6 +3252,7 @@ mod tests {
             last_activity_at_us: Some(1_767_200_600_000_000),
             evidence_record_count,
             latest_envelope: latest,
+            first_envelope: None,
             intake_risk_tier: None,
             intake_policy_rule: None,
             ticket_path: None,
@@ -3263,6 +3294,26 @@ mod tests {
             assert_eq!(summary.queue, Queue::InFlight);
             assert_eq!(summary.sub_status, SubStatus::Planning);
         }
+    }
+
+    #[test]
+    fn a_program_chain_stays_a_program_after_a_generic_disposition_record() {
+        // Gap #115: operator dispositions (escalation resolutions, budget
+        // grants) land on a program chain in the generic envelope schema.
+        // The chain's kind is pinned by its FIRST record — the latest
+        // record still decides queue/sub-status, but must not reclassify
+        // the workflow and drop the program from the dashboard picker.
+        let mut row = run_row(
+            5,
+            Some(v2_envelope("plan", "rejected", json!({}), None)),
+            true,
+        );
+        row.first_envelope = Some(program_envelope("pending", json!({}), None));
+        let summary = summarize_run(row, &[]).expect("classifies");
+        assert_eq!(summary.workflow_type, "program");
+        // Queue semantics are unchanged: the latest record still rules.
+        assert_eq!(summary.queue, Queue::Terminal);
+        assert_eq!(summary.sub_status, SubStatus::Rejected);
     }
 
     #[test]
