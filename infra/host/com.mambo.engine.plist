@@ -28,6 +28,12 @@
     <true/>
     <!-- Back off between restarts so a boot-time failure (Postgres not up
          yet) cannot busy-loop. -->
+    <!-- Gap #108: the engine traps SIGTERM and finishes the row it is
+         driving before exiting (a stage can run tens of minutes). Give
+         launchd a matching kill grace so `launchctl kickstart -k` or a
+         reboot cannot SIGKILL mid-completion and orphan finished work. -->
+    <key>ExitTimeOut</key>
+    <integer>5400</integer>
     <key>ThrottleInterval</key>
     <integer>10</integer>
     <key>StandardOutPath</key>

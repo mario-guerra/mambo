@@ -413,6 +413,46 @@ async fn apply_outcome(
 /// the in-flight rows, take one derivation step each, and advance each row
 /// only after its drive completed. Returns how many rows were driven.
 ///
+/// A shutdown request (gap #108) is honored strictly BETWEEN rows: the
+/// row being driven always finishes its drive AND its row update before
+/// the request is observed, so a graceful stop can never orphan completed
+/// stage work behind a stale `dispatched` operation or in-flight row.
+/// Rows not yet started are left untouched for the next boot's startup
+/// pass.
+///
+/// # Errors
+///
+/// The in-flight scan or a row update failing (drive failures are
+/// recorded on the row, never returned).
+pub async fn run_once_guarded_with<F, Fut>(
+    run_state: &RunStateStore,
+    park_after: i32,
+    shutdown: &tokio::sync::watch::Receiver<bool>,
+    driver: F,
+) -> Result<usize, String>
+where
+    F: Fn(RunRow) -> Fut,
+    Fut: Future<Output = DriveOutcome>,
+{
+    let rows = run_state
+        .in_flight(SCAN_LIMIT)
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut driven = 0;
+    for row in rows {
+        if *shutdown.borrow() {
+            break;
+        }
+        let outcome = driver(row.clone()).await;
+        apply_outcome(run_state, &row, outcome, park_after).await?;
+        driven += 1;
+    }
+    Ok(driven)
+}
+
+/// [`run_once_guarded_with`] without a shutdown request: every scanned
+/// row is driven.
+///
 /// # Errors
 ///
 /// The in-flight scan or a row update failing (drive failures are
@@ -426,16 +466,8 @@ where
     F: Fn(RunRow) -> Fut,
     Fut: Future<Output = DriveOutcome>,
 {
-    let rows = run_state
-        .in_flight(SCAN_LIMIT)
-        .await
-        .map_err(|error| error.to_string())?;
-    let driven = rows.len();
-    for row in rows {
-        let outcome = driver(row.clone()).await;
-        apply_outcome(run_state, &row, outcome, park_after).await?;
-    }
-    Ok(driven)
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    run_once_guarded_with(run_state, park_after, &rx, driver).await
 }
 
 /// One production pass: every in-flight run takes one derivation step
@@ -458,19 +490,58 @@ pub async fn run_once(
 /// The resume loop: an immediate startup pass (N1 — in-flight work found
 /// on boot is re-entered without waiting), then one pass per poll
 /// interval, sequentially (one worker; the workload is human-paced).
+///
+/// SIGTERM/SIGINT request a graceful stop (gap #108): the row currently
+/// being driven finishes its drive and its row update, remaining rows are
+/// left for the next boot, and the loop exits cleanly — a supervisor
+/// restart can no longer convert completed stage work into an
+/// unreconcilable in-doubt operation. Pair with a supervisor kill grace
+/// (launchd `ExitTimeOut`) long enough to cover one stage.
 pub async fn run_loop(
     env: &EngineEnv,
     run_state: &RunStateStore,
     poll_interval: Duration,
     park_after: i32,
 ) {
+    let (shutdown_tx, shutdown) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        use tokio::signal::unix::{SignalKind, signal};
+        let (Ok(mut sigterm), Ok(mut sigint)) = (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::interrupt()),
+        ) else {
+            eprintln!("engine: signal handler setup failed; graceful stop unavailable");
+            return;
+        };
+        tokio::select! {
+            _ = sigterm.recv() => {}
+            _ = sigint.recv() => {}
+        }
+        println!("engine: shutdown requested — finishing the current row, then stopping");
+        let _ = shutdown_tx.send(true);
+    });
     loop {
-        match run_once(env, run_state, park_after).await {
+        match run_once_guarded_with(run_state, park_after, &shutdown, |row| async move {
+            drive(env, run_state, &row).await
+        })
+        .await
+        {
             Ok(0) => {}
             Ok(driven) => println!("engine: drove {driven} in-flight run(s)"),
             Err(error) => eprintln!("engine: pass failed: {error}"),
         }
-        tokio::time::sleep(poll_interval).await;
+        if *shutdown.borrow() {
+            println!("engine: graceful stop — remaining rows resume on next boot");
+            return;
+        }
+        let mut idle_shutdown = shutdown.clone();
+        tokio::select! {
+            () = tokio::time::sleep(poll_interval) => {}
+            _ = idle_shutdown.changed() => {
+                println!("engine: graceful stop — shutdown requested while idle");
+                return;
+            }
+        }
     }
 }
 
@@ -658,6 +729,59 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(driven, 0);
+    }
+
+    /// Gap #108: a shutdown request is honored strictly between rows —
+    /// the row whose drive raised it still gets its row update (no
+    /// orphaned completed work), and rows not yet started stay in flight
+    /// untouched for the next boot's startup pass.
+    #[tokio::test]
+    async fn shutdown_finishes_the_current_row_and_leaves_the_rest_for_next_boot() {
+        let run_state = memory();
+        run_state
+            .enqueue("run-a", WorkflowKind::Plan, &json!({}))
+            .await
+            .unwrap();
+        run_state
+            .enqueue("run-b", WorkflowKind::Plan, &json!({}))
+            .await
+            .unwrap();
+
+        // SIGTERM arrives while run-a is mid-drive: run-a still completes
+        // (drive AND row update), run-b is never started.
+        let (shutdown_tx, shutdown) = tokio::sync::watch::channel(false);
+        let shutdown_tx = Arc::new(shutdown_tx);
+        let driven = run_once_guarded_with(&run_state, 3, &shutdown, |row| {
+            let shutdown_tx = Arc::clone(&shutdown_tx);
+            async move {
+                let _ = shutdown_tx.send(true);
+                DriveOutcome::terminal(format!("done:{}", row.run_key))
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            driven, 1,
+            "the in-progress row finished; no new row started"
+        );
+        let finished = run_state.find("run-a").await.unwrap().unwrap();
+        assert_eq!(finished.status, RunStatus::Terminal);
+        let untouched = run_state.find("run-b").await.unwrap().unwrap();
+        assert_eq!(
+            untouched.status,
+            RunStatus::InFlight,
+            "the unstarted row is left for the next boot"
+        );
+
+        // A pre-signalled shutdown drives nothing at all.
+        let driven = run_once_guarded_with(&run_state, 3, &shutdown, |row| async move {
+            DriveOutcome::terminal(format!("done:{}", row.run_key))
+        })
+        .await
+        .unwrap();
+        assert_eq!(driven, 0);
+        let untouched = run_state.find("run-b").await.unwrap().unwrap();
+        assert_eq!(untouched.status, RunStatus::InFlight);
     }
 
     /// A failing derivation stays in flight (retried next pass) until the
