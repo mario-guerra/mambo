@@ -35,7 +35,7 @@ use uuid::Uuid;
 
 use super::admission::{AdmissionError, admit};
 use super::engine::{
-    DriverFailure, DriverStageOutcome, EngineConfig, StageAccounting, StageDriver,
+    DriverFailure, DriverStageOutcome, EngineConfig, StageAccounting, StageDriver, TestBarInputs,
     admission_failure_envelope, run_execution,
 };
 use super::machine::{ExecStage, LoopLimits, NamedDigest, StageDispatch, TerminalOutcome};
@@ -480,6 +480,11 @@ pub struct RunnerStageDriver {
     /// fixed grant factor for this drive; every other stage, and every
     /// other drive, runs the frozen contract unchanged.
     extend_review_caps: bool,
+    /// MAMBO-V2-08: the machine-derived QA-bar inputs the engine prepared
+    /// for the next test dispatch, consumed by exactly that dispatch.
+    /// `None` outside a prepared test round — then the runner receives the
+    /// fail-closed default bar context.
+    pending_bar: Option<TestBarInputs>,
 }
 
 impl RunnerStageDriver {
@@ -511,6 +516,7 @@ impl RunnerStageDriver {
             resume_checkpoint,
             prior_take_findings,
             extend_review_caps: false,
+            pending_bar: None,
         }
     }
 
@@ -604,6 +610,7 @@ impl RunnerStageDriver {
         stage_id: Uuid,
         stage_name: &str,
         stage_span: Option<std::sync::Arc<SpanScope>>,
+        bar: Option<TestBarInputs>,
     ) -> Result<DriverStageOutcome, DriverFailure> {
         let tooling = |detail: String| DriverFailure {
             taxonomy: "tooling".to_owned(),
@@ -670,13 +677,13 @@ impl RunnerStageDriver {
             } else {
                 Vec::new()
             },
-            // MAMBO-V2-03: the default bar context is inert for legacy
-            // clause-less test commands and fail-closed for a v2 QA bar.
-            // Populating verify checks, the QA attempt, and the
-            // publication branch from machine state is the v2 engine's
-            // wiring (a later ticket); the runner's conjunct refuses
-            // bar-met until it does.
-            bar: Default::default(),
+            // MAMBO-V2-08: the engine-prepared machine state (verify
+            // receipts, QA attempt, prior clause outcomes, publication
+            // branch) feeds the runner's bar assessment. A genuinely
+            // absent preparation falls back to the default context, which
+            // stays inert for legacy clause-less test commands and
+            // fail-closed for a v2 QA bar.
+            bar: bar_context(bar),
         };
         let mut deps = ExecutionDeps {
             repository_root: &self.runtime.repository_root,
@@ -697,6 +704,9 @@ impl RunnerStageDriver {
                     .map(|artifact| NamedDigest::new(&artifact.name, &artifact.digest))
                     .collect(),
                 cleanup_failed: false,
+                // MAMBO-V2-08: the runner's flat envelope measures ride
+                // the outcome verbatim toward `outcome.measures`.
+                measures: report.measures,
             }),
             Err(ExecutionError::CleanupFailed { report, .. }) => Ok(DriverStageOutcome {
                 verdict: report.verdict,
@@ -706,6 +716,7 @@ impl RunnerStageDriver {
                     .map(|artifact| NamedDigest::new(&artifact.name, &artifact.digest))
                     .collect(),
                 cleanup_failed: true,
+                measures: report.measures,
             }),
             Err(ExecutionError::Failure(failure)) => Err(DriverFailure {
                 taxonomy: format!("{:?}", failure.taxonomy),
@@ -715,7 +726,35 @@ impl RunnerStageDriver {
     }
 }
 
+/// Converts the engine's machine-derived QA-bar inputs into the runner's
+/// bar context (MAMBO-V2-08). `None` — a genuinely absent preparation —
+/// yields the default context, whose verify-receipt conjunct refuses
+/// bar-met (fail-closed, MAMBO-V2-03).
+pub(crate) fn bar_context(inputs: Option<TestBarInputs>) -> stage_runner::bar::BarContext {
+    let Some(inputs) = inputs else {
+        return stage_runner::bar::BarContext::default();
+    };
+    stage_runner::bar::BarContext {
+        test_attempt: inputs.test_attempt,
+        verify_checks: inputs
+            .verify_checks
+            .into_iter()
+            .map(|check| stage_runner::bar::VerifyCheck {
+                name: check.name,
+                passed: check.passed,
+                detail: check.detail,
+            })
+            .collect(),
+        prior_clause_outcomes: inputs.prior_clause_outcomes,
+        publication_branch: inputs.publication_branch,
+    }
+}
+
 impl StageDriver for RunnerStageDriver {
+    fn prepare_test_bar(&mut self, inputs: TestBarInputs) {
+        self.pending_bar = Some(inputs);
+    }
+
     async fn run_stage(
         &mut self,
         dispatch: &StageDispatch,
@@ -767,6 +806,14 @@ impl StageDriver for RunnerStageDriver {
             Some((spans, stage_ref, scope))
         });
         let stage_span = stage_telemetry.as_ref().map(|(_, _, scope)| scope.clone());
+        // MAMBO-V2-08: exactly the prepared test dispatch consumes the
+        // machine-derived bar inputs; every other stage (and an unprepared
+        // test) runs the fail-closed default context.
+        let bar = if dispatch.stage == ExecStage::Test {
+            self.pending_bar.take()
+        } else {
+            None
+        };
         // Deterministic stages (test, verify) construct no facade and run
         // no model (ADR-0003).
         if matches!(dispatch.stage, ExecStage::Test | ExecStage::Verify) {
@@ -779,6 +826,7 @@ impl StageDriver for RunnerStageDriver {
                 stage_id,
                 stage_name,
                 stage_span,
+                bar,
             )
         } else {
             let span_sink: std::sync::Arc<dyn SpanSink> = match stage_telemetry.as_ref() {
@@ -804,6 +852,7 @@ impl StageDriver for RunnerStageDriver {
                     stage_id,
                     stage_name,
                     stage_span,
+                    bar,
                 )
             };
             handle.shutdown().await;
@@ -1102,7 +1151,7 @@ pub async fn drive_test_resume(
                 None,
                 Vec::new(),
             );
-            run_test_resume(&facts, &mut driver, &state, &evidence_store)
+            run_test_resume(&facts, &mut driver, &state, &store, &evidence_store)
                 .await
                 .map_err(|error| error.to_string())
         }

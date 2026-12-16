@@ -358,6 +358,7 @@ fn completed_stage(
             vec![invocation()]
         },
         performer: (stage != ExecStage::Test).then(|| "fake-model".to_owned()),
+        measures: vec![],
     }
 }
 
@@ -592,7 +593,7 @@ async fn run_resume(
         outcome: Some(outcome),
         dispatched: Vec::new(),
     };
-    let terminal = run_test_resume(&facts, &mut driver, &state, &evidence)
+    let terminal = run_test_resume(&facts, &mut driver, &state, &store, &evidence)
         .await
         .expect("resume protocol completes");
     assert_eq!(driver.dispatched.len(), 1);
@@ -693,6 +694,7 @@ async fn accepted_review_escalation_resumes_test_and_publish_admits_inner() {
                 NamedDigest::new("result-tree.v1", &claimed_digest),
             ],
             cleanup_failed: false,
+            measures: vec![],
         },
     )
     .await;
@@ -849,6 +851,7 @@ async fn failing_resumed_test_escalates_at_test_gate_and_publish_refuses_inner()
             verdict: StageVerdict::Fail,
             artifacts: vec![NamedDigest::new("test-report.v2", &report_digest)],
             cleanup_failed: false,
+            measures: vec![],
         },
     )
     .await;

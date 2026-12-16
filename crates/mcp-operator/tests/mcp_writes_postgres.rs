@@ -710,6 +710,7 @@ fn completed_stage(
             vec![invocation()]
         },
         performer: (stage != ExecStage::Test).then(|| "fake-model".to_owned()),
+        measures: vec![],
     }
 }
 
@@ -908,9 +909,10 @@ async fn mint_publishable_terminal(
                 NamedDigest::new("result-tree.v1", &claimed_digest),
             ],
             cleanup_failed: false,
+            measures: vec![],
         }),
     };
-    run_test_resume(&facts, &mut driver, &state, &evidence)
+    run_test_resume(&facts, &mut driver, &state, &store, &evidence)
         .await
         .expect("resume protocol completes");
     assert_eq!(

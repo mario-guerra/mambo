@@ -24,7 +24,10 @@
 //! the literal `request:result-tree:v1` atomically with the passing test
 //! completion.
 
-use contracts::{EvidenceConsumptionV2, RiskTier, StageVerdict};
+use std::collections::BTreeMap;
+
+use contracts::{CheckResultValue, EvidenceConsumptionV2, RiskTier, StageVerdict};
+use stage_runner::bar::CONTINUITY_LEDGER_ARTIFACT;
 use stage_runner::execution::RESULT_TREE_ARTIFACT;
 use uuid::Uuid;
 
@@ -34,7 +37,7 @@ use super::{
     machine::{
         CompletedStageRecord, Directive, EnvelopeIdentity, ExecStage, ExecutionMachine, LoopLimits,
         MachineError, MachineEvent, NamedDigest, RESULT_TREE_CLAIM_KEY, StageDispatch,
-        TerminalOutcome, build_terminal_envelope,
+        TerminalOutcome, build_terminal_envelope, verify_check,
     },
     persistence::{
         CompletedOperation, CompletionDisposition, DispatchState, ExecutionStateError,
@@ -53,6 +56,12 @@ pub struct DriverStageOutcome {
     /// (`ExecutionError::CleanupFailed`): completed + escalate, never
     /// in-doubt.
     pub cleanup_failed: bool,
+    /// MAMBO-V2-08: the runner's flat prefixed envelope measures
+    /// (`ExecutionReport.measures`), destined for `outcome.measures` only
+    /// — stage records stay closed. Appended verbatim; the engine makes
+    /// them durable under the stage's measures claim so replays rebuild
+    /// identical envelope bytes.
+    pub measures: Vec<String>,
 }
 
 /// Replay-stable accounting for a stage: the model invocations attributed
@@ -73,6 +82,39 @@ pub struct DriverFailure {
     pub detail: String,
 }
 
+/// Everything the test stage's QA-bar assessment consumes from machine
+/// state (MAMBO-V2-08, spec §5.3): the session's verify receipts (so the
+/// `patch=<digest>` conjunct can match the candidate tree), the current QA
+/// round, the prior per-clause outcomes over identical inputs (divergence
+/// duty), and the publication branch (continuity ledger). Neutral engine
+/// types — the wiring converts them to the runner's bar context.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TestBarInputs {
+    /// The monotonically increasing test (QA) round, 1-based.
+    pub test_attempt: u32,
+    /// The session's verify receipts exactly as the terminal envelope
+    /// records them in `checks.deterministic` (`verify:attempt:<N>` with
+    /// detail `verify-report.v1=<digest>,patch=<digest>`).
+    pub verify_checks: Vec<VerifyReceipt>,
+    /// Clause id → outcome value from the latest prior test round over
+    /// IDENTICAL inputs (read from its durable continuity ledger). Empty
+    /// when no identical prior round exists — then the determinism duty
+    /// has nothing to compare against.
+    pub prior_clause_outcomes: BTreeMap<String, String>,
+    /// The session's publication branch, recorded in the continuity
+    /// ledger. `None` only when genuinely absent.
+    pub publication_branch: Option<String>,
+}
+
+/// One verify receipt as machine state records it: the deterministic
+/// check's name, pass/fail result, and verbatim detail string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyReceipt {
+    pub name: String,
+    pub passed: bool,
+    pub detail: Option<String>,
+}
+
 /// Runs one execution stage through the merged runner (or a scripted fake).
 #[allow(async_fn_in_trait)]
 pub trait StageDriver {
@@ -82,6 +124,14 @@ pub trait StageDriver {
         dispatch: &StageDispatch,
         stage_id: Uuid,
     ) -> Result<DriverStageOutcome, DriverFailure>;
+
+    /// MAMBO-V2-08: hands the driver the machine-derived QA-bar inputs for
+    /// the IMMEDIATELY FOLLOWING test-stage `run_stage` call. The engine
+    /// calls this before every test dispatch it actually runs; drivers
+    /// that ignore it (scripted fakes) keep compiling unchanged, and the
+    /// production driver falls back to the fail-closed default bar context
+    /// when no inputs were provided.
+    fn prepare_test_bar(&mut self, _inputs: TestBarInputs) {}
 
     /// Replay-stable accounting for a completed stage (attribution rows
     /// keyed by `stage_id` in production).
@@ -129,6 +179,15 @@ pub trait StatePort {
         key: &str,
         digest: &str,
     ) -> Result<(), ExecutionStateError>;
+
+    /// Reads the digest bound to a request-scoped claim key, when claimed
+    /// (MAMBO-V2-08: replays recover the runner's envelope measures from
+    /// the stage's measures claim).
+    async fn claimed_digest(
+        &self,
+        request_id: Uuid,
+        key: &str,
+    ) -> Result<Option<String>, ExecutionStateError>;
 }
 
 /// Content-addressed bytes (production: `ArtifactStore`).
@@ -272,6 +331,178 @@ pub(crate) fn completion_claims(
     claims
 }
 
+/// The claim key binding one stage attempt's runner-emitted envelope
+/// measures to their CAS document (MAMBO-V2-08). Attempt-qualified like
+/// every artifact claim; no runner artifact is named `measures`, so the
+/// key never collides with an output claim.
+pub(crate) fn measures_claim_key(stage: &str, attempt: u32) -> String {
+    format!("request:{stage}:measures:attempt:{attempt}")
+}
+
+/// Persists one stage attempt's runner measures as a CAS document and
+/// returns the pending claim that binds them atomically with the stage
+/// completion (MAMBO-V2-08). `None` when the stage emitted no measures —
+/// then nothing needs recovering on replay.
+pub(crate) async fn measures_claim<B: BlobPort>(
+    dispatch: &StageDispatch,
+    outcome: &DriverStageOutcome,
+    blobs: &B,
+) -> Result<Option<PendingClaim>, EngineError> {
+    if outcome.measures.is_empty() {
+        return Ok(None);
+    }
+    let bytes = serde_json::to_vec(&outcome.measures)
+        .map_err(|error| EngineError::Protocol(format!("measures serialization: {error}")))?;
+    let digest = blobs
+        .put(&bytes, "application/json")
+        .await
+        .map_err(EngineError::Blob)?;
+    Ok(Some(PendingClaim {
+        key: measures_claim_key(dispatch.stage.as_str(), dispatch.attempt),
+        digest,
+    }))
+}
+
+/// Recovers one completed stage attempt's runner measures from its durable
+/// measures claim (MAMBO-V2-08). The single read path for fresh runs and
+/// replays alike, so both rebuild byte-identical terminal envelopes. Empty
+/// when the stage claimed no measures.
+pub(crate) async fn recorded_stage_measures<S, B>(
+    request_id: Uuid,
+    dispatch: &StageDispatch,
+    state: &S,
+    blobs: &B,
+) -> Result<Vec<String>, EngineError>
+where
+    S: StatePort,
+    B: BlobPort,
+{
+    let key = measures_claim_key(dispatch.stage.as_str(), dispatch.attempt);
+    let Some(digest) = state.claimed_digest(request_id, &key).await? else {
+        return Ok(Vec::new());
+    };
+    let bytes = blobs
+        .get(&digest)
+        .await
+        .map_err(EngineError::Blob)?
+        .ok_or_else(|| {
+            EngineError::Blob(format!(
+                "recorded stage measures {digest} are not in the CAS"
+            ))
+        })?;
+    serde_json::from_slice(&bytes).map_err(|error| {
+        EngineError::Protocol(format!(
+            "recorded stage measures {digest} do not deserialize: {error}"
+        ))
+    })
+}
+
+/// Derives the QA-bar inputs for one test dispatch from machine state
+/// (MAMBO-V2-08): verify receipts exactly as the terminal envelope records
+/// them (the same [`verify_check`] derivation), the dispatch's own attempt
+/// as the QA round, the prior per-clause outcomes read from the durable
+/// continuity ledger of the latest identical-input test round, and the
+/// session's deterministic publication branch.
+pub(crate) async fn test_bar_inputs<B: BlobPort>(
+    request_id: Uuid,
+    dispatch: &StageDispatch,
+    records: &[CompletedStageRecord],
+    blobs: &B,
+) -> Result<TestBarInputs, EngineError> {
+    let verify_checks = records
+        .iter()
+        .filter_map(verify_check)
+        .map(|check| VerifyReceipt {
+            name: check.name,
+            passed: check.result == CheckResultValue::Pass,
+            detail: check.detail,
+        })
+        .collect();
+    Ok(TestBarInputs {
+        test_attempt: dispatch.attempt,
+        verify_checks,
+        prior_clause_outcomes: prior_clause_outcomes(dispatch, records, blobs).await?,
+        // Mirrors `gh::publish::publication_branch` (`mambo/<request-id>`);
+        // the dependency direction is gh → execution state, so the grammar
+        // is restated here exactly like the runner restates shared
+        // constants.
+        publication_branch: Some(format!("mambo/{request_id}")),
+    })
+}
+
+/// The prior per-clause outcomes for the determinism duty (spec §5.3):
+/// clause id → outcome value from the continuity ledger of the LATEST
+/// prior test round whose named inputs are identical to this dispatch's.
+/// Empty when no identical prior round exists or the prior round recorded
+/// no ledger — then there is genuinely nothing to compare against. A
+/// present-but-unreadable ledger fails closed as an engine error.
+async fn prior_clause_outcomes<B: BlobPort>(
+    dispatch: &StageDispatch,
+    records: &[CompletedStageRecord],
+    blobs: &B,
+) -> Result<BTreeMap<String, String>, EngineError> {
+    let mut inputs: Vec<(&str, &str)> = dispatch
+        .inputs
+        .iter()
+        .map(|input| (input.name.as_str(), input.digest.as_str()))
+        .collect();
+    inputs.sort_unstable();
+    let prior = records.iter().rev().find(|record| {
+        record.stage == ExecStage::Test && {
+            let mut prior_inputs: Vec<(&str, &str)> = record
+                .inputs
+                .iter()
+                .map(|input| (input.name.as_str(), input.digest.as_str()))
+                .collect();
+            prior_inputs.sort_unstable();
+            prior_inputs == inputs
+        }
+    });
+    let Some(ledger) = prior.and_then(|record| {
+        record
+            .artifacts
+            .iter()
+            .find(|artifact| artifact.name == CONTINUITY_LEDGER_ARTIFACT)
+    }) else {
+        return Ok(BTreeMap::new());
+    };
+    let bytes = blobs
+        .get(&ledger.digest)
+        .await
+        .map_err(EngineError::Blob)?
+        .ok_or_else(|| {
+            EngineError::Blob(format!(
+                "continuity ledger {} is not in the CAS",
+                ledger.digest
+            ))
+        })?;
+    let document: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
+        EngineError::Protocol(format!("continuity ledger {}: {error}", ledger.digest))
+    })?;
+    let clauses = document
+        .get("clauses")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| {
+            EngineError::Protocol(format!(
+                "continuity ledger {} records no clauses array",
+                ledger.digest
+            ))
+        })?;
+    let mut outcomes = BTreeMap::new();
+    for clause in clauses {
+        let id = clause.get("id").and_then(serde_json::Value::as_str);
+        let outcome = clause.get("outcome").and_then(serde_json::Value::as_str);
+        let (Some(id), Some(outcome)) = (id, outcome) else {
+            return Err(EngineError::Protocol(format!(
+                "continuity ledger {} records a clause without id/outcome",
+                ledger.digest
+            )));
+        };
+        outcomes.insert(id.to_owned(), outcome.to_owned());
+    }
+    Ok(outcomes)
+}
+
 /// Drives one admitted execution request to its single terminal envelope.
 /// Deterministic given durable state: replays converge on identical bytes.
 #[allow(clippy::too_many_arguments)]
@@ -379,6 +610,15 @@ where
                     .await?;
                 let operation = match dispatched {
                     DispatchState::Dispatched { stage_id } => {
+                        // MAMBO-V2-08: a test dispatch that actually runs
+                        // receives the machine-derived QA-bar inputs first;
+                        // replayed rows never re-run the driver and need
+                        // none.
+                        if dispatch.stage == ExecStage::Test {
+                            let inputs =
+                                test_bar_inputs(request_id, &dispatch, records, blobs).await?;
+                            driver.prepare_test_bar(inputs);
+                        }
                         match driver.run_stage(&dispatch, stage_id).await {
                             Ok(outcome) => {
                                 let disposition = if outcome.cleanup_failed {
@@ -394,7 +634,12 @@ where
                                         digest: artifact.digest.clone(),
                                     })
                                     .collect();
-                                let claims = completion_claims(&dispatch, &outcome);
+                                let mut claims = completion_claims(&dispatch, &outcome);
+                                // MAMBO-V2-08: the runner's envelope
+                                // measures become durable atomically with
+                                // the completion, so replays rebuild the
+                                // identical terminal envelope.
+                                claims.extend(measures_claim(&dispatch, &outcome, blobs).await?);
                                 state
                                     .complete_operation(
                                         request_id,
@@ -464,6 +709,10 @@ where
                     .iter()
                     .map(|output| NamedDigest::new(&output.name, &output.digest))
                     .collect();
+                // MAMBO-V2-08: read the measures back through the durable
+                // claim on fresh runs and replays alike — one code path,
+                // byte-identical envelopes.
+                let measures = recorded_stage_measures(request_id, &dispatch, state, blobs).await?;
                 records.push(CompletedStageRecord {
                     stage: dispatch.stage,
                     stage_id: operation.stage_id,
@@ -475,6 +724,7 @@ where
                     artifacts: artifacts.clone(),
                     invocations: accounting.invocations,
                     performer: accounting.performer,
+                    measures,
                 });
 
                 if operation.disposition == CompletionDisposition::CleanupFailed {
@@ -656,6 +906,14 @@ impl StatePort for super::persistence::ExecutionStateRepo {
             .await
             .map(|_| ())
             .map_err(ExecutionStateError::Claim)
+    }
+
+    async fn claimed_digest(
+        &self,
+        request_id: Uuid,
+        key: &str,
+    ) -> Result<Option<String>, ExecutionStateError> {
+        Self::claimed_digest(self, request_id, key).await
     }
 }
 
@@ -978,6 +1236,14 @@ mod tests {
         ) -> Result<(), ExecutionStateError> {
             Self::claim_inner(&mut self.claims.lock().unwrap(), key, digest)
         }
+
+        async fn claimed_digest(
+            &self,
+            _request_id: Uuid,
+            key: &str,
+        ) -> Result<Option<String>, ExecutionStateError> {
+            Ok(self.claims.lock().unwrap().get(key).cloned())
+        }
     }
 
     #[derive(Default)]
@@ -1080,6 +1346,7 @@ mod tests {
                 .map(|(name, byte)| NamedDigest::new(name, &digest_of(*byte)))
                 .collect(),
             cleanup_failed: false,
+            measures: vec![],
         })
     }
 
@@ -1251,6 +1518,7 @@ mod tests {
             Ok(DriverStageOutcome {
                 verdict: StageVerdict::Fail,
                 artifacts: vec![NamedDigest::new(TEST_REPORT_ARTIFACT, &report_byte_digest)],
+                measures: vec![],
                 cleanup_failed: false,
             }),
             ok_outcome(StageVerdict::Report, &[(PATCH_ARTIFACT, 0x20)]),
@@ -1386,6 +1654,7 @@ commands = [
             Ok(DriverStageOutcome {
                 verdict: StageVerdict::Fail,
                 artifacts: vec![NamedDigest::new(VERIFY_REPORT_ARTIFACT, &report_digest)],
+                measures: vec![],
                 cleanup_failed: false,
             }),
             ok_outcome(StageVerdict::Report, &[(PATCH_ARTIFACT, 0x20)]),
@@ -1515,6 +1784,7 @@ commands = [
             Ok(DriverStageOutcome {
                 verdict: StageVerdict::Fail,
                 artifacts: vec![NamedDigest::new(VERIFY_REPORT_ARTIFACT, &report_digest)],
+                measures: vec![],
                 cleanup_failed: false,
             })
         };
@@ -1609,6 +1879,7 @@ commands = [
         let mut driver = ScriptedDriver::new(vec![Ok(DriverStageOutcome {
             verdict: StageVerdict::Report,
             artifacts: vec![NamedDigest::new(PATCH_ARTIFACT, &digest_of(0x10))],
+            measures: vec![],
             cleanup_failed: true,
         })]);
         let terminal = run_execution(
@@ -1903,6 +2174,258 @@ commands = [
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
             "forwarded digests must land in terminal measures, in order"
+        );
+    }
+
+    /// MAMBO-V2-08: a test-stage driver that consumes the engine-prepared
+    /// machine state exactly as the production wiring does — converting it
+    /// through [`crate::execution::wiring::bar_context`] and assessing the
+    /// REAL verify-receipt conjunct — then emits runner bar measures.
+    struct BarAwareDriver {
+        script: Vec<Result<DriverStageOutcome, DriverFailure>>,
+        prepared: Vec<TestBarInputs>,
+    }
+
+    impl BarAwareDriver {
+        fn pre_test_script() -> Vec<Result<DriverStageOutcome, DriverFailure>> {
+            vec![
+                ok_outcome(StageVerdict::Report, &[(PATCH_ARTIFACT, 0x10)]),
+                verify_passed(0x15),
+                ok_outcome(StageVerdict::Go, &[(REVIEW_FINDINGS_ARTIFACT, 0x12)]),
+            ]
+        }
+    }
+
+    impl StageDriver for BarAwareDriver {
+        fn prepare_test_bar(&mut self, inputs: TestBarInputs) {
+            self.prepared.push(inputs);
+        }
+
+        async fn run_stage(
+            &mut self,
+            dispatch: &StageDispatch,
+            _stage_id: Uuid,
+        ) -> Result<DriverStageOutcome, DriverFailure> {
+            if dispatch.stage != ExecStage::Test {
+                assert!(!self.script.is_empty(), "driver invoked beyond its script");
+                return self.script.remove(0);
+            }
+            let inputs = self
+                .prepared
+                .last()
+                .cloned()
+                .expect("the engine prepares the bar before every fresh test dispatch");
+            let context = crate::execution::wiring::bar_context(Some(inputs));
+            let candidate = dispatch
+                .inputs
+                .iter()
+                .find(|input| input.name == "patch")
+                .expect("the test dispatch carries the candidate patch")
+                .digest
+                .clone();
+            // The REAL conjunct over the threaded receipts: it must see
+            // the session's verify receipt, not the fail-closed default.
+            let receipt =
+                stage_runner::bar::verify_receipt_conjunct(&context.verify_checks, &candidate)
+                    .expect("the threaded verify receipt satisfies the bar-met conjunct");
+            assert_eq!(
+                receipt,
+                digest_of(0x15),
+                "the receipt names the verify report"
+            );
+            let outcome = stage_runner::bar::ClauseOutcome {
+                clause: stage_runner::bar::BarClause {
+                    id: "unit".to_owned(),
+                    class: stage_runner::bar::ClauseClass::Functional,
+                    retries: 0,
+                },
+                passed: true,
+                retries_used: 0,
+            };
+            let measures = vec![
+                outcome.measure(context.test_attempt),
+                stage_runner::bar::continuity_ledger_measure(
+                    context.test_attempt,
+                    &digest_of(0x44),
+                ),
+                // Exact duplicate: must land in the envelope exactly once.
+                outcome.measure(context.test_attempt),
+            ];
+            Ok(DriverStageOutcome {
+                verdict: StageVerdict::Pass,
+                artifacts: vec![
+                    NamedDigest::new(TEST_REPORT_ARTIFACT, &digest_of(0x13)),
+                    NamedDigest::new(RESULT_TREE_ARTIFACT, &digest_of(0x14)),
+                ],
+                cleanup_failed: false,
+                measures,
+            })
+        }
+
+        async fn stage_accounting(
+            &mut self,
+            stage: ExecStage,
+            _stage_id: Uuid,
+        ) -> Result<StageAccounting, DriverFailure> {
+            Ok(match stage {
+                ExecStage::Test | ExecStage::Verify => StageAccounting::default(),
+                _ => StageAccounting {
+                    performer: Some("fake-model".to_owned()),
+                    invocations: vec![invocation()],
+                },
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_round_threads_machine_state_to_bar_and_runner_measures_to_envelope() {
+        let request = request();
+        let state = FakeState::default();
+        let blobs = FakeBlobs::default();
+        let evidence_port = FakeEvidence::default();
+        let mut driver = BarAwareDriver {
+            script: BarAwareDriver::pre_test_script(),
+            prepared: Vec::new(),
+        };
+        let terminal = run_execution(
+            &request,
+            &admission(),
+            None,
+            &config(),
+            &mut driver,
+            &state,
+            &blobs,
+            &evidence_port,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            terminal.outcome,
+            TerminalOutcome::Converged {
+                result_tree_digest: digest_of(0x14)
+            }
+        );
+
+        // The engine prepared exactly one bar, from real machine state.
+        assert_eq!(driver.prepared.len(), 1);
+        let prepared = &driver.prepared[0];
+        assert_eq!(prepared.test_attempt, 1);
+        assert_eq!(
+            prepared.publication_branch,
+            Some(format!("mambo/{}", request.request_id)),
+            "the continuity ledger receives the session's publication branch"
+        );
+        assert_eq!(prepared.verify_checks.len(), 1);
+        let receipt = &prepared.verify_checks[0];
+        assert_eq!(receipt.name, "verify:attempt:1");
+        assert!(receipt.passed);
+        assert_eq!(
+            receipt.detail.as_deref(),
+            Some(
+                format!(
+                    "verify-report.v1={},patch={}",
+                    digest_of(0x15),
+                    digest_of(0x10)
+                )
+                .as_str()
+            ),
+            "the receipt carries the two-field detail the conjunct matches"
+        );
+        assert!(prepared.prior_clause_outcomes.is_empty());
+
+        // The runner's measures became durable atomically with completion.
+        let claims = state.claims.lock().unwrap();
+        assert!(
+            claims.contains_key("request:test:measures:attempt:1"),
+            "the measures claim rides the completion transaction"
+        );
+        drop(claims);
+
+        // The envelope's outcome.measures carries the runner's bar.clause.*
+        // and continuity.ledger:* measures, exact duplicates removed.
+        let value: serde_json::Value = serde_json::from_slice(&terminal.envelope).unwrap();
+        let measures: Vec<String> = value["outcome"]["measures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry.as_str().unwrap().to_owned())
+            .collect();
+        let clause_measure = "bar.clause.unit:test-attempt-1=pass(retries=0)".to_owned();
+        assert_eq!(
+            measures
+                .iter()
+                .filter(|measure| **measure == clause_measure)
+                .count(),
+            1,
+            "the duplicated clause measure lands exactly once: {measures:?}"
+        );
+        assert!(
+            measures.contains(&format!(
+                "continuity.ledger:test-attempt-1={}",
+                digest_of(0x44)
+            )),
+            "the continuity-ledger digest measure lands verbatim: {measures:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn replay_rebuilds_the_identical_envelope_with_runner_measures() {
+        let request = request();
+        let state = FakeState::default();
+        let blobs = FakeBlobs::default();
+        let evidence_port = FakeEvidence::default();
+        let mut driver = BarAwareDriver {
+            script: BarAwareDriver::pre_test_script(),
+            prepared: Vec::new(),
+        };
+        let first = run_execution(
+            &request,
+            &admission(),
+            None,
+            &config(),
+            &mut driver,
+            &state,
+            &blobs,
+            &evidence_port,
+        )
+        .await
+        .unwrap();
+        // Replay over the same durable state: no stage re-runs (an empty
+        // script panics on any dispatch), and the measures recovered from
+        // the durable claim rebuild byte-identical evidence — the
+        // idempotent append (which refuses differing bytes) accepts it.
+        let mut replay_driver = BarAwareDriver {
+            script: Vec::new(),
+            prepared: Vec::new(),
+        };
+        let second = run_execution(
+            &request,
+            &admission(),
+            None,
+            &config(),
+            &mut replay_driver,
+            &state,
+            &blobs,
+            &evidence_port,
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.envelope, second.envelope);
+        assert!(replay_driver.prepared.is_empty(), "replays prepare no bar");
+    }
+
+    #[test]
+    fn absent_machine_state_keeps_the_bar_fail_closed() {
+        // A genuinely absent preparation converts to the default context…
+        let context = crate::execution::wiring::bar_context(None);
+        assert_eq!(context, stage_runner::bar::BarContext::default());
+        // …whose REAL verify-receipt conjunct refuses bar-met.
+        let refusal =
+            stage_runner::bar::verify_receipt_conjunct(&context.verify_checks, &digest_of(0x10))
+                .unwrap_err();
+        assert!(
+            refusal.contains("no verify:attempt:<N> record exists"),
+            "the default context refuses with the no-receipt reason: {refusal}"
         );
     }
 }

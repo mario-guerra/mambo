@@ -362,6 +362,7 @@ fn stage(
             }]
         }),
         performer: performer.map(str::to_owned),
+        measures: vec![],
     }
 }
 

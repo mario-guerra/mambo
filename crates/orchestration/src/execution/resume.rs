@@ -97,18 +97,19 @@ use uuid::Uuid;
 use super::{
     engine::{
         BlobPort, DriverFailure, EngineError, EvidencePort, ExecutionTerminal, StageDriver,
-        StatePort, completion_claims, drive_machine, parse_verdict,
+        StatePort, TestBarInputs, VerifyReceipt, completion_claims, drive_machine, measures_claim,
+        parse_verdict, recorded_stage_measures,
     },
     machine::{
         CompletedStageRecord, ExecStage, ExecutionMachine, FIX_PROVENANCE_MEASURE_PREFIX,
         FixProvenance, FixResumePriors, LoopLimits, MachineError, NamedDigest,
         PROBE_FIDELITY_RECHECK_CLASS, REVIEW_DISPATCH_CLASS_MEASURE_PREFIX, StageDispatch,
-        TerminalOutcome, derived_fix_provenance, fix_provenance_measure,
+        TerminalOutcome, derived_fix_provenance, extend_runner_measures, fix_provenance_measure,
         probe_fidelity_recheck_measures, stage_record, verify_check,
     },
     persistence::{CompletionDisposition, DispatchState, OperationOutput},
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Escalation gates raised BEFORE the test stage ran. Only these resume:
 /// `test` already ran its test, and `admission` admitted nothing.
@@ -945,6 +946,11 @@ pub fn resumed_terminal_envelope(
     }
     let mut measures = escalated.outcome.measures.clone().unwrap_or_default();
     measures.push(resume_basis_measure(disposition_digest));
+    // MAMBO-V2-08: the resumed test round's runner measures land verbatim,
+    // exact duplicates skipped.
+    if let Some(stage) = test_stage {
+        extend_runner_measures(&mut measures, std::slice::from_ref(stage));
+    }
     envelope.outcome = match outcome {
         TerminalOutcome::Converged { result_tree_digest } => {
             measures.push(format!("result-tree.v1={result_tree_digest}"));
@@ -988,15 +994,17 @@ pub fn resumed_terminal_envelope(
 /// row before the runner, completion + claims in one transaction, terminal
 /// rebuilt from durable rows only. The narration record is appended before
 /// the dispatch so the chain reads disposition → narration → terminal.
-pub async fn run_test_resume<D, S, E>(
+pub async fn run_test_resume<D, S, B, E>(
     facts: &ResumeFacts,
     driver: &mut D,
     state: &S,
+    blobs: &B,
     evidence: &E,
 ) -> Result<ExecutionTerminal, EngineError>
 where
     D: StageDriver,
     S: StatePort,
+    B: BlobPort,
     E: EvidencePort,
 {
     let request_id = facts.escalated.request_id;
@@ -1017,7 +1025,7 @@ where
         ],
     };
     let (terminal_outcome, test_stage) =
-        resumed_test_operation(facts, &dispatch, driver, state).await?;
+        resumed_test_operation(facts, &dispatch, driver, state, blobs).await?;
 
     let envelope = resumed_terminal_envelope(
         &facts.escalated,
@@ -1121,6 +1129,9 @@ pub fn fix_resumed_terminal_envelope(
     // measures exactly like the live envelope builder (attempt-scoped, so
     // they never collide with prior-generation measures carried forward).
     measures.extend(probe_fidelity_recheck_measures(stages));
+    // MAMBO-V2-08: the resumed segment's runner measures land verbatim,
+    // exact duplicates skipped.
+    extend_runner_measures(&mut measures, stages);
     envelope.outcome = match outcome {
         TerminalOutcome::Converged { result_tree_digest } => {
             measures.push(format!("result-tree.v1={result_tree_digest}"));
@@ -1442,6 +1453,9 @@ pub fn review_budget_resumed_terminal_envelope(
     // §4: resumed re-check rounds record their discriminator and verdict
     // measures exactly like the live envelope builder.
     measures.extend(probe_fidelity_recheck_measures(stages));
+    // MAMBO-V2-08: the resumed segment's runner measures land verbatim,
+    // exact duplicates skipped.
+    extend_runner_measures(&mut measures, stages);
     envelope.outcome = match outcome {
         TerminalOutcome::Converged { result_tree_digest } => {
             measures.push(format!("result-tree.v1={result_tree_digest}"));
@@ -1553,20 +1567,57 @@ where
     })
 }
 
+/// The QA-bar inputs recoverable across the test-resume boundary
+/// (MAMBO-V2-08): the escalated terminal's verify receipts read verbatim
+/// from `checks.deterministic` (name, result, detail — no parsing), the
+/// recorded test attempt, and the session's publication branch. Prior
+/// clause outcomes stay empty — genuinely absent across the boundary — so
+/// an unrecoverable value degrades to the bar's own fail-closed posture,
+/// never to a fabricated one.
+fn resume_test_bar_inputs(facts: &ResumeFacts, dispatch: &StageDispatch) -> TestBarInputs {
+    let verify_checks = facts
+        .escalated
+        .checks
+        .as_ref()
+        .and_then(|checks| checks.deterministic.as_ref())
+        .map(|checks| {
+            checks
+                .iter()
+                .map(|check| VerifyReceipt {
+                    name: check.name.clone(),
+                    passed: check.result == contracts::CheckResultValue::Pass,
+                    detail: check.detail.clone(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    TestBarInputs {
+        test_attempt: dispatch.attempt,
+        verify_checks,
+        prior_clause_outcomes: BTreeMap::new(),
+        // Mirrors `gh::publish::publication_branch` (`mambo/<request-id>`);
+        // the dependency direction forbids importing it here, so the
+        // grammar is restated exactly like the engine's derivation.
+        publication_branch: Some(format!("mambo/{}", facts.escalated.request_id)),
+    }
+}
+
 /// One resumed test dispatch under the engine's exactly-once protocol,
 /// mirroring [`super::engine::run_execution`]'s dispatch arm: driver
 /// failures and in-doubt rows escalate at the `test` gate with no stage
 /// record; completions (including cleanup-failed ones, E-05) carry the
 /// durable stage record.
-async fn resumed_test_operation<D, S>(
+async fn resumed_test_operation<D, S, B>(
     facts: &ResumeFacts,
     dispatch: &StageDispatch,
     driver: &mut D,
     state: &S,
+    blobs: &B,
 ) -> Result<(TerminalOutcome, Option<CompletedStageRecord>), EngineError>
 where
     D: StageDriver,
     S: StatePort,
+    B: BlobPort,
 {
     let request_id = facts.escalated.request_id;
     let input_digests: Vec<String> = dispatch
@@ -1586,6 +1637,15 @@ where
         .await?;
     let operation = match dispatched {
         DispatchState::Dispatched { stage_id } => {
+            // MAMBO-V2-08: the resumed test receives the QA-bar inputs
+            // recoverable across the resume boundary — the escalated
+            // terminal's verify receipts (recorded verbatim in
+            // `checks.deterministic`) and the session's publication
+            // branch. Prior clause outcomes are genuinely absent here (no
+            // identical-input prior round is durably recoverable without
+            // reinterpreting measures), so the determinism duty sees
+            // no-prior and the bar stays fail-closed elsewhere.
+            driver.prepare_test_bar(resume_test_bar_inputs(facts, dispatch));
             match driver.run_stage(dispatch, stage_id).await {
                 Ok(outcome) => {
                     let disposition = if outcome.cleanup_failed {
@@ -1601,7 +1661,11 @@ where
                             digest: artifact.digest.clone(),
                         })
                         .collect();
-                    let claims = completion_claims(dispatch, &outcome);
+                    let mut claims = completion_claims(dispatch, &outcome);
+                    // MAMBO-V2-08: the runner's envelope measures become
+                    // durable atomically with the completion, so replays
+                    // rebuild the identical resumed terminal.
+                    claims.extend(measures_claim(dispatch, &outcome, blobs).await?);
                     state
                         .complete_operation(
                             request_id,
@@ -1677,6 +1741,9 @@ where
         artifacts: artifacts.clone(),
         invocations: accounting.invocations,
         performer: accounting.performer,
+        // MAMBO-V2-08: read back through the durable claim on fresh runs
+        // and replays alike — one code path, byte-identical envelopes.
+        measures: recorded_stage_measures(request_id, dispatch, state, blobs).await?,
     };
 
     if operation.disposition == CompletionDisposition::CleanupFailed {
@@ -1898,6 +1965,7 @@ mod tests {
             ],
             invocations: vec![],
             performer: None,
+            measures: vec![],
         }
     }
 
@@ -2114,6 +2182,14 @@ mod tests {
         ) -> Result<(), ExecutionStateError> {
             Self::claim_inner(&mut self.claims.lock().unwrap(), key, digest)
         }
+
+        async fn claimed_digest(
+            &self,
+            _request_id: Uuid,
+            key: &str,
+        ) -> Result<Option<String>, ExecutionStateError> {
+            Ok(self.claims.lock().unwrap().get(key).cloned())
+        }
     }
 
     /// Validates every append with the production declared validator,
@@ -2188,6 +2264,7 @@ mod tests {
                 .iter()
                 .map(|(name, byte)| NamedDigest::new(name, &digest_of(*byte)))
                 .collect(),
+            measures: vec![],
             cleanup_failed: false,
         })
     }
@@ -2233,9 +2310,15 @@ mod tests {
             StageVerdict::Pass,
             &[(TEST_REPORT_ARTIFACT, 0x13), (RESULT_TREE_ARTIFACT, 0x14)],
         )]);
-        let terminal = run_test_resume(&facts, &mut driver, &state, &evidence_port)
-            .await
-            .unwrap();
+        let terminal = run_test_resume(
+            &facts,
+            &mut driver,
+            &state,
+            &FakeBlobs::default(),
+            &evidence_port,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             terminal.outcome,
             TerminalOutcome::Converged {
@@ -2261,9 +2344,15 @@ mod tests {
             StageVerdict::Fail,
             &[(TEST_REPORT_ARTIFACT, 0x13)],
         )]);
-        let terminal = run_test_resume(&facts, &mut driver, &state, &evidence_port)
-            .await
-            .unwrap();
+        let terminal = run_test_resume(
+            &facts,
+            &mut driver,
+            &state,
+            &FakeBlobs::default(),
+            &evidence_port,
+        )
+        .await
+        .unwrap();
         let TerminalOutcome::Escalated { gate, defects, .. } = &terminal.outcome else {
             panic!("expected escalation, got {:?}", terminal.outcome);
         };
@@ -2293,9 +2382,15 @@ mod tests {
         );
         let evidence_port = FakeEvidence::default();
         let mut driver = ScriptedDriver::new(vec![]);
-        let terminal = run_test_resume(&facts, &mut driver, &state, &evidence_port)
-            .await
-            .unwrap();
+        let terminal = run_test_resume(
+            &facts,
+            &mut driver,
+            &state,
+            &FakeBlobs::default(),
+            &evidence_port,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             terminal.outcome,
             TerminalOutcome::Converged {
@@ -2319,9 +2414,15 @@ mod tests {
         );
         let evidence_port = FakeEvidence::default();
         let mut driver = ScriptedDriver::new(vec![]);
-        let terminal = run_test_resume(&facts, &mut driver, &state, &evidence_port)
-            .await
-            .unwrap();
+        let terminal = run_test_resume(
+            &facts,
+            &mut driver,
+            &state,
+            &FakeBlobs::default(),
+            &evidence_port,
+        )
+        .await
+        .unwrap();
         let TerminalOutcome::Escalated { gate, defects, .. } = &terminal.outcome else {
             panic!("expected escalation, got {:?}", terminal.outcome);
         };
@@ -2339,9 +2440,15 @@ mod tests {
             taxonomy: "sandbox".to_owned(),
             detail: "container died".to_owned(),
         })]);
-        let terminal = run_test_resume(&facts, &mut driver, &state, &evidence_port)
-            .await
-            .unwrap();
+        let terminal = run_test_resume(
+            &facts,
+            &mut driver,
+            &state,
+            &FakeBlobs::default(),
+            &evidence_port,
+        )
+        .await
+        .unwrap();
         let TerminalOutcome::Escalated { gate, defects, .. } = &terminal.outcome else {
             panic!("expected escalation, got {:?}", terminal.outcome);
         };
@@ -2366,9 +2473,15 @@ mod tests {
             StageVerdict::Pass,
             &[(TEST_REPORT_ARTIFACT, 0x13)],
         )]);
-        let error = run_test_resume(&facts, &mut driver, &state, &evidence_port)
-            .await
-            .expect_err("a pass without result-tree.v1 must not converge");
+        let error = run_test_resume(
+            &facts,
+            &mut driver,
+            &state,
+            &FakeBlobs::default(),
+            &evidence_port,
+        )
+        .await
+        .expect_err("a pass without result-tree.v1 must not converge");
         assert!(error.to_string().contains("result-tree.v1"), "{error}");
     }
 
@@ -2410,6 +2523,7 @@ mod tests {
             artifacts: vec![NamedDigest::new(artifact.0, &digest_of(artifact.1))],
             invocations: vec![model_invocation(0.05)],
             performer: Some("route:standard".to_owned()),
+            measures: vec![],
         }
     }
 
@@ -2686,6 +2800,7 @@ mod tests {
                 .collect(),
             invocations: vec![model_invocation(0.05)],
             performer: Some("route:standard".to_owned()),
+            measures: vec![],
         }
     }
 

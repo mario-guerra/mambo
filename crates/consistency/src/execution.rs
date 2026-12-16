@@ -411,6 +411,7 @@ mod tests {
                 vec![invocation()]
             },
             performer: (stage != ExecStage::Test).then(|| "fake-model".to_owned()),
+            measures: vec![],
         }
     }
 

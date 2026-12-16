@@ -6183,6 +6183,7 @@ mod tests {
                     Vec::new()
                 },
                 performer: probabilistic.then(|| "fake-model".to_owned()),
+                measures: vec![],
             }
         }
 

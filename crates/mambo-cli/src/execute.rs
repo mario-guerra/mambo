@@ -1286,6 +1286,7 @@ mod tests {
                 .collect(),
             invocations: Vec::new(),
             performer: None,
+            measures: vec![],
         }
     }
 

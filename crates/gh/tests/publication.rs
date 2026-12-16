@@ -502,6 +502,7 @@ async fn seed_accepted_execution(pool: &PgPool, base_sha: &str) -> Seeded {
                 }]
             },
             performer: (stage != ExecStage::Test).then(|| "fake-model".to_owned()),
+            measures: vec![],
         }
     };
     let envelope = build_terminal_envelope(

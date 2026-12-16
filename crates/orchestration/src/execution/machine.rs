@@ -960,6 +960,11 @@ pub struct CompletedStageRecord {
     pub invocations: Vec<ModelInvocation>,
     /// Performer id for probabilistic stages (the invoked model).
     pub performer: Option<String>,
+    /// MAMBO-V2-08: the runner's flat prefixed envelope measures for this
+    /// stage attempt, recovered from the durable measures claim (replay
+    /// stable). Destined for `outcome.measures` only — the v1 stage record
+    /// stays closed and never carries them.
+    pub measures: Vec<String>,
 }
 
 /// Terminal outcome handed to the envelope builder.
@@ -1049,6 +1054,9 @@ pub fn build_terminal_envelope(
     // verdicts recorded as flat outcome measures — stage records are
     // closed objects and gain no fields.
     measures.extend(probe_fidelity_recheck_measures(stages));
+    // MAMBO-V2-08: the runner's own envelope measures land alongside the
+    // machine's, verbatim.
+    extend_runner_measures(&mut measures, stages);
     let outcome = match outcome {
         TerminalOutcome::Converged { result_tree_digest } => {
             measures.push(format!("result-tree.v1={result_tree_digest}"));
@@ -1131,6 +1139,21 @@ pub fn build_terminal_envelope(
         pull_request: None,
         release: None,
         outcome,
+    }
+}
+
+/// MAMBO-V2-08: appends the runner-emitted stage measures to the terminal
+/// envelope's outcome measures, verbatim and in stage order — exact
+/// duplicates are skipped, nothing is reinterpreted or parsed. The
+/// envelope's `outcome.measures` is the ONLY destination for runner
+/// measures; stage records stay closed.
+pub(crate) fn extend_runner_measures(measures: &mut Vec<String>, stages: &[CompletedStageRecord]) {
+    for stage in stages {
+        for measure in &stage.measures {
+            if !measures.iter().any(|existing| existing == measure) {
+                measures.push(measure.clone());
+            }
+        }
     }
 }
 
@@ -2182,6 +2205,7 @@ mod tests {
             ],
             invocations: vec![],
             performer: None,
+            measures: vec![],
         }];
         let outcome = TerminalOutcome::Converged {
             result_tree_digest: digest(0x13),
@@ -2447,6 +2471,7 @@ mod tests {
             artifacts: vec![NamedDigest::new(VERIFY_REPORT_ARTIFACT, &digest(report))],
             invocations: vec![],
             performer: None,
+            measures: vec![],
         };
         let stages = vec![
             verify_stage(1, StageVerdict::Fail, 0x20),
@@ -2703,6 +2728,7 @@ mod tests {
                         .unwrap_or_default(),
                     invocations: vec![],
                     performer: None,
+                    measures: vec![],
                 }
             };
         let stages = vec![
@@ -2791,6 +2817,7 @@ mod tests {
             artifacts: vec![NamedDigest::new(VERIFY_REPORT_ARTIFACT, &digest(0x20))],
             invocations: vec![],
             performer: None,
+            measures: vec![],
         };
         let with_patch =
             verify_check(&record(vec![NamedDigest::new("patch", &digest(0x10))])).unwrap();
