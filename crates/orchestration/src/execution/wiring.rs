@@ -670,6 +670,13 @@ impl RunnerStageDriver {
             } else {
                 Vec::new()
             },
+            // MAMBO-V2-03: the default bar context is inert for legacy
+            // clause-less test commands and fail-closed for a v2 QA bar.
+            // Populating verify checks, the QA attempt, and the
+            // publication branch from machine state is the v2 engine's
+            // wiring (a later ticket); the runner's conjunct refuses
+            // bar-met until it does.
+            bar: Default::default(),
         };
         let mut deps = ExecutionDeps {
             repository_root: &self.runtime.repository_root,

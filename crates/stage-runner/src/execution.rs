@@ -33,6 +33,7 @@ use crate::adapters::{
     self, INPUT_DIR, OUTPUT_DIR, StageIdentityValues, TestCommand, facade_environment,
 };
 use crate::archive::ValidatedTree;
+use crate::bar;
 use crate::checkpoint;
 use crate::declarations;
 use crate::gitops;
@@ -382,6 +383,13 @@ pub struct ExecutionRequest<'a> {
     /// `.mambo-stage-input/prior-take-findings/` as advisory context for
     /// the fresh take — never instructions.
     pub prior_take_findings: Vec<String>,
+    /// MAMBO-V2-03: session context for the test stage's QA bar — the
+    /// 1-based QA round, the envelope's verify checks (for the bar-met
+    /// receipt conjunct), prior per-clause outcomes (determinism duty),
+    /// and the publication branch (continuity ledger). The default is
+    /// fail-closed for a v2 bar and inert for every other stage and for
+    /// legacy clause-less test commands.
+    pub bar: bar::BarContext,
 }
 
 /// Collaborators the runner drives. All interaction goes through these
@@ -416,6 +424,11 @@ pub struct ExecutionReport {
     /// `code`/`fix`, and the tested commit for a passing `test` stage.
     pub head: Option<String>,
     pub requests_served: u64,
+    /// MAMBO-V2-03: attempt-scoped envelope measures (flat `key=value`
+    /// strings, destined for `outcome.measures` only — stage records
+    /// stay closed). Populated by the test stage's QA bar; empty
+    /// everywhere else.
+    pub measures: Vec<String>,
 }
 
 /// Primary stage failure with taxonomy, any best-effort timeout exports,
@@ -470,8 +483,10 @@ struct Prepared {
     skill: Option<String>,
     bundle: Option<Vec<u8>>,
     /// Ordered `test-command.v2` list (SALSA-3-43): executed strictly in
-    /// order; the first non-zero exit fails the stage.
-    test_commands: Option<Vec<TestCommand>>,
+    /// order. A legacy clause-less list stops at the first non-zero
+    /// exit; a v2 QA bar (MAMBO-V2-03) executes EVERY clause with its
+    /// bounded retries.
+    test_commands: Option<Vec<adapters::BarCommand>>,
     /// Resolved `verify-command.v1` (MAMBO-3-49): the registry profile id
     /// and the ordered verification command list, executed strictly in
     /// order; the first non-zero exit fails the stage.
@@ -485,6 +500,109 @@ struct Prepared {
     /// then bit-identical.
     skeleton: Vec<skeleton::SkeletonFile>,
     aux_inputs: BTreeMap<String, Vec<u8>>,
+}
+
+/// MAMBO-V2-03: the QA bar's assessment of one test round — everything
+/// `persist_test_report` needs to render the verdict, the enriched
+/// `test-report.v2`, the envelope measures, and the continuity ledger.
+struct BarAssessment {
+    /// 1-based QA round, scoping every measure key.
+    attempt: u32,
+    /// Per physical run, parallel to the runs slice: the clause and the
+    /// 0-based retry index of that execution.
+    annotations: Vec<(bar::BarClause, u32)>,
+    /// Final per-clause outcomes after bounded retries, in first-seen
+    /// clause order.
+    outcomes: Vec<bar::ClauseOutcome>,
+    /// The verify-receipt conjunct: `Ok(report digest)` when a passing
+    /// verify record names the candidate tree, the exact refusal reason
+    /// otherwise (fail-closed in every direction).
+    receipt: Result<String, String>,
+    /// Determinism-duty divergence measures (empty when outcomes
+    /// reproduce the prior record or no prior record exists).
+    divergence: Vec<String>,
+    /// Continuity-ledger context (spec §8).
+    publication_branch: Option<String>,
+    probe_inventory: BTreeMap<String, String>,
+}
+
+impl BarAssessment {
+    /// The QA verdict `bar-met`: ALL QA-class clauses pass AND the
+    /// verify receipt names the candidate tree.
+    fn bar_met(&self) -> bool {
+        self.outcomes.iter().all(|outcome| outcome.passed) && self.receipt.is_ok()
+    }
+}
+
+/// MAMBO-V2-03: fold the physical runs into the bar's assessment —
+/// per-clause final outcomes and retry consumption, the verify-receipt
+/// conjunct against the candidate `patch` input digest, the divergence
+/// record, and the continuity-ledger context.
+fn assess_bar(
+    request: &ExecutionRequest<'_>,
+    runs: &[CommandRun],
+    annotations: &[(bar::BarClause, u32)],
+) -> BarAssessment {
+    debug_assert_eq!(runs.len(), annotations.len());
+    // Final outcome per clause, in first-seen order: the last run of a
+    // clause decides; the highest retry index is the consumption.
+    let mut order: Vec<String> = Vec::new();
+    let mut by_id: BTreeMap<String, bar::ClauseOutcome> = BTreeMap::new();
+    for (run, (clause, retry)) in runs.iter().zip(annotations) {
+        let entry = by_id.entry(clause.id.clone()).or_insert_with(|| {
+            order.push(clause.id.clone());
+            bar::ClauseOutcome {
+                clause: clause.clone(),
+                passed: run.success,
+                retries_used: *retry,
+            }
+        });
+        entry.passed = run.success;
+        entry.retries_used = entry.retries_used.max(*retry);
+    }
+    let outcomes: Vec<bar::ClauseOutcome> = order
+        .iter()
+        .map(|id| {
+            by_id
+                .get(id)
+                .expect("outcome recorded for ordered id")
+                .clone()
+        })
+        .collect();
+    // The candidate tree IS the stage's `patch` input: the verify
+    // receipt's `patch=<digest>` field names the same CAS digest when
+    // verify ran over this candidate. A missing input fails closed.
+    let receipt = request.inputs.get("patch").map_or_else(
+        || {
+            Err("the test stage carries no patch input digest; the verify \
+                 receipt cannot be bound to a candidate tree"
+                .to_owned())
+        },
+        |patch| bar::verify_receipt_conjunct(&request.bar.verify_checks, patch),
+    );
+    let divergence = bar::divergence_measures(
+        request.bar.test_attempt,
+        &request.bar.prior_clause_outcomes,
+        &outcomes,
+    );
+    // Probe inventory (spec §8): the exact probe-set and candidate
+    // digests this round ran, so a resumed session proves it re-runs
+    // the same bar over the same tree.
+    let probe_inventory: BTreeMap<String, String> = request
+        .inputs
+        .iter()
+        .filter(|(name, _)| matches!(name.as_str(), "test-command" | "patch"))
+        .map(|(name, digest)| (name.clone(), digest.clone()))
+        .collect();
+    BarAssessment {
+        attempt: request.bar.test_attempt,
+        annotations: annotations.to_vec(),
+        outcomes,
+        receipt,
+        divergence,
+        publication_branch: request.bar.publication_branch.clone(),
+        probe_inventory,
+    }
 }
 
 /// One executed test command's observation, in execution order
@@ -1166,7 +1284,7 @@ fn execute(
              base, and commit it with the change.",
             path = declarations::DECLARATIONS_PATH,
         );
-        return persist_test_report(deps, &workspace, &[], Some(message));
+        return persist_test_report(deps, &workspace, &[], Some(message), None);
     }
 
     // Materialize auxiliary inputs for the agent.
@@ -1334,6 +1452,13 @@ fn execute(
     // first non-zero exit stops the sequence. Agent stages: the single
     // probabilistic workload exit.
     let mut test_runs: Vec<CommandRun> = Vec::new();
+    // MAMBO-V2-03: per physical run, parallel to `test_runs` in bar
+    // mode — the clause it belongs to and the 0-based retry index.
+    let mut clause_annotations: Vec<(bar::BarClause, u32)> = Vec::new();
+    // MAMBO-V2-03: the QA bar's assessment of this round — per-clause
+    // outcomes, the verify-receipt conjunct, and the divergence record.
+    // None for legacy clause-less lists and for every non-test stage.
+    let mut bar_assessment: Option<BarAssessment> = None;
     let mut exited: Option<AgentExit> = None;
     let mut workload_timed_out = false;
     // MAMBO-3-50: verify-stage test-integrity guard outcomes — the
@@ -1349,7 +1474,7 @@ fn execute(
         serde_json::json!({"status": "skipped", "reason": "prior verify planes did not pass"});
 
     if !stage.is_probabilistic() {
-        let commands = if stage == ExecStage::Test {
+        let commands: Vec<adapters::BarCommand> = if stage == ExecStage::Test {
             prepared
                 .test_commands
                 .clone()
@@ -1360,55 +1485,83 @@ fn execute(
                 .as_ref()
                 .expect("validated verify stage carries verify commands")
                 .commands
-                .clone()
+                .iter()
+                .map(|command| adapters::BarCommand {
+                    command: command.clone(),
+                    clause: None,
+                })
+                .collect()
         };
-        for command in commands {
-            let argv = adapters::test_exec_argv(&container, &command);
-            // Deterministic stages never open a transcript.
-            let mut child = deps
-                .supervisor
-                .start(&argv, None)
-                .map_err(|error| tooling(format!("workload start failed: {error}")))?;
-            deps.events.record(ExecutionEvent::WorkloadExecStarted);
-            let started = Instant::now();
-            let wait = match child.wait_until(deadline) {
-                Ok(wait) => wait,
-                Err(error) => {
-                    let _ = child.terminate();
-                    return Err(tooling(format!("workload supervision failed: {error}")));
-                }
-            };
-            match wait {
-                WorkloadWait::DeadlineExpired => {
-                    deps.events.record(ExecutionEvent::WorkloadExecTimeout);
-                    if let Err(error) = child.terminate() {
-                        lifecycle
-                            .cleanup_errors
-                            .push(format!("workload termination failed: {error}"));
+        // MAMBO-V2-03: a clause on any entry means a clause on EVERY
+        // entry (the parser enforces all-or-none) — the list is a v2 QA
+        // bar: every clause executes with its bounded retries, no
+        // first-failure stop. A clause-less list keeps the legacy
+        // first-non-zero-exit-stops semantics bit-identically.
+        let bar_mode = commands.iter().any(|entry| entry.clause.is_some());
+        'commands: for entry in commands {
+            let declared_retries = entry
+                .clause
+                .as_ref()
+                .map_or(0u32, |clause| u32::from(clause.retries));
+            let mut retry = 0u32;
+            let final_success = loop {
+                let argv = adapters::test_exec_argv(&container, &entry.command);
+                // Deterministic stages never open a transcript.
+                let mut child = deps
+                    .supervisor
+                    .start(&argv, None)
+                    .map_err(|error| tooling(format!("workload start failed: {error}")))?;
+                deps.events.record(ExecutionEvent::WorkloadExecStarted);
+                let started = Instant::now();
+                let wait = match child.wait_until(deadline) {
+                    Ok(wait) => wait,
+                    Err(error) => {
+                        let _ = child.terminate();
+                        return Err(tooling(format!("workload supervision failed: {error}")));
                     }
-                    deps.events.record(ExecutionEvent::WorkloadExecTerminated);
-                    workload_timed_out = true;
-                    break;
-                }
-                WorkloadWait::Exited {
-                    success,
-                    exit_code,
-                    stdout,
-                    stderr,
-                } => {
-                    let stop = !success;
-                    test_runs.push(CommandRun {
-                        command,
+                };
+                match wait {
+                    WorkloadWait::DeadlineExpired => {
+                        deps.events.record(ExecutionEvent::WorkloadExecTimeout);
+                        if let Err(error) = child.terminate() {
+                            lifecycle
+                                .cleanup_errors
+                                .push(format!("workload termination failed: {error}"));
+                        }
+                        deps.events.record(ExecutionEvent::WorkloadExecTerminated);
+                        workload_timed_out = true;
+                        break 'commands;
+                    }
+                    WorkloadWait::Exited {
                         success,
                         exit_code,
-                        duration: started.elapsed(),
                         stdout,
                         stderr,
-                    });
-                    if stop {
-                        break; // first failure stops the sequence
+                    } => {
+                        test_runs.push(CommandRun {
+                            command: entry.command.clone(),
+                            success,
+                            exit_code,
+                            duration: started.elapsed(),
+                            stdout,
+                            stderr,
+                        });
+                        if let Some(clause) = entry.clause.clone() {
+                            clause_annotations.push((clause, retry));
+                        }
+                        if success {
+                            break true;
+                        }
+                        if retry < declared_retries {
+                            retry += 1;
+                            continue;
+                        }
+                        break false;
                     }
                 }
+            };
+            if !final_success && !bar_mode {
+                break; // legacy: first failure stops the sequence
             }
         }
         if !workload_timed_out {
@@ -1431,9 +1584,17 @@ fn execute(
                     mutation_report = outcome.report;
                 }
             }
+            // MAMBO-V2-03: assess the QA bar once every clause has run.
+            // `bar-met` is a conjunction — ALL QA-class clauses pass AND
+            // a passing verify receipt names this exact candidate tree.
+            if bar_mode && stage == ExecStage::Test {
+                bar_assessment = Some(assess_bar(request, &test_runs, &clause_annotations));
+            }
             deps.events.record(if stage == ExecStage::Test {
                 ExecutionEvent::TestCompleted {
-                    success: all_passed,
+                    success: bar_assessment
+                        .as_ref()
+                        .map_or(all_passed, BarAssessment::bar_met),
                 }
             } else {
                 ExecutionEvent::VerifyCompleted {
@@ -1581,7 +1742,7 @@ fn execute(
     // every command in the ordered list to succeed (SALSA-3-43 test,
     // MAMBO-3-49 verify).
     if stage == ExecStage::Test {
-        return persist_test_report(deps, &workspace, &test_runs, None);
+        return persist_test_report(deps, &workspace, &test_runs, None, bar_assessment);
     }
     if stage == ExecStage::Verify {
         let profile = prepared
@@ -1662,6 +1823,7 @@ fn execute(
                 artifacts,
                 head: Some(head),
                 requests_served,
+                measures: Vec::new(),
             })
         }
         ExecStage::Fix => {
@@ -1672,6 +1834,7 @@ fn execute(
                 artifacts,
                 head: Some(head),
                 requests_served,
+                measures: Vec::new(),
             })
         }
         ExecStage::Review => persist_review_outputs(
@@ -1832,6 +1995,7 @@ fn persist_review_outputs(
         artifacts: vec![review, findings],
         head: None,
         requests_served,
+        measures: Vec::new(),
     })
 }
 
@@ -1927,15 +2091,51 @@ fn report_tail(bytes: &[u8]) -> String {
 /// Persist the `test-report.v2` stage artifact (SALSA-3-43): the ordered
 /// per-command observations plus an explicit `failure` detail naming the
 /// failing command's identity (or the declarations-precheck refusal, which
-/// carries no runs). The overall verdict is `pass` only when at least one
-/// command ran and every command succeeded.
+/// carries no runs). For a legacy clause-less list the overall verdict is
+/// `pass` only when at least one command ran and every command succeeded.
+/// For a v2 QA bar (MAMBO-V2-03) the verdict is `bar-met`: ALL QA-class
+/// clauses pass AND a passing verify receipt names the candidate tree —
+/// the report then additionally carries per-run clause annotations, the
+/// `bar` section (provenance `test`, consumed downstream by the fix
+/// round), the attempt-scoped envelope measures, and the CAS-persisted
+/// continuity ledger.
+#[expect(clippy::too_many_lines)]
 fn persist_test_report(
     deps: &mut ExecutionDeps<'_>,
     workspace: &Path,
     runs: &[CommandRun],
     refusal: Option<String>,
+    assessment: Option<BarAssessment>,
 ) -> Result<ExecutionReport, ExecutionFailure> {
     let failure = refusal.or_else(|| {
+        if let Some(assessment) = &assessment {
+            // Bar mode: every clause ran; the failure detail names every
+            // failing clause, or the receipt refusal when the clauses
+            // are green but the conjunct is not satisfied.
+            if assessment.bar_met() {
+                return None;
+            }
+            let failing: Vec<String> = assessment
+                .outcomes
+                .iter()
+                .filter(|outcome| !outcome.passed)
+                .map(|outcome| format!("{} ({})", outcome.clause.id, outcome.clause.class.as_str()))
+                .collect();
+            if failing.is_empty() {
+                let reason = assessment
+                    .receipt
+                    .as_ref()
+                    .expect_err("bar not met with green clauses means the receipt refused");
+                return Some(format!(
+                    "all QA-class bar clauses passed but the verify-receipt \
+                     conjunct refused: {reason}"
+                ));
+            }
+            return Some(format!(
+                "QA bar not met: clause(s) {} failed after bounded retries",
+                failing.join(", ")
+            ));
+        }
         runs.iter()
             .enumerate()
             .find(|(_, run)| !run.success)
@@ -1959,27 +2159,109 @@ fn persist_test_report(
     };
     let commands: Vec<serde_json::Value> = runs
         .iter()
-        .map(|run| {
-            serde_json::json!({
+        .enumerate()
+        .map(|(index, run)| {
+            let mut entry = serde_json::json!({
                 "argv": run.command.argv,
                 "cwd": run.command.cwd,
                 "exit_code": run.exit_code,
                 "verdict": if run.success { "pass" } else { "fail" },
                 "stdout_tail": report_tail(&run.stdout),
                 "stderr_tail": report_tail(&run.stderr),
-            })
+            });
+            // Bar mode: annotate each physical run with its clause
+            // identity and retry index, so the raw failing-clause output
+            // (the tails above) returns to the fix round attributable.
+            if let Some((clause, retry)) = assessment
+                .as_ref()
+                .and_then(|assessment| assessment.annotations.get(index))
+            {
+                entry["clause"] = serde_json::json!({
+                    "id": clause.id,
+                    "class": clause.class.as_str(),
+                    "retry": retry,
+                });
+            }
+            entry
         })
         .collect();
-    let report_json = serde_json::json!({
+    let mut report_json = serde_json::json!({
         "schema_version": "test-report.v2",
         "verdict": if success { "pass" } else { "fail" },
         "commands": commands,
         "failure": failure,
     });
+    // MAMBO-V2-03: measures destined for outcome.measures only (stage
+    // records stay closed) — per-clause outcomes, divergence, and the
+    // continuity-ledger digest, all attempt-scoped flat strings.
+    let mut measures: Vec<String> = Vec::new();
+    if let Some(assessment) = &assessment {
+        let bar_met = assessment.bar_met();
+        let receipt_json = match &assessment.receipt {
+            Ok(report) => serde_json::json!({"satisfied": true, "report": report}),
+            Err(reason) => serde_json::json!({"satisfied": false, "reason": reason}),
+        };
+        let clauses: Vec<serde_json::Value> = assessment
+            .outcomes
+            .iter()
+            .map(|outcome| {
+                serde_json::json!({
+                    "id": outcome.clause.id,
+                    "class": outcome.clause.class.as_str(),
+                    "outcome": outcome.outcome_value(),
+                    "retries_declared": outcome.clause.retries,
+                    "retries_used": outcome.retries_used,
+                    "retried_pass": outcome.retried_pass(),
+                })
+            })
+            .collect();
+        // The `bar` section rides the failed report into the fix round
+        // with provenance `test` (shape-compatible with the machine's
+        // FixProvenance routing and the transformer's additive parse).
+        report_json["bar"] = serde_json::json!({
+            "provenance": "test",
+            "attempt": assessment.attempt,
+            "bar_met": bar_met,
+            "verify_receipt": receipt_json,
+            "clauses": clauses,
+            "divergence": assessment.divergence,
+        });
+        for outcome in &assessment.outcomes {
+            measures.push(outcome.measure(assessment.attempt));
+        }
+        measures.extend(assessment.divergence.iter().cloned());
+    }
     let content = serde_json::to_vec(&report_json)
         .map_err(|error| ExecutionFailure::new(FailureTaxonomy::Tooling, error.to_string()))?;
     let artifact = put_artifact(deps, TEST_REPORT_ARTIFACT, &content, JSON_MEDIA_TYPE)?;
     let mut artifacts = vec![artifact];
+    // MAMBO-V2-03 (spec §8): the continuity ledger is CAS-persisted on
+    // BOTH verdicts — a parked session resumes from evidence, not from
+    // memory — and its digest rides an envelope measure.
+    if let Some(assessment) = &assessment {
+        let ledger = bar::continuity_ledger_json(
+            assessment.attempt,
+            assessment.bar_met(),
+            &assessment.receipt,
+            assessment.publication_branch.as_deref(),
+            &assessment.probe_inventory,
+            &assessment.outcomes,
+            &assessment.divergence,
+        );
+        let ledger_bytes = serde_json::to_vec(&ledger)
+            .map_err(|error| ExecutionFailure::new(FailureTaxonomy::Tooling, error.to_string()))?;
+        let ledger_artifact = put_artifact(
+            deps,
+            bar::CONTINUITY_LEDGER_ARTIFACT,
+            &ledger_bytes,
+            JSON_MEDIA_TYPE,
+        )?;
+        measures.push(bar::continuity_ledger_measure(
+            assessment.attempt,
+            &ledger_artifact.digest,
+        ));
+        artifacts.push(ledger_artifact);
+    }
     let mut head = None;
     // Digest-after-verify (SALSA-2-11, defect 4): ONLY after a passing
     // test, while the quiesced workspace is still live and before cleanup
@@ -2049,6 +2331,7 @@ fn persist_test_report(
         artifacts,
         head,
         requests_served: 0,
+        measures,
     })
 }
 
@@ -2628,6 +2911,7 @@ fn persist_verify_report(
         artifacts: vec![artifact],
         head: None,
         requests_served: 0,
+        measures: Vec::new(),
     })
 }
 

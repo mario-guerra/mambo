@@ -861,6 +861,7 @@ struct Harness {
     harness: stage_runner::adapters::Harness,
     resume_checkpoint: Option<String>,
     prior_take_findings: Vec<String>,
+    bar: stage_runner::bar::BarContext,
 }
 
 impl Harness {
@@ -923,6 +924,7 @@ impl Harness {
             harness: stage_runner::adapters::Harness::default(),
             resume_checkpoint: None,
             prior_take_findings: Vec::new(),
+            bar: stage_runner::bar::BarContext::default(),
         }
     }
 
@@ -936,6 +938,7 @@ impl Harness {
             harness: self.harness,
             resume_checkpoint: self.resume_checkpoint.clone(),
             prior_take_findings: self.prior_take_findings.clone(),
+            bar: self.bar.clone(),
         };
         let mut deps = ExecutionDeps {
             repository_root: self.skill_root.path(),
@@ -1436,6 +1439,15 @@ fn multi_command_test_stage_passes_only_when_every_command_succeeds() {
     let commands = parsed["commands"].as_array().unwrap();
     assert_eq!(commands.len(), 3);
     assert!(commands.iter().all(|command| command["verdict"] == "pass"));
+    // MAMBO-V2-03: a legacy clause-less list is NOT a QA bar — no
+    // measures, no clause annotations, no receipt requirement.
+    assert!(report.measures.is_empty());
+    assert!(
+        commands
+            .iter()
+            .all(|command| command.get("clause").is_none())
+    );
+    assert!(parsed.get("bar").is_none());
 
     // One workload_exec_started per command, one test completion.
     let events = harness.event_names();
@@ -1452,6 +1464,299 @@ fn multi_command_test_stage_passes_only_when_every_command_succeeds() {
             .filter(|name| **name == "test_completed")
             .count(),
         1
+    );
+}
+
+// ---------------------------------------------------------------------------
+// MAMBO-V2-03: the QA bar — clause execution, bar-met conjunct, measures,
+// divergence, continuity ledger.
+// ---------------------------------------------------------------------------
+
+/// A two-clause QA bar: `suite` (functional, with a configurable retry
+/// budget) then `inv.clean` (invariant, no retries).
+fn bar_commands(suite_retries: u8) -> Vec<u8> {
+    format!(
+        r#"{{"commands": [
+            {{"argv": ["cargo", "test"], "cwd": "crates",
+              "clause": {{"id": "suite", "class": "functional", "retries": {suite_retries}}}}},
+            {{"argv": ["sh", "invariants.sh"], "cwd": ".",
+              "clause": {{"id": "inv.clean", "class": "invariant"}}}}
+        ]}}"#
+    )
+    .into_bytes()
+}
+
+/// A test-stage harness over a v2 QA bar, with the envelope's verify
+/// checks supplied through the bar context.
+fn bar_harness(
+    script: WorkloadScript,
+    suite_retries: u8,
+    checks: impl Fn(&str) -> Vec<stage_runner::bar::VerifyCheck>,
+) -> Harness {
+    let mut harness = Harness::new("test", script);
+    let digest = harness.cas.seed(&bar_commands(suite_retries));
+    harness.inputs.insert("test-command".to_owned(), digest);
+    let patch = harness.inputs["patch"].clone();
+    harness.bar.verify_checks = checks(&patch);
+    harness
+}
+
+fn passing_receipt(name: &str, patch: &str) -> stage_runner::bar::VerifyCheck {
+    stage_runner::bar::VerifyCheck {
+        name: name.to_owned(),
+        passed: true,
+        detail: Some(format!(
+            "verify-report.v1={},patch={patch}",
+            stage_runner::sha256_artifact_ref(b"verify report")
+        )),
+    }
+}
+
+/// MAMBO-V2-03 (happy path): `bar-met` holds when ALL QA-class clauses
+/// pass AND a passing verify receipt names the candidate tree. The
+/// per-clause measures render the exact attempt-scoped grammar, and the
+/// continuity ledger is CAS-persisted with its digest on a measure.
+#[test]
+fn bar_met_requires_every_clause_and_a_matching_verify_receipt() {
+    let mut harness = bar_harness(WorkloadScript::ExitSequence(&[0, 0]), 1, |patch| {
+        vec![passing_receipt("verify:attempt:1", patch)]
+    });
+    harness.bar.publication_branch = Some("mambo/publication/r1".to_owned());
+    let report = harness.run().unwrap();
+
+    assert_eq!(report.verdict, StageVerdict::Pass);
+    assert_eq!(report.artifacts[0].name, "test-report.v2");
+    assert_eq!(report.artifacts[1].name, "continuity-ledger.v1");
+    assert_eq!(report.artifacts[2].name, "result-tree.v1");
+    assert!(report.head.is_some(), "tested HEAD recorded on bar-met");
+
+    // The exact measure grammar, attempt-scoped, in clause order, plus
+    // the continuity-ledger digest measure. Flat strings only.
+    assert_eq!(
+        report.measures,
+        vec![
+            "bar.clause.suite:test-attempt-1=pass(retries=0)".to_owned(),
+            "bar.clause.inv.clean:test-attempt-1=pass(retries=0)".to_owned(),
+            format!(
+                "continuity.ledger:test-attempt-1={}",
+                report.artifacts[1].digest
+            ),
+        ]
+    );
+
+    // The report's bar section: provenance `test`, bar_met, receipt.
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&harness.cas.objects[&report.artifacts[0].digest]).unwrap();
+    assert_eq!(parsed["bar"]["provenance"], "test");
+    assert_eq!(parsed["bar"]["bar_met"], true);
+    assert_eq!(parsed["bar"]["verify_receipt"]["satisfied"], true);
+    assert_eq!(parsed["commands"][0]["clause"]["id"], "suite");
+    assert_eq!(parsed["commands"][0]["clause"]["class"], "functional");
+    assert_eq!(parsed["commands"][1]["clause"]["id"], "inv.clean");
+
+    // Continuity ledger (spec §8): per-clause state, publication branch,
+    // probe inventory digests — resumable without evidence loss.
+    let ledger: serde_json::Value =
+        serde_json::from_slice(&harness.cas.objects[&report.artifacts[1].digest]).unwrap();
+    assert_eq!(ledger["schema_version"], "continuity-ledger.v1");
+    assert_eq!(ledger["bar_met"], true);
+    assert_eq!(ledger["publication_branch"], "mambo/publication/r1");
+    assert_eq!(
+        ledger["probe_inventory"]["test-command"],
+        harness.inputs["test-command"]
+    );
+    assert_eq!(ledger["probe_inventory"]["patch"], harness.inputs["patch"]);
+    let clauses = ledger["clauses"].as_array().unwrap();
+    assert_eq!(clauses.len(), 2);
+    assert_eq!(clauses[0]["id"], "suite");
+    assert_eq!(clauses[0]["outcome"], "pass(retries=0)");
+    assert_eq!(clauses[0]["retried_pass"], false);
+}
+
+/// MAMBO-V2-03 (receipt direction): with every clause green, bar-met is
+/// still NOT met when the verify receipt mismatches the candidate tree,
+/// carries the pre-v2 single-field form, is from a failing round, or is
+/// absent entirely — fail-closed in every direction.
+#[test]
+fn receipt_defects_fail_bar_met_even_when_every_clause_is_green() {
+    type CheckBuilder = fn(&str) -> Vec<stage_runner::bar::VerifyCheck>;
+    let mismatched: CheckBuilder = |_patch| {
+        vec![stage_runner::bar::VerifyCheck {
+            name: "verify:attempt:1".to_owned(),
+            passed: true,
+            detail: Some(format!(
+                "verify-report.v1={},patch={}",
+                stage_runner::sha256_artifact_ref(b"verify report"),
+                stage_runner::sha256_artifact_ref(b"some other candidate"),
+            )),
+        }]
+    };
+    let single_field: CheckBuilder = |_patch| {
+        vec![stage_runner::bar::VerifyCheck {
+            name: "verify:attempt:1".to_owned(),
+            passed: true,
+            detail: Some(format!(
+                "verify-report.v1={}",
+                stage_runner::sha256_artifact_ref(b"verify report")
+            )),
+        }]
+    };
+    let latest_failed: CheckBuilder = |patch| {
+        vec![
+            passing_receipt("verify:attempt:1", patch),
+            stage_runner::bar::VerifyCheck {
+                name: "verify:attempt:2".to_owned(),
+                passed: false,
+                detail: None,
+            },
+        ]
+    };
+    let absent: CheckBuilder = |_patch| Vec::new();
+    for (label, checks) in [
+        ("mismatched patch digest", mismatched),
+        ("pre-v2 single-field receipt", single_field),
+        ("latest verify round failed", latest_failed),
+        ("no verify record", absent),
+    ] {
+        let mut harness = bar_harness(WorkloadScript::ExitSequence(&[0, 0]), 0, checks);
+        let report = harness.run().unwrap();
+        assert_eq!(report.verdict, StageVerdict::Fail, "{label}");
+        assert!(
+            report.artifacts.iter().all(|a| a.name != "result-tree.v1"),
+            "{label}: no result tree when bar is not met"
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&harness.cas.objects[&report.artifacts[0].digest]).unwrap();
+        assert_eq!(parsed["bar"]["bar_met"], false, "{label}");
+        assert_eq!(
+            parsed["bar"]["verify_receipt"]["satisfied"], false,
+            "{label}"
+        );
+        let detail = parsed["failure"].as_str().unwrap();
+        assert!(
+            detail.contains("verify-receipt conjunct refused"),
+            "{label}: {detail}"
+        );
+        // Clause evidence still rides the measures: the clauses DID pass.
+        assert_eq!(
+            report.measures[0], "bar.clause.suite:test-attempt-1=pass(retries=0)",
+            "{label}"
+        );
+    }
+}
+
+/// MAMBO-V2-03 (clause direction): a failing clause fails bar-met even
+/// with a perfectly matching receipt — and unlike the legacy list, EVERY
+/// clause still executes so the evidence is complete.
+#[test]
+fn clause_failure_fails_the_bar_but_every_clause_still_runs() {
+    let mut harness = bar_harness(WorkloadScript::ExitSequence(&[2, 0]), 0, |patch| {
+        vec![passing_receipt("verify:attempt:1", patch)]
+    });
+    let report = harness.run().unwrap();
+
+    assert_eq!(report.verdict, StageVerdict::Fail);
+    {
+        let state = harness.supervisor.state.borrow();
+        assert_eq!(
+            state.started_argv.len(),
+            2,
+            "the bar executes every clause; no first-failure stop"
+        );
+    }
+    assert_eq!(
+        report.measures[..2],
+        [
+            "bar.clause.suite:test-attempt-1=fail(retries=0)".to_owned(),
+            "bar.clause.inv.clean:test-attempt-1=pass(retries=0)".to_owned(),
+        ]
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&harness.cas.objects[&report.artifacts[0].digest]).unwrap();
+    assert_eq!(parsed["bar"]["bar_met"], false);
+    assert_eq!(
+        parsed["bar"]["verify_receipt"]["satisfied"], true,
+        "the receipt alone cannot carry a failing clause"
+    );
+    let detail = parsed["failure"].as_str().unwrap();
+    assert!(detail.contains("suite"), "{detail}");
+    assert!(detail.contains("QA bar not met"), "{detail}");
+    // The raw failing-clause output rides the report into the fix round,
+    // attributable to its clause.
+    assert_eq!(parsed["commands"][0]["clause"]["id"], "suite");
+    assert!(
+        parsed["commands"][0]["stderr_tail"]
+            .as_str()
+            .unwrap()
+            .contains("stderr of command 1")
+    );
+}
+
+/// MAMBO-V2-03: a clause pass that consumed a bounded retry is recorded
+/// as `pass(retries=1)` — flagged, never laundered into a clean pass.
+#[test]
+fn retried_pass_consumes_a_bounded_retry_and_is_flagged() {
+    let mut harness = bar_harness(WorkloadScript::ExitSequence(&[5, 0, 0]), 1, |patch| {
+        vec![passing_receipt("verify:attempt:1", patch)]
+    });
+    let report = harness.run().unwrap();
+
+    assert_eq!(report.verdict, StageVerdict::Pass, "retried pass still met");
+    assert_eq!(
+        report.measures[..2],
+        [
+            "bar.clause.suite:test-attempt-1=pass(retries=1)".to_owned(),
+            "bar.clause.inv.clean:test-attempt-1=pass(retries=0)".to_owned(),
+        ]
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&harness.cas.objects[&report.artifacts[0].digest]).unwrap();
+    // Both physical runs of the retried clause are reported, with their
+    // retry indices.
+    let commands = parsed["commands"].as_array().unwrap();
+    assert_eq!(commands.len(), 3);
+    assert_eq!(commands[0]["clause"]["id"], "suite");
+    assert_eq!(commands[0]["clause"]["retry"], 0);
+    assert_eq!(commands[0]["verdict"], "fail");
+    assert_eq!(commands[1]["clause"]["id"], "suite");
+    assert_eq!(commands[1]["clause"]["retry"], 1);
+    assert_eq!(commands[1]["verdict"], "pass");
+    let ledger: serde_json::Value =
+        serde_json::from_slice(&harness.cas.objects[&report.artifacts[1].digest]).unwrap();
+    assert_eq!(ledger["clauses"][0]["retried_pass"], true);
+    assert_eq!(ledger["clauses"][0]["retries_used"], 1);
+}
+
+/// MAMBO-V2-03 (determinism duty): identical inputs re-run must
+/// reproduce per-clause outcomes — a changed outcome is itself recorded
+/// as a `bar.divergence` measure (bar defect lane), attempt-scoped.
+#[test]
+fn clause_outcome_divergence_from_prior_round_is_recorded() {
+    let mut harness = bar_harness(WorkloadScript::ExitSequence(&[0, 0]), 0, |patch| {
+        vec![passing_receipt("verify:attempt:2", patch)]
+    });
+    harness.bar.test_attempt = 2;
+    harness.bar.prior_clause_outcomes = BTreeMap::from([
+        ("suite".to_owned(), "fail(retries=0)".to_owned()),
+        ("inv.clean".to_owned(), "pass(retries=0)".to_owned()),
+    ]);
+    let report = harness.run().unwrap();
+
+    assert_eq!(report.verdict, StageVerdict::Pass);
+    assert_eq!(
+        report.measures[..3],
+        [
+            "bar.clause.suite:test-attempt-2=pass(retries=0)".to_owned(),
+            "bar.clause.inv.clean:test-attempt-2=pass(retries=0)".to_owned(),
+            "bar.divergence:test-attempt-2=suite:prior=fail(retries=0),now=pass(retries=0)"
+                .to_owned(),
+        ]
+    );
+    let ledger: serde_json::Value =
+        serde_json::from_slice(&harness.cas.objects[&report.artifacts[1].digest]).unwrap();
+    assert_eq!(
+        ledger["divergence"][0],
+        "bar.divergence:test-attempt-2=suite:prior=fail(retries=0),now=pass(retries=0)"
     );
 }
 

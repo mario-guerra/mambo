@@ -557,29 +557,142 @@ fn safe_relative_cwd(cwd: &str) -> bool {
             .all(|component| matches!(component, Component::Normal(_)))
 }
 
+/// One ordered `test-command.v2` entry: the deterministic command plus
+/// its optional QA-class bar clause (MAMBO-V2-03). A list with no clause
+/// metadata behaves bit-identically to the pre-v2 grammar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BarCommand {
+    pub command: TestCommand,
+    pub clause: Option<crate::bar::BarClause>,
+}
+
 /// Parse `test-command.v2` fail-closed (E-SALSA-2-10-01 posture, SALSA-3-43
 /// ordered multi-command): a JSON object with exactly `commands`, a
 /// non-empty ordered array of objects each carrying exactly `argv` (a
 /// non-empty array of non-empty strings, executed directly — no shell ever
-/// parses it) and `cwd` (a clean relative path beneath the workspace, `"."`
-/// for the workspace root). The superseded single-command `test-command.v1`
+/// parses it), `cwd` (a clean relative path beneath the workspace, `"."`
+/// for the workspace root), and optionally `clause` (MAMBO-V2-03: the
+/// QA-class bar clause — exactly `id` measure-safe and unique, `class` one
+/// of functional/invariant/evidence, optional `retries` ≤ 2). Clause
+/// metadata is all-or-none across the list: mixing clause and clause-less
+/// commands refuses, so an artifact is unambiguously either a v2 bar or a
+/// legacy ordered list. The superseded single-command `test-command.v1`
 /// shape (top-level `argv`/`cwd`) refuses here as an unsupported key —
 /// there is no fallback parse.
-pub fn parse_test_commands(bytes: &[u8]) -> Result<Vec<TestCommand>, String> {
+pub fn parse_test_commands(bytes: &[u8]) -> Result<Vec<BarCommand>, String> {
+    const LABEL: &str = "test-command.v2";
     let value: serde_json::Value = serde_json::from_slice(bytes)
-        .map_err(|error| format!("test-command.v2 is not valid JSON: {error}"))?;
+        .map_err(|error| format!("{LABEL} is not valid JSON: {error}"))?;
     let object = value
         .as_object()
-        .ok_or_else(|| "test-command.v2 must be a JSON object".to_owned())?;
+        .ok_or_else(|| format!("{LABEL} must be a JSON object"))?;
     for key in object.keys() {
         if key != "commands" {
             return Err(format!(
-                "test-command.v2 has unsupported key {key:?} (the single-command \
+                "{LABEL} has unsupported key {key:?} (the single-command \
                  test-command.v1 shape is refused, not parsed)"
             ));
         }
     }
-    parse_command_list("test-command.v2", object)
+    let items = object
+        .get("commands")
+        .ok_or_else(|| format!("{LABEL} is missing commands"))?
+        .as_array()
+        .ok_or_else(|| format!("{LABEL} commands must be an array"))?;
+    if items.is_empty() {
+        return Err(format!("{LABEL} commands must be non-empty"));
+    }
+    let mut commands = Vec::with_capacity(items.len());
+    let mut seen_ids = std::collections::BTreeSet::new();
+    for item in items {
+        let entry = item
+            .as_object()
+            .ok_or_else(|| format!("{LABEL} commands elements must be objects"))?;
+        for key in entry.keys() {
+            if key != "argv" && key != "cwd" && key != "clause" {
+                return Err(format!("{LABEL} command has unsupported key {key:?}"));
+            }
+        }
+        let clause = entry
+            .get("clause")
+            .map(|value| parse_bar_clause(LABEL, value, &mut seen_ids))
+            .transpose()?;
+        let command = parse_command_entry(LABEL, entry)?;
+        commands.push(BarCommand { command, clause });
+    }
+    let with_clause = commands
+        .iter()
+        .filter(|entry| entry.clause.is_some())
+        .count();
+    if with_clause != 0 && with_clause != commands.len() {
+        return Err(format!(
+            "{LABEL} mixes clause and clause-less commands; a v2 bar declares \
+             a clause on EVERY command (all-or-none, fail-closed)"
+        ));
+    }
+    Ok(commands)
+}
+
+/// Parse one `clause` object fail-closed (MAMBO-V2-03): exactly `id`
+/// (measure-safe, unique across the list), `class` (QA classes only),
+/// and optionally `retries` (an integer ≤ [`crate::bar::MAX_CLAUSE_RETRIES`],
+/// default 0).
+fn parse_bar_clause(
+    label: &str,
+    value: &serde_json::Value,
+    seen_ids: &mut std::collections::BTreeSet<String>,
+) -> Result<crate::bar::BarClause, String> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| format!("{label} clause must be an object"))?;
+    for key in object.keys() {
+        if key != "id" && key != "class" && key != "retries" {
+            return Err(format!("{label} clause has unsupported key {key:?}"));
+        }
+    }
+    let id = object
+        .get("id")
+        .ok_or_else(|| format!("{label} clause is missing id"))?
+        .as_str()
+        .ok_or_else(|| format!("{label} clause id must be a string"))?;
+    if !crate::bar::well_formed_clause_id(id) {
+        return Err(format!(
+            "{label} clause id must be 1-64 lowercase ASCII alphanumerics, \
+             `-`, `_`, or `.` (it rides the measure grammar), got {id:?}"
+        ));
+    }
+    if !seen_ids.insert(id.to_owned()) {
+        return Err(format!("{label} clause id {id:?} is declared twice"));
+    }
+    let class = object
+        .get("class")
+        .ok_or_else(|| format!("{label} clause is missing class"))?
+        .as_str()
+        .ok_or_else(|| format!("{label} clause class must be a string"))?;
+    let class =
+        crate::bar::ClauseClass::parse(class).map_err(|error| format!("{label} {error}"))?;
+    let retries = match object.get("retries") {
+        None => 0,
+        Some(value) => {
+            let retries = value
+                .as_u64()
+                .ok_or_else(|| format!("{label} clause retries must be a non-negative integer"))?;
+            u8::try_from(retries)
+                .ok()
+                .filter(|retries| *retries <= crate::bar::MAX_CLAUSE_RETRIES)
+                .ok_or_else(|| {
+                    format!(
+                        "{label} clause retries must be at most {}, got {retries}",
+                        crate::bar::MAX_CLAUSE_RETRIES
+                    )
+                })?
+        }
+    };
+    Ok(crate::bar::BarClause {
+        id: id.to_owned(),
+        class,
+        retries,
+    })
 }
 
 /// The shared fail-closed `commands` grammar of the deterministic command
@@ -610,41 +723,50 @@ fn parse_command_list(
                 return Err(format!("{label} command has unsupported key {key:?}"));
             }
         }
-        let argv_items = entry
-            .get("argv")
-            .ok_or_else(|| format!("{label} command is missing argv"))?
-            .as_array()
-            .ok_or_else(|| format!("{label} command argv must be an array"))?;
-        if argv_items.is_empty() {
-            return Err(format!("{label} command argv must be non-empty"));
-        }
-        let mut argv = Vec::with_capacity(argv_items.len());
-        for element in argv_items {
-            let element = element
-                .as_str()
-                .ok_or_else(|| format!("{label} argv elements must be strings"))?;
-            if element.is_empty() {
-                return Err(format!("{label} argv elements must be non-empty"));
-            }
-            argv.push(element.to_owned());
-        }
-        let cwd = entry
-            .get("cwd")
-            .ok_or_else(|| format!("{label} command is missing cwd"))?
-            .as_str()
-            .ok_or_else(|| format!("{label} command cwd must be a string"))?;
-        if !safe_relative_cwd(cwd) {
-            return Err(format!(
-                "{label} cwd must be a clean relative path beneath the workspace, \
-                 got {cwd:?}"
-            ));
-        }
-        commands.push(TestCommand {
-            argv,
-            cwd: cwd.to_owned(),
-        });
+        commands.push(parse_command_entry(label, entry)?);
     }
     Ok(commands)
+}
+
+/// The shared `argv`/`cwd` grammar of one command entry; the caller has
+/// already enforced its own key allowlist.
+fn parse_command_entry(
+    label: &str,
+    entry: &serde_json::Map<String, serde_json::Value>,
+) -> Result<TestCommand, String> {
+    let argv_items = entry
+        .get("argv")
+        .ok_or_else(|| format!("{label} command is missing argv"))?
+        .as_array()
+        .ok_or_else(|| format!("{label} command argv must be an array"))?;
+    if argv_items.is_empty() {
+        return Err(format!("{label} command argv must be non-empty"));
+    }
+    let mut argv = Vec::with_capacity(argv_items.len());
+    for element in argv_items {
+        let element = element
+            .as_str()
+            .ok_or_else(|| format!("{label} argv elements must be strings"))?;
+        if element.is_empty() {
+            return Err(format!("{label} argv elements must be non-empty"));
+        }
+        argv.push(element.to_owned());
+    }
+    let cwd = entry
+        .get("cwd")
+        .ok_or_else(|| format!("{label} command is missing cwd"))?
+        .as_str()
+        .ok_or_else(|| format!("{label} command cwd must be a string"))?;
+    if !safe_relative_cwd(cwd) {
+        return Err(format!(
+            "{label} cwd must be a clean relative path beneath the workspace, \
+             got {cwd:?}"
+        ));
+    }
+    Ok(TestCommand {
+        argv,
+        cwd: cwd.to_owned(),
+    })
 }
 
 /// Validated `verify-command.v1` contents (MAMBO-3-49): the registry
@@ -1079,13 +1201,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ordered.len(), 2, "order and arity are preserved");
-        assert_eq!(ordered[0].argv, vec!["cargo", "test", "--workspace"]);
-        assert_eq!(ordered[0].container_cwd(), "/workspace/crates");
-        assert_eq!(ordered[1].argv, vec!["npm", "test"]);
+        assert_eq!(
+            ordered[0].command.argv,
+            vec!["cargo", "test", "--workspace"]
+        );
+        assert_eq!(ordered[0].command.container_cwd(), "/workspace/crates");
+        assert_eq!(ordered[1].command.argv, vec!["npm", "test"]);
+        assert!(
+            ordered.iter().all(|entry| entry.clause.is_none()),
+            "a clause-less list is the legacy grammar"
+        );
         let root = parse_test_commands(br#"{"commands": [{"argv": ["true"], "cwd": "."}]}"#)
             .unwrap()
             .remove(0);
-        assert_eq!(root.container_cwd(), "/workspace");
+        assert_eq!(root.command.container_cwd(), "/workspace");
 
         for bad in [
             &b"not json"[..],
@@ -1111,6 +1240,69 @@ mod tests {
     }
 
     #[test]
+    fn bar_clause_grammar_parses_and_fails_closed() {
+        // MAMBO-V2-03: every command carries its QA-class clause.
+        let bar = parse_test_commands(
+            br#"{"commands": [
+                {"argv": ["cargo", "test"], "cwd": "crates",
+                 "clause": {"id": "suite", "class": "functional", "retries": 2}},
+                {"argv": ["./check.sh"], "cwd": ".",
+                 "clause": {"id": "inv.clean", "class": "invariant"}}
+            ]}"#,
+        )
+        .unwrap();
+        let first = bar[0].clause.as_ref().unwrap();
+        assert_eq!(first.id, "suite");
+        assert_eq!(first.class, crate::bar::ClauseClass::Functional);
+        assert_eq!(first.retries, 2);
+        let second = bar[1].clause.as_ref().unwrap();
+        assert_eq!(second.class, crate::bar::ClauseClass::Invariant);
+        assert_eq!(second.retries, 0, "retries default to 0");
+
+        for bad in [
+            // Mixed clause and clause-less commands (all-or-none).
+            &br#"{"commands": [
+                {"argv": ["a"], "cwd": ".", "clause": {"id": "a", "class": "functional"}},
+                {"argv": ["b"], "cwd": "."}
+            ]}"#[..],
+            // Duplicate clause ids.
+            br#"{"commands": [
+                {"argv": ["a"], "cwd": ".", "clause": {"id": "a", "class": "functional"}},
+                {"argv": ["b"], "cwd": ".", "clause": {"id": "a", "class": "invariant"}}
+            ]}"#,
+            // dod is a verify-stage class, never a QA bar clause.
+            br#"{"commands": [{"argv": ["a"], "cwd": ".",
+                "clause": {"id": "a", "class": "dod"}}]}"#,
+            // Retries above the spec bound.
+            br#"{"commands": [{"argv": ["a"], "cwd": ".",
+                "clause": {"id": "a", "class": "functional", "retries": 3}}]}"#,
+            // Measure-unsafe id.
+            br#"{"commands": [{"argv": ["a"], "cwd": ".",
+                "clause": {"id": "Bad:Id", "class": "functional"}}]}"#,
+            // Unknown clause key.
+            br#"{"commands": [{"argv": ["a"], "cwd": ".",
+                "clause": {"id": "a", "class": "functional", "flaky": true}}]}"#,
+            // Missing class / missing id.
+            br#"{"commands": [{"argv": ["a"], "cwd": ".", "clause": {"id": "a"}}]}"#,
+            br#"{"commands": [{"argv": ["a"], "cwd": ".", "clause": {"class": "evidence"}}]}"#,
+        ] {
+            assert!(parse_test_commands(bad).is_err(), "accepted: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn verify_commands_refuse_clause_metadata() {
+        // The clause grammar belongs to the QA bar; verify-command.v1
+        // stays bit-identical and refuses the key.
+        let error = parse_verify_commands(
+            br#"{"profile": "rust", "commands": [{"argv": ["a"], "cwd": ".",
+                "clause": {"id": "a", "class": "functional"}}]}"#,
+        )
+        .unwrap_err();
+        assert!(error.contains("unsupported key"), "{error}");
+    }
+
+    #[test]
     fn v1_single_command_shape_refuses_with_no_fallback() {
         let error =
             parse_test_commands(br#"{"argv": ["cargo", "test"], "cwd": "crates"}"#).unwrap_err();
@@ -1124,7 +1316,8 @@ mod tests {
             br#"{"commands": [{"argv": ["npm", "test"], "cwd": "contracts/tests"}]}"#,
         )
         .unwrap()
-        .remove(0);
+        .remove(0)
+        .command;
         let argv = test_exec_argv("mambo-plane-a-r1-s1", &command);
         assert_eq!(
             argv,
