@@ -184,6 +184,11 @@ pub fn prd_instruction(budget_usd: f64) -> String {
     format!(
         "\n\nPRD DOCUMENT CONTRACT (deterministic; enforced byte-exactly by the \
          prd-lint stage — a violation forces a rework pass):\n\
+         - This phase produces a requirements document, not an implementation \
+         plan. Do NOT require or emit implementation members, generated tickets, \
+         exact deliverable-path lists, dependency DAGs, package-manifest \
+         ownership, or test-registry ownership; the later architecture and \
+         decomposition stages own those artifacts.\n\
          - The document MUST contain each of these sections as a markdown \
          heading: Executive Summary, Problem Statement, User Personas, \
          User Journeys, Feature Requirements.\n\
@@ -241,14 +246,16 @@ fn canonicalize_budget_envelope(document: &str, budget_usd: f64) -> String {
 struct PrdInstructionInvoker<'a, G> {
     inner: &'a mut G,
     instruction: String,
-    budget_usd: f64,
+    canonical_budget_usd: Option<f64>,
 }
 impl<G: GatewayInvoker> GatewayInvoker for PrdInstructionInvoker<'_, G> {
     fn invoke(&mut self, prompt: &str) -> Result<GatewayReply, InvocationFailure> {
         let mut reply = self
             .inner
             .invoke(&format!("{prompt}{}", self.instruction))?;
-        reply.output = canonicalize_budget_envelope(&reply.output, self.budget_usd);
+        if let Some(budget_usd) = self.canonical_budget_usd {
+            reply.output = canonicalize_budget_envelope(&reply.output, budget_usd);
+        }
         Ok(reply)
     }
 }
@@ -296,12 +303,12 @@ pub async fn execute_program_stage<G: AccountedGatewayInvoker>(
         | ProgramStageName::Critique
         | ProgramStageName::Revise => {
             let name = request.name;
-            let result = if name == ProgramStageName::Revise {
+            let result = if matches!(name, ProgramStageName::Critique | ProgramStageName::Revise) {
                 let budget_usd = request.program.budgets.cost_usd;
                 let mut invoker = PrdInstructionInvoker {
                     inner: gateway,
                     instruction: prd_instruction(budget_usd),
-                    budget_usd,
+                    canonical_budget_usd: (name == ProgramStageName::Revise).then_some(budget_usd),
                 };
                 workflow::execute_stage(
                     planning_view(&request),
@@ -482,7 +489,7 @@ async fn execute_pm_stage<G: AccountedGatewayInvoker>(
     let mut invoker = PrdInstructionInvoker {
         inner: gateway,
         instruction: prd_instruction(request.program.budgets.cost_usd),
-        budget_usd: request.program.budgets.cost_usd,
+        canonical_budget_usd: Some(request.program.budgets.cost_usd),
     };
     let accounted = compute_probabilistic_stage(&config, &contract, &mut invoker, &mut emitter)?;
     drop(staged);
@@ -1467,7 +1474,13 @@ mod tests {
         assert_eq!(skill.path, ".agent/workflows/pm.md");
         assert!(skill.content_hash.starts_with("sha256:"));
         let instruction = prd_instruction(40.0);
-        for needle in ["Executive Summary", "Budget envelope: $40.00 USD", "P0"] {
+        for needle in [
+            "requirements document, not an implementation plan",
+            "exact deliverable-path lists",
+            "Executive Summary",
+            "Budget envelope: $40.00 USD",
+            "P0",
+        ] {
             assert!(instruction.contains(needle), "instruction misses {needle}");
         }
     }
