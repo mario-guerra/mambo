@@ -1693,7 +1693,9 @@ fn approve_prd_command(
             .map_err(|error| CommandFailure::new(format!("database connection failed: {error}")))?;
         let result = if reject {
             let note_file = note_file.expect("clap enforces --note-file with --reject");
-            reject_prd_inner(&pool, &policy, request_id, approver, note_file).await
+            let note = fs::read_to_string(note_file)
+                .map_err(|error| CommandFailure::new(format!("cannot read note file: {error}")))?;
+            reject_prd_note_inner(&pool, &policy, request_id, approver, &note).await
         } else {
             approve_prd_inner(&pool, &policy, request_id, approver, asserted_digest).await
         };
@@ -1974,25 +1976,50 @@ async fn approve_prd_inner(
     ))
 }
 
+/// Governed-surface entry point for accepting Gate P with the same machinery
+/// as `mambo approve prd`.
+pub async fn accept_prd_ratification(
+    pool: &sqlx::PgPool,
+    policy: &IdentityPolicy,
+    request_id: &str,
+    approver: &str,
+    asserted_digest: Option<&str>,
+) -> Result<String, String> {
+    approve_prd_inner(pool, policy, request_id, approver, asserted_digest)
+        .await
+        .map_err(|failure| failure.message)
+}
+
+/// Governed-surface entry point for rejecting Gate P with an accountable note.
+pub async fn reject_prd_ratification(
+    pool: &sqlx::PgPool,
+    policy: &IdentityPolicy,
+    request_id: &str,
+    approver: &str,
+    note: &str,
+) -> Result<String, String> {
+    reject_prd_note_inner(pool, policy, request_id, approver, note)
+        .await
+        .map_err(|failure| failure.message)
+}
+
 /// Rejection flow (ADR-0012: one bounded rework). The accountable note is
 /// content-addressed first; the rejection evidence record names it. A first
 /// rejection dispatches the single rework run (`{id}--prd-retry-1`) with
 /// the note as the PM stage's rejection input; any further rejection
 /// escalates the chain to the operator instead of looping.
-async fn reject_prd_inner(
+async fn reject_prd_note_inner(
     pool: &sqlx::PgPool,
     policy: &IdentityPolicy,
     request_id: &str,
     approver: &str,
-    note_file: &str,
+    note: &str,
 ) -> Result<String, CommandFailure> {
     if !approvals::is_principal(approver) {
         return Err(CommandFailure::new(format!(
             "approver must be a canonical principal (v1 form): {approver}"
         )));
     }
-    let note = fs::read_to_string(note_file)
-        .map_err(|error| CommandFailure::new(format!("cannot read note file: {error}")))?;
     if note.trim().is_empty() {
         return Err(CommandFailure::new(
             "rejection note must not be empty".to_owned(),
@@ -2089,7 +2116,7 @@ async fn reject_prd_inner(
         .await
         .map_err(|error| CommandFailure::new(error.to_string()))?;
 
-    let disposition = dispatch_prd_retry(pool, request_id, &program, &target_refs, &note).await?;
+    let disposition = dispatch_prd_retry(pool, request_id, &program, &target_refs, note).await?;
     Ok(format!(
         "rejected prd for {request_id}; rejection evidence seq {seq}; rework run \
          {request_id}{PRD_RETRY_SUFFIX} {}",

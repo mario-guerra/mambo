@@ -18,6 +18,10 @@ schema_version = "operator-verbs.v1"
 min_tier = "agent"
 confirm = false
 
+[verbs.ratify_prd]
+min_tier = "human"
+confirm = false
+
 [verbs.dispatch_execution]
 min_tier = "agent"
 confirm = false

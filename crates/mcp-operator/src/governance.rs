@@ -513,6 +513,9 @@ allow_real_publish = true
             assert_eq!(rule.min_tier, Tier::Agent, "{verb} is agent-reachable");
             assert!(!rule.confirm, "{verb} needs no token");
         }
+        let ratify = policy.rule("ratify_prd").expect("ratify rule exists");
+        assert_eq!(ratify.min_tier, Tier::Human);
+        assert!(!ratify.confirm, "Gate P is human-tier but append-only");
         for verb in [PUBLISH_RUN_REAL_VERB, "kill_run"] {
             let rule = policy.rule(verb).expect("rule exists");
             assert_eq!(rule.min_tier, Tier::Human, "{verb} is human-tier");

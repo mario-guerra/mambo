@@ -277,6 +277,7 @@ impl Operator {
             "get_costs" => self.get_costs(args).await,
             // MAMBO-5-09: the governed write verbs.
             "submit_work" => self.submit_work(args).await,
+            "ratify_prd" => self.ratify_prd(args).await,
             "dispatch_execution" => self.dispatch_execution(args).await,
             "retry_execution" => self.retry_execution(args).await,
             "resolve_escalation" => self.resolve_escalation(args).await,
@@ -347,7 +348,7 @@ const CONFIRM_TOKEN_SCHEMA: &str = "The single-use confirm token the server prin
 
 /// The catalog of every tool this server serves, in call-plan order:
 /// first the nine read-only observation tools (bounded, `truncated:
-/// true` whenever anything was cut), then the six governed write verbs
+/// true` whenever anything was cut), then the seven governed write verbs
 /// (MAMBO-5-09), annotated non-read-only.
 #[must_use]
 pub fn catalog() -> Vec<Tool> {
@@ -551,6 +552,29 @@ pub fn catalog() -> Vec<Tool> {
             ),
         ),
         write_tool(
+            "ratify_prd",
+            false,
+            "Records the accountable Gate P disposition for a program PRD through the \
+             same driver as `mambo approve prd`. `accept` reserves and consumes the \
+             digest-bound approval and dispatches decomposition; `reject` stores the \
+             rationale as the rejection note and dispatches the single bounded PRD rework. \
+             Human-tier, fail-closed, governed, and audit-recorded.",
+            object_schema(
+                json!({
+                    "request_id": { "type": "string",
+                                    "description": "Canonical UUID text of the program run." },
+                    "decision": { "type": "string", "enum": ["accept", "reject"],
+                                  "description": "Gate P disposition." },
+                    "rationale_markdown": { "type": "string",
+                                            "description": "Substantive accountable rationale; rejection uses it as the PRD rework note." },
+                    "asserted_digest": { "type": "string",
+                                         "description": "Optional expected PRD digest for an accept." },
+                    "confirm_token": { "type": "string", "description": CONFIRM_TOKEN_SCHEMA },
+                }),
+                &["request_id", "decision", "rationale_markdown"],
+            ),
+        ),
+        write_tool(
             "dispatch_execution",
             false,
             "Dispatches the next eligible member of a converged plan, exactly as `mambo \
@@ -735,9 +759,10 @@ mod tests {
         "get_costs",
     ];
 
-    /// The six governed write verbs (MAMBO-5-09).
-    const WRITE_TOOLS: [&str; 6] = [
+    /// The seven governed write verbs (MAMBO-5-09).
+    const WRITE_TOOLS: [&str; 7] = [
         "submit_work",
+        "ratify_prd",
         "dispatch_execution",
         "retry_execution",
         "resolve_escalation",
@@ -746,7 +771,7 @@ mod tests {
     ];
 
     #[test]
-    fn catalog_serves_fifteen_tools_with_schemas_and_honest_annotations() {
+    fn catalog_serves_sixteen_tools_with_schemas_and_honest_annotations() {
         let tools = catalog();
         assert_eq!(tools.len(), READ_TOOLS.len() + WRITE_TOOLS.len());
         let mut names: Vec<&str> = tools.iter().map(|tool| tool.name.as_ref()).collect();
