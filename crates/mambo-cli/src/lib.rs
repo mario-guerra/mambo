@@ -16,7 +16,7 @@ pub mod merge;
 mod migrate;
 pub mod operator_actions;
 pub mod plan;
-mod program;
+pub mod program;
 mod program_queue;
 mod resume_watch;
 mod run_submit;

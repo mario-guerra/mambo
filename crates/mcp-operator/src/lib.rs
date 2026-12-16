@@ -532,15 +532,19 @@ pub fn catalog() -> Vec<Tool> {
         write_tool(
             "submit_work",
             false,
-            "Submits a ticket already committed in this server's checkout, exactly as \
-             `mambo submit`: the path must exist inside the checkout root and match HEAD \
-             byte-for-byte (uncommitted or out-of-tree paths refuse). Returns the minted \
-             planning request id and the intake admission facts. Governed by the \
-             operator-verbs.v1 policy (fail-closed) and audit-recorded.",
+            "Submits committed work from this server's checkout through `mambo submit` \
+             or `mambo program`. The path must exist inside the checkout root and match \
+             HEAD byte-for-byte (uncommitted or out-of-tree paths refuse). `work_type` \
+             defaults to auto: paths under docs/epics route as programs and all others as \
+             tickets. Returns the minted request id, workflow type, and intake admission \
+             facts. Governed by the operator-verbs.v1 policy (fail-closed) and \
+             audit-recorded.",
             object_schema(
                 json!({
                     "ticket_path": { "type": "string",
-                                     "description": "Ticket file path, relative to the checkout root (or absolute inside it)." },
+                                     "description": "Work file path, relative to the checkout root (or absolute inside it)." },
+                    "work_type": { "type": "string", "enum": ["auto", "ticket", "program"],
+                                   "description": "Submission route (default auto; docs/epics paths become programs)." },
                     "confirm_token": { "type": "string", "description": CONFIRM_TOKEN_SCHEMA },
                 }),
                 &["ticket_path"],

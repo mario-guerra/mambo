@@ -2143,3 +2143,47 @@ async fn submit_work_surfaces_the_ticket_shape_advisory_and_records_measures() {
     })
     .await;
 }
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
+async fn submit_work_routes_epics_as_program_requests() {
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            let work = workdir("submit_program");
+            let epic_relative = "docs/epics/MAMBO-E-99-test.md";
+            let checkout = scratch_checkout(
+                &work,
+                epic_relative,
+                "# MAMBO-E-99 — Test epic\n\nA free-form program brief.\n",
+            );
+            let (intake_url, intake) =
+                one_shot_intake(r#"{"invocation_id":"inv-program","risk_tier":"T0"}"#);
+            let mut config = write_config(&db, &work, HUMAN);
+            config.checkout_root = Some(checkout);
+            config.intake_token = Some("test-intake-token".to_owned());
+            config.intake_url = intake_url;
+            let operator = write_operator(&db, config);
+
+            let response = call_ok(
+                &operator,
+                "submit_work",
+                json!({ "ticket_path": epic_relative, "work_type": "program" }),
+            )
+            .await;
+            intake.join().unwrap();
+
+            assert_eq!(response["workflow_type"], json!("program"));
+            assert_eq!(response["epic_path"], json!(epic_relative));
+            assert_eq!(
+                response["program_request_id"], response["request_id"],
+                "the generic and program-specific identities must agree"
+            );
+            assert!(response.get("planning_request_id").is_none());
+            assert!(response.get("ticket_shape").is_none());
+            assert_eq!(response["admission"]["invocation_id"], json!("inv-program"));
+
+            drop_workdir(&work);
+        })
+    })
+    .await;
+}

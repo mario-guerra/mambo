@@ -27,6 +27,33 @@ use crate::governance::{
 };
 use crate::{JsonObject, Operator, ToolFailure};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SubmissionKind {
+    Ticket,
+    Program,
+}
+
+impl SubmissionKind {
+    fn resolve(requested: Option<&str>, relative_path: &str) -> Result<Self, String> {
+        match requested.unwrap_or("auto") {
+            "auto" if relative_path.starts_with("docs/epics/") => Ok(Self::Program),
+            "auto" => Ok(Self::Ticket),
+            "ticket" => Ok(Self::Ticket),
+            "program" => Ok(Self::Program),
+            other => Err(format!(
+                "work_type must be one of auto, ticket, or program; got {other:?}"
+            )),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ticket => "plan",
+            Self::Program => "program",
+        }
+    }
+}
+
 /// The write-surface configuration the server captures once at startup
 /// (environment in production, injected in tests — tool calls never read
 /// the process environment for these).
@@ -289,12 +316,13 @@ impl Operator {
         Ok(governed)
     }
 
-    /// `submit_work(ticket_path)` — `mambo submit` over the server's
-    /// checkout: the ticket must exist inside the checkout root and be
-    /// committed at HEAD byte-for-byte.
+    /// `submit_work(ticket_path, work_type)` — `mambo submit` or `mambo
+    /// program` over the server's checkout. The work file must exist inside
+    /// the checkout root and be committed at HEAD byte-for-byte.
     pub(crate) async fn submit_work(&self, args: &JsonObject) -> Result<Value, ToolFailure> {
         let governed = self.govern("submit_work", "submit_work", args).await?;
         let ticket_path = required_str(args, "ticket_path")?;
+        let requested_kind = optional_str(args, "work_type")?;
         let surface = governed.surface;
         let Some(checkout_root) = surface.config.checkout_root.clone() else {
             return Err(governed
@@ -338,65 +366,101 @@ impl Operator {
         if let Err(reason) = mambo_cli::plan::ensure_committed(&repo_root, &relative) {
             return Err(governed.refuse(reason).await);
         }
+        let submission_kind = match SubmissionKind::resolve(requested_kind, &relative) {
+            Ok(kind) => kind,
+            Err(reason) => return Err(governed.refuse(reason).await),
+        };
         let env = SubmissionEnv {
             principal: surface.principal.id.clone(),
             token: token.clone(),
             intake_url: surface.config.intake_url.clone(),
             repository_slug: surface.config.repository_slug.clone(),
         };
+        let prepared = match submission_kind {
+            SubmissionKind::Ticket => mambo_cli::plan::prepare_submission(
+                &repo_root,
+                &relative,
+                &absolute,
+                &[],
+                None,
+                &env,
+            ),
+            SubmissionKind::Program => mambo_cli::program::prepare_program_submission(
+                &repo_root,
+                &relative,
+                &absolute,
+                &[],
+                None,
+                &env,
+            ),
+        };
         let PreparedSubmission {
             request_id,
             envelope,
-        } = match mambo_cli::plan::prepare_submission(
-            &repo_root,
-            &relative,
-            &absolute,
-            &[],
-            None,
-            &env,
-        ) {
+        } = match prepared {
             Ok(prepared) => prepared,
             Err(reason) => return Err(governed.refuse(reason).await),
         };
         match mambo_cli::plan::submit(&env.intake_url, &env.token, &envelope).await {
             Ok(admission) => {
-                let reason = format!("submitted {relative} as planning request {request_id}");
+                let reason = format!(
+                    "submitted {relative} as {} request {request_id}",
+                    submission_kind.label()
+                );
                 let mut response = json!({
-                    "planning_request_id": request_id,
-                    "ticket_path": relative,
+                    "request_id": request_id,
+                    "work_path": relative,
+                    "workflow_type": submission_kind.label(),
                     "admission": admission,
                 });
-                // MAMBO-6-07: advisory ticket-shape classification —
-                // computed strictly after admission through the same
-                // shared module as CLI `mambo submit`, so both surfaces
-                // render byte-identical lines. Any failure here is
-                // reported in the response, never an admission error.
-                match mambo_cli::shape::assess_ticket(&repo_root, &absolute) {
-                    Ok(advisory) => {
-                        let recorded = mambo_cli::shape::record_measures(
-                            &surface.writer,
-                            &request_id,
-                            &surface.principal.id,
-                            &advisory,
-                        )
-                        .await;
-                        if let Err(error) = &recorded {
-                            eprintln!("warning: ticket-shape measures not recorded: {error}");
-                        }
-                        response["ticket_shape"] = json!({
-                            "recommendation": advisory.recommendation(),
-                            "advisory": advisory.lines(),
-                            "measures": advisory.measures(),
-                            "measures_recorded": recorded.is_ok(),
-                        });
+                match submission_kind {
+                    SubmissionKind::Program => {
+                        response["program_request_id"] = json!(request_id);
+                        response["epic_path"] = json!(relative);
                     }
-                    Err(error) => {
-                        eprintln!("warning: ticket-shape advisory unavailable: {error}");
+                    SubmissionKind::Ticket => {
+                        response["planning_request_id"] = json!(request_id);
+                        response["ticket_path"] = json!(relative);
+                        // MAMBO-6-07: advisory ticket-shape classification is
+                        // ticket-only and runs strictly after admission.
+                        match mambo_cli::shape::assess_ticket(&repo_root, &absolute) {
+                            Ok(advisory) => {
+                                let recorded = mambo_cli::shape::record_measures(
+                                    &surface.writer,
+                                    &request_id,
+                                    &surface.principal.id,
+                                    &advisory,
+                                )
+                                .await;
+                                if let Err(error) = &recorded {
+                                    eprintln!(
+                                        "warning: ticket-shape measures not recorded: {error}"
+                                    );
+                                }
+                                response["ticket_shape"] = json!({
+                                    "recommendation": advisory.recommendation(),
+                                    "advisory": advisory.lines(),
+                                    "measures": advisory.measures(),
+                                    "measures_recorded": recorded.is_ok(),
+                                });
+                            }
+                            Err(error) => {
+                                eprintln!("warning: ticket-shape advisory unavailable: {error}");
+                            }
+                        }
                     }
                 }
                 Ok(governed.accept(response, &reason).await)
             }
             Err(mambo_cli::plan::SubmitError::TicketLint(violations)) => {
+                if submission_kind == SubmissionKind::Program {
+                    return Err(governed
+                        .refuse(
+                            "intake returned an impossible ticket-lint refusal for a program request"
+                                .to_owned(),
+                        )
+                        .await);
+                }
                 let rendered: Vec<String> = violations
                     .iter()
                     .map(mambo_cli::plan::LintViolation::render)
@@ -870,3 +934,29 @@ max_review_loop_grants = 0
 max_accepted_escalations_per_utc_day = 0
 allow_real_publish = false
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::SubmissionKind;
+
+    #[test]
+    fn submission_kind_routes_epics_without_reclassifying_tickets() {
+        assert_eq!(
+            SubmissionKind::resolve(None, "docs/epics/MAMBO-E-03.md"),
+            Ok(SubmissionKind::Program)
+        );
+        assert_eq!(
+            SubmissionKind::resolve(Some("auto"), "docs/tickets/MAMBO-1-01.md"),
+            Ok(SubmissionKind::Ticket)
+        );
+        assert_eq!(
+            SubmissionKind::resolve(Some("program"), "briefs/epic.md"),
+            Ok(SubmissionKind::Program)
+        );
+        assert_eq!(
+            SubmissionKind::resolve(Some("ticket"), "docs/epics/not-a-program.md"),
+            Ok(SubmissionKind::Ticket)
+        );
+        assert!(SubmissionKind::resolve(Some("other"), "docs/t.md").is_err());
+    }
+}
