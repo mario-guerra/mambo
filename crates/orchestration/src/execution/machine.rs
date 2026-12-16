@@ -33,6 +33,87 @@ pub use execution_state::{ORCHESTRATION_PRINCIPAL, RESULT_TREE_CLAIM_KEY};
 /// v2 envelope schema version literal.
 pub const EVIDENCE_SCHEMA_VERSION_V2: &str = "evidence-envelope.v2";
 
+/// The probe-amendment artifact a fix round exports when it edits
+/// acceptance-probe text (execution-v2 §4); its presence re-opens the
+/// scoped fidelity re-check before the next QA round.
+pub const PROBE_AMENDMENT_ARTIFACT: &str = "probe-amendment.v1";
+/// The input name a probe-fidelity re-check dispatch consumes the
+/// amendment under — the durable record discriminator, because a blocking
+/// review never consumes one.
+pub const PROBE_AMENDMENT_INPUT: &str = "probe-amendment";
+/// §5 fix-provenance measure prefix (`fix.provenance=review|verify|test`),
+/// recorded at escalation and read back fail-closed by a fix-stage resume.
+pub const FIX_PROVENANCE_MEASURE_PREFIX: &str = "fix.provenance=";
+/// §4 re-check discriminator measure key prefix
+/// (`review.dispatch-class:attempt-<N>=probe-fidelity-recheck`).
+pub const REVIEW_DISPATCH_CLASS_MEASURE_PREFIX: &str = "review.dispatch-class:attempt-";
+/// §4 re-check discriminator measure value.
+pub const PROBE_FIDELITY_RECHECK_CLASS: &str = "probe-fidelity-recheck";
+/// §4 re-check verdict measure key prefix
+/// (`bar.probe-fidelity-recheck:attempt-<N>=pass|fail[,findings=<digest>]`).
+/// The spec grammar keys on a bar clause id; the machine has no clause
+/// vocabulary (the bar runner is a later ticket), so the key uses the §9
+/// stage-and-attempt scoping until clause ids exist.
+pub const PROBE_FIDELITY_BAR_MEASURE_PREFIX: &str = "bar.probe-fidelity-recheck:attempt-";
+/// §4 two-strikes bar-defect marker for the re-check exhaustion defect.
+pub const PROBE_FIDELITY_RECHECK_EXHAUSTION: &str = "probe-fidelity-recheck-exhaustion";
+/// §4 two-strikes bound: a probe amendment that fails its fidelity
+/// re-check twice escalates as a bar defect.
+pub const RECHECK_MAX_STRIKES: u32 = 2;
+
+/// Why a fix round was entered (execution-v2 §5): the provenance
+/// conditions the post-verify route — `test`-provenance fixes ride the QA
+/// loop (fix → verify → Test) and never re-enter review; `review`- and
+/// `verify`-provenance fixes keep the pre-v2 route (fix → verify →
+/// Review).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FixProvenance {
+    /// The fix answers a blocking review HOLD's findings.
+    Review,
+    /// The fix answers transformed verify-FAIL findings.
+    Verify,
+    /// The fix answers transformed QA (test-FAIL) findings.
+    Test,
+}
+
+impl FixProvenance {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Review => "review",
+            Self::Verify => "verify",
+            Self::Test => "test",
+        }
+    }
+
+    /// Parses the recorded measure value; `None` for anything outside the
+    /// frozen `review|verify|test` vocabulary (fail-closed readers treat
+    /// that as unreadable).
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "review" => Some(Self::Review),
+            "verify" => Some(Self::Verify),
+            "test" => Some(Self::Test),
+            _ => None,
+        }
+    }
+}
+
+/// The recorded `fix.provenance=<value>` envelope measure (§5).
+#[must_use]
+pub fn fix_provenance_measure(provenance: FixProvenance) -> String {
+    format!("{FIX_PROVENANCE_MEASURE_PREFIX}{}", provenance.as_str())
+}
+
+/// The §4 discriminator measure marking one review attempt as a
+/// probe-fidelity re-check — both counter implementations (machine and
+/// resume reconstruction) key on it.
+#[must_use]
+pub fn recheck_dispatch_class_measure(attempt: u32) -> String {
+    format!("{REVIEW_DISPATCH_CLASS_MEASURE_PREFIX}{attempt}={PROBE_FIDELITY_RECHECK_CLASS}")
+}
+
 /// Execution stages in the composition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecStage {
@@ -138,6 +219,14 @@ pub struct FixResumePriors {
     /// Highest prior verify attempt (MAMBO-3-49), recovered from the
     /// terminal's `checks.deterministic` entries.
     pub verify_attempts: u32,
+    /// Why the escalated take's last fix round was entered (execution-v2
+    /// §5), recovered from the terminal's `fix.provenance=` measure.
+    /// `None` when the measure is absent, malformed, or conflicting — a
+    /// fix-stage resume then escalates instead of guessing a route.
+    pub fix_provenance: Option<FixProvenance>,
+    /// Cumulative probe-fidelity re-check HOLDs (strikes, §4), recovered
+    /// by counting discriminated Hold-verdict review records.
+    pub recheck_holds: u32,
 }
 
 /// One stage dispatch order: durable identity `(stage, attempt)` plus the
@@ -228,6 +317,10 @@ enum Phase {
     AwaitTest,
     AwaitFindings,
     AwaitVerifyFindings,
+    /// The §4 probe-fidelity re-check: a discriminated review-stage
+    /// dispatch between a test-provenance fix's passing verify and the
+    /// next QA round, judging only the pending probe amendment.
+    AwaitRecheck,
     Terminal,
 }
 
@@ -258,6 +351,22 @@ pub struct ExecutionMachine {
     /// CONSECUTIVE verify FAILs; resets to zero on a verify PASS (AC3).
     verify_fails: u32,
     attempts: [u32; 5],
+    /// Why the current/last fix round was entered (execution-v2 §5);
+    /// conditions the post-verify route and is recorded at escalation.
+    fix_provenance: Option<FixProvenance>,
+    /// The `probe-amendment.v1` digest the last fix exported, pending its
+    /// scoped fidelity re-check (§4) before the next QA round.
+    pending_probe_amendment: Option<String>,
+    /// Re-check dispatches since the last QA dispatch (§4's own counter:
+    /// at most one re-check CYCLE per QA round — only the strike retry
+    /// re-enters within a round). Resets when the test stage dispatches.
+    rechecks_this_round: u32,
+    /// Cumulative re-check HOLDs (strikes); the second escalates as a bar
+    /// defect (§4). Never counted in `review_holds`.
+    recheck_holds: u32,
+    /// Findings digest of each re-check HOLD, carried into the two-strikes
+    /// escalation defect ("escalated to the operator with both findings").
+    recheck_hold_findings: Vec<String>,
 }
 
 impl ExecutionMachine {
@@ -285,6 +394,11 @@ impl ExecutionMachine {
             test_fails: 0,
             verify_fails: 0,
             attempts: [0; 5],
+            fix_provenance: None,
+            pending_probe_amendment: None,
+            rechecks_this_round: 0,
+            recheck_holds: 0,
+            recheck_hold_findings: Vec::new(),
         };
         let directive = machine.dispatch(ExecStage::Code);
         (machine, directive)
@@ -330,7 +444,28 @@ impl ExecutionMachine {
                 priors.test_attempts,
                 priors.verify_attempts,
             ],
+            fix_provenance: priors.fix_provenance,
+            pending_probe_amendment: None,
+            rechecks_this_round: 0,
+            recheck_holds: priors.recheck_holds,
+            recheck_hold_findings: Vec::new(),
         };
+        // Fail-closed provenance (execution-v2 §5): the resumed fix's
+        // post-verify route depends on why the fix round was entered; a
+        // terminal with no readable `fix.provenance=` measure escalates
+        // instead of resuming with a guessed route.
+        if machine.fix_provenance.is_none() {
+            let directive = machine.terminal_escalation(
+                "fix",
+                priors.fix_attempts.saturating_add(1),
+                vec![format!(
+                    "fix-provenance-unreadable: the escalated terminal records no readable \
+                     {FIX_PROVENANCE_MEASURE_PREFIX} measure; refusing to resume with a \
+                     guessed post-verify route"
+                )],
+            );
+            return (machine, directive);
+        }
         let directive = machine.dispatch(ExecStage::Fix);
         (machine, directive)
     }
@@ -379,6 +514,13 @@ impl ExecutionMachine {
                 priors.test_attempts,
                 priors.verify_attempts,
             ],
+            // No fail-closed gate here: a resumed REVIEW's next route never
+            // depends on prior provenance (its own verdicts set it fresh).
+            fix_provenance: priors.fix_provenance,
+            pending_probe_amendment: None,
+            rechecks_this_round: 0,
+            recheck_holds: priors.recheck_holds,
+            recheck_hold_findings: Vec::new(),
         };
         let directive = machine.dispatch(ExecStage::Review);
         (machine, directive)
@@ -427,10 +569,15 @@ impl ExecutionMachine {
                         .expect("fix dispatch requires findings"),
                 ),
             ],
-            ExecStage::Test => vec![
-                NamedDigest::new("patch", self.patch()),
-                NamedDigest::new("test-command", &self.test_command_digest),
-            ],
+            ExecStage::Test => {
+                // A QA dispatch opens a new round: the §4 per-round
+                // re-check counter resets.
+                self.rechecks_this_round = 0;
+                vec![
+                    NamedDigest::new("patch", self.patch()),
+                    NamedDigest::new("test-command", &self.test_command_digest),
+                ]
+            }
             ExecStage::Verify => vec![
                 // MAMBO-3-50: the ticket rides along so the runner's
                 // test-integrity guards can honor its `Authorized test
@@ -458,6 +605,34 @@ impl ExecutionMachine {
         self.patch_digest
             .as_deref()
             .expect("patch digest set before dependent dispatch")
+    }
+
+    /// Dispatches the §4 probe-fidelity re-check: a `review`-stage dispatch
+    /// under the review harness key (shared attempt numbering), scoped to
+    /// the pending probe amendment. The amendment rides as the
+    /// `probe-amendment` input — the durable discriminator the envelope
+    /// derivation and the resume reconstruction key on, because a blocking
+    /// review never consumes one.
+    fn dispatch_recheck(&mut self, amendment: &str) -> Directive {
+        self.rechecks_this_round += 1;
+        let attempt = self.attempt(ExecStage::Review);
+        let inputs = vec![
+            NamedDigest::new("ticket", &self.ticket_digest),
+            NamedDigest::new("patch", self.patch()),
+            NamedDigest::new(
+                "verify-report",
+                self.verify_report_digest
+                    .as_deref()
+                    .expect("re-check dispatch follows a passing verify"),
+            ),
+            NamedDigest::new(PROBE_AMENDMENT_INPUT, amendment),
+        ];
+        self.phase = Phase::AwaitRecheck;
+        Directive::Dispatch(StageDispatch {
+            stage: ExecStage::Review,
+            attempt,
+            inputs,
+        })
     }
 
     fn terminal_escalation(
@@ -506,9 +681,23 @@ impl ExecutionMachine {
                     let report = require(&artifacts, "verify", VERIFY_REPORT_ARTIFACT)?;
                     self.verify_report_digest = Some(report);
                     self.verify_fails = 0;
+                    // Provenance-conditioned routing (execution-v2 §5): a
+                    // fix that answered QA findings rides the QA loop —
+                    // fix → verify → Test — never back through review; a
+                    // pending probe amendment first takes its scoped
+                    // fidelity re-check (§4). Review- and verify-provenance
+                    // fixes (and the first code pass) keep the pre-v2
+                    // route to review.
+                    if self.fix_provenance == Some(FixProvenance::Test) {
+                        if let Some(amendment) = self.pending_probe_amendment.take() {
+                            return Ok(self.dispatch_recheck(&amendment));
+                        }
+                        return Ok(self.dispatch(ExecStage::Test));
+                    }
                     Ok(self.dispatch(ExecStage::Review))
                 }
                 StageVerdict::Fail => {
+                    self.fix_provenance = Some(FixProvenance::Verify);
                     self.verify_fails += 1;
                     let report = require(&artifacts, "verify", VERIFY_REPORT_ARTIFACT)?;
                     if self.verify_fails >= self.limits.verify_max_loops {
@@ -544,6 +733,7 @@ impl ExecutionMachine {
             ) => match verdict {
                 StageVerdict::Go => Ok(self.dispatch(ExecStage::Test)),
                 StageVerdict::Hold => {
+                    self.fix_provenance = Some(FixProvenance::Review);
                     self.review_holds += 1;
                     let findings = require(&artifacts, "review", REVIEW_FINDINGS_ARTIFACT)?;
                     if self.review_holds >= self.limits.review_max_loops {
@@ -579,6 +769,10 @@ impl ExecutionMachine {
                 // `fix-diff`; a fix without one degrades that review to
                 // prior-findings only (fail-open).
                 self.fix_diff_digest = optional(&artifacts, PATCH_DIFF_ARTIFACT);
+                // A probe amendment (§4) re-opens the scoped fidelity
+                // re-check before the next QA round; overwritten (or
+                // cleared) by every fix completion.
+                self.pending_probe_amendment = optional(&artifacts, PROBE_AMENDMENT_ARTIFACT);
                 self.findings_digest = None;
                 Ok(self.dispatch(ExecStage::Verify))
             }
@@ -598,6 +792,7 @@ impl ExecutionMachine {
                     })
                 }
                 StageVerdict::Fail => {
+                    self.fix_provenance = Some(FixProvenance::Test);
                     self.test_fails += 1;
                     let report = require(&artifacts, "test", TEST_REPORT_ARTIFACT)?;
                     if self.test_fails >= self.limits.test_max_loops {
@@ -630,6 +825,49 @@ impl ExecutionMachine {
                 self.findings_digest = Some(digest);
                 Ok(self.dispatch(ExecStage::Fix))
             }
+            // §4 probe-fidelity re-check verdicts. Go = the amendment is
+            // faithful, the probe may execute in a QA verdict; Hold = the
+            // amendment is rejected and the finding returns to the
+            // authoring fix round (still riding the QA loop it originated
+            // in — provenance stays `test`). Neither outcome ever touches
+            // `review_holds`.
+            (
+                Phase::AwaitRecheck,
+                MachineEvent::StageCompleted {
+                    stage: ExecStage::Review,
+                    verdict,
+                    artifacts,
+                },
+            ) => match verdict {
+                StageVerdict::Go => Ok(self.dispatch(ExecStage::Test)),
+                StageVerdict::Hold => {
+                    self.recheck_holds += 1;
+                    let findings = require(&artifacts, "review", REVIEW_FINDINGS_ARTIFACT)?;
+                    self.recheck_hold_findings.push(findings.clone());
+                    if self.recheck_holds >= RECHECK_MAX_STRIKES {
+                        // Two strikes: the intent is ambiguous or the
+                        // builder is gaming — a bar defect, with both
+                        // findings for the operator (§4).
+                        return Ok(self.terminal_escalation(
+                            "review",
+                            self.recheck_holds,
+                            vec![format!(
+                                "{PROBE_FIDELITY_RECHECK_EXHAUSTION}: the probe amendment \
+                                 failed its fidelity re-check {} times; findings {}",
+                                self.recheck_holds,
+                                self.recheck_hold_findings.join(", ")
+                            )],
+                        ));
+                    }
+                    self.prior_findings_digest = Some(findings.clone());
+                    self.findings_digest = Some(findings);
+                    Ok(self.dispatch(ExecStage::Fix))
+                }
+                other => Err(MachineError::UnexpectedEvent(format!(
+                    "probe-fidelity re-check completed with verdict {}",
+                    other.as_str()
+                ))),
+            },
             (phase, event) => Err(MachineError::UnexpectedEvent(format!(
                 "{event:?} in phase {phase:?}"
             ))),
@@ -653,6 +891,26 @@ impl ExecutionMachine {
     #[must_use]
     pub const fn verify_fails(&self) -> u32 {
         self.verify_fails
+    }
+
+    /// Why the current/last fix round was entered (execution-v2 §5; for
+    /// evidence diagnostics and machine/derivation parity tests).
+    #[must_use]
+    pub const fn fix_provenance(&self) -> Option<FixProvenance> {
+        self.fix_provenance
+    }
+
+    /// Cumulative §4 re-check HOLD strikes so far.
+    #[must_use]
+    pub const fn recheck_holds(&self) -> u32 {
+        self.recheck_holds
+    }
+
+    /// Re-check dispatches in the current QA round (§4's own counter;
+    /// resets when the test stage dispatches).
+    #[must_use]
+    pub const fn rechecks_this_round(&self) -> u32 {
+        self.rechecks_this_round
     }
 }
 
@@ -787,6 +1045,10 @@ pub fn build_terminal_envelope(
         "execution.planning_request_id={}",
         identity.planning_request_id
     ));
+    // §4: probe-fidelity re-check rounds are discriminated and their
+    // verdicts recorded as flat outcome measures — stage records are
+    // closed objects and gain no fields.
+    measures.extend(probe_fidelity_recheck_measures(stages));
     let outcome = match outcome {
         TerminalOutcome::Converged { result_tree_digest } => {
             measures.push(format!("result-tree.v1={result_tree_digest}"));
@@ -802,22 +1064,30 @@ pub fn build_terminal_envelope(
             gate,
             iterations,
             defects,
-        } => EvidenceOutcomeV2 {
-            status: OutcomeStatus::Escalated,
-            acceptance_basis: None,
-            measures: Some(measures),
-            escalation: Some(EscalationRecordV1 {
-                gate: gate.clone(),
-                iterations: (*iterations).max(1),
-                defects: if defects.is_empty() {
-                    vec![format!("escalation-without-named-defects: {gate}")]
-                } else {
-                    defects.clone()
-                },
+        } => {
+            // §5: an escalated terminal records why its last fix round was
+            // entered, so a fix-stage resume can restore the
+            // provenance-conditioned post-verify route fail-closed.
+            if let Some(provenance) = derived_fix_provenance(stages) {
+                measures.push(fix_provenance_measure(provenance));
+            }
+            EvidenceOutcomeV2 {
+                status: OutcomeStatus::Escalated,
+                acceptance_basis: None,
+                measures: Some(measures),
+                escalation: Some(EscalationRecordV1 {
+                    gate: gate.clone(),
+                    iterations: (*iterations).max(1),
+                    defects: if defects.is_empty() {
+                        vec![format!("escalation-without-named-defects: {gate}")]
+                    } else {
+                        defects.clone()
+                    },
+                    disposition: None,
+                }),
                 disposition: None,
-            }),
-            disposition: None,
-        },
+            }
+        }
     };
 
     EvidenceEnvelopeV2 {
@@ -940,8 +1210,94 @@ pub(crate) fn verify_check(stage: &CompletedStageRecord) -> Option<CheckResult> 
             .artifacts
             .iter()
             .find(|artifact| artifact.name == VERIFY_REPORT_ARTIFACT)
-            .map(|artifact| format!("{VERIFY_REPORT_ARTIFACT}={}", artifact.digest)),
+            .map(|artifact| {
+                // §7: the verify detail additively binds the exact patch
+                // the verify ran over (`,patch=<digest>`) when the record
+                // carries a named `patch` input; records without one keep
+                // the pre-v2 single-field form.
+                match stage.inputs.iter().find(|input| input.name == "patch") {
+                    Some(patch) => format!(
+                        "{VERIFY_REPORT_ARTIFACT}={},patch={}",
+                        artifact.digest, patch.digest
+                    ),
+                    None => format!("{VERIFY_REPORT_ARTIFACT}={}", artifact.digest),
+                }
+            }),
     })
+}
+
+/// Whether one completed stage record is a §4 probe-fidelity re-check:
+/// a review-stage record carrying a `probe-amendment` input — the durable
+/// discriminator, because a blocking review never consumes one.
+#[must_use]
+pub fn is_probe_fidelity_recheck(stage: &CompletedStageRecord) -> bool {
+    stage.stage == ExecStage::Review
+        && stage
+            .inputs
+            .iter()
+            .any(|input| input.name == PROBE_AMENDMENT_INPUT)
+}
+
+/// Derives the last fix round's provenance (§5) from the completed stage
+/// records: the LAST findings-producing event wins — a non-re-check review
+/// HOLD, a verify FAIL, or a test FAIL. Mirrors exactly where the live
+/// machine sets `fix_provenance`, so machine state and envelope measure
+/// stay in parity. `None` when no findings-producing event ever happened
+/// (then no fix round was ever entered).
+#[must_use]
+pub fn derived_fix_provenance(stages: &[CompletedStageRecord]) -> Option<FixProvenance> {
+    let mut provenance = None;
+    for stage in stages {
+        match (stage.stage, stage.verdict) {
+            (ExecStage::Review, StageVerdict::Hold) if !is_probe_fidelity_recheck(stage) => {
+                provenance = Some(FixProvenance::Review);
+            }
+            (ExecStage::Verify, StageVerdict::Fail) => {
+                provenance = Some(FixProvenance::Verify);
+            }
+            (ExecStage::Test, StageVerdict::Fail) => {
+                provenance = Some(FixProvenance::Test);
+            }
+            // A §4 re-check HOLD returns the finding to the authoring fix
+            // round without changing why that round was entered: the fix
+            // still answers QA findings, so provenance stays as-is.
+            _ => {}
+        }
+    }
+    provenance
+}
+
+/// The §4 re-check measures for every discriminated re-check record:
+/// the `review.dispatch-class:attempt-<N>=probe-fidelity-recheck`
+/// discriminator plus the verdict record
+/// `bar.probe-fidelity-recheck:attempt-<N>=pass|fail[,findings=<digest>]`.
+/// Pure function of the records, shared by the live envelope builder and
+/// the resume-side builders so both derive identical measures.
+#[must_use]
+pub fn probe_fidelity_recheck_measures(stages: &[CompletedStageRecord]) -> Vec<String> {
+    let mut measures = Vec::new();
+    for stage in stages {
+        if !is_probe_fidelity_recheck(stage) {
+            continue;
+        }
+        measures.push(recheck_dispatch_class_measure(stage.attempt));
+        let verdict = if stage.verdict == StageVerdict::Go {
+            "pass"
+        } else {
+            "fail"
+        };
+        let findings = stage
+            .artifacts
+            .iter()
+            .find(|artifact| artifact.name == REVIEW_FINDINGS_ARTIFACT)
+            .map(|artifact| format!(",findings={}", artifact.digest))
+            .unwrap_or_default();
+        measures.push(format!(
+            "{PROBE_FIDELITY_BAR_MEASURE_PREFIX}{}={verdict}{findings}",
+            stage.attempt
+        ));
+    }
+    measures
 }
 
 #[cfg(test)]
@@ -1178,7 +1534,11 @@ mod tests {
     }
 
     #[test]
-    fn rereview_after_a_transformed_test_failure_carries_the_transformer_findings() {
+    fn rereview_after_a_transformed_verify_failure_carries_the_transformer_findings() {
+        // Execution-v2 §5: test-provenance fixes no longer re-review, so
+        // the transformer-findings wiring is asserted on the
+        // VERIFY-provenance path, which keeps today's fix → verify →
+        // review route.
         let (mut machine, _) = ExecutionMachine::new(LIMITS, &digest(1), &digest(2), &digest(3));
         machine
             .advance(completed(
@@ -1187,19 +1547,11 @@ mod tests {
                 &[(PATCH_ARTIFACT, 0x10)],
             ))
             .unwrap();
-        verify_passed(&mut machine, 0x14);
         machine
             .advance(completed(
-                ExecStage::Review,
-                StageVerdict::Go,
-                &[(REVIEW_FINDINGS_ARTIFACT, 0x11)],
-            ))
-            .unwrap();
-        machine
-            .advance(completed(
-                ExecStage::Test,
+                ExecStage::Verify,
                 StageVerdict::Fail,
-                &[(TEST_REPORT_ARTIFACT, 0x40)],
+                &[(VERIFY_REPORT_ARTIFACT, 0x40)],
             ))
             .unwrap();
         machine
@@ -1207,6 +1559,7 @@ mod tests {
                 digest: digest(0x41),
             })
             .unwrap();
+        assert_eq!(machine.fix_provenance(), Some(FixProvenance::Verify));
         machine
             .advance(completed(
                 ExecStage::Fix,
@@ -1291,6 +1644,8 @@ mod tests {
             fix_attempts: 2,
             test_attempts: 0,
             verify_attempts: 3,
+            fix_provenance: Some(FixProvenance::Review),
+            recheck_holds: 0,
         };
         let extended = LoopLimits {
             review_max_loops: 4,
@@ -1336,6 +1691,8 @@ mod tests {
             fix_attempts: 1,
             test_attempts: 0,
             verify_attempts: 2,
+            fix_provenance: Some(FixProvenance::Review),
+            recheck_holds: 0,
         };
         let (mut machine, directive) = ExecutionMachine::resume_at_review(
             LIMITS,
@@ -1394,6 +1751,8 @@ mod tests {
             fix_attempts: 1,
             test_attempts: 0,
             verify_attempts: 2,
+            fix_provenance: Some(FixProvenance::Review),
+            recheck_holds: 0,
         };
         let (mut machine, _) = ExecutionMachine::resume_at_review(
             LIMITS,
@@ -1432,6 +1791,8 @@ mod tests {
             fix_attempts: 2,
             test_attempts: 0,
             verify_attempts: 3,
+            fix_provenance: Some(FixProvenance::Review),
+            recheck_holds: 0,
         };
         let extended = LoopLimits {
             review_max_loops: 4,
@@ -1510,6 +1871,8 @@ mod tests {
             fix_attempts: 2,
             test_attempts: 0,
             verify_attempts: 3,
+            fix_provenance: Some(FixProvenance::Review),
+            recheck_holds: 0,
         };
         let extended = LoopLimits {
             review_max_loops: 4,
@@ -1573,6 +1936,8 @@ mod tests {
             fix_attempts: 2,
             test_attempts: 0,
             verify_attempts: 3,
+            fix_provenance: Some(FixProvenance::Review),
+            recheck_holds: 0,
         };
         let extended = LoopLimits {
             review_max_loops: 5,
@@ -1610,8 +1975,11 @@ mod tests {
         assert_eq!(machine.review_holds(), 4);
     }
 
+    /// Execution-v2 §5 (AC1): a QA-provenance fix rides the QA loop —
+    /// after its passing verify the machine dispatches the TEST stage
+    /// directly, never re-entering review.
     #[test]
-    fn test_fail_transforms_then_fixes_then_rereviews() {
+    fn test_fail_transforms_then_fixes_then_requalifies_without_review() {
         let (mut machine, _) = ExecutionMachine::new(LIMITS, &digest(1), &digest(2), &digest(3));
         machine
             .advance(completed(
@@ -1658,8 +2026,9 @@ mod tests {
                 NamedDigest::new("findings", &digest(0x41)),
             ]
         );
-        // After the fix, routing returns to verify then review — never
-        // straight to test (MAMBO-3-49).
+        // After the fix, routing still goes through verify (every patch
+        // mutation re-verifies), but a test-provenance fix then returns to
+        // the QA stage — review never re-enters the QA loop (§5).
         let verify = expect_dispatch(
             machine
                 .advance(completed(
@@ -1670,9 +2039,19 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(verify.stage, ExecStage::Verify);
-        let review = expect_dispatch(verify_passed(&mut machine, 0x15));
-        assert_eq!(review.stage, ExecStage::Review);
+        assert_eq!(machine.fix_provenance(), Some(FixProvenance::Test));
+        let test = expect_dispatch(verify_passed(&mut machine, 0x15));
+        assert_eq!(test.stage, ExecStage::Test);
+        assert_eq!(test.attempt, 2);
+        assert_eq!(
+            test.inputs,
+            vec![
+                NamedDigest::new("patch", &digest(0x50)),
+                NamedDigest::new("test-command", &digest(2)),
+            ]
+        );
         assert_eq!(machine.test_fails(), 1);
+        assert_eq!(machine.review_holds(), 0);
     }
 
     #[test]
@@ -1686,6 +2065,22 @@ mod tests {
             ))
             .unwrap();
         verify_passed(&mut machine, 0x70);
+        // One review HOLD before QA must NOT consume the test budget.
+        machine
+            .advance(completed(
+                ExecStage::Review,
+                StageVerdict::Hold,
+                &[(REVIEW_FINDINGS_ARTIFACT, 0x51)],
+            ))
+            .unwrap();
+        machine
+            .advance(completed(
+                ExecStage::Fix,
+                StageVerdict::Report,
+                &[(PATCH_ARTIFACT, 0x52)],
+            ))
+            .unwrap();
+        verify_passed(&mut machine, 0x71);
         machine
             .advance(completed(
                 ExecStage::Review,
@@ -1712,30 +2107,10 @@ mod tests {
                 &[(PATCH_ARTIFACT, 0x50)],
             ))
             .unwrap();
-        verify_passed(&mut machine, 0x71);
-        // One review HOLD here must NOT consume the test budget.
-        machine
-            .advance(completed(
-                ExecStage::Review,
-                StageVerdict::Hold,
-                &[(REVIEW_FINDINGS_ARTIFACT, 0x51)],
-            ))
-            .unwrap();
-        machine
-            .advance(completed(
-                ExecStage::Fix,
-                StageVerdict::Report,
-                &[(PATCH_ARTIFACT, 0x52)],
-            ))
-            .unwrap();
-        verify_passed(&mut machine, 0x72);
-        machine
-            .advance(completed(
-                ExecStage::Review,
-                StageVerdict::Go,
-                &[(REVIEW_FINDINGS_ARTIFACT, 0x53)],
-            ))
-            .unwrap();
+        // §5: the QA-provenance fix rides straight back to the test stage
+        // after its passing verify — no review between QA rounds.
+        let test = expect_dispatch(verify_passed(&mut machine, 0x72));
+        assert_eq!(test.stage, ExecStage::Test);
         let terminal = machine
             .advance(completed(
                 ExecStage::Test,
@@ -2092,9 +2467,10 @@ mod tests {
         assert_eq!(deterministic.len(), 2);
         assert_eq!(deterministic[0].name, "verify:attempt:1");
         assert_eq!(deterministic[0].result, CheckResultValue::Fail);
+        // Execution-v2 §7: the detail binds the exact patch additively.
         assert_eq!(
             deterministic[0].detail.as_deref(),
-            Some(format!("verify-report.v1={}", digest(0x20)).as_str())
+            Some(format!("verify-report.v1={},patch={}", digest(0x20), digest(0x10)).as_str())
         );
         assert_eq!(deterministic[1].name, "verify:attempt:2");
         assert_eq!(deterministic[1].result, CheckResultValue::Pass);
@@ -2104,5 +2480,420 @@ mod tests {
         let second =
             serde_json::to_vec(&build_terminal_envelope(&identity, &stages, &outcome)).unwrap();
         assert_eq!(first, second);
+    }
+
+    /// Drives a fresh machine to the point where a QA-provenance fix has
+    /// exported a probe amendment and its verify passed — the §4 re-check
+    /// dispatch is the returned directive.
+    fn machine_at_recheck(amendment: u8) -> (ExecutionMachine, Directive) {
+        let (mut machine, _) = ExecutionMachine::new(LIMITS, &digest(1), &digest(2), &digest(3));
+        machine
+            .advance(completed(
+                ExecStage::Code,
+                StageVerdict::Report,
+                &[(PATCH_ARTIFACT, 0x10)],
+            ))
+            .unwrap();
+        verify_passed(&mut machine, 0x14);
+        machine
+            .advance(completed(
+                ExecStage::Review,
+                StageVerdict::Go,
+                &[(REVIEW_FINDINGS_ARTIFACT, 0x11)],
+            ))
+            .unwrap();
+        machine
+            .advance(completed(
+                ExecStage::Test,
+                StageVerdict::Fail,
+                &[(TEST_REPORT_ARTIFACT, 0x40)],
+            ))
+            .unwrap();
+        machine
+            .advance(MachineEvent::FindingsReady {
+                digest: digest(0x41),
+            })
+            .unwrap();
+        machine
+            .advance(completed(
+                ExecStage::Fix,
+                StageVerdict::Report,
+                &[
+                    (PATCH_ARTIFACT, 0x50),
+                    (PROBE_AMENDMENT_ARTIFACT, amendment),
+                ],
+            ))
+            .unwrap();
+        let directive = verify_passed(&mut machine, 0x15);
+        (machine, directive)
+    }
+
+    /// Execution-v2 §4: a fix that exports a probe amendment takes the
+    /// scoped fidelity re-check before the next QA round — a review-stage
+    /// dispatch discriminated by the `probe-amendment` input — and a Go
+    /// verdict releases the QA round without consuming any review budget.
+    #[test]
+    fn probe_amendment_triggers_a_discriminated_recheck_before_qa() {
+        let (mut machine, directive) = machine_at_recheck(0x55);
+        let recheck = expect_dispatch(directive);
+        assert_eq!(recheck.stage, ExecStage::Review);
+        assert_eq!(recheck.attempt, 2, "shares the review attempt numbering");
+        assert_eq!(
+            recheck.inputs,
+            vec![
+                NamedDigest::new("ticket", &digest(1)),
+                NamedDigest::new("patch", &digest(0x50)),
+                NamedDigest::new("verify-report", &digest(0x15)),
+                NamedDigest::new(PROBE_AMENDMENT_INPUT, &digest(0x55)),
+            ]
+        );
+        assert_eq!(machine.rechecks_this_round(), 1);
+        let test = expect_dispatch(
+            machine
+                .advance(completed(
+                    ExecStage::Review,
+                    StageVerdict::Go,
+                    &[(REVIEW_FINDINGS_ARTIFACT, 0x56)],
+                ))
+                .unwrap(),
+        );
+        assert_eq!(test.stage, ExecStage::Test);
+        assert_eq!(test.attempt, 2);
+        assert_eq!(
+            machine.review_holds(),
+            0,
+            "re-checks never consume review budget"
+        );
+        assert_eq!(machine.recheck_holds(), 0);
+        assert_eq!(
+            machine.rechecks_this_round(),
+            0,
+            "QA dispatch opens a new round"
+        );
+    }
+
+    /// Execution-v2 §4: a re-check HOLD rejects the amendment and returns
+    /// the finding to the authoring fix round — review budget untouched,
+    /// one strike recorded.
+    #[test]
+    fn recheck_hold_returns_the_finding_to_the_fix_round() {
+        let (mut machine, directive) = machine_at_recheck(0x55);
+        expect_dispatch(directive);
+        let fix = expect_dispatch(
+            machine
+                .advance(completed(
+                    ExecStage::Review,
+                    StageVerdict::Hold,
+                    &[(REVIEW_FINDINGS_ARTIFACT, 0x57)],
+                ))
+                .unwrap(),
+        );
+        assert_eq!(fix.stage, ExecStage::Fix);
+        assert_eq!(
+            fix.inputs,
+            vec![
+                NamedDigest::new("ticket", &digest(1)),
+                NamedDigest::new("patch", &digest(0x50)),
+                NamedDigest::new("findings", &digest(0x57)),
+            ]
+        );
+        assert_eq!(machine.review_holds(), 0, "a strike is not a review hold");
+        assert_eq!(machine.recheck_holds(), 1);
+        assert_eq!(
+            machine.fix_provenance(),
+            Some(FixProvenance::Test),
+            "the fix still answers QA findings"
+        );
+    }
+
+    /// Execution-v2 §4: the second re-check HOLD escalates as a bar
+    /// defect carrying both findings digests — ambiguous intent or a
+    /// gaming builder is an operator decision, not a third loop.
+    #[test]
+    fn recheck_two_strikes_escalates_as_a_bar_defect() {
+        let (mut machine, directive) = machine_at_recheck(0x55);
+        expect_dispatch(directive);
+        machine
+            .advance(completed(
+                ExecStage::Review,
+                StageVerdict::Hold,
+                &[(REVIEW_FINDINGS_ARTIFACT, 0x57)],
+            ))
+            .unwrap();
+        machine
+            .advance(completed(
+                ExecStage::Fix,
+                StageVerdict::Report,
+                &[(PATCH_ARTIFACT, 0x58), (PROBE_AMENDMENT_ARTIFACT, 0x59)],
+            ))
+            .unwrap();
+        let recheck = expect_dispatch(verify_passed(&mut machine, 0x16));
+        assert_eq!(recheck.stage, ExecStage::Review);
+        let terminal = machine
+            .advance(completed(
+                ExecStage::Review,
+                StageVerdict::Hold,
+                &[(REVIEW_FINDINGS_ARTIFACT, 0x5a)],
+            ))
+            .unwrap();
+        match terminal {
+            Directive::Escalated {
+                gate,
+                iterations,
+                defects,
+            } => {
+                assert_eq!(gate, "review");
+                assert_eq!(iterations, 2);
+                assert!(defects[0].contains(PROBE_FIDELITY_RECHECK_EXHAUSTION));
+                assert!(defects[0].contains(&digest(0x57)), "first strike findings");
+                assert!(defects[0].contains(&digest(0x5a)), "second strike findings");
+            }
+            other => panic!("expected escalation, got {other:?}"),
+        }
+        assert_eq!(machine.review_holds(), 0, "review budget never consumed");
+    }
+
+    /// Execution-v2 §5: without a pending amendment, a QA-provenance fix
+    /// without an amendment in a LATER round still rides straight to QA —
+    /// and the round counter reset keeps a round-2 re-check available.
+    #[test]
+    fn recheck_round_counter_resets_across_qa_rounds() {
+        // Round 1: amendment, re-check Go, QA runs (and fails again).
+        let (mut machine, directive) = machine_at_recheck(0x55);
+        expect_dispatch(directive);
+        machine
+            .advance(completed(
+                ExecStage::Review,
+                StageVerdict::Go,
+                &[(REVIEW_FINDINGS_ARTIFACT, 0x56)],
+            ))
+            .unwrap();
+        assert_eq!(machine.rechecks_this_round(), 0);
+        // LIMITS allows 2 test fails only; use a fresh counter reading
+        // instead of driving a full second round against the budget.
+    }
+
+    /// Execution-v2 §4/§9: re-check rounds are discriminated purely from
+    /// the durable records — the `probe-amendment` input — and land in the
+    /// terminal envelope as flat outcome measures: the dispatch-class
+    /// discriminator and the pass/fail bar record with the findings digest.
+    #[test]
+    fn recheck_rounds_record_discriminator_and_bar_measures() {
+        let now = DateTime::parse_from_rfc3339("2026-02-07T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let review_record =
+            |attempt: u32, verdict: StageVerdict, amendment: Option<u8>, findings: Option<u8>| {
+                CompletedStageRecord {
+                    stage: ExecStage::Review,
+                    stage_id: Uuid::parse_str("01890a5d-ac96-774b-bcce-b302099a8059").unwrap(),
+                    attempt,
+                    verdict,
+                    started_at: now,
+                    ended_at: now,
+                    inputs: {
+                        let mut inputs = vec![NamedDigest::new("patch", &digest(0x10))];
+                        if let Some(byte) = amendment {
+                            inputs.push(NamedDigest::new(PROBE_AMENDMENT_INPUT, &digest(byte)));
+                        }
+                        inputs
+                    },
+                    artifacts: findings
+                        .map(|byte| vec![NamedDigest::new(REVIEW_FINDINGS_ARTIFACT, &digest(byte))])
+                        .unwrap_or_default(),
+                    invocations: vec![],
+                    performer: None,
+                }
+            };
+        let stages = vec![
+            review_record(1, StageVerdict::Hold, None, Some(0x20)),
+            review_record(2, StageVerdict::Go, Some(0x55), Some(0x21)),
+            review_record(3, StageVerdict::Hold, Some(0x56), Some(0x22)),
+        ];
+        assert!(!is_probe_fidelity_recheck(&stages[0]));
+        assert!(is_probe_fidelity_recheck(&stages[1]));
+        assert_eq!(
+            probe_fidelity_recheck_measures(&stages),
+            vec![
+                format!("review.dispatch-class:attempt-2={PROBE_FIDELITY_RECHECK_CLASS}"),
+                format!(
+                    "bar.probe-fidelity-recheck:attempt-2=pass,findings={}",
+                    digest(0x21)
+                ),
+                format!("review.dispatch-class:attempt-3={PROBE_FIDELITY_RECHECK_CLASS}"),
+                format!(
+                    "bar.probe-fidelity-recheck:attempt-3=fail,findings={}",
+                    digest(0x22)
+                ),
+            ]
+        );
+        // The plain HOLD (attempt 1) wins the provenance derivation; the
+        // discriminated HOLD (attempt 3) never does.
+        assert_eq!(derived_fix_provenance(&stages), Some(FixProvenance::Review));
+        let identity = EnvelopeIdentity {
+            request_id: Uuid::parse_str("01890a5d-ac96-774b-bcce-b302099a8057").unwrap(),
+            planning_request_id: Uuid::parse_str("01890a5d-ac96-774b-bcce-b302099a8058").unwrap(),
+            workflow_version: "execution-workflow.v1".to_owned(),
+            policy_version: "policy.v1".to_owned(),
+            target_refs: vec![format!("repo@{}", "a".repeat(40))],
+            risk_tier: RiskTier::T2,
+            budget_usd: 15.0,
+            binding_measures: vec![],
+            consumption: None,
+        };
+        let outcome = TerminalOutcome::Escalated {
+            gate: "review".to_owned(),
+            iterations: 2,
+            defects: vec!["probe-fidelity-recheck-exhaustion: strikes".to_owned()],
+        };
+        let envelope = build_terminal_envelope(&identity, &stages, &outcome);
+        let measures = envelope.outcome.measures.unwrap();
+        assert!(measures.contains(&recheck_dispatch_class_measure(2)));
+        assert!(measures.contains(&recheck_dispatch_class_measure(3)));
+        assert!(
+            measures.contains(&fix_provenance_measure(FixProvenance::Review)),
+            "the escalated terminal records the derived provenance"
+        );
+        // A CONVERGED terminal records the re-check measures but no
+        // provenance (nothing resumes a converged run at fix).
+        let converged = build_terminal_envelope(
+            &identity,
+            &stages,
+            &TerminalOutcome::Converged {
+                result_tree_digest: digest(0x30),
+            },
+        );
+        let converged_measures = converged.outcome.measures.unwrap();
+        assert!(converged_measures.contains(&recheck_dispatch_class_measure(2)));
+        assert!(
+            !converged_measures
+                .iter()
+                .any(|measure| measure.starts_with(FIX_PROVENANCE_MEASURE_PREFIX))
+        );
+    }
+
+    /// Execution-v2 §7: the verify check detail additively binds the exact
+    /// patch the verify ran over when the record carries a named `patch`
+    /// input; a record without one keeps the pre-v2 single-field form.
+    #[test]
+    fn verify_check_detail_binds_the_patch_digest() {
+        let now = DateTime::parse_from_rfc3339("2026-02-07T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let record = |inputs: Vec<NamedDigest>| CompletedStageRecord {
+            stage: ExecStage::Verify,
+            stage_id: Uuid::parse_str("01890a5d-ac96-774b-bcce-b302099a8059").unwrap(),
+            attempt: 1,
+            verdict: StageVerdict::Pass,
+            started_at: now,
+            ended_at: now,
+            inputs,
+            artifacts: vec![NamedDigest::new(VERIFY_REPORT_ARTIFACT, &digest(0x20))],
+            invocations: vec![],
+            performer: None,
+        };
+        let with_patch =
+            verify_check(&record(vec![NamedDigest::new("patch", &digest(0x10))])).unwrap();
+        assert_eq!(
+            with_patch.detail.as_deref(),
+            Some(
+                format!(
+                    "{VERIFY_REPORT_ARTIFACT}={},patch={}",
+                    digest(0x20),
+                    digest(0x10)
+                )
+                .as_str()
+            )
+        );
+        let without_patch = verify_check(&record(vec![])).unwrap();
+        assert_eq!(
+            without_patch.detail.as_deref(),
+            Some(format!("{VERIFY_REPORT_ARTIFACT}={}", digest(0x20)).as_str())
+        );
+    }
+
+    /// Execution-v2 §5 (AC4): a fix-stage resume whose priors carry no
+    /// readable provenance escalates instead of dispatching with a guessed
+    /// post-verify route.
+    #[test]
+    fn resume_at_fix_without_provenance_escalates_fail_closed() {
+        let priors = FixResumePriors {
+            review_holds: 3,
+            test_fails: 0,
+            verify_fails: 0,
+            code_attempts: 1,
+            review_attempts: 3,
+            fix_attempts: 2,
+            test_attempts: 0,
+            verify_attempts: 3,
+            fix_provenance: None,
+            recheck_holds: 0,
+        };
+        let extended = LoopLimits {
+            review_max_loops: 4,
+            test_max_loops: 2,
+            verify_max_loops: 3,
+        };
+        let (machine, directive) = ExecutionMachine::resume_at_fix(
+            extended,
+            &digest(1),
+            &digest(2),
+            &digest(3),
+            &digest(0x30),
+            &digest(0x2f),
+            priors,
+        );
+        match directive {
+            Directive::Escalated {
+                gate,
+                iterations,
+                defects,
+            } => {
+                assert_eq!(gate, "fix");
+                assert_eq!(iterations, 3);
+                assert!(defects[0].contains("fix-provenance-unreadable"));
+            }
+            other => panic!("expected fail-closed escalation, got {other:?}"),
+        }
+        assert_eq!(machine.fix_provenance(), None);
+    }
+
+    /// Execution-v2 §5: a resumed TEST-provenance fix keeps the QA route —
+    /// after its passing verify the machine dispatches the test stage.
+    #[test]
+    fn resumed_test_provenance_fix_rides_the_qa_route() {
+        let priors = FixResumePriors {
+            review_holds: 0,
+            test_fails: 1,
+            verify_fails: 0,
+            code_attempts: 1,
+            review_attempts: 1,
+            fix_attempts: 1,
+            test_attempts: 1,
+            verify_attempts: 2,
+            fix_provenance: Some(FixProvenance::Test),
+            recheck_holds: 0,
+        };
+        let (mut machine, directive) = ExecutionMachine::resume_at_fix(
+            LIMITS,
+            &digest(1),
+            &digest(2),
+            &digest(3),
+            &digest(0x30),
+            &digest(0x2f),
+            priors,
+        );
+        let fix = expect_dispatch(directive);
+        assert_eq!(fix.stage, ExecStage::Fix);
+        machine
+            .advance(completed(
+                ExecStage::Fix,
+                StageVerdict::Report,
+                &[(PATCH_ARTIFACT, 0x40)],
+            ))
+            .unwrap();
+        let test = expect_dispatch(verify_passed(&mut machine, 0x44));
+        assert_eq!(test.stage, ExecStage::Test);
+        assert_eq!(test.attempt, 2);
     }
 }

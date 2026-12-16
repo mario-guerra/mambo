@@ -1255,7 +1255,6 @@ mod tests {
             }),
             ok_outcome(StageVerdict::Report, &[(PATCH_ARTIFACT, 0x20)]),
             verify_passed(0x25),
-            ok_outcome(StageVerdict::Go, &[(REVIEW_FINDINGS_ARTIFACT, 0x21)]),
             ok_outcome(
                 StageVerdict::Pass,
                 &[(TEST_REPORT_ARTIFACT, 0x22), (RESULT_TREE_ARTIFACT, 0x23)],
@@ -1279,6 +1278,8 @@ mod tests {
                 result_tree_digest: digest_of(0x23)
             }
         );
+        // Execution-v2 §5: the QA-provenance fix rides straight back to
+        // the test stage after its passing verify — review runs ONCE.
         assert_eq!(
             driver.log,
             vec![
@@ -1288,7 +1289,6 @@ mod tests {
                 (ExecStage::Test, 1),
                 (ExecStage::Fix, 1),
                 (ExecStage::Verify, 2),
-                (ExecStage::Review, 2),
                 (ExecStage::Test, 2),
             ]
         );
@@ -1483,9 +1483,10 @@ commands = [
         assert_eq!(checks.len(), 2);
         assert_eq!(checks[0]["name"], "verify:attempt:1");
         assert_eq!(checks[0]["result"], "fail");
+        // Execution-v2 §7: the detail binds the exact patch additively.
         assert_eq!(
             checks[0]["detail"],
-            format!("verify-report.v1={report_digest}")
+            format!("verify-report.v1={report_digest},patch={}", digest_of(0x10))
         );
         assert_eq!(checks[1]["name"], "verify:attempt:2");
         assert_eq!(checks[1]["result"], "pass");

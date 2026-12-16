@@ -24,7 +24,7 @@
   "verdict_spec": {
     "kind": "pass-fail",
     "route_on_hold": "fix",
-    "max_loops": 2
+    "max_loops": 3
   },
   "budgets": {
     "wall_time_seconds": 1800

@@ -100,11 +100,15 @@ use super::{
         StatePort, completion_claims, drive_machine, parse_verdict,
     },
     machine::{
-        CompletedStageRecord, ExecStage, ExecutionMachine, FixResumePriors, LoopLimits,
-        MachineError, NamedDigest, StageDispatch, TerminalOutcome, stage_record, verify_check,
+        CompletedStageRecord, ExecStage, ExecutionMachine, FIX_PROVENANCE_MEASURE_PREFIX,
+        FixProvenance, FixResumePriors, LoopLimits, MachineError, NamedDigest,
+        PROBE_FIDELITY_RECHECK_CLASS, REVIEW_DISPATCH_CLASS_MEASURE_PREFIX, StageDispatch,
+        TerminalOutcome, derived_fix_provenance, fix_provenance_measure,
+        probe_fidelity_recheck_measures, stage_record, verify_check,
     },
     persistence::{CompletionDisposition, DispatchState, OperationOutput},
 };
+use std::collections::BTreeSet;
 
 /// Escalation gates raised BEFORE the test stage ran. Only these resume:
 /// `test` already ran its test, and `admission` admitted nothing.
@@ -616,13 +620,66 @@ pub fn admitted_ticket_digest(escalated: &EvidenceEnvelopeV2) -> Result<String, 
         })
 }
 
+/// The review attempts the escalated terminal discriminates as §4
+/// probe-fidelity re-checks, read from the
+/// `review.dispatch-class:attempt-<N>=probe-fidelity-recheck` outcome
+/// measures — stage records are closed objects, so the measure is the
+/// durable discriminator. Re-check rounds never consume the review-loop
+/// budget, so every review-hold reader must exclude them.
+fn discriminated_review_attempts(escalated: &EvidenceEnvelopeV2) -> BTreeSet<u64> {
+    escalated
+        .outcome
+        .measures
+        .as_ref()
+        .map(|measures| {
+            measures
+                .iter()
+                .filter_map(|measure| {
+                    let rest = measure.strip_prefix(REVIEW_DISPATCH_CLASS_MEASURE_PREFIX)?;
+                    let (attempt, class) = rest.split_once('=')?;
+                    (class == PROBE_FIDELITY_RECHECK_CLASS)
+                        .then(|| attempt.parse::<u64>().ok())
+                        .flatten()
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The recorded `fix.provenance=` measure (§5), parsed leniently into an
+/// `Option`: exactly one distinct, parseable value reads back; an absent,
+/// malformed, or conflicting record reads `None` — the fail-closed
+/// enforcement (escalate instead of guessing a route) lives in
+/// [`ExecutionMachine::resume_at_fix`].
+#[must_use]
+pub fn recorded_fix_provenance(escalated: &EvidenceEnvelopeV2) -> Option<FixProvenance> {
+    let values: BTreeSet<&str> = escalated
+        .outcome
+        .measures
+        .as_ref()?
+        .iter()
+        .filter_map(|measure| measure.strip_prefix(FIX_PROVENANCE_MEASURE_PREFIX))
+        .collect();
+    if values.len() != 1 {
+        return None;
+    }
+    values.first().and_then(|value| FixProvenance::parse(value))
+}
+
 /// The attempt number of the latest held review — the completed operation
-/// row whose `findings.json` output the resumed fix consumes.
+/// row whose `findings.json` output the resumed fix consumes. §4 re-check
+/// rounds are excluded: their findings belong to the amendment loop, never
+/// to the blocking-review loop a resume re-enters.
 pub fn latest_held_review_attempt(escalated: &EvidenceEnvelopeV2) -> Result<u32, String> {
+    let discriminated = discriminated_review_attempts(escalated);
     let highest = escalated
         .stages
         .iter()
-        .filter(|stage| stage.name == StageNameV1::Review && stage.verdict == StageVerdict::Hold)
+        .filter(|stage| {
+            stage.name == StageNameV1::Review
+                && stage.verdict == StageVerdict::Hold
+                && !discriminated.contains(&stage.attempts)
+        })
         .map(|stage| stage.attempts)
         .max()
         .ok_or_else(|| "escalated terminal records no held review stage".to_owned())?;
@@ -685,8 +742,24 @@ pub fn fix_resume_priors(escalated: &EvidenceEnvelopeV2) -> Result<FixResumePrio
             .count();
         u32::try_from(count).map_err(|_| format!("stage count {count} is out of range"))
     };
+    // §4: re-check rounds are review-stage records by harness but never
+    // consume the review-loop budget — holds split between the blocking
+    // review counter and the re-check strike counter by the discriminator.
+    let discriminated = discriminated_review_attempts(escalated);
+    let split_count = |keep_discriminated: bool| -> Result<u32, String> {
+        let count = escalated
+            .stages
+            .iter()
+            .filter(|stage| {
+                stage.name == StageNameV1::Review
+                    && stage.verdict == StageVerdict::Hold
+                    && discriminated.contains(&stage.attempts) == keep_discriminated
+            })
+            .count();
+        u32::try_from(count).map_err(|_| format!("stage count {count} is out of range"))
+    };
     Ok(FixResumePriors {
-        review_holds: verdict_count(StageNameV1::Review, StageVerdict::Hold)?,
+        review_holds: split_count(false)?,
         test_fails: verdict_count(StageNameV1::Test, StageVerdict::Fail)?,
         verify_fails,
         code_attempts: highest_attempt(StageNameV1::Code)?,
@@ -694,6 +767,8 @@ pub fn fix_resume_priors(escalated: &EvidenceEnvelopeV2) -> Result<FixResumePrio
         fix_attempts: highest_attempt(StageNameV1::Fix)?,
         test_attempts: highest_attempt(StageNameV1::Test)?,
         verify_attempts,
+        fix_provenance: recorded_fix_provenance(escalated),
+        recheck_holds: split_count(true)?,
     })
 }
 
@@ -731,18 +806,60 @@ pub fn latest_passing_verify_report(escalated: &EvidenceEnvelopeV2) -> Result<St
              pass; there is no verified candidate for the resumed review"
         ));
     }
-    detail
-        .and_then(|detail| {
-            detail
-                .strip_prefix(&format!("{VERIFY_REPORT_ARTIFACT}="))
-                .map(str::to_owned)
-        })
+    let detail = detail.ok_or_else(|| {
+        format!(
+            "verify round {attempt} records no {VERIFY_REPORT_ARTIFACT} digest; the \
+             resumed review has nothing to consume"
+        )
+    })?;
+    let (report, _patch) =
+        parse_verify_detail(detail).map_err(|error| format!("verify round {attempt}: {error}"))?;
+    Ok(report)
+}
+
+/// Whether a digest string is well-formed `sha256:<64 lowercase hex>`.
+fn well_formed_digest(digest: &str) -> bool {
+    digest.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+/// Parses the §7 verify-check detail grammar fail-closed:
+/// `verify-report.v1=<digest>[,patch=<digest>]`. The pre-v2 single-field
+/// form stays accepted. The detail splits on the FIRST comma — any
+/// extension field after it must be exactly `patch=<well-formed digest>`;
+/// a malformed digest, an unknown field, or trailing junk refuses rather
+/// than returning a corrupted digest (the shipped `strip_prefix` reader
+/// failed open here).
+pub fn parse_verify_detail(detail: &str) -> Result<(String, Option<String>), String> {
+    let rest = detail
+        .strip_prefix(&format!("{VERIFY_REPORT_ARTIFACT}="))
         .ok_or_else(|| {
-            format!(
-                "verify round {attempt} records no {VERIFY_REPORT_ARTIFACT} digest; the \
-                 resumed review has nothing to consume"
-            )
-        })
+            format!("verify detail does not start with {VERIFY_REPORT_ARTIFACT}=: {detail}")
+        })?;
+    let (report, patch) = match rest.split_once(',') {
+        None => (rest, None),
+        Some((report, tail)) => {
+            let patch = tail.strip_prefix("patch=").ok_or_else(|| {
+                format!("verify detail carries an unrecognized field after the report: {tail}")
+            })?;
+            if !well_formed_digest(patch) {
+                return Err(format!(
+                    "verify detail carries a malformed patch digest: {patch}"
+                ));
+            }
+            (report, Some(patch.to_owned()))
+        }
+    };
+    if !well_formed_digest(report) {
+        return Err(format!(
+            "verify detail carries a malformed report digest: {report}"
+        ));
+    }
+    Ok((report.to_owned(), patch))
 }
 
 /// The attempt number for the resumed test dispatch: one past the highest
@@ -1000,6 +1117,10 @@ pub fn fix_resumed_terminal_envelope(
     let mut measures = resumed_loop_base_measures(escalated);
     measures.push(resume_basis_measure(disposition_digest));
     measures.push(granted_review_loops_measure(granted));
+    // §4: resumed re-check rounds record their discriminator and verdict
+    // measures exactly like the live envelope builder (attempt-scoped, so
+    // they never collide with prior-generation measures carried forward).
+    measures.extend(probe_fidelity_recheck_measures(stages));
     envelope.outcome = match outcome {
         TerminalOutcome::Converged { result_tree_digest } => {
             measures.push(format!("result-tree.v1={result_tree_digest}"));
@@ -1026,6 +1147,15 @@ pub fn fix_resumed_terminal_envelope(
                 measures.push(exercised_review_loops_measure(exercised_review_loops(
                     granted, stages, outcome,
                 )));
+                // §5: re-record the fix provenance for the NEXT resume;
+                // the resumed segment's own records win, falling back to
+                // the basis terminal's measure when the segment produced
+                // no findings event before escalating.
+                if let Some(provenance) =
+                    derived_fix_provenance(stages).or_else(|| recorded_fix_provenance(escalated))
+                {
+                    measures.push(fix_provenance_measure(provenance));
+                }
                 Some(measures)
             },
             escalation: Some(escalation_record(gate, *iterations, defects)),
@@ -1129,6 +1259,11 @@ fn resumed_loop_base_measures(escalated: &EvidenceEnvelopeV2) -> Vec<String> {
             && !measure.starts_with(GRANTED_REVIEW_LOOPS_PREFIX)
             && !measure.starts_with(EXERCISED_REVIEW_LOOPS_PREFIX)
             && !measure.starts_with(GRANTED_REVIEW_BUDGET_PREFIX)
+            // §5: a prior generation's fix provenance is superseded — the
+            // resumed terminal re-records its own (with the basis as
+            // fallback), keeping exactly one provenance measure per
+            // escalated terminal. No-op for pre-v2 chains.
+            && !measure.starts_with(FIX_PROVENANCE_MEASURE_PREFIX)
     });
     measures
 }
@@ -1304,6 +1439,9 @@ pub fn review_budget_resumed_terminal_envelope(
     let mut measures = resumed_loop_base_measures(escalated);
     measures.push(resume_basis_measure(disposition_digest));
     measures.push(granted_review_budget_measure());
+    // §4: resumed re-check rounds record their discriminator and verdict
+    // measures exactly like the live envelope builder.
+    measures.extend(probe_fidelity_recheck_measures(stages));
     envelope.outcome = match outcome {
         TerminalOutcome::Converged { result_tree_digest } => {
             measures.push(format!("result-tree.v1={result_tree_digest}"));
@@ -1322,7 +1460,17 @@ pub fn review_budget_resumed_terminal_envelope(
         } => EvidenceOutcomeV2 {
             status: OutcomeStatus::Escalated,
             acceptance_basis: None,
-            measures: Some(measures),
+            measures: {
+                // §5: re-record the fix provenance for the NEXT resume;
+                // the resumed segment's own records win, falling back to
+                // the basis terminal's measure.
+                if let Some(provenance) =
+                    derived_fix_provenance(stages).or_else(|| recorded_fix_provenance(escalated))
+                {
+                    measures.push(fix_provenance_measure(provenance));
+                }
+                Some(measures)
+            },
             escalation: Some(escalation_record(gate, *iterations, defects)),
             disposition: None,
         },
@@ -2226,6 +2374,10 @@ mod tests {
 
     // ---------------- fix-stage resume (gap #73) ----------------
 
+    use crate::execution::machine::{
+        Directive, EnvelopeIdentity, MachineEvent, PROBE_AMENDMENT_ARTIFACT,
+        PROBE_FIDELITY_BAR_MEASURE_PREFIX, build_terminal_envelope, recheck_dispatch_class_measure,
+    };
     use stage_runner::execution::{PATCH_ARTIFACT, VERIFY_REPORT_ARTIFACT};
 
     fn model_invocation(cost: f64) -> contracts::ModelInvocation {
@@ -2266,6 +2418,13 @@ mod tests {
     /// digest 0x2f.
     fn exhaustion_fixture() -> EvidenceEnvelopeV2 {
         let mut escalated = escalated_fixture("review");
+        // Execution-v2 §5: an escalated terminal records why its last fix
+        // round was entered; the fixture mirrors the live builder.
+        escalated
+            .outcome
+            .measures
+            .get_or_insert_with(Vec::new)
+            .push(fix_provenance_measure(FixProvenance::Review));
         escalated.outcome.escalation = Some(EscalationRecordV1 {
             gate: "review".to_owned(),
             iterations: 3,
@@ -2449,6 +2608,8 @@ mod tests {
                 fix_attempts: 2,
                 test_attempts: 0,
                 verify_attempts: 0,
+                fix_provenance: Some(FixProvenance::Review),
+                recheck_holds: 0,
             }
         );
         assert_eq!(latest_held_review_attempt(&escalated).unwrap(), 3);
@@ -2502,6 +2663,363 @@ mod tests {
         let priors = fix_resume_priors(&escalated).unwrap();
         assert_eq!(priors.verify_attempts, 0);
         assert_eq!(priors.verify_fails, 0);
+    }
+
+    /// Builds the record the engine would persist for the pending
+    /// dispatch's completion: same stage, attempt, and exact inputs.
+    fn parity_record(
+        dispatch: &StageDispatch,
+        verdict: StageVerdict,
+        artifacts: &[(&str, u8)],
+    ) -> CompletedStageRecord {
+        CompletedStageRecord {
+            stage: dispatch.stage,
+            stage_id: Uuid::now_v7(),
+            attempt: dispatch.attempt,
+            verdict,
+            started_at: fixed_time(0),
+            ended_at: fixed_time(1),
+            inputs: dispatch.inputs.clone(),
+            artifacts: artifacts
+                .iter()
+                .map(|(name, byte)| NamedDigest::new(name, &digest_of(*byte)))
+                .collect(),
+            invocations: vec![model_invocation(0.05)],
+            performer: Some("route:standard".to_owned()),
+        }
+    }
+
+    /// Completes the pending dispatch against the live machine while
+    /// recording exactly what the engine would persist, then returns the
+    /// machine's next directive (tracking any new pending dispatch).
+    fn parity_step(
+        machine: &mut ExecutionMachine,
+        pending: &mut StageDispatch,
+        records: &mut Vec<CompletedStageRecord>,
+        verdict: StageVerdict,
+        artifacts: &[(&str, u8)],
+    ) -> Directive {
+        let record = parity_record(pending, verdict, artifacts);
+        let event = MachineEvent::StageCompleted {
+            stage: record.stage,
+            verdict,
+            artifacts: record.artifacts.clone(),
+        };
+        records.push(record);
+        let directive = machine.advance(event).unwrap();
+        if let Directive::Dispatch(dispatch) = &directive {
+            *pending = dispatch.clone();
+        }
+        directive
+    }
+
+    /// Execution-v2 §4+§5 machine/resume parity: a live run through a
+    /// plain review hold, a QA failure, and a two-strike re-check
+    /// exhaustion builds its terminal envelope, and the resume readers
+    /// derive EXACTLY the counters the machine carried — discriminated
+    /// re-check holds split out of `review_holds`, the recorded provenance
+    /// reads back, and the latest held BLOCKING review skips the re-checks.
+    #[test]
+    fn recheck_counters_and_provenance_survive_the_envelope_round_trip() {
+        let limits = LoopLimits {
+            review_max_loops: 3,
+            test_max_loops: 3,
+            verify_max_loops: 3,
+        };
+        let (mut machine, first) =
+            ExecutionMachine::new(limits, &digest_of(0xb0), &digest_of(0x20), &digest_of(0x25));
+        let mut pending = match first {
+            Directive::Dispatch(dispatch) => dispatch,
+            other => panic!("expected the code dispatch, got {other:?}"),
+        };
+        let mut records = Vec::new();
+        let step = |machine: &mut ExecutionMachine,
+                    pending: &mut StageDispatch,
+                    records: &mut Vec<CompletedStageRecord>,
+                    verdict: StageVerdict,
+                    artifacts: &[(&str, u8)]| {
+            parity_step(machine, pending, records, verdict, artifacts)
+        };
+        // Round 1: code → verify pass → BLOCKING review hold → fix.
+        step(
+            &mut machine,
+            &mut pending,
+            &mut records,
+            StageVerdict::Report,
+            &[(PATCH_ARTIFACT, 0x10)],
+        );
+        step(
+            &mut machine,
+            &mut pending,
+            &mut records,
+            StageVerdict::Pass,
+            &[(VERIFY_REPORT_ARTIFACT, 0x14)],
+        );
+        step(
+            &mut machine,
+            &mut pending,
+            &mut records,
+            StageVerdict::Hold,
+            &[(REVIEW_FINDINGS_ARTIFACT, 0x21)],
+        );
+        step(
+            &mut machine,
+            &mut pending,
+            &mut records,
+            StageVerdict::Report,
+            &[(PATCH_ARTIFACT, 0x30)],
+        );
+        step(
+            &mut machine,
+            &mut pending,
+            &mut records,
+            StageVerdict::Pass,
+            &[(VERIFY_REPORT_ARTIFACT, 0x15)],
+        );
+        // Review Go releases QA; the probe fails and transforms.
+        step(
+            &mut machine,
+            &mut pending,
+            &mut records,
+            StageVerdict::Go,
+            &[(REVIEW_FINDINGS_ARTIFACT, 0x22)],
+        );
+        step(
+            &mut machine,
+            &mut pending,
+            &mut records,
+            StageVerdict::Fail,
+            &[(TEST_REPORT_ARTIFACT, 0x40)],
+        );
+        let fix = machine
+            .advance(MachineEvent::FindingsReady {
+                digest: digest_of(0x41),
+            })
+            .unwrap();
+        match fix {
+            Directive::Dispatch(dispatch) => pending = dispatch,
+            other => panic!("expected the fix dispatch, got {other:?}"),
+        }
+        // The fix exports a probe amendment; the passing verify routes to
+        // the discriminated re-check, which HOLDS (strike one).
+        step(
+            &mut machine,
+            &mut pending,
+            &mut records,
+            StageVerdict::Report,
+            &[(PATCH_ARTIFACT, 0x50), (PROBE_AMENDMENT_ARTIFACT, 0x55)],
+        );
+        step(
+            &mut machine,
+            &mut pending,
+            &mut records,
+            StageVerdict::Pass,
+            &[(VERIFY_REPORT_ARTIFACT, 0x16)],
+        );
+        assert!(
+            pending
+                .inputs
+                .iter()
+                .any(|input| input.name == "probe-amendment"),
+            "the post-verify dispatch is the discriminated re-check"
+        );
+        step(
+            &mut machine,
+            &mut pending,
+            &mut records,
+            StageVerdict::Hold,
+            &[(REVIEW_FINDINGS_ARTIFACT, 0x57)],
+        );
+        // Second amendment, second re-check HOLD: two strikes escalate.
+        step(
+            &mut machine,
+            &mut pending,
+            &mut records,
+            StageVerdict::Report,
+            &[(PATCH_ARTIFACT, 0x58), (PROBE_AMENDMENT_ARTIFACT, 0x59)],
+        );
+        step(
+            &mut machine,
+            &mut pending,
+            &mut records,
+            StageVerdict::Pass,
+            &[(VERIFY_REPORT_ARTIFACT, 0x17)],
+        );
+        let terminal = step(
+            &mut machine,
+            &mut pending,
+            &mut records,
+            StageVerdict::Hold,
+            &[(REVIEW_FINDINGS_ARTIFACT, 0x5a)],
+        );
+        let (gate, iterations, defects) = match terminal {
+            Directive::Escalated {
+                gate,
+                iterations,
+                defects,
+            } => (gate, iterations, defects),
+            other => panic!("expected the two-strike escalation, got {other:?}"),
+        };
+        let envelope = build_terminal_envelope(
+            &EnvelopeIdentity {
+                request_id: Uuid::now_v7(),
+                planning_request_id: Uuid::now_v7(),
+                workflow_version: "execution-workflow.v1".to_owned(),
+                policy_version: "policy.v1".to_owned(),
+                target_refs: vec![format!("mario-guerra/mambo@{}", "a".repeat(40))],
+                risk_tier: RiskTier::T2,
+                budget_usd: 10.0,
+                binding_measures: vec![format!("admission.ticket_digest={}", digest_of(0xb0))],
+                consumption: None,
+            },
+            &records,
+            &TerminalOutcome::Escalated {
+                gate,
+                iterations,
+                defects,
+            },
+        );
+        let measures = envelope.outcome.measures.clone().unwrap_or_default();
+        // The envelope discriminates both re-check attempts and records
+        // their bar verdicts plus the provenance of the last fix round.
+        for attempt in [3u32, 4] {
+            assert!(
+                measures.contains(&recheck_dispatch_class_measure(attempt)),
+                "attempt {attempt} is discriminated: {measures:?}"
+            );
+            assert!(
+                measures.iter().any(|measure| measure.starts_with(&format!(
+                    "{PROBE_FIDELITY_BAR_MEASURE_PREFIX}{attempt}=fail"
+                ))),
+                "attempt {attempt} records a failing bar verdict: {measures:?}"
+            );
+        }
+        assert!(
+            measures.contains(&fix_provenance_measure(FixProvenance::Test)),
+            "the §5 provenance measure is recorded: {measures:?}"
+        );
+        // PARITY: the resume readers reconstruct the machine's counters.
+        let priors = fix_resume_priors(&envelope).unwrap();
+        assert_eq!(priors.review_holds, machine.review_holds());
+        assert_eq!(priors.review_holds, 1, "re-check holds never count here");
+        assert_eq!(priors.recheck_holds, machine.recheck_holds());
+        assert_eq!(priors.recheck_holds, 2);
+        assert_eq!(priors.fix_provenance, machine.fix_provenance());
+        assert_eq!(priors.fix_provenance, Some(FixProvenance::Test));
+        assert_eq!(priors.test_fails, machine.test_fails());
+        assert_eq!(priors.review_attempts, 4);
+        assert_eq!(priors.fix_attempts, 3);
+        // The latest held BLOCKING review is attempt 1 — both later holds
+        // were discriminated re-checks.
+        assert_eq!(latest_held_review_attempt(&envelope).unwrap(), 1);
+    }
+
+    /// §5: the provenance measure reads back only when exactly one
+    /// distinct, parseable value is recorded — absence, garbage, and
+    /// conflicts all read `None` (resume_at_fix then fail-closes).
+    #[test]
+    fn recorded_provenance_reads_one_distinct_value_and_refuses_ambiguity() {
+        let mut escalated = escalated_fixture("review");
+        escalated.outcome.measures = None;
+        assert_eq!(recorded_fix_provenance(&escalated), None, "absent");
+        escalated.outcome.measures = Some(vec!["fix.provenance=test".to_owned()]);
+        assert_eq!(
+            recorded_fix_provenance(&escalated),
+            Some(FixProvenance::Test)
+        );
+        escalated.outcome.measures = Some(vec!["fix.provenance=gut-feeling".to_owned()]);
+        assert_eq!(recorded_fix_provenance(&escalated), None, "malformed value");
+        escalated.outcome.measures = Some(vec![
+            "fix.provenance=test".to_owned(),
+            "fix.provenance=review".to_owned(),
+        ]);
+        assert_eq!(
+            recorded_fix_provenance(&escalated),
+            None,
+            "conflicting values"
+        );
+        escalated.outcome.measures = Some(vec![
+            "fix.provenance=verify".to_owned(),
+            "fix.provenance=verify".to_owned(),
+        ]);
+        assert_eq!(
+            recorded_fix_provenance(&escalated),
+            Some(FixProvenance::Verify),
+            "duplicates of one value agree"
+        );
+    }
+
+    /// §7: the verify-check detail parser accepts both grammar forms and
+    /// refuses everything else — the shipped strip_prefix reader failed
+    /// open on exactly these corrupted shapes.
+    #[test]
+    fn verify_detail_parser_is_fail_closed_and_splits_on_the_first_comma() {
+        let report = digest_of(0x61);
+        let patch = digest_of(0x62);
+        // The v2 two-field form round-trips.
+        assert_eq!(
+            parse_verify_detail(&format!("verify-report.v1={report},patch={patch}")).unwrap(),
+            (report.clone(), Some(patch.clone()))
+        );
+        // The pre-v2 single-field form stays accepted.
+        assert_eq!(
+            parse_verify_detail(&format!("verify-report.v1={report}")).unwrap(),
+            (report.clone(), None)
+        );
+        // Unknown leading key refuses.
+        assert!(parse_verify_detail(&format!("verify-report.v2={report}")).is_err());
+        // A malformed report digest refuses in BOTH forms.
+        assert!(parse_verify_detail("verify-report.v1=sha256:junk").is_err());
+        assert!(
+            parse_verify_detail(&format!("verify-report.v1=sha256:junk,patch={patch}")).is_err()
+        );
+        // An unknown field after the comma refuses.
+        assert!(parse_verify_detail(&format!("verify-report.v1={report},surprise=1")).is_err());
+        // A malformed patch digest refuses (truncated, uppercase hex).
+        assert!(
+            parse_verify_detail(&format!("verify-report.v1={report},patch=sha256:beef")).is_err()
+        );
+        let shouty = format!("sha256:{}", "AB".repeat(32));
+        assert!(parse_verify_detail(&format!("verify-report.v1={report},patch={shouty}")).is_err());
+        // The split is on the FIRST comma: anything after a second comma
+        // corrupts the patch field and refuses rather than re-splitting.
+        assert!(
+            parse_verify_detail(&format!("verify-report.v1={report},patch={patch},extra=1"))
+                .is_err()
+        );
+    }
+
+    /// Gap #88 under the v2 grammar: the resumed review reads the report
+    /// digest out of a patch-bound detail, and a corrupted detail refuses
+    /// instead of handing back a mangled digest.
+    #[test]
+    fn passing_verify_report_reads_back_from_the_patch_bound_detail() {
+        let mut escalated = exhaustion_fixture();
+        let check = |detail: &str| contracts::Checks {
+            deterministic: Some(vec![contracts::CheckResult {
+                name: "verify:attempt:2".to_owned(),
+                result: CheckResultValue::Pass,
+                detail: Some(detail.to_owned()),
+            }]),
+            probabilistic: None,
+            independent: None,
+        };
+        escalated.checks = Some(check(&format!(
+            "verify-report.v1={},patch={}",
+            digest_of(0x66),
+            digest_of(0x31)
+        )));
+        assert_eq!(
+            latest_passing_verify_report(&escalated).unwrap(),
+            digest_of(0x66)
+        );
+        escalated.checks = Some(check(&format!(
+            "verify-report.v1={},patched={}",
+            digest_of(0x66),
+            digest_of(0x31)
+        )));
+        let error = latest_passing_verify_report(&escalated).unwrap_err();
+        assert!(error.contains("unrecognized field"), "{error}");
     }
 
     #[test]

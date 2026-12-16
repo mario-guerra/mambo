@@ -981,7 +981,7 @@ mod tests {
         assert_eq!(attempt_budget("critique"), Some(5));
         assert_eq!(attempt_budget("happy-gate"), Some(3));
         assert_eq!(attempt_budget("review"), Some(3));
-        assert_eq!(attempt_budget("test"), Some(2));
+        assert_eq!(attempt_budget("test"), Some(3));
         assert_eq!(attempt_budget("code"), None);
         assert_eq!(attempt_budget("architect"), None);
     }
