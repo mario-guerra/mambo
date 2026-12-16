@@ -114,6 +114,8 @@ impl DisposableStore {
             include_str!("../../artifact-store/migrations/0002_operator_provenance.sql"),
             include_str!("../../evidence/migrations/0001_evidence_store.sql"),
             include_str!("../../approvals/migrations/0001_approvals.sql"),
+            include_str!("../../intake/migrations/0001_intake_records.sql"),
+            include_str!("../../intake/migrations/0002_declared_ticket_path.sql"),
             include_str!("../../model-gateway/migrations/0001_model_attribution.sql"),
         ] {
             sqlx::raw_sql(sql).execute(&migrator).await.unwrap();
@@ -300,7 +302,8 @@ async fn append(pool: &PgPool, envelope: &ProgramEvidenceEnvelope) {
 /// Persists a ratified program chain: the Gate P history record carrying
 /// the program envelope on its intake-classify stage, and the Gate D
 /// ratification record binding a `program-authority.v1` artifact built
-/// from the manifest the approved tree index pins.
+/// from the manifest the approved tree index pins plus the publication
+/// narration that lets dispatch pin members to their published tickets.
 async fn ratified_program(pool: &PgPool, envelope_budget_usd: f64, member_budget_usd: f64) -> Uuid {
     let artifacts = ArtifactStore::new(pool.clone());
     let put = |value: Vec<u8>| {
@@ -339,11 +342,19 @@ async fn ratified_program(pool: &PgPool, envelope_budget_usd: f64, member_budget
         &program_record(vec![intake_classify_stage(&program_ref)], None),
     )
     .await;
-    append(
-        pool,
-        &program_record(Vec::new(), Some(vec![authority_measure(&authority_ref)])),
-    )
-    .await;
+    let mut gate_d_measures = vec![
+        authority_measure(&authority_ref),
+        format!("program-publication commit {}", "a".repeat(40)),
+        "program-publication branch mambo/FIX-337".to_owned(),
+    ];
+    gate_d_measures.extend(manifest.tickets.iter().map(|ticket| {
+        format!(
+            "program-publication file {} sha256:{}",
+            ticket.path,
+            ticket.id.to_ascii_lowercase()
+        )
+    }));
+    append(pool, &program_record(Vec::new(), Some(gate_d_measures))).await;
     program_id
 }
 
