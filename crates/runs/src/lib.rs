@@ -147,6 +147,9 @@ pub enum SubStatus {
     /// E2: an accepted disposition-resolution record — the operator resolved
     /// an escalation and the run re-enters the pipeline.
     ResolutionAccepted,
+    /// The latest program-control narration is an operator pause. The
+    /// program is deliberately blocked until an explicit resume.
+    Paused,
     /// Escalated with a diagnosis: the gate string verbatim from
     /// `outcome.escalation.gate`.
     EscalationGate(String),
@@ -175,6 +178,7 @@ impl SubStatus {
             Self::GateParked(label) => label,
             Self::ExecutionKilled => "execution-killed",
             Self::ResolutionAccepted => "resolution-accepted",
+            Self::Paused => "paused",
             Self::EscalationGate(gate) => gate,
             Self::Unreadable => "unreadable",
             Self::Unknown => UNKNOWN,
@@ -217,6 +221,7 @@ impl<'de> Deserialize<'de> for SubStatus {
             value if value.starts_with("gate-parked:") => Self::GateParked(value.to_owned()),
             "execution-killed" => Self::ExecutionKilled,
             "resolution-accepted" => Self::ResolutionAccepted,
+            "paused" => Self::Paused,
             "unreadable" => Self::Unreadable,
             UNKNOWN => Self::Unknown,
             "abandoned" => Self::Abandoned,
@@ -527,6 +532,20 @@ impl LatestEnvelope {
             Self::Program(envelope) => &envelope.outcome.measures,
         };
         measures.as_deref().unwrap_or(&[])
+    }
+
+    /// The operator control narrated by this program record, when present.
+    /// The CLI depends on orchestration, so runs intentionally matches the
+    /// frozen measure strings instead of importing the producer constant.
+    fn program_control(&self) -> Option<&str> {
+        if !self.is_program() {
+            return None;
+        }
+        self.measures().iter().rev().find_map(|measure| {
+            measure
+                .strip_prefix("program-dispatch control ")
+                .filter(|control| matches!(*control, "pause" | "resume"))
+        })
     }
 
     /// v2 disposition resolution: `outcome.disposition` present.
@@ -877,17 +896,18 @@ fn classify_envelope(bytes: &[u8], approvals: &[ApprovalRecord]) -> EnvelopeClas
         OutcomeStatus::Rejected => (Queue::Terminal, SubStatus::Rejected),
         OutcomeStatus::Pending => {
             if latest.is_program() {
-                // SALSA-3-34 Gate P: a pending program record without
-                // consumptions awaits PRD ratification; a consumption
-                // narration on the chain means the grant was consumed and
-                // the ratified PRD re-entered the pipeline.
-                if latest.has_consumptions() {
-                    (Queue::InFlight, SubStatus::Ratified)
-                } else {
-                    (
+                // Program-control records are pending narrations, not a new
+                // Gate P decision. Read their explicit control before the
+                // generic pending-program rule or a pause looks like a fresh
+                // PRD awaiting ratification.
+                match latest.program_control() {
+                    Some("pause") => (Queue::Escalated, SubStatus::Paused),
+                    Some("resume") => (Queue::InFlight, SubStatus::Ratified),
+                    _ if latest.has_consumptions() => (Queue::InFlight, SubStatus::Ratified),
+                    _ => (
                         Queue::AwaitingRatification,
                         SubStatus::AwaitingPrdRatification,
-                    )
+                    ),
                 }
             } else if latest.has_consumptions() {
                 (Queue::InFlight, SubStatus::ExecutionDispatched)
@@ -3422,6 +3442,28 @@ mod tests {
         );
         assert_eq!(classification.workflow_type.as_deref(), Some("program"));
         assert_eq!(classification.risk_tier.as_deref(), Some("T2"));
+    }
+
+    #[test]
+    fn pending_program_control_records_render_pause_and_resume() {
+        let paused = program_envelope(
+            "pending",
+            json!({"measures": ["program-dispatch control pause"]}),
+            None,
+        );
+        let classification = classify(&paused);
+        assert_eq!(classification.queue, Queue::Escalated);
+        assert_eq!(classification.sub_status, SubStatus::Paused);
+        assert_eq!(classification.sub_status.label(), "paused");
+
+        let resumed = program_envelope(
+            "pending",
+            json!({"measures": ["program-dispatch control resume"]}),
+            None,
+        );
+        let classification = classify(&resumed);
+        assert_eq!(classification.queue, Queue::InFlight);
+        assert_eq!(classification.sub_status, SubStatus::Ratified);
     }
 
     #[test]
