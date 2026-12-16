@@ -31,8 +31,8 @@ The first runnable feature MUST provide passing `build`, `test`, and `lint` scri
 ### Participant and session bounds
 
 - Supported rehearsal durations are 5, 10, or 15 minutes; the default is 10 minutes.
-- A participant selects an integer-cent spend cap from 100 through 500 cents; the default is 300 cents. Session admission reserves exactly the selected cap.
-- The server computes and enforces time and spend. Browser clocks and client-supplied usage are never authoritative.
+- A participant selects a spend cap in whole dollars from **$1 through $5**; the default is **$3**. Every participant-facing view renders spend and limits in dollars. Session admission reserves exactly the selected dollar amount.
+- The server computes and enforces time and spend. Browser clocks and client-supplied usage are never authoritative. Internally, accounting converts dollar limits and charges to integer cents so comparison and rounding are exact; this representation is never participant-facing.
 - Warning state begins when either elapsed time reaches 80% of selected duration or trusted accrued plus attributable in-flight spend reaches 80% of the selected cap. Reservation by itself never causes a warning.
 - Cutoff occurs when selected duration or trusted spend cap is reached. Cutoff immediately revokes relay authority, stops active capture, enters safe end, and exposes settlement state.
 - Every provider charge and every modality ledger entry is represented in integer US cents and rounded upward independently. Summing fractional entries before rounding is forbidden.
@@ -99,7 +99,7 @@ Metrics cover readiness blocks, capture-before-readiness rejections, active sess
 
 ### Setup and activation
 
-1. The participant selects topic, optional preset, duration, spend cap, camera choice, and screen choice.
+1. The participant selects topic, optional preset, duration, a spend cap displayed in dollars, camera choice, and screen choice.
 2. The product displays capture, destination, provider-posture, and retention disclosures.
 3. The server verifies provider readiness for the selected duration plus settlement grace.
 4. Only a supported and fresh decision enables source controls.
@@ -111,7 +111,7 @@ Metrics cover readiness blocks, capture-before-readiness rejections, active sess
 
 1. The participant hears an audio interviewer and responds by microphone.
 2. Authorized optional context may inform follow-up questions; unsent or unavailable context is never represented as seen.
-3. The UI shows authoritative elapsed time, duration bound, trusted spend, spend cap, source state, warning state, connection state, and end action.
+3. The UI shows authoritative elapsed time, duration bound, trusted spend and spend cap in dollars, source state, warning state, connection state, and end action.
 4. At 80% time or trusted spend, warning is visible and announced accessibly.
 5. Participant end, cutoff, authorization loss, or terminal connection failure stops relay and capture before settlement.
 6. The UI displays ending, settling, settled, released, or blocked state without predicting success.
@@ -237,7 +237,7 @@ Every generated feature ticket MUST cite applicable requirement IDs from this ep
 - **AC-01 [P0-01, INV-01]:** No browser permission or media API invocation occurs unless canonical readiness is supported, fresh, bound, non-revoked, and sufficient for selected duration plus 5-minute settlement grace; 5-minute future skew and 24-hour maximum age are enforced by server time.
 - **AC-02 [P0-02, INV-02]:** Disclosure precedes enabled capture controls; microphone, camera, and screen are independent; genuine activation succeeds and synthetic activation is rejected in a real browser.
 - **AC-03 [P0-03, INV-03]:** Atomic post-resolution generation checks stop stale tracks, which never become active, visible, sampled, or relay-eligible.
-- **AC-04 [P0-04, INV-04]:** The in-memory repository is active-session authority; selected duration and integer-cent spend cap are server-enforced; all terminal authority changes stop capture and relay.
+- **AC-04 [P0-04, INV-04]:** The in-memory repository is active-session authority; selected duration and dollar-denominated spend cap are server-enforced; all terminal authority changes stop capture and relay.
 - **AC-05 [P0-05, INV-05]:** Each accepted lifecycle mutation atomically consumes one hashed capability and returns one successor; duplicate, malformed, expired, revoked, and cross-session use fail closed.
 - **AC-06 [P0-05, INV-06]:** Session-bound cookie recovery is read-only and non-consuming, returns current authoritative phase and chain head, and handles lost acknowledgements without mutation replay.
 - **AC-07 [P0-06, INV-04]:** Provider transport and reusable authority remain server-only; production adapter construction is exercised with mocked transport and cannot silently select the test adapter.
@@ -262,7 +262,7 @@ Every generated feature ticket MUST cite applicable requirement IDs from this ep
 - **AC-26 [P0-03, INV-02]:** Authenticated snapshot reconciliation occurs within 15 seconds and stops invalid tracks before further relay input.
 - **AC-27 [P0-01, INV-01]:** Dated primary-source provider facts support enabled behavior; unsupported or unverifiable behavior is disabled and conflicts escalate.
 - **AC-28 [P0-12, INV-12]:** Live outcomes can be recorded later using the committed schema and cannot be represented as completed by merge-time artifacts.
-- **AC-29 [P0-04, INV-11]:** Supported durations are exactly 5, 10, and 15 minutes; spend caps are 100 through 500 cents; defaults are 10 minutes and 300 cents; admission reserves exactly the selected cap.
+- **AC-29 [P0-04, INV-11]:** Supported durations are exactly 5, 10, and 15 minutes; participant-facing spend caps are exactly $1, $2, $3, $4, and $5; defaults are 10 minutes and $3; every participant-facing amount is rendered in dollars; admission reserves exactly the selected dollar amount.
 - **AC-30 [P0-08, INV-06]:** Ambiguous acknowledgement recovery never submits a consumed producer capability and never invents client lifecycle state.
 - **AC-31 [P0-09, INV-09]:** Evidence models accept valid statement, event, and transmitted-visual coaching and reject every declared invalid class.
 - **AC-32 [P0-10, INV-12]:** Validation documentation distinguishes deterministic merge evidence, pending live work, and later live outcomes without conflation.
