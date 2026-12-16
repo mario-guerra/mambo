@@ -2,10 +2,12 @@
 //!
 //! Source context contains path-sorted sections for request target files, with
 //! deterministic binary and head-truncation markers. `repomap.v2` is UTF-8 JSON
-//! with a `schema_version` and two path-sorted tiers. The repo-wide `skeleton`
-//! tier lists every walked file with `path`, `size_bytes`, and `language` (when
-//! an extractor supports it) — no symbol items — so the map stays O(file count)
-//! for the whole repository. The scope-only `detail` tier carries full symbol
+//! with a `schema_version` and two path-sorted tiers. The `skeleton` tier
+//! normally lists every walked file with `path`, `size_bytes`, and `language`
+//! (when an extractor supports it) — no symbol items — so the map stays O(file
+//! count) for the whole repository. Explicit clean-room requests scope both
+//! tiers to their declared paths so forbidden repository names and metadata
+//! never enter model context. The scope-only `detail` tier carries full symbol
 //! extraction, but only for files whose repo-relative path equals, or is under
 //! a directory named by, one of the request's declared target paths (the same
 //! path semantics `generate_source_context` applies). Empty declared paths mean
@@ -33,6 +35,9 @@ use tree_sitter::{Language, Node, Parser, Tree};
 
 pub const SCHEMA_VERSION: &str = "repomap.v2";
 pub const SOURCE_CONTEXT_SCHEMA_VERSION: &str = "source-context.v1";
+
+const CLEAN_ROOM_HEADING: &str = "## Clean-room declaration";
+const CLEAN_ROOM_PLANNING_RULE: &str = "Planning receives only this epic.";
 pub const MAP_EXCEEDS_CONTEXT_BUDGET: &str = "map-exceeds-context-budget";
 pub const SOURCE_FILE_LIMIT_BYTES: usize = 64 * 1024;
 pub const SOURCE_CONTEXT_LIMIT_BYTES: usize = 256 * 1024;
@@ -246,6 +251,19 @@ where
     I: IntoIterator<Item = P>,
     P: AsRef<Path>,
 {
+    generate_repomap_with_visibility(checkout, target_paths, context_budget_bytes, false)
+}
+
+fn generate_repomap_with_visibility<I, P>(
+    checkout: &Path,
+    target_paths: I,
+    context_budget_bytes: usize,
+    scope_skeleton: bool,
+) -> Result<SnapshotArtifact, SnapshotError>
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<Path>,
+{
     let scope = target_paths
         .into_iter()
         .map(|target| {
@@ -274,6 +292,9 @@ where
     let mut skipped_files = Vec::new();
     for path in paths {
         let relative = relative_path(checkout, &path);
+        if scope_skeleton && !in_scope(&relative, &scope) {
+            continue;
+        }
         if let Some(extractor) = extractors
             .iter()
             .find(|extractor| extractor.supports(&path))
@@ -482,16 +503,26 @@ pub fn run_context_snapshot_stage<E: StageEmitter>(
         let request: RequestEnvelope = serde_json::from_slice(
             &fs::read(&request_path).map_err(|error| SnapshotError::io(&request_path, error))?,
         )?;
-        let mut paths = request
+        let declared_paths = request
             .targets
             .iter()
             .filter_map(|target| target.paths.as_ref())
             .flatten()
             .cloned()
             .collect::<Vec<_>>();
-        paths.extend(baseline_context_paths(pinned_checkout)?);
-        let repomap = generate_repomap(pinned_checkout, &paths, context_budget_bytes)?;
-        let source_context = generate_source_context(pinned_checkout, paths, context_budget_bytes)?;
+        let clean_room = declares_clean_room(pinned_checkout, &declared_paths)?;
+        let mut context_paths = declared_paths.clone();
+        if !clean_room {
+            context_paths.extend(baseline_context_paths(pinned_checkout)?);
+        }
+        let repomap = generate_repomap_with_visibility(
+            pinned_checkout,
+            &context_paths,
+            context_budget_bytes,
+            clean_room,
+        )?;
+        let source_context =
+            generate_source_context(pinned_checkout, context_paths, context_budget_bytes)?;
         Ok::<_, SnapshotError>((repomap, source_context))
     })();
     match result {
@@ -531,9 +562,39 @@ pub fn run_context_snapshot_stage<E: StageEmitter>(
     }
 }
 
-/// Paths every planning snapshot includes regardless of declared targets:
-/// dependency manifests and the locked-file register. Target starvation on
-/// these facts caused verified planning-gate defects (E2-08).
+fn declares_clean_room(checkout: &Path, target_paths: &[String]) -> Result<bool, SnapshotError> {
+    let mut files = BTreeSet::new();
+    for target in target_paths {
+        let relative = clean_target_path(Path::new(target))?;
+        collect_target_files(checkout, &relative, &mut files)?;
+    }
+    for relative in files {
+        let is_markdown = relative
+            .extension()
+            .and_then(OsStr::to_str)
+            .is_some_and(|extension| matches!(extension, "md" | "markdown"));
+        if !is_markdown {
+            continue;
+        }
+        let path = checkout.join(relative);
+        match fs::read_to_string(&path) {
+            Ok(content)
+                if content.contains(CLEAN_ROOM_HEADING)
+                    && content.contains(CLEAN_ROOM_PLANNING_RULE) =>
+            {
+                return Ok(true);
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {}
+            Err(error) => return Err(SnapshotError::io(&path, error)),
+        }
+    }
+    Ok(false)
+}
+
+/// Paths every ordinary planning snapshot includes regardless of declared
+/// targets. Clean-room requests deliberately omit this baseline because their
+/// declaration makes the target document the sole planning input.
 fn baseline_context_paths(checkout: &Path) -> Result<Vec<String>, SnapshotError> {
     let mut paths = Vec::new();
     if checkout.join(".lockedfiles").is_file() {

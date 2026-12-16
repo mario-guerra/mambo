@@ -330,6 +330,80 @@ fn snapshot_stage_always_includes_manifests_and_locked_file_register() {
 }
 
 #[test]
+fn clean_room_stage_exposes_only_declared_product_authority() {
+    let temporary = TestDirectory::new();
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir_all(checkout.join("docs/epics")).expect("epic directory");
+    fs::create_dir_all(checkout.join("products/earlier-product")).expect("old product directory");
+    fs::write(
+        checkout.join("docs/epics/clean-room.md"),
+        "# Clean room\n\n## Clean-room declaration\n\nPlanning receives only this epic.\n",
+    )
+    .expect("clean-room epic");
+    fs::write(
+        checkout.join("products/earlier-product/secret.rs"),
+        "pub fn leaked_behavior() {}\n",
+    )
+    .expect("forbidden product source");
+    fs::write(checkout.join("Cargo.toml"), "[workspace]\n").expect("workspace manifest");
+    fs::write(checkout.join(".lockedfiles"), "contracts/schemas/*\n").expect("locked register");
+
+    let artifact_root = temporary.path().join("artifacts");
+    fs::create_dir(&artifact_root).expect("artifact root");
+    let request = request_bytes(&["docs/epics/clean-room.md"]);
+    let request_ref = sha256_artifact_ref(&request);
+    fs::write(
+        artifact_root.join(request_ref.trim_start_matches("sha256:")),
+        &request,
+    )
+    .expect("request artifact");
+    let mut contract_json: Value = serde_json::from_str(CONTEXT_CONTRACT).expect("contract JSON");
+    contract_json["inputs"][0]["artifact_ref"] = json!(request_ref);
+    let contract: StageContract = serde_json::from_value(contract_json).expect("typed contract");
+    let config = RunnerConfig {
+        artifact_root,
+        repository_root: checkout.clone(),
+    };
+    let mut emitter = RecordingEmitter::default();
+    let artifacts =
+        run_context_snapshot_stage(&config, &contract, &checkout, 1024 * 1024, &mut emitter)
+            .expect("clean-room snapshot succeeds");
+
+    let map: Value = serde_json::from_slice(&artifacts.repomap.bytes).expect("repomap JSON");
+    let skeleton_paths = map["skeleton"]
+        .as_array()
+        .expect("skeleton")
+        .iter()
+        .map(|entry| entry["path"].as_str().expect("path"))
+        .collect::<Vec<_>>();
+    assert_eq!(skeleton_paths, ["docs/epics/clean-room.md"]);
+    assert_eq!(
+        map["detail"].as_array().expect("detail").len(),
+        1,
+        "the declared epic remains available with detail"
+    );
+
+    let source = String::from_utf8(artifacts.source_context.bytes).expect("UTF-8 context");
+    assert!(source.contains("===== docs/epics/clean-room.md ====="));
+    for forbidden in [
+        "products/",
+        "earlier-product",
+        "secret.rs",
+        "Cargo.toml",
+        ".lockedfiles",
+    ] {
+        assert!(
+            !source.contains(forbidden),
+            "clean-room source leaked {forbidden}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&artifacts.repomap.bytes).contains(forbidden),
+            "clean-room repomap leaked {forbidden}"
+        );
+    }
+}
+
+#[test]
 fn git_metadata_directory_and_pointer_do_not_affect_artifact() {
     let temporary = TestDirectory::new();
     let checkout = temporary.path().join("checkout");
