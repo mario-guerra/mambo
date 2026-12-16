@@ -191,8 +191,11 @@ pub fn prd_instruction(budget_usd: f64) -> String {
          requirement MUST carry at least one binary acceptance criterion \
          (a `- [ ]` checkbox line or a MUST statement) before the next \
          requirement or section begins.\n\
-         - The document MUST state the program budget on a line of the exact \
-         form `Budget envelope: ${budget_usd:.2} USD`.\n\
+         - The document MUST state the program planning-run spend ceiling on a \
+         line of the exact form `Budget envelope: ${budget_usd:.2} USD`. This \
+         line is pipeline accounting metadata only; it does not replace or \
+         reinterpret product, feature, session, or delivery budgets from the \
+         epic, which MUST remain separately stated.\n\
          - NAMED INVARIANTS (optional section, strongly recommended): each \
          behavioral P0 requirement SHOULD yield at least one named \
          invariant — a single-sentence claim every layer below the PRD can \
@@ -216,15 +219,37 @@ pub fn prd_instruction(budget_usd: f64) -> String {
     )
 }
 
-/// Appends the deterministic PRD contract instruction to each pm-stage
-/// prompt while delegating accounting untouched.
+fn canonicalize_budget_envelope(document: &str, budget_usd: f64) -> String {
+    let budget_line = format!("Budget envelope: ${budget_usd:.2} USD");
+    let had_trailing_newline = document.ends_with('\n');
+    let mut lines = document
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("Budget envelope:"))
+        .collect::<Vec<_>>();
+    lines.dedup_by(|left, right| left.trim().is_empty() && right.trim().is_empty());
+    let insert_at = usize::from(lines.first().is_some_and(|line| line.starts_with('#')));
+    lines.insert(insert_at, &budget_line);
+    let mut canonical = lines.join("\n");
+    if had_trailing_newline || canonical.is_empty() {
+        canonical.push('\n');
+    }
+    canonical
+}
+
+/// Appends the deterministic PRD contract to authoring prompts and ensures the
+/// machine-owned budget metadata survives every probabilistic rewrite.
 struct PrdInstructionInvoker<'a, G> {
     inner: &'a mut G,
     instruction: String,
+    budget_usd: f64,
 }
 impl<G: GatewayInvoker> GatewayInvoker for PrdInstructionInvoker<'_, G> {
     fn invoke(&mut self, prompt: &str) -> Result<GatewayReply, InvocationFailure> {
-        self.inner.invoke(&format!("{prompt}{}", self.instruction))
+        let mut reply = self
+            .inner
+            .invoke(&format!("{prompt}{}", self.instruction))?;
+        reply.output = canonicalize_budget_envelope(&reply.output, self.budget_usd);
+        Ok(reply)
     }
 }
 impl<G: AccountedGatewayInvoker> AccountedGatewayInvoker for PrdInstructionInvoker<'_, G> {
@@ -271,15 +296,33 @@ pub async fn execute_program_stage<G: AccountedGatewayInvoker>(
         | ProgramStageName::Critique
         | ProgramStageName::Revise => {
             let name = request.name;
-            let result = workflow::execute_stage(
-                planning_view(&request),
-                gateway,
-                telemetry,
-                workflow_span,
-                request_ref,
-                store,
-            )
-            .await?;
+            let result = if name == ProgramStageName::Revise {
+                let budget_usd = request.program.budgets.cost_usd;
+                let mut invoker = PrdInstructionInvoker {
+                    inner: gateway,
+                    instruction: prd_instruction(budget_usd),
+                    budget_usd,
+                };
+                workflow::execute_stage(
+                    planning_view(&request),
+                    &mut invoker,
+                    telemetry,
+                    workflow_span,
+                    request_ref,
+                    store,
+                )
+                .await?
+            } else {
+                workflow::execute_stage(
+                    planning_view(&request),
+                    gateway,
+                    telemetry,
+                    workflow_span,
+                    request_ref,
+                    store,
+                )
+                .await?
+            };
             let mut artifacts = result.artifacts;
             // The frozen revise contract emits `plan.v1`; on the program
             // chain that document *is* the PRD, so the logical prd handle
@@ -439,6 +482,7 @@ async fn execute_pm_stage<G: AccountedGatewayInvoker>(
     let mut invoker = PrdInstructionInvoker {
         inner: gateway,
         instruction: prd_instruction(request.program.budgets.cost_usd),
+        budget_usd: request.program.budgets.cost_usd,
     };
     let accounted = compute_probabilistic_stage(&config, &contract, &mut invoker, &mut emitter)?;
     drop(staged);
@@ -1001,7 +1045,8 @@ mod tests {
     use super::{
         NAMED_INVARIANTS_EXAMPLE, PRD_ARTIFACT, PROGRAM_WORKFLOW_VERSION, ProgramFailedStage,
         ProgramMachine, ProgramRequest, ProgramStageExecutionResponse, ProgramStageExecutionResult,
-        load_pm_contract, prd_instruction, validate_terminal_program_envelope,
+        canonicalize_budget_envelope, load_pm_contract, prd_instruction,
+        validate_terminal_program_envelope,
     };
     use crate::workflow::TrustedRuntimeConfig;
     use chrono::Utc;
@@ -1425,6 +1470,19 @@ mod tests {
         for needle in ["Executive Summary", "Budget envelope: $40.00 USD", "P0"] {
             assert!(instruction.contains(needle), "instruction misses {needle}");
         }
+    }
+
+    #[test]
+    fn budget_metadata_is_canonicalized_after_probabilistic_rewrites() {
+        let rewritten = canonicalize_budget_envelope(
+            "# Product PRD\n\nBudget envelope: $75.00 USD\n\n## Executive Summary\nText\n",
+            5.0,
+        );
+        assert_eq!(
+            rewritten,
+            "# Product PRD\nBudget envelope: $5.00 USD\n\n## Executive Summary\nText\n"
+        );
+        assert_eq!(rewritten.matches("Budget envelope:").count(), 1);
     }
 
     /// MAMBO-3-62: the authoring contract documents the named-invariant

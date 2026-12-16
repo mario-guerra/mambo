@@ -66,8 +66,11 @@ pub fn prepare_program_submission(
              scoped by the epic brief included in the declared targets. The PRD must \
              honor the PM workflow contract: executive summary, problem statement, \
              user personas, user journeys, and prioritized feature requirements, with \
-             the epic's budget envelope restated verbatim. Flag any conflict with \
-             frozen contracts as an escalation rather than planning around it."
+             the epic's product budgets restated verbatim. The required `Budget envelope: \
+             ${budget:.2} USD` line records only this planning run's model-spend ceiling \
+             and does not replace any product, feature, session, or delivery budget. Flag \
+             any conflict with frozen contracts as an escalation rather than planning \
+             around it."
         ),
         "targets": [{"repo": env.repository_slug, "ref": pinned_commit, "paths": paths}],
         "outcome": format!("A ratified PRD for epic {title}"),
@@ -198,6 +201,12 @@ mod tests {
             serde_json::json!(["docs/epics/MAMBO-E-99.md"])
         );
         assert_eq!(prepared.envelope["budgets"]["cost_usd"], 12.0);
+        assert!(
+            prepared.envelope["purpose"]
+                .as_str()
+                .expect("purpose")
+                .contains("planning run's model-spend ceiling")
+        );
         fs::remove_dir_all(root).expect("remove fixture");
     }
 }
