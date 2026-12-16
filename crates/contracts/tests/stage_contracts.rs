@@ -306,23 +306,66 @@ fn execution_loop_routes_holds_to_fix_with_findings_memory() {
         review_outputs.contains(&"review-findings.v1"),
         "review must publish review-findings.v1"
     );
+    assert_eq!(review["verdict_spec"]["max_loops"], 3);
+    assert_eq!(review["budgets"]["cost_usd"], 10.0);
     let review_inputs = review["inputs"]
         .as_array()
         .expect("review declares inputs")
         .iter()
-        .filter_map(|input| input["artifact_ref"].as_str())
+        .map(|input| {
+            (
+                input["name"].as_str().expect("review input name"),
+                input["artifact_ref"].as_str().expect("review artifact ref"),
+            )
+        })
         .collect::<Vec<_>>();
-    for required in ["review-findings.v1", "patch-diff.v1"] {
+    for required in [
+        ("ticket", "ticket.v1"),
+        ("patch", "patch.v1"),
+        ("workspace", "workspace.v1"),
+        ("prior-findings", "review-findings.v1"),
+        ("fix-diff", "patch-diff.v1"),
+        ("verify-report", "verify-report.v1"),
+    ] {
         assert!(
             review_inputs.contains(&required),
-            "review must consume {required}"
+            "review must retain input {required:?}"
         );
     }
+    assert_eq!(
+        review["expected_outputs"]
+            .as_array()
+            .expect("review declares outputs"),
+        &[
+            serde_json::json!("review.v1"),
+            serde_json::json!("review-findings.v1")
+        ]
+    );
+
+    // Fix receives the closed findings/clause set and its recorded provenance;
+    // provenance-conditioned re-entry is enforced by the execution machine.
+    let fix = &contracts["fix"];
+    let fix_findings = fix["inputs"]
+        .as_array()
+        .expect("fix declares inputs")
+        .iter()
+        .find(|input| input["artifact_ref"] == "review-findings.v1")
+        .expect("fix declares findings input");
+    assert_eq!(fix_findings["name"], "findings");
+    assert_eq!(fix["verdict_spec"]["kind"], "report-only");
 
     // Test-failure routing is contract data, not a workflow-code constant.
     let test_stage = &contracts["test"];
     assert_eq!(test_stage["verdict_spec"]["kind"], "pass-fail");
     assert_eq!(test_stage["verdict_spec"]["route_on_hold"], "fix");
+    assert_eq!(test_stage["verdict_spec"]["max_loops"], 3);
+    assert!(
+        test_stage["inputs"]
+            .as_array()
+            .expect("test declares inputs")
+            .iter()
+            .any(|input| input["name"] == "test-command")
+    );
 
     // The generator and remediator never grade themselves; review judges.
     for author in ["code", "fix"] {

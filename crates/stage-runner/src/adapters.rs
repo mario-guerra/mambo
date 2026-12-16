@@ -444,6 +444,26 @@ pub fn build_instructions(
         }
         _ => {}
     }
+    match stage_name {
+        "review" => instructions.push_str(
+            "\n## Review governance (v2)\n\
+             Every BLOCKING finding MUST carry a `basis_ref` citing one of: a \
+             ratified intent, a ticket requirement, a frozen invariant, or a \
+             probe-fidelity obligation. A finding without a basis is \
+             NON-BLOCKING and is auto-proposed as a bar clause for the next \
+             ratification cycle. There is one blocking round: the verify-fix \
+             re-pass re-examines ONLY the previously cited findings, as a \
+             closed set, and MUST introduce no new blocking findings.\n",
+        ),
+        "fix" => instructions.push_str(
+            "\n## Fix re-entry contract (v2)\n\
+             The fix round receives the findings or failing-clause set that \
+             caused it together with its provenance: `review`, `verify`, or \
+             `test`. A QA-provenance (`test`) fix re-enters `verify` and then \
+             QA directly, never `review`.\n",
+        ),
+        _ => {}
+    }
     if stage_name == "fix" {
         instructions.push_str(
             "\n## Finding brief (required)\nAddress each handed review finding \
@@ -1118,6 +1138,50 @@ mod tests {
                 "test"
             ]
         );
+    }
+
+    #[test]
+    fn v2_review_and_fix_instructions_state_governance_contracts() {
+        let no_findings = BTreeMap::new();
+        let review = build_instructions("review", "SKILL", &[], "base", &no_findings, None);
+        for required in [
+            "BLOCKING finding",
+            "`basis_ref`",
+            "ratified intent",
+            "ticket requirement",
+            "frozen invariant",
+            "probe-fidelity obligation",
+            "NON-BLOCKING",
+            "auto-proposed as a bar clause",
+            "one blocking round",
+            "verify-fix",
+            "ONLY the previously cited findings",
+            "closed set",
+            "no new blocking findings",
+        ] {
+            assert!(
+                review.contains(required),
+                "review instructions missing {required:?}"
+            );
+        }
+
+        let fix = build_instructions("fix", "SKILL", &[], "base", &no_findings, None);
+        for required in [
+            "findings or failing-clause set",
+            "`review`, `verify`, or `test`",
+            "QA-provenance (`test`)",
+            "`verify` and then QA directly",
+            "never `review`",
+        ] {
+            assert!(
+                fix.contains(required),
+                "fix instructions missing {required:?}"
+            );
+        }
+
+        let test = build_instructions("test", "SKILL", &[], "base", &no_findings, None);
+        assert!(!test.contains("Review governance (v2)"));
+        assert!(!test.contains("Fix re-entry contract (v2)"));
     }
 
     #[test]

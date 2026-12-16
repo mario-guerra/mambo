@@ -6,16 +6,16 @@
   "kind": "deterministic",
   "inputs": [
     {
+      "name": "test-command",
+      "artifact_ref": "test-command.v2"
+    },
+    {
       "name": "workspace",
       "artifact_ref": "workspace.v1"
     },
     {
       "name": "patch",
       "artifact_ref": "patch.v1"
-    },
-    {
-      "name": "test-command",
-      "artifact_ref": "test-command.v2"
     }
   ],
   "expected_outputs": [
