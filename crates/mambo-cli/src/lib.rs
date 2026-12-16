@@ -486,6 +486,21 @@ enum ProgramCommand {
         /// Program request UUID.
         request_id: String,
     },
+    /// Amend a seam edge on a parked or escalated program without
+    /// replanning (MAMBO-V2-05): record that <FROM> depends on <TO>. The
+    /// amendment is an operator-verb evidence record the next derivation
+    /// folds over the ratified edges; the ratified manifest stays frozen.
+    AmendEdge {
+        /// Program request UUID.
+        request_id: String,
+        /// The member that depends (the seam consumer).
+        from: String,
+        /// The member depended upon (the seam provider).
+        to: String,
+        /// Remove the recorded edge instead of adding it.
+        #[arg(long)]
+        remove: bool,
+    },
 }
 
 /// The `mambo merge` subcommands (SALSA-3-26). The default form — no
@@ -881,6 +896,12 @@ pub fn cli_main() -> ExitCode {
             Some(ProgramCommand::Resume { request_id }) => {
                 program_queue::program_resume_command(&request_id)
             }
+            Some(ProgramCommand::AmendEdge {
+                request_id,
+                from,
+                to,
+                remove,
+            }) => program_queue::program_amend_edge_command(&request_id, &from, &to, remove),
             None => match epic_file {
                 Some(epic_file) => {
                     program::program_command(&epic_file, &paths, budget_usd, no_watch)
@@ -888,7 +909,7 @@ pub fn cli_main() -> ExitCode {
                 None => {
                     eprintln!(
                         "program failed: provide an epic markdown file to submit, or a \
-                         subcommand (show, publish, dispatch, pause, resume)"
+                         subcommand (show, publish, dispatch, pause, resume, amend-edge)"
                     );
                     ExitCode::FAILURE
                 }

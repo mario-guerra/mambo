@@ -45,7 +45,13 @@ use orchestration::decomposition::{
 };
 use orchestration::program_authority::{ProgramAuthority, authority_measure};
 use orchestration::program_dispatch::driver::{
-    DispatchState, program_dispatch_step, program_queue_view, record_control,
+    DispatchState, SessionGrantOutcome, program_dispatch_step, program_queue_view,
+    record_amend_edge, record_control, record_session_grant,
+};
+use orchestration::program_dispatch::facts::assemble_program_dispatch_facts;
+use orchestration::program_dispatch::feature_sessions::{
+    EdgeAmendment, EdgeAmendmentAction, SessionCheckpoint, SessionClauseState,
+    parse_session_checkpoint,
 };
 use orchestration::program_dispatch::{
     DispatchControl, derive_member_planning_request_id, lineage_measure,
@@ -692,6 +698,188 @@ async fn an_escalated_member_contains_its_dependents_while_d_proceeds() {
         view.in_flight.map(|(member, _)| member),
         Some("FIX-337-D".to_owned()),
         "the independent subtree is what moved"
+    );
+    harness.teardown().await;
+}
+
+fn fixture_checkpoint() -> SessionCheckpoint {
+    SessionCheckpoint {
+        publication_branch: "mambo/FIX-337-A/take-1".to_owned(),
+        continuity_ledger_digest: "sha256:fixtureledger".to_owned(),
+        clauses: vec![
+            SessionClauseState {
+                clause: "root-builds".to_owned(),
+                state: "met".to_owned(),
+            },
+            SessionClauseState {
+                clause: "root-tested".to_owned(),
+                state: "unmet".to_owned(),
+            },
+        ],
+    }
+}
+
+/// MAMBO-V2-05 AC2 (grant half, through the real chain): within the
+/// program-ratified ceiling the engine grants and records the session
+/// sub-envelope raise — an evidence record carrying the grant measure and
+/// the standing-authority approval entry — WITHOUT parking, and the next
+/// facts assembly reads the raise back into the member's sub-envelope.
+#[tokio::test]
+#[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
+async fn a_session_grant_inside_the_ceiling_records_a_raise_without_parking() {
+    let harness = DisposableStore::create().await;
+    let program_id = ratified_program(&harness.writer, 200.0, 5.0).await;
+
+    let outcome = record_session_grant(
+        &harness.writer,
+        &harness.store,
+        program_id,
+        "FIX-337-A",
+        25.0,
+        &fixture_checkpoint(),
+    )
+    .await
+    .expect("grant lane derives");
+    let SessionGrantOutcome::Granted {
+        new_sub_envelope_usd,
+        ..
+    } = outcome
+    else {
+        panic!("a raise inside the ceiling must grant, got {outcome:?}");
+    };
+    assert!((new_sub_envelope_usd - 30.0).abs() < f64::EPSILON);
+
+    let records = EvidenceStore::new(harness.writer.clone())
+        .get_by_request_id(&program_id.to_string())
+        .await
+        .expect("chain reads");
+    let newest: ProgramEvidenceEnvelope =
+        serde_json::from_slice(&records.last().expect("grant record").envelope)
+            .expect("program-evidence shaped");
+    assert_eq!(newest.outcome.status, OutcomeStatus::Accepted, "no park");
+    assert!(newest.outcome.escalation.is_none(), "no park");
+    let approvals = newest.approvals.expect("grant carries an approval entry");
+    let grant = approvals
+        .iter()
+        .find(|approval| approval.gate == "session-sub-envelope")
+        .expect("the standing-authority grant approval");
+    assert_eq!(grant.approver, APPROVER);
+
+    let context = assemble_program_dispatch_facts(&harness.writer, &harness.store, program_id)
+        .await
+        .expect("facts assemble");
+    assert!(
+        (context.facts.session_sub_envelope_usd("FIX-337-A") - 30.0).abs() < f64::EPSILON,
+        "the recorded raise reads back into the sub-envelope"
+    );
+    harness.teardown().await;
+}
+
+/// MAMBO-V2-05 AC2 (ceiling half, through the real chain): a raise the
+/// program-ratified ceiling cannot cover parks the session, and the park
+/// record carries the publication branch, the continuity ledger, and the
+/// per-clause state.
+#[tokio::test]
+#[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
+async fn a_ceiling_raise_parks_with_the_checkpoint_preserved() {
+    let harness = DisposableStore::create().await;
+    let program_id = ratified_program(&harness.writer, 200.0, 5.0).await;
+    let checkpoint = fixture_checkpoint();
+
+    let outcome = record_session_grant(
+        &harness.writer,
+        &harness.store,
+        program_id,
+        "FIX-337-A",
+        500.0,
+        &checkpoint,
+    )
+    .await
+    .expect("grant lane derives");
+    assert!(
+        matches!(outcome, SessionGrantOutcome::ParkedAtCeiling { .. }),
+        "a raise past the ceiling parks, got {outcome:?}"
+    );
+
+    let records = EvidenceStore::new(harness.writer.clone())
+        .get_by_request_id(&program_id.to_string())
+        .await
+        .expect("chain reads");
+    let newest: ProgramEvidenceEnvelope =
+        serde_json::from_slice(&records.last().expect("park record").envelope)
+            .expect("program-evidence shaped");
+    assert_eq!(newest.outcome.status, OutcomeStatus::Escalated);
+    assert!(newest.outcome.escalation.is_some(), "a park escalates");
+    let measures = newest.outcome.measures.expect("park measures");
+    assert!(
+        measures
+            .iter()
+            .any(|measure| measure.contains("session-ceiling")),
+        "the park names its code: {measures:?}"
+    );
+    let preserved = parse_session_checkpoint("FIX-337-A", &measures)
+        .expect("the park record carries the checkpoint");
+    assert_eq!(preserved, checkpoint);
+    harness.teardown().await;
+}
+
+/// MAMBO-V2-05 AC3 (through the real chain): `amend-edge` on a parked
+/// program round-trips as an operator-verb evidence record — the recorded
+/// measure folds into the edges the next facts assembly derives from,
+/// without touching the ratified manifest.
+#[tokio::test]
+#[ignore = "requires explicit disposable PostgreSQL credentials; never targets the factory database"]
+async fn amend_edge_round_trips_as_an_evidence_record_on_a_parked_program() {
+    let harness = DisposableStore::create().await;
+    // Envelope smaller than the first member's budget: the program parks
+    // on the budget envelope, which makes it amend-edge eligible.
+    let program_id = ratified_program(&harness.writer, 1.0, 5.0).await;
+
+    let amendment = EdgeAmendment {
+        action: EdgeAmendmentAction::Add,
+        from: "FIX-337-D".to_owned(),
+        to: "FIX-337-A".to_owned(),
+    };
+    let (seq, remaining) = record_amend_edge(
+        &harness.writer,
+        &harness.store,
+        program_id,
+        amendment.clone(),
+    )
+    .await
+    .expect("amend-edge records");
+    assert!(
+        remaining.is_none(),
+        "no feature tickets, so no seam conflict"
+    );
+
+    let records = EvidenceStore::new(harness.writer.clone())
+        .get_by_request_id(&program_id.to_string())
+        .await
+        .expect("chain reads");
+    let recorded = records
+        .iter()
+        .find(|record| record.seq == seq)
+        .expect("the amendment's evidence record");
+    let envelope: ProgramEvidenceEnvelope =
+        serde_json::from_slice(&recorded.envelope).expect("program-evidence shaped");
+    let measures = envelope.outcome.measures.expect("amendment measure");
+    let round_tripped = measures
+        .iter()
+        .find_map(|measure| EdgeAmendment::parse(measure))
+        .expect("the measure parses back");
+    assert_eq!(round_tripped, amendment);
+
+    let context = assemble_program_dispatch_facts(&harness.writer, &harness.store, program_id)
+        .await
+        .expect("facts assemble");
+    assert!(
+        context
+            .facts
+            .edges
+            .iter()
+            .any(|edge| edge.from == "FIX-337-D" && edge.to == "FIX-337-A"),
+        "the recorded amendment folds into the derived edges"
     );
     harness.teardown().await;
 }

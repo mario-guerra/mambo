@@ -18,7 +18,7 @@ use std::path::Path;
 use artifact_store::ArtifactStore;
 use chrono::Utc;
 use contracts::{
-    AcceptanceBasis, EscalationRecord, EvidenceOutcome, OutcomeStatus,
+    AcceptanceBasis, EscalationRecord, EvidenceApprovalV1, EvidenceOutcome, OutcomeStatus,
     PROGRAM_EVIDENCE_SCHEMA_VERSION, PolicyDecisionValue, ProgramEvidenceEnvelope,
     REQUEST_SCHEMA_VERSION, RequestBudgets, RequestEnvelope, RequestRisk, RequestType, Requester,
     RiskTier,
@@ -29,9 +29,15 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::facts::{ProgramDispatchContext, assemble_program_dispatch_facts};
+use super::feature_sessions::{
+    EdgeAmendment, EdgeAmendmentAction, SESSION_GRANT_GATE, SessionCheckpoint,
+    SessionGrantDecision, apply_edge_amendments, check_program_seams, derive_session_grant,
+    session_checkpoint_measures, session_grant_measure,
+};
 use super::{
     DispatchControl, PARK_MEASURE_PREFIX, PROGRAM_DISPATCH_GATE, ParkReason,
-    ProgramDispatchDecision, derive, derive_queue, lineage_measure, park_measure,
+    ProgramDispatchDecision, ProgramDispatchRefusal, derive, derive_queue, lineage_measure,
+    park_measure,
 };
 use crate::DurablePlanRequest;
 use crate::autonomy::{self, AutonomyStep};
@@ -968,6 +974,192 @@ pub async fn record_control(
     Ok((seq, effective))
 }
 
+/// Records an operator seam-edge amendment on a parked/escalated program
+/// (MAMBO-V2-05 `amend-edge`, spec §3/§6): a discovered seam becomes a
+/// recorded edge without replanning. Fail-closed eligibility: the program
+/// must be parked, escalated, or refused on a seam conflict — a healthy
+/// program's ratified edges are not operator-editable. The amendment is
+/// an operator-verb evidence record whose measure the next facts assembly
+/// folds over the ratified edges; the manifest itself stays frozen.
+/// Returns the appended record's seq and the seam conflict that REMAINS
+/// after the amendment, when one does.
+pub async fn record_amend_edge(
+    pool: &sqlx::PgPool,
+    artifacts: &ArtifactStore,
+    program_id: Uuid,
+    amendment: EdgeAmendment,
+) -> Result<(i64, Option<String>), String> {
+    let context = assemble_program_dispatch_facts(pool, artifacts, program_id).await?;
+    let facts = &context.facts;
+    for endpoint in [&amendment.from, &amendment.to] {
+        if !facts
+            .authority
+            .members
+            .iter()
+            .any(|member| member.id == *endpoint)
+        {
+            return Err(format!(
+                "amend-edge endpoint {endpoint} is not enumerated by the ratified authority"
+            ));
+        }
+    }
+    if amendment.from == amendment.to {
+        return Err(format!(
+            "amend-edge refuses the self-edge {0} -> {0}",
+            amendment.from
+        ));
+    }
+    let eligible = match derive(facts) {
+        Err(ProgramDispatchRefusal::SeamConflict(_)) => true,
+        Err(refusal) => return Err(refusal.to_string()),
+        Ok(ProgramDispatchDecision::Park { .. }) => true,
+        Ok(_) => false,
+    };
+    if !eligible {
+        return Err(format!(
+            "program {program_id} is neither parked nor seam-refused; amend-edge is an \
+             escalation repair verb, not a live-program editor"
+        ));
+    }
+    let amended = apply_edge_amendments(facts.edges.clone(), [amendment.clone()]);
+    if amendment.action == EdgeAmendmentAction::Add
+        && super::feature_sessions::depends_transitively(&amended, &amendment.to, &amendment.from)
+    {
+        return Err(format!(
+            "amend-edge add {} -> {} would make the ratified DAG cyclic",
+            amendment.from, amendment.to
+        ));
+    }
+    let remaining = check_program_seams(&facts.feature_tickets, &amended)
+        .err()
+        .map(|conflict| conflict.to_string());
+    let seq = append_program_record(
+        pool,
+        &context,
+        OutcomeStatus::Pending,
+        None,
+        Some(vec![amendment.measure()]),
+        None,
+    )
+    .await?;
+    Ok((seq, remaining))
+}
+
+/// The engine-native session grant lane (ADR-0015 R2, standing policy):
+/// derives and records one session sub-envelope raise for a feature
+/// session. Within the program-ratified ceiling the raise is GRANTED and
+/// recorded — an approvals-array entry exercising the ratified standing
+/// authority plus a grant measure, following the v1 plan-grant record
+/// shape — WITHOUT parking. At the ceiling the session checkpoints and
+/// parks: the park record carries the publication branch, the continuity
+/// ledger digest, and the per-clause state, so the operator's
+/// raise-and-resume continues exactly where the session stopped.
+pub async fn record_session_grant(
+    pool: &sqlx::PgPool,
+    artifacts: &ArtifactStore,
+    program_id: Uuid,
+    member_id: &str,
+    raise_usd: f64,
+    checkpoint: &SessionCheckpoint,
+) -> Result<SessionGrantOutcome, String> {
+    let context = assemble_program_dispatch_facts(pool, artifacts, program_id).await?;
+    let facts = &context.facts;
+    if !facts
+        .authority
+        .members
+        .iter()
+        .any(|member| member.id == member_id)
+    {
+        return Err(format!(
+            "member {member_id} is not enumerated by the ratified authority"
+        ));
+    }
+    let sub_envelope_usd = facts.session_sub_envelope_usd(member_id);
+    let ceiling_usd = facts.effective_envelope_usd();
+    match derive_session_grant(sub_envelope_usd, raise_usd, facts.spent_usd, ceiling_usd) {
+        SessionGrantDecision::Grant {
+            new_sub_envelope_usd,
+        } => {
+            let approval = EvidenceApprovalV1 {
+                gate: SESSION_GRANT_GATE.to_owned(),
+                // The grant exercises the standing authority the operator
+                // ratified (ADR-0015 R2): the approver of record and the
+                // ratified digest, not a fresh human decision.
+                approver: facts.authority.approver.clone(),
+                approved_digest: facts.authority.approved_digest.clone(),
+                granted_at: Utc::now(),
+            };
+            let seq = append_program_record_with_approval(
+                pool,
+                &context,
+                OutcomeStatus::Accepted,
+                Some(vec![AcceptanceBasis::HumanVerdict]),
+                Some(vec![session_grant_measure(
+                    member_id,
+                    raise_usd,
+                    new_sub_envelope_usd,
+                )]),
+                None,
+                Some(approval),
+            )
+            .await?;
+            Ok(SessionGrantOutcome::Granted {
+                evidence_seq: seq,
+                new_sub_envelope_usd,
+            })
+        }
+        SessionGrantDecision::ParkAtCeiling {
+            sub_envelope_usd,
+            raise_usd,
+            spent_usd,
+            ceiling_usd,
+        } => {
+            let reason = ParkReason::SessionCeiling {
+                member_id: member_id.to_owned(),
+                sub_envelope_usd,
+                raise_usd,
+                spent_usd,
+                ceiling_usd,
+                checkpoint: checkpoint.clone(),
+            };
+            let mut measures = vec![park_measure(&reason)];
+            measures.extend(session_checkpoint_measures(member_id, checkpoint)?);
+            let detail = reason.detail();
+            let seq = append_program_record(
+                pool,
+                &context,
+                OutcomeStatus::Escalated,
+                None,
+                Some(measures),
+                Some(EscalationRecord {
+                    gate: PROGRAM_DISPATCH_GATE.to_owned(),
+                    iterations: 1,
+                    defects: vec![detail.clone()],
+                }),
+            )
+            .await?;
+            Ok(SessionGrantOutcome::ParkedAtCeiling {
+                evidence_seq: seq,
+                detail,
+            })
+        }
+    }
+}
+
+/// What [`record_session_grant`] did: granted and recorded, or parked at
+/// the program-ratified ceiling with the checkpoint preserved.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SessionGrantOutcome {
+    Granted {
+        evidence_seq: i64,
+        new_sub_envelope_usd: f64,
+    },
+    ParkedAtCeiling {
+        evidence_seq: i64,
+        detail: String,
+    },
+}
+
 /// The newest park measure on the program chain, if the chain carries one
 /// more recently than any lineage narration.
 async fn latest_park_measure(
@@ -1036,6 +1228,31 @@ async fn append_program_record(
     measures: Option<Vec<String>>,
     escalation: Option<EscalationRecord>,
 ) -> Result<i64, String> {
+    append_program_record_with_approval(
+        pool,
+        context,
+        status,
+        acceptance_basis,
+        measures,
+        escalation,
+        None,
+    )
+    .await
+}
+
+/// [`append_program_record`] plus one extra approvals-array entry — the
+/// engine-native grant lane (ADR-0015 R2) records each session
+/// sub-envelope grant as an approval exercising the ratified standing
+/// authority, following the v1 plan-grant record shape.
+async fn append_program_record_with_approval(
+    pool: &sqlx::PgPool,
+    context: &ProgramDispatchContext,
+    status: OutcomeStatus,
+    acceptance_basis: Option<Vec<AcceptanceBasis>>,
+    measures: Option<Vec<String>>,
+    escalation: Option<EscalationRecord>,
+    extra_approval: Option<EvidenceApprovalV1>,
+) -> Result<i64, String> {
     let evidence = EvidenceStore::new(pool.clone());
     let key = context.facts.program_id.to_string();
     let records = evidence
@@ -1046,7 +1263,14 @@ async fn append_program_record(
     let latest = history
         .last()
         .ok_or_else(|| format!("program {key} carries no program-evidence record"))?;
-    let envelope = dispatch_event_envelope(latest, status, acceptance_basis, measures, escalation);
+    let mut envelope =
+        dispatch_event_envelope(latest, status, acceptance_basis, measures, escalation);
+    if let Some(approval) = extra_approval {
+        envelope
+            .approvals
+            .get_or_insert_with(Vec::new)
+            .push(approval);
+    }
     let bytes = serde_json::to_vec(&envelope)
         .map_err(|error| format!("dispatch envelope could not be encoded: {error}"))?;
     let (seq, _) = evidence

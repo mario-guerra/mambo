@@ -45,6 +45,13 @@ confirm = true
 min_tier = "human"
 confirm = true
 
+# amend_edge (MAMBO-V2-05): records a seam-edge amendment on a parked or
+# escalated program without replanning. A plan-shape ruling, so it is
+# human-tier; it is append-only evidence, so no confirm token.
+[verbs.amend_edge]
+min_tier = "human"
+confirm = false
+
 [agent_ceilings]
 # Maximum review-loop grants an operator-agent/* principal may attach
 # to a single dispatch_execution or resolve_escalation call.

@@ -25,6 +25,9 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use super::board::{BoardPosition, TakeFacts, position_for_decision};
+use super::feature_sessions::{
+    EdgeAmendment, ProgramFeatureTicket, apply_edge_amendments, parse_session_grant_measure,
+};
 use super::{
     DispatchControl, MemberLineage, MemberLineageState, ProgramDispatchFacts,
     parse_lineage_measure, parse_park_measure,
@@ -36,9 +39,10 @@ use crate::decomposition::{
 use crate::execution::closure::{
     self, ClosureDecision, EscalationDisposition, MemberExecution, MemberOutcome,
 };
+use crate::execution::tickets::validate_feature_ticket;
 use crate::plan_resume::{REVISION_BASIS_PREFIX, plan_rejection_resumable};
 use crate::program_authority::{
-    PlanApprovalResolution, load_chain_authority, resolve_member_plan_approval,
+    PlanApprovalResolution, ProgramAuthority, load_chain_authority, resolve_member_plan_approval,
 };
 
 /// The measure the merge engine stamps on a performed merge. Matched as a
@@ -275,11 +279,33 @@ pub async fn assemble_program_dispatch_facts(
                  `mambo program approve-dag` before dispatch"
             )
         })?;
-    let edges = load_ratified_edges(artifacts, &authority.approved_digest).await?;
+    let tree_index = load_ratified_tree_index(artifacts, &authority.approved_digest).await?;
+    let ratified_edges = ratified_edges_from_index(artifacts, &tree_index).await?;
+    let feature_tickets = load_feature_tickets(artifacts, &tree_index, &authority).await;
     let program = recover_program_envelope(&records, artifacts).await?;
     let target_refs = chain_target_refs(&records)?;
 
     let measures = chain_measures(&records);
+    // Recorded operator seam-edge amendments fold over the ratified edges
+    // in chain order (MAMBO-V2-05 `amend-edge`): the manifest stays
+    // frozen; the amendments are evidence.
+    let edges = apply_edge_amendments(
+        ratified_edges,
+        measures
+            .iter()
+            .flatten()
+            .filter_map(|measure| EdgeAmendment::parse(measure)),
+    );
+    // Engine-native session sub-envelope raises (ADR-0015 R2), summed per
+    // member off the chain's recorded grant measures.
+    let mut session_grants: BTreeMap<String, f64> = BTreeMap::new();
+    for (member_id, raise_usd, _) in measures
+        .iter()
+        .flatten()
+        .filter_map(|measure| parse_session_grant_measure(measure))
+    {
+        *session_grants.entry(member_id).or_insert(0.0) += raise_usd;
+    }
     let paused = measures
         .iter()
         .flatten()
@@ -441,6 +467,8 @@ pub async fn assemble_program_dispatch_facts(
             paused,
             retry_grants: chain_park_grants(&records, "retry-exhausted"),
             budget_grants: chain_park_grants(&records, "budget-envelope"),
+            feature_tickets,
+            session_grants,
         },
         program,
         target_refs,
@@ -455,13 +483,13 @@ pub async fn assemble_program_dispatch_facts(
     })
 }
 
-/// Loads the ratified DAG's dependency edges through the digest-verifying
-/// store path the Gate D approval was bound to: the approved
-/// `decomposition-tree.v1` index names the manifest's exact bytes.
-pub async fn load_ratified_edges(
+/// Loads the ratified `decomposition-tree.v1` index the Gate D approval
+/// was bound to — the digest-verifying root every ratified file (DAG
+/// manifest, member tickets) is read through.
+async fn load_ratified_tree_index(
     artifacts: &ArtifactStore,
     approved_digest: &str,
-) -> Result<Vec<DagEdge>, String> {
+) -> Result<DecompositionTreeIndex, String> {
     let index_bytes = artifacts
         .get(approved_digest)
         .await
@@ -476,10 +504,19 @@ pub async fn load_ratified_edges(
             index.schema_version
         ));
     }
+    Ok(index)
+}
+
+/// The ratified DAG's dependency edges, read through an already-verified
+/// tree index.
+async fn ratified_edges_from_index(
+    artifacts: &ArtifactStore,
+    index: &DecompositionTreeIndex,
+) -> Result<Vec<DagEdge>, String> {
     let manifest_ref = index
         .files
         .get(DAG_MANIFEST_PATH)
-        .ok_or_else(|| format!("tree index {approved_digest} does not name {DAG_MANIFEST_PATH}"))?;
+        .ok_or_else(|| format!("tree index does not name {DAG_MANIFEST_PATH}"))?;
     let manifest_bytes = artifacts
         .get(manifest_ref)
         .await
@@ -488,6 +525,47 @@ pub async fn load_ratified_edges(
     let manifest: ProgramDagManifest = serde_json::from_slice(&manifest_bytes.content)
         .map_err(|error| format!("stored program-dag manifest is invalid: {error}"))?;
     Ok(manifest.edges)
+}
+
+/// Loads the ratified DAG's dependency edges through the digest-verifying
+/// store path the Gate D approval was bound to: the approved
+/// `decomposition-tree.v1` index names the manifest's exact bytes.
+pub async fn load_ratified_edges(
+    artifacts: &ArtifactStore,
+    approved_digest: &str,
+) -> Result<Vec<DagEdge>, String> {
+    let index = load_ratified_tree_index(artifacts, approved_digest).await?;
+    ratified_edges_from_index(artifacts, &index).await
+}
+
+/// Loads the program's ratified feature tickets off the approved tree,
+/// all-or-nothing: every authority member's ratified ticket must exist in
+/// the tree and parse as a feature ticket (MAMBO-V2-04's pinned sections),
+/// otherwise the result is empty — a pre-v2 program whose members are not
+/// feature-shaped, for which the seam check is vacuous. A v2 planner
+/// output that fails here fails at admission long before dispatch.
+async fn load_feature_tickets(
+    artifacts: &ArtifactStore,
+    index: &DecompositionTreeIndex,
+    authority: &ProgramAuthority,
+) -> Vec<ProgramFeatureTicket> {
+    let mut tickets = Vec::with_capacity(authority.members.len());
+    for member in &authority.members {
+        let Some(ticket_ref) = index.files.get(&member.path) else {
+            return Vec::new();
+        };
+        let Ok(Some(bytes)) = artifacts.get(ticket_ref).await else {
+            return Vec::new();
+        };
+        let Ok(ticket) = validate_feature_ticket(&bytes.content) else {
+            return Vec::new();
+        };
+        tickets.push(ProgramFeatureTicket {
+            member_id: member.id.clone(),
+            ticket,
+        });
+    }
+    tickets
 }
 
 /// The program request — and with it the epic envelope every dispatch is
@@ -1011,6 +1089,7 @@ pub fn latest_status(records: &[EvidenceRecord]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::feature_sessions::session_grant_measure;
     use super::*;
     use evidence::EvidenceRecord;
 
@@ -1031,6 +1110,98 @@ mod tests {
             asserted_plan_digest: "sha256:plan".to_owned(),
             outcome,
         }
+    }
+
+    /// AC3 (MAMBO-V2-05): an `amend-edge` operator verb round-trips as an
+    /// evidence record — the recorded measure parses back and the facts
+    /// fold applies it over the ratified edges in chain order, exactly as
+    /// the live assembly does.
+    #[test]
+    fn amend_edge_round_trips_as_an_evidence_record_and_folds_into_edges() {
+        use super::super::feature_sessions::{EdgeAmendment, EdgeAmendmentAction};
+        let amendment = EdgeAmendment {
+            action: EdgeAmendmentAction::Add,
+            from: "FEAT-02".to_owned(),
+            to: "FEAT-01".to_owned(),
+        };
+        let records = vec![
+            record(1, serde_json::json!({"outcome": {"status": "pending"}})),
+            record(
+                2,
+                serde_json::json!({"outcome": {
+                    "status": "pending",
+                    "measures": [amendment.measure()],
+                }}),
+            ),
+        ];
+        let measures = chain_measures(&records);
+        let recovered: Vec<EdgeAmendment> = measures
+            .iter()
+            .flatten()
+            .filter_map(|measure| EdgeAmendment::parse(measure))
+            .collect();
+        assert_eq!(recovered, vec![amendment.clone()]);
+        let edges = apply_edge_amendments(
+            vec![DagEdge {
+                from: "FEAT-03".to_owned(),
+                to: "FEAT-01".to_owned(),
+            }],
+            recovered,
+        );
+        assert_eq!(edges.len(), 2);
+        assert_eq!(edges[1].from, "FEAT-02");
+        assert_eq!(edges[1].to, "FEAT-01");
+
+        // A later remove record folds after the add, in chain order.
+        let remove = EdgeAmendment {
+            action: EdgeAmendmentAction::Remove,
+            ..amendment
+        };
+        let records = vec![record(
+            3,
+            serde_json::json!({"outcome": {"status": "pending", "measures": [remove.measure()]}}),
+        )];
+        let edges = apply_edge_amendments(
+            edges,
+            chain_measures(&records)
+                .iter()
+                .flatten()
+                .filter_map(|measure| EdgeAmendment::parse(measure)),
+        );
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].from, "FEAT-03");
+    }
+
+    /// Session sub-envelope grants read back off the chain's recorded
+    /// grant measures, summed per member — the ADR-0015 R2 lane's durable
+    /// half, exactly as the live assembly sums them.
+    #[test]
+    fn session_grants_read_back_summed_per_member() {
+        let records = vec![
+            record(
+                1,
+                serde_json::json!({"outcome": {
+                    "status": "accepted",
+                    "measures": [session_grant_measure("FEAT-01", 25.0, 100.0)],
+                }}),
+            ),
+            record(
+                2,
+                serde_json::json!({"outcome": {
+                    "status": "accepted",
+                    "measures": [session_grant_measure("FEAT-01", 10.0, 110.0)],
+                }}),
+            ),
+        ];
+        let mut session_grants: BTreeMap<String, f64> = BTreeMap::new();
+        for (member_id, raise_usd, _) in chain_measures(&records)
+            .iter()
+            .flatten()
+            .filter_map(|measure| parse_session_grant_measure(measure))
+        {
+            *session_grants.entry(member_id).or_insert(0.0) += raise_usd;
+        }
+        assert!((session_grants["FEAT-01"] - 35.0).abs() < f64::EPSILON);
     }
 
     /// The performed-merge probe keys on the exact `merge.event=performed`

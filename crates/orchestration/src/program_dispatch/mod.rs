@@ -25,6 +25,7 @@
 pub mod board;
 pub mod driver;
 pub mod facts;
+pub mod feature_sessions;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -34,6 +35,10 @@ use uuid::Uuid;
 use crate::execution::closure::EscalationDisposition;
 use crate::program_authority::{
     PlanApprovalResolution, ProgramAuthority, resolve_member_plan_approval,
+};
+use feature_sessions::{
+    ProgramFeatureTicket, SESSION_SUB_ENVELOPE_DEFAULT_USD, SeamConflict, SessionCheckpoint,
+    check_program_seams,
 };
 
 /// Declared version of the program-dispatch vocabulary.
@@ -131,6 +136,15 @@ pub struct ProgramDispatchFacts {
     /// human decisions instead of only the intake constant (the same
     /// §2.4 principle — the bound is the invariant, not the constant).
     pub budget_grants: BTreeMap<String, u32>,
+    /// The program's ratified feature tickets (execution v2, MAMBO-V2-05),
+    /// one per member, read off the ratified decomposition. Empty for a
+    /// pre-v2 program whose members are not feature-shaped; the seam check
+    /// is then vacuous.
+    pub feature_tickets: Vec<ProgramFeatureTicket>,
+    /// Engine-native session sub-envelope raises (ADR-0015 R2), member id
+    /// → total granted raise in USD, read off the chain's recorded
+    /// `session-grant` measures.
+    pub session_grants: BTreeMap<String, f64>,
 }
 
 impl ProgramDispatchFacts {
@@ -151,10 +165,28 @@ impl ProgramDispatchFacts {
     }
 
     /// The intake envelope plus every recorded operator budget grant —
-    /// the bound every dispatch is actually checked against.
+    /// the bound every dispatch is actually checked against. This is also
+    /// the program-ratified ceiling the ADR-0015 R2 grant lane grants
+    /// session sub-envelope raises within.
     #[must_use]
     pub fn effective_envelope_usd(&self) -> f64 {
         self.envelope_budget_usd + self.granted_budget_usd()
+    }
+
+    /// One member's current session sub-envelope: the ratified allocation
+    /// (or the $75 default when the ratification names none) plus every
+    /// engine-granted raise recorded on the chain (ADR-0015 R2).
+    #[must_use]
+    pub fn session_sub_envelope_usd(&self, member_id: &str) -> f64 {
+        let ratified = self
+            .authority
+            .members
+            .iter()
+            .find(|member| member.id == member_id)
+            .map(|member| member.budget_usd)
+            .filter(|budget| *budget > 0.0)
+            .unwrap_or(SESSION_SUB_ENVELOPE_DEFAULT_USD);
+        ratified + self.session_grants.get(member_id).copied().unwrap_or(0.0)
     }
 }
 
@@ -190,6 +222,18 @@ pub enum ParkReason {
         spent_usd: f64,
         envelope_budget_usd: f64,
     },
+    /// A feature session hit the program-ratified grant ceiling (ADR-0015
+    /// R2): the session checkpointed and parks with its publication
+    /// branch, continuity ledger, and per-clause state preserved on the
+    /// park record. Work is never vaporized.
+    SessionCeiling {
+        member_id: String,
+        sub_envelope_usd: f64,
+        raise_usd: f64,
+        spent_usd: f64,
+        ceiling_usd: f64,
+        checkpoint: SessionCheckpoint,
+    },
 }
 
 impl ParkReason {
@@ -201,6 +245,7 @@ impl ParkReason {
             Self::AwaitingHumanApproval { .. } => "awaiting-human-approval",
             Self::RetryExhausted { .. } => "retry-exhausted",
             Self::BudgetEnvelope { .. } => "budget-envelope",
+            Self::SessionCeiling { .. } => "session-ceiling",
         }
     }
 
@@ -211,7 +256,8 @@ impl ParkReason {
             Self::MemberEscalated { member_id, .. }
             | Self::AwaitingHumanApproval { member_id, .. }
             | Self::RetryExhausted { member_id, .. }
-            | Self::BudgetEnvelope { member_id, .. } => member_id,
+            | Self::BudgetEnvelope { member_id, .. }
+            | Self::SessionCeiling { member_id, .. } => member_id,
         }
     }
 
@@ -223,7 +269,7 @@ impl ParkReason {
             Self::MemberEscalated { blocked, .. }
             | Self::AwaitingHumanApproval { blocked, .. }
             | Self::RetryExhausted { blocked, .. } => blocked,
-            Self::BudgetEnvelope { .. } => &[],
+            Self::BudgetEnvelope { .. } | Self::SessionCeiling { .. } => &[],
         }
     }
 
@@ -275,6 +321,24 @@ impl ParkReason {
                  spend to ${:.2} against an epic envelope of ${envelope_budget_usd:.2} \
                  (spent ${spent_usd:.2})",
                 spent_usd + member_budget_usd
+            ),
+            Self::SessionCeiling {
+                member_id,
+                sub_envelope_usd,
+                raise_usd,
+                spent_usd,
+                ceiling_usd,
+                checkpoint,
+            } => format!(
+                "session {member_id} hit the program-ratified grant ceiling: raising its \
+                 ${sub_envelope_usd:.2} sub-envelope by ${raise_usd:.2} would take program \
+                 spend past ${ceiling_usd:.2} (spent ${spent_usd:.2}); the session \
+                 checkpointed on branch {} with continuity ledger {} and {} recorded \
+                 clause state(s) — raise and resume, split the remainder, or abandon with \
+                 the publication retained",
+                checkpoint.publication_branch,
+                checkpoint.continuity_ledger_digest,
+                checkpoint.clauses.len()
             ),
         }
     }
@@ -337,6 +401,11 @@ pub enum ProgramDispatchRefusal {
     /// Two member lineages are live at once — the serial invariant is
     /// already violated and no further dispatch may be derived.
     ConcurrentLineages { member_ids: Vec<String> },
+    /// The program's feature tickets are mutually inconsistent (spec
+    /// §3/§6, gap #114): an unprovided consumed seam, a missing seam
+    /// edge, or a deliverable-path overlap. Fail-closed; the conflict is
+    /// named.
+    SeamConflict(SeamConflict),
     /// The authority record itself refused to resolve a member.
     Authority { detail: String },
 }
@@ -381,6 +450,7 @@ impl std::fmt::Display for ProgramDispatchRefusal {
                 "serial dispatch is violated: live lineages for {}",
                 member_ids.join(", ")
             ),
+            Self::SeamConflict(conflict) => write!(formatter, "{conflict}"),
             Self::Authority { detail } => formatter.write_str(detail),
         }
     }
@@ -578,6 +648,12 @@ pub fn derive(
     facts: &ProgramDispatchFacts,
 ) -> Result<ProgramDispatchDecision, ProgramDispatchRefusal> {
     let queue = derive_queue(facts)?;
+
+    // Seam checks before any dispatch (MAMBO-V2-05, spec §3/§6): a
+    // mutually inconsistent feature-ticket set refuses fail-closed with
+    // the conflict named, BEFORE any build spend.
+    check_program_seams(&facts.feature_tickets, &facts.edges)
+        .map_err(ProgramDispatchRefusal::SeamConflict)?;
 
     if facts.paused {
         return Ok(ProgramDispatchDecision::Paused);
@@ -1028,6 +1104,8 @@ mod tests {
             paused: false,
             retry_grants: BTreeMap::new(),
             budget_grants: BTreeMap::new(),
+            feature_tickets: Vec::new(),
+            session_grants: BTreeMap::new(),
         }
     }
 
@@ -1556,6 +1634,110 @@ mod tests {
         assert_ne!(
             first,
             derive_member_planning_request_id(plan_id(0), "EPIC-01", 0)
+        );
+    }
+
+    fn feature(
+        member_id: &str,
+        path: &str,
+        provides: &str,
+        consumes: &str,
+    ) -> ProgramFeatureTicket {
+        ProgramFeatureTicket {
+            member_id: member_id.to_owned(),
+            ticket: crate::execution::tickets::FeatureTicket {
+                deliverable_paths: vec![path.to_owned()],
+                provides: vec![provides.to_owned()],
+                consumes: vec![consumes.to_owned()],
+                bar_intents: vec!["works end to end".to_owned()],
+            },
+        }
+    }
+
+    /// AC1 (MAMBO-V2-05): dispatch refuses a feature-ticket set with an
+    /// unprovided consumed seam fail-closed, naming the seam — and accepts
+    /// a mutually consistent set.
+    #[test]
+    fn dispatch_refuses_an_unprovided_consumed_seam_and_accepts_a_consistent_set() {
+        let mut facts = facts(Vec::new());
+        facts.feature_tickets = vec![
+            feature(
+                "EPIC-01",
+                "crates/app/src/auth/**",
+                "auth-api: login surface",
+                "none: standalone",
+            ),
+            feature(
+                "EPIC-02",
+                "crates/app/src/profile/**",
+                "profile-view: profile page",
+                "billing-api: needs invoices",
+            ),
+        ];
+        let refusal = derive(&facts).expect_err("unprovided seam refuses dispatch");
+        assert_eq!(
+            refusal,
+            ProgramDispatchRefusal::SeamConflict(SeamConflict::UnprovidedSeam {
+                consumer: "EPIC-02".to_owned(),
+                seam: "billing-api".to_owned(),
+            })
+        );
+        assert!(refusal.to_string().contains("billing-api"), "{refusal}");
+
+        // The consistent set dispatches: EPIC-02 consumes a seam EPIC-01
+        // provides and the ratified edge EPIC-02 -> EPIC-01 covers it.
+        facts.feature_tickets[1].ticket.consumes =
+            vec!["auth-api: needs a logged-in session".to_owned()];
+        let decision = derive(&facts).expect("consistent set derives");
+        assert_eq!(dispatched(&decision), "EPIC-01");
+    }
+
+    /// AC2 (park half, record shape): a session-ceiling park reason
+    /// carries the checkpoint, codes as `session-ceiling`, and its park
+    /// measure round-trips like every other park.
+    #[test]
+    fn session_ceiling_park_names_the_checkpoint_and_round_trips() {
+        let reason = ParkReason::SessionCeiling {
+            member_id: "EPIC-02".to_owned(),
+            sub_envelope_usd: 75.0,
+            raise_usd: 25.0,
+            spent_usd: 190.0,
+            ceiling_usd: 200.0,
+            checkpoint: SessionCheckpoint {
+                publication_branch: "mambo/EPIC-02/take-1".to_owned(),
+                continuity_ledger_digest: "sha256:abc".to_owned(),
+                clauses: vec![feature_sessions::SessionClauseState {
+                    clause: "login-works".to_owned(),
+                    state: "met".to_owned(),
+                }],
+            },
+        };
+        assert_eq!(reason.code(), "session-ceiling");
+        assert_eq!(reason.member_id(), "EPIC-02");
+        assert!(
+            reason.blocked().is_empty(),
+            "a ceiling park holds the program"
+        );
+        let detail = reason.detail();
+        assert!(detail.contains("mambo/EPIC-02/take-1"), "{detail}");
+        assert!(detail.contains("sha256:abc"), "{detail}");
+        assert_eq!(
+            parse_park_measure(&park_measure(&reason)),
+            Some(("session-ceiling".to_owned(), "EPIC-02".to_owned()))
+        );
+    }
+
+    /// The session sub-envelope is the ratified allocation plus recorded
+    /// engine grants, defaulting to $75 when the ratification names none.
+    #[test]
+    fn session_sub_envelope_reads_ratified_allocation_plus_grants() {
+        let mut facts = facts(Vec::new());
+        facts.session_grants.insert("EPIC-01".to_owned(), 25.0);
+        assert!((facts.session_sub_envelope_usd("EPIC-01") - 27.0).abs() < f64::EPSILON);
+        facts.authority.members[1].budget_usd = 0.0;
+        assert!(
+            (facts.session_sub_envelope_usd("EPIC-02") - SESSION_SUB_ENVELOPE_DEFAULT_USD).abs()
+                < f64::EPSILON
         );
     }
 }

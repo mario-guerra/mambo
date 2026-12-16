@@ -466,6 +466,8 @@ mod tests {
             paused: false,
             retry_grants: std::collections::BTreeMap::new(),
             budget_grants: std::collections::BTreeMap::new(),
+            feature_tickets: Vec::new(),
+            session_grants: std::collections::BTreeMap::new(),
         }
     }
 

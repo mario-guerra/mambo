@@ -17,7 +17,10 @@ use std::process::ExitCode;
 
 use artifact_store::ArtifactStore;
 use orchestration::program_dispatch::DispatchControl;
-use orchestration::program_dispatch::driver::{QueueView, program_queue_view, record_control};
+use orchestration::program_dispatch::driver::{
+    QueueView, program_queue_view, record_amend_edge, record_control,
+};
+use orchestration::program_dispatch::feature_sessions::{EdgeAmendment, EdgeAmendmentAction};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -85,6 +88,68 @@ fn control_command(request_id: &str, control: DispatchControl) -> ExitCode {
         }
         Err(error) => {
             eprintln!("program {verb} failed for {program_id}: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `mambo program amend-edge <id> <from> <to> [--remove]` — record a seam
+/// edge amendment on a parked/escalated program without replanning
+/// (MAMBO-V2-05). Evidence, not configuration: the amendment appends an
+/// operator-verb record the next derivation folds over the ratified edges.
+pub(crate) fn program_amend_edge_command(
+    request_id: &str,
+    from: &str,
+    to: &str,
+    remove: bool,
+) -> ExitCode {
+    let amendment = EdgeAmendment {
+        action: if remove {
+            EdgeAmendmentAction::Remove
+        } else {
+            EdgeAmendmentAction::Add
+        },
+        from: from.to_owned(),
+        to: to.to_owned(),
+    };
+    let Ok(program_id) = Uuid::parse_str(request_id) else {
+        eprintln!("program amend-edge failed: {request_id} is not a UUID");
+        return ExitCode::FAILURE;
+    };
+    let Ok(url) = database_url() else {
+        eprintln!("program amend-edge failed: {DATABASE_URL_ENV} is not set");
+        return ExitCode::FAILURE;
+    };
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("program amend-edge failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = runtime.block_on(async {
+        let pool = sqlx::PgPool::connect(&url)
+            .await
+            .map_err(|error| format!("database connection failed: {error}"))?;
+        let artifacts = ArtifactStore::new(pool.clone());
+        let result = record_amend_edge(&pool, &artifacts, program_id, amendment).await;
+        pool.close().await;
+        result
+    });
+    match result {
+        Ok((seq, remaining)) => {
+            println!(
+                "program {program_id} edge {} {from} -> {to} recorded at evidence seq {seq}",
+                if remove { "removed" } else { "added" }
+            );
+            match remaining {
+                Some(conflict) => println!("seam check still refuses: {conflict}"),
+                None => println!("seam check passes; re-run `mambo program dispatch`"),
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("program amend-edge failed for {program_id}: {error}");
             ExitCode::FAILURE
         }
     }
