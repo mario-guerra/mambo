@@ -27,7 +27,7 @@
     }
   ],
   "expected_outputs": [
-    "tickets.v1"
+    "feature-tickets.v1"
   ],
   "verdict_spec": {
     "kind": "report-only"
@@ -42,6 +42,6 @@
     "max_attempts": 2,
     "max_format_repairs": 1
   },
-  "idempotency_key": "request:tickets:output:v1",
+  "idempotency_key": "request:tickets:feature-output:v1",
   "tool_allowlist": []
 }

@@ -905,28 +905,11 @@ fn parent_ticket_identifier(envelope: &RequestEnvelope) -> Option<String> {
 /// prompt (SALSA-2-11 ratified the grammar; the pinned skill predates it).
 fn tickets_grammar_instruction(parent: &str) -> String {
     format!(
-        "\n\nDECOMPOSITION DOCUMENT GRAMMAR (deterministic; enforced byte-exactly at \
-         execution admission — a violation makes every member unexecutable):\n\
-         - The document MUST contain a preamble heading line of the exact form \
-         `# {parent}: <document title>` before any member heading.\n\
-         - Every member ticket MUST begin at a line of the exact form \
-         `# {parent}-<SUFFIX>: <member title>`, where <SUFFIX> is one or more ASCII \
-         alphanumerics (examples: `# {parent}-01: ...`, `# {parent}-T1: ...`).\n\
-         - Declare at least one member; member identifiers must be unique.\n\
-         - Use no other `#`-level (h1) headings anywhere in the document.\n\
-         - Every member ticket MUST include a `## Live seams` section (the \
-         normative ticket template's rule TKT012) pairing every boundary its \
-         offline tests stub (external APIs, realtime channels, auth/keys, \
-         production-build behavior) with the scripted live check that covers it, \
-         or stating `None.` followed by a one-sentence justification when the \
-         member has no stubbed external seam.\n\
-         - Every enforced quantitative limit in a member ticket — a number the \
-         implementation will refuse, cap, or stop on (budgets, ceilings, \
-         cutoffs, timeouts, rate caps) — MUST carry an inline provenance tag in \
-         the same sentence (the normative ticket template's rule TKT013): \
-         `(operator-stated: <source>)` or `(derived: <one-line derivation>)`. \
-         Never invent an `operator-stated:` source — a limit you cannot trace \
-         to the operator's own words MUST be tagged `derived:`."
+        "\n\nFEATURE TICKET CONTRACT (deterministic; enforced by the orchestration reader):\n\
+         - Emit one ticket member per user-meaningful, independently verifiable feature, including wiring into product entry points.\n\
+         - Each member begins `# {parent}-<FEATURE>: <feature title>` and contains exactly these required sections: `## Deliverable paths` with one or more `- path` entries; `## Seams` with `### Provides` and `### Consumes`, each containing named declarations of the form `- name: description`; and `## Bar intents` with at least one `- intent` behavior statement.\n\
+         - Bar intents are operator-ratified behavior intents, not executable probe scripts; probe authorship belongs to the feature session.\n\
+         - Declare explicit paths the feature creates or modifies, and all cross-module interfaces it provides and consumes. Empty or malformed sections are refused fail-closed."
     )
 }
 
@@ -934,11 +917,18 @@ fn tickets_grammar_instruction(parent: &str) -> String {
 /// execution admission parser itself, so planning and admission can never
 /// disagree about conformance.
 fn validate_tickets_decomposition(parent: &str, output: &str) -> Result<(), PlanningError> {
-    crate::execution::tickets::select_member(parent, output.as_bytes(), 0)
+    let member = crate::execution::tickets::select_member(parent, output.as_bytes(), 0).map_err(
+        |error| {
+            PlanningError::Validation(format!(
+                "feature ticket document violates the member grammar for parent {parent}: {error}"
+            ))
+        },
+    )?;
+    crate::execution::tickets::validate_feature_ticket(&member.bytes)
         .map(|_| ())
         .map_err(|error| {
             PlanningError::Validation(format!(
-                "tickets decomposition violates the N7a grammar for parent {parent}: {error}"
+                "feature ticket is malformed for parent {parent}: {error}"
             ))
         })
 }
@@ -2547,34 +2537,17 @@ mod tests {
 
     #[test]
     fn tickets_decomposition_validation_uses_the_admission_parser() {
-        let conformant = "# SALSA-2-15: Decomposition\n\npreamble\n\n\
-                          # SALSA-2-15-T1: Version verb\nbody\n";
+        let conformant = "# SALSA-2-15: Features\n\n\
+                          # SALSA-2-15-F1: Version feature\n\
+                          ## Deliverable paths\n- crates/app/src/version.rs\n\
+                          ## Seams\n### Provides\n- version: reports version\n### Consumes\n- cli: command entry point\n\
+                          ## Bar intents\n- Running the command reports the version.\n";
         super::validate_tickets_decomposition("SALSA-2-15", conformant)
-            .expect("conformant decomposition passes");
-        // MAMBO-6-08: a member carrying the instructed Live seams section is
-        // still accepted by the same validation path.
-        let with_live_seams = "# SALSA-2-15: Decomposition\n\npreamble\n\n\
-                               # SALSA-2-15-T1: Version verb\nbody\n\n\
-                               ## Live seams\n\n\
-                               None. The version verb stubs no external boundary.\n";
-        super::validate_tickets_decomposition("SALSA-2-15", with_live_seams)
-            .expect("a member with a Live seams section passes");
-        // MAMBO-6-09: a member carrying the instructed provenance tags on its
-        // enforced limits is still accepted by the same validation path.
-        let with_provenance = "# SALSA-2-15: Decomposition\n\npreamble\n\n\
-                               # SALSA-2-15-T1: Version verb\nbody\n\n\
-                               The session stops at a $5.00 spend ceiling \
-                               (derived: one session's share of the weekly key \
-                               budget) with a 300 second timeout \
-                               (operator-stated: 2026-12-06 operator ruling).\n";
-        super::validate_tickets_decomposition("SALSA-2-15", with_provenance)
-            .expect("a member with provenance-tagged limits passes");
-        // The live SALSA-2-15-T1 dogfood defect: a member heading without the
-        // preamble heading must fail at planning time.
-        let missing_preamble = "# SALSA-2-15-T1: Version verb\nbody\n";
+            .expect("feature ticket passes");
+        let missing_preamble = "# SALSA-2-15-F1: Version feature\n";
         let error = super::validate_tickets_decomposition("SALSA-2-15", missing_preamble)
             .expect_err("missing preamble fails closed");
-        assert!(error.to_string().contains("N7a"));
+        assert!(error.to_string().contains("member grammar"));
     }
 
     #[test]
@@ -2602,19 +2575,12 @@ mod tests {
         invoker.invoke("BASE PROMPT").expect("delegated invoke");
         let prompt = capture.prompt.expect("captured prompt");
         assert!(prompt.starts_with("BASE PROMPT"));
-        assert!(prompt.contains("# SALSA-2-15: <document title>"));
-        assert!(prompt.contains("# SALSA-2-15-<SUFFIX>: <member title>"));
-        // MAMBO-6-08: the instruction names the Live seams section and the
-        // per-seam scripted-check requirement.
-        assert!(prompt.contains("## Live seams"));
-        assert!(prompt.contains("scripted live check"));
-        assert!(prompt.contains("`None.` followed by a one-sentence justification"));
-        // MAMBO-6-09: the instruction requires provenance tags on every
-        // enforced limit and forbids inventing operator-stated sources.
-        assert!(prompt.contains("rule TKT013"));
-        assert!(prompt.contains("`(operator-stated: <source>)`"));
-        assert!(prompt.contains("`(derived: <one-line derivation>)`"));
-        assert!(prompt.contains("MUST be tagged `derived:`"));
+        assert!(prompt.contains("# SALSA-2-15-<FEATURE>: <feature title>"));
+        assert!(prompt.contains("## Deliverable paths"));
+        assert!(prompt.contains("### Provides"));
+        assert!(prompt.contains("### Consumes"));
+        assert!(prompt.contains("## Bar intents"));
+        assert!(prompt.contains("not executable probe scripts"));
     }
 
     /// SALSA-3-04: a stage failed by the daily ceiling types the refusal as

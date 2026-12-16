@@ -14,6 +14,189 @@
 //! Fail closed at admission on: zero members, duplicate member IDs,
 //! out-of-range index, or a preamble heading that does not name `<PARENT>`.
 
+/// A feature ticket's ratified shape. The parser intentionally retains only
+/// the validated presence facts; dispatch-side seam checking belongs to V2-05.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeatureTicket {
+    pub deliverable_paths: Vec<String>,
+    pub provides: Vec<String>,
+    pub consumes: Vec<String>,
+    pub bar_intents: Vec<String>,
+}
+
+/// Fail-closed validation errors for the feature-ticket contract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FeatureTicketError {
+    NotUtf8,
+    MissingSection(&'static str),
+    EmptySection(&'static str),
+    MalformedEntry { section: &'static str, line: String },
+}
+
+impl std::fmt::Display for FeatureTicketError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotUtf8 => write!(f, "feature ticket is not valid UTF-8"),
+            Self::MissingSection(section) => {
+                write!(f, "feature ticket is missing {section} section")
+            }
+            Self::EmptySection(section) => write!(f, "feature ticket {section} section is empty"),
+            Self::MalformedEntry { section, line } => {
+                write!(f, "malformed {section} entry: {line:?}")
+            }
+        }
+    }
+}
+impl std::error::Error for FeatureTicketError {}
+
+fn section_lines<'a>(
+    text: &'a str,
+    heading: &'static str,
+) -> Result<Vec<&'a str>, FeatureTicketError> {
+    let mut found = false;
+    let mut entries = Vec::new();
+    for raw in text.lines() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if line == heading {
+            if found {
+                return Err(FeatureTicketError::MalformedEntry {
+                    section: heading,
+                    line: line.to_owned(),
+                });
+            }
+            found = true;
+            continue;
+        }
+        if found && line.starts_with("## ") {
+            break;
+        }
+        if found {
+            entries.push(line);
+        }
+    }
+    if !found {
+        return Err(FeatureTicketError::MissingSection(heading));
+    }
+    Ok(entries)
+}
+
+fn list_entries<'a>(
+    lines: &'a [&'a str],
+    section: &'static str,
+) -> Result<Vec<String>, FeatureTicketError> {
+    let mut values = Vec::new();
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some(value) = trimmed.strip_prefix("- ") else {
+            return Err(FeatureTicketError::MalformedEntry {
+                section,
+                line: (*line).to_owned(),
+            });
+        };
+        if value.trim().is_empty() {
+            return Err(FeatureTicketError::MalformedEntry {
+                section,
+                line: (*line).to_owned(),
+            });
+        }
+        values.push(value.trim().to_owned());
+    }
+    if values.is_empty() {
+        return Err(FeatureTicketError::EmptySection(section));
+    }
+    Ok(values)
+}
+
+/// Validates one canonical feature member. Every feature must declare a
+/// non-empty path set, explicit provides/consumes seam lists, and at least one
+/// operator-ratified bar intent (not an executable probe).
+pub fn validate_feature_ticket(bytes: &[u8]) -> Result<FeatureTicket, FeatureTicketError> {
+    let text = std::str::from_utf8(bytes).map_err(|_| FeatureTicketError::NotUtf8)?;
+    let paths = list_entries(
+        &section_lines(text, "## Deliverable paths")?,
+        "## Deliverable paths",
+    )?;
+    let seam_lines = section_lines(text, "## Seams")?;
+    let mut provides = None;
+    let mut consumes = None;
+    let mut current: Option<&'static str> = None;
+    for raw in seam_lines {
+        let line = raw.trim();
+        match line {
+            "### Provides" => {
+                if provides.is_some() {
+                    return Err(FeatureTicketError::MalformedEntry {
+                        section: "## Seams",
+                        line: raw.to_owned(),
+                    });
+                }
+                provides = Some(Vec::new());
+                current = Some("provides");
+            }
+            "### Consumes" => {
+                if consumes.is_some() {
+                    return Err(FeatureTicketError::MalformedEntry {
+                        section: "## Seams",
+                        line: raw.to_owned(),
+                    });
+                }
+                consumes = Some(Vec::new());
+                current = Some("consumes");
+            }
+            "" => {}
+            _ if line.starts_with("### ") => {
+                return Err(FeatureTicketError::MalformedEntry {
+                    section: "## Seams",
+                    line: raw.to_owned(),
+                });
+            }
+            _ => {
+                let Some(kind) = current else {
+                    return Err(FeatureTicketError::MalformedEntry {
+                        section: "## Seams",
+                        line: raw.to_owned(),
+                    });
+                };
+                let Some(entry) = line.strip_prefix("- ") else {
+                    return Err(FeatureTicketError::MalformedEntry {
+                        section: "## Seams",
+                        line: raw.to_owned(),
+                    });
+                };
+                let Some((name, description)) = entry.split_once(':') else {
+                    return Err(FeatureTicketError::MalformedEntry {
+                        section: "## Seams",
+                        line: raw.to_owned(),
+                    });
+                };
+                if name.trim().is_empty() || description.trim().is_empty() {
+                    return Err(FeatureTicketError::MalformedEntry {
+                        section: "## Seams",
+                        line: raw.to_owned(),
+                    });
+                }
+                if kind == "provides" {
+                    provides.as_mut().unwrap().push(entry.trim().to_owned());
+                } else {
+                    consumes.as_mut().unwrap().push(entry.trim().to_owned());
+                }
+            }
+        }
+    }
+    let provides = provides.ok_or(FeatureTicketError::MissingSection("### Provides"))?;
+    let consumes = consumes.ok_or(FeatureTicketError::MissingSection("### Consumes"))?;
+    let intents = list_entries(&section_lines(text, "## Bar intents")?, "## Bar intents")?;
+    Ok(FeatureTicket {
+        deliverable_paths: paths,
+        provides,
+        consumes,
+        bar_intents: intents,
+    })
+}
+
 /// One selected decomposition member.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TicketMember {
@@ -40,6 +223,8 @@ pub enum TicketsError {
     DuplicateMemberId { id: String },
     /// The requested index is outside the member list.
     IndexOutOfRange { index: usize, members: usize },
+    /// The selected member is not a feature ticket.
+    FeatureShape(String),
 }
 
 impl std::fmt::Display for TicketsError {
@@ -58,6 +243,9 @@ impl std::fmt::Display for TicketsError {
                 formatter,
                 "ticket_index {index} is out of range for {members} member(s)"
             ),
+            Self::FeatureShape(reason) => {
+                write!(formatter, "feature ticket shape is invalid: {reason}")
+            }
         }
     }
 }
@@ -373,7 +561,7 @@ mod tests {
 
     // ----- SALSA-3-24 §6: fail-closed gate declaration grammar -----
 
-    use super::{GateError, member_gate};
+    use super::{FeatureTicketError, GateError, member_gate};
 
     #[test]
     fn absent_gate_declaration_is_ungated() {
@@ -446,6 +634,84 @@ mod tests {
             Ok(None)
         );
         assert_eq!(member_gate(b"the Gate: midline mention\n"), Ok(None));
+    }
+
+    const FEATURE: &str = "# PARENT-F1: Capture\n\n## Deliverable paths\n- products/app/src/capture.rs\n\n## Seams\n### Provides\n- capture-flow: records a completed capture\n### Consumes\n- auth-session: active participant identity\n\n## Bar intents\n- A participant can complete capture and sees the saved result.\n";
+
+    #[test]
+    fn accepts_well_formed_feature_ticket() {
+        let ticket = super::validate_feature_ticket(FEATURE.as_bytes()).unwrap();
+        assert_eq!(
+            ticket.deliverable_paths,
+            vec!["products/app/src/capture.rs"]
+        );
+        assert_eq!(ticket.provides.len(), 1);
+        assert_eq!(ticket.consumes.len(), 1);
+        assert_eq!(ticket.bar_intents.len(), 1);
+    }
+
+    #[test]
+    fn refuses_missing_feature_sections() {
+        for missing in ["## Deliverable paths", "## Seams", "## Bar intents"] {
+            let text = FEATURE
+                .lines()
+                .filter(|line| *line != missing)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                super::validate_feature_ticket(text.as_bytes()).is_err(),
+                "missing {missing} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_empty_deliverables_and_bar_intents() {
+        for (section, replacement) in [
+            ("## Deliverable paths", "## Deliverable paths\n"),
+            ("## Bar intents", "## Bar intents\n"),
+        ] {
+            let text = FEATURE
+                .replace(section, replacement)
+                .replace(
+                    "- products/app/src/capture.rs\n",
+                    if section == "## Deliverable paths" {
+                        ""
+                    } else {
+                        "- products/app/src/capture.rs\n"
+                    },
+                )
+                .replace(
+                    "- A participant can complete capture and sees the saved result.\n",
+                    if section == "## Bar intents" {
+                        ""
+                    } else {
+                        "- A participant can complete capture and sees the saved result.\n"
+                    },
+                );
+            assert!(
+                matches!(
+                    super::validate_feature_ticket(text.as_bytes()),
+                    Err(FeatureTicketError::EmptySection(_))
+                ),
+                "empty {section}"
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_malformed_seam_declaration() {
+        let malformed = FEATURE.replace(
+            "- auth-session: active participant identity",
+            "- auth-session",
+        );
+        assert!(matches!(
+            super::validate_feature_ticket(malformed.as_bytes()),
+            Err(FeatureTicketError::MalformedEntry {
+                section: "## Seams",
+                ..
+            })
+        ));
     }
 
     #[test]

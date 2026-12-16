@@ -323,6 +323,9 @@ pub async fn admit(
         request.ticket_index as usize,
     )
     .map_err(AdmissionError::Tickets)?;
+    tickets::validate_feature_ticket(&ticket.bytes).map_err(|error| {
+        AdmissionError::Tickets(tickets::TicketsError::FeatureShape(error.to_string()))
+    })?;
 
     // (4) Deterministic test-command resolution for the sole validated
     // repository key (E-04): exact-match lookup, no fallbacks. The verify
