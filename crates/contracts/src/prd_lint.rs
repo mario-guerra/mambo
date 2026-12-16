@@ -66,6 +66,14 @@ pub const NAMED_INVARIANTS_MARKER: &str = "Named invariants:";
 /// Stable rule id for named-invariant violations (MAMBO-3-62).
 pub const NAMED_INVARIANTS_RULE_ID: &str = "PRD004";
 
+/// Stable rule id for canonical epic identity and traceability violations.
+pub const CANONICAL_TRACEABILITY_RULE_ID: &str = "PRD005";
+
+const CANONICAL_TRACEABILITY_REMEDY: &str = "preserve every canonical epic P0 declaration \
+     verbatim, preserve every canonical invariant as `INV-<NN>` with its verbatim claim, and \
+     include exactly one `| AC-<NN> | ... | <verbatim criterion> |` primary matrix row for \
+     every canonical acceptance criterion; do not rename, omit, duplicate, or invent ids";
+
 const NAMED_INVARIANTS_REMEDY: &str = "list each invariant under the `Named invariants:` marker as \
      `- INV-<N>: <single-sentence behavioral claim> (from: <requirement ref>)`, \
      numbering them 1, 2, 3… without gaps or repeats, and citing a requirement \
@@ -148,6 +156,268 @@ pub fn lint_prd(content: &str, declared_budget_usd: f64) -> Vec<Violation> {
     }
     violations.sort_by(|a, b| (a.line, a.rule).cmp(&(b.line, b.rule)));
     violations
+}
+
+/// Lint a PRD against both the generic document contract and canonical ids
+/// declared by its authoritative epic. Epics without canonical declarations
+/// retain the generic behavior.
+#[must_use]
+pub fn lint_prd_with_epic(content: &str, declared_budget_usd: f64, epic: &str) -> Vec<Violation> {
+    let mut violations = lint_prd(content, declared_budget_usd);
+    let canonical_p0 = canonical_entries(epic, "P0-");
+    let canonical_ac = canonical_entries(epic, "AC-");
+    if !canonical_p0.is_empty() && !canonical_ac.is_empty() {
+        let source = PrdSource::parse(content);
+        let rows = primary_ac_rows(content);
+        violations.retain(|violation| {
+            if violation.rule != "PRD002" {
+                return true;
+            }
+            let Some(line) = source.lines.get(violation.line.saturating_sub(1)) else {
+                return true;
+            };
+            let Some((_, p0_id)) = referenced_ids(line.text, "P0-").into_iter().next() else {
+                return true;
+            };
+            let is_canonical = canonical_p0.iter().any(|entry| entry.id == p0_id);
+            let mapped = rows.iter().any(|(_, _, row)| {
+                referenced_ids(row, "P0-")
+                    .iter()
+                    .any(|(_, id)| id == &p0_id)
+            });
+            !(is_canonical && mapped)
+        });
+    }
+    violations.extend(check_canonical_traceability(content, epic));
+    violations.sort_by(|a, b| (a.line, a.rule).cmp(&(b.line, b.rule)));
+    violations
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CanonicalEntry {
+    id: String,
+    claim: String,
+    declaration: String,
+}
+
+fn canonical_entries(content: &str, prefix: &str) -> Vec<CanonicalEntry> {
+    content
+        .lines()
+        .filter_map(|line| {
+            let declaration = line.trim();
+            let payload = declaration.strip_prefix("- **")?;
+            let (header, claim) = payload.split_once("**")?;
+            let candidate = header
+                .split_whitespace()
+                .next()?
+                .trim_end_matches([':', '—']);
+            let digits = candidate.strip_prefix(prefix)?;
+            if digits.len() != 2 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            let claim = claim.trim();
+            if claim.is_empty() {
+                return None;
+            }
+            Some(CanonicalEntry {
+                id: candidate.to_owned(),
+                claim: claim.to_owned(),
+                declaration: declaration.to_owned(),
+            })
+        })
+        .collect()
+}
+
+fn referenced_ids(content: &str, prefix: &str) -> Vec<(usize, String)> {
+    let source = PrdSource::parse(content);
+    let mut ids = Vec::new();
+    for line in source.scannable() {
+        let mut rest = line.text;
+        while let Some(at) = rest.find(prefix) {
+            let candidate = &rest[at..];
+            let digits = candidate[prefix.len()..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>();
+            if digits.len() == 2 {
+                ids.push((line.number, format!("{prefix}{digits}")));
+            }
+            rest = &candidate[prefix.len()..];
+        }
+    }
+    ids
+}
+
+fn primary_ac_rows(content: &str) -> Vec<(usize, String, String)> {
+    PrdSource::parse(content)
+        .scannable()
+        .filter_map(|line| {
+            let trimmed = line.text.trim();
+            if !trimmed.starts_with('|') {
+                return None;
+            }
+            let cells = trimmed
+                .trim_matches('|')
+                .split('|')
+                .map(str::trim)
+                .collect::<Vec<_>>();
+            let id = cells.first()?.to_string();
+            let digits = id.strip_prefix("AC-")?;
+            if digits.len() != 2 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            Some((line.number, id, cells.join(" | ")))
+        })
+        .collect()
+}
+
+fn invariant_declarations(content: &str) -> Vec<(usize, String, String)> {
+    PrdSource::parse(content)
+        .scannable()
+        .filter_map(|line| {
+            let payload = line.text.trim().strip_prefix("- INV-")?;
+            let (digits, rest) = payload.split_once(':')?;
+            if digits.len() != 2 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            Some((line.number, format!("INV-{digits}"), rest.trim().to_owned()))
+        })
+        .collect()
+}
+
+fn violation(line: usize, message: String) -> Violation {
+    Violation {
+        rule: CANONICAL_TRACEABILITY_RULE_ID,
+        line,
+        message,
+        remedy: CANONICAL_TRACEABILITY_REMEDY,
+    }
+}
+
+fn check_canonical_traceability(content: &str, epic: &str) -> Vec<Violation> {
+    let canonical_p0 = canonical_entries(epic, "P0-");
+    let canonical_invariants = canonical_entries(epic, "INV-");
+    let canonical_ac = canonical_entries(epic, "AC-");
+    if canonical_p0.is_empty() && canonical_invariants.is_empty() && canonical_ac.is_empty() {
+        return Vec::new();
+    }
+
+    let source = PrdSource::parse(content);
+    let p0_lines = requirement_lines(&source);
+    let mut findings = Vec::new();
+
+    for entry in &canonical_p0 {
+        let matches = p0_lines
+            .iter()
+            .filter(|line| line.text.trim() == entry.declaration)
+            .count();
+        if matches != 1 {
+            findings.push(violation(
+                1,
+                format!(
+                    "{} canonical P0 declaration occurs {matches} times; expected exactly once",
+                    entry.id
+                ),
+            ));
+        }
+    }
+    if !canonical_p0.is_empty() {
+        for (line, id) in referenced_ids(content, "P0-") {
+            if !canonical_p0.iter().any(|entry| entry.id == id) {
+                findings.push(violation(
+                    line,
+                    format!("{id} is not declared by the authoritative epic"),
+                ));
+            }
+        }
+    }
+
+    let declared_invariants = invariant_declarations(content);
+    for entry in &canonical_invariants {
+        let matching = declared_invariants
+            .iter()
+            .filter(|(_, id, body)| id == &entry.id && body.starts_with(&entry.claim))
+            .collect::<Vec<_>>();
+        if matching.len() != 1 {
+            findings.push(violation(
+                matching.first().map_or(1, |(line, _, _)| *line),
+                format!(
+                    "{} canonical invariant occurs {} times with its verbatim claim; expected exactly once",
+                    entry.id,
+                    matching.len()
+                ),
+            ));
+        }
+    }
+    if !canonical_invariants.is_empty() {
+        for (line, id) in referenced_ids(content, "INV-") {
+            if !canonical_invariants.iter().any(|entry| entry.id == id) {
+                findings.push(violation(
+                    line,
+                    format!("{id} is not declared by the authoritative epic"),
+                ));
+            }
+        }
+    }
+
+    let rows = primary_ac_rows(content);
+    for entry in &canonical_ac {
+        let required_p0 = referenced_ids(&entry.declaration, "P0-")
+            .into_iter()
+            .map(|(_, id)| id)
+            .collect::<Vec<_>>();
+        let required_invariants = referenced_ids(&entry.declaration, "INV-")
+            .into_iter()
+            .map(|(_, id)| id)
+            .collect::<Vec<_>>();
+        let matching = rows
+            .iter()
+            .filter(|(_, id, row)| {
+                let row_p0 = referenced_ids(row, "P0-");
+                let row_invariants = referenced_ids(row, "INV-");
+                id == &entry.id
+                    && row.contains(&entry.claim)
+                    && required_p0
+                        .iter()
+                        .all(|required| row_p0.iter().any(|(_, id)| id == required))
+                    && required_invariants
+                        .iter()
+                        .all(|required| row_invariants.iter().any(|(_, id)| id == required))
+            })
+            .collect::<Vec<_>>();
+        if matching.len() != 1 {
+            findings.push(violation(
+                matching.first().map_or(1, |(line, _, _)| *line),
+                format!(
+                    "{} primary traceability row occurs {} times with its verbatim criterion and canonical P0/invariant mappings; expected exactly once",
+                    entry.id,
+                    matching.len()
+                ),
+            ));
+        }
+    }
+    if !canonical_ac.is_empty() {
+        for (line, id) in referenced_ids(content, "AC-") {
+            if !canonical_ac.iter().any(|entry| entry.id == id) {
+                findings.push(violation(
+                    line,
+                    format!("{id} is not declared by the authoritative epic"),
+                ));
+            }
+        }
+        for line in source.scannable().filter(|line| {
+            line.text.contains("[ ]") || line.text.contains("[x]") || line.text.contains("[X]")
+        }) {
+            let cited = referenced_ids(line.text, "AC-");
+            if cited.is_empty() {
+                findings.push(violation(
+                    line.number,
+                    "elaborated checkbox criterion cites no canonical AC-<NN> parent".to_owned(),
+                ));
+            }
+        }
+    }
+    findings
 }
 
 /// One source line with its fenced-code-block classification.
@@ -270,22 +540,28 @@ fn mentions_p0(line: &str) -> bool {
     false
 }
 
+fn is_requirement_list_item(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with("- ") || trimmed.starts_with("* ")
+}
+
 fn starts_new_requirement(line: &str) -> bool {
-    ["P0", "P1", "P2"].iter().any(|priority| {
-        let mut search = 0;
-        while let Some(found) = line[search..].find(priority) {
-            let at = search + found;
-            let bytes = line.as_bytes();
-            let before_ok = at == 0 || !bytes[at - 1].is_ascii_alphanumeric();
-            let after = at + priority.len();
-            let after_ok = after >= bytes.len() || !bytes[after].is_ascii_alphanumeric();
-            if before_ok && after_ok {
-                return true;
+    is_requirement_list_item(line)
+        && ["P0", "P1", "P2"].iter().any(|priority| {
+            let mut search = 0;
+            while let Some(found) = line[search..].find(priority) {
+                let at = search + found;
+                let bytes = line.as_bytes();
+                let before_ok = at == 0 || !bytes[at - 1].is_ascii_alphanumeric();
+                let after = at + priority.len();
+                let after_ok = after >= bytes.len() || !bytes[after].is_ascii_alphanumeric();
+                if before_ok && after_ok {
+                    return true;
+                }
+                search = after;
             }
-            search = after;
-        }
-        false
-    })
+            false
+        })
 }
 
 fn is_binary_criterion(line: &str) -> bool {
@@ -305,7 +581,11 @@ pub fn p0_requirements(content: &str) -> Vec<String> {
     let mut index = 0;
     while index < lines.len() {
         let line = lines[index];
-        if mentions_p0(line.text) && !is_section_marker_any(line.text) {
+        if is_requirement_list_item(line.text)
+            && mentions_p0(line.text)
+            && heading_level(line.text).is_none()
+            && !is_section_marker_any(line.text)
+        {
             requirements.push(line.text.to_owned());
             let mut cursor = index + 1;
             while cursor < lines.len()
@@ -389,7 +669,11 @@ fn check_p0_binary_criteria(source: &PrdSource, _: &LintContext) -> Vec<Finding>
     let mut index = 0;
     while index < lines.len() {
         let line = lines[index];
-        if mentions_p0(line.text) && !is_section_marker_any(line.text) {
+        if is_requirement_list_item(line.text)
+            && mentions_p0(line.text)
+            && heading_level(line.text).is_none()
+            && !is_section_marker_any(line.text)
+        {
             // The requirement's block: its own line plus following lines
             // until the next requirement or section marker.
             let mut satisfied = is_binary_criterion(line.text);
@@ -571,7 +855,7 @@ fn parse_invariant_entry(payload: &str) -> Option<ParsedEntry> {
     }
     Some(ParsedEntry {
         number,
-        id: format!("INV-{number}"),
+        id: format!("INV-{digits}"),
         claim: claim.to_owned(),
         from: from.to_owned(),
     })
@@ -800,15 +1084,179 @@ mod tests {
             .to_owned()
     }
 
+    fn canonical_epic() -> String {
+        "# Epic\n\n\
+         ## Critical product statements\n\n\
+         - **P0-01 — Readiness first:** capture starts only after readiness.\n\n\
+         ## Invariants\n\n\
+         - **INV-01:** capture permission requires readiness.\n\n\
+         ## Acceptance criteria and traceability\n\n\
+         - **AC-01 [P0-01, INV-01]:** no capture occurs before readiness.\n"
+            .to_owned()
+    }
+
+    fn canonical_prd() -> String {
+        conforming_prd()
+            .replace(
+                "- P0: Browse evidence chains.\n",
+                "- **P0-01 — Readiness first:** capture starts only after readiness.\n\
+                 - [ ] [AC-01] Capture MUST remain blocked before readiness.\n",
+            )
+            .replace(
+                "- [ ] A terminal request's chain renders without shell access.",
+                "- [ ] [AC-01] A terminal request's chain renders without shell access.",
+            )
+            + "\nNamed invariants:\n\
+               - INV-01: capture permission requires readiness. (from: P0-01)\n\n\
+               ## Canonical Acceptance Traceability\n\n\
+               | AC id | P0 ids | invariant ids | canonical criterion |\n\
+               |---|---|---|---|\n\
+               | AC-01 | P0-01 | INV-01 | no capture occurs before readiness. |\n"
+    }
+
     #[test]
     fn conforming_prd_passes() {
         assert_eq!(lint_prd(&conforming_prd(), 40.0), Vec::new());
     }
 
     #[test]
+    fn rehearsal_v4_epic_declares_the_expected_canonical_sets() {
+        let epic = include_str!("../../../docs/epics/MAMBO-E-03-rehearsal-v4.md");
+        assert_eq!(canonical_entries(epic, "P0-").len(), 12);
+        assert_eq!(canonical_entries(epic, "INV-").len(), 12);
+        assert_eq!(canonical_entries(epic, "AC-").len(), 34);
+    }
+
+    #[test]
+    fn canonical_epic_identity_and_traceability_pass() {
+        let prd = canonical_prd();
+        assert_eq!(
+            lint_prd_with_epic(&prd, 40.0, &canonical_epic()),
+            Vec::new()
+        );
+        assert_eq!(
+            named_invariants(&prd)
+                .expect("canonical invariant block")
+                .iter()
+                .map(|invariant| invariant.id.as_str())
+                .collect::<Vec<_>>(),
+            ["INV-01"]
+        );
+    }
+
+    #[test]
+    fn canonical_ac_matrix_satisfies_the_binary_criterion_for_mapped_p0() {
+        let prd = canonical_prd()
+            .replace(
+                "- [ ] [AC-01] Capture MUST remain blocked before readiness.\n",
+                "",
+            )
+            .replace(
+                "- [ ] [AC-01] A terminal request's chain renders without shell access.\n",
+                "",
+            );
+        assert!(
+            lint_prd(&prd, 40.0)
+                .iter()
+                .any(|violation| violation.rule == "PRD002")
+        );
+        assert_eq!(
+            lint_prd_with_epic(&prd, 40.0, &canonical_epic()),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn canonical_traceability_rejects_a_row_without_epic_mappings() {
+        let prd = canonical_prd().replace("| AC-01 | P0-01 | INV-01 |", "| AC-01 |  |  |");
+        let violations = lint_prd_with_epic(&prd, 40.0, &canonical_epic());
+        assert!(
+            violations.iter().any(|violation| {
+                violation.rule == CANONICAL_TRACEABILITY_RULE_ID
+                    && violation
+                        .message
+                        .contains("AC-01 primary traceability row occurs 0 times")
+            }),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn canonical_traceability_rejects_missing_duplicate_and_invented_ids() {
+        let prd = canonical_prd().replace("| AC-01 |", "| AC-02 |").replace(
+            "- INV-01: capture permission requires readiness. (from: P0-01)",
+            "- INV-01: capture permission requires readiness. (from: P0-01)\n\
+                 - INV-02: an invented claim. (from: P0-01)",
+        );
+        let violations = lint_prd_with_epic(&prd, 40.0, &canonical_epic());
+        assert!(
+            violations.iter().any(|violation| {
+                violation.rule == CANONICAL_TRACEABILITY_RULE_ID
+                    && violation
+                        .message
+                        .contains("AC-01 primary traceability row occurs 0 times")
+            }),
+            "{violations:?}"
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|violation| violation.message.contains("AC-02 is not declared")),
+            "{violations:?}"
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|violation| violation.message.contains("INV-02 is not declared")),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn canonical_traceability_rejects_prd_that_renumbers_everything() {
+        let violations = lint_prd_with_epic(&conforming_prd(), 40.0, &canonical_epic());
+        for id in ["P0-01", "INV-01", "AC-01"] {
+            assert!(
+                violations
+                    .iter()
+                    .any(|violation| violation.rule == CANONICAL_TRACEABILITY_RULE_ID
+                        && violation.message.contains(id)),
+                "missing finding for {id}: {violations:?}"
+            );
+        }
+    }
+
+    #[test]
     fn p0_requirements_extracts_block_opening_lines_verbatim() {
         assert_eq!(
             p0_requirements(&conforming_prd()),
+            vec!["- P0: Browse evidence chains.".to_owned()]
+        );
+    }
+
+    #[test]
+    fn feature_prose_that_mentions_p0_is_not_a_requirement() {
+        let prd = conforming_prd().replace(
+            "- P1: Spend charts.\n",
+            "No additional guidance is authorized beyond the canonical P0 scope.\n\
+             - P1: Spend charts.\n",
+        );
+        assert_eq!(lint_prd(&prd, 40.0), Vec::new());
+        assert_eq!(
+            p0_requirements(&prd),
+            vec!["- P0: Browse evidence chains.".to_owned()]
+        );
+    }
+
+    #[test]
+    fn p0_priority_heading_is_not_a_requirement() {
+        let prd = conforming_prd().replace(
+            "## Feature Requirements\n",
+            "## Feature Requirements\n### P0 — Canonical product requirements\n",
+        );
+        assert_eq!(lint_prd(&prd, 40.0), Vec::new());
+        assert_eq!(
+            p0_requirements(&prd),
             vec!["- P0: Browse evidence chains.".to_owned()]
         );
     }

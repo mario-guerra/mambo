@@ -35,6 +35,8 @@ use uuid::Uuid;
 pub const PROGRAM_WORKFLOW_VERSION: &str = "program.v1";
 /// Logical artifact carrying the PRD authored by the pm stage.
 pub const PRD_ARTIFACT: &str = "prd.v1";
+/// Logical artifact carrying the authoritative epic brief.
+pub const EPIC_BRIEF_ARTIFACT: &str = "epic-brief.v1";
 /// Logical artifact carrying the deterministic PRD lint report.
 pub const PRD_LINT_REPORT_ARTIFACT: &str = "prd-lint-report.v1";
 /// Logical artifact carrying the operator rejection note (or lint findings)
@@ -192,16 +194,34 @@ pub fn prd_instruction(budget_usd: f64) -> String {
          - The document MUST contain each of these sections as a markdown \
          heading: Executive Summary, Problem Statement, User Personas, \
          User Journeys, Feature Requirements.\n\
-         - Feature Requirements MUST be prioritized (P0, P1, P2); every P0 \
-         requirement MUST carry at least one binary acceptance criterion \
+         - Feature Requirements MUST be prioritized (P0, P1, P2). Every P0 \
+         requirement MUST either carry a local binary acceptance criterion \
          (a `- [ ]` checkbox line or a MUST statement) before the next \
-         requirement or section begins.\n\
+         requirement begins, or—when canonical epic ids exist—be mapped by at \
+         least one exact canonical AC row in the required traceability table.\n\
+         - CANONICAL EPIC IDENTITY (mandatory when the epic declares ids): copy \
+         every canonical `- **P0-<NN> ...` declaration verbatim into Feature \
+         Requirements exactly once. Under `Named invariants:`, preserve exactly \
+         the epic's invariant set, zero-padded ids, and verbatim claims as \
+         `- INV-<NN>: <claim> (from: P0-<NN>)`; do not rename, omit, duplicate, \
+         combine, or invent P0 or invariant ids.\n\
+         - Add a `## Canonical Acceptance Traceability` table with exactly this \
+         four-column shape: `| Canonical AC ID | Canonical P0 IDs | Canonical \
+         invariant IDs | Canonical criterion |`. It MUST contain exactly one \
+         primary row for every epic `AC-<NN>`, copy that AC's P0 and invariant \
+         mappings from the epic's bracketed declaration, and copy the epic's \
+         criterion verbatim. Do not invent, rename, omit, split, or duplicate \
+         canonical rows or mappings. Do NOT emit P1, P2, or other elaborated \
+         checkbox criteria unless the same checkbox line explicitly cites one or \
+         more canonical parent `AC-<NN>` ids and labels itself derived, \
+         non-authoritative guidance.\n\
          - The document MUST state the program planning-run spend ceiling on a \
          line of the exact form `Budget envelope: ${budget_usd:.2} USD`. This \
          line is pipeline accounting metadata only; it does not replace or \
          reinterpret product, feature, session, or delivery budgets from the \
          epic, which MUST remain separately stated.\n\
-         - NAMED INVARIANTS (optional section, strongly recommended): each \
+         - NAMED INVARIANTS (mandatory when the epic declares canonical \
+         invariants; otherwise optional and strongly recommended): each \
          behavioral P0 requirement SHOULD yield at least one named \
          invariant — a single-sentence claim every layer below the PRD can \
          re-check by name. Declare them in one block opened by a line whose \
@@ -215,8 +235,9 @@ pub fn prd_instruction(budget_usd: f64) -> String {
          an invariant is a requirement defect: say so in the requirement \
          rather than inventing an unverifiable claim. The lint judges shape \
          and reference resolution only; the operator judges coverage at the \
-         requirements gate. Omitting the section is allowed and is recorded \
-         as an explicit skip.\n\
+         requirements gate. Omitting the section is allowed only when the epic \
+         declares no canonical invariants and is then recorded as an explicit \
+         skip.\n\
          - If the rejection-note input is not the FIRST RUN sentinel, it \
          carries operator rejection feedback or lint findings from the \
          previous pass; address every item it names.",
@@ -409,7 +430,7 @@ async fn execute_program_intake(
             PlanningError::Validation(format!("epic brief {epic_path} unreadable: {e}"))
         })?;
     artifacts.insert(
-        "epic-brief.v1".to_owned(),
+        EPIC_BRIEF_ARTIFACT.to_owned(),
         put_bytes(store, epic.as_bytes(), MEDIA_TYPE_MARKDOWN).await?,
     );
     let note = request
@@ -549,7 +570,18 @@ async fn execute_prd_lint(
         .ok_or(PlanningError::MissingArtifact(prd_ref))?;
     let content = String::from_utf8(prd.content)
         .map_err(|_| PlanningError::Validation("prd is not valid UTF-8".to_owned()))?;
-    let violations = prd_lint::lint_prd(&content, request.program.budgets.cost_usd);
+    let epic_ref = artifacts
+        .get(EPIC_BRIEF_ARTIFACT)
+        .cloned()
+        .ok_or_else(|| PlanningError::MissingArtifact(EPIC_BRIEF_ARTIFACT.to_owned()))?;
+    let epic = store
+        .get(&epic_ref)
+        .await?
+        .ok_or(PlanningError::MissingArtifact(epic_ref))?;
+    let epic_content = String::from_utf8(epic.content)
+        .map_err(|_| PlanningError::Validation("epic brief is not valid UTF-8".to_owned()))?;
+    let violations =
+        prd_lint::lint_prd_with_epic(&content, request.program.budgets.cost_usd, &epic_content);
     let defects = render_violations(&violations);
     let verdict = if violations.is_empty() {
         StageVerdict::Pass
@@ -1477,6 +1509,9 @@ mod tests {
         for needle in [
             "requirements document, not an implementation plan",
             "exact deliverable-path lists",
+            "CANONICAL EPIC IDENTITY",
+            "Canonical Acceptance Traceability",
+            "exactly one primary row",
             "Executive Summary",
             "Budget envelope: $40.00 USD",
             "P0",
