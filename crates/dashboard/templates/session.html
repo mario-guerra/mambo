@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}MAMBO session {{ view.session_id }}{% endblock %}
+{% block crumb %}session / {{ view.session_id }}{% endblock %}
+{% block content %}
+<h1>Feature session <span class="mono">{{ view.session_id }}</span></h1>
+<section class="table-wrap"><table><tbody>
+<tr><th>current stage</th><td>{{ view.stage }}</td></tr>
+<tr><th>phase</th><td>{{ view.phase }}</td></tr>
+<tr><th>verify holds</th><td>{{ view.verify_holds }}</td></tr>
+<tr><th>review holds</th><td>{{ view.review_holds }}</td></tr>
+<tr><th>QA rounds</th><td>{{ view.qa_rounds }}</td></tr>
+<tr><th>active fix provenance</th><td>{{ view.fix_provenance }}</td></tr>
+<tr><th>budget consumed / sub-envelope</th><td>{{ view.budget_consumed }} / {{ view.budget_envelope }}</td></tr>
+<tr><th>recorded grants</th><td>{% if view.grants.is_empty() %}not yet recorded{% else %}{{ view.grants|join(", ") }}{% endif %}</td></tr>
+<tr><th>park / escalation</th><td>{{ view.park_state }} — {{ view.park_reason }}</td></tr>
+</tbody></table></section>
+<h2>Bar clauses</h2>
+<div class="table-wrap"><table><thead><tr><th>clause</th><th>attempt</th><th>status</th><th>retries</th></tr></thead><tbody>
+{% if view.clauses.is_empty() %}<tr><td colspan="4">not yet recorded</td></tr>{% else %}{% for clause in view.clauses %}<tr><td class="mono">{{ clause.id }}</td><td>{{ clause.attempt }}</td><td>{{ clause.result }}</td><td>{{ clause.retries }}</td></tr>{% endfor %}{% endif %}
+</tbody></table></div>
+{% endblock %}

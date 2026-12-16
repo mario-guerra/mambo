@@ -519,11 +519,12 @@ fn the_typefaces_are_self_hosted_with_their_licenses() {
 #[test]
 fn every_route_is_preserved_and_read_only() {
     let source = read("src/lib.rs");
-    const ROUTES: [&str; 19] = [
+    const ROUTES: [&str; 20] = [
         "\"/health\"",
         "\"/\"",
         "\"/runs\"",
         "\"/runs/{request_id}\"",
+        "\"/sessions/{request_id}\"",
         "\"/runs/{request_id}/stages/{stage_id}/transcript\"",
         "\"/runs/{request_id}/stages/{stage_name}/attempts/{attempt}\"",
         "\"/artifacts/{digest}\"",

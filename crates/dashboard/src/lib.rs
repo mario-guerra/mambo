@@ -22,6 +22,7 @@ mod heartbeat;
 mod kpi;
 mod present;
 mod progress;
+mod session;
 mod shape;
 mod stage;
 /// SALSA-3-42 transcript read path. Public (MAMBO-5-08): the operator MCP
@@ -129,6 +130,7 @@ pub fn router(state: DashboardState) -> Router {
         .route("/", get(board::board_page))
         .route("/runs", get(index))
         .route("/runs/{request_id}", get(run_detail))
+        .route("/sessions/{request_id}", get(session_view))
         .route(
             "/runs/{request_id}/stages/{stage_id}/transcript",
             get(stage_transcript),
@@ -921,6 +923,28 @@ async fn run_detail(
     run.summary
         .with_identity(run_identities(&pipeline_entries(&summaries)).get(&request_id));
     render(&DetailTemplate { run })
+}
+
+/// Per-session v2 operator view.
+async fn session_view(
+    State(state): State<DashboardState>,
+    Path(request_id): Path<String>,
+) -> Response {
+    if Uuid::parse_str(&request_id).is_err() {
+        return not_found_page();
+    }
+    match session::load(&state.pool, &request_id).await {
+        Ok(view) => render(&session::SessionTemplate {
+            depths: QueueDepths {
+                in_flight: 0,
+                awaiting_ratification: 0,
+                escalated: 0,
+                terminal: 0,
+            },
+            view,
+        }),
+        Err(error) => database_error_page(&RunsError::Database(error)),
+    }
 }
 
 /// SALSA-3-42: the live transcript tail of one probabilistic stage —
