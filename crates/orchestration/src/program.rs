@@ -221,7 +221,11 @@ fn compiled_authority_instruction() -> &'static str {
      User Journeys. Do not author Feature Requirements, named invariants, \
      acceptance tables, or binding policy. After generation, the pipeline \
      discards those model-authored sections and replaces them with binding P0s, \
-     invariants, acceptance mappings, and the complete verbatim pinned epic."
+     invariants, acceptance mappings, and the complete verbatim pinned epic. In \
+     this mode, each P0's binary-acceptance obligation is satisfied by its exact \
+     row or rows in the machine-generated Canonical Acceptance Traceability \
+     table; local `- [ ]` or `MUST` lines directly beneath each P0 are neither \
+     required nor permitted. Do not HOLD for their absence."
 }
 
 fn canonicalize_budget_envelope(document: &str, budget_usd: f64) -> String {
@@ -1134,8 +1138,8 @@ mod tests {
     use super::{
         NAMED_INVARIANTS_EXAMPLE, PRD_ARTIFACT, PROGRAM_WORKFLOW_VERSION, ProgramFailedStage,
         ProgramMachine, ProgramRequest, ProgramStageExecutionResponse, ProgramStageExecutionResult,
-        assemble_authoritative_prd, canonicalize_budget_envelope, load_pm_contract,
-        prd_instruction, validate_terminal_program_envelope,
+        assemble_authoritative_prd, canonicalize_budget_envelope, compiled_authority_instruction,
+        load_pm_contract, prd_instruction, validate_terminal_program_envelope,
     };
     use crate::workflow::TrustedRuntimeConfig;
     use chrono::Utc;
@@ -1584,6 +1588,9 @@ mod tests {
 
     #[test]
     fn authoritative_assembly_replaces_model_requirements_with_epic_output() {
+        let compiled_instruction = compiled_authority_instruction();
+        assert!(compiled_instruction.contains("binary-acceptance obligation is satisfied"));
+        assert!(compiled_instruction.contains("Do not HOLD for their absence"));
         let epic = "# Epic\n\n\
                     ## Critical product statements\n\n\
                     - **P0-01 — Readiness first:** capture starts only after readiness.\n\n\
