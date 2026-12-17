@@ -10,6 +10,7 @@ mod autonomy;
 mod dag;
 mod doctor;
 pub mod execute;
+mod help_text;
 pub mod identity_check;
 pub mod kill;
 pub mod merge;
@@ -96,7 +97,14 @@ const DEFAULT_JAEGER_QUERY_URL: &str = "http://127.0.0.1:16686";
 const NOT_FOUND_EXIT_CODE: u8 = 2;
 
 #[derive(Debug, Parser)]
-#[command(name = "mambo", version, about = "MAMBO control-plane command line")]
+#[command(
+    name = "mambo",
+    version,
+    about = "MAMBO control-plane command line",
+    long_about = help_text::ROOT_LONG_ABOUT,
+    after_help = help_text::ROOT_SHORT_FOOTER,
+    after_long_help = help_text::ROOT_LONG_FOOTER
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -105,12 +113,20 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Report the compiled package version and Git provenance.
+    #[command(
+        about = "Report version and Git provenance",
+        long_about = "Report the compiled package version and Git provenance."
+    )]
     Version {
         /// Emit the fixed machine-readable version contract.
         #[arg(long)]
         json: bool,
     },
     /// Verify the complete evidence hash chain using FACTORY_WRITER_DATABASE_URL.
+    #[command(
+        about = "Verify the evidence hash chain",
+        long_about = "Verify the complete evidence hash chain using FACTORY_WRITER_DATABASE_URL."
+    )]
     VerifyChain {
         /// Emit stable JSON fields: status, records_checked, last_seq, chain_head,
         /// first_broken_seq, and reason.
@@ -118,6 +134,10 @@ enum Command {
         json: bool,
     },
     /// Retrieve all stored evidence envelopes for a request.
+    #[command(
+        about = "Retrieve evidence for a request",
+        long_about = "Retrieve all stored evidence envelopes for a request."
+    )]
     Evidence {
         /// Evidence request UUID.
         request_id: String,
@@ -132,6 +152,12 @@ enum Command {
         verify: bool,
     },
     /// Approve a pending artifact.
+    #[command(
+        about = "Approve a pending artifact or gate",
+        long_about = "Grant, revoke, ratify, or reject a governed approval.",
+        after_help = help_text::PARENT_NAVIGATION_FOOTER,
+        after_long_help = help_text::PARENT_NAVIGATION_FOOTER
+    )]
     Approve {
         #[command(subcommand)]
         command: ApproveCommand,
@@ -139,6 +165,10 @@ enum Command {
     /// Derive and dispatch the next eligible member of a converged plan
     /// (SALSA-3-24). All member, digest, and approval identity is derived
     /// from durable records; nothing is caller-overridable.
+    #[command(
+        about = "Dispatch the next eligible plan member",
+        long_about = "Derive and dispatch the next eligible member of a converged plan. Member, digest, and approval identity come from durable records and cannot be overridden by the caller."
+    )]
     Execute {
         /// Planning request UUID whose approved plan is being executed.
         request_id: String,
@@ -154,22 +184,44 @@ enum Command {
         retry: bool,
     },
     /// Run cross-store consistency checks.
+    #[command(
+        about = "Check cross-store consistency",
+        long_about = "Run consistency checks across contracts, evidence, spans, and attribution.",
+        after_help = help_text::PARENT_NAVIGATION_FOOTER,
+        after_long_help = help_text::PARENT_NAVIGATION_FOOTER
+    )]
     Check {
         #[command(subcommand)]
         command: CheckCommand,
     },
     /// List or resolve escalated plans awaiting human disposition.
+    #[command(
+        about = "List pending escalations or record a human disposition",
+        long_about = help_text::ESCALATION_LONG_ABOUT,
+        after_help = help_text::PARENT_NAVIGATION_FOOTER,
+        after_long_help = help_text::ESCALATION_LONG_FOOTER
+    )]
     Escalation {
         #[command(subcommand)]
         command: EscalationCommand,
     },
     /// Apply registered database migrations.
+    #[command(
+        about = "Apply database migrations",
+        long_about = "Apply registered database migrations, or baseline named migrations without executing their SQL."
+    )]
     Migrate {
         /// Record named migrations as applied without executing their SQL.
         #[arg(long, num_args = 1.., value_name = "IDENTITY")]
         baseline: Vec<String>,
     },
     /// Store or retrieve verified artifacts.
+    #[command(
+        about = "Store, retrieve, or inspect artifacts",
+        long_about = "Operate the verified content-addressed artifact store.",
+        after_help = help_text::PARENT_NAVIGATION_FOOTER,
+        after_long_help = help_text::PARENT_NAVIGATION_FOOTER
+    )]
     Artifact {
         #[command(subcommand)]
         command: ArtifactCommand,
@@ -180,6 +232,10 @@ enum Command {
     /// MAMBO_LOCAL_PUBLISH_REPO, with zero GitHub credentials; the
     /// explicit `github` target opens a draft PR with its
     /// evidence-envelope comment.
+    #[command(
+        about = "Publish an accepted execution result",
+        long_about = "Publish an accepted execution result. The default local target pushes the verified result tree as branch mambo/<request-id> to MAMBO_LOCAL_PUBLISH_REPO without GitHub credentials; the github target opens a draft pull request with its evidence-envelope comment."
+    )]
     Publish {
         /// Evidence request UUID of the completed execution.
         request_id: String,
@@ -202,7 +258,13 @@ enum Command {
     /// bar (`config/merge-bars.v1.toml`) against the recorded evidence,
     /// record the verdict, and merge only when the verdict says so.
     /// Every autonomous merge stays reviewable after the fact.
-    #[command(args_conflicts_with_subcommands = true)]
+    #[command(
+        about = "Evaluate or operate merge governance",
+        long_about = "Evaluate the operator-authored evidence bar, record the verdict, and merge an accepted execution only when that verdict permits it. Autonomous merges remain reviewable.",
+        args_conflicts_with_subcommands = true,
+        after_help = help_text::PARENT_NAVIGATION_FOOTER,
+        after_long_help = help_text::PARENT_NAVIGATION_FOOTER
+    )]
     Merge {
         /// Evidence request UUID of the published execution.
         request_id: Option<String>,
@@ -216,6 +278,12 @@ enum Command {
         command: Option<MergeCommand>,
     },
     /// GitHub App credential-audit operations.
+    #[command(
+        about = "Resolve GitHub credential audit defects",
+        long_about = "Perform accountable GitHub App credential-audit operations.",
+        after_help = help_text::PARENT_NAVIGATION_FOOTER,
+        after_long_help = help_text::PARENT_NAVIGATION_FOOTER
+    )]
     Gh {
         #[command(subcommand)]
         command: GhCommand,
@@ -223,7 +291,11 @@ enum Command {
     /// Submit a ticket and drive it through the full pipeline: intake,
     /// planning, policy approval, and execution dispatch, watching to the
     /// terminal record.
-    #[command(visible_alias = "plan")]
+    #[command(
+        about = "Submit a ticket and drive its workflow",
+        long_about = "Submit a ticket through intake, planning, policy approval, and execution dispatch, watching through its terminal record.",
+        visible_alias = "plan"
+    )]
     Submit {
         /// Ticket markdown file inside the target repository checkout.
         ticket_file: String,
@@ -242,7 +314,13 @@ enum Command {
     /// decomposed ticket plan (DAG) for plan review (Gate D) (MAMBO-3-47);
     /// `publish` re-drives the ratified ticket plan's publication
     /// (MAMBO-3-48).
-    #[command(args_conflicts_with_subcommands = true)]
+    #[command(
+        about = "Submit or operate a multi-ticket program",
+        long_about = "Submit an epic brief through program intake, inspect or publish its ratified ticket plan, and control dependency-aware program dispatch.",
+        args_conflicts_with_subcommands = true,
+        after_help = help_text::PARENT_NAVIGATION_FOOTER,
+        after_long_help = help_text::PARENT_NAVIGATION_FOOTER
+    )]
     Program {
         /// Epic markdown file inside the target repository checkout.
         epic_file: Option<String>,
@@ -259,6 +337,12 @@ enum Command {
         command: Option<ProgramCommand>,
     },
     /// Ticket-contract operations (SALSA-3-10).
+    #[command(
+        about = "Validate ticket contracts",
+        long_about = "Run deterministic, offline ticket-contract operations.",
+        after_help = help_text::PARENT_NAVIGATION_FOOTER,
+        after_long_help = help_text::PARENT_NAVIGATION_FOOTER
+    )]
     Ticket {
         #[command(subcommand)]
         command: TicketCommand,
@@ -266,6 +350,10 @@ enum Command {
     /// Kill a request: park its durable run(s) on the run-state engine,
     /// stop its labeled sandbox containers, and append a terminal kill
     /// evidence record (SALSA-3-03).
+    #[command(
+        about = "Kill one or all active requests",
+        long_about = "Kill a request by parking its durable runs, stopping its labeled sandbox containers, and appending a terminal kill evidence record."
+    )]
     Kill {
         /// Evidence request UUID of the run to kill.
         #[arg(required_unless_present = "all", conflicts_with = "all")]
@@ -280,7 +368,13 @@ enum Command {
     /// List every run in the factory with its operator queue, sub-status,
     /// activity window, and evidence count (SALSA-3-17). Read-only.
     /// Subcommands (SALSA-3-18): `show` and `spend`.
-    #[command(args_conflicts_with_subcommands = true)]
+    #[command(
+        about = "List runs or inspect timelines and spend",
+        long_about = "List every run with its operator queue, status, activity, and evidence count, or inspect one run and factory spend. All forms are read-only.",
+        args_conflicts_with_subcommands = true,
+        after_help = help_text::PARENT_NAVIGATION_FOOTER,
+        after_long_help = help_text::PARENT_NAVIGATION_FOOTER
+    )]
     Runs {
         /// Only list runs in one queue.
         #[arg(long, value_enum)]
@@ -299,6 +393,10 @@ enum Command {
     /// Ticket-centric rollup (SALSA-3-33): every run for one ticket in
     /// dispatch order with takes, the current run and its stage/attempt,
     /// cumulative spend, and open escalations. Read-only.
+    #[command(
+        about = "Show a ticket-centric status rollup",
+        long_about = "Show every run for one ticket in dispatch order, including takes, the current stage and attempt, cumulative spend, and open escalations. Read-only."
+    )]
     Status {
         /// Full ticket path (e.g. docs/tickets/phase-3/SALSA-3-33-….md) or
         /// a short id matched case-insensitively against the file name
@@ -321,6 +419,10 @@ enum Command {
     /// dependency scanners, and the optional Java runtime. Prints one
     /// line per check, pass or fail, with the fix command on failure;
     /// never panics or exits early on a failing check.
+    #[command(
+        about = "Check golden-path host prerequisites",
+        long_about = "Check Docker, the compose stack, pinned secret and dependency scanners, and optional Java. Print every result and a fix command for each failure without panicking or exiting early."
+    )]
     Doctor,
 }
 
@@ -332,6 +434,10 @@ enum Command {
 enum RunsCommand {
     /// Render one run's timeline: stages, verdicts, artifacts, approvals,
     /// spend (SALSA-3-18). Read-only.
+    #[command(
+        about = "Show one run's timeline and spend",
+        long_about = "Render one run's stages, verdicts, artifacts, approvals, and spend. Read-only."
+    )]
     Show {
         /// The run's request id (UUID).
         request_id: Uuid,
@@ -341,6 +447,10 @@ enum RunsCommand {
     },
     /// Render spend roll-ups grouped by declared ticket path (SALSA-3-18).
     /// Read-only.
+    #[command(
+        about = "Show spend grouped by ticket",
+        long_about = "Render spend roll-ups grouped by declared ticket path. Read-only."
+    )]
     Spend {
         /// Emit the spend report as compact JSON.
         #[arg(long)]
@@ -354,6 +464,10 @@ enum TicketCommand {
     /// (docs/operations/ticket-template.md). Deterministic and offline;
     /// exits 0 silently when every file conforms, otherwise emits one
     /// actionable diagnostic per violation and exits nonzero.
+    #[command(
+        about = "Validate ticket files",
+        long_about = "Validate ticket files against the normative template. The check is deterministic and offline; it exits silently with status 0 when all files conform, otherwise emits one actionable diagnostic per violation and exits nonzero."
+    )]
     Lint {
         /// One or more ticket markdown files.
         #[arg(required = true, value_name = "PATH")]
@@ -370,6 +484,10 @@ enum TicketCommand {
 #[derive(Debug, Subcommand)]
 enum ApproveCommand {
     /// Grant a digest-bound approval of the latest pending plan envelope.
+    #[command(
+        about = "Approve the latest pending plan",
+        long_about = "Grant a digest-bound approval of the latest pending plan envelope."
+    )]
     Plan {
         /// Evidence request UUID.
         request_id: String,
@@ -388,6 +506,10 @@ enum ApproveCommand {
     /// Ratification reserves, grants, and consumes the digest-bound
     /// approval in one accountable step; rejection records the note and
     /// re-runs the PM stage once before escalating.
+    #[command(
+        about = "Ratify or reject program requirements",
+        long_about = "Requirements review (Gate P): ratify or reject the latest pending requirements document (PRD). Ratification reserves, grants, and consumes its digest-bound approval in one accountable step; rejection records the note and reruns the PM stage once before escalating."
+    )]
     Prd {
         /// Program request UUID.
         request_id: String,
@@ -410,6 +532,10 @@ enum ApproveCommand {
     /// consumes the digest-bound approval in one accountable step and
     /// writes the program-authority record; rejection records the note and
     /// re-runs decomposition once before escalating.
+    #[command(
+        about = "Ratify or reject a program ticket plan",
+        long_about = "Plan review (Gate D): ratify or reject the awaiting-ratification ticket plan (DAG). Ratification reserves, grants, and consumes its digest-bound approval in one accountable step and writes program authority; rejection records the note and reruns decomposition once before escalating."
+    )]
     Dag {
         /// Program request UUID.
         request_id: String,
@@ -427,6 +553,10 @@ enum ApproveCommand {
         digest: Option<String>,
     },
     /// Revoke a reserved approval before the factory consumes it.
+    #[command(
+        about = "Revoke an unconsumed approval",
+        long_about = "Revoke a reserved approval before the factory consumes it."
+    )]
     Revoke {
         /// Approval UUID printed by `mambo approve plan`.
         approval_id: String,
@@ -437,6 +567,10 @@ enum ApproveCommand {
     /// Grant and consume a digest-bound gate-GO approval for the plan's
     /// gate-parked member (SALSA-3-24). Gate, member, and digest identity
     /// are derived from durable records; nothing is caller-overridable.
+    #[command(
+        about = "Release a gate-parked plan member",
+        long_about = "Grant and consume a digest-bound gate-GO approval for a gate-parked plan member. Gate, member, and digest identity come from durable records and cannot be overridden by the caller."
+    )]
     Gate {
         /// Planning request UUID.
         request_id: String,
@@ -451,6 +585,10 @@ enum ProgramCommand {
     /// Render the program's decomposed ticket plan (DAG) for plan review
     /// (Gate D) (MAMBO-3-47): tickets, edges, tiers, allocations, P0
     /// traceability. Read-only.
+    #[command(
+        about = "Show a program's ticket plan",
+        long_about = "Render the program's decomposed ticket plan (DAG) for plan review (Gate D), including tickets, edges, tiers, allocations, and P0 traceability. Read-only."
+    )]
     Show {
         /// Program request UUID.
         request_id: String,
@@ -463,6 +601,10 @@ enum ProgramCommand {
     /// (MAMBO-3-48, ADR-0010). `mambo approve dag` already runs this on
     /// ratification; re-running it resumes a publication a crash
     /// interrupted, converging on the identical factory-authored commit.
+    #[command(
+        about = "Publish a ratified program's tickets",
+        long_about = "Publish a ratified program's ticket files into docs/tickets/<program-id>/ of the local publication target. Approval already triggers this; rerunning resumes a crash-interrupted publication and converges on the identical factory-authored commit."
+    )]
     Publish {
         /// Program request UUID.
         request_id: String,
@@ -471,17 +613,29 @@ enum ProgramCommand {
     /// (SALSA-3-37): walk the ticket DAG, driving one ready member at a
     /// time through the per-ticket pipeline. Idempotent — re-running
     /// attaches to a driver already in flight.
+    #[command(
+        about = "Dispatch a ratified program",
+        long_about = "Start dependency-aware durable dispatch for a ratified program, walking the ticket DAG one ready member at a time. This is idempotent: rerunning attaches to a driver already in flight."
+    )]
     Dispatch {
         /// Program request UUID.
         request_id: String,
     },
     /// Hold the program before its next member dispatch. The in-flight
     /// member finishes; nothing new starts until `resume`.
+    #[command(
+        about = "Pause future program dispatches",
+        long_about = "Hold the program before its next member dispatch. The in-flight member finishes; nothing new starts until resume."
+    )]
     Pause {
         /// Program request UUID.
         request_id: String,
     },
     /// Release a paused program.
+    #[command(
+        about = "Resume a paused program",
+        long_about = "Release a paused program so member dispatch can continue."
+    )]
     Resume {
         /// Program request UUID.
         request_id: String,
@@ -490,6 +644,10 @@ enum ProgramCommand {
     /// replanning (MAMBO-V2-05): record that <FROM> depends on <TO>. The
     /// amendment is an operator-verb evidence record the next derivation
     /// folds over the ratified edges; the ratified manifest stays frozen.
+    #[command(
+        about = "Amend a parked program's dependency edge",
+        long_about = "Add or remove a dependency edge on a parked or escalated program without replanning. The amendment is recorded as operator evidence and folded over ratified edges during the next derivation; the ratified manifest remains frozen."
+    )]
     AmendEdge {
         /// Program request UUID.
         request_id: String,
@@ -512,6 +670,10 @@ enum MergeCommand {
     /// perform it. The approval authorizes acting on the recorded
     /// verdict; if re-evaluating now yields a different verdict, the
     /// release refuses rather than acting on a stale read.
+    #[command(
+        about = "Approve and release a parked merge",
+        long_about = "Release and perform a parked merge on digest-bound human approval. The approval authorizes the recorded verdict; if reevaluation now produces a different verdict, release refuses rather than acting on stale evidence."
+    )]
     Approve {
         /// Evidence request UUID of the parked merge.
         request_id: String,
@@ -527,6 +689,10 @@ enum MergeCommand {
     },
     /// Record a human's post-hoc verdict on a sampled merge. This is the
     /// human-sampling floor closing: a rejection demotes the cell.
+    #[command(
+        about = "Review a sampled merge",
+        long_about = "Record a human post-hoc verdict on a sampled merge. This closes the human-sampling floor; a rejection demotes the cell."
+    )]
     Review {
         /// Evidence request UUID of the sampled merge.
         request_id: String,
@@ -544,6 +710,10 @@ enum MergeCommand {
         reason: Vec<String>,
     },
     /// Revert a merge the engine performed and record the revert.
+    #[command(
+        about = "Revert and record an engine merge",
+        long_about = "Revert a merge performed by the engine and record the revert."
+    )]
     Revert {
         /// Evidence request UUID of the merged request.
         request_id: String,
@@ -556,6 +726,10 @@ enum MergeCommand {
     },
     /// Show the posture the bar and the evidence chain currently
     /// produce, per workflow and tier.
+    #[command(
+        about = "Show merge posture",
+        long_about = "Show the posture currently produced by the merge bar and evidence chain for each workflow and tier."
+    )]
     Status {
         /// Emit stable JSON.
         #[arg(long)]
@@ -567,6 +741,10 @@ enum MergeCommand {
 enum GhCommand {
     /// Record an accountable operator disposition of one active credential
     /// defect (revocation failure or expired-unrevoked token).
+    #[command(
+        about = "Resolve a credential audit defect",
+        long_about = "Record an accountable operator disposition for an active credential defect: a revocation failure or expired, unrevoked token."
+    )]
     ResolveCredential {
         /// Mint row UUID from the credentials consistency section.
         mint_row_id: String,
@@ -582,58 +760,74 @@ enum GhCommand {
 #[derive(Debug, Subcommand)]
 enum EscalationCommand {
     /// List requests whose latest evidence record is an unresolved escalation.
+    #[command(
+        about = "List unresolved escalations",
+        long_about = "List requests whose latest evidence record is an unresolved escalation."
+    )]
     List {
         /// Emit stable JSON: {"pending_escalations": [...]}.
         #[arg(long)]
         json: bool,
     },
     /// Record an accountable human disposition for a request's latest escalation.
+    #[command(
+        about = "Accept or reject an escalation and record the disposition as evidence",
+        long_about = help_text::ESCALATION_RESOLVE_LONG_ABOUT,
+        after_long_help = help_text::ESCALATION_RESOLVE_LONG_FOOTER
+    )]
     Resolve {
         /// Evidence request UUID.
+        #[arg(
+            help = "Escalated request UUID",
+            long_help = "UUID of the request whose latest escalation is being resolved."
+        )]
         request_id: String,
         /// The accountable verdict: accept or reject the escalated plan.
-        #[arg(long, value_enum)]
+        #[arg(
+            long,
+            value_enum,
+            help = "Accountable verdict",
+            long_help = "Accountable verdict for the escalated request or work: accept or reject."
+        )]
         decision: EscalationDecision,
         /// Human principal authoring the disposition (v1 canonical form).
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Canonical principal authoring the disposition",
+            long_help = "Canonical asserted policy principal authoring the disposition; this value does not authenticate the caller."
+        )]
         approver: String,
         /// Plain-language Markdown disposition document (UTF-8, non-empty).
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Non-empty UTF-8 Markdown disposition",
+            long_help = "Path to the non-empty UTF-8 Markdown disposition document."
+        )]
         disposition_file: String,
-        /// MAMBO-8-03 (required): the author's own one-line reason for this
-        /// ruling, recorded in the evidence envelope itself so every read
-        /// surface can state *why* without scraping the document. One line
-        /// of plain text, 1-200 characters, and more than the ruling word —
-        /// "reject" alone is refused. Never derived from the document: the
-        /// explicit reason is the point.
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "One-line reason recorded in evidence",
+            long_help = help_text::SUMMARY_LONG_HELP
+        )]
         summary: String,
-        /// Extend the review-hold budget by N (1..=3) and resume the take
-        /// at the fix stage (gap #73). Valid only with `--decision accept`
-        /// on a review-gate escalation carrying a review-hold-exhaustion
-        /// defect; one grant per request.
-        #[arg(long, value_name = "N")]
+        #[arg(
+            long,
+            value_name = "N",
+            help = "Resume an eligible review hold at fix with 1-3 more loops",
+            long_help = help_text::REVIEW_LOOPS_LONG_HELP
+        )]
         grant_review_loops: Option<u32>,
-        /// Extend the REVIEW stage's own turn and wall-time caps by a
-        /// fixed 1.5x and re-run the review over the same pinned
-        /// artifacts (gap #88). Valid only with `--decision accept`, on an
-        /// escalated execute terminal at the review gate whose defects
-        /// carry a review-stage budget-stop marker (BudgetTurnCap or
-        /// BudgetWallTimeCap) and NOT a review-hold-exhaustion marker,
-        /// and only when the request has not already used its one
-        /// review-budget grant. The factor is fixed; mutually exclusive
-        /// with --grant-review-loops and --answer-clarifications. If the
-        /// extended review also dies on budget, the escalation re-fires
-        /// and is not grantable again.
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Rerun eligible review after enlarging its stage budget",
+            long_help = help_text::REVIEW_BUDGET_LONG_HELP
+        )]
         grant_review_budget: bool,
-        /// Treat the disposition document as the operator's answers to a
-        /// batched clarification escalation (gap #74) and resume the SAME
-        /// planning run at the revise stage against a fresh checkout pin.
-        /// Valid only with `--decision accept` on an escalated plan
-        /// terminal at the critique gate whose defects carry the
-        /// needs-clarification marker; one answer round per request.
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Resume eligible planning revision with supplied answers",
+            long_help = help_text::ANSWER_CLARIFICATIONS_LONG_HELP
+        )]
         answer_clarifications: bool,
     },
 }
@@ -672,6 +866,10 @@ impl EscalationDecision {
 #[derive(Debug, Subcommand)]
 enum CheckCommand {
     /// Check contract, evidence, span, and attribution consistency.
+    #[command(
+        about = "Check request consistency",
+        long_about = "Check contract, evidence, span, and attribution consistency for a request."
+    )]
     Consistency {
         /// Evidence request UUID.
         request_id: String,
@@ -684,23 +882,39 @@ enum CheckCommand {
 #[derive(Debug, Subcommand)]
 enum ArtifactCommand {
     /// Store a file as a content-addressed artifact.
+    #[command(
+        about = "Store a content-addressed artifact",
+        long_about = "Store a file as a content-addressed artifact."
+    )]
     Put {
         file: String,
         #[arg(long, default_value = "application/octet-stream")]
         media_type: String,
     },
     /// Retrieve a verified artifact.
+    #[command(
+        about = "Retrieve a verified artifact",
+        long_about = "Retrieve and verify a content-addressed artifact."
+    )]
     Get {
         digest: String,
         #[arg(short, long)]
         output: Option<String>,
     },
     /// Import historical digest-named artifact files from a directory.
+    #[command(
+        about = "Import historical artifacts",
+        long_about = "Import historical digest-named artifact files from a directory."
+    )]
     Import {
         /// Directory whose direct entries are candidate artifact files.
         dir: String,
     },
     /// Report evidence artifact references that the store cannot resolve.
+    #[command(
+        about = "Report unresolved artifact references",
+        long_about = "Report evidence artifact references that the store cannot resolve."
+    )]
     Coverage,
 }
 
@@ -5753,7 +5967,7 @@ mod tests {
     use approvals::{ApprovalRow, ApprovalState};
     use artifact_store::{ArtifactStore, Provenance, digest};
     use chrono::{DateTime, Utc};
-    use clap::Parser;
+    use clap::{CommandFactory, Parser};
     use consistency::binding::BindingApprovalState;
     use consistency::execution::{RESULT_TREE_CLAIM_KEY, terminal_result_tree};
     use contracts::{
@@ -5766,6 +5980,197 @@ mod tests {
     use sqlx::{PgPool, postgres::PgConnectOptions};
     use std::process::ExitCode;
     use std::{path::PathBuf, str::FromStr};
+
+    #[test]
+    fn command_tree_preserves_the_public_inventory_and_alias() {
+        let command = Cli::command();
+        let root: Vec<_> = command
+            .get_subcommands()
+            .map(clap::Command::get_name)
+            .filter(|name| *name != "help")
+            .collect();
+        assert_eq!(
+            root,
+            [
+                "version",
+                "verify-chain",
+                "evidence",
+                "approve",
+                "execute",
+                "check",
+                "escalation",
+                "migrate",
+                "artifact",
+                "publish",
+                "merge",
+                "gh",
+                "submit",
+                "program",
+                "ticket",
+                "kill",
+                "runs",
+                "status",
+                "doctor",
+            ]
+        );
+        let submit = command.find_subcommand("submit").unwrap();
+        assert!(submit.get_visible_aliases().any(|alias| alias == "plan"));
+
+        let expected = [
+            ("approve", &["plan", "prd", "dag", "revoke", "gate"][..]),
+            (
+                "program",
+                &[
+                    "show",
+                    "publish",
+                    "dispatch",
+                    "pause",
+                    "resume",
+                    "amend-edge",
+                ],
+            ),
+            ("merge", &["approve", "review", "revert", "status"]),
+            ("artifact", &["put", "get", "import", "coverage"]),
+            ("escalation", &["list", "resolve"]),
+            ("runs", &["show", "spend"]),
+            ("check", &["consistency"]),
+            ("ticket", &["lint"]),
+            ("gh", &["resolve-credential"]),
+        ];
+        let mut total = 0;
+        for (parent, children) in expected {
+            let parent = command.find_subcommand(parent).unwrap();
+            let actual: Vec<_> = parent
+                .get_subcommands()
+                .map(clap::Command::get_name)
+                .filter(|name| *name != "help")
+                .collect();
+            assert_eq!(actual, children);
+            total += actual.len();
+            for child in parent
+                .get_subcommands()
+                .filter(|child| child.get_name() != "help")
+            {
+                assert!(
+                    child.get_about().is_some(),
+                    "{} lacks about",
+                    child.get_name()
+                );
+                assert!(
+                    child.get_long_about().is_some(),
+                    "{} {} lacks long_about",
+                    parent.get_name(),
+                    child.get_name()
+                );
+            }
+        }
+        assert_eq!(total, 26);
+    }
+
+    #[test]
+    fn mixed_mode_parents_and_behavioral_long_help_are_preserved() {
+        assert!(Cli::try_parse_from(["mambo", "program", "epic.md"]).is_ok());
+        assert!(Cli::try_parse_from(["mambo", "program", "show", REQUEST_ID]).is_ok());
+        assert!(Cli::try_parse_from(["mambo", "merge", REQUEST_ID]).is_ok());
+        assert!(Cli::try_parse_from(["mambo", "merge", "status"]).is_ok());
+        assert!(Cli::try_parse_from(["mambo", "runs"]).is_ok());
+        assert!(Cli::try_parse_from(["mambo", "runs", "show", REQUEST_ID]).is_ok());
+
+        let command = Cli::command();
+        let long = |parent: &str, child: &str| {
+            command
+                .find_subcommand(parent)
+                .unwrap()
+                .find_subcommand(child)
+                .unwrap()
+                .get_long_about()
+                .unwrap()
+                .to_string()
+        };
+        assert!(long("merge", "approve").contains("stale evidence"));
+        assert!(long("program", "dispatch").contains("attaches to a driver already in flight"));
+        let publish = long("program", "publish");
+        assert!(publish.contains("resumes a crash-interrupted publication"));
+        assert!(publish.contains("identical factory-authored commit"));
+    }
+
+    #[test]
+    fn escalation_resolve_shape_and_documented_examples_parse() {
+        let mut command = Cli::command();
+        let resolve = command
+            .find_subcommand_mut("escalation")
+            .unwrap()
+            .find_subcommand_mut("resolve")
+            .unwrap();
+        let ids: Vec<_> = resolve.get_arguments().map(clap::Arg::get_id).collect();
+        for id in [
+            "request_id",
+            "decision",
+            "approver",
+            "disposition_file",
+            "summary",
+            "grant_review_loops",
+            "grant_review_budget",
+            "answer_clarifications",
+        ] {
+            assert!(
+                ids.iter().any(|actual| actual.as_str() == id),
+                "missing {id}"
+            );
+        }
+        for id in [
+            "request_id",
+            "decision",
+            "approver",
+            "disposition_file",
+            "summary",
+        ] {
+            assert!(
+                resolve
+                    .get_arguments()
+                    .find(|arg| arg.get_id() == id)
+                    .unwrap()
+                    .is_required_set()
+            );
+        }
+
+        for decision in ["accept", "reject"] {
+            assert!(
+                Cli::try_parse_from([
+                    "mambo",
+                    "escalation",
+                    "resolve",
+                    "123e4567-e89b-12d3-a456-426614174000",
+                    "--decision",
+                    decision,
+                    "--approver",
+                    "operator/mario-guerra",
+                    "--disposition-file",
+                    "./disposition.md",
+                    "--summary",
+                    "The evidence supports this accountable decision",
+                ])
+                .is_ok()
+            );
+        }
+        assert!(
+            Cli::try_parse_from([
+                "mambo",
+                "escalation",
+                "resolve",
+                REQUEST_ID,
+                "--decision",
+                "defer",
+                "--approver",
+                "operator/mario-guerra",
+                "--disposition-file",
+                "./disposition.md",
+                "--summary",
+                "The evidence supports this accountable decision",
+            ])
+            .is_err()
+        );
+    }
 
     #[test]
     fn publish_target_defaults_to_local_and_refuses_unknowns() {

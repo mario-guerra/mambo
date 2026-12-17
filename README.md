@@ -117,9 +117,9 @@ mambo kill <request-id>       # stop a run; the kill itself becomes evidence
 
 When the factory hits doubt (a critique that won't converge, a budget
 breach, a policy denial), it **fails closed and escalates**: the run parks,
-`mambo escalation list` shows the defect, and a human disposition
-(`mambo escalation resolve … --decision accept|reject`) is recorded on the
-chain before anything moves again.
+`mambo escalation list` shows the defect, and a human disposition is recorded
+on the chain before anything moves again. Run `mambo escalation resolve --help`
+for the complete governed resolution syntax.
 
 ## Architecture at a glance
 

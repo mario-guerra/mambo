@@ -721,9 +721,9 @@ class has a defined path:
 | **Policy denial / budget breach** | Never retried. Fail closed, escalate. |
 
 An escalation **parks the run**. `mambo escalation list` shows everything
-waiting on a human; a disposition (`mambo escalation resolve … --decision
-accept|reject`) is recorded on the evidence chain before anything moves
-again. Even `mambo kill <request-id>` becomes evidence.
+waiting on a human; a disposition is recorded on the evidence chain before
+anything moves again. Run `mambo escalation resolve --help` for the complete
+governed syntax. Even `mambo kill <request-id>` becomes evidence.
 
 ---
 
