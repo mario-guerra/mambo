@@ -1333,9 +1333,13 @@ async fn execute_architecture_stage<G: AccountedGatewayInvoker>(
     if accounted.report.taxonomy == Some(stage_runner::FailureTaxonomy::BudgetDailyCeiling) {
         return Err(PlanningError::DailyCeiling);
     }
-    let output = accounted
-        .output
-        .ok_or_else(|| PlanningError::Validation("architecture stage has no output".to_owned()))?;
+    let output = accounted.output.ok_or_else(|| {
+        let detail = accounted.report.taxonomy.map_or_else(
+            || "architecture stage has no output".to_owned(),
+            |taxonomy| format!("stage-failure ({taxonomy:?}): architecture stage has no output"),
+        );
+        PlanningError::Validation(detail)
+    })?;
     let output_ref = put_bytes(store, output.as_bytes(), MEDIA_TYPE_MARKDOWN).await?;
     // The one spec document maps to its own logical handle and to the
     // planning-loop handle the frozen critique/revise contracts consume.
@@ -1588,7 +1592,7 @@ pub fn decomposition_failed_stage(
     let pre_failure = (contract.kind == StageKind::Probabilistic
         && accounting.model_invocations.is_empty())
     .then(|| {
-        if detail == workflow::DAILY_CEILING_DEFECT {
+        if detail == workflow::DAILY_CEILING_DEFECT || detail.starts_with("stage-failure (Budget") {
             contracts::PreInvocationFailure::BudgetAdmissionRefused
         } else {
             contracts::PreInvocationFailure::DispatchTimeout
@@ -2401,14 +2405,15 @@ mod tests {
         DecompositionRequest, DecompositionStageExecutionResponse,
         DecompositionStageExecutionResult, DecompositionTreeIndex, GATE_D_MACHINE_GATE,
         GATE_D_VIOLATIONS_ARTIFACT, GateDReadOutcome, SelfLintExhaustion, declared_invariant_ids,
-        decomposition_instruction, invariant_stamp_findings, lint_decomposition_output, parse_tree,
-        prd_lint, ticket_namespace, validate_gate_d, validate_terminal_decomposition_envelope,
+        decomposition_failed_stage, decomposition_instruction, invariant_stamp_findings,
+        lint_decomposition_output, parse_tree, prd_lint, ticket_namespace, validate_gate_d,
+        validate_terminal_decomposition_envelope,
     };
     use crate::workflow::TrustedRuntimeConfig;
     use chrono::Utc;
     use contracts::{
-        OutcomeStatus, ProgramRequestEnvelope, RiskTier, StageKind, StageName, StageRecord,
-        StageVerdict, VerdictKind,
+        OutcomeStatus, PreInvocationFailure, ProgramRequestEnvelope, RiskTier, StageKind,
+        StageName, StageRecord, StageVerdict, VerdictKind,
     };
     use std::{collections::BTreeMap, path::PathBuf};
     use uuid::Uuid;
@@ -2548,6 +2553,31 @@ mod tests {
             ("source-context.v1".to_owned(), digest(0x03)),
         ]);
         value
+    }
+
+    #[test]
+    fn budget_no_output_is_recorded_as_budget_admission_not_dispatch_timeout() {
+        let mut machine = machine(4.0);
+        machine.stage_request().expect("intake request");
+        machine
+            .apply_response(completed(seed_result()))
+            .expect("intake applies");
+        machine.stage_request().expect("snapshot request");
+        machine
+            .apply_response(completed(snapshot_result()))
+            .expect("snapshot applies");
+        let request = machine.stage_request().expect("architect request");
+        let failed = decomposition_failed_stage(
+            &request,
+            "stage-failure (BudgetAdmissionRefused): architecture stage has no output".to_owned(),
+            stage_runner::GatewayAccounting::default(),
+        )
+        .expect("failed stage");
+        assert_eq!(
+            failed.record.pre_invocation_failure,
+            Some(PreInvocationFailure::BudgetAdmissionRefused)
+        );
+        assert_eq!(failed.record.defects, Some(vec![failed.detail]));
     }
 
     fn architect_result() -> DecompositionStageExecutionResult {

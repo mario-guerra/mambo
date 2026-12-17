@@ -517,6 +517,14 @@ allow_real_publish = true
         let ratify = policy.rule("ratify_prd").expect("ratify rule exists");
         assert_eq!(ratify.min_tier, Tier::Human);
         assert!(!ratify.confirm, "Gate P is human-tier but append-only");
+        let budget = policy
+            .rule("submit_work_budget")
+            .expect("budgeted submit rule exists");
+        assert_eq!(budget.min_tier, Tier::Human);
+        assert!(
+            !budget.confirm,
+            "budget authorization is audited and reversible before dispatch"
+        );
         for verb in [PUBLISH_RUN_REAL_VERB, "kill_run"] {
             let rule = policy.rule(verb).expect("rule exists");
             assert_eq!(rule.min_tier, Tier::Human, "{verb} is human-tier");

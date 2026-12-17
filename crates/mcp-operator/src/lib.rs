@@ -539,14 +539,21 @@ pub fn catalog() -> Vec<Tool> {
              HEAD byte-for-byte (uncommitted or out-of-tree paths refuse). `work_type` \
              defaults to auto: paths under docs/epics route as programs and all others as \
              tickets. Returns the minted request id, workflow type, and intake admission \
-             facts. Governed by the operator-verbs.v1 policy (fail-closed) and \
-             audit-recorded.",
+             facts. A program-only `budget_usd` override is human-tier and requires a \
+             prior evidence request id plus substantive projection rationale. Governed \
+             by the operator-verbs.v1 policy (fail-closed) and audit-recorded.",
             object_schema(
                 json!({
                     "ticket_path": { "type": "string",
                                      "description": "Work file path, relative to the checkout root (or absolute inside it)." },
                     "work_type": { "type": "string", "enum": ["auto", "ticket", "program"],
                                    "description": "Submission route (default auto; docs/epics paths become programs)." },
+                    "budget_usd": { "type": "number", "exclusiveMinimum": 0,
+                                    "description": "Human-authorized program planning budget override in USD." },
+                    "budget_basis_request_id": { "type": "string",
+                                                  "description": "Prior program run whose evidence supports the projection; required with budget_usd." },
+                    "budget_rationale_markdown": { "type": "string",
+                                                   "description": "Accountable projection and authorization rationale; required with budget_usd." },
                     "confirm_token": { "type": "string", "description": CONFIRM_TOKEN_SCHEMA },
                 }),
                 &["ticket_path"],

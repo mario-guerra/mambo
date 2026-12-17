@@ -205,6 +205,19 @@ fn optional_bool(args: &JsonObject, name: &str) -> Result<Option<bool>, ToolFail
     }
 }
 
+fn optional_f64(args: &JsonObject, name: &str) -> Result<Option<f64>, ToolFailure> {
+    match args.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_f64()
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .map(Some)
+            .ok_or_else(|| ToolFailure::InvalidParams {
+                detail: format!("`{name}` must be a finite positive number"),
+            }),
+    }
+}
+
 fn optional_u32(args: &JsonObject, name: &str) -> Result<Option<u32>, ToolFailure> {
     match args.get(name) {
         None | Some(Value::Null) => Ok(None),
@@ -320,9 +333,38 @@ impl Operator {
     /// program` over the server's checkout. The work file must exist inside
     /// the checkout root and be committed at HEAD byte-for-byte.
     pub(crate) async fn submit_work(&self, args: &JsonObject) -> Result<Value, ToolFailure> {
-        let governed = self.govern("submit_work", "submit_work", args).await?;
+        let budget_requested = args.get("budget_usd").is_some_and(|value| !value.is_null());
+        let governed_verb = if budget_requested {
+            "submit_work_budget"
+        } else {
+            "submit_work"
+        };
+        let governed = self.govern("submit_work", governed_verb, args).await?;
+        let budget_usd = optional_f64(args, "budget_usd")?;
         let ticket_path = required_str(args, "ticket_path")?;
         let requested_kind = optional_str(args, "work_type")?;
+        let budget_basis_request_id = optional_str(args, "budget_basis_request_id")?;
+        let budget_rationale = optional_str(args, "budget_rationale_markdown")?;
+        if budget_usd.is_some() {
+            let Some(basis) = budget_basis_request_id else {
+                return Err(governed
+                    .refuse("budget_basis_request_id is required with budget_usd".to_owned())
+                    .await);
+            };
+            crate::tools::validate_uuid(basis)?;
+            let Some(rationale) = budget_rationale else {
+                return Err(governed
+                    .refuse("budget_rationale_markdown is required with budget_usd".to_owned())
+                    .await);
+            };
+            if let Err(reason) = validate_rationale(rationale) {
+                return Err(governed.refuse(reason).await);
+            }
+        } else if budget_basis_request_id.is_some() || budget_rationale.is_some() {
+            return Err(governed
+                .refuse("budget evidence fields require budget_usd".to_owned())
+                .await);
+        }
         let surface = governed.surface;
         let Some(checkout_root) = surface.config.checkout_root.clone() else {
             return Err(governed
@@ -370,6 +412,11 @@ impl Operator {
             Ok(kind) => kind,
             Err(reason) => return Err(governed.refuse(reason).await),
         };
+        if budget_usd.is_some() && submission_kind != SubmissionKind::Program {
+            return Err(governed
+                .refuse("budget_usd override is supported only for program submissions".to_owned())
+                .await);
+        }
         let env = SubmissionEnv {
             principal: surface.principal.id.clone(),
             token: token.clone(),
@@ -390,7 +437,7 @@ impl Operator {
                 &relative,
                 &absolute,
                 &[],
-                None,
+                budget_usd,
                 &env,
             ),
         };
@@ -413,6 +460,13 @@ impl Operator {
                     "workflow_type": submission_kind.label(),
                     "admission": admission,
                 });
+                if let Some(budget_usd) = budget_usd {
+                    response["authorized_budget"] = json!({
+                        "cost_usd": budget_usd,
+                        "basis_request_id": budget_basis_request_id,
+                        "rationale_markdown": budget_rationale,
+                    });
+                }
                 match submission_kind {
                     SubmissionKind::Program => {
                         response["program_request_id"] = json!(request_id);
