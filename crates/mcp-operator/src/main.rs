@@ -1,5 +1,5 @@
 //! MAMBO-5-08/5-09 — `mcp-operator`: the operator MCP server over stdio
-//! (nine read-only observation tools plus seven governed write verbs).
+//! (nine read-only observation tools plus eight governed write verbs).
 //! Protocol frames own stdout; diagnostics and the single-use confirm
 //! token go to stderr only.
 

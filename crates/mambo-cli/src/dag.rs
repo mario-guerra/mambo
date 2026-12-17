@@ -34,7 +34,8 @@ use chrono::{DateTime, Utc};
 use contracts::{
     AcceptanceBasis, EVIDENCE_SCHEMA_VERSION, EscalationRecord, EvidenceApprovalV1,
     EvidenceEnvelope, EvidenceOutcome, EvidenceSchemaVersionProbe, OutcomeStatus,
-    PROGRAM_EVIDENCE_SCHEMA_VERSION, ProgramEvidenceEnvelope, ProgramRequestEnvelope, StageName,
+    PROGRAM_EVIDENCE_SCHEMA_VERSION, PreInvocationFailure, ProgramEvidenceEnvelope,
+    ProgramRequestEnvelope, StageName,
     program_dag::{PROGRAM_DAG_SCHEMA_VERSION, ProgramDagManifest},
 };
 use evidence::{EvidenceRecord, EvidenceStore};
@@ -52,6 +53,7 @@ use orchestration::program_authority::{
     DAG_APPROVAL_GATE, ProgramAuthority, authority_digest_from_measure, authority_measure,
 };
 use serde_json::json;
+use uuid::Uuid;
 
 use crate::{
     CommandFailure, DATABASE_URL_ENV, LOCAL_PUBLISH_REPO_ENV, NamedInvariantsView, ProgramRecord,
@@ -1233,6 +1235,107 @@ pub(crate) fn decomposition_rework_run_key(request_id: &str) -> String {
     format!("{request_id}{DECOMPOSITION_RETRY_SUFFIX}")
 }
 
+fn dispatched_rework_measure(records: &[EvidenceRecord], run_key: &str) -> bool {
+    let expected = format!("decomposition rework dispatched: one bounded run {run_key}");
+    records.iter().any(|record| {
+        serde_json::from_slice::<serde_json::Value>(&record.envelope)
+            .ok()
+            .and_then(|value| value.get("outcome")?.get("measures")?.as_array().cloned())
+            .is_some_and(|measures| {
+                measures
+                    .iter()
+                    .any(|measure| measure.as_str() == Some(&expected))
+            })
+    })
+}
+
+fn tooling_failed_decomposition_terminal(history: &[ChainRecord]) -> Result<(), String> {
+    let latest = history
+        .last()
+        .ok_or_else(|| "program chain has no evidence records".to_owned())?;
+    let ChainEnvelope::Planning(envelope) = &latest.envelope else {
+        return Err("latest evidence is not a decomposition terminal".to_owned());
+    };
+    if envelope.provenance.workflow_version != DECOMPOSITION_WORKFLOW_VERSION
+        || envelope.outcome.status != OutcomeStatus::Abandoned
+    {
+        return Err("latest evidence is not an abandoned decomposition run".to_owned());
+    }
+    let stage = envelope
+        .stages
+        .last()
+        .ok_or_else(|| "abandoned decomposition records no failed stage".to_owned())?;
+    if stage.pre_invocation_failure != Some(PreInvocationFailure::DispatchTimeout)
+        || stage
+            .model_invocations
+            .as_ref()
+            .is_some_and(|invocations| !invocations.is_empty())
+    {
+        return Err(
+            "abandoned decomposition is not an invocation-free dispatch-timeout tooling failure"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+/// Re-arms the SAME single bounded decomposition rework after an
+/// invocation-free dispatch timeout. This consumes no second semantic rework:
+/// the deterministic run key and original payload are retained.
+pub async fn retry_decomposition_rework(
+    pool: &sqlx::PgPool,
+    request_id: &str,
+) -> Result<String, CommandFailure> {
+    Uuid::parse_str(request_id)
+        .map_err(|_| CommandFailure::new(format!("{request_id} is not a UUID")))?;
+    let evidence = EvidenceStore::new(pool.clone());
+    let records = evidence
+        .get_by_request_id(request_id)
+        .await
+        .map_err(|error| CommandFailure::new(error.to_string()))?;
+    if records.is_empty() {
+        return Err(CommandFailure::not_found(format!(
+            "evidence request id not found: {request_id}"
+        )));
+    }
+    let history = parse_mixed_chain(&records).map_err(CommandFailure::new)?;
+    tooling_failed_decomposition_terminal(&history).map_err(CommandFailure::new)?;
+    let run_key = decomposition_rework_run_key(request_id);
+    if !dispatched_rework_measure(&records, &run_key) {
+        return Err(CommandFailure::new(
+            "the chain does not record dispatch of the bounded decomposition rework".to_owned(),
+        ));
+    }
+    let store = crate::run_submit::store_for(pool);
+    let row = store
+        .find(&run_key)
+        .await
+        .map_err(|error| CommandFailure::new(error.to_string()))?
+        .ok_or_else(|| CommandFailure::new(format!("rework run {run_key} is missing")))?;
+    if row.workflow != run_state::WorkflowKind::ProgramDecomposition
+        || row.status != run_state::RunStatus::Terminal
+        || row.step != "decomposition-abandoned"
+    {
+        return Err(CommandFailure::new(format!(
+            "rework run {run_key} is not terminal at decomposition-abandoned"
+        )));
+    }
+    let rearmed = store
+        .rearm_terminal(
+            &run_key,
+            "decomposition-abandoned",
+            "decomposition-tooling-rearmed",
+        )
+        .await
+        .map_err(|error| CommandFailure::new(error.to_string()))?;
+    if !rearmed {
+        return Err(CommandFailure::new(format!(
+            "rework run {run_key} changed concurrently; inspect it before retrying"
+        )));
+    }
+    Ok(run_key)
+}
+
 /// Enqueues the single bounded rework decomposition run for the run-state
 /// engine, mirroring the Gate P dispatch payloads exactly, plus the
 /// rejection note the tickets stage consumes in its deterministic
@@ -1824,17 +1927,18 @@ mod tests {
     use super::{
         ChainEnvelope, ChainRecord, DAG_REJECTION_MEASURE_PREFIX, DesignVerifyView,
         InvariantCoverageView, ReviewViews, chain_prd_ref, chain_spend_usd, dag_digest,
-        dag_ratification_eligibility, latest_dag_tree_digest, map_invariant_coverage,
-        parse_mixed_chain, prior_dag_rejections, program_show_json, render_design_verify,
-        render_invariant_coverage, render_manifest,
+        dag_ratification_eligibility, decomposition_rework_run_key, dispatched_rework_measure,
+        latest_dag_tree_digest, map_invariant_coverage, parse_mixed_chain, prior_dag_rejections,
+        program_show_json, render_design_verify, render_invariant_coverage, render_manifest,
+        tooling_failed_decomposition_terminal,
     };
     use crate::NamedInvariantsView;
     use chrono::Utc;
     use contracts::{
         AcceptanceBasis, EVIDENCE_SCHEMA_VERSION, Economics, EvidenceConsumptionV2,
         EvidenceEnvelope, EvidenceOutcome, OutcomeStatus, PROGRAM_EVIDENCE_SCHEMA_VERSION,
-        PolicyRecord, ProgramEvidenceEnvelope, Provenance, StageKind, StageName, StageRecord,
-        StageVerdict, VerdictKind, program_dag::ProgramDagManifest,
+        PolicyRecord, PreInvocationFailure, ProgramEvidenceEnvelope, Provenance, StageKind,
+        StageName, StageRecord, StageVerdict, VerdictKind, program_dag::ProgramDagManifest,
     };
     use evidence::EvidenceRecord;
     use orchestration::design_manifest::DesignVerifyReport;
@@ -1995,6 +2099,49 @@ mod tests {
             record(2, &decomposition_terminal(OutcomeStatus::Pending)),
         ];
         parse_mixed_chain(&records).expect("fixture chain parses")
+    }
+
+    #[test]
+    fn tooling_retry_accepts_only_invocation_free_dispatch_timeouts() {
+        let mut abandoned = decomposition_terminal(OutcomeStatus::Abandoned);
+        abandoned.stages[0].pre_invocation_failure = Some(PreInvocationFailure::DispatchTimeout);
+        abandoned.stages[0].model_invocations = None;
+        let history = parse_mixed_chain(&[record(1, &abandoned)]).expect("chain parses");
+        assert_eq!(tooling_failed_decomposition_terminal(&history), Ok(()));
+
+        abandoned.stages[0].pre_invocation_failure =
+            Some(PreInvocationFailure::BudgetAdmissionRefused);
+        let history = parse_mixed_chain(&[record(1, &abandoned)]).expect("chain parses");
+        assert!(tooling_failed_decomposition_terminal(&history).is_err());
+
+        abandoned.stages[0].pre_invocation_failure = Some(PreInvocationFailure::DispatchTimeout);
+        abandoned.stages[0].model_invocations = Some(vec![contracts::ModelInvocation {
+            provider: "fixture".to_owned(),
+            model: "fixture".to_owned(),
+            input_tokens: 1,
+            cached_input_tokens: Some(0),
+            output_tokens: 1,
+            cost_usd: Some(0.01),
+            accounting: contracts::Accounting::GatewayMetered,
+            imputation_method: None,
+        }]);
+        let history = parse_mixed_chain(&[record(1, &abandoned)]).expect("chain parses");
+        assert!(tooling_failed_decomposition_terminal(&history).is_err());
+    }
+
+    #[test]
+    fn dispatched_rework_measure_requires_the_exact_run_key() {
+        let run_key = decomposition_rework_run_key(PROGRAM_ID);
+        let record = record(
+            1,
+            &serde_json::json!({
+                "schema_version": "evidence-envelope.v3",
+                "outcome": {"measures": [format!(
+                    "decomposition rework dispatched: one bounded run {run_key}"
+                )]}
+            }),
+        );
+        assert!(dispatched_rework_measure(&[record], &run_key));
     }
 
     #[test]

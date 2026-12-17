@@ -278,6 +278,7 @@ impl Operator {
             // MAMBO-5-09: the governed write verbs.
             "submit_work" => self.submit_work(args).await,
             "ratify_prd" => self.ratify_prd(args).await,
+            "retry_program_rework" => self.retry_program_rework(args).await,
             "dispatch_execution" => self.dispatch_execution(args).await,
             "retry_execution" => self.retry_execution(args).await,
             "resolve_escalation" => self.resolve_escalation(args).await,
@@ -348,7 +349,7 @@ const CONFIRM_TOKEN_SCHEMA: &str = "The single-use confirm token the server prin
 
 /// The catalog of every tool this server serves, in call-plan order:
 /// first the nine read-only observation tools (bounded, `truncated:
-/// true` whenever anything was cut), then the seven governed write verbs
+/// true` whenever anything was cut), then the eight governed write verbs
 /// (MAMBO-5-09), annotated non-read-only.
 #[must_use]
 pub fn catalog() -> Vec<Tool> {
@@ -575,6 +576,23 @@ pub fn catalog() -> Vec<Tool> {
             ),
         ),
         write_tool(
+            "retry_program_rework",
+            false,
+            "Re-arms the same single bounded decomposition rework after it terminally \
+             failed before model invocation with `dispatch-timeout`. The deterministic \
+             run key and payload are retained, so this grants no second semantic rework. \
+             Any non-tooling terminal, missing dispatch evidence, changed run state, or \
+             already-live run refuses. Governed and audit-recorded.",
+            object_schema(
+                json!({
+                    "program_request_id": { "type": "string",
+                                            "description": "Canonical UUID text of the program whose bounded decomposition rework died." },
+                    "confirm_token": { "type": "string", "description": CONFIRM_TOKEN_SCHEMA },
+                }),
+                &["program_request_id"],
+            ),
+        ),
+        write_tool(
             "dispatch_execution",
             false,
             "Dispatches the next eligible member of a converged plan, exactly as `mambo \
@@ -701,7 +719,8 @@ impl ServerHandler for Operator {
                  get_evidence, get_evidence_record, get_artifact, get_transcript, \
                  get_costs) are bounded, mark truncation explicitly, and refuse unknown \
                  identifiers as typed not-found errors. Writes (submit_work, \
-                 dispatch_execution, retry_execution, resolve_escalation, publish_run, \
+                 retry_program_rework, dispatch_execution, retry_execution, \
+                 resolve_escalation, publish_run, \
                  kill_run) run the same shared library as the mambo CLI under tiered \
                  governance: a typed principal, the fail-closed operator-verbs.v1 \
                  policy, and a single-use confirm token (printed to the server's own \
@@ -759,10 +778,11 @@ mod tests {
         "get_costs",
     ];
 
-    /// The seven governed write verbs (MAMBO-5-09).
-    const WRITE_TOOLS: [&str; 7] = [
+    /// The eight governed write verbs (MAMBO-5-09).
+    const WRITE_TOOLS: [&str; 8] = [
         "submit_work",
         "ratify_prd",
+        "retry_program_rework",
         "dispatch_execution",
         "retry_execution",
         "resolve_escalation",
@@ -771,7 +791,7 @@ mod tests {
     ];
 
     #[test]
-    fn catalog_serves_sixteen_tools_with_schemas_and_honest_annotations() {
+    fn catalog_serves_seventeen_tools_with_schemas_and_honest_annotations() {
         let tools = catalog();
         assert_eq!(tools.len(), READ_TOOLS.len() + WRITE_TOOLS.len());
         let mut names: Vec<&str> = tools.iter().map(|tool| tool.name.as_ref()).collect();

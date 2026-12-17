@@ -22,6 +22,10 @@ confirm = false
 min_tier = "human"
 confirm = false
 
+[verbs.retry_program_rework]
+min_tier = "agent"
+confirm = false
+
 [verbs.dispatch_execution]
 min_tier = "agent"
 confirm = false

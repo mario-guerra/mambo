@@ -541,6 +541,36 @@ impl Operator {
         }
     }
 
+    /// Re-arms the SAME bounded decomposition rework after an invocation-free
+    /// dispatch-timeout tooling failure. No second semantic rework is granted.
+    pub(crate) async fn retry_program_rework(
+        &self,
+        args: &JsonObject,
+    ) -> Result<Value, ToolFailure> {
+        let governed = self
+            .govern("retry_program_rework", "retry_program_rework", args)
+            .await?;
+        let request_id = required_str(args, "program_request_id")?;
+        crate::tools::validate_uuid(request_id)?;
+        let surface = governed.surface;
+        match mambo_cli::retry_program_rework(&surface.writer, request_id).await {
+            Ok(run_key) => {
+                let reason = format!("re-armed bounded program rework {run_key}");
+                Ok(governed
+                    .accept(
+                        json!({
+                            "program_request_id": request_id,
+                            "rework_run_key": run_key,
+                            "status": "rearmed",
+                        }),
+                        &reason,
+                    )
+                    .await)
+            }
+            Err(reason) => Err(governed.refuse(reason).await),
+        }
+    }
+
     /// `dispatch_execution(planning_request_id)` — `mambo execute` for a
     /// converged plan, through the identical shared driver.
     pub(crate) async fn dispatch_execution(&self, args: &JsonObject) -> Result<Value, ToolFailure> {

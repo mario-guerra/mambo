@@ -504,6 +504,7 @@ allow_real_publish = true
         let policy = VerbPolicy::load(&path).expect("shipped policy loads");
         for verb in [
             "submit_work",
+            "retry_program_rework",
             "dispatch_execution",
             "retry_execution",
             "resolve_escalation",

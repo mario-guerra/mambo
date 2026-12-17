@@ -948,6 +948,10 @@ async fn absent_or_malformed_policy_refuses_all_writes_while_reads_work() {
             let write_args: Vec<(&str, Value)> = vec![
                 ("submit_work", json!({ "ticket_path": "docs/t.md" })),
                 (
+                    "retry_program_rework",
+                    json!({ "program_request_id": some_id }),
+                ),
+                (
                     "ratify_prd",
                     json!({ "request_id": some_id, "decision": "reject",
                             "rationale_markdown": GOOD_RATIONALE }),

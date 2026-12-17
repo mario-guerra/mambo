@@ -1991,6 +1991,12 @@ pub async fn accept_prd_ratification(
 }
 
 /// Governed-surface entry point for rejecting Gate P with an accountable note.
+pub async fn retry_program_rework(pool: &sqlx::PgPool, request_id: &str) -> Result<String, String> {
+    dag::retry_decomposition_rework(pool, request_id)
+        .await
+        .map_err(|failure| failure.message)
+}
+
 pub async fn reject_prd_ratification(
     pool: &sqlx::PgPool,
     policy: &IdentityPolicy,
