@@ -186,8 +186,10 @@ impl<G: AccountedGatewayInvoker> AccountedGatewayInvoker for InstructionInvoker<
 /// obligations the critique loop and the decomposition stage rely on.
 #[must_use]
 pub fn architecture_instruction() -> String {
-    "\n\nARCHITECTURE SPEC CONTRACT (decomposition run): the ratified-prd input is \
-     the normative statement of what to build; the epic-brief input is context. \
+    "\n\nARCHITECTURE SPEC CONTRACT (decomposition run): the pinned epic-brief input \
+     is the binding product authority. The ratified-prd narrative explains intent, \
+     while its machine-generated authority sections mirror the epic and cannot \
+     override it. \
      Produce one markdown architecture spec containing each of these sections as \
      a markdown heading: Component Boundaries, Contracts, Data Flows, Risks, \
      Build Order Rationale. The Build Order Rationale MUST state an explicit \
@@ -2756,6 +2758,7 @@ mod tests {
         }
         // The pre-existing architecture obligations are untouched.
         assert!(instruction.contains("Build Order Rationale"));
+        assert!(instruction.contains("pinned epic-brief input is the binding product authority"));
     }
 
     /// MAMBO-3-63 AC2 (threading half): the refusal is consumed by the

@@ -8,7 +8,10 @@
 //! text-in/diagnostics-out — no IO, no network, no database, no
 //! environment reads, no subprocess, no model — so the program workflow's
 //! deterministic `prd-lint` stage calls [`lint_prd`] in-process on PRD
-//! content it obtained itself.
+//! content it obtained itself. Canonical epics additionally compile through
+//! [`render_epic_authority`]: model prose stays explanatory while P0s,
+//! invariants, acceptance mappings, and the complete epic authority are
+//! rendered deterministically and checked byte-for-byte.
 
 /// One violation of the PRD contract.
 #[derive(Debug, Clone, PartialEq)]
@@ -68,6 +71,9 @@ pub const NAMED_INVARIANTS_RULE_ID: &str = "PRD004";
 
 /// Stable rule id for canonical epic identity and traceability violations.
 pub const CANONICAL_TRACEABILITY_RULE_ID: &str = "PRD005";
+
+pub const EPIC_AUTHORITY_BEGIN: &str = "<!-- MAMBO:EPIC-AUTHORITY:BEGIN -->";
+pub const EPIC_AUTHORITY_END: &str = "<!-- MAMBO:EPIC-AUTHORITY:END -->";
 
 const CANONICAL_TRACEABILITY_REMEDY: &str = "preserve every canonical epic P0 declaration \
      verbatim, preserve every canonical invariant as `INV-<NN>` with its verbatim claim, and \
@@ -248,6 +254,130 @@ fn referenced_ids(content: &str, prefix: &str) -> Vec<(usize, String)> {
     ids
 }
 
+/// Deterministically renders every binding PRD section from the authoritative
+/// epic. `None` preserves compatibility for epics without canonical ids.
+pub fn render_epic_authority(epic: &str) -> Result<Option<String>, Vec<String>> {
+    let p0 = canonical_entries(epic, "P0-");
+    let invariants = canonical_entries(epic, "INV-");
+    let acceptance = canonical_entries(epic, "AC-");
+    if p0.is_empty() && invariants.is_empty() && acceptance.is_empty() {
+        return Ok(None);
+    }
+
+    let mut errors = Vec::new();
+    for (label, entries) in [
+        ("P0", p0.as_slice()),
+        ("invariant", invariants.as_slice()),
+        ("acceptance criterion", acceptance.as_slice()),
+    ] {
+        if entries.is_empty() {
+            errors.push(format!("canonical epic declares no {label} entries"));
+        }
+        for (index, entry) in entries.iter().enumerate() {
+            if entries[..index].iter().any(|prior| prior.id == entry.id) {
+                errors.push(format!(
+                    "canonical epic declares {} more than once",
+                    entry.id
+                ));
+            }
+            if entry.claim.contains('|') {
+                errors.push(format!(
+                    "{} claim contains `|`, which cannot be rendered byte-exactly in the canonical table",
+                    entry.id
+                ));
+            }
+        }
+    }
+    if epic.contains(EPIC_AUTHORITY_BEGIN) || epic.contains(EPIC_AUTHORITY_END) {
+        errors.push("epic contains a reserved MAMBO authority marker".to_owned());
+    }
+
+    let mut invariant_sources = Vec::new();
+    for invariant in &invariants {
+        let source = acceptance.iter().find_map(|criterion| {
+            let invariant_ids = referenced_ids(&criterion.declaration, "INV-");
+            if !invariant_ids.iter().any(|(_, id)| id == &invariant.id) {
+                return None;
+            }
+            referenced_ids(&criterion.declaration, "P0-")
+                .into_iter()
+                .next()
+                .map(|(_, id)| id)
+        });
+        match source {
+            Some(source) if p0.iter().any(|entry| entry.id == source) => {
+                invariant_sources.push(source)
+            }
+            _ => errors.push(format!(
+                "{} has no canonical acceptance criterion mapping it to a P0 requirement",
+                invariant.id
+            )),
+        }
+    }
+
+    for criterion in &acceptance {
+        for (_, id) in referenced_ids(&criterion.declaration, "P0-") {
+            if !p0.iter().any(|entry| entry.id == id) {
+                errors.push(format!("{} cites unknown {id}", criterion.id));
+            }
+        }
+        for (_, id) in referenced_ids(&criterion.declaration, "INV-") {
+            if !invariants.iter().any(|entry| entry.id == id) {
+                errors.push(format!("{} cites unknown {id}", criterion.id));
+            }
+        }
+    }
+    if !errors.is_empty() {
+        errors.sort();
+        errors.dedup();
+        return Err(errors);
+    }
+
+    let mut rendered = String::from(
+        "## Feature Requirements\n\n> This section is generated from the pinned epic. It is binding; model-authored narrative cannot add, remove, or reinterpret it.\n\n### P0 — Canonical product requirements\n\n",
+    );
+    for entry in &p0 {
+        rendered.push_str(&entry.declaration);
+        rendered.push('\n');
+    }
+    rendered.push_str("\nNamed invariants:\n");
+    for (entry, source) in invariants.iter().zip(&invariant_sources) {
+        rendered.push_str(&format!(
+            "- {}: {} (from: {})\n",
+            entry.id, entry.claim, source
+        ));
+    }
+    rendered.push_str(
+        "\n## Canonical Acceptance Traceability\n\n| Canonical AC ID | Canonical P0 IDs | Canonical invariant IDs | Canonical criterion |\n|---|---|---|---|\n",
+    );
+    for entry in &acceptance {
+        let p0_ids = referenced_ids(&entry.declaration, "P0-")
+            .into_iter()
+            .map(|(_, id)| id)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let invariant_ids = referenced_ids(&entry.declaration, "INV-")
+            .into_iter()
+            .map(|(_, id)| id)
+            .collect::<Vec<_>>()
+            .join(", ");
+        rendered.push_str(&format!(
+            "| {} | {} | {} | {} |\n",
+            entry.id, p0_ids, invariant_ids, entry.claim
+        ));
+    }
+    rendered.push_str(
+        "\n## Binding Product Authority — Verbatim Epic\n\n> The pinned epic below is the complete product authority. In any conflict, it overrides explanatory PRD narrative.\n\n",
+    );
+    rendered.push_str(EPIC_AUTHORITY_BEGIN);
+    rendered.push('\n');
+    rendered.push_str(epic.trim_end());
+    rendered.push('\n');
+    rendered.push_str(EPIC_AUTHORITY_END);
+    rendered.push('\n');
+    Ok(Some(rendered))
+}
+
 fn primary_ac_rows(content: &str) -> Vec<(usize, String, String)> {
     PrdSource::parse(content)
         .scannable()
@@ -302,9 +432,27 @@ fn check_canonical_traceability(content: &str, epic: &str) -> Vec<Violation> {
         return Vec::new();
     }
 
+    let mut findings = Vec::new();
+    match render_epic_authority(epic) {
+        Ok(Some(expected)) => {
+            if content.matches(&expected).count() != 1 {
+                findings.push(violation(
+                    1,
+                    "machine-generated binding authority is missing or differs from the pinned epic"
+                        .to_owned(),
+                ));
+            }
+        }
+        Ok(None) => {}
+        Err(errors) => {
+            findings.extend(errors.into_iter().map(|error| {
+                violation(1, format!("authoritative epic cannot be compiled: {error}"))
+            }));
+        }
+    }
+
     let source = PrdSource::parse(content);
     let p0_lines = requirement_lines(&source);
-    let mut findings = Vec::new();
 
     for entry in &canonical_p0 {
         let matches = p0_lines
@@ -1096,22 +1244,18 @@ mod tests {
     }
 
     fn canonical_prd() -> String {
-        conforming_prd()
-            .replace(
-                "- P0: Browse evidence chains.\n",
-                "- **P0-01 — Readiness first:** capture starts only after readiness.\n\
-                 - [ ] [AC-01] Capture MUST remain blocked before readiness.\n",
-            )
-            .replace(
-                "- [ ] A terminal request's chain renders without shell access.",
-                "- [ ] [AC-01] A terminal request's chain renders without shell access.",
-            )
-            + "\nNamed invariants:\n\
-               - INV-01: capture permission requires readiness. (from: P0-01)\n\n\
-               ## Canonical Acceptance Traceability\n\n\
-               | AC id | P0 ids | invariant ids | canonical criterion |\n\
-               |---|---|---|---|\n\
-               | AC-01 | P0-01 | INV-01 | no capture occurs before readiness. |\n"
+        let base = conforming_prd();
+        let narrative = base
+            .split("## Feature Requirements")
+            .next()
+            .expect("narrative prefix");
+        let authority = render_epic_authority(&canonical_epic())
+            .expect("canonical epic compiles")
+            .expect("canonical authority exists");
+        format!(
+            "{}\n\nBudget envelope: $40.00 USD\n\n{authority}",
+            narrative.trim_end()
+        )
     }
 
     #[test]
@@ -1125,6 +1269,14 @@ mod tests {
         assert_eq!(canonical_entries(epic, "P0-").len(), 12);
         assert_eq!(canonical_entries(epic, "INV-").len(), 12);
         assert_eq!(canonical_entries(epic, "AC-").len(), 34);
+        let authority = render_epic_authority(epic)
+            .expect("v4 epic compiles")
+            .expect("v4 authority exists");
+        assert!(authority.contains(epic.trim_end()));
+        let prd = format!(
+            "# PRD\nBudget envelope: $5.00 USD\n\n## Executive Summary\nSummary.\n\n## Problem Statement\nProblem.\n\n## User Personas\nPersona.\n\n## User Journeys\nJourney.\n\n{authority}"
+        );
+        assert_eq!(lint_prd_with_epic(&prd, 5.0, epic), Vec::new());
     }
 
     #[test]

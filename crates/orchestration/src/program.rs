@@ -192,57 +192,36 @@ pub fn prd_instruction(budget_usd: f64) -> String {
          ownership, or test-registry ownership; the later architecture and \
          decomposition stages own those artifacts.\n\
          - The document MUST contain each of these sections as a markdown \
-         heading: Executive Summary, Problem Statement, User Personas, \
-         User Journeys, Feature Requirements.\n\
-         - Feature Requirements MUST be prioritized (P0, P1, P2). Every P0 \
-         requirement MUST either carry a local binary acceptance criterion \
+         heading: Executive Summary, Problem Statement, User Personas, User \
+         Journeys, Feature Requirements.\n\
+         - Feature Requirements MUST be prioritized (P0, P1, P2); every P0 \
+         requirement MUST carry at least one binary acceptance criterion \
          (a `- [ ]` checkbox line or a MUST statement) before the next \
-         requirement begins, or—when canonical epic ids exist—be mapped by at \
-         least one exact canonical AC row in the required traceability table.\n\
-         - CANONICAL EPIC IDENTITY (mandatory when the epic declares ids): copy \
-         every canonical `- **P0-<NN> ...` declaration verbatim into Feature \
-         Requirements exactly once. Under `Named invariants:`, preserve exactly \
-         the epic's invariant set, zero-padded ids, and verbatim claims as \
-         `- INV-<NN>: <claim> (from: P0-<NN>)`; do not rename, omit, duplicate, \
-         combine, or invent P0 or invariant ids.\n\
-         - Add a `## Canonical Acceptance Traceability` table with exactly this \
-         four-column shape: `| Canonical AC ID | Canonical P0 IDs | Canonical \
-         invariant IDs | Canonical criterion |`. It MUST contain exactly one \
-         primary row for every epic `AC-<NN>`, copy that AC's P0 and invariant \
-         mappings from the epic's bracketed declaration, and copy the epic's \
-         criterion verbatim. Do not invent, rename, omit, split, or duplicate \
-         canonical rows or mappings. Do NOT emit P1, P2, or other elaborated \
-         checkbox criteria unless the same checkbox line explicitly cites one or \
-         more canonical parent `AC-<NN>` ids and labels itself derived, \
-         non-authoritative guidance.\n\
+         requirement or section begins.\n\
          - The document MUST state the program planning-run spend ceiling on a \
          line of the exact form `Budget envelope: ${budget_usd:.2} USD`. This \
          line is pipeline accounting metadata only; it does not replace or \
          reinterpret product, feature, session, or delivery budgets from the \
          epic, which MUST remain separately stated.\n\
-         - NAMED INVARIANTS (mandatory when the epic declares canonical \
-         invariants; otherwise optional and strongly recommended): each \
-         behavioral P0 requirement SHOULD yield at least one named \
-         invariant — a single-sentence claim every layer below the PRD can \
-         re-check by name. Declare them in one block opened by a line whose \
-         text is exactly `{marker}`, followed by `- ` list items of the form \
-         `INV-<N>: <single-sentence behavioral claim> (from: <requirement \
-         ref>)`. Ids are unique and sequential from 1; each `(from: …)` must \
-         quote text that appears elsewhere in this PRD. Worked example:\n\
+         - NAMED INVARIANTS (optional section, strongly recommended): each \
+         behavioral P0 requirement SHOULD yield at least one named invariant. \
+         Declare them in one block opened by a line whose text is exactly \
+         `{marker}`, followed by `- INV-<N>: <single-sentence behavioral claim> \
+         (from: <requirement ref>)` entries. Worked example:\n\
          {NAMED_INVARIANTS_EXAMPLE}\n\
-         — where `P0: Issue refunds` and `P0: Drain the order queue` are the \
-         PRD's own requirement lines. A requirement that cannot be stated as \
-         an invariant is a requirement defect: say so in the requirement \
-         rather than inventing an unverifiable claim. The lint judges shape \
-         and reference resolution only; the operator judges coverage at the \
-         requirements gate. Omitting the section is allowed only when the epic \
-         declares no canonical invariants and is then recorded as an explicit \
-         skip.\n\
-         - If the rejection-note input is not the FIRST RUN sentinel, it \
-         carries operator rejection feedback or lint findings from the \
-         previous pass; address every item it names.",
+         - If the rejection-note input is not the FIRST RUN sentinel, it carries \
+         operator rejection feedback or lint findings; address every item.",
         marker = prd_lint::NAMED_INVARIANTS_MARKER,
     )
+}
+
+fn compiled_authority_instruction() -> &'static str {
+    "\n\nCOMPILED EPIC AUTHORITY MODE (deterministic): author only explanatory \
+     narrative under Executive Summary, Problem Statement, User Personas, and \
+     User Journeys. Do not author Feature Requirements, named invariants, \
+     acceptance tables, or binding policy. After generation, the pipeline \
+     discards those model-authored sections and replaces them with binding P0s, \
+     invariants, acceptance mappings, and the complete verbatim pinned epic."
 }
 
 fn canonicalize_budget_envelope(document: &str, budget_usd: f64) -> String {
@@ -262,12 +241,46 @@ fn canonicalize_budget_envelope(document: &str, budget_usd: f64) -> String {
     canonical
 }
 
+fn assemble_authoritative_prd(
+    document: &str,
+    budget_usd: f64,
+    authority_sections: Option<&str>,
+) -> String {
+    let Some(authority_sections) = authority_sections else {
+        return canonicalize_budget_envelope(document, budget_usd);
+    };
+    let verdict_at = document.rfind("```verdict");
+    let (body, verdict) = verdict_at.map_or((document, ""), |at| document.split_at(at));
+    let feature_at = body
+        .find("\n## Feature Requirements")
+        .map(|at| at + 1)
+        .or_else(|| body.starts_with("## Feature Requirements").then_some(0));
+    let narrative = feature_at.map_or(body, |at| &body[..at]);
+    let mut assembled = canonicalize_budget_envelope(narrative.trim_end(), budget_usd);
+    assembled.push_str(
+        "\n> The sections above are explanatory narrative. They cannot add, remove, or reinterpret the machine-generated binding authority below.\n\n",
+    );
+    assembled.push_str(authority_sections);
+    if !authority_sections.ends_with('\n') {
+        assembled.push('\n');
+    }
+    if !verdict.is_empty() {
+        assembled.push('\n');
+        assembled.push_str(verdict.trim_start());
+        if document.ends_with('\n') {
+            assembled.push('\n');
+        }
+    }
+    assembled
+}
+
 /// Appends the deterministic PRD contract to authoring prompts and ensures the
-/// machine-owned budget metadata survives every probabilistic rewrite.
+/// machine-owned authority survives every probabilistic rewrite.
 struct PrdInstructionInvoker<'a, G> {
     inner: &'a mut G,
     instruction: String,
     canonical_budget_usd: Option<f64>,
+    authority_sections: Option<String>,
 }
 impl<G: GatewayInvoker> GatewayInvoker for PrdInstructionInvoker<'_, G> {
     fn invoke(&mut self, prompt: &str) -> Result<GatewayReply, InvocationFailure> {
@@ -275,7 +288,11 @@ impl<G: GatewayInvoker> GatewayInvoker for PrdInstructionInvoker<'_, G> {
             .inner
             .invoke(&format!("{prompt}{}", self.instruction))?;
         if let Some(budget_usd) = self.canonical_budget_usd {
-            reply.output = canonicalize_budget_envelope(&reply.output, budget_usd);
+            reply.output = assemble_authoritative_prd(
+                &reply.output,
+                budget_usd,
+                self.authority_sections.as_deref(),
+            );
         }
         Ok(reply)
     }
@@ -284,6 +301,24 @@ impl<G: AccountedGatewayInvoker> AccountedGatewayInvoker for PrdInstructionInvok
     fn take_accounting(&mut self) -> GatewayAccounting {
         self.inner.take_accounting()
     }
+}
+
+async fn compiled_epic_authority(
+    artifacts: &BTreeMap<String, String>,
+    store: &ArtifactStore,
+) -> Result<Option<String>, PlanningError> {
+    let epic_ref = artifacts
+        .get(EPIC_BRIEF_ARTIFACT)
+        .cloned()
+        .ok_or_else(|| PlanningError::MissingArtifact(EPIC_BRIEF_ARTIFACT.to_owned()))?;
+    let epic = store
+        .get(&epic_ref)
+        .await?
+        .ok_or(PlanningError::MissingArtifact(epic_ref))?;
+    let epic = String::from_utf8(epic.content)
+        .map_err(|_| PlanningError::Validation("epic brief is not valid UTF-8".to_owned()))?;
+    prd_lint::render_epic_authority(&epic)
+        .map_err(|errors| PlanningError::Validation(errors.join("; ")))
 }
 
 fn render_violations(violations: &[prd_lint::Violation]) -> Vec<String> {
@@ -326,10 +361,19 @@ pub async fn execute_program_stage<G: AccountedGatewayInvoker>(
             let name = request.name;
             let result = if matches!(name, ProgramStageName::Critique | ProgramStageName::Revise) {
                 let budget_usd = request.program.budgets.cost_usd;
+                let compiled_authority = compiled_epic_authority(&request.artifacts, store).await?;
+                let mut instruction = prd_instruction(budget_usd);
+                if compiled_authority.is_some() {
+                    instruction.push_str(compiled_authority_instruction());
+                }
+                let authority_sections = (name == ProgramStageName::Revise)
+                    .then_some(compiled_authority)
+                    .flatten();
                 let mut invoker = PrdInstructionInvoker {
                     inner: gateway,
-                    instruction: prd_instruction(budget_usd),
+                    instruction,
                     canonical_budget_usd: (name == ProgramStageName::Revise).then_some(budget_usd),
+                    authority_sections,
                 };
                 workflow::execute_stage(
                     planning_view(&request),
@@ -504,13 +548,19 @@ async fn execute_pm_stage<G: AccountedGatewayInvoker>(
         )
         .map_err(|e| PlanningError::Contract(e.to_string()))?,
     );
+    let authority_sections = compiled_epic_authority(&artifacts, store).await?;
     let mut emitter = CaptureEmitter::default();
     let staged = workflow::StagedInputs::materialize(store, &contract).await?;
     let config = staged.runner_config(&request.invocation.repository_root);
+    let mut instruction = prd_instruction(request.program.budgets.cost_usd);
+    if authority_sections.is_some() {
+        instruction.push_str(compiled_authority_instruction());
+    }
     let mut invoker = PrdInstructionInvoker {
         inner: gateway,
-        instruction: prd_instruction(request.program.budgets.cost_usd),
+        instruction,
         canonical_budget_usd: Some(request.program.budgets.cost_usd),
+        authority_sections,
     };
     let accounted = compute_probabilistic_stage(&config, &contract, &mut invoker, &mut emitter)?;
     drop(staged);
@@ -1084,8 +1134,8 @@ mod tests {
     use super::{
         NAMED_INVARIANTS_EXAMPLE, PRD_ARTIFACT, PROGRAM_WORKFLOW_VERSION, ProgramFailedStage,
         ProgramMachine, ProgramRequest, ProgramStageExecutionResponse, ProgramStageExecutionResult,
-        canonicalize_budget_envelope, load_pm_contract, prd_instruction,
-        validate_terminal_program_envelope,
+        assemble_authoritative_prd, canonicalize_budget_envelope, load_pm_contract,
+        prd_instruction, validate_terminal_program_envelope,
     };
     use crate::workflow::TrustedRuntimeConfig;
     use chrono::Utc;
@@ -1509,12 +1559,11 @@ mod tests {
         for needle in [
             "requirements document, not an implementation plan",
             "exact deliverable-path lists",
-            "CANONICAL EPIC IDENTITY",
-            "Canonical Acceptance Traceability",
-            "exactly one primary row",
+            "Feature Requirements",
+            prd_lint::NAMED_INVARIANTS_MARKER,
+            NAMED_INVARIANTS_EXAMPLE,
             "Executive Summary",
             "Budget envelope: $40.00 USD",
-            "P0",
         ] {
             assert!(instruction.contains(needle), "instruction misses {needle}");
         }
@@ -1531,6 +1580,29 @@ mod tests {
             "# Product PRD\nBudget envelope: $5.00 USD\n\n## Executive Summary\nText\n"
         );
         assert_eq!(rewritten.matches("Budget envelope:").count(), 1);
+    }
+
+    #[test]
+    fn authoritative_assembly_replaces_model_requirements_with_epic_output() {
+        let epic = "# Epic\n\n\
+                    ## Critical product statements\n\n\
+                    - **P0-01 — Readiness first:** capture starts only after readiness.\n\n\
+                    ## Invariants\n\n\
+                    - **INV-01:** capture permission requires readiness.\n\n\
+                    ## Acceptance criteria and traceability\n\n\
+                    - **AC-01 [P0-01, INV-01]:** no capture occurs before readiness.\n";
+        let authority = prd_lint::render_epic_authority(epic)
+            .expect("epic compiles")
+            .expect("authority exists");
+        let model = "# PRD\n\n## Executive Summary\nSummary.\n\n## Problem Statement\nProblem.\n\n## User Personas\nPersona.\n\n## User Journeys\nJourney.\n\n## Feature Requirements\n- P0: model-invented requirement.\n- [ ] model-invented criterion.\n\n```verdict\nREPORT\n```\n";
+        let assembled = assemble_authoritative_prd(model, 5.0, Some(&authority));
+        assert!(!assembled.contains("model-invented"));
+        assert!(assembled.contains(epic.trim_end()));
+        assert!(assembled.trim_end().ends_with("```"));
+        assert_eq!(
+            prd_lint::lint_prd_with_epic(&assembled, 5.0, epic),
+            Vec::new()
+        );
     }
 
     /// MAMBO-3-62: the authoring contract documents the named-invariant
