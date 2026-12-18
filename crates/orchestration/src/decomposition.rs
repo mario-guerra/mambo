@@ -194,7 +194,15 @@ pub fn architecture_instruction() -> String {
      a markdown heading: Component Boundaries, Contracts, Data Flows, Risks, \
      Build Order Rationale. The Build Order Rationale MUST state an explicit \
      build order over the components and justify it; the decomposition stage \
-     derives its ticket dependency edges from that order."
+     derives its ticket dependency edges from that order.\n\
+     FORMAL SOURCE RULES: every conjunction operand MUST be Boolean (compare \
+     string-valued states explicitly; never conjoin a string literal or value); \
+     every action MUST assign or UNCHANGED every declared variable; declarations \
+     MUST precede operators that reference them; configured properties MUST name \
+     declared operators. Any action that expires, revokes, or invalidates authority \
+     MUST also move every authorization phase/state so properties such as \
+     `authorized => capability valid` remain true. Invalid/adverse inputs MUST stay \
+     reachable and be rejected, never removed to make a property pass."
         .to_owned()
         + &design_manifest_instruction()
 }
@@ -961,9 +969,9 @@ fn take_design_verify_note(artifacts: &mut BTreeMap<String, String>) -> Option<S
 
 /// The bounded budget for design-verify holds, counted separately from
 /// general critique. Verification runs immediately after architect/revise;
-/// three holds means two revise rounds carry the threaded remedy note before
-/// the loop escalates without spending critique calls on uncompilable models.
-const DESIGN_VERIFY_MAX_HOLDS: u32 = 3;
+/// five holds means four revise rounds carry the exact checker remedy before
+/// escalation, still independent of general critique and bounded for spend.
+const DESIGN_VERIFY_MAX_HOLDS: u32 = 5;
 
 /// `true` when a critique hold's defects are the design-verify step's,
 /// not the critique stage's own judgment: every defect carries the
@@ -2795,6 +2803,9 @@ mod tests {
             "invariants",
             "\\* verifies INV-1, INV-2",
             "There is no default",
+            "every conjunction operand MUST be Boolean",
+            "every action MUST assign or UNCHANGED every declared variable",
+            "Invalid/adverse inputs MUST stay reachable",
         ] {
             assert!(
                 instruction.contains(required),
@@ -2861,19 +2872,17 @@ mod tests {
             .apply_response(completed(architect))
             .expect("first refusal applies");
         assert_eq!(machine.next_stage(), Some(StageName::Revise));
-        let mut first_revise = revise_result();
-        first_revise.record.defects = defects();
-        machine.stage_request();
-        machine
-            .apply_response(completed(first_revise))
-            .expect("second refusal applies");
-        assert_eq!(machine.next_stage(), Some(StageName::Revise));
-        let mut second_revise = revise_result();
-        second_revise.record.defects = defects();
-        machine.stage_request();
-        machine
-            .apply_response(completed(second_revise))
-            .expect("third refusal applies");
+        for hold in 2..=5 {
+            let mut revise = revise_result();
+            revise.record.defects = defects();
+            machine.stage_request();
+            machine
+                .apply_response(completed(revise))
+                .expect("revise refusal applies");
+            if hold < 5 {
+                assert_eq!(machine.next_stage(), Some(StageName::Revise));
+            }
+        }
         assert!(
             machine.next_stage().is_none(),
             "an exhausted loop never dispatches decomposition"
@@ -2885,7 +2894,7 @@ mod tests {
             escalation.gate, "design-verify",
             "the exhausted loop escalates at the step that refused"
         );
-        assert_eq!(escalation.iterations, 3);
+        assert_eq!(escalation.iterations, 5);
         assert!(
             escalation.defects[0].starts_with("design-verify: DV009:"),
             "{:?}",
