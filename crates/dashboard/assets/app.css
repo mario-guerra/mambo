@@ -10,8 +10,8 @@
      vermilion = REFUSALS only         (hold / escalated / rejected /
                  refused / defect / unreadable)
      amber     = brand / attention / working / your move
-   One flourish (§2.2.5): the tilted MERGED stamp is the ONLY
-   rotated element in the whole stylesheet.
+   One flourish (§2.2.5): terminal verdict stamps are the ONLY
+   rotated elements in the whole stylesheet.
    ============================================================ */
 
 /* ---------- self-hosted fonts (§2.2.1) ----------
@@ -324,6 +324,7 @@ p.empty {
 .row .name { min-width: 0; }
 .row .name .id { font-family: 'JetBrains Mono', monospace; font-size: .71875rem; color: var(--text-3); }
 .row .name .title { font-weight: 550; font-size: .859375rem; margin-top: .125rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.row .program-activity { display: block; margin-top: .125rem; font-size: .65625rem; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .row .tier { font-family: 'JetBrains Mono', monospace; font-size: .71875rem; color: var(--text-3); }
 .row .money { font-family: 'JetBrains Mono', monospace; font-size: .75rem; color: var(--text-2); text-align: right; }
 .row .age { font-family: 'JetBrains Mono', monospace; font-size: .71875rem; color: var(--text-3); text-align: right; }
@@ -406,14 +407,16 @@ details[open].prow-x > summary { color: var(--text); }
 .pill.merged, .pill.pass, .pill.verified, .pill.resolved { background: var(--emerald-bg); border-color: var(--emerald-border); color: var(--emerald); }
 .pill.role { background: var(--inset); color: var(--text-3); font-weight: 500; }
 
-/* THE flourish — the only rotated element in this stylesheet (§2.2.5) */
-.stamp-merged {
+/* THE flourish — terminal verdict stamps are the only rotated elements. */
+.stamp-merged, .stamp-rejected {
   display: inline-block; transform: rotate(-3deg);
   font-family: 'Space Grotesk', sans-serif; font-weight: 700;
   font-size: .6875rem; letter-spacing: .1em;
-  color: var(--emerald); border: 1.5px solid var(--emerald);
+  border: 1.5px solid currentColor;
   border-radius: .3125rem; padding: .125rem .5rem;
 }
+.stamp-merged { color: var(--emerald); }
+.stamp-rejected { color: var(--verm); }
 
 /* ============ run view ============ */
 .backlink { display: inline-flex; align-items: center; gap: .4375rem; color: var(--text-3); font-size: .78125rem; font-weight: 500; margin-bottom: 1.25rem; }
@@ -422,11 +425,19 @@ details[open].prow-x > summary { color: var(--text); }
 .run-head .run-ident { flex: 1; min-width: 20rem; }
 .run-head h1 { font-size: 1.5625rem; }
 .run-head .pill.run-state { font-size: .75rem; padding: .375rem .8125rem; }
-.run-head .stamp-merged { font-size: .8125rem; padding: .25rem .6875rem; }
+.run-head .stamp-merged, .run-head .stamp-rejected { font-size: .8125rem; padding: .25rem .6875rem; }
 .run-head h1 .id { color: var(--text-3); font-weight: 500; }
 .run-meta { display: flex; flex-wrap: wrap; gap: .25rem 1.5rem; margin-top: .5625rem; }
 .run-meta .m { font-size: .75rem; color: var(--text-3); }
 .run-meta .m b { color: var(--text-2); font-weight: 500; font-family: 'JetBrains Mono', monospace; font-size: .71875rem; }
+.program-status {
+  display: flex; align-items: baseline; gap: .5rem 1rem; flex-wrap: wrap;
+  margin: -0.5rem 0 1.5rem; padding: .75rem .9375rem;
+  border: 1px solid var(--border); border-radius: .5625rem; background: var(--inset);
+}
+.program-status strong { font-size: .8125rem; }
+.program-status .program-state, .program-status .program-action { color: var(--text-2); font-size: .75rem; }
+.program-status a { margin-left: auto; color: var(--amber-text); font-size: .75rem; }
 
 .run-grid { display: grid; grid-template-columns: minmax(0,1fr) 19.5rem; gap: 1.5rem; align-items: start; }
 @media (max-width: 68rem) {

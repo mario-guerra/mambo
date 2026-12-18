@@ -232,12 +232,67 @@ impl<'de> Deserialize<'de> for SubStatus {
     }
 }
 
+/// Operator-facing identity of the newest durable program planning
+/// generation. The run-state row is a projection, not evidence; callers use
+/// it to explain active work while the parent evidence chain still ends in a
+/// rejected disposition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramActivity {
+    pub run_key: String,
+    pub label: String,
+    pub workflow: String,
+    pub status: String,
+    pub step: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Shared spelling for a program-family run key. Dashboard board and the
+/// runs projection use this one mapping so `--decomposition-retry-N` cannot
+/// acquire competing operator labels.
+#[must_use]
+pub fn program_generation_label(run_key: &str, program_id: &str) -> String {
+    let Some(suffix) = run_key
+        .strip_prefix(program_id)
+        .and_then(|rest| rest.strip_prefix("--"))
+    else {
+        return "PRD".to_owned();
+    };
+    if let Some(n) = suffix.strip_prefix("prd-retry-") {
+        return format!("PRD retry {n}");
+    }
+    if let Some(n) = suffix.strip_prefix("decomposition-retry-") {
+        return format!("decomposition rework {n}");
+    }
+    if suffix.strip_prefix("decomposition-").is_some() {
+        return "decomposition".to_owned();
+    }
+    suffix.to_owned()
+}
+
+/// Whether a family key is one of the engine's derived planning generations.
+fn is_program_generation(run_key: &str, program_id: &str) -> bool {
+    run_key
+        .strip_prefix(program_id)
+        .and_then(|rest| rest.strip_prefix("--"))
+        .is_some_and(|suffix| {
+            suffix.starts_with("prd-retry-")
+                || suffix.starts_with("decomposition-")
+                || suffix.starts_with("decomposition-retry-")
+        })
+}
+
 /// One run in the index. Serde field order is the frozen JSON key order —
 /// do not reorder fields. (`Deserialize` added by SALSA-3-18 for typed DTO
 /// consumers; the serialization bytes are unchanged.)
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunSummary {
     pub request_id: String,
+    /// The newest durable planning-generation row in this program family.
+    /// Serde-skipped: it enriches in-process readers without changing the
+    /// frozen CLI JSON DTO. Queue/status/timestamps below are reconciled from
+    /// this activity when it is both active and newer than terminal evidence.
+    #[serde(skip)]
+    pub program_activity: Option<ProgramActivity>,
     /// Lineage: the planning request that dispatched this execution run,
     /// from the durable `execution_dispatches` row (`None` for planning
     /// runs and when the connected schema predates dispatch rows).
@@ -298,11 +353,11 @@ impl From<sqlx::Error> for RunsError {
 
 /// Schema-generation capability probe: does the connected database have
 /// `intake_records.declared_ticket_path`, (SALSA-3-33) the
-/// `execution_dispatches` table, and the `execution_operations` table? One
-/// query answering all three, checked once per [`RunsStore`] entry point —
+/// `execution_dispatches` table, `execution_operations`, and `run_state`?
+/// One query answering all four, checked once per [`RunsStore`] entry point —
 /// never cached across calls — so the same binary works against every
 /// schema generation.
-const CAPABILITY_SQL: &str = "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = pg_catalog.to_regclass('public.intake_records') AND attname = 'declared_ticket_path' AND attnum > 0 AND NOT attisdropped) AS has_declared_ticket_path, (pg_catalog.to_regclass('public.execution_dispatches') IS NOT NULL) AS has_execution_dispatches, (pg_catalog.to_regclass('public.execution_operations') IS NOT NULL) AS has_execution_operations";
+const CAPABILITY_SQL: &str = "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = pg_catalog.to_regclass('public.intake_records') AND attname = 'declared_ticket_path' AND attnum > 0 AND NOT attisdropped) AS has_declared_ticket_path, (pg_catalog.to_regclass('public.execution_dispatches') IS NOT NULL) AS has_execution_dispatches, (pg_catalog.to_regclass('public.execution_operations') IS NOT NULL) AS has_execution_operations, (pg_catalog.to_regclass('public.run_state') IS NOT NULL) AS has_run_state";
 
 /// What the connected schema generation supports.
 #[derive(Debug, Clone, Copy)]
@@ -310,11 +365,53 @@ struct Capabilities {
     declared_ticket_path: bool,
     execution_dispatches: bool,
     execution_operations: bool,
+    run_state: bool,
 }
 
 /// Batch approval load: one query for the whole listing (never per-run),
 /// bound as a single text array cast to `uuid[]`. Deterministic order.
 const APPROVALS_SQL: &str = "SELECT request_id::text AS request_id, gate, state, (extract(epoch FROM granted_at) * 1000000)::bigint AS granted_at_us FROM approvals WHERE request_id = ANY($1::uuid[]) ORDER BY granted_at ASC, approval_id ASC";
+
+/// Program-family run-state generations for the shared read projection.
+/// The SQL deliberately fetches the small family superset; the Rust helper
+/// below owns the exact engine suffix vocabulary also used by the board.
+const PROGRAM_GENERATIONS_SQL: &str = "SELECT run_key, workflow, status, step, (extract(epoch FROM enqueued_at) * 1000000)::bigint AS enqueued_us, (extract(epoch FROM updated_at) * 1000000)::bigint AS updated_us FROM run_state WHERE split_part(run_key, '--', 1) = ANY($1) AND workflow IN ('program', 'program-decomposition') ORDER BY enqueued_at ASC, run_key ASC";
+
+#[derive(Debug, Clone)]
+struct ProgramGeneration {
+    activity: ProgramActivity,
+    enqueued_at: DateTime<Utc>,
+}
+
+/// Reconciles one program parent with its newest generation. Generation
+/// order, not `updated_at`, chooses the winner so a noisy stale generation
+/// cannot eclipse a later take. Evidence wins ties and every later timestamp;
+/// only a newer non-terminal generation re-opens the parent projection.
+fn reconcile_program_generation(summary: &mut RunSummary, generations: &[ProgramGeneration]) {
+    let Some(newest) = generations.iter().max_by(|left, right| {
+        left.enqueued_at
+            .cmp(&right.enqueued_at)
+            .then_with(|| left.activity.run_key.cmp(&right.activity.run_key))
+    }) else {
+        return;
+    };
+    summary.program_activity = Some(newest.activity.clone());
+    if newest.activity.status != "terminal" && newest.activity.updated_at > summary.last_activity_at
+    {
+        summary.last_activity_at = newest.activity.updated_at;
+        match newest.activity.status.as_str() {
+            "in_flight" => {
+                summary.queue = Queue::InFlight;
+                summary.sub_status = SubStatus::Planning;
+            }
+            "awaiting_human" | "parked" => {
+                summary.queue = Queue::Escalated;
+                summary.sub_status = SubStatus::EscalationGate(newest.activity.step.clone());
+            }
+            _ => {}
+        }
+    }
+}
 
 /// SALSA-3-24 parked-state refinement, batch 1: publication ledger rows for
 /// the dispatched execution requests of every candidate planning run — one
@@ -1120,6 +1217,7 @@ fn summarize_run(row: RunRow, approvals: &[ApprovalRecord]) -> Result<RunSummary
 
     Ok(RunSummary {
         request_id: row.request_id,
+        program_activity: None,
         parent_request_id: row.planning_request_id,
         workflow_type,
         ticket_path,
@@ -1362,8 +1460,13 @@ impl RunsStore {
             }
             summaries.push(summary);
         }
+        if capabilities.run_state {
+            self.reconcile_program_generations(&mut summaries).await?;
+        }
         self.refine_parked(&mut summaries, &candidates, &envelopes_by_request)
             .await?;
+        // Generation reconciliation can move a rejected program parent back
+        // into flight, so filtering must remain the final projection step.
         summaries.retain(|summary| filter_matches(filter, summary));
         Ok(summaries)
     }
@@ -1375,7 +1478,66 @@ impl RunsStore {
             declared_ticket_path: row.try_get("has_declared_ticket_path")?,
             execution_dispatches: row.try_get("has_execution_dispatches")?,
             execution_operations: row.try_get("has_execution_operations")?,
+            run_state: row.try_get("has_run_state")?,
         })
+    }
+
+    /// Applies the newest run-state generation to every program parent in
+    /// one batch. The projection never invents a new run: only parents that
+    /// already exist in the evidence/intake universe participate.
+    async fn reconcile_program_generations(
+        &self,
+        summaries: &mut [RunSummary],
+    ) -> Result<(), RunsError> {
+        let program_ids: Vec<String> = summaries
+            .iter()
+            .filter(|summary| summary.workflow_type == "program")
+            .map(|summary| summary.request_id.clone())
+            .collect();
+        if program_ids.is_empty() {
+            return Ok(());
+        }
+        let rows = sqlx::query(PROGRAM_GENERATIONS_SQL)
+            .bind(&program_ids)
+            .fetch_all(&self.pool)
+            .await?;
+        let mut by_program: HashMap<String, Vec<ProgramGeneration>> = HashMap::new();
+        for row in &rows {
+            let run_key: String = row.try_get("run_key")?;
+            let Some(program_id) = program_ids
+                .iter()
+                .find(|program_id| is_program_generation(&run_key, program_id))
+            else {
+                continue;
+            };
+            let updated_us: i64 = row.try_get("updated_us")?;
+            let enqueued_us: i64 = row.try_get("enqueued_us")?;
+            let activity = ProgramActivity {
+                label: program_generation_label(&run_key, program_id),
+                run_key,
+                workflow: row.try_get("workflow")?,
+                status: row.try_get("status")?,
+                step: row.try_get("step")?,
+                updated_at: micros_to_datetime(updated_us, "run_state.updated_at", program_id)?,
+            };
+            by_program
+                .entry(program_id.clone())
+                .or_default()
+                .push(ProgramGeneration {
+                    activity,
+                    enqueued_at: micros_to_datetime(
+                        enqueued_us,
+                        "run_state.enqueued_at",
+                        program_id,
+                    )?,
+                });
+        }
+        for summary in summaries {
+            if let Some(generations) = by_program.get(&summary.request_id) {
+                reconcile_program_generation(summary, generations);
+            }
+        }
+        Ok(())
     }
 
     /// SALSA-3-24: refines `execution-dispatched` planning runs to
@@ -1490,8 +1652,9 @@ impl RunsStore {
     /// Per-request timeline + spend. `Ok(None)` when the request id is not
     /// in the run universe (evidence ∪ intake — identical to [`Self::list`]'s
     /// universe). Fixed query topology {Q0 capability, Q1 header, Q2 chain,
-    /// Q3 approvals, Q4 stage-spend + request total}, plus — only for a
-    /// dispatched planning run (SALSA-3-24 parked-state refinement) — up to
+    /// Q3 approvals, Q4 stage-spend + request total}, plus one batched
+    /// `run_state` family read for program parents when that projection exists,
+    /// and — only for a dispatched planning run (SALSA-3-24 refinement) — up to
     /// {Q5 execution latest envelope, Q6 publication row, Q7 member ticket
     /// bytes}, all read-only `SELECT`s; not-found executes exactly {Q0, Q1}.
     ///
@@ -1577,6 +1740,11 @@ impl RunsStore {
             .collect();
         let latest_envelope = run_row.latest_envelope.clone();
         let mut summary = summarize_run(run_row, &approval_records)?;
+        if capabilities.run_state {
+            let mut summaries = vec![summary];
+            self.reconcile_program_generations(&mut summaries).await?;
+            summary = summaries.pop().expect("single summary remains");
+        }
         // SALSA-3-24 parked-state refinement (Q5–Q7, dispatched planning
         // runs only): identical decision rules to the listing refinement,
         // single-row queries instead of batches.
@@ -3160,6 +3328,96 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn program_summary(last_activity: i64) -> RunSummary {
+        let at = DateTime::from_timestamp(last_activity, 0).expect("test timestamp");
+        RunSummary {
+            request_id: "01900000-0000-7000-8000-000000000001".to_owned(),
+            program_activity: None,
+            parent_request_id: None,
+            workflow_type: "program".to_owned(),
+            ticket_path: "docs/epics/test.md".to_owned(),
+            risk_tier: "T2".to_owned(),
+            queue: Queue::Terminal,
+            sub_status: SubStatus::Rejected,
+            first_activity_at: at,
+            last_activity_at: at,
+            evidence_record_count: 2,
+        }
+    }
+
+    fn generation(
+        suffix: &str,
+        status: &str,
+        step: &str,
+        enqueued: i64,
+        updated: i64,
+    ) -> ProgramGeneration {
+        let program = "01900000-0000-7000-8000-000000000001";
+        let run_key = format!("{program}--{suffix}");
+        ProgramGeneration {
+            activity: ProgramActivity {
+                label: program_generation_label(&run_key, program),
+                run_key,
+                workflow: "program-decomposition".to_owned(),
+                status: status.to_owned(),
+                step: step.to_owned(),
+                updated_at: DateTime::from_timestamp(updated, 0).expect("test timestamp"),
+            },
+            enqueued_at: DateTime::from_timestamp(enqueued, 0).expect("test timestamp"),
+        }
+    }
+
+    #[test]
+    fn active_derived_rework_reopens_rejected_program_parent() {
+        let mut summary = program_summary(10);
+        let active = generation(
+            "decomposition-retry-1",
+            "in_flight",
+            "decomposition-running",
+            20,
+            30,
+        );
+        reconcile_program_generation(&mut summary, &[active]);
+
+        assert_eq!(summary.queue, Queue::InFlight);
+        assert_eq!(summary.sub_status, SubStatus::Planning);
+        assert_eq!(summary.last_activity_at.timestamp(), 30);
+        let activity = summary.program_activity.expect("activity attached");
+        assert_eq!(activity.label, "decomposition rework 1");
+        assert_eq!(activity.step, "decomposition-running");
+    }
+
+    #[test]
+    fn newer_terminal_evidence_and_newer_generation_order_win() {
+        let active = generation(
+            "decomposition-1",
+            "in_flight",
+            "decomposition-running",
+            20,
+            30,
+        );
+        let terminal = generation(
+            "decomposition-retry-1",
+            "terminal",
+            "decomposition-planned",
+            40,
+            50,
+        );
+        let mut stale = program_summary(10);
+        reconcile_program_generation(&mut stale, &[active.clone(), terminal]);
+        assert_eq!(stale.queue, Queue::Terminal);
+        assert_eq!(stale.sub_status, SubStatus::Rejected);
+        assert_eq!(
+            stale.program_activity.expect("newest generation").label,
+            "decomposition rework 1"
+        );
+
+        let mut evidence_newer = program_summary(60);
+        reconcile_program_generation(&mut evidence_newer, &[active]);
+        assert_eq!(evidence_newer.queue, Queue::Terminal);
+        assert_eq!(evidence_newer.last_activity_at.timestamp(), 60);
+    }
+
     fn v0_envelope(status: &str, extra_outcome: serde_json::Value) -> Vec<u8> {
         let mut outcome = json!({ "status": status });
         if let Some(object) = extra_outcome.as_object() {
@@ -3731,6 +3989,7 @@ mod tests {
     fn ticket_summary(request_id: &str, workflow_type: &str, ticket_path: &str) -> RunSummary {
         RunSummary {
             request_id: request_id.to_owned(),
+            program_activity: None,
             parent_request_id: None,
             workflow_type: workflow_type.to_owned(),
             ticket_path: ticket_path.to_owned(),
@@ -4008,6 +4267,7 @@ mod tests {
     fn run_summary_json_shape_is_frozen() {
         let summary = RunSummary {
             request_id: "01900000-0000-7000-8000-000000000001".to_owned(),
+            program_activity: None,
             parent_request_id: None,
             workflow_type: "plan".to_owned(),
             ticket_path: "unknown".to_owned(),
@@ -4300,6 +4560,7 @@ mod tests {
     fn summary_fixture() -> RunSummary {
         RunSummary {
             request_id: "01900000-0000-7000-8000-000000000001".to_owned(),
+            program_activity: None,
             parent_request_id: None,
             workflow_type: "plan".to_owned(),
             ticket_path: UNKNOWN.to_owned(),

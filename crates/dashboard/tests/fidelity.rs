@@ -48,9 +48,10 @@ const EMERALD_STATES: [&str; 7] = [
 /// Class names that are allowed to carry **vermilion** — each one names
 /// a hold, a refusal or an unreadable record, never an artifact and
 /// never a merely-slow pipeline (that is amber).
-const VERMILION_STATES: [&str; 7] = [
+const VERMILION_STATES: [&str; 8] = [
     "hold",
     "rejected",
+    "stamp-rejected",
     "escalated",
     "refused",
     "unreadable",
@@ -277,12 +278,11 @@ fn attention_states_are_amber_not_verdict_colored() {
     }
 }
 
-/// AC4 — the tilted MERGED stamp is the only element rotated for
-/// effect. The mockup's one other `rotate()` is the disclosure
-/// chevron's right-angle turn, which is a state affordance (closed vs
-/// open), not a tilt; the lint keeps it pinned to exactly 90deg.
+/// AC4 — terminal verdict stamps are the only elements rotated for
+/// effect. The disclosure chevron's right-angle turn is a state affordance
+/// (closed vs open), not a tilt; the lint keeps it pinned to exactly 90deg.
 #[test]
-fn the_merged_stamp_is_the_only_tilted_element() {
+fn terminal_stamps_are_the_only_tilted_elements() {
     let css = read("assets/app.css");
     let mut tilts = Vec::new();
     for (selector, body) in rules(&css) {
@@ -309,8 +309,8 @@ fn the_merged_stamp_is_the_only_tilted_element() {
     }
     assert_eq!(
         tilts,
-        vec![".stamp-merged".to_owned()],
-        "the MERGED stamp must be the only tilted element"
+        vec![".stamp-merged, .stamp-rejected".to_owned()],
+        "the terminal stamps must be the only tilted elements"
     );
 }
 
@@ -774,7 +774,9 @@ fn fixture(name: &str) -> String {
 fn a_run_page_states_exactly_one_status() {
     for page in ["run.html", "run-escalated.html", "run-rejected.html"] {
         let html = fixture(page);
-        let badges = html.matches("run-state\"").count() + html.matches("stamp-merged\"").count();
+        let badges = html.matches("run-state\"").count()
+            + html.matches("stamp-merged\"").count()
+            + html.matches("stamp-rejected\"").count();
         assert_eq!(
             badges, 1,
             "{page} renders {badges} status badges; the operator must be told one story"
@@ -1173,6 +1175,10 @@ fn index_rows_and_their_counts_speak_the_reconciled_state() {
                     )
                 })
                 .or_else(|| row.contains("stamp-merged").then(|| "MERGED".to_owned()))
+                .or_else(|| {
+                    row.contains("stamp-rejected")
+                        .then(|| "REJECTED".to_owned())
+                })
                 .unwrap_or_else(|| panic!("{page} renders a row with no state"));
             let rendered = rendered.to_ascii_lowercase();
             let agrees = match state.as_str() {

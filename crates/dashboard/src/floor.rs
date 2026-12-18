@@ -1770,7 +1770,7 @@ mod tests {
     }
 
     #[test]
-    fn other_terminal_runs_are_refusals_without_a_stamp() {
+    fn rejected_terminal_runs_keep_the_refusal_state_for_the_stamp() {
         let state = row_state("terminal", "rejected", "ended");
         assert_eq!(state.key, "terminal");
         assert_eq!(state.pill_class, "rejected");

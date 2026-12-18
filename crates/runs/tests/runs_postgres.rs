@@ -177,6 +177,19 @@ async fn in_scratch_database(test: impl FnOnce(ScratchDb) -> TestBody + Send + '
 /// windows; per-record offsets are whole seconds.
 const EPOCH_BASE: f64 = 1_766_992_800.0;
 
+fn program_envelope(request_id: &str, status: &str) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "schema_version": "program-evidence.v0",
+        "request_id": request_id,
+        "provenance": { "workflow_version": "test", "policy_version": "test" },
+        "stages": [],
+        "policy": { "risk_tier": "T2", "decisions": [] },
+        "economics": { "model_cost_usd": 0.0, "budget_utilization": 0.0 },
+        "outcome": { "status": status },
+    }))
+    .expect("serializable program fixture")
+}
+
 fn v0_envelope(request_id: &str, status: &str, outcome_extra: serde_json::Value) -> Vec<u8> {
     let mut outcome = json!({ "status": status });
     merge(&mut outcome, &outcome_extra);
@@ -357,6 +370,88 @@ const RUN_D: &str = "019b0000-0000-7000-8000-00000000000d"; // unreadable
 const RUN_E: &str = "019b0000-0000-7000-8000-00000000000e"; // dispatched
 const RUN_F: &str = "019b0000-0000-7000-8000-00000000000f"; // completed
 const RUN_G: &str = "019b0000-0000-7000-8000-000000000010"; // abandoned
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
+async fn program_rework_generation_reconciles_list_and_show() {
+    const PROGRAM: &str = "019b0000-0000-7000-8000-000000000099";
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            sqlx::raw_sql(include_str!(
+                "../../run-state/migrations/0001_run_state.sql"
+            ))
+            .execute(&db.migrate)
+            .await
+            .expect("apply run-state migration");
+            seed_evidence(&db, &program_envelope(PROGRAM, "rejected"), 10.0).await;
+
+            let active_key = format!("{PROGRAM}--decomposition-1");
+            sqlx::query(
+                "INSERT INTO run_state (run_key, workflow, payload, status, step, enqueued_at, updated_at) VALUES ($1, 'program-decomposition', '{}'::jsonb, 'in_flight', 'decomposition-running', to_timestamp($2), to_timestamp($3))",
+            )
+            .bind(&active_key)
+            .bind(EPOCH_BASE + 20.0)
+            .bind(EPOCH_BASE + 30.0)
+            .execute(&db.migrate)
+            .await
+            .expect("seed active generation");
+
+            let store = RunsStore::new(db.writer.clone());
+            let listing = store.list(&RunsFilter::default()).await.expect("lists");
+            let listed = listing
+                .iter()
+                .find(|summary| summary.request_id == PROGRAM)
+                .expect("program listed");
+            assert_eq!(listed.queue, Queue::InFlight);
+            assert_eq!(listed.sub_status, SubStatus::Planning);
+            assert_eq!(listed.last_activity_at.timestamp(), (EPOCH_BASE + 30.0) as i64);
+            assert_eq!(
+                listed.program_activity.as_ref().expect("activity").label,
+                "decomposition"
+            );
+            let shown = store.show(PROGRAM).await.expect("shows").expect("detail");
+            assert_eq!(shown.summary, *listed, "list/show share one projection");
+
+            // Durable evidence newer than the active projection closes the
+            // parent again; consumers must never resurrect it from stale state.
+            seed_evidence(&db, &program_envelope(PROGRAM, "rejected"), 40.0).await;
+            let shown = store.show(PROGRAM).await.expect("shows").expect("detail");
+            assert_eq!(shown.summary.queue, Queue::Terminal);
+            assert_eq!(shown.summary.sub_status, SubStatus::Rejected);
+
+            // A later terminal generation defeats an older active one even
+            // when that stale row's updated_at is subsequently touched.
+            let retry_key = format!("{PROGRAM}--decomposition-retry-1");
+            sqlx::query(
+                "INSERT INTO run_state (run_key, workflow, payload, status, step, enqueued_at, updated_at) VALUES ($1, 'program-decomposition', '{}'::jsonb, 'terminal', 'decomposition-planned', to_timestamp($2), to_timestamp($3))",
+            )
+            .bind(&retry_key)
+            .bind(EPOCH_BASE + 50.0)
+            .bind(EPOCH_BASE + 60.0)
+            .execute(&db.migrate)
+            .await
+            .expect("seed terminal retry");
+            sqlx::query("UPDATE run_state SET updated_at = to_timestamp($2) WHERE run_key = $1")
+                .bind(&active_key)
+                .bind(EPOCH_BASE + 70.0)
+                .execute(&db.migrate)
+                .await
+                .expect("touch stale generation");
+            let shown = store.show(PROGRAM).await.expect("shows").expect("detail");
+            assert_eq!(shown.summary.queue, Queue::Terminal);
+            assert_eq!(
+                shown
+                    .summary
+                    .program_activity
+                    .as_ref()
+                    .expect("newest generation")
+                    .label,
+                "decomposition rework 1"
+            );
+        })
+    })
+    .await;
+}
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]

@@ -1369,6 +1369,10 @@ struct RunRowView {
     /// otherwise. Heartbeats key off this id.
     live_id: String,
     workflow_type: String,
+    /// Program-family hierarchy/activity from the shared runs projection.
+    program_phase: String,
+    program_activity: String,
+    program_run_key: String,
     ticket_path: String,
     risk_tier: String,
     queue: &'static str,
@@ -1452,6 +1456,20 @@ impl RunRowView {
             pipeline_children: Vec::new(),
             live_id: summary.request_id.clone(),
             workflow_type: summary.workflow_type.clone(),
+            program_phase: summary
+                .program_activity
+                .as_ref()
+                .map_or_else(String::new, |activity| activity.label.clone()),
+            program_activity: summary
+                .program_activity
+                .as_ref()
+                .map_or_else(String::new, |activity| {
+                    format!("{} · {}", activity.status.replace('_', " "), activity.step)
+                }),
+            program_run_key: summary
+                .program_activity
+                .as_ref()
+                .map_or_else(String::new, |activity| activity.run_key.clone()),
             ticket_path: summary.ticket_path.clone(),
             tier_label: floor::tier_label(&summary.risk_tier),
             risk_tier: summary.risk_tier.clone(),
@@ -4627,6 +4645,7 @@ mod tests {
     fn summary(request_id: &str, queue: Queue) -> RunSummary {
         RunSummary {
             request_id: request_id.to_owned(),
+            program_activity: None,
             parent_request_id: None,
             workflow_type: "feature".to_owned(),
             ticket_path: "docs/tickets/phase-3/SALSA-3-19-dashboard.md".to_owned(),
@@ -4643,6 +4662,34 @@ mod tests {
     /// the fixture's `first_activity_at`, 100 s after `last_activity_at`.
     fn test_now() -> DateTime<Utc> {
         Utc.timestamp_opt(1_766_993_000, 0).unwrap()
+    }
+
+    #[test]
+    fn program_generation_activity_is_operator_readable_in_shared_row_view() {
+        let mut run = summary("01900000-0000-7000-8000-000000000001", Queue::InFlight);
+        run.workflow_type = "program".to_owned();
+        run.sub_status = runs::SubStatus::Planning;
+        run.program_activity = Some(runs::ProgramActivity {
+            run_key: format!("{}--decomposition-retry-1", run.request_id),
+            label: "decomposition rework 1".to_owned(),
+            workflow: "program-decomposition".to_owned(),
+            status: "in_flight".to_owned(),
+            step: "decomposition-running".to_owned(),
+            updated_at: run.last_activity_at,
+        });
+
+        assert_eq!(
+            progress::program_phase(&run, &[]),
+            progress::ProgramPhase::Decomposition,
+            "active generation chooses the progress phase"
+        );
+        let view = RunRowView::from_summary(&run, test_now());
+        assert_eq!(view.program_phase, "decomposition rework 1");
+        assert_eq!(view.program_activity, "in flight · decomposition-running");
+        assert_eq!(
+            view.state_label, "Working",
+            "working treatment is unchanged"
+        );
     }
 
     #[test]
@@ -7274,6 +7321,7 @@ mod tests {
         let segments = |pulsing: &str| -> ProgressView {
             let summary = RunSummary {
                 request_id: EXEC_ID.to_owned(),
+                program_activity: None,
                 parent_request_id: None,
                 workflow_type: "execute".to_owned(),
                 ticket_path: "docs/tickets/phase-5/MAMBO-5-10.md".to_owned(),
@@ -7970,7 +8018,14 @@ mod tests {
             assert_eq!(
                 html.matches("stamp-merged").count(),
                 1,
-                "only the merged pipeline is stamped"
+                "only the merged pipeline has the green stamp"
+            );
+            assert!(html.contains("class=\"stamp-rejected\""));
+            assert!(html.contains(">REJECTED</span>"));
+            assert_eq!(
+                html.matches("stamp-rejected").count(),
+                1,
+                "only the rejected pipeline has the vermilion stamp"
             );
             // The KPI band, the segmented filters, the live region.
             // B3: the mockup's four cards, in the mockup's order.
@@ -8522,7 +8577,8 @@ mod tests {
             assert!(html.contains("no bound on the heartbeat batch size"));
             // D7: state and sub-status are the same word, so the badge
             // says it once.
-            assert!(html.contains("run-state\">Rejected</span>"));
+            assert!(html.contains("class=\"stamp-rejected\""));
+            assert!(html.contains(">REJECTED</span>"));
             assert!(!html.contains("Rejected — rejected"));
             write_fixture("run-rejected.html", &html);
         }

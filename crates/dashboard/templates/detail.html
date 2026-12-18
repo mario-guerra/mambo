@@ -152,7 +152,7 @@
      generation's recorded stop and the run's liveness are reconciled
      server-side (recorded stop > stalled > quiet > working), so the
      page can never tell two stories in the same color. #}
-  {% if run.status.merged %}<span class="stamp-merged" title="{{ run.summary.sub_status }}">MERGED</span>{% else %}<span class="pill {{ run.status.pill_class }} run-state">{% if run.status.dot %}<span class="dot{% if run.status.pulse %} pulse{% endif %}"></span>{% endif %}{{ run.status.label }}{% if !run.status.detail.is_empty() %} — {{ run.status.detail }}{% endif %}</span>{% endif %}
+  {% if run.status.merged %}<span class="stamp-merged" title="{{ run.summary.sub_status }}">MERGED</span>{% else if run.status.label == "Rejected" %}<span class="stamp-rejected" title="{{ run.summary.sub_status }}">REJECTED</span>{% else %}<span class="pill {{ run.status.pill_class }} run-state">{% if run.status.dot %}<span class="dot{% if run.status.pulse %} pulse{% endif %}"></span>{% endif %}{{ run.status.label }}{% if !run.status.detail.is_empty() %} — {{ run.status.detail }}{% endif %}</span>{% endif %}
 </div>
 
 {% for anchor in run.child_anchors %}<span class="anchor" id="{{ anchor }}" aria-hidden="true"></span>{% endfor %}
@@ -170,6 +170,15 @@
    orphan's — flagged, named as plain text, never a dead link. #}
 <p class="lineage"><span class="pill">orphan execution</span> Dispatched by plan run <span class="mono" title="{{ parent.request_id }}">{{ parent.request_id_short }}</span>, which is not in the run universe.</p>
 {% endif %}
+{%- if !run.summary.program_phase.is_empty() %}
+<section class="program-status" aria-label="Program activity">
+  <span class="micro">Program activity</span>
+  <strong>Program › {{ run.summary.program_phase }}</strong>
+  <span class="program-state">State: {{ run.summary.program_activity }}</span>
+  <span class="program-action">Operator action: {% if run.summary.banner.family == "waiting" %}required below{% else if run.summary.queue == "terminal" %}none — terminal{% else %}none while this generation is working{% endif %}</span>
+  <a href="/board?program={{ run.summary.request_id|urlencode_strict }}">Open program board →</a>
+</section>
+{% endif -%}
 
 {# MAMBO-6-02 (gap #94): the disposition this pipeline owes the operator.
    The dashboard renders the command; it never executes anything. #}

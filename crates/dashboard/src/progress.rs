@@ -198,6 +198,20 @@ struct StageTally {
 /// facts at all (a phase just dispatched, nothing recorded yet) the queue
 /// classification decides: a ratified or dispatched chain is past Gate P.
 pub(crate) fn program_phase(summary: &RunSummary, facts: &[StageFact]) -> ProgramPhase {
+    // An active derived generation is newer than the parent chain facts by
+    // construction of the shared runs projection. Let its engine-key role
+    // choose the phase so rejected PRD history cannot paint a live
+    // decomposition rework as PRD work.
+    if let Some(activity) = summary.program_activity.as_ref()
+        && activity.status != "terminal"
+    {
+        if activity.label.starts_with("decomposition") {
+            return ProgramPhase::Decomposition;
+        }
+        if activity.label.starts_with("PRD") {
+            return ProgramPhase::Prd;
+        }
+    }
     if facts
         .iter()
         .any(|fact| fact.name == "architect" || fact.name == "tickets")
@@ -930,6 +944,7 @@ mod tests {
     ) -> RunSummary {
         RunSummary {
             request_id: "01900000-0000-7000-8000-000000000001".to_owned(),
+            program_activity: None,
             parent_request_id: None,
             workflow_type: workflow_type.to_owned(),
             ticket_path: "docs/tickets/phase-5/MAMBO-5-04.md".to_owned(),

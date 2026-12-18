@@ -54,7 +54,7 @@ use uuid::Uuid;
 
 use crate::present::{format_usd, relative_age, short_request_id, ticket_stem};
 use crate::{DashboardState, database_error_page, heartbeat, render, ts};
-use runs::{RunsError, RunsFilter};
+use runs::{RunsError, RunsFilter, program_generation_label};
 
 /// Q3 default: machine work with no new evidence (or model-gateway
 /// heartbeat) for this long is `⚠ stuck`. Flat for every position in the
@@ -446,27 +446,6 @@ const PLANNING_SQL: &str = "SELECT run_key, workflow, status, step, \
      FROM run_state WHERE run_key = $1 OR run_key LIKE $1 || '--%' \
      ORDER BY enqueued_at";
 
-/// Names a planning run key's role in its program family — a pure suffix
-/// mapping of the engine's own run-key conventions, never a derivation.
-fn planning_label(run_key: &str, program_id: &str) -> String {
-    let Some(suffix) = run_key
-        .strip_prefix(program_id)
-        .and_then(|rest| rest.strip_prefix("--"))
-    else {
-        return "PRD".to_owned();
-    };
-    if let Some(n) = suffix.strip_prefix("prd-retry-") {
-        return format!("PRD retry {n}");
-    }
-    if let Some(n) = suffix.strip_prefix("decomposition-retry-") {
-        return format!("decomposition rework {n}");
-    }
-    if suffix.strip_prefix("decomposition-").is_some() {
-        return "decomposition".to_owned();
-    }
-    suffix.to_owned()
-}
-
 /// Pill class for a planning run's status/step pair. Non-terminal
 /// machine work renders as working; anything a human owes or that rests
 /// at a failure terminal renders as escalated; clean terminals as done.
@@ -507,7 +486,7 @@ async fn planning_rows(
         let step: String = row.try_get("step")?;
         let us: i64 = row.try_get("updated_us")?;
         lane.push(PlanningRowView {
-            label: planning_label(&run_key, program_id),
+            label: program_generation_label(&run_key, program_id),
             state_class: planning_state_class(&status, &step),
             age: DateTime::from_timestamp_micros(us)
                 .map_or_else(String::new, |at| relative_age(now, at)),
@@ -1401,22 +1380,22 @@ mod tests {
     /// engine's run-key and status/step conventions.
     #[test]
     fn planning_rows_name_run_keys_and_classify_states() {
-        assert_eq!(planning_label(PROGRAM, PROGRAM), "PRD");
+        assert_eq!(program_generation_label(PROGRAM, PROGRAM), "PRD");
         assert_eq!(
-            planning_label(&format!("{PROGRAM}--prd-retry-1"), PROGRAM),
+            program_generation_label(&format!("{PROGRAM}--prd-retry-1"), PROGRAM),
             "PRD retry 1"
         );
         assert_eq!(
-            planning_label(&format!("{PROGRAM}--decomposition-1"), PROGRAM),
+            program_generation_label(&format!("{PROGRAM}--decomposition-1"), PROGRAM),
             "decomposition"
         );
         assert_eq!(
-            planning_label(&format!("{PROGRAM}--decomposition-retry-1"), PROGRAM),
+            program_generation_label(&format!("{PROGRAM}--decomposition-retry-1"), PROGRAM),
             "decomposition rework 1"
         );
         // Unknown suffixes render verbatim — never guessed.
         assert_eq!(
-            planning_label(&format!("{PROGRAM}--surprise-2"), PROGRAM),
+            program_generation_label(&format!("{PROGRAM}--surprise-2"), PROGRAM),
             "surprise-2"
         );
 
