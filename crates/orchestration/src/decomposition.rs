@@ -960,10 +960,9 @@ fn take_design_verify_note(artifacts: &mut BTreeMap<String, String>) -> Option<S
 }
 
 /// The bounded budget for design-verify holds, counted separately from
-/// the critique contract's `max_loops`: design-verify runs only once the
-/// critique says GO, so its findings must own revise rounds the critique
-/// model cannot starve. Three holds means two revise rounds carry the
-/// threaded remedy note before the loop escalates.
+/// general critique. Verification runs immediately after architect/revise;
+/// three holds means two revise rounds carry the threaded remedy note before
+/// the loop escalates without spending critique calls on uncompilable models.
 const DESIGN_VERIFY_MAX_HOLDS: u32 = 3;
 
 /// `true` when a critique hold's defects are the design-verify step's,
@@ -982,12 +981,10 @@ fn design_verify_defects(defects: &[String]) -> bool {
 /// checker-transcript digest per checked component — onto the stage
 /// record, which the program chain carries.
 ///
-/// FAIL turns the GO into a HOLD carrying the findings as defects, so the
-/// Gate-D machine's existing critique → revise edge threads the refusal
-/// back into the architecture revise loop (bounded by the critique
-/// contract's `max_loops`, whose exhaustion escalates with those same
-/// findings named). The revise-loop input is written to CAS under
-/// `design-verify-trace.v1`.
+/// FAIL annotates the architect/revise record with findings before any general
+/// critique model is invoked. The machine routes directly back to revise under
+/// its separately bounded design-verify budget. The revise-loop input is
+/// written to CAS under `design-verify-trace.v1`.
 async fn run_design_verify(
     request: &DecompositionStageExecutionRequest,
     artifacts: &mut BTreeMap<String, String>,
@@ -1032,7 +1029,6 @@ async fn run_design_verify(
     record.artifacts = Some(stage_artifacts);
 
     if !verdict.proceeds() {
-        record.verdict = StageVerdict::Hold;
         let mut defects = record.defects.clone().unwrap_or_default();
         for finding in &verdict.findings {
             // Every defect names the step that raised it, so an exhausted
@@ -1151,13 +1147,11 @@ pub async fn execute_decomposition_stage_with_checker<G: AccountedGatewayInvoker
             {
                 artifacts.insert(ARCHITECTURE_SPEC_ARTIFACT.to_owned(), plan_ref);
             }
-            // MAMBO-3-63: the design-verify step. It runs exactly where
-            // architecture acceptance ends and decomposition dispatch
-            // begins — on a critique GO, before the machine routes to the
-            // tickets stage — and it is deterministic machinery, not a
-            // stage: no new stage name, no model spend, no change to the
-            // Gate-D machine's topology.
-            if name == StageName::Critique && record.verdict == StageVerdict::Go {
+            // Verify every revised formal model before spending a general
+            // critique invocation. A refusal is attached to the revise record;
+            // the machine routes directly back to revise under the dedicated
+            // design-verify budget.
+            if name == StageName::Revise {
                 run_design_verify(&request, &mut artifacts, &mut record, store, checker).await?;
             }
             Ok(DecompositionStageExecutionResult {
@@ -1174,7 +1168,8 @@ pub async fn execute_decomposition_stage_with_checker<G: AccountedGatewayInvoker
             execute_decomposition_seed(request, telemetry, workflow_span, request_ref, store).await
         }
         StageName::Architect => {
-            execute_architecture_stage(
+            let verify_request = request.clone();
+            let mut result = execute_architecture_stage(
                 request,
                 gateway,
                 telemetry,
@@ -1182,7 +1177,16 @@ pub async fn execute_decomposition_stage_with_checker<G: AccountedGatewayInvoker
                 request_ref,
                 store,
             )
-            .await
+            .await?;
+            run_design_verify(
+                &verify_request,
+                &mut result.artifacts,
+                &mut result.record,
+                store,
+                checker,
+            )
+            .await?;
+            Ok(result)
         }
         StageName::Tickets => {
             execute_tickets_stage(
@@ -1917,8 +1921,24 @@ impl DecompositionMachine {
         self.phase = match expected {
             StageName::IntakeClassify => Phase::Snapshot,
             StageName::ContextSnapshot => Phase::Architecture,
-            StageName::Architect => Phase::Critique,
-            StageName::Revise => Phase::Critique,
+            StageName::Architect | StageName::Revise => {
+                if design_verify_defects(&defects) {
+                    self.final_critique_defects = defects;
+                    self.design_verify_holds += 1;
+                    if self.design_verify_holds >= DESIGN_VERIFY_MAX_HOLDS {
+                        self.outcome = Some(escalated(
+                            DESIGN_VERIFY_GATE,
+                            self.design_verify_holds,
+                            self.final_critique_defects.clone(),
+                        ));
+                        Phase::Terminal
+                    } else {
+                        Phase::Revise
+                    }
+                } else {
+                    Phase::Critique
+                }
+            }
             StageName::Critique => {
                 self.final_critique_defects = defects;
                 if verdict == StageVerdict::Go {
@@ -1929,45 +1949,19 @@ impl DecompositionMachine {
                             "critique HOLD does not route to revise".to_owned(),
                         ));
                     }
-                    // The deterministic design-verify step's holds are
-                    // budgeted separately from the critique model's own
-                    // judgment. Design-verify only runs once the critique
-                    // says GO, so under a shared budget its findings
-                    // arrive exactly when that budget is spent and the
-                    // mechanical, most-healable defect class is the one
-                    // class the revise loop never sees (the program-20
-                    // starvation: three model holds, then fourteen DV008
-                    // findings escalated with zero revise rounds). Each
-                    // budget is bounded; each exhaustion escalates at the
-                    // gate that refused (`decomposition-lint` /
-                    // `gate-d-machine` precedent for machinery gates).
-                    if design_verify_defects(&self.final_critique_defects) {
-                        self.design_verify_holds += 1;
-                        if self.design_verify_holds >= DESIGN_VERIFY_MAX_HOLDS {
-                            self.outcome = Some(escalated(
-                                DESIGN_VERIFY_GATE,
-                                self.design_verify_holds,
-                                self.final_critique_defects.clone(),
-                            ));
-                            Phase::Terminal
-                        } else {
-                            Phase::Revise
-                        }
+                    self.critique_holds += 1;
+                    let limit = max_loops.filter(|v| *v > 0).ok_or_else(|| {
+                        PlanningError::Contract("critique has no positive max_loops".to_owned())
+                    })?;
+                    if self.critique_holds >= u32::from(limit) {
+                        self.outcome = Some(escalated(
+                            "critique",
+                            self.critique_holds,
+                            self.final_critique_defects.clone(),
+                        ));
+                        Phase::Terminal
                     } else {
-                        self.critique_holds += 1;
-                        let limit = max_loops.filter(|v| *v > 0).ok_or_else(|| {
-                            PlanningError::Contract("critique has no positive max_loops".to_owned())
-                        })?;
-                        if self.critique_holds >= u32::from(limit) {
-                            self.outcome = Some(escalated(
-                                "critique",
-                                self.critique_holds,
-                                self.final_critique_defects.clone(),
-                            ));
-                            Phase::Terminal
-                        } else {
-                            Phase::Revise
-                        }
+                        Phase::Revise
                     }
                 }
             }
@@ -2102,8 +2096,9 @@ impl DecompositionMachine {
 
 /// Validates the decomposition run's terminal envelope: pinned workflow
 /// and policy versions, decomposition topology (ADR-0012: no standalone
-/// human gate, so the tickets stage immediately follows critique GO and
-/// every revise is followed by critique), then the declared-schema
+/// human gate, so the tickets stage immediately follows critique GO; a
+/// design-verify refusal routes architect/revise directly to revise before
+/// general critique), then the declared-schema
 /// validation every appended envelope passes.
 pub fn validate_terminal_decomposition_envelope(
     envelope: &EvidenceEnvelope,
@@ -2137,14 +2132,34 @@ pub fn validate_terminal_decomposition_envelope(
                 "tickets must immediately follow critique GO".to_owned(),
             ));
         }
-        if stage.name == StageName::Revise
+        if matches!(stage.name, StageName::Architect | StageName::Revise)
+            && design_verify_defects(stage.defects.as_deref().unwrap_or_default())
+        {
+            let followed_by_revise = envelope
+                .stages
+                .get(index + 1)
+                .is_some_and(|next| next.name == StageName::Revise);
+            let terminal_design_escalation = index + 1 == envelope.stages.len()
+                && envelope.outcome.status == OutcomeStatus::Escalated
+                && envelope
+                    .outcome
+                    .escalation
+                    .as_ref()
+                    .is_some_and(|escalation| escalation.gate == DESIGN_VERIFY_GATE);
+            if !followed_by_revise && !terminal_design_escalation {
+                return Err(PlanningError::Validation(
+                    "design-verify refusal must be followed by revise or its bounded escalation"
+                        .to_owned(),
+                ));
+            }
+        } else if stage.name == StageName::Revise
             && !envelope
                 .stages
                 .get(index + 1)
-                .is_some_and(|s| s.name == StageName::Critique)
+                .is_some_and(|next| next.name == StageName::Critique)
         {
             return Err(PlanningError::Validation(
-                "revise must be followed by critique".to_owned(),
+                "verified revise must be followed by critique".to_owned(),
             ));
         }
     }
@@ -2827,36 +2842,38 @@ mod tests {
     /// ticket is ever written.
     #[test]
     fn design_verify_exhaustion_escalates_naming_the_step() {
-        let refused = || {
-            let mut value = critique_result(StageVerdict::Hold);
-            value.record.defects = Some(vec![
+        let defects = || {
+            Some(vec![
                 "design-verify: DV009: the pinned checker refuted component \"ledger\"'s design \
                  spec `Ledger`; the counterexample trace is the remedy input"
                     .to_owned(),
-            ]);
-            value
+            ])
         };
         let mut machine = machine(0.0);
-        for result in [seed_result(), snapshot_result(), architect_result()] {
+        for result in [seed_result(), snapshot_result()] {
             machine.stage_request();
             machine.apply_response(completed(result)).expect("applies");
         }
-        for _ in 0..2 {
-            machine.stage_request();
-            machine
-                .apply_response(completed(refused()))
-                .expect("applies");
-            assert_eq!(machine.next_stage(), Some(StageName::Revise));
-            machine.stage_request();
-            machine
-                .apply_response(completed(revise_result()))
-                .expect("applies");
-            assert_eq!(machine.next_stage(), Some(StageName::Critique));
-        }
+        let mut architect = architect_result();
+        architect.record.defects = defects();
         machine.stage_request();
         machine
-            .apply_response(completed(refused()))
-            .expect("applies");
+            .apply_response(completed(architect))
+            .expect("first refusal applies");
+        assert_eq!(machine.next_stage(), Some(StageName::Revise));
+        let mut first_revise = revise_result();
+        first_revise.record.defects = defects();
+        machine.stage_request();
+        machine
+            .apply_response(completed(first_revise))
+            .expect("second refusal applies");
+        assert_eq!(machine.next_stage(), Some(StageName::Revise));
+        let mut second_revise = revise_result();
+        second_revise.record.defects = defects();
+        machine.stage_request();
+        machine
+            .apply_response(completed(second_revise))
+            .expect("third refusal applies");
         assert!(
             machine.next_stage().is_none(),
             "an exhausted loop never dispatches decomposition"
@@ -2884,16 +2901,13 @@ mod tests {
         validate_terminal_decomposition_envelope(&envelope).expect("declared validation");
     }
 
-    /// The program-20 starvation defect: the critique model's own holds
-    /// must not spend design-verify's revise rounds. Design-verify runs
-    /// only once the critique says GO, so when the model burned the whole
-    /// shared budget first, DV findings escalated with zero revise rounds.
-    /// Now a DV hold after the critique budget is exhausted still routes
-    /// to revise under design-verify's own bounded budget.
+    /// General critique holds and deterministic design-verify refusals spend
+    /// independent budgets. A formal refusal on a revise therefore receives
+    /// its own next revise even after critique has already held twice.
     #[test]
     fn a_design_verify_hold_is_not_starved_by_critique_holds() {
-        let refused = || {
-            let mut value = critique_result(StageVerdict::Hold);
+        let refused_revise = || {
+            let mut value = revise_result();
             value.record.defects = Some(vec![
                 "design-verify: DV008: component \"ledger\" is behaviorally responsible for \
                  INV-2, but no checked property of its spec `Ledger` names it"
@@ -2906,9 +2920,8 @@ mod tests {
             machine.stage_request();
             machine.apply_response(completed(result)).expect("applies");
         }
-        // The model spends all but the last critique hold on its own
-        // judgment (max_loops = 3 in the fixture).
-        for _ in 0..2 {
+        // The model spends one critique hold on its own judgment.
+        for _ in 0..1 {
             machine.stage_request();
             machine
                 .apply_response(completed(critique_result(StageVerdict::Hold)))
@@ -2919,25 +2932,31 @@ mod tests {
                 .apply_response(completed(revise_result()))
                 .expect("applies");
         }
-        // Design-verify's first refusal still gets its revise round.
+        // The next critique hold requests revise; deterministic verification
+        // on that revise refuses before another critique call is spent.
         machine.stage_request();
         machine
-            .apply_response(completed(refused()))
-            .expect("applies");
+            .apply_response(completed(critique_result(StageVerdict::Hold)))
+            .expect("second critique applies");
+        assert_eq!(machine.next_stage(), Some(StageName::Revise));
+        machine.stage_request();
+        machine
+            .apply_response(completed(refused_revise()))
+            .expect("design refusal applies");
         assert_eq!(
             machine.next_stage(),
             Some(StageName::Revise),
-            "a first design-verify hold revises; it is never charged to the critique budget"
+            "a first design-verify hold revises under its independent budget"
         );
         machine.stage_request();
         machine
             .apply_response(completed(revise_result()))
-            .expect("applies");
-        // And a healed spec proceeds to decomposition.
+            .expect("healed revise applies");
+        assert_eq!(machine.next_stage(), Some(StageName::Critique));
         machine.stage_request();
         machine
             .apply_response(completed(critique_result(StageVerdict::Go)))
-            .expect("applies");
+            .expect("critique GO applies");
         assert_eq!(machine.next_stage(), Some(StageName::Tickets));
     }
 
