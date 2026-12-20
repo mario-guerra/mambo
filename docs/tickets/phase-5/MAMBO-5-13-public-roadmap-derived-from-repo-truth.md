@@ -78,10 +78,7 @@ itself, applied to its own marketing site.
    purposes, gap headings, short SHAs). It must never render ticket or
    ledger BODY text wholesale: bodies contain internal hostnames,
    infrastructure details, and incident narratives not yet cleared for
-   publication. A unit test asserts the rendered HTML contains no
-   string matching `cognitiveservices`, `azure`, `127.0.0.1`,
-   `localhost`, or `@` (the allowlist posture: structured fields only,
-   proven by test).
+   publication.
 
 ### Part C — honesty constraints
 

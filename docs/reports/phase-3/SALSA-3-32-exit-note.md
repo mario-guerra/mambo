@@ -24,8 +24,7 @@ sandbox image, per-stage harness selection. Completed 2026-12-04 on branch
   the execution gateway when `SALSA_ANTHROPIC_BASE_URL`/`_API_KEY` are both
   present (consts exported from `model-gateway::provider`); absent env
   leaves the Codex-only facade byte-identical.
-- `live_claude_reachability.rs` — gated live-probe test for the Azure
-  Anthropic route.
+- `live_claude_reachability.rs` — gated live-probe test for the Azure/OpenAI/Anthropic routes.
 
 ## Dogfood proof — first Claude-builder production run, 2026-12-04
 
