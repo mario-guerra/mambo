@@ -47,6 +47,6 @@ These diagrams are versioned review collateral, not decoration. The rules:
 
 | Artifact | JSON | HTML |
 |---|---|---|
-| mambo-end-to-end-pipeline.workflow | Updated to show architecture review instead of the retired design-verification gate | **Stale:** HTML and PNG still show the retired gate; regenerate locally with Archify before relying on them. |
+| mambo-end-to-end-pipeline.workflow | Current through architecture review, Gate P/D ratification, dependency-aware dispatch, verification, publication, and merge-policy engine | Regenerated after retirement of the design-verification gate |
 | ticket planning loop | ✅ direct-ticket boundary, independent critique/happy-gate loop, and policy ratification | regenerated with every review |
 | all others | current through MAMBO-8-01; the Vertex provider remains a planned/building routing change and is not claimed as active | current |

@@ -245,7 +245,7 @@
       "dot": "amber",
       "title": "Two entry paths",
       "items": [
-        "Programs traverse PRD, architecture, design verification, and DAG ratification",
+        "Programs traverse PRD, architecture, design review, and DAG ratification",
         "Direct tickets enter the governed ticket planning loop directly",
         "Both paths use durable admission, pinned context, and budget authority"
       ]
