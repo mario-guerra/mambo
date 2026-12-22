@@ -137,8 +137,8 @@ member plan/code/verify/review → guarded publication and evidence-gated merge.
 
 ### Control plane architecture
 
-Intent enters through intake, policy bounds authority, durable workflows
-(Restate) drive stages against isolated execution planes, the portable model
+Intent enters through intake, policy bounds authority, PostgreSQL-backed
+durable workflows drive stages against isolated execution planes, the portable model
 gateway meters every call, and evidence/CAS facts drive guarded delivery,
 merge policy, and operator read models.
 
@@ -151,7 +151,7 @@ merge policy, and operator read models.
  epic / direct ticket
         │
         ▼
- intake + durable admission ──→ policy + budget ──→ Restate workflows
+ intake + durable admission ──→ policy + budget ──→ PostgreSQL-backed engine
         │                                                    │
         │ program path                                       ├─ planning: PM/PRD → Gate P
         ├────────────────────────────────────────────────────┤  → architecture → critique
@@ -193,12 +193,12 @@ a critique GO; loop exhaustion escalates to a human.
 
 ## Where it runs and how it's governed
 
-**Deployment: local-first, cloud-ready.** The control plane is a
-docker-compose stack of Restate (self-hosted, single binary), the Rust
-control-plane services, and Postgres for evidence and attribution; it runs
-on a Mac or any Docker host. Nothing assumes a cloud provider; contracts are
-plane-neutral, so cloud-hosting later is a re-deployment, not a redesign
-([ADR-0001](docs/architecture/adr/ADR-0001-durable-orchestration-restate.md),
+**Deployment: local-first, cloud-ready.** The control plane combines a
+host-based Rust workflow engine with Docker Compose services and PostgreSQL
+for durable run state, evidence, and attribution. Nothing assumes a cloud
+provider; contracts are plane-neutral, so cloud-hosting later is a
+re-deployment, not a redesign
+([ADR-0014](docs/architecture/adr/ADR-0014-pipeline-simplification.md),
 [ADR-0005](docs/architecture/adr/ADR-0005-execution-planes.md)).
 
 **Execution: one control plane, two isolated planes.** Plane A (default)

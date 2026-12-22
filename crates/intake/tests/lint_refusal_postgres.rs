@@ -1,13 +1,12 @@
 //! Database-gated proof for SALSA-3-11: a lint-refused `plan` submission
 //! leaves ZERO durable residue anywhere in the factory schema — no intake
 //! record, no dispatch correlation, no model-gateway attribution, no
-//! daily-spend movement, no evidence record — and nothing reaches the
-//! workflow ingress.
+//! daily-spend movement, no evidence record, and no queued run.
 //!
 //! `#[ignore]`d: per the disposable-database convention (E3-06) the test
 //! provisions its own scratch database from
 //! `MAMBO_TEST_ADMIN_DATABASE_URL`, applies the intake, model-gateway,
-//! and evidence migrations via `MAMBO_TEST_MIGRATE_DATABASE_URL`, serves
+//! evidence, and run-state migrations via `MAMBO_TEST_MIGRATE_DATABASE_URL`, serves
 //! intake over `MAMBO_TEST_WRITER_DATABASE_URL`, then drops the database
 //! and asserts zero residue. No test here ever touches a database named
 //! `factory`.
@@ -16,11 +15,10 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
 use std::str::FromStr;
-use std::sync::{Arc, Mutex};
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header::AUTHORIZATION};
-use intake::{IntakeState, IntakeStore, RestateInitiator, WorkflowInitiator, router};
+use intake::{EngineInitiator, IntakeState, IntakeStore, WorkflowInitiator, router};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use sqlx::postgres::PgConnectOptions;
@@ -122,6 +120,7 @@ async fn disposable_db() -> Disposable {
         include_str!("../../model-gateway/migrations/0001_model_attribution.sql"),
         include_str!("../../model-gateway/migrations/0002_daily_spend_ledger.sql"),
         include_str!("../../evidence/migrations/0001_evidence_store.sql"),
+        include_str!("../../run-state/migrations/0001_run_state.sql"),
     ] {
         sqlx::raw_sql(migration).execute(&migrator).await.unwrap();
     }
@@ -234,29 +233,10 @@ async fn a_lint_refused_plan_leaves_zero_durable_residue_and_dispatches_nothing(
     let db = disposable_db().await;
     let repository = fixture_repository();
 
-    // Mock Restate ingress: any delivery at all is a failure.
-    let received: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let sink = received.clone();
-    let mock = axum::Router::new().route(
-        "/PlanWorkflow/{id}/plan/send",
-        axum::routing::post(move |body: String| async move {
-            sink.lock().expect("mock sink").push(body);
-            axum::Json(json!({ "invocationId": "inv_mock123", "status": "Accepted" }))
-        }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("mock ingress listener");
-    let ingress_url = format!("http://{}", listener.local_addr().expect("mock address"));
-    tokio::spawn(async move {
-        axum::serve(listener, mock).await.expect("mock ingress");
-    });
-
     let state = IntakeState::new(
         "secret",
         HashMap::from([(TARGET_REPO.to_owned(), repository.clone())]),
-        WorkflowInitiator::Restate(RestateInitiator {
-            ingress_url,
+        WorkflowInitiator::Engine(EngineInitiator {
             checkout_ref: "mambo".to_owned(),
             context_budget_bytes: 524_288,
         }),
@@ -309,6 +289,10 @@ async fn a_lint_refused_plan_leaves_zero_durable_residue_and_dispatches_nothing(
             "evidence_records",
             "SELECT COUNT(*)::bigint FROM evidence_records WHERE request_id = $1::uuid",
         ),
+        (
+            "run_state",
+            "SELECT COUNT(*)::bigint FROM run_state WHERE run_key = $1",
+        ),
     ] {
         let rows: i64 = sqlx::query_scalar(query)
             .bind(REQUEST_ID)
@@ -326,9 +310,92 @@ async fn a_lint_refused_plan_leaves_zero_durable_residue_and_dispatches_nothing(
             .expect("count model_gateway_daily_spend");
     assert_eq!(spend_rows, 0, "no spend movement for a refused request");
 
-    // And nothing crossed the wire to the workflow ingress.
-    assert!(received.lock().expect("mock sink").is_empty());
+    std::fs::remove_dir_all(repository).expect("remove fixture repo");
+    db.drop_database().await;
+}
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
+async fn engine_admission_enqueues_atomically_and_rolls_back_on_queue_failure() {
+    let db = disposable_db().await;
+    let repository = fixture_repository();
+    let state = IntakeState::new(
+        "secret",
+        HashMap::from([(TARGET_REPO.to_owned(), repository.clone())]),
+        WorkflowInitiator::Engine(EngineInitiator {
+            checkout_ref: "mambo".to_owned(),
+            context_budget_bytes: 524_288,
+        }),
+        IntakeStore::Postgres(db.writer.clone()),
+    )
+    .expect("valid intake state");
+    let app = router(state);
+    let mut envelope = plan_request();
+    envelope["type"] = json!("implement");
+    for _ in 0..2 {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/requests")
+                    .header(AUTHORIZATION, "Bearer secret")
+                    .header("content-type", "application/json")
+                    .body(Body::from(envelope.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(body["invocation_id"], format!("run-state:{REQUEST_ID}"));
+    }
+    let payload: String =
+        sqlx::query_scalar("SELECT payload::text FROM run_state WHERE run_key = $1")
+            .bind(REQUEST_ID)
+            .fetch_one(&db.writer)
+            .await
+            .unwrap();
+    let payload: Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(payload["request"]["request"]["id"], REQUEST_ID);
+    assert_eq!(payload["request"]["checkout_ref"], "mambo");
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*)::bigint FROM run_state WHERE run_key = $1")
+            .bind(REQUEST_ID)
+            .fetch_one(&db.writer)
+            .await
+            .unwrap();
+    assert_eq!(count, 1);
+
+    sqlx::raw_sql("REVOKE INSERT ON run_state FROM factory_writer")
+        .execute(&db.migrator)
+        .await
+        .unwrap();
+    let failed_id = "018f47a1-7b6c-7abc-8def-0123456789ac";
+    envelope["id"] = json!(failed_id);
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/requests")
+                .header(AUTHORIZATION, "Bearer secret")
+                .header("content-type", "application/json")
+                .body(Body::from(envelope.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM intake_records WHERE request_id = $1::uuid",
+    )
+    .bind(failed_id)
+    .fetch_one(&db.writer)
+    .await
+    .unwrap();
+    assert_eq!(count, 0, "queue failure must roll back admission");
     std::fs::remove_dir_all(repository).expect("remove fixture repo");
     db.drop_database().await;
 }

@@ -228,8 +228,7 @@ impl IntakeStore {
 
     /// Idempotently enqueues a run-state row outside an admission insert —
     /// the re-dispatch path for a request admitted before its run was
-    /// recorded (the Restate re-send window, now a conflict-tolerant
-    /// insert).
+    /// recorded, using a conflict-tolerant insert.
     pub async fn enqueue_run(&self, run: &RunEnqueue) -> Result<(), StoreError> {
         match self {
             Self::Memory(store) => {

@@ -53,23 +53,11 @@ pub enum WorkflowInitiator {
     /// row in the same transaction as the admission record, and the
     /// engine's resume loop drives it. The production initiator.
     Engine(EngineInitiator),
-    /// Durable async send to the retired Restate ingress; admission fails
-    /// closed when the send is not accepted. Kept compiling until the
-    /// cutover lane removes the Restate service.
-    Restate(RestateInitiator),
 }
 
 /// Configuration for the direct run-state enqueue (ADR-0014 §S2).
 #[derive(Clone)]
 pub struct EngineInitiator {
-    pub checkout_ref: String,
-    pub context_budget_bytes: usize,
-}
-
-/// Configuration for the durable async send to the Restate ingress.
-#[derive(Clone)]
-pub struct RestateInitiator {
-    pub ingress_url: String,
     pub checkout_ref: String,
     pub context_budget_bytes: usize,
 }
@@ -84,7 +72,6 @@ struct IntakeInner {
     locked_globs: Vec<String>,
     local_repositories: HashMap<String, PathBuf>,
     initiator: WorkflowInitiator,
-    http: reqwest::Client,
     /// Durable admission records (SALSA-3-12, E3-01): the sole authority
     /// for request → invocation → ticket correlation. Restarting intake
     /// loses nothing.
@@ -140,9 +127,6 @@ enum ApiError {
         path: String,
         violations: Vec<ticket_lint::Violation>,
     },
-    /// The Restate send was not accepted: the request is NOT admitted (N1,
-    /// fail-closed) and the body names the initiation failure.
-    Initiation(String),
     /// A request id was re-submitted with a materially different payload:
     /// the admitted record is immutable, so the conflicting envelope is
     /// refused (SALSA-3-12).
@@ -188,11 +172,6 @@ impl IntoResponse for ApiError {
                 )
                     .into_response()
             }
-            Self::Initiation(error) => (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({ "error": format!("workflow initiation failed: {error}") })),
-            )
-                .into_response(),
             Self::DuplicateConflict(error) => {
                 (StatusCode::CONFLICT, Json(json!({ "error": error }))).into_response()
             }
@@ -211,7 +190,7 @@ pub struct SubmissionResponse {
     pub status: String,
     pub risk_tier: String,
     pub target_refs: Vec<String>,
-    /// Restate invocation id of the plan workflow started at admission (N1).
+    /// Durable invocation correlation of the workflow started at admission.
     pub invocation_id: String,
 }
 
@@ -273,10 +252,6 @@ impl IntakeState {
             .map_err(|error| IntakeError::Schema(error.to_string()))?;
         let locked_globs = load_locked_globs(trusted_root)
             .map_err(|error| IntakeError::LockedFiles(error.to_string()))?;
-        let http = reqwest::Client::builder()
-            .build()
-            .map_err(|error| IntakeError::Environment(error.to_string()))?;
-
         Ok(Self(Arc::new(IntakeInner {
             operator_token,
             validator,
@@ -284,7 +259,6 @@ impl IntakeState {
             locked_globs,
             local_repositories,
             initiator,
-            http,
             store,
         })))
     }
@@ -570,9 +544,8 @@ impl IntakeState {
     }
 
     /// The run-state enqueue rider for a plan admission under the engine
-    /// initiator: the SAME durable request body the Restate ingress
-    /// carried (`DurablePlanRequest`), keyed by the request id. `None`
-    /// under every other initiator.
+    /// initiator: a `DurablePlanRequest` keyed by request id. `None` for
+    /// the stub initiator.
     fn plan_run_enqueue(
         &self,
         request_id: &str,
@@ -621,41 +594,23 @@ impl IntakeState {
         })
     }
 
-    /// Submits the program workflow invocation: a direct idempotent
-    /// run-state enqueue under the engine initiator, the durable async
-    /// send form (`POST {ingress}/ProgramWorkflow/{request_id}/run/send`)
-    /// under the retired Restate one.
+    /// Idempotently enqueues the program workflow.
     async fn initiate_program_workflow(
         &self,
         request_id: &str,
         envelope: &ProgramRequestEnvelope,
         target_refs: &[String],
     ) -> Result<String, ApiError> {
-        let initiator = match &self.0.initiator {
-            WorkflowInitiator::Stub => return Ok("stub-invocation".to_owned()),
+        match &self.0.initiator {
+            WorkflowInitiator::Stub => Ok("stub-invocation".to_owned()),
             WorkflowInitiator::Engine(_) => {
                 let run = self
                     .program_run_enqueue(request_id, envelope, target_refs)
                     .expect("engine initiator builds a program run enqueue");
                 self.0.store.enqueue_run(&run).await.map_err(store_error)?;
-                return Ok(format!("run-state:{request_id}"));
+                Ok(format!("run-state:{request_id}"))
             }
-            WorkflowInitiator::Restate(initiator) => initiator,
-        };
-        let body = json!({
-            "request": {
-                "request": envelope,
-                "target_refs": target_refs,
-                "checkout_ref": initiator.checkout_ref,
-                "context_budget_bytes": initiator.context_budget_bytes,
-                "rejection_note": Value::Null,
-            }
-        });
-        let url = format!(
-            "{}/ProgramWorkflow/{request_id}/run/send",
-            initiator.ingress_url.trim_end_matches('/')
-        );
-        self.send_workflow(url, &body).await
+        }
     }
 
     /// Resolves a re-submitted request id against its immutable admission
@@ -681,7 +636,7 @@ impl IntakeState {
             return Ok(submission_response(&existing, invocation_id));
         }
         // Admitted-but-undispatched crash/failure window: re-dispatch the
-        // same workflow key (idempotent inside Restate) using the stored
+        // same workflow key using the stored
         // authoritative tier and pins — a moved git ref between submissions
         // cannot fork the correlation.
         request.risk.tier = existing.risk_tier;
@@ -699,88 +654,22 @@ impl IntakeState {
     }
 
     /// Submits the plan workflow invocation: a direct idempotent run-state
-    /// enqueue under the engine initiator (the row is keyed by the request
-    /// id, so a repeated dispatch converges on one run), the durable async
-    /// send form (`POST {ingress}/PlanWorkflow/{request_id}/plan/send`)
-    /// under the retired Restate one.
+    /// enqueue keyed by request id, so repeated dispatches converge.
     async fn initiate_workflow(
         &self,
         request_id: &str,
         envelope: &RequestEnvelope,
         target_refs: &[String],
     ) -> Result<String, ApiError> {
-        let initiator = match &self.0.initiator {
-            WorkflowInitiator::Stub => return Ok("stub-invocation".to_owned()),
+        match &self.0.initiator {
+            WorkflowInitiator::Stub => Ok("stub-invocation".to_owned()),
             WorkflowInitiator::Engine(_) => {
                 let run = self
                     .plan_run_enqueue(request_id, envelope, target_refs)
                     .expect("engine initiator builds a plan run enqueue");
                 self.0.store.enqueue_run(&run).await.map_err(store_error)?;
-                return Ok(format!("run-state:{request_id}"));
+                Ok(format!("run-state:{request_id}"))
             }
-            WorkflowInitiator::Restate(initiator) => initiator,
-        };
-        let body = json!({
-            "request": {
-                "request": envelope,
-                "target_refs": target_refs,
-                "checkout_ref": initiator.checkout_ref,
-                "context_budget_bytes": initiator.context_budget_bytes,
-            }
-        });
-        let url = format!(
-            "{}/PlanWorkflow/{request_id}/plan/send",
-            initiator.ingress_url.trim_end_matches('/')
-        );
-        self.send_workflow(url, &body).await
-    }
-
-    /// Posts a durable async workflow send and surfaces the invocation id,
-    /// treating a repeated workflow key (HTTP 409 + `x-restate-id`) as the
-    /// idempotent success it is.
-    async fn send_workflow(&self, url: String, body: &Value) -> Result<String, ApiError> {
-        let response = self
-            .0
-            .http
-            .post(url)
-            .json(body)
-            .send()
-            .await
-            .map_err(|error| {
-                ApiError::Initiation(format!("restate ingress send was not accepted: {error}"))
-            })?;
-        let status = response.status();
-        // A re-submitted workflow key is reported by Restate as previously
-        // accepted (HTTP 409) with the invocation id in the x-restate-id
-        // header; surface it instead of inventing deduplication.
-        let header_invocation_id = response
-            .headers()
-            .get("x-restate-id")
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        let text = response.text().await.unwrap_or_default();
-        if status.is_success() || status == StatusCode::CONFLICT {
-            serde_json::from_str::<Value>(&text)
-                .ok()
-                .and_then(|value| {
-                    value
-                        .get("invocationId")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                })
-                .or(header_invocation_id)
-                .ok_or_else(|| {
-                    ApiError::Initiation(
-                        "restate ingress accepted the send but returned no invocation id"
-                            .to_owned(),
-                    )
-                })
-        } else {
-            let mut detail = text;
-            detail.truncate(500);
-            Err(ApiError::Initiation(format!(
-                "restate ingress rejected the send with HTTP {status}: {detail}"
-            )))
         }
     }
 
@@ -868,8 +757,7 @@ async fn authenticate(
             unresolvable/unreadable at the pinned commit (`error` string), or the plan \
             ticket failed the normative template lint (`kind` == `ticket_lint` with the \
             complete `violations` list)", body = SchemaErrors),
-        (status = 500, description = "Durable admission record could not be written; request not admitted"),
-        (status = 502, description = "Workflow initiation was not accepted; request not admitted")
+        (status = 500, description = "Durable admission or workflow enqueue failed")
     )
 )]
 async fn submit_request(
@@ -1390,8 +1278,8 @@ mod tests {
     use tower::ServiceExt;
 
     use super::{
-        EngineInitiator, IntakeState, IntakeStore, MemoryStore, RestateInitiator,
-        WorkflowInitiator, classify_request, load_locked_globs, openapi_document, router,
+        EngineInitiator, IntakeState, IntakeStore, MemoryStore, WorkflowInitiator,
+        classify_request, load_locked_globs, openapi_document, router,
     };
 
     const REQUEST_ID: &str = "018f47a1-7b6c-7abc-8def-0123456789ab";
@@ -1603,12 +1491,8 @@ None. This fixture stubs no external boundary.
         .expect("valid intake state")
     }
 
-    /// Reserves a loopback address with nothing listening: any dispatch
-    /// attempt against it fails as an initiation error (HTTP 502).
-    fn unreachable_initiator() -> WorkflowInitiator {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("probe listener");
-        WorkflowInitiator::Restate(RestateInitiator {
-            ingress_url: format!("http://{}", listener.local_addr().expect("probe port")),
+    fn engine_initiator() -> WorkflowInitiator {
+        WorkflowInitiator::Engine(EngineInitiator {
             checkout_ref: "mambo".to_owned(),
             context_budget_bytes: 524_288,
         })
@@ -1765,8 +1649,7 @@ None. This fixture stubs no external boundary.
     }
 
     /// ADR-0014 §S2: under the engine initiator, admission enqueues the
-    /// run-state row directly — same key (the request id) and durable body
-    /// the Restate ingress carried — alongside the admission record, and
+    /// run-state row directly alongside the admission record, and
     /// the 202 invocation id is the run-state correlation. A resubmission
     /// converges on the same row and correlation (exactly-once = the
     /// admission write's uniqueness).
@@ -1804,7 +1687,7 @@ None. This fixture stubs no external boundary.
             json!([format!("{TARGET_REPO}@{expected_sha}")])
         );
         // The enqueued body carries intake's authoritative overrides, not
-        // the requester's claims — exactly what the ingress body carried.
+        // the requester's claims.
         assert_eq!(payload["request"]["request"]["risk"]["tier"], "T2");
         assert_eq!(
             payload["request"]["request"]["execution_profile"]["plane_requirements"],
@@ -1818,153 +1701,15 @@ None. This fixture stubs no external boundary.
         std::fs::remove_dir_all(repository).expect("remove fixture repo");
     }
 
-    /// N1: admission submits the durable async send itself and the 202 body
-    /// carries the Restate invocation id; the send body is exactly the
-    /// workflow request the planning endpoint consumes.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn admission_initiates_the_workflow_and_surfaces_the_invocation_id() {
-        use axum::{Router as MockRouter, extract::Path as MockPath, routing::post as mock_post};
-
-        let received: Arc<std::sync::Mutex<Option<(String, Value)>>> =
-            Arc::new(std::sync::Mutex::new(None));
-        let sink = received.clone();
-        let mock = MockRouter::new().route(
-            "/PlanWorkflow/{id}/plan/send",
-            mock_post(
-                move |MockPath(id): MockPath<String>,
-                      axum::Json(body): axum::Json<Value>| async move {
-                    *sink.lock().expect("mock sink") = Some((id, body));
-                    axum::Json(
-                        json!({ "invocationId": "inv_mock123", "status": "Accepted" }),
-                    )
-                },
-            ),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("mock ingress listener");
-        let ingress_url = format!("http://{}", listener.local_addr().expect("mock address"));
-        tokio::spawn(async move {
-            axum::serve(listener, mock).await.expect("mock ingress");
-        });
-
-        let (repository, expected_sha) = fixture_repository();
-        let app = router(state_with_initiator(
-            repository.clone(),
-            WorkflowInitiator::Restate(RestateInitiator {
-                ingress_url,
-                checkout_ref: "mambo".to_owned(),
-                context_budget_bytes: 524_288,
-            }),
-        ));
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/requests")
-                    .header(AUTHORIZATION, "Bearer secret")
-                    .header("content-type", "application/json")
-                    .body(Body::from(valid_request().to_string()))
-                    .expect("build HTTP request"),
-            )
-            .await
-            .expect("router response");
-        assert_eq!(response.status(), StatusCode::ACCEPTED);
-        let bytes = to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("read response");
-        let body: Value = serde_json::from_slice(&bytes).expect("JSON body");
-        assert_eq!(body["invocation_id"], "inv_mock123");
-
-        let (key, workflow_body) = received
-            .lock()
-            .expect("mock sink")
-            .clone()
-            .expect("the send reached the ingress before admission completed");
-        assert_eq!(key, REQUEST_ID);
-        let request = &workflow_body["request"];
-        assert_eq!(request["request"]["id"], REQUEST_ID);
-        assert_eq!(request["checkout_ref"], "mambo");
-        assert_eq!(request["context_budget_bytes"], 524_288);
-        // The scheduler-owned plane decision is applied to the dispatched
-        // envelope at intake.
-        assert_eq!(
-            request["request"]["execution_profile"]["plane_requirements"],
-            json!(["linux-container"])
-        );
-        assert_eq!(
-            request["target_refs"],
-            json!([format!("{TARGET_REPO}@{expected_sha}")])
-        );
-        std::fs::remove_dir_all(repository).expect("remove fixture repo");
-    }
-
-    /// N1 fail-closed: when the ingress is unreachable the send is not
-    /// accepted and the response is an upstream failure naming the
-    /// initiation failure. Under SALSA-3-12 the durable admission record is
-    /// written BEFORE the dispatch attempt, so the failure leaves exactly
-    /// the recoverable state: a record with no invocation correlation.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn unreachable_ingress_fails_closed_leaving_a_recoverable_record() {
-        let (repository, _) = fixture_repository();
-        let store = IntakeStore::Memory(MemoryStore::new());
-        let state = state_with_parts(repository.clone(), unreachable_initiator(), store);
-        let app = router(state.clone());
-        let response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/requests")
-                    .header(AUTHORIZATION, "Bearer secret")
-                    .header("content-type", "application/json")
-                    .body(Body::from(valid_request().to_string()))
-                    .expect("build HTTP request"),
-            )
-            .await
-            .expect("router response");
-        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-        let bytes = to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("read response");
-        let body: Value = serde_json::from_slice(&bytes).expect("JSON body");
-        let error = body["error"].as_str().expect("named initiation error");
-        assert!(error.starts_with("workflow initiation failed:"), "{error}");
-
-        // Persistence-before-dispatch: the admission record is durable, the
-        // invocation correlation is absent — never the other way around.
-        assert!(
-            state
-                .0
-                .store
-                .find_record(REQUEST_ID)
-                .await
-                .expect("request store available")
-                .is_some()
-        );
-        assert!(
-            state
-                .0
-                .store
-                .find_invocation(REQUEST_ID)
-                .await
-                .expect("request store available")
-                .is_none()
-        );
-        std::fs::remove_dir_all(repository).expect("remove fixture repo");
-    }
-
-    /// SALSA-3-12 fail-closed: when the durable admission write fails, the
-    /// request is refused as an internal error (HTTP 500) — not as a
-    /// dispatch failure (HTTP 502) — proving no dispatch was ever attempted
-    /// against the deliberately unreachable ingress, and nothing is stored.
+    /// A failed durable admission refuses the request without enqueuing it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn record_write_failure_refuses_admission_without_any_dispatch() {
         let (repository, _) = fixture_repository();
-        let store = IntakeStore::Memory(MemoryStore::refusing_writes("records volume is gone"));
+        let memory = MemoryStore::refusing_writes("records volume is gone");
+        let store = IntakeStore::Memory(memory.clone());
         let app = router(state_with_parts(
             repository.clone(),
-            unreachable_initiator(),
+            engine_initiator(),
             store,
         ));
         let response = app
@@ -2005,42 +1750,41 @@ None. This fixture stubs no external boundary.
             .await
             .expect("router response");
         assert_eq!(status.status(), StatusCode::NOT_FOUND);
+        assert!(memory.enqueued_run(REQUEST_ID).is_none());
         std::fs::remove_dir_all(repository).expect("remove fixture repo");
     }
 
     /// SALSA-3-12 recovery + restart durability (memory-double semantics;
     /// the Postgres equivalent lives in tests/postgres.rs): a record whose
-    /// dispatch failed is healed by an identical re-submission — including
-    /// through a recreated process state sharing only the durable store —
-    /// and ends with exactly one record and one invocation correlation.
+    /// invocation correlation is missing is healed by an identical
+    /// re-submission through a recreated process state.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn identical_resubmission_recovers_an_undispatched_record() {
         let (repository, _) = fixture_repository();
-        let store = IntakeStore::Memory(MemoryStore::new());
+        let original = state(repository.clone());
+        let original_response =
+            post_request(router(original.clone()), valid_request().to_string()).await;
+        assert_eq!(original_response.0, StatusCode::ACCEPTED);
+        let record = original
+            .0
+            .store
+            .find_record(REQUEST_ID)
+            .await
+            .unwrap()
+            .unwrap();
+        let target_refs = record.target_refs.clone();
+        let memory = MemoryStore::new();
+        let store = IntakeStore::Memory(memory.clone());
+        store
+            .insert_record(&record)
+            .await
+            .expect("seed admission without invocation");
         let body = valid_request().to_string();
-
-        let failed = router(state_with_parts(
-            repository.clone(),
-            unreachable_initiator(),
-            store.clone(),
-        ))
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/requests")
-                .header(AUTHORIZATION, "Bearer secret")
-                .header("content-type", "application/json")
-                .body(Body::from(body.clone()))
-                .expect("build HTTP request"),
-        )
-        .await
-        .expect("router response");
-        assert_eq!(failed.status(), StatusCode::BAD_GATEWAY);
 
         // A fresh state over the same durable store (process restart): the
         // identical re-submission re-dispatches the same workflow key and
         // records the invocation correlation.
-        let recovered_state = state_with_parts(repository.clone(), WorkflowInitiator::Stub, store);
+        let recovered_state = state_with_parts(repository.clone(), engine_initiator(), store);
         let recovered = router(recovered_state.clone())
             .oneshot(
                 Request::builder()
@@ -2059,7 +1803,7 @@ None. This fixture stubs no external boundary.
             .expect("read response");
         let response: Value = serde_json::from_slice(&bytes).expect("JSON body");
         assert_eq!(response["id"], REQUEST_ID);
-        assert_eq!(response["invocation_id"], "stub-invocation");
+        assert_eq!(response["invocation_id"], format!("run-state:{REQUEST_ID}"));
         assert_eq!(
             recovered_state
                 .0
@@ -2068,8 +1812,12 @@ None. This fixture stubs no external boundary.
                 .await
                 .expect("request store available")
                 .as_deref(),
-            Some("stub-invocation")
+            Some(format!("run-state:{REQUEST_ID}").as_str())
         );
+        let (workflow, payload) = memory.enqueued_run(REQUEST_ID).expect("recovered run");
+        assert_eq!(workflow, run_state::WorkflowKind::Plan);
+        assert_eq!(payload["request"]["target_refs"], json!(target_refs));
+        assert_eq!(payload["request"]["request"]["risk"]["tier"], "T2");
         std::fs::remove_dir_all(repository).expect("remove fixture repo");
     }
 
@@ -2113,33 +1861,6 @@ None. This fixture stubs no external boundary.
         std::fs::remove_dir_all(repository).expect("remove fixture repo");
     }
 
-    /// Spawns a mock Restate ingress capturing each `(workflow key, raw
-    /// send body)` so dispatch absence and dispatch bytes are directly
-    /// observable.
-    async fn mock_ingress() -> (String, Arc<std::sync::Mutex<Option<(String, String)>>>) {
-        use axum::{Router as MockRouter, extract::Path as MockPath, routing::post as mock_post};
-        let received: Arc<std::sync::Mutex<Option<(String, String)>>> =
-            Arc::new(std::sync::Mutex::new(None));
-        let sink = received.clone();
-        let mock = MockRouter::new().route(
-            "/PlanWorkflow/{id}/plan/send",
-            mock_post(
-                move |MockPath(id): MockPath<String>, body: String| async move {
-                    *sink.lock().expect("mock sink") = Some((id, body));
-                    axum::Json(json!({ "invocationId": "inv_mock123", "status": "Accepted" }))
-                },
-            ),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("mock ingress listener");
-        let url = format!("http://{}", listener.local_addr().expect("mock address"));
-        tokio::spawn(async move {
-            axum::serve(listener, mock).await.expect("mock ingress");
-        });
-        (url, received)
-    }
-
     async fn post_request(
         app: axum::Router,
         body: String,
@@ -2167,20 +1888,15 @@ None. This fixture stubs no external boundary.
     /// SALSA-3-11: a malformed plan ticket is refused with the complete
     /// structured violation list — every violation, all six fields, in the
     /// lint library's deterministic order — and provably before every side
-    /// effect: no durable record, no invocation correlation, and an empty
-    /// ingress dispatch sink.
+    /// effect: no durable record, invocation correlation, or run-state row.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn malformed_plan_ticket_is_refused_with_every_violation_and_no_side_effects() {
-        let (ingress_url, received) = mock_ingress().await;
         let (repository, _) = fixture_repository();
+        let memory = MemoryStore::new();
         let state = state_with_parts(
             repository.clone(),
-            WorkflowInitiator::Restate(RestateInitiator {
-                ingress_url,
-                checkout_ref: "mambo".to_owned(),
-                context_budget_bytes: 524_288,
-            }),
-            IntakeStore::Memory(MemoryStore::new()),
+            engine_initiator(),
+            IntakeStore::Memory(memory.clone()),
         );
         let app = router(state.clone());
         let (status, body, _) =
@@ -2250,25 +1966,20 @@ None. This fixture stubs no external boundary.
                 .expect("request store available")
                 .is_none()
         );
-        assert!(received.lock().expect("mock sink").is_none());
+        assert!(memory.enqueued_run(REQUEST_ID).is_none());
         std::fs::remove_dir_all(repository).expect("remove fixture repo");
     }
 
     /// SALSA-3-11 accepted-path regression: a conforming plan ticket is
-    /// admitted with byte-identical response and workflow-send payloads —
-    /// the pre-lint shapes, fixed here as explicit byte oracles.
+    /// admitted with the expected response and durable workflow payload.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn conforming_plan_ticket_keeps_the_exact_response_and_dispatch_bytes() {
-        let (ingress_url, received) = mock_ingress().await;
         let (repository, sha) = fixture_repository();
+        let memory = MemoryStore::new();
         let state = state_with_parts(
             repository.clone(),
-            WorkflowInitiator::Restate(RestateInitiator {
-                ingress_url,
-                checkout_ref: "mambo".to_owned(),
-                context_budget_bytes: 524_288,
-            }),
-            IntakeStore::Memory(MemoryStore::new()),
+            engine_initiator(),
+            IntakeStore::Memory(memory.clone()),
         );
         let envelope = plan_request("docs/tickets/ok.md");
         let (status, _, bytes) = post_request(router(state), envelope.to_string()).await;
@@ -2277,7 +1988,7 @@ None. This fixture stubs no external boundary.
         // Fixed accepted-response byte oracle (pre-lint field order).
         let expected_response = format!(
             "{{\"id\":\"{REQUEST_ID}\",\"status\":\"pending\",\"risk_tier\":\"T0\",\
-             \"target_refs\":[\"{TARGET_REPO}@{sha}\"],\"invocation_id\":\"inv_mock123\"}}"
+             \"target_refs\":[\"{TARGET_REPO}@{sha}\"],\"invocation_id\":\"run-state:{REQUEST_ID}\"}}"
         );
         assert_eq!(
             String::from_utf8(bytes.to_vec()).expect("utf8 body"),
@@ -2299,13 +2010,9 @@ None. This fixture stubs no external boundary.
             }
         }))
         .expect("serialize expected send");
-        let (key, send_body) = received
-            .lock()
-            .expect("mock sink")
-            .clone()
-            .expect("the conforming plan was dispatched");
-        assert_eq!(key, REQUEST_ID);
-        assert_eq!(send_body, expected_send);
+        let (workflow, payload) = memory.enqueued_run(REQUEST_ID).expect("plan enqueued");
+        assert_eq!(workflow, run_state::WorkflowKind::Plan);
+        assert_eq!(serde_json::to_string(&payload).unwrap(), expected_send);
         std::fs::remove_dir_all(repository).expect("remove fixture repo");
     }
 
@@ -2585,62 +2292,27 @@ None. This fixture stubs no external boundary.
         })
     }
 
-    /// Spawns a mock Restate ingress for the program workflow, capturing
-    /// each `(workflow key, send body)`.
-    async fn program_mock_ingress() -> (String, Arc<std::sync::Mutex<Option<(String, Value)>>>) {
-        use axum::{Router as MockRouter, extract::Path as MockPath, routing::post as mock_post};
-        let received: Arc<std::sync::Mutex<Option<(String, Value)>>> =
-            Arc::new(std::sync::Mutex::new(None));
-        let sink = received.clone();
-        let mock = MockRouter::new().route(
-            "/ProgramWorkflow/{id}/run/send",
-            mock_post(
-                move |MockPath(id): MockPath<String>,
-                      axum::Json(body): axum::Json<Value>| async move {
-                    *sink.lock().expect("mock sink") = Some((id, body));
-                    axum::Json(json!({ "invocationId": "inv_prog123", "status": "Accepted" }))
-                },
-            ),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("mock ingress listener");
-        let url = format!("http://{}", listener.local_addr().expect("mock address"));
-        tokio::spawn(async move {
-            axum::serve(listener, mock).await.expect("mock ingress");
-        });
-        (url, received)
-    }
-
     /// SALSA-3-34 AC2: a valid epic submission is admitted (202 with the
-    /// invocation id) and dispatches the durable program workflow send with
+    /// invocation id) and enqueues the durable program workflow with
     /// the pinned targets, the scheduler-owned plane decision, and a null
     /// rejection note (first run).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn program_admission_initiates_the_program_workflow() {
-        let (ingress_url, received) = program_mock_ingress().await;
         let (repository, expected_sha) = fixture_repository();
+        let memory = MemoryStore::new();
         let state = state_with_parts(
             repository.clone(),
-            WorkflowInitiator::Restate(RestateInitiator {
-                ingress_url,
-                checkout_ref: "mambo".to_owned(),
-                context_budget_bytes: 524_288,
-            }),
-            IntakeStore::Memory(MemoryStore::new()),
+            engine_initiator(),
+            IntakeStore::Memory(memory.clone()),
         );
         let app = router(state.clone());
         let (status, body, _) = post_request(app, program_request().to_string()).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-        assert_eq!(body["invocation_id"], "inv_prog123");
+        assert_eq!(body["invocation_id"], format!("run-state:{REQUEST_ID}"));
         assert_eq!(body["risk_tier"], "T0");
 
-        let (key, workflow_body) = received
-            .lock()
-            .expect("mock sink")
-            .clone()
-            .expect("the program send reached the ingress before admission completed");
-        assert_eq!(key, REQUEST_ID);
+        let (workflow, workflow_body) = memory.enqueued_run(REQUEST_ID).expect("program enqueued");
+        assert_eq!(workflow, run_state::WorkflowKind::Program);
         let request = &workflow_body["request"];
         assert_eq!(request["request"]["id"], REQUEST_ID);
         assert_eq!(request["request"]["schema_version"], "program-request.v0");
@@ -2668,6 +2340,43 @@ None. This fixture stubs no external boundary.
         assert_eq!(
             record.declared_ticket_path,
             Some("docs/epics/epic.md".to_owned())
+        );
+        std::fs::remove_dir_all(repository).expect("remove fixture repo");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn program_resubmission_recovers_a_missing_invocation() {
+        let (repository, _) = fixture_repository();
+        let original = state(repository.clone());
+        let (status, _, _) =
+            post_request(router(original.clone()), program_request().to_string()).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let record = original
+            .0
+            .store
+            .find_record(REQUEST_ID)
+            .await
+            .unwrap()
+            .unwrap();
+        let target_refs = record.target_refs.clone();
+        let memory = MemoryStore::new();
+        let store = IntakeStore::Memory(memory.clone());
+        store
+            .insert_record(&record)
+            .await
+            .expect("seed admission without invocation");
+        let recovered = state_with_parts(repository.clone(), engine_initiator(), store);
+        let (status, body, _) =
+            post_request(router(recovered.clone()), program_request().to_string()).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(body["invocation_id"], format!("run-state:{REQUEST_ID}"));
+        let (workflow, payload) = memory.enqueued_run(REQUEST_ID).expect("recovered run");
+        assert_eq!(workflow, run_state::WorkflowKind::Program);
+        assert_eq!(payload["request"]["target_refs"], json!(target_refs));
+        assert!(payload["request"]["rejection_note"].is_null());
+        assert_eq!(
+            recovered.0.store.find_invocation(REQUEST_ID).await.unwrap(),
+            Some(format!("run-state:{REQUEST_ID}"))
         );
         std::fs::remove_dir_all(repository).expect("remove fixture repo");
     }

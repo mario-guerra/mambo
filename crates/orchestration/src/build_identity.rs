@@ -3,13 +3,9 @@
 //! The gap-#76 incident was a registered endpoint whose serving build
 //! predated the CLI's wire format: the resume submission was accepted by
 //! ingress and failed terminally inside Restate with zero operator-visible
-//! signal. This module makes the serving build interrogable instead of
-//! inferred: the endpoint process serves its compile-time git SHA and its
-//! wire-compat revision through a read-only Restate service handler bound
-//! alongside the workflow services in [`crate::serve`].
+//! signal. This module exposes the compile-time git SHA and wire-compat
+//! revision to the engine and CLI.
 
-#[cfg(feature = "restate-endpoint")]
-use restate_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
 
 /// The monotone wire-compatibility revision of every ingress-submitted
@@ -36,13 +32,7 @@ pub const BUILD_GIT_SHA: &str = match option_env!("MAMBO_BUILD_GIT_SHA") {
     None => "unknown",
 };
 
-/// The registered Restate service name of the identity handler.
-pub const IDENTITY_SERVICE: &str = "EndpointIdentity";
-/// The identity handler name (`POST {ingress}/EndpointIdentity/identity`).
-pub const IDENTITY_HANDLER: &str = "identity";
-
-/// The endpoint build identity served by the identity handler and embedded
-/// by the CLI at its own build time.
+/// The build identity embedded by the engine and CLI at compile time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildIdentity {
     /// Compile-time git SHA of the build (`unknown` outside a checkout).
@@ -60,21 +50,6 @@ pub fn build_identity() -> BuildIdentity {
     BuildIdentity {
         build_sha: BUILD_GIT_SHA.to_owned(),
         wire_compat_revision: WIRE_COMPAT_REVISION,
-    }
-}
-
-/// Read-only identity service: one handler, no state, no side effects.
-/// Bound in [`crate::serve`] so every serving build — container or host
-/// process — answers for itself.
-#[cfg(feature = "restate-endpoint")]
-pub(crate) struct EndpointIdentity;
-
-#[cfg(feature = "restate-endpoint")]
-#[service(name = "EndpointIdentity")]
-impl EndpointIdentity {
-    #[handler(name = "identity")]
-    async fn identity(&self, _ctx: Context<'_>) -> HandlerResult<Json<BuildIdentity>> {
-        Ok(Json(build_identity()))
     }
 }
 

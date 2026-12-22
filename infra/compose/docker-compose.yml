@@ -69,11 +69,8 @@ services:
     networks:
       - control-plane
 
-  # The workflow endpoint is a supervised HOST process (ADR-0014 S1), not a
-  # compose service: `scripts/execution-endpoint-host.sh` under launchd (see
-  # infra/host/com.mambo.endpoint.plist). The former `planning-endpoint`
-  # container could not reach the Docker daemon and caused the dual-endpoint
-  # stale-deployment incident class.
+  # The workflow engine is a supervised HOST process, not a compose service:
+  # `scripts/engine-host.sh` under launchd (infra/host/com.mambo.engine.plist).
   #
   # The diagnostics trace plane (jaeger + otel-collector) is cut per
   # ADR-0014 S3: OTLP export is optional config (MAMBO_OTLP_ENDPOINT unset =
