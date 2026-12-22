@@ -276,7 +276,6 @@ runtime:
 | intake-classify, context-snapshot | **engine** | Deterministic code in the engine process. |
 | product, architect, critique, revise, happy-gate, tickets (planning) | **engine** → providers | Probabilistic *direct gateway calls* from the engine; no sandbox (empty tool allowlist by contract). |
 | member lint, PRD lint, Gate-D validation | **engine** | Deterministic. |
-| design verify | **engine** → host TLC | Engine invokes the pinned `scripts/design-verify.sh` checker on the host. |
 | Plan approval (`mambo approve plan`) | CLI (host) | Digest-bound approval row in Postgres; engine consumes it. |
 | code, fix (builder agent) | **Plane A stage container** | Pinned agent CLI per `config/harness.v1.toml`; model calls via the facade. |
 | review (reviewer agent) | **Plane A stage container** | Different model *and* different harness than the builder. |

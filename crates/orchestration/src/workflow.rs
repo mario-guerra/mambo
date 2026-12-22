@@ -949,35 +949,7 @@ fn critique_clarification_instruction() -> String {
      line of the exact form `needs-clarification: <question>`, stated together \
      with the finding it derives from on that same line."
         .to_owned()
-        + FORMAL_REVIEW_SCOPE_INSTRUCTION
 }
-
-/// The formal-mechanics deferral instruction appended to every
-/// critique-stage prompt alongside clarification batching. On a
-/// decomposition run, the deterministic design-verify step (MAMBO-3-63)
-/// runs the pinned TLC toolchain on every `formal: required` spec after
-/// the critique's GO — with its own bounded revise rounds and verbatim
-/// counterexample traces — so the critique's loop budget belongs to the
-/// judgment calls the checker cannot make. Both v3 decomposition takes
-/// exhausted their entire critique budget before design-verify ever ran,
-/// partly on mechanically checkable invariant violations (evidence seq
-/// 659).
-const FORMAL_REVIEW_SCOPE_INSTRUCTION: &str = "\n\nFORMAL MODEL REVIEW SCOPE (applies when the plan under review embeds a \
-     design-manifest formal model):\n\
-     After your GO, a deterministic design-verify step runs the pinned TLC model \
-     checker on every `formal: required` spec; a property violation turns the GO \
-     into a HOLD carrying the verbatim counterexample trace, with its own bounded \
-     revise rounds. Spend your HOLDs on what that checker cannot decide:\n\
-     - vacuous models: invariants true by construction, adverse states excluded \
-     from the state space, tautological properties, constants chosen so a failure \
-     path cannot occur;\n\
-     - required failure paths that are missing or unreachable, and declared \
-     invariant coverage the configuration does not actually check;\n\
-     - contradictions between the model and the plan's prose.\n\
-     Do NOT HOLD solely because a declared invariant may fail mechanically on \
-     reachable states — that is the checker's job, and its counterexample is a \
-     more precise revise input than prose. State such mechanical concerns as \
-     non-blocking notes.";
 
 /// The operator-guidance instruction appended to a product-stage prompt on a
 /// member retry: the operator's REJECTED disposition from the prior attempt,

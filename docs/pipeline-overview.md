@@ -23,7 +23,7 @@ for the full design.
 8. [Stage: publish](#8-stage-publish)
 9. [Stage: merge](#9-stage-merge)
 10. [The cross-cutting machinery](#10-the-cross-cutting-machinery)
-11. [Correctness machinery: contracts, invariants, and formal models](#11-correctness-machinery-contracts-invariants-and-formal-models)
+11. [Correctness machinery: contracts, invariants, and tests](#11-correctness-machinery-contracts-invariants-and-tests)
 12. [The skills library and agent harnesses](#12-the-skills-library-and-agent-harnesses)
 13. [When things go wrong: escalation](#13-when-things-go-wrong-escalation)
 14. [Operating and maintaining the factory](#14-operating-and-maintaining-the-factory)
@@ -107,12 +107,9 @@ Work enters through one of two front doors:
      (PRD), which goes through its own critique/revise loop plus a
      deterministic **PRD lint**.
   2. **Gate P** — a human ratifies the PRD.
-  3. **Architecture stage** — a model produces a component design, which
-     is then **formally verified** (see
-     [§11](#11-correctness-machinery-contracts-invariants-and-formal-models):
-     the design's declared invariants are model-checked with TLA+, and a
-     counterexample sends the design back to revise).
-  4. **Decomposition** — the verified design is split into a
+  3. **Architecture stage** — a model produces a component design, reviewed
+     through the bounded critique/revise loop.
+  4. **Decomposition** — the reviewed design is split into a
      dependency-ordered ticket DAG.
   5. **Gate D** — the ticket plan is machine-validated and a human
      ratifies it (the ratified package co-publishes the architect's spec
@@ -530,11 +527,10 @@ spans, when tracing is enabled) so the stories cannot silently diverge.
 
 ---
 
-## 11. Correctness machinery: contracts, invariants, and formal models
+## 11. Correctness machinery: contracts, invariants, and tests
 
 Most systems document their invariants in prose and hope. MAMBO encodes
-them in *checkable* form, at three layers. If you maintain this codebase,
-you will interact with all three.
+them in *checkable* form using schemas, runtime validators, and tests.
 
 ```mermaid
 flowchart TD
@@ -545,13 +541,11 @@ flowchart TD
     subgraph L2 ["Layer 2 — Runtime validators (every run)"]
         R1[Terminal-envelope validators,<br/>member lint, admission guards]
     end
-    subgraph L3 ["Layer 3 — Formal models (state machines)"]
-        F1[TLA+ spec checked by<br/>TLC / tla-checker]
-        F2[Stateright twin model<br/>runs in cargo test]
-        F1 <-->|state-count parity<br/>80 states, depth 12| F2
+    subgraph L3 ["Layer 3 — Implementation tests"]
+        T1[Production-machine regression tests]
     end
     S1 --- R1
-    R1 --- F2
+    R1 --- T1
 ```
 
 ### Layer 1: schema invariants
@@ -587,76 +581,20 @@ commit-only member lint, the publish admission guards, and the merge-bar
 predicates. These are the invariants' *enforcement* at runtime; the
 schemas are their enforcement at the data boundary.
 
-### Layer 3: formal models (TLA+ and Stateright)
+### Layer 3: implementation tests
 
-The most intricate state machine in the factory — the **Gate-D
-decomposition machine** (`crates/orchestration/src/decomposition.rs`),
-which drives the planning loop to a terminal outcome, including its
-single-retry rule and crash-replay semantics — is formally modeled twice:
+The Gate-D decomposition machine has regression tests for production
+transitions, retries, malformed outcomes, terminal histories, and recovery.
+These exercise selected scenarios, not every reachable state. The previous
+formal-model tools and generated-design gate have been retired; historical
+reports remain readable. See the [field guide](./software-factory-field-guide.md)
+for the decision and the coverage trade-off.
 
-- **`specs/tla/GateD.tla`** is a [TLA+](https://lamport.azurewebsites.net/tla/tla.html)
-  specification: a mathematical model of the machine's states and
-  transitions. A model checker *exhaustively explores every reachable
-  state* (unlike tests, which only visit the states you thought of) and
-  proves properties like:
-
-  | Property | What it guarantees |
-  |---|---|
-  | `PendingOnlyFromWellFormedPass` | No corrupted Gate-D outcome can ever reach the "awaiting ratification" state. |
-  | `SingleRetry` | At most one durable retry of the tickets stage — never a retry loop. |
-  | `MachineTerminalTable` | Every reachable terminal state pairs its history with exactly its specified outcome. |
-  | `Termination` (liveness) | Every run eventually reaches a terminal state — no run can hang forever. |
-
-  Run it with `make tla` from `crates/`. The default checker is the
-  pure-Rust `tla-checker` (no Java needed); the classic TLC checker
-  remains available as a cross-check (`TLA_CHECK_RUNNER=tlc`). Neither is
-  a crate dependency — `scripts/tla-check.sh` installs the pinned,
-  checksum-verified tool on demand.
-
-- **`specs/tla/REFINEMENT.md`** is the *refinement map*: a hand-maintained
-  table tying every TLA+ variable, action, and operator to the exact Rust
-  symbol (file and line) it abstracts. **If you change
-  `decomposition.rs`, you must re-check this map and re-run the spec.**
-
-- **The Stateright twin** (`crates/orchestration/tests/gate_d_stateright.rs`)
-  closes the gap the refinement map can't: it is a model-checking test,
-  written with the [Stateright](https://crates.io/crates/stateright)
-  crate, whose explored states are produced by the **real production
-  `DecompositionMachine`** driven through its public API. It checks the
-  implementation-level analog of every TLA+ property *and asserts
-  distinct-state parity with the TLA+ run* (80 states, depth 12). Because
-  it runs in `cargo test --workspace`, a behavioral change to the machine
-  fails the build immediately — the formal model cannot silently rot.
-
-  > **Maintenance rule:** if the TLA+ state count and the Stateright state
-  > count ever diverge, the two layers have stopped modeling the same
-  > machine. Re-derive the refinement map before changing either.
-
-### Design verify: formal checking of *new* designs
-
-Formal methods aren't only applied to the factory's own machinery — they
-are a **pipeline stage** in the program path. Between architecture
-acceptance and decomposition (`crates/orchestration/src/design_verify.rs`):
-
-1. The architecture stage's model declares, per component, whether a
-   formal spec is required, and *writes the TLA+ spec itself* as part of
-   the design (the design manifest).
-2. A deterministic step — no model involved — runs the pinned,
-   SHA-256-verified TLC toolchain (`scripts/design-verify.sh`) against
-   each required spec.
-3. Three outcomes, all recorded as `design-verify-report.v1` evidence:
-   - **PASS** — every required spec checked clean; the transcript digests
-     ride into Gate D so ratification visibly includes design evidence.
-   - **FAIL** — the checker found a counterexample: a concrete sequence of
-     steps that violates a declared invariant. The verbatim trace is
-     threaded into the architecture **revise loop** as input — the model
-     gets to see exactly how its design breaks, and tries again (bounded
-     by the usual loop budget; exhaustion escalates).
-   - **SKIP** — no component requires the formal layer; every component's
-     justification is recorded and no checker runs.
-
-The trust model mirrors the rest of the factory: *a model may write the
-spec, but only a deterministic checker decides whether it holds.*
+Legacy decomposition runs replay their recorded completions under their
+original identities. If a legacy stage has no recorded completion, the
+new engine refuses to execute it rather than silently bypassing its former
+gate. Such runs require the original engine; do not deploy over them without
+an operator-approved migration.
 
 ### Mutation testing
 
@@ -667,9 +605,7 @@ injecting small bugs ("mutants") into the delivered code paths and
 checking that the test suite catches them. A surviving mutant — a bug the
 tests didn't notice — is reported as a named finding. It is scoped to the
 member's deliverable paths with a strict wall-time budget, not a
-workspace-wide score. The TLA+/Stateright properties above were themselves
-validated this way: specific invariants are documented as "mutation
-targets" that fail if the code they protect is reverted.
+workspace-wide score.
 
 ---
 
@@ -870,8 +806,7 @@ independent model review between every attempt. The result is scanned,
 guarded, and published with a tamper-evident evidence envelope, and a
 policy-driven merge bar — not a hardcoded rule — decides how much human
 approval it needs. Underneath, the system's own invariants are enforced
-three times over: as schema validation, as runtime validators, and as
-formally model-checked state machines whose properties run in `cargo
-test`. At every gate, doubt fails closed and escalates to a human, and
+through schema validation and runtime validators, supported by regression
+tests. At every gate, doubt fails closed and escalates to a human, and
 every verdict, approval, and dollar lands on a hash chain you can verify
 with one command.

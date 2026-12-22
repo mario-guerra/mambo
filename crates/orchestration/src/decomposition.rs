@@ -16,11 +16,6 @@
 //! vocabulary does not), appended through the same latest-idempotent
 //! program append the Gate P narrations use.
 
-use crate::design_manifest::{MANIFEST_KIND, VERIFIES_MARKER};
-use crate::design_verify::{
-    DESIGN_VERIFY_GATE, DESIGN_VERIFY_REPORT_ARTIFACT, DESIGN_VERIFY_TRACE_ARTIFACT, DesignChecker,
-    PinnedTlcChecker,
-};
 use crate::workflow::{
     self, CaptureEmitter, MEDIA_TYPE_JSON, MEDIA_TYPE_MARKDOWN, MEDIA_TYPE_PLAIN, PlanningError,
     PlanningRequest, ResolvedPlanningInvocation, StageExecutionRequest, TrustedRuntimeConfig,
@@ -50,6 +45,7 @@ use uuid::Uuid;
 
 /// Workflow version pinned by the decomposition run's terminal envelope.
 pub const DECOMPOSITION_WORKFLOW_VERSION: &str = "program-decomposition.v1";
+const DESIGN_VERIFY_GATE: &str = "design-verify";
 /// Logical artifact carrying the architecture spec; the frozen critique
 /// and revise contracts review it under their `plan.v1` input handle.
 pub const ARCHITECTURE_SPEC_ARTIFACT: &str = "architecture-spec.v1";
@@ -79,9 +75,17 @@ pub const SELF_LINT_MAX_ATTEMPTS: u32 = 3;
 const GATE_P_RATIFIED_SENTINEL: &str = "GATE P RATIFIED: the ratified-prd input was approved by human verdict at Gate P; \
      no separate plan gate exists on the decomposition run.";
 
+/// Selects historical completion replay or the current decomposition path.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecompositionMode {
+    #[default]
+    Legacy,
+    Standard,
+}
+
 /// Durable, caller-supplied decomposition-run data (stable references
-/// only), dispatched by `mambo approve prd` after the ratified PRD's
-/// approval is consumed.
+/// only), dispatched after the ratified PRD's approval is consumed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DecompositionRequest {
     pub request: ProgramRequestEnvelope,
@@ -100,6 +104,9 @@ pub struct DecompositionRequest {
     /// so journaled pre-3-47 requests replay unchanged.
     #[serde(default)]
     pub rejection_note: Option<String>,
+    /// Old durable requests lack this field and must only replay recorded stages.
+    #[serde(default)]
+    pub mode: DecompositionMode,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,6 +124,8 @@ pub struct DecompositionStageExecutionRequest {
     /// consumes it. Serde-default so journaled requests replay unchanged.
     #[serde(default)]
     pub rejection_note: Option<String>,
+    #[serde(default)]
+    pub mode: DecompositionMode,
 }
 
 /// Self-lint exhaustion report: the stage ran out of bounded retries
@@ -194,62 +203,8 @@ pub fn architecture_instruction() -> String {
      a markdown heading: Component Boundaries, Contracts, Data Flows, Risks, \
      Build Order Rationale. The Build Order Rationale MUST state an explicit \
      build order over the components and justify it; the decomposition stage \
-     derives its ticket dependency edges from that order.\n\
-     FORMAL SOURCE RULES: every conjunction operand MUST be Boolean (compare \
-     string-valued states explicitly; never conjoin a string literal or value); \
-     every action MUST assign or UNCHANGED every declared variable; declarations \
-     MUST precede operators that reference them; configured properties MUST name \
-     declared operators. Any action that expires, revokes, or invalidates authority \
-     MUST also move every authorization phase/state so properties such as \
-     `authorized => capability valid` remain true. Invalid/adverse inputs MUST stay \
-     reachable and be rejected, never removed to make a property pass."
+     derives its ticket dependency edges from that order."
         .to_owned()
-        + &design_manifest_instruction()
-}
-
-/// The deterministic formal-risk declaration contract (MAMBO-3-63)
-/// appended to every architecture-stage prompt. The design-verify step
-/// that runs on an accepted architecture is fail-closed: an absent or
-/// unreadable declaration is a refusal, never an implied exemption, so
-/// the obligation is stated byte-exactly where the spec is authored.
-#[must_use]
-fn design_manifest_instruction() -> String {
-    format!(
-        "\n\nFORMAL RISK DECLARATION (deterministic; a design-verify step checks this \
-         before any ticket is written, and refuses what it cannot read):\n\
-         - The spec MUST carry exactly one fenced block whose info string is \
-         `{MANIFEST_KIND}` and whose body is JSON:\n\
-         {{\"schema_version\": \"{MANIFEST_KIND}\", \"components\": [ ... ]}}\n\
-         - Declare EVERY component named under Component Boundaries, each as an \
-         object with `name` and `formal`. There is no default: a component with \
-         no `formal` value is refused.\n\
-         - `\"formal\": \"none\"` means the component's correctness needs no machine \
-         proof. It REQUIRES a one-line `justification` stating why (for example: \
-         the component holds no concurrent or ordering-sensitive state).\n\
-         - `\"formal\": \"required\"` means the component's correctness is \
-         behavioral. It REQUIRES `invariants`: the `INV-` ids from the ratified \
-         requirements that this component's design must uphold; and `spec`: an \
-         object with `module` (a TLA+ module name), `tla` (the complete TLA+ \
-         module source), and `cfg` (the complete TLC configuration naming the \
-         properties to check).\n\
-         - Each checked property in the spec MUST name the `INV-` ids it \
-         verifies, as a comment line directly above its definition:\n\
-         \\* {VERIFIES_MARKER} INV-1, INV-2\n\
-         Every id a component declares MUST be covered by a property its `cfg` \
-         actually checks, and every id MUST be one the requirements declare.\n\
-         - Declaring `\"formal\": \"none\"` for every component is permitted when \
-         it is true; the justifications are recorded as an explicit, audited \
-         skip.\n\
-         - Every spec MUST have a finite, small state space: bound every \
-         variable's domain through CONSTANT assignments or a state constraint \
-         in the `cfg` (no unbounded counters, sequences, or clocks). The \
-         checker kills a spec that has not reached a verdict within its time \
-         budget and the component is refused, exactly like a violation. Keep \
-         the bounds small but include the boundary values that could violate \
-         each invariant, and make every action reachable: the checker also \
-         refuses a spec whose coverage report shows an action that never \
-         fired."
-    )
 }
 
 /// The deterministic decomposition output contract appended to every
@@ -929,128 +884,12 @@ fn planning_view(request: &DecompositionStageExecutionRequest) -> StageExecution
     }
 }
 
-async fn read_utf8_artifact(
-    store: &ArtifactStore,
-    reference: &str,
-    label: &str,
-) -> Result<String, PlanningError> {
-    let artifact = store
-        .get(reference)
-        .await?
-        .ok_or_else(|| PlanningError::MissingArtifact(reference.to_owned()))?;
-    String::from_utf8(artifact.content)
-        .map_err(|_| PlanningError::Validation(format!("{label} is not UTF-8")))
-}
-
-/// MAMBO-3-63: consumes the design-verify revise-loop input from a revise
-/// stage's artifact map. Returns the instruction a refused design appends
-/// to the architecture revise prompt — the findings and the verbatim
-/// counterexample trace. The key is *removed*, so the trace reaches the
-/// revise prompt and no stage after it.
-async fn design_verify_revise_context(
-    artifacts: &mut BTreeMap<String, String>,
-    store: &ArtifactStore,
-) -> Result<Option<String>, PlanningError> {
-    let Some(reference) = take_design_verify_note(artifacts) else {
-        return Ok(None);
-    };
-    let note = read_utf8_artifact(store, &reference, DESIGN_VERIFY_TRACE_ARTIFACT).await?;
-    Ok(Some(note))
-}
-
-/// Removes the design-verify revise-loop input from an artifact map and
-/// returns its reference. The removal is the point: the refusal is
-/// consumed by the one revise stage it was threaded into, so no later
-/// stage — and no later prompt — can see it (the report, which is
-/// evidence rather than revise input, stays).
-fn take_design_verify_note(artifacts: &mut BTreeMap<String, String>) -> Option<String> {
-    artifacts.remove(DESIGN_VERIFY_TRACE_ARTIFACT)
-}
-
-/// The bounded budget for design-verify holds, counted separately from
-/// general critique. Verification runs immediately after architect/revise;
-/// five holds means four revise rounds carry the exact checker remedy before
-/// escalation, still independent of general critique and bounded for spend.
+// Retained solely to replay recorded legacy stage responses.
 const DESIGN_VERIFY_MAX_HOLDS: u32 = 5;
 
-/// `true` when a critique hold's defects are the design-verify step's,
-/// not the critique stage's own judgment: every defect carries the
-/// step's name, which [`run_design_verify`] stamps onto each finding.
 fn design_verify_defects(defects: &[String]) -> bool {
     let prefix = format!("{DESIGN_VERIFY_GATE}: ");
     !defects.is_empty() && defects.iter().all(|defect| defect.starts_with(&prefix))
-}
-
-/// MAMBO-3-63: the design-verify step itself, run on an accepted
-/// architecture before the machine dispatches decomposition.
-///
-/// PASS (or an all-`formal: none` justified skip) leaves the critique GO
-/// standing and pins the `design-verify-report.v1` digest — with one
-/// checker-transcript digest per checked component — onto the stage
-/// record, which the program chain carries.
-///
-/// FAIL annotates the architect/revise record with findings before any general
-/// critique model is invoked. The machine routes directly back to revise under
-/// its separately bounded design-verify budget. The revise-loop input is
-/// written to CAS under `design-verify-trace.v1`.
-async fn run_design_verify(
-    request: &DecompositionStageExecutionRequest,
-    artifacts: &mut BTreeMap<String, String>,
-    record: &mut StageRecord,
-    store: &ArtifactStore,
-    checker: &mut dyn DesignChecker,
-) -> Result<(), PlanningError> {
-    let spec_ref = artifacts
-        .get(ARCHITECTURE_SPEC_ARTIFACT)
-        .or_else(|| artifacts.get("plan.v1"))
-        .cloned()
-        .ok_or_else(|| {
-            PlanningError::Validation(
-                "accepted architecture carries no architecture-spec.v1 artifact".to_owned(),
-            )
-        })?;
-    let spec = read_utf8_artifact(store, &spec_ref, ARCHITECTURE_SPEC_ARTIFACT).await?;
-    let prd = read_utf8_artifact(store, &request.prd_ref, "ratified PRD").await?;
-    let verdict = crate::design_verify::evaluate(&spec, &prd, checker);
-    let recorded = crate::design_verify::record_verdict(store, &verdict).await?;
-
-    artifacts.insert(
-        DESIGN_VERIFY_REPORT_ARTIFACT.to_owned(),
-        recorded.report_ref.clone(),
-    );
-    match recorded.trace_ref.clone() {
-        Some(trace_ref) => {
-            artifacts.insert(DESIGN_VERIFY_TRACE_ARTIFACT.to_owned(), trace_ref);
-        }
-        None => {
-            // A pass clears any refusal threaded by an earlier loop.
-            artifacts.remove(DESIGN_VERIFY_TRACE_ARTIFACT);
-        }
-    }
-
-    let mut stage_artifacts = record.artifacts.clone().unwrap_or_default();
-    for reference in recorded.artifact_refs() {
-        if !stage_artifacts.contains(&reference) {
-            stage_artifacts.push(reference);
-        }
-    }
-    record.artifacts = Some(stage_artifacts);
-
-    if !verdict.proceeds() {
-        let mut defects = record.defects.clone().unwrap_or_default();
-        for finding in &verdict.findings {
-            // Every defect names the step that raised it, so an exhausted
-            // loop escalates with a human-readable "which gate refused,
-            // and why" — the design-verify findings, not a generic
-            // critique complaint.
-            let defect = format!("{DESIGN_VERIFY_GATE}: {finding}");
-            if !defects.contains(&defect) {
-                defects.push(defect);
-            }
-        }
-        record.defects = Some(defects);
-    }
-    Ok(())
 }
 
 pub async fn execute_decomposition_stage<G: AccountedGatewayInvoker>(
@@ -1061,60 +900,21 @@ pub async fn execute_decomposition_stage<G: AccountedGatewayInvoker>(
     request_ref: &RequestReference,
     store: &ArtifactStore,
 ) -> Result<DecompositionStageExecutionResult, PlanningError> {
-    // MAMBO-3-63: the production design-verify checker is the pinned
-    // MAMBO-3-54 toolchain. Constructing it runs nothing; only a
-    // `formal: required` component ever spawns it.
-    let mut checker = PinnedTlcChecker::new(request.invocation.repository_root.clone());
-    execute_decomposition_stage_with_checker(
-        request,
-        gateway,
-        telemetry,
-        workflow_span,
-        request_ref,
-        store,
-        &mut checker,
-    )
-    .await
-}
-
-/// [`execute_decomposition_stage`] with the design-verify checker seam
-/// exposed (MAMBO-3-63). Production passes the pinned MAMBO-3-54 runner;
-/// tests script the checker's outcomes through a fake, so no host tool is
-/// ever on `cargo test`'s execution path.
-pub async fn execute_decomposition_stage_with_checker<G: AccountedGatewayInvoker>(
-    request: DecompositionStageExecutionRequest,
-    gateway: &mut G,
-    telemetry: Option<&Telemetry>,
-    workflow_span: Option<&SpanScope>,
-    request_ref: &RequestReference,
-    store: &ArtifactStore,
-    checker: &mut dyn DesignChecker,
-) -> Result<DecompositionStageExecutionResult, PlanningError> {
+    if request.mode == DecompositionMode::Legacy
+        && !matches!(
+            request.name,
+            StageName::IntakeClassify | StageName::ContextSnapshot
+        )
+    {
+        return Err(PlanningError::Validation(
+            "legacy decomposition stages must be replayed from recorded completions".to_owned(),
+        ));
+    }
     match request.name {
         StageName::ContextSnapshot | StageName::Critique | StageName::Revise => {
             let name = request.name;
-            let mut request = request;
-            // MAMBO-3-63 (the MAMBO-3-47 threading precedent): a refuted
-            // design reaches the architecture revise loop as stage input.
-            // The key is *consumed* here — the trace travels into the
-            // revise prompt and into nothing downstream.
             let revise_context = match name {
-                StageName::Revise => {
-                    // The decomposition revise stage regenerates the
-                    // architecture spec, so it owes the same deterministic
-                    // spec contract the architect stage was given —
-                    // without it the manifest and its `\* verifies`
-                    // annotations silently decay across revisions, and
-                    // design-verify refuses a spec whose author was never
-                    // told the rules it is checked against.
-                    let mut instruction = architecture_instruction();
-                    if let Some(note) =
-                        design_verify_revise_context(&mut request.artifacts, store).await?
-                    {
-                        instruction.push_str(&note);
-                    }
-                    Some(instruction)
-                }
+                StageName::Revise => Some(architecture_instruction()),
                 _ => None,
             };
             let result = match revise_context.as_deref() {
@@ -1146,7 +946,7 @@ pub async fn execute_decomposition_stage_with_checker<G: AccountedGatewayInvoker
                 }
             };
             let mut artifacts = result.artifacts;
-            let mut record = result.record;
+            let record = result.record;
             // The frozen revise contract emits `plan.v1`; on the
             // decomposition run that document is the architecture spec, so
             // the logical spec handle follows every revision.
@@ -1154,13 +954,6 @@ pub async fn execute_decomposition_stage_with_checker<G: AccountedGatewayInvoker
                 && let Some(plan_ref) = artifacts.get("plan.v1").cloned()
             {
                 artifacts.insert(ARCHITECTURE_SPEC_ARTIFACT.to_owned(), plan_ref);
-            }
-            // Verify every revised formal model before spending a general
-            // critique invocation. A refusal is attached to the revise record;
-            // the machine routes directly back to revise under the dedicated
-            // design-verify budget.
-            if name == StageName::Revise {
-                run_design_verify(&request, &mut artifacts, &mut record, store, checker).await?;
             }
             Ok(DecompositionStageExecutionResult {
                 record,
@@ -1176,8 +969,7 @@ pub async fn execute_decomposition_stage_with_checker<G: AccountedGatewayInvoker
             execute_decomposition_seed(request, telemetry, workflow_span, request_ref, store).await
         }
         StageName::Architect => {
-            let verify_request = request.clone();
-            let mut result = execute_architecture_stage(
+            execute_architecture_stage(
                 request,
                 gateway,
                 telemetry,
@@ -1185,16 +977,7 @@ pub async fn execute_decomposition_stage_with_checker<G: AccountedGatewayInvoker
                 request_ref,
                 store,
             )
-            .await?;
-            run_design_verify(
-                &verify_request,
-                &mut result.artifacts,
-                &mut result.record,
-                store,
-                checker,
-            )
-            .await?;
-            Ok(result)
+            .await
         }
         StageName::Tickets => {
             execute_tickets_stage(
@@ -1797,6 +1580,7 @@ pub struct DecompositionMachine {
     /// Gate D human-rejection note (MAMBO-3-47): constant over the run,
     /// surfaced to the tickets stage through its execution request.
     rejection_note: Option<String>,
+    mode: DecompositionMode,
 }
 impl DecompositionMachine {
     pub fn new(
@@ -1828,6 +1612,7 @@ impl DecompositionMachine {
             outcome: None,
             gate_d_retry_requested: false,
             rejection_note: request.rejection_note,
+            mode: request.mode,
         })
     }
     #[must_use]
@@ -1857,6 +1642,7 @@ impl DecompositionMachine {
             // chain's cumulative spend, prior runs included.
             prior_model_spend_usd: self.prior_model_spend_usd + self.model_spend_usd,
             rejection_note: self.rejection_note.clone(),
+            mode: self.mode,
         })
     }
     pub fn apply_response(
@@ -1930,7 +1716,7 @@ impl DecompositionMachine {
             StageName::IntakeClassify => Phase::Snapshot,
             StageName::ContextSnapshot => Phase::Architecture,
             StageName::Architect | StageName::Revise => {
-                if design_verify_defects(&defects) {
+                if self.mode == DecompositionMode::Legacy && design_verify_defects(&defects) {
                     self.final_critique_defects = defects;
                     self.design_verify_holds += 1;
                     if self.design_verify_holds >= DESIGN_VERIFY_MAX_HOLDS {
@@ -2097,7 +1883,7 @@ impl DecompositionMachine {
             release: None,
             outcome: self.outcome.expect("terminal phase has outcome"),
         };
-        let _ = validate_terminal_decomposition_envelope(&envelope)?;
+        let _ = validate_terminal_decomposition_envelope_for_mode(&envelope, self.mode)?;
         Ok(envelope)
     }
 }
@@ -2107,9 +1893,19 @@ impl DecompositionMachine {
 /// human gate, so the tickets stage immediately follows critique GO; a
 /// design-verify refusal routes architect/revise directly to revise before
 /// general critique), then the declared-schema
-/// validation every appended envelope passes.
+/// validation every appended envelope passes. This compatibility entry point
+/// validates historical legacy topology; new runs must pass their mode to
+/// [`validate_terminal_decomposition_envelope_for_mode`].
 pub fn validate_terminal_decomposition_envelope(
     envelope: &EvidenceEnvelope,
+) -> Result<Vec<u8>, PlanningError> {
+    validate_terminal_decomposition_envelope_for_mode(envelope, DecompositionMode::Legacy)
+}
+
+/// Validates a decomposition envelope using the originating run's topology.
+pub fn validate_terminal_decomposition_envelope_for_mode(
+    envelope: &EvidenceEnvelope,
+    mode: DecompositionMode,
 ) -> Result<Vec<u8>, PlanningError> {
     if envelope.provenance.workflow_version != DECOMPOSITION_WORKFLOW_VERSION
         || envelope.provenance.policy_version != POLICY_VERSION
@@ -2140,7 +1936,8 @@ pub fn validate_terminal_decomposition_envelope(
                 "tickets must immediately follow critique GO".to_owned(),
             ));
         }
-        if matches!(stage.name, StageName::Architect | StageName::Revise)
+        if mode == DecompositionMode::Legacy
+            && matches!(stage.name, StageName::Architect | StageName::Revise)
             && design_verify_defects(stage.defects.as_deref().unwrap_or_default())
         {
             let followed_by_revise = envelope
@@ -2352,37 +2149,24 @@ pub async fn run_decomposition_local<G: AccountedGatewayInvoker>(
     telemetry: Option<&Telemetry>,
     store: &ArtifactStore,
 ) -> Result<EvidenceEnvelope, PlanningError> {
-    let mut checker = PinnedTlcChecker::new(runtime.repository_root.clone());
-    run_decomposition_local_with_checker(request, runtime, gateway, telemetry, store, &mut checker)
-        .await
-}
-
-/// [`run_decomposition_local`] with the MAMBO-3-63 design-verify checker
-/// seam exposed, so tests drive the whole loop — including a refusal
-/// threading back through the architecture revise loop — without putting
-/// a host tool on `cargo test`'s execution path.
-pub async fn run_decomposition_local_with_checker<G: AccountedGatewayInvoker>(
-    request: DecompositionRequest,
-    runtime: &TrustedRuntimeConfig,
-    gateway: &mut G,
-    telemetry: Option<&Telemetry>,
-    store: &ArtifactStore,
-    checker: &mut dyn DesignChecker,
-) -> Result<EvidenceEnvelope, PlanningError> {
+    if request.mode == DecompositionMode::Legacy {
+        return Err(PlanningError::Validation(
+            "legacy decomposition requires recorded completions and the original engine".to_owned(),
+        ));
+    }
     let request_id = RequestId::from_bytes(*request.request.id.as_bytes())
         .ok_or_else(|| PlanningError::Validation("request id is not UUIDv7".to_owned()))?;
     let request_ref = RequestReference::new(request_id, None);
     let workflow_span = telemetry.map(|value| value.workflow_span(&request_ref));
     let mut machine = DecompositionMachine::new(request, runtime)?;
     while let Some(stage_request) = machine.stage_request() {
-        let response = match execute_decomposition_stage_with_checker(
+        let response = match execute_decomposition_stage(
             stage_request.clone(),
             gateway,
             telemetry,
             workflow_span.as_ref(),
             &request_ref,
             store,
-            checker,
         )
         .await
         {
@@ -2480,6 +2264,7 @@ mod tests {
                 prd_ref: digest(0x0d),
                 prior_model_spend_usd,
                 rejection_note: None,
+                mode: super::DecompositionMode::Standard,
             },
             &runtime,
         )
@@ -2754,6 +2539,33 @@ mod tests {
         validate_terminal_decomposition_envelope(&envelope).expect("declared validation");
     }
 
+    #[test]
+    fn standard_mode_does_not_route_legacy_prefixed_defects_to_the_retired_gate() {
+        let mut machine = machine(0.0);
+        let mut architect = architect_result();
+        architect.record.defects = Some(vec!["design-verify: a named defect".to_owned()]);
+        let mut revise = revise_result();
+        revise.record.defects = Some(vec!["design-verify: another named defect".to_owned()]);
+        for result in [
+            seed_result(),
+            snapshot_result(),
+            architect,
+            critique_result(StageVerdict::Hold),
+            revise,
+            critique_result(StageVerdict::Go),
+            tickets_result(None),
+        ] {
+            machine.stage_request().expect("expected stage");
+            machine.apply_response(completed(result)).expect("applies");
+        }
+        let envelope = machine.finish().expect("standard envelope validates");
+        super::validate_terminal_decomposition_envelope_for_mode(
+            &envelope,
+            super::DecompositionMode::Standard,
+        )
+        .expect("standard validation");
+    }
+
     /// The critique loop: a HOLD routes to revise, revise re-enters
     /// critique, and a GO proceeds to the decomposition stage.
     #[test]
@@ -2788,62 +2600,13 @@ mod tests {
         validate_terminal_decomposition_envelope(&envelope).expect("declared validation");
     }
 
-    /// MAMBO-3-63 AC1: the architecture prompt carries the formal-risk
-    /// declaration contract byte-exactly — the kind id of the block, both
-    /// declaration values, the obligations each one carries, and the
-    /// property-provenance marker the coverage rule reads.
     #[test]
-    fn the_architecture_prompt_states_the_formal_declaration_contract() {
+    fn the_architecture_prompt_requires_no_formal_declaration() {
         let instruction = super::architecture_instruction();
-        for required in [
-            "design-manifest.v1",
-            "\"formal\": \"required\"",
-            "\"formal\": \"none\"",
-            "justification",
-            "invariants",
-            "\\* verifies INV-1, INV-2",
-            "There is no default",
-            "every conjunction operand MUST be Boolean",
-            "every action MUST assign or UNCHANGED every declared variable",
-            "Invalid/adverse inputs MUST stay reachable",
-        ] {
-            assert!(
-                instruction.contains(required),
-                "architecture instruction omits {required:?}"
-            );
-        }
-        // The pre-existing architecture obligations are untouched.
+        assert!(!instruction.contains("design-manifest.v1"));
+        assert!(!instruction.contains("FORMAL"));
         assert!(instruction.contains("Build Order Rationale"));
         assert!(instruction.contains("pinned epic-brief input is the binding product authority"));
-    }
-
-    /// MAMBO-3-63 AC2 (threading half): the refusal is consumed by the
-    /// revise stage it was threaded into. Everything else in the artifact
-    /// map — including the report, which is evidence rather than revise
-    /// input — survives, so no later stage or prompt can see the trace.
-    #[test]
-    fn the_revise_stage_consumes_the_design_verify_refusal() {
-        let mut artifacts = BTreeMap::from([
-            (ARCHITECTURE_SPEC_ARTIFACT.to_owned(), digest(0x04)),
-            (
-                crate::design_verify::DESIGN_VERIFY_REPORT_ARTIFACT.to_owned(),
-                digest(0x06),
-            ),
-            (
-                crate::design_verify::DESIGN_VERIFY_TRACE_ARTIFACT.to_owned(),
-                digest(0x07),
-            ),
-        ]);
-        assert_eq!(
-            super::take_design_verify_note(&mut artifacts),
-            Some(digest(0x07))
-        );
-        assert_eq!(
-            artifacts.keys().map(String::as_str).collect::<Vec<_>>(),
-            [ARCHITECTURE_SPEC_ARTIFACT, "design-verify-report.v1"]
-        );
-        // A second revise pass with no refusal threads nothing.
-        assert_eq!(super::take_design_verify_note(&mut artifacts), None);
     }
 
     /// MAMBO-3-63 AC2 (exhaustion half): a design-verify refusal routes
@@ -2861,6 +2624,7 @@ mod tests {
             ])
         };
         let mut machine = machine(0.0);
+        machine.mode = super::DecompositionMode::Legacy;
         for result in [seed_result(), snapshot_result()] {
             machine.stage_request();
             machine.apply_response(completed(result)).expect("applies");
@@ -2925,6 +2689,7 @@ mod tests {
             value
         };
         let mut machine = machine(0.0);
+        machine.mode = super::DecompositionMode::Legacy;
         for result in [seed_result(), snapshot_result(), architect_result()] {
             machine.stage_request();
             machine.apply_response(completed(result)).expect("applies");
@@ -3934,6 +3699,83 @@ None. The widget fixture stubs no external boundary.
             .collect();
         assert_eq!(tickets_stages.len(), 2);
         validate_terminal_decomposition_envelope(&envelope).expect("declared validation");
+    }
+
+    #[test]
+    fn gate_d_retry_replays_recorded_responses_without_changing_the_outcome() {
+        let violations = vec!["GATE-D: missing ticket".to_owned()];
+        let recorded = [
+            seed_result(),
+            snapshot_result(),
+            architect_result(),
+            critique_result(StageVerdict::Go),
+            gate_d_failed_tickets_result(violations),
+        ];
+        let mut original = machine(0.0);
+        let mut replayed = machine(0.0);
+        for result in recorded {
+            let original_request = original.stage_request().expect("stage requested");
+            let replayed_request = replayed.stage_request().expect("stage replayed");
+            assert_eq!(original_request.name, replayed_request.name);
+            original.apply_response(completed(result.clone())).unwrap();
+            replayed.apply_response(completed(result)).unwrap();
+        }
+        let original_retry = original.stage_request().expect("retry requested");
+        let replayed_retry = replayed.stage_request().expect("retry replayed");
+        assert_eq!(original_retry.name, StageName::Tickets);
+        assert_eq!(original_retry.artifacts, replayed_retry.artifacts);
+        let passing = tickets_result(None);
+        original.apply_response(completed(passing.clone())).unwrap();
+        replayed.apply_response(completed(passing)).unwrap();
+        assert_eq!(
+            original.finish().unwrap().outcome.status,
+            replayed.finish().unwrap().outcome.status
+        );
+    }
+
+    #[test]
+    fn legacy_and_standard_decomposition_completions_are_separate() {
+        let mut request = machine(0.0).stage_request().expect("stage request");
+        request.name = StageName::Architect;
+        let (standard_key, _) = crate::decomposition_completion_identity(&request);
+        let mut old_json = serde_json::to_value(&request).unwrap();
+        old_json.as_object_mut().unwrap().remove("mode");
+        let legacy: super::DecompositionStageExecutionRequest =
+            serde_json::from_value(old_json).unwrap();
+        assert_eq!(legacy.mode, super::DecompositionMode::Legacy);
+        let (legacy_key, _) = crate::decomposition_completion_identity(&legacy);
+        assert_eq!(legacy_key.stage_name, "decomposition:architect");
+        assert_eq!(standard_key.stage_name, "decomposition-standard:architect");
+        assert_ne!(standard_key, legacy_key);
+    }
+
+    #[tokio::test]
+    async fn an_unrecorded_legacy_architecture_cannot_be_executed_without_its_old_gate() {
+        let mut request = machine(0.0).stage_request().expect("stage request");
+        request.name = StageName::Architect;
+        request.mode = super::DecompositionMode::Legacy;
+        let request_id =
+            evidence::telemetry::RequestId::from_bytes(*request.program.id.as_bytes()).unwrap();
+        let request_ref = evidence::telemetry::RequestReference::new(request_id, None);
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://unused:unused@localhost/unused")
+            .unwrap();
+        let store = artifact_store::ArtifactStore::new(pool);
+        let error = super::execute_decomposition_stage(
+            request,
+            &mut crate::NoCallGateway,
+            None,
+            None,
+            &request_ref,
+            &store,
+        )
+        .await
+        .expect_err("legacy execution must not bypass the historical gate");
+        assert!(
+            error
+                .to_string()
+                .contains("replayed from recorded completions")
+        );
     }
 
     /// AC: an untransformed successful Tickets result — one carrying a

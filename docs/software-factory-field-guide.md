@@ -262,6 +262,41 @@ monotonically but dying at the cap (E2-06). Track cumulative planning spend
 per ticket: it is your loudest early signal that a spec or skill is
 defective.
 
+**A verified model is not a verified product.** In the Rehearsal v4
+planning attempts, the factory asked a model to generate TLA+ designs and
+used a pinned deterministic checker to test their properties. The checker
+exposed both malformed models and a lifecycle property violation; bounded
+repair and additional authoring guidance did not establish reliable
+convergence. Those findings concerned the generated designs, not confirmed
+bugs in delivered product code. The latest attempt stopped earlier, during
+PRD critique; it was not another formal-checking failure.
+
+On 2026-12-22, the operator decided not to pursue a general-purpose
+AI-generated formal-model gate as the default factory approach. A passing
+check establishes properties only within the model and its assumptions; it
+does not establish that the model captures the requirements or that the
+generated implementation conforms to it. The model, its review, the
+checker, and the repair loop all add cost and failure modes. We had not
+measured a reduction in delivered-code defects sufficient to justify that
+cost, especially under the $140 overall v4 budget. This is an engineering
+judgment, not a controlled comparison showing that formal methods do not
+work. The previous proposal to harden the general-purpose gate was
+abandoned. The generated-design gate and separate Gate-D model-checking
+tools were retired; Gate-D enforcement and historical report reading remain.
+The former Stateright checker explored production-machine states, so replacing
+it with selected regression tests gives up that bounded exhaustive coverage.
+
+The preferred default is evidence from the software itself: independent
+review and deterministic unit, integration, concurrency, failure-injection,
+and real-browser tests as applicable. Formal modeling remains useful for
+selected critical protocols when someone qualified can review the model and
+its relationship to the implementation. AWS, for example, reports finding
+subtle distributed-systems design bugs with formal methods while also
+testing production code ([Amazon Science, 2015](https://www.amazon.science/publications/how-amazon-web-services-uses-formal-methods)).
+*Principle: match the cost and strength of an assurance method to the risk
+and to evidence that it improves the actual product; do not mistake a
+checked abstraction for tested implementation behavior.*
+
 ---
 
 ## 3. Review-loop dynamics: holds are usually right

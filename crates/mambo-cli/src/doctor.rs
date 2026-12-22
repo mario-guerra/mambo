@@ -4,9 +4,7 @@
 //! Every check is fail-soft: a missing item is recorded as a failing line
 //! with the exact fix command, never a panic or an early exit — every
 //! check always runs and prints exactly one line. The command exits
-//! non-zero when any **required** check fails; the Java check is
-//! informational only (needed solely for `make tla`) and never affects
-//! the exit code.
+//! non-zero when any **required** check fails.
 
 use std::io::Read;
 use std::net::{TcpStream, ToSocketAddrs};
@@ -110,7 +108,6 @@ fn run_checks(repo_root: &Path) -> Vec<CheckOutcome> {
             &["--version"],
             CARGO_DENY_VERSION,
         ),
-        java_check(),
     ]
 }
 
@@ -381,25 +378,6 @@ fn resolve_scanner_binary(
     }
     let path_env = std::env::var("PATH").unwrap_or_default();
     (resolve_on_path(&path_env, default_name), "PATH")
-}
-
-fn java_check() -> CheckOutcome {
-    let path_env = std::env::var("PATH").unwrap_or_default();
-    match resolve_on_path(&path_env, "java") {
-        Some(path) => pass(
-            false,
-            format!(
-                "Java runtime found at {} (only used by `make tla`)",
-                path.display()
-            ),
-        ),
-        None => fail(
-            false,
-            "Java runtime not found on PATH (only used by `make tla`); \
-             fix: install a JDK if you plan to run `make tla`"
-                .to_owned(),
-        ),
-    }
 }
 
 /// Finds `name` on the colon/semicolon-separated `path_env`, returning the
@@ -702,11 +680,6 @@ mod tests {
         let closed_addr = probe.local_addr().unwrap();
         drop(probe);
         assert!(tcp_reachable(&closed_addr.to_string(), Duration::from_millis(500)).is_err());
-    }
-
-    #[test]
-    fn java_check_is_never_required() {
-        assert!(!java_check().required);
     }
 
     // -- engine liveness / run-state classification (ADR-0014 §S2) ----------

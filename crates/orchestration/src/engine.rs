@@ -21,7 +21,7 @@
 
 use crate::{
     DurablePlanRequest, DurableProgramRequest, ProgramDispatchWorkflowRequest, autonomy,
-    decomposition::{DecompositionMachine, validate_terminal_decomposition_envelope},
+    decomposition::{DecompositionMachine, validate_terminal_decomposition_envelope_for_mode},
     execution, plan_resume,
     program::{ProgramMachine, validate_terminal_program_envelope},
     program_dispatch,
@@ -238,18 +238,19 @@ async fn drive_program_decomposition(
 ) -> Result<DriveOutcome, String> {
     let request: crate::DurableDecompositionRequest = serde_json::from_value(payload)
         .map_err(|error| format!("decomposition payload did not deserialize: {error}"))?;
+    let mode = request.request.mode;
     let mut machine = DecompositionMachine::new(request.request, &env.runtime)
         .map_err(|error| error.to_string())?;
     while let Some(stage_request) = machine.stage_request() {
         let response =
-            crate::execute_landed_decomposition_stage(stage_request, env.store.clone()).await;
+            crate::execute_landed_decomposition_stage(stage_request, env.store.clone()).await?;
         machine
             .apply_response(response)
             .map_err(|error| error.to_string())?;
     }
     let envelope = machine.finish().map_err(|error| error.to_string())?;
-    let bytes =
-        validate_terminal_decomposition_envelope(&envelope).map_err(|error| error.to_string())?;
+    let bytes = validate_terminal_decomposition_envelope_for_mode(&envelope, mode)
+        .map_err(|error| error.to_string())?;
     append_evidence(&bytes, true).await?;
     Ok(DriveOutcome::terminal(format!(
         "decomposition-{}",

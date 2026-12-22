@@ -335,20 +335,13 @@ deliberately injected bugs that survive the suite are reported as named
 findings, scoped to the member's deliverable paths under a wall-time
 budget (docs/tickets/phase-3/MAMBO-3-51-mutation-testing.md).
 
-**The factory's most intricate state machine is formally modeled twice,
-with enforced parity.** The Gate-D decomposition machine has a TLA+ spec
-(exhaustive state exploration proving safety and termination) and a
-Stateright twin whose explored states come from the *real production
-machine* via its public API — asserting distinct-state parity (80 states,
-depth 12) so the formal model cannot silently rot while the code moves
-(specs/tla/GateD.tla; crates/orchestration/tests/gate_d_stateright.rs).
-
-**New designs get the same treatment: a model may write the TLA+ spec,
-but only a deterministic checker decides whether it holds.** Design
-verify runs between architecture acceptance and decomposition; a
-counterexample trace is threaded verbatim into the revise loop so the
-model sees exactly how its design breaks
-(crates/orchestration/src/design_verify.rs; scripts/design-verify.sh).
+**Test the implementation rather than mandate generated formal models.**
+The generated-design checker and Gate-D model-checking tools were retired.
+Gate-D's production transition tests and independent terminal validator
+remain; deterministic tests cover selected paths, not the state-space
+guarantees of the former model checker. Historical verification reports
+remain readable. See the [field guide](./software-factory-field-guide.md)
+for the decision and its limitations.
 
 **Only ecosystems with a registered verification profile may receive
 program logic.** Full profiles require hermetic tests,

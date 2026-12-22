@@ -416,7 +416,7 @@ enum Command {
     },
     /// Report on every host prerequisite the golden path depends on
     /// (MAMBO-3-67): Docker, the compose stack, the pinned secret/
-    /// dependency scanners, and the optional Java runtime. Prints one
+    /// dependency scanners. Prints one
     /// line per check, pass or fail, with the fix command on failure;
     /// never panics or exits early on a failing check.
     #[command(
@@ -2442,6 +2442,7 @@ pub(crate) fn decomposition_run_payload(
         "context_budget_bytes": context_budget_bytes,
         "prd_ref": prd_ref,
         "prior_model_spend_usd": prior_model_spend_usd,
+        "mode": "standard",
     });
     if let Some(note) = rejection_note {
         request["rejection_note"] = json!(note);
@@ -10513,6 +10514,10 @@ actions = ["append-evidence"]
         );
         let decoded: orchestration::DurableDecompositionRequest =
             serde_json::from_value(payload).expect("the engine deserializes the payload");
+        assert_eq!(
+            decoded.request.mode,
+            orchestration::decomposition::DecompositionMode::Standard
+        );
         assert_eq!(decoded.request.request.id, program.id);
         assert_eq!(decoded.request.target_refs, targets);
         assert_eq!(decoded.request.checkout_ref, "fixture");
@@ -10531,6 +10536,10 @@ actions = ["append-evidence"]
         let decoded: orchestration::DurableDecompositionRequest =
             serde_json::from_value(fresh).expect("the engine deserializes the payload");
         assert_eq!(decoded.request.rejection_note, None);
+        assert_eq!(
+            decoded.request.mode,
+            orchestration::decomposition::DecompositionMode::Standard
+        );
     }
 
     /// The PRD rework dispatch payload (`{id}--prd-retry-1`) is exactly

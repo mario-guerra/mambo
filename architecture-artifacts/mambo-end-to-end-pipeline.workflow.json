@@ -15,9 +15,9 @@
           "pm",
           "gate_p",
           "architecture",
-          "design_verify"
+          "architecture_review"
         ],
-        "note": "Programs turn an admitted epic into a ratified PRD and verified architecture before work decomposition."
+        "note": "Programs turn an admitted epic into a ratified PRD and reviewed architecture before work decomposition."
       },
       {
         "id": "authority",
@@ -68,7 +68,7 @@
     },
     {
       "id": "design",
-      "label": "Design + verify",
+      "label": "Design + review",
       "fromCol": 2,
       "toCol": 3,
       "variant": "emphasis"
@@ -86,7 +86,7 @@
     "pm",
     "gate_p",
     "architecture",
-    "design_verify",
+    "architecture_review",
     "decompose",
     "gate_d",
     "dispatch",
@@ -127,12 +127,12 @@
       "sublabel": "contracts + order"
     },
     {
-      "id": "design_verify",
+      "id": "architecture_review",
       "lane": "program",
       "col": 3,
       "type": "cloud",
-      "label": "Design Verify",
-      "sublabel": "formal checks"
+      "label": "Design Review",
+      "sublabel": "critique + revise"
     },
     {
       "id": "decompose",
@@ -200,14 +200,14 @@
     },
     {
       "from": "architecture",
-      "to": "design_verify",
-      "label": "design manifest",
+      "to": "architecture_review",
+      "label": "architecture",
       "role": "main"
     },
     {
-      "from": "design_verify",
+      "from": "architecture_review",
       "to": "decompose",
-      "label": "verified design",
+      "label": "reviewed design",
       "variant": "emphasis",
       "role": "main"
     },

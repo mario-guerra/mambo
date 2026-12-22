@@ -133,6 +133,9 @@ The complete high-level factory path is now captured in one diagram: program
 or direct-ticket intake → ratified design → dependency-aware dispatch →
 member plan/code/verify/review → guarded publication and evidence-gated merge.
 
+The snapshot below is stale: the design-verification gate has been retired.
+The linked JSON reflects the current architecture-review path.
+
 [![MAMBO end-to-end pipeline](architecture-artifacts/png/mambo-end-to-end-pipeline.workflow.png)](architecture-artifacts/mambo-end-to-end-pipeline.workflow.json)
 
 ### Control plane architecture
@@ -154,7 +157,7 @@ merge policy, and operator read models.
  intake + durable admission ──→ policy + budget ──→ Restate workflows
         │                                                    │
         │ program path                                       ├─ planning: PM/PRD → Gate P
-        ├────────────────────────────────────────────────────┤  → architecture → design verify
+        ├────────────────────────────────────────────────────┤  → architecture → critique
         │                                                    │  → ticket DAG → Gate D
         │                                                    └─ member path: plan → code → verify → review
         ▼

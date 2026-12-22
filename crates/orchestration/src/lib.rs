@@ -12,7 +12,6 @@ mod checkout;
 pub mod consumption;
 pub mod decomposition;
 pub mod design_manifest;
-pub mod design_verify;
 pub mod engine;
 pub mod execution;
 mod member_lint;
@@ -27,7 +26,7 @@ pub mod workflow;
 use artifact_store::ArtifactStore;
 use contracts::{EvidenceEnvelope, StageContract};
 #[cfg(feature = "restate-endpoint")]
-use decomposition::{DecompositionMachine, validate_terminal_decomposition_envelope};
+use decomposition::{DecompositionMachine, validate_terminal_decomposition_envelope_for_mode};
 use decomposition::{
     DecompositionRequest, DecompositionStageExecutionRequest, DecompositionStageExecutionResponse,
     decomposition_failed_stage, decomposition_fallback_failed_stage,
@@ -196,9 +195,10 @@ impl ProgramStageService {
         let name = request.name.as_str().to_owned();
         let store = self.store.clone();
         ctx.run(move || async move {
-            Ok(Json(
-                run_detached(execute_landed_decomposition_stage(request, store)).await?,
-            ))
+            let response = run_detached(execute_landed_decomposition_stage(request, store))
+                .await?
+                .map_err(TerminalError::new)?;
+            Ok(Json(response))
         })
         .name(format!("stage:{name}"))
         .await
@@ -764,6 +764,7 @@ impl ProgramDecompositionWorkflow {
         let request_ref = RequestReference::new(request_id, None);
         let telemetry = self.telemetry.as_ref().as_ref();
         let workflow_span = telemetry.map(|value| value.workflow_span(&request_ref));
+        let mode = request.request.mode;
         let mut machine = DecompositionMachine::new(request.request, &self.runtime)
             .map_err(|error| TerminalError::new(error.to_string()))?;
         while let Some(stage_request) = machine.stage_request() {
@@ -794,7 +795,7 @@ impl ProgramDecompositionWorkflow {
         let envelope = machine
             .finish()
             .map_err(|error| TerminalError::new(error.to_string()))?;
-        let bytes = validate_terminal_decomposition_envelope(&envelope)
+        let bytes = validate_terminal_decomposition_envelope_for_mode(&envelope, mode)
             .map_err(|error| TerminalError::new(error.to_string()))?;
         let Json(appended) = ctx
             .service_client::<EvidenceAppendServiceClient>()
@@ -1077,12 +1078,16 @@ fn program_completion_identity(
 fn decomposition_completion_identity(
     request: &DecompositionStageExecutionRequest,
 ) -> (planning_ops::CompletionKey, serde_json::Value) {
+    let mut key = planning_ops::decomposition_completion_key(
+        request.program.id,
+        request.name.as_str(),
+        request.sequence,
+    );
+    if request.mode == decomposition::DecompositionMode::Standard {
+        key.stage_name = format!("decomposition-standard:{}", request.name.as_str());
+    }
     (
-        planning_ops::decomposition_completion_key(
-            request.program.id,
-            request.name.as_str(),
-            request.sequence,
-        ),
+        key,
         planning_ops::decomposition_stage_inputs(
             &request.artifacts,
             &request.prd_ref,
@@ -1167,7 +1172,7 @@ async fn execute_program_with_gateway<G: AccountedGatewayInvoker>(
 async fn execute_landed_decomposition_stage(
     request: DecompositionStageExecutionRequest,
     store: ArtifactStore,
-) -> DecompositionStageExecutionResponse {
+) -> Result<DecompositionStageExecutionResponse, String> {
     let deterministic = matches!(
         request.name,
         contracts::StageName::IntakeClassify | contracts::StageName::ContextSnapshot
@@ -1185,7 +1190,15 @@ async fn execute_landed_decomposition_stage(
         // call — and without re-attributing its spend.
         let (key, inputs) = decomposition_completion_identity(&request);
         if let Some(recorded) = recall_recorded_completion(&key, &inputs).await {
-            return recorded;
+            return Ok(recorded);
+        }
+        if request.mode == decomposition::DecompositionMode::Legacy {
+            return Err(format!(
+                "legacy decomposition stage {} sequence {} has no recorded completion; \
+                 resume it with the original engine",
+                request.name.as_str(),
+                request.sequence
+            ));
         }
         match landed_decomposition_gateway_invoker(&request).await {
             Ok(mut gateway) => {
@@ -1196,7 +1209,7 @@ async fn execute_landed_decomposition_stage(
             Err(error) => Err((error, GatewayAccounting::default())),
         }
     };
-    match result {
+    Ok(match result {
         // The shared production Gate-D transformer runs here, after a
         // successful Tickets-stage emission and before the completed
         // response is journaled or returned by the
@@ -1229,7 +1242,7 @@ async fn execute_landed_decomposition_stage(
             let _ = audit_stage_name(failure.record.name.as_str());
             DecompositionStageExecutionResponse::Failed(failure)
         }
-    }
+    })
 }
 async fn execute_decomposition_with_gateway<G: AccountedGatewayInvoker>(
     request: DecompositionStageExecutionRequest,

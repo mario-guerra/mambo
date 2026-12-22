@@ -22,7 +22,7 @@ The only factory-side change permitted is command registration at:
 
 - `config/test-commands.v2.toml`
 
-All application code, tests, formal specifications, participant content, provider fact records, runbooks, validation probes, schemas, examples, and product documentation MUST live under `products/video-call-evaluation-v4/`. No file outside that root and the single registration file may be created, changed, or deleted. Existing product directories are read-only and MUST NOT be inspected or edited. No run may start without separate explicit operator authorization. Feature tickets may be authored only by the planning pipeline after that authorization, and the pipeline decides coherent feature sessions.
+All application code, tests, participant content, provider fact records, runbooks, validation probes, schemas, examples, and product documentation MUST live under `products/video-call-evaluation-v4/`. No file outside that root and the single registration file may be created, changed, or deleted. Existing product directories are read-only and MUST NOT be inspected or edited. No run may start without separate explicit operator authorization. Feature tickets may be authored only by the planning pipeline after that authorization, and the pipeline decides coherent feature sessions.
 
 The first runnable feature MUST provide passing `build`, `test`, and `lint` scripts and register these commands, plus deterministic dependency installation, in the repository command registry. Every runnable feature after that point is gated by the registered commands.
 
@@ -146,7 +146,7 @@ Any seam change that gives a consumer authority to reinterpret producer state re
 - **P0-08 — Safe completion:** every end condition stops capture and relay before settlement and exposes truthful state.
 - **P0-09 — Grounded fairness:** every substantive report item links valid same-session evidence and excludes prohibited dimensions.
 - **P0-10 — Data minimization:** raw media never persists; evidence, reports, and operational records expire on schedule.
-- **P0-11 — Deterministic merge:** runnable code, formal checks, real-browser activation coverage, and mocked production transport pass without live credentials or participant hardware.
+- **P0-11 — Deterministic merge:** runnable code, deterministic tests, real-browser activation coverage, and mocked production transport pass without live credentials or participant hardware.
 - **P0-12 — Truthful live status:** merge delivers validation tooling and pending artifacts, never a claim of live execution.
 
 ## Invariants
@@ -158,7 +158,7 @@ Any seam change that gives a consumer authority to reinterpret producer state re
 - **INV-05:** accepted lifecycle mutations are atomic, single-use, hash-backed, and successor-producing.
 - **INV-06:** acknowledgement recovery is read-only and independent of consumed mutation authority.
 - **INV-07:** evaluation authorization requires trusted settlement or explicit release and a valid current successor.
-- **INV-08:** under declared fairness, the nominal accepted-end path reaches settlement or release, evaluation authorization, and a completed report; each path action executes in model coverage.
+- **INV-08:** when processing succeeds and authority remains valid, the nominal accepted-end path reaches settlement or release, evaluation authorization, and a completed report through the required transitions.
 - **INV-09:** every accepted report claim uses valid available same-session evidence, and raw media has no persistence path.
 - **INV-10:** protected dimensions, identity proxies, and optional visual-source absence never affect evaluation.
 - **INV-11:** warning derives from 80% elapsed duration or trusted accrued plus attributable in-flight spend, never reservation alone; charges round upward individually to integer cents.
@@ -176,12 +176,12 @@ Any seam change that gives a consumer authority to reinterpret producer state re
 - **EB-08:** Valid and invalid evidence cases prove source-specific rules, same-session linkage, protected-dimension exclusion, and report claim links.
 - **EB-09:** Persistence and logging tests prove no raw media path, enforce prohibited-field rejection, and verify 24-hour and 90-day expiry.
 - **EB-10:** Dry-run probes and evidence validation pass without credentials or hardware; non-dry-run probes reject incomplete configuration.
-- **EB-11:** Every formal action fires, every declared failure input is reachable, and nominal completion is machine-reachable under stated fairness.
+- **EB-11:** Deterministic tests exercise the required provider, media, lifecycle, and evaluation behaviors, including their declared failure inputs and the nominal completion path.
 - **EB-12:** Participant views remain accessible and truthful through setup, active interview, warning, cutoff, safe end, recovery, evaluation retry, report, and expiry.
 
 ## Dependency policy
 
-Permitted runtime and build categories are Next.js, React, TypeScript, Tailwind, and Vitest with necessary type and build packages. Permitted development categories are Playwright with its managed browser, a formal-runner wrapper, deterministic clock or scheduler utilities, and a JSON Schema validator. A WebSocket or provider-protocol package is permitted only when current verified provider transport requires it. No other dependency may be added without escalation and explicit operator approval.
+Permitted runtime and build categories are Next.js, React, TypeScript, Tailwind, and Vitest with necessary type and build packages. Permitted development categories are Playwright with its managed browser, deterministic clock or scheduler utilities, and a JSON Schema validator. A WebSocket or provider-protocol package is permitted only when current verified provider transport requires it. No other dependency may be added without escalation and explicit operator approval.
 
 ## Provider fact-verification duty
 
@@ -189,31 +189,16 @@ Implementation MUST record current primary-source provider facts, source links, 
 
 No live credentials, signing keys, configured provider project, operator hardware, or operator participation is required for merge.
 
-## Deterministic and formal verification
+## Deterministic verification
 
-Commit executable finite-state specifications, checker configurations, action-coverage gates, and deterministic runners for these models:
+Tests MUST exercise production routes, components, and domain behavior rather than a disconnected behavioral substitute. External provider transport and browser or device boundaries may be mocked where required for deterministic, credential-free execution. Formal specifications and model checking are not required.
 
-### Provider gate model
+- **Provider readiness:** Test supported readiness and rejection for each invalid signature, binding, privacy posture, support decision, issue time, age, expiry, revocation, requested duration, and settlement-grace condition. Exercise verification, renewal, revocation, expiry, and blocked capture.
+- **Media:** Test disclosure, genuine and synthetic activation, asynchronous acquisition resolution and rejection, selection changes, readiness and session-authority changes, lifecycle changes, source end, sampling, relay, stop, and cleanup. Delayed resolution after invalidation MUST stop stale tracks before activation, rendering, sampling, or relay.
+- **Session lifecycle:** Test creation, accepted mutation, duplicate rejection, end, cutoff, usage receipt, malformed usage, settlement, eligible release, recovery, evaluation authorization, evaluation, failure, retry, completion, revocation, expiry, and process loss. Cover stuck reservations, lost acknowledgements, and the two-retry maximum. With successful processing and valid authority, exercise the complete accepted-end route through settling, trusted settlement or eligible release, evaluation authorization, and report completion.
+- **Evidence and evaluation:** Test valid statement, event, and transmitted-visual evidence, and reject malformed, unavailable, cross-session, expired, unsupported, ungrounded, and protected-scoring inputs. Exercise ingestion, evaluation, report validation, retrieval, expiry, and retry.
 
-Finite states: `unverified`, `checking`, `permitted`, `blocked`, `revoked`, and `expired`. Inputs include valid and invalid signatures, bindings, privacy posture, support, issue time, age, expiry, revocation, requested duration, and settlement grace. Actions cover verify, reject by each reason, renew, revoke, expire, and request capture. The model proves INV-01 and makes each rejection reachable.
-
-### Media model
-
-Each source uses `notRequested`, `requesting`, `active`, `denied`, `ended`, `unavailable`, and `blocked`, plus finite authorization generations. Actions cover disclose, genuine request, synthetic rejection, async resolve, async reject, selection change, readiness change, session-authority change, lifecycle change, source end, sample, relay, stop, and cleanup. The model proves INV-02 through INV-04 and exercises stale-generation resolution.
-
-### Session lifecycle model
-
-Finite phases: `setup`, `active`, `ending`, `settling`, `settled`, `released`, `evaluationAuthorized`, `evaluating`, `evaluationFailed`, `reportComplete`, and `blocked`. Reservation, trusted spend, capability status, recovery status, and retry count are finite. Actions cover create, mutate, duplicate rejection, end, cutoff, usage receipt, malformed usage, settle, release, recover, authorize evaluation, evaluate, fail, retry, complete, revoke, expire, and process loss.
-
-The retry counter is bounded at two. Stuck reservation and lost-acknowledgement inputs are reachable. The checker MUST prove nominal accepted end to settling to settled or released to evaluation authorization to completed report as temporal reachability under explicit fairness, and action coverage MUST execute every action on that route. In both `AuthorizeEvaluation` and `Complete`, any conditional assignment MUST use the exact structural form `(IF condition THEN valueA ELSE valueB)` before any following `/\` conjunct.
-
-### Evidence and evaluation model
-
-Finite evidence kinds, source-validity states, session-match states, settlement states, protected-dimension flags, report states, retention states, and retry states cover valid statement, event, and transmitted-visual evidence plus malformed, unavailable, cross-session, expired, unsupported, ungrounded, and protected-scoring inputs. Actions cover ingest, reject by each reason, authorize, evaluate, validate report, retrieve, expire, and retry. The model proves INV-07, INV-09, and INV-10.
-
-All model state spaces include invalid and failure inputs. Properties must pass because actions reject those inputs, not because configurations omit them. The product test command invokes every model runner and action-coverage gate.
-
-Deterministic tests include route, component, domain, API-envelope, server-time, rate-limit, concurrency, delayed-resolution, retention, redaction, schema, and failure-polarity behavior. Build, test, lint, formal checks, the real-browser genuine-versus-synthetic activation test, and mocked provider-transport tests are registered from the first runnable feature in which their entrypoint exists; build, test, and lint are registered from the first runnable feature without exception.
+Deterministic tests include route, component, domain, API-envelope, server-time, rate-limit, concurrency, delayed-resolution, retention, redaction, schema, and failure-polarity behavior. Build, test, lint, the real-browser genuine-versus-synthetic activation test, and mocked provider-transport tests are registered from the first runnable feature in which their entrypoint exists; build, test, and lint are registered from the first runnable feature without exception.
 
 ## Post-merge live-validation boundary
 
@@ -242,17 +227,17 @@ Every generated feature ticket MUST cite applicable requirement IDs from this ep
 - **AC-06 [P0-05, INV-06]:** Session-bound cookie recovery is read-only and non-consuming, returns current authoritative phase and chain head, and handles lost acknowledgements without mutation replay.
 - **AC-07 [P0-06, INV-04]:** Provider transport and reusable authority remain server-only; production adapter construction is exercised with mocked transport and cannot silently select the test adapter.
 - **AC-08 [P0-07, INV-07]:** Only server-observed supported usage settles a session; missing or malformed usage blocks evaluation; settlement or release and a current successor are required.
-- **AC-09 [P0-08, INV-08]:** Formal verification reaches a completed report through accepted end, settling, settlement or release, and evaluation authorization under stated fairness, with every route action covered.
+- **AC-09 [P0-08, INV-08]:** Deterministic tests exercise the production accepted-end route through settling, trusted settlement or eligible release, evaluation authorization, and a completed report when processing succeeds and authority remains valid.
 - **AC-10 [P0-09, INV-09]:** Every substantive report item has valid same-session evidence links and an allowed item kind; cross-session, unavailable, malformed, unsupported, and expired evidence is rejected.
 - **AC-11 [P0-09, INV-10]:** Evaluation rejects protected dimensions, identity proxies, appearance and accent judgments, socioeconomic signals, and absence of optional visual context.
 - **AC-12 [P0-10, INV-09]:** Raw audio, video, screen content, sampled frames, and relay buffers have no persistence schema or structured-log path.
 - **AC-13 [P0-10, INV-12]:** Reports and evidence expire within 24 hours; redacted operational records expire within 90 days; retrieval and retry do not extend expiry.
 - **AC-14 [P0-04, INV-11]:** Warning begins at 80% elapsed duration or trusted accrued plus attributable in-flight spend, never reservation alone; each charge rounds upward to integer cents before summation.
-- **AC-15 [P0-11, INV-01]:** The first runnable feature supplies and registers passing build, test, and lint commands at `config/test-commands.v2.toml`; product tests invoke applicable formal runners.
+- **AC-15 [P0-11, INV-01]:** The first runnable feature supplies and registers passing build, test, and lint commands at `config/test-commands.v2.toml`; product tests exercise applicable production behavior.
 - **AC-16 [P0-11, INV-02]:** Deterministic browser tests cover genuine and synthetic activation plus each asynchronous invalidation class with delayed resolution.
 - **AC-17 [P0-11, INV-05]:** Deterministic concurrency tests cover competing mutations, capability reuse, concurrent recovery, recovery expiry, and safe process-loss behavior.
 - **AC-18 [P0-11, INV-07]:** Tests cover stuck reservation, trusted settlement, explicit release, evaluation authorization, two-retry maximum, and blocked excess retry.
-- **AC-19 [P0-11, INV-08]:** Every formal model contains finite states, reachable invalid and failure inputs, complete action coverage, nominal completion reachability, and bounded retry where applicable.
+- **AC-19 [P0-11, INV-08]:** Deterministic tests exercise the provider, media, session lifecycle, and evidence and evaluation behaviors and failure inputs listed in Deterministic verification, including nominal completion and bounded retry.
 - **AC-20 [P0-12, INV-12]:** Dry-run probes pass without credentials or hardware; non-dry-run probes reject missing configuration; pending schema, template, example, runbook, and checklist are committed without live-success claims.
 - **AC-21 [P0-08, INV-04]:** Setup, active interview, warning, cutoff, safe end, settlement, recovery, evaluation failure, report, and expiry views render authoritative truthful states and valid next actions.
 - **AC-22 [P0-06, INV-03]:** Browser bundles, APIs, persistence, and structured logs expose no provider secret, reusable provider authority, raw media, capability, recovery value, cookie, or attestation signature.
@@ -264,19 +249,19 @@ Every generated feature ticket MUST cite applicable requirement IDs from this ep
 - **AC-28 [P0-12, INV-12]:** Live outcomes can be recorded later using the committed schema and cannot be represented as completed by merge-time artifacts.
 - **AC-29 [P0-04, INV-11]:** Supported durations are exactly 5, 10, and 15 minutes; participant-facing spend caps are exactly $1, $2, $3, $4, and $5; defaults are 10 minutes and $3; every participant-facing amount is rendered in dollars; admission reserves exactly the selected dollar amount.
 - **AC-30 [P0-08, INV-06]:** Ambiguous acknowledgement recovery never submits a consumed producer capability and never invents client lifecycle state.
-- **AC-31 [P0-09, INV-09]:** Evidence models accept valid statement, event, and transmitted-visual coaching and reject every declared invalid class.
+- **AC-31 [P0-09, INV-09]:** Evidence tests accept valid statement, event, and transmitted-visual coaching and reject every declared invalid class.
 - **AC-32 [P0-10, INV-12]:** Validation documentation distinguishes deterministic merge evidence, pending live work, and later live outcomes without conflation.
 - **AC-33 [P0-11, INV-03]:** Registered merge checks exercise actual routes, components, domain behavior, production adapter construction, and participant failure polarity rather than file-presence assertions.
-- **AC-34 [P0-07, INV-08]:** The lifecycle specification uses the required parenthesized conditional structure and machine-checks the complete nominal route rather than labeling completion without transition.
+- **AC-34 [P0-07, INV-08]:** Lifecycle tests verify evaluation authorization and report completion reject invalid prerequisites and never label completion without the required transitions.
 
 The exact epic output path is `docs/epics/MAMBO-E-03-rehearsal-v4.md`. This file and generated feature tickets are the only product-information inputs. The forbidden-context rule in the opening declaration is an acceptance condition for planning, implementation, review, and validation.
 
 ## Budget and authorization
 
-- Initial budget for each feature session: **$75 USD**.
-- Non-negotiable hard cost bound for each merged feature: **$140 USD**.
-- The program envelope is not authorized by this epic. After planning reveals the feature count, the operator must receive a proposal calculated exactly as `feature_count × $140` and explicitly ratify it before any dispatch.
-- A standing automatic grant may never exceed either the $140 per-feature bound or the ratified program ceiling.
+- The non-negotiable total Rehearsal v4 cost bound is **$140 USD overall**, covering attributable planning, retries, feature sessions, review, and verification.
+- Reconcile prior v4 spend and establish an enforceable remaining balance before any new run. Until the operator explicitly decides how prior attempts count, conservatively deduct their spend from the $140 bound. If spend cannot be reconciled or the bound cannot be enforced, stop and escalate.
+- Each feature session starts with a sub-envelope of at most **$75 USD** and never more than the remaining overall balance. All sub-envelopes and concurrent reservations draw from that same balance.
+- After planning, present the feature plan and remaining budget to the operator. Explicit operator ratification of both is required before feature dispatch; this epic does not authorize an automatic grant.
 - This epic grants no ticket-dispatch authority and no permission to start a run.
 
 ## Out of scope
@@ -285,7 +270,7 @@ Anything outside `products/video-call-evaluation-v4/` and the narrow command reg
 
 ## Rollback, park, and escalation
 
-Fail closed and preserve work when any of these occurs: provider facts cannot verify required capability; a provider conflict would weaken the contract; settlement is ambiguous; a lifecycle capability chain is contradictory; nominal completion is unreachable; a stale media generation could escape; retention or redaction cannot be enforced; a dependency is outside policy; a required path is outside scope; a shared contract demands product behavior; formal coverage omits an action; a merge check needs live credentials or hardware; the $140 feature bound is reached; or the ratified program ceiling would be exceeded.
+Fail closed and preserve work when any of these occurs: provider facts cannot verify required capability; a provider conflict would weaken the contract; settlement is ambiguous; a lifecycle capability chain is contradictory; nominal completion is unreachable; a stale media generation could escape; retention or redaction cannot be enforced; a dependency is outside policy; a required path is outside scope; a shared contract demands product behavior; a required behavior or failure case lacks test evidence; a merge check needs live credentials or hardware; the overall $140 bound cannot be enforced or would be exceeded; or the ratified program ceiling would be exceeded.
 
 Do not make tests pass by deleting or weakening tests, removing required behavior, broadening acceptance, substituting synthetic success, estimating unsupported usage, persisting prohibited data, or changing truth labels. Escalation must state the exact conflict, affected IDs, evidence, safe parked state, and decision required. Rollback disables the affected capability and leaves unsupported behavior unavailable; it never creates a permissive fallback.
 
