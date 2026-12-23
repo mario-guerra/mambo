@@ -35,3 +35,5 @@ the environment or `.env` to test another OpenRouter model ID. The test
 requires a nonempty response and usage, and verifies gateway attribution.
 Failures are reported without printing the API key or provider response body.
 The regular, offline test uses a local mock and makes no OpenRouter request.
+Provider-reported errors in streamed responses fail closed even when usage was
+already received. This does not account for charges on failed requests.

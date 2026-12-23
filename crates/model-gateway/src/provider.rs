@@ -294,6 +294,7 @@ fn parse_stream_response(body: &str) -> Result<ProviderResponse, ProviderError> 
         .filter(|payload| !payload.is_empty() && *payload != "[DONE]")
     {
         let event = json::parse(payload).map_err(ProviderError::InvalidResponse)?;
+        reject_stream_error(&event)?;
         if let Some(choice) = event
             .get("choices")
             .and_then(json::Value::as_array)
@@ -332,6 +333,7 @@ fn parse_stream_response(body: &str) -> Result<ProviderResponse, ProviderError> 
 /// that are not single-line JSON are skipped rather than rejected; a stream
 /// without a usage-bearing `response.completed` event fails closed.
 fn parse_responses_stream_usage(body: &str) -> Result<ProviderUsage, ProviderError> {
+    let mut completed_usage = None;
     for payload in body
         .lines()
         .filter_map(|line| line.strip_prefix("data:").map(str::trim))
@@ -340,6 +342,7 @@ fn parse_responses_stream_usage(body: &str) -> Result<ProviderUsage, ProviderErr
         let Ok(event) = json::parse(payload) else {
             continue;
         };
+        reject_stream_error(&event)?;
         if event.get("type").and_then(json::Value::as_str) != Some("response.completed") {
             continue;
         }
@@ -365,15 +368,37 @@ fn parse_responses_stream_usage(body: &str) -> Result<ProviderUsage, ProviderErr
                 "cached_tokens exceeds input_tokens".to_owned(),
             ));
         }
-        return Ok(ProviderUsage {
+        completed_usage = Some(ProviderUsage {
             input_tokens,
             cached_input_tokens,
             output_tokens,
         });
     }
-    Err(ProviderError::InvalidResponse(
-        "responses stream usage is required".to_owned(),
-    ))
+    completed_usage.ok_or_else(|| {
+        ProviderError::InvalidResponse("responses stream usage is required".to_owned())
+    })
+}
+
+fn reject_stream_error(event: &json::Value) -> Result<(), ProviderError> {
+    let has_error = |value: &json::Value| {
+        value
+            .get("error")
+            .is_some_and(|error| !matches!(error, json::Value::Null))
+    };
+    let failed_type = matches!(
+        event.get("type").and_then(json::Value::as_str),
+        Some("error" | "response.failed")
+    );
+    let failed_choice = event
+        .get("choices")
+        .and_then(json::Value::as_array)
+        .is_some_and(|choices| choices.iter().any(has_error));
+    if failed_type || has_error(event) || failed_choice {
+        return Err(ProviderError::InvalidResponse(
+            "provider reported an error in the response stream".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Extract actual usage from an Anthropic Messages SSE stream (SALSA-3-31
@@ -399,6 +424,7 @@ fn parse_messages_stream_usage(body: &str) -> Result<ProviderUsage, ProviderErro
         let Ok(event) = json::parse(payload) else {
             continue;
         };
+        reject_stream_error(&event)?;
         match event.get("type").and_then(json::Value::as_str) {
             Some("message_start") => {
                 let usage = event
@@ -577,6 +603,31 @@ mod tests {
             assert!(body.contains("\"max_completion_tokens\":42"));
             assert!(body.contains("\"model\":\"test-model\""));
         }
+    }
+
+    #[test]
+    fn provider_stream_errors_are_not_accepted_as_success() {
+        let error = r#"data: {"error":{"message":"private upstream details"}}"#;
+        let choice_error = r#"data: {"choices":[{"error":{"code":502}}]}"#;
+        let chat_usage =
+            r#"data: {"choices":[],"usage":{"prompt_tokens":2,"completion_tokens":1}}"#;
+        for failure in [error, choice_error] {
+            let body = format!("{chat_usage}\n{failure}\n");
+            let result = parse_stream_response(&body).expect_err("stream error");
+            assert!(result.to_string().contains("provider reported an error"));
+            assert!(!result.to_string().contains("private upstream details"));
+        }
+
+        let responses_usage = r#"data: {"type":"response.completed","response":{"usage":{"input_tokens":2,"output_tokens":1}}}"#;
+        let responses = format!("{responses_usage}\n{error}\n");
+        assert!(parse_responses_stream_usage(&responses).is_err());
+
+        let messages = concat!(
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":2}}}\n",
+            "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":1}}\n",
+            "data: {\"type\":\"error\"}\n",
+        );
+        assert!(parse_messages_stream_usage(messages).is_err());
     }
 
     #[test]
