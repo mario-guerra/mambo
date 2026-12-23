@@ -1,16 +1,33 @@
-use std::{collections::BTreeMap, fmt, fs, path::Path, str::FromStr};
+use std::{
+    collections::BTreeMap,
+    env, fmt, fs,
+    path::{Path, PathBuf},
+    str::FromStr,
+};
 
 const REASONING_EFFORTS: [&str; 3] = ["low", "medium", "high"];
 const DEFAULT_REASONING_EFFORT: &str = "low";
+
+/// Environment variable selecting an alternate routing table file.
+pub const ROUTING_TABLE_PATH_ENV: &str = "MAMBO_ROUTING_TABLE_PATH";
+/// Default routing table path relative to the repository/config root.
+pub const DEFAULT_ROUTING_TABLE_REL_PATH: &str = "config/routing.v2.toml";
 
 /// Provider identifier for routes relayed over the OpenAI-compatible
 /// upstream (the `/v1/responses` and `/v1/chat/completions` facade
 /// surfaces). Matches the `provider` values in `config/routing.v2.toml`.
 pub const OPENAI_COMPATIBLE_PROVIDER: &str = "openai-compatible";
+pub const OPENROUTER_PROVIDER: &str = "openrouter";
 /// Provider identifier for routes relayed over the Anthropic Messages
 /// upstream (the `/v1/messages` facade surface). Matches the `provider`
 /// values in `config/routing.v2.toml`.
 pub const ANTHROPIC_MESSAGES_PROVIDER: &str = "anthropic-messages";
+
+const KNOWN_PROVIDERS: [&str; 3] = [
+    OPENAI_COMPATIBLE_PROVIDER,
+    OPENROUTER_PROVIDER,
+    ANTHROPIC_MESSAGES_PROVIDER,
+];
 
 /// Immutable startup routing policy. Construct a new gateway to load another version.
 #[derive(Debug, Clone, PartialEq)]
@@ -79,6 +96,35 @@ impl From<toml::de::Error> for RoutingError {
 }
 
 impl RoutingTable {
+    /// Resolves the active routing table path against `root`. Blank or absent
+    /// overrides fall back to `root/config/routing.v2.toml`; relative overrides
+    /// resolve against `root`; absolute overrides are used as-is.
+    #[must_use]
+    pub fn resolve_path(root: &Path, override_value: Option<&str>) -> PathBuf {
+        match override_value
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            None => root.join(DEFAULT_ROUTING_TABLE_REL_PATH),
+            Some(value) => {
+                let path = PathBuf::from(value);
+                if path.is_relative() {
+                    root.join(path)
+                } else {
+                    path
+                }
+            }
+        }
+    }
+
+    /// Resolves [`ROUTING_TABLE_PATH_ENV`] from the current process environment
+    /// against `root`.
+    #[must_use]
+    pub fn resolve_path_from_env(root: &Path) -> PathBuf {
+        let value = env::var(ROUTING_TABLE_PATH_ENV).ok();
+        Self::resolve_path(root, value.as_deref())
+    }
+
     pub fn load(path: impl AsRef<Path>) -> Result<Self, RoutingError> {
         let source = fs::read_to_string(path)?;
         source.parse()
@@ -115,6 +161,10 @@ impl RoutingTable {
 
     pub fn model_identifiers(&self) -> impl Iterator<Item = &str> {
         self.routes.values().map(|route| route.model.as_str())
+    }
+
+    pub fn uses_provider(&self, provider: &str) -> bool {
+        self.routes.values().any(|route| route.provider == provider)
     }
 }
 
@@ -280,6 +330,13 @@ fn validate_route(class: &str, route: &Route) -> Result<(), RoutingError> {
             "route {class} provider and model must not be empty"
         )));
     }
+    if !KNOWN_PROVIDERS.contains(&route.provider.as_str()) {
+        return Err(RoutingError::Invalid(format!(
+            "route {class} provider {:?} is unsupported; expected one of {}",
+            route.provider,
+            KNOWN_PROVIDERS.join(", ")
+        )));
+    }
     if route.min_useful_output_tokens == 0 {
         return Err(RoutingError::Invalid(format!(
             "route {class} min_useful_output_tokens must be positive"
@@ -348,6 +405,36 @@ mod tests {
         assert_eq!(
             table.route("architect").expect("route").reasoning_effort,
             "low"
+        );
+    }
+
+    #[test]
+    fn unknown_provider_fails_closed_at_parse_time() {
+        let invalid = table_source("", VALID_DEFAULTS).replace("openai-compatible", "open-router");
+        let error = invalid
+            .parse::<RoutingTable>()
+            .expect_err("unknown provider must be rejected");
+        assert!(error.to_string().contains("open-router"), "{error}");
+    }
+
+    #[test]
+    fn resolve_path_trims_and_anchors_relative_overrides_to_root() {
+        let root = Path::new("/srv/repo");
+        assert_eq!(
+            RoutingTable::resolve_path(root, None),
+            PathBuf::from("/srv/repo/config/routing.v2.toml")
+        );
+        assert_eq!(
+            RoutingTable::resolve_path(root, Some("   ")),
+            PathBuf::from("/srv/repo/config/routing.v2.toml")
+        );
+        assert_eq!(
+            RoutingTable::resolve_path(root, Some(" config/routing.openrouter.toml \n")),
+            PathBuf::from("/srv/repo/config/routing.openrouter.toml")
+        );
+        assert_eq!(
+            RoutingTable::resolve_path(root, Some(" /etc/mambo/routing.toml ")),
+            PathBuf::from("/etc/mambo/routing.toml")
         );
     }
 

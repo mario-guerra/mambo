@@ -42,7 +42,9 @@ use uuid::Uuid;
 
 use crate::budget::{BudgetStop, StageBudget};
 use crate::provider;
-use crate::routing::{ANTHROPIC_MESSAGES_PROVIDER, OPENAI_COMPATIBLE_PROVIDER};
+use crate::routing::{
+    ANTHROPIC_MESSAGES_PROVIDER, OPENAI_COMPATIBLE_PROVIDER, OPENROUTER_PROVIDER,
+};
 use crate::wire_profile::{
     self, CLAUDE_ANTHROPIC_VERSION, CLAUDE_MESSAGES_PATH, CLAUDE_MESSAGES_PROFILE_ID,
     CLAUDE_MESSAGES_QUERY, REQUEST_ID_HEADER, RESPONSES_PROFILE_ID, STAGE_ID_HEADER,
@@ -394,7 +396,13 @@ fn route_pin_violation(
         Ok(route) => route.provider.clone(),
         Err(error) => return Some(plain(StatusCode::BAD_GATEWAY, &error.to_string())),
     };
-    if pinned_provider == surface_provider {
+    if pinned_provider == surface_provider
+        || (pinned_provider == OPENROUTER_PROVIDER
+            && matches!(
+                surface_provider,
+                OPENAI_COMPATIBLE_PROVIDER | ANTHROPIC_MESSAGES_PROVIDER
+            ))
+    {
         return None;
     }
     eprintln!(
@@ -762,9 +770,14 @@ async fn messages(
         .map(str::to_owned);
 
     // 5. Upstream capability gate (502): a gateway without the Anthropic
-    // Messages provider cannot serve this profile — fail before the budget
-    // decision rather than retry a permanent condition.
-    if state.gateway.anthropic.is_none() {
+    // Messages provider cannot serve an Anthropic-pinned route — fail before
+    // the budget decision rather than retry a permanent condition. (Unconfigured
+    // OpenRouter routes are already refused at `start_session` / `register`.)
+    let route = match state.gateway.routing.route(&identity.stage_name) {
+        Ok(route) => route,
+        Err(error) => return plain(StatusCode::BAD_GATEWAY, &error.to_string()),
+    };
+    if route.provider == ANTHROPIC_MESSAGES_PROVIDER && state.gateway.anthropic.is_none() {
         return plain(
             StatusCode::BAD_GATEWAY,
             "anthropic messages provider is not configured",
@@ -776,10 +789,6 @@ async fn messages(
     // with the deterministic in-process estimation rule (E2-15). A
     // client-asserted model other than the pin is overwritten AND recorded
     // as structured mismatch evidence (MAMBO-3-53).
-    let route = match state.gateway.routing.route(&identity.stage_name) {
-        Ok(route) => route,
-        Err(error) => return plain(StatusCode::BAD_GATEWAY, &error.to_string()),
-    };
     record_model_pin_mismatch(
         &state,
         &registration_id,

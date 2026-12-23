@@ -20,11 +20,12 @@ pub struct ProviderUsage {
     pub output_tokens: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ProviderResponse {
     pub content: String,
     pub finish_reason: Option<String>,
     pub usage: ProviderUsage,
+    pub reported_cost_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,19 +54,21 @@ impl std::error::Error for ProviderError {}
 /// A buffered verbatim relay of an upstream responses-API SSE stream
 /// (SALSA-2-20): the exact bytes to forward to the agent, plus the actual
 /// usage extracted from the terminal `response.completed` event.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ResponsesRelay {
     pub sse_body: String,
     pub usage: ProviderUsage,
+    pub reported_cost_usd: Option<f64>,
 }
 
 /// A buffered verbatim relay of an upstream Anthropic Messages SSE stream
 /// (SALSA-3-31 Phase B): the exact bytes to forward to the agent, plus the
 /// actual usage extracted from the `message_start`/`message_delta` events.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct MessagesRelay {
     pub sse_body: String,
     pub usage: ProviderUsage,
+    pub reported_cost_usd: Option<f64>,
 }
 
 /// Provider client for the Anthropic-native Messages API (SALSA-3-31 Phase
@@ -84,11 +87,8 @@ pub struct AnthropicMessagesClient {
 
 impl AnthropicMessagesClient {
     pub fn from_env(timeout: Duration) -> Result<Self, ProviderError> {
-        let base_url = env::var(ANTHROPIC_BASE_URL_ENV).map_err(|_| {
-            ProviderError::Transport(format!("{ANTHROPIC_BASE_URL_ENV} is not set"))
-        })?;
-        let api_key = env::var(ANTHROPIC_API_KEY_ENV)
-            .map_err(|_| ProviderError::Transport(format!("{ANTHROPIC_API_KEY_ENV} is not set")))?;
+        let base_url = required_nonempty_env(ANTHROPIC_BASE_URL_ENV)?;
+        let api_key = required_nonempty_env(ANTHROPIC_API_KEY_ENV)?;
         Self::new(base_url, api_key, timeout)
     }
 
@@ -99,6 +99,7 @@ impl AnthropicMessagesClient {
     ) -> Result<Self, ProviderError> {
         let client = Client::builder()
             .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(map_reqwest_error)?;
         let base_url = base_url.into();
@@ -129,27 +130,59 @@ impl AnthropicMessagesClient {
         anthropic_version: &str,
         anthropic_beta: Option<&str>,
     ) -> Result<MessagesRelay, ProviderError> {
-        let mut request = self
-            .client
-            .post(&self.messages_endpoint)
-            .bearer_auth(&self.api_key)
-            .header("content-type", "application/json")
-            .header("accept", "text/event-stream")
-            .header("anthropic-version", anthropic_version);
-        if let Some(beta) = anthropic_beta {
-            request = request.header("anthropic-beta", beta);
-        }
-        let response = request
-            .body(provider_bound_body.to_owned())
-            .send()
-            .await
-            .map_err(map_reqwest_error)?;
-        let status = response.status();
-        let body = response.text().await.map_err(map_reqwest_error)?;
-        let sse_body = success_body(status, body)?;
-        let usage = parse_messages_stream_usage(&sse_body)?;
-        Ok(MessagesRelay { sse_body, usage })
+        relay_messages_request(
+            &self.client,
+            &self.messages_endpoint,
+            &self.api_key,
+            provider_bound_body,
+            anthropic_version,
+            anthropic_beta,
+        )
+        .await
     }
+}
+
+async fn relay_messages_request(
+    client: &Client,
+    messages_endpoint: &str,
+    api_key: &str,
+    provider_bound_body: &str,
+    anthropic_version: &str,
+    anthropic_beta: Option<&str>,
+) -> Result<MessagesRelay, ProviderError> {
+    let mut request = client
+        .post(messages_endpoint)
+        .bearer_auth(api_key)
+        .header("content-type", "application/json")
+        .header("accept", "text/event-stream")
+        .header("anthropic-version", anthropic_version);
+    if let Some(beta) = anthropic_beta {
+        request = request.header("anthropic-beta", beta);
+    }
+    let response = request
+        .body(provider_bound_body.to_owned())
+        .send()
+        .await
+        .map_err(map_reqwest_error)?;
+    let status = response.status();
+    let body = response.text().await.map_err(map_reqwest_error)?;
+    let sse_body = success_body(status, body)?;
+    let (usage, reported_cost_usd) = parse_messages_stream(&sse_body)?;
+    Ok(MessagesRelay {
+        sse_body,
+        usage,
+        reported_cost_usd,
+    })
+}
+
+fn required_nonempty_env(name: &str) -> Result<String, ProviderError> {
+    let value =
+        env::var(name).map_err(|_| ProviderError::Transport(format!("{name} is not set")))?;
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(ProviderError::Transport(format!("{name} is empty")));
+    }
+    Ok(trimmed.to_owned())
 }
 
 #[derive(Debug, Clone)]
@@ -157,15 +190,19 @@ pub struct OpenAiCompatibleClient {
     client: Client,
     endpoint: String,
     responses_endpoint: String,
+    messages_endpoint: String,
     api_key: String,
 }
 
 impl OpenAiCompatibleClient {
+    pub fn openrouter_from_env(timeout: Duration) -> Result<Self, ProviderError> {
+        let api_key = required_nonempty_env("OPENROUTER_API_KEY")?;
+        Self::new("https://openrouter.ai/api", api_key, timeout)
+    }
+
     pub fn from_env(timeout: Duration) -> Result<Self, ProviderError> {
-        let base_url = env::var(BASE_URL_ENV)
-            .map_err(|_| ProviderError::Transport(format!("{BASE_URL_ENV} is not set")))?;
-        let api_key = env::var(API_KEY_ENV)
-            .map_err(|_| ProviderError::Transport(format!("{API_KEY_ENV} is not set")))?;
+        let base_url = required_nonempty_env(BASE_URL_ENV)?;
+        let api_key = required_nonempty_env(API_KEY_ENV)?;
         Self::new(base_url, api_key, timeout)
     }
 
@@ -176,6 +213,7 @@ impl OpenAiCompatibleClient {
     ) -> Result<Self, ProviderError> {
         let client = Client::builder()
             .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(map_reqwest_error)?;
         let base_url = base_url.into();
@@ -184,8 +222,32 @@ impl OpenAiCompatibleClient {
             client,
             endpoint: format!("{base}/v1/chat/completions"),
             responses_endpoint: format!("{base}/v1/responses"),
+            messages_endpoint: format!(
+                "{base}{}?{}",
+                crate::wire_profile::CLAUDE_MESSAGES_PATH,
+                crate::wire_profile::CLAUDE_MESSAGES_QUERY
+            ),
             api_key: api_key.into(),
         })
+    }
+
+    /// Pass-through for providers (such as OpenRouter's Anthropic-compatible
+    /// skin) that expose `/v1/messages?beta=true` under the same bearer key.
+    pub(crate) async fn relay_messages(
+        &self,
+        provider_bound_body: &str,
+        anthropic_version: &str,
+        anthropic_beta: Option<&str>,
+    ) -> Result<MessagesRelay, ProviderError> {
+        relay_messages_request(
+            &self.client,
+            &self.messages_endpoint,
+            &self.api_key,
+            provider_bound_body,
+            anthropic_version,
+            anthropic_beta,
+        )
+        .await
     }
 
     /// SALSA-2-20 pass-through: POST the exact provider-bound bytes to the
@@ -210,8 +272,12 @@ impl OpenAiCompatibleClient {
         let status = response.status();
         let body = response.text().await.map_err(map_reqwest_error)?;
         let sse_body = success_body(status, body)?;
-        let usage = parse_responses_stream_usage(&sse_body)?;
-        Ok(ResponsesRelay { sse_body, usage })
+        let (usage, reported_cost_usd) = parse_responses_stream(&sse_body)?;
+        Ok(ResponsesRelay {
+            sse_body,
+            usage,
+            reported_cost_usd,
+        })
     }
 
     pub(crate) async fn complete(
@@ -267,7 +333,9 @@ fn success_body(status: StatusCode, body: String) -> Result<String, ProviderErro
         });
     }
     if !status.is_success() {
-        return Err(ProviderError::Transport(format!(
+        // Non-2xx/4xx/5xx (e.g. 301/302 with redirects disabled) is a
+        // deterministic protocol/config error, not a retryable transport blip.
+        return Err(ProviderError::InvalidResponse(format!(
             "unexpected HTTP status {}",
             status.as_u16()
         )));
@@ -288,6 +356,7 @@ fn parse_stream_response(body: &str) -> Result<ProviderResponse, ProviderError> 
     let mut content = String::new();
     let mut finish_reason = None;
     let mut usage = None;
+    let mut reported_cost_usd = None;
     for payload in body
         .lines()
         .filter_map(|line| line.strip_prefix("data:").map(str::trim))
@@ -315,6 +384,9 @@ fn parse_stream_response(body: &str) -> Result<ProviderResponse, ProviderError> 
             && event_usage.get("prompt_tokens").is_some()
         {
             usage = Some(parse_usage(event_usage)?);
+            if let Some(reported) = reported_cost(event_usage)? {
+                reported_cost_usd = Some(reported);
+            }
         }
     }
     let usage = usage
@@ -323,17 +395,30 @@ fn parse_stream_response(body: &str) -> Result<ProviderResponse, ProviderError> 
         content,
         finish_reason,
         usage,
+        reported_cost_usd,
     })
 }
 
-/// Extract actual usage from a responses-API SSE stream: the terminal
-/// `response.completed` event carries `response.usage` with `input_tokens`,
-/// `output_tokens`, and optional `input_tokens_details.cached_tokens`.
-/// Non-usage events are relayed verbatim without interpretation, so payloads
-/// that are not single-line JSON are skipped rather than rejected; a stream
-/// without a usage-bearing `response.completed` event fails closed.
-fn parse_responses_stream_usage(body: &str) -> Result<ProviderUsage, ProviderError> {
+fn reported_cost(usage: &json::Value) -> Result<Option<f64>, ProviderError> {
+    match usage.get("cost") {
+        None | Some(json::Value::Null) => Ok(None),
+        Some(json::Value::Number(cost)) if cost.is_finite() && *cost >= 0.0 => Ok(Some(*cost)),
+        Some(_) => Err(ProviderError::InvalidResponse(
+            "usage cost must be finite and non-negative".to_owned(),
+        )),
+    }
+}
+
+/// Extract actual usage and optional reported cost from a responses-API SSE
+/// stream in a single pass: the terminal `response.completed` event carries
+/// `response.usage` with `input_tokens`, `output_tokens`, optional
+/// `input_tokens_details.cached_tokens`, and optional `cost`. Non-usage events
+/// are relayed verbatim without interpretation, so payloads that are not
+/// single-line JSON are skipped rather than rejected; a stream without a
+/// usage-bearing `response.completed` event fails closed.
+fn parse_responses_stream(body: &str) -> Result<(ProviderUsage, Option<f64>), ProviderError> {
     let mut completed_usage = None;
+    let mut reported_cost_usd = None;
     for payload in body
         .lines()
         .filter_map(|line| line.strip_prefix("data:").map(str::trim))
@@ -373,10 +458,14 @@ fn parse_responses_stream_usage(body: &str) -> Result<ProviderUsage, ProviderErr
             cached_input_tokens,
             output_tokens,
         });
+        if let Some(reported) = reported_cost(usage)? {
+            reported_cost_usd = Some(reported);
+        }
     }
-    completed_usage.ok_or_else(|| {
+    let usage = completed_usage.ok_or_else(|| {
         ProviderError::InvalidResponse("responses stream usage is required".to_owned())
-    })
+    })?;
+    Ok((usage, reported_cost_usd))
 }
 
 fn reject_stream_error(event: &json::Value) -> Result<(), ProviderError> {
@@ -413,9 +502,10 @@ fn reject_stream_error(event: &json::Value) -> Result<(), ProviderError> {
 /// relayed verbatim without interpretation, so payloads that are not
 /// single-line JSON are skipped rather than rejected; a stream missing
 /// either usage event fails closed.
-fn parse_messages_stream_usage(body: &str) -> Result<ProviderUsage, ProviderError> {
+fn parse_messages_stream(body: &str) -> Result<(ProviderUsage, Option<f64>), ProviderError> {
     let mut start_usage: Option<(u64, u64, Option<u64>)> = None;
     let mut final_output_tokens: Option<u64> = None;
+    let mut reported_cost_usd: Option<f64> = None;
     for payload in body
         .lines()
         .filter_map(|line| line.strip_prefix("data:").map(str::trim))
@@ -437,10 +527,29 @@ fn parse_messages_stream_usage(body: &str) -> Result<ProviderUsage, ProviderErro
                 let cache_creation = optional_u64(usage, "cache_creation_input_tokens")?;
                 let cache_read = optional_u64(usage, "cache_read_input_tokens")?;
                 start_usage = Some((input_tokens, cache_creation.unwrap_or(0), cache_read));
+                if let Some(reported) = reported_cost(usage)? {
+                    reported_cost_usd = Some(reported);
+                }
             }
             Some("message_delta") => {
                 if let Some(usage) = event.get("usage") {
                     final_output_tokens = Some(required_u64(usage, "output_tokens")?);
+                    if let Some((input, cache_creation, cache_read)) = &mut start_usage {
+                        if let Some(delta_input) = optional_u64(usage, "input_tokens")? {
+                            *input = delta_input;
+                        }
+                        if let Some(delta_creation) =
+                            optional_u64(usage, "cache_creation_input_tokens")?
+                        {
+                            *cache_creation = delta_creation;
+                        }
+                        if let Some(delta_read) = optional_u64(usage, "cache_read_input_tokens")? {
+                            *cache_read = Some(delta_read);
+                        }
+                    }
+                    if let Some(reported) = reported_cost(usage)? {
+                        reported_cost_usd = Some(reported);
+                    }
                 }
             }
             _ => {}
@@ -452,24 +561,26 @@ fn parse_messages_stream_usage(body: &str) -> Result<ProviderUsage, ProviderErro
     let output_tokens = final_output_tokens.ok_or_else(|| {
         ProviderError::InvalidResponse("message_delta usage is required".to_owned())
     })?;
-    Ok(ProviderUsage {
-        input_tokens: input_tokens
-            .saturating_add(cache_creation)
-            .saturating_add(cache_read.unwrap_or(0)),
-        cached_input_tokens: cache_read,
-        output_tokens,
-    })
+    Ok((
+        ProviderUsage {
+            input_tokens: input_tokens
+                .saturating_add(cache_creation)
+                .saturating_add(cache_read.unwrap_or(0)),
+            cached_input_tokens: cache_read,
+            output_tokens,
+        },
+        reported_cost_usd,
+    ))
 }
 
 fn optional_u64(value: &json::Value, key: &str) -> Result<Option<u64>, ProviderError> {
-    value
-        .get(key)
-        .map(|field| {
-            field
-                .as_u64()
-                .ok_or_else(|| ProviderError::InvalidResponse(format!("{key} must be a u64")))
-        })
-        .transpose()
+    match value.get(key) {
+        None | Some(json::Value::Null) => Ok(None),
+        Some(field) => field
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| ProviderError::InvalidResponse(format!("{key} must be a u64"))),
+    }
 }
 
 fn parse_response(body: &str) -> Result<ProviderResponse, ProviderError> {
@@ -507,6 +618,7 @@ fn parse_response(body: &str) -> Result<ProviderResponse, ProviderError> {
         content,
         finish_reason,
         usage: parse_usage(usage)?,
+        reported_cost_usd: reported_cost(usage)?,
     })
 }
 
@@ -620,14 +732,28 @@ mod tests {
 
         let responses_usage = r#"data: {"type":"response.completed","response":{"usage":{"input_tokens":2,"output_tokens":1}}}"#;
         let responses = format!("{responses_usage}\n{error}\n");
-        assert!(parse_responses_stream_usage(&responses).is_err());
+        assert!(parse_responses_stream(&responses).is_err());
 
         let messages = concat!(
             "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":2}}}\n",
             "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":1}}\n",
             "data: {\"type\":\"error\"}\n",
         );
-        assert!(parse_messages_stream_usage(messages).is_err());
+        assert!(parse_messages_stream(messages).is_err());
+    }
+
+    #[test]
+    fn reported_cost_requires_a_nonnegative_number_when_present() {
+        let valid = json::parse(r#"{"cost":0.00042}"#).expect("json");
+        let zero = json::parse(r#"{"cost":0}"#).expect("json");
+        let absent = json::parse(r#"{}"#).expect("json");
+        let negative = json::parse(r#"{"cost":-1}"#).expect("json");
+        let invalid = json::parse(r#"{"cost":"unknown"}"#).expect("json");
+        assert_eq!(reported_cost(&valid).expect("valid cost"), Some(0.00042));
+        assert_eq!(reported_cost(&zero).expect("zero cost"), Some(0.0));
+        assert_eq!(reported_cost(&absent).expect("absent cost"), None);
+        assert!(reported_cost(&negative).is_err());
+        assert!(reported_cost(&invalid).is_err());
     }
 
     #[test]
@@ -637,7 +763,7 @@ mod tests {
             (429, "client"),
             (500, "server"),
             (503, "server"),
-            (301, "transport"),
+            (301, "invalid_response"),
         ];
         for (status, expected) in cases {
             let error = classify_status(
@@ -648,7 +774,7 @@ mod tests {
             let actual = match error {
                 ProviderError::Client { .. } => "client",
                 ProviderError::Server { .. } => "server",
-                ProviderError::Transport(_) => "transport",
+                ProviderError::InvalidResponse(_) => "invalid_response",
                 _ => "other",
             };
             assert_eq!(actual, expected, "HTTP {status}");
@@ -676,10 +802,37 @@ mod tests {
              data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n\
              event: response.completed\n\
              data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"usage\":{\"input_tokens\":200,\"input_tokens_details\":{\"cached_tokens\":50},\"output_tokens\":40,\"output_tokens_details\":{\"reasoning_tokens\":0},\"total_tokens\":240}}}\n\n";
-        let usage = parse_responses_stream_usage(stream).expect("usage extracted");
+        let (usage, cost) = parse_responses_stream(stream).expect("usage extracted");
         assert_eq!(usage.input_tokens, 200);
         assert_eq!(usage.cached_input_tokens, Some(50));
         assert_eq!(usage.output_tokens, 40);
+        assert_eq!(cost, None);
+    }
+
+    #[test]
+    fn trailing_usage_without_cost_preserves_earlier_reported_cost() {
+        let chat = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}],",
+            "\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"cost\":0.005}}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"cost\":null}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let response = parse_stream_response(chat).expect("chat stream");
+        assert_eq!(response.reported_cost_usd, Some(0.005));
+
+        let responses = concat!(
+            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":2,\"cost\":0.004}}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}\n\n",
+        );
+        let (_, cost) = parse_responses_stream(responses).expect("responses stream");
+        assert_eq!(cost, Some(0.004));
+
+        let messages = concat!(
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"cost\":0.003}}}\n\n",
+            "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":2,\"cost\":null}}\n\n",
+        );
+        let (_, cost) = parse_messages_stream(messages).expect("messages stream");
+        assert_eq!(cost, Some(0.003));
     }
 
     #[test]
@@ -687,18 +840,18 @@ mod tests {
         let no_completed =
             "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}\n\n";
         assert!(matches!(
-            parse_responses_stream_usage(no_completed),
+            parse_responses_stream(no_completed),
             Err(ProviderError::InvalidResponse(_))
         ));
         let completed_without_usage =
             "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\"}}\n\n";
         assert!(matches!(
-            parse_responses_stream_usage(completed_without_usage),
+            parse_responses_stream(completed_without_usage),
             Err(ProviderError::InvalidResponse(_))
         ));
         let cached_exceeds_input = "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"input_tokens_details\":{\"cached_tokens\":2},\"output_tokens\":0}}}\n\n";
         assert!(matches!(
-            parse_responses_stream_usage(cached_exceeds_input),
+            parse_responses_stream(cached_exceeds_input),
             Err(ProviderError::InvalidResponse(_))
         ));
     }
@@ -716,37 +869,48 @@ mod tests {
              data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n\
              event: message_stop\n\
              data: {\"type\":\"message_stop\"}\n\n";
-        let usage = parse_messages_stream_usage(stream).expect("usage extracted");
+        let (usage, cost) = parse_messages_stream(stream).expect("usage extracted");
         assert_eq!(usage.input_tokens, 64);
         assert_eq!(usage.cached_input_tokens, Some(0));
         assert_eq!(usage.output_tokens, 5);
+        assert_eq!(cost, None);
 
         // Cache fields fold into the gateway-wide total/cached semantics.
         let cached = "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"cache_creation_input_tokens\":10,\"cache_read_input_tokens\":30,\"output_tokens\":1}}}\n\n\
              data: {\"type\":\"message_delta\",\"delta\":{},\"usage\":{\"output_tokens\":40}}\n\n";
-        let usage = parse_messages_stream_usage(cached).expect("usage extracted");
+        let (usage, _) = parse_messages_stream(cached).expect("usage extracted");
         assert_eq!(usage.input_tokens, 140);
         assert_eq!(usage.cached_input_tokens, Some(30));
         assert_eq!(usage.output_tokens, 40);
+
+        // OpenRouter Anthropic skin emits zero/null counts in message_start
+        // and final input, cache_read, output, and cost in message_delta.
+        let openrouter = "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":0,\"output_tokens\":0,\"cache_creation_input_tokens\":null,\"cache_read_input_tokens\":null}}}\n\n\
+             data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"input_tokens\":178,\"output_tokens\":71,\"cache_creation_input_tokens\":null,\"cache_read_input_tokens\":1024,\"cost\":0.00002291}}\n\n";
+        let (usage, cost) = parse_messages_stream(openrouter).expect("openrouter usage");
+        assert_eq!(usage.input_tokens, 1202);
+        assert_eq!(usage.cached_input_tokens, Some(1024));
+        assert_eq!(usage.output_tokens, 71);
+        assert_eq!(cost, Some(0.00002291));
     }
 
     #[test]
     fn messages_streams_without_authoritative_usage_fail_closed() {
         let no_start = "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n";
         assert!(matches!(
-            parse_messages_stream_usage(no_start),
+            parse_messages_stream(no_start),
             Err(ProviderError::InvalidResponse(_))
         ));
         let start_without_usage =
             "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\"}}\n\n";
         assert!(matches!(
-            parse_messages_stream_usage(start_without_usage),
+            parse_messages_stream(start_without_usage),
             Err(ProviderError::InvalidResponse(_))
         ));
         let no_delta_usage = "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":64,\"output_tokens\":1}}}\n\n\
              data: {\"type\":\"message_stop\"}\n\n";
         assert!(matches!(
-            parse_messages_stream_usage(no_delta_usage),
+            parse_messages_stream(no_delta_usage),
             Err(ProviderError::InvalidResponse(_))
         ));
     }

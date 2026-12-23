@@ -41,8 +41,8 @@ pub use provider::{
     ProviderError, ProviderResponse, ProviderUsage,
 };
 pub use routing::{
-    ANTHROPIC_MESSAGES_PROVIDER, OPENAI_COMPATIBLE_PROVIDER, PriceCard, Route, RoutingError,
-    RoutingTable,
+    ANTHROPIC_MESSAGES_PROVIDER, DEFAULT_ROUTING_TABLE_REL_PATH, OPENAI_COMPATIBLE_PROVIDER,
+    OPENROUTER_PROVIDER, PriceCard, ROUTING_TABLE_PATH_ENV, Route, RoutingError, RoutingTable,
 };
 
 use attribution::SharedStore;
@@ -206,7 +206,8 @@ impl From<ProviderError> for GatewayError {
 #[derive(Clone)]
 pub struct Gateway {
     routing: RoutingTable,
-    provider: OpenAiCompatibleClient,
+    provider: Option<OpenAiCompatibleClient>,
+    openrouter: Option<OpenAiCompatibleClient>,
     /// Optional Anthropic Messages upstream (SALSA-3-31 Phase B). Absent by
     /// default: the facade's `/v1/messages` route fails closed (502) until
     /// a runner wires this provider explicitly.
@@ -226,7 +227,29 @@ impl Gateway {
     ) -> Self {
         Self {
             routing,
-            provider,
+            provider: Some(provider),
+            openrouter: None,
+            anthropic: None,
+            store: SharedStore(store),
+            spans,
+            ledger,
+        }
+    }
+
+    /// Construct a gateway without a default `openai-compatible` upstream —
+    /// used when a routing table routes exclusively through optional
+    /// providers such as `openrouter` or `anthropic-messages`. Any route
+    /// resolving to `openai-compatible` fails closed before spending budget.
+    pub fn new_without_default_provider(
+        routing: RoutingTable,
+        store: Arc<dyn AttributionStore>,
+        spans: Arc<dyn SpanSink>,
+        ledger: Arc<dyn DailySpendLedger>,
+    ) -> Self {
+        Self {
+            routing,
+            provider: None,
+            openrouter: None,
             anthropic: None,
             store: SharedStore(store),
             spans,
@@ -241,6 +264,29 @@ impl Gateway {
     pub fn with_anthropic_provider(mut self, anthropic: AnthropicMessagesClient) -> Self {
         self.anthropic = Some(anthropic);
         self
+    }
+
+    #[must_use]
+    pub fn with_openrouter_provider(mut self, openrouter: OpenAiCompatibleClient) -> Self {
+        self.openrouter = Some(openrouter);
+        self
+    }
+
+    fn chat_provider(&self, route: &Route) -> Result<&OpenAiCompatibleClient, GatewayError> {
+        match route.provider.as_str() {
+            OPENAI_COMPATIBLE_PROVIDER => self.provider.as_ref().ok_or_else(|| {
+                GatewayError::InvalidRequest(
+                    "OpenAI-compatible provider is not configured".to_owned(),
+                )
+            }),
+            OPENROUTER_PROVIDER => self.openrouter.as_ref().ok_or_else(|| {
+                GatewayError::InvalidRequest("OpenRouter provider is not configured".to_owned())
+            }),
+            _ => Err(GatewayError::InvalidRequest(format!(
+                "provider {:?} does not serve the OpenAI-compatible surface",
+                route.provider
+            ))),
+        }
     }
 
     /// Admits one stage session: per-request budget admission first (no
@@ -259,6 +305,16 @@ impl Gateway {
     ) -> Result<GatewaySession, GatewayError> {
         let route_class = route_class.into();
         let route = self.routing.route(&route_class)?;
+        if route.provider == OPENAI_COMPATIBLE_PROVIDER && self.provider.is_none() {
+            return Err(GatewayError::InvalidRequest(
+                "OpenAI-compatible provider is not configured".to_owned(),
+            ));
+        }
+        if route.provider == OPENROUTER_PROVIDER && self.openrouter.is_none() {
+            return Err(GatewayError::InvalidRequest(
+                "OpenRouter provider is not configured".to_owned(),
+            ));
+        }
         let budget = BudgetSession::admit(
             route,
             self.routing.safety_factor(),
@@ -321,7 +377,25 @@ impl Gateway {
                 &request.stage_id,
             )
             .await?;
-        session.invoke(request).await
+        let outcome = session.invoke(request).await;
+        match outcome {
+            Ok(response) => {
+                // Attribution and spend reconciliation already succeeded; keep
+                // remainder settlement best-effort (matching FacadeHandle::revoke)
+                // so a transient post-call DB blip never discards a paid response.
+                if let Err(error) = session.settle().await {
+                    eprintln!("model-gateway: post-invoke ledger settle failed: {error}");
+                }
+                Ok(response)
+            }
+            Err(error) => {
+                // Best-effort settlement so a failed one-shot call releases
+                // its daily-ledger reservation immediately instead of
+                // stranding it until the 90-minute lease expires.
+                let _ = session.settle().await;
+                Err(error)
+            }
+        }
     }
 
     async fn invoke_permitted(
@@ -331,20 +405,9 @@ impl Gateway {
         was_clamped: bool,
     ) -> Result<(AttributedResponse, bool), GatewayError> {
         let route = self.routing.route(&request.route_class)?;
-        // MAMBO-3-53 backstop: the in-process chat path completes over the
-        // OpenAI-compatible provider only. Fail closed before any upstream
-        // byte rather than send a route pinned to a different provider's
-        // model to this upstream.
-        if route.provider != routing::OPENAI_COMPATIBLE_PROVIDER {
-            return Err(GatewayError::InvalidRequest(format!(
-                "route {:?} is pinned to provider {:?}; the in-process chat path serves only {:?}",
-                request.route_class,
-                route.provider,
-                routing::OPENAI_COMPATIBLE_PROVIDER
-            )));
-        }
+        // Resolve only the upstream named by the route before sending bytes.
         let response = self
-            .provider
+            .chat_provider(route)?
             .complete(
                 &route.model,
                 &request.prompt,
@@ -352,7 +415,7 @@ impl Gateway {
                 &route.reasoning_effort,
             )
             .await?;
-        let cost_usd = calculate_cost(route.price, &response.usage)?;
+        let cost_usd = invocation_cost(route, &response.usage, response.reported_cost_usd)?;
         let attribution = AttributionRow {
             request_id: request.request_id.clone(),
             stage_id: request.stage_id.clone(),
@@ -420,23 +483,12 @@ impl Gateway {
         passthrough: &ResponsesPassthrough,
     ) -> Result<(provider::ResponsesRelay, AttributionRow), GatewayError> {
         let route = self.routing.route(&passthrough.route_class)?;
-        // MAMBO-3-53 backstop behind the facade's route-pin gate: this
-        // relay serves ONLY routes pinned to the OpenAI-compatible
-        // provider. Fail closed before any upstream byte rather than
-        // splice the pinned model into a different upstream's request.
-        if route.provider != routing::OPENAI_COMPATIBLE_PROVIDER {
-            return Err(GatewayError::InvalidRequest(format!(
-                "route {:?} is pinned to provider {:?}; the responses relay serves only {:?}",
-                passthrough.route_class,
-                route.provider,
-                routing::OPENAI_COMPATIBLE_PROVIDER
-            )));
-        }
+        // Keep the route pin behind the facade's surface gate.
         let relay = self
-            .provider
+            .chat_provider(route)?
             .relay_responses(&passthrough.provider_bound_body)
             .await?;
-        let cost_usd = calculate_cost(route.price, &relay.usage)?;
+        let cost_usd = invocation_cost(route, &relay.usage, relay.reported_cost_usd)?;
         let attribution = AttributionRow {
             request_id: passthrough.request_id.clone(),
             stage_id: passthrough.stage_id.clone(),
@@ -491,32 +543,52 @@ impl Gateway {
         &self,
         passthrough: &MessagesPassthrough,
     ) -> Result<(provider::MessagesRelay, AttributionRow), GatewayError> {
-        let anthropic = self.anthropic.as_ref().ok_or_else(|| {
-            GatewayError::Provider(ProviderError::Transport(
-                "anthropic messages provider is not configured".to_owned(),
-            ))
-        })?;
         let route = self.routing.route(&passthrough.route_class)?;
         // MAMBO-3-53 backstop behind the facade's route-pin gate: this
-        // relay serves ONLY routes pinned to the Anthropic Messages
-        // provider. Fail closed before any upstream byte rather than
-        // splice the pinned model into a different upstream's request.
-        if route.provider != routing::ANTHROPIC_MESSAGES_PROVIDER {
-            return Err(GatewayError::InvalidRequest(format!(
-                "route {:?} is pinned to provider {:?}; the messages relay serves only {:?}",
-                passthrough.route_class,
-                route.provider,
-                routing::ANTHROPIC_MESSAGES_PROVIDER
-            )));
-        }
-        let relay = anthropic
-            .relay_messages(
-                &passthrough.provider_bound_body,
-                &passthrough.anthropic_version,
-                passthrough.anthropic_beta.as_deref(),
-            )
-            .await?;
-        let cost_usd = calculate_cost(route.price, &relay.usage)?;
+        // relay serves ONLY routes pinned to Anthropic Messages or
+        // OpenRouter's Anthropic-compatible skin. Fail closed before any
+        // upstream byte rather than splice the pinned model into a
+        // different upstream's request.
+        let relay = match route.provider.as_str() {
+            routing::ANTHROPIC_MESSAGES_PROVIDER => {
+                let anthropic = self.anthropic.as_ref().ok_or_else(|| {
+                    GatewayError::Provider(ProviderError::Transport(
+                        "anthropic messages provider is not configured".to_owned(),
+                    ))
+                })?;
+                anthropic
+                    .relay_messages(
+                        &passthrough.provider_bound_body,
+                        &passthrough.anthropic_version,
+                        passthrough.anthropic_beta.as_deref(),
+                    )
+                    .await?
+            }
+            OPENROUTER_PROVIDER => {
+                let openrouter = self.openrouter.as_ref().ok_or_else(|| {
+                    GatewayError::Provider(ProviderError::Transport(
+                        "OpenRouter provider is not configured".to_owned(),
+                    ))
+                })?;
+                openrouter
+                    .relay_messages(
+                        &passthrough.provider_bound_body,
+                        &passthrough.anthropic_version,
+                        passthrough.anthropic_beta.as_deref(),
+                    )
+                    .await?
+            }
+            _ => {
+                return Err(GatewayError::InvalidRequest(format!(
+                    "route {:?} is pinned to provider {:?}; the messages relay serves only {:?} or {:?}",
+                    passthrough.route_class,
+                    route.provider,
+                    routing::ANTHROPIC_MESSAGES_PROVIDER,
+                    OPENROUTER_PROVIDER
+                )));
+            }
+        };
+        let cost_usd = invocation_cost(route, &relay.usage, relay.reported_cost_usd)?;
         let attribution = AttributionRow {
             request_id: passthrough.request_id.clone(),
             stage_id: passthrough.stage_id.clone(),
@@ -701,7 +773,8 @@ impl GatewaySession {
                     };
                 }
                 Err(GatewayError::Provider(error))
-                    if attempt < max_attempts
+                    if route.provider != OPENROUTER_PROVIDER
+                        && attempt < max_attempts
                         && matches!(
                             error,
                             ProviderError::Transport(_) | ProviderError::Timeout
@@ -778,7 +851,8 @@ impl GatewaySession {
                     return Ok(relay);
                 }
                 Err(GatewayError::Provider(error))
-                    if attempt < max_attempts
+                    if route.provider != OPENROUTER_PROVIDER
+                        && attempt < max_attempts
                         && matches!(
                             error,
                             ProviderError::Transport(_) | ProviderError::Timeout
@@ -849,7 +923,8 @@ impl GatewaySession {
                     return Ok(relay);
                 }
                 Err(GatewayError::Provider(error))
-                    if attempt < max_attempts
+                    if route.provider != OPENROUTER_PROVIDER
+                        && attempt < max_attempts
                         && matches!(
                             error,
                             ProviderError::Transport(_) | ProviderError::Timeout
@@ -915,6 +990,22 @@ pub fn calculate_cost(price: PriceCard, usage: &ProviderUsage) -> Result<f64, Ga
         ));
     }
     Ok(cost)
+}
+
+fn invocation_cost(
+    route: &Route,
+    usage: &ProviderUsage,
+    reported_cost_usd: Option<f64>,
+) -> Result<f64, GatewayError> {
+    if route.provider == OPENROUTER_PROVIDER {
+        reported_cost_usd.ok_or_else(|| {
+            GatewayError::Provider(ProviderError::InvalidResponse(
+                "OpenRouter response must report its cost".to_owned(),
+            ))
+        })
+    } else {
+        calculate_cost(route.price, usage)
+    }
 }
 
 #[cfg(test)]

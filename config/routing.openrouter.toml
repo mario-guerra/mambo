@@ -1,0 +1,122 @@
+version = "routing.openrouter.v1"
+
+# Opt-in full-pipeline OpenRouter routing profile.
+#
+# Use with:
+#   OPENROUTER_API_KEY=<capped-key>
+#   MAMBO_ROUTING_TABLE_PATH=config/routing.openrouter.toml
+#   MAMBO_HARNESS_PATH=config/harness.openrouter.toml
+#
+# Model assignment preserves strict author/evaluator disjointness across
+# vendors:
+#   - Author / builder stages (product, architect, revise, tickets, pm,
+#     code, fix): deepseek/deepseek-v4.1-flash-1214
+#   - Independent evaluator stages (critique, happy-gate, review):
+#     z-ai/glm-5.3-flashx
+#
+# Price cards are set conservatively (~3x-4x OpenRouter catalog list rates as
+# of 2026-12-23) for pre-call budget admission and output clamping across
+# upstream sub-providers. Post-call attribution records OpenRouter's actual
+# reported `usage.cost` (fail-closed if absent or invalid).
+
+safety_factor = 2.0
+
+[request_budget_defaults]
+planning_usd = 2.0
+execution_usd = 5.0
+
+[daily_ceiling]
+usd = 15.0
+
+[routes.critique]
+provider = "openrouter"
+model = "z-ai/glm-5.3-flashx"
+min_useful_output_tokens = 64
+input_usd_per_token = 0.0000012
+cached_input_usd_per_token = 0.0000003
+output_usd_per_token = 0.000004
+expected_case_usd = 0.05
+
+[routes.happy-gate]
+provider = "openrouter"
+model = "z-ai/glm-5.3-flashx"
+min_useful_output_tokens = 64
+input_usd_per_token = 0.0000012
+cached_input_usd_per_token = 0.0000003
+output_usd_per_token = 0.000004
+expected_case_usd = 0.05
+
+[routes.product]
+provider = "openrouter"
+model = "deepseek/deepseek-v4.1-flash-1214"
+min_useful_output_tokens = 128
+input_usd_per_token = 0.0000001
+cached_input_usd_per_token = 0.00000008
+output_usd_per_token = 0.0000004
+expected_case_usd = 0.05
+
+[routes.architect]
+provider = "openrouter"
+model = "deepseek/deepseek-v4.1-flash-1214"
+reasoning_effort = "high"
+min_useful_output_tokens = 128
+input_usd_per_token = 0.0000001
+cached_input_usd_per_token = 0.00000008
+output_usd_per_token = 0.0000004
+expected_case_usd = 0.15
+
+[routes.revise]
+provider = "openrouter"
+model = "deepseek/deepseek-v4.1-flash-1214"
+reasoning_effort = "high"
+min_useful_output_tokens = 128
+input_usd_per_token = 0.0000001
+cached_input_usd_per_token = 0.00000008
+output_usd_per_token = 0.0000004
+expected_case_usd = 0.15
+
+[routes.tickets]
+provider = "openrouter"
+model = "deepseek/deepseek-v4.1-flash-1214"
+min_useful_output_tokens = 128
+input_usd_per_token = 0.0000001
+cached_input_usd_per_token = 0.00000008
+output_usd_per_token = 0.0000004
+expected_case_usd = 0.08
+
+[routes.pm]
+provider = "openrouter"
+model = "deepseek/deepseek-v4.1-flash-1214"
+min_useful_output_tokens = 128
+input_usd_per_token = 0.0000001
+cached_input_usd_per_token = 0.00000008
+output_usd_per_token = 0.0000004
+expected_case_usd = 0.08
+
+[routes.code]
+provider = "openrouter"
+model = "deepseek/deepseek-v4.1-flash-1214"
+min_useful_output_tokens = 256
+input_usd_per_token = 0.0000001
+cached_input_usd_per_token = 0.00000008
+output_usd_per_token = 0.0000004
+expected_case_usd = 0.25
+
+[routes.fix]
+provider = "openrouter"
+model = "deepseek/deepseek-v4.1-flash-1214"
+min_useful_output_tokens = 256
+input_usd_per_token = 0.0000001
+cached_input_usd_per_token = 0.00000008
+output_usd_per_token = 0.0000004
+expected_case_usd = 0.20
+
+[routes.review]
+provider = "openrouter"
+model = "z-ai/glm-5.3-flashx"
+min_useful_output_tokens = 128
+input_usd_per_token = 0.0000012
+cached_input_usd_per_token = 0.0000003
+output_usd_per_token = 0.000004
+expected_case_usd = 0.15
+
