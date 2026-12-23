@@ -24,6 +24,22 @@
 #   9. Smoke-check the control-plane stack.
 set -euo pipefail
 
+NO_BUILD=false
+for arg in "$@"; do
+    case "$arg" in
+        --no-build) NO_BUILD=true ;;
+        -h|--help)
+            echo "Usage: $0 [--no-build]"
+            echo "  --no-build  Skip host binary and compose image rebuilds (fast .env/config restart)."
+            exit 0
+            ;;
+        *)
+            echo "ERROR: unknown argument '$arg' (expected --no-build)" >&2
+            exit 2
+            ;;
+    esac
+done
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 COMPOSE=(docker compose -f "$REPO_ROOT/infra/compose/docker-compose.yml")
@@ -53,12 +69,21 @@ else
     echo "    scanners present ($(command -v gitleaks), $(command -v cargo-deny))"
 fi
 
-echo "==> [2/9] Building engine binary and mambo CLI at ${HEAD_SHA}"
-(cd crates && MAMBO_BUILD_GIT_SHA="$HEAD_SHA" \
-    cargo build --release -p orchestration -p mambo-cli --bin mambo-engine --bin mambo)
+if [[ "$NO_BUILD" == true ]]; then
+    echo "==> [2/9] Skipping host binary build (--no-build)"
+    [[ -x "$REPO_ROOT/crates/target/release/mambo-engine" && -x "$REPO_ROOT/crates/target/release/mambo" ]] || {
+        echo "ERROR: --no-build requires existing release binaries; re-run without --no-build first." >&2
+        exit 1
+    }
+    echo "==> [3/9] Skipping compose image builds (--no-build)"
+else
+    echo "==> [2/9] Building engine binary and mambo CLI at ${HEAD_SHA}"
+    (cd crates && MAMBO_BUILD_GIT_SHA="$HEAD_SHA" \
+        cargo build --release -p orchestration -p mambo-cli --bin mambo-engine --bin mambo)
 
-echo "==> [3/9] Building compose images (intake, verify-chain, alerter, backup, dashboard)"
-MAMBO_BUILD_GIT_SHA="$HEAD_SHA" "${COMPOSE[@]}" build intake verify-chain alerter backup dashboard
+    echo "==> [3/9] Building compose images (intake, verify-chain, alerter, backup, dashboard)"
+    MAMBO_BUILD_GIT_SHA="$HEAD_SHA" "${COMPOSE[@]}" build intake verify-chain alerter backup dashboard
+fi
 
 echo "==> [4/9] Recreating containers (loads current .env)"
 (
@@ -169,7 +194,67 @@ echo "==> [8/9] Verifying engine liveness (doctor)"
 echo "==> [9/9] Smoke check"
 (cd infra/compose && ./smoke.sh)
 
-echo "OK: control plane is serving $HEAD_SHA"
+active_routing=$(
+    set -a
+    # shellcheck disable=SC1091
+    . "$REPO_ROOT/infra/compose/.env"
+    set +a
+    echo "${MAMBO_ROUTING_TABLE_PATH:-config/routing.v2.toml}"
+)
+active_harness=$(
+    set -a
+    # shellcheck disable=SC1091
+    . "$REPO_ROOT/infra/compose/.env"
+    set +a
+    echo "${MAMBO_HARNESS_PATH:-config/harness.v1.toml}"
+)
+short_sha="${HEAD_SHA:0:12}"
+
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+    # Blue Note Cleanroom — Off-Kilter Edition (site/app/globals.css):
+    # Amber = brand, Emerald = verified states ONLY, Cream/Muted/Steel = cleanroom UI.
+    c_amber_hi=$'\033[1;38;2;255;194;36m'   # #FFC224
+    c_amber=$'\033[1;38;2;245;158;11m'      # #F59E0B
+    c_amber_mid=$'\033[1;38;2;217;119;6m'   # #D97706
+    c_emerald=$'\033[1;38;2;16;185;129m'    # #10B981
+    c_cream=$'\033[38;2;244;241;234m'       # #F4F1EA
+    c_muted=$'\033[38;2;139;148;158m'       # #8B949E
+    c_steel=$'\033[38;2;72;82;98m'          # lifted #262C36 for dark terminals
+    c_reset=$'\033[0m'
+else
+    c_amber_hi=""
+    c_amber=""
+    c_amber_mid=""
+    c_emerald=""
+    c_cream=""
+    c_muted=""
+    c_steel=""
+    c_reset=""
+fi
+
+printf '\n'
+printf '        %s///%s  %sMOSTLY AUTONOMOUS MANAGED BUILD ORCHESTRATION%s  %s///%s\n' \
+    "${c_amber_mid}" "${c_reset}" "${c_muted}" "${c_reset}" "${c_amber_mid}" "${c_reset}"
+printf '%s         __  ___   ___      __  ___   ____    ____%s\n' "${c_amber_hi}" "${c_reset}"
+printf '%s        /  |/  /  /   |    /  |/  /  / __ )  / __ \\%s\n' "${c_amber_hi}" "${c_reset}"
+printf '%s       / /|_/ /  / /| |   / /|_/ /  / __  | / / / /%s    %s╱‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾╱%s\n' \
+    "${c_amber}" "${c_reset}" "${c_emerald}" "${c_reset}"
+printf '%s      / /  / /  / ___ |  / /  / /  / /_/ / / /_/ /%s    %s╱  ● LIVE · VERIFIED  ╱%s\n' \
+    "${c_amber}" "${c_reset}" "${c_emerald}" "${c_reset}"
+printf '%s     /_/  /_/  /_/  |_| /_/  /_/  /_____/  \\____/%s    %s╱_____________________╱%s\n' \
+    "${c_amber_mid}" "${c_reset}" "${c_emerald}" "${c_reset}"
+printf '   %s///%s%s───────────────────────────────────────────────────────────────────%s%s///%s\n' \
+    "${c_amber_mid}" "${c_reset}" "${c_steel}" "${c_reset}" "${c_amber_mid}" "${c_reset}"
+printf '\n'
+printf '   %scommit   %s  %s%s%s %s(%s)%s\n' \
+    "${c_muted}" "${c_reset}" "${c_cream}" "${short_sha}" "${c_reset}" "${c_muted}" "${HEAD_SHA}" "${c_reset}"
+printf '   %srouting  %s  %s%s%s\n' "${c_muted}" "${c_reset}" "${c_cream}" "${active_routing}" "${c_reset}"
+printf '   %sharness  %s  %s%s%s\n' "${c_muted}" "${c_reset}" "${c_cream}" "${active_harness}" "${c_reset}"
+printf '   %sdashboard%s  %shttp://127.0.0.1:8088%s\n' "${c_muted}" "${c_reset}" "${c_amber}" "${c_reset}"
+printf '   %sintake   %s  %shttp://127.0.0.1:3000%s\n' "${c_muted}" "${c_reset}" "${c_cream}" "${c_reset}"
+printf '   %sengine   %s  %s%s%s\n' "${c_muted}" "${c_reset}" "${c_cream}" "${log}" "${c_reset}"
+printf '   %s─────────────────────────────────────────────────────────────────────────%s\n' \
+    "${c_steel}" "${c_reset}"
 
 # A child process cannot alter the parent shell's PATH; remind instead.
 if ! command -v mambo >/dev/null 2>&1; then

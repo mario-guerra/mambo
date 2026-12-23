@@ -5,8 +5,9 @@ RUN apk add --no-cache build-base
 COPY crates /workspace/crates
 COPY contracts/schemas /workspace/contracts/schemas
 COPY contracts/stages /workspace/contracts/stages
-# stage.rs embeds the harness registry via include_str!("../../../config/harness.v1.toml")
-COPY config /workspace/config
+# stage.rs embeds the default harness registry via include_str!("../../../config/harness.v1.toml");
+# copying only this file prevents edits to config/plane-a.toml or routing files from busting the build cache.
+COPY config/harness.v1.toml /workspace/config/harness.v1.toml
 
 WORKDIR /workspace/crates
 RUN cargo build --release --package dashboard --bin dashboard
