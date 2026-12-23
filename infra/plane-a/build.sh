@@ -19,6 +19,22 @@
 #   7. verify the digest against config/plane-a.toml (fail on mismatch).
 set -euo pipefail
 
+PIN_CONFIG=false
+for arg in "$@"; do
+    case "${arg}" in
+        --pin) PIN_CONFIG=true ;;
+        -h|--help)
+            echo "Usage: $0 [--pin]"
+            echo "  --pin  Update [sandbox_image].reference in config/plane-a.toml to the built digest."
+            exit 0
+            ;;
+        *)
+            echo "FATAL: unknown argument '${arg}' (expected --pin)" >&2
+            exit 2
+            ;;
+    esac
+done
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 COMPOSE="${SCRIPT_DIR}/docker-compose.yml"
@@ -155,11 +171,33 @@ echo "    ${PINNED_REFERENCE}"
 CONFIG_REFERENCE="$(sed -n 's/^reference = "\(.*\)"$/\1/p' "${CONFIG}" | head -n 1)"
 if [[ "${CONFIG_REFERENCE}" == "${PINNED_REFERENCE}" ]]; then
     echo "==> digest agreement OK: config/plane-a.toml matches the local build"
+elif [[ "${PIN_CONFIG}" == true ]]; then
+    tmp_config="${CONFIG}.tmp.$$"
+    awk -v new_ref="${PINNED_REFERENCE}" '
+        /^\[sandbox_image\]/ { in_section = 1 }
+        /^\[/ && !/^\[sandbox_image\]/ { in_section = 0 }
+        in_section && !replaced && /^reference[[:space:]]*=/ {
+            print "reference = \"" new_ref "\""
+            replaced = 1
+            next
+        }
+        { print }
+        END { if (!replaced) exit 1 }
+    ' "${CONFIG}" > "${tmp_config}"
+    mv "${tmp_config}" "${CONFIG}"
+    UPDATED_REFERENCE="$(sed -n 's/^reference = "\(.*\)"$/\1/p' "${CONFIG}" | head -n 1)"
+    [[ "${UPDATED_REFERENCE}" == "${PINNED_REFERENCE}" ]] || {
+        echo "FATAL: failed to update [sandbox_image].reference in ${CONFIG}" >&2
+        exit 1
+    }
+    echo "==> updated [sandbox_image].reference in config/plane-a.toml:"
+    echo "    old: ${CONFIG_REFERENCE}"
+    echo "    new: ${PINNED_REFERENCE}"
 else
     echo "==> DIGEST MISMATCH against config/plane-a.toml" >&2
     echo "    config:     ${CONFIG_REFERENCE}" >&2
     echo "    this build: ${PINNED_REFERENCE}" >&2
-    echo "    Update [sandbox_image].reference in config/plane-a.toml to the" >&2
-    echo "    line above if this build is intended to become the pinned image." >&2
+    echo "    Re-run with --pin (or update [sandbox_image].reference in" >&2
+    echo "    config/plane-a.toml) to adopt this build as the pinned image." >&2
     exit 1
 fi

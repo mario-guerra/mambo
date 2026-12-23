@@ -1,26 +1,33 @@
 #!/usr/bin/env bash
-# One-command control-plane bring-up / restart (operator runbook:
+# One-command golden-path bootstrap and restart (operator runbook:
 # infra/compose/README.md §"Engine restart procedure").
 #
-# Run from anywhere after editing infra/compose/.env or landing commits.
-# It performs the full procedure in the required order and verifies the
-# engine is alive at the end. Safe to run repeatedly.
+# Safe to run on a fresh checkout or repeatedly after editing
+# infra/compose/.env or landing commits. Performs every prerequisite in
+# order and verifies the full stack at the end:
 #
-#   1. Rebuild the engine binary and mambo CLI at HEAD.
-#   2. Rebuild the compose images that serve code (dashboard) with the
-#      HEAD sha baked in.
-#   3. Recreate the containers ("docker compose restart" does NOT reload
-#      .env — recreation does).
-#   4. Restart THE host workflow engine (ADR-0014 S1+S2: the sole
-#      deployment) so it runs the rebuilt binary. Uses launchd when the
-#      com.mambo.engine job is installed, nohup otherwise.
-#   5. Verify the engine resume loop is up (log line + doctor probe).
-#   6. Smoke-check the stack.
+#   1. Ensure pinned host publish scanners (gitleaks, cargo-deny) are
+#      installed and on PATH (runs scripts/setup-scanners.sh if absent).
+#   2. Rebuild the host engine binary and mambo CLI at HEAD.
+#   3. Rebuild every code-serving compose image (intake, verify-chain,
+#      alerter, backup, dashboard).
+#   4. Bring up / recreate compose containers (reloads .env and exposes
+#      Postgres on 127.0.0.1:15432).
+#   5. Apply pending Postgres migrations (idempotent via mambo migrate).
+#   6. Ensure pinned Plane A execution images (Squid proxy + sandbox
+#      image from config/plane-a.toml) exist locally; pull or build via
+#      infra/plane-a/build.sh when absent.
+#   7. Restart THE host workflow engine (ADR-0014 S1+S2) so it runs the
+#      rebuilt binary. Uses launchd when com.mambo.engine is installed,
+#      nohup otherwise.
+#   8. Verify host and engine liveness (mambo doctor).
+#   9. Smoke-check the control-plane stack.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 COMPOSE=(docker compose -f "$REPO_ROOT/infra/compose/docker-compose.yml")
+PLANE_A_CONFIG="$REPO_ROOT/config/plane-a.toml"
 
 [[ -f infra/compose/.env ]] || {
     echo "ERROR: infra/compose/.env is missing." >&2
@@ -30,17 +37,90 @@ COMPOSE=(docker compose -f "$REPO_ROOT/infra/compose/docker-compose.yml")
 
 HEAD_SHA=$(git rev-parse HEAD)
 
-echo "==> [1/6] Building engine binary and mambo CLI at ${HEAD_SHA}"
+add_scanners_to_path() {
+    for scanner_dir in "$HOME/.mambo-scanners"/*/; do
+        [[ -d "$scanner_dir" ]] && export PATH="${scanner_dir%/}:$PATH"
+    done
+}
+
+echo "==> [1/9] Ensuring pinned publish scanners (gitleaks, cargo-deny) are installed"
+add_scanners_to_path
+if ! command -v gitleaks >/dev/null 2>&1 || ! command -v cargo-deny >/dev/null 2>&1; then
+    echo "    installing pinned scanners via scripts/setup-scanners.sh"
+    "$REPO_ROOT/scripts/setup-scanners.sh"
+    add_scanners_to_path
+else
+    echo "    scanners present ($(command -v gitleaks), $(command -v cargo-deny))"
+fi
+
+echo "==> [2/9] Building engine binary and mambo CLI at ${HEAD_SHA}"
 (cd crates && MAMBO_BUILD_GIT_SHA="$HEAD_SHA" \
     cargo build --release -p orchestration -p mambo-cli --bin mambo-engine --bin mambo)
 
-echo "==> [2/6] Building compose images"
-MAMBO_BUILD_GIT_SHA="$HEAD_SHA" "${COMPOSE[@]}" build dashboard
+echo "==> [3/9] Building compose images (intake, verify-chain, alerter, backup, dashboard)"
+MAMBO_BUILD_GIT_SHA="$HEAD_SHA" "${COMPOSE[@]}" build intake verify-chain alerter backup dashboard
 
-echo "==> [3/6] Recreating containers (loads current .env)"
+echo "==> [4/9] Recreating containers (loads current .env)"
+(
+    set -a
+    # shellcheck disable=SC1091
+    . "$REPO_ROOT/infra/compose/.env"
+    set +a
+    [[ -n "${MAMBO_BACKUP_HOST_DIR:-}" ]] && mkdir -p "$MAMBO_BACKUP_HOST_DIR"
+)
 "${COMPOSE[@]}" --profile dev up -d
 
-echo "==> [4/6] Restarting host workflow engine"
+echo "==> [5/9] Applying database migrations (idempotent)"
+(
+    cd infra/compose
+    set -a
+    # shellcheck disable=SC1091
+    . ./.env
+    set +a
+    # Wait briefly for postgres-dev (127.0.0.1:15432) to accept connections.
+    for _ in $(seq 1 30); do
+        if "${COMPOSE[@]}" exec -T postgres pg_isready -U postgres -d factory >/dev/null 2>&1; then
+            break
+        fi
+        sleep 1
+    done
+    FACTORY_MIGRATE_DATABASE_URL="postgres://factory_migrate:${FACTORY_MIGRATE_PASSWORD}@127.0.0.1:15432/factory" \
+        "$REPO_ROOT/crates/target/release/mambo" migrate
+)
+
+echo "==> [6/9] Ensuring pinned Plane A execution images are present"
+extract_plane_a_value() {
+    awk -v section="[$1]" -v key="$2" '
+        $0 == section { in_section = 1; next }
+        /^\[/ { in_section = 0 }
+        in_section && $0 ~ ("^" key "[[:space:]]*=") {
+            sub(/^[^"]*"/, "")
+            sub(/".*$/, "")
+            print
+            exit
+        }
+    ' "$PLANE_A_CONFIG"
+}
+PROXY_IMAGE="$(extract_plane_a_value proxy image)"
+SANDBOX_IMAGE="$(extract_plane_a_value sandbox_image reference)"
+[[ -n "$PROXY_IMAGE" && -n "$SANDBOX_IMAGE" ]] || {
+    echo "ERROR: cannot read pinned Plane A image references from $PLANE_A_CONFIG" >&2
+    exit 1
+}
+if docker image inspect "$PROXY_IMAGE" >/dev/null 2>&1; then
+    echo "    proxy image present ($PROXY_IMAGE)"
+else
+    echo "    pulling pinned proxy image ($PROXY_IMAGE)"
+    docker pull "$PROXY_IMAGE"
+fi
+if docker image inspect "$SANDBOX_IMAGE" >/dev/null 2>&1; then
+    echo "    sandbox image present ($SANDBOX_IMAGE)"
+else
+    echo "    pinned sandbox image missing; building and pinning via infra/plane-a/build.sh --pin"
+    "$REPO_ROOT/infra/plane-a/build.sh" --pin
+fi
+
+echo "==> [7/9] Restarting host workflow engine"
 mkdir -p .tmp
 log=".tmp/host-engine.log"
 launchd_target="gui/$(id -u)/com.mambo.engine"
@@ -81,12 +161,12 @@ done
 }
 echo "    resume loop up (log: $log)"
 
-echo "==> [5/6] Verifying engine liveness (doctor)"
+echo "==> [8/9] Verifying engine liveness (doctor)"
 (cd infra/compose && set -a && . ./.env && set +a && \
     FACTORY_WRITER_DATABASE_URL="postgres://factory_writer:${FACTORY_WRITER_PASSWORD}@127.0.0.1:15432/factory" \
     "$REPO_ROOT/crates/target/release/mambo" doctor)
 
-echo "==> [6/6] Smoke check"
+echo "==> [9/9] Smoke check"
 (cd infra/compose && ./smoke.sh)
 
 echo "OK: control plane is serving $HEAD_SHA"
