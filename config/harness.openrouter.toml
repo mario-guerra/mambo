@@ -1,0 +1,19 @@
+# Companion harness registry for full-pipeline OpenRouter runs.
+#
+# Use with:
+#   MAMBO_ROUTING_TABLE_PATH=config/routing.openrouter.toml
+#   MAMBO_HARNESS_PATH=config/harness.openrouter.toml
+#
+# Assigns all probabilistic execution stages to the pinned Claude Code
+# harness (`/v1/messages?beta=true`), which is verified verbatim against
+# OpenRouter's Anthropic-compatible Messages endpoint (including tool
+# calling, prompt caching, and reported `usage.cost`). The pinned Codex CLI
+# (`rust-v0.171.0`) emits `additional_tools` inside `/v1/responses` `input`,
+# which OpenRouter's `/api/v1/responses` schema rejects with HTTP 400.
+
+version = "harness.v1"
+
+[stages]
+code = "claude"
+fix = "claude"
+review = "claude"

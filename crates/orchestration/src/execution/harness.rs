@@ -216,4 +216,13 @@ review = "codex"
             ));
         }
     }
+
+    #[test]
+    fn shipped_openrouter_harness_registry_assigns_all_stages_to_claude() {
+        let bytes = include_bytes!("../../../../config/harness.openrouter.toml");
+        let registry = HarnessRegistry::load(bytes).unwrap();
+        for stage in ["code", "fix", "review"] {
+            assert_eq!(registry.resolve(stage), Harness::Claude);
+        }
+    }
 }

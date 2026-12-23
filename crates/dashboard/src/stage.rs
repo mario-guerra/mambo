@@ -242,18 +242,44 @@ pub(crate) fn is_deterministic(stage: &str) -> bool {
     stage_kind(stage) == Some("deterministic")
 }
 
-/// The configured harness for a probabilistic execution stage, from the
-/// embedded registry: the `[stages]` table's value when one is declared,
-/// otherwise the `codex` compatibility default (registry contract). The
-/// deterministic test stage launches no agent — `None`. Minimal line
-/// scan: comments stripped, quoted values unwrapped; registry drift
-/// degrades to the compatibility default, never an error.
+/// The configured harness for a probabilistic execution stage. Honors
+/// `MAMBO_HARNESS_PATH` when set (resolving relative paths against
+/// `MAMBO_DASHBOARD_CONFIG_ROOT` or `.`), falling back to the embedded
+/// `config/harness.v1.toml` when unset or unreadable. The deterministic
+/// `test` stage launches no agent — `None`. Minimal line scan: comments
+/// stripped, quoted values unwrapped; registry drift degrades to the
+/// `codex` compatibility default, never an error.
 pub(crate) fn harness_label(stage: &str) -> Option<String> {
     if stage_kind(stage) != Some("probabilistic") {
         return None;
     }
+    let configured = std::env::var("MAMBO_HARNESS_PATH").ok().and_then(|value| {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let path = std::path::PathBuf::from(trimmed);
+        let resolved = if path.is_relative() {
+            let root = std::env::var("MAMBO_DASHBOARD_CONFIG_ROOT")
+                .ok()
+                .map(|root| root.trim().to_owned())
+                .filter(|root| !root.is_empty())
+                .map_or_else(|| std::path::PathBuf::from("."), std::path::PathBuf::from);
+            root.join(path)
+        } else {
+            path
+        };
+        std::fs::read_to_string(resolved).ok()
+    });
+    harness_label_from_registry(stage, configured.as_deref().unwrap_or(HARNESS_REGISTRY))
+}
+
+fn harness_label_from_registry(stage: &str, registry: &str) -> Option<String> {
+    if stage_kind(stage) != Some("probabilistic") {
+        return None;
+    }
     let mut in_stages = false;
-    for line in HARNESS_REGISTRY.lines() {
+    for line in registry.lines() {
         let line = line.split('#').next().unwrap_or("").trim();
         if line.starts_with('[') {
             in_stages = line == "[stages]";
@@ -674,5 +700,20 @@ mod tests {
         let scalar = findings_view(b"42");
         assert!(!scalar.malformed);
         assert!(scalar.rows.is_empty());
+    }
+
+    #[test]
+    fn harness_label_parses_openrouter_registry_override() {
+        let openrouter_registry = include_str!("../../../config/harness.openrouter.toml");
+        for stage in ["code", "fix", "review"] {
+            assert_eq!(
+                harness_label_from_registry(stage, openrouter_registry).as_deref(),
+                Some("claude")
+            );
+        }
+        assert_eq!(
+            harness_label_from_registry("test", openrouter_registry),
+            None
+        );
     }
 }

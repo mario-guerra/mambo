@@ -112,6 +112,7 @@ services:
     environment:
       FACTORY_WRITER_DATABASE_URL: postgresql://factory_writer:${FACTORY_WRITER_PASSWORD}@postgres:5432/factory
       MAMBO_ALERTER_CONFIG_ROOT: /srv/repo
+      MAMBO_ROUTING_TABLE_PATH: ${MAMBO_ROUTING_TABLE_PATH:-}
       # Optional non-secret overrides (defaults apply when unset). The
       # webhook URL is a secret: set it only via .env, never inline here.
       MAMBO_ALERTER_CHANNEL: ${MAMBO_ALERTER_CHANNEL:-}
@@ -186,10 +187,14 @@ services:
       dockerfile: infra/compose/Dockerfile.dashboard
     environment:
       FACTORY_WRITER_DATABASE_URL: postgresql://factory_writer:${FACTORY_WRITER_PASSWORD}@postgres:5432/factory
+      MAMBO_DASHBOARD_CONFIG_ROOT: /srv/repo
+      MAMBO_HARNESS_PATH: ${MAMBO_HARNESS_PATH:-}
       # Bind all interfaces inside the container; the host publication
       # below is what stays loopback-only.
       MAMBO_DASHBOARD_BIND_ADDR: 0.0.0.0
       MAMBO_DASHBOARD_PORT: "8088"
+    volumes:
+      - ../..:/srv/repo:ro
     ports:
       - "127.0.0.1:8088:8088"
     healthcheck:

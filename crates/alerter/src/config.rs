@@ -21,6 +21,7 @@ pub const ENV_IN_FLIGHT_MAX: &str = "MAMBO_ALERTER_IN_FLIGHT_MAX";
 pub const ENV_AWAITING_RATIFICATION_MAX: &str = "MAMBO_ALERTER_AWAITING_RATIFICATION_MAX";
 pub const ENV_SPEND_WARN_FRACTION: &str = "MAMBO_ALERTER_SPEND_WARN_FRACTION";
 pub const ENV_CONFIG_ROOT: &str = "MAMBO_ALERTER_CONFIG_ROOT";
+pub const ENV_ROUTING_TABLE_PATH: &str = model_gateway::ROUTING_TABLE_PATH_ENV;
 pub const ENV_BACKUP_MANIFEST_PATH: &str = "MAMBO_ALERTER_BACKUP_MANIFEST_PATH";
 pub const ENV_BACKUP_MAX_AGE_SECS: &str = "MAMBO_ALERTER_BACKUP_MAX_AGE_SECS";
 pub const ENV_STUCK_RUN_THRESHOLD_SECS: &str = "MAMBO_ALERTER_STUCK_RUN_THRESHOLD_SECS";
@@ -79,6 +80,7 @@ pub struct Config {
     pub awaiting_ratification_max: u64,
     pub spend_warn_fraction: f64,
     pub config_root: PathBuf,
+    pub routing_table_path_override: Option<String>,
     pub backup_manifest_path: PathBuf,
     pub backup_max_age_secs: u64,
     pub stuck_run_threshold_secs: u64,
@@ -218,6 +220,7 @@ impl Config {
             awaiting_ratification_max,
             spend_warn_fraction,
             config_root: PathBuf::from(get(ENV_CONFIG_ROOT).unwrap_or(".")),
+            routing_table_path_override: get(ENV_ROUTING_TABLE_PATH).map(str::to_owned),
             backup_manifest_path: PathBuf::from(
                 get(ENV_BACKUP_MANIFEST_PATH).unwrap_or(DEFAULT_BACKUP_MANIFEST_PATH),
             ),
@@ -237,10 +240,15 @@ impl Config {
             .join(READY_MARKER_NAME)
     }
 
-    /// The versioned routing policy carrying the daily ceiling.
+    /// The versioned routing policy carrying the daily ceiling. Honors
+    /// `MAMBO_ROUTING_TABLE_PATH` when set (resolving relative paths against
+    /// `config_root` so compose and host runs share the same value).
     #[must_use]
     pub fn routing_table_path(&self) -> PathBuf {
-        self.config_root.join("config/routing.v2.toml")
+        model_gateway::RoutingTable::resolve_path(
+            &self.config_root,
+            self.routing_table_path_override.as_deref(),
+        )
     }
 
     /// Every secret value that must never reach a log line or diagnostic.
@@ -421,6 +429,38 @@ mod tests {
             vars.insert(ENV_SPEND_WARN_FRACTION.to_owned(), good.to_owned());
             assert!(Config::from_vars(&vars).is_ok(), "rejected {good}");
         }
+    }
+
+    #[test]
+    fn routing_table_path_honors_override_and_ignores_blank() {
+        let mut vars = base_vars();
+        vars.insert(ENV_CONFIG_ROOT.to_owned(), "/srv/repo".to_owned());
+        vars.insert(
+            ENV_ROUTING_TABLE_PATH.to_owned(),
+            "config/routing.openrouter.toml".to_owned(),
+        );
+        let config = Config::from_vars(&vars).unwrap();
+        assert_eq!(
+            config.routing_table_path(),
+            PathBuf::from("/srv/repo/config/routing.openrouter.toml")
+        );
+
+        vars.insert(
+            ENV_ROUTING_TABLE_PATH.to_owned(),
+            "/etc/mambo/routing.toml".to_owned(),
+        );
+        let absolute = Config::from_vars(&vars).unwrap();
+        assert_eq!(
+            absolute.routing_table_path(),
+            PathBuf::from("/etc/mambo/routing.toml")
+        );
+
+        vars.insert(ENV_ROUTING_TABLE_PATH.to_owned(), "   ".to_owned());
+        let fallback = Config::from_vars(&vars).unwrap();
+        assert_eq!(
+            fallback.routing_table_path(),
+            PathBuf::from("/srv/repo/config/routing.v2.toml")
+        );
     }
 
     #[test]

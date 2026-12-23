@@ -350,7 +350,15 @@ pub fn ensure_committed(repo_root: &Path, relative_ticket: &str) -> Result<(), S
 }
 
 pub(crate) fn planning_budget_default(repo_root: &Path) -> Result<f64, String> {
-    let path = repo_root.join("config/routing.v2.toml");
+    let override_value = std::env::var(model_gateway::ROUTING_TABLE_PATH_ENV).ok();
+    planning_budget_default_with_override(repo_root, override_value.as_deref())
+}
+
+fn planning_budget_default_with_override(
+    repo_root: &Path,
+    routing_override: Option<&str>,
+) -> Result<f64, String> {
+    let path = RoutingTable::resolve_path(repo_root, routing_override);
     let table = fs::read_to_string(&path)
         .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
     let table = RoutingTable::from_str(&table)
@@ -1069,5 +1077,31 @@ mod tests {
             render_terminal_failure_lines(&malformed, "req-9"),
             ["  full record: mambo evidence req-9"]
         );
+    }
+
+    #[test]
+    fn planning_budget_default_resolves_relative_absolute_and_blank_overrides_against_repo_root() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace repo root");
+        let default_usd = super::planning_budget_default_with_override(repo_root, None).unwrap();
+        assert_eq!(
+            super::planning_budget_default_with_override(repo_root, Some("   ")).unwrap(),
+            default_usd
+        );
+
+        let openrouter_rel = super::planning_budget_default_with_override(
+            repo_root,
+            Some("  config/routing.openrouter.toml  "),
+        )
+        .unwrap();
+        assert!((openrouter_rel - 2.0).abs() < f64::EPSILON);
+
+        let abs = repo_root.join("config/routing.openrouter.toml");
+        let openrouter_abs =
+            super::planning_budget_default_with_override(repo_root, Some(abs.to_str().unwrap()))
+                .unwrap();
+        assert!((openrouter_abs - 2.0).abs() < f64::EPSILON);
     }
 }

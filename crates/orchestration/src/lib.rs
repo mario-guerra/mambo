@@ -28,9 +28,11 @@ use decomposition::{
 };
 use evidence::telemetry::{RequestId, RequestReference, Telemetry};
 use model_gateway::{
-    ContextArtifactUsage, ContextSegment, DynamicSegment, Gateway, GatewayError, GatewayRequest,
-    NoopSpanSink, OpenAiCompatibleClient, PostgresAttributionStore, PostgresDailySpendLedger,
-    PromptAssembly, ProviderError, RoutingTable, SchemaSegment, StageBudget, StaticSegment,
+    AttributionStore, ContextArtifactUsage, ContextSegment, DailySpendLedger, DynamicSegment,
+    Gateway, GatewayError, GatewayRequest, NoopSpanSink, OPENAI_COMPATIBLE_PROVIDER,
+    OPENROUTER_PROVIDER, OpenAiCompatibleClient, PostgresAttributionStore,
+    PostgresDailySpendLedger, PromptAssembly, ProviderError, RoutingTable, SchemaSegment, SpanSink,
+    StageBudget, StaticSegment,
 };
 use planning_transcripts::{PlanningTranscriptTee, TranscribingGateway};
 use program::{
@@ -503,6 +505,39 @@ async fn landed_gateway_invoker(
 /// wrapped in the MAMBO-6-01 gateway tee: every request/response pair it
 /// carries lands in `stage_transcripts` keyed by the same
 /// `(request_id, stage_id)` the attribution rows use.
+/// Builds a [`Gateway`] attaching only the upstream clients actually referenced
+/// by `routing` (`openai-compatible` and/or `openrouter`), so OpenRouter-only
+/// tables require only `OPENROUTER_API_KEY`.
+pub(crate) fn build_gateway_for_routing(
+    routing: RoutingTable,
+    timeout: Duration,
+    store: Arc<dyn AttributionStore>,
+    spans: Arc<dyn SpanSink>,
+    ledger: Arc<dyn DailySpendLedger>,
+) -> Result<Gateway, String> {
+    let provider = if routing.uses_provider(OPENAI_COMPATIBLE_PROVIDER) {
+        Some(OpenAiCompatibleClient::from_env(timeout).map_err(|error| error.to_string())?)
+    } else {
+        None
+    };
+    let openrouter = if routing.uses_provider(OPENROUTER_PROVIDER) {
+        Some(
+            OpenAiCompatibleClient::openrouter_from_env(timeout)
+                .map_err(|error| error.to_string())?,
+        )
+    } else {
+        None
+    };
+    let gateway = match provider {
+        Some(provider) => Gateway::new(routing, provider, store, spans, ledger),
+        None => Gateway::new_without_default_provider(routing, store, spans, ledger),
+    };
+    Ok(match openrouter {
+        Some(openrouter) => gateway.with_openrouter_provider(openrouter),
+        None => gateway,
+    })
+}
+
 async fn landed_invoker_with_contract(
     invocation: &workflow::ResolvedPlanningInvocation,
     contract: &StageContract,
@@ -511,16 +546,17 @@ async fn landed_invoker_with_contract(
     prior_model_spend_usd: f64,
     artifacts: &BTreeMap<String, String>,
 ) -> Result<TranscribingGateway<LandedGatewayInvoker>, String> {
-    let routing_path = env::var("MAMBO_ROUTING_TABLE_PATH").map_or_else(
-        |_| invocation.repository_root.join("config/routing.v2.toml"),
-        Into::into,
-    );
+    let routing_path = RoutingTable::resolve_path_from_env(&invocation.repository_root);
     let routing =
         RoutingTable::from_str(&fs::read_to_string(routing_path).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
-    let provider =
-        OpenAiCompatibleClient::from_env(Duration::from_secs(contract.budgets.wall_time_seconds))
-            .map_err(|e| e.to_string())?;
+    // OpenRouter calls cannot reconcile charges on ambiguous/timed-out
+    // requests, so planning stages never retry OpenRouter transport errors.
+    let allow_transport_retry = routing
+        .route(&route_class)
+        .map_err(|e| e.to_string())?
+        .provider
+        != OPENROUTER_PROVIDER;
     let database_url = env::var("MAMBO_ATTRIBUTION_DATABASE_URL")
         .map_err(|_| "MAMBO_ATTRIBUTION_DATABASE_URL is not set".to_owned())?;
     let (client, connection) = tokio_postgres::connect(&database_url, tokio_postgres::NoTls)
@@ -539,13 +575,13 @@ async fn landed_invoker_with_contract(
     tokio::spawn(async move {
         let _ = ledger_connection.await;
     });
-    let gateway = Gateway::new(
+    let gateway = build_gateway_for_routing(
         routing,
-        provider,
+        Duration::from_secs(contract.budgets.wall_time_seconds),
         Arc::new(PostgresAttributionStore::new(client)),
         Arc::new(NoopSpanSink),
         Arc::new(PostgresDailySpendLedger::new(ledger_client)),
-    );
+    )?;
     let ceiling = invocation.request.request.budgets.cost_usd;
     let request_id = invocation.request.request.id.to_string();
     let stage_id = execution_stage_id(contract.stage_id, sequence).to_string();
@@ -567,6 +603,7 @@ async fn landed_invoker_with_contract(
         request_id,
         stage_id,
         route_class,
+        allow_transport_retry,
         budget: StageBudget {
             cost_usd: contract.budgets.cost_usd.unwrap_or(ceiling),
             wall_time_seconds: contract.budgets.wall_time_seconds,
@@ -619,11 +656,36 @@ struct LandedGatewayInvoker {
     request_id: String,
     stage_id: String,
     route_class: String,
+    allow_transport_retry: bool,
     budget: StageBudget,
     remaining_request_usd: f64,
     input_artifacts: Vec<ContextArtifactUsage>,
     stage_spend_usd: f64,
     accounting: GatewayAccounting,
+}
+
+fn invoke_with_optional_backoff<T>(
+    allow_transport_retry: bool,
+    backoffs: &[std::time::Duration],
+    mut call: impl FnMut() -> Result<T, GatewayError>,
+) -> Result<T, GatewayError> {
+    let mut backoff = backoffs.iter();
+    loop {
+        match call() {
+            Err(GatewayError::Provider(
+                error @ (ProviderError::Transport(_) | ProviderError::Timeout),
+            )) if allow_transport_retry => {
+                if let Some(delay) = backoff.next() {
+                    if !delay.is_zero() {
+                        std::thread::sleep(*delay);
+                    }
+                } else {
+                    break Err(GatewayError::Provider(error));
+                }
+            }
+            other => break other,
+        }
+    }
 }
 impl GatewayInvoker for LandedGatewayInvoker {
     fn invoke(&mut self, prompt: &str) -> Result<GatewayReply, InvocationFailure> {
@@ -671,22 +733,11 @@ impl GatewayInvoker for LandedGatewayInvoker {
         // admission, so the ADR-0006 clamp still bounds every attempt.
         // All other errors surface unchanged on first occurrence.
         let reply = tokio::task::block_in_place(|| {
-            let mut backoff = TRANSPORT_RETRY_BACKOFF.iter();
-            loop {
-                let outcome = self.handle.block_on(self.gateway.invoke(request.clone()));
-                match outcome {
-                    Err(GatewayError::Provider(
-                        error @ (ProviderError::Transport(_) | ProviderError::Timeout),
-                    )) => {
-                        if let Some(delay) = backoff.next() {
-                            std::thread::sleep(*delay);
-                        } else {
-                            break Err(GatewayError::Provider(error));
-                        }
-                    }
-                    other => break other,
-                }
-            }
+            invoke_with_optional_backoff(
+                self.allow_transport_retry,
+                &TRANSPORT_RETRY_BACKOFF,
+                || self.handle.block_on(self.gateway.invoke(request.clone())),
+            )
         });
         match reply {
             Ok(response) => {
@@ -894,5 +945,35 @@ mod tests {
             .await
             .unwrap();
         maintenance.close().await;
+    }
+
+    #[test]
+    fn planning_transport_retry_is_skipped_when_disabled_for_openrouter() {
+        let mut attempts = 0usize;
+        let zero_backoffs = [Duration::ZERO, Duration::ZERO, Duration::ZERO];
+        let err = invoke_with_optional_backoff(false, &zero_backoffs, || -> Result<(), _> {
+            attempts += 1;
+            Err(GatewayError::Provider(ProviderError::Timeout))
+        })
+        .expect_err("must fail without retry");
+        assert!(matches!(
+            err,
+            GatewayError::Provider(ProviderError::Timeout)
+        ));
+        assert_eq!(attempts, 1);
+
+        let mut retried_attempts = 0usize;
+        let err = invoke_with_optional_backoff(true, &zero_backoffs, || -> Result<(), _> {
+            retried_attempts += 1;
+            Err(GatewayError::Provider(ProviderError::Transport(
+                "reset".to_owned(),
+            )))
+        })
+        .expect_err("must exhaust retry schedule");
+        assert!(matches!(
+            err,
+            GatewayError::Provider(ProviderError::Transport(_))
+        ));
+        assert_eq!(retried_attempts, 4);
     }
 }

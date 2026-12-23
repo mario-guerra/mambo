@@ -21,9 +21,9 @@ use evidence::telemetry::{
     StageId, StageReference, Telemetry,
 };
 use model_gateway::{
-    ANTHROPIC_API_KEY_ENV, ANTHROPIC_BASE_URL_ENV, AnthropicMessagesClient, FacadeHandle, Gateway,
-    GatewaySpanEvent, InvocationSpan, OpenAiCompatibleClient, PostgresAttributionStore,
-    PostgresDailySpendLedger, RoutingTable, SpanFuture, SpanSink,
+    ANTHROPIC_API_KEY_ENV, ANTHROPIC_BASE_URL_ENV, ANTHROPIC_MESSAGES_PROVIDER,
+    AnthropicMessagesClient, FacadeHandle, GatewaySpanEvent, InvocationSpan, OPENROUTER_PROVIDER,
+    PostgresAttributionStore, PostgresDailySpendLedger, RoutingTable, SpanFuture, SpanSink,
 };
 use sandbox::load_config;
 use stage_runner::execution::{
@@ -85,10 +85,7 @@ impl ExecutionRuntime {
         }
         let repository_root = PathBuf::from(required("MAMBO_REPOSITORY_ROOT")?);
         let checkout_root = PathBuf::from(required("MAMBO_CHECKOUT_ROOT")?);
-        let routing_table_path = std::env::var("MAMBO_ROUTING_TABLE_PATH").map_or_else(
-            |_| repository_root.join("config/routing.v2.toml"),
-            Into::into,
-        );
+        let routing_table_path = RoutingTable::resolve_path_from_env(&repository_root);
         let test_commands_path = std::env::var("MAMBO_TEST_COMMANDS_PATH").map_or_else(
             |_| repository_root.join("config/test-commands.v2.toml"),
             Into::into,
@@ -98,10 +95,21 @@ impl ExecutionRuntime {
                 |_| repository_root.join("config/verification-profiles.v1.toml"),
                 Into::into,
             );
-        let harness_path = std::env::var("MAMBO_HARNESS_PATH").map_or_else(
-            |_| repository_root.join("config/harness.v1.toml"),
-            Into::into,
-        );
+        let harness_path = std::env::var("MAMBO_HARNESS_PATH")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .map_or_else(
+                || repository_root.join("config/harness.v1.toml"),
+                |path| {
+                    if path.is_relative() {
+                        repository_root.join(path)
+                    } else {
+                        path
+                    }
+                },
+            );
         let plane_a_config_path = std::env::var("MAMBO_PLANE_A_CONFIG_PATH")
             .map_or_else(|_| repository_root.join("config/plane-a.toml"), Into::into);
         let workspace_root = std::env::var("MAMBO_EXECUTION_WORKSPACE_ROOT")
@@ -535,6 +543,7 @@ impl RunnerStageDriver {
 
     async fn probabilistic_facade(
         &self,
+        stage_name: &str,
         wall_time_seconds: u64,
         span_sink: std::sync::Arc<dyn SpanSink>,
     ) -> Result<FacadeHandle, DriverFailure> {
@@ -546,9 +555,12 @@ impl RunnerStageDriver {
             .map_err(|error| tooling(format!("cannot read routing table: {error}")))?;
         let routing =
             RoutingTable::from_str(&routing_text).map_err(|error| tooling(error.to_string()))?;
-        let provider =
-            OpenAiCompatibleClient::from_env(std::time::Duration::from_secs(wall_time_seconds))
-                .map_err(|error| tooling(error.to_string()))?;
+        let harness = self
+            .runtime
+            .harness_registry()
+            .map_err(tooling)?
+            .resolve(stage_name);
+        validate_harness_provider_compatibility(stage_name, harness, &routing).map_err(tooling)?;
         let (client, connection) = tokio_postgres::connect(
             &self.runtime.attribution_database_url,
             tokio_postgres::NoTls,
@@ -570,19 +582,27 @@ impl RunnerStageDriver {
         tokio::spawn(async move {
             let _ = ledger_connection.await;
         });
-        let gateway = Gateway::new(
+        let uses_anthropic = routing.uses_provider(ANTHROPIC_MESSAGES_PROVIDER);
+        let gateway = crate::build_gateway_for_routing(
             routing,
-            provider,
+            std::time::Duration::from_secs(wall_time_seconds),
             std::sync::Arc::new(PostgresAttributionStore::new(client)),
             span_sink,
             std::sync::Arc::new(PostgresDailySpendLedger::new(ledger_client)),
-        );
-        // SALSA-3-32: when the Anthropic upstream env pair is configured,
-        // attach the Messages provider so Claude-harness stages can relay.
-        // Absent env constructs the gateway exactly as before — codex-only
-        // deployments are bit-compatible.
-        let gateway = if std::env::var(ANTHROPIC_BASE_URL_ENV).is_ok()
-            && std::env::var(ANTHROPIC_API_KEY_ENV).is_ok()
+        )
+        .map_err(tooling)?;
+        // SALSA-3-32: attach the Anthropic Messages provider only when the
+        // routing table uses `anthropic-messages` and both env vars are
+        // non-empty (blank compose pass-throughs count as unset so they never
+        // abort OpenRouter or OpenAI-only execution stages).
+        let has_nonempty_env = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .is_some_and(|value| !value.trim().is_empty())
+        };
+        let gateway = if uses_anthropic
+            && has_nonempty_env(ANTHROPIC_BASE_URL_ENV)
+            && has_nonempty_env(ANTHROPIC_API_KEY_ENV)
         {
             let anthropic = AnthropicMessagesClient::from_env(std::time::Duration::from_secs(
                 wall_time_seconds,
@@ -839,7 +859,7 @@ impl StageDriver for RunnerStageDriver {
                 None => std::sync::Arc::new(model_gateway::NoopSpanSink),
             };
             let handle = self
-                .probabilistic_facade(contract.budgets.wall_time_seconds, span_sink)
+                .probabilistic_facade(stage_name, contract.budgets.wall_time_seconds, span_sink)
                 .await?;
             let result = {
                 let mut facade =
@@ -1797,6 +1817,28 @@ async fn admission_refusal(
     })
 }
 
+/// Fails closed before provisioning or reserving daily spend if an execution
+/// stage pairs the pinned Codex CLI harness with an OpenRouter route (pinned
+/// Codex `rust-v0.171.0` emits `additional_tools` inside `/v1/responses`,
+/// which OpenRouter rejects with HTTP 400).
+fn validate_harness_provider_compatibility(
+    stage_name: &str,
+    harness: stage_runner::adapters::Harness,
+    routing: &RoutingTable,
+) -> Result<(), String> {
+    let route = routing
+        .route(stage_name)
+        .map_err(|error| error.to_string())?;
+    if harness == stage_runner::adapters::Harness::Codex && route.provider == OPENROUTER_PROVIDER {
+        return Err(format!(
+            "stage {stage_name:?} routes to provider {OPENROUTER_PROVIDER:?} with harness \"codex\", \
+             which OpenRouter /v1/responses rejects (additional_tools); set \
+             MAMBO_HARNESS_PATH=config/harness.openrouter.toml to run OpenRouter execution stages on \"claude\""
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2107,6 +2149,41 @@ mod tests {
                 .spans()
                 .iter()
                 .all(|span| span.name != "gen_ai.client.operation")
+        );
+    }
+
+    #[test]
+    fn codex_harness_with_openrouter_route_fails_closed_before_provisioning() {
+        let openrouter_routing: RoutingTable =
+            include_str!("../../../../config/routing.openrouter.toml")
+                .parse()
+                .expect("openrouter routing");
+        let err = validate_harness_provider_compatibility(
+            "review",
+            stage_runner::adapters::Harness::Codex,
+            &openrouter_routing,
+        )
+        .expect_err("Codex + OpenRouter must be refused");
+        assert!(err.contains("MAMBO_HARNESS_PATH=config/harness.openrouter.toml"));
+        assert!(
+            validate_harness_provider_compatibility(
+                "review",
+                stage_runner::adapters::Harness::Claude,
+                &openrouter_routing,
+            )
+            .is_ok()
+        );
+
+        let shipped_routing: RoutingTable = include_str!("../../../../config/routing.v2.toml")
+            .parse()
+            .expect("shipped routing");
+        assert!(
+            validate_harness_provider_compatibility(
+                "review",
+                stage_runner::adapters::Harness::Codex,
+                &shipped_routing,
+            )
+            .is_ok()
         );
     }
 }

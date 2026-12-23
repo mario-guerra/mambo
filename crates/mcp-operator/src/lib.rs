@@ -189,9 +189,20 @@ impl Operator {
             .map_err(|_| format!("{READER_URL_ENV} must name the read-only database URL"))?;
         let pool = dashboard::read_only_pool(&url)
             .map_err(|error| redact_with(&error.to_string(), std::slice::from_ref(&url)))?;
+        let checkout_root = std::env::current_dir()
+            .ok()
+            .and_then(|cwd| mambo_cli::identity_check::repository_root(&cwd).ok());
+        let config_root = checkout_root
+            .clone()
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
         let routing = std::env::var(ROUTING_TABLE_PATH_ENV)
             .ok()
-            .and_then(|path| model_gateway::RoutingTable::load(path).ok());
+            .filter(|value| !value.trim().is_empty())
+            .and_then(|value| {
+                let path =
+                    model_gateway::RoutingTable::resolve_path(&config_root, Some(value.as_str()));
+                model_gateway::RoutingTable::load(path).ok()
+            });
         // MAMBO-5-09 §2.8: the principal is mandatory and typed — the
         // server starts only with it set.
         let principal = std::env::var(PRINCIPAL_ENV).map_err(|_| {
@@ -212,12 +223,6 @@ impl Operator {
             .max_connections(2)
             .connect_lazy(&writer_url)
             .map_err(|error| redact_with(&error.to_string(), std::slice::from_ref(&writer_url)))?;
-        let checkout_root = std::env::current_dir()
-            .ok()
-            .and_then(|cwd| mambo_cli::identity_check::repository_root(&cwd).ok());
-        let config_root = checkout_root
-            .clone()
-            .unwrap_or_else(|| std::path::PathBuf::from("."));
         let config = WriteConfig {
             principal,
             verb_policy_path: config_root.join("config/operator-verbs.v1.toml"),
