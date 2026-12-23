@@ -40,7 +40,7 @@ compose_file = "infra/plane-a/docker-compose.yml"
 # local Docker daemon (execution d32e817d failed its sandbox launch);
 # rebuilt from the same Dockerfile.sandbox via build.sh — a fresh build
 # yields a new manifest digest even for identical inputs.
-reference = "127.0.0.1:5010/mambo/plane-a-sandbox@sha256:948ff2b644e2bec31cfd25733a44d88a9cca4fd5383b1498218b79fd58dea4fa"
+reference = "127.0.0.1:5010/mambo/plane-a-sandbox@sha256:e2fd918f6a9739ce4bb25f7dfcf8ca5586db92eb3807ae9d9c7c420f6160b2c5"
 
 [proxy]
 # ubuntu/squid 6.6-24.04 (mature, widely deployed forward proxy), pinned
