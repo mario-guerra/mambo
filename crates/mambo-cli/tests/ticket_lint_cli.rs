@@ -411,19 +411,66 @@ fn unresolvable_base_commit_is_reported() {
 }
 
 /// MAMBO-3-57 AC4: the MAMBO-3-46 backfill — the §0.11 operator-verified
-/// seams in machine-checkable `Cited seams:` form — parses and resolves
-/// at the enclosing repository's checked-out commit.
+/// seams in machine-checkable `Cited seams:` form — parses cleanly, passes
+/// structural ticket lint, and resolves at the historical base commit
+/// (`d0db6ac7a6d4b7d4fd2946fd09a44614652db514`) where MAMBO-3-57 pinned it
+/// (before `f1373b6` retired Restate's `ProgramDecompositionWorkflow` /
+/// `ProgramStageService`). Shallow clones (`actions/checkout` default
+/// `fetch-depth: 1`) lack that historical commit, so the `--base` check runs
+/// whenever the commit is present in git history; live `HEAD` resolution is
+/// always exercised by [`real_repo_cited_seams_lint_clean_at_head`].
 #[test]
-fn mambo_3_46_backfill_lints_clean_at_the_checked_out_base() {
+fn mambo_3_46_backfill_lints_clean_at_its_pinned_base() {
+    const BACKFILL_BASE: &str = "d0db6ac7a6d4b7d4fd2946fd09a44614652db514";
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let ticket = "docs/tickets/phase-3/MAMBO-3-46-gate-d-machine-half.md";
     let content = fs::read_to_string(repo_root.join(ticket)).expect("read MAMBO-3-46");
     let citations = contracts::ticket_lint::cited_seams(&content);
     assert_eq!(citations.len(), 7, "backfill entries parsed: {citations:?}");
-    let output = run_lint_in(&repo_root, &[ticket]);
+    let structural = contracts::ticket_lint::lint_ticket(&content);
+    assert!(
+        structural.is_empty(),
+        "MAMBO-3-46 structural lint must stay clean: {structural:?}"
+    );
+    let has_historical_base = Command::new("git")
+        .current_dir(&repo_root)
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{BACKFILL_BASE}^{{commit}}"),
+        ])
+        .output()
+        .expect("run git rev-parse")
+        .status
+        .success();
+    if has_historical_base {
+        let output = run_lint_in(&repo_root, &["--base", BACKFILL_BASE, ticket]);
+        assert!(
+            output.status.success() && output.stderr.is_empty(),
+            "MAMBO-3-46 backfill must lint clean at {BACKFILL_BASE}:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+/// Exercises real `git show HEAD:<path>` seam resolution against the
+/// enclosing repository's checked-out commit (works in both full and
+/// shallow CI clones, citing the linter's own live seams).
+#[test]
+fn real_repo_cited_seams_lint_clean_at_head() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dir = fixture_dir("real-repo-seams-head");
+    let ticket = with_cited_seams(
+        "- `crates/contracts/src/ticket_lint.rs:check_cited_seams`\n\
+         - `crates/mambo-cli/src/ticket.rs:lint_command`\n\
+         - `crates/mambo-cli/src/lib.rs`\n",
+    );
+    let path = write_fixture(&dir, "live-head-seams.md", ticket.as_bytes());
+    let output = run_lint_in(&repo_root, &[&path]);
     assert!(
         output.status.success() && output.stderr.is_empty(),
-        "MAMBO-3-46 backfill must lint clean:\n{}",
+        "live repo seams must lint clean at HEAD:\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
 }
