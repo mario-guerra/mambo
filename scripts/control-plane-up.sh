@@ -8,7 +8,7 @@
 #
 #   1. Ensure pinned host publish scanners (gitleaks, cargo-deny) are
 #      installed and on PATH (runs scripts/setup-scanners.sh if absent).
-#   2. Rebuild the host engine binary and mambo CLI at HEAD.
+#   2. Rebuild the host engine binary, mambo CLI, and mcp-operator at HEAD.
 #   3. Rebuild every code-serving compose image (intake, verify-chain,
 #      alerter, backup, dashboard).
 #   4. Bring up / recreate compose containers (reloads .env and exposes
@@ -71,15 +71,18 @@ fi
 
 if [[ "$NO_BUILD" == true ]]; then
     echo "==> [2/9] Skipping host binary build (--no-build)"
-    [[ -x "$REPO_ROOT/crates/target/release/mambo-engine" && -x "$REPO_ROOT/crates/target/release/mambo" ]] || {
+    [[ -x "$REPO_ROOT/crates/target/release/mambo-engine" \
+        && -x "$REPO_ROOT/crates/target/release/mambo" \
+        && -x "$REPO_ROOT/crates/target/release/mcp-operator" ]] || {
         echo "ERROR: --no-build requires existing release binaries; re-run without --no-build first." >&2
         exit 1
     }
     echo "==> [3/9] Skipping compose image builds (--no-build)"
 else
-    echo "==> [2/9] Building engine binary and mambo CLI at ${HEAD_SHA}"
+    echo "==> [2/9] Building mambo-engine, mambo CLI, and mcp-operator at ${HEAD_SHA}"
     (cd crates && MAMBO_BUILD_GIT_SHA="$HEAD_SHA" \
-        cargo build --release -p orchestration -p mambo-cli --bin mambo-engine --bin mambo)
+        cargo build --release -p orchestration -p mambo-cli -p mcp-operator \
+            --bin mambo-engine --bin mambo --bin mcp-operator)
 
     echo "==> [3/9] Building compose images (intake, verify-chain, alerter, backup, dashboard)"
     MAMBO_BUILD_GIT_SHA="$HEAD_SHA" "${COMPOSE[@]}" build intake verify-chain alerter backup dashboard
@@ -253,6 +256,10 @@ printf '   %sharness  %s  %s%s%s\n' "${c_muted}" "${c_reset}" "${c_cream}" "${ac
 printf '   %sdashboard%s  %shttp://127.0.0.1:8088%s\n' "${c_muted}" "${c_reset}" "${c_amber}" "${c_reset}"
 printf '   %sintake   %s  %shttp://127.0.0.1:3000%s\n' "${c_muted}" "${c_reset}" "${c_cream}" "${c_reset}"
 printf '   %sengine   %s  %s%s%s\n' "${c_muted}" "${c_reset}" "${c_cream}" "${log}" "${c_reset}"
+printf '   %sforeman  %s  %s%s/scripts/mcp-operator-launch.sh%s\n' \
+    "${c_muted}" "${c_reset}" "${c_amber}" "${REPO_ROOT}" "${c_reset}"
+printf '              %s(stdio MCP — set as agent MCP command; reconnect after rebuilds)%s\n' \
+    "${c_muted}" "${c_reset}"
 printf '   %s─────────────────────────────────────────────────────────────────────────%s\n' \
     "${c_steel}" "${c_reset}"
 
