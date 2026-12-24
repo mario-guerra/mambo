@@ -856,6 +856,43 @@ both fixes were proven in production on 2026-12-04
 ([SALSA-3-39 exit note](./reports/phase-3/SALSA-3-39-exit-note.md),
 [SALSA-3-40](./tickets/phase-3/SALSA-3-40-output-contracts-in-stage-inputs.md)).
 
+**Separate Foreman review authority from irreversible human keys.** When an
+AI coding agent acts as the factory's Foreman over MCP, forcing the human to
+manually approve Gate P (PRD), Gate D (DAG), and every routine merge puts the
+human back in the polling loop. Conversely, letting an agent lift budget
+ceilings or force-kill runs weakens governance. The clean split: declare the
+Foreman principal (`operator-agent/antigravity`) in `config/identity.v1.toml`
+with a scoped `foreman` role (`approve`, `resolve-escalation`; no `revoke`,
+no `open-pr`), expose `ratify_prd` and `ratify_dag` at `min_tier = "agent"`
+in `config/operator-verbs.v1.toml`, and keep `submit_work_budget`,
+`publish_run_real`, and `kill_run` human-tier / two-keyed. *Principle: give
+the Foreman the authority to review and advance reversible planning gates,
+and reserve human keys for budget envelopes, T3 locked surfaces, and
+irreversible actions.*
+
+**Check merge predicates against how intake actually classifies tickets.**
+`config/merge-bars.v1.toml` required `path-agreement` (`actual_tier <=
+declared_tier`) on `[bars.execution-loop.T2]`, while program member tickets
+are submitted by their `.md` path (`declared_tier = T0`) and land production
+code under `products/` (`actual_tier = T2`). That guaranteed 100% of
+product-code tickets failed `path-agreement` (`T0 -> T2`) and parked for
+manual merge approval even after passing `code`, `verify`, disjoint `review`
+(`GO`), and `test` (`PASS`). Removing `path-agreement` from `T2` while
+keeping all 9 quality/review/test/chain/budget bars and hard-pinned `T3`
+restored `sample-merge` immediately. *Principle: a merge predicate that
+structurally disagrees with intake's tier classifier silently turns sampled
+autonomy into 100% manual approval.*
+
+**Never poll a long-running pipeline with LLM turns.** Waking an AI Foreman
+on a timer to call `get_run` every 60 seconds burns a full context window per
+poll just to report "still running." Instead, ship a zero-LLM blocking CLI
+watcher (`mambo watch --json --wait-for-change <request-id>`) that polls
+Postgres inside a tiny background process and exits `0` with a compact JSON
+snapshot only when the run hits `awaiting-ratification`, `escalated`,
+`terminal`, or a state transition. The Foreman sleeps at zero tokens and
+wakes up once per real event. *Principle: push-or-block in plain code,
+reason in the LLM — polling inside an agent loop is pure token burn.*
+
 ---
 
 ## 11. If we started again: build and validate in this order
