@@ -259,7 +259,7 @@ shell = "bash -c"
         let bytes = resolve_test_command(&shipped, "mario-guerra/mambo").unwrap();
         let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let commands = value["commands"].as_array().unwrap();
-        let expected: [(&[&str], &str); 12] = [
+        let expected: [(&[&str], &str); 15] = [
             (&["cargo", "test", "--workspace"], "crates"),
             (&["npm", "ci"], "products/video-call-evaluation"),
             (&["npm", "test"], "products/video-call-evaluation"),
@@ -277,6 +277,18 @@ shell = "bash -c"
             (
                 &["npm", "run", "build"],
                 "products/video-call-evaluation-v3",
+            ),
+            (
+                &["pnpm", "run", "build"],
+                "products/video-call-evaluation-v4",
+            ),
+            (
+                &["pnpm", "run", "test"],
+                "products/video-call-evaluation-v4",
+            ),
+            (
+                &["pnpm", "run", "lint"],
+                "products/video-call-evaluation-v4",
             ),
         ];
         assert_eq!(commands.len(), expected.len());
