@@ -35,7 +35,7 @@ min_useful_output_tokens = 64
 input_usd_per_token = 0.0000012
 cached_input_usd_per_token = 0.0000003
 output_usd_per_token = 0.000004
-expected_case_usd = 0.05
+expected_case_usd = 0.03
 
 [routes.happy-gate]
 provider = "openrouter"
@@ -44,7 +44,7 @@ min_useful_output_tokens = 64
 input_usd_per_token = 0.0000012
 cached_input_usd_per_token = 0.0000003
 output_usd_per_token = 0.000004
-expected_case_usd = 0.05
+expected_case_usd = 0.03
 
 [routes.product]
 provider = "openrouter"
@@ -53,7 +53,7 @@ min_useful_output_tokens = 128
 input_usd_per_token = 0.0000001
 cached_input_usd_per_token = 0.00000008
 output_usd_per_token = 0.0000004
-expected_case_usd = 0.05
+expected_case_usd = 0.02
 
 [routes.architect]
 provider = "openrouter"
@@ -63,7 +63,7 @@ min_useful_output_tokens = 128
 input_usd_per_token = 0.0000001
 cached_input_usd_per_token = 0.00000008
 output_usd_per_token = 0.0000004
-expected_case_usd = 0.15
+expected_case_usd = 0.04
 
 [routes.revise]
 provider = "openrouter"
@@ -73,7 +73,7 @@ min_useful_output_tokens = 128
 input_usd_per_token = 0.0000001
 cached_input_usd_per_token = 0.00000008
 output_usd_per_token = 0.0000004
-expected_case_usd = 0.15
+expected_case_usd = 0.04
 
 [routes.tickets]
 provider = "openrouter"
@@ -82,7 +82,7 @@ min_useful_output_tokens = 128
 input_usd_per_token = 0.0000001
 cached_input_usd_per_token = 0.00000008
 output_usd_per_token = 0.0000004
-expected_case_usd = 0.08
+expected_case_usd = 0.03
 
 [routes.pm]
 provider = "openrouter"
@@ -91,7 +91,7 @@ min_useful_output_tokens = 128
 input_usd_per_token = 0.0000001
 cached_input_usd_per_token = 0.00000008
 output_usd_per_token = 0.0000004
-expected_case_usd = 0.08
+expected_case_usd = 0.02
 
 [routes.code]
 provider = "openrouter"
@@ -100,7 +100,7 @@ min_useful_output_tokens = 256
 input_usd_per_token = 0.0000001
 cached_input_usd_per_token = 0.00000008
 output_usd_per_token = 0.0000004
-expected_case_usd = 0.25
+expected_case_usd = 0.08
 
 [routes.fix]
 provider = "openrouter"
@@ -109,7 +109,7 @@ min_useful_output_tokens = 256
 input_usd_per_token = 0.0000001
 cached_input_usd_per_token = 0.00000008
 output_usd_per_token = 0.0000004
-expected_case_usd = 0.20
+expected_case_usd = 0.06
 
 [routes.review]
 provider = "openrouter"
@@ -118,5 +118,5 @@ min_useful_output_tokens = 128
 input_usd_per_token = 0.0000012
 cached_input_usd_per_token = 0.0000003
 output_usd_per_token = 0.000004
-expected_case_usd = 0.15
+expected_case_usd = 0.06
 
