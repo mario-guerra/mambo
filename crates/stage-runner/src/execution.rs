@@ -2533,6 +2533,20 @@ fn run_verify_guards(
         }
     }
 
+    // Toolchain pin-skew guard (Layer 3): every changed/added package.json
+    // must match the Plane A sandbox's baked package manager and offline
+    // Playwright browser revision.
+    let toolchain = sandbox::committed_toolchain();
+    for path in &touched {
+        if path.rsplit('/').next() == Some("package.json")
+            && let Ok(content) = fs::read_to_string(workspace.join(path))
+        {
+            findings.extend(verify_guards::package_json_toolchain_findings(
+                path, &content, &toolchain,
+            ));
+        }
+    }
+
     // Report-evidence lint: validity of every declared fixture the patch
     // touches (the nearest ancestor directory carrying a declaration).
     let mut fixture_dirs: BTreeSet<String> = BTreeSet::new();
@@ -2621,6 +2635,81 @@ fn run_verify_guards(
             &candidate_full,
         ));
         inventory_runs = runs.into();
+    }
+
+    // Candidate test-command self-test (Layer 2): if the candidate diff
+    // modifies `config/test-commands.v2.toml`, execute every newly added
+    // command inside the live sandbox BEFORE verify can pass so a broken
+    // registration (missing binary, missing install step, broken script)
+    // can never merge onto main and poison subsequent tickets.
+    if touched.contains("config/test-commands.v2.toml") {
+        let base_tc = gitops::show_file(
+            workspace,
+            &request.pinned_base,
+            "config/test-commands.v2.toml",
+        )
+        .map_err(|error| {
+            tooling(format!(
+                "verify guard base test-commands read failed: {error}"
+            ))
+        })?
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+        match fs::read_to_string(workspace.join("config/test-commands.v2.toml")) {
+            Ok(candidate_tc) => {
+                match verify_guards::added_test_commands(base_tc.as_deref(), &candidate_tc) {
+                    Ok(added) => {
+                        for cmd in added {
+                            let run = run_guard_command(deps, container, &cmd, deadline)?;
+                            let ok = run.success;
+                            let exit_label = run.exit_code.map_or_else(
+                                || "a signal".to_owned(),
+                                |code| format!("exit code {code}"),
+                            );
+                            let stderr_tail = String::from_utf8_lossy(&run.stderr);
+                            let stderr_snippet: String = stderr_tail
+                                .lines()
+                                .rev()
+                                .take(5)
+                                .collect::<Vec<_>>()
+                                .into_iter()
+                                .rev()
+                                .collect::<Vec<_>>()
+                                .join(" | ");
+                            inventory_runs.push(run);
+                            if !ok {
+                                findings.push(verify_guards::GuardFinding::at(
+                                    verify_guards::CANDIDATE_TEST_COMMANDS_RULE,
+                                    "config/test-commands.v2.toml",
+                                    None,
+                                    format!(
+                                        "newly registered test command {:?} in {:?} failed in the \
+                                         Plane A sandbox with {exit_label}: {stderr_snippet}",
+                                        cmd.argv, cmd.cwd
+                                    ),
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                    Err(reason) => {
+                        findings.push(verify_guards::GuardFinding::at(
+                            verify_guards::CANDIDATE_TEST_COMMANDS_RULE,
+                            "config/test-commands.v2.toml",
+                            None,
+                            reason,
+                        ));
+                    }
+                }
+            }
+            Err(error) => {
+                findings.push(verify_guards::GuardFinding::at(
+                    verify_guards::CANDIDATE_TEST_COMMANDS_RULE,
+                    "config/test-commands.v2.toml",
+                    None,
+                    format!("cannot read candidate config/test-commands.v2.toml: {error}"),
+                ));
+            }
+        }
     }
 
     Ok((findings, inventory_runs))

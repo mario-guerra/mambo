@@ -24,6 +24,45 @@ pub struct SandboxConfig {
     proxy: ProxyConfig,
     stage_allowlists: BTreeMap<String, DomainAllowlist>,
     gateway_sandbox_host: Option<String>,
+    toolchain: Option<ToolchainConfig>,
+}
+
+/// Authoritative manifest of binaries and pinned versions baked into the
+/// Plane A sandbox image (`[toolchain]` in `config/plane-a.toml`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolchainConfig {
+    pub rustc: String,
+    pub node: String,
+    pub pnpm: String,
+    pub playwright: String,
+    pub available_commands: Vec<String>,
+    pub unavailable_tools: Vec<String>,
+}
+
+impl ToolchainConfig {
+    /// Deterministic prompt block injected into planning stages (`architect`,
+    /// `tickets`, program decomposition) so plans and tickets never pick
+    /// tools or browser revisions absent from the offline Plane A sandbox.
+    #[must_use]
+    pub fn planning_prompt_block(&self) -> String {
+        format!(
+            "\n\nPLANE A SANDBOX TOOLCHAIN (authoritative; verified at image build time):\n\
+             - Installed runtimes and exact pins: rustc {rustc}, node {node}, npm (bundled with node), \
+             pnpm {pnpm}, playwright {playwright} (offline Chromium revision is keyed to playwright {playwright} — \
+             any JS/TS product using Playwright MUST pin `@playwright/test` and `playwright` to exactly `{playwright}`).\n\
+             - Available commands on PATH (both login shells and shell-free `docker exec` test stages): {avail}.\n\
+             - NOT installed (do NOT require in tickets, package.json, or test-commands.v2.toml): {unavail}.\n\
+             - Any JS/TS product registered in `config/test-commands.v2.toml` MUST include its deterministic install step \
+             (`[\"npm\", \"ci\"]` or `[\"pnpm\", \"install\", \"--frozen-lockfile\"]`) BEFORE `build`/`test`/`lint` commands, \
+             because clean test checkouts do not commit `node_modules`.",
+            rustc = self.rustc,
+            node = self.node,
+            pnpm = self.pnpm,
+            playwright = self.playwright,
+            avail = self.available_commands.join(", "),
+            unavail = self.unavailable_tools.join(", "),
+        )
+    }
 }
 
 /// The container-visible model-gateway endpoint for a stage that holds a
@@ -132,6 +171,23 @@ impl SandboxConfig {
     pub fn gateway_sandbox_host(&self) -> Option<&str> {
         self.gateway_sandbox_host.as_deref()
     }
+
+    /// Authoritative Plane A sandbox toolchain manifest from `[toolchain]`.
+    #[must_use]
+    pub fn toolchain(&self) -> Option<&ToolchainConfig> {
+        self.toolchain.as_ref()
+    }
+}
+
+/// Returns the `[toolchain]` manifest parsed from the committed
+/// `config/plane-a.toml` (validated by unit tests in this crate).
+#[must_use]
+pub fn committed_toolchain() -> ToolchainConfig {
+    let source = include_str!("../../../config/plane-a.toml");
+    parse_config(source, Path::new("."))
+        .expect("committed config/plane-a.toml must parse")
+        .toolchain
+        .expect("committed config/plane-a.toml must carry [toolchain]")
 }
 
 /// Load and validate `config/plane-a.toml`. Fail-closed: missing or
@@ -172,6 +228,7 @@ pub(crate) fn parse_config(source: &str, base: &Path) -> Result<SandboxConfig, S
             "proxy",
             "stage_allowlists",
             "gateway",
+            "toolchain",
         ],
         "top level",
     )?;
@@ -291,6 +348,59 @@ pub(crate) fn parse_config(source: &str, base: &Path) -> Result<SandboxConfig, S
         }
     };
 
+    let toolchain = match table.get("toolchain") {
+        None => None,
+        Some(value) => {
+            let tc = value.as_table().ok_or_else(|| {
+                SandboxError::InvalidConfig("toolchain must be a table".to_owned())
+            })?;
+            reject_unknown_keys(
+                tc,
+                &[
+                    "rustc",
+                    "node",
+                    "pnpm",
+                    "playwright",
+                    "available_commands",
+                    "unavailable_tools",
+                ],
+                "toolchain",
+            )?;
+            let parse_nonempty_list = |key: &str| -> Result<Vec<String>, SandboxError> {
+                let items = tc.get(key).and_then(toml::Value::as_array).ok_or_else(|| {
+                    SandboxError::InvalidConfig(format!("toolchain.{key} must be an array"))
+                })?;
+                if items.is_empty() {
+                    return Err(SandboxError::InvalidConfig(format!(
+                        "toolchain.{key} must not be empty"
+                    )));
+                }
+                items
+                    .iter()
+                    .map(|item| {
+                        item.as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                            .ok_or_else(|| {
+                                SandboxError::InvalidConfig(format!(
+                                    "toolchain.{key} entries must be non-empty strings"
+                                ))
+                            })
+                    })
+                    .collect()
+            };
+            Some(ToolchainConfig {
+                rustc: required_string(tc, "rustc", "toolchain")?.to_owned(),
+                node: required_string(tc, "node", "toolchain")?.to_owned(),
+                pnpm: required_string(tc, "pnpm", "toolchain")?.to_owned(),
+                playwright: required_string(tc, "playwright", "toolchain")?.to_owned(),
+                available_commands: parse_nonempty_list("available_commands")?,
+                unavailable_tools: parse_nonempty_list("unavailable_tools")?,
+            })
+        }
+    };
+
     Ok(SandboxConfig {
         version,
         sandbox_image,
@@ -306,6 +416,7 @@ pub(crate) fn parse_config(source: &str, base: &Path) -> Result<SandboxConfig, S
         },
         stage_allowlists,
         gateway_sandbox_host,
+        toolchain,
     })
 }
 
@@ -536,6 +647,14 @@ sandbox_host = "host.docker.internal"
                     .is_empty()
             );
         }
+        let tc = config
+            .toolchain()
+            .expect("committed config/plane-a.toml must declare [toolchain]");
+        assert_eq!(tc.pnpm, "10.34.10");
+        assert_eq!(tc.playwright, "1.65.2");
+        assert!(tc.available_commands.iter().any(|c| c == "pnpm"));
+        assert!(tc.unavailable_tools.iter().any(|c| c == "bun"));
+        assert!(tc.planning_prompt_block().contains("playwright 1.65.2"));
     }
 
     #[test]

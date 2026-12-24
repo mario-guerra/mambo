@@ -162,6 +162,29 @@ docker image inspect "${PINNED_REFERENCE}" >/dev/null || {
     exit 1
 }
 
+echo "==> verifying [toolchain] pins in config/plane-a.toml against built image"
+read_toolchain_pin() {
+    awk -v key="$1" '
+        /^\[toolchain\]/ { in_tc = 1; next }
+        /^\[/ { in_tc = 0 }
+        in_tc && $0 ~ "^" key "[[:space:]]*=" {
+            sub(/^[^"]*"/, ""); sub(/".*$/, ""); print; exit
+        }
+    ' "${CONFIG}"
+}
+TC_RUSTC="$(read_toolchain_pin rustc)"
+TC_NODE="$(read_toolchain_pin node)"
+TC_PNPM="$(read_toolchain_pin pnpm)"
+TC_PLAYWRIGHT="$(read_toolchain_pin playwright)"
+docker run --rm --entrypoint /bin/sh "${PINNED_REFERENCE}" -c "
+    set -eu
+    [ \"\$(rustc --version | awk '{print \$2}')\" = \"${TC_RUSTC}\" ] || { echo \"rustc mismatch: \$(rustc --version) vs ${TC_RUSTC}\" >&2; exit 1; }
+    [ \"\$(node --version)\" = \"v${TC_NODE}\" ] || { echo \"node mismatch: \$(node --version) vs v${TC_NODE}\" >&2; exit 1; }
+    [ \"\$(pnpm --version)\" = \"${TC_PNPM}\" ] || { echo \"pnpm mismatch: \$(pnpm --version) vs ${TC_PNPM}\" >&2; exit 1; }
+    [ \"\$(playwright --version)\" = \"Version ${TC_PLAYWRIGHT}\" ] || { echo \"playwright mismatch: \$(playwright --version) vs Version ${TC_PLAYWRIGHT}\" >&2; exit 1; }
+"
+echo "    toolchain pins verified: rustc=${TC_RUSTC} node=${TC_NODE} pnpm=${TC_PNPM} playwright=${TC_PLAYWRIGHT}"
+
 echo "==> capping build cache (gap #40: unbounded cache crashed the VM)"
 docker builder prune --force --keep-storage "${PLANE_A_BUILD_CACHE_CAP:-4GB}" | tail -n 1
 

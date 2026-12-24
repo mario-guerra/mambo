@@ -111,3 +111,17 @@ verify = ["crates.io", "index.crates.io", "static.crates.io", "registry.npmjs.or
 # hold a facade lease. Missing or empty value fails leased stages closed.
 [gateway]
 sandbox_host = "host.docker.internal"
+
+# Authoritative manifest of tools and pinned versions baked into
+# infra/plane-a/Dockerfile.sandbox. Verified against the built image by
+# infra/plane-a/build.sh, injected into planning prompts (architect,
+# tickets, program decomposition), and enforced by verify pin-skew guards
+# so planners and candidate diffs cannot reference absent binaries or
+# mismatched offline browser revisions.
+[toolchain]
+rustc = "1.100.0"
+node = "26.14.0"
+pnpm = "10.34.10"
+playwright = "1.65.2"
+available_commands = ["cargo", "rustc", "rustfmt", "node", "npm", "npx", "pnpm", "pnpx", "playwright", "postgres", "psql", "git"]
+unavailable_tools = ["bun", "yarn", "corepack", "docker", "python", "uv", "poetry"]

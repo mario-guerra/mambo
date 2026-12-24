@@ -26,7 +26,7 @@ mod workspace;
 
 pub use config::{
     DomainAllowlist, EXECUTION_STAGE_NAMES, GatewayEndpoint, ProxyConfig, SUPPORTED_CONFIG_VERSION,
-    SandboxConfig, allowlist_for, load_config,
+    SandboxConfig, ToolchainConfig, allowlist_for, committed_toolchain, load_config,
 };
 pub use error::SandboxError;
 pub use lifecycle::{

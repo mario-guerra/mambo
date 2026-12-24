@@ -48,6 +48,14 @@ pub const HARNESS_SPEC_RULE: &str = "harness-spec";
 /// Guard rule id (MAMBO-3-58): a `pub` item of a shipped skeleton that
 /// the candidate dropped or re-signed without authorization.
 pub const SKELETON_SURFACE_RULE: &str = "skeleton-surface";
+/// Guard rule id: a candidate `config/test-commands.v2.toml` edit registered
+/// a command that fails inside the live Plane A sandbox (missing binary,
+/// missing install step, or failing script).
+pub const CANDIDATE_TEST_COMMANDS_RULE: &str = "candidate-test-commands";
+/// Guard rule id: a changed `package.json` declares a package manager absent
+/// from the Plane A sandbox or a Playwright version skewed from the baked
+/// offline browser revision.
+pub const TOOLCHAIN_PIN_RULE: &str = "toolchain-pin";
 
 /// One machine-readable guard finding, recorded verbatim in
 /// `verify-report.v1` (`guard_findings`). Any finding fails the stage.
@@ -798,6 +806,150 @@ pub fn skeleton_surface_findings(
     findings
 }
 
+// ---------------------------------------------------------------------------
+// Candidate test-commands.v2.toml diff extractor (Layer 2) & package.json
+// toolchain pin-skew guard (Layer 3)
+// ---------------------------------------------------------------------------
+
+fn parse_registry_commands(source: &str) -> Result<Vec<TestCommand>, String> {
+    let doc: toml::Value =
+        toml::from_str(source).map_err(|error| format!("invalid TOML: {error}"))?;
+    let repos = doc
+        .get("repositories")
+        .and_then(toml::Value::as_table)
+        .ok_or_else(|| "missing [repositories] table".to_owned())?;
+    let mut commands = Vec::new();
+    for (repo_name, repo_val) in repos {
+        let entries = repo_val
+            .get("commands")
+            .and_then(toml::Value::as_array)
+            .ok_or_else(|| format!("repositories.{repo_name} missing commands array"))?;
+        for entry in entries {
+            let argv_vals = entry
+                .get("argv")
+                .and_then(toml::Value::as_array)
+                .ok_or_else(|| format!("repositories.{repo_name} command missing argv array"))?;
+            let argv: Vec<String> = argv_vals
+                .iter()
+                .map(|v| {
+                    v.as_str().map(ToOwned::to_owned).ok_or_else(|| {
+                        format!("repositories.{repo_name} argv entries must be strings")
+                    })
+                })
+                .collect::<Result<_, _>>()?;
+            if argv.is_empty() {
+                return Err(format!("repositories.{repo_name} command has empty argv"));
+            }
+            let cwd = entry
+                .get("cwd")
+                .and_then(toml::Value::as_str)
+                .ok_or_else(|| format!("repositories.{repo_name} command missing cwd string"))?
+                .to_owned();
+            commands.push(TestCommand { argv, cwd });
+        }
+    }
+    Ok(commands)
+}
+
+/// Returns every `{argv, cwd}` command present in `candidate_toml` that was
+/// not already registered in `base_toml`, preserving candidate declaration
+/// order so newly added install steps run before build/test/lint steps.
+pub fn added_test_commands(
+    base_toml: Option<&str>,
+    candidate_toml: &str,
+) -> Result<Vec<TestCommand>, String> {
+    let candidate = parse_registry_commands(candidate_toml)?;
+    let base = match base_toml {
+        Some(text) => parse_registry_commands(text).unwrap_or_default(),
+        None => Vec::new(),
+    };
+    Ok(candidate
+        .into_iter()
+        .filter(|cmd| !base.contains(cmd))
+        .collect())
+}
+
+/// Checks a changed/added `package.json` against the authoritative Plane A
+/// sandbox `[toolchain]` manifest:
+/// - `packageManager` must not name an unavailable tool (e.g. `bun`, `yarn`)
+///   and, when naming `pnpm@<ver>`, must match the sandbox's pinned `pnpm`.
+/// - `playwright` and `@playwright/test` in `dependencies`/`devDependencies`
+///   must match the sandbox's baked `playwright` browser revision.
+#[must_use]
+pub fn package_json_toolchain_findings(
+    path: &str,
+    content: &str,
+    toolchain: &sandbox::ToolchainConfig,
+) -> Vec<GuardFinding> {
+    let Ok(doc) = serde_json::from_str::<serde_json::Value>(content) else {
+        return vec![GuardFinding::at(
+            TOOLCHAIN_PIN_RULE,
+            path,
+            None,
+            "package.json is not valid JSON".to_owned(),
+        )];
+    };
+    let mut findings = Vec::new();
+    if let Some(pm) = doc
+        .get("packageManager")
+        .and_then(serde_json::Value::as_str)
+    {
+        let (tool, version) = pm.split_once('@').map_or((pm, None), |(t, v)| (t, Some(v)));
+        let tool = tool.trim();
+        if toolchain.unavailable_tools.iter().any(|u| u == tool) {
+            findings.push(GuardFinding::at(
+                TOOLCHAIN_PIN_RULE,
+                path,
+                None,
+                format!(
+                    "packageManager {pm:?} requires {tool:?}, which is not installed in the \
+                     Plane A sandbox (available: {})",
+                    toolchain.available_commands.join(", ")
+                ),
+            ));
+        } else if tool == "pnpm"
+            && let Some(ver) = version.map(str::trim)
+            && ver != toolchain.pnpm
+        {
+            findings.push(GuardFinding::at(
+                TOOLCHAIN_PIN_RULE,
+                path,
+                None,
+                format!(
+                    "packageManager {pm:?} pins pnpm {ver}, but the Plane A sandbox pins \
+                     pnpm {}; align to \"pnpm@{}\"",
+                    toolchain.pnpm, toolchain.pnpm
+                ),
+            ));
+        }
+    }
+    for section in ["dependencies", "devDependencies"] {
+        let Some(deps) = doc.get(section).and_then(serde_json::Value::as_object) else {
+            continue;
+        };
+        for pkg in ["playwright", "@playwright/test"] {
+            let Some(raw) = deps.get(pkg).and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let normalized = raw.trim().trim_start_matches(['^', '~']);
+            if normalized != toolchain.playwright {
+                findings.push(GuardFinding::at(
+                    TOOLCHAIN_PIN_RULE,
+                    path,
+                    None,
+                    format!(
+                        "{section}.{pkg} is {raw:?}, but the Plane A sandbox bakes offline \
+                         Chromium for playwright {}; pin it to {:?} so offline browser tests \
+                         resolve the installed browser",
+                        toolchain.playwright, toolchain.playwright
+                    ),
+                ));
+            }
+        }
+    }
+    findings
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1411,6 +1563,71 @@ pub fn build(size: u8, label: &str) -> Widget {\n\
         assert!(
             skeleton_surface_findings(&BTreeMap::new(), &BTreeMap::new(), &BTreeSet::new())
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn added_test_commands_returns_only_new_entries_in_order() {
+        let base = r#"
+version = "test-commands.v2"
+
+[[repositories."org/repo".commands]]
+argv = ["cargo", "test", "--workspace"]
+cwd = "crates"
+"#;
+        let candidate = r#"
+version = "test-commands.v2"
+
+[[repositories."org/repo".commands]]
+argv = ["cargo", "test", "--workspace"]
+cwd = "crates"
+
+[[repositories."org/repo".commands]]
+argv = ["pnpm", "install", "--frozen-lockfile"]
+cwd = "products/app"
+
+[[repositories."org/repo".commands]]
+argv = ["pnpm", "run", "test"]
+cwd = "products/app"
+"#;
+        let added = super::added_test_commands(Some(base), candidate).expect("parses");
+        assert_eq!(added.len(), 2);
+        assert_eq!(added[0].argv, vec!["pnpm", "install", "--frozen-lockfile"]);
+        assert_eq!(added[0].cwd, "products/app");
+        assert_eq!(added[1].argv, vec!["pnpm", "run", "test"]);
+    }
+
+    #[test]
+    fn package_json_toolchain_findings_catches_playwright_skew_and_unavailable_managers() {
+        let tc = sandbox::committed_toolchain();
+        let good = r#"{
+            "name": "demo",
+            "packageManager": "pnpm@10.34.10",
+            "devDependencies": {
+                "@playwright/test": "1.65.2"
+            }
+        }"#;
+        assert!(
+            super::package_json_toolchain_findings("products/demo/package.json", good, &tc)
+                .is_empty()
+        );
+
+        let skewed = r#"{
+            "name": "demo",
+            "packageManager": "bun@1.1.0",
+            "devDependencies": {
+                "@playwright/test": "1.66.1"
+            }
+        }"#;
+        let findings =
+            super::package_json_toolchain_findings("products/demo/package.json", skewed, &tc);
+        assert_eq!(findings.len(), 2, "{findings:?}");
+        assert!(findings.iter().all(|f| f.rule == super::TOOLCHAIN_PIN_RULE));
+        assert!(findings.iter().any(|f| f.message.contains("bun")));
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.message.contains("1.66.1") && f.message.contains("1.65.2"))
         );
     }
 }

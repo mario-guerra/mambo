@@ -284,7 +284,8 @@ pub fn decomposition_instruction(
          edit, or remove entries in one of these files (for example wiring new \
          deterministic test commands), the ticket MUST carry that block naming \
          each such file; a ticket that demands a surface edit without declaring \
-         it is undeliverable as written."
+         it is undeliverable as written.{}",
+        sandbox::committed_toolchain().planning_prompt_block()
     );
     if !named_invariants.is_empty() {
         let invariant_block = named_invariants

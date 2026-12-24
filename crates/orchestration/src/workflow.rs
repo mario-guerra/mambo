@@ -916,7 +916,8 @@ fn tickets_grammar_instruction(parent: &str) -> String {
          - Emit one ticket member per user-meaningful, independently verifiable feature, including wiring into product entry points.\n\
          - Each member begins `# {parent}-<FEATURE>: <feature title>` and contains exactly these required sections: `## Deliverable paths` with one or more `- path` entries; `## Seams` with `### Provides` and `### Consumes`, each containing named declarations of the form `- name: description`; and `## Bar intents` with at least one `- intent` behavior statement.\n\
          - Bar intents are operator-ratified behavior intents, not executable probe scripts; probe authorship belongs to the feature session.\n\
-         - Declare explicit paths the feature creates or modifies, and all cross-module interfaces it provides and consumes. Empty or malformed sections are refused fail-closed."
+         - Declare explicit paths the feature creates or modifies, and all cross-module interfaces it provides and consumes. Empty or malformed sections are refused fail-closed.{}",
+        sandbox::committed_toolchain().planning_prompt_block()
     )
 }
 
@@ -1186,6 +1187,9 @@ pub async fn execute_stage<G: AccountedGatewayInvoker>(
                 run_tickets_with_grammar_repair(&config, &contract, parent, gateway, &mut emitter)?
             } else {
                 let instruction = match request.name {
+                    StageName::Architect => {
+                        Some(sandbox::committed_toolchain().planning_prompt_block())
+                    }
                     StageName::Critique => Some(critique_clarification_instruction()),
                     StageName::Product => request
                         .invocation
