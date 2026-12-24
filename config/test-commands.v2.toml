@@ -109,6 +109,10 @@ cwd = "products/video-call-evaluation-v3"
 # or downloads a browser.
 
 [[repositories."mario-guerra/mambo".commands]]
+argv = ["pnpm", "install", "--frozen-lockfile"]
+cwd = "products/video-call-evaluation-v4"
+
+[[repositories."mario-guerra/mambo".commands]]
 argv = ["pnpm", "run", "build"]
 cwd = "products/video-call-evaluation-v4"
 
