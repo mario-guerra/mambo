@@ -263,10 +263,20 @@ printf '   %sengine   %s  %s%s%s\n' "${c_muted}" "${c_reset}" "${c_cream}" "${lo
 printf '   %s─────────────────────────────────────────────────────────────────────────%s\n' \
     "${c_steel}" "${c_reset}"
 printf '\n'
+scanner_path_prefix=""
+for bin in gitleaks cargo-deny; do
+    bin_dir="$(dirname "$(command -v "$bin")")"
+    case ":$scanner_path_prefix:" in
+        *":$bin_dir:"*) ;;
+        *) scanner_path_prefix="${scanner_path_prefix:+${scanner_path_prefix}:}${bin_dir}" ;;
+    esac
+done
 printf '   %sNEXT MOVES (one-time host setup)%s\n' "${c_amber_hi}" "${c_reset}"
-printf '   %s1. Put `mambo` on your PATH and export FACTORY_WRITER_DATABASE_URL%s\n' "${c_cream}" "${c_reset}"
+printf '   %s1. Add `mambo` + scanners to PATH and export required host env vars%s\n' "${c_cream}" "${c_reset}"
 printf '      %s(add to ~/.zshrc or ~/.bashrc, or paste into your current shell):%s\n' "${c_muted}" "${c_reset}"
-printf '      %sexport PATH="%s/crates/target/release:$PATH"%s\n' \
+printf '      %sexport PATH="%s/crates/target/release:%s:$PATH"%s\n' \
+    "${c_amber}" "${REPO_ROOT}" "${scanner_path_prefix}" "${c_reset}"
+printf '      %sexport MAMBO_LOCAL_PUBLISH_REPO="%s"%s\n' \
     "${c_amber}" "${REPO_ROOT}" "${c_reset}"
 printf '      %sexport FACTORY_WRITER_DATABASE_URL="postgres://factory_writer:$(. "%s/infra/compose/.env" && printf %%s "$FACTORY_WRITER_PASSWORD")@127.0.0.1:15432/factory"%s\n' \
     "${c_amber}" "${REPO_ROOT}" "${c_reset}"
