@@ -85,7 +85,11 @@ else
             --bin mambo-engine --bin mambo --bin mcp-operator)
 
     echo "==> [3/9] Building compose images (intake, verify-chain, alerter, backup, dashboard)"
-    MAMBO_BUILD_GIT_SHA="$HEAD_SHA" "${COMPOSE[@]}" build intake verify-chain alerter backup dashboard
+    # Cap concurrent Rust release builds inside the Docker VM so 5 simultaneous
+    # rustc invocations don't starve VM CPU/RAM or trip Docker Desktop's fs watchdog.
+    COMPOSE_PARALLEL_LIMIT="${MAMBO_COMPOSE_PARALLEL_LIMIT:-2}" \
+        MAMBO_BUILD_GIT_SHA="$HEAD_SHA" \
+        "${COMPOSE[@]}" build intake verify-chain alerter backup dashboard
 fi
 
 echo "==> [4/9] Recreating containers (loads current .env)"

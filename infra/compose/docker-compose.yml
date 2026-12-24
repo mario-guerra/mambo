@@ -52,7 +52,10 @@ services:
       # SALSA-3-12: durable admission records via the runtime writer role.
       FACTORY_WRITER_DATABASE_URL: postgresql://factory_writer:${FACTORY_WRITER_PASSWORD}@postgres:5432/factory
     volumes:
-      - ../..:/srv/repo:ro
+      # Mount only .git and .lockedfiles — never the whole repo root, so host
+      # Cargo target/ churn cannot flood Docker Desktop's FSEvents bridge.
+      - ../../.git:/srv/repo/.git:ro
+      - ../../.lockedfiles:/srv/repo/.lockedfiles:ro
     ports:
       - "127.0.0.1:3000:3000"
     healthcheck:
@@ -129,7 +132,8 @@ services:
       # database URL above; the Restate introspection hook is retired.
       MAMBO_ALERTER_STUCK_RUN_THRESHOLD_SECS: ${MAMBO_ALERTER_STUCK_RUN_THRESHOLD_SECS:-}
     volumes:
-      - ../..:/srv/repo:ro
+      # Mount only config/ — avoids watching host crates/target/ over VirtioFS.
+      - ../../config:/srv/repo/config:ro
       - alerter-alerts:/var/lib/mambo/alerts
       # Read-only view of the off-VM backup directory (SALSA-3-23): the
       # staleness check consumes manifest.jsonl, never writes to it.
@@ -194,7 +198,8 @@ services:
       MAMBO_DASHBOARD_BIND_ADDR: 0.0.0.0
       MAMBO_DASHBOARD_PORT: "8088"
     volumes:
-      - ../..:/srv/repo:ro
+      # Mount only config/ — avoids watching host crates/target/ over VirtioFS.
+      - ../../config:/srv/repo/config:ro
     ports:
       - "127.0.0.1:8088:8088"
     healthcheck:
