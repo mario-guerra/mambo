@@ -50,6 +50,9 @@ echo $$ > "$LOG_DIR/auto-advance.pid"
 export FACTORY_WRITER_DATABASE_URL="postgres://factory_writer:${FACTORY_WRITER_PASSWORD}@127.0.0.1:15432/factory"
 export MAMBO_OPERATOR_PRINCIPAL="${MAMBO_OPERATOR_PRINCIPAL:-operator/mario-guerra}"
 export MAMBO_LOCAL_PUBLISH_REPO="${MAMBO_LOCAL_PUBLISH_REPO:-$REPO_ROOT}"
+for scanner_dir in "$HOME/.mambo-scanners"/*/; do
+  [[ -d "$scanner_dir" ]] && export PATH="${scanner_dir%/}:$PATH"
+done
 
 log() { echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') $*" >> "$LOG"; }
 
