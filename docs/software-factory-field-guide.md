@@ -417,6 +417,38 @@ repeatability. Audit it for hidden concurrency (temp-file execs, port
 grabs, shared state) the moment it disagrees with a review GO — a flake in
 the trusted gate silently converts your strongest signal into noise.*
 
+**Two individually-tested linters can compose into an empty solution space.**
+During the first live OpenRouter program rehearsal (`MAMBO-E-03`), `prd-lint`
+(`PRD005`) required compiled-epic invariants to use zero-padded IDs
+(`INV-01`..`INV-09`), while `ticket-lint` (`TKT018`) rejected any leading
+zero. That made it mathematically impossible for any ticket to cover
+`INV-01`..`INV-09`: stamping `INV-01` failed `TKT018`, while stamping
+`INV-1` failed `INV001`/`INV002`. In the same run, `ticket-lint`'s
+deliverable-path map (`TKT015`) recognized `crates/` and `site/` but not
+`products/`, rejecting all 77 files of the new product workspace. Each linter
+had green unit tests in isolation; together they burned three decomposition
+attempts ($0.094 across 9 calls) and escalated at `decomposition-lint` with
+102 defects — 99 of them structurally unsolvable. The fix: align
+`ticket-lint`'s invariant-ID grammar with `PRD005` while keeping exact-string
+matching (no fuzzy normalization), map `products/` to the TypeScript profile,
+and ship a deterministic cross-stage satisfiability test
+(`compiled_epic_prd_to_decomposition_lint_is_satisfiable`) proving a
+`prd-lint`-clean epic passes both `decomposition-lint` and Gate D.
+*Principle: unit-testing each gate in isolation never proves the pipeline is
+satisfiable. Whenever stage A's output feeds stage B's validator, add a
+cross-stage satisfiability test proving at least one valid artifact clears
+both.*
+
+**Don't retry an LLM against a missing factory config.** In that same
+`MAMBO-E-03` failure, the `tickets` stage burned all three self-lint attempts
+asking the model to fix `TKT015` ("maps to no registered verification
+profile") — a repository-configuration gap no model edit could ever resolve.
+The fix: detect unfixable config defects in the self-lint loop and escalate
+on attempt 1, reserving retries for model-fixable defects. *Principle:
+bounded retries only help when the actor being retried owns the broken
+constraint; retrying a model against a factory-config defect burns budget
+and obscures the root cause.*
+
 ---
 
 ## 5. Budget & spend controls
@@ -649,6 +681,19 @@ other, or add a CI check that fails on divergence.*
 **Normative text needs a single authority.** Where prose summarizes a
 machine-readable source, say explicitly that the prose carries no authority
 of its own, and let a committed test keep the two in sync.
+
+**Every deterministic rule enforced on a stage's output belongs in its prompt
+contract.** In the `MAMBO-E-03` decomposition run, generated program tickets
+carried phase >= 7, activating `TKT013` (quantitative limits such as retry
+counts or caps must carry an inline `(operator-stated: ...)` or
+`(derived: ...)` provenance tag). The `tickets` stage's
+`DECOMPOSITION OUTPUT CONTRACT` never mentioned `TKT013`, guaranteeing a
+wasted first pass before the model ever saw the rule in a self-lint error.
+The fix: state `TKT013` and verbatim invariant-ID copying directly in
+`decomposition_instruction`, covered by unit tests. *Principle: a hidden lint
+rule is a guaranteed first-attempt failure. Whenever you add a deterministic
+lint rule, add its contract sentence to the generating stage's prompt in the
+same change.*
 
 ---
 

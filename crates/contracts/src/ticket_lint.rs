@@ -1494,17 +1494,22 @@ fn is_qualified_test_path(text: &str) -> bool {
         })
 }
 
-/// `text` is one invariant id (MAMBO-3-66): `INV-` followed by a positive
-/// integer written in its canonical form, so a stamp binds to the
-/// requirements document's declared id by exact match and never through a
-/// normalization guess (`INV-01` is malformed, not a synonym of `INV-1`).
+/// `text` is one invariant id (MAMBO-3-66, PRD005): `INV-` followed by a
+/// positive integer in either canonical unpadded form (`INV-1`, `INV-10`)
+/// or canonical two-digit zero-padded form (`INV-01`..`INV-09`, matching
+/// `PRD005` compiled-epic invariants). Exact string matching against the
+/// PRD's declared ids is enforced downstream in decomposition validation —
+/// `INV-01` is never silently normalized to `INV-1`.
 fn is_invariant_id(text: &str) -> bool {
     let Some(digits) = text.strip_prefix("INV-") else {
         return false;
     };
-    digits
-        .parse::<u32>()
-        .is_ok_and(|number| number > 0 && digits == number.to_string())
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    digits.parse::<u32>().is_ok_and(|number| {
+        number > 0 && (digits == number.to_string() || digits == format!("{number:02}"))
+    })
 }
 
 /// `text` is a normalized repo-relative path: non-empty `/`-separated
@@ -1525,17 +1530,18 @@ fn is_repo_relative_path(text: &str) -> bool {
 /// dispatches per-profile command sets over the union).
 ///
 /// Tier-1 workspaces map by prefix — `crates/` under the Rust profile,
-/// `site/` under the TypeScript profile — and everything else maps to its
-/// artifact class by file shape (ADR-0013 item 5: Markdown/docs, SQL,
-/// Terraform, Bicep, YAML/CI, shell, Dockerfiles, "and similar" — here
-/// the TOML/JSON configuration this repository is steered by). A path
-/// mapping to `None` fails intake: no profile, no admission.
+/// `site/` and `products/` under the TypeScript profile — and everything
+/// else maps to its artifact class by file shape (ADR-0013 item 5:
+/// Markdown/docs, SQL, Terraform, Bicep, YAML/CI, shell, Dockerfiles,
+/// "and similar" — here the TOML/JSON configuration this repository is
+/// steered by). A path mapping to `None` fails intake: no profile, no
+/// admission.
 #[must_use]
 pub fn profile_for_deliverable_path(path: &str) -> Option<&'static str> {
     if path.starts_with("crates/") {
         return Some("rust");
     }
-    if path.starts_with("site/") {
+    if path.starts_with("site/") || path.starts_with("products/") {
         return Some("typescript");
     }
     let name = path.rsplit('/').next().unwrap_or(path);
@@ -3032,14 +3038,16 @@ None. This fixture stubs no external boundary.
     }
 
     /// MAMBO-3-66 AC4: a well-formed `Invariants:` block lints clean and
-    /// parses to exactly the stamped ids, in source order.
+    /// parses to exactly the stamped ids, in source order, supporting both
+    /// unpadded (`INV-2`) and two-digit zero-padded (`INV-01`, matching PRD005)
+    /// forms verbatim.
     #[test]
     fn tkt018_accepts_a_well_formed_invariant_stamp_block() {
-        let content = with_invariant_stamps("- INV-2\n- INV-10\n");
+        let content = with_invariant_stamps("- INV-01\n- INV-2\n- INV-10\n");
         assert_eq!(lint_ticket(&content), Vec::new());
         assert_eq!(
             stamped_invariants(&content),
-            vec!["INV-2".to_owned(), "INV-10".to_owned()]
+            vec!["INV-01".to_owned(), "INV-2".to_owned(), "INV-10".to_owned()]
         );
     }
 
@@ -3047,7 +3055,17 @@ None. This fixture stubs no external boundary.
     /// findings, and a refused entry is never honored as a stamp.
     #[test]
     fn tkt018_refuses_bad_id_shapes_and_an_empty_block() {
-        for bad in ["INV-0", "INV-01", "INV-", "INV-1: the claim", "inv-1", "1"] {
+        for bad in [
+            "INV-0",
+            "INV-00",
+            "INV-001",
+            "INV-010",
+            "INV-+1",
+            "INV-",
+            "INV-1: the claim",
+            "inv-1",
+            "1",
+        ] {
             let content = with_invariant_stamps(&format!("- {bad}\n"));
             let findings = lint_ticket(&content);
             assert_eq!(findings.len(), 1, "{bad:?}: {findings:?}");
@@ -3164,6 +3182,10 @@ None. This fixture stubs no external boundary.
         );
         assert_eq!(
             profile_for_deliverable_path("site/src/index.ts"),
+            Some("typescript")
+        );
+        assert_eq!(
+            profile_for_deliverable_path("products/video-call-evaluation-v4/src/app/page.tsx"),
             Some("typescript")
         );
         assert_eq!(

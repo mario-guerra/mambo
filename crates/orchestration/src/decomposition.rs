@@ -265,6 +265,13 @@ pub fn decomposition_instruction(
          tickets MUST NOT exceed the epic envelope of ${envelope_budget_usd:.2}.\n\
          - Every P0 requirement line below MUST map to at least one ticket in \
          p0_coverage, keyed byte-exactly:\n{p0_block}\n\
+         - QUANTITATIVE LIMIT PROVENANCE (TKT013): program tickets carry a \
+         numeric phase >= 7, so every enforced quantitative limit — any currency \
+         amount (`$` plus a digit, or `<number> USD`) or any standalone number \
+         in the same sentence as `cap`, `ceiling`, `cutoff`, `limit`, `budget`, \
+         `timeout`, or `max` — MUST carry an inline provenance tag \
+         `(operator-stated: <source>)` or `(derived: <one-line derivation>)` in \
+         that same sentence.\n\
          - VERIFICATION-SURFACE AUTHORIZATION: the execution verify stage \
          fail-closes any patch touching the verification surface — \
          `config/test-commands.v2.toml`, `config/verification-profiles.v1.toml`, \
@@ -290,10 +297,11 @@ pub fn decomposition_instruction(
              behavioral invariants listed below. Stamp every ticket with the ids \
              its scope is responsible for upholding, in a block opened by a line \
              whose text is exactly `{marker}` followed by `- INV-<N>` list items \
-             (one id per line, the id and nothing else, no claim text). Place the \
-             block in the ticket body, after the `## 2. Required change` heading. \
-             Every id listed below MUST be stamped on at least one ticket, and a \
-             ticket MUST NOT stamp an id that is not listed — both are \
+             (one id per line, copied verbatim from the list below including any \
+             leading zero such as `INV-01`, the id and nothing else, no claim text). \
+             Place the block in the ticket body, after the `## 2. Required change` \
+             heading. Every id listed below MUST be stamped on at least one ticket, \
+             and a ticket MUST NOT stamp an id that is not listed — both are \
              fail-closed defects at plan review (Gate D):\n{invariant_block}",
             marker = ticket_lint::INVARIANT_STAMP_MARKER,
         ));
@@ -1322,9 +1330,11 @@ async fn execute_tickets_stage<G: AccountedGatewayInvoker>(
                 });
             }
             Err(violations) => {
-                if iterations >= SELF_LINT_MAX_ATTEMPTS {
-                    // Exhaustion: record the final refusal with its defects;
-                    // nothing refusable reaches the artifact map.
+                if iterations >= SELF_LINT_MAX_ATTEMPTS || has_unfixable_config_defect(&violations)
+                {
+                    // Exhaustion (or unfixable repo-config defect): record the
+                    // final refusal with its defects; nothing refusable reaches
+                    // the artifact map.
                     report.attempts = attempts_total;
                     report.format_repairs = repairs_total;
                     let planning_record = record(
@@ -1353,6 +1363,13 @@ async fn execute_tickets_stage<G: AccountedGatewayInvoker>(
             }
         }
     }
+}
+
+fn has_unfixable_config_defect(violations: &[String]) -> bool {
+    violations.iter().any(|violation| {
+        violation.contains("TKT015")
+            && violation.contains("maps to no registered verification profile")
+    })
 }
 
 fn push_input(contract: &mut StageContract, name: &str, artifact_ref: &str) {
@@ -2212,9 +2229,9 @@ mod tests {
         DecompositionRequest, DecompositionStageExecutionResponse,
         DecompositionStageExecutionResult, DecompositionTreeIndex, GATE_D_MACHINE_GATE,
         GATE_D_VIOLATIONS_ARTIFACT, GateDReadOutcome, SelfLintExhaustion, declared_invariant_ids,
-        decomposition_failed_stage, decomposition_instruction, invariant_stamp_findings,
-        lint_decomposition_output, parse_tree, prd_lint, ticket_namespace, validate_gate_d,
-        validate_terminal_decomposition_envelope,
+        decomposition_failed_stage, decomposition_instruction, has_unfixable_config_defect,
+        invariant_stamp_findings, lint_decomposition_output, parse_tree, prd_lint,
+        ticket_namespace, validate_gate_d, validate_terminal_decomposition_envelope,
     };
     use crate::workflow::TrustedRuntimeConfig;
     use chrono::Utc;
@@ -3301,9 +3318,9 @@ None. The widget fixture stubs no external boundary.
             "{findings:?}"
         );
 
-        // A malformed stamp is a TKT018 intake finding and leaves the
-        // invariant uncovered — never silently honored.
-        let malformed = stamped_ticket(&["INV-1", "INV-02"]);
+        // A malformed stamp (`INV-002`) is a TKT018 intake finding and leaves
+        // the invariant uncovered — never silently honored.
+        let malformed = stamped_ticket(&["INV-1", "INV-002"]);
         let index = GateDReadOutcome::Found(gate_d_index_for(&malformed, &conforming_manifest()));
         let members = gate_d_members(&malformed, &conforming_manifest());
         let findings = validate_gate_d(
@@ -3316,6 +3333,32 @@ None. The widget fixture stubs no external boundary.
         );
         assert!(
             findings.iter().any(|finding| finding.contains("TKT018")),
+            "{findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.contains("INV002") && finding.contains("INV-2")),
+            "{findings:?}"
+        );
+
+        // A well-formed two-digit id (`INV-02`) still never normalizes to
+        // `INV-2`: it triggers INV001 (undeclared) and INV002 (uncovered).
+        let mismatched = stamped_ticket(&["INV-1", "INV-02"]);
+        let index = GateDReadOutcome::Found(gate_d_index_for(&mismatched, &conforming_manifest()));
+        let members = gate_d_members(&mismatched, &conforming_manifest());
+        let findings = validate_gate_d(
+            &index,
+            &members,
+            "MAMBO-785",
+            40.0,
+            &[],
+            Some(&declared[..]),
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.contains("INV001") && finding.contains("INV-02")),
             "{findings:?}"
         );
         assert!(
@@ -4121,6 +4164,162 @@ None. The widget fixture stubs no external boundary.
         assert!(
             validate_terminal_decomposition_envelope(&foreign_gate).is_err(),
             "a gate-d-machine escalation requires two real gate-d failures"
+        );
+    }
+
+    #[test]
+    fn instruction_carries_the_quantitative_limit_provenance_directive() {
+        let instruction = decomposition_instruction(
+            "MAMBO-785",
+            40.0,
+            &["- P0: must exist.".to_owned()],
+            &[],
+            None,
+            None,
+        );
+        assert!(instruction.contains("QUANTITATIVE LIMIT PROVENANCE (TKT013)"));
+        assert!(instruction.contains("(operator-stated: <source>)"));
+        assert!(instruction.contains("(derived: <one-line derivation>)"));
+    }
+
+    #[test]
+    fn unfixable_config_defect_triggers_fail_fast_only_on_missing_profile() {
+        assert!(has_unfixable_config_defect(&[
+            "tickets/MAMBO-785-01.md:10:1 TKT015 deliverable path \"vendor/service.cpp\" maps to no registered verification profile (ADR-0013: no profile, no admission)".to_owned(),
+        ]));
+        assert!(!has_unfixable_config_defect(&[
+            "tickets/MAMBO-785-01.md:10:1 TKT015 deliverable path \"../escape.md\" is not a normalized repo-relative path".to_owned(),
+            "tickets/MAMBO-785-01.md:12:1 TKT013 unsourced quantitative limit `3`".to_owned(),
+        ]));
+
+        // Verify a 1-iteration fail-fast escalation passes terminal validation.
+        let mut machine = machine(0.0);
+        for result in [
+            seed_result(),
+            snapshot_result(),
+            architect_result(),
+            critique_result(StageVerdict::Go),
+        ] {
+            machine.stage_request();
+            machine.apply_response(completed(result)).expect("applies");
+        }
+        machine.stage_request();
+        machine
+            .apply_response(completed(tickets_result(Some(SelfLintExhaustion {
+                iterations: 1,
+                defects: vec![
+                    "tickets/MAMBO-785-01.md:10:1 TKT015 deliverable path \"vendor/service.cpp\" maps to no registered verification profile".to_owned(),
+                ],
+            }))))
+            .expect("applies");
+        let envelope = machine.finish().expect("terminal envelope");
+        assert_eq!(envelope.outcome.status, OutcomeStatus::Escalated);
+        let escalation = envelope.outcome.escalation.as_ref().expect("escalation");
+        assert_eq!(escalation.gate, DECOMPOSITION_LINT_GATE);
+        assert_eq!(escalation.iterations, 1);
+        validate_terminal_decomposition_envelope(&envelope).expect("validates");
+    }
+
+    /// Cross-stage contract satisfiability test: a compiled-epic PRD with
+    /// zero-padded `INV-01`..`INV-12` (PRD005) and a product workspace under
+    /// `products/<name>/` MUST have at least one valid ticket DAG that passes
+    /// both `prd_lint` and `lint_decomposition_output` / `validate_gate_d`
+    /// with zero violations.
+    #[test]
+    fn compiled_epic_prd_to_decomposition_lint_is_satisfiable() {
+        let mut inv_lines = String::new();
+        for n in 1..=12 {
+            inv_lines.push_str(&format!(
+                "- INV-{n:02}: Invariant {n} holds at runtime. (from: P0-01)\n"
+            ));
+        }
+        let prd = format!(
+            "## Executive Summary\n\nBuild the evaluation product.\n\n\
+             ## Problem Statement\n\nNeed an evaluation harness.\n\n\
+             ## User Personas\n\nOperator.\n\n\
+             ## User Journeys\n\nRun evaluation.\n\n\
+             ## Feature Requirements\n\n\
+             - P0-01: Render evaluation dashboard under `products/video-call-evaluation-v4/`.\n\
+               - [ ] Dashboard MUST render.\n\n\
+             Named invariants:\n\
+             {inv_lines}\n\
+             Budget envelope: $40.00 USD\n"
+        );
+        assert_eq!(
+            prd_lint::lint_prd(&prd, 40.0),
+            Vec::new(),
+            "compiled-epic PRD must pass prd_lint"
+        );
+        let declared = declared_invariant_ids(&prd).expect("named invariants present");
+        assert_eq!(declared.len(), 12);
+        assert_eq!(declared[0], "INV-01");
+        assert_eq!(declared[11], "INV-12");
+
+        let stamps: Vec<&str> = declared.iter().map(String::as_str).collect();
+        let stamp_block = stamps
+            .iter()
+            .map(|id| format!("- {id}\n"))
+            .collect::<String>();
+        let ticket = CONFORMING_TICKET
+            .replacen(
+                "## 3. Acceptance criteria",
+                &format!(
+                    "Deliverable paths:\n\
+                     - products/video-call-evaluation-v4/src/app/page.tsx\n\
+                     - products/video-call-evaluation-v4/src/lib/scoring.ts\n\n\
+                     Invariants:\n\
+                     {stamp_block}\n\
+                     ## 3. Acceptance criteria"
+                ),
+                1,
+            )
+            .replacen(
+                "- [ ] Widget builds cleanly.",
+                "- [ ] Retry limit is 3 attempts (operator-stated: epic P0-01).",
+                1,
+            );
+
+        let manifest = conforming_manifest();
+        let output = format!(
+            "===FILE: {TICKET_PATH}===\n{ticket}===END FILE===\n\
+             ===FILE: {DAG_MANIFEST_PATH}===\n{manifest}\n===END FILE===\n"
+        );
+        assert!(
+            lint_decomposition_output(&output, "MAMBO-785", 40.0, &[], Some(&declared[..])).is_ok(),
+            "products/ deliverable paths + zero-padded INV-01..INV-12 must pass self-lint"
+        );
+
+        let index = GateDReadOutcome::Found(gate_d_index_for(&ticket, &manifest));
+        let members = gate_d_members(&ticket, &manifest);
+        assert_eq!(
+            validate_gate_d(
+                &index,
+                &members,
+                "MAMBO-785",
+                40.0,
+                &[],
+                Some(&declared[..]),
+            ),
+            Vec::<String>::new(),
+            "Gate D must agree with self-lint"
+        );
+
+        // Exact-match guarantee: stamping `INV-1` instead of `INV-01` is still rejected.
+        let unpadded = ticket.replacen("- INV-01\n", "- INV-1\n", 1);
+        let unpadded_index = GateDReadOutcome::Found(gate_d_index_for(&unpadded, &manifest));
+        let unpadded_members = gate_d_members(&unpadded, &manifest);
+        let mismatches = validate_gate_d(
+            &unpadded_index,
+            &unpadded_members,
+            "MAMBO-785",
+            40.0,
+            &[],
+            Some(&declared[..]),
+        );
+        assert!(
+            mismatches.iter().any(|m| m.contains("INV001"))
+                && mismatches.iter().any(|m| m.contains("INV002")),
+            "INV-1 must never silently match INV-01: {mismatches:?}"
         );
     }
 }
