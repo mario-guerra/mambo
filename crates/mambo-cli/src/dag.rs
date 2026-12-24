@@ -1004,6 +1004,26 @@ fn program_records(history: &[ChainRecord]) -> Vec<ProgramRecord> {
 /// (`{id}--decomposition-retry-1`) with the note threaded into the tickets
 /// stage input; any further rejection escalates the chain to the operator
 /// instead of looping.
+pub(crate) async fn accept_dag_ratification(
+    pool: &sqlx::PgPool,
+    policy: &IdentityPolicy,
+    request_id: &str,
+    approver: &str,
+    asserted_digest: Option<&str>,
+) -> Result<String, CommandFailure> {
+    approve_dag_inner(pool, policy, request_id, approver, asserted_digest).await
+}
+
+pub(crate) async fn reject_dag_ratification(
+    pool: &sqlx::PgPool,
+    policy: &IdentityPolicy,
+    request_id: &str,
+    approver: &str,
+    note: &str,
+) -> Result<String, CommandFailure> {
+    reject_dag_note_inner(pool, policy, request_id, approver, note).await
+}
+
 async fn reject_dag_inner(
     pool: &sqlx::PgPool,
     policy: &IdentityPolicy,
@@ -1011,13 +1031,23 @@ async fn reject_dag_inner(
     approver: &str,
     note_file: &str,
 ) -> Result<String, CommandFailure> {
+    let note = fs::read_to_string(note_file)
+        .map_err(|error| CommandFailure::new(format!("cannot read note file: {error}")))?;
+    reject_dag_note_inner(pool, policy, request_id, approver, &note).await
+}
+
+async fn reject_dag_note_inner(
+    pool: &sqlx::PgPool,
+    policy: &IdentityPolicy,
+    request_id: &str,
+    approver: &str,
+    note: &str,
+) -> Result<String, CommandFailure> {
     if !approvals::is_principal(approver) {
         return Err(CommandFailure::new(format!(
             "approver must be a canonical principal (v1 form): {approver}"
         )));
     }
-    let note = fs::read_to_string(note_file)
-        .map_err(|error| CommandFailure::new(format!("cannot read note file: {error}")))?;
     if note.trim().is_empty() {
         return Err(CommandFailure::new(
             "rejection note must not be empty".to_owned(),
@@ -1126,7 +1156,7 @@ async fn reject_dag_inner(
         &target_refs,
         &prd_ref,
         prior_model_spend_usd,
-        &note,
+        note,
     )
     .await?;
     Ok(format!(

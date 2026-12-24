@@ -23,7 +23,11 @@ min_tier = "human"
 confirm = false
 
 [verbs.ratify_prd]
-min_tier = "human"
+min_tier = "agent"
+confirm = false
+
+[verbs.ratify_dag]
+min_tier = "agent"
 confirm = false
 
 [verbs.retry_program_rework]

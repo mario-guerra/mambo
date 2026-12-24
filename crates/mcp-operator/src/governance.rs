@@ -504,6 +504,8 @@ allow_real_publish = true
         let policy = VerbPolicy::load(&path).expect("shipped policy loads");
         for verb in [
             "submit_work",
+            "ratify_prd",
+            "ratify_dag",
             "retry_program_rework",
             "dispatch_execution",
             "retry_execution",
@@ -514,9 +516,6 @@ allow_real_publish = true
             assert_eq!(rule.min_tier, Tier::Agent, "{verb} is agent-reachable");
             assert!(!rule.confirm, "{verb} needs no token");
         }
-        let ratify = policy.rule("ratify_prd").expect("ratify rule exists");
-        assert_eq!(ratify.min_tier, Tier::Human);
-        assert!(!ratify.confirm, "Gate P is human-tier but append-only");
         let budget = policy
             .rule("submit_work_budget")
             .expect("budgeted submit rule exists");

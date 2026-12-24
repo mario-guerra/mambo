@@ -595,6 +595,72 @@ impl Operator {
         }
     }
 
+    /// `ratify_dag(request_id, decision, rationale_markdown)` — the governed
+    /// Gate D accept/reject surface over the CLI's identical DAG ratification
+    /// driver (`mambo approve dag`).
+    pub(crate) async fn ratify_dag(&self, args: &JsonObject) -> Result<Value, ToolFailure> {
+        let governed = self.govern("ratify_dag", "ratify_dag", args).await?;
+        let request_id = required_str(args, "request_id")?;
+        crate::tools::validate_uuid(request_id)?;
+        let decision = required_str(args, "decision")?;
+        if !matches!(decision, "accept" | "reject") {
+            return Err(ToolFailure::InvalidParams {
+                detail: "decision must be accept or reject".to_owned(),
+            });
+        }
+        let rationale = required_str(args, "rationale_markdown")?.to_owned();
+        if let Err(reason) = validate_rationale(&rationale) {
+            return Err(governed.refuse(reason).await);
+        }
+        let asserted_digest = optional_str(args, "asserted_digest")?;
+        let surface = governed.surface;
+        let identity_policy =
+            match identity::IdentityPolicy::load(&surface.config.identity_policy_path) {
+                Ok(policy) => policy,
+                Err(error) => {
+                    return Err(governed
+                        .refuse(format!("identity policy is not loadable: {error}"))
+                        .await);
+                }
+            };
+        let outcome = if decision == "accept" {
+            mambo_cli::accept_dag_ratification(
+                &surface.writer,
+                &identity_policy,
+                request_id,
+                &surface.principal.id,
+                asserted_digest,
+            )
+            .await
+        } else {
+            mambo_cli::reject_dag_ratification(
+                &surface.writer,
+                &identity_policy,
+                request_id,
+                &surface.principal.id,
+                &rationale,
+            )
+            .await
+        };
+        match outcome {
+            Ok(narration) => {
+                let reason = format!("{decision}ed DAG for {request_id}: {rationale}");
+                Ok(governed
+                    .accept(
+                        json!({
+                            "request_id": request_id,
+                            "decision": decision,
+                            "rationale_markdown": rationale,
+                            "narration": narration,
+                        }),
+                        &reason,
+                    )
+                    .await)
+            }
+            Err(reason) => Err(governed.refuse(reason).await),
+        }
+    }
+
     /// Re-arms the SAME bounded decomposition rework after an invocation-free
     /// dispatch-timeout tooling failure. No second semantic rework is granted.
     pub(crate) async fn retry_program_rework(

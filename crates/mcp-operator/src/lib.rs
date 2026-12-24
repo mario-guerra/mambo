@@ -283,6 +283,7 @@ impl Operator {
             // MAMBO-5-09: the governed write verbs.
             "submit_work" => self.submit_work(args).await,
             "ratify_prd" => self.ratify_prd(args).await,
+            "ratify_dag" => self.ratify_dag(args).await,
             "retry_program_rework" => self.retry_program_rework(args).await,
             "dispatch_execution" => self.dispatch_execution(args).await,
             "retry_execution" => self.retry_execution(args).await,
@@ -571,7 +572,7 @@ pub fn catalog() -> Vec<Tool> {
              same driver as `mambo approve prd`. `accept` reserves and consumes the \
              digest-bound approval and dispatches decomposition; `reject` stores the \
              rationale as the rejection note and dispatches the single bounded PRD rework. \
-             Human-tier, fail-closed, governed, and audit-recorded.",
+             Fail-closed, governed by operator-verbs.v1, and audit-recorded.",
             object_schema(
                 json!({
                     "request_id": { "type": "string",
@@ -582,6 +583,30 @@ pub fn catalog() -> Vec<Tool> {
                                             "description": "Substantive accountable rationale; rejection uses it as the PRD rework note." },
                     "asserted_digest": { "type": "string",
                                          "description": "Optional expected PRD digest for an accept." },
+                    "confirm_token": { "type": "string", "description": CONFIRM_TOKEN_SCHEMA },
+                }),
+                &["request_id", "decision", "rationale_markdown"],
+            ),
+        ),
+        write_tool(
+            "ratify_dag",
+            false,
+            "Records the accountable Gate D disposition for a program ticket DAG through \
+             the same driver as `mambo approve dag`. `accept` reserves and consumes the \
+             digest-bound approval, records program authority, and publishes the ticket \
+             branch; `reject` stores the rationale as the rejection note and dispatches \
+             the single bounded decomposition rework. Fail-closed, governed by \
+             operator-verbs.v1, and audit-recorded.",
+            object_schema(
+                json!({
+                    "request_id": { "type": "string",
+                                    "description": "Canonical UUID text of the program run." },
+                    "decision": { "type": "string", "enum": ["accept", "reject"],
+                                  "description": "Gate D disposition." },
+                    "rationale_markdown": { "type": "string",
+                                            "description": "Substantive accountable rationale; rejection uses it as the decomposition rework note." },
+                    "asserted_digest": { "type": "string",
+                                         "description": "Optional expected tree-index digest for an accept." },
                     "confirm_token": { "type": "string", "description": CONFIRM_TOKEN_SCHEMA },
                 }),
                 &["request_id", "decision", "rationale_markdown"],
@@ -790,10 +815,11 @@ mod tests {
         "get_costs",
     ];
 
-    /// The eight governed write verbs (MAMBO-5-09).
-    const WRITE_TOOLS: [&str; 8] = [
+    /// The nine governed write verbs (MAMBO-5-09 + Gate D foreman ratification).
+    const WRITE_TOOLS: [&str; 9] = [
         "submit_work",
         "ratify_prd",
+        "ratify_dag",
         "retry_program_rework",
         "dispatch_execution",
         "retry_execution",

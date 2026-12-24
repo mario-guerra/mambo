@@ -26,6 +26,7 @@ pub mod shape;
 mod status;
 mod ticket;
 mod version;
+mod watch;
 
 use std::{
     collections::BTreeMap,
@@ -424,6 +425,30 @@ enum Command {
         long_about = "Check Docker, the compose stack, pinned secret and dependency scanners, and optional Java. Print every result and a fix command for each failure without panicking or exiting early."
     )]
     Doctor,
+    /// Block until a run reaches an actionable state (awaiting ratification,
+    /// escalated, or terminal) or changes state, printing a compact event
+    /// summary and exiting 0. Designed for zero-LLM-token Foreman wakeups.
+    #[command(
+        about = "Wait until a run reaches an actionable state",
+        long_about = "Poll a run's read-only status projection until it enters awaiting-ratification, escalated, or terminal (or changes state with --wait-for-change), then print a compact summary and exit 0."
+    )]
+    Watch {
+        /// Request UUID to watch.
+        request_id: String,
+        /// Polling interval in seconds (minimum 1).
+        #[arg(long, default_value_t = 5)]
+        poll_secs: u64,
+        /// Optional timeout in seconds (0 = wait indefinitely; exits 2 on timeout).
+        #[arg(long, default_value_t = 0)]
+        timeout_secs: u64,
+        /// Wake on the next state transition from the initial snapshot rather
+        /// than waking immediately if already non-in-flight.
+        #[arg(long)]
+        wait_for_change: bool,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// SALSA-3-18 `runs` subcommands. The parent's bare/`--queue`/`--json`
@@ -1149,6 +1174,13 @@ pub fn cli_main() -> ExitCode {
         },
         Some(Command::Status { ticket, json }) => status::status_command(&ticket, json),
         Some(Command::Doctor) => doctor::doctor_command(),
+        Some(Command::Watch {
+            request_id,
+            poll_secs,
+            timeout_secs,
+            wait_for_change,
+            json,
+        }) => watch::watch_command(&request_id, poll_secs, timeout_secs, wait_for_change, json),
         None => {
             println!("mambo {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -2219,6 +2251,33 @@ pub async fn reject_prd_ratification(
     note: &str,
 ) -> Result<String, String> {
     reject_prd_note_inner(pool, policy, request_id, approver, note)
+        .await
+        .map_err(|failure| failure.message)
+}
+
+/// Governed-surface entry point for accepting Gate D with the same machinery
+/// as `mambo approve dag`.
+pub async fn accept_dag_ratification(
+    pool: &sqlx::PgPool,
+    policy: &IdentityPolicy,
+    request_id: &str,
+    approver: &str,
+    asserted_digest: Option<&str>,
+) -> Result<String, String> {
+    dag::accept_dag_ratification(pool, policy, request_id, approver, asserted_digest)
+        .await
+        .map_err(|failure| failure.message)
+}
+
+/// Governed-surface entry point for rejecting Gate D with an accountable note.
+pub async fn reject_dag_ratification(
+    pool: &sqlx::PgPool,
+    policy: &IdentityPolicy,
+    request_id: &str,
+    approver: &str,
+    note: &str,
+) -> Result<String, String> {
+    dag::reject_dag_ratification(pool, policy, request_id, approver, note)
         .await
         .map_err(|failure| failure.message)
 }

@@ -22,6 +22,12 @@ description = "The accountable human operator of the n=1 factory"
 roles = ["operator"]
 
 [[principals]]
+id = "operator-agent/antigravity"
+kind = "operator-agent"
+description = "The Antigravity Foreman agent governing Gate P and Gate D reviews"
+roles = ["foreman"]
+
+[[principals]]
 id = "service/orchestration"
 kind = "service"
 description = "The orchestration control-plane service"
@@ -64,6 +70,10 @@ roles = ["policy-engine"]
 [[roles]]
 name = "operator"
 actions = ["approve", "revoke", "resolve-escalation"]
+
+[[roles]]
+name = "foreman"
+actions = ["approve", "resolve-escalation"]
 
 [[roles]]
 name = "service"

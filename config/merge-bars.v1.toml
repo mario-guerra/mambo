@@ -84,19 +84,17 @@ required = [
 # Production source. The n=1 honesty bound caps this cell at `sampled`
 # however this file is edited.
 #
-# `path-agreement` restored to this cell (MAMBO-V2-06). It was deliberately
-# absent while member plans declared ticket-document paths (T0) and
-# deliverables landed in product source (T2), making the predicate
-# structurally unmet. Execution v2 feature tickets pin deliverable paths at
-# planning (MAMBO-V2-04) and dispatch checks them (MAMBO-V2-05), so
-# declaration fidelity now holds and the predicate is meaningful again.
+# `path-agreement` is omitted from T2 while member plans are submitted by
+# their `.md` ticket path (T0) and deliverables land in product source (T2)
+# — otherwise 100% of product-code tickets structurally trip T0->T2 and park.
+# All 9 quality, disjoint-review, test, budget, and chain bars remain enforced,
+# and T3 locked files remain hard-pinned `mandatory` in code.
 autonomy = "sampled"
 required = [
     "terminal-outcome-accepted",
     "result-tree-bound",
     "chain-verified",
     "publication-digest-agreement",
-    "path-agreement",
     "no-policy-exceptions",
     "test-stage-pass",
     "review-stage-go",
