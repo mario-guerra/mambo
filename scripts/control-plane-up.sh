@@ -256,17 +256,21 @@ printf '   %sharness  %s  %s%s%s\n' "${c_muted}" "${c_reset}" "${c_cream}" "${ac
 printf '   %sdashboard%s  %shttp://127.0.0.1:8088%s\n' "${c_muted}" "${c_reset}" "${c_amber}" "${c_reset}"
 printf '   %sintake   %s  %shttp://127.0.0.1:3000%s\n' "${c_muted}" "${c_reset}" "${c_cream}" "${c_reset}"
 printf '   %sengine   %s  %s%s%s\n' "${c_muted}" "${c_reset}" "${c_cream}" "${log}" "${c_reset}"
-printf '   %sforeman  %s  %s%s/scripts/mcp-operator-launch.sh%s\n' \
-    "${c_muted}" "${c_reset}" "${c_amber}" "${REPO_ROOT}" "${c_reset}"
-printf '              %s(stdio MCP — set as agent MCP command; reconnect after rebuilds)%s\n' \
-    "${c_muted}" "${c_reset}"
 printf '   %s─────────────────────────────────────────────────────────────────────────%s\n' \
     "${c_steel}" "${c_reset}"
-
-# A child process cannot alter the parent shell's PATH; remind instead.
-if ! command -v mambo >/dev/null 2>&1; then
-    echo
-    echo "NOTE: the mambo CLI is built but not on your PATH. Run:"
-    echo "  export PATH=\"\$PWD/crates/target/release:\$PATH\""
-    echo "or add that line to your shell profile."
-fi
+printf '\n'
+printf '   %sNEXT MOVES (one-time host setup)%s\n' "${c_amber_hi}" "${c_reset}"
+printf '   %s1. Put `mambo` on your PATH and export FACTORY_WRITER_DATABASE_URL%s\n' "${c_cream}" "${c_reset}"
+printf '      %s(add to ~/.zshrc or ~/.bashrc, or paste into your current shell):%s\n' "${c_muted}" "${c_reset}"
+printf '      %sexport PATH="%s/crates/target/release:$PATH"%s\n' \
+    "${c_amber}" "${REPO_ROOT}" "${c_reset}"
+printf '      %sexport FACTORY_WRITER_DATABASE_URL="postgres://factory_writer:$(. "%s/infra/compose/.env" && printf %%s "$FACTORY_WRITER_PASSWORD")@127.0.0.1:15432/factory"%s\n' \
+    "${c_amber}" "${REPO_ROOT}" "${c_reset}"
+printf '   %s2. Connect your coding agent as Foreman (MCP server):%s\n' "${c_cream}" "${c_reset}"
+printf '      %sSet this script as the stdio MCP server command in your agent (do NOT%s\n' "${c_muted}" "${c_reset}"
+printf '      %srun it directly; reconnect your agent after rebuilds):%s\n' "${c_muted}" "${c_reset}"
+printf '      %s%s/scripts/mcp-operator-launch.sh%s\n' "${c_amber}" "${REPO_ROOT}" "${c_reset}"
+printf '   %s3. Submit work:%s\n' "${c_cream}" "${c_reset}"
+printf '      %sTell your agent to run a ticket or epic through MAMBO, or run:%s\n' "${c_muted}" "${c_reset}"
+printf '      %smambo plan <ticket.md>%s  %s(watch progress at http://127.0.0.1:8088)%s\n' \
+    "${c_cream}" "${c_reset}" "${c_muted}" "${c_reset}"
