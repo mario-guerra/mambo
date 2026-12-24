@@ -297,6 +297,21 @@ testing production code ([Amazon Science, 2015](https://www.amazon.science/publi
 and to evidence that it improves the actual product; do not mistake a
 checked abstraction for tested implementation behavior.*
 
+**Never abandon a converged plan over a repairable format slip.** On the
+first standalone OpenRouter ticket run (`MAMBO-25273-01`, run `01a2a8fd`),
+`product`, `architect`, `critique`, and `happy-gate` all passed on attempt 1
+($0.0513 total), and the run then abandoned at `tickets` because the model
+omitted the parent-ticket preamble heading (`# MAMBO-25273-01: Features`).
+Two gaps combined: `tickets_grammar_instruction` never stated the preamble
+requirement, and `plan.v1`'s `tickets` stage had zero format-repair retries
+when member-grammar validation failed. The fix: document the preamble heading
+explicitly in `tickets_grammar_instruction` and add a bounded 2-repair retry
+loop (`TICKETS_GRAMMAR_MAX_REPAIRS`) feeding the exact validation error back
+into the stage. *Principle: any deterministic output grammar enforced after a
+converged planning loop needs both explicit prompt coverage and a bounded
+in-stage repair loop — throwing away a converged plan over a one-line heading
+typo is self-inflicted waste.*
+
 ---
 
 ## 3. Review-loop dynamics: holds are usually right
@@ -497,6 +512,16 @@ same action, or making no progress); and one global pause flag that halts
 intake and suspends running work at the next checkpoint
 ([risk-tiers.md](./policies/risk-tiers.md) §Kill switches).
 
+**Calibrate pre-call reservation estimates to the active model family.** When
+`config/routing.openrouter.toml` carried `architect.expected_case_usd = 0.15`
+with `safety_factor = 2.0`, it tried to reserve $0.30 before calling a flash
+model whose actual measured cost was $0.0055 (27× lower), rejecting a $0.20
+ticket at admission in 0ms. The fix: calibrate `expected_case_usd` per routing
+profile against measured spend (~4–6× headroom) rather than copying frontier
+price cards. *Principle: an inflated pre-call reservation fails closed just
+like an exhausted budget; measure real per-stage spend when onboarding a new
+model tier and size reservations to match.*
+
 ---
 
 ## 6. Execution plane & sandbox engineering
@@ -607,6 +632,20 @@ connection — is refusing any database named `factory`. Relatedly, tables
 created with superuser credentials later blocked the proper migration role
 from altering them; the migration tool now asserts it owns every managed
 table before running any DDL (E3-07).
+
+**Never bind-mount the repository root into long-lived containers on macOS.**
+`intake`, `alerter`, and `dashboard` mounted `../..:/srv/repo:ro` — exposing
+`crates/target/` to Docker Desktop's FSEvents bridge (`grpcfuse.volume`).
+Deleting `crates/target/debug` (~100,000 files) while five parallel Rust
+release builds were saturating the Docker VM flooded the event queue, tripped
+Docker Desktop's 60-second watchdog (`service fs failed: injecting event
+blocked for 60s`), and crashed the VM mid-build. The fix: mount only the
+minimal read-only subpaths each service actually reads (`.git` + `.lockedfiles`
+for `intake`; `config/` for `alerter` and `dashboard`) and cap concurrent
+compose builds (`COMPOSE_PARALLEL_LIMIT=2`). *Principle: bind-mounting a
+workspace root turns host build-artifact churn into container-runtime
+instability; scope mounts to the exact paths read and bound in-VM build
+parallelism.*
 
 ---
 
