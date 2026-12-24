@@ -44,6 +44,10 @@ export FACTORY_WRITER_DATABASE_URL="postgres://factory_writer:${FACTORY_WRITER_P
 # Principal must match a declared id in config/identity.v1.toml.
 export MAMBO_OPERATOR_PRINCIPAL="${MAMBO_OPERATOR_PRINCIPAL:-operator/mario-guerra}"
 export MAMBO_ROUTING_TABLE_PATH="${MAMBO_ROUTING_TABLE_PATH:-$REPO_ROOT/config/routing.v2.toml}"
+export MAMBO_LOCAL_PUBLISH_REPO="${MAMBO_LOCAL_PUBLISH_REPO:-$REPO_ROOT}"
+for scanner_dir in "$HOME/.mambo-scanners"/*/; do
+    [[ -d "$scanner_dir" ]] && export PATH="${scanner_dir%/}:$PATH"
+done
 # Write verbs (retry_execution etc.) enqueue run_state rows directly via
 # the writer database URL above (ADR-0014 S2); no ingress URL is needed.
 
