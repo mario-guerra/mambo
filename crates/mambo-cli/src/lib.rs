@@ -6068,6 +6068,7 @@ mod tests {
                 "runs",
                 "status",
                 "doctor",
+                "watch",
             ]
         );
         let submit = command.find_subcommand("submit").unwrap();

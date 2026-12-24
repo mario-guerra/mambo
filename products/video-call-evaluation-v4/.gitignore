@@ -1,0 +1,17 @@
+# Dependencies
+node_modules/
+
+# Next.js build output
+.next/
+out/
+
+# Test output
+coverage/
+playwright-report/
+test-results/
+
+# Next.js generated types
+next-env.d.ts
+
+# TypeScript incremental build info
+*.tsbuildinfo

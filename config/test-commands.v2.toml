@@ -99,3 +99,23 @@ cwd = "products/video-call-evaluation-v3"
 [[repositories."mario-guerra/mambo".commands]]
 argv = ["npm", "run", "build"]
 cwd = "products/video-call-evaluation-v3"
+
+# video-call-evaluation-v4 (program 01a2a98d-6aac-7612-868b-8798da0bc650 /
+# MAMBO-4752-01-SCAFFOLD): three product commands registered by the
+# scaffolding ticket. The product root owns its pnpm-lock.yaml and
+# determines dependencies deterministically via
+# `pnpm --dir products/video-call-evaluation-v4 install --frozen-lockfile`.
+# `test` runs the committed Vitest suite only and never invokes Playwright
+# or downloads a browser.
+
+[[repositories."mario-guerra/mambo".commands]]
+argv = ["pnpm", "run", "build"]
+cwd = "products/video-call-evaluation-v4"
+
+[[repositories."mario-guerra/mambo".commands]]
+argv = ["pnpm", "run", "test"]
+cwd = "products/video-call-evaluation-v4"
+
+[[repositories."mario-guerra/mambo".commands]]
+argv = ["pnpm", "run", "lint"]
+cwd = "products/video-call-evaluation-v4"
