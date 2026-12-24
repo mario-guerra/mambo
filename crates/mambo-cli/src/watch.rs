@@ -8,8 +8,9 @@
 //! background task and wake up once with the exact event payload.
 
 use crate::DATABASE_URL_ENV;
-use ::runs::{Queue, RunDetail, RunsStore};
+use ::runs::{Queue, RunDetail, RunSummary, RunsFilter, RunsStore};
 use serde::Serialize;
+use std::collections::HashMap;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -34,26 +35,54 @@ pub(crate) struct WatchState {
 }
 
 impl WatchState {
-    pub(crate) fn from_detail(detail: &RunDetail) -> Self {
+    pub(crate) fn from_summary(summary: &RunSummary) -> Self {
         Self {
-            queue: detail.summary.queue,
-            sub_status: detail.summary.sub_status.to_string(),
-            evidence_record_count: detail.summary.evidence_record_count,
+            queue: summary.queue,
+            sub_status: summary.sub_status.to_string(),
+            evidence_record_count: summary.evidence_record_count,
         }
+    }
+
+    pub(crate) fn from_detail(detail: &RunDetail) -> Self {
+        Self::from_summary(&detail.summary)
     }
 }
 
 impl WatchSnapshot {
-    fn from_detail(detail: &RunDetail) -> Self {
+    fn from_summary(summary: &RunSummary) -> Self {
         Self {
-            request_id: detail.summary.request_id.clone(),
-            workflow_type: detail.summary.workflow_type.clone(),
-            ticket_path: detail.summary.ticket_path.clone(),
-            risk_tier: detail.summary.risk_tier.clone(),
-            queue: detail.summary.queue.as_str().to_owned(),
-            sub_status: detail.summary.sub_status.to_string(),
-            evidence_record_count: detail.summary.evidence_record_count,
+            request_id: summary.request_id.clone(),
+            workflow_type: summary.workflow_type.clone(),
+            ticket_path: summary.ticket_path.clone(),
+            risk_tier: summary.risk_tier.clone(),
+            queue: summary.queue.as_str().to_owned(),
+            sub_status: summary.sub_status.to_string(),
+            evidence_record_count: summary.evidence_record_count,
         }
+    }
+
+    fn from_detail(detail: &RunDetail) -> Self {
+        Self::from_summary(&detail.summary)
+    }
+}
+
+/// Pure factory-wide wake predicate for `mambo watch --all`:
+/// returns true when a run is new or changed relative to the baseline snapshot
+/// AND needs Foreman attention (`AwaitingRatification`, `Escalated`, newly
+/// `abandoned`, or a `program.v1` run reaching `Terminal`).
+#[must_use]
+pub(crate) fn should_wake_factory_run(
+    baseline: Option<&WatchState>,
+    current: &WatchState,
+    workflow_type: &str,
+) -> bool {
+    if baseline == Some(current) {
+        return false;
+    }
+    match current.queue {
+        Queue::AwaitingRatification | Queue::Escalated => true,
+        Queue::Terminal => current.sub_status == "abandoned" || workflow_type == "program.v1",
+        Queue::InFlight => false,
     }
 }
 
@@ -184,9 +213,126 @@ pub(crate) fn watch_command(
     })
 }
 
+pub(crate) fn watch_all_command(poll_secs: u64, timeout_secs: u64, json_output: bool) -> ExitCode {
+    let database_url = match crate::database_url() {
+        Ok(url) => url,
+        Err(_) => {
+            eprintln!("watch failed: {DATABASE_URL_ENV} is not set");
+            return ExitCode::FAILURE;
+        }
+    };
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("watch failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let poll_interval = Duration::from_secs(poll_secs.max(1));
+    let deadline = (timeout_secs > 0).then(|| Instant::now() + Duration::from_secs(timeout_secs));
+
+    runtime.block_on(async move {
+        let pool = match sqlx::PgPool::connect(&database_url).await {
+            Ok(pool) => pool,
+            Err(error) => {
+                eprintln!("watch failed: database connection failed: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let store = RunsStore::new(pool.clone());
+        let filter = RunsFilter {
+            queue: None,
+            orphans: false,
+        };
+        let mut baseline: Option<HashMap<String, WatchState>> = None;
+
+        let exit = loop {
+            match store.list(&filter).await {
+                Ok(summaries) => {
+                    if let Some(prev_map) = &baseline {
+                        let woken: Vec<WatchSnapshot> = summaries
+                            .iter()
+                            .filter(|summary| {
+                                let current = WatchState::from_summary(summary);
+                                should_wake_factory_run(
+                                    prev_map.get(&summary.request_id),
+                                    &current,
+                                    &summary.workflow_type,
+                                )
+                            })
+                            .map(WatchSnapshot::from_summary)
+                            .collect();
+                        if !woken.is_empty() {
+                            if json_output {
+                                println!(
+                                    "{}",
+                                    serde_json::to_string(&woken)
+                                        .expect("watch snapshot list serializes")
+                                );
+                            } else {
+                                for snapshot in &woken {
+                                    println!(
+                                        "{} {} queue={} sub_status={} tier={} evidence={} ticket={}",
+                                        snapshot.request_id,
+                                        snapshot.workflow_type,
+                                        snapshot.queue,
+                                        snapshot.sub_status,
+                                        snapshot.risk_tier,
+                                        snapshot.evidence_record_count,
+                                        snapshot.ticket_path,
+                                    );
+                                }
+                            }
+                            break ExitCode::SUCCESS;
+                        }
+                    } else {
+                        let initial = summaries
+                            .iter()
+                            .map(|summary| {
+                                (
+                                    summary.request_id.clone(),
+                                    WatchState::from_summary(summary),
+                                )
+                            })
+                            .collect();
+                        baseline = Some(initial);
+                    }
+                }
+                Err(error) => {
+                    eprintln!("watch failed: {error}");
+                    break ExitCode::FAILURE;
+                }
+            }
+
+            if let Some(limit) = deadline
+                && Instant::now() >= limit
+            {
+                if json_output {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "scope": "all",
+                            "status": "timeout",
+                            "timeout_secs": timeout_secs,
+                        })
+                    );
+                } else {
+                    eprintln!("watch --all timed out after {timeout_secs}s");
+                }
+                break ExitCode::from(TIMEOUT_EXIT_CODE);
+            }
+
+            tokio::time::sleep(poll_interval).await;
+        };
+
+        pool.close().await;
+        exit
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{WatchState, should_wake};
+    use super::{WatchState, should_wake, should_wake_factory_run};
     use ::runs::Queue;
 
     fn state(queue: Queue, sub_status: &str, count: i64) -> WatchState {
@@ -227,5 +373,50 @@ mod tests {
 
         let new_evidence = state(Queue::AwaitingRatification, "awaiting-prd-ratification", 2);
         assert!(should_wake(Some(&initial), &new_evidence, true));
+    }
+
+    #[test]
+    fn factory_wide_watch_ignores_unchanged_and_in_flight_and_wakes_on_actionable_changes() {
+        let old_escalated = state(Queue::Escalated, "admission", 2);
+        assert!(
+            !should_wake_factory_run(Some(&old_escalated), &old_escalated, "execution.v1"),
+            "unchanged historical escalation must not wake"
+        );
+
+        let new_in_flight = state(Queue::InFlight, "executing", 1);
+        assert!(
+            !should_wake_factory_run(None, &new_in_flight, "execution.v1"),
+            "brand-new in-flight run must not wake"
+        );
+
+        let newly_escalated = state(Queue::Escalated, "admission", 2);
+        assert!(
+            should_wake_factory_run(Some(&new_in_flight), &newly_escalated, "execution.v1"),
+            "transition to escalated must wake"
+        );
+
+        let brand_new_ratification = state(Queue::AwaitingRatification, "converged", 3);
+        assert!(
+            should_wake_factory_run(None, &brand_new_ratification, "plan.v1"),
+            "new awaiting-ratification run must wake"
+        );
+
+        let completed_exec = state(Queue::Terminal, "merged", 5);
+        assert!(
+            !should_wake_factory_run(Some(&new_in_flight), &completed_exec, "execution.v1"),
+            "normal execution merge does not need Foreman interruption"
+        );
+
+        let abandoned_exec = state(Queue::Terminal, "abandoned", 4);
+        assert!(
+            should_wake_factory_run(Some(&new_in_flight), &abandoned_exec, "execution.v1"),
+            "abandoned run must wake"
+        );
+
+        let completed_program = state(Queue::Terminal, "completed", 10);
+        assert!(
+            should_wake_factory_run(Some(&new_in_flight), &completed_program, "program.v1"),
+            "program completion must wake"
+        );
     }
 }

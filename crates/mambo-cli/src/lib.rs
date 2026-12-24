@@ -429,12 +429,18 @@ enum Command {
     /// escalated, or terminal) or changes state, printing a compact event
     /// summary and exiting 0. Designed for zero-LLM-token Foreman wakeups.
     #[command(
-        about = "Wait until a run reaches an actionable state",
-        long_about = "Poll a run's read-only status projection until it enters awaiting-ratification, escalated, or terminal (or changes state with --wait-for-change), then print a compact summary and exit 0."
+        about = "Wait until a run (or any factory run with --all) needs attention",
+        long_about = "Poll read-only run projections until the target run enters awaiting-ratification, escalated, or terminal (or changes state with --wait-for-change), or with --all until any run in the factory newly enters awaiting-ratification, escalated, abandoned, or program completion, then print a compact summary and exit 0."
     )]
     Watch {
-        /// Request UUID to watch.
-        request_id: String,
+        /// Request UUID to watch (omit when using --all).
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        request_id: Option<String>,
+        /// Watch every run in the factory and wake on any new or changed run
+        /// that needs Foreman attention (awaiting-ratification, escalated,
+        /// abandoned, or program.v1 terminal).
+        #[arg(long)]
+        all: bool,
         /// Polling interval in seconds (minimum 1).
         #[arg(long, default_value_t = 5)]
         poll_secs: u64,
@@ -442,7 +448,7 @@ enum Command {
         #[arg(long, default_value_t = 0)]
         timeout_secs: u64,
         /// Wake on the next state transition from the initial snapshot rather
-        /// than waking immediately if already non-in-flight.
+        /// than waking immediately if already non-in-flight (single-run mode).
         #[arg(long)]
         wait_for_change: bool,
         /// Emit machine-readable JSON.
@@ -1176,11 +1182,21 @@ pub fn cli_main() -> ExitCode {
         Some(Command::Doctor) => doctor::doctor_command(),
         Some(Command::Watch {
             request_id,
+            all,
             poll_secs,
             timeout_secs,
             wait_for_change,
             json,
-        }) => watch::watch_command(&request_id, poll_secs, timeout_secs, wait_for_change, json),
+        }) => {
+            if all {
+                watch::watch_all_command(poll_secs, timeout_secs, json)
+            } else {
+                let id = request_id
+                    .as_deref()
+                    .expect("clap requires request_id unless --all is set");
+                watch::watch_command(id, poll_secs, timeout_secs, wait_for_change, json)
+            }
+        }
         None => {
             println!("mambo {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS

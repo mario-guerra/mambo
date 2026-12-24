@@ -988,20 +988,21 @@ fn run_tickets_with_grammar_repair<G: AccountedGatewayInvoker>(
 /// execution admission parser itself, so planning and admission can never
 /// disagree about conformance.
 fn validate_tickets_decomposition(parent: &str, output: &str) -> Result<(), PlanningError> {
-    let member = crate::execution::tickets::select_member(parent, output.as_bytes(), 0).map_err(
-        |error| {
+    let members =
+        crate::execution::tickets::members(parent, output.as_bytes()).map_err(|error| {
             PlanningError::Validation(format!(
                 "feature ticket document violates the member grammar for parent {parent}: {error}"
             ))
-        },
-    )?;
-    crate::execution::tickets::validate_feature_ticket(&member.bytes)
-        .map(|_| ())
-        .map_err(|error| {
+        })?;
+    for member in &members {
+        crate::execution::tickets::validate_feature_ticket(&member.bytes).map_err(|error| {
             PlanningError::Validation(format!(
-                "feature ticket is malformed for parent {parent}: {error}"
+                "feature ticket {} is malformed for parent {parent}: {error}",
+                member.id
             ))
-        })
+        })?;
+    }
+    Ok(())
 }
 
 /// The deterministic clarification-batching instruction appended to every
@@ -2593,6 +2594,35 @@ mod tests {
         let error = super::validate_tickets_decomposition("SALSA-2-15", missing_preamble)
             .expect_err("missing preamble fails closed");
         assert!(error.to_string().contains("member grammar"));
+    }
+
+    #[test]
+    fn tickets_decomposition_validation_checks_every_member_not_just_first() {
+        let two_members_with_verdict = "# SALSA-2-15: Features\n\n\
+            # SALSA-2-15-F1: First feature\n\
+            ## Deliverable paths\n- crates/app/src/a.rs\n\
+            ## Seams\n### Provides\n- a: provides a\n### Consumes\n- base: consumes base\n\
+            ## Bar intents\n- First feature works.\n\n\
+            # SALSA-2-15-F2: Second feature\n\
+            ## Deliverable paths\n- crates/app/src/b.rs\n\
+            ## Seams\n### Provides\n- b: provides b\n### Consumes\n- a: consumes a\n\
+            ## Bar intents\n- Second feature works.\n\n\
+            ```verdict\nREPORT\n```\n";
+        super::validate_tickets_decomposition("SALSA-2-15", two_members_with_verdict)
+            .expect("valid two-member decomposition with trailing verdict fence passes");
+
+        let bad_second_member = "# SALSA-2-15: Features\n\n\
+            # SALSA-2-15-F1: First feature\n\
+            ## Deliverable paths\n- crates/app/src/a.rs\n\
+            ## Seams\n### Provides\n- a: provides a\n### Consumes\n- base: consumes base\n\
+            ## Bar intents\n- First feature works.\n\n\
+            # SALSA-2-15-F2: Second feature\n\
+            ## Deliverable paths\n- crates/app/src/b.rs\n\
+            ## Seams\n### Provides\n- b: provides b\n### Consumes\n- a: consumes a\n\
+            ## Bar intents\nnot a bullet\n";
+        let error = super::validate_tickets_decomposition("SALSA-2-15", bad_second_member)
+            .expect_err("malformed second member must fail closed");
+        assert!(error.to_string().contains("SALSA-2-15-F2"));
     }
 
     #[test]

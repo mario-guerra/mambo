@@ -67,7 +67,7 @@ fn section_lines<'a>(
             found = true;
             continue;
         }
-        if found && line.starts_with("## ") {
+        if found && (line.starts_with("## ") || line.trim() == "```verdict") {
             break;
         }
         if found {
@@ -709,6 +709,23 @@ mod tests {
             super::validate_feature_ticket(malformed.as_bytes()),
             Err(FeatureTicketError::MalformedEntry {
                 section: "## Seams",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn accepts_last_member_followed_by_stage_runner_verdict_fence() {
+        let with_verdict = format!("{FEATURE}\n```verdict\nREPORT\n```\n");
+        let ticket = super::validate_feature_ticket(with_verdict.as_bytes()).unwrap();
+        assert_eq!(ticket.bar_intents.len(), 1);
+
+        // Non-verdict garbage inside ## Bar intents must still fail closed.
+        let with_garbage = format!("{FEATURE}\n```json\n{{}}\n```\n");
+        assert!(matches!(
+            super::validate_feature_ticket(with_garbage.as_bytes()),
+            Err(FeatureTicketError::MalformedEntry {
+                section: "## Bar intents",
                 ..
             })
         ));
