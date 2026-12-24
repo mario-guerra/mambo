@@ -2116,7 +2116,6 @@ async fn approve_prd_inner(
         .map_err(|error| CommandFailure::new(error.to_string()))?;
     let digest = prd_digest(&history).map_err(CommandFailure::new)?;
     assert_located_digest(&digest, asserted_digest).map_err(CommandFailure::new)?;
-    println!("prd digest: {digest}");
 
     // Everything the decomposition dispatch needs is recovered BEFORE the
     // first write: a missing envelope or missing target refs fails the
@@ -2128,10 +2127,7 @@ async fn approve_prd_inner(
     // claims the layers below will re-check by name.
     let prd_text = read_prd_text(&artifacts, &digest).await?;
     refuse_malformed_invariants(&prd_text)?;
-    println!(
-        "{}",
-        render_named_invariants(&NamedInvariantsView::of_prd(&prd_text))
-    );
+    let invariants_summary = render_named_invariants(&NamedInvariantsView::of_prd(&prd_text));
     let latest_envelope = &history
         .last()
         .expect("eligibility requires a non-empty history")
@@ -2152,7 +2148,6 @@ async fn approve_prd_inner(
         )
         .await
         .map_err(|error| CommandFailure::new(error.to_string()))?;
-    println!("approval id: {approval_id}");
 
     let latest = &history
         .last()
@@ -2215,7 +2210,8 @@ async fn approve_prd_inner(
     )
     .await?;
     Ok(format!(
-        "ratified prd for {request_id}; grant evidence seq {seq}; consumption narration \
+        "prd digest: {digest}\n{invariants_summary}\napproval id: {approval_id}\n\
+         ratified prd for {request_id}; grant evidence seq {seq}; consumption narration \
          seq {}; decomposition run {request_id}{DECOMPOSITION_RUN_SUFFIX} {}",
         consumed.narration.seq,
         disposition.describe()
@@ -2325,7 +2321,6 @@ async fn reject_prd_note_inner(
         .put(note.as_bytes(), "text/markdown", Provenance::Factory)
         .await
         .map_err(|error| CommandFailure::new(format!("note artifact put failed: {error}")))?;
-    println!("rejection note: {note_digest}");
 
     // Bounded rework: rejections already on the chain count against the
     // single retry the design grants, before this one is appended.
@@ -2365,7 +2360,8 @@ async fn reject_prd_note_inner(
             .await
             .map_err(|error| CommandFailure::new(error.to_string()))?;
         return Ok(format!(
-            "rejected prd for {request_id}; rework exhausted — escalated to the operator \
+            "rejection note: {note_digest}\n\
+             rejected prd for {request_id}; rework exhausted — escalated to the operator \
              (gate {PRD_RATIFICATION_ESCALATION_GATE}, evidence seq {seq})"
         ));
     }
@@ -2397,7 +2393,8 @@ async fn reject_prd_note_inner(
 
     let disposition = dispatch_prd_retry(pool, request_id, &program, &target_refs, note).await?;
     Ok(format!(
-        "rejected prd for {request_id}; rejection evidence seq {seq}; rework run \
+        "rejection note: {note_digest}\n\
+         rejected prd for {request_id}; rejection evidence seq {seq}; rework run \
          {request_id}{PRD_RETRY_SUFFIX} {}",
         disposition.describe()
     ))

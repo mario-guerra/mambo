@@ -1577,20 +1577,64 @@ pub fn authorized_test_removals(content: &str) -> Vec<String> {
         .collect()
 }
 
-/// The well-formed entries of every `Deliverable paths:` block in
-/// `content` (MAMBO-3-50): the exact list the verify stage's suppression
-/// guard consumes when deciding whether a verification-surface touch was
-/// declared. Malformed entries are TKT015 intake findings and are never
-/// silently honored here.
+/// The well-formed entries of every `Deliverable paths:` block (parent
+/// tickets, MAMBO-3-50) AND every `## Deliverable paths` section (N7a
+/// feature-ticket members emitted by `plan.v1`'s `tickets` stage): the exact
+/// list the verify stage's suppression guard consumes when deciding whether a
+/// verification-surface touch was declared. Malformed entries are TKT015
+/// intake findings and are never silently honored here.
 #[must_use]
 pub fn deliverable_paths(content: &str) -> Vec<String> {
     let source = TicketSource::parse(content);
-    declaration_blocks(&source, DELIVERABLE_PATHS_MARKER)
+    let mut paths = Vec::new();
+    let mut push_unique = |raw: &str| {
+        let candidate = raw
+            .trim()
+            .strip_prefix('`')
+            .and_then(|s| s.strip_suffix('`'))
+            .unwrap_or(raw.trim());
+        if is_repo_relative_path(candidate) && !paths.iter().any(|existing| existing == candidate) {
+            paths.push(candidate.to_owned());
+        }
+    };
+    for entry in declaration_blocks(&source, DELIVERABLE_PATHS_MARKER)
         .iter()
         .flat_map(|block| block.entries.iter())
-        .filter(|entry| is_repo_relative_path(entry.payload))
-        .map(|entry| entry.payload.to_owned())
-        .collect()
+    {
+        push_unique(entry.payload);
+    }
+    // N7a feature tickets declare deliverable paths under an H2 section
+    // (`## Deliverable paths`, without a trailing colon) and may place a blank
+    // line between the heading and the first `- <path>` item.
+    let mut index = 0;
+    while index < source.lines.len() {
+        let line = &source.lines[index];
+        if line.fenced || line.text.trim() != "## Deliverable paths" {
+            index += 1;
+            continue;
+        }
+        let mut cursor = index + 1;
+        while cursor < source.lines.len() {
+            let candidate = &source.lines[cursor];
+            if candidate.fenced {
+                break;
+            }
+            let trimmed = candidate.text.trim();
+            if trimmed.is_empty() {
+                cursor += 1;
+                continue;
+            }
+            if trimmed.starts_with('#') {
+                break;
+            }
+            if let Some(payload) = trimmed.strip_prefix("- ") {
+                push_unique(payload);
+            }
+            cursor += 1;
+        }
+        index = cursor;
+    }
+    paths
 }
 
 /// The well-formed entries of every `Invariants:` block in `content`
@@ -3210,6 +3254,30 @@ None. This fixture stubs no external boundary.
         );
         assert_eq!(profile_for_deliverable_path("vendor/service.cpp"), None);
         assert_eq!(profile_for_deliverable_path("LICENSE"), None);
+    }
+
+    #[test]
+    fn deliverable_paths_reads_feature_ticket_heading_section() {
+        let feature_ticket = "\
+# MAMBO-4752-01-F1: Product scaffold and command registry
+
+## Deliverable paths
+
+- products/video-call-evaluation-v4/package.json
+- `config/test-commands.v2.toml`
+- ../escape.toml
+
+## Seams
+### Provides
+- scaffold: workspace root
+";
+        assert_eq!(
+            deliverable_paths(feature_ticket),
+            vec![
+                "products/video-call-evaluation-v4/package.json".to_owned(),
+                "config/test-commands.v2.toml".to_owned(),
+            ]
+        );
     }
 
     #[test]

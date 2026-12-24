@@ -756,7 +756,6 @@ async fn approve_dag_inner(
         .map_err(|error| CommandFailure::new(error.to_string()))?;
     let digest = dag_digest(terminal).map_err(CommandFailure::new)?;
     assert_located_digest(&digest, asserted_digest).map_err(CommandFailure::new)?;
-    println!("dag digest: {digest}");
 
     // MAMBO-3-48: ratification publishes, so the publication target is a
     // prerequisite of the whole command — a misconfigured target refuses
@@ -781,7 +780,6 @@ async fn approve_dag_inner(
         )
         .await
         .map_err(|error| CommandFailure::new(error.to_string()))?;
-    println!("approval id: {approval_id}");
 
     let grant = dag_outcome_envelope(
         terminal,
@@ -902,7 +900,8 @@ async fn approve_dag_inner(
             ))
         })?;
     Ok(format!(
-        "ratified dag for {request_id}; grant evidence seq {seq}; consumption narration \
+        "dag digest: {digest}\napproval id: {approval_id}\n\
+         ratified dag for {request_id}; grant evidence seq {seq}; consumption narration \
          seq {}; program-authority record seq {authority_seq} ({authority_ref}, {} members); \
          {published}",
         consumed.narration.seq,
@@ -1074,7 +1073,6 @@ async fn reject_dag_note_inner(
         .put(note.as_bytes(), "text/markdown", Provenance::Factory)
         .await
         .map_err(|error| CommandFailure::new(format!("note artifact put failed: {error}")))?;
-    println!("rejection note: {note_digest}");
 
     // Bounded rework: DAG rejections already on the chain count against
     // the single retry the design grants, before this one is appended.
@@ -1106,7 +1104,8 @@ async fn reject_dag_note_inner(
             .await
             .map_err(|error| CommandFailure::new(error.to_string()))?;
         return Ok(format!(
-            "rejected dag for {request_id}; rework exhausted — escalated to the operator \
+            "rejection note: {note_digest}\n\
+             rejected dag for {request_id}; rework exhausted — escalated to the operator \
              (gate {DAG_RATIFICATION_ESCALATION_GATE}, evidence seq {seq})"
         ));
     }
@@ -1160,7 +1159,8 @@ async fn reject_dag_note_inner(
     )
     .await?;
     Ok(format!(
-        "rejected dag for {request_id}; rejection evidence seq {seq}; rework run \
+        "rejection note: {note_digest}\n\
+         rejected dag for {request_id}; rejection evidence seq {seq}; rework run \
          {request_id}{DECOMPOSITION_RETRY_SUFFIX} {}",
         disposition.describe()
     ))
