@@ -901,16 +901,87 @@ fn parent_ticket_identifier(envelope: &RequestEnvelope) -> Option<String> {
     Some(stem.to_owned())
 }
 
+/// Bounded in-stage format-repair retries for `plan.v1`'s `tickets` stage
+/// when the model emits a document that fails the N7a member grammar
+/// (`validate_tickets_decomposition`). Up to 2 repair passes (3 total attempts)
+/// prevent a single preamble-heading slip from abandoning a converged plan.
+pub const TICKETS_GRAMMAR_MAX_REPAIRS: u64 = 2;
+
 /// The deterministic N7a grammar instruction appended to every tickets-stage
 /// prompt (SALSA-2-11 ratified the grammar; the pinned skill predates it).
 fn tickets_grammar_instruction(parent: &str) -> String {
     format!(
         "\n\nFEATURE TICKET CONTRACT (deterministic; enforced by the orchestration reader):\n\
+         - Begin the document with a top-level preamble heading naming the parent ticket, e.g. `# {parent}: Features`, BEFORE the first member heading.\n\
          - Emit one ticket member per user-meaningful, independently verifiable feature, including wiring into product entry points.\n\
          - Each member begins `# {parent}-<FEATURE>: <feature title>` and contains exactly these required sections: `## Deliverable paths` with one or more `- path` entries; `## Seams` with `### Provides` and `### Consumes`, each containing named declarations of the form `- name: description`; and `## Bar intents` with at least one `- intent` behavior statement.\n\
          - Bar intents are operator-ratified behavior intents, not executable probe scripts; probe authorship belongs to the feature session.\n\
          - Declare explicit paths the feature creates or modifies, and all cross-module interfaces it provides and consumes. Empty or malformed sections are refused fail-closed."
     )
+}
+
+fn tickets_grammar_repair_instruction(parent: &str, validation_error: &str) -> String {
+    format!(
+        "{}\n\nFORMAT REPAIR REQUIRED (your previous output failed deterministic member-grammar validation):\n\
+         {validation_error}\n\
+         Re-emit the complete feature ticket document fixing this exact grammar violation.",
+        tickets_grammar_instruction(parent)
+    )
+}
+
+/// Runs the `plan.v1` `tickets` stage with bounded in-stage format-repair
+/// retries (`TICKETS_GRAMMAR_MAX_REPAIRS`) when `validate_tickets_decomposition`
+/// rejects the emitted member grammar.
+fn run_tickets_with_grammar_repair<G: AccountedGatewayInvoker>(
+    config: &RunnerConfig,
+    contract: &StageContract,
+    parent: &str,
+    gateway: &mut G,
+    emitter: &mut CaptureEmitter,
+) -> Result<(AccountedRunReport, String), PlanningError> {
+    let mut attempts_total: u64 = 0;
+    let mut repairs_total: u64 = 0;
+    let mut all_invocations = Vec::new();
+    let mut last_error: Option<String> = None;
+
+    loop {
+        let instruction = match &last_error {
+            None => tickets_grammar_instruction(parent),
+            Some(error) => tickets_grammar_repair_instruction(parent, error),
+        };
+        let mut invoker = PromptInstructionInvoker {
+            inner: gateway,
+            instruction,
+        };
+        let mut accounted = compute_probabilistic_stage(config, contract, &mut invoker, emitter)?;
+        attempts_total = attempts_total.saturating_add(accounted.report.attempts);
+        repairs_total = repairs_total.saturating_add(accounted.report.format_repairs);
+        all_invocations.extend(accounted.model_invocations);
+
+        if accounted.report.taxonomy == Some(stage_runner::FailureTaxonomy::BudgetDailyCeiling) {
+            return Err(PlanningError::DailyCeiling);
+        }
+        let output = accounted.output.ok_or_else(|| {
+            PlanningError::Validation("probabilistic stage has no output".to_owned())
+        })?;
+
+        match validate_tickets_decomposition(parent, &output) {
+            Ok(()) => {
+                accounted.report.attempts = attempts_total;
+                accounted.report.format_repairs = repairs_total;
+                accounted.model_invocations = all_invocations;
+                accounted.output = Some(output.clone());
+                return Ok((accounted, output));
+            }
+            Err(error) => {
+                if repairs_total >= TICKETS_GRAMMAR_MAX_REPAIRS {
+                    return Err(error);
+                }
+                repairs_total = repairs_total.saturating_add(1);
+                last_error = Some(error.to_string());
+            }
+        }
+    }
 }
 
 /// Validates a tickets-stage output against the N7a member grammar using the
@@ -1110,40 +1181,42 @@ pub async fn execute_stage<G: AccountedGatewayInvoker>(
             } else {
                 None
             };
-            let instruction = match request.name {
-                StageName::Tickets => parent_ticket.as_deref().map(tickets_grammar_instruction),
-                StageName::Critique => Some(critique_clarification_instruction()),
-                StageName::Product => request
-                    .invocation
-                    .request
-                    .operator_guidance
-                    .as_deref()
-                    .map(operator_guidance_instruction),
-                _ => None,
-            };
-            let accounted = if let Some(instruction) = instruction {
-                let mut invoker = PromptInstructionInvoker {
-                    inner: gateway,
-                    instruction,
-                };
-                compute_probabilistic_stage(&config, &contract, &mut invoker, &mut emitter)?
+            let (accounted, output) = if let Some(parent) = parent_ticket.as_deref() {
+                run_tickets_with_grammar_repair(&config, &contract, parent, gateway, &mut emitter)?
             } else {
-                compute_probabilistic_stage(&config, &contract, gateway, &mut emitter)?
+                let instruction = match request.name {
+                    StageName::Critique => Some(critique_clarification_instruction()),
+                    StageName::Product => request
+                        .invocation
+                        .request
+                        .operator_guidance
+                        .as_deref()
+                        .map(operator_guidance_instruction),
+                    _ => None,
+                };
+                let accounted = if let Some(instruction) = instruction {
+                    let mut invoker = PromptInstructionInvoker {
+                        inner: gateway,
+                        instruction,
+                    };
+                    compute_probabilistic_stage(&config, &contract, &mut invoker, &mut emitter)?
+                } else {
+                    compute_probabilistic_stage(&config, &contract, gateway, &mut emitter)?
+                };
+                // SALSA-3-04: a daily-ceiling refusal produced no output and
+                // must terminate the workflow as its own typed failure, not as
+                // a generic missing-output validation error.
+                if accounted.report.taxonomy
+                    == Some(stage_runner::FailureTaxonomy::BudgetDailyCeiling)
+                {
+                    return Err(PlanningError::DailyCeiling);
+                }
+                let output = accounted.output.clone().ok_or_else(|| {
+                    PlanningError::Validation("probabilistic stage has no output".to_owned())
+                })?;
+                (accounted, output)
             };
             drop(staged);
-            // SALSA-3-04: a daily-ceiling refusal produced no output and
-            // must terminate the workflow as its own typed failure, not as
-            // a generic missing-output validation error.
-            if accounted.report.taxonomy == Some(stage_runner::FailureTaxonomy::BudgetDailyCeiling)
-            {
-                return Err(PlanningError::DailyCeiling);
-            }
-            let output = accounted.output.ok_or_else(|| {
-                PlanningError::Validation("probabilistic stage has no output".to_owned())
-            })?;
-            if let Some(parent) = parent_ticket.as_deref() {
-                validate_tickets_decomposition(parent, &output)?;
-            }
             // Gap #56: deterministic commit-only member lint over the
             // rendered decomposition. Violations ride the execution result;
             // the planning machine turns them into the terminal
@@ -2628,5 +2701,120 @@ mod tests {
         let rendered = PlanningError::DailyCeiling.to_string();
         assert_eq!(rendered, super::DAILY_CEILING_DEFECT);
         assert!(rendered.starts_with("factory-daily-ceiling: "));
+    }
+
+    struct SequenceGateway {
+        outputs: std::collections::VecDeque<String>,
+        prompts: Vec<String>,
+    }
+
+    impl stage_runner::GatewayInvoker for SequenceGateway {
+        fn invoke(
+            &mut self,
+            prompt: &str,
+        ) -> Result<stage_runner::GatewayReply, stage_runner::InvocationFailure> {
+            self.prompts.push(prompt.to_owned());
+            let output = self
+                .outputs
+                .pop_front()
+                .expect("test queued enough outputs");
+            Ok(stage_runner::GatewayReply { output })
+        }
+    }
+
+    impl stage_runner::AccountedGatewayInvoker for SequenceGateway {
+        fn take_accounting(&mut self) -> stage_runner::GatewayAccounting {
+            stage_runner::GatewayAccounting::default()
+        }
+    }
+
+    fn tickets_repair_fixture() -> (
+        tempfile::TempDir,
+        stage_runner::RunnerConfig,
+        contracts::StageContract,
+    ) {
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("repo root");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut contract =
+            super::load_contract(&repo_root.join("contracts/stages"), StageName::Tickets)
+                .expect("tickets contract");
+        for (idx, input) in contract.inputs.iter_mut().enumerate() {
+            let body = format!("input-{idx}");
+            let full_digest = artifact_store::digest(body.as_bytes());
+            let hex = full_digest
+                .strip_prefix("sha256:")
+                .expect("sha256 digest prefix");
+            std::fs::write(dir.path().join(hex), body).expect("stage input");
+            input.artifact_ref = full_digest;
+        }
+        let config = stage_runner::RunnerConfig {
+            artifact_root: dir.path().to_path_buf(),
+            repository_root: repo_root,
+        };
+        (dir, config, contract)
+    }
+
+    #[test]
+    fn tickets_grammar_repair_succeeds_after_initial_preamble_miss() {
+        let (_dir, config, contract) = tickets_repair_fixture();
+        let bad = "# MAMBO-25273-01-F1: Foundation\n\n```verdict\nREPORT\n```\n";
+        let good = "# MAMBO-25273-01: Features\n\n\
+                    # MAMBO-25273-01-F1: Foundation\n\
+                    ## Deliverable paths\n- products/app/src/index.ts\n\
+                    ## Seams\n### Provides\n- app: entry\n### Consumes\n- none: standalone\n\
+                    ## Bar intents\n- App builds and passes tests.\n\n\
+                    ## Verdict\n\n\
+                    ```verdict\nREPORT\n```\n";
+        let mut gateway = SequenceGateway {
+            outputs: [bad.to_owned(), good.to_owned()].into(),
+            prompts: Vec::new(),
+        };
+        let mut emitter = super::CaptureEmitter::default();
+
+        let (accounted, output) = super::run_tickets_with_grammar_repair(
+            &config,
+            &contract,
+            "MAMBO-25273-01",
+            &mut gateway,
+            &mut emitter,
+        )
+        .expect("second attempt repairs preamble miss");
+
+        assert_eq!(output, good);
+        assert_eq!(gateway.prompts.len(), 2);
+        assert_eq!(accounted.report.attempts, 2);
+        assert_eq!(accounted.report.format_repairs, 1);
+        assert!(gateway.prompts[0].contains("# MAMBO-25273-01: Features"));
+        assert!(gateway.prompts[1].contains("FORMAT REPAIR REQUIRED"));
+        assert!(gateway.prompts[1].contains("decomposition preamble heading"));
+    }
+
+    #[test]
+    fn tickets_grammar_repair_fails_closed_after_max_repairs() {
+        let (_dir, config, contract) = tickets_repair_fixture();
+        let bad = "# MAMBO-25273-01-F1: Foundation\n\n```verdict\nREPORT\n```\n";
+        let mut gateway = SequenceGateway {
+            outputs: [bad.to_owned(), bad.to_owned(), bad.to_owned()].into(),
+            prompts: Vec::new(),
+        };
+        let mut emitter = super::CaptureEmitter::default();
+
+        let err = super::run_tickets_with_grammar_repair(
+            &config,
+            &contract,
+            "MAMBO-25273-01",
+            &mut gateway,
+            &mut emitter,
+        )
+        .expect_err("must fail closed after exhausting bounded repairs");
+
+        assert_eq!(
+            gateway.prompts.len(),
+            usize::try_from(1 + super::TICKETS_GRAMMAR_MAX_REPAIRS).unwrap()
+        );
+        assert!(err.to_string().contains("decomposition preamble heading"));
     }
 }
