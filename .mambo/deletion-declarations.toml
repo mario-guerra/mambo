@@ -1,18 +1,14 @@
-# Publication declarations for MAMBO-4752-02 (provider facts record, typed
-# tariff registry and contract suite).
+# Publication declarations for MAMBO-4752-03 (readiness verifier, component C2).
 #
-# The pinned base is the merge publication of the predecessor scaffold
-# ticket (0a91a0347b0eb9724821d4de767c916f320e46a5). This ticket's candidate
+# The pinned base is the merge publication of the predecessor provider-facts
+# ticket (a50d2b90b60938d54710006a67d049ad0d02148c). This ticket's candidate
 # adds only new, non-policed paths under products/video-call-evaluation-v4/
-# (docs/provider-facts/provider-facts.md, lib/provider-facts/index.ts,
-# tests/provider-facts.test.ts). Nothing is deleted or modified except this
-# declarations file, and no guarded test path is touched, so the
-# guard-policed findings set for this publication is empty and the
-# declarations array is empty.
-#
-# Fix-stage remediation: the base identity was updated from the predecessor
-# publication's stale base to this publication's pinned base; the declaration
-# guard fail-closes on a stale base even with an empty declarations array.
-base = "0a91a0347b0eb9724821d4de767c916f320e46a5"
+# (lib/readiness/evaluateReadiness.ts, lib/readiness/evaluateReadiness.test.ts)
+# and widens the product-local Vitest include in vitest.config.ts so the
+# registered `pnpm run test` command collects the colocated suite. No path is
+# deleted and no guard-policed test path (contracts/tests/**, crates/**/tests/**)
+# is modified, so the guard-policed findings set for this publication is empty
+# and the declarations array is empty.
+base = "a50d2b90b60938d54710006a67d049ad0d02148c"
 
 declarations = []

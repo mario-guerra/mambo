@@ -11,7 +11,12 @@ export default defineConfig({
   },
   test: {
     environment: "node",
-    include: ["tests/**/*.test.{ts,tsx}"],
+    // `lib/**` is collected alongside `tests/**` so the colocated domain
+    // suites delivered under `lib/` (first: MAMBO-4752-03
+    // `lib/readiness/evaluateReadiness.test.ts`) are discovered by the
+    // registered `pnpm run test` command. This widens collection only; it
+    // relaxes no check and adds no dependency.
+    include: ["tests/**/*.test.{ts,tsx}", "lib/**/*.test.{ts,tsx}"],
     exclude: ["tests/browser/**"],
   },
 });
