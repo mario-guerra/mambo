@@ -1,14 +1,14 @@
-# Publication declarations for MAMBO-4752-03 (readiness verifier, component C2).
+# Publication declarations for MAMBO-4752-04-01 (readiness check API route,
+# component C3).
 #
-# The pinned base is the merge publication of the predecessor provider-facts
-# ticket (a50d2b90b60938d54710006a67d049ad0d02148c). This ticket's candidate
-# adds only new, non-policed paths under products/video-call-evaluation-v4/
-# (lib/readiness/evaluateReadiness.ts, lib/readiness/evaluateReadiness.test.ts)
-# and widens the product-local Vitest include in vitest.config.ts so the
-# registered `pnpm run test` command collects the colocated suite. No path is
-# deleted and no guard-policed test path (contracts/tests/**, crates/**/tests/**)
-# is modified, so the guard-policed findings set for this publication is empty
+# The pinned base is the merge publication of the predecessor readiness
+# verifier ticket (cdb716503dad17d0f871c6db3ab97dafaec3d81c). This ticket's
+# candidate adds only new, non-policed paths under
+# products/video-call-evaluation-v4/ (app/api/readiness/check/route.ts and
+# app/api/readiness/check/route.test.ts). No path is deleted and no
+# guard-policed test path (contracts/tests/**, crates/**/tests/**) is
+# modified, so the guard-policed findings set for this publication is empty
 # and the declarations array is empty.
-base = "a50d2b90b60938d54710006a67d049ad0d02148c"
+base = "cdb716503dad17d0f871c6db3ab97dafaec3d81c"
 
 declarations = []
