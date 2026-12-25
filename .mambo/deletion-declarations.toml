@@ -1,14 +1,16 @@
-# Publication declarations for MAMBO-4752-04-01 (readiness check API route,
-# component C3).
+# Publication declarations for MAMBO-4752-05-01 (in-memory session repository
+# and lifecycle machine, component C4).
 #
-# The pinned base is the merge publication of the predecessor readiness
-# verifier ticket (cdb716503dad17d0f871c6db3ab97dafaec3d81c). This ticket's
+# The pinned base is the merge publication of the predecessor readiness check
+# API route ticket (2e365e804562bd0165f2765a6246677bfe56bb61). This ticket's
 # candidate adds only new, non-policed paths under
-# products/video-call-evaluation-v4/ (app/api/readiness/check/route.ts and
-# app/api/readiness/check/route.test.ts). No path is deleted and no
+# products/video-call-evaluation-v4/ (lib/session/lifecycle.ts,
+# lib/session/lifecycle.test.ts, lib/session/repository.ts,
+# lib/session/repository.test.ts, and
+# docs/reports/MAMBO-4752-05-verified-facts.md). No path is deleted and no
 # guard-policed test path (contracts/tests/**, crates/**/tests/**) is
 # modified, so the guard-policed findings set for this publication is empty
 # and the declarations array is empty.
-base = "cdb716503dad17d0f871c6db3ab97dafaec3d81c"
+base = "2e365e804562bd0165f2765a6246677bfe56bb61"
 
 declarations = []
